@@ -679,11 +679,15 @@ export function parseDownload(text: string): CleanLine[] {
  * the download's mirrored subfolder.
  */
 export function outputPathFor(options: CleanOptions, lines: CleanLine[]): string {
-  const name = `${path.basename(options.input).replace(/\.[^.]+$/, "")}.csv`;
+  const name = outputName(options.input);
   const sub = options.relativeDir ?? "";
   if (options.sweep) return path.join(options.booksDir, "sweep", sub, name);
   const year = lines.map((l) => l.date.slice(0, 4)).sort().at(-1)!;
   return path.join(options.booksDir, "statements", year, sub, name);
+}
+
+function outputName(file: string): string {
+  return `${path.basename(file).replace(/\.[^.]+$/, "")}.csv`;
 }
 
 /**
@@ -772,18 +776,61 @@ function isWithin(parent: string, child: string): boolean {
     (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.SEPARATOR}`));
 }
 
-/**
- * The folder a download's subfolders are mirrored from: `downloads/` for a file inside it, the
- * private folder for a file anywhere else in it, and otherwise the folder the run was given, or
- * the file's own folder for a single file, so only its name is kept.
- */
-export function mirrorBase(file: string, privateRoot?: string, givenFolder?: string): string {
-  if (privateRoot) {
-    const downloads = path.join(privateRoot, "downloads");
-    if (isWithin(downloads, file)) return downloads;
-    if (isWithin(privateRoot, file)) return privateRoot;
+const SOURCE_NAMESPACE = "_sources";
+
+async function hasMatchingOutput(
+  root: string,
+  relativeDir: string,
+  name: string,
+): Promise<boolean> {
+  try {
+    let dir = root;
+    for (const part of relativeDir.split(path.SEPARATOR)) {
+      dir = path.join(dir, part);
+      if (!(await Deno.lstat(dir)).isDirectory) return false;
+    }
+    for await (const entry of Deno.readDir(dir)) {
+      if (
+        !entry.name.startsWith(".") && (entry.isFile || entry.isSymlink) &&
+        isStatementFile(entry.name) && outputName(entry.name) === name
+      ) return true;
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound || error instanceof Deno.errors.NotADirectory)) {
+      throw error;
+    }
   }
-  return givenFolder ?? path.dirname(file);
+  return false;
+}
+
+/**
+ * Preserve ordinary mirror paths. When both input roots would use the same name,
+ * keep the adjacent subfolder's path or, for flat files, the legacy downloads/
+ * path. The other file keeps its full private-root path under _sources/.
+ */
+async function mirrorDirectory(
+  file: string,
+  privateRoot?: string,
+  givenFolder?: string,
+): Promise<string> {
+  const dir = path.dirname(file);
+  if (!privateRoot || !isWithin(privateRoot, file)) {
+    return path.relative(givenFolder ?? dir, dir);
+  }
+  const downloads = path.join(privateRoot, "downloads");
+  const fromDownloads = isWithin(downloads, file);
+  const relativeDir = path.relative(fromDownloads ? downloads : privateRoot, dir);
+  const top = relativeDir.split(path.SEPARATOR)[0];
+  if (
+    top === SOURCE_NAMESPACE ||
+    (fromDownloads && relativeDir !== "" &&
+      await hasMatchingOutput(privateRoot, relativeDir, outputName(file))) ||
+    (!fromDownloads && relativeDir === "" &&
+      await hasMatchingOutput(privateRoot, "downloads", outputName(file)))
+  ) {
+    return path.join(SOURCE_NAMESPACE, path.relative(privateRoot, dir));
+  }
+  return relativeDir;
 }
 
 /** A file a folder run cleans, or an entry it refuses without reading. */
@@ -885,16 +932,18 @@ export async function runClean(options: RunOptions): Promise<number> {
   let info: Deno.FileInfo;
   try {
     info = await Deno.lstat(input);
-    if (info.isSymlink && (await Deno.stat(input)).isDirectory) {
-      return refuseRun("it is a symlink to a folder, which the cleaner never follows");
+    if (info.isSymlink) {
+      const realRoot = privateRoot ? await realPathOrResolved(privateRoot) : undefined;
+      const refusal = await symlinkRefusal(input, realRoot);
+      if (refusal) return refuseRun(refusal);
     }
   } catch (e) {
     return refuseRun(`could not read the file (${(e as Error).name})`);
   }
 
   if (!info.isDirectory) {
-    const relativeDir = path.relative(mirrorBase(input, privateRoot), path.dirname(input));
     try {
+      const relativeDir = await mirrorDirectory(input, privateRoot);
       log(wroteLine(await cleanDownload({ input, booksDir, sweep, relativeDir })));
       return 0;
     } catch (e) {
@@ -909,17 +958,16 @@ export async function runClean(options: RunOptions): Promise<number> {
     return refuseRun(`could not read the folder (${(e as Error).name})`);
   }
   if (entries.length === 0) {
-    return refuseRun("it holds no statement files (.csv, .ofx, .qfx or .qbo)");
+    const code = refuseRun("it holds no statement files (.csv, .ofx, .qfx or .qbo)");
+    log("Summary: cleaned 0, refused 1");
+    return code;
   }
   let cleaned = 0;
   let refused = 0;
   for (const entry of entries) {
-    const relativeDir = path.relative(
-      mirrorBase(entry.path, privateRoot, input),
-      path.dirname(entry.path),
-    );
     try {
       if (entry.refusal) throw new CleanRefusal(entry.refusal);
+      const relativeDir = await mirrorDirectory(entry.path, privateRoot, input);
       log(wroteLine(await cleanDownload({ input: entry.path, booksDir, sweep, relativeDir })));
       cleaned++;
     } catch (e) {

@@ -925,6 +925,39 @@ Deno.test("folder financial-private: folders beside downloads/ are mirrored; tax
   }
 });
 
+Deno.test("overlapping mirror paths keep distinct downloads in both statements and sweep", async () => {
+  const t = await privateTree({
+    "checking/Download.csv": LINE,
+    "downloads/checking/Download.CSV": "2026-03-15,STRINGS,-9.50,2\n",
+    "downloads/march.csv": LINE,
+    "march.csv": "2026-03-15,STRINGS,-9.50,2\n",
+  });
+  const relativeOutputs = [
+    path.join("_sources", "downloads", "checking", "Download.csv"),
+    path.join("_sources", "march.csv"),
+    path.join("checking", "Download.csv"),
+    "march.csv",
+  ];
+  try {
+    assertEquals(await t.run(""), 0);
+    assertEquals(await t.run("", true), 0);
+    assertEquals(
+      await t.books(),
+      [STATEMENTS, "sweep"].flatMap((dir) => relativeOutputs.map((file) => path.join(dir, file)))
+        .sort(),
+    );
+    assertEquals(t.out.filter((line) => line.startsWith("Summary")), [
+      "Summary: cleaned 4, refused 0",
+      "Summary: cleaned 4, refused 0",
+    ]);
+
+    assertEquals(await t.run("downloads/checking/Download.CSV"), 1);
+    assertStringIncludes(t.err.at(-1)!, path.join(STATEMENTS, relativeOutputs[0]));
+  } finally {
+    await t.cleanup();
+  }
+});
+
 Deno.test("--sweep on folder personal writes into sweep/personal/", async () => {
   const t = await privateTree({ "personal/Download.csv": LINE });
   try {
@@ -980,7 +1013,7 @@ Deno.test("a folder holding no statement files is refused and nothing is written
   const t = await privateTree({ "odds/notes.txt": "x", "odds/tax/2025.pdf": "x" });
   try {
     assertEquals(await t.run("odds"), 1);
-    assertEquals(t.out, []);
+    assertEquals(t.out, ["Summary: cleaned 0, refused 1"]);
     assertStringIncludes(t.err.join("\n"), "holds no statement files");
     assertEquals(await exists(t.booksDir), false);
   } finally {
@@ -1020,6 +1053,13 @@ Deno.test({
       assertEquals(t.err.length, 2);
       assertStringIncludes(t.err.join("\n"), "symlink to a folder");
       assertStringIncludes(t.err.join("\n"), "leads outside financial-private");
+
+      t.err.length = 0;
+      t.out.length = 0;
+      assertEquals(await t.run("links/outside.csv"), 1);
+      assertStringIncludes(t.err[0], "leads outside financial-private");
+      assertEquals(t.out, []);
+      assertEquals(await exists(path.join(t.booksDir, STATEMENTS, "links", "outside.csv")), false);
 
       t.err.length = 0;
       await Deno.symlink(
