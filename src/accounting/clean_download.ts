@@ -923,7 +923,8 @@ function wroteLine(result: CleanResult): string {
 export async function runClean(options: RunOptions): Promise<number> {
   const log = options.log ?? console.log;
   const error = options.error ?? console.error;
-  const { booksDir, sweep, privateRoot } = options;
+  const { booksDir, sweep } = options;
+  const privateRoot = options.privateRoot && path.resolve(options.privateRoot);
   const input = path.resolve(options.input);
   const refuseRun = (reason: string) => {
     error(`clean-download refused ${options.input}: ${reason}. Nothing was written.`);
@@ -931,6 +932,13 @@ export async function runClean(options: RunOptions): Promise<number> {
   };
   let info: Deno.FileInfo;
   try {
+    // The private root is readable, but its parent is outside the task's read grant.
+    const directory = input === privateRoot ? input : path.dirname(input);
+    if ((await Deno.realPath(directory)) !== directory) {
+      return refuseRun(
+        "its path goes through a symlink to a folder, which the cleaner never follows",
+      );
+    }
     info = await Deno.lstat(input);
     if (info.isSymlink) {
       const realRoot = privateRoot ? await realPathOrResolved(privateRoot) : undefined;

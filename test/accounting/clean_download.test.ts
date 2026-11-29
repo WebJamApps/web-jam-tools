@@ -386,6 +386,9 @@ Deno.test({
         `Wrote 1 line to ${path.join(books, "statements", "2026", "checking", "Download.csv")}`,
         "Summary: cleaned 1, refused 0",
       ]);
+      const root = await run(privateRoot);
+      assertEquals(root.code, 1);
+      assertEquals(new TextDecoder().decode(root.stdout).trim(), "Summary: cleaned 0, refused 2");
       const outside = await run(path.join(home, "outside.csv"));
       assertEquals(outside.code, 1);
       assertStringIncludes(new TextDecoder().decode(outside.stderr), "could not read the file");
@@ -1069,6 +1072,36 @@ Deno.test({
       assertEquals(await t.run("checking-link"), 1);
       assertStringIncludes(t.err.join("\n"), "symlink to a folder");
       assertEquals(await exists(path.join(t.booksDir, STATEMENTS, "checking-link")), false);
+    } finally {
+      await t.cleanup();
+    }
+  },
+});
+
+Deno.test({
+  name: "direct file and folder inputs refuse symlinked parent directories",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    const t = await privateTree({ "checking/nested/Download.csv": LINE });
+    try {
+      const outside = path.join(t.root, "outside");
+      await Deno.mkdir(path.join(outside, "nested"), { recursive: true });
+      await Deno.writeTextFile(path.join(outside, "nested", "Download.csv"), LINE);
+      await Deno.symlink(outside, path.join(t.privateRoot, "outside-link"));
+      await Deno.symlink(
+        path.join(t.privateRoot, "checking"),
+        path.join(t.privateRoot, "inside-link"),
+      );
+      for (const link of ["outside-link", "inside-link"]) {
+        assertEquals(await t.run(path.join(link, "nested", "Download.csv")), 1);
+        assertEquals(await t.run(path.join(link, "nested")), 1);
+      }
+      assertEquals(t.out, []);
+      assertEquals(t.err.length, 4);
+      for (const line of t.err) {
+        assertStringIncludes(line, "path goes through a symlink to a folder");
+      }
+      assertEquals(await exists(t.booksDir), false);
     } finally {
       await t.cleanup();
     }
