@@ -209,7 +209,7 @@ function extractNestedParentThreadId(meta: Record<string, unknown>, path: string
 }
 
 export interface CodexTokenOwnerOptions extends CodexSessionEnvOptions {
-  /** Thread UUID to resolve; defaults to `env("CODEX_THREAD_ID")`. */
+  /** Calling thread UUID, or the parent session UUID supplied by a direct helper hook. */
   threadId?: string;
   /** Rollout file path supplied by a Codex hook payload (`transcript_path`). */
   rolloutPath?: unknown;
@@ -241,8 +241,19 @@ export function resolveCodexTokenOwnerSync(options: CodexTokenOwnerOptions = {})
     throw new Error(`Could not read session file ${path}: ${error}`);
   }
   const meta = extractSessionMeta(parseSessionRecords(text, path), path);
-  if (meta.id !== threadId) {
-    throw new Error(`Not a supported Codex session (${String(meta.id)} !== ${threadId}): ${path}`);
+  // A direct helper hook can carry the parent session_id with the helper's transcript_path.
+  // The CLI still resolves only its own CODEX_THREAD_ID. For the hook, bind the transcript
+  // to its unique native rollout first, then verify the reported parent below.
+  const parentReportedByHook = meta.id !== threadId;
+  if (parentReportedByHook) {
+    if (
+      !options.requireRolloutPath || typeof meta.id !== "string" || !CODEX_UUID_RE.test(meta.id) ||
+      !isRecord(meta.source) || locateUniqueRolloutSync(sessionsDir, meta.id) !== path
+    ) {
+      throw new Error(
+        `Not a supported Codex session (${String(meta.id)} !== ${threadId}): ${path}`,
+      );
+    }
   }
   if (isHumanStartedCodexMeta(meta)) {
     return threadId;
@@ -263,7 +274,10 @@ export function resolveCodexTokenOwnerSync(options: CodexTokenOwnerOptions = {})
       );
     }
   }
-  if (nestedParentId === threadId) {
+  if (parentReportedByHook && nestedParentId !== threadId) {
+    throw new Error(`Hook session_id does not match the direct helper's parent in ${path}`);
+  }
+  if (nestedParentId === meta.id) {
     throw new Error(`Codex session cannot be its own parent_thread_id: ${path}`);
   }
   const parentPath = locateUniqueRolloutSync(sessionsDir, nestedParentId);
