@@ -1025,6 +1025,31 @@ Deno.test("a folder holding no statement files is refused and nothing is written
 });
 
 Deno.test({
+  name: "an unreadable subfolder counts as a refusal and readable siblings are still cleaned",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    const t = await privateTree({ "a.csv": LINE, "z/good.csv": LINE });
+    const unreadable = path.join(t.privateRoot, "middle");
+    try {
+      await Deno.mkdir(unreadable);
+      await Deno.chmod(unreadable, 0o000);
+      assertEquals(await t.run(""), 1);
+      assertEquals(t.out, [
+        t.wrote(path.join(STATEMENTS, "a.csv")),
+        t.wrote(path.join(STATEMENTS, "z", "good.csv")),
+        "Summary: cleaned 2, refused 1",
+      ]);
+      assertEquals(t.err.length, 1);
+      assertStringIncludes(t.err[0], unreadable);
+      assertStringIncludes(t.err[0], "could not read the folder");
+    } finally {
+      await Deno.chmod(unreadable, 0o700);
+      await t.cleanup();
+    }
+  },
+});
+
+Deno.test({
   name:
     "symlinks: one to a folder or leading outside the private folder is refused; the rest are cleaned",
   ignore: Deno.build.os === "windows",

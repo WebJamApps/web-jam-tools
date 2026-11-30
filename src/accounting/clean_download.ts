@@ -833,7 +833,7 @@ async function mirrorDirectory(
   return relativeDir;
 }
 
-/** A file a folder run cleans, or an entry it refuses without reading. */
+/** A file a folder run cleans, or an entry it refuses. */
 export interface FolderEntry {
   path: string;
   refusal?: string;
@@ -876,7 +876,11 @@ export async function statementFiles(folder: string, privateRoot?: string): Prom
   const realRoot = privateRoot ? await realPathOrResolved(privateRoot) : undefined;
   const visit = async (dir: string, top: boolean) => {
     const children: Deno.DirEntry[] = [];
-    for await (const child of Deno.readDir(dir)) children.push(child);
+    try {
+      for await (const child of Deno.readDir(dir)) children.push(child);
+    } catch (error) {
+      entries.push({ path: dir, refusal: `could not read the folder (${(error as Error).name})` });
+    }
     children.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     for (const child of children) {
       if (child.name.startsWith(".")) continue;
@@ -959,12 +963,7 @@ export async function runClean(options: RunOptions): Promise<number> {
     }
   }
 
-  let entries: FolderEntry[];
-  try {
-    entries = await statementFiles(input, privateRoot);
-  } catch (e) {
-    return refuseRun(`could not read the folder (${(e as Error).name})`);
-  }
+  const entries = await statementFiles(input, privateRoot);
   if (entries.length === 0) {
     const code = refuseRun("it holds no statement files (.csv, .ofx, .qfx or .qbo)");
     log("Summary: cleaned 0, refused 1");
