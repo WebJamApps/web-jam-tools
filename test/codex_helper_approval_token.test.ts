@@ -499,6 +499,29 @@ Deno.test("Codex resolver & guards honor parent token for direct helper (both pa
   });
 });
 
+Deno.test("Codex hook binds a parent session_id to its own direct helper transcript", async () => {
+  await withCodexFixture(async ({ codexHome, home }) => {
+    await writeRollout(codexHome, SOL_P, humanPayload(SOL_P));
+    const helper = await writeRollout(codexHome, TERRA_H, helperPayload(TERRA_H, SOL_P));
+    const unrelated = await writeRollout(codexHome, OTHER_Q, humanPayload(OTHER_Q));
+    await writeTokenFile(home, SOL_P);
+    await writeTokenFile(home, OTHER_Q);
+    const options = { env: envLookup({ HOME: home, CODEX_HOME: codexHome, WJT_SURFACE: "codex" }) };
+    const check = (id: string, rollout: string, title = APPROVED_TITLE) =>
+      checkIssueApprovalTokenAuto(
+        hookIssueWritePayload(id, rollout, { title }),
+        Date.now(),
+        options,
+      );
+    assertStringIncludes(check(SOL_P, helper), "ALLOW:");
+    assertStringIncludes(check(SOL_P, helper, UNAPPROVED_TITLE), "DENY:");
+    assertStringIncludes(check(OTHER_Q, helper), "DENY:");
+    assertStringIncludes(check(SOL_P, unrelated), "DENY:");
+    await writeRollout(codexHome, TERRA_H, helperPayload(TERRA_H, SOL_P), { prefix: "duplicate" });
+    assertStringIncludes(check(SOL_P, helper), "DENY:");
+  });
+});
+
 Deno.test("Codex helper refuses when parent token is missing even if another live token Q exists (no directory-scan fallback)", async () => {
   await withCodexFixture(async ({ tmpRoot, home, codexHome }) => {
     await writeRollout(codexHome, SOL_P, humanPayload(SOL_P, "cli"));
