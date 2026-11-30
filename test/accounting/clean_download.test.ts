@@ -392,6 +392,14 @@ Deno.test({
       const outside = await run(path.join(home, "outside.csv"));
       assertEquals(outside.code, 1);
       assertStringIncludes(new TextDecoder().decode(outside.stderr), "could not read the file");
+      await Deno.mkdir(path.join(downloads, "checking"));
+      await Deno.writeTextFile(
+        path.join(downloads, "checking", "Download.csv"),
+        "2026-04-03,NEW STATEMENT,-1.00,3\n",
+      );
+      const denied = await run(path.join(downloads, "checking", "Download.csv"));
+      assertEquals(denied.code, 1);
+      assertStringIncludes(new TextDecoder().decode(denied.stderr), "cannot identify the source");
       assertEquals((await filesUnder(books)).sort(), [
         path.join("statements", "2026", "checking", "Download.csv"),
         path.join("statements", "2026", "march.csv"),
@@ -961,6 +969,80 @@ Deno.test("overlapping mirror paths keep distinct downloads in both statements a
   }
 });
 
+Deno.test("staged overlaps preserve existing CSVs in both arrival orders for statements and sweep", async () => {
+  const first = ["checking/Download.csv", "downloads/checking/Download.csv"];
+  const firstCsv = "2026-03-14,FIRST DOWNLOAD,1.00,1\n";
+  const secondCsv = "2026-03-15,SECOND DOWNLOAD,2.00,2\n";
+  for (const initial of first) {
+    const incoming = first.find((name) => name !== initial)!;
+    const t = await privateTree({ [initial]: firstCsv });
+    try {
+      for (const sweep of [false, true]) assertEquals(await t.run("", sweep), 0);
+      const source = path.join(t.privateRoot, incoming);
+      await Deno.mkdir(path.dirname(source), { recursive: true });
+      await Deno.writeTextFile(source, secondCsv);
+      for (const sweep of [false, true]) {
+        const base = sweep ? "sweep" : STATEMENTS;
+        const original = path.join(t.booksDir, base, "checking", "Download.csv");
+        const additional = path.join(t.booksDir, base, "_sources", incoming);
+        const before = await Deno.readTextFile(original);
+        assertEquals(await t.run("", sweep), 1);
+        assertEquals(t.out.at(-1), "Summary: cleaned 1, refused 1");
+        assertEquals(await Deno.readTextFile(original), before);
+        assertStringIncludes(before, "FIRST DOWNLOAD");
+        assertStringIncludes(await Deno.readTextFile(additional), "SECOND DOWNLOAD");
+      }
+      await Deno.remove(path.join(t.privateRoot, initial));
+      for (const sweep of [false, true]) {
+        assertEquals(await t.run(incoming, sweep), 1);
+        assertStringIncludes(t.err.at(-1)!, path.join("_sources", incoming));
+      }
+    } finally {
+      await t.cleanup();
+    }
+  }
+});
+
+Deno.test("an existing CSV with unknown ownership is preserved and neither source is copied", async () => {
+  const t = await privateTree({
+    "checking/Download.csv": LINE,
+    "downloads/checking/Download.csv": "2026-03-15,OTHER DOWNLOAD,2.00,2\n",
+  });
+  const destination = path.join(t.booksDir, STATEMENTS, "checking", "Download.csv");
+  try {
+    await Deno.mkdir(path.dirname(destination), { recursive: true });
+    await Deno.writeTextFile(destination, "an earlier CSV\n");
+    assertEquals(await t.run(""), 1);
+    assertEquals(t.out.at(-1), "Summary: cleaned 0, refused 2");
+    assertEquals(await Deno.readTextFile(destination), "an earlier CSV\n");
+    assertEquals(await t.books(), [path.join(STATEMENTS, "checking", "Download.csv")]);
+    for (const refusal of t.err) assertStringIncludes(refusal, "cannot identify which download");
+  } finally {
+    await t.cleanup();
+  }
+});
+
+Deno.test("a flat download keeps its legacy path when the adjacent file arrived first", async () => {
+  const t = await privateTree({ "march.csv": LINE });
+  try {
+    assertEquals(await t.run("march.csv"), 0);
+    const downloads = path.join(t.privateRoot, "downloads");
+    await Deno.mkdir(downloads);
+    await Deno.writeTextFile(path.join(downloads, "march.csv"), "2026-03-15,OTHER,2.00,2\n");
+    assertEquals(await t.run("downloads"), 0);
+    assertEquals(await t.books(), [
+      path.join(STATEMENTS, "_sources", "march.csv"),
+      path.join(STATEMENTS, "march.csv"),
+    ]);
+    assertStringIncludes(
+      await Deno.readTextFile(path.join(t.booksDir, STATEMENTS, "march.csv")),
+      "OTHER",
+    );
+  } finally {
+    await t.cleanup();
+  }
+});
+
 Deno.test("--sweep on folder personal writes into sweep/personal/", async () => {
   const t = await privateTree({ "personal/Download.csv": LINE });
   try {
@@ -1028,14 +1110,14 @@ Deno.test({
   name: "an unreadable subfolder counts as a refusal and readable siblings are still cleaned",
   ignore: Deno.build.os === "windows",
   fn: async () => {
-    const t = await privateTree({ "a.csv": LINE, "z/good.csv": LINE });
+    const t = await privateTree({ "a/good.csv": LINE, "z/good.csv": LINE });
     const unreadable = path.join(t.privateRoot, "middle");
     try {
       await Deno.mkdir(unreadable);
       await Deno.chmod(unreadable, 0o000);
       assertEquals(await t.run(""), 1);
       assertEquals(t.out, [
-        t.wrote(path.join(STATEMENTS, "a.csv")),
+        t.wrote(path.join(STATEMENTS, "a", "good.csv")),
         t.wrote(path.join(STATEMENTS, "z", "good.csv")),
         "Summary: cleaned 2, refused 1",
       ]);

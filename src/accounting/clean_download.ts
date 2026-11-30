@@ -31,6 +31,8 @@ export interface CleanOptions {
   sweep?: boolean;
   /** The download's subfolder, mirrored under `statements/<year>/` or `sweep/`. */
   relativeDir?: string;
+  /** Resolve overlapping private-root paths before claiming a destination. */
+  resolveOutput?: (root: string, destination: string, csv: string) => Promise<string>;
 }
 
 export interface CleanResult {
@@ -679,25 +681,27 @@ export function parseDownload(text: string): CleanLine[] {
  * the download's mirrored subfolder.
  */
 export function outputPathFor(options: CleanOptions, lines: CleanLine[]): string {
-  const name = outputName(options.input);
-  const sub = options.relativeDir ?? "";
-  if (options.sweep) return path.join(options.booksDir, "sweep", sub, name);
+  return path.join(
+    outputRootFor(options, lines),
+    options.relativeDir ?? "",
+    outputName(options.input),
+  );
+}
+
+function outputRootFor(options: CleanOptions, lines: CleanLine[]): string {
+  if (options.sweep) return path.join(options.booksDir, "sweep");
   const year = lines.map((l) => l.date.slice(0, 4)).sort().at(-1)!;
-  return path.join(options.booksDir, "statements", year, sub, name);
+  return path.join(options.booksDir, "statements", year);
 }
 
 function outputName(file: string): string {
   return `${path.basename(file).replace(/\.[^.]+$/, "")}.csv`;
 }
 
-/**
- * Cleans one download. Refuses, writing nothing, when the file cannot be read or parsed, holds
- * no lines, would overwrite a file, or holds a protected number in what would be written.
- */
-export async function cleanDownload(options: CleanOptions): Promise<CleanResult> {
+async function readCleanCsv(input: string): Promise<{ lines: CleanLine[]; csv: string }> {
   let text: string;
   try {
-    text = await Deno.readTextFile(options.input);
+    text = await Deno.readTextFile(input);
   } catch (error) {
     throw new CleanRefusal(`could not read the file (${(error as Error).name})`);
   }
@@ -725,20 +729,35 @@ export async function cleanDownload(options: CleanOptions): Promise<CleanResult>
       }. Personal numbers never reach the books; remove it from that line's description at the bank's download and run the cleaner again`,
     );
   }
-  const outputPath = outputPathFor(options, lines);
+  return { lines, csv };
+}
+
+function existingOutput(outputPath: string): CleanRefusal {
+  return new CleanRefusal(
+    `${outputPath} already exists, and the cleaner never overwrites a record`,
+  );
+}
+
+/**
+ * Cleans one download. Refuses, writing nothing, when the file cannot be read or parsed, holds
+ * no lines, would overwrite a file, or holds a protected number in what would be written.
+ */
+export async function cleanDownload(options: CleanOptions): Promise<CleanResult> {
+  const { lines, csv } = await readCleanCsv(options.input);
+  const destination = outputPathFor(options, lines);
+  const outputPath = options.resolveOutput
+    ? await options.resolveOutput(outputRootFor(options, lines), destination, csv)
+    : destination;
   // createNew claims the name only when no file holds it, so an existing record is never
   // replaced. If writing the contents then fails, the file this run created is removed, so a
-  // failed attempt leaves no file and the name stays free. Every step needs write access only,
-  // which is all the task has on the books folder.
+  // failed attempt leaves no file and the name stays free.
   let file: Deno.FsFile;
   try {
     await Deno.mkdir(path.dirname(outputPath), { recursive: true });
     file = await Deno.open(outputPath, { write: true, createNew: true });
   } catch (error) {
     if (error instanceof Deno.errors.AlreadyExists) {
-      throw new CleanRefusal(
-        `${outputPath} already exists, and the cleaner never overwrites a record`,
-      );
+      throw existingOutput(outputPath);
     }
     throw new CleanRefusal(`could not write ${outputPath} (${(error as Error).name})`);
   }
@@ -778,59 +797,101 @@ function isWithin(parent: string, child: string): boolean {
 
 const SOURCE_NAMESPACE = "_sources";
 
-async function hasMatchingOutput(
-  root: string,
-  relativeDir: string,
+async function matchingInputs(
+  privateRoot: string,
+  dirname: string,
   name: string,
-): Promise<boolean> {
+): Promise<string[]> {
+  const matches: string[] = [];
   try {
-    let dir = root;
-    for (const part of relativeDir.split(path.SEPARATOR)) {
-      dir = path.join(dir, part);
-      if (!(await Deno.lstat(dir)).isDirectory) return false;
-    }
-    for await (const entry of Deno.readDir(dir)) {
+    if (await Deno.realPath(dirname) !== dirname) return matches;
+    for await (const entry of Deno.readDir(dirname)) {
       if (
-        !entry.name.startsWith(".") && (entry.isFile || entry.isSymlink) &&
-        isStatementFile(entry.name) && outputName(entry.name) === name
-      ) return true;
+        entry.name.startsWith(".") || !isStatementFile(entry.name) ||
+        outputName(entry.name) !== name
+      ) continue;
+      const input = path.join(dirname, entry.name);
+      if (entry.isFile || (entry.isSymlink && !await symlinkRefusal(input, privateRoot))) {
+        matches.push(input);
+      }
     }
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound || error instanceof Deno.errors.NotADirectory)) {
       throw error;
     }
   }
-  return false;
+  return matches;
 }
 
-/**
- * Preserve ordinary mirror paths. When both input roots would use the same name,
- * keep the adjacent subfolder's path or, for flat files, the legacy downloads/
- * path. The other file keeps its full private-root path under _sources/.
- */
-async function mirrorDirectory(
+/** Check for an existing destination without consuming read permission or altering the file. */
+async function outputExists(destination: string): Promise<boolean> {
+  try {
+    (await Deno.open(destination, { write: true })).close();
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw new CleanRefusal(`could not check ${destination} (${(error as Error).name})`);
+  }
+}
+
+function mirrorOptions(
   file: string,
-  privateRoot?: string,
+  written: Map<string, string>,
+  privateRoot: string | undefined,
   givenFolder?: string,
-): Promise<string> {
+): Pick<CleanOptions, "relativeDir" | "resolveOutput"> {
   const dir = path.dirname(file);
   if (!privateRoot || !isWithin(privateRoot, file)) {
-    return path.relative(givenFolder ?? dir, dir);
+    return { relativeDir: path.relative(givenFolder ?? dir, dir) };
   }
   const downloads = path.join(privateRoot, "downloads");
   const fromDownloads = isWithin(downloads, file);
   const relativeDir = path.relative(fromDownloads ? downloads : privateRoot, dir);
-  const top = relativeDir.split(path.SEPARATOR)[0];
-  if (
-    top === SOURCE_NAMESPACE ||
-    (fromDownloads && relativeDir !== "" &&
-      await hasMatchingOutput(privateRoot, relativeDir, outputName(file))) ||
-    (!fromDownloads && relativeDir === "" &&
-      await hasMatchingOutput(privateRoot, "downloads", outputName(file)))
-  ) {
-    return path.join(SOURCE_NAMESPACE, path.relative(privateRoot, dir));
+  const namespaceDir = path.join(SOURCE_NAMESPACE, path.relative(privateRoot, dir));
+  if (relativeDir.split(path.SEPARATOR)[0] === SOURCE_NAMESPACE) {
+    return { relativeDir: namespaceDir };
   }
-  return relativeDir;
+  const counterpartDir = path.join(fromDownloads ? privateRoot : downloads, relativeDir);
+  const reserveFlatPath = relativeDir === "" && !fromDownloads;
+  return {
+    relativeDir,
+    async resolveOutput(outputRoot, destination, csv) {
+      const alternative = path.join(outputRoot, namespaceDir, path.basename(destination));
+      // This source may already hold its namespaced path, even when its counterpart is gone.
+      if (await outputExists(alternative)) throw existingOutput(alternative);
+      if (!await outputExists(destination)) return reserveFlatPath ? alternative : destination;
+
+      const knownInput = written.get(destination);
+      if (knownInput === file || (fromDownloads && isWithin(downloads, counterpartDir))) {
+        throw existingOutput(destination);
+      }
+      const candidates = await matchingInputs(privateRoot, counterpartDir, outputName(file));
+      if (knownInput) {
+        if (candidates.includes(knownInput)) return alternative;
+        throw existingOutput(destination);
+      }
+      if (candidates.length === 0) throw existingOutput(destination);
+
+      const permission = await Deno.permissions.request({ name: "read", path: destination });
+      if (permission.state !== "granted") {
+        throw new CleanRefusal(`cannot identify the source of ${destination} without reading it`);
+      }
+      let existing: string;
+      try {
+        if (!(await Deno.lstat(destination)).isFile) throw existingOutput(destination);
+        existing = await Deno.readTextFile(destination);
+      } catch (error) {
+        if (error instanceof CleanRefusal) throw error;
+        throw new CleanRefusal(`could not read ${destination} (${(error as Error).name})`);
+      }
+      if (csv === existing) throw existingOutput(destination);
+      for (const candidate of candidates) {
+        const counterpart = await readCleanCsv(candidate).catch(() => undefined);
+        if (counterpart?.csv === existing) return alternative;
+      }
+      throw new CleanRefusal(`cannot identify which download produced ${destination}`);
+    },
+  };
 }
 
 /** A file a folder run cleans, or an entry it refuses. */
@@ -930,6 +991,7 @@ export async function runClean(options: RunOptions): Promise<number> {
   const { booksDir, sweep } = options;
   const privateRoot = options.privateRoot && path.resolve(options.privateRoot);
   const input = path.resolve(options.input);
+  const written = new Map<string, string>();
   const refuseRun = (reason: string) => {
     error(`clean-download refused ${options.input}: ${reason}. Nothing was written.`);
     return 1;
@@ -955,8 +1017,8 @@ export async function runClean(options: RunOptions): Promise<number> {
 
   if (!info.isDirectory) {
     try {
-      const relativeDir = await mirrorDirectory(input, privateRoot);
-      log(wroteLine(await cleanDownload({ input, booksDir, sweep, relativeDir })));
+      const mirror = mirrorOptions(input, written, privateRoot);
+      log(wroteLine(await cleanDownload({ input, booksDir, sweep, ...mirror })));
       return 0;
     } catch (e) {
       return refuseRun(refusalReason(e));
@@ -974,8 +1036,10 @@ export async function runClean(options: RunOptions): Promise<number> {
   for (const entry of entries) {
     try {
       if (entry.refusal) throw new CleanRefusal(entry.refusal);
-      const relativeDir = await mirrorDirectory(entry.path, privateRoot, input);
-      log(wroteLine(await cleanDownload({ input: entry.path, booksDir, sweep, relativeDir })));
+      const mirror = mirrorOptions(entry.path, written, privateRoot, input);
+      const result = await cleanDownload({ input: entry.path, booksDir, sweep, ...mirror });
+      written.set(result.outputPath, entry.path);
+      log(wroteLine(result));
       cleaned++;
     } catch (e) {
       refused++;

@@ -145,10 +145,12 @@ Check the year's books with `deno task accounting:verify`, which runs `rledger c
    - Each clean file mirrors its download's subfolder: `checking/Download.csv` becomes
      `statements/<year>/checking/Download.csv`, so same-named downloads never collide. Import it
      by the path printed by the cleaner. When files with the same clean filename share a relative
-     subfolder inside and beside `downloads/`, the file from inside `downloads/` goes under
-     `_sources/downloads/` within that year’s folder or `sweep/`. For matching names at the two
-     roots, the flat file inside `downloads/` keeps its usual path and the file beside it goes
-     under `_sources/`.
+     subfolder inside and beside `downloads/`, the first clean CSV keeps its path. The other
+     goes under `_sources/` within that year's folder or `sweep/`, using its path from the
+     private folder. A new flat file beside `downloads/` uses `_sources/` so flat files inside
+     `downloads/` keep their usual paths. When a prior run produced a conflicting CSV, the
+     cleaner may request access to read that file. If the source remains unclear, the cleaner
+     leaves the existing CSV intact and refuses the new write.
    - The design's "The download cleaner" bullet holds the literal cases, including what a folder
      run skips and refuses.
 2. **Import**: Import each clean file into the year's books with its account's profile from
