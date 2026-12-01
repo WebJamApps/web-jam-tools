@@ -486,6 +486,24 @@ Deno.test(
         const result = compare(COPIED_LINE, example);
         assertEquals(result.violations.map(({ wordCount }) => wordCount), [15]);
       });
+      const twelveWords = "one two three four five six seven eight nine ten eleven twelve";
+      await test.step("does not pair delimiters across list items", () => {
+        const example = "- Start ``sample `path`.\n" + `- ${twelveWords}\`\` end.`;
+        const result = compare(twelveWords, example);
+        assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
+          { line: 4, sharedWords: twelveWords },
+        ]);
+        assertEquals(compare(example, twelveWords).ok, false);
+      });
+      await test.step("keeps an HTML tag inside a wrapped example", () => {
+        const example = `Before \`\`sample\n<br>\n${twelveWords}\`\` after.`;
+        assertEquals(compare(twelveWords, example).violations, []);
+        assertEquals(compare(example, twelveWords).violations, []);
+      });
+      await test.step("does not take an opening delimiter from an HTML attribute", () => {
+        const example = `Before <span title="\`"> ${twelveWords}\` after.</span>`;
+        assertEquals(compare(twelveWords, example).violations[0].sharedWords, twelveWords);
+      });
     }, { [skillPath]: opening, [secondSkillPath]: secondOpening });
   },
 );

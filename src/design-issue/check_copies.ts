@@ -20,6 +20,8 @@ export const EXCLUDED_COPIED_TEXT_FOLDERS = new Set([
 export const MIN_COPIED_WORD_RUN = 12;
 
 const BLOCKQUOTE_LINE_RE = /^\s*>/;
+// Preserve paragraph separators, including the newline before each new list item.
+const PARAGRAPH_BREAK_RE = /(\n(?:[^\S\n]*\n)+|\n(?=[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)))/m;
 
 export interface BodyWord {
   norm: string;
@@ -295,15 +297,23 @@ export function extractDesignBodyWords(content: string): BodyWord[] {
     keptLines.push(line);
   }
 
-  let bodyText = blankHtmlBlocks(keptLines).join("\n");
-  // Strip raw HTML comments, multi-line SVG/style blocks, and HTML tags while preserving line count
-  bodyText = bodyText.replace(/<!--[\s\S]*?-->/g, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<svg\b[\s\S]*?<\/svg>/gi, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<style\b[\s\S]*?<\/style>/gi, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<\/?[A-Za-z!][^>\n]*>/g, preserveNewlinesAsSpaces);
+  const originalBody = blankHtmlBlocks(keptLines).join("\n");
+  const bodyWithoutHtml = originalBody
+    .replace(/<!--[\s\S]*?-->/g, preserveNewlinesAsSpaces)
+    .replace(/<svg\b[\s\S]*?<\/svg>/gi, preserveNewlinesAsSpaces)
+    .replace(/<style\b[\s\S]*?<\/style>/gi, preserveNewlinesAsSpaces)
+    .replace(/<\/?[A-Za-z!][^>\n]*>/g, preserveNewlinesAsSpaces);
 
-  // Strip inline backtick spans and double-quoted spans (straight and curly)
-  bodyText = bodyText.split(/(\n(?:[^\S\n]*\n)+)/).map(blankInlineCode).join("");
+  // Use the original paragraph boundaries. A tag-only line can become blank when masked,
+  // but backticks inside HTML still must not supply delimiters. Masking preserves offsets.
+  let offset = 0;
+  let bodyText = originalBody.split(PARAGRAPH_BREAK_RE).map((part) => {
+    const start = offset;
+    offset += part.length;
+    return blankInlineCode(bodyWithoutHtml.slice(start, offset));
+  }).join("");
+
+  // Strip double-quoted spans (straight and curly).
   bodyText = bodyText.replace(/"(?:\\.|[^"\\\n]|\n(?!\s*\n))*"/g, preserveNewlinesAsSpaces);
   bodyText = bodyText.replace(
     /\u201c(?:[^\u201d\n]|\n(?!\s*\n))*\u201d/g,
