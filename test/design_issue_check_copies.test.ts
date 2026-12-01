@@ -495,6 +495,28 @@ Deno.test(
         ]);
         assertEquals(compare(example, twelveWords).ok, false);
       });
+      await test.step("keeps a numbered prose continuation inside its code span", () => {
+        const example = `Before \`\`sample\n2. ${twelveWords}\`\` after.`;
+        assertEquals(compare(twelveWords, example).violations, []);
+        assertEquals(compare(example, twelveWords).violations, []);
+      });
+      await test.step("does not pair delimiters across ordered-list siblings", () => {
+        const example = `7. Start \`\`sample\n   continued\n8. ${twelveWords}\`\` after.`;
+        const result = compare(twelveWords, example);
+        assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
+          { line: 5, sharedWords: twelveWords },
+        ]);
+      });
+      await test.step("does not pair delimiters across a thematic break", () => {
+        for (const divider of ["***", "  - - -", "_\t_ _"]) {
+          const example = `Before \`\`sample\n${divider}\n${twelveWords}\`\` after.`;
+          const result = compare(twelveWords, example);
+          assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
+            { line: 5, sharedWords: twelveWords },
+          ]);
+          assertEquals(compare(example, twelveWords).ok, false);
+        }
+      });
       await test.step("keeps an HTML tag inside a wrapped example", () => {
         const example = `Before \`\`sample\n<br>\n${twelveWords}\`\` after.`;
         assertEquals(compare(twelveWords, example).violations, []);

@@ -20,8 +20,8 @@ export const EXCLUDED_COPIED_TEXT_FOLDERS = new Set([
 export const MIN_COPIED_WORD_RUN = 12;
 
 const BLOCKQUOTE_LINE_RE = /^\s*>/;
-// Preserve paragraph separators, including the newline before each new list item.
-const PARAGRAPH_BREAK_RE = /(\n(?:[^\S\n]*\n)+|\n(?=[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)))/m;
+const LIST_MARKER_RE = /^(?:([-+*])|(\d{1,9})([.)]))(?=[ \t]|$)([ \t]*)/;
+const THEMATIC_BREAK_RE = /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 
 export interface BodyWord {
   norm: string;
@@ -108,6 +108,56 @@ function blankInlineCode(paragraph: string): string {
     i = closing;
   }
   return result + paragraph.slice(offset);
+}
+
+function indentColumn(whitespace: string, start = 0): number {
+  let column = start;
+  for (const char of whitespace) column += char === "\t" ? 4 - column % 4 : 1;
+  return column;
+}
+
+function blankCodeByParagraph(originalLines: string[], bodyWithoutHtml: string): string {
+  const maskedLines = bodyWithoutHtml.split("\n");
+  const parts: string[] = [];
+  const items: { contentIndent: number; delimiter: string }[] = [];
+  let start = 0;
+  let inParagraph = false;
+
+  for (const [index, line] of originalLines.entries()) {
+    const whitespace = line.match(/^[ \t]*/)?.[0] ?? "";
+    const indent = indentColumn(whitespace);
+    const text = line.slice(whitespace.length);
+    const depth = items.findLastIndex((item) => indent >= item.contentIndent) + 1;
+    const blockIndent = items[depth - 1]?.contentIndent ?? 0;
+    const canStartBlock = indent - blockIndent <= 3;
+    const divider = canStartBlock && THEMATIC_BREAK_RE.test(text);
+    const marker = canStartBlock && !divider ? text.match(LIST_MARKER_RE) : null;
+    const delimiter = marker ? marker[1] ?? marker[3] : "";
+    const hasItemText = marker !== null && text.length > marker[0].length;
+    // A new ordered list may interrupt prose only at 1. Siblings use the same delimiter
+    // and may appear with any number, including after a lazy continuation of the item.
+    const startsItem: boolean = delimiter !== "" && (items[depth]?.delimiter === delimiter ||
+      !inParagraph || (hasItemText && (marker?.[2] === undefined || Number(marker[2]) === 1)));
+
+    if ((!inParagraph || text === "" || divider || startsItem) && index > start) {
+      parts.push(blankInlineCode(maskedLines.slice(start, index).join("\n")));
+      start = index;
+    }
+    if (startsItem && marker) {
+      const markerEnd = indent + marker[0].length - marker[4].length;
+      const padding = indentColumn(marker[4], markerEnd) - markerEnd;
+      items.length = depth;
+      items.push({
+        contentIndent: markerEnd + (padding > 4 ? 1 : Math.max(1, padding)),
+        delimiter,
+      });
+    } else if (divider || (!inParagraph && text !== "")) {
+      items.length = depth;
+    }
+    inParagraph = text !== "" && !divider && (!startsItem || hasItemText);
+  }
+  parts.push(blankInlineCode(maskedLines.slice(start).join("\n")));
+  return parts.join("\n");
 }
 
 const HTML_BLOCK_TAGS =
@@ -297,21 +347,16 @@ export function extractDesignBodyWords(content: string): BodyWord[] {
     keptLines.push(line);
   }
 
-  const originalBody = blankHtmlBlocks(keptLines).join("\n");
-  const bodyWithoutHtml = originalBody
+  const originalLines = blankHtmlBlocks(keptLines);
+  const bodyWithoutHtml = originalLines.join("\n")
     .replace(/<!--[\s\S]*?-->/g, preserveNewlinesAsSpaces)
     .replace(/<svg\b[\s\S]*?<\/svg>/gi, preserveNewlinesAsSpaces)
     .replace(/<style\b[\s\S]*?<\/style>/gi, preserveNewlinesAsSpaces)
     .replace(/<\/?[A-Za-z!][^>\n]*>/g, preserveNewlinesAsSpaces);
 
   // Use the original paragraph boundaries. A tag-only line can become blank when masked,
-  // but backticks inside HTML still must not supply delimiters. Masking preserves offsets.
-  let offset = 0;
-  let bodyText = originalBody.split(PARAGRAPH_BREAK_RE).map((part) => {
-    const start = offset;
-    offset += part.length;
-    return blankInlineCode(bodyWithoutHtml.slice(start, offset));
-  }).join("");
+  // but backticks inside HTML still must not supply delimiters. Masking preserves line numbers.
+  let bodyText = blankCodeByParagraph(originalLines, bodyWithoutHtml);
 
   // Strip double-quoted spans (straight and curly).
   bodyText = bodyText.replace(/"(?:\\.|[^"\\\n]|\n(?!\s*\n))*"/g, preserveNewlinesAsSpaces);
