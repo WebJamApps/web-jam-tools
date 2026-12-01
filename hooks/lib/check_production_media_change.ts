@@ -21,6 +21,7 @@ import {
   MAX_WRAPPER_RECURSION_DEPTH,
   readInterpreterHeredocs,
   readInterpreterScript,
+  resolveShellScriptRepoDir,
   resolveThroughWrappers,
   splitOnOperators,
   splitShellTokens,
@@ -131,6 +132,17 @@ const RSYNC_VALUE_FLAGS = new Set([
 ]);
 
 const SHELL_INTERPRETERS = new Set(["bash", "sh", "zsh", "ksh", "dash"]);
+const SHELL_CONTROL_WORDS = new Set([
+  "while",
+  "until",
+  "if",
+  "elif",
+  "then",
+  "do",
+  "else",
+  "!",
+  "exec",
+]);
 const FILE_WRITE_TOOLS = new Set([
   "Edit",
   "Write",
@@ -495,6 +507,7 @@ function checkScriptContents(
   home: string,
   targetRoot: string,
   depth: number,
+  file?: { filename: string; variables: Map<string, string> },
 ): CheckDecision {
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) {
     return {
@@ -508,13 +521,16 @@ function checkScriptContents(
   const mentionsTarget = JOSHANDMARIAMUSIC_FOLDER_RE.test(scriptText) ||
     /joshandmariamusic/i.test(scriptText);
 
-  if (!cwdInTarget && !mentionsTarget) {
+  const shell = SHELL_INTERPRETERS.has(interpreter);
+  if (!cwdInTarget && !mentionsTarget && !(shell && file)) {
     return { allowed: true };
   }
 
-  if (SHELL_INTERPRETERS.has(interpreter)) {
-    const shellCheck = checkShellCommand(scriptText, cwd, home, depth + 1);
+  if (shell) {
+    const source = file ? resolveShellScriptRepoDir(scriptText, file.filename) : scriptText;
+    const shellCheck = checkShellCommand(source, cwd, home, depth + 1, file?.variables);
     if (!shellCheck.allowed) {
+      if (shellCheck.reason.startsWith("Cannot read the script ")) return shellCheck;
       return {
         allowed: false,
         check: 4,
@@ -612,6 +628,7 @@ export function checkShellCommand(
   cwd: string,
   home: string,
   depth = 0,
+  inheritedVariables?: Map<string, string>,
 ): CheckDecision {
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) {
     return {
@@ -678,7 +695,7 @@ export function checkShellCommand(
   let currentCwd = cwd;
   let previousCwd = cwd;
   const dirStack: string[] = [];
-  const vars = new Map<string, string>();
+  const vars = new Map(inheritedVariables);
 
   for (const segment of splitResult.segments) {
     // Check redirections on this segment (Check 1 & Check 6)
@@ -711,8 +728,13 @@ export function checkShellCommand(
 
     // Collect leading variable assignments
     let assignIdx = 0;
-    while (assignIdx < tokens.length && ASSIGN_RE.test(tokens[assignIdx])) {
+    while (assignIdx < tokens.length) {
       const tok = tokens[assignIdx];
+      if (inheritedVariables && SHELL_CONTROL_WORDS.has(tok)) {
+        assignIdx++;
+        continue;
+      }
+      if (!ASSIGN_RE.test(tok)) break;
       const eq = tok.indexOf("=");
       const varName = tok.slice(0, eq);
       const varVal = expandVariables(tok.slice(eq + 1), home, vars);
@@ -836,7 +858,15 @@ export function checkShellCommand(
     }
 
     // Check 4: script file or inline code given to python3, python, deno run, node, bash or sh
-    for (const scriptTarget of findScriptArgument(cmdName, args)) {
+    const sourced = inheritedVariables && (cmdName === "source" || cmdName === ".");
+    const sourcePath = args[0] === "--" ? args[1] : args[0];
+    const directShell = cmdToken.includes("/") && cmdToken.endsWith(".sh");
+    const scriptTargets = sourced && sourcePath
+      ? [{ kind: "file" as const, path: sourcePath }]
+      : directShell
+      ? [{ kind: "file" as const, path: cmdToken }]
+      : findScriptArgument(cmdName, args);
+    for (const scriptTarget of scriptTargets) {
       if (scriptTarget.kind === "inline") {
         const inlineDecision = checkScriptContents(
           scriptTarget.code,
@@ -868,11 +898,12 @@ export function checkShellCommand(
         }
         const fileDecision = checkScriptContents(
           scriptText,
-          cmdName,
+          sourced || directShell ? "bash" : cmdName,
           currentCwd,
           home,
           targetRoot,
           depth + 1,
+          { filename: resolvedScript, variables: sourced ? vars : new Map() },
         );
         if (!fileDecision.allowed) return fileDecision;
       }

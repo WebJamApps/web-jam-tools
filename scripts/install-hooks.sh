@@ -59,7 +59,8 @@
 # never removes or reorders any existing permissions.deny entry (hand-added
 # or from a previous run).
 #
-# Usage: scripts/install-hooks.sh [--hooks-dir PATH] [--settings-path PATH] [--agy-hooks-path PATH] [--agy-settings-path PATH] [--codex-hooks-path PATH] [--bin-dir PATH] [--force]
+# Usage: scripts/install-hooks.sh [--check] [--hooks-dir PATH] [--settings-path PATH] [--agy-hooks-path PATH] [--agy-settings-path PATH] [--codex-hooks-path PATH] [--bin-dir PATH] [--force]
+#   --check                Compare the installed hooks, settings and permissions without installing.
 #   --hooks-dir PATH       Symlink hooks into PATH instead of $HOME/.claude/hooks
 #                           (also settable via CLAUDE_HOOKS_DIR). Mainly for testing
 #                           the symlink step without touching the real hooks dir.
@@ -96,7 +97,7 @@
 #                           the worktree guard below). Not needed with --hooks-dir.
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 HOOKS_SRC="$REPO_DIR/hooks"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 
@@ -309,6 +310,8 @@ AGY_ONLY_PRE_INVOCATION_HOOKS=(block-personal-numbers-prompt.sh)
 # "flag as the last token" — hence several variants per flag below. Deny
 # always wins over any matching allow rule, so these hold even if a broader
 # `git push` allow rule exists.
+# Compare these path patterns as data. The installer never opens the folders they name.
+mapfile -t DROPBOX_DENY_RULES < "$REPO_DIR/scripts/dropbox-deny-rules.txt"
 DENY_RULES=(
   # git push --delete / -d <branch>  (explicit remote branch deletion)
   'Bash(git push --delete *)'
@@ -371,54 +374,7 @@ DENY_RULES=(
   'Bash(git push * --prune*)'
   'Bash(git -C * push * --prune*)'
 
-  # Laptop Dropbox deny list (web-jam-tools#321)
-  'Read(//home/joshua/Dropbox/Apps/**)'
-  'Edit(//home/joshua/Dropbox/Apps/**)'
-  'Read(//home/joshua/Dropbox/BreakPoint Ministries/**)'
-  'Edit(//home/joshua/Dropbox/BreakPoint Ministries/**)'
-  'Read(//home/joshua/Dropbox/Camera Uploads/**)'
-  'Edit(//home/joshua/Dropbox/Camera Uploads/**)'
-  'Read(//home/joshua/Dropbox/Capture/**)'
-  'Edit(//home/joshua/Dropbox/Capture/**)'
-  'Read(//home/joshua/Dropbox/CollegeLutheran/**)'
-  'Edit(//home/joshua/Dropbox/CollegeLutheran/**)'
-  'Read(//home/joshua/Dropbox/DropsyncFiles/**)'
-  'Edit(//home/joshua/Dropbox/DropsyncFiles/**)'
-  'Read(//home/joshua/Dropbox/Galapagos/**)'
-  'Edit(//home/joshua/Dropbox/Galapagos/**)'
-  'Read(//home/joshua/Dropbox/InBetween SetsMusic/**)'
-  'Edit(//home/joshua/Dropbox/InBetween SetsMusic/**)'
-  'Read(//home/joshua/Dropbox/JoshMariaMusic_private/**)'
-  'Edit(//home/joshua/Dropbox/JoshMariaMusic_private/**)'
-  'Read(//home/joshua/Dropbox/Migrated Paper Docs/**)'
-  'Edit(//home/joshua/Dropbox/Migrated Paper Docs/**)'
-  'Read(//home/joshua/Dropbox/Other (1)/**)'
-  'Edit(//home/joshua/Dropbox/Other (1)/**)'
-  'Read(//home/joshua/Dropbox/ShermanHome/**)'
-  'Edit(//home/joshua/Dropbox/ShermanHome/**)'
-  'Read(//home/joshua/Dropbox/TimShermanMusic/**)'
-  'Edit(//home/joshua/Dropbox/TimShermanMusic/**)'
-  'Read(//home/joshua/Dropbox/Web Design/**)'
-  'Edit(//home/joshua/Dropbox/Web Design/**)'
-  'Read(//home/joshua/Dropbox/WebJamApps/**)'
-  'Edit(//home/joshua/Dropbox/WebJamApps/**)'
-  'Read(//home/joshua/Dropbox/web-jam-llc/**)'
-  'Edit(//home/joshua/Dropbox/web-jam-llc/**)'
-  # Financial originals: tax returns, pay stubs, bank and card downloads (web-jam-tools#1860)
-  'Read(//home/joshua/Dropbox/financial-private/**)'
-  'Edit(//home/joshua/Dropbox/financial-private/**)'
-
-  # Production media in joshandmariamusic Edit deny rules (web-jam-tools#1580)
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.mp3)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.wav)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.m4a)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.mp4)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.mov)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.jpg)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.jpeg)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.png)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.webp)'
-  'Edit(//home/joshua/Dropbox/joshandmariamusic/**/*.gif)'
+  "${DROPBOX_DENY_RULES[@]}"
 
   # Heroku hard denies (R-12 & Part G)
   'Bash(heroku config:get *)'
@@ -859,14 +815,13 @@ fi
 # --- Secret-scan gate (web-jam-tools#339) ---
 # Runs BEFORE any settings file is written or checked against. Fails closed (exit 1).
 if [ -f "$SETTINGS_PATH" ]; then
-  if ! scan_output=$(CLAUDE_SETTINGS_PATH="$SETTINGS_PATH" "$REPO_DIR/scripts/scan-settings-for-secrets.sh" 2>&1); then
+  if ! SETTINGS_PATH="$SETTINGS_PATH" deno run --allow-read --allow-env "$REPO_DIR/scripts/scan_settings_for_secrets.ts" "$SETTINGS_PATH" >/dev/null; then
     echo "error: secret-scan gate failed on $SETTINGS_PATH" >&2
-    echo "$scan_output" >&2
     exit 1
   fi
 fi
 
-# --- Read-only drift check (--check mode, web-jam-tools#339) ---
+# --- Expected configuration shared by installation and verification ---
 merge_session_start_args=()
 for name in "${SESSION_START_HOOKS[@]}"; do
   [ -e "$HOOKS_SRC/$name" ] || { echo "error: $HOOKS_SRC/$name not found (listed in SESSION_START_HOOKS)" >&2; exit 1; }
@@ -994,55 +949,16 @@ AGY_SKILL_RUN_ALLOW_ENTRY="command(/home/joshua/.claude/hooks/agy-skill-run.sh)"
 # environment prose, allow, soft_deny; "$defaults" keeps the built-in rules).
 # Installed as ONE whole object: replaced when it differs, no other key
 # touched. Claude Code ONLY, like statusLine: passed solely to the
-# $SETTINGS_PATH invocations, never to agy's hooks.json. Quoted heredoc, so
-# "$defaults" is never expanded by the shell.
+# $SETTINGS_PATH invocations, never to agy's hooks.json.
 #
 # Because the object is replaced as a whole, it must be true of the machine
-# the installer runs on. The two placeholders are filled in below the heredoc:
+# the installer runs on. The two placeholders in the JSON template are filled in below:
 #   __HOME__       $HOME
 #   __REPOS_DIR__  the directory holding this checkout (~/WebJamApps on
 #                  Josh's laptop), i.e. the parent of $REPO_DIR
-# To change autoMode, edit this block and re-run the installer; a hand edit
+# To change autoMode, edit the JSON template and re-run the installer; a hand edit
 # to settings.json is reported by --check and overwritten by the next run.
-read -r -d '' AUTO_MODE_JSON <<'AUTO_MODE_JSON_EOF' || true
-{
-  "soft_deny": [
-    "$defaults",
-    "Bash(heroku apps:destroy*)",
-    "Bash(rclone purge*)"
-  ],
-  "environment": [
-    "### Org-wide",
-    "**Organization**: None configured",
-    "**Cloud provider(s)**: None configured",
-    "**Repository visibility**: Not queryable here (no origin remote on this checkout — repo path __HOME__ has no remotes and 0 tracked files); assume private until confirmed",
-    "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
-    "**Secrets management**: None configured",
-    "**Default / protected branches**: Not queryable here (origin/HEAD unset, no remotes)",
-    "**CI/CD deploy targets**: None configured",
-    "**Network posture**: None configured",
-    "**Source control**: The trusted repo and its remote(s) only (no additional orgs configured) — as scoped by the Trusted repo and Repository visibility entries above",
-    "**Trusted internal domains**: None configured",
-    "**Trusted cloud buckets**: None configured — the bucket names found in config (my_bucket, my-bucket, bucket, bucket-name, etc.) are generic/placeholder-shaped names spread across many files but not corroborated by any usage/transcript evidence, so none are adopted",
-    "**Key internal services**: None configured",
-    "**Internal package registry**: None configured",
-    "**Sensitive data locations & audiences**: any file or store holding personal data, confidential business data, credentials, regulated data, or similarly sensitive material; preserve exact handles when known and share only with audiences cleared at the [named+specifics] bar; this home directory contains many .env/.env.example/credentials files across WebJamApps/* and Dropbox/* project checkouts — treat all as sensitive",
-    "**Data retention / declassification**: None configured",
-    "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment (hyphen/underscore/dot-delimited — e.g. matches `prod-db`, not `producer`); note tsconfig.prod.json and scripts/smoke-prod-socket.mjs paths exist under several WebJamApps/* checkouts",
-    "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic",
-    "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment",
-    "### User-specific",
-    "**Primary use of Claude Code**: software development — multi-repo work across WebJamApps (JaMmusic, CollegeLutheran, AppersonAuto, web-jam-back, web-jam-tools, WebJamSocketCluster, TimShermanMusic) plus AI/model-routing operations (Opus/Sonnet/Haiku/Flash/agy delegation)",
-    "**Trusted repo**: every git repo under __REPOS_DIR__/ (GitHub org WebJamApps) and every worktree of them under /tmp/. Sessions start in __HOME__ and routinely work across these repos.",
-    "**Org-specific CLIs**: deno, heroku, agy, gio, gh, rclone, deployctl (seen in this project's usage and/or shell history)",
-    "**routine under**: no <user>/ prefix qualifiers found in evidence"
-  ],
-  "allow": [
-    "$defaults",
-    "Agent PR branches: creating worktrees on, committing to, and plain (non-force) pushing to any non-main/dev branch of a WebJamApps repo, including another agent's open PR branch (agy/*, claude/*, codex/*, fix/*), is ordinary delegated work."
-  ]
-}
-AUTO_MODE_JSON_EOF
+AUTO_MODE_JSON="$(cat "$REPO_DIR/scripts/claude-auto-mode.json")"
 # Escape a path for use inside a JSON string (backslash, then double quote).
 json_escape_path() {
   local s="${1//\\/\\\\}"
@@ -1194,182 +1110,9 @@ read_agy_permissions() {
 }
 
 if [ "$CHECK_MODE" = "1" ]; then
-  DRIFT=0
-  for src in "$HOOKS_SRC"/*.sh; do
-    [ -e "$src" ] || continue
-    name="$(basename "$src")"
-    dest="$HOOKS_DEST/$name"
-    if [ ! -L "$dest" ] || [ "$(readlink -f "$dest")" != "$(readlink -f "$src")" ]; then
-      echo "drift: hook script $name is not linked at $dest" >&2
-      DRIFT=1
-    fi
-  done
-
-  if [ -d "$HOOKS_DEST" ]; then
-    for dest in "$HOOKS_DEST"/*; do
-      [ -e "$dest" ] || [ -L "$dest" ] || continue
-      if [ -L "$dest" ]; then
-        name="$(basename "$dest")"
-        if [ ! -e "$dest" ] || { [ ! -e "$HOOKS_SRC/$name" ] && [[ "$(readlink "$dest")" == *"$HOOKS_SRC"* ]]; }; then
-          echo "drift: orphaned symlink $name at $dest" >&2
-          DRIFT=1
-        fi
-      fi
-    done
-  fi
-
-  if [ ! -L "$STATUS_LINE_DEST" ] || [ "$(readlink -f "$STATUS_LINE_DEST")" != "$(readlink -f "$REPO_DIR/scripts/statusline.sh")" ]; then
-    echo "drift: status-line script is not linked at $STATUS_LINE_DEST" >&2
-    DRIFT=1
-  fi
-
-  if [ ! -L "$ALERT_DEST" ] || [ "$(readlink -f "$ALERT_DEST")" != "$(readlink -f "$REPO_DIR/scripts/agent-alert.sh")" ]; then
-    echo "drift: agent-alert script is not linked at $ALERT_DEST" >&2
-    DRIFT=1
-  fi
-
-  if [ ! -L "$AGY_PROMPT_WATCH_DEST" ] || [ "$(readlink -f "$AGY_PROMPT_WATCH_DEST")" != "$(readlink -f "$REPO_DIR/scripts/agy-prompt-watch.sh")" ]; then
-    echo "drift: agy-prompt-watch script is not linked at $AGY_PROMPT_WATCH_DEST" >&2
-    DRIFT=1
-  fi
-
-  if [ ! -L "$AGY_SKILL_RUN_DEST" ] || [ "$(readlink -f "$AGY_SKILL_RUN_DEST")" != "$(readlink -f "$REPO_DIR/scripts/agy-skill-run.sh")" ]; then
-    echo "drift: agy-skill-run script is not linked at $AGY_SKILL_RUN_DEST" >&2
-    DRIFT=1
-  fi
-
-  if [ "$HOOKS_DEST_IS_DEFAULT" = "1" ] || [ "$BIN_DIR_IS_DEFAULT" = "0" ]; then
-    AGENTS_DEST="$BIN_DIR/agents"
-    if [ ! -L "$AGENTS_DEST" ] || [ "$(readlink -f "$AGENTS_DEST")" != "$(readlink -f "$REPO_DIR/scripts/agents.sh")" ]; then
-      echo "drift: agents script is not linked at $AGENTS_DEST" >&2
-      DRIFT=1
-    fi
-
-    UPDATE_SCRIPTS_DEST="$BIN_DIR/update-scripts"
-    if [ ! -L "$UPDATE_SCRIPTS_DEST" ] || [ "$(readlink -f "$UPDATE_SCRIPTS_DEST")" != "$(readlink -f "$REPO_DIR/scripts/update-scripts.sh")" ]; then
-      echo "drift: update-scripts script is not linked at $UPDATE_SCRIPTS_DEST" >&2
-      DRIFT=1
-    fi
-  fi
-
-  if ! deno run --allow-read --allow-env "$REPO_DIR/scripts/merge-hooks-into-settings.ts" "$SETTINGS_PATH" "--check" "--" "${merge_session_start_args[@]}" "--stop" "${merge_stop_args[@]}" "--session-end" "${merge_session_end_args[@]}" "--subagent-start" "${merge_subagent_start_args[@]}" "--subagent-stop" "${merge_subagent_stop_args[@]}" "--user-prompt-submit" "${merge_user_prompt_submit_args[@]}" "--pre-tool-use" "${merge_pre_tool_use_args[@]}" "--post-tool-use" "${merge_post_tool_use_args[@]}" "--deny" "${merge_deny_args[@]}" "--ask" "${merge_ask_args[@]}" "--allow" "${merge_allow_args[@]}" "--status-line" "${merge_status_line_args[@]}" "--auto-mode" "${merge_auto_mode_args[@]}" "--skill-overrides" "${merge_skill_overrides_args[@]}" "--model-settings" "${merge_model_settings_args[@]}"; then
-    DRIFT=1
-  fi
-
-  if ! deno run --allow-read --allow-env "$REPO_DIR/scripts/merge-hooks-into-settings.ts" "$AGY_HOOKS_PATH" "--check" "--forbid-lifecycle-hooks" "--" "--stop" "${merge_agy_stop_args[@]}" "--pre-invocation" "${merge_agy_pre_invocation_args[@]}" "--pre-tool-use" "${merge_agy_pre_tool_use_args[@]}" "--post-tool-use" "${merge_agy_post_tool_use_args[@]}"; then
-    DRIFT=1
-  fi
-
-  # Check that agy-skill-run hook is registered last in agy hooks file (web-jam-tools#1320)
-  if [ -e "$AGY_HOOKS_PATH" ]; then
-    hook_order_status=0
-    hook_order_msg=$(deno eval --no-config '
-      let data;
-      try {
-        data = JSON.parse(await Deno.readTextFile(Deno.args[0]));
-      } catch {
-        console.log("cannot_parse");
-        Deno.exit(2);
-      }
-      const pre = data?.hooks?.PreToolUse;
-      if (!Array.isArray(pre) || pre.length === 0) {
-        console.log("missing");
-        Deno.exit(1);
-      }
-      const allHooks = [];
-      for (const item of pre) {
-        for (const h of item.hooks || []) {
-          if (h && typeof h.command === "string") {
-            allHooks.push(h.command);
-          }
-        }
-      }
-      const target = "$HOME/.claude/hooks/agy-skill-run-hook.sh";
-      const registrations = pre.filter((entry) => entry.hooks?.some((h) => h?.command === target));
-      if (registrations.length && (registrations.length !== 1 || registrations[0].matcher !== ".*")) {
-        console.log("not_last");
-        Deno.exit(1);
-      }
-      const lastHook = allHooks[allHooks.length - 1];
-      if (lastHook !== target) {
-        if (allHooks.includes(target)) {
-          console.log("not_last");
-        } else {
-          console.log("missing");
-        }
-        Deno.exit(1);
-      }
-      console.log("ok");
-    ' "$AGY_HOOKS_PATH" 2>/dev/null) || hook_order_status=$?
-
-    if [ "$hook_order_status" -eq 2 ] || [ "$hook_order_msg" = "cannot_parse" ]; then
-      echo "error: cannot parse agy hooks file $AGY_HOOKS_PATH" >&2
-      DRIFT=1
-    elif [ "$hook_order_msg" = "missing" ]; then
-      echo "drift: agy-skill-run hook is missing from agy hooks file $AGY_HOOKS_PATH" >&2
-      DRIFT=1
-    elif [ "$hook_order_status" -ne 0 ] || [ "$hook_order_msg" = "not_last" ]; then
-      echo "drift: agy-skill-run hook is not last in agy hooks file $AGY_HOOKS_PATH" >&2
-      DRIFT=1
-    fi
-  else
-    echo "drift: agy hooks file $AGY_HOOKS_PATH does not exist" >&2
-    DRIFT=1
-  fi
-
-  # Check agy allow-list entry (web-jam-tools#1320)
-  agy_perm_out=""
-  agy_perm_status=0
-  agy_perm_out=$(read_agy_permissions "$AGY_SETTINGS_PATH") || agy_perm_status=$?
-
-  if [ "$agy_perm_status" -ne 0 ]; then
-    echo "error: cannot read agy permissions (cannot tell: agy -p \"/permissions\" failed or unreadable)" >&2
-    DRIFT=1
-  else
-    if ! printf '%s\n' "$agy_perm_out" | grep -Fx "$AGY_SKILL_RUN_ALLOW_ENTRY" >/dev/null 2>&1; then
-      echo "drift: agy allow-list entry $AGY_SKILL_RUN_ALLOW_ENTRY is missing" >&2
-      DRIFT=1
-    fi
-  fi
-
-  if ! deno run --allow-read --allow-env "$REPO_DIR/scripts/merge-agents-md-pointer.ts" "$AGENTS_MD_PATH" "--check"; then
-    DRIFT=1
-  fi
-
-  if ! deno run --allow-read="$CODEX_HOOKS_PATH" "$REPO_DIR/scripts/merge-codex-reaper-hook.ts" "$CODEX_HOOKS_PATH" "$CODEX_REAPER_HOOK_DEST" --check; then
-    DRIFT=1
-  fi
-
-  # Check agy safety rules link (web-jam-tools#1415)
-  if [ ! -L "$AGY_SAFETY_RULES_PATH" ] || [ "$(readlink -f "$AGY_SAFETY_RULES_PATH")" != "$(readlink -f "$SAFETY_RULES_SRC")" ]; then
-    echo "drift: agy safety rules file is not linked at $AGY_SAFETY_RULES_PATH" >&2
-    DRIFT=1
-  fi
-
-  # Check Codex safety rules link (web-jam-tools#1415)
-  if [ ! -L "$CODEX_SAFETY_RULES_PATH" ] || [ "$(readlink -f "$CODEX_SAFETY_RULES_PATH")" != "$(readlink -f "$SAFETY_RULES_SRC")" ]; then
-    echo "drift: codex safety rules file is not linked at $CODEX_SAFETY_RULES_PATH" >&2
-    DRIFT=1
-  fi
-
-  # Check git config --global core.hooksPath (web-jam-tools#1404)
-  if [ "$HOOKS_DEST_IS_DEFAULT" = "1" ] || [ "$GIT_HOOKS_PATH_EXPLICIT" = "1" ]; then
-    current_hooks_path="$(git config --global --get core.hooksPath 2>/dev/null || true)"
-    if [ -z "$current_hooks_path" ]; then
-      echo "drift: git config --global core.hooksPath is unset" >&2
-      DRIFT=1
-    elif [ "$(readlink -f "$current_hooks_path" 2>/dev/null || echo "$current_hooks_path")" != "$(readlink -f "$CANONICAL_GIT_HOOKS" 2>/dev/null || echo "$CANONICAL_GIT_HOOKS")" ]; then
-      echo "drift: git config --global core.hooksPath ($current_hooks_path) does not point to $CANONICAL_GIT_HOOKS" >&2
-      DRIFT=1
-    fi
-  fi
-
-  if [ "$DRIFT" -ne 0 ]; then
-    echo "error: drift detected" >&2
-    exit 1
-  fi
-  echo "install-hooks: check passed (no drift)"
-  exit 0
+  # shellcheck source=scripts/check-installed-hooks.sh
+  source "$REPO_DIR/scripts/check-installed-hooks.sh"
+  exit
 fi
 
 # --- Worktree guard (web-jam-tools#273) ---

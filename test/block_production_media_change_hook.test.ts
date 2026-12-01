@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import * as path from "@std/path";
+import { testHookInstallReview } from "./support/hook_install_review.ts";
 import {
   checkAgyUntranslated,
   checkApplyPatch,
@@ -15,6 +16,16 @@ const REPO_ROOT = path.resolve(path.dirname(path.fromFileUrl(import.meta.url)), 
 const HOOK_SCRIPT = path.join(REPO_ROOT, "hooks", "block-production-media-change.sh");
 const INSTALL_HOOKS_SCRIPT = path.join(REPO_ROOT, "scripts", "install-hooks.sh");
 const INSTALL_CODEX_SCRIPT = path.join(REPO_ROOT, "scripts", "install-codex.ts");
+
+Deno.test("the production-media guard inspects hook verification on all three surfaces", async () => {
+  await testHookInstallReview("block-production-media-change.sh", async (home) => {
+    const folder = path.join(home, "Dropbox", "joshandmariamusic");
+    await Deno.mkdir(folder, { recursive: true });
+    const filename = path.join(folder, "fixture.wav");
+    await Deno.writeTextFile(filename, "synthetic fixture");
+    return { operation: `printf fixture > "${filename}"`, refusal: "existing production media" };
+  });
+});
 
 Deno.test("shared interpreter selection preserves production-media decisions on all three tools", async () => {
   const home = await createFixtureHome();

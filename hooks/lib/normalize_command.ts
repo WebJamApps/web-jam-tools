@@ -32,6 +32,20 @@
  *    python3/node payloads are executed and must stay in scope.
  */
 
+import * as path from "node:path";
+
+/**
+ * Resolve the conventional checkout-root assignment in a script header.
+ * Match the whole assignment and leave other command substitutions for the guards.
+ */
+export function resolveShellScriptRepoDir(source: string, filename: string): string {
+  return source.replace(
+    /^((?:[ \t]*(?:#[^\n]*|set -euo pipefail)?\r?\n)*)REPO_DIR="\$\(CDPATH= cd -- "\$\(dirname -- "\$\{BASH_SOURCE\[0\]\}"\)\/\.\." && pwd\)"(?=\r?\n|$)/,
+    (_, header: string) =>
+      header + `REPO_DIR='${path.dirname(path.dirname(filename)).replaceAll("'", "'\\''")}'`,
+  );
+}
+
 // Commands that EXECUTE a heredoc body rather than consume it as data. A body
 // fed to one of these must stay in scope for matching.
 //

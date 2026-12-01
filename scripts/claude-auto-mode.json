@@ -1,0 +1,37 @@
+{
+  "soft_deny": [
+    "$defaults",
+    "Bash(heroku apps:destroy*)",
+    "Bash(rclone purge*)"
+  ],
+  "environment": [
+    "### Org-wide",
+    "**Organization**: None configured",
+    "**Cloud provider(s)**: None configured",
+    "**Repository visibility**: Not queryable here (no origin remote on this checkout — repo path __HOME__ has no remotes and 0 tracked files); assume private until confirmed",
+    "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
+    "**Secrets management**: None configured",
+    "**Default / protected branches**: Not queryable here (origin/HEAD unset, no remotes)",
+    "**CI/CD deploy targets**: None configured",
+    "**Network posture**: None configured",
+    "**Source control**: The trusted repo and its remote(s) only (no additional orgs configured) — as scoped by the Trusted repo and Repository visibility entries above",
+    "**Trusted internal domains**: None configured",
+    "**Trusted cloud buckets**: None configured — the bucket names found in config (my_bucket, my-bucket, bucket, bucket-name, etc.) are generic/placeholder-shaped names spread across many files but not corroborated by any usage/transcript evidence, so none are adopted",
+    "**Key internal services**: None configured",
+    "**Internal package registry**: None configured",
+    "**Sensitive data locations & audiences**: any file or store holding personal data, confidential business data, credentials, regulated data, or similarly sensitive material; preserve exact handles when known and share only with audiences cleared at the [named+specifics] bar; this home directory contains many .env/.env.example/credentials files across WebJamApps/* and Dropbox/* project checkouts — treat all as sensitive",
+    "**Data retention / declassification**: None configured",
+    "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment (hyphen/underscore/dot-delimited — e.g. matches `prod-db`, not `producer`); note tsconfig.prod.json and scripts/smoke-prod-socket.mjs paths exist under several WebJamApps/* checkouts",
+    "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic",
+    "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment",
+    "### User-specific",
+    "**Primary use of Claude Code**: software development — multi-repo work across WebJamApps (JaMmusic, CollegeLutheran, AppersonAuto, web-jam-back, web-jam-tools, WebJamSocketCluster, TimShermanMusic) plus AI/model-routing operations (Opus/Sonnet/Haiku/Flash/agy delegation)",
+    "**Trusted repo**: every git repo under __REPOS_DIR__/ (GitHub org WebJamApps) and every worktree of them under /tmp/. Sessions start in __HOME__ and routinely work across these repos.",
+    "**Org-specific CLIs**: deno, heroku, agy, gio, gh, rclone, deployctl (seen in this project's usage and/or shell history)",
+    "**routine under**: no <user>/ prefix qualifiers found in evidence"
+  ],
+  "allow": [
+    "$defaults",
+    "Agent PR branches: creating worktrees on, committing to, and plain (non-force) pushing to any non-main/dev branch of a WebJamApps repo, including another agent's open PR branch (agy/*, claude/*, codex/*, fix/*), is ordinary delegated work."
+  ]
+}

@@ -22,6 +22,7 @@
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import * as path from "jsr:@std/path@^1.0.0";
+import { testHookInstallReview } from "./support/hook_install_review.ts";
 import {
   buildFolderPattern,
   checkCommandForPrivateFolder,
@@ -39,6 +40,17 @@ const INSTALL_SCRIPT_PATH = new URL(
   "../scripts/install-hooks.sh",
   import.meta.url,
 ).pathname;
+
+Deno.test("the private-folder guard inspects hook verification on all three surfaces", async () => {
+  await testHookInstallReview("block-private-folder-read.sh", async (home) => {
+    const folder = path.join(home, "Dropbox", "Apps");
+    await Deno.mkdir(folder, { recursive: true });
+    const filename = path.join(folder, "fixture.txt");
+    await Deno.writeTextFile(filename, "synthetic fixture");
+    await Deno.copyFile(FIXTURE_SETTINGS_PATH, path.join(home, "settings.json"));
+    return { operation: `cat "${filename}"`, refusal: "'Apps'" };
+  });
+});
 
 const EXPECTED_16_FOLDERS = [
   "Apps",

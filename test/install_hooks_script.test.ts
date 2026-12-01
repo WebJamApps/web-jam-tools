@@ -715,6 +715,11 @@ async function withTempWorktree(fn: (worktreePath: string) => Promise<void>): Pr
   await Deno.copyFile(`${REPO_ROOT}deno.json`, `${mainRepo}/deno.json`);
   await Deno.mkdir(`${mainRepo}/scripts`, { recursive: true });
   await Deno.copyFile(INSTALL_SCRIPT, `${mainRepo}/scripts/install-hooks.sh`);
+  for (
+    const name of ["check-installed-hooks.sh", "dropbox-deny-rules.txt", "claude-auto-mode.json"]
+  ) {
+    await Deno.copyFile(`${REPO_ROOT}scripts/${name}`, `${mainRepo}/scripts/${name}`);
+  }
   await Deno.copyFile(
     `${REPO_ROOT}scripts/agy-permissions.ts`,
     `${mainRepo}/scripts/agy-permissions.ts`,
@@ -1212,33 +1217,67 @@ Deno.test(
 
 // --- --check mode and secret-scan gate (web-jam-tools#339) ---
 
-Deno.test("install-hooks.sh --check passes on a clean sandboxed installation", async () => {
-  const hooksDir = await Deno.makeTempDir();
-  const settingsDir = await Deno.makeTempDir();
-  const settingsPath = `${settingsDir}/settings.json`;
+function snapshotInstallation(directory: string): unknown {
+  return [...Deno.readDirSync(directory)].sort((a, b) => a.name.localeCompare(b.name)).map(
+    (entry) => {
+      const file = `${directory}/${entry.name}`;
+      const state = entry.isSymlink
+        ? Deno.readLinkSync(file)
+        : entry.isDirectory
+        ? snapshotInstallation(file)
+        : Deno.readFileSync(file);
+      return [entry.name, Deno.lstatSync(file).mode, state];
+    },
+  );
+}
+
+Deno.test("install-hooks.sh --check preserves the fixture on agreement, drift and read failure", async () => {
+  const directory = await Deno.makeTempDir();
+  const hooksDir = `${directory}/hooks`;
+  const settingsPath = `${directory}/settings.json`;
+  const env = {
+    HOME: directory,
+    GIT_CONFIG_GLOBAL: `${directory}/gitconfig`,
+    DENO_DIR: Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`,
+  };
+  const args = [
+    INSTALL_SCRIPT,
+    "--hooks-dir",
+    hooksDir,
+    "--settings-path",
+    settingsPath,
+    "--bin-dir",
+    `${directory}/bin`,
+    "--canonical-git-hooks-path",
+    `${REPO_ROOT}git-hooks`,
+  ];
   try {
-    const installRes = await run("bash", [
-      INSTALL_SCRIPT,
-      "--hooks-dir",
-      hooksDir,
-      "--settings-path",
-      settingsPath,
-    ]);
+    const installRes = await run("bash", args, env);
     assertEquals(installRes.code, 0, installRes.stdout + installRes.stderr);
 
-    const checkRes = await run("bash", [
-      INSTALL_SCRIPT,
-      "--hooks-dir",
-      hooksDir,
-      "--settings-path",
-      settingsPath,
-      "--check",
-    ]);
-    assertEquals(checkRes.code, 0, checkRes.stdout + checkRes.stderr);
-    assert(checkRes.stdout.includes("check passed (no drift)"));
+    const verify = async () => {
+      const before = snapshotInstallation(directory);
+      const result = await run("bash", [...args, "--check"], env);
+      assertEquals(snapshotInstallation(directory), before);
+      return result;
+    };
+
+    const matching = await verify();
+    assertEquals(matching.code, 0, matching.stdout + matching.stderr);
+    assertStringIncludes(matching.stdout, "check passed (no drift)");
+
+    await Deno.remove(`${hooksDir}/semver-push-reminder.sh`);
+    const drift = await verify();
+    assertEquals(drift.code, 1, drift.stderr);
+    assertStringIncludes(drift.stderr, "drift: hook script semver-push-reminder.sh");
+
+    await Deno.writeTextFile(`${directory}/hooks.json`, "{");
+    const malformed = await verify();
+    assertEquals(malformed.code, 1, malformed.stderr);
+    assertStringIncludes(malformed.stderr, "error: cannot parse agy hooks file");
+    assertStringIncludes(malformed.stderr, "error: could not verify hook installation");
   } finally {
-    await Deno.remove(hooksDir, { recursive: true });
-    await Deno.remove(settingsDir, { recursive: true });
+    await Deno.remove(directory, { recursive: true });
   }
 });
 
