@@ -2,8 +2,10 @@
 // The download cleaner of the accounting skill (web-jam-tools#1863).
 //
 // Design: ~/Dropbox/web-jam-llms/songwriting/web-jam-music-media-design.md, "The accounting
-// skill", the bullet "The download cleaner". Josh runs it in his own terminal, outside every
-// agent, on one bank, card or Wave download saved in ~/Dropbox/financial-private/downloads/.
+// skill", the bullet "The download cleaner" (folders: web-jam-tools#1992). Josh runs it in his
+// own terminal, outside every agent, on one bank or card download under
+// ~/Dropbox/financial-private/, or on a folder there, which it walks for statement files and
+// cleans one by one, mirroring each file's subfolder under the books folder.
 // It keeps each line's date, description, amount and the bank's line id, drops everything
 // else (account, routing and card numbers included), runs the personal-number checker on what
 // it is about to write, and writes nothing when the checker finds one. It prints how many
@@ -27,6 +29,10 @@ export interface CleanOptions {
   booksDir: string;
   /** Write into `sweep/` instead of `statements/<year>/`. */
   sweep?: boolean;
+  /** The download's subfolder, mirrored under `statements/<year>/` or `sweep/`. */
+  relativeDir?: string;
+  /** Resolve overlapping private-root paths before claiming a destination. */
+  resolveOutput?: (root: string, destination: string, csv: string) => Promise<string>;
 }
 
 export interface CleanResult {
@@ -670,22 +676,32 @@ export function parseDownload(text: string): CleanLine[] {
   return isOfx(text) ? parseOfxLines(text) : parseCsvLines(text);
 }
 
-/** Where the clean file goes: `statements/<year>/` by the latest line's year, or `sweep/`. */
+/**
+ * Where the clean file goes: `statements/<year>/` by the latest line's year, or `sweep/`, under
+ * the download's mirrored subfolder.
+ */
 export function outputPathFor(options: CleanOptions, lines: CleanLine[]): string {
-  const name = `${path.basename(options.input).replace(/\.[^.]+$/, "")}.csv`;
-  if (options.sweep) return path.join(options.booksDir, "sweep", name);
-  const year = lines.map((l) => l.date.slice(0, 4)).sort().at(-1)!;
-  return path.join(options.booksDir, "statements", year, name);
+  return path.join(
+    outputRootFor(options, lines),
+    options.relativeDir ?? "",
+    outputName(options.input),
+  );
 }
 
-/**
- * Cleans one download. Refuses, writing nothing, when the file cannot be read or parsed, holds
- * no lines, would overwrite a file, or holds a protected number in what would be written.
- */
-export async function cleanDownload(options: CleanOptions): Promise<CleanResult> {
+function outputRootFor(options: CleanOptions, lines: CleanLine[]): string {
+  if (options.sweep) return path.join(options.booksDir, "sweep");
+  const year = lines.map((l) => l.date.slice(0, 4)).sort().at(-1)!;
+  return path.join(options.booksDir, "statements", year);
+}
+
+function outputName(file: string): string {
+  return `${path.basename(file).replace(/\.[^.]+$/, "")}.csv`;
+}
+
+async function readCleanCsv(input: string): Promise<{ lines: CleanLine[]; csv: string }> {
   let text: string;
   try {
-    text = await Deno.readTextFile(options.input);
+    text = await Deno.readTextFile(input);
   } catch (error) {
     throw new CleanRefusal(`could not read the file (${(error as Error).name})`);
   }
@@ -713,20 +729,35 @@ export async function cleanDownload(options: CleanOptions): Promise<CleanResult>
       }. Personal numbers never reach the books; remove it from that line's description at the bank's download and run the cleaner again`,
     );
   }
-  const outputPath = outputPathFor(options, lines);
+  return { lines, csv };
+}
+
+function existingOutput(outputPath: string): CleanRefusal {
+  return new CleanRefusal(
+    `${outputPath} already exists, and the cleaner never overwrites a record`,
+  );
+}
+
+/**
+ * Cleans one download. Refuses, writing nothing, when the file cannot be read or parsed, holds
+ * no lines, would overwrite a file, or holds a protected number in what would be written.
+ */
+export async function cleanDownload(options: CleanOptions): Promise<CleanResult> {
+  const { lines, csv } = await readCleanCsv(options.input);
+  const destination = outputPathFor(options, lines);
+  const outputPath = options.resolveOutput
+    ? await options.resolveOutput(outputRootFor(options, lines), destination, csv)
+    : destination;
   // createNew claims the name only when no file holds it, so an existing record is never
   // replaced. If writing the contents then fails, the file this run created is removed, so a
-  // failed attempt leaves no file and the name stays free. Every step needs write access only,
-  // which is all the task has on the books folder.
+  // failed attempt leaves no file and the name stays free.
   let file: Deno.FsFile;
   try {
     await Deno.mkdir(path.dirname(outputPath), { recursive: true });
     file = await Deno.open(outputPath, { write: true, createNew: true });
   } catch (error) {
     if (error instanceof Deno.errors.AlreadyExists) {
-      throw new CleanRefusal(
-        `${outputPath} already exists, and the cleaner never overwrites a record`,
-      );
+      throw existingOutput(outputPath);
     }
     throw new CleanRefusal(`could not write ${outputPath} (${(error as Error).name})`);
   }
@@ -747,7 +778,286 @@ export async function cleanDownload(options: CleanOptions): Promise<CleanResult>
   return { count: lines.length, outputPath };
 }
 
-const USAGE = "usage: deno task accounting:clean-download <file> [--sweep] [--books-dir <path>]";
+const USAGE =
+  "usage: deno task accounting:clean-download <file-or-folder> [--sweep] [--books-dir <path>]";
+
+/** The statement files a folder run cleans; every other file is skipped. */
+const STATEMENT_EXTENSIONS = new Set([".csv", ".ofx", ".qfx", ".qbo"]);
+
+function isStatementFile(name: string): boolean {
+  return STATEMENT_EXTENSIONS.has(path.extname(name).toLowerCase());
+}
+
+/** Whether `child` is `parent` or lies inside it. */
+function isWithin(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" ||
+    (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.SEPARATOR}`));
+}
+
+const SOURCE_NAMESPACE = "_sources";
+
+async function matchingInputs(
+  privateRoot: string,
+  dirname: string,
+  name: string,
+): Promise<string[]> {
+  const matches: string[] = [];
+  try {
+    if (await Deno.realPath(dirname) !== dirname) return matches;
+    for await (const entry of Deno.readDir(dirname)) {
+      if (
+        entry.name.startsWith(".") || !isStatementFile(entry.name) ||
+        outputName(entry.name) !== name
+      ) continue;
+      const input = path.join(dirname, entry.name);
+      if (entry.isFile || (entry.isSymlink && !await symlinkRefusal(input, privateRoot))) {
+        matches.push(input);
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound || error instanceof Deno.errors.NotADirectory)) {
+      throw error;
+    }
+  }
+  return matches;
+}
+
+/** Use the task's write grant first, so new destinations need no read permission. */
+async function outputExists(destination: string): Promise<boolean> {
+  try {
+    try {
+      (await Deno.open(destination, { write: true })).close();
+    } catch (error) {
+      if (!(error instanceof Deno.errors.PermissionDenied)) throw error;
+      // A read-only archive and an inaccessible parent can both deny the open.
+      // Check the entry itself before reporting that an output already exists.
+      await Deno.lstat(destination);
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw new CleanRefusal(`could not check ${destination} (${(error as Error).name})`);
+  }
+}
+
+function mirrorOptions(
+  file: string,
+  written: Map<string, string>,
+  privateRoot: string | undefined,
+  givenFolder?: string,
+): Pick<CleanOptions, "relativeDir" | "resolveOutput"> {
+  const dir = path.dirname(file);
+  if (!privateRoot || !isWithin(privateRoot, file)) {
+    return { relativeDir: path.relative(givenFolder ?? dir, dir) };
+  }
+  const downloads = path.join(privateRoot, "downloads");
+  const fromDownloads = isWithin(downloads, file);
+  const relativeDir = path.relative(fromDownloads ? downloads : privateRoot, dir);
+  const namespaceDir = path.join(SOURCE_NAMESPACE, path.relative(privateRoot, dir));
+  if (relativeDir.split(path.SEPARATOR)[0] === SOURCE_NAMESPACE) {
+    return { relativeDir: namespaceDir };
+  }
+  const counterpartDir = path.join(fromDownloads ? privateRoot : downloads, relativeDir);
+  const reserveFlatPath = relativeDir === "" && !fromDownloads;
+  return {
+    relativeDir,
+    async resolveOutput(outputRoot, destination, csv) {
+      const alternative = path.join(outputRoot, namespaceDir, path.basename(destination));
+      // This source may already hold its namespaced path, even when its counterpart is gone.
+      if (await outputExists(alternative)) throw existingOutput(alternative);
+      if (!await outputExists(destination)) return reserveFlatPath ? alternative : destination;
+
+      const knownInput = written.get(destination);
+      if (knownInput === file || (fromDownloads && isWithin(downloads, counterpartDir))) {
+        throw existingOutput(destination);
+      }
+      const candidates = await matchingInputs(privateRoot, counterpartDir, outputName(file));
+      if (knownInput) {
+        if (candidates.includes(knownInput)) return alternative;
+        throw existingOutput(destination);
+      }
+      if (candidates.length === 0) throw existingOutput(destination);
+
+      const permission = await Deno.permissions.request({ name: "read", path: destination });
+      if (permission.state !== "granted") {
+        throw new CleanRefusal(`cannot identify the source of ${destination} without reading it`);
+      }
+      let existing: string;
+      try {
+        if (!(await Deno.lstat(destination)).isFile) throw existingOutput(destination);
+        existing = await Deno.readTextFile(destination);
+      } catch (error) {
+        if (error instanceof CleanRefusal) throw error;
+        throw new CleanRefusal(`could not read ${destination} (${(error as Error).name})`);
+      }
+      if (csv === existing) throw existingOutput(destination);
+      for (const candidate of candidates) {
+        const counterpart = await readCleanCsv(candidate).catch(() => undefined);
+        if (counterpart?.csv === existing) return alternative;
+      }
+      throw new CleanRefusal(`cannot identify which download produced ${destination}`);
+    },
+  };
+}
+
+/** A file a folder run cleans, or an entry it refuses. */
+export interface FolderEntry {
+  path: string;
+  refusal?: string;
+}
+
+async function realPathOrResolved(p: string): Promise<string> {
+  try {
+    return await Deno.realPath(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/** Why a symlink in a folder run is refused, or undefined when it leads to a file in the private folder. */
+async function symlinkRefusal(link: string, realRoot?: string): Promise<string | undefined> {
+  let target: Deno.FileInfo;
+  let real: string;
+  try {
+    target = await Deno.stat(link);
+    real = await Deno.realPath(link);
+  } catch (error) {
+    return `it is a symlink the cleaner cannot follow (${(error as Error).name})`;
+  }
+  if (target.isDirectory) return "it is a symlink to a folder, which the cleaner never follows";
+  if (!realRoot || !isWithin(realRoot, real)) {
+    return "it is a symlink that leads outside financial-private";
+  }
+  return undefined;
+}
+
+/**
+ * The statement files under a folder, walked in sorted order: hidden files and folders are
+ * skipped, as are files that are not statements and, when the folder is the private folder
+ * itself, its `tax/` folder. A symlink to a folder, or one leading outside the private folder,
+ * is listed as refused.
+ */
+export async function statementFiles(folder: string, privateRoot?: string): Promise<FolderEntry[]> {
+  const entries: FolderEntry[] = [];
+  const skipTax = privateRoot !== undefined && path.resolve(folder) === path.resolve(privateRoot);
+  const realRoot = privateRoot ? await realPathOrResolved(privateRoot) : undefined;
+  const visit = async (dir: string, top: boolean) => {
+    const children: Deno.DirEntry[] = [];
+    try {
+      for await (const child of Deno.readDir(dir)) children.push(child);
+    } catch (error) {
+      entries.push({ path: dir, refusal: `could not read the folder (${(error as Error).name})` });
+    }
+    children.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    for (const child of children) {
+      if (child.name.startsWith(".")) continue;
+      const p = path.join(dir, child.name);
+      if (child.isSymlink) {
+        const refusal = await symlinkRefusal(p, realRoot);
+        if (refusal) entries.push({ path: p, refusal });
+        else if (isStatementFile(child.name)) entries.push({ path: p });
+      } else if (child.isDirectory) {
+        if (!(top && skipTax && child.name === "tax")) await visit(p, false);
+      } else if (child.isFile && isStatementFile(child.name)) {
+        entries.push({ path: p });
+      }
+    }
+  };
+  await visit(folder, true);
+  return entries;
+}
+
+export interface RunOptions {
+  /** The download or folder to clean. */
+  input: string;
+  booksDir: string;
+  sweep?: boolean;
+  /** `~/Dropbox/financial-private`, which subfolders are mirrored from and symlinks must stay in. */
+  privateRoot?: string;
+  log?: (line: string) => void;
+  error?: (line: string) => void;
+}
+
+function refusalReason(error: unknown): string {
+  return error instanceof CleanRefusal ? error.message : `unexpected ${(error as Error).name}`;
+}
+
+function wroteLine(result: CleanResult): string {
+  return `Wrote ${result.count} line${result.count === 1 ? "" : "s"} to ${result.outputPath}`;
+}
+
+/**
+ * Cleans one download, or every statement file in a folder, each on its own, so one refused
+ * file does not stop the rest. A folder run ends with a summary; returns the exit code, 0 only
+ * when nothing was refused.
+ */
+export async function runClean(options: RunOptions): Promise<number> {
+  const log = options.log ?? console.log;
+  const error = options.error ?? console.error;
+  const { booksDir, sweep } = options;
+  const privateRoot = options.privateRoot && path.resolve(options.privateRoot);
+  const input = path.resolve(options.input);
+  const written = new Map<string, string>();
+  const refuseRun = (reason: string) => {
+    error(`clean-download refused ${options.input}: ${reason}. Nothing was written.`);
+    return 1;
+  };
+  let info: Deno.FileInfo;
+  try {
+    // The private root is readable, but its parent is outside the task's read grant.
+    const directory = input === privateRoot ? input : path.dirname(input);
+    if ((await Deno.realPath(directory)) !== directory) {
+      return refuseRun(
+        "its path goes through a symlink to a folder, which the cleaner never follows",
+      );
+    }
+    info = await Deno.lstat(input);
+    if (info.isSymlink) {
+      const realRoot = privateRoot ? await realPathOrResolved(privateRoot) : undefined;
+      const refusal = await symlinkRefusal(input, realRoot);
+      if (refusal) return refuseRun(refusal);
+    }
+  } catch (e) {
+    return refuseRun(`could not read the file (${(e as Error).name})`);
+  }
+
+  if (!info.isDirectory) {
+    try {
+      const mirror = mirrorOptions(input, written, privateRoot);
+      log(wroteLine(await cleanDownload({ input, booksDir, sweep, ...mirror })));
+      return 0;
+    } catch (e) {
+      return refuseRun(refusalReason(e));
+    }
+  }
+
+  const entries = await statementFiles(input, privateRoot);
+  if (entries.length === 0) {
+    const code = refuseRun("it holds no statement files (.csv, .ofx, .qfx or .qbo)");
+    log("Summary: cleaned 0, refused 1");
+    return code;
+  }
+  let cleaned = 0;
+  let refused = 0;
+  for (const entry of entries) {
+    try {
+      if (entry.refusal) throw new CleanRefusal(entry.refusal);
+      const mirror = mirrorOptions(entry.path, written, privateRoot, input);
+      const result = await cleanDownload({ input: entry.path, booksDir, sweep, ...mirror });
+      written.set(result.outputPath, entry.path);
+      log(wroteLine(result));
+      cleaned++;
+    } catch (e) {
+      refused++;
+      error(
+        `clean-download refused ${entry.path}: ${refusalReason(e)}. Nothing was written for it.`,
+      );
+    }
+  }
+  log(`Summary: cleaned ${cleaned}, refused ${refused}`);
+  return refused === 0 ? 0 : 1;
+}
 
 /** The command line; returns the exit code. */
 export async function main(args: string[]): Promise<number> {
@@ -778,19 +1088,8 @@ export async function main(args: string[]): Promise<number> {
     return 1;
   }
   booksDir ??= path.join(home!, "Dropbox", "web-jam-llms", "financial", "books");
-  try {
-    const result = await cleanDownload({ input, booksDir, sweep });
-    console.log(
-      `Wrote ${result.count} line${result.count === 1 ? "" : "s"} to ${result.outputPath}`,
-    );
-    return 0;
-  } catch (error) {
-    const reason = error instanceof CleanRefusal
-      ? error.message
-      : `unexpected ${(error as Error).name}`;
-    console.error(`clean-download refused ${input}: ${reason}. Nothing was written.`);
-    return 1;
-  }
+  const privateRoot = home ? path.join(home, "Dropbox", "financial-private") : undefined;
+  return await runClean({ input, booksDir, sweep, privateRoot });
 }
 
 if (import.meta.main) Deno.exit(await main(Deno.args));
