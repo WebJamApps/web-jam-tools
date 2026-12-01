@@ -116,10 +116,36 @@ function indentColumn(whitespace: string, start = 0): number {
   return column;
 }
 
+interface ListItem {
+  contentIndent: number;
+  delimiter: string;
+}
+
+interface ListItemMarker extends ListItem {
+  startNumber: number | null;
+  content: string;
+  startsIndentedCode: boolean;
+}
+
+function readListItem(text: string, indent: number): ListItemMarker | null {
+  if (THEMATIC_BREAK_RE.test(text)) return null;
+  const marker = text.match(LIST_MARKER_RE);
+  if (!marker) return null;
+  const markerEnd = indent + marker[0].length - marker[4].length;
+  const padding = indentColumn(marker[4], markerEnd) - markerEnd;
+  return {
+    contentIndent: markerEnd + (padding > 4 ? 1 : Math.max(1, padding)),
+    delimiter: marker[1] ?? marker[3],
+    startNumber: marker[2] === undefined ? null : Number(marker[2]),
+    content: text.slice(marker[0].length),
+    startsIndentedCode: padding > 4,
+  };
+}
+
 function blankCodeByParagraph(originalLines: string[], bodyWithoutHtml: string): string {
   const maskedLines = bodyWithoutHtml.split("\n");
   const parts: string[] = [];
-  const items: { contentIndent: number; delimiter: string }[] = [];
+  const items: ListItem[] = [];
   let start = 0;
   let inParagraph = false;
 
@@ -131,30 +157,34 @@ function blankCodeByParagraph(originalLines: string[], bodyWithoutHtml: string):
     const blockIndent = items[depth - 1]?.contentIndent ?? 0;
     const canStartBlock = indent - blockIndent <= 3;
     const divider = canStartBlock && THEMATIC_BREAK_RE.test(text);
-    const marker = canStartBlock && !divider ? text.match(LIST_MARKER_RE) : null;
-    const delimiter = marker ? marker[1] ?? marker[3] : "";
-    const hasItemText = marker !== null && text.length > marker[0].length;
+    const item = canStartBlock ? readListItem(text, indent) : null;
     // A new ordered list may interrupt prose only at 1. Siblings use the same delimiter
     // and may appear with any number, including after a lazy continuation of the item.
-    const startsItem: boolean = delimiter !== "" && (items[depth]?.delimiter === delimiter ||
-      !inParagraph || (hasItemText && (marker?.[2] === undefined || Number(marker[2]) === 1)));
+    const startsItem: boolean = item !== null && (items[depth]?.delimiter === item.delimiter ||
+      !inParagraph ||
+      (item.content !== "" && (item.startNumber === null || item.startNumber === 1)));
 
     if ((!inParagraph || text === "" || divider || startsItem) && index > start) {
       parts.push(blankInlineCode(maskedLines.slice(start, index).join("\n")));
       start = index;
     }
-    if (startsItem && marker) {
-      const markerEnd = indent + marker[0].length - marker[4].length;
-      const padding = indentColumn(marker[4], markerEnd) - markerEnd;
+    let paragraphText = text;
+    if (startsItem && item) {
       items.length = depth;
-      items.push({
-        contentIndent: markerEnd + (padding > 4 ? 1 : Math.max(1, padding)),
-        delimiter,
-      });
+      // A new item's first block can itself be a list, as in `- 1. First nested item`.
+      let nested: ListItemMarker | null = item;
+      while (nested) {
+        items.push({ contentIndent: nested.contentIndent, delimiter: nested.delimiter });
+        paragraphText = nested.content;
+        nested = nested.startsIndentedCode
+          ? null
+          : readListItem(nested.content, nested.contentIndent);
+      }
     } else if (divider || (!inParagraph && text !== "")) {
       items.length = depth;
     }
-    inParagraph = text !== "" && !divider && (!startsItem || hasItemText);
+    inParagraph = paragraphText !== "" && !divider &&
+      (!startsItem || !THEMATIC_BREAK_RE.test(paragraphText));
   }
   parts.push(blankInlineCode(maskedLines.slice(start).join("\n")));
   return parts.join("\n");

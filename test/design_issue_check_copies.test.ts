@@ -451,7 +451,7 @@ Deno.test(
     await withPushFixture(async ({ designRoot, designDocPath, repoDir }) => {
       const compare = (design: string, skill: string, checkedPath = skillPath) => {
         Deno.writeTextFileSync(designDocPath, `# Design\n\n${design}\n`);
-        Deno.writeTextFileSync(path.join(repoDir, checkedPath), `# Skill\n\n${skill}\n`);
+        Deno.writeTextFileSync(path.join(repoDir, checkedPath), `${skill}\n`);
         return checkCopies({ repoDir, wholeFiles: [checkedPath], dropboxDir: designRoot });
       };
 
@@ -478,7 +478,7 @@ Deno.test(
       });
       await test.step("reports the line of a prose copy after a wrapped example", () => {
         const result = compare(opening, `${cases[2]}\n\n${opening}`);
-        assertEquals(result.violations.map(({ line }) => line), [6]);
+        assertEquals(result.violations.map(({ line }) => line), [4]);
       });
       await test.step("keeps prose around a complete example after an unmatched opener", () => {
         const example = "The lookup debounces typing and asks ` " +
@@ -491,7 +491,7 @@ Deno.test(
         const example = "- Start ``sample `path`.\n" + `- ${twelveWords}\`\` end.`;
         const result = compare(twelveWords, example);
         assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
-          { line: 4, sharedWords: twelveWords },
+          { line: 2, sharedWords: twelveWords },
         ]);
         assertEquals(compare(example, twelveWords).ok, false);
       });
@@ -504,15 +504,30 @@ Deno.test(
         const example = `7. Start \`\`sample\n   continued\n8. ${twelveWords}\`\` after.`;
         const result = compare(twelveWords, example);
         assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
-          { line: 5, sharedWords: twelveWords },
+          { line: 3, sharedWords: twelveWords },
         ]);
+      });
+      await test.step("does not pair delimiters across nested list siblings", () => {
+        for (const [opening, sibling] of [["- 1.", "  2."], ["- 1. - 7)", "       8)"]]) {
+          const example = `${opening} Start \`\`sample\n${sibling} ${twelveWords}\`\` after.`;
+          const result = compare(twelveWords, example);
+          assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
+            { line: 2, sharedWords: twelveWords },
+          ]);
+          assertEquals(compare(example, twelveWords).ok, false);
+        }
+      });
+      await test.step("keeps a numbered continuation indented inside a nested item", () => {
+        const example = `- 1. Start \`\`sample\n     2. ${twelveWords}\`\` after.`;
+        assertEquals(compare(twelveWords, example).violations, []);
+        assertEquals(compare(example, twelveWords).violations, []);
       });
       await test.step("does not pair delimiters across a thematic break", () => {
         for (const divider of ["***", "  - - -", "_\t_ _"]) {
           const example = `Before \`\`sample\n${divider}\n${twelveWords}\`\` after.`;
           const result = compare(twelveWords, example);
           assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
-            { line: 5, sharedWords: twelveWords },
+            { line: 3, sharedWords: twelveWords },
           ]);
           assertEquals(compare(example, twelveWords).ok, false);
         }
