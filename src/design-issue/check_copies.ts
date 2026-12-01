@@ -20,6 +20,8 @@ export const EXCLUDED_COPIED_TEXT_FOLDERS = new Set([
 export const MIN_COPIED_WORD_RUN = 12;
 
 const BLOCKQUOTE_LINE_RE = /^\s*>/;
+const LIST_MARKER_RE = /^(?:([-+*])|(\d{1,9})([.)]))(?=[ \t]|$)([ \t]*)/;
+const THEMATIC_BREAK_RE = /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 
 export interface BodyWord {
   norm: string;
@@ -80,6 +82,112 @@ function isExcludedCopiedTextSectionHeading(headingText: string): boolean {
 
 function preserveNewlinesAsSpaces(match: string): string {
   return match.replace(/[^\n]/g, " ");
+}
+
+function blankInlineCode(paragraph: string): string {
+  const runs = [...paragraph.matchAll(/`+/g)];
+  const nextByLength = new Map<number, number>();
+  const closingRuns = new Map<number, number>();
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const length = runs[i][0].length;
+    const next = nextByLength.get(length);
+    if (next !== undefined) closingRuns.set(i, next);
+    nextByLength.set(length, i);
+  }
+
+  let result = "";
+  let offset = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const closing = closingRuns.get(i);
+    if (closing === undefined) continue;
+    const start = runs[i].index;
+    const end = runs[closing].index + runs[closing][0].length;
+    result += paragraph.slice(offset, start) +
+      preserveNewlinesAsSpaces(paragraph.slice(start, end));
+    offset = end;
+    i = closing;
+  }
+  return result + paragraph.slice(offset);
+}
+
+function indentColumn(whitespace: string, start = 0): number {
+  let column = start;
+  for (const char of whitespace) column += char === "\t" ? 4 - column % 4 : 1;
+  return column;
+}
+
+interface ListItem {
+  contentIndent: number;
+  delimiter: string;
+}
+
+interface ListItemMarker extends ListItem {
+  startNumber: number | null;
+  content: string;
+  startsIndentedCode: boolean;
+}
+
+function readListItem(text: string, indent: number): ListItemMarker | null {
+  if (THEMATIC_BREAK_RE.test(text)) return null;
+  const marker = text.match(LIST_MARKER_RE);
+  if (!marker) return null;
+  const markerEnd = indent + marker[0].length - marker[4].length;
+  const padding = indentColumn(marker[4], markerEnd) - markerEnd;
+  return {
+    contentIndent: markerEnd + (padding > 4 ? 1 : Math.max(1, padding)),
+    delimiter: marker[1] ?? marker[3],
+    startNumber: marker[2] === undefined ? null : Number(marker[2]),
+    content: text.slice(marker[0].length),
+    startsIndentedCode: padding > 4,
+  };
+}
+
+function blankCodeByParagraph(originalLines: string[], bodyWithoutHtml: string): string {
+  const maskedLines = bodyWithoutHtml.split("\n");
+  const parts: string[] = [];
+  const items: ListItem[] = [];
+  let start = 0;
+  let inParagraph = false;
+
+  for (const [index, line] of originalLines.entries()) {
+    const whitespace = line.match(/^[ \t]*/)?.[0] ?? "";
+    const indent = indentColumn(whitespace);
+    const text = line.slice(whitespace.length);
+    const depth = items.findLastIndex((item) => indent >= item.contentIndent) + 1;
+    const blockIndent = items[depth - 1]?.contentIndent ?? 0;
+    const canStartBlock = indent - blockIndent <= 3;
+    const divider = canStartBlock && THEMATIC_BREAK_RE.test(text);
+    const item = canStartBlock ? readListItem(text, indent) : null;
+    // A new ordered list may interrupt prose only at 1. Siblings use the same delimiter
+    // and may appear with any number, including after a lazy continuation of the item.
+    const startsItem: boolean = item !== null && (items[depth]?.delimiter === item.delimiter ||
+      !inParagraph ||
+      (item.content !== "" && (item.startNumber === null || item.startNumber === 1)));
+
+    if ((!inParagraph || text === "" || divider || startsItem) && index > start) {
+      parts.push(blankInlineCode(maskedLines.slice(start, index).join("\n")));
+      start = index;
+    }
+    let paragraphText = text;
+    if (startsItem && item) {
+      items.length = depth;
+      // A new item's first block can itself be a list, as in `- 1. First nested item`.
+      let nested: ListItemMarker | null = item;
+      while (nested) {
+        items.push({ contentIndent: nested.contentIndent, delimiter: nested.delimiter });
+        paragraphText = nested.content;
+        nested = nested.startsIndentedCode
+          ? null
+          : readListItem(nested.content, nested.contentIndent);
+      }
+    } else if (divider || (!inParagraph && text !== "")) {
+      items.length = depth;
+    }
+    inParagraph = paragraphText !== "" && !divider &&
+      (!startsItem || !THEMATIC_BREAK_RE.test(paragraphText));
+  }
+  parts.push(blankInlineCode(maskedLines.slice(start).join("\n")));
+  return parts.join("\n");
 }
 
 const HTML_BLOCK_TAGS =
@@ -269,15 +377,18 @@ export function extractDesignBodyWords(content: string): BodyWord[] {
     keptLines.push(line);
   }
 
-  let bodyText = blankHtmlBlocks(keptLines).join("\n");
-  // Strip raw HTML comments, multi-line SVG/style blocks, and HTML tags while preserving line count
-  bodyText = bodyText.replace(/<!--[\s\S]*?-->/g, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<svg\b[\s\S]*?<\/svg>/gi, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<style\b[\s\S]*?<\/style>/gi, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<\/?[A-Za-z!][^>\n]*>/g, preserveNewlinesAsSpaces);
+  const originalLines = blankHtmlBlocks(keptLines);
+  const bodyWithoutHtml = originalLines.join("\n")
+    .replace(/<!--[\s\S]*?-->/g, preserveNewlinesAsSpaces)
+    .replace(/<svg\b[\s\S]*?<\/svg>/gi, preserveNewlinesAsSpaces)
+    .replace(/<style\b[\s\S]*?<\/style>/gi, preserveNewlinesAsSpaces)
+    .replace(/<\/?[A-Za-z!][^>\n]*>/g, preserveNewlinesAsSpaces);
 
-  // Strip inline backtick spans and double-quoted spans (straight and curly)
-  bodyText = bodyText.replace(/(`+)(?:[^`\n]|\n(?!\s*\n))*?\1/g, preserveNewlinesAsSpaces);
+  // Use the original paragraph boundaries. A tag-only line can become blank when masked,
+  // but backticks inside HTML still must not supply delimiters. Masking preserves line numbers.
+  let bodyText = blankCodeByParagraph(originalLines, bodyWithoutHtml);
+
+  // Strip double-quoted spans (straight and curly).
   bodyText = bodyText.replace(/"(?:\\.|[^"\\\n]|\n(?!\s*\n))*"/g, preserveNewlinesAsSpaces);
   bodyText = bodyText.replace(
     /\u201c(?:[^\u201d\n]|\n(?!\s*\n))*\u201d/g,

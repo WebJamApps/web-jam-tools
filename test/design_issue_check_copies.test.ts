@@ -428,6 +428,124 @@ Deno.test(
 );
 
 Deno.test(
+  "Whole-file inline code examples match only when the shared words are prose on both sides",
+  async (test) => {
+    const skillPath = "skills/fix-pr/SKILL.md";
+    const secondSkillPath = "skills/example/SKILL.md";
+    const prose =
+      "If this skill and that design ever disagree, stop and tell Josh; never pick one.";
+    const opening =
+      "Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. " + prose;
+    const sharedProse = prose.replace(/[.,;]/g, "");
+    const secondOpening = opening.replace("fix-pr-design-2026-10-10.md", "example-design.md");
+    const cases = [
+      `\`\`${opening}\`\``,
+      `Before \`\`sample \`\`\` ${prose}\`\` after.`,
+      "Before ``sample `path`. If this skill and that design ever\n" +
+      "   disagree, stop and tell Josh; never pick one.`` after.",
+      `Requirements: \`path\`. ${prose}`,
+      `Before \`\`sample \`path\`. ${prose}\`\`\``,
+      `Before \`\`sample\n\n   ${prose}\`\``,
+    ];
+
+    await withPushFixture(async ({ designRoot, designDocPath, repoDir }) => {
+      const compare = (design: string, skill: string, checkedPath = skillPath) => {
+        Deno.writeTextFileSync(designDocPath, `# Design\n\n${design}\n`);
+        Deno.writeTextFileSync(path.join(repoDir, checkedPath), `${skill}\n`);
+        return checkCopies({ repoDir, wholeFiles: [checkedPath], dropboxDir: designRoot });
+      };
+
+      for (const [index, example] of cases.entries()) {
+        const expectedOk = index < 3;
+        await test.step(`case ${index + 1} in design`, () => {
+          const result = compare(example, opening);
+          assertEquals(result.ok, expectedOk);
+          if (!expectedOk) {
+            assertStringIncludes(result.violations[0].sharedWords, sharedProse);
+          }
+        });
+        await test.step(`case ${index + 1} in checked file`, () => {
+          const result = compare(opening, example);
+          assertEquals(result.ok, expectedOk);
+          if (!expectedOk) {
+            assertStringIncludes(result.violations[0].sharedWords, sharedProse);
+          }
+        });
+      }
+      await test.step("opening line for a second skill", () => {
+        const result = compare(cases[0], secondOpening, secondSkillPath);
+        assertEquals(result.ok, true);
+      });
+      await test.step("reports the line of a prose copy after a wrapped example", () => {
+        const result = compare(opening, `${cases[2]}\n\n${opening}`);
+        assertEquals(result.violations.map(({ line }) => line), [4]);
+      });
+      await test.step("keeps prose around a complete example after an unmatched opener", () => {
+        const example = "The lookup debounces typing and asks ` " +
+          "``covered sample text`` the backend with a key only the server holds";
+        const result = compare(COPIED_LINE, example);
+        assertEquals(result.violations.map(({ wordCount }) => wordCount), [15]);
+      });
+      const twelveWords = "one two three four five six seven eight nine ten eleven twelve";
+      await test.step("does not pair delimiters across list items", () => {
+        const example = "- Start ``sample `path`.\n" + `- ${twelveWords}\`\` end.`;
+        const result = compare(twelveWords, example);
+        assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
+          { line: 2, sharedWords: twelveWords },
+        ]);
+        assertEquals(compare(example, twelveWords).ok, false);
+      });
+      await test.step("keeps a numbered prose continuation inside its code span", () => {
+        const example = `Before \`\`sample\n2. ${twelveWords}\`\` after.`;
+        assertEquals(compare(twelveWords, example).violations, []);
+        assertEquals(compare(example, twelveWords).violations, []);
+      });
+      await test.step("does not pair delimiters across ordered-list siblings", () => {
+        const example = `7. Start \`\`sample\n   continued\n8. ${twelveWords}\`\` after.`;
+        const result = compare(twelveWords, example);
+        assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
+          { line: 3, sharedWords: twelveWords },
+        ]);
+      });
+      await test.step("does not pair delimiters across nested list siblings", () => {
+        for (const [opening, sibling] of [["- 1.", "  2."], ["- 1. - 7)", "       8)"]]) {
+          const example = `${opening} Start \`\`sample\n${sibling} ${twelveWords}\`\` after.`;
+          const result = compare(twelveWords, example);
+          assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
+            { line: 2, sharedWords: twelveWords },
+          ]);
+          assertEquals(compare(example, twelveWords).ok, false);
+        }
+      });
+      await test.step("keeps a numbered continuation indented inside a nested item", () => {
+        const example = `- 1. Start \`\`sample\n     2. ${twelveWords}\`\` after.`;
+        assertEquals(compare(twelveWords, example).violations, []);
+        assertEquals(compare(example, twelveWords).violations, []);
+      });
+      await test.step("does not pair delimiters across a thematic break", () => {
+        for (const divider of ["***", "  - - -", "_\t_ _"]) {
+          const example = `Before \`\`sample\n${divider}\n${twelveWords}\`\` after.`;
+          const result = compare(twelveWords, example);
+          assertEquals(result.violations.map(({ line, sharedWords }) => ({ line, sharedWords })), [
+            { line: 3, sharedWords: twelveWords },
+          ]);
+          assertEquals(compare(example, twelveWords).ok, false);
+        }
+      });
+      await test.step("keeps an HTML tag inside a wrapped example", () => {
+        const example = `Before \`\`sample\n<br>\n${twelveWords}\`\` after.`;
+        assertEquals(compare(twelveWords, example).violations, []);
+        assertEquals(compare(example, twelveWords).violations, []);
+      });
+      await test.step("does not take an opening delimiter from an HTML attribute", () => {
+        const example = `Before <span title="\`"> ${twelveWords}\` after.</span>`;
+        assertEquals(compare(twelveWords, example).violations[0].sharedWords, twelveWords);
+      });
+    }, { [skillPath]: opening, [secondSkillPath]: secondOpening });
+  },
+);
+
+Deno.test(
   "Push table: --whole-file skills/design-issue/SKILL.md --whole-file AGENTS.md, the line only in AGENTS.md -> refuse, naming AGENTS.md",
   async () => {
     await withPushFixture(
