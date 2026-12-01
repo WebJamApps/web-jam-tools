@@ -1003,6 +1003,35 @@ Deno.test("staged overlaps preserve existing CSVs in both arrival orders for sta
   }
 });
 
+Deno.test({
+  name: "a read-only archive keeps its bytes when an overlapping download arrives later",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    const t = await privateTree({ "downloads/checking/Download.csv": LINE });
+    const original = path.join(t.booksDir, STATEMENTS, "checking", "Download.csv");
+    const incoming = path.join("checking", "Download.csv");
+    const additional = path.join(STATEMENTS, "_sources", incoming);
+    try {
+      assertEquals(await t.run(""), 0);
+      const before = await Deno.readFile(original);
+      await Deno.chmod(original, 0o444);
+      const source = path.join(t.privateRoot, incoming);
+      await Deno.mkdir(path.dirname(source));
+      await Deno.writeTextFile(source, "2026-03-15,SECOND DOWNLOAD,2.00,2\n");
+
+      assertEquals(await t.run(""), 1);
+      assertEquals(t.out.at(-1), "Summary: cleaned 1, refused 1");
+      assertEquals(await Deno.readFile(original), before);
+      assertEquals(
+        await Deno.readTextFile(path.join(t.booksDir, additional)),
+        `${HEADER}\n2026-03-15,SECOND DOWNLOAD,2.00,2\n`,
+      );
+    } finally {
+      await t.cleanup();
+    }
+  },
+});
+
 Deno.test("an existing CSV with unknown ownership is preserved and neither source is copied", async () => {
   const t = await privateTree({
     "checking/Download.csv": LINE,
