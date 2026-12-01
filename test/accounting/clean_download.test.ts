@@ -1032,6 +1032,32 @@ Deno.test({
   },
 });
 
+Deno.test({
+  name: "an inaccessible output folder reports an access error and can be retried",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    const t = await privateTree({ "downloads/checking/Download.csv": LINE });
+    const dir = path.join(t.booksDir, STATEMENTS, "checking");
+    const output = path.join(dir, "Download.csv");
+    try {
+      await Deno.mkdir(dir, { recursive: true });
+      await Deno.chmod(dir, 0o000);
+      try {
+        assertEquals(await t.run("downloads"), 1);
+        assertEquals(t.out.at(-1), "Summary: cleaned 0, refused 1");
+        assertStringIncludes(t.err[0], `could not check ${output} (PermissionDenied)`);
+      } finally {
+        await Deno.chmod(dir, 0o700);
+      }
+      assertEquals(await t.books(), []);
+      assertEquals(await t.run("downloads"), 0);
+      assertEquals(await t.books(), [path.join(STATEMENTS, "checking", "Download.csv")]);
+    } finally {
+      await t.cleanup();
+    }
+  },
+});
+
 Deno.test("an existing CSV with unknown ownership is preserved and neither source is copied", async () => {
   const t = await privateTree({
     "checking/Download.csv": LINE,

@@ -823,16 +823,20 @@ async function matchingInputs(
   return matches;
 }
 
-/** Check whether the destination is occupied without requesting read permission. */
+/** Use the task's write grant first, so new destinations need no read permission. */
 async function outputExists(destination: string): Promise<boolean> {
   try {
-    (await Deno.open(destination, { write: true })).close();
+    try {
+      (await Deno.open(destination, { write: true })).close();
+    } catch (error) {
+      if (!(error instanceof Deno.errors.PermissionDenied)) throw error;
+      // A read-only archive and an inaccessible parent can both deny the open.
+      // Check the entry itself before reporting that an output already exists.
+      await Deno.lstat(destination);
+    }
     return true;
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return false;
-    // A write-protected archive can deny the probe. Treat it as occupied and let
-    // collision resolution verify the existing CSV before assigning another path.
-    if (error instanceof Deno.errors.PermissionDenied) return true;
     throw new CleanRefusal(`could not check ${destination} (${(error as Error).name})`);
   }
 }
