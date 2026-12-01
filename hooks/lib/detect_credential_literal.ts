@@ -454,7 +454,9 @@ export function findCredentialLiteral(text: string): string | null {
 }
 
 if (import.meta.main) {
-  const raw = Deno.env.get("CMD_FOR_PY") || Deno.args[0] || "";
+  const raw = Deno.args.includes("--stdin")
+    ? await new Response(Deno.stdin.readable).text()
+    : Deno.env.get("CMD_FOR_PY") || Deno.args[0] || "";
   const match = findCredentialLiteral(raw);
   if (match) {
     console.log(match);

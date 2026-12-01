@@ -96,6 +96,57 @@ const FAKE = {
   githubOther: "ghp_" + variedFakeBody(36, 1),
 };
 
+async function runDetector(args: string[], input?: string, legacyInput?: string) {
+  const detector = new URL("../hooks/lib/detect_credential_literal.ts", import.meta.url).pathname;
+  const child = new Deno.Command(Deno.execPath(), {
+    args: ["run", "--no-config", "--allow-env=CMD_FOR_PY", detector, ...args],
+    clearEnv: true,
+    env: legacyInput === undefined ? {} : { CMD_FOR_PY: legacyInput },
+    stdin: input === undefined ? "null" : "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  if (input !== undefined) {
+    const writer = child.stdin.getWriter();
+    await writer.write(new TextEncoder().encode(input));
+    await writer.close();
+  }
+  const { code, stdout, stderr } = await child.output();
+  return {
+    code,
+    stdout: new TextDecoder().decode(stdout),
+    stderr: new TextDecoder().decode(stderr),
+  };
+}
+
+Deno.test("detector CLI accepts more than 200 KB of clean text over stdin", async () => {
+  const result = await runDetector(["--stdin"], "x".repeat(205_000), FAKE.github);
+  assertEquals(result.code, 0);
+  assertEquals(result.stdout, "");
+  assertEquals(result.stderr, "");
+});
+
+Deno.test("detector CLI names a synthetic key at the end of large stdin", async () => {
+  const fixture = "sk-ant-" + variedFakeBody(24, 62);
+  const result = await runDetector(["--stdin"], `${"x".repeat(205_000)}\n${fixture}`);
+  assertEquals(result.code, 0);
+  assertEquals(result.stdout === "Anthropic API key\n", true);
+  assertEquals(result.stderr, "");
+});
+
+Deno.test("detector CLI retains environment and positional input without --stdin", async () => {
+  for (
+    const result of [
+      await runDetector(["ordinary text"], undefined, FAKE.github),
+      await runDetector([FAKE.github]),
+    ]
+  ) {
+    assertEquals(result.code, 0);
+    assertEquals(result.stdout === "GitHub token\n", true);
+    assertEquals(result.stderr, "");
+  }
+});
+
 Deno.test("an unmarked credential-shaped literal is reported", () => {
   const text = `const token = "${FAKE.github}";`;
   assertEquals(findCredentialLiteral(text), "GitHub token");

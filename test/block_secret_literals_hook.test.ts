@@ -66,6 +66,19 @@ const FAKE = {
   anthropic: "sk-ant-" + variedFakeBody(24, 25),
 };
 
+Deno.test("a clean command over 200 KB passes the secret-literal hook", async () => {
+  const result = await runHook(`echo ${"a".repeat(205_000)}`);
+  assertEquals(result.code, 0);
+  assertEquals(result.stderr, "");
+});
+
+Deno.test("a synthetic token at the end of a command over 200 KB is blocked and not echoed", async () => {
+  const result = await runHook(`echo ${"a".repeat(205_000)} ${FAKE.github}`);
+  assertEquals(result.code, 2);
+  assertEquals(result.stderr.includes("GitHub token"), true);
+  assertEquals(result.stderr.includes(FAKE.github), false);
+});
+
 // --- the actual 2026-07-29 incident: export of a literal API key ---
 
 Deno.test('export GEMINI_API_KEY="<literal>" is blocked (the actual 2026-07-29 incident)', async () => {
