@@ -817,11 +817,20 @@ function toChangedRenderable(block: ParsedBlock): RenderableBlock {
 
 function pairModifiedBlock(oldBlock: ParsedBlock, newBlock: ParsedBlock): RenderableBlock {
   if (oldBlock.kind === "table" && newBlock.kind === "table") {
+    const isRevisionUpgrade = /^revision history$/i.test(oldBlock.tableHeading) &&
+      /^revision history$/i.test(newBlock.tableHeading) &&
+      oldBlock.headers.join("|") === "Version|Date|Epic / Issue|Summary" &&
+      newBlock.headers.join("|") === "Version|Date|Epic / Issue|Why|Added / Modified Requirements";
     return {
       kind: "table",
       tableHeading: newBlock.tableHeading,
       headers: newBlock.headers,
-      rows: diffSequence(oldBlock.bodyRows, newBlock.bodyRows, (row) => JSON.stringify(row)),
+      rows: diffSequence(oldBlock.bodyRows, newBlock.bodyRows, (row) => {
+        if (isRevisionUpgrade && row.length === 5 && (row[4] === "" || row[4] === "—")) {
+          return JSON.stringify(row.slice(0, 4));
+        }
+        return JSON.stringify(row);
+      }),
       isGate2PlanTable: newBlock.isGate2PlanTable,
     };
   }

@@ -1758,3 +1758,56 @@ Deno.test("Revision highlights: removed-here table rows stay out of the pager's 
     html.includes('var rows = Array.prototype.slice.call(tbody.querySelectorAll("tr"));'),
   );
 });
+
+const revisionUpgradeCases = [
+  { name: "em dash", tail: "—", oldChanged: false, addRow: false, other: false },
+  { name: "empty cell", tail: "", oldChanged: false, addRow: false, other: false },
+  { name: "new revision", tail: "—", oldChanged: false, addRow: true, other: false },
+  { name: "edited historical text", tail: "—", oldChanged: true, addRow: false, other: false },
+  {
+    name: "added requirements",
+    tail: "Added: [Sec](#sec)",
+    oldChanged: true,
+    addRow: false,
+    other: false,
+  },
+  { name: "non-revision table", tail: "—", oldChanged: true, addRow: false, other: true },
+];
+
+for (const testCase of revisionUpgradeCases) {
+  Deno.test(`Revision table upgrade: ${testCase.name}`, () => {
+    const heading = testCase.other ? "Other Table" : "Revision History";
+    const oldHeaders = testCase.other
+      ? "| A | B | C | D |"
+      : "| Version | Date | Epic / Issue | Summary |";
+    const newHeaders = testCase.other
+      ? "| A | B | C | D | E |"
+      : "| Version | Date | Epic / Issue | Why | Added / Modified Requirements |";
+    const original = testCase.other
+      ? "| 1 | 2 | 3 | 4 |"
+      : "| 1.0.0 | 2026-11-13 | [issue](url) | Initial text. |";
+    const prefix = testCase.other
+      ? "1 | 2 | 3 | 4"
+      : `1.0.0 | 2026-11-13 | [issue](url) | ${
+        testCase.name === "edited historical text" ? "Edited text." : "Initial text."
+      }`;
+    const approved = `# Design\n\n## ${heading}\n\n${oldHeaders}\n|---|---|---|---|\n${original}\n`;
+    const added = testCase.addRow
+      ? "\n| 1.1.0 | 2026-12-01 | [issue](url) | Reason. | Added: [Sec](#sec) |"
+      : "";
+    const revised =
+      `# Design\n\n## ${heading}\n\n${newHeaders}\n|---|---|---|---|---|\n| ${prefix} | ${testCase.tail} |${added}\n`;
+    const html = renderDesignDoc(revised, "Design", { approvedMarkdown: approved });
+    const value = testCase.other ? "1" : "1.0.0";
+    const changed = `<tr class="rev-changed" data-rev-change="true">\n  <td>${value}</td>`;
+    const unchanged = `<tr>\n  <td>${value}</td>`;
+    assertStringIncludes(html, testCase.oldChanged ? changed : unchanged);
+    assertFalse(html.includes(testCase.oldChanged ? unchanged : changed));
+    if (testCase.addRow) {
+      assertStringIncludes(
+        html,
+        '<tr class="rev-changed" data-rev-change="true">\n  <td>1.1.0</td>',
+      );
+    }
+  });
+}
