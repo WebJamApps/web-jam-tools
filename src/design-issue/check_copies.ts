@@ -82,6 +82,32 @@ function preserveNewlinesAsSpaces(match: string): string {
   return match.replace(/[^\n]/g, " ");
 }
 
+function blankInlineCode(paragraph: string): string {
+  const runs = [...paragraph.matchAll(/`+/g)];
+  const nextByLength = new Map<number, number>();
+  const closingRuns = new Map<number, number>();
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const length = runs[i][0].length;
+    const next = nextByLength.get(length);
+    if (next !== undefined) closingRuns.set(i, next);
+    nextByLength.set(length, i);
+  }
+
+  let result = "";
+  let offset = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const closing = closingRuns.get(i);
+    if (closing === undefined) continue;
+    const start = runs[i].index;
+    const end = runs[closing].index + runs[closing][0].length;
+    result += paragraph.slice(offset, start) +
+      preserveNewlinesAsSpaces(paragraph.slice(start, end));
+    offset = end;
+    i = closing;
+  }
+  return result + paragraph.slice(offset);
+}
+
 const HTML_BLOCK_TAGS =
   "address|article|aside|blockquote|body|center|dd|details|dialog|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|html|iframe|li|main|nav|ol|p|pre|section|summary|table|tbody|td|tfoot|th|thead|tr|ul";
 const HTML_BLOCK_OPEN = new RegExp(`^ {0,3}<(${HTML_BLOCK_TAGS})(?=[\\s/>]|$)`, "i");
@@ -277,7 +303,7 @@ export function extractDesignBodyWords(content: string): BodyWord[] {
   bodyText = bodyText.replace(/<\/?[A-Za-z!][^>\n]*>/g, preserveNewlinesAsSpaces);
 
   // Strip inline backtick spans and double-quoted spans (straight and curly)
-  bodyText = bodyText.replace(/(`+)(?:[^`\n]|\n(?!\s*\n))*?\1/g, preserveNewlinesAsSpaces);
+  bodyText = bodyText.split(/(\n(?:[^\S\n]*\n)+)/).map(blankInlineCode).join("");
   bodyText = bodyText.replace(/"(?:\\.|[^"\\\n]|\n(?!\s*\n))*"/g, preserveNewlinesAsSpaces);
   bodyText = bodyText.replace(
     /\u201c(?:[^\u201d\n]|\n(?!\s*\n))*\u201d/g,
