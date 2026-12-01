@@ -7,9 +7,8 @@ metadata:
 
 # fix-pr — fix one pull request on the model set in this terminal
 
-Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. This file is the
-run procedure for Claude Code, agy (Antigravity) and Codex, and it names the design section behind
-each part rather than repeating it. If the two ever disagree, stop and tell Josh; never pick one.
+Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. If this skill and
+that design ever disagree, stop and tell Josh; never pick one.
 
 Read each design section it names on reaching that part. If the design cannot be read, stop and name
 its path.

@@ -2675,7 +2675,7 @@ Deno.test("fix-pr rule check fails when the dirty worktree guard is dropped (web
 Deno.test("skills/fix-pr/SKILL.md names its design and carries no revision or version (web-jam-tools#1998)", () => {
   assertStringIncludes(
     FIX_PR_TEXT.replace(/\s+/g, " "),
-    "Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`.",
+    "Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.",
   );
   assert(!FIX_PR_TEXT.includes("(revision"));
   assert(!/^\s*version:/m.test(FIX_PR_TEXT.split("---")[1]));
