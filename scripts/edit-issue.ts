@@ -377,19 +377,16 @@ async function resolveIssueNodeAndParent(
   };
 }
 
-/** Read back `.parent_issue_url` after a parent mutation and fail closed if unreadable. */
+/** Read back `.parent_issue_url` as JSON after a parent mutation and fail closed if unreadable. */
 async function readBackParent(
   call: CmdCall,
   endpoint: string,
   context: string,
 ): Promise<ParentIssueInfo | null> {
-  let rawParentUrl = "";
   try {
-    const read = await call(["gh", "api", endpoint, "--jq", ".parent_issue_url"]);
+    const read = await call(["gh", "api", endpoint, "--jq", ".parent_issue_url | tojson"]);
     if (read.code !== 0) throw new Error("read-back failed");
-    rawParentUrl = read.stdout.trim();
-    if (!rawParentUrl) throw new Error("empty parent_issue_url");
-    return rawParentUrl === "null" ? null : parseParentIssueUrl(rawParentUrl);
+    return parseParentIssueUrl(JSON.parse(read.stdout) as unknown);
   } catch {
     throw new Error(`${context} is unverified: could not read back the native Parent.`);
   }

@@ -916,6 +916,7 @@ function nativeFieldDeps(options: {
   initialIssueOverride?: { code: number; stdout: string } | "throw";
   readBackType?: string | null;
   readBackParentUrl?: string | null;
+  readBackParentOverride?: { code: number; stdout: string } | "throw";
 } = {}) {
   const calls: string[][] = [];
   const childNodeId = options.childNodeId ?? "I_child10";
@@ -973,9 +974,21 @@ function nativeFieldDeps(options: {
         stdout = options.readBackType === null
           ? "null"
           : JSON.stringify({ name: options.readBackType ?? "Task" });
-      } else if (cmd.at(-1) === ".parent_issue_url") {
-        stdout = options.readBackParentUrl === null ? "null" : (options.readBackParentUrl ??
-          "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20");
+      } else if (cmd.at(-1) === ".parent_issue_url | tojson") {
+        if (options.readBackParentOverride === "throw") {
+          return Promise.reject(new Error("gh unavailable"));
+        }
+        if (options.readBackParentOverride) {
+          return Promise.resolve({
+            code: options.readBackParentOverride.code,
+            stdout: options.readBackParentOverride.stdout,
+            stderr: options.readBackParentOverride.code === 0 ? "" : "read error",
+          });
+        }
+        const value = options.readBackParentUrl === undefined
+          ? "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20"
+          : options.readBackParentUrl;
+        stdout = `${JSON.stringify(value)}\n`;
       } else {
         throw new Error(`Unexpected command: ${cmd.join(" ")}`);
       }
@@ -1087,7 +1100,7 @@ Deno.test("edit-issue: --parent 20 links unparented issue without replaceParent 
   assertEquals(calls[2][4].includes("replaceParent"), false);
   assertEquals(
     calls[3],
-    ["gh", "api", "repos/WebJamApps/web-jam-tools/issues/10", "--jq", ".parent_issue_url"],
+    ["gh", "api", "repos/WebJamApps/web-jam-tools/issues/10", "--jq", ".parent_issue_url | tojson"],
   );
   assertStringIncludes(
     result.logs.join("\n"),
@@ -1256,6 +1269,28 @@ Deno.test("edit-issue: --parent 20 --replace-parent moves from issue 30, verifie
   assertStringIncludes(stdout, "read-back verified");
 });
 
+Deno.test("edit-issue: --parent 20 --replace-parent on an unparented issue links with replaceParent false and prints set", async () => {
+  const { calls, deps } = nativeFieldDeps({
+    existingParentUrl: null,
+    readBackParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20",
+  });
+  const result = await capturedRun(
+    [...TYPE_AND_PARENT_BASE, "--parent", "20", "--replace-parent"],
+    deps,
+  );
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(calls.length, 4);
+  assertStringIncludes(calls[2][4], "addSubIssue");
+  assertEquals(calls[2][4].includes("replaceParent"), false);
+  const stdout = result.logs.join("\n");
+  assertStringIncludes(
+    stdout,
+    "set WebJamApps/web-jam-tools#10 Parent to WebJamApps/web-jam-tools#20",
+  );
+  assertEquals(stdout.includes("replaced"), false);
+  assertStringIncludes(stdout, "read-back verified");
+});
+
 for (
   const args of [
     ["--replace-parent"],
@@ -1336,7 +1371,7 @@ Deno.test("edit-issue: --remove-parent resolves parent 30 node ID, calls removeS
   assertStringIncludes(calls[2][4], 'subIssueId: "I_child10"');
   assertEquals(
     calls[3],
-    ["gh", "api", "repos/WebJamApps/web-jam-tools/issues/10", "--jq", ".parent_issue_url"],
+    ["gh", "api", "repos/WebJamApps/web-jam-tools/issues/10", "--jq", ".parent_issue_url | tojson"],
   );
   assertStringIncludes(result.logs.join("\n"), "WebJamApps/JaMmusic#30");
   assertStringIncludes(result.logs.join("\n"), "read-back verified");
@@ -1356,18 +1391,20 @@ Deno.test("edit-issue: --remove-parent exits 1 naming the issue and remaining pa
 });
 
 Deno.test("edit-issue: --remove-parent fails closed when read-back fails or returns malformed url", async () => {
-  for (const readBack of ["", "not-a-url", "fail"]) {
+  for (
+    const readBack of [
+      { code: 0, stdout: "" },
+      { code: 0, stdout: "\n" },
+      { code: 0, stdout: "not json" },
+      { code: 0, stdout: `${JSON.stringify("not-a-url")}\n` },
+      { code: 1, stdout: "" },
+      "throw" as const,
+    ]
+  ) {
     const { deps } = nativeFieldDeps({
       existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
-      readBackParentUrl: readBack,
+      readBackParentOverride: readBack,
     });
-    const runner = deps.runCmd;
-    deps.runCmd = (cmd) => {
-      if (cmd.at(-1) === ".parent_issue_url" && readBack === "fail") {
-        return Promise.resolve({ code: 1, stdout: "", stderr: "read error" });
-      }
-      return runner(cmd);
-    };
     const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--remove-parent"], deps);
     assertEquals(result.code, 1);
     assertStringIncludes(result.errors.join("\n"), "unverified");
@@ -1393,7 +1430,7 @@ Deno.test("edit-issue: the registered task handles --parent, --replace-parent, a
         "      *) exit 2 ;;",
         "    esac",
         "    ;;",
-        '  *".parent_issue_url") printf "%s\\n" "$EDIT_ISSUE_READBACK_PARENT" ;;',
+        '  *".parent_issue_url | tojson") printf "%s\\n" "$EDIT_ISSUE_READBACK_PARENT" ;;',
         "  *) exit 2 ;;",
         "esac",
       ].join("\n") + "\n",
@@ -1405,7 +1442,7 @@ Deno.test("edit-issue: the registered task handles --parent, --replace-parent, a
         name: "replace-parent",
         args: ["--parent", "20", "--replace-parent"],
         existing: '"https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30"',
-        readback: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20",
+        readback: '"https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20"',
         expectStdout:
           "replaced WebJamApps/web-jam-tools#10 Parent from WebJamApps/web-jam-tools#30 to WebJamApps/web-jam-tools#20; read-back verified",
       },
