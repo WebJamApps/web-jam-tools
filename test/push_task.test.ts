@@ -63,7 +63,22 @@ import { resolveFixRun } from "../scripts/push.ts";
 
 // Existing policy tests have no user invocation and never inspect this workstation's sessions.
 const runPush: typeof pushWithContext = (args, cwd, options) =>
-  pushWithContext(args, cwd, { readSkillCall: () => Promise.resolve(null), ...options });
+  pushWithContext(args, cwd, {
+    readSkillCall: () => Promise.resolve(null),
+    signing: { env: () => undefined },
+    ...options,
+  });
+
+const CLEARED_SESSION_ENV: Record<string, string> = {
+  CODEX_THREAD_ID: "",
+  CLAUDE_CODE_SESSION_ID: "",
+  WJT_SURFACE: "codex",
+  WJT_UNATTENDED: "",
+  AGY_CONVERSATION_ID: "",
+  AGY_MODEL_NAME: "",
+  AGY_TRANSCRIPT_PATH: "",
+  AGY_HOOK_RECORD_PATH: "",
+};
 
 const SCRIPT_PATH = new URL("../scripts/push.ts", import.meta.url).pathname;
 const SHARED_CONFIG_PATH = new URL("../deno.json", import.meta.url).pathname;
@@ -441,10 +456,7 @@ async function runDenoTaskPush(
     ],
     cwd,
     env: {
-      CODEX_THREAD_ID: "",
-      CLAUDE_CODE_SESSION_ID: "",
-      WJT_SURFACE: "codex",
-      WJT_UNATTENDED: "",
+      ...CLEARED_SESSION_ENV,
       ...fixtureEnv,
     },
     stdin: "null",
@@ -673,6 +685,7 @@ for (const form of ["canonical", "repo-dir", "shared-config", "short-config", "d
       const child = new Deno.Command(Deno.execPath(), {
         args,
         cwd: env.repoDir,
+        env: CLEARED_SESSION_ENV,
         stdin: "piped",
         stdout: "piped",
         stderr: "piped",
@@ -1386,7 +1399,11 @@ async function runResolveTarget(
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const output = await new Deno.Command(Deno.execPath(), {
     args: ["task", "-q", "--config", SHARED_CONFIG_PATH, "fix-pr:resolve-target", ...args],
-    env: { WJT_UNATTENDED: "", ...fixtureEnv },
+    env: {
+      ...CLEARED_SESSION_ENV,
+      WJT_SURFACE: "",
+      ...fixtureEnv,
+    },
     stdin: "null",
     stdout: "piped",
     stderr: "piped",

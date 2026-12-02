@@ -119,10 +119,6 @@ rules and do not reconstruct them from memory or from this file.
     disposable `/tmp` runtime log that agy's next `PreToolUse` hook call recreates cleanly. Always
     run `deno task test` / `deno task coverage:check` with `AGY_HOOK_RECORD_PATH=off` in agy
     sessions to avoid appending synthetic hook-test entries to `/tmp/agy-hook-invocations.jsonl`.
-    When running `test/push_task.test.ts` or `test/create_draft_pr_script.test.ts` from inside an
-    agy shell where `agy-skill-run.sh` sets `AGY_CONVERSATION_ID`, unset `AGY_CONVERSATION_ID`,
-    `AGY_MODEL_NAME`, and `AGY_TRANSCRIPT_PATH` (`env -u ...`) so `AGY_HOOK_RECORD_PATH=off` is not
-    read as a model-record file path.
 
 ## Opening pull requests (all WebJamApps repos)
 

@@ -98,7 +98,10 @@ Deno.test("signing PR: roster probes remain read-only with conflicting Codex sur
     const result = await new Deno.Command("bash", {
       args: [SCRIPT_PATH, ...args],
       cwd: "/tmp",
-      env: { CODEX_THREAD_ID: "missing-session", FORCED_PR_AUTHOR: "agy — Gemini Hydrogen (High)" },
+      env: isolatedScriptEnv("/tmp", {
+        CODEX_THREAD_ID: "missing-session",
+        FORCED_PR_AUTHOR: "agy — Gemini Hydrogen (High)",
+      }),
       stdout: "piped",
       stderr: "piped",
     }).output();
@@ -163,7 +166,7 @@ Deno.test("--list-roster is read-only and needs no git repository", async () => 
     const result = await new Deno.Command("bash", {
       args: [SCRIPT_PATH, "--list-roster"],
       cwd: dir,
-      env: { PATH: `${dir}:${Deno.env.get("PATH")}` },
+      env: isolatedScriptEnv(dir, { PATH: `${dir}:${Deno.env.get("PATH")}` }),
       stdout: "piped",
       stderr: "piped",
     }).output();
@@ -273,6 +276,23 @@ async function toFileFlags(args: string[]): Promise<string[]> {
   return out;
 }
 
+function isolatedScriptEnv(
+  cwd: string,
+  env: Record<string, string> = {},
+): Record<string, string> {
+  return {
+    CODEX_THREAD_ID: "",
+    CLAUDE_CODE_SESSION_ID: "",
+    WJT_SURFACE: "",
+    AGY_CONVERSATION_ID: "",
+    AGY_MODEL_NAME: "",
+    AGY_TRANSCRIPT_PATH: "",
+    AGY_HOOK_RECORD_PATH: `${cwd}/missing-hook-record.jsonl`,
+    FORCED_PR_AUTHOR: "",
+    ...env,
+  };
+}
+
 async function runScript(
   cwd: string,
   rawArgs: string[],
@@ -286,17 +306,7 @@ async function runScript(
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, ...args, "--dry-run"],
     cwd,
-    env: {
-      CODEX_THREAD_ID: "",
-      CLAUDE_CODE_SESSION_ID: "",
-      WJT_SURFACE: "",
-      AGY_CONVERSATION_ID: "",
-      AGY_MODEL_NAME: "",
-      AGY_TRANSCRIPT_PATH: "",
-      AGY_HOOK_RECORD_PATH: `${cwd}/missing-hook-record.jsonl`,
-      FORCED_PR_AUTHOR: "",
-      ...env,
-    },
+    env: isolatedScriptEnv(cwd, env),
     clearEnv: false,
     stdout: "piped",
     stderr: "piped",
@@ -319,17 +329,7 @@ async function runScriptWithoutDryRun(
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, ...args],
     cwd,
-    env: {
-      CODEX_THREAD_ID: "",
-      CLAUDE_CODE_SESSION_ID: "",
-      WJT_SURFACE: "",
-      AGY_CONVERSATION_ID: "",
-      AGY_MODEL_NAME: "",
-      AGY_TRANSCRIPT_PATH: "",
-      AGY_HOOK_RECORD_PATH: `${cwd}/missing-hook-record.jsonl`,
-      FORCED_PR_AUTHOR: "",
-      ...env,
-    },
+    env: isolatedScriptEnv(cwd, env),
     clearEnv: false,
     stdout: "piped",
     stderr: "piped",
@@ -1856,6 +1856,7 @@ ${realGitPath} "$@"
 Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.2 Sol exits 0", async () => {
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6.2 Sol"],
+    env: isolatedScriptEnv("/tmp"),
     stdout: "piped",
     stderr: "piped",
   });
@@ -1867,6 +1868,7 @@ Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.2 Sol exits 0", as
 Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6 still exits non-zero", async () => {
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6"],
+    env: isolatedScriptEnv("/tmp"),
     stdout: "piped",
     stderr: "piped",
   });
@@ -1878,6 +1880,7 @@ Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6 still exits non-ze
 Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.2 Astra exits 0", async () => {
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6.2 Astra"],
+    env: isolatedScriptEnv("/tmp"),
     stdout: "piped",
     stderr: "piped",
   });
@@ -1890,6 +1893,7 @@ for (const author of ["Codex — GPT-6.1 Sol", "Codex — GPT-6 Astra"]) {
   Deno.test(`create-draft-pr.sh --check-author: retired ${author} exits non-zero (web-jam-tools#1868)`, async () => {
     const { code, stderr } = await new Deno.Command("bash", {
       args: [SCRIPT_PATH, "--check-author", author],
+      env: isolatedScriptEnv("/tmp"),
       stdout: "piped",
       stderr: "piped",
     }).output();
@@ -1955,6 +1959,7 @@ for (
   Deno.test(`create-draft-pr.sh --check-author: ${author} exits ${code}`, async () => {
     const out = await new Deno.Command("bash", {
       args: [SCRIPT_PATH, "--check-author", author],
+      env: isolatedScriptEnv("/tmp"),
       stdout: "piped",
       stderr: "piped",
     }).output();
@@ -2689,11 +2694,9 @@ Deno.test("pair rule: accepts --part-of, --local-step, and --no-close for every 
       const result = await new Deno.Command("bash", {
         args: [scriptCopy, ...baseArgs(), "--issue", "1320", "--part-of"],
         cwd: dir,
-        env: {
+        env: isolatedScriptEnv(dir, {
           PATH: `${mockGhDir}:${Deno.env.get("PATH")}`,
-          CODEX_THREAD_ID: "",
-          FORCED_PR_AUTHOR: "",
-        },
+        }),
         stdout: "piped",
         stderr: "piped",
       }).output();
