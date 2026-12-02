@@ -6,9 +6,9 @@ import { runShim } from "../hooks/lib/agy_hook_shim.ts";
 
 const CODEX_ID = "01a10611-a947-7b00-87b3-414e9e2085eb";
 const CLAUDE_ID = "xyz";
-const ARGON_RECORD = {
+const CARBON_RECORD = {
   conversationId: "agy-conversation",
-  modelName: "gemini-4-argon-high",
+  modelName: "gemini-4-carbon-high",
   transcriptPath: "/tmp/agy-conversation.jsonl",
 };
 
@@ -47,7 +47,7 @@ async function withFixture(test: (fixture: Fixture) => Promise<void>): Promise<v
       await Deno.mkdir(directory, { recursive: true });
       await Deno.writeTextFile(join(directory, `${CLAUDE_ID}.jsonl`), text);
     },
-    agy: async (record: unknown = ARGON_RECORD, setEnv = true) => {
+    agy: async (record: unknown = CARBON_RECORD, setEnv = true) => {
       await Deno.writeTextFile(env.AGY_HOOK_RECORD_PATH, JSON.stringify(record) + "\n");
       if (setEnv) {
         const r = (record && typeof record === "object" && !Array.isArray(record))
@@ -56,7 +56,7 @@ async function withFixture(test: (fixture: Fixture) => Promise<void>): Promise<v
         env.AGY_CONVERSATION_ID = typeof r.conversationId === "string"
           ? r.conversationId
           : "agy-conversation";
-        env.AGY_MODEL_NAME = typeof r.modelName === "string" ? r.modelName : "gemini-4-argon-high";
+        env.AGY_MODEL_NAME = typeof r.modelName === "string" ? r.modelName : "gemini-4-carbon-high";
         if (typeof r.transcriptPath === "string") {
           env.AGY_TRANSCRIPT_PATH = r.transcriptPath;
         } else {
@@ -130,7 +130,7 @@ Deno.test("running-model reads the newest Codex turn instead of the first model"
 Deno.test("running-model refuses a missing Codex record, even with a stale agy record", () =>
   withFixture(async (fixture) => {
     fixture.env.CODEX_THREAD_ID = CODEX_ID;
-    await fixture.agy(ARGON_RECORD, false);
+    await fixture.agy(CARBON_RECORD, false);
     await refuses(fixture, "No session file");
   }));
 
@@ -168,7 +168,7 @@ for (
 Deno.test("running-model refuses a missing Claude record, even with an agy record", () =>
   withFixture(async (fixture) => {
     fixture.env.CLAUDE_CODE_SESSION_ID = CLAUDE_ID;
-    await fixture.agy(ARGON_RECORD, false);
+    await fixture.agy(CARBON_RECORD, false);
     await refuses(fixture, "found 0");
   }));
 
@@ -274,9 +274,9 @@ for (
     ["gemini-4-hydrogen-high", "Gemini Hydrogen"],
     ["Gemini 4 Hydrogen (High)", "Gemini Hydrogen"],
     ["Gemini Hydrogen", "Gemini Hydrogen"],
-    ["gemini-4-argon-high", "Gemini Argon"],
-    ["Gemini 4 Argon (High)", "Gemini Argon"],
-    ["Gemini Argon", "Gemini Argon"],
+    ["gemini-4-carbon-high", "Gemini Carbon"],
+    ["Gemini 4 Carbon (High)", "Gemini Carbon"],
+    ["Gemini Carbon", "Gemini Carbon"],
     ["gemini-4-neon-high", "Gemini Neon"],
     ["Gemini 4 Neon (High)", "Gemini Neon"],
     ["Gemini Neon", "Gemini Neon"],
@@ -290,7 +290,7 @@ for (
 ) {
   Deno.test(`running-model reads agy's ${modelName} hook record with neither id set`, () =>
     withFixture(async (fixture) => {
-      await fixture.agy({ ...ARGON_RECORD, modelName });
+      await fixture.agy({ ...CARBON_RECORD, modelName });
       await succeeds(fixture, expected);
     }));
 }
@@ -305,24 +305,28 @@ for (
     [42, "not an object"],
     ["text", "not an object"],
     [{ conversationId: "agy-conversation" }, "no recorded model"],
-    [{ ...ARGON_RECORD, modelName: "gemini-9-pro" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "gemini-4-argon-low" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "gemini-4-argon-medium" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "Gemini 4 Argon (Low)" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "Gemini 4 Argon (Medium)" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "gemini-4-neon-low" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "gemini-4-neon-medium" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "gemini-4-neon-xhigh" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "Gemini 4 Neon (Low)" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "claude-sonnet-5-5-low" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "claude-sonnet-5-5-medium" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "Claude Sonnet 5.5 (Low)" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "Claude Sonnet 5.5 (Medium)" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "claude-opus-5-5-low" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "claude-opus-5-5-medium" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "Claude Opus 5.5 (Low)" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "Claude Opus 5.5 (Medium)" }, "no author roster entry"],
-    [{ ...ARGON_RECORD, modelName: "Totally Fake Model" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "gemini-9-pro" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "gemini-4-carbon-low" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "gemini-4-carbon-medium" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Gemini 4 Carbon (Low)" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Gemini 4 Carbon (Medium)" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "gemini-4-neon-low" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "gemini-4-neon-medium" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "gemini-4-neon-xhigh" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Gemini 4 Neon (Low)" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "claude-sonnet-5-5-low" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "claude-sonnet-5-5-medium" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Claude Sonnet 5.5 (Low)" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Claude Sonnet 5.5 (Medium)" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "claude-opus-5-5-low" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "claude-opus-5-5-medium" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Claude Opus 5.5 (Low)" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Claude Opus 5.5 (Medium)" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Totally Fake Model" }, "no author roster entry"],
+    // Gemini 4 Argon left the team (web-jam-tools#1952): any Argon record refuses.
+    [{ ...CARBON_RECORD, modelName: "gemini-4-argon-high" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Gemini 4 Argon (High)" }, "no author roster entry"],
+    [{ ...CARBON_RECORD, modelName: "Gemini Argon" }, "no author roster entry"],
   ] as const
 ) {
   Deno.test(`running-model refuses an agy record: ${reason} ${JSON.stringify(record)}`, () =>
@@ -349,7 +353,7 @@ Deno.test("running-model refuses two claiming tools before reading the roster or
   withFixture(async (fixture) => {
     fixture.env.CODEX_THREAD_ID = CODEX_ID;
     fixture.env.CLAUDE_CODE_SESSION_ID = CLAUDE_ID;
-    await fixture.agy(ARGON_RECORD, false);
+    await fixture.agy(CARBON_RECORD, false);
     fixture.options.readRoster = () => Promise.reject(new Error("must not read"));
     await refuses(fixture, "Two tools claim the session");
   }));
@@ -357,7 +361,7 @@ Deno.test("running-model refuses two claiming tools before reading the roster or
 for (const surface of ["codex", "claude"] as const) {
   Deno.test(`running-model prefers the ${surface} id over agy's shared record`, () =>
     withFixture(async (fixture) => {
-      await fixture.agy(ARGON_RECORD, false);
+      await fixture.agy(CARBON_RECORD, false);
       if (surface === "codex") {
         fixture.env.CODEX_THREAD_ID = CODEX_ID;
         await fixture.codex("gpt-6.2-sol");
@@ -384,7 +388,7 @@ for (const surface of ["codex", "claude", "agy"] as const) {
         entries = ["Claude Opus", "Claude Opus 5.5"];
       } else {
         await fixture.agy();
-        entries = ["Gemini Argon", "Gemini Argon"];
+        entries = ["Gemini Carbon", "Gemini Carbon"];
       }
       fixture.options.readRoster = () => Promise.resolve(entries);
       await refuses(fixture, "Two author roster entries");
@@ -400,7 +404,12 @@ Deno.test("running-model refuses an unreadable roster", () =>
 for (const surface of ["codex", "claude", "agy", "none"] as const) {
   Deno.test(`running-model task uses scoped permissions and exits correctly for ${surface}`, () =>
     withFixture(async (fixture) => {
-      const models = { codex: "GPT-6.2 Sol", claude: "Claude Opus", agy: "Gemini Argon", none: "" };
+      const models = {
+        codex: "GPT-6.2 Sol",
+        claude: "Claude Opus",
+        agy: "Gemini Carbon",
+        none: "",
+      };
       if (surface === "codex") {
         fixture.env.CODEX_THREAD_ID = CODEX_ID;
         await fixture.codex("gpt-6.2-sol");
@@ -432,11 +441,11 @@ for (const surface of ["codex", "claude", "agy", "none"] as const) {
     }));
 }
 
-Deno.test("running-model resolves alpha Gemini Argon when newer beta Sonnet row is present", () =>
+Deno.test("running-model resolves alpha Gemini Carbon when newer beta Sonnet row is present", () =>
   withFixture(async (fixture) => {
     const alphaRecord = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     const betaRecord = {
@@ -449,12 +458,12 @@ Deno.test("running-model resolves alpha Gemini Argon when newer beta Sonnet row 
       `${JSON.stringify(alphaRecord)}\n${JSON.stringify(betaRecord)}\n`,
     );
     fixture.env.AGY_CONVERSATION_ID = "alpha";
-    fixture.env.AGY_MODEL_NAME = "gemini-4-argon-high";
+    fixture.env.AGY_MODEL_NAME = "gemini-4-carbon-high";
     fixture.env.AGY_TRANSCRIPT_PATH = "/tmp/alpha.jsonl";
-    await succeeds(fixture, "Gemini Argon");
+    await succeeds(fixture, "Gemini Carbon");
   }));
 
-Deno.test("running-model resolves beta Claude Sonnet 5.5 when newer alpha Argon row is present", () =>
+Deno.test("running-model resolves beta Claude Sonnet 5.5 when newer alpha Carbon row is present", () =>
   withFixture(async (fixture) => {
     const betaRecord = {
       conversationId: "beta",
@@ -463,7 +472,7 @@ Deno.test("running-model resolves beta Claude Sonnet 5.5 when newer alpha Argon 
     };
     const alphaRecord = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     await Deno.writeTextFile(
@@ -512,13 +521,13 @@ Deno.test("running-model refuses contradictory context (transcript mismatch)", (
   withFixture(async (fixture) => {
     const record = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     await fixture.agy(record, false);
     fixture.options.invocationContext = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/beta.jsonl",
     };
     await refuses(fixture, "Contradictory context");
@@ -528,13 +537,13 @@ Deno.test("running-model refuses missing identity (empty conversationId)", () =>
   withFixture(async (fixture) => {
     const record = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     await fixture.agy(record, false);
     fixture.options.invocationContext = {
       conversationId: "",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     await refuses(fixture, "Missing calling conversation identity");
@@ -544,7 +553,7 @@ Deno.test("running-model refuses missing model (empty modelName)", () =>
   withFixture(async (fixture) => {
     const record = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     await fixture.agy(record, false);
@@ -574,7 +583,7 @@ Deno.test("running-model refuses unknown model (Totally Fake Model)", () =>
 
 Deno.test("running-model refuses missing trusted context (invocationContext is null)", () =>
   withFixture(async (fixture) => {
-    await fixture.agy(ARGON_RECORD, false);
+    await fixture.agy(CARBON_RECORD, false);
     fixture.options.invocationContext = null;
     await refuses(fixture, "Missing trusted invocation context");
   }));
@@ -586,7 +595,7 @@ Deno.test("running-model refuses competing surface identities: CODEX_THREAD_ID a
     await fixture.agy(
       {
         conversationId: "alpha",
-        modelName: "gemini-4-argon-high",
+        modelName: "gemini-4-carbon-high",
         transcriptPath: "/tmp/alpha.jsonl",
       },
       false,
@@ -601,7 +610,7 @@ Deno.test("running-model refuses competing surface identities: CLAUDE_CODE_SESSI
     await fixture.agy(
       {
         conversationId: "alpha",
-        modelName: "gemini-4-argon-high",
+        modelName: "gemini-4-carbon-high",
         transcriptPath: "/tmp/alpha.jsonl",
       },
       false,
@@ -609,15 +618,15 @@ Deno.test("running-model refuses competing surface identities: CLAUDE_CODE_SESSI
     await refuses(fixture, "Two tools claim the session: Claude Code and agy");
   }));
 
-Deno.test("running-model refuses ambiguous roster match for Gemini Argon", () =>
+Deno.test("running-model refuses ambiguous roster match for Gemini Carbon", () =>
   withFixture(async (fixture) => {
     await fixture.agy({
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     });
-    fixture.options.readRoster = () => Promise.resolve(["Gemini Argon", "Gemini Argon"]);
-    await refuses(fixture, "Two author roster entries stand for gemini-4-argon-high");
+    fixture.options.readRoster = () => Promise.resolve(["Gemini Carbon", "Gemini Carbon"]);
+    await refuses(fixture, "Two author roster entries stand for gemini-4-carbon-high");
   }));
 
 Deno.test("running-model refuses unreadable record file", () =>
@@ -631,12 +640,12 @@ Deno.test("running-model selects newest turn for the same conversation as ordina
   withFixture(async (fixture) => {
     const turn1 = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     const turn2 = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     await Deno.writeTextFile(
@@ -644,16 +653,16 @@ Deno.test("running-model selects newest turn for the same conversation as ordina
       `${JSON.stringify(turn1)}\n${JSON.stringify(turn2)}\n`,
     );
     fixture.env.AGY_CONVERSATION_ID = "alpha";
-    fixture.env.AGY_MODEL_NAME = "gemini-4-argon-high";
+    fixture.env.AGY_MODEL_NAME = "gemini-4-carbon-high";
     fixture.env.AGY_TRANSCRIPT_PATH = "/tmp/alpha.jsonl";
-    await succeeds(fixture, "Gemini Argon");
+    await succeeds(fixture, "Gemini Carbon");
   }));
 
 Deno.test("running-model refuses an unmatched conversation identity without selecting newest global row", () =>
   withFixture(async (fixture) => {
     const alphaRecord = {
       conversationId: "alpha",
-      modelName: "gemini-4-argon-high",
+      modelName: "gemini-4-carbon-high",
       transcriptPath: "/tmp/alpha.jsonl",
     };
     await Deno.writeTextFile(
@@ -661,7 +670,7 @@ Deno.test("running-model refuses an unmatched conversation identity without sele
       `${JSON.stringify(alphaRecord)}\n`,
     );
     fixture.env.AGY_CONVERSATION_ID = "gamma";
-    fixture.env.AGY_MODEL_NAME = "gemini-4-argon-high";
+    fixture.env.AGY_MODEL_NAME = "gemini-4-carbon-high";
     fixture.env.AGY_TRANSCRIPT_PATH = "/tmp/gamma.jsonl";
     await refuses(fixture, "No agy hook record matches conversation gamma");
   }));
@@ -681,7 +690,7 @@ for (const source of ["environment", "invocationContext"] as const) {
         if (source === "environment") {
           if (modelName === undefined) delete fixture.env.AGY_MODEL_NAME;
           else fixture.env.AGY_MODEL_NAME = modelName;
-        } else fixture.options.invocationContext = { ...ARGON_RECORD, modelName };
+        } else fixture.options.invocationContext = { ...CARBON_RECORD, modelName };
         await refuses(fixture, reason);
       }));
   }
@@ -692,7 +701,7 @@ for (const source of ["environment", "invocationContext"] as const) {
         if (source === "environment") {
           if (transcriptPath === undefined) delete fixture.env.AGY_TRANSCRIPT_PATH;
           else fixture.env.AGY_TRANSCRIPT_PATH = transcriptPath;
-        } else fixture.options.invocationContext = { ...ARGON_RECORD, transcriptPath };
+        } else fixture.options.invocationContext = { ...CARBON_RECORD, transcriptPath };
         await refuses(fixture, "missing transcriptPath");
       }));
   }
@@ -701,15 +710,15 @@ for (const source of ["environment", "invocationContext"] as const) {
 for (const transcriptPath of [undefined, "", "   ", 42]) {
   Deno.test(`running-model refuses a row without usable transcript evidence: ${transcriptPath}`, () =>
     withFixture(async (fixture) => {
-      await fixture.agy({ ...ARGON_RECORD, transcriptPath }, false);
-      fixture.options.invocationContext = ARGON_RECORD;
+      await fixture.agy({ ...CARBON_RECORD, transcriptPath }, false);
+      fixture.options.invocationContext = CARBON_RECORD;
       await refuses(fixture, "no recorded transcriptPath");
     }));
 }
 
 Deno.test("running-model isolates colliding conversation IDs by transcript and retains each history", () =>
   withFixture(async (fixture) => {
-    const alpha = { ...ARGON_RECORD, modelName: "gemini-4-argon-high" };
+    const alpha = { ...CARBON_RECORD, modelName: "gemini-4-carbon-high" };
     const beta = {
       ...alpha,
       modelName: "claude-sonnet-5-5-high",
@@ -717,10 +726,10 @@ Deno.test("running-model isolates colliding conversation IDs by transcript and r
     };
     await Deno.writeTextFile(
       fixture.env.AGY_HOOK_RECORD_PATH,
-      [ARGON_RECORD, beta, alpha, beta].map((row) => JSON.stringify(row)).join("\n"),
+      [CARBON_RECORD, beta, alpha, beta].map((row) => JSON.stringify(row)).join("\n"),
     );
     for (
-      const [context, expected] of [[alpha, "Gemini Argon"], [beta, "Claude Sonnet 5.5"]] as const
+      const [context, expected] of [[alpha, "Gemini Carbon"], [beta, "Claude Sonnet 5.5"]] as const
     ) {
       fixture.options.invocationContext = context;
       await succeeds(fixture, expected);
@@ -734,7 +743,7 @@ Deno.test("running-model refuses a newer conflicting model instead of using a ma
     await fixture.agy();
     await Deno.writeTextFile(
       fixture.env.AGY_HOOK_RECORD_PATH,
-      JSON.stringify({ ...ARGON_RECORD, modelName: "claude-sonnet-5-5-high" }) + "\n",
+      JSON.stringify({ ...CARBON_RECORD, modelName: "claude-sonnet-5-5-high" }) + "\n",
       { append: true },
     );
     await refuses(fixture, "Contradictory context: modelName");
@@ -750,15 +759,15 @@ Deno.test("running-model accepts identity rows interleaved with actual redacted 
           event,
           "never-matches",
           "/fixture/hooks/block-agy-gmail-send-delete.sh",
-          JSON.stringify({ ...ARGON_RECORD, toolCall }),
+          JSON.stringify({ ...CARBON_RECORD, toolCall }),
           recordPath,
         );
-        await succeeds(fixture, "Gemini Argon");
+        await succeeds(fixture, "Gemini Carbon");
       }
     }
     // A subsequent complete row must still be usable with the probes in its history.
-    await Deno.writeTextFile(recordPath, JSON.stringify(ARGON_RECORD) + "\n", { append: true });
-    await succeeds(fixture, "Gemini Argon");
+    await Deno.writeTextFile(recordPath, JSON.stringify(CARBON_RECORD) + "\n", { append: true });
+    await succeeds(fixture, "Gemini Carbon");
     await Deno.writeTextFile(recordPath, "{broken", { append: true });
     await refuses(fixture, "JSON");
   }));
@@ -774,7 +783,7 @@ Deno.test("running-model does not discard damaged identity evidence disguised as
         matcher: ".*",
         targetHookPath: "/fixture/hooks/block-agy-gmail-send-delete.sh",
         toolCall: { name: "read_email" },
-        conversationId: ARGON_RECORD.conversationId,
+        conversationId: CARBON_RECORD.conversationId,
       }) + "\n",
       { append: true },
     );
@@ -794,13 +803,13 @@ for (const surfaceId of ["CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"]) {
 Deno.test("agy runner carries complete identity through the scoped running-model task", () =>
   withFixture(async (fixture) => {
     const script = new URL("../scripts/agy-skill-run.sh", import.meta.url).pathname;
-    const collision = { ...ARGON_RECORD, transcriptPath: "/tmp/other-conversation.jsonl" };
-    const caller = { ...ARGON_RECORD, modelName: "gemini-4-argon-high" };
+    const collision = { ...CARBON_RECORD, transcriptPath: "/tmp/other-conversation.jsonl" };
+    const caller = { ...CARBON_RECORD, modelName: "gemini-4-carbon-high" };
     await Deno.writeTextFile(
       fixture.env.AGY_HOOK_RECORD_PATH,
       [caller, collision].map((row) => JSON.stringify(row)).join("\n"),
     );
-    for (const model of [caller.modelName, ARGON_RECORD.modelName]) {
+    for (const model of [caller.modelName, CARBON_RECORD.modelName]) {
       const result = await new Deno.Command("bash", {
         args: [
           script,
@@ -820,7 +829,7 @@ Deno.test("agy runner carries complete identity through the scoped running-model
       }).output();
       if (model === caller.modelName) {
         assertEquals(result.code, 0);
-        assertEquals(new TextDecoder().decode(result.stdout), "Gemini Argon\n");
+        assertEquals(new TextDecoder().decode(result.stdout), "Gemini Carbon\n");
       } else {
         assertEquals(result.code, 1);
         assertEquals(new TextDecoder().decode(result.stdout), "");
@@ -835,26 +844,26 @@ Deno.test("agy runner carries complete identity through the scoped running-model
 for (const modelName of ["gemini-3.8-flash-high", "gemini-3.8-flash-tiered"]) {
   Deno.test(`running-model refuses retired ${modelName} even with a stale Flash roster`, () =>
     withFixture(async (fixture) => {
-      await fixture.agy({ ...ARGON_RECORD, modelName });
+      await fixture.agy({ ...CARBON_RECORD, modelName });
       fixture.options.readRoster = () => Promise.resolve(["Gemini Flash", "Gemini Hydrogen"]);
       await refuses(fixture, "no author roster entry");
     }));
 }
 
-Deno.test("running-model keeps Hydrogen and Argon authors isolated across interleaved conversations", () =>
+Deno.test("running-model keeps Hydrogen and Carbon authors isolated across interleaved conversations", () =>
   withFixture(async (fixture) => {
     const hydrogen = {
       conversationId: "hydrogen",
       modelName: "gemini-4-hydrogen-high",
       transcriptPath: "/tmp/hydrogen.jsonl",
     };
-    const argon = { ...ARGON_RECORD };
+    const carbon = { ...CARBON_RECORD };
     await Deno.writeTextFile(
       fixture.env.AGY_HOOK_RECORD_PATH,
-      [hydrogen, argon, hydrogen, argon].map((row) => JSON.stringify(row)).join("\n") + "\n",
+      [hydrogen, carbon, hydrogen, carbon].map((row) => JSON.stringify(row)).join("\n") + "\n",
     );
     for (
-      const [row, expected] of [[hydrogen, "Gemini Hydrogen"], [argon, "Gemini Argon"]] as const
+      const [row, expected] of [[hydrogen, "Gemini Hydrogen"], [carbon, "Gemini Carbon"]] as const
     ) {
       fixture.env.AGY_CONVERSATION_ID = row.conversationId;
       fixture.env.AGY_MODEL_NAME = row.modelName;
@@ -869,7 +878,7 @@ const NON_CONVERSATION_AND_OTHER_CASES: readonly [string, string][] = [
     "null conversationId probe row",
     '{"conversationId":null,"toolCall":{"name":"run_command","args":{"CommandLine":"bash /tmp/private-folder-guard-x/shell-syntax-2.sh","Cwd":"/tmp"}}}',
   ],
-  ["empty conversationId row", '{"conversationId":"","modelName":"gemini-4-argon-high"}'],
+  ["empty conversationId row", '{"conversationId":"","modelName":"gemini-4-carbon-high"}'],
   ["whitespace conversationId row", '{"conversationId":"   "}'],
   [
     "Gmail probe row",
@@ -882,20 +891,20 @@ const NON_CONVERSATION_AND_OTHER_CASES: readonly [string, string][] = [
   ],
 ];
 
-async function writeArgonRows(fixture: Fixture, rows: string[]): Promise<void> {
+async function writeCarbonRows(fixture: Fixture, rows: string[]): Promise<void> {
   await Deno.writeTextFile(fixture.env.AGY_HOOK_RECORD_PATH, rows.join("\n") + "\n");
-  fixture.env.AGY_CONVERSATION_ID = ARGON_RECORD.conversationId;
-  fixture.env.AGY_MODEL_NAME = ARGON_RECORD.modelName;
-  fixture.env.AGY_TRANSCRIPT_PATH = ARGON_RECORD.transcriptPath;
+  fixture.env.AGY_CONVERSATION_ID = CARBON_RECORD.conversationId;
+  fixture.env.AGY_MODEL_NAME = CARBON_RECORD.modelName;
+  fixture.env.AGY_TRANSCRIPT_PATH = CARBON_RECORD.transcriptPath;
 }
 
 for (const [label, line] of NON_CONVERSATION_AND_OTHER_CASES) {
   for (const position of ["before", "after"] as const) {
-    Deno.test(`running-model signs Gemini Argon when ${label} is ${position} running row`, () =>
+    Deno.test(`running-model signs Gemini Carbon when ${label} is ${position} running row`, () =>
       withFixture(async (fixture) => {
-        const own = JSON.stringify(ARGON_RECORD);
-        await writeArgonRows(fixture, position === "before" ? [line, own] : [own, line]);
-        await succeeds(fixture, "Gemini Argon");
+        const own = JSON.stringify(CARBON_RECORD);
+        await writeCarbonRows(fixture, position === "before" ? [line, own] : [own, line]);
+        await succeeds(fixture, "Gemini Carbon");
       }));
   }
 }
@@ -912,8 +921,8 @@ for (
   for (const position of ["before", "after"] as const) {
     Deno.test(`running-model refuses ${label} ${position} running row`, () =>
       withFixture(async (fixture) => {
-        const own = JSON.stringify(ARGON_RECORD);
-        await writeArgonRows(fixture, position === "before" ? [line, own] : [own, line]);
+        const own = JSON.stringify(CARBON_RECORD);
+        await writeCarbonRows(fixture, position === "before" ? [line, own] : [own, line]);
         await refuses(fixture, reason);
       }));
   }
@@ -924,13 +933,13 @@ Deno.test("running-model refuses record holding only rows that name no conversat
     const noConversationLines = NON_CONVERSATION_AND_OTHER_CASES.slice(0, 5).map(([, line]) =>
       line
     );
-    await writeArgonRows(fixture, noConversationLines);
+    await writeCarbonRows(fixture, noConversationLines);
     await refuses(fixture, "Cannot tell the running model");
   }));
 
 Deno.test("running-model refuses record whose only row is running conversation without a model", () =>
   withFixture(async (fixture) => {
-    await writeArgonRows(fixture, ['{"conversationId":"agy-conversation"}']);
+    await writeCarbonRows(fixture, ['{"conversationId":"agy-conversation"}']);
     await refuses(fixture, "no recorded model");
   }));
 

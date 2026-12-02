@@ -74,11 +74,6 @@ labels:
     description: "Ranks at the same level as Terra for easier coding tasks"
     repos: all
     modelTier: true
-  - name: Argon
-    hex: "2B0607"
-    description: "Logic- and safety-heavy coding via agy: Gemini 4 Argon (gemini-4-argon-high), high effort"
-    repos: all
-    modelTier: true
   - name: Opus
     hex: "B392F0"
     description: "Top-tier architectural design"
@@ -114,6 +109,11 @@ labels:
   - name: Neon
     hex: "3BFD98"
     description: "Gemini 4 Neon at high effort: architect for design-issue runs and recording"
+    repos: all
+    modelTier: true
+  - name: Carbon
+    hex: "36454F"
+    description: "On-demand agy specialist Josh chooses: Gemini 4 Carbon (gemini-4-carbon-high), high effort"
     repos: all
     modelTier: true
 

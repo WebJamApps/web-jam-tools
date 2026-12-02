@@ -174,8 +174,8 @@ usage() {
 # already says "Claude", so the model half doesn't repeat it).
 ROSTER=(
   "Gemini Hydrogen"
-  "Gemini Argon"
   "Gemini Neon"
+  "Gemini Carbon"
   "Claude Sonnet 5.5"
   "Claude Haiku 5.5"
   # Unversioned on purpose (Josh, 2026-07-26): the roster exists to stop a
@@ -200,7 +200,7 @@ PR_MODEL_LABEL=""
 
 author_roster_check() {
   local author="$1" entry needle
-  # Unversioned/substring roster entries ("Gemini Hydrogen", "Gemini Argon", "Claude Sonnet 5.5")
+  # Unversioned/substring roster entries ("Gemini Hydrogen", "Gemini Carbon", "Claude Sonnet 5.5")
   # would otherwise substring-match low or medium display names, so an author naming a low, medium
   # or xhigh effort level is refused before the match runs (web-jam-tools#1202, web-jam-tools#1465).
   if printf '%s' "$author" | grep -qiE '\((low|medium|xhigh)\)'; then
@@ -221,8 +221,8 @@ author_roster_check() {
         "Gemini Hydrogen") PR_MODEL_LABEL="Hydrogen" ;;
         "GPT-6.1 Terra") PR_MODEL_LABEL="Terra" ;;
         "Claude Fable 5.2") PR_MODEL_LABEL="Fable" ;;
-        "Gemini Argon") PR_MODEL_LABEL="Argon" ;;
         "Gemini Neon") PR_MODEL_LABEL="Neon" ;;
+        "Gemini Carbon") PR_MODEL_LABEL="Carbon" ;;
         "GPT-6.2 Sol") PR_MODEL_LABEL="Sol" ;;
         "GPT-6.2 Astra") PR_MODEL_LABEL="Astra" ;;
         "Claude Sonnet 5.5") PR_MODEL_LABEL="Sonnet" ;;

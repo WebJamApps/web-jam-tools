@@ -931,12 +931,25 @@ Deno.test("gh issue create with Terra, Sonnet, Haiku, or shared lane requires no
   );
   assertEquals(resEverydayPair.code, 0, resEverydayPair.stderr);
 
-  const resSharedPair = await runHook(
+  const resShared = await runHook(
+    bashCall(
+      `gh issue create --title T --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Hydrogen"`,
+    ),
+  );
+  assertEquals(resShared.code, 0, resShared.stderr);
+
+  // web-jam-tools#1952: retired Argon is refused, even beside Hydrogen.
+  const resRetiredPair = await runHook(
     bashCall(
       `gh issue create --title T --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Argon,Hydrogen"`,
     ),
   );
-  assertEquals(resSharedPair.code, 0, resSharedPair.stderr);
+  assertEquals(resRetiredPair.code, 2, resRetiredPair.stderr);
+  assertEquals(
+    resRetiredPair.stderr.includes("retired model label (Argon)"),
+    true,
+    resRetiredPair.stderr,
+  );
 
   // web-jam-tools#1202, web-jam-tools#1551: retired labels are not model labels any more.
   for (const retired of ["Flash", "Terra Med", "Terra High"]) {
@@ -1035,7 +1048,8 @@ Deno.test("MCP issue_write create with Terra, Sonnet, Haiku, or shared lane requ
       ["Terra"],
       ["Sonnet"],
       ["Terra", "Sonnet"],
-      ["Argon", "Hydrogen"],
+      ["Hydrogen"],
+      ["Carbon"],
       ["Sol", "Opus"],
       ["Neon"],
       ["Haiku"],

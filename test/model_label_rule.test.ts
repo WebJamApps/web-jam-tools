@@ -37,16 +37,17 @@ Deno.test("model-label vocabulary fails closed for a missing or damaged sidecar"
 const cellCases: Array<[string, string[] | string]> = [
   ["Sol", ["Sol"]],
   ["Sonnet", ["Sonnet"]],
-  ["Argon", ["Argon"]],
+  ["Argon", "Argon"],
   ["Hydrogen", ["Hydrogen"]],
+  ["Carbon", ["Carbon"]],
   ["Terra / Sonnet", ["Terra", "Sonnet"]],
   ["Sonnet/Terra", ["Sonnet", "Terra"]],
   ["Terra  /  Sonnet", ["Terra", "Sonnet"]],
   ["**Terra / Sonnet**", ["Terra", "Sonnet"]],
-  ["Sol / Argon", ["Sol", "Argon"]],
+  ["Sol / Argon", "Argon"],
   ["Sol / Hydrogen", ["Sol", "Hydrogen"]],
-  ["Argon / Hydrogen", ["Argon", "Hydrogen"]],
-  ["Sol / Argon / Hydrogen", ["Sol", "Argon", "Hydrogen"]],
+  ["Argon / Hydrogen", "Argon"],
+  ["Sol / Argon / Hydrogen", "Argon"],
   ["Terra", ["Terra"]],
   ["Josh", ["Josh"]],
   ["Opus / Fable", ["Opus", "Fable"]],
@@ -72,13 +73,12 @@ Deno.test("plan lint checks label combinations without requiring a reason column
     const allowedCell of [
       "Sol",
       "Sonnet",
-      "Argon",
       "Hydrogen",
+      "Carbon",
       "Terra / Sonnet",
       "Sonnet/Terra",
       "Terra  /  Sonnet",
       "**Terra / Sonnet**",
-      "Argon / Hydrogen",
       "Sol / Opus",
       "Neon",
       "Terra",
@@ -103,7 +103,24 @@ Deno.test("retired Flash is unknown to the canonical label vocabulary", () => {
   const vocabulary = loadModelLabels();
   assertEquals(modelLabelViolation(["Flash"], vocabulary), "no model label");
   assertThrows(() => readPlanModelLabels("Flash", vocabulary), Error, 'Unknown model tier "Flash"');
-  for (const name of ["Argon", "Terra", "Hydrogen", "Fable", "Neon"]) {
+  for (const name of ["Carbon", "Terra", "Hydrogen", "Fable", "Neon"]) {
     assertEquals(vocabulary.has(name), true);
   }
+});
+
+Deno.test("retired Argon is refused alone, beside a known label, and in a plan cell", () => {
+  const vocabulary = loadModelLabels();
+  assertEquals(vocabulary.has("Argon"), false);
+  for (const labels of [["Argon"], ["Sol", "Argon"], ["Argon", "Hydrogen"], ["Argon", "Josh"]]) {
+    assertEquals(
+      modelLabelViolation(labels, vocabulary),
+      "retired model label (Argon) is not a known model label",
+      JSON.stringify(labels),
+    );
+  }
+  assertThrows(
+    () => readPlanModelLabels("Hydrogen / Argon", vocabulary),
+    Error,
+    'Unknown model tier "Argon"',
+  );
 });

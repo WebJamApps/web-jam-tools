@@ -203,12 +203,12 @@ pr_author_for_model() {
       printf 'agy — Gemini Flash'
       return 0
       ;;
-    gemini-4-argon-high)
-      printf 'agy — Gemini Argon'
-      return 0
-      ;;
     gemini-4-neon-high)
       printf 'agy — Gemini Neon'
+      return 0
+      ;;
+    gemini-4-carbon-high)
+      printf 'agy — Gemini Carbon'
       return 0
       ;;
     claude-sonnet-5-5-high)
@@ -220,9 +220,9 @@ pr_author_for_model() {
       return 0
       ;;
   esac
-  # agy models (Gemini Hydrogen, Gemini Argon, Gemini Neon, Claude Sonnet 5.5, Claude Opus) run at high effort only, so the
+  # agy models (Gemini Hydrogen, Gemini Neon, Gemini Carbon, Claude Sonnet 5.5, Claude Opus) run at high effort only, so the
   # "(High)" effort suffix is dropped too: the roster names the model ("Gemini Hydrogen",
-  # "Gemini Argon", "Gemini Neon", "Claude Sonnet 5.5", "Claude Opus", web-jam-tools#1202, web-jam-tools#1465). A "(Low)" or
+  # "Gemini Neon", "Gemini Carbon", "Claude Sonnet 5.5", "Claude Opus", web-jam-tools#1202, web-jam-tools#1465). A "(Low)" or
   # "(Medium)" suffix is kept so the roster refuses it.
   printf 'agy — %s' "$(printf '%s' "$model" | sed -E 's/^([[:alpha:]]+)[[:space:]]+[0-9]+(\.[0-9]+)*[[:space:]]+/\1 /; s/[[:space:]]+\(High\)$//')"
 }

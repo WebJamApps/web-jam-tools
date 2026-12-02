@@ -195,15 +195,21 @@ Deno.test("allowed agy model names stay roster-checked; retired Flash and low/me
   for (const spec of ALLOWED_AGY_MODELS) {
     for (const input of [spec.displayName, spec.slug]) {
       const author = await derivedAuthor(input);
+      // Retired Argon stays on the agy allowlist until web-jam-tools#1899 removes it, but it can
+      // no longer sign (web-jam-tools#1952).
       assertEquals(
         await rosterAccepts(author),
-        !author.includes("Gemini Flash"),
+        !author.includes("Gemini Flash") && !/argon/i.test(input),
         `create-draft-pr.sh's roster refuses '${author}', derived from '${input}'`,
       );
     }
   }
-  assertEquals(await derivedAuthor("Gemini 4 Argon (High)"), "agy — Gemini Argon");
-  assertEquals(await derivedAuthor("gemini-4-argon-high"), "agy — Gemini Argon");
+  assertEquals(await derivedAuthor("Gemini 4 Carbon (High)"), "agy — Gemini Carbon");
+  assertEquals(await derivedAuthor("gemini-4-carbon-high"), "agy — Gemini Carbon");
+  assertEquals(await rosterAccepts(await derivedAuthor("gemini-4-carbon-high")), true);
+  for (const retired of ["Gemini 4 Argon (High)", "gemini-4-argon-high"]) {
+    assertEquals(await rosterAccepts(await derivedAuthor(retired)), false, retired);
+  }
   assertEquals(await derivedAuthor("Gemini 4 Neon (High)"), "agy — Gemini Neon");
   assertEquals(await derivedAuthor("gemini-4-neon-high"), "agy — Gemini Neon");
   assertEquals(await derivedAuthor("Claude Sonnet 5.5 (High)"), "agy — Claude Sonnet 5.5");
@@ -217,6 +223,8 @@ Deno.test("allowed agy model names stay roster-checked; retired Flash and low/me
     const rejected of [
       "Gemini 4 Argon (Low)",
       "Gemini 4 Argon (Medium)",
+      "Gemini 4 Carbon (Low)",
+      "Gemini 4 Carbon (Medium)",
       "Claude Sonnet 5.5 (Low)",
       "Claude Sonnet 5.5 (Medium)",
       "Claude Opus 5.5 (Low)",

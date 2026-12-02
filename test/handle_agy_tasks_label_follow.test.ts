@@ -146,7 +146,7 @@ async function withModel(
   }
 }
 
-for (const lane of [["Sol", "Opus"], ["Argon", "Hydrogen"], ["Terra", "Sonnet"], ["Neon"]]) {
+for (const lane of [["Sol", "Opus"], ["Hydrogen"], ["Terra", "Sonnet"], ["Neon"], ["Carbon"]]) {
   for (const model of lane) {
     for (const label of lane) {
       Deno.test(`setup records ${model} working ${label} without a model override`, async () => {
@@ -166,7 +166,6 @@ for (const lane of [["Sol", "Opus"], ["Argon", "Hydrogen"], ["Terra", "Sonnet"],
 
 for (
   const [model, labels] of [
-    ["Argon", ["Argon", "Hydrogen"]],
     ["Sol", ["Sol", "Opus"]],
     ["Terra", ["Terra", "Sonnet"]],
     ["Fable", ["Fable", "Sonnet"]],
@@ -180,6 +179,15 @@ for (
     });
   });
 }
+
+Deno.test("setup refuses an issue still labeled with retired Argon before any branch exists", async () => {
+  await withModel("Hydrogen", async (env, author) => {
+    const result = await setupFixture(["Argon", "Hydrogen", "Josh"], env, author);
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.stderr, "retired model label (Argon)");
+    assertEquals(result.branches, "");
+  });
+});
 
 Deno.test("agy Sonnet uses its recorded identity for everyday-lane setup", async () => {
   await withAgySigningFixture(async (_options, env) => {

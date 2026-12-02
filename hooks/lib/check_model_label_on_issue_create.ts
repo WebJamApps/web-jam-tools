@@ -773,10 +773,13 @@ export async function findIssueCreateFooterDenial(
 
 // Frozen copy of the tier-order policy. The parity suite checks the shared reader.
 const ALLOWED_MULTI_LABEL_LANES: readonly (readonly string[])[] = [
-  ["Argon", "Hydrogen"],
+  ["Hydrogen"],
   ["Terra", "Sonnet"],
   ["Sol", "Opus"],
 ];
+
+// Frozen copy of the retired model labels: a set holding one is refused, even beside a known label.
+const RETIRED_MODEL_LABELS: readonly string[] = ["Argon"];
 
 export function decide(
   labels: string[],
@@ -786,6 +789,14 @@ export function decide(
   mode: "cli" | "mcp" = "cli",
 ): string {
   const validStr = Array.from(modelLabels).sort().join(", ");
+  const retired = Array.from(
+    new Set(labels.filter((label) => RETIRED_MODEL_LABELS.includes(label))),
+  );
+  if (retired.length > 0) {
+    return `DENY:retired model label (${
+      retired.join(", ")
+    }) is not a known model label; remove it. Valid model labels: ${validStr}.`;
+  }
   const matched = Array.from(new Set(labels.filter((label) => modelLabels.has(label)))).sort();
 
   if (matched.length === 0) {

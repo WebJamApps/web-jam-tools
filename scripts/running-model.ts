@@ -75,8 +75,8 @@ export async function claudeRecordedAuthor(
 
 const AGY_ROSTER_ALIASES: Record<string, readonly string[]> = {
   "Gemini Hydrogen": ["Gemini Hydrogen", "gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"],
-  "Gemini Argon": ["Gemini Argon", "gemini-4-argon-high", "Gemini 4 Argon (High)"],
   "Gemini Neon": ["Gemini Neon", "gemini-4-neon-high", "Gemini 4 Neon (High)"],
+  "Gemini Carbon": ["Gemini Carbon", "gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
   "Claude Sonnet 5.5": ["Claude Sonnet 5.5", "claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"],
   "Claude Opus": ["Claude Opus", "claude-opus-5-5-high", "Claude Opus 5.5 (High)"],
 };

@@ -72,13 +72,12 @@ function githubFixture() {
 const ALLOWED_NO_REASON_CELLS: Array<[string, string[]]> = [
   ["Sol", ["Sol"]],
   ["Sonnet", ["Sonnet"]],
-  ["Argon", ["Argon"]],
   ["Hydrogen", ["Hydrogen"]],
+  ["Carbon", ["Carbon"]],
   ["Terra / Sonnet", ["Terra", "Sonnet"]],
   ["Sonnet/Terra", ["Sonnet", "Terra"]],
   ["Terra  /  Sonnet", ["Terra", "Sonnet"]],
   ["**Terra / Sonnet**", ["Terra", "Sonnet"]],
-  ["Argon / Hydrogen", ["Argon", "Hydrogen"]],
   ["Sol / Opus", ["Sol", "Opus"]],
   ["Opus", ["Opus"]],
   ["Neon", ["Neon"]],
@@ -230,9 +229,9 @@ Deno.test("model-label chain: Opus / Fable preserves both labels and escalation 
   }
 });
 
-Deno.test("model-label chain: row merging Argon with Hydrogen preserves the shared lane", async () => {
+Deno.test("model-label chain: row label of retired Argon is refused before any create", async () => {
   const directory = await Deno.makeTempDir();
-  const { deps, creates } = githubFixture();
+  const { deps, calls, creates } = githubFixture();
   const planPath = `${directory}/filing.json`;
   const designPath = `${directory}/design.md`;
   try {
@@ -250,16 +249,15 @@ Deno.test("model-label chain: row merging Argon with Hydrogen preserves the shar
       JSON.stringify({ designDoc: designPath, children: [child] }),
     );
     const options = { planPath, deps, author: TEST_AUTHOR, approvalCheck: () => ({ ok: true }) };
-    const dry = await filePlan({ ...options, dryRun: true });
-    assertEquals(dry.totalIssuesFiled, 0);
-    const filed = await filePlan(options);
-    assertEquals(filed.totalIssuesFiled, 1);
-    assertEquals(creates.length, 1);
-    const command = creates[0];
-    assertEquals(command.flatMap((arg, i) => arg === "--label" ? [command[i + 1]] : []), [
-      "Hydrogen",
-      "Argon",
-    ]);
+    for (const dryRun of [true, false]) {
+      await assertRejects(
+        () => filePlan({ ...options, dryRun }),
+        Error,
+        "retired model label (Argon) is not a known model label",
+      );
+    }
+    assertEquals(creates, []);
+    assertEquals(calls, []);
   } finally {
     await Deno.remove(directory, { recursive: true });
   }
