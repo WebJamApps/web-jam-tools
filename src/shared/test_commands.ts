@@ -29,7 +29,6 @@ class UnreadableFile extends Error {
 }
 
 const SECTION_NAMES = ["how to test locally", "acceptance criteria"];
-const NAME_CHAR = "A-Za-z0-9_";
 
 // ---------------------------------------------------------------------------------------------
 // Reading the commands out of a body or a plan cell
@@ -218,11 +217,15 @@ function whatThisBuilds(body: string): string {
  * longer name only when a letter or digit continues past it, so `apply-all` does not hold
  * `apply`, while a title such as `design:x: compare ...` still holds `design:x`. */
 export function holdsName(text: string, name: string): boolean {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(
-    `(?<![${NAME_CHAR}]|[${NAME_CHAR}][:_-])${escaped}(?![${NAME_CHAR}]|[:_-][${NAME_CHAR}])`,
-  );
-  return pattern.test(text);
+  if (!name) return false;
+  const isNameChar = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/.test(c);
+  const joins = (c: string | undefined, beyond: string | undefined) =>
+    isNameChar(c) || (c !== undefined && ":_-".includes(c) && isNameChar(beyond));
+  for (let at = text.indexOf(name); at !== -1; at = text.indexOf(name, at + 1)) {
+    const end = at + name.length;
+    if (!joins(text[at - 1], text[at - 2]) && !joins(text[end], text[end + 1])) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------------------------
