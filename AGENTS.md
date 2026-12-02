@@ -215,4 +215,8 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   in background shells (`deno task test`, installers), close stdin (`< /dev/null`) or pass
   non-interactive flags unless input is expected. Always set a short timer or check stalled
   background tasks promptly with `manage_task` rather than hanging silently on a prompt.
+- **`gh api --jq` Nullable Scalar Output**: `gh api --jq '.field'` prints an empty line (`\n`),
+  not `"null"`, when a scalar field is JSON `null`. Wrap nullable fields in `{field}` or pipe
+  through `| tojson` so real `null` stays distinct from empty or truncated stdout, and make test
+  fakes emit the exact wire format `gh` prints.
 
