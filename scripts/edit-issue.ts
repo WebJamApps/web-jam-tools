@@ -580,26 +580,74 @@ function validateAndParseParent(parent: string, targetRepoFull?: string, targetI
   return { ok: true, ref };
 }
 
+/** Edit flags that take a value, so the value is never read as a flag. */
+const EDIT_VALUE_FLAGS = new Set([
+  "--title",
+  "-t",
+  "--add-label",
+  "--remove-label",
+  "--body",
+  "-b",
+  "--body-file",
+  "-F",
+  "--milestone",
+  "-m",
+  "--add-assignee",
+  "--remove-assignee",
+  "--add-project",
+  "--remove-project",
+]);
+
+/** The title and labels the issue has once the edit flags in `rest` apply to `current`. */
+export function editedTitleAndLabels(
+  rest: string[],
+  current: { title: string; labels: string[] },
+): { title: string; labels: string[] } {
+  let title = current.title;
+  const labels = [...current.labels];
+  const names = (value: string) => value.split(",").map((l) => l.trim()).filter(Boolean);
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (!EDIT_VALUE_FLAGS.has(flag)) continue;
+    const value = eq === -1 ? rest[++i] ?? "" : arg.slice(eq + 1);
+    if (flag === "--title" || flag === "-t") title = value;
+    else if (flag === "--add-label") {
+      for (const name of names(value)) {
+        if (!labels.some((l) => l.toLowerCase() === name.toLowerCase())) labels.push(name);
+      }
+    } else if (flag === "--remove-label") {
+      const removed = new Set(names(value).map((n) => n.toLowerCase()));
+      for (let j = labels.length - 1; j >= 0; j--) {
+        if (removed.has(labels[j].toLowerCase())) labels.splice(j, 1);
+      }
+    }
+  }
+  return { title, labels };
+}
+
 /** "Test commands an issue names" (web-jam-tools#2001): a replacement body may add only test
  * commands the issue's repository provides on dev. Commands the current body already holds pass,
- * and an Epic or an issue labeled only `Josh` is not checked. Throws the refusal. */
+ * and an Epic or an issue labeled only `Josh` is not checked. The title, type and labels it
+ * checks against are the ones the issue has after this edit. Throws the refusal. */
 async function checkEditedTestCommands(
   opts: Options,
   bodyText: string,
   current: { body: string; title?: unknown; labels?: unknown },
   deps: Deps,
 ): Promise<void> {
-  const labels = Array.isArray(current.labels)
+  const currentLabels = Array.isArray(current.labels)
     ? current.labels.map((l) => typeof l?.name === "string" ? l.name : "").filter(Boolean)
     : [];
+  const currentTitle = typeof current.title === "string" ? current.title : "";
+  const edited = editedTitleAndLabels(opts.rest, { title: currentTitle, labels: currentLabels });
   const { hasModelLabel, hasJoshLabel } = resolveStepAfterMergeLabelFlags({
-    labels,
+    labels: edited.labels,
     modelLabels: loadModelLabels(),
   });
   if (!testCommandsChecked({ isEpic: opts.type === "Epic", hasModelLabel, hasJoshLabel })) return;
-  const title = typeof current.title === "string" && current.title
-    ? current.title
-    : `issue ${opts.issue} in ${opts.repo}`;
+  const title = edited.title || `issue ${opts.issue} in ${opts.repo}`;
   const refusal = await checkIssueTestCommands({
     repo: opts.repo!,
     title,
@@ -608,7 +656,9 @@ async function checkEditedTestCommands(
     runGh: (args) => runWithRetry(deps.runCmd, ["gh", ...args], { sleep: deps.sleep }),
   });
   if (!refusal) return;
-  // Only a refusal needs the native type: an Epic is not checked.
+  // A --type in this call sets the type the issue ends with; without one, only a refusal needs
+  // the current native type, since an Epic is not checked.
+  if (opts.type !== undefined) throw new Error(refusal);
   const type = await runWithRetry(deps.runCmd, [
     "gh",
     "api",

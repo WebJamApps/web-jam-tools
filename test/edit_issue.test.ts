@@ -1923,6 +1923,7 @@ function testCommandDeps(
   newTesting: string,
   labels = ["Sol"],
   nativeType = "Task",
+  title = "lib/x: a change",
 ) {
   const body = (testing: string) =>
     `## What this builds\n\nChanges lib/x.\n\n## How to test locally\n\n${testing}\n\n## Acceptance criteria\n\n- [ ] lib/x changes\n`;
@@ -1941,7 +1942,7 @@ function testCommandDeps(
           code: 0,
           stdout: JSON.stringify({
             body: body(currentTesting),
-            title: "lib/x: a change",
+            title,
             labels: labels.map((name) => ({ name })),
           }),
           stderr: "",
@@ -2006,4 +2007,63 @@ Deno.test("edit-issue does not check an Epic, read from its native type (web-jam
   );
   const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
   assertEquals(result.code, 0, result.errors.join("\n"));
+});
+
+// The title, type and labels checked are the ones this edit leaves the issue with.
+
+const ADDS_MISSING = "1. `npm run missing-script` passes.";
+const DECLARING_TITLE = "package.json: add missing-script";
+
+Deno.test("edit-issue passes a command the current title declares when the title stays (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"], "Task", DECLARING_TITLE);
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md", "--dry-run"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+});
+
+Deno.test("edit-issue checks the body against a --title given in the same call (web-jam-tools#2001)", async () => {
+  for (
+    const title of [["--title", "lib/x: a change"], ["--title=lib/x: a change"], ["-t", "lib/x"]]
+  ) {
+    const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"], "Task", DECLARING_TITLE);
+    const args = [...BACK, "--body-file", "/tmp/b.md", ...title, "--dry-run"];
+    const result = await capturedRun(args, deps);
+    assertEquals(result.code, 1, title.join(" "));
+    assertStringIncludes(result.errors.join("\n"), "`npm run missing-script`");
+  }
+});
+
+Deno.test("edit-issue checks the body when --type changes an Epic to a Task (web-jam-tools#2001)", async () => {
+  for (const type of [["--type", "Task"], ["--type=Task"]]) {
+    const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Opus"], "Epic");
+    const result = await capturedRun(
+      [...BACK, "--body-file", "/tmp/b.md", ...type, "--dry-run"],
+      deps,
+    );
+    assertEquals(result.code, 1, type.join(" "));
+    assertStringIncludes(result.errors.join("\n"), "`npm run missing-script`");
+  }
+});
+
+Deno.test("edit-issue does not check an issue --type makes an Epic (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Opus"], "Task");
+  const args = [...BACK, "--body-file", "/tmp/b.md", "--type", "Epic", "--dry-run"];
+  const result = await capturedRun(args, deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+});
+
+Deno.test("edit-issue checks the body against labels the same call adds and removes (web-jam-tools#2001)", async () => {
+  const toJoshOnly = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"]);
+  const dropped = await capturedRun(
+    [...BACK, "--body-file", "/tmp/b.md", "--remove-label", "Sol", "--add-label=Josh", "--dry-run"],
+    toJoshOnly.deps,
+  );
+  assertEquals(dropped.code, 0, dropped.errors.join("\n"));
+
+  const toModel = testCommandDeps("Run it.", ADDS_MISSING, ["Josh"]);
+  const added = await capturedRun(
+    [...BACK, "--body-file", "/tmp/b.md", "--add-label", "Sol,Josh", "--dry-run"],
+    toModel.deps,
+  );
+  assertEquals(added.code, 1);
+  assertStringIncludes(added.errors.join("\n"), "`npm run missing-script`");
 });
