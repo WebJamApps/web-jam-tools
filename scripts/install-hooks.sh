@@ -812,6 +812,32 @@ fi
 [ -d "$HOOKS_SRC" ] || { echo "error: $HOOKS_SRC not found" >&2; exit 1; }
 [ -e "$SAFETY_RULES_SRC" ] || { echo "error: $SAFETY_RULES_SRC not found" >&2; exit 1; }
 
+# --- Worktree / canonical primary checkout resolution ---
+# Live installations always symlink into the primary checkout (enforced by the
+# worktree guard below). When --check runs from a review worktree against the
+# default destination, verify symlinks and machine-local paths against that
+# primary checkout while comparing file contents with this reviewed checkout.
+GIT_DIR="$(git -C "$REPO_DIR" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)"
+GIT_COMMON_DIR="$(git -C "$REPO_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+IS_WORKTREE=0
+PRIMARY_REPO_DIR="$REPO_DIR"
+if [ -n "$GIT_DIR" ] && [ -n "$GIT_COMMON_DIR" ] && [ "$GIT_DIR" != "$GIT_COMMON_DIR" ]; then
+  IS_WORKTREE=1
+  if [ "$(basename "$GIT_COMMON_DIR")" = ".git" ]; then
+    PRIMARY_REPO_DIR="$(dirname "$GIT_COMMON_DIR")"
+  fi
+fi
+
+EXPECTED_LINK_REPO_DIR="$REPO_DIR"
+if [ "$CHECK_MODE" = "1" ] && [ "$HOOKS_DEST_IS_DEFAULT" = "1" ] && [ "$FORCE" != "1" ]; then
+  EXPECTED_LINK_REPO_DIR="$PRIMARY_REPO_DIR"
+fi
+EXPECTED_HOOKS_SRC="$EXPECTED_LINK_REPO_DIR/hooks"
+EXPECTED_SAFETY_RULES_SRC="$EXPECTED_LINK_REPO_DIR/docs/safety-rules.md"
+if [ "$GIT_HOOKS_PATH_EXPLICIT" = "0" ]; then
+  CANONICAL_GIT_HOOKS="$EXPECTED_LINK_REPO_DIR/git-hooks"
+fi
+
 # --- Secret-scan gate (web-jam-tools#339) ---
 # Runs BEFORE any settings file is written or checked against. Fails closed (exit 1).
 if [ -f "$SETTINGS_PATH" ]; then
@@ -965,7 +991,7 @@ json_escape_path() {
   printf '%s' "${s//\"/\\\"}"
 }
 AUTO_MODE_HOME="$(json_escape_path "$HOME")"
-AUTO_MODE_REPOS_DIR="$(json_escape_path "$(dirname "$REPO_DIR")")"
+AUTO_MODE_REPOS_DIR="$(json_escape_path "$(dirname "$EXPECTED_LINK_REPO_DIR")")"
 # The replacement is quoted so a "&" in a path stays literal (bash >= 5.2).
 AUTO_MODE_JSON=${AUTO_MODE_JSON//__HOME__/"$AUTO_MODE_HOME"}
 AUTO_MODE_JSON=${AUTO_MODE_JSON//__REPOS_DIR__/"$AUTO_MODE_REPOS_DIR"}
@@ -1124,9 +1150,7 @@ fi
 # passed. An explicit --hooks-dir/CLAUDE_HOOKS_DIR override is exempt — it's
 # never the live destination in the first place.
 if [ "$HOOKS_DEST_IS_DEFAULT" = "1" ] && [ "$FORCE" != "1" ]; then
-  GIT_DIR="$(git -C "$REPO_DIR" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)"
-  GIT_COMMON_DIR="$(git -C "$REPO_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-  if [ -n "$GIT_DIR" ] && [ -n "$GIT_COMMON_DIR" ] && [ "$GIT_DIR" != "$GIT_COMMON_DIR" ]; then
+  if [ "$IS_WORKTREE" = "1" ]; then
     echo "error: $REPO_DIR is a git worktree, not the primary checkout." >&2
     echo "Refusing to link into the default hooks destination ($HOOKS_DEST) from a" >&2
     echo "worktree — worktrees get deleted, which would silently strand the live" >&2

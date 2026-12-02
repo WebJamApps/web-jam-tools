@@ -61,9 +61,19 @@ export async function testHookInstallReview(
       else await Deno.writeTextFile(verifier, entry.helper);
       for (const surface of ["claude", "agy", "codex"]) {
         const agy = surface === "agy";
+        const codex = surface === "codex";
+        // Codex carries both session cwd and per-command tool_input.workdir; keep them distinct
+        // so both guards prove they inspect the command working directory rather than session cwd.
+        const codexSessionCwd = entry.cwd === repo ? temp : repo;
         const payload = agy
           ? {
             toolCall: { name: "run_command", args: { CommandLine: reviewCommand, Cwd: entry.cwd } },
+          }
+          : codex
+          ? {
+            tool_name: "Bash",
+            cwd: codexSessionCwd,
+            tool_input: { command: reviewCommand, workdir: entry.cwd },
           }
           : { tool_name: "Bash", cwd: entry.cwd, tool_input: { command: reviewCommand } };
         const command = new Deno.Command("bash", {

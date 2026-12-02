@@ -1348,15 +1348,32 @@ export function evaluatePayload(
     ? (toolInputRaw as Record<string, unknown>)
     : null;
 
-  const payloadCwd = typeof record.cwd === "string" && record.cwd.trim()
-    ? record.cwd.trim()
-    : typeof toolInput?.cwd === "string" && toolInput.cwd.trim()
-    ? toolInput.cwd.trim()
-    : typeof toolInput?.Cwd === "string" && toolInput.Cwd.trim()
-    ? toolInput.Cwd.trim()
+  const sessionCwd = typeof record.cwd === "string" && record.cwd.trim()
+    ? resolveTargetPath(record.cwd.trim(), fallbackCwd, home) ?? fallbackCwd
     : fallbackCwd;
 
-  const resolvedCwd = resolveTargetPath(payloadCwd, fallbackCwd, home) ?? fallbackCwd;
+  const commandCwdRaw = toolInput?.cwd ?? toolInput?.Cwd ?? toolInput?.workdir;
+  const requestedCwd = commandCwdRaw ?? record.cwd;
+  let resolvedCwd = fallbackCwd;
+  if (requestedCwd !== undefined) {
+    if (typeof requestedCwd !== "string" || !requestedCwd.trim()) {
+      return {
+        allowed: false,
+        check: 6,
+        reason: "working directory in hook payload is invalid",
+      };
+    }
+    const baseCwd = commandCwdRaw !== undefined ? sessionCwd : fallbackCwd;
+    const resolved = resolveTargetPath(requestedCwd.trim(), baseCwd, home);
+    if (!resolved) {
+      return {
+        allowed: false,
+        check: 6,
+        reason: `cannot resolve working directory '${requestedCwd}'`,
+      };
+    }
+    resolvedCwd = resolved;
+  }
 
   if (toolName === "Bash" || toolName === "bash" || toolName === "run_command") {
     if (!toolInput) {

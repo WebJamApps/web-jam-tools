@@ -175,15 +175,22 @@ export function merge(settingsPath: string, args: string[]): number {
     return 1;
   }
 
-  const fileExists = tryExistsSync(settingsPath);
+  let fileExists = false;
   let data: Record<string, any> = {};
-  if (fileExists) {
-    try {
-      const raw = Deno.readTextFileSync(settingsPath);
-      data = raw.trim() ? JSON.parse(raw) : {};
-    } catch (e) {
+  try {
+    const raw = Deno.readTextFileSync(settingsPath);
+    fileExists = true;
+    const parsed = raw.trim() ? JSON.parse(raw) : {};
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("settings file must contain a JSON object");
+    }
+    data = parsed;
+  } catch (e) {
+    if (e instanceof Deno.errors.NotFound) {
+      fileExists = false;
+    } else {
       console.error(`error: ${settingsPath} is not valid JSON, refusing to touch it: ${e}`);
-      return 1;
+      return isCheckMode ? 2 : 1;
     }
   }
 

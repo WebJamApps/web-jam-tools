@@ -700,11 +700,14 @@ Deno.test("default invocation (no --hooks-dir) still targets $HOME/.claude/hooks
 
 // --- Worktree refusal ---
 
-async function withTempWorktree(fn: (worktreePath: string) => Promise<void>): Promise<void> {
+async function withTempWorktree(
+  fn: (worktreePath: string, mainRepoPath: string) => Promise<void>,
+): Promise<void> {
   const base = await Deno.makeTempDir();
-  const mainRepo = `${base}/main`;
-  const worktree = `${base}/wt`;
+  const mainRepo = `${base}/primary/web-jam-tools`;
+  const worktree = `${base}/review/wt`;
   await Deno.mkdir(mainRepo, { recursive: true });
+  await Deno.mkdir(`${base}/review`, { recursive: true });
   await run("git", ["-C", mainRepo, "init", "-q", "-b", "main"]);
   await run("git", ["-C", mainRepo, "config", "user.email", "test@example.invalid"]);
   await run("git", ["-C", mainRepo, "config", "user.name", "Test"]);
@@ -741,6 +744,23 @@ async function withTempWorktree(fn: (worktreePath: string) => Promise<void>): Pr
   await Deno.chmod(`${mainRepo}/scripts/agy-prompt-watch.sh`, 0o755);
   await Deno.copyFile(AGY_SKILL_RUN_SCRIPT, `${mainRepo}/scripts/agy-skill-run.sh`);
   await Deno.chmod(`${mainRepo}/scripts/agy-skill-run.sh`, 0o755);
+  await Deno.copyFile(`${REPO_ROOT}scripts/agents.sh`, `${mainRepo}/scripts/agents.sh`);
+  await Deno.chmod(`${mainRepo}/scripts/agents.sh`, 0o755);
+  await Deno.copyFile(
+    `${REPO_ROOT}scripts/update-scripts.sh`,
+    `${mainRepo}/scripts/update-scripts.sh`,
+  );
+  await Deno.chmod(`${mainRepo}/scripts/update-scripts.sh`, 0o755);
+  await Deno.mkdir(`${mainRepo}/git-hooks`, { recursive: true });
+  for (const entry of Deno.readDirSync(`${REPO_ROOT}git-hooks`)) {
+    if (entry.isFile) {
+      await Deno.copyFile(
+        `${REPO_ROOT}git-hooks/${entry.name}`,
+        `${mainRepo}/git-hooks/${entry.name}`,
+      );
+      await Deno.chmod(`${mainRepo}/git-hooks/${entry.name}`, 0o755);
+    }
+  }
   await Deno.copyFile(
     `${REPO_ROOT}scripts/scan-settings-for-secrets.sh`,
     `${mainRepo}/scripts/scan-settings-for-secrets.sh`,
@@ -788,7 +808,7 @@ async function withTempWorktree(fn: (worktreePath: string) => Promise<void>): Pr
   assertEquals(add.code, 0, add.stderr);
 
   try {
-    await fn(worktree);
+    await fn(worktree, mainRepo);
   } finally {
     await run("git", ["-C", mainRepo, "worktree", "remove", "--force", worktree]);
     await Deno.remove(base, { recursive: true });
@@ -1270,15 +1290,126 @@ Deno.test("install-hooks.sh --check preserves the fixture on agreement, drift an
     const drift = await verify();
     assertEquals(drift.code, 1, drift.stderr);
     assertStringIncludes(drift.stderr, "drift: hook script semver-push-reminder.sh");
+    assertStringIncludes(drift.stderr, "error: drift detected");
 
+    // Restore the hook link so each malformed-file check isolates read failure from drift.
+    await Deno.symlink(
+      `${HOOKS_SRC_DIR}/semver-push-reminder.sh`,
+      `${hooksDir}/semver-push-reminder.sh`,
+    );
+
+    const agyHooksBackup = await Deno.readTextFile(`${directory}/hooks.json`);
     await Deno.writeTextFile(`${directory}/hooks.json`, "{");
-    const malformed = await verify();
-    assertEquals(malformed.code, 1, malformed.stderr);
-    assertStringIncludes(malformed.stderr, "error: cannot parse agy hooks file");
-    assertStringIncludes(malformed.stderr, "error: could not verify hook installation");
+    const malformedAgy = await verify();
+    assertEquals(malformedAgy.code, 1, malformedAgy.stderr);
+    assertStringIncludes(malformedAgy.stderr, "error: cannot parse agy hooks file");
+    assertStringIncludes(malformedAgy.stderr, "error: could not verify hook installation");
+    assert(
+      !malformedAgy.stderr.includes("error: drift detected"),
+      `malformed agy hooks must report read failure, not drift: ${malformedAgy.stderr}`,
+    );
+    await Deno.writeTextFile(`${directory}/hooks.json`, agyHooksBackup);
+
+    const codexHooksBackup = await Deno.readTextFile(`${directory}/codex-hooks.json`);
+    for (const invalidCodex of ["{", '{"hooks":[]}']) {
+      await Deno.writeTextFile(`${directory}/codex-hooks.json`, invalidCodex);
+      const malformedCodex = await verify();
+      assertEquals(malformedCodex.code, 1, malformedCodex.stderr);
+      assertStringIncludes(malformedCodex.stderr, "refusing to change");
+      assertStringIncludes(malformedCodex.stderr, "error: could not verify hook installation");
+      assert(
+        !malformedCodex.stderr.includes("error: drift detected"),
+        `malformed Codex hooks (${invalidCodex}) must report read failure, not drift: ${malformedCodex.stderr}`,
+      );
+    }
+    await Deno.writeTextFile(`${directory}/codex-hooks.json`, codexHooksBackup);
+
+    const settingsBackup = await Deno.readTextFile(settingsPath);
+    await Deno.writeTextFile(settingsPath, "{");
+    const malformedSettings = await verify();
+    assertEquals(malformedSettings.code, 1, malformedSettings.stderr);
+    assertStringIncludes(malformedSettings.stderr, "is not valid JSON");
+    assertStringIncludes(malformedSettings.stderr, "error: could not verify hook installation");
+    assert(
+      !malformedSettings.stderr.includes("error: drift detected"),
+      `malformed settings.json must report read failure, not drift: ${malformedSettings.stderr}`,
+    );
+    await Deno.writeTextFile(settingsPath, settingsBackup);
   } finally {
     await Deno.remove(directory, { recursive: true });
   }
+});
+
+Deno.test("install-hooks.sh --check from a review worktree verifies primary-checkout links and reviewed content", async () => {
+  await withTempWorktree(async (worktree, mainRepo) => {
+    const home = await Deno.makeTempDir();
+    const env = {
+      HOME: home,
+      GIT_CONFIG_GLOBAL: `${home}/gitconfig`,
+      DENO_DIR: Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`,
+    };
+    try {
+      // Install from the primary checkout into the default live locations under HOME.
+      const installRes = await run("bash", [`${mainRepo}/scripts/install-hooks.sh`], env);
+      assertEquals(installRes.code, 0, installRes.stdout + installRes.stderr);
+
+      const verifyFromWorktree = async () => {
+        const before = snapshotInstallation(home);
+        const result = await run("bash", [`${worktree}/scripts/install-hooks.sh`, "--check"], env);
+        assertEquals(snapshotInstallation(home), before);
+        return result;
+      };
+
+      // Matching primary-checkout installation checked from a separate review worktree passes.
+      const matching = await verifyFromWorktree();
+      assertEquals(matching.code, 0, matching.stdout + matching.stderr);
+      assertStringIncludes(matching.stdout, "check passed (no drift)");
+
+      // Divergent content in the reviewed worktree reports drift even though symlinks target mainRepo.
+      const reviewedHook = `${worktree}/hooks/semver-push-reminder.sh`;
+      const originalHook = await Deno.readTextFile(reviewedHook);
+      await Deno.writeTextFile(reviewedHook, `${originalHook}\n# review change\n`);
+      const contentDrift = await verifyFromWorktree();
+      assertEquals(contentDrift.code, 1, contentDrift.stdout + contentDrift.stderr);
+      assertStringIncludes(
+        contentDrift.stderr,
+        "drift: hook script semver-push-reminder.sh content",
+      );
+      assertStringIncludes(contentDrift.stderr, "error: drift detected");
+      await Deno.writeTextFile(reviewedHook, originalHook);
+
+      // A live symlink pointing at the throwaway worktree instead of the primary checkout reports drift.
+      const installedHook = `${home}/.claude/hooks/semver-push-reminder.sh`;
+      await Deno.remove(installedHook);
+      await Deno.symlink(reviewedHook, installedHook);
+      const wrongTarget = await verifyFromWorktree();
+      assertEquals(wrongTarget.code, 1, wrongTarget.stdout + wrongTarget.stderr);
+      assertStringIncludes(
+        wrongTarget.stderr,
+        "drift: hook script semver-push-reminder.sh is not linked at",
+      );
+      assertStringIncludes(wrongTarget.stderr, "error: drift detected");
+      await Deno.remove(installedHook);
+      await Deno.symlink(`${mainRepo}/hooks/semver-push-reminder.sh`, installedHook);
+
+      // Divergent git-hooks content in the reviewed worktree also reports drift.
+      const reviewedGitHook = `${worktree}/git-hooks/pre-push`;
+      const originalGitHook = await Deno.readTextFile(reviewedGitHook);
+      await Deno.writeTextFile(reviewedGitHook, `${originalGitHook}\n# review git-hook change\n`);
+      const gitHookDrift = await verifyFromWorktree();
+      assertEquals(gitHookDrift.code, 1, gitHookDrift.stdout + gitHookDrift.stderr);
+      assertStringIncludes(gitHookDrift.stderr, "drift: git hook pre-push content");
+      assertStringIncludes(gitHookDrift.stderr, "error: drift detected");
+      await Deno.writeTextFile(reviewedGitHook, originalGitHook);
+
+      // Restoring the worktree returns to clean agreement.
+      const restored = await verifyFromWorktree();
+      assertEquals(restored.code, 0, restored.stdout + restored.stderr);
+      assertStringIncludes(restored.stdout, "check passed (no drift)");
+    } finally {
+      await Deno.remove(home, { recursive: true });
+    }
+  });
 });
 
 Deno.test("install-hooks.sh --check reports drift when a rule is removed from settings", async () => {
