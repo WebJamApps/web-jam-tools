@@ -93,12 +93,23 @@ compare_directory_files() {
         continue
       fi
       compare_file_contents "$label $name" "$installed" "$src"
-      if [ "$exec_mode" = "always" ] && [ ! -x "$installed" ]; then
-        echo "drift: $label $name at $installed is not executable" >&2
-        DRIFT=1
-      elif [ "$exec_mode" = "if-src-exec" ] && [ -x "$src" ] && [ ! -x "$installed" ]; then
-        echo "drift: $label $name at $installed is not executable" >&2
-        DRIFT=1
+      if [ "$exec_mode" = "always" ]; then
+        if [ ! -x "$installed" ]; then
+          echo "drift: $label $name at $installed is not executable" >&2
+          DRIFT=1
+        fi
+        if [ ! -x "$src" ]; then
+          echo "drift: $label $name at $src is not executable" >&2
+          DRIFT=1
+        fi
+      elif [ "$exec_mode" = "if-src-exec" ]; then
+        if [ -x "$src" ] && [ ! -x "$installed" ]; then
+          echo "drift: $label $name at $installed is not executable" >&2
+          DRIFT=1
+        elif [ ! -x "$src" ] && [ -x "$installed" ]; then
+          echo "drift: $label $name executable permission differs ($installed vs $src)" >&2
+          DRIFT=1
+        fi
       fi
     done
   fi
@@ -157,22 +168,137 @@ if [ -d "$EXPECTED_HOOKS_SRC" ]; then
     fi
   done
 fi
-for rel_helper in \
-  "src/prune-local-permission-allows/cli.ts" \
-  "src/shared/codex_running_model.ts" \
-  "scripts/write_issue_approval_token.ts"; do
-  installed="$EXPECTED_LINK_REPO_DIR/$rel_helper"
-  reviewed="$REPO_DIR/$rel_helper"
-  if [ -f "$reviewed" ] && [ ! -f "$installed" ]; then
-    echo "drift: hook runtime helper $rel_helper is missing at $installed" >&2
-    DRIFT=1
-  elif [ ! -f "$reviewed" ] && [ -f "$installed" ]; then
-    echo "drift: unexpected hook runtime helper $rel_helper at $installed (not in $REPO_DIR)" >&2
-    DRIFT=1
-  elif [ -f "$reviewed" ] && [ -f "$installed" ]; then
-    compare_file_contents "hook runtime helper $rel_helper" "$installed" "$reviewed"
+
+# When verifying from a different checkout (e.g. a linked review worktree), also
+# compare every repository-owned runtime dependency transitively referenced or
+# imported by the installed hooks, git-hooks, and symlinked scripts.
+expected_repo_real=""
+reviewed_repo_real=""
+if ! expected_repo_real="$(readlink -f "$EXPECTED_LINK_REPO_DIR" 2>/dev/null)" || ! reviewed_repo_real="$(readlink -f "$REPO_DIR" 2>/dev/null)"; then
+  echo "error: cannot resolve checkout roots for runtime dependency comparison" >&2
+  READ_FAILURE=1
+elif [ "$expected_repo_real" != "$reviewed_repo_real" ]; then
+  include_bin_roots=0
+  if [ "$HOOKS_DEST_IS_DEFAULT" = "1" ] || [ "$BIN_DIR_IS_DEFAULT" = "0" ]; then
+    include_bin_roots=1
   fi
-done
+  include_git_roots=0
+  if [ "$HOOKS_DEST_IS_DEFAULT" = "1" ] || [ "$GIT_HOOKS_PATH_EXPLICIT" = "1" ]; then
+    include_git_roots=1
+  fi
+  runtime_deps_status=0
+  runtime_deps_list="$(deno eval --no-config '
+    import * as path from "node:path";
+    const [reviewedRoot, installedRoot, includeBin, includeGit] = Deno.args;
+    const SH_REF_RE = /\$\{?(?:REPO_DIR|WJT_ROOT|REPO|SCRIPT_DIR|HOOK_DIR)\}?\/(?:\.\.\/)?((?:hooks|src|scripts|skills|docs|git-hooks)\/[A-Za-z0-9._\/-]+\.(?:ts|js|mjs|sh|json|yaml|yml|txt|md)|deno\.json)\b/g;
+    const TASK_RE = /\bdeno\s+task(?:\s+(?:--config|-c|--cwd)(?:=|\s+)\S+)*\s+([A-Za-z0-9:_-]+)/g;
+    const TASK_FILE_RE = /(?:^|[\s"'\''])((?:hooks|src|scripts|skills)\/[A-Za-z0-9._\/-]+\.(?:ts|js|mjs|sh|json|yaml|yml))/g;
+    const IMPORT_RE = /(?:(?:import|export)\s+(?:[^"'\'']*?\s+from\s+)?|import\s*\(|new\s+URL\s*\(\s*)["'\''](\.\.?\/[^"'\'']+)["'\'']/g;
+
+    function discover(root: string): Set<string> {
+      let denoTasks: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse(Deno.readTextFileSync(path.join(root, "deno.json")));
+        if (parsed && typeof parsed.tasks === "object" && parsed.tasks !== null) {
+          denoTasks = parsed.tasks;
+        }
+      } catch (err) {
+        if (!(err instanceof Deno.errors.NotFound)) throw err;
+      }
+      const seen = new Set<string>();
+      const queue: string[] = [];
+      const add = (rel: string) => {
+        const norm = path.posix.normalize(rel).replace(/^\.\//, "");
+        if (!norm || norm.startsWith("..") || path.isAbsolute(norm) || seen.has(norm)) return;
+        try {
+          if (!Deno.statSync(path.join(root, norm)).isFile) return;
+        } catch (err) {
+          if (err instanceof Deno.errors.NotFound) return;
+          throw err;
+        }
+        seen.add(norm);
+        queue.push(norm);
+      };
+      const addDirFiles = (sub: string) => {
+        try {
+          for (const entry of Deno.readDirSync(path.join(root, sub))) {
+            if (entry.isFile) add(`${sub}/${entry.name}`);
+          }
+        } catch (err) {
+          if (!(err instanceof Deno.errors.NotFound)) throw err;
+        }
+      };
+      addDirFiles("hooks");
+      addDirFiles("hooks/lib");
+      if (includeGit === "1") addDirFiles("git-hooks");
+      for (const s of [
+        "scripts/statusline.sh",
+        "scripts/agent-alert.sh",
+        "scripts/agy-prompt-watch.sh",
+        "scripts/agy-skill-run.sh",
+      ]) add(s);
+      if (includeBin === "1") {
+        add("scripts/agents.sh");
+        add("scripts/update-scripts.sh");
+      }
+      while (queue.length > 0) {
+        const rel = queue.shift()!;
+        const text = Deno.readTextFileSync(path.join(root, rel));
+        if (rel.endsWith(".ts") || rel.endsWith(".js") || rel.endsWith(".mjs")) {
+          const dir = path.posix.dirname(rel);
+          for (const m of text.matchAll(IMPORT_RE)) add(path.posix.join(dir, m[1]));
+        } else if (rel.endsWith(".sh") || rel.startsWith("git-hooks/")) {
+          for (const line of text.split(/\r?\n/)) {
+            if (/^\s*#/.test(line)) continue;
+            for (const m of line.matchAll(SH_REF_RE)) add(m[1]);
+            for (const m of line.matchAll(TASK_RE)) {
+              const taskCmd = denoTasks[m[1]];
+              if (typeof taskCmd === "string") {
+                add("deno.json");
+                for (const tm of taskCmd.matchAll(TASK_FILE_RE)) add(tm[1]);
+              }
+            }
+          }
+        }
+      }
+      return seen;
+    }
+
+    try {
+      const combined = new Set<string>([...discover(reviewedRoot), ...discover(installedRoot)]);
+      const external = [...combined]
+        .filter((f) => !f.startsWith("hooks/") && !f.startsWith("git-hooks/"))
+        .sort();
+      for (const rel of external) console.log(rel);
+    } catch (err) {
+      console.error(String(err));
+      Deno.exit(2);
+    }
+  ' "$REPO_DIR" "$EXPECTED_LINK_REPO_DIR" "$include_bin_roots" "$include_git_roots" 2>/dev/null)" || runtime_deps_status=$?
+  if [ "$runtime_deps_status" -ne 0 ]; then
+    echo "error: failed to discover runtime hook dependencies between $EXPECTED_LINK_REPO_DIR and $REPO_DIR" >&2
+    READ_FAILURE=1
+  else
+    while IFS= read -r rel_helper; do
+      [ -n "$rel_helper" ] || continue
+      installed="$EXPECTED_LINK_REPO_DIR/$rel_helper"
+      reviewed="$REPO_DIR/$rel_helper"
+      if [ -f "$reviewed" ] && [ ! -f "$installed" ]; then
+        echo "drift: hook runtime dependency $rel_helper is missing at $installed" >&2
+        DRIFT=1
+      elif [ ! -f "$reviewed" ] && [ -f "$installed" ]; then
+        echo "drift: unexpected hook runtime dependency $rel_helper at $installed (not in $REPO_DIR)" >&2
+        DRIFT=1
+      elif [ -f "$reviewed" ] && [ -f "$installed" ]; then
+        compare_file_contents "hook runtime dependency $rel_helper" "$installed" "$reviewed"
+        if { [ -x "$reviewed" ] && [ ! -x "$installed" ]; } || { [ ! -x "$reviewed" ] && [ -x "$installed" ]; }; then
+          echo "drift: hook runtime dependency $rel_helper executable permission differs ($installed vs $reviewed)" >&2
+          DRIFT=1
+        fi
+      fi
+    done <<< "$runtime_deps_list"
+  fi
+fi
 
 if [ -d "$HOOKS_DEST" ]; then
   for dest in "$HOOKS_DEST"/*; do

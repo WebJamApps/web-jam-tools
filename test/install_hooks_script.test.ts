@@ -775,6 +775,14 @@ async function withTempWorktree(
     `${REPO_ROOT}src/session-load/limits.json`,
     `${mainRepo}/src/session-load/limits.json`,
   );
+  for (const sub of ["src/memory-index", "src/prune-local-permission-allows"]) {
+    await Deno.mkdir(`${mainRepo}/${sub}`, { recursive: true });
+    for (const entry of Deno.readDirSync(`${REPO_ROOT}${sub}`)) {
+      if (entry.isFile) {
+        await Deno.copyFile(`${REPO_ROOT}${sub}/${entry.name}`, `${mainRepo}/${sub}/${entry.name}`);
+      }
+    }
+  }
   await Deno.mkdir(`${mainRepo}/docs`, { recursive: true });
   await Deno.copyFile(SAFETY_RULES_SRC, `${mainRepo}/docs/safety-rules.md`);
   await Deno.mkdir(`${mainRepo}/hooks/lib`, { recursive: true });
@@ -1440,6 +1448,30 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       assertStringIncludes(helperDrift.stderr, "error: drift detected");
       await Deno.writeTextFile(reviewedHelper, originalHelper);
 
+      // External implementation-only changes outside hooks/lib (both a direct hook entry point
+      // and a transitive import of one) report drift across checkouts.
+      for (
+        const relExternal of [
+          "src/memory-index/cli.ts",
+          "src/prune-local-permission-allows/prune.ts",
+        ]
+      ) {
+        const reviewedExternal = `${worktree}/${relExternal}`;
+        const originalExternal = await Deno.readTextFile(reviewedExternal);
+        await Deno.writeTextFile(
+          reviewedExternal,
+          `${originalExternal}\n// review external runtime change\n`,
+        );
+        const externalDrift = await verifyFromWorktree();
+        assertEquals(externalDrift.code, 1, externalDrift.stdout + externalDrift.stderr);
+        assertStringIncludes(
+          externalDrift.stderr,
+          `drift: hook runtime dependency ${relExternal} content`,
+        );
+        assertStringIncludes(externalDrift.stderr, "error: drift detected");
+        await Deno.writeTextFile(reviewedExternal, originalExternal);
+      }
+
       // Divergent git-hooks content in the reviewed worktree also reports drift.
       const reviewedGitHook = `${worktree}/git-hooks/pre-push`;
       const originalGitHook = await Deno.readTextFile(reviewedGitHook);
@@ -1462,6 +1494,20 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       );
       assertStringIncludes(extraGitHookDrift.stderr, "error: drift detected");
       await Deno.writeTextFile(reviewedRefTx, originalRefTx);
+      await Deno.chmod(reviewedRefTx, 0o755);
+
+      // A mode-only change making a reviewed git hook non-executable (0644) while the installed
+      // canonical copy stays executable (0755) reports drift.
+      await Deno.chmod(reviewedRefTx, 0o644);
+      const reviewedNonExecDrift = await verifyFromWorktree();
+      assertEquals(
+        reviewedNonExecDrift.code,
+        1,
+        reviewedNonExecDrift.stdout + reviewedNonExecDrift.stderr,
+      );
+      assertStringIncludes(reviewedNonExecDrift.stderr, "drift: git hook reference-transaction at");
+      assertStringIncludes(reviewedNonExecDrift.stderr, "is not executable");
+      assertStringIncludes(reviewedNonExecDrift.stderr, "error: drift detected");
       await Deno.chmod(reviewedRefTx, 0o755);
 
       // A non-executable installed git hook with matching bytes reports drift.
