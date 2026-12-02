@@ -2,7 +2,7 @@
 // ~/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md
 // (web-jam-tools#2001), with `gh api` stubbed by the repositories' files on `dev`.
 
-import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert@^1.0.0";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   checkIssueTestCommands,
   checkPlanRowTestCommands,
