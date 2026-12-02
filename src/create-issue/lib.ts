@@ -31,6 +31,7 @@ import { loadModelLabels, modelLabelViolation } from "../shared/model_label_rule
 import { checkDesignBody, designPathsInBody } from "../shared/design_body.ts";
 import { extractDesignHeadings, validateIssueBodyCriteria } from "../design-issue/lint_plan.ts";
 import { checkIssueCitations } from "../../scripts/gh-write/guard.ts";
+import { checkIssueTestCommands } from "../shared/test_commands.ts";
 
 export interface CreateIssueOptions {
   repo?: string;
@@ -847,6 +848,15 @@ export async function createIssueAndVerify(
           commandPrefix: "Refused to file issue",
         });
       }
+      // "Test commands an issue names": every test command the body names is one its
+      // repository provides on dev, or one the issue itself adds.
+      const refusal = await checkIssueTestCommands({
+        repo: normalizeRepo(options.repo).full,
+        title: options.title,
+        body: fileBody,
+        runGh: (args) => deps.runCmd(["gh", ...args]),
+      });
+      if (refusal) throw new Error(`Refused to file issue — ${refusal}`);
     }
   }
 

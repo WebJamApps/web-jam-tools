@@ -8,63 +8,7 @@ import {
   checkPlanRowTestCommands,
   testCommandsChecked,
 } from "../src/shared/test_commands.ts";
-import type { CommandResult, CommandRunner } from "../src/shared/repos.ts";
-
-type Stub = Record<string, unknown | { error: string }>;
-
-const LOCK_BACK = {
-  lockfileVersion: 3,
-  packages: {
-    "": { name: "web-jam-back" },
-    "node_modules/vitest": { bin: { vitest: "vitest.mjs" } },
-    "node_modules/typescript": { bin: { tsc: "bin/tsc", tsserver: "bin/tsserver" } },
-    "node_modules/eslint": { bin: "bin/eslint.js" },
-    "node_modules/vitest/node_modules/nested": { bin: { mocha: "nested.js" } },
-  },
-};
-
-/** The repositories' files on `dev`, exactly as the Appendix D list sets them out. */
-export function appendixFiles(): Stub {
-  return {
-    "web-jam-back/package.json": {
-      scripts: { test: "vitest", "test:unit": "vitest", "test:lint": "eslint", "lint:openapi": "x" },
-    },
-    "web-jam-back/package-lock.json": LOCK_BACK,
-    "JaMmusic/package.json": { scripts: { test: "vitest", "test:e2e": "pw", "test:lint": "eslint" } },
-    "JaMmusic/package-lock.json": {
-      lockfileVersion: 3,
-      packages: {
-        "node_modules/vite": { bin: { vite: "bin/vite.js" } },
-        "node_modules/vitest": { bin: { vitest: "vitest.mjs" } },
-        "node_modules/playwright": { bin: { playwright: "cli.js" } },
-      },
-    },
-    "web-jam-tools/deno.json": {
-      tasks: { test: "x", check: "x", "install-skills": "x", "design:lint-runbook": "x" },
-    },
-  };
-}
-
-/** A `gh api repos/WebJamApps/<repo>/contents/<file>?ref=dev` stub over `files`; any other file
- * answers as GitHub does for a file that does not exist. Records every call. */
-export function stubGh(files: Stub, calls: string[][] = []): CommandRunner {
-  return (args: string[]): Promise<CommandResult> => {
-    calls.push(args);
-    const match = args[1]?.match(/^repos\/WebJamApps\/([^/]+)\/contents\/(.+)\?ref=dev$/);
-    if (args[0] !== "api" || !match) {
-      return Promise.resolve({ code: 1, stdout: "", stderr: `unexpected gh call: ${args.join(" ")}` });
-    }
-    const value = files[`${match[1]}/${match[2]}`];
-    if (value === undefined) {
-      return Promise.resolve({ code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" });
-    }
-    if (typeof value === "string") return Promise.resolve({ code: 0, stdout: value, stderr: "" });
-    if (value && typeof value === "object" && "error" in value) {
-      return Promise.resolve({ code: 1, stdout: "", stderr: String(value.error) });
-    }
-    return Promise.resolve({ code: 0, stdout: JSON.stringify(value), stderr: "" });
-  };
-}
+import { appendixFiles, type Stub, stubGh } from "./support/test_commands_fixture.ts";
 
 interface IssueCase {
   repo: string;
@@ -179,7 +123,9 @@ Deno.test("test commands: a refusal names the issue and says what to do", async 
 });
 
 Deno.test("test commands: an acceptance criterion's command is read", async () => {
-  const body = issueBody("1. Run the suite.", { criteria: "- [ ] `npx mocha test/a.spec.ts` passes" });
+  const body = issueBody("1. Run the suite.", {
+    criteria: "- [ ] `npx mocha test/a.spec.ts` passes",
+  });
   assertRefused(await runIssue({ repo: "web-jam-back", body }), "`npx mocha`");
 });
 
@@ -376,7 +322,10 @@ function runEdit(previous: string, next: string) {
 }
 
 Deno.test("test commands: an edit keeping a command the issue already held passes", async () => {
-  assertEquals(await runEdit(span("npm run lint"), `${span("npm run lint")}\n${span("npm run test:lint")}`), null);
+  assertEquals(
+    await runEdit(span("npm run lint"), `${span("npm run lint")}\n${span("npm run test:lint")}`),
+    null,
+  );
 });
 
 Deno.test("test commands: an edit adding mocha is refused", async () => {
@@ -409,9 +358,15 @@ Deno.test("test commands: each file is read once per check, from dev", async () 
 });
 
 Deno.test("test commands: a lock file's nested node_modules record is not top level", async () => {
-  assertRefused(await runIssue({ repo: "web-jam-back", body: issueBody(span("npx mocha")) }), "`npx mocha`");
+  assertRefused(
+    await runIssue({ repo: "web-jam-back", body: issueBody(span("npx mocha")) }),
+    "`npx mocha`",
+  );
 });
 
 Deno.test("test commands: a string bin entry provides the package's own name", async () => {
-  assertEquals(await runIssue({ repo: "web-jam-back", body: issueBody(span("npx eslint .")) }), null);
+  assertEquals(
+    await runIssue({ repo: "web-jam-back", body: issueBody(span("npx eslint .")) }),
+    null,
+  );
 });

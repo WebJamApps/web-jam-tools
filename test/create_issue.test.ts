@@ -2,6 +2,7 @@
  * Unit tests for scripts/create-issue.ts and src/create-issue/lib.ts (web-jam-tools#514)
  */
 
+import { appendixFiles, stubGh } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { TEST_AUTHOR, withPassingProbe } from "./authored_by_test_helpers.ts";
 import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
@@ -1914,12 +1915,33 @@ Deno.test("createIssueAndVerify: --dedup-override clears a duplicate deny and re
 
 // --- Body checks run by the task itself (web-jam-tools#1167) ---
 
+/** Answers the test-command check's `gh api .../contents/<file>?ref=dev` reads (web-jam-tools#2001):
+ * web-jam-tools' own `deno.json` from this checkout, and GitHub's 404 for every other file. */
+function repoFileAnswer(
+  cmd: string[],
+): { code: number; stdout: string; stderr: string } | undefined {
+  const match = cmd[2]?.match(/^repos\/WebJamApps\/([^/]+)\/contents\/(.+)\?ref=dev$/);
+  if (cmd[0] !== "gh" || cmd[1] !== "api" || !match) return undefined;
+  if (match[1] === "web-jam-tools" && match[2] === "deno.json") {
+    return {
+      code: 0,
+      stdout: Deno.readTextFileSync(new URL("../deno.json", import.meta.url)),
+      stderr: "",
+    };
+  }
+  return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+}
+
 function recordingDeps(body: string): { deps: ExecDeps; calls: string[][] } {
   const calls: string[][] = [];
   return {
     calls,
     deps: {
       runCmd(cmd: string[]) {
+        // The test-command check's read-only file reads are answered, not recorded: `calls`
+        // holds every other gh call, which these tests assert never happens.
+        const answer = repoFileAnswer(cmd);
+        if (answer) return Promise.resolve(answer);
         calls.push(cmd);
         return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
       },
@@ -2563,6 +2585,10 @@ for (const c of OUTCOME_WORDING_CASES) {
     const deps: ExecDeps = {
       signing: { env: () => undefined },
       runCmd(cmd: string[]) {
+        // The test-command check's read-only file reads are answered, not recorded: `calls`
+        // holds every other gh call, which these tests assert never happens.
+        const answer = repoFileAnswer(cmd);
+        if (answer) return Promise.resolve(answer);
         calls.push(cmd);
         return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
       },
@@ -2676,4 +2702,42 @@ Deno.test('Issues filed from a design (create-issue): `- [ ] builds "Nope" as wr
   assertStringIncludes(error.message, '- [ ] builds "Nope" as written');
   assertStringIncludes(error.message, "Nope");
   assertEquals(calls.length, 0);
+});
+
+// --- "Test commands an issue names" (web-jam-tools#2001) ---
+
+Deno.test("createIssueAndVerify refuses a web-jam-back issue that runs npx mocha, before the dry run (web-jam-tools#2001)", async () => {
+  const body =
+    "## What this builds\n\nChanges lib/x.\n\n## How to test locally\n\n1. `npx mocha test/a.spec.ts` passes.\n\n## Acceptance criteria\n\n- [ ] lib/x changes\n";
+  const calls: string[][] = [];
+  const deps: ExecDeps = {
+    signing: { env: () => undefined },
+    runCmd(cmd: string[]) {
+      calls.push(cmd);
+      return Promise.resolve(stubGh(appendixFiles())(cmd.slice(1)));
+    },
+    readFileText: () => Promise.resolve(body),
+  };
+  const error = await assertRejects(
+    () =>
+      createIssueAndVerify(
+        {
+          repo: "WebJamApps/web-jam-back",
+          title: "probe: test command check",
+          bodyFile: "/tmp/b.md",
+          type: "Task",
+          labels: ["Hydrogen"],
+          author: "Claude Code — Claude Opus 5.5",
+          dryRun: true,
+        },
+        deps,
+        APPROVE_ALL,
+      ),
+    Error,
+    "Refused to file issue",
+  );
+  for (const name of ["`npx mocha`", "web-jam-back", "`package-lock.json`"]) {
+    assertStringIncludes(error.message, name);
+  }
+  assertEquals(calls.every((c) => c[1] === "api" && c[2].includes("/contents/")), true);
 });

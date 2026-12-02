@@ -22,7 +22,9 @@ type FileRead = { kind: "ok"; json: Record<string, unknown> } | { kind: "missing
 /** A file that could not be read: `gh` failed for another reason, or the text was not JSON. */
 class UnreadableFile extends Error {
   constructor(readonly repo: string, readonly file: string, detail: string) {
-    super(`${repo}'s \`${file}\` on dev could not be read (${detail})`);
+    super(
+      `${repo}${repo.endsWith("s") ? "'" : "'s"} \`${file}\` on dev could not be read (${detail})`,
+    );
   }
 }
 
@@ -395,7 +397,9 @@ async function checkParts(
       }
       throw error;
     }
-    if (refusal) return `${subject} names a command its repository does not provide — ${refusal}. ${ADVICE}`;
+    if (refusal) {
+      return `${subject} names a command its repository does not provide — ${refusal}. ${ADVICE}`;
+    }
   }
   return null;
 }
