@@ -1,6 +1,7 @@
 // edit_issue.test.ts — web-jam-tools#685
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { appendixFiles, stubGh } from "./support/test_commands_fixture.ts";
 import {
   addSubIssueMutation,
   PRIORITY_FIELD_ID,
@@ -1913,4 +1914,96 @@ Deno.test("edit-issue bounded read-back Case 7: unreadable or malformed read fai
     assertEquals(result.logs, [], s.name);
     assertStringIncludes(result.errors.join("\n"), s.expectStderr, s.name);
   }
+});
+
+// --- "Test commands an issue names" (web-jam-tools#2001), on a web-jam-back issue ---
+
+function testCommandDeps(
+  currentTesting: string,
+  newTesting: string,
+  labels = ["Sol"],
+  nativeType = "Task",
+) {
+  const body = (testing: string) =>
+    `## What this builds\n\nChanges lib/x.\n\n## How to test locally\n\n${testing}\n\n## Acceptance criteria\n\n- [ ] lib/x changes\n`;
+  const calls: string[][] = [];
+  const files = stubGh(appendixFiles());
+  const deps: Deps = {
+    signing: { env: () => undefined },
+    probeScriptPath: PROBE,
+    sleep: () => Promise.resolve(),
+    readFileText: () => Promise.resolve(body(newTesting)),
+    runCmd: (cmd) => {
+      calls.push(cmd);
+      if (cmd[0] === PROBE) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      if (cmd[0] === "gh" && cmd[2] === "view") {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            body: body(currentTesting),
+            title: "lib/x: a change",
+            labels: labels.map((name) => ({ name })),
+          }),
+          stderr: "",
+        });
+      }
+      if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2].includes("/contents/")) {
+        return files(cmd.slice(1));
+      }
+      if (cmd[0] === "gh" && cmd[1] === "api") {
+        return Promise.resolve({ code: 0, stdout: `${nativeType}\n`, stderr: "" });
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  };
+  return { deps, calls };
+}
+
+const BACK = [
+  "--repo",
+  "WebJamApps/web-jam-back",
+  "--issue",
+  "7",
+  "--author",
+  "Claude Code — Opus",
+];
+
+Deno.test("edit-issue refuses a replacement body that adds npx mocha, before the body is replaced (web-jam-tools#2001)", async () => {
+  const { deps, calls } = testCommandDeps(
+    "1. `npm test` passes.",
+    "1. `npm test` passes.\n2. `npx mocha test/a.spec.ts` passes.",
+  );
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
+  assertEquals(result.code, 1);
+  for (const name of ['"lib/x: a change"', "`npx mocha`", "web-jam-back", "`package-lock.json`"]) {
+    assertStringIncludes(result.errors.join("\n"), name);
+  }
+  assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), false);
+});
+
+Deno.test("edit-issue keeps a command the current body already held (web-jam-tools#2001)", async () => {
+  const { deps, calls } = testCommandDeps(
+    "1. `npm run lint` passes.",
+    "1. `npm run lint` passes.\n2. `npm run test:lint` passes.",
+  );
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), true);
+});
+
+Deno.test("edit-issue does not check an issue labeled only Josh (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps("Run it.", "1. `npx mocha test/a.spec.ts` passes.", ["Josh"]);
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+});
+
+Deno.test("edit-issue does not check an Epic, read from its native type (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps(
+    "Run it.",
+    "1. `npx mocha test/a.spec.ts` passes.",
+    ["Opus"],
+    "Epic",
+  );
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
 });

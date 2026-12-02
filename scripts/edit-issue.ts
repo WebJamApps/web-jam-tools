@@ -45,6 +45,9 @@ import {
 import { verifyReadBack } from "../src/shared/github_readback.ts";
 import { checkIssueCitations, checkNoCredentialLiteral, checkNotEmpty } from "./gh-write/guard.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
+import { resolveStepAfterMergeLabelFlags } from "../hooks/lib/check_model_label_on_issue_create.ts";
+import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { checkIssueTestCommands, testCommandsChecked } from "../src/shared/test_commands.ts";
 
 export interface Options {
   repo?: string;
@@ -577,6 +580,46 @@ function validateAndParseParent(parent: string, targetRepoFull?: string, targetI
   return { ok: true, ref };
 }
 
+/** "Test commands an issue names" (web-jam-tools#2001): a replacement body may add only test
+ * commands the issue's repository provides on dev. Commands the current body already holds pass,
+ * and an Epic or an issue labeled only `Josh` is not checked. Throws the refusal. */
+async function checkEditedTestCommands(
+  opts: Options,
+  bodyText: string,
+  current: { body: string; title?: unknown; labels?: unknown },
+  deps: Deps,
+): Promise<void> {
+  const labels = Array.isArray(current.labels)
+    ? current.labels.map((l) => typeof l?.name === "string" ? l.name : "").filter(Boolean)
+    : [];
+  const { hasModelLabel, hasJoshLabel } = resolveStepAfterMergeLabelFlags({
+    labels,
+    modelLabels: loadModelLabels(),
+  });
+  if (!testCommandsChecked({ isEpic: opts.type === "Epic", hasModelLabel, hasJoshLabel })) return;
+  const title = typeof current.title === "string" && current.title
+    ? current.title
+    : `issue ${opts.issue} in ${opts.repo}`;
+  const refusal = await checkIssueTestCommands({
+    repo: opts.repo!,
+    title,
+    body: bodyText,
+    previousBody: current.body,
+    runGh: (args) => runWithRetry(deps.runCmd, ["gh", ...args], { sleep: deps.sleep }),
+  });
+  if (!refusal) return;
+  // Only a refusal needs the native type: an Epic is not checked.
+  const type = await runWithRetry(deps.runCmd, [
+    "gh",
+    "api",
+    `repos/${opts.repo}/issues/${opts.issue}`,
+    "--jq",
+    '.type.name // ""',
+  ], { sleep: deps.sleep });
+  if (type.code === 0 && type.stdout.trim() === "Epic") return;
+  throw new Error(refusal);
+}
+
 export async function run(args: string[], deps: Deps): Promise<number> {
   const opts = parseArgs(args);
   if (opts.priorityError) {
@@ -716,7 +759,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         "--repo",
         opts.repo,
         "--json",
-        "body",
+        "body,labels,title",
       ], { sleep: deps.sleep });
       if (current.code !== 0) throw new Error("could not read the current issue body");
       const parsed = JSON.parse(current.stdout);
@@ -724,6 +767,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         throw new Error("could not read the current issue body");
       }
       await checkDesignBody(bodyText, parsed.body);
+      await checkEditedTestCommands(opts, bodyText, parsed, deps);
     } catch (error) {
       console.error(`refusing to edit: ${error instanceof Error ? error.message : String(error)}`);
       return 1;
