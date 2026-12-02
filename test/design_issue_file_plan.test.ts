@@ -217,13 +217,24 @@ Deno.test("signing plan m: every dry-run body has the looked-up Luna footer", ()
     assertEquals(calls.some((cmd) => cmd[0] === "gh"), false);
   }));
 
+// Tests that pass no deps of their own still never reach GitHub: the test-command check's file
+// reads (web-jam-tools#2001) are answered by `repoFileAnswer`, and every other command runs as
+// before.
+const defaultDepsWithRepoFiles: ExecDeps = {
+  ...defaultExecDeps,
+  runCmd(cmd) {
+    const fileAnswer = repoFileAnswer(cmd);
+    return fileAnswer ? Promise.resolve(fileAnswer) : defaultExecDeps.runCmd(cmd);
+  },
+};
+
 // Authored-by footer (web-jam-tools#1205): supply a valid author and a fake
 // roster probe so the tests below stay about their own behavior.
 const filePlan = (options: FilePlanOptions) =>
   realFilePlan({
     author: TEST_AUTHOR,
     ...options,
-    deps: withPassingProbe(options.deps ?? defaultExecDeps),
+    deps: withPassingProbe(options.deps ?? defaultDepsWithRepoFiles),
   });
 
 Deno.test("parsePlanJson parses an object with epic and children", () => {
