@@ -2607,6 +2607,12 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
     "worktree add -B fix-pr/<number> /tmp/fix-pr-<number> origin/<branch>",
   ],
   ["throwaway cleanup", "branch -D fix-pr/<number>"],
+  ["unpushed commits check", "rev-list origin/<branch>..fix-pr/<number>"],
+  ["unreadable unpushed check", "cannot be read, stop and report the error."],
+  [
+    "unpushed commits guard",
+    "stop, leaving the worktree and the branch exactly as they are.",
+  ],
   ["actionable Suggestions", "apply every actionable Suggestion."],
   [
     "CI build for the head commit",
@@ -2624,7 +2630,7 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
 
 /** The fix-pr skill's load-bearing rules (web-jam-tools#1337): who fixes, who pushes, the signed
  * comment, the helper rules, the agy /learn step, exactly one push, the typed-call check, the
- * dirty-worktree guard, the throwaway branch, Suggestions, and how CI logs are found and shown.
+ * dirty-worktree guard, the throwaway branch and the commits left unpushed on it, Suggestions, and how CI logs are found and shown.
  * Wrapping is ignored. */
 export function assertFixPrSkillRules(text: string): void {
   const flat = text.replace(/\s+/g, " ");
@@ -2670,6 +2676,15 @@ Deno.test("fix-pr rule check fails when the dirty worktree guard is dropped (web
   );
   assert(unguarded !== FIX_PR_TEXT, "fixture must actually drop the guard");
   assertThrows(() => assertFixPrSkillRules(unguarded), Error, "dirty worktree guard");
+});
+
+Deno.test("fix-pr rule check fails when the unpushed commits guard is dropped (web-jam-tools#1998)", () => {
+  const unguarded = FIX_PR_TEXT.replace(
+    /stop, leaving the worktree and the branch exactly as they are\./,
+    "",
+  );
+  assert(unguarded !== FIX_PR_TEXT, "fixture must actually drop the guard");
+  assertThrows(() => assertFixPrSkillRules(unguarded), Error, "unpushed commits guard");
 });
 
 Deno.test("skills/fix-pr/SKILL.md names its design and carries no revision or version (web-jam-tools#1998)", () => {
