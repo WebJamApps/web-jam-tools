@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 
 # Master Update Script for WebJamApps Development Environment
-# Updates Claude Code, Antigravity (agy), OpenAI Codex, REAPER and GitHub MCP in sequence:
+# Updates Claude Code, Antigravity (agy), OpenAI Codex, REAPER, GitHub MCP and rustledger in sequence:
 #   1. claude update
 #   2. agy update
 #   3. codex update
 #   4. reaper-update
 #   5. latest github-mcp-server release (checksum verified, installed to ~/.local/bin)
+#   6. latest rustledger release (checksum verified, installed to ~/.local/bin)
 #
 # Usage:
 #   ./scripts/update-all.sh [OPTIONS]
@@ -61,6 +62,7 @@ Executes the following updates in sequence:
   3. codex update   (OpenAI Codex CLI)
   4. reaper-update  (Cockos REAPER digital audio workstation)
   5. github-mcp-server (latest Linux release, verified against release checksums)
+  6. rustledger        (latest Linux release, verified against release checksums)
 
 Options:
   -h, --help             Show this help message and exit
@@ -85,6 +87,7 @@ Tool Installation Quick Reference (Linux):
   OpenAI Codex:          curl -fsSL https://chatgpt.com/codex/install.sh | sh
   REAPER:                bash scripts/reaper-update.sh
   GitHub MCP:            Installed automatically to ~/.local/bin/github-mcp-server
+  rustledger:            bash scripts/install-rustledger.sh "$HOME/.local/bin"
 EOF
 }
 
@@ -178,6 +181,7 @@ STATUS_AGY="PENDING"
 STATUS_CODEX="PENDING"
 STATUS_REAPER="PENDING"
 STATUS_GITHUB_MCP="PENDING"
+STATUS_RUSTLEDGER="PENDING"
 
 FAILED_COUNT=0
 MISSING_COUNT=0
@@ -189,7 +193,7 @@ log "Starting WebJamApps developer tools update..."
 # 1. Claude Code: claude update
 # ------------------------------------------------------------------------------
 log "------------------------------------------------------------"
-log "[1/5] Checking Claude Code ($CLAUDE_BIN)..."
+log "[1/6] Checking Claude Code ($CLAUDE_BIN)..."
 if ! command -v "$CLAUDE_BIN" >/dev/null 2>&1 && [ ! -f "$CLAUDE_BIN" ]; then
 	warn "Claude Code CLI not found (install via 'curl -fsSL https://claude.ai/install.sh | bash')"
 	STATUS_CLAUDE="SKIPPED (not installed)"
@@ -215,7 +219,7 @@ fi
 # 2. Antigravity: agy update
 # ------------------------------------------------------------------------------
 log "------------------------------------------------------------"
-log "[2/5] Checking Antigravity CLI ($AGY_BIN)..."
+log "[2/6] Checking Antigravity CLI ($AGY_BIN)..."
 if ! command -v "$AGY_BIN" >/dev/null 2>&1 && [ ! -f "$AGY_BIN" ]; then
 	warn "Antigravity CLI not found (configure ~/.local/bin/agy and run 'agy install')"
 	STATUS_AGY="SKIPPED (not installed)"
@@ -241,7 +245,7 @@ fi
 # 3. OpenAI Codex: codex update
 # ------------------------------------------------------------------------------
 log "------------------------------------------------------------"
-log "[3/5] Checking OpenAI Codex CLI ($CODEX_BIN)..."
+log "[3/6] Checking OpenAI Codex CLI ($CODEX_BIN)..."
 if ! command -v "$CODEX_BIN" >/dev/null 2>&1 && [ ! -f "$CODEX_BIN" ]; then
 	warn "OpenAI Codex CLI not found (install via 'curl -fsSL https://chatgpt.com/codex/install.sh | sh')"
 	STATUS_CODEX="SKIPPED (not installed)"
@@ -267,7 +271,7 @@ fi
 # 4. REAPER: reaper-update
 # ------------------------------------------------------------------------------
 log "------------------------------------------------------------"
-log "[4/5] Checking REAPER updater..."
+log "[4/6] Checking REAPER updater..."
 if ! reaper_cmd=$(resolve_reaper_cmd); then
 	warn "REAPER updater not found (run via 'bash scripts/reaper-update.sh' or symlink to ~/.local/bin/reaper-update)"
 	STATUS_REAPER="SKIPPED (not installed)"
@@ -298,7 +302,7 @@ fi
 # 5. GitHub MCP: latest official Linux release, token-free public downloads
 # ------------------------------------------------------------------------------
 log "------------------------------------------------------------"
-log "[5/5] Checking GitHub MCP server..."
+log "[5/6] Checking GitHub MCP server..."
 github_mcp_missing=false
 for dependency in curl jq sha256sum tar; do
 	if ! command -v "$dependency" >/dev/null 2>&1; then
@@ -322,6 +326,37 @@ else
 fi
 
 # ------------------------------------------------------------------------------
+# 6. rustledger: latest official Linux release, checksum-verified
+# ------------------------------------------------------------------------------
+log "------------------------------------------------------------"
+log "[6/6] Checking rustledger..."
+rustledger_missing=false
+if [ ! -f "$SCRIPT_DIR/install-rustledger.sh" ]; then
+	warn "rustledger installer not found at $SCRIPT_DIR/install-rustledger.sh"
+	rustledger_missing=true
+fi
+for dependency in curl sha256sum tar awk; do
+	if ! command -v "$dependency" >/dev/null 2>&1; then
+		warn "rustledger updater requires $dependency"
+		rustledger_missing=true
+	fi
+done
+if [ "$rustledger_missing" = true ]; then
+	STATUS_RUSTLEDGER="SKIPPED (missing dependencies)"
+	MISSING_COUNT=$((MISSING_COUNT + 1))
+elif [ "$DRY_RUN" = true ]; then
+	log "(dry-run) Would execute: $SCRIPT_DIR/install-rustledger.sh \"\$HOME/.local/bin\""
+	STATUS_RUSTLEDGER="DRY-RUN"
+elif bash "$SCRIPT_DIR/install-rustledger.sh" "$HOME/.local/bin"; then
+	STATUS_RUSTLEDGER="SUCCESS"
+	SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+else
+	warn "rustledger update failed; keeping the installed program (if any). Continuing."
+	STATUS_RUSTLEDGER="FAILED"
+	FAILED_COUNT=$((FAILED_COUNT + 1))
+fi
+
+# ------------------------------------------------------------------------------
 # Summary and Exit
 # ------------------------------------------------------------------------------
 log "==================== Summary ===================="
@@ -330,6 +365,7 @@ printf "[update-all] %-16s %s\n" "agy update:" "$STATUS_AGY"
 printf "[update-all] %-16s %s\n" "codex update:" "$STATUS_CODEX"
 printf "[update-all] %-16s %s\n" "reaper-update:" "$STATUS_REAPER"
 printf "[update-all] %-16s %s\n" "github-mcp:" "$STATUS_GITHUB_MCP"
+printf "[update-all] %-16s %s\n" "rustledger:" "$STATUS_RUSTLEDGER"
 log "================================================="
 
 if [ "$FAILED_COUNT" -gt 0 ]; then
@@ -337,7 +373,7 @@ if [ "$FAILED_COUNT" -gt 0 ]; then
 	exit 1
 fi
 
-if [ "$MISSING_COUNT" -eq 5 ]; then
+if [ "$MISSING_COUNT" -eq 6 ]; then
 	error "No developer tools were found to update."
 	exit 1
 fi

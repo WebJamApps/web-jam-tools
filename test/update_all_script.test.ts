@@ -21,13 +21,21 @@ interface RunResult {
   stderr: string;
   installed: string | null;
   installedMode: number;
+  rledger: string | null;
+  rledgerMode: number;
   downloads: string[];
+  rustledgerDownloads: string[];
   staging: string[];
 }
 
 const RELEASE_PROGRAM = "#!/bin/sh\n# fixture GitHub MCP release\nexit 0\n";
 const ARCHIVE = "github-mcp-server_Linux_x86_64.tar.gz";
 const RELEASE_URL = "https://github.com/github/github-mcp-server/releases/download/v99.0.0/";
+const RUSTLEDGER_TAG = "v0.25.0";
+const RUSTLEDGER_PROGRAM = '#!/bin/sh\necho "rledger 0.25.0"\n';
+const RUSTLEDGER_ARCHIVE = `rustledger-${RUSTLEDGER_TAG}-x86_64-unknown-linux-gnu.tar.gz`;
+const RUSTLEDGER_REPO = "https://github.com/rustledger/rustledger";
+const RUSTLEDGER_RELEASE_URL = `${RUSTLEDGER_REPO}/releases/download/${RUSTLEDGER_TAG}/`;
 
 interface ReleaseFixture {
   downloadFailure?: "metadata" | "archive" | "checksums";
@@ -35,6 +43,8 @@ interface ReleaseFixture {
   missingChecksum?: boolean;
   invalidArchive?: boolean;
   existingProgram?: string;
+  rustledgerFailure?: "redirect" | "checksumMismatch";
+  existingRledger?: string;
 }
 
 async function runUpdateAll(
@@ -48,7 +58,8 @@ async function runUpdateAll(
     const home = join(dir, "home");
     const installedDir = join(home, ".local/bin");
     const payload = join(dir, "payload");
-    for (const path of [bin, installedDir, payload]) {
+    const rustledgerPayload = join(dir, "rustledger-payload");
+    for (const path of [bin, installedDir, payload, rustledgerPayload]) {
       await Deno.mkdir(path, { recursive: true });
     }
     await Deno.writeTextFile(join(payload, "github-mcp-server"), RELEASE_PROGRAM);
@@ -81,14 +92,40 @@ async function runUpdateAll(
         })),
       }),
     );
+
+    await Deno.writeTextFile(join(rustledgerPayload, "rledger"), RUSTLEDGER_PROGRAM);
+    await Deno.chmod(join(rustledgerPayload, "rledger"), 0o755);
+    const rustledgerArchive = join(dir, RUSTLEDGER_ARCHIVE);
+    const packedRustledger = await new Deno.Command("tar", {
+      args: ["-czf", rustledgerArchive, "-C", rustledgerPayload, "rledger"],
+      clearEnv: true,
+      env: { PATH: "/usr/bin:/bin" },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(packedRustledger.code, 0);
+    const rustledgerHash = Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", await Deno.readFile(rustledgerArchive))),
+      (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("");
+    await Deno.writeTextFile(
+      join(dir, `${RUSTLEDGER_ARCHIVE}.sha256`),
+      `${
+        fixture.rustledgerFailure === "checksumMismatch" ? "0".repeat(64) : rustledgerHash
+      }  ${RUSTLEDGER_ARCHIVE}\n`,
+    );
+
     // Every execution is isolated: curl can only copy fixture files and HOME is temporary.
     await Deno.writeTextFile(
       join(bin, "curl"),
       `#!/bin/bash
 destination=''
+head_only=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) destination="$2"; shift 2 ;;
+    --connect-timeout|--max-time|--retry|--retry-delay|--speed-limit|--speed-time) shift 2 ;;
+    -*I*) head_only=1; shift ;;
     https://*) url="$1"; shift ;;
     *) shift ;;
   esac
@@ -99,6 +136,20 @@ case "$url" in
     if [ -n "\${UPDATE_ORDER_LOG:-}" ]; then echo '5: github-mcp' >> "$UPDATE_ORDER_LOG"; fi ;;
   ${RELEASE_URL}${ARCHIVE}) kind=archive; source=${ARCHIVE} ;;
   ${RELEASE_URL}github-mcp-server_99.0.0_checksums.txt) kind=checksums; source=checksums.txt ;;
+  ${RUSTLEDGER_REPO}/releases/latest)
+    if [ -n "\${UPDATE_ORDER_LOG:-}" ]; then echo '6: rustledger' >> "$UPDATE_ORDER_LOG"; fi
+    echo "redirect" >> "$FIXTURE_DIR/rustledger-downloads"
+    if [ "$FIXTURE_RUSTLEDGER_FAILURE" = "redirect" ] || [ "$head_only" -ne 1 ]; then exit 22; fi
+    printf 'HTTP/2 302\\r\\nlocation: ${RUSTLEDGER_REPO}/releases/tag/${RUSTLEDGER_TAG}\\r\\n\\r\\n'
+    exit 0 ;;
+  ${RUSTLEDGER_RELEASE_URL}${RUSTLEDGER_ARCHIVE})
+    echo "archive" >> "$FIXTURE_DIR/rustledger-downloads"
+    cp "$FIXTURE_DIR/${RUSTLEDGER_ARCHIVE}" "$destination"
+    exit 0 ;;
+  ${RUSTLEDGER_RELEASE_URL}${RUSTLEDGER_ARCHIVE}.sha256)
+    echo "checksum" >> "$FIXTURE_DIR/rustledger-downloads"
+    cp "$FIXTURE_DIR/${RUSTLEDGER_ARCHIVE}.sha256" "$destination"
+    exit 0 ;;
   *) exit 99 ;;
 esac
 echo "$kind" >> "$FIXTURE_DIR/downloads"
@@ -117,6 +168,11 @@ cp "$FIXTURE_DIR/$source" "$destination"
       await Deno.writeTextFile(installedPath, fixture.existingProgram);
       await Deno.chmod(installedPath, 0o755);
     }
+    const rledgerPath = join(installedDir, "rledger");
+    if (fixture.existingRledger !== undefined) {
+      await Deno.writeTextFile(rledgerPath, fixture.existingRledger);
+      await Deno.chmod(rledgerPath, 0o755);
+    }
     const cmd = new Deno.Command("bash", {
       args: [SCRIPT_PATH, ...args],
       stdout: "piped",
@@ -128,12 +184,16 @@ cp "$FIXTURE_DIR/$source" "$destination"
         PATH: `${bin}:${envOverrides.PATH ?? "/usr/bin:/bin"}`,
         FIXTURE_DIR: dir,
         FIXTURE_DOWNLOAD_FAILURE: fixture.downloadFailure ?? "",
+        FIXTURE_RUSTLEDGER_FAILURE: fixture.rustledgerFailure ?? "",
       },
     });
     const { code, stdout, stderr } = await cmd.output();
     let installed: string | null = null;
     let installedMode = 0;
+    let rledger: string | null = null;
+    let rledgerMode = 0;
     let downloads: string[] = [];
+    let rustledgerDownloads: string[] = [];
     try {
       installed = await Deno.readTextFile(installedPath);
       installedMode = (await Deno.stat(installedPath)).mode ?? 0;
@@ -141,7 +201,19 @@ cp "$FIXTURE_DIR/$source" "$destination"
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
     try {
+      rledger = await Deno.readTextFile(rledgerPath);
+      rledgerMode = (await Deno.stat(rledgerPath)).mode ?? 0;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    try {
       downloads = (await Deno.readTextFile(join(dir, "downloads"))).trim().split("\n");
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    try {
+      rustledgerDownloads = (await Deno.readTextFile(join(dir, "rustledger-downloads"))).trim()
+        .split("\n");
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
@@ -151,9 +223,13 @@ cp "$FIXTURE_DIR/$source" "$destination"
       stderr: new TextDecoder().decode(stderr),
       installed,
       installedMode,
+      rledger,
+      rledgerMode,
       downloads,
+      rustledgerDownloads,
       staging: [...Deno.readDirSync(installedDir)].filter((entry) =>
-        entry.name.startsWith(".github-mcp-update.")
+        entry.name.startsWith(".github-mcp-update.") ||
+        entry.name.startsWith(".rustledger-install.")
       ).map((entry) => entry.name),
     };
   } finally {
@@ -178,6 +254,8 @@ Deno.test("scripts/update-all.sh --help displays usage and returns 0", async () 
   assertStringIncludes(result.stdout, "2. agy update");
   assertStringIncludes(result.stdout, "3. codex update");
   assertStringIncludes(result.stdout, "4. reaper-update");
+  assertStringIncludes(result.stdout, "5. github-mcp-server");
+  assertStringIncludes(result.stdout, "6. rustledger");
   assertStringIncludes(result.stdout, "Tool Installation Quick Reference (Linux):");
 });
 
@@ -222,9 +300,15 @@ Deno.test("scripts/update-all.sh --dry-run prints planned execution in order wit
     assertStringIncludes(result.stdout, "agy update:      DRY-RUN");
     assertStringIncludes(result.stdout, "codex update:    DRY-RUN");
     assertStringIncludes(result.stdout, "reaper-update:   DRY-RUN");
+    assertStringIncludes(result.stdout, "[6/6] Checking rustledger...");
+    assertStringIncludes(result.stdout, "(dry-run) Would execute:");
+    assertStringIncludes(result.stdout, "install-rustledger.sh");
+    assertStringIncludes(result.stdout, "rustledger:      DRY-RUN");
     assertStringIncludes(result.stdout, "Dry run completed successfully.");
     assertEquals(result.downloads, []);
+    assertEquals(result.rustledgerDownloads, []);
     assertEquals(result.installed, null);
+    assertEquals(result.rledger, null);
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
@@ -286,7 +370,7 @@ Deno.test("scripts/update-all.sh --dry-run reports skipped status when a tool is
   }
 });
 
-Deno.test("scripts/update-all.sh executes all 5 updates in exact sequence and records success", async () => {
+Deno.test("scripts/update-all.sh executes all 6 updates in exact sequence and records success", async () => {
   const tempDir = await Deno.makeTempDir();
   try {
     const logFile = join(tempDir, "execution.log");
@@ -331,9 +415,11 @@ Deno.test("scripts/update-all.sh executes all 5 updates in exact sequence and re
     assertStringIncludes(result.stdout, "agy update:      SUCCESS");
     assertStringIncludes(result.stdout, "codex update:    SUCCESS");
     assertStringIncludes(result.stdout, "reaper-update:   SUCCESS");
+    assertStringIncludes(result.stdout, "github-mcp:      SUCCESS");
+    assertStringIncludes(result.stdout, "rustledger:      SUCCESS");
     assertStringIncludes(
       result.stdout,
-      "All available developer tool updates completed successfully (5 succeeded).",
+      "All available developer tool updates completed successfully (6 succeeded).",
     );
 
     const logContent = await Deno.readTextFile(logFile);
@@ -344,7 +430,11 @@ Deno.test("scripts/update-all.sh executes all 5 updates in exact sequence and re
       "3: codex update",
       "4: reaper",
       "5: github-mcp",
+      "6: rustledger",
     ]);
+    assertEquals(result.rledger, RUSTLEDGER_PROGRAM);
+    assertEquals(result.rledgerMode & 0o777, 0o755);
+    assertEquals(result.rustledgerDownloads, ["redirect", "archive", "checksum"]);
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
@@ -430,7 +520,7 @@ Deno.test("scripts/update-all.sh reports skipped status when a tool is not insta
     assertStringIncludes(result.stderr, "REAPER updater not found");
     assertStringIncludes(
       result.stdout,
-      "All available developer tool updates completed successfully (2 succeeded).",
+      "All available developer tool updates completed successfully (3 succeeded).",
     );
   } finally {
     await Deno.remove(tempDir, { recursive: true });
@@ -521,5 +611,26 @@ for (const [name, fixture] of FAILED_RELEASES) {
     assertStringIncludes(result.stdout, "==================== Summary");
     assertStringIncludes(result.stdout, "reaper-update:   SUCCESS");
     assertStringIncludes(result.stderr, "keeping the installed program (if any). Continuing.");
+  });
+}
+
+for (const failure of ["redirect", "checksumMismatch"] as const) {
+  Deno.test(`rustledger ${failure} warns, keeps existing rledger intact, prints FAILED in summary, exits 1`, async () => {
+    const previous = '#!/bin/sh\necho "rledger 0.24.0"\n';
+    const result = await runUpdateAll([], OTHER_UPDATERS, {
+      rustledgerFailure: failure,
+      existingRledger: previous,
+    });
+    assertEquals(result.code, 1);
+    assertEquals(result.rledger, previous);
+    assertEquals(result.rledgerMode & 0o777, 0o755);
+    assertEquals(result.staging, []);
+    assertStringIncludes(result.stdout, "rustledger:      FAILED");
+    assertStringIncludes(result.stdout, "==================== Summary");
+    assertStringIncludes(result.stdout, "github-mcp:      SUCCESS");
+    assertStringIncludes(
+      result.stderr,
+      "rustledger update failed; keeping the installed program (if any). Continuing.",
+    );
   });
 }
