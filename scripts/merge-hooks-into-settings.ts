@@ -180,7 +180,7 @@ export function merge(settingsPath: string, args: string[]): number {
   try {
     const raw = Deno.readTextFileSync(settingsPath);
     fileExists = true;
-    const parsed = raw.trim() ? JSON.parse(raw) : {};
+    const parsed = isCheckMode ? JSON.parse(raw) : (raw.trim() ? JSON.parse(raw) : {});
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error("settings file must contain a JSON object");
     }

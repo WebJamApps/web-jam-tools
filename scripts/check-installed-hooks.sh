@@ -3,6 +3,27 @@
 DRIFT=0
 READ_FAILURE=0
 
+compare_file_contents() {
+  local label="$1"
+  local installed="$2"
+  local reviewed="$3"
+
+  if [ ! -r "$installed" ] || [ ! -r "$reviewed" ]; then
+    echo "error: cannot read $label for content comparison ($installed vs $reviewed)" >&2
+    READ_FAILURE=1
+    return
+  fi
+  local cmp_status=0
+  cmp -s "$installed" "$reviewed" || cmp_status=$?
+  if [ "$cmp_status" -eq 1 ]; then
+    echo "drift: $label content at $installed differs from $reviewed" >&2
+    DRIFT=1
+  elif [ "$cmp_status" -ne 0 ]; then
+    echo "error: failed to compare $label ($installed vs $reviewed, cmp exit $cmp_status)" >&2
+    READ_FAILURE=1
+  fi
+}
+
 check_linked_file() {
   local label="$1"
   local dest="$2"
@@ -30,15 +51,68 @@ check_linked_file() {
     DRIFT=1
     return
   fi
-  if [ ! -r "$dest" ] || [ ! -r "$reviewed_src" ]; then
-    echo "error: cannot read $label for content comparison ($dest vs $reviewed_src)" >&2
+  compare_file_contents "$label" "$dest" "$reviewed_src"
+}
+
+compare_directory_files() {
+  local label="$1"
+  local installed_dir="$2"
+  local reviewed_dir="$3"
+  local exec_mode="$4" # "always", "if-src-exec", or "none"
+
+  if [ ! -d "$installed_dir" ]; then
+    if [ -e "$installed_dir" ] || [ -L "$installed_dir" ]; then
+      echo "error: $label directory $installed_dir is not a directory" >&2
+      READ_FAILURE=1
+    elif [ -d "$reviewed_dir" ]; then
+      echo "drift: $label directory is missing at $installed_dir" >&2
+      DRIFT=1
+    fi
+    return
+  fi
+  if [ ! -r "$installed_dir" ] || [ ! -x "$installed_dir" ]; then
+    echo "error: cannot read $label directory $installed_dir" >&2
     READ_FAILURE=1
     return
   fi
-  if ! cmp -s "$dest" "$reviewed_src"; then
-    echo "drift: $label content at $dest differs from $reviewed_src" >&2
-    DRIFT=1
+
+  local src name installed reviewed
+  if [ -d "$reviewed_dir" ]; then
+    if [ ! -r "$reviewed_dir" ] || [ ! -x "$reviewed_dir" ]; then
+      echo "error: cannot read $label directory $reviewed_dir" >&2
+      READ_FAILURE=1
+      return
+    fi
+    for src in "$reviewed_dir"/*; do
+      [ -f "$src" ] || continue
+      name="$(basename "$src")"
+      installed="$installed_dir/$name"
+      if [ ! -f "$installed" ]; then
+        echo "drift: $label $name is missing at $installed" >&2
+        DRIFT=1
+        continue
+      fi
+      compare_file_contents "$label $name" "$installed" "$src"
+      if [ "$exec_mode" = "always" ] && [ ! -x "$installed" ]; then
+        echo "drift: $label $name at $installed is not executable" >&2
+        DRIFT=1
+      elif [ "$exec_mode" = "if-src-exec" ] && [ -x "$src" ] && [ ! -x "$installed" ]; then
+        echo "drift: $label $name at $installed is not executable" >&2
+        DRIFT=1
+      fi
+    done
   fi
+
+  for installed in "$installed_dir"/*; do
+    [ -e "$installed" ] || [ -L "$installed" ] || continue
+    [ -d "$installed" ] && continue
+    name="$(basename "$installed")"
+    reviewed="$reviewed_dir/$name"
+    if [ ! -f "$reviewed" ]; then
+      echo "drift: unexpected $label $name at $installed (not in $reviewed_dir)" >&2
+      DRIFT=1
+    fi
+  done
 }
 
 record_check_status() {
@@ -55,6 +129,49 @@ for src in "$HOOKS_SRC"/*.sh; do
   name="$(basename "$src")"
   dest="$HOOKS_DEST/$name"
   check_linked_file "hook script $name" "$dest" "$EXPECTED_HOOKS_SRC/$name" "$src"
+done
+
+# Compare runtime hook helpers and non-.sh hook data files executed from the
+# primary checkout beside the symlinked wrappers (e.g. hooks/lib/*, hooks/*.yaml).
+compare_directory_files "hook helper" "$EXPECTED_HOOKS_SRC/lib" "$HOOKS_SRC/lib" "if-src-exec"
+for src in "$HOOKS_SRC"/*; do
+  [ -f "$src" ] || continue
+  name="$(basename "$src")"
+  [[ "$name" == *.sh ]] && continue
+  installed="$EXPECTED_HOOKS_SRC/$name"
+  if [ ! -f "$installed" ]; then
+    echo "drift: hook data file $name is missing at $installed" >&2
+    DRIFT=1
+  else
+    compare_file_contents "hook data file $name" "$installed" "$src"
+  fi
+done
+if [ -d "$EXPECTED_HOOKS_SRC" ]; then
+  for installed in "$EXPECTED_HOOKS_SRC"/*; do
+    [ -f "$installed" ] || continue
+    name="$(basename "$installed")"
+    [[ "$name" == *.sh ]] && continue
+    if [ ! -f "$HOOKS_SRC/$name" ]; then
+      echo "drift: unexpected hook data file $name at $installed (not in $HOOKS_SRC)" >&2
+      DRIFT=1
+    fi
+  done
+fi
+for rel_helper in \
+  "src/prune-local-permission-allows/cli.ts" \
+  "src/shared/codex_running_model.ts" \
+  "scripts/write_issue_approval_token.ts"; do
+  installed="$EXPECTED_LINK_REPO_DIR/$rel_helper"
+  reviewed="$REPO_DIR/$rel_helper"
+  if [ -f "$reviewed" ] && [ ! -f "$installed" ]; then
+    echo "drift: hook runtime helper $rel_helper is missing at $installed" >&2
+    DRIFT=1
+  elif [ ! -f "$reviewed" ] && [ -f "$installed" ]; then
+    echo "drift: unexpected hook runtime helper $rel_helper at $installed (not in $REPO_DIR)" >&2
+    DRIFT=1
+  elif [ -f "$reviewed" ] && [ -f "$installed" ]; then
+    compare_file_contents "hook runtime helper $rel_helper" "$installed" "$reviewed"
+  fi
 done
 
 if [ -d "$HOOKS_DEST" ]; then
@@ -191,22 +308,8 @@ if [ "$HOOKS_DEST_IS_DEFAULT" = "1" ] || [ "$GIT_HOOKS_PATH_EXPLICIT" = "1" ]; t
   elif [ "$(readlink -f "$current_hooks_path" 2>/dev/null || echo "$current_hooks_path")" != "$(readlink -f "$CANONICAL_GIT_HOOKS" 2>/dev/null || echo "$CANONICAL_GIT_HOOKS")" ]; then
     echo "drift: git config --global core.hooksPath ($current_hooks_path) does not point to $CANONICAL_GIT_HOOKS" >&2
     DRIFT=1
-  elif [ -d "$REPO_DIR/git-hooks" ]; then
-    for src in "$REPO_DIR/git-hooks"/*; do
-      [ -f "$src" ] || continue
-      name="$(basename "$src")"
-      installed="$CANONICAL_GIT_HOOKS/$name"
-      if [ ! -f "$installed" ]; then
-        echo "drift: git hook $name is missing at $installed" >&2
-        DRIFT=1
-      elif [ ! -r "$installed" ] || [ ! -r "$src" ]; then
-        echo "error: cannot read git hook $name for content comparison ($installed vs $src)" >&2
-        READ_FAILURE=1
-      elif ! cmp -s "$installed" "$src"; then
-        echo "drift: git hook $name content at $installed differs from $src" >&2
-        DRIFT=1
-      fi
-    done
+  else
+    compare_directory_files "git hook" "$CANONICAL_GIT_HOOKS" "$REPO_DIR/git-hooks" "always"
   fi
 fi
 

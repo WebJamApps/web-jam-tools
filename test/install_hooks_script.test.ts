@@ -1325,16 +1325,51 @@ Deno.test("install-hooks.sh --check preserves the fixture on agreement, drift an
     await Deno.writeTextFile(`${directory}/codex-hooks.json`, codexHooksBackup);
 
     const settingsBackup = await Deno.readTextFile(settingsPath);
-    await Deno.writeTextFile(settingsPath, "{");
-    const malformedSettings = await verify();
-    assertEquals(malformedSettings.code, 1, malformedSettings.stderr);
-    assertStringIncludes(malformedSettings.stderr, "is not valid JSON");
-    assertStringIncludes(malformedSettings.stderr, "error: could not verify hook installation");
+    for (const invalidSettings of ["{", "", "   \n"]) {
+      await Deno.writeTextFile(settingsPath, invalidSettings);
+      const malformedSettings = await verify();
+      assertEquals(malformedSettings.code, 1, malformedSettings.stderr);
+      assertStringIncludes(malformedSettings.stderr, "is not valid JSON");
+      assertStringIncludes(malformedSettings.stderr, "error: could not verify hook installation");
+      assert(
+        !malformedSettings.stderr.includes("error: drift detected"),
+        `malformed/empty settings.json (${
+          JSON.stringify(invalidSettings)
+        }) must report read failure, not drift: ${malformedSettings.stderr}`,
+      );
+    }
+    // Distinguish a missing settings file (drift) from a present empty/invalid file (read failure).
+    await Deno.remove(settingsPath);
+    const missingSettings = await verify();
+    assertEquals(missingSettings.code, 1, missingSettings.stderr);
+    assertStringIncludes(missingSettings.stderr, "error: drift detected");
     assert(
-      !malformedSettings.stderr.includes("error: drift detected"),
-      `malformed settings.json must report read failure, not drift: ${malformedSettings.stderr}`,
+      !missingSettings.stderr.includes("error: could not verify hook installation"),
+      `missing settings.json must report drift, not read failure: ${missingSettings.stderr}`,
     );
     await Deno.writeTextFile(settingsPath, settingsBackup);
+
+    // A cmp exit status of 2 (comparison error) must classify as READ_FAILURE, not DRIFT.
+    const fakeCmpDir = await Deno.makeTempDir();
+    try {
+      await Deno.writeTextFile(`${fakeCmpDir}/cmp`, "#!/usr/bin/env bash\nexit 2\n");
+      await Deno.chmod(`${fakeCmpDir}/cmp`, 0o755);
+      const beforeCmp = snapshotInstallation(directory);
+      const cmpErr = await run("bash", [...args, "--check"], {
+        ...env,
+        PATH: `${fakeCmpDir}:${Deno.env.get("PATH") ?? ""}`,
+      });
+      assertEquals(snapshotInstallation(directory), beforeCmp);
+      assertEquals(cmpErr.code, 1, cmpErr.stderr);
+      assertStringIncludes(cmpErr.stderr, "error: failed to compare");
+      assertStringIncludes(cmpErr.stderr, "error: could not verify hook installation");
+      assert(
+        !cmpErr.stderr.includes("error: drift detected"),
+        `cmp exit 2 must report read failure, not drift: ${cmpErr.stderr}`,
+      );
+    } finally {
+      await Deno.remove(fakeCmpDir, { recursive: true });
+    }
   } finally {
     await Deno.remove(directory, { recursive: true });
   }
@@ -1392,6 +1427,19 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       await Deno.remove(installedHook);
       await Deno.symlink(`${mainRepo}/hooks/semver-push-reminder.sh`, installedHook);
 
+      // Helper-only change in hooks/lib/ (wrappers identical) reports drift across checkouts.
+      const reviewedHelper = `${worktree}/hooks/lib/check_production_media_change.ts`;
+      const originalHelper = await Deno.readTextFile(reviewedHelper);
+      await Deno.writeTextFile(reviewedHelper, `${originalHelper}\n// review helper change\n`);
+      const helperDrift = await verifyFromWorktree();
+      assertEquals(helperDrift.code, 1, helperDrift.stdout + helperDrift.stderr);
+      assertStringIncludes(
+        helperDrift.stderr,
+        "drift: hook helper check_production_media_change.ts content",
+      );
+      assertStringIncludes(helperDrift.stderr, "error: drift detected");
+      await Deno.writeTextFile(reviewedHelper, originalHelper);
+
       // Divergent git-hooks content in the reviewed worktree also reports drift.
       const reviewedGitHook = `${worktree}/git-hooks/pre-push`;
       const originalGitHook = await Deno.readTextFile(reviewedGitHook);
@@ -1401,6 +1449,30 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       assertStringIncludes(gitHookDrift.stderr, "drift: git hook pre-push content");
       assertStringIncludes(gitHookDrift.stderr, "error: drift detected");
       await Deno.writeTextFile(reviewedGitHook, originalGitHook);
+
+      // Removing a git hook in the review worktree flags the still-active canonical hook as drift.
+      const reviewedRefTx = `${worktree}/git-hooks/reference-transaction`;
+      const originalRefTx = await Deno.readTextFile(reviewedRefTx);
+      await Deno.remove(reviewedRefTx);
+      const extraGitHookDrift = await verifyFromWorktree();
+      assertEquals(extraGitHookDrift.code, 1, extraGitHookDrift.stdout + extraGitHookDrift.stderr);
+      assertStringIncludes(
+        extraGitHookDrift.stderr,
+        "drift: unexpected git hook reference-transaction",
+      );
+      assertStringIncludes(extraGitHookDrift.stderr, "error: drift detected");
+      await Deno.writeTextFile(reviewedRefTx, originalRefTx);
+      await Deno.chmod(reviewedRefTx, 0o755);
+
+      // A non-executable installed git hook with matching bytes reports drift.
+      const installedPrePush = `${mainRepo}/git-hooks/pre-push`;
+      await Deno.chmod(installedPrePush, 0o644);
+      const nonExecDrift = await verifyFromWorktree();
+      assertEquals(nonExecDrift.code, 1, nonExecDrift.stdout + nonExecDrift.stderr);
+      assertStringIncludes(nonExecDrift.stderr, "drift: git hook pre-push at");
+      assertStringIncludes(nonExecDrift.stderr, "is not executable");
+      assertStringIncludes(nonExecDrift.stderr, "error: drift detected");
+      await Deno.chmod(installedPrePush, 0o755);
 
       // Restoring the worktree returns to clean agreement.
       const restored = await verifyFromWorktree();
