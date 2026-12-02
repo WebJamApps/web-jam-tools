@@ -779,7 +779,7 @@ const ALLOWED_MULTI_LABEL_LANES: readonly (readonly string[])[] = [
 ];
 
 // Frozen copy of the retired model labels: a set holding one is refused, even beside a known label.
-const RETIRED_MODEL_LABELS: readonly string[] = ["Argon"];
+const RETIRED_MODEL_LABELS: readonly string[] = ["Argon", "Flash"];
 
 export function decide(
   labels: string[],

@@ -32,7 +32,7 @@ export const MODEL_LABEL_CASES: Array<{
   { labels: ["Hydrogen", "Argon", "Sol"], error: "retired model label" },
   { labels: ["Sonnet", "Sonnet"] },
   { labels: ["Sonnet"], reason: "   " },
-  { labels: ["Flash"], error: "no model label" },
+  { labels: ["Flash"], error: "retired model label" },
   { labels: ["Opus"] },
   { labels: ["Neon"] },
   { labels: ["Carbon"] },

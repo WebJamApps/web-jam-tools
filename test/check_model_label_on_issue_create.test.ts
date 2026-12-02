@@ -114,15 +114,25 @@ Deno.test("decide: only Fable requires escalation justification", () => {
   }
 
   // Retired labels are no model label at all (web-jam-tools#1202, web-jam-tools#1551)
-  for (const retired of ["Flash", "Terra Med", "Terra High"]) {
+  for (const retired of ["Terra Med", "Terra High"]) {
     assertEquals(decide([retired], modelLabels).startsWith("DENY:no model label"), true, retired);
   }
 
   // Retired Argon is refused alone and beside a known label (web-jam-tools#1952)
-  for (const labels of [["Argon"], ["Sol", "Argon"], ["Argon", "Hydrogen"], ["Argon", "Fable"]]) {
+  for (
+    const [name, labels] of [
+      ["Argon", ["Argon"]],
+      ["Argon", ["Sol", "Argon"]],
+      ["Argon", ["Argon", "Hydrogen"]],
+      ["Argon", ["Argon", "Fable"]],
+      ["Flash", ["Flash"]],
+      ["Flash", ["Sol", "Flash"]],
+      ["Flash", ["Flash", "Hydrogen"]],
+    ] as const
+  ) {
     assertEquals(
-      decide(labels, modelLabels, "x").startsWith(
-        "DENY:retired model label (Argon) is not a known model label",
+      decide([...labels], modelLabels, "x").startsWith(
+        `DENY:retired model label (${name}) is not a known model label`,
       ),
       true,
       labels.join(" / "),

@@ -9,7 +9,7 @@ export const DEFAULT_MODEL_LABELS_PATH = new URL(
 export const SHARED_MODEL_LABELS = ["Hydrogen"] as const;
 
 /** Labels of models that left the team. A set holding one is refused, even beside a known label. */
-export const RETIRED_MODEL_LABELS = ["Argon"] as const;
+export const RETIRED_MODEL_LABELS = ["Argon", "Flash"] as const;
 
 /** The retired labels a set holds, in the order given. */
 export function retiredModelLabels(labels: readonly string[]): string[] {

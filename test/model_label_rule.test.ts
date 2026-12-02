@@ -101,7 +101,10 @@ Deno.test("plan lint checks label combinations without requiring a reason column
 
 Deno.test("retired Flash is unknown to the canonical label vocabulary", () => {
   const vocabulary = loadModelLabels();
-  assertEquals(modelLabelViolation(["Flash"], vocabulary), "no model label");
+  assertEquals(
+    modelLabelViolation(["Flash"], vocabulary),
+    "retired model label (Flash) is not a known model label",
+  );
   assertThrows(() => readPlanModelLabels("Flash", vocabulary), Error, 'Unknown model tier "Flash"');
   for (const name of ["Carbon", "Terra", "Hydrogen", "Fable", "Neon"]) {
     assertEquals(vocabulary.has(name), true);
@@ -123,4 +126,15 @@ Deno.test("retired Argon is refused alone, beside a known label, and in a plan c
     Error,
     'Unknown model tier "Argon"',
   );
+});
+
+Deno.test("retired Flash is refused beside a known label", () => {
+  const vocabulary = loadModelLabels();
+  for (const labels of [["Sol", "Flash"], ["Flash", "Hydrogen"], ["Flash", "Fable"]]) {
+    assertEquals(
+      modelLabelViolation(labels, vocabulary, "x"),
+      "retired model label (Flash) is not a known model label",
+      JSON.stringify(labels),
+    );
+  }
 });
