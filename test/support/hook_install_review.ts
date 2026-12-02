@@ -19,6 +19,7 @@ export async function testHookInstallReview(
     const installer = path.join(scripts, "install-hooks.sh");
     const verifier = path.join(scripts, "check-installed-hooks.sh");
     const missingMerge = "missing-settings-merge.ts";
+    const missingDeps = "missing-hook-runtime-deps.ts";
     const installerSource = await Deno.readTextFile(path.join(repo, "scripts/install-hooks.sh"));
     const verifierSource = await Deno.readTextFile(
       path.join(repo, "scripts/check-installed-hooks.sh"),
@@ -47,6 +48,12 @@ export async function testHookInstallReview(
         entry: installerSource,
         helper: verifierSource.replaceAll("merge-hooks-into-settings.ts", missingMerge),
         reason: `Cannot read the script ${path.join(scripts, missingMerge)} yet`,
+      },
+      {
+        cwd: review,
+        entry: installerSource,
+        helper: verifierSource.replaceAll("check-hook-runtime-deps.ts", missingDeps),
+        reason: `Cannot read the script ${path.join(scripts, missingDeps)} yet`,
       },
       {
         cwd: review,

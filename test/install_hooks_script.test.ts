@@ -719,7 +719,12 @@ async function withTempWorktree(
   await Deno.mkdir(`${mainRepo}/scripts`, { recursive: true });
   await Deno.copyFile(INSTALL_SCRIPT, `${mainRepo}/scripts/install-hooks.sh`);
   for (
-    const name of ["check-installed-hooks.sh", "dropbox-deny-rules.txt", "claude-auto-mode.json"]
+    const name of [
+      "check-installed-hooks.sh",
+      "check-hook-runtime-deps.ts",
+      "dropbox-deny-rules.txt",
+      "claude-auto-mode.json",
+    ]
   ) {
     await Deno.copyFile(`${REPO_ROOT}scripts/${name}`, `${mainRepo}/scripts/${name}`);
   }
@@ -775,7 +780,9 @@ async function withTempWorktree(
     `${REPO_ROOT}src/session-load/limits.json`,
     `${mainRepo}/src/session-load/limits.json`,
   );
-  for (const sub of ["src/memory-index", "src/prune-local-permission-allows"]) {
+  for (
+    const sub of ["src/memory-index", "src/prune-local-permission-allows", "src/design-issue"]
+  ) {
     await Deno.mkdir(`${mainRepo}/${sub}`, { recursive: true });
     for (const entry of Deno.readDirSync(`${REPO_ROOT}${sub}`)) {
       if (entry.isFile) {
@@ -1448,12 +1455,14 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       assertStringIncludes(helperDrift.stderr, "error: drift detected");
       await Deno.writeTextFile(reviewedHelper, originalHelper);
 
-      // External implementation-only changes outside hooks/lib (both a direct hook entry point
-      // and a transitive import of one) report drift across checkouts.
+      // External implementation-only changes outside hooks/lib — a direct hook entry point
+      // (memory-index), a transitive import (prune.ts), and the pre-push configured-Deno task
+      // entry point (design:check-copies -> src/design-issue/cli.ts) — all report drift.
       for (
         const relExternal of [
           "src/memory-index/cli.ts",
           "src/prune-local-permission-allows/prune.ts",
+          "src/design-issue/cli.ts",
         ]
       ) {
         const reviewedExternal = `${worktree}/${relExternal}`;
@@ -1471,6 +1480,21 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
         assertStringIncludes(externalDrift.stderr, "error: drift detected");
         await Deno.writeTextFile(reviewedExternal, originalExternal);
       }
+
+      // A symlink inside the reviewed checkout pointing outside the checkout root is refused
+      // as a verification failure (READ_FAILURE) rather than read or classified as repo-owned.
+      const outsideTarget = `${home}/outside-dependency.ts`;
+      await Deno.writeTextFile(outsideTarget, "export const leaked = true;\n");
+      const reviewedDesignCli = `${worktree}/src/design-issue/cli.ts`;
+      const originalDesignCli = await Deno.readTextFile(reviewedDesignCli);
+      await Deno.remove(reviewedDesignCli);
+      await Deno.symlink(outsideTarget, reviewedDesignCli);
+      const boundaryEscape = await verifyFromWorktree();
+      assertEquals(boundaryEscape.code, 1, boundaryEscape.stdout + boundaryEscape.stderr);
+      assertStringIncludes(boundaryEscape.stderr, "error: could not verify hook installation");
+      assert(!boundaryEscape.stderr.includes("error: drift detected"), boundaryEscape.stderr);
+      await Deno.remove(reviewedDesignCli);
+      await Deno.writeTextFile(reviewedDesignCli, originalDesignCli);
 
       // Divergent git-hooks content in the reviewed worktree also reports drift.
       const reviewedGitHook = `${worktree}/git-hooks/pre-push`;
