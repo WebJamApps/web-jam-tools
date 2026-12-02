@@ -21,6 +21,7 @@ interface InstallerFixtureOptions {
   archiveDownloadFail?: boolean;
   checksumDownloadFail?: boolean;
   symlinkEntry?: boolean;
+  payloadRawContent?: string;
   extraArgs?: string[];
 }
 
@@ -72,6 +73,9 @@ async function runInstallerFixture(
     const payloadEntry = join(payload, "rledger");
     if (opts.symlinkEntry) {
       await Deno.symlink("/bin/echo", payloadEntry);
+    } else if (opts.payloadRawContent !== undefined) {
+      await Deno.writeTextFile(payloadEntry, opts.payloadRawContent);
+      await Deno.chmod(payloadEntry, 0o755);
     } else {
       await Deno.writeTextFile(payloadEntry, makeFakeRledgerScript(versionNum));
       await Deno.chmod(payloadEntry, 0o755);
@@ -311,6 +315,20 @@ Deno.test("install-rustledger.sh refuses archive whose rledger entry is a symlin
   assertStringIncludes(result.stderr, "not a regular file");
   assertEquals(result.installedText, existing);
   assertEquals(result.stagingEntries, []);
+});
+
+Deno.test("install-rustledger.sh refuses extracted binary that fails --version and leaves existing binary untouched", async () => {
+  const existing = makeFakeRledgerScript("0.24.0");
+  const result = await runInstallerFixture({
+    tag: "v0.25.0",
+    existingVersion: "0.24.0",
+    payloadRawContent: "#!/bin/sh\necho 'GLIBC_2.39 not found' >&2\nexit 127\n",
+  });
+  assertEquals(result.code, 1);
+  assertStringIncludes(result.stderr, "failed --version");
+  assertEquals(result.installedText, existing);
+  assertEquals(result.stagingEntries, []);
+  assertEquals(result.stdout, "");
 });
 
 Deno.test("install-rustledger.sh exits 2 with usage when <dest-dir> is missing", async () => {

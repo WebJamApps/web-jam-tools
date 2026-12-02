@@ -112,5 +112,9 @@ if [ -L "$work/rledger" ] || [ ! -f "$work/rledger" ]; then
 fi
 
 chmod 0755 "$work/rledger"
+if ! installed_version="$("$work/rledger" --version)"; then
+  echo "install-rustledger: extracted rledger failed --version check; nothing installed." >&2
+  exit 1
+fi
 mv -f -- "$work/rledger" "$dest/rledger"
-"$dest/rledger" --version
+printf '%s\n' "$installed_version"
