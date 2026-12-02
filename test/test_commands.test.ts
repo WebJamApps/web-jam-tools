@@ -272,6 +272,78 @@ Deno.test("test commands: HTTP 502 for web-jam-tools' deno.json refuses a JaMmus
   assertRefused(await runIssue({ repo: "JaMmusic", body, files }), "web-jam-tools", "`deno.json`");
 });
 
+Deno.test("test commands: a 404 for a ref that cannot be read refuses, not a missing file", async () => {
+  const files = {
+    ...appendixFiles(),
+    "JaMmusic/deno.json": { error: "gh: No commit found for the ref dev (HTTP 404)" },
+    "JaMmusic/branches/dev": { error: "gh: Not Found (HTTP 404)" },
+  };
+  assertRefused(
+    await runIssue({ repo: "JaMmusic", body: issueBody(span("deno task check")), files }),
+    "JaMmusic",
+    "`deno.json`",
+    "dev branch could not be read",
+  );
+});
+
+Deno.test("test commands: a 404 from a repository that cannot be read refuses", async () => {
+  const files = { ...appendixFiles(), "JaMmusic/branches/dev": { error: "gh: HTTP 502" } };
+  assertRefused(
+    await runIssue({ repo: "JaMmusic", body: issueBody(span("deno task check")), files }),
+    "JaMmusic",
+    "dev branch could not be read",
+  );
+});
+
+Deno.test("test commands: a 404 is a missing file only once the dev branch reads", async () => {
+  const calls: string[][] = [];
+  const result = await checkIssueTestCommands({
+    repo: "JaMmusic",
+    title: "lib/x: a change",
+    body: issueBody(span("deno task check")),
+    runGh: stubGh(appendixFiles(), calls),
+  });
+  assertEquals(result, null);
+  assert(calls.some((c) => c[1] === "repos/WebJamApps/JaMmusic/branches/dev"));
+});
+
+// --- Quoting ---
+
+Deno.test("test commands: a quoted npm script name is read without its quotes", async () => {
+  assertEquals(
+    await runIssue({ repo: "web-jam-back", body: issueBody(span('npm run "test:unit"')) }),
+    null,
+  );
+  assertEquals(
+    await runIssue({ repo: "web-jam-back", body: issueBody(span("npm run 'test:unit'")) }),
+    null,
+  );
+});
+
+Deno.test("test commands: a pipe inside a quoted argument does not start a command", async () => {
+  const command = 'npm test -- --grep "status | npm run missing-script | done"';
+  assertEquals(await runIssue({ repo: "web-jam-back", body: issueBody(span(command)) }), null);
+  assertEquals(
+    await runIssue({ repo: "web-jam-back", body: issueBody(fence(command)) }),
+    null,
+  );
+});
+
+Deno.test("test commands: a pipe outside quotes still starts a command", async () => {
+  const command = 'npm test -- --grep "status" | npm run missing-script';
+  assertRefused(
+    await runIssue({ repo: "web-jam-back", body: issueBody(span(command)) }),
+    "`npm run missing-script`",
+  );
+});
+
+Deno.test("test commands: a quoted NAME=value setting before a command is dropped", async () => {
+  assertEquals(
+    await runIssue({ repo: "web-jam-back", body: issueBody(span('CI="a b" npm run test:unit')) }),
+    null,
+  );
+});
+
 // --- In deno task design:lint-plan ---
 
 function runRow(repo: string, cells: string[], rowTitle = "lib/x: a change") {

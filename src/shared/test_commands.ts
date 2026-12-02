@@ -135,13 +135,82 @@ function splitFences(lines: string[]): { fenced: string[]; prose: string } {
   return { fenced, prose: prose.join("\n") };
 }
 
-/** Splits a command at `&&`, `||`, `;` and `|`, dropping leading `NAME=value` settings. */
+type ShellToken = { op: string } | { word: string; raw: string };
+
+/** Reads `command` the way a shell splits it: words, with single and double quotes and backslash
+ * escapes taken out of their values, and the `&&`, `||`, `;` and `|` that separate commands. An
+ * operator inside quotes is part of a word. */
+function shellTokens(command: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let word = "";
+  let start = -1;
+  const end = (at: number) => {
+    if (start !== -1) tokens.push({ word, raw: command.slice(start, at) });
+    word = "";
+    start = -1;
+  };
+  let i = 0;
+  while (i < command.length) {
+    const c = command[i];
+    if (/\s/.test(c)) {
+      end(i);
+      i++;
+      continue;
+    }
+    const op = ["&&", "||", ";", "|"].find((o) => command.startsWith(o, i));
+    if (op) {
+      end(i);
+      tokens.push({ op });
+      i += op.length;
+      continue;
+    }
+    if (start === -1) start = i;
+    if (c === "\\") {
+      word += command[i + 1] ?? "";
+      i += 2;
+    } else if (c === "'") {
+      const close = command.indexOf("'", i + 1);
+      const stop = close === -1 ? command.length : close;
+      word += command.slice(i + 1, stop);
+      i = stop + 1;
+    } else if (c === '"') {
+      i++;
+      while (i < command.length && command[i] !== '"') {
+        if (command[i] === "\\" && /["\\$`]/.test(command[i + 1] ?? "")) i++;
+        word += command[i];
+        i++;
+      }
+      i++;
+    } else {
+      word += c;
+      i++;
+    }
+  }
+  end(command.length);
+  return tokens;
+}
+
+/** The unquoted words of the first command in `part`. */
+function shellWords(part: string): string[] {
+  const words: string[] = [];
+  for (const token of shellTokens(part)) {
+    if ("op" in token) break;
+    words.push(token.word);
+  }
+  return words;
+}
+
+/** Splits a command at the `&&`, `||`, `;` and `|` outside quotes, dropping leading `NAME=value`
+ * settings. Each part keeps its words as written, quotes included. */
 function commandParts(command: string): string[] {
-  return command.split(/&&|\|\||;|\|/).map((part) => {
-    const words = part.trim().split(/\s+/).filter(Boolean);
-    while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
-    return words.join(" ");
-  }).filter(Boolean);
+  const parts: string[][] = [[]];
+  for (const token of shellTokens(command)) {
+    if ("op" in token) parts.push([]);
+    else if (parts.at(-1)!.length > 0 || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token.raw)) {
+      parts.at(-1)!.push(token.raw);
+    }
+  }
+  return parts.map((words) => words.join(" ")).filter(Boolean);
 }
 
 /** The repository whose canonical clone holds `configPath`, when it is an active one. */
@@ -153,7 +222,7 @@ function repoOfConfigPath(configPath: string): string | undefined {
 
 /** The checked command one part takes the form of, or undefined for a part the check does not read. */
 export function classifyCommand(part: string): CheckedCommand | undefined {
-  const words = part.trim().split(/\s+/).filter(Boolean);
+  const words = shellWords(part);
   if (words[0] === "npm") {
     if (words[1] === "test" || words[1] === "t") {
       return { form: "npm-script", text: `npm ${words[1]}`, name: "test" };
@@ -237,11 +306,16 @@ function splitRepo(repo: string): { owner: string; name: string } {
   return { owner, name };
 }
 
+function firstLine(detail: string, code: number): string {
+  return detail.split("\n")[0] || `gh exited ${code}`;
+}
+
 /** Reads `package.json`, `package-lock.json` and `deno.json` from each repository's `dev` branch,
  * once each per check, through read-only `gh api` calls. */
 export class RepoFileReader {
   readonly #runGh: CommandRunner;
   readonly #cache = new Map<string, Promise<FileRead>>();
+  readonly #branches = new Map<string, Promise<string | null>>();
 
   constructor(runGh: CommandRunner) {
     this.#runGh = runGh;
@@ -257,6 +331,22 @@ export class RepoFileReader {
     return pending;
   }
 
+  /** Null when `owner/name`'s `dev` branch reads, otherwise why it does not. Read once per repo. */
+  #devBranch(owner: string, name: string): Promise<string | null> {
+    const key = `${owner}/${name}`.toLowerCase();
+    let pending = this.#branches.get(key);
+    if (!pending) {
+      pending = this.#runGh(["api", `repos/${owner}/${name}/branches/dev`, "--jq", ".name"]).then(
+        (result) =>
+          result.code === 0
+            ? null
+            : firstLine(`${result.stderr}\n${result.stdout}`.trim(), result.code),
+      );
+      this.#branches.set(key, pending);
+    }
+    return pending;
+  }
+
   async #fetch(repo: string, file: string): Promise<FileRead> {
     const { owner, name } = splitRepo(repo);
     const result = await this.#runGh([
@@ -267,8 +357,14 @@ export class RepoFileReader {
     ]);
     if (result.code !== 0) {
       const detail = `${result.stderr}\n${result.stdout}`.trim();
-      if (/HTTP 404/.test(detail)) return { kind: "missing" };
-      throw new UnreadableFile(name, file, detail.split("\n")[0] || `gh exited ${result.code}`);
+      // GitHub answers 404 for a missing repository or `dev` ref as well as for a missing file,
+      // so a 404 means the file is absent only once the repository's `dev` branch reads.
+      if (/HTTP 404/.test(detail)) {
+        const branch = await this.#devBranch(owner, name);
+        if (branch === null) return { kind: "missing" };
+        throw new UnreadableFile(name, file, `its dev branch could not be read: ${branch}`);
+      }
+      throw new UnreadableFile(name, file, firstLine(detail, result.code));
     }
     let json: unknown;
     try {

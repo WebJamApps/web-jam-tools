@@ -45,11 +45,26 @@ export function appendixFiles(): Stub {
   };
 }
 
+/** The answer to `gh api repos/WebJamApps/<repo>/branches/dev --jq .name`: the branch reads unless
+ * `files` holds `<repo>/branches/dev` as `{ error }`. Undefined for any other call. */
+function devBranchAnswer(args: string[], files: Stub): CommandResult | undefined {
+  const match = args[1]?.match(/^repos\/WebJamApps\/([^/]+)\/branches\/dev$/);
+  if (args[0] !== "api" || !match) return undefined;
+  const value = files[`${match[1]}/branches/dev`];
+  if (value && typeof value === "object" && "error" in value) {
+    return { code: 1, stdout: "", stderr: String(value.error) };
+  }
+  return { code: 0, stdout: "dev\n", stderr: "" };
+}
+
 /** A `gh api repos/WebJamApps/<repo>/contents/<file>?ref=dev` stub over `files`; any other file
- * answers as GitHub does for a file that does not exist. Records every call. */
+ * answers as GitHub does for a file that does not exist, and each repository's `dev` branch reads
+ * unless `files` says otherwise. Records every call. */
 export function stubGh(files: Stub, calls: string[][] = []): CommandRunner {
   return (args: string[]): Promise<CommandResult> => {
     calls.push(args);
+    const branch = devBranchAnswer(args, files);
+    if (branch) return Promise.resolve(branch);
     const match = args[1]?.match(/^repos\/WebJamApps\/([^/]+)\/contents\/(.+)\?ref=dev$/);
     if (args[0] !== "api" || !match) {
       return Promise.resolve({
@@ -71,11 +86,13 @@ export function stubGh(files: Stub, calls: string[][] = []): CommandRunner {
 }
 
 /** For callers' existing tests: answers the test-command check's read-only
- * `gh api repos/WebJamApps/<repo>/contents/<file>?ref=dev` calls (web-jam-tools#2001) from the
+ * `gh api repos/WebJamApps/<repo>/contents/<file>?ref=dev` and `.../branches/dev` calls (web-jam-tools#2001) from the
  * Appendix D files, with web-jam-tools' real `deno.json` from this checkout. Returns undefined for
  * every other command, so a stub handles those as it did before. */
 export function repoFileAnswer(cmd: string[]): CommandResult | undefined {
   const args = cmd[0] === "gh" ? cmd.slice(1) : cmd;
+  const branch = devBranchAnswer(args, {});
+  if (branch) return branch;
   const match = args[1]?.match(/^repos\/WebJamApps\/([^/]+)\/contents\/(.+)\?ref=dev$/);
   if (args[0] !== "api" || !match) return undefined;
   const files: Stub = {
