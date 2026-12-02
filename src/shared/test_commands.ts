@@ -382,9 +382,8 @@ async function checkParts(
   repo: string,
   addedText: string,
   subject: string,
-  runGh: CommandRunner,
+  reader: RepoFileReader,
 ): Promise<string | null> {
-  const reader = new RepoFileReader(runGh);
   for (const part of parts) {
     const command = classifyCommand(part);
     if (!command) continue;
@@ -423,6 +422,8 @@ export interface IssueTestCommandInput {
   previousBody?: string;
   /** Read-only `gh` runner (arguments after `gh`). */
   runGh: CommandRunner;
+  /** Shares file reads across several checks in one run; one is made from `runGh` otherwise. */
+  reader?: RepoFileReader;
 }
 
 /** Checks an issue body's test commands. Returns the refusal message, or null when they pass. */
@@ -432,7 +433,8 @@ export function checkIssueTestCommands(input: IssueTestCommandInput): Promise<st
   );
   const parts = testCommandParts(input.body).filter((part) => !before.has(part));
   const addedText = `${input.title}\n${whatThisBuilds(input.body)}`;
-  return checkParts(parts, input.repo, addedText, `Issue "${input.title}"`, input.runGh);
+  const reader = input.reader ?? new RepoFileReader(input.runGh);
+  return checkParts(parts, input.repo, addedText, `Issue "${input.title}"`, reader);
 }
 
 /** Checks the backtick spans of a plan row's `Closes when` and `Tests` cells. */
@@ -442,12 +444,13 @@ export function checkPlanRowTestCommands(input: {
   rowNumber: number;
   cells: string[];
   runGh: CommandRunner;
+  reader?: RepoFileReader;
 }): Promise<string | null> {
   return checkParts(
     cellCommandParts(input.cells),
     input.repo,
     input.rowTitle,
     `Row ${input.rowNumber} ("${input.rowTitle}")`,
-    input.runGh,
+    input.reader ?? new RepoFileReader(input.runGh),
   );
 }

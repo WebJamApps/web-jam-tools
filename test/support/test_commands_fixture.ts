@@ -86,3 +86,12 @@ export function repoFileAnswer(cmd: string[]): CommandResult | undefined {
   if (value === undefined) return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
   return { code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" };
 }
+
+/** Wraps a stub `gh` runner (arguments after `gh`) so the test-command check's file reads are
+ * answered by `repoFileAnswer` and never reach it. */
+export function withRepoFiles(runner: CommandRunner): CommandRunner {
+  return (args) => {
+    const answer = repoFileAnswer(args);
+    return answer ? Promise.resolve(answer) : runner(args);
+  };
+}

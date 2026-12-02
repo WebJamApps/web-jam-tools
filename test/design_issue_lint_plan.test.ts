@@ -7,6 +7,7 @@
 // cells, deno.json task registration, and the four repo-wide gates. One test per acceptance-
 // criteria case (13 cases, web-jam-tools#796).
 
+import { withRepoFiles } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import * as path from "@std/path";
 import { parsePlanTable } from "../src/design-issue/plan_table.ts";
@@ -42,7 +43,9 @@ import {
 } from "./support/outcome_wording_cases.ts";
 
 // File/CLI tests never call the workstation's gh or use the live backlog.
-const emptyOpenIssues: CommandRunner = () => Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+const emptyOpenIssues: CommandRunner = withRepoFiles(() =>
+  Promise.resolve({ code: 0, stdout: "[]", stderr: "" })
+);
 function lintPlanTableFile(file: string, options?: Parameters<typeof lintPlanFile>[1]) {
   return lintPlanFile(file, { runGh: emptyOpenIssues, ...options });
 }
@@ -150,20 +153,20 @@ function duplicateRow(
 }
 
 function issueRunner(issues: OpenIssueSummary[]): CommandRunner {
-  return (args) => {
+  return withRepoFiles((args) => {
     assertEquals(args, [
       "api",
       "repos/WebJamApps/web-jam-tools/issues?state=open&per_page=100&page=1",
     ]);
     return Promise.resolve({ code: 0, stdout: JSON.stringify(issues), stderr: "" });
-  };
+  });
 }
 
 async function lintDuplicateRows(rows: string[], runGh: CommandRunner) {
   const file = await Deno.makeTempFile({ suffix: ".md" });
   try {
     await Deno.writeTextFile(file, planTableDoc(rows));
-    return await lintPlanTableFile(file, { schema: TEST_SCHEMA, runGh });
+    return await lintPlanTableFile(file, { schema: TEST_SCHEMA, runGh: withRepoFiles(runGh) });
   } finally {
     await Deno.remove(file);
   }
@@ -1463,9 +1466,20 @@ Deno.test("lint-plan CLI warns when Chrome is absent using the real browser laun
     const binDir = path.join(tmpDir, "bin");
     await Deno.mkdir(binDir);
     await Deno.symlink("/bin/bash", path.join(binDir, "bash"));
-    await Deno.writeTextFile(path.join(binDir, "gh"), "#!/bin/bash\nprintf '[]\\n'\n", {
-      mode: 0o755,
-    });
+    // The fake gh answers the test-command check's file reads (web-jam-tools#2001): this
+    // checkout's deno.json for web-jam-tools, GitHub's 404 for every other file.
+    const denoJson = path.resolve(path.dirname(path.fromFileUrl(import.meta.url)), "../deno.json");
+    await Deno.writeTextFile(
+      path.join(binDir, "gh"),
+      [
+        "#!/bin/bash",
+        `if [[ "$2" == repos/WebJamApps/web-jam-tools/contents/deno.json* ]]; then exec /bin/cat '${denoJson}'; fi`,
+        `if [[ "$2" == */contents/* ]]; then echo 'gh: Not Found (HTTP 404)' >&2; exit 1; fi`,
+        "printf '[]\\n'",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
     const planFile = path.join(tmpDir, "plan.md");
     const designDoc = path.join(tmpDir, "design.md");
     const designContent = "# Approved Design\n";
@@ -2627,4 +2641,32 @@ Deno.test("Retiring code: hyphenated non-retiring titles pass without cleanup te
     }),
   ]);
   assertEquals(findRule(validate(doc), "retiring-row-missing-cleanup"), []);
+});
+
+// --- "Test commands an issue names" (web-jam-tools#2001) ---
+
+Deno.test("lint-plan refuses a web-jam-back row whose Closes when cell runs npx mocha, naming the row (web-jam-tools#2001)", async () => {
+  const file = await Deno.makeTempFile({ suffix: ".md" });
+  try {
+    await Deno.writeTextFile(
+      file,
+      planTableDoc([
+        EPIC_ROW,
+        childRow({
+          repo: "web-jam-back",
+          closes: "`npx mocha test/a.spec.ts` passes",
+          tests: "unit tests, `npm run test:lint`",
+        }),
+      ]),
+    );
+    const result = await lintPlanTableFile(file, { schema: TEST_SCHEMA });
+    const found = result.violations.filter((v) => v.rule === "test-command-not-provided");
+    assertEquals(found.length, 1);
+    assertEquals(found[0].column, "Closes when");
+    assertStringIncludes(found[0].message, 'Row 2 ("Reject missing model tiers")');
+    assertStringIncludes(found[0].message, "`npx mocha`");
+    assertEquals(result.valid, false);
+  } finally {
+    await Deno.remove(file);
+  }
 });
