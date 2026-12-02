@@ -2,7 +2,7 @@
  * Unit tests for scripts/create-issue.ts and src/create-issue/lib.ts (web-jam-tools#514)
  */
 
-import { appendixFiles, stubGh } from "./support/test_commands_fixture.ts";
+import { appendixFiles, repoFileAnswer, stubGh } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { TEST_AUTHOR, withPassingProbe } from "./authored_by_test_helpers.ts";
 import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
@@ -1914,23 +1914,6 @@ Deno.test("createIssueAndVerify: --dedup-override clears a duplicate deny and re
 });
 
 // --- Body checks run by the task itself (web-jam-tools#1167) ---
-
-/** Answers the test-command check's `gh api .../contents/<file>?ref=dev` reads (web-jam-tools#2001):
- * web-jam-tools' own `deno.json` from this checkout, and GitHub's 404 for every other file. */
-function repoFileAnswer(
-  cmd: string[],
-): { code: number; stdout: string; stderr: string } | undefined {
-  const match = cmd[2]?.match(/^repos\/WebJamApps\/([^/]+)\/contents\/(.+)\?ref=dev$/);
-  if (cmd[0] !== "gh" || cmd[1] !== "api" || !match) return undefined;
-  if (match[1] === "web-jam-tools" && match[2] === "deno.json") {
-    return {
-      code: 0,
-      stdout: Deno.readTextFileSync(new URL("../deno.json", import.meta.url)),
-      stderr: "",
-    };
-  }
-  return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
-}
 
 function recordingDeps(body: string): { deps: ExecDeps; calls: string[][] } {
   const calls: string[][] = [];

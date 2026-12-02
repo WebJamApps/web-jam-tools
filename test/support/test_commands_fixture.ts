@@ -69,3 +69,20 @@ export function stubGh(files: Stub, calls: string[][] = []): CommandRunner {
     return Promise.resolve({ code: 0, stdout: JSON.stringify(value), stderr: "" });
   };
 }
+
+/** For callers' existing tests: answers the test-command check's read-only
+ * `gh api repos/WebJamApps/<repo>/contents/<file>?ref=dev` calls (web-jam-tools#2001) from the
+ * Appendix D files, with web-jam-tools' real `deno.json` from this checkout. Returns undefined for
+ * every other command, so a stub handles those as it did before. */
+export function repoFileAnswer(cmd: string[]): CommandResult | undefined {
+  const args = cmd[0] === "gh" ? cmd.slice(1) : cmd;
+  const match = args[1]?.match(/^repos\/WebJamApps\/([^/]+)\/contents\/(.+)\?ref=dev$/);
+  if (args[0] !== "api" || !match) return undefined;
+  const files: Stub = {
+    ...appendixFiles(),
+    "web-jam-tools/deno.json": Deno.readTextFileSync(new URL("../../deno.json", import.meta.url)),
+  };
+  const value = files[`${match[1]}/${match[2]}`];
+  if (value === undefined) return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+  return { code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" };
+}

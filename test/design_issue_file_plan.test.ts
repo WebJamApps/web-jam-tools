@@ -1,6 +1,7 @@
 // test/design_issue_file_plan.test.ts
 // Unit tests for `src/design-issue/file_plan.ts` and `deno task design:file-plan` (web-jam-tools#748).
 
+import { repoFileAnswer } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import * as path from "@std/path";
 import { DESIGN_BODY_CASES } from "./support/design_body_cases.ts";
@@ -28,6 +29,8 @@ for (const row of DESIGN_BODY_CASES) {
           deps: {
             readFileText: (p) => Deno.readTextFile(p === bodyDesignDoc ? fixture.designDoc : p),
             runCmd: (cmd) => {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
               calls.push(cmd);
               throw new Error("Unexpected gh call");
             },
@@ -96,6 +99,8 @@ for (const identity of AGY_IDENTITIES) {
             signing,
             readFileText: (path) => Deno.readTextFile(path),
             runCmd: (cmd) => {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
               calls.push(cmd);
               return Promise.resolve({ code: 0, stdout: "", stderr: "" });
             },
@@ -127,6 +132,8 @@ Deno.test("agy plan refuses missing record before any subprocess call", () =>
             signing,
             readFileText: (path) => Deno.readTextFile(path),
             runCmd: (cmd) => {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
               calls.push(cmd);
               return Promise.resolve({ code: 0, stdout: "", stderr: "" });
             },
@@ -155,7 +162,9 @@ Deno.test("file-plan: unreadable body file refuses before filing, naming file an
           deps: {
             signing,
             readFileText: (p) => Deno.readTextFile(p),
-            runCmd: () => {
+            runCmd: (cmd) => {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
               throw new Error("Unexpected gh call");
             },
           },
@@ -188,6 +197,8 @@ Deno.test("signing plan m: every dry-run body has the looked-up Luna footer", ()
           signing,
           readFileText: (path) => Deno.readTextFile(path),
           runCmd: (cmd) => {
+            const fileAnswer = repoFileAnswer(cmd);
+            if (fileAnswer) return Promise.resolve(fileAnswer);
             calls.push(cmd);
             return Promise.resolve({ code: 0, stdout: "", stderr: "" });
           },
@@ -274,6 +285,8 @@ async function fileParentFixture(plan: IssuePlanDoc) {
   const deps: ExecDeps = {
     readFileText: (p) => Deno.readTextFile(p),
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       const reply = (data: unknown) =>
         Promise.resolve({ code: 0, stdout: JSON.stringify(data), stderr: "" });
       if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") {
@@ -505,6 +518,8 @@ Deno.test('epics case 12: design:file-plan parent "WebJamApps/web-jam-tools#9999
           deps: {
             readFileText: (p) => Deno.readTextFile(p),
             runCmd(cmd) {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
               calls.push(cmd);
               const cmdStr = cmd.join(" ");
               if (cmdStr.includes("ValidateParent") || cmdStr.includes("GetParentIssue")) {
@@ -564,6 +579,8 @@ for (
               deps: {
                 readFileText: (p) => Deno.readTextFile(p),
                 runCmd(cmd) {
+                  const fileAnswer = repoFileAnswer(cmd);
+                  if (fileAnswer) return Promise.resolve(fileAnswer);
                   calls.push(cmd);
                   return Promise.reject(
                     new Error("No gh call is allowed before parent validation"),
@@ -632,6 +649,8 @@ Deno.test("parsePlanFile parses fixture-plan.json from disk", async () => {
 Deno.test("getIssueDatabaseId extracts numeric id from gh api response", async () => {
   const mockDeps: ExecDeps = {
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2].includes("/issues/515")) {
         return Promise.resolve({
           code: 0,
@@ -652,6 +671,8 @@ Deno.test("linkIssueDependency calls gh api POST dependencies/blocked_by", async
   const executed: string[][] = [];
   const mockDeps: ExecDeps = {
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       executed.push(cmd);
       return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
     },
@@ -678,6 +699,8 @@ Deno.test("filePlan files epic first, then children attached to epic, then links
 
   const mockDeps: ExecDeps = {
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       executedCmds.push(cmd);
       const cmdStr = cmd.join(" ");
 
@@ -863,6 +886,8 @@ Deno.test("filePlan refuses without --author before filing anything", async () =
   const deps: ExecDeps = {
     signing: { env: () => undefined },
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       executedCmds.push(cmd);
       return Promise.resolve(
         cmd[1] === "--check-author"
@@ -944,6 +969,8 @@ Deno.test("filePlan links external dependency citations (e.g. web-jam-tools#747)
 
   const mockDeps: ExecDeps = {
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       executedCmds.push(cmd);
       const cmdStr = cmd.join(" ");
 
@@ -1054,6 +1081,8 @@ Deno.test("filePlan files flat plan without epic and links dependencies", async 
   const titlesByNum: Record<number, string> = {};
   const mockDeps: ExecDeps = {
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       const cmdStr = cmd.join(" ");
       if (cmdStr.includes("gh issue create")) {
         const titleIdx = cmd.indexOf("--title");
@@ -1157,6 +1186,8 @@ Deno.test("filePlan throws when dependency linking fails", async () => {
   const titlesByNum600: Record<number, string> = {};
   const mockDeps: ExecDeps = {
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       const cmdStr = cmd.join(" ");
       if (cmdStr.includes("gh issue create")) {
         const titleIdx = cmd.indexOf("--title");
@@ -1393,6 +1424,8 @@ Deno.test("filePlan: resolves position and explicit id dependencies accurately w
 
   const mockDeps: ExecDeps = {
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       const cmdStr = cmd.join(" ");
       if (cmdStr.includes("gh api repos/WebJamApps/web-jam-tools/issues?state=open&")) {
         return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
@@ -2009,7 +2042,9 @@ for (const c of STEP_AFTER_MERGE_CASES) {
       const noGhDeps: ExecDeps = {
         signing: { env: () => undefined },
         readFileText: (p) => Deno.readTextFile(p),
-        runCmd: () => {
+        runCmd: (cmd) => {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
           throw new Error("Unexpected gh call");
         },
       };
@@ -2099,7 +2134,9 @@ for (const c of OUTCOME_WORDING_CASES) {
       const noGhDeps: ExecDeps = {
         signing: { env: () => undefined },
         readFileText: (p) => Deno.readTextFile(p),
-        runCmd: () => {
+        runCmd: (cmd) => {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
           throw new Error("Unexpected gh call");
         },
       };
@@ -2240,6 +2277,8 @@ Deno.test("Appendix D plan steps after merge case 8: row 2 holding install-skill
     const noGhDeps: ExecDeps = {
       readFileText: (p) => Deno.readTextFile(p),
       runCmd: (cmd) => {
+        const fileAnswer = repoFileAnswer(cmd);
+        if (fileAnswer) return Promise.resolve(fileAnswer);
         calls.push(cmd);
         throw new Error("Unexpected gh call");
       },
@@ -2359,6 +2398,8 @@ async function refusedBeforeFiling(plan: Record<string, unknown>): Promise<{
   const deps: ExecDeps = {
     readFileText: (p) => Deno.readTextFile(p),
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") createCalls++;
       return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
     },
@@ -2528,5 +2569,54 @@ Deno.test("Appendix D several designs, row 19: an unreadable item design is refu
     assertStringIncludes(error.message, gone);
   } finally {
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+// --- "Test commands an issue names" (web-jam-tools#2001) ---
+
+Deno.test("filePlan refuses a web-jam-back child that runs npx mocha before the first issue is filed (web-jam-tools#2001)", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const designPath = path.join(tmpDir, "design.md");
+    const planPath = path.join(tmpDir, "plan.json");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    await Deno.writeTextFile(
+      planPath,
+      JSON.stringify({
+        repo: "web-jam-back",
+        designDoc: designPath,
+        children: [
+          {
+            title: "lib/x: a change",
+            tier: "Terra",
+            body:
+              "## What this builds\n\nChanges lib/x.\n\n## How to test locally\n\n1. `npx mocha test/a.spec.ts` passes.\n\n## Acceptance criteria\n\n- [ ] `npm test` passes\n",
+          },
+        ],
+      }),
+    );
+    const calls: string[][] = [];
+    const deps: ExecDeps = {
+      readFileText: (p) => Deno.readTextFile(p),
+      runCmd: (cmd) => {
+        const fileAnswer = repoFileAnswer(cmd);
+        if (fileAnswer) return Promise.resolve(fileAnswer);
+        calls.push(cmd);
+        throw new Error("Unexpected gh call");
+      },
+    };
+    const error = await assertRejects(
+      () => filePlan({ planPath, dryRun: false, approvalCheck: APPROVE_ALL, deps }),
+      Error,
+      "Refused to file plan",
+    );
+    for (
+      const name of ['"lib/x: a change"', "`npx mocha`", "web-jam-back", "`package-lock.json`"]
+    ) {
+      assertStringIncludes(error.message, name);
+    }
+    assertEquals(calls, []);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
   }
 });
