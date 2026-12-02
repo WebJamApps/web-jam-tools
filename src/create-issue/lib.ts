@@ -156,10 +156,29 @@ export function issueTypeMutation(issueNodeId: string, issueTypeId: string): str
 }
 
 /** Shared native sub-issue linking mutation used by creation and guarded edits. */
-export function addSubIssueMutation(parentNodeId: string, childNodeId: string): string {
+export function addSubIssueMutation(
+  parentNodeId: string,
+  childNodeId: string,
+  replaceParent = false,
+): string {
+  const replaceField = replaceParent ? ", replaceParent: true" : "";
   return `
       mutation AddSubIssue {
         addSubIssue(input: { issueId: ${JSON.stringify(parentNodeId)}, subIssueId: ${
+    JSON.stringify(childNodeId)
+  }${replaceField} }) {
+          issue { id }
+          subIssue { id }
+        }
+      }
+    `;
+}
+
+/** Shared native sub-issue detachment mutation used by guarded edits. */
+export function removeSubIssueMutation(parentNodeId: string, childNodeId: string): string {
+  return `
+      mutation RemoveSubIssue {
+        removeSubIssue(input: { issueId: ${JSON.stringify(parentNodeId)}, subIssueId: ${
     JSON.stringify(childNodeId)
   } }) {
           issue { id }

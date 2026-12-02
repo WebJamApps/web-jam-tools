@@ -18,8 +18,9 @@
  * roster-checked, and the new body ends with one `🤖 Authored by` footer
  * naming the editing model in place of any earlier one.
  *
- * `--priority`, `--type`, and `--parent` are consumed here too: they use the
- * issue-creation library's native-field mutations, then read each value back
+ * `--priority`, `--type`, `--parent`, `--replace-parent`, and `--remove-parent` are
+ * consumed here too: they use the issue-creation library's native-field
+ * mutations, check live parent state where needed, and read each value back
  * before reporting success.
  */
 import { checkAuthorOnRoster, withFooter } from "../hooks/lib/authored_by_footer.ts";
@@ -34,6 +35,7 @@ import {
   PRIORITY_FIELD_ID,
   PRIORITY_MAP,
   priorityMutation,
+  removeSubIssueMutation,
   VALID_ISSUE_TYPES,
 } from "../src/create-issue/lib.ts";
 import {
@@ -54,6 +56,10 @@ export interface Options {
   typeError?: string;
   parent?: string;
   parentError?: string;
+  replaceParent: boolean;
+  replaceParentError?: string;
+  removeParent: boolean;
+  removeParentError?: string;
   rest: string[];
 }
 
@@ -71,7 +77,7 @@ function consumeFlagValue(
 }
 
 export function parseArgs(args: string[]): Options {
-  const opts: Options = { dryRun: false, rest: [] };
+  const opts: Options = { dryRun: false, replaceParent: false, removeParent: false, rest: [] };
   const bodyValues = new Set(
     findBodyFlags(args).filter((flag) => flag.span === 2)
       .map((flag) => flag.index + 1),
@@ -96,6 +102,26 @@ export function parseArgs(args: string[]): Options {
       i = parsed.nextIndex;
       if (opts.parent !== undefined) opts.parentError = "--parent is given more than once.";
       else opts.parent = parsed.value;
+    } else if (
+      !bodyValues.has(i) && (arg === "--replace-parent" || arg.startsWith("--replace-parent="))
+    ) {
+      if (arg.startsWith("--replace-parent=")) {
+        opts.replaceParentError = "--replace-parent takes no value.";
+      } else if (opts.replaceParent) {
+        opts.replaceParentError = "--replace-parent is given more than once.";
+      } else {
+        opts.replaceParent = true;
+      }
+    } else if (
+      !bodyValues.has(i) && (arg === "--remove-parent" || arg.startsWith("--remove-parent="))
+    ) {
+      if (arg.startsWith("--remove-parent=")) {
+        opts.removeParentError = "--remove-parent takes no value.";
+      } else if (opts.removeParent) {
+        opts.removeParentError = "--remove-parent is given more than once.";
+      } else {
+        opts.removeParent = true;
+      }
     } else if (arg === "--author") opts.author = args[++i] ?? "";
     else if (arg.startsWith("--author=")) opts.author = arg.slice("--author=".length);
     else opts.rest.push(arg);
@@ -154,7 +180,7 @@ export interface Deps {
 }
 
 const USAGE =
-  "usage: edit-issue --repo <owner/repo> --issue <n> [--priority Urgent|High|Medium|Low] [--type Task|Bug|Feature|Epic] [--parent <n|owner/repo#n>] [--author <tool — model>] [gh issue edit flags...] [--dry-run]\n  Outside Codex, --author is required whenever the body is replaced (--body, -b, --body-file or -F, in any form). Codex looks up the running model.";
+  "usage: edit-issue --repo <owner/repo> --issue <n> [--priority Urgent|High|Medium|Low] [--type Task|Bug|Feature|Epic] [--parent <n|owner/repo#n> [--replace-parent] | --remove-parent] [--author <tool — model>] [gh issue edit flags...] [--dry-run]\n  Outside Codex, --author is required whenever the body is replaced (--body, -b, --body-file or -F, in any form). Codex looks up the running model.";
 
 type CmdCall = (cmd: string[]) => ReturnType<typeof runWithRetry>;
 
@@ -288,6 +314,87 @@ async function setType(opts: Options, deps: Deps): Promise<void> {
   console.log(`set ${target} Type to ${actual}; read-back verified`);
 }
 
+interface ParentIssueInfo {
+  repo: string;
+  number: number;
+  display: string;
+}
+
+const PARENT_ISSUE_URL_RE =
+  /^https:\/\/(?:api\.github\.com\/repos|github\.com)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+)\/?$/;
+
+/** Parse a GitHub `parent_issue_url` into repo + issue number, or return null for `null`. */
+function parseParentIssueUrl(rawParentUrl: unknown): ParentIssueInfo | null {
+  if (rawParentUrl === null) return null;
+  if (typeof rawParentUrl !== "string") {
+    throw new Error("malformed parent_issue_url");
+  }
+  const match = rawParentUrl.trim().match(PARENT_ISSUE_URL_RE);
+  if (!match) {
+    throw new Error("malformed parent_issue_url");
+  }
+  const repo = match[1];
+  const number = Number.parseInt(match[2], 10);
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    throw new Error("malformed parent_issue_url");
+  }
+  return { repo, number, display: `${repo}#${number}` };
+}
+
+/** Resolve an issue's GraphQL node ID and live `parent_issue_url` on one REST fetch. */
+async function resolveIssueNodeAndParent(
+  call: CmdCall,
+  repoFull: string,
+  issueNum: number,
+): Promise<{ nodeId: string; parent: ParentIssueInfo | null }> {
+  const res = await call([
+    "gh",
+    "api",
+    `repos/${repoFull}/issues/${issueNum}`,
+    "--jq",
+    "{node_id, parent_issue_url}",
+  ]);
+  if (res.code !== 0) {
+    throw new Error("could not read the issue node ID and parent");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch {
+    throw new Error("malformed issue REST payload");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("malformed issue REST payload");
+  }
+  const record = parsed as Record<string, unknown>;
+  const nodeId = typeof record.node_id === "string" ? record.node_id.trim() : "";
+  if (!isValidIssueNodeId(nodeId) || !("parent_issue_url" in record)) {
+    throw new Error("could not resolve the issue node ID and parent");
+  }
+  return {
+    nodeId,
+    parent: parseParentIssueUrl(record.parent_issue_url),
+  };
+}
+
+/** Read back `.parent_issue_url` after a parent mutation and fail closed if unreadable. */
+async function readBackParent(
+  call: CmdCall,
+  endpoint: string,
+  context: string,
+): Promise<ParentIssueInfo | null> {
+  let rawParentUrl = "";
+  try {
+    const read = await call(["gh", "api", endpoint, "--jq", ".parent_issue_url"]);
+    if (read.code !== 0) throw new Error("read-back failed");
+    rawParentUrl = read.stdout.trim();
+    if (!rawParentUrl) throw new Error("empty parent_issue_url");
+    return rawParentUrl === "null" ? null : parseParentIssueUrl(rawParentUrl);
+  } catch {
+    throw new Error(`${context} is unverified: could not read back the native Parent.`);
+  }
+}
+
 /** Link `opts.issue` under `parentRef` via `addSubIssue` and refuse success until REST confirms it. */
 async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): Promise<void> {
   const target = `${opts.repo}#${opts.issue}`;
@@ -296,12 +403,41 @@ async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): 
   const context = `Parent ${parentDisplay} for ${target}`;
   const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
   const call: CmdCall = (cmd) => runWithRetry(deps.runCmd, cmd, { sleep: deps.sleep });
+
+  let childNodeId: string;
+  let existingParent: ParentIssueInfo | null;
   try {
-    const childNodeId = await resolveIssueNodeId(call, opts.repo!, opts.issue!);
+    ({ nodeId: childNodeId, parent: existingParent } = await resolveIssueNodeAndParent(
+      call,
+      opts.repo!,
+      opts.issue!,
+    ));
+  } catch (error) {
+    throw new Error(
+      `Failed to set ${context}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  if (existingParent !== null) {
+    const sameParent = existingParent.repo.toLowerCase() === parentFull.toLowerCase() &&
+      existingParent.number === parentRef.number;
+    if (sameParent) {
+      console.log(`${target}: Parent is already linked to ${parentDisplay}; no change`);
+      return;
+    }
+    if (!opts.replaceParent) {
+      throw new Error(
+        `refusing to edit: ${target} already has parent ${existingParent.display}; pass --replace-parent to move it to ${parentDisplay}.`,
+      );
+    }
+  }
+
+  const useReplaceParent = existingParent !== null && opts.replaceParent;
+  try {
     const parentNodeId = await resolveIssueNodeId(call, parentFull, parentRef.number);
     await runGraphql(
       call,
-      addSubIssueMutation(parentNodeId, childNodeId),
+      addSubIssueMutation(parentNodeId, childNodeId, useReplaceParent),
       "addSubIssue",
       "sub-issue",
     );
@@ -311,36 +447,82 @@ async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): 
     );
   }
 
-  let rawParentUrl = "";
-  try {
-    const read = await call(["gh", "api", endpoint, "--jq", ".parent_issue_url"]);
-    if (read.code !== 0) throw new Error("read-back failed");
-    rawParentUrl = read.stdout.trim();
-    if (!rawParentUrl) throw new Error("empty parent_issue_url");
-  } catch {
-    throw new Error(`${context} is unverified: could not read back the native Parent.`);
-  }
-
-  if (rawParentUrl === "null") {
+  const actual = await readBackParent(call, endpoint, context);
+  if (actual === null) {
     throw new Error(`${target}: Parent mismatch: expected ${parentDisplay}, got none.`);
   }
-  const match = rawParentUrl.match(
-    /(?:repos|github\.com)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+)\/?$/,
-  );
-  if (!match) {
-    throw new Error(`${context} is unverified: could not read back the native Parent.`);
-  }
-  const actualRepo = match[1];
-  const actualNumber = parseInt(match[2], 10);
   if (
-    actualRepo.toLowerCase() !== parentFull.toLowerCase() ||
-    actualNumber !== parentRef.number
+    actual.repo.toLowerCase() !== parentFull.toLowerCase() ||
+    actual.number !== parentRef.number
   ) {
     throw new Error(
-      `${target}: Parent mismatch: expected ${parentDisplay}, got ${actualRepo}#${actualNumber}.`,
+      `${target}: Parent mismatch: expected ${parentDisplay}, got ${actual.display}.`,
     );
   }
-  console.log(`set ${target} Parent to ${parentDisplay}; read-back verified`);
+  if (existingParent !== null) {
+    console.log(
+      `replaced ${target} Parent from ${existingParent.display} to ${parentDisplay}; read-back verified`,
+    );
+  } else {
+    console.log(`set ${target} Parent to ${parentDisplay}; read-back verified`);
+  }
+}
+
+/** Detach `opts.issue` from its current parent via `removeSubIssue` and verify read-back `null`. */
+async function removeParent(opts: Options, deps: Deps): Promise<void> {
+  const target = `${opts.repo}#${opts.issue}`;
+  const context = `Parent removal for ${target}`;
+  const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
+  const call: CmdCall = (cmd) => runWithRetry(deps.runCmd, cmd, { sleep: deps.sleep });
+
+  let childNodeId: string;
+  let existingParent: ParentIssueInfo | null;
+  try {
+    ({ nodeId: childNodeId, parent: existingParent } = await resolveIssueNodeAndParent(
+      call,
+      opts.repo!,
+      opts.issue!,
+    ));
+  } catch (error) {
+    throw new Error(
+      `Failed to remove Parent for ${target}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  if (existingParent === null) {
+    console.log(`${target}: issue has no parent; no change`);
+    return;
+  }
+
+  try {
+    const parentNodeId = await resolveIssueNodeId(
+      call,
+      existingParent.repo,
+      existingParent.number,
+    );
+    await runGraphql(
+      call,
+      removeSubIssueMutation(parentNodeId, childNodeId),
+      "removeSubIssue",
+      "sub-issue removal",
+    );
+  } catch (error) {
+    throw new Error(
+      `Failed to remove Parent for ${target}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  const actual = await readBackParent(call, endpoint, context);
+  if (actual !== null) {
+    throw new Error(
+      `${target}: Parent removal mismatch: expected none, still linked to ${actual.display}.`,
+    );
+  }
+  console.log(`removed ${target} Parent ${existingParent.display}; read-back verified`);
 }
 
 function validateAndParseParent(parent: string, targetRepoFull?: string, targetIssue?: number): {
@@ -403,6 +585,24 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     console.error(`refusing to edit: ${opts.parentError}`);
     return 1;
   }
+  if (opts.replaceParentError) {
+    console.error(`refusing to edit: ${opts.replaceParentError}`);
+    return 1;
+  }
+  if (opts.removeParentError) {
+    console.error(`refusing to edit: ${opts.removeParentError}`);
+    return 1;
+  }
+  if (opts.removeParent && (opts.parent !== undefined || opts.replaceParent)) {
+    console.error(
+      "refusing to edit: --remove-parent cannot be combined with --parent or --replace-parent.",
+    );
+    return 1;
+  }
+  if (opts.replaceParent && opts.parent === undefined) {
+    console.error("refusing to edit: --replace-parent requires --parent.");
+    return 1;
+  }
   if (
     opts.priority !== undefined &&
     !Object.values(PRIORITY_MAP).some((level) => level.name === opts.priority)
@@ -431,7 +631,8 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     parentRef = validated.ref;
   }
   if (
-    (opts.priority !== undefined || opts.type !== undefined || opts.parent !== undefined) &&
+    (opts.priority !== undefined || opts.type !== undefined || opts.parent !== undefined ||
+      opts.removeParent) &&
     (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo ?? "") ||
       !Number.isSafeInteger(opts.issue) || (opts.issue ?? 0) <= 0)
   ) {
@@ -443,7 +644,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   if (
     !opts.repo || !opts.issue ||
     (opts.rest.length === 0 && opts.priority === undefined && opts.type === undefined &&
-      opts.parent === undefined)
+      opts.parent === undefined && !opts.removeParent)
   ) {
     console.error(USAGE);
     return 1;
@@ -539,7 +740,14 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     }
     if (parentRef !== undefined) {
       console.log(
-        `dry run: would link ${opts.repo}#${opts.issue} under parent ${parentRef.owner}/${parentRef.repo}#${parentRef.number} and read it back`,
+        `dry run: would link ${opts.repo}#${opts.issue} under parent ${parentRef.owner}/${parentRef.repo}#${parentRef.number}${
+          opts.replaceParent ? " (replacing existing parent if set)" : ""
+        } and read it back`,
+      );
+    }
+    if (opts.removeParent) {
+      console.log(
+        `dry run: would detach ${opts.repo}#${opts.issue} from its parent and read it back`,
       );
     }
     return 0;
@@ -559,6 +767,9 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   if (parentRef !== undefined) {
     const resolvedParent = parentRef;
     nativeSteps.push(() => setParent(opts, resolvedParent, deps));
+  }
+  if (opts.removeParent) {
+    nativeSteps.push(() => removeParent(opts, deps));
   }
   for (const step of nativeSteps) {
     try {

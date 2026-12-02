@@ -2,9 +2,11 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
+  addSubIssueMutation,
   PRIORITY_FIELD_ID,
   PRIORITY_FIELD_NODE_ID,
   PRIORITY_MAP,
+  removeSubIssueMutation,
 } from "../src/create-issue/lib.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
 import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
@@ -905,24 +907,47 @@ const REPO_ISSUE_TYPES = [
   { id: "IT_epic", name: "Epic" },
 ];
 
-/** Fake gh endpoints for `--type` and `--parent` tests. */
+/** Fake gh endpoints for `--type`, `--parent`, `--replace-parent`, and `--remove-parent` tests. */
 function nativeFieldDeps(options: {
   childNodeId?: string;
   parentNodeId?: string;
+  oldParentNodeId?: string;
+  existingParentUrl?: string | null;
+  initialIssueOverride?: { code: number; stdout: string } | "throw";
   readBackType?: string | null;
   readBackParentUrl?: string | null;
 } = {}) {
   const calls: string[][] = [];
   const childNodeId = options.childNodeId ?? "I_child10";
   const parentNodeId = options.parentNodeId ?? "I_parent20";
+  const oldParentNodeId = options.oldParentNodeId ?? "I_parent30";
   const deps = fakeDeps({
     runCmd: (cmd) => {
       calls.push(cmd);
       let stdout: string;
-      if (cmd.at(-1) === ".node_id") {
-        stdout = cmd[2] === "repos/WebJamApps/web-jam-tools/issues/10"
-          ? `${childNodeId}\n`
-          : `${parentNodeId}\n`;
+      if (cmd.at(-1) === "{node_id, parent_issue_url}") {
+        if (options.initialIssueOverride === "throw") {
+          return Promise.reject(new Error("gh unavailable"));
+        }
+        if (options.initialIssueOverride) {
+          return Promise.resolve({
+            code: options.initialIssueOverride.code,
+            stdout: options.initialIssueOverride.stdout,
+            stderr: options.initialIssueOverride.code === 0 ? "" : "api error",
+          });
+        }
+        stdout = JSON.stringify({
+          node_id: childNodeId,
+          parent_issue_url: options.existingParentUrl ?? null,
+        });
+      } else if (cmd.at(-1) === ".node_id") {
+        if (cmd[2] === "repos/WebJamApps/web-jam-tools/issues/10") {
+          stdout = `${childNodeId}\n`;
+        } else if (cmd[2]?.endsWith("/issues/30")) {
+          stdout = `${oldParentNodeId}\n`;
+        } else {
+          stdout = `${parentNodeId}\n`;
+        }
       } else if (cmd[2] === "graphql") {
         const query = cmd[4] ?? "";
         if (query.includes("issueTypes")) {
@@ -934,6 +959,12 @@ function nativeFieldDeps(options: {
         } else if (query.includes("addSubIssue")) {
           stdout = JSON.stringify({
             data: { addSubIssue: { issue: { id: parentNodeId }, subIssue: { id: childNodeId } } },
+          });
+        } else if (query.includes("removeSubIssue")) {
+          stdout = JSON.stringify({
+            data: {
+              removeSubIssue: { issue: { id: oldParentNodeId }, subIssue: { id: childNodeId } },
+            },
           });
         } else {
           throw new Error(`Unexpected graphql query: ${query}`);
@@ -1028,8 +1059,9 @@ Deno.test("edit-issue: --type Task with 404 node ID stops before any mutation", 
   assertStringIncludes(result.errors.join("\n"), "could not resolve the issue node ID");
 });
 
-Deno.test("edit-issue: --parent 20 links under issue 20 and reads back", async () => {
+Deno.test("edit-issue: --parent 20 links unparented issue without replaceParent and reads back", async () => {
   const { calls, deps } = nativeFieldDeps({
+    existingParentUrl: null,
     readBackParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20",
   });
   const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--parent", "20"], deps);
@@ -1040,7 +1072,7 @@ Deno.test("edit-issue: --parent 20 links under issue 20 and reads back", async (
     "api",
     "repos/WebJamApps/web-jam-tools/issues/10",
     "--jq",
-    ".node_id",
+    "{node_id, parent_issue_url}",
   ]);
   assertEquals(calls[1], [
     "gh",
@@ -1052,6 +1084,7 @@ Deno.test("edit-issue: --parent 20 links under issue 20 and reads back", async (
   assertStringIncludes(calls[2][4], "addSubIssue");
   assertStringIncludes(calls[2][4], 'issueId: "I_parent20"');
   assertStringIncludes(calls[2][4], 'subIssueId: "I_child10"');
+  assertEquals(calls[2][4].includes("replaceParent"), false);
   assertEquals(
     calls[3],
     ["gh", "api", "repos/WebJamApps/web-jam-tools/issues/10", "--jq", ".parent_issue_url"],
@@ -1143,7 +1176,16 @@ Deno.test("edit-issue: --type and --parent work with --dry-run and literal body 
   assertStringIncludes(dry.logs.join("\n"), "Type to Feature");
   assertStringIncludes(dry.logs.join("\n"), "parent WebJamApps/web-jam-tools#20");
 
-  for (const body of ["--type", "--parent"]) {
+  const { calls: removeDryCalls, deps: removeDryDeps } = nativeFieldDeps();
+  const removeDry = await capturedRun(
+    [...TYPE_AND_PARENT_BASE, "--remove-parent", "--dry-run"],
+    removeDryDeps,
+  );
+  assertEquals(removeDry.code, 0);
+  assertEquals(removeDryCalls, []);
+  assertStringIncludes(removeDry.logs.join("\n"), "detach WebJamApps/web-jam-tools#10");
+
+  for (const body of ["--type", "--parent", "--replace-parent", "--remove-parent"]) {
     const { calls, deps } = footerDeps("");
     const res = await capturedRun(
       [...BASE, "--author", "Claude Code — Opus", "--body", body],
@@ -1151,5 +1193,251 @@ Deno.test("edit-issue: --type and --parent work with --dry-run and literal body 
     );
     assertEquals(res.code, 0);
     assertEquals(calls.filter((cmd) => cmd[1] === "api"), []);
+  }
+});
+
+// --- --replace-parent and --remove-parent (backlog-groom-design.md "The apply command") ---
+
+Deno.test("create-issue lib: addSubIssueMutation defaults to no replaceParent and removeSubIssueMutation builds RemoveSubIssue", () => {
+  const attachDefault = addSubIssueMutation("I_p", "I_c");
+  assertEquals(attachDefault.includes("replaceParent"), false);
+  assertStringIncludes(attachDefault, 'issueId: "I_p"');
+  assertStringIncludes(attachDefault, 'subIssueId: "I_c"');
+
+  const attachReplace = addSubIssueMutation("I_p", "I_c", true);
+  assertStringIncludes(attachReplace, "replaceParent: true");
+
+  const detach = removeSubIssueMutation("I_p", "I_c");
+  assertStringIncludes(detach, "removeSubIssue");
+  assertStringIncludes(detach, 'issueId: "I_p"');
+  assertStringIncludes(detach, 'subIssueId: "I_c"');
+});
+
+Deno.test("edit-issue: --parent 20 is a no-op when live parent_issue_url is already issue 20", async () => {
+  const { calls, deps } = nativeFieldDeps({
+    existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20",
+  });
+  const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--parent", "20"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(calls.length, 1);
+  assertEquals(calls.some((cmd) => cmd[2] === "graphql"), false);
+  assertStringIncludes(result.logs.join("\n"), "already linked");
+});
+
+Deno.test("edit-issue: --parent 20 refuses without calling addSubIssue when linked to issue 30", async () => {
+  const { calls, deps } = nativeFieldDeps({
+    existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+  });
+  const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--parent", "20"], deps);
+  assertEquals(result.code, 1);
+  assertEquals(calls.length, 1);
+  assertEquals(calls.some((cmd) => cmd[2] === "graphql"), false);
+  const stderr = result.errors.join("\n");
+  assertStringIncludes(stderr, "30");
+  assertStringIncludes(stderr, "--replace-parent");
+});
+
+Deno.test("edit-issue: --parent 20 --replace-parent moves from issue 30, verifies read-back, and prints both parents", async () => {
+  const { calls, deps } = nativeFieldDeps({
+    existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+    readBackParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20",
+  });
+  const result = await capturedRun(
+    [...TYPE_AND_PARENT_BASE, "--parent", "20", "--replace-parent"],
+    deps,
+  );
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(calls.length, 4);
+  assertStringIncludes(calls[2][4], "addSubIssue");
+  assertStringIncludes(calls[2][4], "replaceParent: true");
+  const stdout = result.logs.join("\n");
+  assertStringIncludes(stdout, "WebJamApps/web-jam-tools#30");
+  assertStringIncludes(stdout, "WebJamApps/web-jam-tools#20");
+  assertStringIncludes(stdout, "read-back verified");
+});
+
+for (
+  const args of [
+    ["--replace-parent"],
+    ["--parent", "20", "--replace-parent", "--replace-parent"],
+    ["--replace-parent=true"],
+    ["--remove-parent", "--parent", "20"],
+    ["--remove-parent", "--replace-parent"],
+    ["--remove-parent", "--parent", "20", "--replace-parent"],
+    ["--remove-parent", "--remove-parent"],
+    ["--remove-parent=true"],
+  ]
+) {
+  Deno.test(`edit-issue: refuses conflicting/invalid/duplicate ${args.join(" ")} before any call`, async () => {
+    const { calls, deps } = nativeFieldDeps();
+    const result = await capturedRun([...TYPE_AND_PARENT_BASE, ...args], deps);
+    assertEquals(result.code, 1);
+    assertEquals(calls, []);
+    assertEquals(result.logs, []);
+  });
+}
+
+for (
+  const badPayload of [
+    { code: 1, stdout: "" },
+    "throw" as const,
+    { code: 0, stdout: "not json" },
+    { code: 0, stdout: "null" },
+    { code: 0, stdout: JSON.stringify({ node_id: "I_child10" }) },
+    { code: 0, stdout: JSON.stringify({ node_id: "bad-node", parent_issue_url: null }) },
+    { code: 0, stdout: JSON.stringify({ node_id: "I_child10", parent_issue_url: "not-a-url" }) },
+  ]
+) {
+  Deno.test(`edit-issue: --parent and --remove-parent fail closed on target REST failure ${JSON.stringify(badPayload)}`, async () => {
+    for (const flagArgs of [["--parent", "20"], ["--remove-parent"]]) {
+      const { calls, deps } = nativeFieldDeps({ initialIssueOverride: badPayload });
+      const result = await capturedRun([...TYPE_AND_PARENT_BASE, ...flagArgs], deps);
+      assertEquals(result.code, 1);
+      assertEquals(calls.length, 1);
+      assertEquals(calls.some((cmd) => cmd[2] === "graphql"), false);
+      assertEquals(result.logs, []);
+    }
+  });
+}
+
+Deno.test("edit-issue: --remove-parent is a no-op when live parent_issue_url is null", async () => {
+  const { calls, deps } = nativeFieldDeps({ existingParentUrl: null });
+  const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--remove-parent"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(calls.length, 1);
+  assertEquals(calls.some((cmd) => cmd[2] === "graphql"), false);
+  assertStringIncludes(result.logs.join("\n"), "no parent");
+});
+
+Deno.test("edit-issue: --remove-parent resolves parent 30 node ID, calls removeSubIssue, confirms null read-back, and prints detached parent", async () => {
+  const { calls, deps } = nativeFieldDeps({
+    existingParentUrl: "https://api.github.com/repos/WebJamApps/JaMmusic/issues/30",
+    readBackParentUrl: null,
+  });
+  const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--remove-parent"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(calls.length, 4);
+  assertEquals(calls[0], [
+    "gh",
+    "api",
+    "repos/WebJamApps/web-jam-tools/issues/10",
+    "--jq",
+    "{node_id, parent_issue_url}",
+  ]);
+  assertEquals(calls[1], [
+    "gh",
+    "api",
+    "repos/WebJamApps/JaMmusic/issues/30",
+    "--jq",
+    ".node_id",
+  ]);
+  assertStringIncludes(calls[2][4], "removeSubIssue");
+  assertStringIncludes(calls[2][4], 'issueId: "I_parent30"');
+  assertStringIncludes(calls[2][4], 'subIssueId: "I_child10"');
+  assertEquals(
+    calls[3],
+    ["gh", "api", "repos/WebJamApps/web-jam-tools/issues/10", "--jq", ".parent_issue_url"],
+  );
+  assertStringIncludes(result.logs.join("\n"), "WebJamApps/JaMmusic#30");
+  assertStringIncludes(result.logs.join("\n"), "read-back verified");
+});
+
+Deno.test("edit-issue: --remove-parent exits 1 naming the issue and remaining parent when read-back stays non-null", async () => {
+  const { deps } = nativeFieldDeps({
+    existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+    readBackParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+  });
+  const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--remove-parent"], deps);
+  assertEquals(result.code, 1);
+  const stderr = result.errors.join("\n");
+  assertStringIncludes(stderr, "WebJamApps/web-jam-tools#10");
+  assertStringIncludes(stderr, "WebJamApps/web-jam-tools#30");
+  assertEquals(result.logs, []);
+});
+
+Deno.test("edit-issue: --remove-parent fails closed when read-back fails or returns malformed url", async () => {
+  for (const readBack of ["", "not-a-url", "fail"]) {
+    const { deps } = nativeFieldDeps({
+      existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+      readBackParentUrl: readBack,
+    });
+    const runner = deps.runCmd;
+    deps.runCmd = (cmd) => {
+      if (cmd.at(-1) === ".parent_issue_url" && readBack === "fail") {
+        return Promise.resolve({ code: 1, stdout: "", stderr: "read error" });
+      }
+      return runner(cmd);
+    };
+    const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--remove-parent"], deps);
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.errors.join("\n"), "unverified");
+    assertEquals(result.logs, []);
+  }
+});
+
+Deno.test("edit-issue: the registered task handles --parent, --replace-parent, and --remove-parent with a stub gh", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "edit-issue-parent-cli-" });
+  try {
+    await Deno.writeTextFile(
+      `${dir}/gh`,
+      [
+        "#!/bin/sh",
+        'printf "%s\\n" "$*" >> "$EDIT_ISSUE_CALLS"',
+        'case "$*" in',
+        '  *"{node_id, parent_issue_url}"*) printf \'{"node_id":"I_child10","parent_issue_url":%s}\\n\' "$EDIT_ISSUE_EXISTING_PARENT" ;;',
+        '  *".node_id") printf "%s\\n" "I_parent" ;;',
+        '  "api graphql "*)',
+        '    case "$*" in',
+        '      *"addSubIssue"*) printf \'%s\\n\' \'{"data":{"addSubIssue":{"issue":{"id":"I_parent"},"subIssue":{"id":"I_child10"}}}}\' ;;',
+        '      *"removeSubIssue"*) printf \'%s\\n\' \'{"data":{"removeSubIssue":{"issue":{"id":"I_parent"},"subIssue":{"id":"I_child10"}}}}\' ;;',
+        "      *) exit 2 ;;",
+        "    esac",
+        "    ;;",
+        '  *".parent_issue_url") printf "%s\\n" "$EDIT_ISSUE_READBACK_PARENT" ;;',
+        "  *) exit 2 ;;",
+        "esac",
+      ].join("\n") + "\n",
+    );
+    await Deno.chmod(`${dir}/gh`, 0o755);
+
+    const cases = [
+      {
+        name: "replace-parent",
+        args: ["--parent", "20", "--replace-parent"],
+        existing: '"https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30"',
+        readback: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20",
+        expectStdout:
+          "replaced WebJamApps/web-jam-tools#10 Parent from WebJamApps/web-jam-tools#30 to WebJamApps/web-jam-tools#20; read-back verified",
+      },
+      {
+        name: "remove-parent",
+        args: ["--remove-parent"],
+        existing: '"https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30"',
+        readback: "null",
+        expectStdout:
+          "removed WebJamApps/web-jam-tools#10 Parent WebJamApps/web-jam-tools#30; read-back verified",
+      },
+    ];
+
+    for (const c of cases) {
+      const callsPath = `${dir}/calls-${c.name}`;
+      const result = await new Deno.Command(Deno.execPath(), {
+        args: ["task", "edit-issue", ...TYPE_AND_PARENT_BASE, ...c.args],
+        env: {
+          PATH: `${dir}:${Deno.env.get("PATH") ?? ""}`,
+          EDIT_ISSUE_CALLS: callsPath,
+          EDIT_ISSUE_EXISTING_PARENT: c.existing,
+          EDIT_ISSUE_READBACK_PARENT: c.readback,
+        },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      const stdout = new TextDecoder().decode(result.stdout);
+      const stderr = new TextDecoder().decode(result.stderr);
+      assertEquals(result.code, 0, stderr);
+      assertStringIncludes(stdout, c.expectStdout);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });
