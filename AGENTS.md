@@ -40,6 +40,8 @@ rules and do not reconstruct them from memory or from this file.
 
 - For invoked tasks and stale setup blocker wording, read
   [docs/rules/work-issue.md](docs/rules/work-issue.md) before stopping for another confirmation.
+- For accounting and `rustledger` installer/test conventions, read
+  [docs/rules/accounting.md](docs/rules/accounting.md).
 
 1. **Rclone Mount:** Google Drive is mounted at `~/gdrive` via a systemd user service
    (`rclone-gdrive.service`).
@@ -219,4 +221,9 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   not `"null"`, when a scalar field is JSON `null`. Wrap nullable fields in `{field}` or pipe
   through `| tojson` so real `null` stays distinct from empty or truncated stdout, and make test
   fakes emit the exact wire format `gh` prints.
+- **Isolate Session Env Vars Inside Tests Rather Than Documenting Workarounds:** Never document
+  a test-isolation bug as a standing `env -u` rule; clear ambient session variables
+  (`AGY_CONVERSATION_ID`, `AGY_MODEL_NAME`, `AGY_TRANSCRIPT_PATH`, `AGY_HOOK_RECORD_PATH`,
+  `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`) in both spawned test subprocesses and in-process
+  signing defaults (`signing: { env: () => undefined }`).
 

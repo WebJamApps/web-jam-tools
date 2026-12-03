@@ -38,30 +38,65 @@ const INSTALL_RUSTLEDGER = path.resolve(
 let rustledgerDir: Promise<string> | undefined;
 
 /**
- * The directory holding `rledger`, unpacked once per test run into a temporary directory by
- * `scripts/install-rustledger.sh` after it checks the release's published SHA-256 checksum —
- * the same release CircleCI installs — and removed when the test process ends.
+ * Finds an executable on `PATH`, returning its path or `null`.
+ */
+export function findExecutableOnPath(
+  name: string,
+  pathEnv = Deno.env.get("PATH") ?? "",
+): string | null {
+  for (const dir of pathEnv.split(path.DELIMITER)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    try {
+      const stat = Deno.statSync(candidate);
+      if (stat.isFile && ((stat.mode ?? 0) & 0o111) !== 0) {
+        return candidate;
+      }
+    } catch {
+      // Not present in this PATH entry.
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the directory holding `rledger`: reuses `rledger` on `PATH` when already installed
+ * (as in CircleCI and on the laptop) and otherwise falls back to `install` into a temporary
+ * directory cleaned up on process unload.
+ */
+export async function resolveRledgerDir(
+  pathEnv = Deno.env.get("PATH") ?? "",
+  installScript = INSTALL_RUSTLEDGER,
+): Promise<string> {
+  const existing = findExecutableOnPath("rledger", pathEnv);
+  if (existing) {
+    return path.dirname(existing);
+  }
+  const dir = await Deno.makeTempDir({ prefix: "rustledger-test-" });
+  globalThis.addEventListener("unload", () => {
+    try {
+      Deno.removeSync(dir, { recursive: true });
+    } catch {
+      // already gone
+    }
+  });
+  const out = await new Deno.Command("bash", {
+    args: [installScript, dir],
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  if (out.code !== 0) {
+    throw new Error(`install-rustledger.sh failed: ${new TextDecoder().decode(out.stderr)}`);
+  }
+  return dir;
+}
+
+/**
+ * The directory holding `rledger`: reuses `rledger` from `PATH` when available, otherwise unpacks
+ * it once per test run into a temporary directory via `scripts/install-rustledger.sh`.
  */
 function rledgerDir(): Promise<string> {
-  rustledgerDir ??= (async () => {
-    const dir = await Deno.makeTempDir({ prefix: "rustledger-test-" });
-    globalThis.addEventListener("unload", () => {
-      try {
-        Deno.removeSync(dir, { recursive: true });
-      } catch {
-        // already gone
-      }
-    });
-    const out = await new Deno.Command("bash", {
-      args: [INSTALL_RUSTLEDGER, dir],
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    if (out.code !== 0) {
-      throw new Error(`install-rustledger.sh failed: ${new TextDecoder().decode(out.stderr)}`);
-    }
-    return dir;
-  })();
+  rustledgerDir ??= resolveRledgerDir();
   return rustledgerDir;
 }
 
@@ -1388,5 +1423,36 @@ Deno.test("init-books does not create the retired rules/ folder", async () => {
     assert((await Deno.stat(path.join(dir, "statements"))).isDirectory);
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("resolveRledgerDir reuses rledger on PATH when present and falls back to installer when absent", async () => {
+  const temp = await Deno.makeTempDir({ prefix: "accounting-rledger-resolve-" });
+  try {
+    const onPathDir = path.join(temp, "on-path");
+    const fallbackLog = path.join(temp, "installer.log");
+    const fakeInstaller = path.join(temp, "fake-installer.sh");
+    await Deno.mkdir(onPathDir, { recursive: true });
+    await Deno.writeTextFile(path.join(onPathDir, "rledger"), "#!/bin/sh\necho rledger 0.25.0\n");
+    await Deno.chmod(path.join(onPathDir, "rledger"), 0o755);
+    await Deno.writeTextFile(
+      fakeInstaller,
+      `#!/bin/sh\necho "$1" >> "${fallbackLog}"\nprintf '#!/bin/sh\\necho rledger 0.25.0\\n' > "$1/rledger"\nchmod 755 "$1/rledger"\n`,
+    );
+
+    const reused = await resolveRledgerDir(`${onPathDir}:/usr/bin`, fakeInstaller);
+    assertEquals(reused, onPathDir);
+    await assertRejects(() => Deno.stat(fallbackLog), Deno.errors.NotFound);
+
+    const fallbackDir = await resolveRledgerDir("/nonexistent-dir", fakeInstaller);
+    try {
+      const logText = await Deno.readTextFile(fallbackLog);
+      assertEquals(logText.trim(), fallbackDir);
+      assertEquals((await Deno.stat(path.join(fallbackDir, "rledger"))).isFile, true);
+    } finally {
+      await Deno.remove(fallbackDir, { recursive: true });
+    }
+  } finally {
+    await Deno.remove(temp, { recursive: true });
   }
 });
