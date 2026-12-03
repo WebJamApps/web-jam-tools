@@ -4,16 +4,18 @@ import {
   CheckoutBoundaryError,
   compareHookRuntimeDependencies,
   discoverRuntimeDependencies,
+  discoverRuntimeDependencyGraph,
   resolveCheckedFile,
 } from "../scripts/check-hook-runtime-deps.ts";
 
 const REPO_ROOT = path.resolve(path.fromFileUrl(new URL("..", import.meta.url)));
 
-Deno.test("discoverRuntimeDependencies resolves git-hooks/pre-push configured-Deno task entry point", () => {
-  const deps = discoverRuntimeDependencies(REPO_ROOT, {
+Deno.test("discoverRuntimeDependencies resolves git-hooks/pre-push configured-Deno task entry point and caller-relative helpers", () => {
+  const graph = discoverRuntimeDependencyGraph(REPO_ROOT, {
     includeBin: true,
     includeGit: true,
   });
+  const deps = graph.files;
   assert(deps.has("src/design-issue/cli.ts"), "expected src/design-issue/cli.ts in runtime deps");
   assert(
     deps.has("src/design-issue/check_copies.ts"),
@@ -23,6 +25,27 @@ Deno.test("discoverRuntimeDependencies resolves git-hooks/pre-push configured-De
   assert(
     deps.has("src/prune-local-permission-allows/prune.ts"),
     "expected transitive import src/prune-local-permission-allows/prune.ts in runtime deps",
+  );
+  assert(deps.has("scripts/update-all.sh"), "expected scripts/update-all.sh in runtime deps");
+  assert(
+    deps.has("scripts/install-rustledger.sh"),
+    "expected caller-relative helper scripts/install-rustledger.sh in runtime deps",
+  );
+  assert(
+    deps.has("scripts/reaper-update.sh"),
+    "expected caller-relative helper scripts/reaper-update.sh in runtime deps",
+  );
+  assert(!deps.has("deno.json"), "deno.json should not be byte-compared as a whole file");
+  assert(graph.usesDenoConfig, "expected usesDenoConfig to be true");
+  assert(graph.denoTasks.has("design:check-copies"), "expected design:check-copies task");
+  assert(graph.denoTasks.has("check-token-expiry"), "expected check-token-expiry task");
+  assert(graph.denoTasks.has("check-snap-updates"), "expected check-snap-updates task");
+  assert(graph.denoTasks.has("health-report"), "expected health-report task");
+  assert(!graph.denoTasks.has("fmt"), "prose mention in hook message must not be a reachable task");
+  assert(!graph.denoTasks.has("test"), "prose mention in echo must not be a reachable task");
+  assertEquals(
+    discoverRuntimeDependencies(REPO_ROOT, { includeBin: true, includeGit: true }),
+    deps,
   );
 });
 
@@ -141,6 +164,277 @@ Deno.test("compareHookRuntimeDependencies refuses an escaping symlink in either 
       new TextDecoder().decode(out.stderr),
       "error: failed to verify runtime hook dependencies",
     );
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
+
+async function runVerifierSubprocess(
+  review: string,
+  primary: string,
+  includeBin: boolean,
+  includeGit: boolean,
+): Promise<{ code: number; stderr: string }> {
+  const reviewReal = Deno.realPathSync(review);
+  const primaryReal = Deno.realPathSync(primary);
+  const scriptPath = path.join(REPO_ROOT, "scripts", "check-hook-runtime-deps.ts");
+  const out = await new Deno.Command(Deno.execPath(), {
+    args: [
+      "run",
+      "--no-config",
+      `--allow-read=${reviewReal},${primaryReal},${scriptPath}`,
+      scriptPath,
+      reviewReal,
+      primaryReal,
+      includeBin ? "1" : "0",
+      includeGit ? "1" : "0",
+    ],
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  return { code: out.code, stderr: new TextDecoder().decode(out.stderr) };
+}
+
+Deno.test("compareHookRuntimeDependencies catches a helper-only change invoked relative to its caller directory", async () => {
+  const temp = await Deno.makeTempDir({ prefix: "hook-runtime-deps-relative-helper-" });
+  try {
+    const primary = path.join(temp, "primary");
+    const review = path.join(temp, "review");
+    for (const root of [primary, review]) {
+      await Deno.mkdir(path.join(root, "scripts", "sub"), { recursive: true });
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "agents.sh"),
+        '#!/usr/bin/env bash\nREPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"\n"$REPO_DIR/scripts/update-all.sh"\n',
+      );
+      await Deno.chmod(path.join(root, "scripts", "agents.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "update-all.sh"),
+        [
+          "#!/usr/bin/env bash",
+          'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+          'HELPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+          'bash "$SCRIPT_DIR/install-rustledger.sh" "$HOME/.local/bin"',
+          'bash "$HELPER_DIR/sub/extra.sh"',
+          "",
+        ].join("\n"),
+      );
+      await Deno.chmod(path.join(root, "scripts", "update-all.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "install-rustledger.sh"),
+        "#!/usr/bin/env bash\necho v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "install-rustledger.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "sub", "extra.sh"),
+        "#!/usr/bin/env bash\necho extra-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "sub", "extra.sh"), 0o755);
+    }
+
+    const matching = compareHookRuntimeDependencies(review, primary, {
+      includeBin: true,
+      includeGit: false,
+    });
+    assertEquals(matching.driftMessages, []);
+    assert(matching.externalDeps.includes("scripts/install-rustledger.sh"));
+    assert(matching.externalDeps.includes("scripts/sub/extra.sh"));
+    assertEquals((await runVerifierSubprocess(review, primary, true, false)).code, 0);
+
+    // Change only the caller-relative helper scripts/install-rustledger.sh in the review checkout.
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "install-rustledger.sh"),
+      "#!/usr/bin/env bash\necho v2\n",
+    );
+
+    const drifted = compareHookRuntimeDependencies(review, primary, {
+      includeBin: true,
+      includeGit: false,
+    });
+    assertEquals(drifted.driftMessages.length, 1);
+    assertStringIncludes(drifted.driftMessages[0], "scripts/install-rustledger.sh");
+
+    const cliDrift = await runVerifierSubprocess(review, primary, true, false);
+    assertEquals(cliDrift.code, 1);
+    assertStringIncludes(cliDrift.stderr, "scripts/install-rustledger.sh");
+
+    // Restore install-rustledger.sh and verify custom dirname-derived helper drift too.
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "install-rustledger.sh"),
+      "#!/usr/bin/env bash\necho v1\n",
+    );
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "sub", "extra.sh"),
+      "#!/usr/bin/env bash\necho extra-v2\n",
+    );
+    const customDrift = compareHookRuntimeDependencies(review, primary, {
+      includeBin: true,
+      includeGit: false,
+    });
+    assertEquals(customDrift.driftMessages.length, 1);
+    assertStringIncludes(customDrift.driftMessages[0], "scripts/sub/extra.sh");
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
+
+Deno.test("compareHookRuntimeDependencies ignores unrelated deno.json tasks and catches reachable task or execution-config drift", async () => {
+  const temp = await Deno.makeTempDir({ prefix: "hook-runtime-deps-deno-config-" });
+  try {
+    const primary = path.join(temp, "primary");
+    const review = path.join(temp, "review");
+
+    const baseDenoJson = {
+      version: "1.0.0",
+      tasks: {
+        "design:check-copies": {
+          command: "deno run -A src/design-issue/cli.ts check-copies",
+          description: "Check copies",
+          dependencies: ["design:helper"],
+        },
+        "design:helper": "deno run src/design-issue/helper.ts",
+        "docs:build": "deno doc src/design-issue/cli.ts",
+      },
+      imports: {
+        "@std/assert": "jsr:@std/assert@^1.0.19",
+        "@std/path": "jsr:@std/path@^1.1.6",
+      },
+      compilerOptions: {
+        strict: true,
+      },
+      fmt: {
+        lineWidth: 100,
+      },
+    };
+
+    for (const root of [primary, review]) {
+      await Deno.mkdir(path.join(root, "git-hooks"), { recursive: true });
+      await Deno.mkdir(path.join(root, "src", "design-issue"), { recursive: true });
+      await Deno.writeTextFile(
+        path.join(root, "deno.json"),
+        JSON.stringify(baseDenoJson, null, 2),
+      );
+      await Deno.writeTextFile(
+        path.join(root, "git-hooks", "pre-push"),
+        '#!/usr/bin/env bash\n"$DENO_BIN" task --config "$WJT_ROOT/deno.json" design:check-copies\n',
+      );
+      await Deno.writeTextFile(
+        path.join(root, "src", "design-issue", "cli.ts"),
+        "export const cli = true;\n",
+      );
+      await Deno.writeTextFile(
+        path.join(root, "src", "design-issue", "helper.ts"),
+        "export const helper = true;\n",
+      );
+    }
+
+    // 1. Unrelated documentation task, non-runtime keys, description-only task change, and
+    //    reordered import keys must all pass without drift.
+    await Deno.writeTextFile(
+      path.join(review, "deno.json"),
+      JSON.stringify(
+        {
+          version: "1.0.1",
+          tasks: {
+            "design:check-copies": {
+              command: "deno run -A src/design-issue/cli.ts check-copies",
+              description: "Updated doc description only",
+              dependencies: ["design:helper"],
+            },
+            "design:helper": "deno run src/design-issue/helper.ts",
+            "docs:build": "deno doc --html src/design-issue/cli.ts",
+            "docs:new": "echo new unrelated task",
+          },
+          imports: {
+            "@std/path": "jsr:@std/path@^1.1.6",
+            "@std/assert": "jsr:@std/assert@^1.0.19",
+          },
+          compilerOptions: {
+            strict: true,
+          },
+          fmt: {
+            lineWidth: 120,
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const unrelated = compareHookRuntimeDependencies(review, primary, {
+      includeBin: false,
+      includeGit: true,
+    });
+    assertEquals(unrelated.driftMessages, []);
+    assertEquals(unrelated.reachableTasks, ["design:check-copies", "design:helper"]);
+    assert(!unrelated.externalDeps.includes("deno.json"));
+    assertEquals((await runVerifierSubprocess(review, primary, false, true)).code, 0);
+
+    // 2. Changing the invoked task definition must report drift (exit 1).
+    await Deno.writeTextFile(
+      path.join(review, "deno.json"),
+      JSON.stringify(
+        {
+          ...baseDenoJson,
+          tasks: {
+            ...baseDenoJson.tasks,
+            "design:check-copies": {
+              command: "deno run --allow-read src/design-issue/cli.ts check-copies",
+              description: "Check copies",
+              dependencies: ["design:helper"],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const invokedDrift = await runVerifierSubprocess(review, primary, false, true);
+    assertEquals(invokedDrift.code, 1);
+    assertStringIncludes(invokedDrift.stderr, 'deno.json task "design:check-copies"');
+
+    // 3. Changing a transitive dependency task must report drift (exit 1).
+    await Deno.writeTextFile(
+      path.join(review, "deno.json"),
+      JSON.stringify(
+        {
+          ...baseDenoJson,
+          tasks: {
+            ...baseDenoJson.tasks,
+            "design:helper": "deno run --allow-env src/design-issue/helper.ts",
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const depTaskDrift = await runVerifierSubprocess(review, primary, false, true);
+    assertEquals(depTaskDrift.code, 1);
+    assertStringIncludes(depTaskDrift.stderr, 'deno.json task "design:helper"');
+
+    // 4. Changing execution-affecting config (`imports`) must report drift (exit 1).
+    await Deno.writeTextFile(
+      path.join(review, "deno.json"),
+      JSON.stringify(
+        {
+          ...baseDenoJson,
+          imports: {
+            ...baseDenoJson.imports,
+            "@std/path": "jsr:@std/path@^1.2.0",
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const importsDrift = await runVerifierSubprocess(review, primary, false, true);
+    assertEquals(importsDrift.code, 1);
+    assertStringIncludes(importsDrift.stderr, 'deno.json config "imports"');
+
+    // 5. Malformed deno.json must fail closed with exit 2.
+    await Deno.writeTextFile(path.join(review, "deno.json"), "{ invalid json");
+    const parseFailure = await runVerifierSubprocess(review, primary, false, true);
+    assertEquals(parseFailure.code, 2);
+    assertStringIncludes(parseFailure.stderr, "error: failed to verify runtime hook dependencies");
   } finally {
     await Deno.remove(temp, { recursive: true });
   }
