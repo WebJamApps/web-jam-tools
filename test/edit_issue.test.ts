@@ -468,7 +468,7 @@ async function capturedRun(args: string[], deps: Deps) {
 const PRIORITY_BASE = ["--repo", "WebJamApps/web-jam-tools", "--issue", "12"];
 const PRIORITY_ENDPOINT = "repos/WebJamApps/web-jam-tools/issues/12";
 
-Deno.test("edit-issue: the registered task sets, verifies and refuses a mismatch with a stub gh", async () => {
+Deno.test("edit-issue: the registered task sets and verifies Priority with a stub gh", async () => {
   const dir = await Deno.makeTempDir({ prefix: "edit-issue-priority-" });
   try {
     await Deno.writeTextFile(
@@ -485,32 +485,26 @@ Deno.test("edit-issue: the registered task sets, verifies and refuses a mismatch
       ].join("\n") + "\n",
     );
     await Deno.chmod(`${dir}/gh`, 0o755);
-    for (const actual of ["High", "Medium"]) {
-      const callsPath = `${dir}/calls-${actual}`;
-      const result = await new Deno.Command(Deno.execPath(), {
-        args: ["task", "edit-issue", ...PRIORITY_BASE, "--priority", "High"],
-        env: {
-          PATH: `${dir}:${Deno.env.get("PATH") ?? ""}`,
-          EDIT_ISSUE_CALLS: callsPath,
-          EDIT_ISSUE_LEVEL: actual,
-        },
-        stdout: "piped",
-        stderr: "piped",
-      }).output();
-      const stdout = new TextDecoder().decode(result.stdout);
-      const stderr = new TextDecoder().decode(result.stderr);
-      assertEquals(result.code, actual === "High" ? 0 : 1, stderr);
-      assertEquals((await Deno.readTextFile(callsPath)).trim().split("\n"), [
-        `api ${PRIORITY_ENDPOINT}`,
-        "api graphql",
-        `api ${PRIORITY_ENDPOINT}`,
-      ]);
-      if (actual === "High") assertStringIncludes(stdout, "read-back verified");
-      else {
-        assertStringIncludes(stderr, 'expected "High", got "Medium"');
-        assertEquals(stdout.includes("read-back verified"), false);
-      }
-    }
+    const callsPath = `${dir}/calls-High`;
+    const result = await new Deno.Command(Deno.execPath(), {
+      args: ["task", "edit-issue", ...PRIORITY_BASE, "--priority", "High"],
+      env: {
+        PATH: `${dir}:${Deno.env.get("PATH") ?? ""}`,
+        EDIT_ISSUE_CALLS: callsPath,
+        EDIT_ISSUE_LEVEL: "High",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const stdout = new TextDecoder().decode(result.stdout);
+    const stderr = new TextDecoder().decode(result.stderr);
+    assertEquals(result.code, 0, stderr);
+    assertEquals((await Deno.readTextFile(callsPath)).trim().split("\n"), [
+      `api ${PRIORITY_ENDPOINT}`,
+      "api graphql",
+      `api ${PRIORITY_ENDPOINT}`,
+    ]);
+    assertStringIncludes(stdout, "read-back verified");
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -1476,5 +1470,447 @@ Deno.test("edit-issue: the registered task handles --parent, --replace-parent, a
     }
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+// --- Bounded read-back verification (backlog-groom-design.md Cases 1–7) ---
+
+type ReadBackResponse =
+  | { code: number; stdout: string; stderr?: string }
+  | "throw";
+
+function boundedReadBackDeps(options: {
+  readBackResponses: ReadBackResponse[];
+  existingParentUrl?: string | null;
+}) {
+  const calls: string[][] = [];
+  const sleeps: number[] = [];
+  let readIndex = 0;
+
+  const nextRead = (): Promise<{ code: number; stdout: string; stderr: string }> => {
+    const response = options.readBackResponses[readIndex++] ??
+      options.readBackResponses.at(-1)!;
+    if (response === "throw") return Promise.reject(new Error("gh unavailable"));
+    return Promise.resolve({
+      code: response.code,
+      stdout: response.stdout,
+      stderr: response.stderr ?? (response.code === 0 ? "" : "api error"),
+    });
+  };
+
+  const deps = fakeDeps({
+    sleep: (ms) => {
+      sleeps.push(ms);
+      return Promise.resolve();
+    },
+    runCmd: (cmd) => {
+      calls.push(cmd);
+      if (cmd.at(-1) === "{node_id, parent_issue_url}") {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            node_id: "I_child10",
+            parent_issue_url: options.existingParentUrl ?? null,
+          }),
+          stderr: "",
+        });
+      }
+      if (cmd.at(-1) === ".node_id") {
+        return Promise.resolve({
+          code: 0,
+          stdout: cmd[2]?.endsWith("/issues/30") ? "I_parent30\n" : "I_parent20\n",
+          stderr: "",
+        });
+      }
+      if (cmd[2] === "graphql") {
+        const query = cmd[4] ?? "";
+        if (query.includes("issueTypes")) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({
+              data: { repository: { issueTypes: { nodes: REPO_ISSUE_TYPES } } },
+            }),
+            stderr: "",
+          });
+        }
+        if (query.includes("updateIssueFieldValue")) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({ data: { updateIssueFieldValue: { clientMutationId: null } } }),
+            stderr: "",
+          });
+        }
+        if (query.includes("updateIssue")) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({ data: { updateIssue: { clientMutationId: null } } }),
+            stderr: "",
+          });
+        }
+        if (query.includes("addSubIssue")) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({
+              data: { addSubIssue: { issue: { id: "I_parent20" }, subIssue: { id: "I_child10" } } },
+            }),
+            stderr: "",
+          });
+        }
+        if (query.includes("removeSubIssue")) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({
+              data: {
+                removeSubIssue: { issue: { id: "I_parent30" }, subIssue: { id: "I_child10" } },
+              },
+            }),
+            stderr: "",
+          });
+        }
+      }
+      if (
+        cmd.at(-1) === ".type" ||
+        cmd.at(-1) === ".issue_field_values" ||
+        cmd.at(-1) === ".parent_issue_url | tojson"
+      ) {
+        return nextRead();
+      }
+      throw new Error(`Unexpected command: ${cmd.join(" ")}`);
+    },
+  });
+
+  return { calls, sleeps, deps };
+}
+
+Deno.test("edit-issue bounded read-back Case 1: immediate match performs zero mismatch sleeps", async () => {
+  const cases = [
+    {
+      args: [...TYPE_AND_PARENT_BASE, "--type", "Feature"],
+      response: { code: 0, stdout: JSON.stringify({ name: "Feature" }) },
+      expect: "set WebJamApps/web-jam-tools#10 Type to Feature; read-back verified",
+    },
+    {
+      args: [...PRIORITY_BASE, "--priority", "High"],
+      response: {
+        code: 0,
+        stdout: JSON.stringify([{
+          issue_field_id: PRIORITY_FIELD_ID,
+          single_select_option: { name: "High" },
+        }]),
+      },
+      expect: "set WebJamApps/web-jam-tools#12 Priority to High; read-back verified",
+    },
+    {
+      args: [...TYPE_AND_PARENT_BASE, "--parent", "20"],
+      response: {
+        code: 0,
+        stdout: JSON.stringify("https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20"),
+      },
+      expect:
+        "set WebJamApps/web-jam-tools#10 Parent to WebJamApps/web-jam-tools#20; read-back verified",
+    },
+    {
+      args: [...TYPE_AND_PARENT_BASE, "--parent", "20", "--replace-parent"],
+      existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+      response: {
+        code: 0,
+        stdout: JSON.stringify("https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20"),
+      },
+      expect:
+        "replaced WebJamApps/web-jam-tools#10 Parent from WebJamApps/web-jam-tools#30 to WebJamApps/web-jam-tools#20; read-back verified",
+    },
+    {
+      args: [...TYPE_AND_PARENT_BASE, "--remove-parent"],
+      existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+      response: { code: 0, stdout: "null" },
+      expect:
+        "removed WebJamApps/web-jam-tools#10 Parent WebJamApps/web-jam-tools#30; read-back verified",
+    },
+  ];
+
+  for (const c of cases) {
+    const { sleeps, deps } = boundedReadBackDeps({
+      readBackResponses: [c.response],
+      existingParentUrl: c.existingParentUrl ?? null,
+    });
+    const result = await capturedRun(c.args, deps);
+    assertEquals(result.code, 0, result.errors.join("\n"));
+    assertEquals(sleeps, []);
+    assertStringIncludes(result.logs.join("\n"), c.expect);
+  }
+});
+
+Deno.test("edit-issue bounded read-back Case 2: --type Feature stale on read 1 (Epic), matches on read 2 sleeps once", async () => {
+  const { calls, sleeps, deps } = boundedReadBackDeps({
+    readBackResponses: [
+      { code: 0, stdout: JSON.stringify({ name: "Epic" }) },
+      { code: 0, stdout: JSON.stringify({ name: "Feature" }) },
+    ],
+  });
+  const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--type", "Feature"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(sleeps, [2000]);
+  assertEquals(calls.filter((cmd) => cmd.at(-1) === ".type").length, 2);
+  assertStringIncludes(
+    result.logs.join("\n"),
+    "set WebJamApps/web-jam-tools#10 Type to Feature; read-back verified",
+  );
+});
+
+Deno.test("edit-issue bounded read-back Case 3: --priority Urgent stale on reads 1-2 (Medium), matches on read 3 sleeps twice", async () => {
+  const medium = JSON.stringify([{
+    issue_field_id: PRIORITY_FIELD_ID,
+    single_select_option: { name: "Medium" },
+  }]);
+  const urgent = JSON.stringify([{
+    issue_field_id: PRIORITY_FIELD_ID,
+    single_select_option: { name: "Urgent" },
+  }]);
+  const { calls, sleeps, deps } = boundedReadBackDeps({
+    readBackResponses: [
+      { code: 0, stdout: medium },
+      { code: 0, stdout: medium },
+      { code: 0, stdout: urgent },
+    ],
+  });
+  const result = await capturedRun([...PRIORITY_BASE, "--priority", "Urgent"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(sleeps, [2000, 2000]);
+  assertEquals(calls.filter((cmd) => cmd.at(-1) === ".issue_field_values").length, 3);
+  assertStringIncludes(
+    result.logs.join("\n"),
+    "set WebJamApps/web-jam-tools#12 Priority to Urgent; read-back verified",
+  );
+});
+
+Deno.test("edit-issue bounded read-back Case 4: --parent 20 and --replace-parent retry stale parent on read 1 and verify on read 2", async () => {
+  const parent20 = JSON.stringify(
+    "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/20",
+  );
+  const parent30 = JSON.stringify(
+    "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+  );
+
+  for (
+    const scenario of [
+      {
+        args: [...TYPE_AND_PARENT_BASE, "--parent", "20"],
+        existingParentUrl: null,
+        read1: "null",
+      },
+      {
+        args: [...TYPE_AND_PARENT_BASE, "--parent", "20", "--replace-parent"],
+        existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+        read1: parent30,
+      },
+    ]
+  ) {
+    const { calls, sleeps, deps } = boundedReadBackDeps({
+      existingParentUrl: scenario.existingParentUrl,
+      readBackResponses: [
+        { code: 0, stdout: scenario.read1 },
+        { code: 0, stdout: parent20 },
+      ],
+    });
+    const result = await capturedRun(scenario.args, deps);
+    assertEquals(result.code, 0, result.errors.join("\n"));
+    assertEquals(sleeps, [2000]);
+    assertEquals(calls.filter((cmd) => cmd.at(-1) === ".parent_issue_url | tojson").length, 2);
+    assertStringIncludes(result.logs.join("\n"), "read-back verified");
+  }
+});
+
+Deno.test("edit-issue bounded read-back Case 5: --remove-parent stale on read 1 (30), null on read 2 sleeps once", async () => {
+  const { calls, sleeps, deps } = boundedReadBackDeps({
+    existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+    readBackResponses: [
+      {
+        code: 0,
+        stdout: JSON.stringify("https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30"),
+      },
+      { code: 0, stdout: "null" },
+    ],
+  });
+  const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--remove-parent"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(sleeps, [2000]);
+  assertEquals(calls.filter((cmd) => cmd.at(-1) === ".parent_issue_url | tojson").length, 2);
+  assertStringIncludes(
+    result.logs.join("\n"),
+    "removed WebJamApps/web-jam-tools#10 Parent WebJamApps/web-jam-tools#30; read-back verified",
+  );
+});
+
+Deno.test("edit-issue bounded read-back Case 6: persistent 3-attempt mismatch across all native edits sleeps twice and names final observed value", async () => {
+  const priorityJson = (name: string) =>
+    JSON.stringify([{ issue_field_id: PRIORITY_FIELD_ID, single_select_option: { name } }]);
+  const parentUrl = (n: number) =>
+    JSON.stringify(`https://api.github.com/repos/WebJamApps/web-jam-tools/issues/${n}`);
+
+  const scenarios = [
+    {
+      args: [...TYPE_AND_PARENT_BASE, "--type", "Feature"],
+      readKey: ".type",
+      responses: [
+        { code: 0, stdout: JSON.stringify({ name: "Epic" }) },
+        { code: 0, stdout: JSON.stringify({ name: "Task" }) },
+        { code: 0, stdout: JSON.stringify({ name: "Bug" }) },
+      ],
+      expectParts: ['"Feature"', '"Bug"', "after 3 read-back attempts"],
+    },
+    {
+      args: [...PRIORITY_BASE, "--priority", "Urgent"],
+      readKey: ".issue_field_values",
+      responses: [
+        { code: 0, stdout: priorityJson("Low") },
+        { code: 0, stdout: priorityJson("Medium") },
+        { code: 0, stdout: priorityJson("High") },
+      ],
+      expectParts: ['"Urgent"', '"High"', "after 3 read-back attempts"],
+    },
+    {
+      args: [...TYPE_AND_PARENT_BASE, "--parent", "20"],
+      readKey: ".parent_issue_url | tojson",
+      responses: [
+        { code: 0, stdout: "null" },
+        { code: 0, stdout: parentUrl(30) },
+        { code: 0, stdout: parentUrl(40) },
+      ],
+      expectParts: [
+        "WebJamApps/web-jam-tools#20",
+        "WebJamApps/web-jam-tools#40",
+        "after 3 read-back attempts",
+      ],
+    },
+    {
+      args: [...TYPE_AND_PARENT_BASE, "--remove-parent"],
+      existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+      readKey: ".parent_issue_url | tojson",
+      responses: [
+        { code: 0, stdout: parentUrl(30) },
+        { code: 0, stdout: parentUrl(30) },
+        { code: 0, stdout: parentUrl(30) },
+      ],
+      expectParts: ["expected none", "WebJamApps/web-jam-tools#30", "after 3 read-back attempts"],
+    },
+  ];
+
+  for (const s of scenarios) {
+    const { calls, sleeps, deps } = boundedReadBackDeps({
+      existingParentUrl: s.existingParentUrl ?? null,
+      readBackResponses: s.responses,
+    });
+    const result = await capturedRun(s.args, deps);
+    assertEquals(result.code, 1);
+    assertEquals(sleeps, [2000, 2000]);
+    assertEquals(calls.filter((cmd) => cmd.at(-1) === s.readKey).length, 3);
+    assertEquals(result.logs, []);
+    const stderr = result.errors.join("\n");
+    for (const part of s.expectParts) {
+      assertStringIncludes(stderr, part);
+    }
+  }
+});
+
+Deno.test("edit-issue bounded read-back Case 7: unreadable or malformed read fails closed immediately without further retries", async () => {
+  const scenarios: Array<{
+    name: string;
+    args: string[];
+    existingParentUrl?: string | null;
+    readKey: string;
+    responses: ReadBackResponse[];
+    expectedReads: number;
+    expectedSleeps: number[];
+    expectStderr: string;
+  }> = [
+    {
+      name: "type non-zero on read 1",
+      args: [...TYPE_AND_PARENT_BASE, "--type", "Feature"],
+      readKey: ".type",
+      responses: [{ code: 1, stdout: "", stderr: "forbidden" }],
+      expectedReads: 1,
+      expectedSleeps: [],
+      expectStderr: "unverified: could not read back the native Type",
+    },
+    {
+      name: "type malformed JSON on read 1",
+      args: [...TYPE_AND_PARENT_BASE, "--type", "Feature"],
+      readKey: ".type",
+      responses: [{ code: 0, stdout: "{bad json" }],
+      expectedReads: 1,
+      expectedSleeps: [],
+      expectStderr: "unverified: could not read back the native Type",
+    },
+    {
+      name: "type stale on read 1 (Epic) then malformed JSON on read 2",
+      args: [...TYPE_AND_PARENT_BASE, "--type", "Feature"],
+      readKey: ".type",
+      responses: [
+        { code: 0, stdout: JSON.stringify({ name: "Epic" }) },
+        { code: 0, stdout: "{bad json" },
+      ],
+      expectedReads: 2,
+      expectedSleeps: [2000],
+      expectStderr: "unverified: could not read back the native Type",
+    },
+    {
+      name: "priority stale on read 1 then non-zero on read 2",
+      args: [...PRIORITY_BASE, "--priority", "High"],
+      readKey: ".issue_field_values",
+      responses: [
+        {
+          code: 0,
+          stdout: JSON.stringify([{
+            issue_field_id: PRIORITY_FIELD_ID,
+            single_select_option: { name: "Medium" },
+          }]),
+        },
+        { code: 1, stdout: "", stderr: "denied" },
+      ],
+      expectedReads: 2,
+      expectedSleeps: [2000],
+      expectStderr: "unverified: could not read back the native Priority",
+    },
+    {
+      name: "parent stale on read 1 then malformed url on read 2",
+      args: [...TYPE_AND_PARENT_BASE, "--parent", "20"],
+      readKey: ".parent_issue_url | tojson",
+      responses: [
+        { code: 0, stdout: "null" },
+        { code: 0, stdout: JSON.stringify("not-a-url") },
+      ],
+      expectedReads: 2,
+      expectedSleeps: [2000],
+      expectStderr: "unverified: could not read back the native Parent",
+    },
+    {
+      name: "remove-parent stale on read 1 then throw on read 2",
+      args: [...TYPE_AND_PARENT_BASE, "--remove-parent"],
+      existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+      readKey: ".parent_issue_url | tojson",
+      responses: [
+        {
+          code: 0,
+          stdout: JSON.stringify("https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30"),
+        },
+        "throw",
+      ],
+      expectedReads: 2,
+      expectedSleeps: [2000],
+      expectStderr: "unverified: could not read back the native Parent",
+    },
+  ];
+
+  for (const s of scenarios) {
+    const { calls, sleeps, deps } = boundedReadBackDeps({
+      existingParentUrl: s.existingParentUrl ?? null,
+      readBackResponses: s.responses,
+    });
+    const result = await capturedRun(s.args, deps);
+    assertEquals(result.code, 1, s.name);
+    assertEquals(sleeps, s.expectedSleeps, s.name);
+    assertEquals(calls.filter((cmd) => cmd.at(-1) === s.readKey).length, s.expectedReads, s.name);
+    assertEquals(result.logs, [], s.name);
+    assertStringIncludes(result.errors.join("\n"), s.expectStderr, s.name);
   }
 });
