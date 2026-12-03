@@ -22,7 +22,7 @@ import {
   type Quote,
   readInterpreterHeredocs,
   readInterpreterScript,
-  resolveShellScriptRepoDir,
+  resolveShellScriptOwnFolders,
   resolveThroughWrappers,
   resolveWrapperLayer,
   scanHeredocLine,
@@ -956,7 +956,7 @@ function inspectFile(
     throw new UnreadableScript(filename);
   }
   return inspectScript(
-    shell ? resolveShellScriptRepoDir(source, invokedPath) : source,
+    shell ? resolveShellScriptOwnFolders(source, invokedPath) : source,
     { ...context, scripts: new Set(context.scripts).add(filename) },
     { scriptDepth: nextScriptDepth, shellDepth: depths.shellDepth },
     shell,
@@ -1820,15 +1820,12 @@ function inspectShell(
       let invokedPath: string;
       try {
         invokedPath = expandedPath(file, context);
-        if (invokedPath.includes(CMD_VALUE)) {
-          if (sourced) throw new Error("cannot resolve sourced script");
-          continue;
-        }
         filename = resolvedPath(file, context);
       } catch (error) {
         if (context.scriptText && !sourced) continue;
         throw error;
       }
+      if (invokedPath.includes(CMD_VALUE)) throw new Error("cannot resolve script path");
       const denied = inspectFile(
         filename,
         invokedPath,

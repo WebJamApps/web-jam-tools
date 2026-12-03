@@ -4,12 +4,35 @@ import {
   type InterpreterScript,
   readInterpreterHeredocs,
   readInterpreterScript,
+  resolveShellScriptOwnFolders,
   splitShellTokens,
 } from "../hooks/lib/normalize_command.ts";
 
 const file = (path: string): InterpreterScript => ({ kind: "file", path });
 const code = (code: string): InterpreterScript => ({ kind: "inline", code });
 const stdin: InterpreterScript = { kind: "heredoc" };
+
+Deno.test("literal script folder assignments distinguish invocation and real paths", async () => {
+  const temp = await Deno.makeTempDir();
+  try {
+    const directory = await Deno.realPath(temp);
+    await Deno.mkdir(`${directory}/installed`);
+    const original = `${directory}/installed/fixture.sh`;
+    const link = `${directory}/fixture.sh`;
+    await Deno.writeTextFile(original, "#!/usr/bin/env bash\n");
+    await Deno.symlink(original, link);
+    const plain = 'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"';
+    const real = 'THERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"';
+    const data = "cat <<'EOF'\n" + plain + "\nEOF";
+    assertEquals(
+      resolveShellScriptOwnFolders([data, plain, real].join("\n"), link),
+      [data, `HERE='${directory}'`, `THERE='${directory}/installed'`].join("\n"),
+    );
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
+
 const designPath = "/home/joshua/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md";
 const rows: Array<{
   command: string;

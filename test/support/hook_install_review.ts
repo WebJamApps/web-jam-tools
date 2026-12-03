@@ -17,25 +17,78 @@ export async function testHookInstallReview(
     const scripts = path.join(review, "scripts");
     await Deno.mkdir(scripts, { recursive: true });
     const installer = path.join(scripts, "install-hooks.sh");
-    const verifier = path.join(scripts, "check-installed-hooks.sh");
+    const verifier = path.join(scripts, "check-hooks.sh");
     const missingMerge = "missing-settings-merge.ts";
     const missingDeps = "missing-hook-runtime-deps.ts";
     const installerSource = await Deno.readTextFile(path.join(repo, "scripts/install-hooks.sh"));
     const verifierSource = await Deno.readTextFile(
-      path.join(repo, "scripts/check-installed-hooks.sh"),
+      path.join(repo, "scripts/check-hooks.sh"),
     );
     for (const entry of Deno.readDirSync(path.join(repo, "scripts"))) {
-      if (entry.name === "install-hooks.sh" || entry.name === "check-installed-hooks.sh") continue;
+      if (entry.name === "install-hooks.sh" || entry.name === "check-hooks.sh") continue;
       await Deno.symlink(path.join(repo, "scripts", entry.name), path.join(scripts, entry.name));
     }
+    await Deno.writeTextFile(path.join(scripts, "fixture-safe.sh"), "#!/usr/bin/env bash\ntrue\n");
+    await Deno.writeTextFile(
+      path.join(scripts, "fixture-blocked.sh"),
+      `#!/usr/bin/env bash\n${operation}\n`,
+    );
+    const ownFolders = [
+      ['$(dirname "${BASH_SOURCE[0]}")', false],
+      ['$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")', true],
+    ] as const;
+    const resolvedCases = ownFolders.flatMap(([query, real]) =>
+      [false, true].map((parent) => {
+        const suffix = parent ? (real ? '"/..' : '/.."') : '"';
+        const folder = `OWN_DIR="$(cd "${query}${suffix} && pwd)"`;
+        const helperPath = parent ? "scripts/fixture-safe.sh" : "fixture-safe.sh";
+        return {
+          cwd: review,
+          entry: `#!/usr/bin/env bash\n${folder}\nif ! "$OWN_DIR/${helperPath}"; then exit 1; fi\n`,
+          helper: verifierSource,
+          reason: "",
+        };
+      })
+    );
     const hookPath = path.join(repo, "hooks", hook);
     const cases = [
       { cwd: repo, entry: installerSource, helper: verifierSource, reason: "" },
+      ...resolvedCases,
       {
         cwd: review,
         entry: installerSource.replace("set -euo pipefail", `set -euo pipefail\n${operation}`),
         helper: verifierSource,
         reason: refusal,
+      },
+      {
+        cwd: review,
+        entry: [
+          "#!/usr/bin/env bash",
+          'OWN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+          'if ! "$OWN_DIR/fixture-unreadable.sh"; then exit 1; fi',
+        ].join("\n"),
+        helper: verifierSource,
+        reason: `Cannot read the script ${path.join(scripts, "fixture-unreadable.sh")} yet`,
+      },
+      {
+        cwd: review,
+        entry: [
+          "#!/usr/bin/env bash",
+          'OWN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+          'if ! bash "$OWN_DIR/fixture-blocked.sh"; then exit 1; fi',
+        ].join("\n"),
+        helper: verifierSource,
+        reason: refusal,
+      },
+      {
+        cwd: review,
+        entry: [
+          "#!/usr/bin/env bash",
+          `OWN_DIR="$(printf '%s' '${scripts}')"`,
+          'bash "$OWN_DIR/fixture-safe.sh"',
+        ].join("\n"),
+        helper: verifierSource,
+        reason: "cannot resolve script path",
       },
       {
         cwd: review,

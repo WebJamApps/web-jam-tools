@@ -1,6 +1,6 @@
 #!/usr/bin/env -S deno run --no-config
 /**
- * Cross-checkout runtime dependency verifier for scripts/check-installed-hooks.sh.
+ * Cross-checkout runtime dependency verifier for scripts/check-hooks.sh.
  *
  * Discovers repository-owned files transitively referenced or imported by the
  * installed hooks, git-hooks, and symlinked scripts across two checkouts

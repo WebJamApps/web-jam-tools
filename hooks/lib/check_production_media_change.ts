@@ -21,7 +21,7 @@ import {
   MAX_WRAPPER_RECURSION_DEPTH,
   readInterpreterHeredocs,
   readInterpreterScript,
-  resolveShellScriptRepoDir,
+  resolveShellScriptOwnFolders,
   resolveThroughWrappers,
   splitOnOperators,
   splitShellTokens,
@@ -527,7 +527,7 @@ function checkScriptContents(
   }
 
   if (shell) {
-    const source = file ? resolveShellScriptRepoDir(scriptText, file.filename) : scriptText;
+    const source = file ? resolveShellScriptOwnFolders(scriptText, file.filename) : scriptText;
     const shellCheck = checkShellCommand(source, cwd, home, depth + 1, file?.variables);
     if (!shellCheck.allowed) {
       if (shellCheck.reason.startsWith("Cannot read the script ")) return shellCheck;

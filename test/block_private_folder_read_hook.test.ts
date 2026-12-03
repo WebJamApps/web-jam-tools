@@ -990,9 +990,8 @@ const REVISION_CASES: Array<
   { command: "bash /tmp/s.ts", source: "cat ~/Dropbox/$X/a.txt", deny: true },
   { command: "/tmp/s.ts", source: "#!/bin/bash\nls ~/Dropbox/Galapagos", deny: true },
   { command: "./s.sh", source: "ls ~/Dropbox/Galapagos", deny: true },
-  // Rev 1.4.0 (D-136): install-hooks.sh reads deny-rule text via scripts/dropbox-deny-rules.txt
-  // and reaches no private folder; a tampered copy opening a private folder is refused in
-  // testHookInstallReview above.
+  // Rev 1.5.0: verification reads policy as JSON data. The three-surface test
+  // above also checks that the guard inspects a changed helper.
   { command: "bash scripts/install-hooks.sh", deny: false },
   { command: "scripts/install-hooks.sh", deny: false },
   { command: "bash -c 'ls \"$NOT_SET_ANYWHERE/a\"'", env: { NOT_SET_ANYWHERE: "" }, deny: true },

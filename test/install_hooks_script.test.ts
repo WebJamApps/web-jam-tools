@@ -720,10 +720,9 @@ async function withTempWorktree(
   await Deno.copyFile(INSTALL_SCRIPT, `${mainRepo}/scripts/install-hooks.sh`);
   for (
     const name of [
-      "check-installed-hooks.sh",
+      "check-hooks.sh",
       "check-hook-runtime-deps.ts",
-      "dropbox-deny-rules.txt",
-      "claude-auto-mode.json",
+      "install-hooks-config.json",
     ]
   ) {
     await Deno.copyFile(`${REPO_ROOT}scripts/${name}`, `${mainRepo}/scripts/${name}`);
@@ -1301,6 +1300,15 @@ Deno.test("install-hooks.sh --check preserves the fixture on agreement, drift an
     assertEquals(matching.code, 0, matching.stdout + matching.stderr);
     assertStringIncludes(matching.stdout, "check passed (no drift)");
 
+    const beforeStandalone = snapshotInstallation(directory);
+    const standalone = await run("bash", [
+      `${REPO_ROOT}scripts/check-hooks.sh`,
+      ...args.slice(1),
+    ], env);
+    assertEquals(standalone.code, 0, standalone.stdout + standalone.stderr);
+    assertStringIncludes(standalone.stdout, "check passed (no drift)");
+    assertEquals(snapshotInstallation(directory), beforeStandalone);
+
     await Deno.remove(`${hooksDir}/semver-push-reminder.sh`);
     const drift = await verify();
     assertEquals(drift.code, 1, drift.stderr);
@@ -1428,6 +1436,18 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       assertStringIncludes(contentDrift.stderr, "error: drift detected");
       await Deno.writeTextFile(reviewedHook, originalHook);
 
+      for (const checkout of [mainRepo, worktree]) {
+        const wrapper = `${checkout}/hooks/semver-push-reminder.sh`;
+        await Deno.chmod(wrapper, 0o644);
+        try {
+          const modeDrift = await verifyFromWorktree();
+          assertEquals(modeDrift.code, 1, modeDrift.stdout + modeDrift.stderr);
+          assertStringIncludes(modeDrift.stderr, `${wrapper} is not executable`);
+        } finally {
+          await Deno.chmod(wrapper, 0o755);
+        }
+      }
+
       // A live symlink pointing at the throwaway worktree instead of the primary checkout reports drift.
       const installedHook = `${home}/.claude/hooks/semver-push-reminder.sh`;
       await Deno.remove(installedHook);
@@ -1454,6 +1474,53 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       );
       assertStringIncludes(helperDrift.stderr, "error: drift detected");
       await Deno.writeTextFile(reviewedHelper, originalHelper);
+
+      const comparatorFixture = await Deno.makeTempDir();
+      try {
+        const outside = `${comparatorFixture}/external-helper.ts`;
+        const marker = `${comparatorFixture}/comparison-attempted`;
+        const cmp = `${comparatorFixture}/cmp`;
+        await Deno.writeTextFile(outside, "export {};\n");
+        await Deno.writeTextFile(
+          cmp,
+          [
+            "#!/usr/bin/env bash",
+            'for arg in "$@"; do',
+            '  if [[ "$arg" == "$FIXTURE_LINK" || "$arg" == "$FIXTURE_OUTSIDE" ]]; then',
+            '    touch "$FIXTURE_MARKER"',
+            "    exit 2",
+            "  fi",
+            "done",
+            'exec /usr/bin/cmp "$@"',
+          ].join("\n"),
+        );
+        await Deno.chmod(cmp, 0o755);
+        for (const checkout of [mainRepo, worktree]) {
+          const link = `${checkout}/hooks/lib/check_production_media_change.ts`;
+          await Deno.rename(link, `${link}.fixture-original`);
+          try {
+            await Deno.symlink(outside, link);
+            const before = snapshotInstallation(home);
+            const result = await run("bash", [`${checkout}/scripts/install-hooks.sh`, "--check"], {
+              ...env,
+              PATH: `${comparatorFixture}:${Deno.env.get("PATH") ?? ""}`,
+              FIXTURE_LINK: link,
+              FIXTURE_MARKER: marker,
+              FIXTURE_OUTSIDE: outside,
+            });
+            assertEquals(result.code, 1, result.stdout + result.stderr);
+            assertStringIncludes(result.stderr, "checkout boundary violation");
+            assertStringIncludes(result.stderr, "error: could not verify hook installation");
+            assertEquals(await pathExists(marker), false, "unsafe path reached cmp");
+            assertEquals(snapshotInstallation(home), before);
+          } finally {
+            await Deno.remove(link);
+            await Deno.rename(`${link}.fixture-original`, link);
+          }
+        }
+      } finally {
+        await Deno.remove(comparatorFixture, { recursive: true });
+      }
 
       // External implementation-only changes outside hooks/lib — a direct hook entry point
       // (memory-index), a transitive import (prune.ts), and the pre-push configured-Deno task

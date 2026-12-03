@@ -1040,12 +1040,8 @@ Deno.test(
   async () => {
     // Read from install-hooks.sh itself (web-jam-tools#685, §3a), so the entries
     // proved here are the ones the installer writes.
-    const script = await Deno.readTextFile(
-      new URL("../scripts/install-hooks.sh", import.meta.url),
-    );
-    const body = script.match(/^ALLOW_RULES=\(\n([\s\S]*?)\n\)/m)?.[1] ?? "";
-    const ALLOW_RULES = [...body.matchAll(/^\s*'([^']+)'\s*$/gm)].map((m) => m[1]);
-    // The two blocked-by link commands the gh api guard names (web-jam-tools#1569).
+    const policy = new URL("../scripts/install-hooks-config.json", import.meta.url);
+    const { allow: ALLOW_RULES } = JSON.parse(await Deno.readTextFile(policy)).permissions;
     assert(ALLOW_RULES.includes("Bash(deno task block-issue *)"), ALLOW_RULES.join("\n"));
     assert(ALLOW_RULES.includes("Bash(deno task unblock-issue *)"), ALLOW_RULES.join("\n"));
     assertEquals(ALLOW_RULES.length, 6, ALLOW_RULES.join("\n"));

@@ -21,7 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 const INSTALL_SCRIPT = `${REPO_ROOT}scripts/install-hooks.sh`;
-const CHECK_SCRIPT = `${REPO_ROOT}scripts/check-installed-hooks.sh`;
+const CHECK_SCRIPT = `${REPO_ROOT}scripts/check-hooks.sh`;
 const MERGE_SCRIPT = `${REPO_ROOT}scripts/merge-hooks-into-settings.ts`;
 
 interface RunResult {

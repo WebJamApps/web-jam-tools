@@ -34,16 +34,46 @@
 
 import * as path from "node:path";
 
-/**
- * Resolve the conventional checkout-root assignment in a script header.
- * Match the whole assignment and leave other command substitutions for the guards.
- */
-export function resolveShellScriptRepoDir(source: string, filename: string): string {
-  return source.replace(
-    /^((?:[ \t]*(?:#[^\n]*|set -euo pipefail)?\r?\n)*)REPO_DIR="\$\(CDPATH= cd -- "\$\(dirname -- "\$\{BASH_SOURCE\[0\]\}"\)\/\.\." && pwd\)"(?=\r?\n|$)/,
-    (_, header: string) =>
-      header + `REPO_DIR='${path.dirname(path.dirname(filename)).replaceAll("'", "'\\''")}'`,
-  );
+// Only these literal, non-user-controlled directory queries are resolved.
+const SCRIPT_FOLDER = '$(dirname "${BASH_SOURCE[0]}")';
+const REAL_SCRIPT_FOLDER = '$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")';
+const OWN_FOLDER_ASSIGNMENTS = new Map<string, { real: boolean; parent: boolean }>(
+  [SCRIPT_FOLDER, REAL_SCRIPT_FOLDER].flatMap((query, index) =>
+    [
+      [`"$(cd "${query}" && pwd)"`, { real: index === 1, parent: false }],
+      [`"$(cd "${query}/.." && pwd)"`, { real: index === 1, parent: true }],
+      [`"$(cd "${query}"/.. && pwd)"`, { real: index === 1, parent: true }],
+    ] as const
+  ),
+);
+
+export function resolveShellScriptOwnFolders(source: string, filename: string): string {
+  let quote: Quote = null;
+  let heredoc: Marker | null = null;
+  let continued = false;
+  return source.split("\n").map((line) => {
+    if (heredoc) {
+      const [end, stripTabs] = heredoc;
+      if ((stripTabs ? line.replace(/^\t+/, "") : line).replace(/\r$/, "") === end) {
+        heredoc = null;
+      }
+      return line;
+    }
+    const assignment = !quote && !continued && /^([ \t]*[A-Za-z_][A-Za-z0-9_]*=)(.*)$/.exec(
+      line.trimEnd(),
+    );
+    const form = assignment && OWN_FOLDER_ASSIGNMENTS.get(assignment[2]);
+    if (assignment && form) {
+      const folder = path.dirname(form.real ? Deno.realPathSync(filename) : filename);
+      const directory = form.parent ? path.dirname(folder) : folder;
+      return assignment[1] + "'" + directory.replaceAll("'", "'\\''") + "'";
+    }
+    const scanned = scanHeredocLine(line, quote);
+    quote = scanned.quote;
+    heredoc = scanned.marker;
+    continued = (scanned.executableLine.match(/\\+$/)?.[0].length ?? 0) % 2 === 1;
+    return line;
+  }).join("\n");
 }
 
 // Commands that EXECUTE a heredoc body rather than consume it as data. A body
