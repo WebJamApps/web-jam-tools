@@ -42,6 +42,7 @@ import {
   resolveSigningAuthor,
   type RunningModelOptions,
 } from "../src/shared/codex_running_model.ts";
+import { verifyReadBack } from "../src/shared/github_readback.ts";
 import { checkIssueCitations, checkNoCredentialLiteral, checkNotEmpty } from "./gh-write/guard.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
 
@@ -241,22 +242,28 @@ async function setPriority(opts: Options, deps: Deps): Promise<void> {
     );
   }
 
-  let fields;
-  try {
-    const read = await call(["gh", "api", endpoint, "--jq", ".issue_field_values"]);
-    if (read.code !== 0) throw new Error("read-back failed");
-    fields = JSON.parse(read.stdout);
-    if (!Array.isArray(fields)) throw new Error("read-back is not an array of fields");
-  } catch {
-    throw new Error(`${context} is unverified: could not read back the native Priority.`);
-  }
-  const field = fields.find((value) =>
-    value && (value.issue_field_id === PRIORITY_FIELD_ID || value.issue_field_name === "Priority")
-  );
-  const actual = field?.single_select_option?.name ?? "none";
-  if (actual !== opts.priority) {
-    throw new Error(`${target}: Priority mismatch: expected "${opts.priority}", got "${actual}".`);
-  }
+  const { value: actual } = await verifyReadBack({
+    read: async () => {
+      const read = await call(["gh", "api", endpoint, "--jq", ".issue_field_values"]);
+      if (read.code !== 0) throw new Error("read-back failed");
+      const fields = JSON.parse(read.stdout);
+      if (!Array.isArray(fields)) throw new Error("read-back is not an array of fields");
+      const field = fields.find((value) =>
+        value &&
+        (value.issue_field_id === PRIORITY_FIELD_ID || value.issue_field_name === "Priority")
+      );
+      const optionName = field?.single_select_option?.name;
+      if (optionName !== undefined && optionName !== null && typeof optionName !== "string") {
+        throw new Error("malformed priority option");
+      }
+      return optionName ?? "none";
+    },
+    matches: (observed) => observed === opts.priority,
+    unreadableMessage: `${context} is unverified: could not read back the native Priority.`,
+    mismatchMessage: (observed, attempts) =>
+      `${target}: Priority mismatch: expected "${opts.priority}", got "${observed}" after ${attempts} read-back attempts.`,
+    sleep: deps.sleep,
+  });
   console.log(`set ${target} Priority to ${actual}; read-back verified`);
 }
 
@@ -296,21 +303,26 @@ async function setType(opts: Options, deps: Deps): Promise<void> {
     );
   }
 
-  let parsedType: { name?: string } | null;
-  try {
-    const read = await call(["gh", "api", endpoint, "--jq", ".type"]);
-    if (read.code !== 0) throw new Error("read-back failed");
-    parsedType = JSON.parse(read.stdout);
-    if (parsedType !== null && (typeof parsedType !== "object" || Array.isArray(parsedType))) {
-      throw new Error("unexpected type payload");
-    }
-  } catch {
-    throw new Error(`${context} is unverified: could not read back the native Type.`);
-  }
-  const actual = parsedType?.name ?? "none";
-  if (actual !== opts.type) {
-    throw new Error(`${target}: Type mismatch: expected "${opts.type}", got "${actual}".`);
-  }
+  const { value: actual } = await verifyReadBack({
+    read: async () => {
+      const read = await call(["gh", "api", endpoint, "--jq", ".type"]);
+      if (read.code !== 0) throw new Error("read-back failed");
+      const parsedType = JSON.parse(read.stdout);
+      if (parsedType !== null && (typeof parsedType !== "object" || Array.isArray(parsedType))) {
+        throw new Error("unexpected type payload");
+      }
+      const name = parsedType?.name;
+      if (name !== undefined && name !== null && typeof name !== "string") {
+        throw new Error("unexpected type name");
+      }
+      return name ?? "none";
+    },
+    matches: (observed) => observed === opts.type,
+    unreadableMessage: `${context} is unverified: could not read back the native Type.`,
+    mismatchMessage: (observed, attempts) =>
+      `${target}: Type mismatch: expected "${opts.type}", got "${observed}" after ${attempts} read-back attempts.`,
+    sleep: deps.sleep,
+  });
   console.log(`set ${target} Type to ${actual}; read-back verified`);
 }
 
@@ -377,19 +389,11 @@ async function resolveIssueNodeAndParent(
   };
 }
 
-/** Read back `.parent_issue_url` as JSON after a parent mutation and fail closed if unreadable. */
-async function readBackParent(
-  call: CmdCall,
-  endpoint: string,
-  context: string,
-): Promise<ParentIssueInfo | null> {
-  try {
-    const read = await call(["gh", "api", endpoint, "--jq", ".parent_issue_url | tojson"]);
-    if (read.code !== 0) throw new Error("read-back failed");
-    return parseParentIssueUrl(JSON.parse(read.stdout) as unknown);
-  } catch {
-    throw new Error(`${context} is unverified: could not read back the native Parent.`);
-  }
+/** Read `.parent_issue_url` once as JSON and parse it, throwing on non-zero exit or invalid payload. */
+async function readParentOnce(call: CmdCall, endpoint: string): Promise<ParentIssueInfo | null> {
+  const read = await call(["gh", "api", endpoint, "--jq", ".parent_issue_url | tojson"]);
+  if (read.code !== 0) throw new Error("read-back failed");
+  return parseParentIssueUrl(JSON.parse(read.stdout) as unknown);
 }
 
 /** Link `opts.issue` under `parentRef` via `addSubIssue` and refuse success until REST confirms it. */
@@ -444,18 +448,19 @@ async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): 
     );
   }
 
-  const actual = await readBackParent(call, endpoint, context);
-  if (actual === null) {
-    throw new Error(`${target}: Parent mismatch: expected ${parentDisplay}, got none.`);
-  }
-  if (
-    actual.repo.toLowerCase() !== parentFull.toLowerCase() ||
-    actual.number !== parentRef.number
-  ) {
-    throw new Error(
-      `${target}: Parent mismatch: expected ${parentDisplay}, got ${actual.display}.`,
-    );
-  }
+  await verifyReadBack({
+    read: () => readParentOnce(call, endpoint),
+    matches: (observed) =>
+      observed !== null &&
+      observed.repo.toLowerCase() === parentFull.toLowerCase() &&
+      observed.number === parentRef.number,
+    unreadableMessage: `${context} is unverified: could not read back the native Parent.`,
+    mismatchMessage: (observed, attempts) =>
+      observed === null
+        ? `${target}: Parent mismatch: expected ${parentDisplay}, got none after ${attempts} read-back attempts.`
+        : `${target}: Parent mismatch: expected ${parentDisplay}, got ${observed.display} after ${attempts} read-back attempts.`,
+    sleep: deps.sleep,
+  });
   if (existingParent !== null) {
     console.log(
       `replaced ${target} Parent from ${existingParent.display} to ${parentDisplay}; read-back verified`,
@@ -513,12 +518,16 @@ async function removeParent(opts: Options, deps: Deps): Promise<void> {
     );
   }
 
-  const actual = await readBackParent(call, endpoint, context);
-  if (actual !== null) {
-    throw new Error(
-      `${target}: Parent removal mismatch: expected none, still linked to ${actual.display}.`,
-    );
-  }
+  await verifyReadBack({
+    read: () => readParentOnce(call, endpoint),
+    matches: (observed) => observed === null,
+    unreadableMessage: `${context} is unverified: could not read back the native Parent.`,
+    mismatchMessage: (observed, attempts) =>
+      `${target}: Parent removal mismatch: expected none, still linked to ${
+        observed?.display ?? "unknown"
+      } after ${attempts} read-back attempts.`,
+    sleep: deps.sleep,
+  });
   console.log(`removed ${target} Parent ${existingParent.display}; read-back verified`);
 }
 
