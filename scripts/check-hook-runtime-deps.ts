@@ -22,14 +22,11 @@ import { stripHeredocs } from "../hooks/lib/normalize_command.ts";
 const SH_VAR_PATH_RE =
   /\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\/((?:\.\.\/)*[A-Za-z0-9._/-]+\.(?:ts|js|mjs|sh|json|yaml|yml|txt|md|toml))\b/g;
 
-// Match shell assignments that compute a script's own directory (or parent) from BASH_SOURCE / $0.
-const SH_DIRNAME_ASSIGN_RE =
-  /^\s*(?:local\s+|readonly\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*\bdirname\b.*\$\{?(?:BASH_SOURCE|0)\b.*)$/;
+// Match shell variable assignments (`VAR=...`, optionally prefixed by local/readonly/export).
+const SH_ASSIGN_RE = /^\s*(?:(?:local|readonly|export)\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$/;
 
-// Match shell assignments that derive a directory from an existing directory variable via
-// `cd "$VAR/.." && pwd` or `dirname "$VAR"`.
-const SH_DERIVED_DIR_ASSIGN_RE =
-  /^\s*(?:local\s+|readonly\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*(?:\bcd\b|\bdirname\b).*\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?.*)$/;
+// File extensions treated as non-directory file targets on bare `$VAR/path` assignments.
+const FILE_EXT_RE = /\.(?:ts|js|mjs|sh|json|yaml|yml|txt|md|toml)$/i;
 
 const REPO_ROOT_VARS = new Set(["REPO_DIR", "WJT_ROOT", "REPO", "ROOT"]);
 const CALLER_DIR_VAR_RE = /(?:^|_)(?:SCRIPT_DIR|HOOK_DIR)$/;
@@ -264,20 +261,293 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(sortJsonValue(value));
 }
 
-function walkUpFromDir(baseDir: string, steps: number): string | null {
-  let current = baseDir;
-  for (let i = 0; i < steps; i++) {
-    if (current === "." || current === "") return null;
-    current = path.posix.dirname(current);
-  }
-  return current;
+function resolveRelativeDir(baseDir: string, suffix: string): string | null {
+  const joined = suffix ? path.posix.join(baseDir, suffix) : baseDir;
+  const norm = path.posix.normalize(joined).replace(/\/$/, "");
+  if (norm === "" || norm === ".") return ".";
+  if (norm === ".." || norm.startsWith("../") || path.isAbsolute(norm)) return null;
+  return norm;
 }
 
-function countParentSteps(expr: string, baseDirnameCount: number): number {
-  const dirnameCalls = (expr.match(/\bdirname\b/g) ?? []).length;
-  const extraDirnames = Math.max(0, dirnameCalls - baseDirnameCount);
-  const dotDotSegments = (expr.match(/\/\.\.(?=["'\s;/)]|$)/g) ?? []).length;
-  return extraDirnames + dotDotSegments;
+/** Trim trailing shell operators/comments (`|| ...`, `; ...`, `# ...`) from an assignment RHS. */
+function trimAssignmentRhs(raw: string): string {
+  const s = raw.trim();
+  let quote: "'" | '"' | null = null;
+  let cmdDepth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i++;
+      continue;
+    }
+    if (ch === "$" && s[i + 1] === "(") {
+      cmdDepth++;
+      i++;
+      continue;
+    }
+    if (cmdDepth > 0 && ch === ")") {
+      cmdDepth--;
+      continue;
+    }
+    if (cmdDepth === 0) {
+      if (quote === '"') {
+        if (ch === '"') quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === ";" || (ch === "|" && s[i + 1] === "|") || (ch === "&" && s[i + 1] === "&")) {
+        return s.slice(0, i).trim();
+      }
+      if (ch === "#" && (i === 0 || /\s/.test(s[i - 1]))) {
+        return s.slice(0, i).trim();
+      }
+    }
+  }
+  return s;
+}
+
+/** Unwrap one layer of matching outer quotes when they span the entire expression. */
+function unwrapOuterQuotes(raw: string): string {
+  const t = raw.trim();
+  if (t.length < 2) return t;
+  const q = t[0];
+  if ((q !== '"' && q !== "'") || t[t.length - 1] !== q) return t;
+  if (q === "'") {
+    return t.indexOf("'", 1) === t.length - 1 ? t.slice(1, -1) : t;
+  }
+  let cmdDepth = 0;
+  for (let i = 1; i < t.length - 1; i++) {
+    const ch = t[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "$" && t[i + 1] === "(") {
+      cmdDepth++;
+      i++;
+      continue;
+    }
+    if (cmdDepth > 0 && ch === ")") {
+      cmdDepth--;
+      continue;
+    }
+    if (cmdDepth === 0 && ch === '"') return t;
+  }
+  return cmdDepth === 0 ? t.slice(1, -1) : t;
+}
+
+/**
+ * Split a `$(...)` expression (optionally quoted) plus an optional literal `/...` suffix,
+ * e.g. `"$(dirname "${BASH_SOURCE[0]}")"/..` or `$(dirname "$0")/../scripts`.
+ */
+function splitCommandSubPrefix(raw: string): { cmd: string; suffix: string } | null {
+  const s = raw.trim();
+  let start = 0;
+  let leadQuote = false;
+  if (s.startsWith('"$(')) {
+    leadQuote = true;
+    start = 1;
+  } else if (!s.startsWith("$(")) {
+    return null;
+  }
+  let depth = 0;
+  let innerQuote: "'" | '"' | null = null;
+  let closeIdx = -1;
+  for (let i = start + 2; i < s.length; i++) {
+    const ch = s[i];
+    if (innerQuote === "'") {
+      if (ch === "'") innerQuote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i++;
+      continue;
+    }
+    if (ch === "$" && s[i + 1] === "(") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+      depth--;
+      continue;
+    }
+    if (depth === 0) {
+      if (innerQuote === '"') {
+        if (ch === '"') innerQuote = null;
+      } else if (ch === "'" || ch === '"') {
+        innerQuote = ch;
+      }
+    }
+  }
+  if (closeIdx < 0) return null;
+  let after = closeIdx + 1;
+  if (leadQuote) {
+    if (s[after] !== '"') return null;
+    after++;
+  }
+  const rest = s.slice(after).trim();
+  if (rest === "") {
+    return { cmd: s.slice(start + 2, closeIdx).trim(), suffix: "" };
+  }
+  if (!rest.startsWith("/")) return null;
+  const suffix = unwrapOuterQuotes(rest.slice(1));
+  if (!/^[A-Za-z0-9._/-]+$/.test(suffix)) return null;
+  return { cmd: s.slice(start + 2, closeIdx).trim(), suffix };
+}
+
+function splitTopLevelAnd(cmd: string): string[] {
+  const parts: string[] = [];
+  let quote: "'" | '"' | null = null;
+  let cmdDepth = 0;
+  let start = 0;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      i++;
+      continue;
+    }
+    if (ch === "$" && cmd[i + 1] === "(") {
+      cmdDepth++;
+      i++;
+      continue;
+    }
+    if (cmdDepth > 0 && ch === ")") {
+      cmdDepth--;
+      continue;
+    }
+    if (cmdDepth === 0) {
+      if (quote === '"') {
+        if (ch === '"') quote = null;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+      } else if (ch === "&" && cmd[i + 1] === "&") {
+        parts.push(cmd.slice(start, i).trim());
+        i++;
+        start = i + 1;
+      }
+    }
+  }
+  parts.push(cmd.slice(start).trim());
+  return parts;
+}
+
+function extractSingleCommandArg(cmd: string, expectedName: string): string | null {
+  const m = cmd.match(new RegExp(`^${expectedName}\\s+(.+)$`));
+  if (!m) return null;
+  // Strip trailing simple redirections such as `>/dev/null 2>&1`.
+  let rest = m[1].replace(/(?:\s+(?:\d*>&\d+|\d*>\s*\S+))+\s*$/, "").trim();
+  // Skip leading short/long flags such as `-f`, `-e`, `-P`, `-L`, `--`.
+  while (/^-(?:-[A-Za-z0-9-]*|[A-Za-z]+)\s+/.test(rest)) {
+    const flagMatch = rest.match(/^(--|-[A-Za-z0-9-]+)\s+(.+)$/);
+    if (!flagMatch) break;
+    rest = flagMatch[2].trim();
+    if (flagMatch[1] === "--") break;
+  }
+  return rest || null;
+}
+
+function isSelfScriptOperand(raw: string): boolean {
+  const t = unwrapOuterQuotes(raw);
+  if (/^\$\{?(?:BASH_SOURCE(?:\[0\])?|0)\}?$/.test(t)) return true;
+  const sub = splitCommandSubPrefix(t);
+  if (sub && sub.suffix === "") {
+    const rl = extractSingleCommandArg(sub.cmd, "(?:readlink|realpath)");
+    if (rl !== null) return isSelfScriptOperand(rl);
+  }
+  return false;
+}
+
+/**
+ * Evaluate a shell directory expression into a repo-relative directory path.
+ * Returns:
+ *   - `string`: resolved repo-relative directory (`.` for repo root)
+ *   - `null`: recognized directory expression that resolves outside the repo root
+ *   - `undefined`: not a recognized static directory expression
+ */
+function evaluateDirExpr(
+  rawExpr: string,
+  callerDir: string,
+  resolveDirVarBase: (varName: string) => string | null | undefined,
+  allowBareDirPath: boolean,
+): string | null | undefined {
+  const expr = unwrapOuterQuotes(rawExpr);
+  if (!expr) return undefined;
+
+  const sub = splitCommandSubPrefix(expr);
+  if (sub) {
+    let base: string | null | undefined = undefined;
+    const andParts = splitTopLevelAnd(sub.cmd);
+    if (
+      andParts.length >= 2 &&
+      /^pwd(?:\s+-[PL])?$/.test(andParts[andParts.length - 1])
+    ) {
+      let current: string | null | undefined = undefined;
+      for (let i = 0; i < andParts.length - 1; i++) {
+        const cdArg = extractSingleCommandArg(andParts[i], "cd");
+        if (cdArg === null) return undefined;
+        if (current === undefined) {
+          current = evaluateDirExpr(cdArg, callerDir, resolveDirVarBase, true);
+          if (current === undefined || current === null) return current;
+        } else {
+          const lit = unwrapOuterQuotes(cdArg);
+          if (!/^[A-Za-z0-9._/-]+$/.test(lit)) return undefined;
+          current = resolveRelativeDir(current, lit);
+          if (current === null) return null;
+        }
+      }
+      base = current;
+    } else {
+      const dirnameArg = extractSingleCommandArg(sub.cmd, "dirname");
+      if (dirnameArg !== null) {
+        if (isSelfScriptOperand(dirnameArg)) {
+          base = callerDir;
+        } else {
+          const inner = evaluateDirExpr(dirnameArg, callerDir, resolveDirVarBase, true);
+          if (inner === undefined || inner === null) return inner;
+          base = resolveRelativeDir(inner, "..");
+        }
+      } else {
+        const rlArg = extractSingleCommandArg(sub.cmd, "(?:readlink|realpath)");
+        if (rlArg !== null) {
+          base = evaluateDirExpr(rlArg, callerDir, resolveDirVarBase, true);
+        }
+      }
+    }
+    if (base === undefined || base === null) return base;
+    return sub.suffix ? resolveRelativeDir(base, sub.suffix) : base;
+  }
+
+  // Variable-rooted path expression: `$VAR`, `${VAR}`, `$VAR/scripts`, `"${VAR}"/scripts/sub`.
+  const varMatch = expr.match(
+    /^"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?(?:\/"?([A-Za-z0-9._/-]+)"?)?$/,
+  );
+  if (varMatch) {
+    const [, varName, suffix = ""] = varMatch;
+    if (!allowBareDirPath && suffix && FILE_EXT_RE.test(suffix)) {
+      return undefined;
+    }
+    const base = resolveDirVarBase(varName);
+    if (base === undefined || base === null) return base;
+    return suffix ? resolveRelativeDir(base, suffix) : base;
+  }
+
+  return undefined;
 }
 
 export function discoverRuntimeDependencyGraph(
@@ -383,13 +653,13 @@ export function discoverRuntimeDependencyGraph(
     } else if (rel.endsWith(".sh") || rel.startsWith("git-hooks/")) {
       const callerDir = path.posix.dirname(rel);
       const assignedDirVarBases = new Map<string, string | null>();
-      const resolveDirVarBase = (varName: string): string | null => {
+      const resolveDirVarBase = (varName: string): string | null | undefined => {
         if (assignedDirVarBases.has(varName)) {
           return assignedDirVarBases.get(varName)!;
         }
         if (REPO_ROOT_VARS.has(varName)) return ".";
         if (CALLER_DIR_VAR_RE.test(varName)) return callerDir;
-        return null;
+        return undefined;
       };
       // Reuse the shared command normalizer so data heredocs (e.g. help text) are
       // stripped while interpreter-executed heredocs (`bash <<EOF`, `cat <<EOF | bash`,
@@ -397,26 +667,23 @@ export function discoverRuntimeDependencyGraph(
       const scannedText = stripHeredocs(text.replace(/\r\n/g, "\n"));
       for (const line of scannedText.split("\n")) {
         if (/^\s*#/.test(line)) continue;
-        const assign = line.match(SH_DIRNAME_ASSIGN_RE);
+        const assign = line.match(SH_ASSIGN_RE);
         if (assign) {
-          const [, varName, expr] = assign;
-          const steps = countParentSteps(expr, 1);
-          assignedDirVarBases.set(varName, walkUpFromDir(callerDir, steps));
-        } else {
-          const derived = line.match(SH_DERIVED_DIR_ASSIGN_RE);
-          if (derived) {
-            const [, varName, expr, srcVar] = derived;
-            const srcBase = resolveDirVarBase(srcVar);
-            if (srcBase !== null) {
-              const steps = countParentSteps(expr, 0);
-              assignedDirVarBases.set(varName, walkUpFromDir(srcBase, steps));
-            }
+          const [, varName, rawRhs] = assign;
+          const resolved = evaluateDirExpr(
+            trimAssignmentRhs(rawRhs),
+            callerDir,
+            resolveDirVarBase,
+            false,
+          );
+          if (resolved !== undefined) {
+            assignedDirVarBases.set(varName, resolved);
           }
         }
         for (const m of line.matchAll(SH_VAR_PATH_RE)) {
           const [, varName, refPath] = m;
           const baseDir = resolveDirVarBase(varName);
-          if (baseDir === null) continue;
+          if (baseDir === undefined || baseDir === null) continue;
           const candidate = normalizeRepoRelative(
             baseDir === "." ? refPath : path.posix.join(baseDir, refPath),
           );

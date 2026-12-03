@@ -516,6 +516,103 @@ Deno.test("compareHookRuntimeDependencies prefers assigned parent directory over
   }
 });
 
+Deno.test("compareHookRuntimeDependencies preserves child directory components in derived path assignments", async () => {
+  const temp = await Deno.makeTempDir({ prefix: "hook-runtime-deps-derived-child-" });
+  try {
+    const primary = path.join(temp, "primary");
+    const review = path.join(temp, "review");
+    for (const root of [primary, review]) {
+      await Deno.mkdir(path.join(root, "git-hooks"), { recursive: true });
+      await Deno.mkdir(path.join(root, "scripts", "sub"), { recursive: true });
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "agents.sh"),
+        [
+          "#!/usr/bin/env bash",
+          'REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"',
+          'SCRIPT_DIR="$(cd "$REPO_DIR/scripts" && pwd)"',
+          'SUB_DIR="$(cd "$REPO_DIR/scripts/sub" && pwd)"',
+          '"$SCRIPT_DIR/report.sh"',
+          '"$SUB_DIR/nested.sh"',
+          "",
+        ].join("\n"),
+      );
+      await Deno.chmod(path.join(root, "scripts", "agents.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "git-hooks", "pre-push"),
+        [
+          "#!/usr/bin/env bash",
+          'TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)"',
+          '"$TOOLS_DIR/prepush-helper.sh"',
+          "",
+        ].join("\n"),
+      );
+      await Deno.chmod(path.join(root, "git-hooks", "pre-push"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "report.sh"),
+        "#!/usr/bin/env bash\necho report-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "report.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "sub", "nested.sh"),
+        "#!/usr/bin/env bash\necho nested-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "sub", "nested.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "prepush-helper.sh"),
+        "#!/usr/bin/env bash\necho prepush-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "prepush-helper.sh"), 0o755);
+    }
+
+    const matching = compareHookRuntimeDependencies(review, primary, {
+      includeBin: true,
+      includeGit: true,
+    });
+    assertEquals(matching.driftMessages, []);
+    assert(matching.externalDeps.includes("scripts/report.sh"));
+    assert(matching.externalDeps.includes("scripts/sub/nested.sh"));
+    assert(matching.externalDeps.includes("scripts/prepush-helper.sh"));
+    assertEquals((await runVerifierSubprocess(review, primary, true, true)).code, 0);
+
+    // 1. Change only scripts/report.sh (reached through SCRIPT_DIR="$(cd "$REPO_DIR/scripts" && pwd)").
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "report.sh"),
+      "#!/usr/bin/env bash\necho report-v2\n",
+    );
+    const reportDrift = await runVerifierSubprocess(review, primary, true, true);
+    assertEquals(reportDrift.code, 1);
+    assertStringIncludes(reportDrift.stderr, "scripts/report.sh");
+
+    // 2. Restore report.sh and change only scripts/sub/nested.sh.
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "report.sh"),
+      "#!/usr/bin/env bash\necho report-v1\n",
+    );
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "sub", "nested.sh"),
+      "#!/usr/bin/env bash\necho nested-v2\n",
+    );
+    const nestedDrift = await runVerifierSubprocess(review, primary, true, true);
+    assertEquals(nestedDrift.code, 1);
+    assertStringIncludes(nestedDrift.stderr, "scripts/sub/nested.sh");
+
+    // 3. Restore nested.sh and change only scripts/prepush-helper.sh (reached via ../scripts).
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "sub", "nested.sh"),
+      "#!/usr/bin/env bash\necho nested-v1\n",
+    );
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "prepush-helper.sh"),
+      "#!/usr/bin/env bash\necho prepush-v2\n",
+    );
+    const prepushDrift = await runVerifierSubprocess(review, primary, true, true);
+    assertEquals(prepushDrift.code, 1);
+    assertStringIncludes(prepushDrift.stderr, "scripts/prepush-helper.sh");
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
+
 Deno.test("compareHookRuntimeDependencies inspects interpreter heredocs while skipping data heredocs", async () => {
   const temp = await Deno.makeTempDir({ prefix: "hook-runtime-deps-heredoc-exec-" });
   try {
