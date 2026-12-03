@@ -14,6 +14,7 @@
  */
 
 import * as path from "node:path";
+import { stripHeredocs } from "../hooks/lib/normalize_command.ts";
 
 // Match variable-prefixed file references in shell scripts, e.g.:
 //   $REPO_DIR/scripts/update-all.sh, $WJT_ROOT/deno.json, $ROOT/.gitleaks.toml,
@@ -23,7 +24,12 @@ const SH_VAR_PATH_RE =
 
 // Match shell assignments that compute a script's own directory (or parent) from BASH_SOURCE / $0.
 const SH_DIRNAME_ASSIGN_RE =
-  /^\s*(?:local\s+|readonly\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=.*\bdirname\b.*\$\{?(?:BASH_SOURCE|0)\b/;
+  /^\s*(?:local\s+|readonly\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*\bdirname\b.*\$\{?(?:BASH_SOURCE|0)\b.*)$/;
+
+// Match shell assignments that derive a directory from an existing directory variable via
+// `cd "$VAR/.." && pwd` or `dirname "$VAR"`.
+const SH_DERIVED_DIR_ASSIGN_RE =
+  /^\s*(?:local\s+|readonly\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*(?:\bcd\b|\bdirname\b).*\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?.*)$/;
 
 const REPO_ROOT_VARS = new Set(["REPO_DIR", "WJT_ROOT", "REPO", "ROOT"]);
 const CALLER_DIR_VAR_RE = /(?:^|_)(?:SCRIPT_DIR|HOOK_DIR)$/;
@@ -258,6 +264,22 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(sortJsonValue(value));
 }
 
+function walkUpFromDir(baseDir: string, steps: number): string | null {
+  let current = baseDir;
+  for (let i = 0; i < steps; i++) {
+    if (current === "." || current === "") return null;
+    current = path.posix.dirname(current);
+  }
+  return current;
+}
+
+function countParentSteps(expr: string, baseDirnameCount: number): number {
+  const dirnameCalls = (expr.match(/\bdirname\b/g) ?? []).length;
+  const extraDirnames = Math.max(0, dirnameCalls - baseDirnameCount);
+  const dotDotSegments = (expr.match(/\/\.\.(?=["'\s;/)]|$)/g) ?? []).length;
+  return extraDirnames + dotDotSegments;
+}
+
 export function discoverRuntimeDependencyGraph(
   root: string,
   options: DiscoverOptions,
@@ -360,43 +382,40 @@ export function discoverRuntimeDependencyGraph(
       }
     } else if (rel.endsWith(".sh") || rel.startsWith("git-hooks/")) {
       const callerDir = path.posix.dirname(rel);
-      const extraDirVarBases = new Map<string, string>();
-      let heredocDelim: string | null = null;
-      for (const line of text.split(/\r?\n/)) {
-        if (heredocDelim !== null) {
-          if (line.trim() === heredocDelim) {
-            heredocDelim = null;
-          }
-          continue;
+      const assignedDirVarBases = new Map<string, string | null>();
+      const resolveDirVarBase = (varName: string): string | null => {
+        if (assignedDirVarBases.has(varName)) {
+          return assignedDirVarBases.get(varName)!;
         }
+        if (REPO_ROOT_VARS.has(varName)) return ".";
+        if (CALLER_DIR_VAR_RE.test(varName)) return callerDir;
+        return null;
+      };
+      // Reuse the shared command normalizer so data heredocs (e.g. help text) are
+      // stripped while interpreter-executed heredocs (`bash <<EOF`, `cat <<EOF | bash`,
+      // `source /dev/stdin <<EOF`, etc.) remain in scope for dependency discovery.
+      const scannedText = stripHeredocs(text.replace(/\r\n/g, "\n"));
+      for (const line of scannedText.split("\n")) {
         if (/^\s*#/.test(line)) continue;
-        const heredocMatch = line.match(
-          /(?<!<)<<(?!<)-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?(?:[ \t]*(?:$|[;#|&>]))/,
-        );
-        if (heredocMatch) {
-          heredocDelim = heredocMatch[1];
-        }
         const assign = line.match(SH_DIRNAME_ASSIGN_RE);
         if (assign) {
-          const varName = assign[1];
-          if (!REPO_ROOT_VARS.has(varName) && !CALLER_DIR_VAR_RE.test(varName)) {
-            const walksUp = /\/\.\.(?:["'\s;)]|$)/.test(line);
-            extraDirVarBases.set(
-              varName,
-              walksUp ? path.posix.join(callerDir, "..") : callerDir,
-            );
+          const [, varName, expr] = assign;
+          const steps = countParentSteps(expr, 1);
+          assignedDirVarBases.set(varName, walkUpFromDir(callerDir, steps));
+        } else {
+          const derived = line.match(SH_DERIVED_DIR_ASSIGN_RE);
+          if (derived) {
+            const [, varName, expr, srcVar] = derived;
+            const srcBase = resolveDirVarBase(srcVar);
+            if (srcBase !== null) {
+              const steps = countParentSteps(expr, 0);
+              assignedDirVarBases.set(varName, walkUpFromDir(srcBase, steps));
+            }
           }
         }
         for (const m of line.matchAll(SH_VAR_PATH_RE)) {
           const [, varName, refPath] = m;
-          let baseDir: string | null = null;
-          if (REPO_ROOT_VARS.has(varName)) {
-            baseDir = ".";
-          } else if (CALLER_DIR_VAR_RE.test(varName)) {
-            baseDir = callerDir;
-          } else if (extraDirVarBases.has(varName)) {
-            baseDir = extraDirVarBases.get(varName)!;
-          }
+          const baseDir = resolveDirVarBase(varName);
           if (baseDir === null) continue;
           const candidate = normalizeRepoRelative(
             baseDir === "." ? refPath : path.posix.join(baseDir, refPath),

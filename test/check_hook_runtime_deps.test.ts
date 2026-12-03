@@ -439,3 +439,189 @@ Deno.test("compareHookRuntimeDependencies ignores unrelated deno.json tasks and 
     await Deno.remove(temp, { recursive: true });
   }
 });
+
+Deno.test("compareHookRuntimeDependencies prefers assigned parent directory over SCRIPT_DIR/HOOK_DIR name fallback", async () => {
+  const temp = await Deno.makeTempDir({ prefix: "hook-runtime-deps-assigned-parent-" });
+  try {
+    const primary = path.join(temp, "primary");
+    const review = path.join(temp, "review");
+    for (const root of [primary, review]) {
+      await Deno.mkdir(path.join(root, "git-hooks"), { recursive: true });
+      await Deno.mkdir(path.join(root, "hooks"), { recursive: true });
+      await Deno.mkdir(path.join(root, "scripts"), { recursive: true });
+      await Deno.writeTextFile(
+        path.join(root, "git-hooks", "pre-push"),
+        [
+          "#!/usr/bin/env bash",
+          'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"',
+          '"$SCRIPT_DIR/scripts/report.sh"',
+          "",
+        ].join("\n"),
+      );
+      await Deno.chmod(path.join(root, "git-hooks", "pre-push"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "hooks", "check.sh"),
+        [
+          "#!/usr/bin/env bash",
+          'HOOK_DIR="$(dirname "$(dirname "${BASH_SOURCE[0]}")")"',
+          '"$HOOK_DIR/scripts/hook-report.sh"',
+          "",
+        ].join("\n"),
+      );
+      await Deno.chmod(path.join(root, "hooks", "check.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "report.sh"),
+        "#!/usr/bin/env bash\necho report-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "report.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "hook-report.sh"),
+        "#!/usr/bin/env bash\necho hook-report-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "hook-report.sh"), 0o755);
+    }
+
+    const matching = compareHookRuntimeDependencies(review, primary, {
+      includeBin: false,
+      includeGit: true,
+    });
+    assertEquals(matching.driftMessages, []);
+    assert(matching.externalDeps.includes("scripts/report.sh"));
+    assert(matching.externalDeps.includes("scripts/hook-report.sh"));
+    assertEquals((await runVerifierSubprocess(review, primary, false, true)).code, 0);
+
+    // Changing only scripts/report.sh (resolved via parent-assigned SCRIPT_DIR) must report drift.
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "report.sh"),
+      "#!/usr/bin/env bash\necho report-v2\n",
+    );
+    const reportDrift = await runVerifierSubprocess(review, primary, false, true);
+    assertEquals(reportDrift.code, 1);
+    assertStringIncludes(reportDrift.stderr, "scripts/report.sh");
+
+    // Restore report.sh and change only scripts/hook-report.sh (resolved via parent-assigned HOOK_DIR).
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "report.sh"),
+      "#!/usr/bin/env bash\necho report-v1\n",
+    );
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "hook-report.sh"),
+      "#!/usr/bin/env bash\necho hook-report-v2\n",
+    );
+    const hookReportDrift = await runVerifierSubprocess(review, primary, false, true);
+    assertEquals(hookReportDrift.code, 1);
+    assertStringIncludes(hookReportDrift.stderr, "scripts/hook-report.sh");
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
+
+Deno.test("compareHookRuntimeDependencies inspects interpreter heredocs while skipping data heredocs", async () => {
+  const temp = await Deno.makeTempDir({ prefix: "hook-runtime-deps-heredoc-exec-" });
+  try {
+    const primary = path.join(temp, "primary");
+    const review = path.join(temp, "review");
+
+    const baseDenoJson = {
+      tasks: {
+        "design:check-copies": "deno run src/design-issue/cli.ts check-copies",
+        "design:piped": "deno run src/design-issue/piped.ts",
+        "docs:build": "deno doc src/design-issue/cli.ts",
+      },
+    };
+
+    for (const root of [primary, review]) {
+      await Deno.mkdir(path.join(root, "git-hooks"), { recursive: true });
+      await Deno.mkdir(path.join(root, "src", "design-issue"), { recursive: true });
+      await Deno.writeTextFile(
+        path.join(root, "deno.json"),
+        JSON.stringify(baseDenoJson, null, 2),
+      );
+      await Deno.writeTextFile(
+        path.join(root, "git-hooks", "pre-push"),
+        [
+          "#!/usr/bin/env bash",
+          'WJT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"',
+          "cat <<'HELP'",
+          '  "$DENO_BIN" task --config "$WJT_ROOT/deno.json" docs:build',
+          "HELP",
+          "bash <<'EOF'",
+          '"$DENO_BIN" task --config "$WJT_ROOT/deno.json" design:check-copies',
+          "EOF",
+          "cat <<'PIPE' | bash",
+          '"$DENO_BIN" task --config "$WJT_ROOT/deno.json" design:piped',
+          "PIPE",
+          "",
+        ].join("\n"),
+      );
+      await Deno.writeTextFile(
+        path.join(root, "src", "design-issue", "cli.ts"),
+        "export const cli = true;\n",
+      );
+      await Deno.writeTextFile(
+        path.join(root, "src", "design-issue", "piped.ts"),
+        "export const piped = true;\n",
+      );
+    }
+
+    // 1. Editing only the task mentioned in the data heredoc (`docs:build`) must pass (exit 0).
+    await Deno.writeTextFile(
+      path.join(review, "deno.json"),
+      JSON.stringify(
+        {
+          tasks: {
+            ...baseDenoJson.tasks,
+            "docs:build": "deno doc --html src/design-issue/cli.ts",
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const dataOnly = compareHookRuntimeDependencies(review, primary, {
+      includeBin: false,
+      includeGit: true,
+    });
+    assertEquals(dataOnly.driftMessages, []);
+    assertEquals(dataOnly.reachableTasks, ["design:check-copies", "design:piped"]);
+    assertEquals((await runVerifierSubprocess(review, primary, false, true)).code, 0);
+
+    // 2. Editing only the task executed inside `bash <<'EOF'` must report drift (exit 1).
+    await Deno.writeTextFile(
+      path.join(review, "deno.json"),
+      JSON.stringify(
+        {
+          tasks: {
+            ...baseDenoJson.tasks,
+            "design:check-copies": "deno run --allow-read src/design-issue/cli.ts check-copies",
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const bashHeredocDrift = await runVerifierSubprocess(review, primary, false, true);
+    assertEquals(bashHeredocDrift.code, 1);
+    assertStringIncludes(bashHeredocDrift.stderr, 'deno.json task "design:check-copies"');
+
+    // 3. Editing only the task executed inside `cat <<'PIPE' | bash` must report drift (exit 1).
+    await Deno.writeTextFile(
+      path.join(review, "deno.json"),
+      JSON.stringify(
+        {
+          tasks: {
+            ...baseDenoJson.tasks,
+            "design:piped": "deno run --allow-env src/design-issue/piped.ts",
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const pipedHeredocDrift = await runVerifierSubprocess(review, primary, false, true);
+    assertEquals(pipedHeredocDrift.code, 1);
+    assertStringIncludes(pipedHeredocDrift.stderr, 'deno.json task "design:piped"');
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
