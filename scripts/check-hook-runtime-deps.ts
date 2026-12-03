@@ -462,15 +462,48 @@ function extractSingleCommandArg(cmd: string, expectedName: string): string | nu
   return rest || null;
 }
 
-function isSelfScriptOperand(raw: string): boolean {
+type SelfScriptKind = "link" | "canonical";
+
+interface ScriptDirs {
+  linkDir: string;
+  canonicalDir: string;
+}
+
+function extractCanonicalizeArg(cmd: string): string | null {
+  const realpathArg = extractSingleCommandArg(cmd, "realpath");
+  if (realpathArg !== null) {
+    if (/(?:^|\s)(?:-s|--no-symlinks)(?=\s|$)/.test(cmd)) return null;
+    return realpathArg;
+  }
+  const readlinkArg = extractSingleCommandArg(cmd, "readlink");
+  if (readlinkArg !== null) {
+    const hasCanonicalFlag =
+      /(?:^|\s)(?:--canonicalize(?:-(?:existing|missing))?|-[A-Za-z]*[fem][A-Za-z]*)(?=\s|$)/.test(
+        cmd,
+      );
+    if (hasCanonicalFlag) return readlinkArg;
+  }
+  return null;
+}
+
+function classifySelfScriptOperand(
+  raw: string,
+  selfPathVars: Map<string, SelfScriptKind>,
+): SelfScriptKind | null {
   const t = unwrapOuterQuotes(raw);
-  if (/^\$\{?(?:BASH_SOURCE(?:\[0\])?|0)\}?$/.test(t)) return true;
+  if (/^\$\{?(?:BASH_SOURCE(?:\[0\])?|0)\}?$/.test(t)) return "link";
+  const varRef = t.match(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/);
+  if (varRef && selfPathVars.has(varRef[1])) {
+    return selfPathVars.get(varRef[1])!;
+  }
   const sub = splitCommandSubPrefix(t);
   if (sub && sub.suffix === "") {
-    const rl = extractSingleCommandArg(sub.cmd, "(?:readlink|realpath)");
-    if (rl !== null) return isSelfScriptOperand(rl);
+    const canonArg = extractCanonicalizeArg(sub.cmd);
+    if (canonArg !== null && classifySelfScriptOperand(canonArg, selfPathVars) !== null) {
+      return "canonical";
+    }
   }
-  return false;
+  return null;
 }
 
 /**
@@ -482,7 +515,8 @@ function isSelfScriptOperand(raw: string): boolean {
  */
 function evaluateDirExpr(
   rawExpr: string,
-  callerDir: string,
+  dirs: ScriptDirs,
+  selfPathVars: Map<string, SelfScriptKind>,
   resolveDirVarBase: (varName: string) => string | null | undefined,
   allowBareDirPath: boolean,
 ): string | null | undefined {
@@ -502,7 +536,7 @@ function evaluateDirExpr(
         const cdArg = extractSingleCommandArg(andParts[i], "cd");
         if (cdArg === null) return undefined;
         if (current === undefined) {
-          current = evaluateDirExpr(cdArg, callerDir, resolveDirVarBase, true);
+          current = evaluateDirExpr(cdArg, dirs, selfPathVars, resolveDirVarBase, true);
           if (current === undefined || current === null) return current;
         } else {
           const lit = unwrapOuterQuotes(cdArg);
@@ -515,17 +549,18 @@ function evaluateDirExpr(
     } else {
       const dirnameArg = extractSingleCommandArg(sub.cmd, "dirname");
       if (dirnameArg !== null) {
-        if (isSelfScriptOperand(dirnameArg)) {
-          base = callerDir;
+        const selfKind = classifySelfScriptOperand(dirnameArg, selfPathVars);
+        if (selfKind !== null) {
+          base = selfKind === "canonical" ? dirs.canonicalDir : dirs.linkDir;
         } else {
-          const inner = evaluateDirExpr(dirnameArg, callerDir, resolveDirVarBase, true);
+          const inner = evaluateDirExpr(dirnameArg, dirs, selfPathVars, resolveDirVarBase, true);
           if (inner === undefined || inner === null) return inner;
           base = resolveRelativeDir(inner, "..");
         }
       } else {
         const rlArg = extractSingleCommandArg(sub.cmd, "(?:readlink|realpath)");
         if (rlArg !== null) {
-          base = evaluateDirExpr(rlArg, callerDir, resolveDirVarBase, true);
+          base = evaluateDirExpr(rlArg, dirs, selfPathVars, resolveDirVarBase, true);
         }
       }
     }
@@ -651,14 +686,18 @@ export function discoverRuntimeDependencyGraph(
         add(path.posix.join(dir, m[1]));
       }
     } else if (rel.endsWith(".sh") || rel.startsWith("git-hooks/")) {
-      const callerDir = path.posix.dirname(rel);
+      const linkDir = path.posix.dirname(rel);
+      const realRel = path.relative(rootReal, real).split(path.sep).join("/");
+      const canonicalDir = path.posix.dirname(realRel);
+      const scriptDirs: ScriptDirs = { linkDir, canonicalDir };
+      const selfPathVars = new Map<string, SelfScriptKind>();
       const assignedDirVarBases = new Map<string, string | null>();
       const resolveDirVarBase = (varName: string): string | null | undefined => {
         if (assignedDirVarBases.has(varName)) {
           return assignedDirVarBases.get(varName)!;
         }
         if (REPO_ROOT_VARS.has(varName)) return ".";
-        if (CALLER_DIR_VAR_RE.test(varName)) return callerDir;
+        if (CALLER_DIR_VAR_RE.test(varName)) return linkDir;
         return undefined;
       };
       // Reuse the shared command normalizer so data heredocs (e.g. help text) are
@@ -670,14 +709,23 @@ export function discoverRuntimeDependencyGraph(
         const assign = line.match(SH_ASSIGN_RE);
         if (assign) {
           const [, varName, rawRhs] = assign;
-          const resolved = evaluateDirExpr(
-            trimAssignmentRhs(rawRhs),
-            callerDir,
-            resolveDirVarBase,
-            false,
-          );
-          if (resolved !== undefined) {
-            assignedDirVarBases.set(varName, resolved);
+          const rhs = trimAssignmentRhs(rawRhs);
+          const selfKind = classifySelfScriptOperand(rhs, selfPathVars);
+          if (selfKind !== null) {
+            selfPathVars.set(varName, selfKind);
+            assignedDirVarBases.delete(varName);
+          } else {
+            const resolved = evaluateDirExpr(
+              rhs,
+              scriptDirs,
+              selfPathVars,
+              resolveDirVarBase,
+              false,
+            );
+            if (resolved !== undefined) {
+              assignedDirVarBases.set(varName, resolved);
+              selfPathVars.delete(varName);
+            }
           }
         }
         for (const m of line.matchAll(SH_VAR_PATH_RE)) {

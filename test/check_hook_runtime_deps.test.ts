@@ -613,6 +613,117 @@ Deno.test("compareHookRuntimeDependencies preserves child directory components i
   }
 });
 
+Deno.test("compareHookRuntimeDependencies distinguishes link dir and canonical readlink -f target dir for in-checkout symlinks", async () => {
+  const temp = await Deno.makeTempDir({ prefix: "hook-runtime-deps-symlink-dirs-" });
+  try {
+    const primary = path.join(temp, "primary");
+    const review = path.join(temp, "review");
+    for (const root of [primary, review]) {
+      await Deno.mkdir(path.join(root, "scripts", "implementation"), { recursive: true });
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "implementation", "launcher.sh"),
+        [
+          "#!/usr/bin/env bash",
+          'REAL_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"',
+          'SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"',
+          'TWO_STEP_DIR="$(cd "$(dirname "$SELF_PATH")" && pwd)"',
+          'LINK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+          '"$REAL_DIR/report.sh"',
+          '"$TWO_STEP_DIR/two-step.sh"',
+          '"$LINK_DIR/link-helper.sh"',
+          "",
+        ].join("\n"),
+      );
+      await Deno.chmod(path.join(root, "scripts", "implementation", "launcher.sh"), 0o755);
+      await Deno.symlink(
+        path.join("implementation", "launcher.sh"),
+        path.join(root, "scripts", "agents.sh"),
+      );
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "implementation", "report.sh"),
+        "#!/usr/bin/env bash\necho report-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "implementation", "report.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "implementation", "two-step.sh"),
+        "#!/usr/bin/env bash\necho two-step-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "implementation", "two-step.sh"), 0o755);
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "link-helper.sh"),
+        "#!/usr/bin/env bash\necho link-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "link-helper.sh"), 0o755);
+      // Place an unreferenced file with the link-helper's name in implementation/ to prove
+      // plain BASH_SOURCE[0] resolves to the link directory rather than the canonical target dir.
+      await Deno.writeTextFile(
+        path.join(root, "scripts", "implementation", "link-helper.sh"),
+        "#!/usr/bin/env bash\necho unused-v1\n",
+      );
+      await Deno.chmod(path.join(root, "scripts", "implementation", "link-helper.sh"), 0o755);
+    }
+
+    const matching = compareHookRuntimeDependencies(review, primary, {
+      includeBin: true,
+      includeGit: false,
+    });
+    assertEquals(matching.driftMessages, []);
+    assert(matching.externalDeps.includes("scripts/implementation/report.sh"));
+    assert(matching.externalDeps.includes("scripts/implementation/two-step.sh"));
+    assert(matching.externalDeps.includes("scripts/link-helper.sh"));
+    assert(!matching.externalDeps.includes("scripts/implementation/link-helper.sh"));
+    assertEquals((await runVerifierSubprocess(review, primary, true, false)).code, 0);
+
+    // 1. Editing only scripts/implementation/report.sh (canonical readlink -f target dir) reports drift.
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "implementation", "report.sh"),
+      "#!/usr/bin/env bash\necho report-v2\n",
+    );
+    const canonDrift = await runVerifierSubprocess(review, primary, true, false);
+    assertEquals(canonDrift.code, 1);
+    assertStringIncludes(canonDrift.stderr, "scripts/implementation/report.sh");
+
+    // 2. Restore report.sh; editing only scripts/implementation/two-step.sh reports drift.
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "implementation", "report.sh"),
+      "#!/usr/bin/env bash\necho report-v1\n",
+    );
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "implementation", "two-step.sh"),
+      "#!/usr/bin/env bash\necho two-step-v2\n",
+    );
+    const twoStepDrift = await runVerifierSubprocess(review, primary, true, false);
+    assertEquals(twoStepDrift.code, 1);
+    assertStringIncludes(twoStepDrift.stderr, "scripts/implementation/two-step.sh");
+
+    // 3. Restore two-step.sh; editing only scripts/link-helper.sh (plain BASH_SOURCE[0] dir) reports drift.
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "implementation", "two-step.sh"),
+      "#!/usr/bin/env bash\necho two-step-v1\n",
+    );
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "link-helper.sh"),
+      "#!/usr/bin/env bash\necho link-v2\n",
+    );
+    const linkDrift = await runVerifierSubprocess(review, primary, true, false);
+    assertEquals(linkDrift.code, 1);
+    assertStringIncludes(linkDrift.stderr, "scripts/link-helper.sh");
+
+    // 4. Restore link-helper.sh; editing the unreferenced scripts/implementation/link-helper.sh stays clean.
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "link-helper.sh"),
+      "#!/usr/bin/env bash\necho link-v1\n",
+    );
+    await Deno.writeTextFile(
+      path.join(review, "scripts", "implementation", "link-helper.sh"),
+      "#!/usr/bin/env bash\necho unused-v2\n",
+    );
+    assertEquals((await runVerifierSubprocess(review, primary, true, false)).code, 0);
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
+
 Deno.test("compareHookRuntimeDependencies inspects interpreter heredocs while skipping data heredocs", async () => {
   const temp = await Deno.makeTempDir({ prefix: "hook-runtime-deps-heredoc-exec-" });
   try {
