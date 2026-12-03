@@ -166,9 +166,10 @@ Deno.test("block message names permitted slugs", async () => {
   for (
     const slug of [
       "gemini-4-hydrogen-high",
-      "gemini-4-argon-high",
       "gemini-4-neon-high",
+      "gemini-4-carbon-high",
       "claude-sonnet-5-5-high",
+      "claude-opus-5-5-high",
     ]
   ) {
     if (!res.stderr.includes(slug)) {
@@ -176,17 +177,23 @@ Deno.test("block message names permitted slugs", async () => {
     }
   }
   assertEquals(res.stderr.includes("flash-medium"), false, res.stderr);
+  assertEquals(res.stderr.includes("argon"), false, res.stderr);
 });
 
-// --- Gemini 4 Argon at high, and agy behind another command (tier-order design 1.5.0) ---
+// --- Carbon and Opus at high, Argon retired, and agy behind another command
+// (tier-order design 1.17.0, "The agy model guard") ---
 
-Deno.test("Argon at high is allowed, by slug and by display name", async () => {
+Deno.test("Carbon and Opus at high are allowed, by slug and by display name", async () => {
   for (
     const cmd of [
-      `agy --model gemini-4-argon-high -p="x"`,
-      `agy --model "Gemini 4 Argon (High)" -p="x"`,
-      `AGY_MODELS='Gemini 4 Argon (High)' agy -p="x"`,
-      `AGY_MODELS='Gemini 4 Argon (High)' handle-agy-tasks.sh --headless "JaMmusic#1"`,
+      `agy --model gemini-4-carbon-high -p="x"`,
+      `agy --model "Gemini 4 Carbon (High)" -p="x"`,
+      `AGY_MODELS='Gemini 4 Carbon (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
+      `timeout 180 agy --model=gemini-4-carbon-high -p="x"`,
+      `agy --model claude-opus-5-5-high -p="x"`,
+      `agy --model "Claude Opus 5.5 (High)" -p="x"`,
+      `AGY_MODELS='Claude Opus 5.5 (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
+      `timeout 180 agy --model=claude-opus-5-5-high -p="x"`,
     ]
   ) {
     const res = await runHook(cmd);
@@ -194,13 +201,25 @@ Deno.test("Argon at high is allowed, by slug and by display name", async () => {
   }
 });
 
-Deno.test("Argon at medium or low, and a Claude model, are blocked", async () => {
+Deno.test("Argon in every form, Carbon or Opus below high, and Orchestrator (Carbon) are blocked", async () => {
   for (
     const cmd of [
+      `agy --model gemini-4-argon-high -p="x"`,
+      `agy --model "Gemini 4 Argon (High)" -p="x"`,
+      `AGY_MODELS='Gemini 4 Argon (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
       `agy --model gemini-4-argon-medium -p="x"`,
       `agy --model gemini-4-argon-low -p="x"`,
       `agy --model "Gemini 4 Argon (Medium)" -p="x"`,
-      `agy --model "Claude Opus 5.5 (High)" -p="x"`,
+      `agy --model gemini-pro-orchestrator-argon -p="x"`,
+      `agy --model "Orchestrator (Argon)" -p="x"`,
+      `agy --model gemini-4-carbon-low -p="x"`,
+      `agy --model gemini-4-carbon-medium -p="x"`,
+      `agy --model "Gemini 4 Carbon (Medium)" -p="x"`,
+      `agy --model gemini-pro-orchestrator -p="x"`,
+      `agy --model "Orchestrator (Carbon)" -p="x"`,
+      `agy --model claude-opus-5-5-low -p="x"`,
+      `agy --model claude-opus-5-5-medium -p="x"`,
+      `agy --model "Claude Opus 5.5 (Medium)" -p="x"`,
     ]
   ) {
     const res = await runHook(cmd);
@@ -212,7 +231,7 @@ Deno.test("Argon at medium or low, and a Claude model, are blocked", async () =>
 Deno.test("agy behind a wrapper or a shell payload is checked, whatever the wrapper", async () => {
   for (
     const cmd of [
-      `timeout 180 agy --model "Claude Opus 5.5 (High)" -p="x"`,
+      `timeout 180 agy --model "Claude Opus 5.5 (Medium)" -p="x"`,
       `cd /tmp && timeout 180 agy --model gemini-4-argon-low -p="x"`,
       `nice agy --model gemini-3.8-flash-medium -p="x"`,
       `nohup agy --model "Claude Sonnet 5.5 (Medium)" -p="x"`,
@@ -233,7 +252,7 @@ Deno.test("agy behind a wrapper or a shell payload is checked, whatever the wrap
 });
 
 Deno.test("agy behind a wrapper with an allowed model is allowed", async () => {
-  const res = await runHook(`timeout 180 agy --model gemini-4-argon-high -p="x"`);
+  const res = await runHook(`timeout 180 agy --model gemini-4-carbon-high -p="x"`);
   assertEquals(res.code, 0, res.stderr);
 });
 
