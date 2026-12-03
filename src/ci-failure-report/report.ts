@@ -303,6 +303,8 @@ export function buildsHead(revision: unknown, head: string): boolean {
 /**
  * Read CI for a pull request's head commit. The newest build on the branch is used only when it
  * built that commit; anything else is reported as unknown, never as passing.
+ *
+ * Throws `RangeError`, before any fetch, when `repo` is refused by `normalizeRepoArg`.
  */
 export async function ciFailureReport(
   repo: string,
