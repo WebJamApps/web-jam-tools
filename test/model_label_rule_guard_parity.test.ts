@@ -6,12 +6,12 @@ import {
 import { loadModelLabels, modelLabelViolation } from "../src/shared/model_label_rule.ts";
 import { MODEL_LABEL_CASES } from "./support/model_label_cases.ts";
 
-Deno.test("guard and shared label check agree on all 36 design cases", () => {
+Deno.test("guard and shared label check agree on all 41 design cases", () => {
   const tiers = loadModelLabels();
   const guardTiers = loadGuardLabels(
     new URL("../skills/fix-labels/model-labels.json", import.meta.url).pathname,
   );
-  assertEquals(MODEL_LABEL_CASES.length, 36);
+  assertEquals(MODEL_LABEL_CASES.length, 41);
   for (const { labels, reason, error } of MODEL_LABEL_CASES) {
     const sharedPass = modelLabelViolation(labels, tiers, reason) === undefined;
     assertEquals(sharedPass, !error, JSON.stringify({ labels, reason }));

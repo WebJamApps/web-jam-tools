@@ -39,20 +39,22 @@ Deno.test("model-labels.json is sorted and has no duplicates", async () => {
   assertEquals(new Set(parsed.modelLabels).size, parsed.modelLabels.length);
 });
 
-Deno.test("labels.yaml and model-labels.json include Argon as a canonical model-tier label across all repos", async () => {
+Deno.test("labels.yaml and model-labels.json include Carbon and omit retired Argon", async () => {
   const schema = await loadSchema(DEFAULT_SCHEMA_PATH);
-  const argon = schema.labels.find((label) => label.name === "Argon");
-  assertEquals(argon?.modelTier, true);
-  assertEquals(argon?.repos, "all");
-  assertEquals(argon?.hex, "2B0607");
+  const carbon = schema.labels.find((label) => label.name === "Carbon");
+  assertEquals(carbon?.modelTier, true);
+  assertEquals(carbon?.repos, "all");
+  assertEquals(carbon?.hex, "36454F");
   assertEquals(
-    argon?.description,
-    "Logic- and safety-heavy coding via agy: Gemini 4 Argon (gemini-4-argon-high), high effort",
+    carbon?.description,
+    "On-demand agy specialist Josh chooses: Gemini 4 Carbon (gemini-4-carbon-high), high effort",
   );
+  assertEquals(schema.labels.find((label) => label.name === "Argon"), undefined);
 
   const raw = await Deno.readTextFile(MODEL_LABELS_JSON_PATH);
   const parsed = JSON.parse(raw);
-  assertEquals(parsed.modelLabels.includes("Argon"), true);
+  assertEquals(parsed.modelLabels.includes("Carbon"), true);
+  assertEquals(parsed.modelLabels.includes("Argon"), false);
 });
 
 Deno.test("current model vocabulary includes Terra, Hydrogen, Neon and Fable and excludes retired Flash", async () => {

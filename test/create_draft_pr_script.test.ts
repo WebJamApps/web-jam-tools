@@ -175,7 +175,7 @@ Deno.test("--list-roster is read-only and needs no git repository", async () => 
     const entries = new TextDecoder().decode(result.stdout).trimEnd().split("\n");
     for (
       const entry of [
-        "Gemini Argon",
+        "Gemini Carbon",
         "Gemini Hydrogen",
         "GPT-6.1 Terra",
         "Claude Fable 5.2",
@@ -186,6 +186,8 @@ Deno.test("--list-roster is read-only and needs no git repository", async () => 
     ) {
       assertEquals(entries.includes(entry), true);
     }
+    // Gemini 4 Argon left the team (web-jam-tools#1952).
+    assertEquals(entries.includes("Gemini Argon"), false);
     assertEquals(entries.includes("Gemini Flash"), false);
     assertEquals(entries.includes("GPT-6.1 Sol"), false);
     assertEquals(entries.includes("GPT-6 Astra"), false);
@@ -457,7 +459,7 @@ Deno.test("verified agy record overrides both bad typed author and forced Flash"
       FORCED_PR_AUTHOR: "agy — Gemini Flash",
     });
     assertEquals(res.code, 0, res.stderr);
-    assertEquals(res.stdout.includes("🤖 Work by agy — Gemini Argon"), true);
+    assertEquals(res.stdout.includes("🤖 Work by agy — Gemini Carbon"), true);
   }));
 
 Deno.test("FORCED_PR_AUTHOR without a trusted record cannot sign", async () => {
@@ -1542,8 +1544,8 @@ const MODEL_LABEL_CASES = [
   ["Codex — GPT-6.1 Terra", "Terra"],
   ["Claude Code — Claude Fable 5.2", "Fable"],
   ["agy — Gemini Hydrogen", "Hydrogen"],
-  ["agy — Gemini Argon", "Argon"],
   ["agy — Gemini Neon", "Neon"],
+  ["agy — Gemini Carbon", "Carbon"],
   ["Codex — GPT-6.2 Sol", "Sol"],
   ["Codex — GPT-6.2 Astra", "Astra"],
   ["Claude Code — Claude Sonnet 5.5", "Sonnet"],
@@ -1656,7 +1658,7 @@ for (const identity of AGY_IDENTITIES) {
       const calls = await invocations();
       assertEquals(calls[0].join("\n").includes(`🤖 Work by ${identity.author}`), true);
       const label = identity.conversationId === "alpha"
-        ? "Argon"
+        ? "Carbon"
         : identity.conversationId === "beta"
         ? "Sonnet"
         : identity.conversationId === "delta"
@@ -1932,8 +1934,8 @@ for (
     ["Antigravity — Gemini Flash (Low)", 1],
     ["Antigravity — Gemini Flash", 1],
     ["Antigravity — Gemini Flash (High)", 1],
-    ["agy — Gemini Argon", 0],
-    ["agy — Gemini Argon (High)", 0],
+    ["agy — Gemini Argon", 1],
+    ["agy — Gemini Argon (High)", 1],
     ["agy — Gemini Argon (Low)", 1],
     ["agy — Gemini Argon (Medium)", 1],
     ["agy — Gemini Neon", 0],
@@ -1946,6 +1948,11 @@ for (
     ["agy — Gemini 4 Argon (High)", 1],
     ["agy — Gemini 4 Argon (Low)", 1],
     ["agy — Gemini 4 Argon (Medium)", 1],
+    ["agy — Gemini Carbon", 0],
+    ["agy — Gemini Carbon (High)", 0],
+    ["agy — Gemini Carbon (Low)", 1],
+    ["agy — Gemini Carbon (Medium)", 1],
+    ["agy — Gemini 4 Carbon (High)", 1],
     ["agy — Claude Sonnet 5.5", 0],
     ["agy — Claude Sonnet 5.5 (Low)", 1],
     ["agy — Claude Sonnet 5.5 (Medium)", 1],

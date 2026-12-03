@@ -277,8 +277,8 @@ Deno.test("loadSchema: parses the real labels.yaml with the expected shape", asy
   }
   const modelTierNames = schema.labels.filter((l) => l.modelTier).map((l) => l.name).sort();
   assertEquals(modelTierNames, [
-    "Argon",
     "Astra",
+    "Carbon",
     "Fable",
     "Haiku",
     "Hydrogen",

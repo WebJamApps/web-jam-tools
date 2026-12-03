@@ -7,9 +7,9 @@ import {
 export const AGY_IDENTITIES = [
   {
     conversationId: "alpha",
-    modelName: "gemini-4-argon-high",
+    modelName: "gemini-4-carbon-high",
     transcriptPath: "/tmp/alpha.jsonl",
-    author: "agy — Gemini Argon",
+    author: "agy — Gemini Carbon",
   },
   {
     conversationId: "beta",

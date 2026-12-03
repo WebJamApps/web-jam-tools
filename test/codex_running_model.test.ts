@@ -58,7 +58,7 @@ Deno.test("agy signing refuses unknown, mismatched, missing and unreadable evide
       () =>
         resolveSigningAuthor(undefined, {
           ...options,
-          readRoster: async () => [...await readAuthorRoster(), "Gemini Argon"],
+          readRoster: async () => [...await readAuthorRoster(), "Gemini Carbon"],
         }),
       Error,
       "Two author roster entries",

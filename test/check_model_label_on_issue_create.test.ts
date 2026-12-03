@@ -101,8 +101,8 @@ Deno.test("decide: only Fable requires escalation justification", () => {
       "Terra",
       "Sonnet",
       "Sol",
-      "Argon",
       "Hydrogen",
+      "Carbon",
       "Haiku",
       "Luna",
       "Astra",
@@ -114,8 +114,29 @@ Deno.test("decide: only Fable requires escalation justification", () => {
   }
 
   // Retired labels are no model label at all (web-jam-tools#1202, web-jam-tools#1551)
-  for (const retired of ["Flash", "Terra Med", "Terra High"]) {
+  for (const retired of ["Terra Med", "Terra High"]) {
     assertEquals(decide([retired], modelLabels).startsWith("DENY:no model label"), true, retired);
+  }
+
+  // Retired Argon is refused alone and beside a known label (web-jam-tools#1952)
+  for (
+    const [name, labels] of [
+      ["Argon", ["Argon"]],
+      ["Argon", ["Sol", "Argon"]],
+      ["Argon", ["Argon", "Hydrogen"]],
+      ["Argon", ["Argon", "Fable"]],
+      ["Flash", ["Flash"]],
+      ["Flash", ["Sol", "Flash"]],
+      ["Flash", ["Flash", "Hydrogen"]],
+    ] as const
+  ) {
+    assertEquals(
+      decide([...labels], modelLabels, "x").startsWith(
+        `DENY:retired model label (${name}) is not a known model label`,
+      ),
+      true,
+      labels.join(" / "),
+    );
   }
 
   // Josh carve-out
@@ -133,7 +154,8 @@ for (
   const labels of [
     ["Terra", "Sonnet"],
     ["Sonnet", "Terra"],
-    ["Argon", "Hydrogen"],
+    ["Hydrogen"],
+    ["Carbon"],
     ["Sol", "Opus"],
     ["Opus", "Sol"],
     ["Josh", "Sol", "Opus"],
@@ -146,10 +168,17 @@ for (
 }
 
 for (
-  const labels of [["Opus", "Fable"], ["Fable", "Opus"], ["Josh", "Opus", "Fable"], [
-    "Fable",
-    "Sonnet",
-  ], ["Fable", "Josh"]]
+  const labels of [
+    ["Opus", "Fable"],
+    ["Fable", "Opus"],
+    ["Josh", "Opus", "Fable"],
+    [
+      "Fable",
+      "Sonnet",
+    ],
+    ["Fable", "Josh"],
+    ["Carbon", "Fable"],
+  ]
 ) {
   Deno.test(`decide: ${labels.join(" / ")} passes with a reason`, () => {
     assertEquals(decide(labels, loadModelLabels(MODEL_LABELS_PATH), "open case list"), "PASS");
@@ -183,10 +212,10 @@ for (
     ["Sol", "Sonnet"],
     ["Sonnet", "Sol"],
     ["Terra", "Hydrogen"],
-    ["Sol", "Argon"],
     ["Sol", "Hydrogen"],
-    ["Sol", "Argon", "Hydrogen"],
-    ["Argon", "Astra"],
+    ["Hydrogen", "Astra"],
+    ["Neon", "Carbon"],
+    ["Sol", "Carbon"],
     ["Sol", "Sonnet", "Opus"],
   ]
 ) {

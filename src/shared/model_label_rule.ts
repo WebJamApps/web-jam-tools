@@ -5,8 +5,20 @@ export const DEFAULT_MODEL_LABELS_PATH = new URL(
   import.meta.url,
 );
 
-/** Any non-empty subset permits the shared logic-and-safety lane. */
-export const SHARED_MODEL_LABELS = ["Argon", "Hydrogen"] as const;
+/** The shared lane has one label, Hydrogen. */
+export const SHARED_MODEL_LABELS = ["Hydrogen"] as const;
+
+/** Labels of models that left the team. A set holding one is refused, even beside a known label. */
+export const RETIRED_MODEL_LABELS = ["Argon", "Flash"] as const;
+
+/** The retired labels a set holds, in the order given. */
+export function retiredModelLabels(labels: readonly string[]): string[] {
+  return [
+    ...new Set(
+      labels.filter((label) => (RETIRED_MODEL_LABELS as readonly string[]).includes(label)),
+    ),
+  ];
+}
 
 /** Either label permits either model on the everyday coding lane. */
 export const EVERYDAY_MODEL_LABELS = ["Terra", "Sonnet"] as const;
@@ -44,6 +56,10 @@ export function modelLabelViolation(
   escalationReason?: string | null,
   checkEscalationReason = true,
 ): string | undefined {
+  const retired = retiredModelLabels(labels);
+  if (retired.length > 0) {
+    return `retired model label (${retired.join(", ")}) is not a known model label`;
+  }
   const matched = [...new Set(labels.filter((label) => modelLabels.has(label)))].sort();
   if (matched.length === 0) {
     return labels.includes("Josh") ? undefined : "no model label";
