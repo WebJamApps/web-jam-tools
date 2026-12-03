@@ -156,6 +156,20 @@ Deno.test("test commands: a fenced line ending in a backslash is joined to the n
   assertRefused(await runIssue({ repo: "web-jam-back", body }), "`npx mocha`");
 });
 
+Deno.test("test commands: a backslash inside a word joins its halves with no space", async () => {
+  const body = issueBody(fence("npm run test:\\", "unit"));
+  assertEquals(await runIssue({ repo: "web-jam-back", body }), null);
+  const missing = issueBody(fence("npm run li\\", "nt"));
+  assertRefused(await runIssue({ repo: "web-jam-back", body: missing }), "`lint`");
+});
+
+Deno.test("test commands: a backslash between arguments keeps the whitespace around it", async () => {
+  const body = issueBody(fence("npm run \\", "  test:unit"));
+  assertEquals(await runIssue({ repo: "web-jam-back", body }), null);
+  const leading = issueBody(fence("npm run\\", " test:unit"));
+  assertEquals(await runIssue({ repo: "web-jam-back", body: leading }), null);
+});
+
 Deno.test("test commands: a fenced block under ## Non-goals is not read", async () => {
   const body = issueBody(span("npm test"), { nonGoals: fence("npx mocha test/a.spec.ts") });
   assertEquals(await runIssue({ repo: "web-jam-back", body }), null);

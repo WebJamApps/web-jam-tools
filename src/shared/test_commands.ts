@@ -119,17 +119,19 @@ function splitFences(lines: string[]): { fenced: string[]; prose: string } {
       fence = null;
       continue;
     }
-    let text = pending ? `${pending} ${line.trim()}` : line.trim();
+    // A shell joins a continued line by dropping only the backslash and the newline, so the
+    // whitespace on both sides stays as written and a word split across the lines stays one word.
+    let text = pending ? `${pending}${line.trimEnd()}` : line.trim();
     if (!pending) {
       if (text === "" || text.startsWith("#")) continue;
       text = text.replace(/^\$ /, "");
     }
     if (text.endsWith("\\")) {
-      pending = text.slice(0, -1).trimEnd();
+      pending = text.slice(0, -1);
       continue;
     }
     pending = "";
-    fenced.push(text);
+    fenced.push(text.trim());
   }
   if (pending.trim()) fenced.push(pending.trim());
   return { fenced, prose: prose.join("\n") };
