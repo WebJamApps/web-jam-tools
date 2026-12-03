@@ -2022,7 +2022,13 @@ Deno.test("edit-issue passes a command the current title declares when the title
 
 Deno.test("edit-issue checks the body against a --title given in the same call (web-jam-tools#2001)", async () => {
   for (
-    const title of [["--title", "lib/x: a change"], ["--title=lib/x: a change"], ["-t", "lib/x"]]
+    const title of [
+      ["--title", "lib/x: a change"],
+      ["--title=lib/x: a change"],
+      ["-t", "lib/x"],
+      ["-t=lib/x"],
+      ["-tlib/x"],
+    ]
   ) {
     const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"], "Task", DECLARING_TITLE);
     const args = [...BACK, "--body-file", "/tmp/b.md", ...title, "--dry-run"];
@@ -2066,4 +2072,78 @@ Deno.test("edit-issue checks the body against labels the same call adds and remo
   );
   assertEquals(added.code, 1);
   assertStringIncludes(added.errors.join("\n"), "`npm run missing-script`");
+});
+
+Deno.test("edit-issue refuses a replacement body when the same call adds and removes one label (web-jam-tools#2001)", async () => {
+  for (
+    const flags of [
+      ["--add-label", "Sol", "--remove-label", "Sol"],
+      ["--remove-label=Josh,sol", "--add-label=Sol"],
+    ]
+  ) {
+    const { deps, calls } = testCommandDeps("Run it.", ADDS_MISSING, ["Josh", "Sol"]);
+    const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md", ...flags], deps);
+    assertEquals(result.code, 1, flags.join(" "));
+    assertStringIncludes(result.errors.join("\n"), "both adds and removes the label Sol");
+    assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), false);
+  }
+});
+
+/** A gh stub over testCommandDeps whose label-only `gh issue edit` or type lookup fails. */
+function failingExemptionDeps(labels: string[], fail: "labels" | "type") {
+  const { deps, calls } = testCommandDeps("Run it.", ADDS_MISSING, labels);
+  const inner = deps.runCmd;
+  deps.runCmd = (cmd) => {
+    const labelOnlyEdit = cmd[2] === "edit" && !cmd.includes("--body");
+    const typeStep = cmd[1] === "api" && cmd.includes(".node_id");
+    if ((fail === "labels" && labelOnlyEdit) || (fail === "type" && typeStep)) {
+      calls.push(cmd);
+      return Promise.resolve({ code: 1, stdout: "", stderr: "boom" });
+    }
+    return inner(cmd);
+  };
+  return { deps, calls };
+}
+
+const bodyWritten = (calls: string[][]) =>
+  calls.some((c) => c[0] === "gh" && c[2] === "edit" && c.includes("--body"));
+
+Deno.test("edit-issue sets a --type Epic before a body it leaves unchecked, and writes no body when that fails (web-jam-tools#2001)", async () => {
+  const { deps, calls } = failingExemptionDeps(["Opus"], "type");
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md", "--type", "Epic"], deps);
+  assertEquals(result.code, 1);
+  assertEquals(bodyWritten(calls), false);
+});
+
+Deno.test("edit-issue applies the labels that leave a body unchecked before the body, and writes no body when they fail (web-jam-tools#2001)", async () => {
+  const { deps, calls } = failingExemptionDeps(["Sol"], "labels");
+  const args = [...BACK, "--body-file", "/tmp/b.md", "--remove-label", "Sol", "--add-label=Josh"];
+  const result = await capturedRun(args, deps);
+  assertEquals(result.code, 1);
+  const labelEdit = calls.find((c) => c[2] === "edit");
+  assertEquals(labelEdit?.slice(6), ["--remove-label", "Sol", "--add-label=Josh"]);
+  assertEquals(bodyWritten(calls), false);
+});
+
+Deno.test("edit-issue --dry-run lists call-set labels and type before the body they leave unchecked (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"]);
+  const args = [
+    ...BACK,
+    "--body-file",
+    "/tmp/b.md",
+    "--remove-label",
+    "Sol",
+    "--add-label",
+    "Josh",
+    "--type",
+    "Epic",
+    "--dry-run",
+  ];
+  const result = await capturedRun(args, deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  const out = result.logs.join("\n");
+  const labels = out.indexOf("--remove-label Sol --add-label Josh");
+  const type = out.indexOf("Type to Epic");
+  const body = out.indexOf("--body ");
+  assertEquals(labels !== -1 && labels < type && type < body, true, out);
 });
