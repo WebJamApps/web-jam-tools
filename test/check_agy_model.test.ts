@@ -14,9 +14,10 @@ const SCRIPT_PATH = new URL("../hooks/lib/check_agy_model.ts", import.meta.url).
 Deno.test("session slugs are exact: no inferred version or helper variants", () => {
   assertEquals(ALLOWED_SESSION_SLUGS, [
     "gemini-4-hydrogen-high",
-    "gemini-4-argon-high",
     "gemini-4-neon-high",
+    "gemini-4-carbon-high",
     "claude-sonnet-5-5-high",
+    "claude-opus-5-5-high",
   ]);
   assertEquals(deriveSessionSlugs([{ slug: "gemini-5-hydrogen-high", displayName: "future" }]), [
     "gemini-5-hydrogen-high",
@@ -52,7 +53,7 @@ for (const flag of ["--allowed-slugs", "--default-models"]) {
     assertEquals(
       new TextDecoder().decode(result.stdout).trim(),
       flag === "--allowed-slugs"
-        ? "gemini-4-hydrogen-high or gemini-4-argon-high or gemini-4-neon-high or claude-sonnet-5-5-high"
+        ? "gemini-4-hydrogen-high or gemini-4-neon-high or gemini-4-carbon-high or claude-sonnet-5-5-high or claude-opus-5-5-high"
         : "Gemini 4 Hydrogen (High)",
     );
   });
@@ -61,24 +62,51 @@ Deno.test("default retry chain contains only Hydrogen", () => {
   assertEquals(DEFAULT_AGY_MODELS.map((model) => model.displayName), ["Gemini 4 Hydrogen (High)"]);
 });
 
-// --- Gemini 4 Argon at high, and agy behind another command (tier-order design 1.5.0) ---
+// --- The agy model guard (tier-order design 1.17.0): Carbon and Opus at high, Argon retired ---
 
-Deno.test("ALLOWED_AGY_MODELS lists Hydrogen, Argon, Neon and Sonnet high and nothing else", () => {
+Deno.test("ALLOWED_AGY_MODELS lists Hydrogen, Neon, Carbon, Sonnet and Opus high and nothing else", () => {
   assertEquals(ALLOWED_AGY_MODELS.map((m) => [m.slug, m.displayName]), [
     ["gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"],
-    ["gemini-4-argon-high", "Gemini 4 Argon (High)"],
     ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
+    ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
     ["claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"],
+    ["claude-opus-5-5-high", "Claude Opus 5.5 (High)"],
   ]);
-  assert(ALLOWED_SESSION_SLUGS.includes("gemini-4-argon-high"));
 });
 
-Deno.test("isAllowedModelSlug: accepts Argon at high only", () => {
-  assert(isAllowedModelSlug("gemini-4-argon-high"));
-  assert(!isAllowedModelSlug("gemini-4-argon-medium"));
-  assert(!isAllowedModelSlug("gemini-4-argon-low"));
-  assert(!isAllowedModelSlug("gemini-4-argon-tiered"));
-  assert(!isAllowedModelSlug("gemini-5-argon-high"));
+Deno.test("isAllowedModelSlug: Argon is retired in every form", () => {
+  for (
+    const slug of [
+      "gemini-4-argon-high",
+      "gemini-4-argon-medium",
+      "gemini-4-argon-low",
+      "gemini-pro-orchestrator-argon",
+    ]
+  ) {
+    assert(!isAllowedModelSlug(slug), slug);
+  }
+});
+
+Deno.test("isAllowedModelSlug: accepts Carbon and Opus at high only", () => {
+  assert(isAllowedModelSlug("gemini-4-carbon-high"));
+  assert(isAllowedModelSlug("claude-opus-5-5-high"));
+  for (
+    const slug of [
+      "gemini-4-carbon-low",
+      "gemini-4-carbon-medium",
+      "gemini-pro-orchestrator",
+      "claude-opus-5-5-low",
+      "claude-opus-5-5-medium",
+    ]
+  ) {
+    assert(!isAllowedModelSlug(slug), slug);
+  }
+});
+
+Deno.test("default retry chain includes neither Carbon nor Opus", () => {
+  for (const slug of ["gemini-4-carbon-high", "claude-opus-5-5-high"]) {
+    assert(!DEFAULT_AGY_MODELS.some((m) => m.slug === slug), slug);
+  }
 });
 
 Deno.test("isAllowedModelSlug: accepts Neon at high only", () => {
@@ -127,14 +155,19 @@ const OK_COMMANDS = [
   `env AGY_MODELS=claude-sonnet-5-5-high timeout 180 agy -p=x`,
   `env AGY_MODELS=claude-sonnet-5-5-high bash -c "agy -p=x"`,
   `env AGY_MODELS=gemini-4-argon-low env AGY_MODELS=claude-sonnet-5-5-high agy`,
-  `agy --model gemini-4-argon-high -p="x"`,
-  `agy --model "Gemini 4 Argon (High)" -p="x"`,
-  `AGY_MODELS='Gemini 4 Argon (High)' handle-agy-tasks.sh --headless "JaMmusic#1"`,
   `agy --model gemini-4-hydrogen-high -p="x"`,
   `agy -p="x"`,
-  `AGY_MODELS='Gemini 4 Argon (High)|Gemini 4 Hydrogen (High)' agy -p="x"`,
-  `timeout 180 agy --model gemini-4-argon-high -p="x"`,
-  `bash -c 'agy --model "Gemini 4 Argon (High)" -p="x"'`,
+  `AGY_MODELS='Gemini 4 Neon (High)|Gemini 4 Hydrogen (High)' agy -p="x"`,
+  `bash -c 'agy --model "Gemini 4 Carbon (High)" -p="x"'`,
+  // "The agy model guard" literal rows that allow Carbon and Opus.
+  `agy --model gemini-4-carbon-high -p="x"`,
+  `agy --model "Gemini 4 Carbon (High)" -p="x"`,
+  `AGY_MODELS='Gemini 4 Carbon (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
+  `timeout 180 agy --model=gemini-4-carbon-high -p="x"`,
+  `agy --model claude-opus-5-5-high -p="x"`,
+  `agy --model "Claude Opus 5.5 (High)" -p="x"`,
+  `AGY_MODELS='Claude Opus 5.5 (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
+  `timeout 180 agy --model=claude-opus-5-5-high -p="x"`,
   `echo "agy it's mentioned" > /dev/null`,
   `ls -la`,
 ];
@@ -160,7 +193,6 @@ const REFUSED_COMMANDS = [
   `agy --model claude-sonnet-5-5-low -p="x"`,
   `agy --model claude-sonnet-5-5-medium -p="x"`,
   `agy --model "Claude Sonnet 5.5 (Medium)" -p="x"`,
-  `agy --model claude-opus-5-5-high -p="x"`,
   `agy --model gpt-oss-120b-medium -p="x"`,
   `nice agy --model claude-sonnet-5-5-medium -p="x"`,
   `env FOO=1 agy --model claude-sonnet-5-5-low -p="x"`,
@@ -178,8 +210,6 @@ const REFUSED_COMMANDS = [
   `agy --model gemini-4-argon-medium -p="x"`,
   `agy --model gemini-4-argon-low -p="x"`,
   `agy --model "Gemini 4 Argon (Medium)" -p="x"`,
-  `agy --model "Claude Opus 5.5 (High)" -p="x"`,
-  `timeout 180 agy --model "Claude Opus 5.5 (High)" -p="x"`,
   `cd /tmp && timeout 180 agy --model gemini-4-argon-low -p="x"`,
   `nice agy --model gemini-3.8-flash-medium -p="x"`,
   `env FOO=1 agy --model gemini-4-argon-low -p="x"`,
@@ -197,6 +227,24 @@ const REFUSED_COMMANDS = [
   `AGY_MODELS='Gemini 4 Argon (Medium)' agy -p="x"`,
   `env AGY_MODELS=claude-opus-4-6-thinking agy -p="x"`,
   `AGY_MODELS=claude-opus-4-6-thinking bash -c 'agy -p="x"'`,
+  // "The agy model guard" literal rows that refuse Carbon and Opus below high, Orchestrator
+  // (Carbon), and retired Argon in every form.
+  `agy --model gemini-4-carbon-low -p="x"`,
+  `agy --model gemini-4-carbon-medium -p="x"`,
+  `agy --model "Gemini 4 Carbon (Medium)" -p="x"`,
+  `agy --model gemini-pro-orchestrator -p="x"`,
+  `agy --model "Orchestrator (Carbon)" -p="x"`,
+  `agy --model claude-opus-5-5-low -p="x"`,
+  `agy --model claude-opus-5-5-medium -p="x"`,
+  `agy --model "Claude Opus 5.5 (Medium)" -p="x"`,
+  `agy --model gemini-4-argon-high -p="x"`,
+  `agy --model "Gemini 4 Argon (High)" -p="x"`,
+  `AGY_MODELS='Gemini 4 Argon (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
+  `agy --model gemini-pro-orchestrator-argon -p="x"`,
+  `agy --model "Orchestrator (Argon)" -p="x"`,
+  `AGY_MODELS='Gemini 4 Argon (High)|Gemini 4 Hydrogen (High)' agy -p="x"`,
+  `timeout 180 agy --model gemini-4-argon-high -p="x"`,
+  `bash -c 'agy --model "Gemini 4 Argon (High)" -p="x"'`,
 ];
 
 for (const cmd of REFUSED_COMMANDS) {

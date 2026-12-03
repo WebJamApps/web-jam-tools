@@ -78,10 +78,33 @@ Deno.test("checkSessionModel: Hydrogen high passes; retired Flash slugs fail", (
   }
 });
 
-Deno.test("checkSessionModel: Argon at high passes, Argon at medium or low is denied", () => {
-  assert(checkSessionModel("gemini-4-argon-high").allowed);
-  assert(!checkSessionModel("gemini-4-argon-medium").allowed);
-  assert(!checkSessionModel("gemini-4-argon-low").allowed);
+Deno.test("checkSessionModel: Argon is retired and denied in every form", () => {
+  for (
+    const slug of [
+      "gemini-4-argon-high",
+      "gemini-4-argon-medium",
+      "gemini-4-argon-low",
+      "gemini-pro-orchestrator-argon",
+    ]
+  ) {
+    assert(!checkSessionModel(slug).allowed, slug);
+  }
+});
+
+Deno.test("checkSessionModel: Carbon and Opus at high pass; lower efforts and Orchestrator are denied", () => {
+  assert(checkSessionModel("gemini-4-carbon-high").allowed);
+  assert(checkSessionModel("claude-opus-5-5-high").allowed);
+  for (
+    const slug of [
+      "gemini-4-carbon-low",
+      "gemini-4-carbon-medium",
+      "gemini-pro-orchestrator",
+      "claude-opus-5-5-low",
+      "claude-opus-5-5-medium",
+    ]
+  ) {
+    assert(!checkSessionModel(slug).allowed, slug);
+  }
 });
 
 Deno.test("checkSessionModel: Neon at high passes, Neon at low, medium or xhigh is denied", () => {
@@ -117,10 +140,21 @@ Deno.test("agy-model-guard.sh allows an allowed high modelName", async () => {
   assertEquals(res.code, 0, res.stderr);
 });
 
-Deno.test("agy-model-guard.sh allows gemini-4-argon-high and denies Argon at medium or low", async () => {
-  const ok = await runDirect({ modelName: "gemini-4-argon-high" });
-  assertEquals(ok.code, 0, ok.stderr);
-  for (const modelName of ["gemini-4-argon-medium", "gemini-4-argon-low"]) {
+Deno.test("agy-model-guard.sh allows Carbon and Opus high and denies Argon in every form", async () => {
+  for (const modelName of ["gemini-4-carbon-high", "claude-opus-5-5-high"]) {
+    const ok = await runDirect({ modelName });
+    assertEquals(ok.code, 0, `${modelName}: ${ok.stderr}`);
+  }
+  for (
+    const modelName of [
+      "gemini-4-argon-high",
+      "gemini-4-argon-medium",
+      "gemini-4-argon-low",
+      "gemini-pro-orchestrator-argon",
+      "gemini-4-carbon-medium",
+      "claude-opus-5-5-medium",
+    ]
+  ) {
     const res = await runDirect({ modelName });
     assertEquals(res.code, 2, modelName);
     assert(res.stderr.includes("BLOCKED (agy-model guard)"), res.stderr);
@@ -200,7 +234,7 @@ Deno.test(
 );
 
 // Gmail matcher coverage only: model choice/cost dialogue belongs to handle-gmails,
-// while this session guard permits Hydrogen, Argon, Neon and Sonnet high.
+// while this session guard permits Hydrogen, Neon, Carbon, Sonnet and Opus high.
 
 Deno.test(
   "haiku-only-gmail-gate.sh's matcher never matches agy's raw (unprefixed) Gmail tool names",

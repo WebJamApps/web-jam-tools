@@ -2,7 +2,7 @@
 //
 // Automated unit tests for hooks/lib/check_agy_session_model.ts.
 // Exercises checkSessionModel() and stdin runner across all 3 outcomes:
-// - Outcome 1: condition holds (Hydrogen, Argon, Neon and Sonnet at high)
+// - Outcome 1: condition holds (Hydrogen, Neon, Carbon, Sonnet and Opus at high)
 // - Outcome 2: condition does not hold (below-floor, flash-low, non-Flash models denied with exit 2)
 // - Outcome 3: cannot determine (missing, null, empty, or unparseable modelName fails open with exit 0)
 
@@ -45,9 +45,10 @@ async function runSessionModelCli(
 for (
   const slug of [
     "gemini-4-hydrogen-high",
-    "gemini-4-argon-high",
     "gemini-4-neon-high",
+    "gemini-4-carbon-high",
     "claude-sonnet-5-5-high",
+    "claude-opus-5-5-high",
   ]
 ) {
   Deno.test("checkSessionModel: allows exact high slug " + slug, () => {
@@ -56,17 +57,28 @@ for (
 }
 for (
   const slug of [
+    // The design's session-checker refusal list ("The agy model guard", 1.17.0).
+    "gemini-4-carbon-low",
+    "gemini-4-carbon-medium",
+    "gemini-pro-orchestrator",
+    "gemini-4-argon-high",
+    "gemini-4-argon-low",
+    "gemini-4-argon-medium",
+    "gemini-pro-orchestrator-argon",
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-xhigh",
+    "gemini-pro-orchestrator-neon",
     "gemini-4-hydrogen-low",
     "gemini-4-hydrogen-medium",
     "gemini-4-hydrogen-xhigh",
     "gemini-3.8-flash-high",
     "gemini-3.8-flash-tiered",
     "gemini-3.9-flash-high",
-    "gemini-4-argon-low",
-    "gemini-4-argon-medium",
     "claude-sonnet-5-5-low",
     "claude-sonnet-5-5-medium",
-    "claude-opus-5-5-high",
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
     "gemini-pro-orchestrator-g1-pro",
     "gpt-oss-120b-medium",
   ]
@@ -113,11 +125,13 @@ Deno.test("CLI stdin Outcome 1: gemini-4-hydrogen-high exits 0 with no stderr", 
   assertEquals(res.stderr, "");
 });
 
-Deno.test("CLI stdin Outcome 1: gemini-4-argon-high exits 0 with no stderr", async () => {
-  const res = await runSessionModelCli(JSON.stringify({ modelName: "gemini-4-argon-high" }));
-  assertEquals(res.code, 0);
-  assertEquals(res.stderr, "");
-});
+for (const slug of ["gemini-4-carbon-high", "claude-opus-5-5-high"]) {
+  Deno.test(`CLI stdin Outcome 1: ${slug} exits 0 with no stderr`, async () => {
+    const res = await runSessionModelCli(JSON.stringify({ modelName: slug }));
+    assertEquals(res.code, 0);
+    assertEquals(res.stderr, "");
+  });
+}
 
 Deno.test("CLI stdin Outcome 2: below-floor gemini-3.6-flash-tiered exits 2 with BLOCKED message", async () => {
   const res = await runSessionModelCli(JSON.stringify({ modelName: "gemini-3.6-flash-tiered" }));
@@ -278,12 +292,19 @@ Deno.test("CLI stdin with malformed JSON state file proceeds as absent and exits
   }
 });
 
-// --- Gemini 4 Argon at high (tier-order design 1.5.0, "The agy model guard") ---
+// --- Carbon and Opus at high, Argon retired (tier-order design 1.17.0, "The agy model guard") ---
 
-Deno.test("checkSessionModel: gemini-4-argon-high and gemini-4-hydrogen-high are allowed", () => {
-  assertEquals(checkSessionModel("gemini-4-argon-high"), { allowed: true });
-  assertEquals(checkSessionModel("claude-sonnet-5-5-high"), { allowed: true });
-  assertEquals(checkSessionModel("gemini-4-hydrogen-high"), { allowed: true });
+Deno.test("checkSessionModel: Carbon, Opus, Sonnet and Hydrogen at high are allowed", () => {
+  for (
+    const slug of [
+      "gemini-4-carbon-high",
+      "claude-opus-5-5-high",
+      "claude-sonnet-5-5-high",
+      "gemini-4-hydrogen-high",
+    ]
+  ) {
+    assertEquals(checkSessionModel(slug), { allowed: true }, slug);
+  }
 });
 
 Deno.test("checkSessionModel: Neon at high is allowed; Neon low, medium and xhigh are denied", () => {
@@ -305,40 +326,37 @@ Deno.test("CLI stdin: gemini-4-neon-high exits 0, neon low/medium/xhigh exit 2",
   }
 });
 
-Deno.test("checkSessionModel: Argon at medium or low, and a Claude model, are denied", () => {
-  for (
-    const slug of [
-      "gemini-4-argon-medium",
-      "gemini-4-argon-low",
-      "claude-opus-5-5-high",
-      "claude-sonnet-5-5-medium",
-      "claude-sonnet-5-5-low",
-      "gpt-oss-120b-medium",
-    ]
-  ) {
+const RETIRED_OR_BELOW_HIGH = [
+  "gemini-4-argon-high",
+  "gemini-4-argon-medium",
+  "gemini-4-argon-low",
+  "gemini-pro-orchestrator-argon",
+  "gemini-4-carbon-low",
+  "gemini-4-carbon-medium",
+  "gemini-pro-orchestrator",
+  "claude-opus-5-5-low",
+  "claude-opus-5-5-medium",
+  "claude-sonnet-5-5-medium",
+  "claude-sonnet-5-5-low",
+  "gpt-oss-120b-medium",
+];
+
+Deno.test("checkSessionModel: Argon in every form, and Carbon or Opus below high, are denied", () => {
+  for (const slug of RETIRED_OR_BELOW_HIGH) {
     const result = checkSessionModel(slug);
     assertEquals(result.allowed, false, slug);
-    assert(result.reason?.includes("gemini-4-argon-high"), slug);
+    assert(result.reason?.includes("gemini-4-carbon-high"), slug);
+    assert(result.reason?.includes("claude-opus-5-5-high"), slug);
   }
 });
 
-Deno.test("CLI stdin: gemini-4-argon-high exits 0, argon medium/low and claude-opus-5-5-high exit 2", async () => {
-  const allowed = await runSessionModelCli(JSON.stringify({ modelName: "gemini-4-argon-high" }));
-  assertEquals(allowed.code, 0);
-  assertEquals(allowed.stderr, "");
-  const sonnet = await runSessionModelCli(JSON.stringify({ modelName: "claude-sonnet-5-5-high" }));
-  assertEquals(sonnet.code, 0);
-  assertEquals(sonnet.stderr, "");
-  for (
-    const slug of [
-      "gemini-4-argon-medium",
-      "gemini-4-argon-low",
-      "claude-opus-5-5-high",
-      "claude-sonnet-5-5-medium",
-      "claude-sonnet-5-5-low",
-      "gpt-oss-120b-medium",
-    ]
-  ) {
+Deno.test("CLI stdin: Carbon and Opus high exit 0; Argon and Carbon or Opus below high exit 2", async () => {
+  for (const slug of ["gemini-4-carbon-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"]) {
+    const allowed = await runSessionModelCli(JSON.stringify({ modelName: slug }));
+    assertEquals(allowed.code, 0, slug);
+    assertEquals(allowed.stderr, "", slug);
+  }
+  for (const slug of RETIRED_OR_BELOW_HIGH) {
     const res = await runSessionModelCli(JSON.stringify({ modelName: slug }));
     assertEquals(res.code, 2, slug);
     assert(res.stderr.includes("BLOCKED (agy-model guard)"), slug);
