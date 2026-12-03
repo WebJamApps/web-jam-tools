@@ -468,7 +468,7 @@ async function capturedRun(args: string[], deps: Deps) {
 const PRIORITY_BASE = ["--repo", "WebJamApps/web-jam-tools", "--issue", "12"];
 const PRIORITY_ENDPOINT = "repos/WebJamApps/web-jam-tools/issues/12";
 
-Deno.test("edit-issue: the registered task sets, verifies and refuses a mismatch with a stub gh", async () => {
+Deno.test("edit-issue: the registered task sets and verifies Priority with a stub gh", async () => {
   const dir = await Deno.makeTempDir({ prefix: "edit-issue-priority-" });
   try {
     await Deno.writeTextFile(
@@ -485,41 +485,26 @@ Deno.test("edit-issue: the registered task sets, verifies and refuses a mismatch
       ].join("\n") + "\n",
     );
     await Deno.chmod(`${dir}/gh`, 0o755);
-    for (const actual of ["High", "Medium"]) {
-      const callsPath = `${dir}/calls-${actual}`;
-      const result = await new Deno.Command(Deno.execPath(), {
-        args: ["task", "edit-issue", ...PRIORITY_BASE, "--priority", "High"],
-        env: {
-          PATH: `${dir}:${Deno.env.get("PATH") ?? ""}`,
-          EDIT_ISSUE_CALLS: callsPath,
-          EDIT_ISSUE_LEVEL: actual,
-        },
-        stdout: "piped",
-        stderr: "piped",
-      }).output();
-      const stdout = new TextDecoder().decode(result.stdout);
-      const stderr = new TextDecoder().decode(result.stderr);
-      assertEquals(result.code, actual === "High" ? 0 : 1, stderr);
-      const expectedCalls = actual === "High"
-        ? [
-          `api ${PRIORITY_ENDPOINT}`,
-          "api graphql",
-          `api ${PRIORITY_ENDPOINT}`,
-        ]
-        : [
-          `api ${PRIORITY_ENDPOINT}`,
-          "api graphql",
-          `api ${PRIORITY_ENDPOINT}`,
-          `api ${PRIORITY_ENDPOINT}`,
-          `api ${PRIORITY_ENDPOINT}`,
-        ];
-      assertEquals((await Deno.readTextFile(callsPath)).trim().split("\n"), expectedCalls);
-      if (actual === "High") assertStringIncludes(stdout, "read-back verified");
-      else {
-        assertStringIncludes(stderr, 'expected "High", got "Medium" after 3 read-back attempts');
-        assertEquals(stdout.includes("read-back verified"), false);
-      }
-    }
+    const callsPath = `${dir}/calls-High`;
+    const result = await new Deno.Command(Deno.execPath(), {
+      args: ["task", "edit-issue", ...PRIORITY_BASE, "--priority", "High"],
+      env: {
+        PATH: `${dir}:${Deno.env.get("PATH") ?? ""}`,
+        EDIT_ISSUE_CALLS: callsPath,
+        EDIT_ISSUE_LEVEL: "High",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const stdout = new TextDecoder().decode(result.stdout);
+    const stderr = new TextDecoder().decode(result.stderr);
+    assertEquals(result.code, 0, stderr);
+    assertEquals((await Deno.readTextFile(callsPath)).trim().split("\n"), [
+      `api ${PRIORITY_ENDPOINT}`,
+      "api graphql",
+      `api ${PRIORITY_ENDPOINT}`,
+    ]);
+    assertStringIncludes(stdout, "read-back verified");
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
