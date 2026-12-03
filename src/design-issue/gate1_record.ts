@@ -156,8 +156,8 @@ export function getGate1RecordPath(docPath: string, stateDir?: string): string {
 }
 
 /**
- * Resolves the absolute path to the temporary approved copy kept beside a design document's
- * Gate 1 record while a revision is open ("The Rendered Page").
+ * Resolves the absolute path to the rolling last-approved baseline copy (`<hash>.approved.md`)
+ * kept beside a design document's Gate 1 record ("The Rendered Page").
  */
 export function getGate1ApprovedCopyPath(docPath: string, stateDir?: string): string {
   const absDocPath = path.resolve(expandHome(docPath.trim()));
@@ -230,9 +230,16 @@ async function writeApprovedCopyAtomic(copyPath: string, content: string): Promi
   }
 }
 
+export type ApprovedCopySkipReason =
+  | "no-prior-approval"
+  | "kept-existing"
+  | "missing";
+
 export interface SyncApprovedCopyResult {
   action: "copied" | "replaced" | "skipped";
   copyPath: string;
+  skipReason?: ApprovedCopySkipReason;
+  approvedAt?: string;
 }
 
 /**
@@ -240,7 +247,8 @@ export interface SyncApprovedCopyResult {
  * - If its content matches its Gate 1 record's `approvedFingerprint`, copies the approved text
  *   beside the record (atomically replacing any earlier copy).
  * - If the document is already modified since approval or is open at Gate 1, keeps any existing
- *   approved copy untouched so highlights continue comparing against the last approved baseline.
+ *   approved copy untouched (`kept-existing`) so highlights continue comparing against the last
+ *   approved baseline, or reports `missing` when no `.approved.md` copy exists.
  */
 export async function syncApprovedCopyOnMatch(
   docPath: string,
@@ -253,8 +261,13 @@ export async function syncApprovedCopyOnMatch(
   const copyPath = getGate1ApprovedCopyPath(absDocPath, dir);
 
   const record = await readExistingRecord(recordPath);
-  if (!record?.approvedAt || !record.approvedFingerprint) {
-    return { action: "skipped", copyPath };
+  const approvedAt = record?.approvedAt ??
+    (record?.premiseRowsSource === "approval" ? record.premiseRowsStoredAt : undefined);
+  const wasPreviouslyApproved = Boolean(
+    record?.approvedAt || record?.premiseRowsSource === "approval",
+  );
+  if (!wasPreviouslyApproved) {
+    return { action: "skipped", copyPath, skipReason: "no-prior-approval" };
   }
 
   let docContent: string;
@@ -272,13 +285,36 @@ export async function syncApprovedCopyOnMatch(
     }
   }
 
-  if (computeFingerprint(docContent) !== record.approvedFingerprint) {
-    return { action: "skipped", copyPath };
+  if (
+    record?.approvedAt &&
+    record.approvedFingerprint &&
+    computeFingerprint(docContent) === record.approvedFingerprint
+  ) {
+    const existed = await approvedCopyExists(copyPath);
+    await writeApprovedCopyAtomic(copyPath, docContent);
+    return {
+      action: existed ? "replaced" : "copied",
+      copyPath,
+      approvedAt: record.approvedAt,
+    };
   }
 
-  const existed = await approvedCopyExists(copyPath);
-  await writeApprovedCopyAtomic(copyPath, docContent);
-  return { action: existed ? "replaced" : "copied", copyPath };
+  const exists = await approvedCopyExists(copyPath);
+  if (exists) {
+    return {
+      action: "skipped",
+      copyPath,
+      skipReason: "kept-existing",
+      approvedAt,
+    };
+  }
+
+  return {
+    action: "skipped",
+    copyPath,
+    skipReason: "missing",
+    approvedAt,
+  };
 }
 
 export interface PruneApprovedCopiesResult {
@@ -809,8 +845,9 @@ export async function openGate1Record(
  * - Refuses if document fingerprint has changed since it was presented
  * - Otherwise records the approving reply verbatim and current document fingerprint, and
  *   stores the document's premise rows as they stand, replacing any stored before
- * - Once the approval is saved, a temporary approved copy that cannot be deleted is returned as
- *   `copyWarning` rather than thrown
+ * - Writes/replaces the rolling approved baseline copy (`<hash>.approved.md`) atomically; once
+ *   the approval is saved, a baseline copy that cannot be written is returned as `copyWarning`
+ *   rather than thrown
  */
 export async function approveGate1Record(
   docPath: string,
@@ -938,7 +975,7 @@ export async function approveGate1Record(
 
     await Deno.writeTextFile(recordPath, JSON.stringify(current, null, 2) + "\n");
     try {
-      await removeApprovedCopyIfPresent(getGate1ApprovedCopyPath(absDocPath, dir));
+      await writeApprovedCopyAtomic(getGate1ApprovedCopyPath(absDocPath, dir), content);
     } catch (err) {
       const copyWarning = err instanceof Error ? err.message : String(err);
       return { record: current, recordPath, copyWarning };

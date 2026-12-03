@@ -2,7 +2,7 @@
 //
 // Unit tests for Needs Design candidates scanner (scanNeedsDesignCandidates, formatCandidateCitation, runCandidatesCli).
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   formatCandidateCitation,
   type NeedsDesignIssue,
@@ -350,6 +350,12 @@ Deno.test("web-jam-tools#1394: runCandidatesCli with --epic matches theme folder
 
 // Approved step-zero case list: each row runs both public CLI entry functions.
 import { runMatchDesignCli } from "../src/design-issue/cli.ts";
+import {
+  approveGate1Record,
+  getGate1ApprovedCopyPath,
+  openGate1Record,
+} from "../src/design-issue/gate1_record.ts";
+import { toLocalIsoDate } from "../src/design-issue/lint_doc.ts";
 import * as path from "@std/path";
 
 const LOOKUP_DOCS = [
@@ -757,6 +763,77 @@ Deno.test("step-zero real CLI reads an issue body through a read-only gh invocat
         "issue\nview\n9001\n--repo\nWebJamApps/web-jam-tools\n--json\ntitle,body,milestone\n",
       );
     }
+  } finally {
+    await Deno.remove(fixture, { recursive: true });
+  }
+});
+
+Deno.test("design:match-design prints one-line approved baseline status for none, synced, kept existing, and MISSING", async () => {
+  const fixture = await Deno.makeTempDir({ prefix: "match-design-baseline-status-" });
+  try {
+    const dropboxDir = path.join(fixture, "dropbox");
+    const themeDir = path.join(dropboxDir, "Token_Savings");
+    const stateDir = path.join(fixture, "state");
+    await Deno.mkdir(themeDir, { recursive: true });
+    await Deno.mkdir(stateDir, { recursive: true });
+
+    const docPath = path.join(themeDir, "baseline-status-design.md");
+    const v1 = "# Baseline Status Design\n\nApproved baseline.\n";
+    await Deno.writeTextFile(docPath, v1);
+    const copyPath = getGate1ApprovedCopyPath(docPath, stateDir);
+
+    const runMatch = async () => {
+      const logs: string[] = [];
+      const errors: string[] = [];
+      const code = await runMatchDesignCli(
+        [docPath, "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
+        { log: (line) => logs.push(line), errorLog: (line) => errors.push(line) },
+      );
+      return { code, stdout: logs.join("\n"), stderr: errors.join("\n") };
+    };
+
+    // No prior approval
+    const noneRes = await runMatch();
+    assertEquals(noneRes.code, 0);
+    assertStringIncludes(
+      noneRes.stdout,
+      "[design:match-design] Approved baseline: none (no prior Gate 1 approval)",
+    );
+
+    // Row 3: Matching approved doc missing .approved.md -> backfills copy and prints synced
+    await openGate1Record(docPath, v1, { stateDir });
+    const approved = await approveGate1Record(docPath, "i approve v1", { stateDir });
+    const approvedDate = toLocalIsoDate(new Date(approved.record.approvedAt!));
+    await Deno.remove(copyPath);
+
+    const syncedRes = await runMatch();
+    assertEquals(syncedRes.code, 0);
+    assertEquals(await Deno.readTextFile(copyPath), v1);
+    assertStringIncludes(
+      syncedRes.stdout,
+      `[design:match-design] Approved baseline: synced ${copyPath}`,
+    );
+
+    // Row 4: Document modified since approval while .approved.md exists -> kept existing
+    const v2 = "# Baseline Status Design\n\nEdited locally.\n";
+    await Deno.writeTextFile(docPath, v2);
+    const keptRes = await runMatch();
+    assertEquals(keptRes.code, 0);
+    assertEquals(await Deno.readTextFile(copyPath), v1);
+    assertStringIncludes(
+      keptRes.stdout,
+      `[design:match-design] Approved baseline: kept existing ${copyPath}`,
+    );
+
+    // Row 5: Document modified since approval with no .approved.md -> MISSING without writing copy
+    await Deno.remove(copyPath);
+    const missingRes = await runMatch();
+    assertEquals(missingRes.code, 0);
+    await assertRejects(() => Deno.stat(copyPath), Deno.errors.NotFound);
+    assertStringIncludes(
+      missingRes.stdout,
+      `[design:match-design] Approved baseline: MISSING — document already differs from its ${approvedDate} approval and no .approved.md copy exists; yellow highlights will be unavailable at Gate 1 until re-approved.`,
+    );
   } finally {
     await Deno.remove(fixture, { recursive: true });
   }

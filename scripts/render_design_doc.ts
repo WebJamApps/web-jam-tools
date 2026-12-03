@@ -16,6 +16,16 @@ export interface RenderDesignDocOptions {
   approvedMarkdown?: string;
   /** ISO timestamp or YYYY-MM-DD approval date shown in the revision banner. */
   approvedAt?: string;
+  /**
+   * True when a previously approved document lacks an `.approved.md` baseline copy, causing
+   * Gate 1 to render a subtle top notice bar explaining that yellow highlights are unavailable.
+   */
+  missingApprovedBaseline?: boolean;
+}
+
+export interface RenderDesignDocWithMetaResult {
+  html: string;
+  changeCount: number;
 }
 
 /**
@@ -908,7 +918,7 @@ function diffParsedBlocks(
   return out;
 }
 
-function formatApprovalDateLabel(approvedAt?: string): string {
+export function formatApprovalDateLabel(approvedAt?: string): string {
   if (!approvedAt || !approvedAt.trim()) return "";
   const trimmed = approvedAt.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
@@ -929,12 +939,12 @@ export function computeNextChangeIndex(currentIndex: number, totalChanges: numbe
   return currentIndex + 1;
 }
 
-/** Converts a Markdown document into a standalone HTML document adhering to design rules. */
-export function renderDesignDoc(
+/** Converts a Markdown document into a standalone HTML document plus highlight metadata. */
+export function renderDesignDocWithMeta(
   markdownContent: string,
   fallbackTitle: string = "Design Document",
   options?: RenderDesignDocOptions,
-): string {
+): RenderDesignDocWithMetaResult {
   const docDir = options?.docDir;
   const currentBlocks = parseMarkdownBlocks(markdownContent, options);
   const compareApproved = !options?.isPlanPage && options?.approvedMarkdown !== undefined;
@@ -1166,6 +1176,16 @@ export function renderDesignDoc(
       `  </div>\n` +
       `</div>`;
     bodyHtmlParts.unshift(bannerHtml);
+  } else if (!options?.isPlanPage && options?.missingApprovedBaseline) {
+    const dateLabel = formatApprovalDateLabel(options?.approvedAt);
+    const approvalPhrase = dateLabel ? `the ${dateLabel} approval` : "the prior approval";
+    const noticeText =
+      `No approved baseline copy was found for ${approvalPhrase} — yellow revision highlights are unavailable for this presentation; approving Gate 1 will save a fresh baseline.`;
+    const noticeHtml =
+      `<div class="rev-banner rev-banner-notice" id="rev-missing-baseline-banner" role="status" aria-label="Missing revision baseline">\n` +
+      `  <span class="rev-banner-text">${escapeHtml(noticeText)}</span>\n` +
+      `</div>`;
+    bodyHtmlParts.unshift(noticeHtml);
   }
 
   if (options?.otherDesignSweep && !options.isPlanPage) {
@@ -1193,7 +1213,10 @@ export function renderDesignDoc(
 
   const bodyHtml = bodyHtmlParts.join("\n\n");
 
-  return `<!DOCTYPE html>
+  // Return structured metadata so Gate 1 CLI prints exact highlight count without re-parsing HTML.
+  return {
+    changeCount,
+    html: `<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
@@ -1499,6 +1522,12 @@ export function renderDesignDoc(
       border-left: 2px solid rgba(250, 204, 21, 0.8);
       border-radius: 6px;
       font-size: 0.92rem;
+    }
+
+    .rev-banner-notice {
+      background-color: rgba(250, 204, 21, 0.055);
+      border-color: rgba(250, 204, 21, 0.25);
+      border-left-color: rgba(250, 204, 21, 0.65);
     }
 
     .rev-banner-actions {
@@ -1897,7 +1926,17 @@ export function renderDesignDoc(
   </script>
 </body>
 </html>
-`;
+`,
+  };
+}
+
+/** Converts a Markdown document into a standalone HTML document adhering to design rules. */
+export function renderDesignDoc(
+  markdownContent: string,
+  fallbackTitle: string = "Design Document",
+  options?: RenderDesignDocOptions,
+): string {
+  return renderDesignDocWithMeta(markdownContent, fallbackTitle, options).html;
 }
 
 export interface TablePaginationState {

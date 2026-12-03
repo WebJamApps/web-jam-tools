@@ -6,7 +6,10 @@ import * as path from "@std/path";
 import { designPathsInBody, isDesignDocFilename } from "../shared/design_body.ts";
 export { isDesignDocFilename } from "../shared/design_body.ts";
 import type { CommandRunner } from "../shared/repos.ts";
-import { renderDesignDoc } from "../../scripts/render_design_doc.ts";
+import {
+  formatApprovalDateLabel,
+  renderDesignDocWithMeta,
+} from "../../scripts/render_design_doc.ts";
 import { lintDesignDoc, presentingDay, stripCellDecoration, toLocalIsoDate } from "./lint_doc.ts";
 import { verifyCitations, type VerifyCitationsResult } from "./verify_citations.ts";
 import {
@@ -51,6 +54,11 @@ export interface Gate1Result {
   recordPath?: string;
   premiseRows: { fresh: number; carried: number; sourceDate?: string; source?: string };
   otherDesignSweep?: OtherDesignSweepResult;
+  revisionBaseline?: {
+    status: "compared" | "missing" | "none";
+    changeCount?: number;
+    approvedDate?: string;
+  };
 }
 
 /**
@@ -370,15 +378,25 @@ export async function runGate1(options: Gate1Options): Promise<Gate1Result> {
   }
   const approvedAt = record?.approvedAt ??
     (record?.premiseRowsSource === "approval" ? record.premiseRowsStoredAt : undefined);
+  const wasPreviouslyApproved = Boolean(
+    record?.approvedAt || record?.premiseRowsSource === "approval",
+  );
+  const approvedDate = formatApprovalDateLabel(approvedAt) || undefined;
+  const missingApprovedBaseline = wasPreviouslyApproved && approvedMarkdown === undefined;
 
   const htmlPath = resolveHtmlPath(absDocPath);
   const fallbackTitle = path.basename(absDocPath, path.extname(absDocPath));
-  const renderedHtml = renderDesignDoc(markdownContent, fallbackTitle, {
-    otherDesignSweep,
-    docDir: path.dirname(absDocPath),
-    approvedMarkdown,
-    approvedAt,
-  });
+  const { html: renderedHtml, changeCount } = renderDesignDocWithMeta(
+    markdownContent,
+    fallbackTitle,
+    {
+      otherDesignSweep,
+      docDir: path.dirname(absDocPath),
+      approvedMarkdown,
+      approvedAt,
+      missingApprovedBaseline,
+    },
+  );
 
   if (!renderedHtml || renderedHtml.trim() === "") {
     throw new Error(`Rendered HTML for ${absDocPath} is empty`);
@@ -424,6 +442,13 @@ export async function runGate1(options: Gate1Options): Promise<Gate1Result> {
     opened,
     recordPath,
     premiseRows: { fresh, carried, sourceDate, source: record?.premiseRowsSource },
+    revisionBaseline: {
+      status: approvedMarkdown !== undefined
+        ? "compared"
+        : (missingApprovedBaseline ? "missing" : "none"),
+      ...(approvedMarkdown !== undefined ? { changeCount } : {}),
+      ...(approvedDate ? { approvedDate } : {}),
+    },
     ...(otherDesignSweep ? { otherDesignSweep } : {}),
   };
 }

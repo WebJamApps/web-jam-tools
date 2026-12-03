@@ -3,7 +3,7 @@
 // Unit and integration tests for Gate 1 helper: render, headless screenshot layout verification,
 // and Chrome launch wiring.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertFalse, assertRejects, assertStringIncludes } from "@std/assert";
 import * as path from "@std/path";
 import {
   classifyTopicMatch,
@@ -50,6 +50,7 @@ import {
   hasDecisionRowDated,
   hasRevisionRowDated,
 } from "../src/design-issue/sweep_other_designs.ts";
+import { toLocalIsoDate } from "../src/design-issue/lint_doc.ts";
 
 // A minimal document that still satisfies design:lint-doc's required sections (web-jam-tools#815)
 // — used by tests below that are exercising gate1's render/screenshot/browser mechanics, not the
@@ -2404,7 +2405,7 @@ Deno.test("skills/design-issue/SKILL.md covers single-owner and Checking the oth
   );
 });
 
-Deno.test("runMatchDesignCli manages temporary approved copy with --state-dir and fails closed on corrupt record", async () => {
+Deno.test("runMatchDesignCli manages rolling approved baseline copy with --state-dir, prints status, and fails closed on corrupt record", async () => {
   const tempDir = await Deno.makeTempDir({ prefix: "match-design-copy-cli-" });
   const dropboxDir = path.join(tempDir, "dropbox");
   const themeDir = path.join(dropboxDir, "Token_Savings");
@@ -2419,24 +2420,65 @@ Deno.test("runMatchDesignCli manages temporary approved copy with --state-dir an
     const copyPath = getGate1ApprovedCopyPath(docPath, stateDir);
 
     await openGate1Record(docPath, approvedText, { stateDir });
-    await approveGate1Record(docPath, "i approve", { stateDir });
-    await assertRejects(() => Deno.stat(copyPath), Deno.errors.NotFound);
+    const approved = await approveGate1Record(docPath, "i approve", { stateDir });
+    assertEquals(await Deno.readTextFile(copyPath), approvedText);
+    const approvedDate = toLocalIsoDate(new Date(approved.record.approvedAt!));
 
+    // Backfill missing copy when document matches approvedFingerprint -> synced
+    await Deno.remove(copyPath);
+    const copyLogs: string[] = [];
     const codeCopy = await runMatchDesignCli(
       ["sample-topic", "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
-      { log: () => {}, errorLog: () => {} },
+      { log: (m) => copyLogs.push(m), errorLog: () => {} },
     );
     assertEquals(codeCopy, 0);
     assertEquals(await Deno.readTextFile(copyPath), approvedText);
+    assertStringIncludes(
+      copyLogs.join("\n"),
+      `[design:match-design] Approved baseline: synced ${copyPath}`,
+    );
 
-    // Replace stale copy when document still matches approvedFingerprint
+    // Replace stale copy when document still matches approvedFingerprint -> synced
     await Deno.writeTextFile(copyPath, "# Stale copy\n");
+    const replaceLogs: string[] = [];
     const codeReplace = await runMatchDesignCli(
       [docPath, "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
-      { log: () => {}, errorLog: () => {} },
+      { log: (m) => replaceLogs.push(m), errorLog: () => {} },
     );
     assertEquals(codeReplace, 0);
     assertEquals(await Deno.readTextFile(copyPath), approvedText);
+    assertStringIncludes(
+      replaceLogs.join("\n"),
+      `[design:match-design] Approved baseline: synced ${copyPath}`,
+    );
+
+    // Modified document with existing copy -> kept existing
+    await Deno.writeTextFile(docPath, "# Sample Topic\n\nEdited body.\n");
+    const keptLogs: string[] = [];
+    const codeKept = await runMatchDesignCli(
+      [docPath, "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
+      { log: (m) => keptLogs.push(m), errorLog: () => {} },
+    );
+    assertEquals(codeKept, 0);
+    assertEquals(await Deno.readTextFile(copyPath), approvedText);
+    assertStringIncludes(
+      keptLogs.join("\n"),
+      `[design:match-design] Approved baseline: kept existing ${copyPath}`,
+    );
+
+    // Modified document without copy -> MISSING (and does not write wrong baseline)
+    await Deno.remove(copyPath);
+    const missingLogs: string[] = [];
+    const codeMissing = await runMatchDesignCli(
+      [docPath, "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
+      { log: (m) => missingLogs.push(m), errorLog: () => {} },
+    );
+    assertEquals(codeMissing, 0);
+    await assertRejects(() => Deno.stat(copyPath), Deno.errors.NotFound);
+    assertStringIncludes(
+      missingLogs.join("\n"),
+      `[design:match-design] Approved baseline: MISSING — document already differs from its ${approvedDate} approval and no .approved.md copy exists; yellow highlights will be unavailable at Gate 1 until re-approved.`,
+    );
 
     // Corrupt Gate 1 record fails closed (exit 2)
     await Deno.writeTextFile(getGate1RecordPath(docPath, stateDir), "{broken json");
@@ -2546,7 +2588,8 @@ Identical on Claude Code, agy, and Codex.
     const secondHtml = await Deno.readTextFile(second.htmlPath);
     assertStringIncludes(secondHtml, "2 changes since you approved this on ");
 
-    // Corrupt/unreadable approved copy path (e.g. directory) fails closed
+    // Corrupt/unreadable approved copy path (e.g. directory) fails closed without opening the Gate 1 record
+    const recordBeforeRefusal = await loadGate1Record(docPath, { stateDir });
     const copyPath = getGate1ApprovedCopyPath(docPath, stateDir);
     await Deno.remove(copyPath);
     await Deno.mkdir(copyPath);
@@ -2565,6 +2608,159 @@ Identical on Claude Code, agy, and Codex.
       Error,
       "Cannot read temporary approved copy",
     );
+    const recordAfterRefusal = await loadGate1Record(docPath, { stateDir });
+    assertEquals(recordAfterRefusal?.presentedAt, recordBeforeRefusal?.presentedAt);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("rolling baseline & missing-baseline reporting: gate1-approve keeps/updates baseline across edits without match-design and gate1 prints count or missing warning + notice bar", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-rolling-baseline-" });
+  const docsRoot = path.join(tempDir, "dropbox");
+  const themeDir = path.join(docsRoot, "Token_Savings");
+  const stateDir = path.join(tempDir, "state");
+  await Deno.mkdir(themeDir, { recursive: true });
+  await Deno.mkdir(stateDir, { recursive: true });
+
+  const makeDoc = (revRows: string, bodyLine: string) =>
+    `# Rolling Baseline Design
+
+## Revision History
+
+| Version | Date | Epic / Issue | Why | Added / Modified Requirements |
+|---|---|---|---|---|
+${revRows}
+
+## Requirements
+
+${bodyLine}
+
+## Both surfaces
+
+Identical on Claude Code, agy, and Codex.
+
+## Load-bearing premises
+
+| Premise | Proof | Proved |
+|---|---|---|
+| Base fact | Checked locally | 2026-11-21 |
+`;
+
+  const runCliGate1 = async (docPath: string, now: Date) => {
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const code = await runGate1Cli(
+      [docPath, "--state-dir", stateDir, "--dropbox-dir", docsRoot, "--no-open"],
+      {
+        nowImpl: () => now,
+        screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+        verifyCitationsImpl: (_c, d) =>
+          Promise.resolve({ valid: true, violations: [], docPath: d }),
+        log: (m) => logs.push(m),
+        errorLog: (m) => errors.push(m),
+      },
+    );
+    assertEquals(code, 0, `runGate1Cli failed: ${errors.join("\n")}`);
+    const html = await Deno.readTextFile(resolveHtmlPath(docPath));
+    return {
+      code,
+      stdout: logs.join("\n"),
+      stderr: errors.join("\n"),
+      html,
+      mainHtml: html.split("<main>")[1]?.split("</main>")[0] ?? "",
+    };
+  };
+
+  try {
+    // Row 7: Brand-new document with no prior approval -> no warning, no notice bar, no highlights
+    const brandNewDoc = path.join(themeDir, "brand-new-design.md");
+    const v1 = makeDoc(
+      `| 1.0.0 | 2026-11-20 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Initial baseline. | Added: [Requirements](#requirements) |`,
+      "Initial requirement text.",
+    );
+    await Deno.writeTextFile(brandNewDoc, v1);
+
+    const newRes = await runCliGate1(brandNewDoc, new Date(2026, 10, 21, 10, 0, 0));
+    assertEquals(newRes.code, 0);
+    assertFalse(newRes.stdout.includes("WARNING: no .approved.md baseline"));
+    assertFalse(newRes.stdout.includes("Revision highlights:"));
+    assertFalse(newRes.mainHtml.includes('id="rev-missing-baseline-banner"'));
+    assertFalse(newRes.mainHtml.includes('id="rev-banner"'));
+    assertFalse(newRes.mainHtml.includes("data-rev-change"));
+
+    // Row 1 & Row 2: Approve v1, edit directly to v2 without match-design, approve v2, edit to v3, present v3
+    await approveGate1Record(brandNewDoc, "i approve v1", { stateDir });
+    const copyPath = getGate1ApprovedCopyPath(brandNewDoc, stateDir);
+    assertEquals(await Deno.readTextFile(copyPath), v1);
+
+    const v2 = makeDoc(
+      `| 1.0.0 | 2026-11-20 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Initial baseline. | Added: [Requirements](#requirements) |
+| 1.1.0 | 2026-11-21 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Revised directly. | Modified: [Requirements](#requirements) |`,
+      "Second version requirement text.",
+    );
+    await Deno.writeTextFile(brandNewDoc, v2);
+
+    const presentV2 = await runCliGate1(brandNewDoc, new Date(2026, 10, 21, 11, 0, 0));
+    assertEquals(presentV2.code, 0);
+    assertEquals(await Deno.readTextFile(copyPath), v1);
+    const approvedV2 = await approveGate1Record(brandNewDoc, "i approve v2", { stateDir });
+    const v2Date = toLocalIsoDate(new Date(approvedV2.record.approvedAt!));
+    assertEquals(await Deno.readTextFile(copyPath), v2);
+
+    // Edit to v3 without calling match-design -> design:gate1 highlights only v2->v3 and prints count
+    const v3 = makeDoc(
+      `| 1.0.0 | 2026-11-20 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Initial baseline. | Added: [Requirements](#requirements) |
+| 1.1.0 | 2026-11-21 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Revised directly. | Modified: [Requirements](#requirements) |
+| 1.2.0 | 2026-11-21 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Third revision. | Modified: [Requirements](#requirements) |`,
+      "Third version requirement text.",
+    );
+    await Deno.writeTextFile(brandNewDoc, v3);
+
+    const presentV3 = await runCliGate1(brandNewDoc, new Date(2026, 10, 21, 12, 0, 0));
+    assertEquals(presentV3.code, 0);
+    assertStringIncludes(
+      presentV3.html,
+      '<p class="rev-changed" data-rev-change="true">Third version requirement text.</p>',
+    );
+    assertStringIncludes(
+      presentV3.stdout,
+      `[design:gate1] Revision highlights: 2 changes highlighted in yellow against ${v2Date} baseline`,
+    );
+
+    // Row 6a: Missing .approved.md with record.approvedAt present -> prints warning + renders notice bar, Gate 1 opens
+    const missingApprovedDoc = path.join(themeDir, "missing-baseline-design.md");
+    await Deno.writeTextFile(missingApprovedDoc, v1);
+    await openGate1Record(missingApprovedDoc, v1, { stateDir });
+    const missingApproved = await approveGate1Record(missingApprovedDoc, "i approve", { stateDir });
+    const missingApprovedDate = toLocalIsoDate(new Date(missingApproved.record.approvedAt!));
+    await Deno.remove(getGate1ApprovedCopyPath(missingApprovedDoc, stateDir));
+    await Deno.writeTextFile(missingApprovedDoc, v2);
+
+    const missingRun1 = await runCliGate1(missingApprovedDoc, new Date(2026, 10, 21, 13, 0, 0));
+    assertEquals(missingRun1.code, 0);
+    assertStringIncludes(
+      missingRun1.stdout,
+      `[design:gate1] WARNING: no .approved.md baseline found for previously approved document (last approved ${missingApprovedDate}) — rendering without yellow highlights.`,
+    );
+    assertStringIncludes(missingRun1.html, 'id="rev-missing-baseline-banner"');
+    assertStringIncludes(
+      missingRun1.html,
+      `No approved baseline copy was found for the ${missingApprovedDate} approval — yellow revision highlights are unavailable for this presentation; approving Gate 1 will save a fresh baseline.`,
+    );
+    assertFalse(missingRun1.mainHtml.includes("data-rev-change"));
+    const reopenedRecord = await loadGate1Record(missingApprovedDoc, { stateDir });
+    assertEquals(reopenedRecord?.approvedAt, undefined);
+    assertEquals(reopenedRecord?.premiseRowsSource, "approval");
+
+    // Row 6b: Missing .approved.md when record.approvedAt was already cleared (premiseRowsSource === "approval")
+    const missingRun2 = await runCliGate1(missingApprovedDoc, new Date(2026, 10, 21, 14, 0, 0));
+    assertEquals(missingRun2.code, 0);
+    assertStringIncludes(
+      missingRun2.stdout,
+      `[design:gate1] WARNING: no .approved.md baseline found for previously approved document (last approved ${missingApprovedDate}) — rendering without yellow highlights.`,
+    );
+    assertStringIncludes(missingRun2.html, 'id="rev-missing-baseline-banner"');
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
