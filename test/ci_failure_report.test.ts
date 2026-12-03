@@ -3,13 +3,14 @@
 // Every credential here is made up and built at run time, so no credential-shaped literal sits in
 // this file. The reports must carry no part of any of them, nor any signed log link.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   assertSafeReportText,
   buildsHead,
   ciFailureReport,
   type FetchJson,
   formatReport,
+  normalizeRepoArg,
   PUBLIC_URL_UNAVAILABLE,
   sanitizeLog,
   sanitizePublicBuildUrl,
@@ -635,4 +636,168 @@ Deno.test("whitespace-only step output reports no output, and unknown report fai
     fallback,
     "CI unknown: build lookup could not be verified. Do not treat this as a passing build.",
   );
+});
+
+// --- Case list 3: ci-failure-report --repo argument validation ---
+
+Deno.test("Case list 3 rows 1–4: normalizeRepoArg, ciFailureReport, and CLI accept bare and WebJamApps-qualified repo names", async () => {
+  const accepted: Array<{ label: string; input: string; expected: string }> = [
+    { label: "Row 1 bare", input: "web-jam-tools", expected: "web-jam-tools" },
+    { label: "Row 2 qualified", input: "WebJamApps/web-jam-tools", expected: "web-jam-tools" },
+    { label: "Row 3 case-insensitive owner", input: "webjamapps/JaMmusic", expected: "JaMmusic" },
+    { label: "Row 4 punctuation", input: "repo.name_1-test", expected: "repo.name_1-test" },
+  ];
+
+  for (const row of accepted) {
+    assertEquals(normalizeRepoArg(row.input), row.expected, row.label);
+
+    const requestedUrls: string[] = [];
+    const expectedBase = `https://circleci.com/api/v1.1/project/github/WebJamApps/${row.expected}`;
+    const fake: FetchJson = (url) => {
+      requestedUrls.push(url);
+      if (url === `${expectedBase}/tree/${encodeURIComponent(BRANCH)}?limit=1&shallow=true`) {
+        return Promise.resolve([{ build_num: 10, vcs_revision: HEAD }]);
+      }
+      if (url === `${expectedBase}/10`) {
+        return Promise.resolve({
+          build_num: 10,
+          build_url: `https://circleci.com/gh/WebJamApps/${row.expected}/10`,
+          status: "success",
+          steps: [],
+        });
+      }
+      return Promise.reject(new Error(`unexpected URL ${url}`));
+    };
+
+    const report = await ciFailureReport(row.input, BRANCH, HEAD, fake);
+    assertEquals(report.kind, "read", row.label);
+    assertEquals(
+      requestedUrls[0],
+      `${expectedBase}/tree/${encodeURIComponent(BRANCH)}?limit=1&shallow=true`,
+      row.label,
+    );
+
+    const printed: string[] = [];
+    const errors: string[] = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = (...parts: unknown[]) => printed.push(parts.join(" "));
+    console.error = (...parts: unknown[]) => errors.push(parts.join(" "));
+    try {
+      const code = await main(["--repo", row.input, "--branch", BRANCH, "--head", HEAD], fake);
+      assertEquals(code, 0, row.label);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+    assertEquals(errors, [], row.label);
+    assertStringIncludes(printed.join("\n"), `Build 10 (success)`, row.label);
+  }
+});
+
+Deno.test("Case list 3 rows 5–12: invalid --repo values refuse before any fetchJson call across normalizeRepoArg, ciFailureReport, and CLI", async () => {
+  const rejected: Array<{ label: string; args: string[]; raw: string }> = [
+    {
+      label: "Row 5 other org",
+      args: ["--repo", "OtherOrg/web-jam-tools"],
+      raw: "OtherOrg/web-jam-tools",
+    },
+    {
+      label: "Row 6 URL",
+      args: ["--repo", "https://github.com/WebJamApps/web-jam-tools"],
+      raw: "https://github.com/WebJamApps/web-jam-tools",
+    },
+    {
+      label: "Row 7 extra path segment",
+      args: ["--repo", "WebJamApps/web-jam-tools/extra"],
+      raw: "WebJamApps/web-jam-tools/extra",
+    },
+    {
+      label: "Row 8 trailing slash after owner",
+      args: ["--repo", "WebJamApps/"],
+      raw: "WebJamApps/",
+    },
+    { label: "Row 9 leading slash", args: ["--repo", "/web-jam-tools"], raw: "/web-jam-tools" },
+    { label: "Row 9 trailing slash", args: ["--repo", "web-jam-tools/"], raw: "web-jam-tools/" },
+    { label: "Row 10 single dot", args: ["--repo", "."], raw: "." },
+    { label: "Row 10 double dot", args: ["--repo", ".."], raw: ".." },
+    { label: "Row 10 owner double dot", args: ["--repo", "WebJamApps/.."], raw: "WebJamApps/.." },
+    { label: "Row 10 owner single dot", args: ["--repo", "WebJamApps/."], raw: "WebJamApps/." },
+    { label: "Row 11 query", args: ["--repo", "web-jam-tools?foo=1"], raw: "web-jam-tools?foo=1" },
+    { label: "Row 11 fragment", args: ["--repo", "web-jam-tools#frag"], raw: "web-jam-tools#frag" },
+    { label: "Row 11 spaces", args: ["--repo", "web jam tools"], raw: "web jam tools" },
+    { label: "Row 11 percent", args: ["--repo", "web-jam-tools%20"], raw: "web-jam-tools%20" },
+    { label: "Row 12 empty via --repo=", args: ["--repo="], raw: "" },
+    { label: "Row 12 empty via --repo ''", args: ["--repo", ""], raw: "" },
+    { label: "Row 12 whitespace only", args: ["--repo", "   "], raw: "   " },
+  ];
+
+  for (const row of rejected) {
+    let fetchCalls = 0;
+    const failIfCalled: FetchJson = () => {
+      fetchCalls++;
+      return Promise.reject(new Error("fetchJson must not be called"));
+    };
+
+    let syncErr: unknown;
+    try {
+      normalizeRepoArg(row.raw);
+    } catch (err) {
+      syncErr = err;
+    }
+    assert(syncErr instanceof RangeError, `${row.label}: expected RangeError`);
+    assertStringIncludes(syncErr.message, "<Repo>", row.label);
+    assertStringIncludes(syncErr.message, "WebJamApps/<Repo>", row.label);
+
+    const reportErr = await assertRejects(
+      () => ciFailureReport(row.raw, BRANCH, HEAD, failIfCalled),
+      RangeError,
+      undefined,
+      row.label,
+    );
+    assertStringIncludes(reportErr.message, "<Repo>", row.label);
+    assertStringIncludes(reportErr.message, "WebJamApps/<Repo>", row.label);
+    assertEquals(fetchCalls, 0, `${row.label}: ciFailureReport called fetchJson`);
+
+    const printed: string[] = [];
+    const errors: string[] = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = (...parts: unknown[]) => printed.push(parts.join(" "));
+    console.error = (...parts: unknown[]) => errors.push(parts.join(" "));
+    try {
+      const code = await main([...row.args, "--branch", BRANCH, "--head", HEAD], failIfCalled);
+      assertEquals(code, 1, row.label);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+    assertEquals(fetchCalls, 0, `${row.label}: CLI main called fetchJson`);
+    assertEquals(printed, [], row.label);
+    const stderr = errors.join("\n");
+    assertStringIncludes(stderr, "<Repo>", row.label);
+    assertStringIncludes(stderr, "WebJamApps/<Repo>", row.label);
+    assert(!stderr.includes("CI unknown"), `${row.label}: stderr printed CI unknown`);
+  }
+});
+
+Deno.test("CLI missing --repo prints updated usage naming <Repo|WebJamApps/Repo> and exits 1", async () => {
+  let fetchCalls = 0;
+  const errors: string[] = [];
+  const origErr = console.error;
+  console.error = (...parts: unknown[]) => errors.push(parts.join(" "));
+  try {
+    const code = await main(
+      ["--branch", BRANCH, "--head", HEAD],
+      () => {
+        fetchCalls++;
+        return Promise.resolve([]);
+      },
+    );
+    assertEquals(code, 1);
+  } finally {
+    console.error = origErr;
+  }
+  assertEquals(fetchCalls, 0);
+  assertStringIncludes(errors.join("\n"), "--repo <Repo|WebJamApps/Repo>");
 });
