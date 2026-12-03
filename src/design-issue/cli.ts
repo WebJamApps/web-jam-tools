@@ -519,7 +519,8 @@ Uncertain results list candidates for Josh to choose from.
 This is the canonical-document precondition of a design run: it runs before any decision is
 put to Josh, whether or not the run will ever create a document. When resolving an approved
 document whose content still matches its Gate 1 approval fingerprint, takes or refreshes the
-temporary approved copy beside the Gate 1 record.
+approved baseline copy beside the Gate 1 record. Prints a one-line approved-baseline status after
+resolving an existing document.
 
 Options:
   --topic <topic>       Look up a path, issue citation or whole topic

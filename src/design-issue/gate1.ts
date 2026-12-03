@@ -370,7 +370,7 @@ export async function runGate1(options: Gate1Options): Promise<Gate1Result> {
   } catch (err) {
     if (!(err instanceof Deno.errors.NotFound)) {
       throw new Error(
-        `Cannot read temporary approved copy at ${copyPath}: ${
+        `Cannot read approved baseline copy at ${copyPath}: ${
           err instanceof Error ? err.message : String(err)
         }`,
       );

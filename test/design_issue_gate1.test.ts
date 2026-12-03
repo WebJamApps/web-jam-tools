@@ -2494,7 +2494,7 @@ Deno.test("runMatchDesignCli manages rolling approved baseline copy with --state
   }
 });
 
-Deno.test("runGate1 hands temporary approved copy to renderer and preserves approval date across Gate 1 re-runs", async () => {
+Deno.test("runGate1 hands approved baseline copy to renderer and preserves approval date across Gate 1 re-runs", async () => {
   const tempDir = await Deno.makeTempDir({ prefix: "gate1-approved-copy-render-" });
   const docsRoot = path.join(tempDir, "dropbox");
   const themeDir = path.join(docsRoot, "Token_Savings");
@@ -2606,7 +2606,7 @@ Identical on Claude Code, agy, and Codex.
             Promise.resolve({ valid: true, violations: [], docPath: d }),
         }),
       Error,
-      "Cannot read temporary approved copy",
+      "Cannot read approved baseline copy",
     );
     const recordAfterRefusal = await loadGate1Record(docPath, { stateDir });
     assertEquals(recordAfterRefusal?.presentedAt, recordBeforeRefusal?.presentedAt);

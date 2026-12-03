@@ -12,7 +12,7 @@ export interface RenderDesignDocOptions {
   otherDesignSweep?: OtherDesignSweepResult;
   /** Directory containing the Markdown document, used to resolve local image files safely. */
   docDir?: string;
-  /** Temporary approved Markdown copy used to render subtle yellow revision highlights. */
+  /** Approved baseline Markdown copy used to render subtle yellow revision highlights. */
   approvedMarkdown?: string;
   /** ISO timestamp or YYYY-MM-DD approval date shown in the revision banner. */
   approvedAt?: string;

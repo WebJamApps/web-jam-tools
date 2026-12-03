@@ -166,25 +166,6 @@ export function getGate1ApprovedCopyPath(docPath: string, stateDir?: string): st
   return path.join(dir, `${hash}.approved.md`);
 }
 
-/**
- * Removes `<hash>.approved.md` when present, ignoring NotFound and failing closed on other errors.
- */
-export async function removeApprovedCopyIfPresent(copyPath: string): Promise<boolean> {
-  try {
-    await Deno.remove(copyPath);
-    return true;
-  } catch (err) {
-    if (err instanceof Deno.errors.NotFound) {
-      return false;
-    }
-    throw new Gate1RecordError(
-      `Cannot remove temporary approved copy at ${copyPath}: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
-}
-
 /** Whether anything, a symlink included, sits at `copyPath`; fails closed when that cannot be told. */
 async function approvedCopyExists(copyPath: string): Promise<boolean> {
   try {
@@ -195,7 +176,7 @@ async function approvedCopyExists(copyPath: string): Promise<boolean> {
       return false;
     }
     throw new Gate1RecordError(
-      `Cannot check for a temporary approved copy at ${copyPath}: ${
+      `Cannot check for a approved baseline copy at ${copyPath}: ${
         err instanceof Error ? err.message : String(err)
       }`,
     );
@@ -223,7 +204,7 @@ async function writeApprovedCopyAtomic(copyPath: string, content: string): Promi
       // Ignore cleanup failure for temp file.
     }
     throw new Gate1RecordError(
-      `Cannot write temporary approved copy at ${copyPath}: ${
+      `Cannot write approved baseline copy at ${copyPath}: ${
         err instanceof Error ? err.message : String(err)
       }`,
     );
