@@ -239,4 +239,12 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   reviewed worktree. Helper mergers invoked in `--check` mode must return distinct exit codes for
   read/parse errors (`2`) versus drift (`1`) so unreadable or malformed files are never classified
   as drift.
+- **Runtime Dependency Discovery & Scoped `deno.json` Comparison**: Dependency verifiers scanning
+  shell scripts must resolve caller-directory variables (`$SCRIPT_DIR/...`, `$HOOK_DIR/...`, and
+  `dirname`-derived vars) relative to the calling script's directory rather than requiring a
+  top-level repo folder prefix, skip heredoc bodies and `echo`/`printf`/`console.*` prose when
+  matching `deno task` calls, and compare `deno.json` semantically (reachable task definitions plus
+  execution-affecting keys such as `imports` and `compilerOptions`) rather than byte-comparing the
+  whole file—intercepting `deno.json` inside the file-add helper so TypeScript `new URL("../../deno.json", ...)`
+  references cannot re-inject it into raw byte comparisons.
 
