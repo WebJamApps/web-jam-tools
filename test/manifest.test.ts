@@ -18,13 +18,10 @@ import {
   extractDirectCommandHookScripts,
   getGitTrackedModes,
 } from "../hooks/lib/direct_hook_commands.ts";
+import { readLocalInstallerContent } from "../hooks/lib/check_hook_install_drift.ts";
 
 const SKILLS_DIR = new URL("../skills/", import.meta.url).pathname;
 const HOOKS_DIR = new URL("../hooks/", import.meta.url).pathname;
-const INSTALL_HOOKS_PATH = new URL(
-  "../scripts/install-hooks.sh",
-  import.meta.url,
-).pathname;
 const REPO_DIR = new URL("../", import.meta.url).pathname;
 
 // Pinned set of skills/*/ directory names. Update deliberately.
@@ -262,7 +259,7 @@ Deno.test("every hooks/*.sh has a corresponding behaviour test", () => {
 Deno.test(
   "every hook script registered as a direct command is tracked 100755 in git",
   async () => {
-    const installerContent = Deno.readTextFileSync(INSTALL_HOOKS_PATH);
+    const installerContent = readLocalInstallerContent(REPO_DIR);
     const directHookScripts = extractDirectCommandHookScripts(installerContent);
     // Codex's dedicated registration uses a stable path and WJT_SURFACE env
     // assignment, outside the Claude/agy arrays parsed by that helper.

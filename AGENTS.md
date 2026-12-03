@@ -227,3 +227,30 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`) in both spawned test subprocesses and in-process
   signing defaults (`signing: { env: () => undefined }`).
 
+## Hook Guards & Verifier Discipline
+
+- **Command Working Directory Precedence on Codex**: Shell guards parsing PreToolUse payloads must
+  honor command-level working directory fields (`tool_input.cwd`, `tool_input.Cwd`,
+  `tool_input.workdir`) ahead of top-level session `cwd`. Three-surface Codex fixtures must keep
+  session `cwd` and `tool_input.workdir` distinct so precedence regressions are caught.
+- **Cross-Worktree Verification & Read-Failure Exit Codes**: Live hook `--check` runs from a linked
+  review worktree (without `--force`) must verify symlinks and machine-local paths against the
+  primary checkout (`git rev-parse --git-common-dir`) while comparing file contents with the
+  reviewed worktree. Helper mergers invoked in `--check` mode must return distinct exit codes for
+  read/parse errors (`2`) versus drift (`1`) so unreadable or malformed files are never classified
+  as drift.
+- **Runtime Dependency Discovery & Scoped `deno.json` Comparison**: Dependency verifiers scanning
+  shell scripts must resolve directory variables (`$SCRIPT_DIR/...`, `$HOOK_DIR/...`, and
+  `dirname`-derived vars) by evaluating the complete literal directory operand (preserving both
+  parent traversals like `$(dirname ...)/..` and child components like `"$REPO_DIR/scripts"`),
+  distinguishing plain `BASH_SOURCE[0]` (link directory) from canonicalized `readlink -f`/`realpath`
+  forms (canonical symlink target directory) for in-checkout symlinks, and giving recognized
+  directory assignments precedence over variable-name fallbacks; reuse `stripHeredocs` from
+  `hooks/lib/normalize_command.ts` so data heredocs are skipped while interpreter-executed heredocs
+  (`bash <<EOF`, `cat <<EOF | bash`, `source /dev/stdin <<EOF`, etc.) remain in scope for dependency
+  discovery; skip `echo`/`printf`/`console.*` prose when matching `deno task` calls; and compare
+  `deno.json` semantically (reachable task definitions plus execution-affecting keys such as
+  `imports` and `compilerOptions`) rather than byte-comparing the whole file—intercepting
+  `deno.json` inside the file-add helper so TypeScript `new URL("../../deno.json", ...)` references
+  cannot re-inject it into raw byte comparisons.
+

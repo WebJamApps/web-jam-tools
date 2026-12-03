@@ -25,18 +25,18 @@ export function mergeCodexReaperHook(
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) {
       console.error(`error: refusing to change ${hooksPath}: ${error}`);
-      return 1;
+      return check ? 2 : 1;
     }
   }
 
   if (data.hooks !== undefined && !isObject(data.hooks)) {
     console.error(`error: refusing to change ${hooksPath}: hooks must be an object`);
-    return 1;
+    return check ? 2 : 1;
   }
   const hooks = (data.hooks ?? {}) as Record<string, unknown>;
   if (hooks.SessionStart !== undefined && !Array.isArray(hooks.SessionStart)) {
     console.error(`error: refusing to change ${hooksPath}: SessionStart must be an array`);
-    return 1;
+    return check ? 2 : 1;
   }
   const sessionStart = (hooks.SessionStart ?? []) as unknown[];
   // Shell single quotes keep whitespace, apostrophes and metacharacters in an

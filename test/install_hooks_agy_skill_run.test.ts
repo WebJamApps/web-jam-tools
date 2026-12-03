@@ -312,12 +312,24 @@ Deno.test("installer refuses unreadable successful CLI output without changing p
       ]
     ) {
       const env = await fakeAgy(sandbox, output);
-      for (const check of [false, true]) {
-        const result = await run("bash", installerArgs(sandbox, check), env);
-        assert(result.code !== 0, output);
-        assert(result.stderr.includes("cannot read agy permissions"), result.stderr);
-        assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), original);
-      }
+      const result = await run("bash", installerArgs(sandbox), env);
+      assert(result.code !== 0, output);
+      assert(result.stderr.includes("cannot read agy permissions"), result.stderr);
+      assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), original);
+
+      // --check is read-only ("Verifying the hook installation"): it reads the
+      // persisted settings and never runs the agy CLI, so the CLI's output
+      // cannot affect it; the missing allow row is reported as drift.
+      const checked = await run("bash", installerArgs(sandbox, true), env);
+      assert(checked.code !== 0, output);
+      assert(!checked.stderr.includes("cannot read agy permissions"), checked.stderr);
+      assert(
+        checked.stderr.includes(
+          `drift: agy allow-list entry ${AGY_SKILL_RUN_ALLOW_ENTRY} is missing`,
+        ),
+        checked.stderr,
+      );
+      assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), original);
     }
     const failed = await run("bash", installerArgs(sandbox), await fakeAgy(sandbox, "", 1));
     assert(failed.code !== 0);

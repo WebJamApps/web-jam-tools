@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import * as path from "@std/path";
+import { testHookInstallReview } from "./support/hook_install_review.ts";
 import {
   checkAgyUntranslated,
   checkApplyPatch,
@@ -15,6 +16,65 @@ const REPO_ROOT = path.resolve(path.dirname(path.fromFileUrl(import.meta.url)), 
 const HOOK_SCRIPT = path.join(REPO_ROOT, "hooks", "block-production-media-change.sh");
 const INSTALL_HOOKS_SCRIPT = path.join(REPO_ROOT, "scripts", "install-hooks.sh");
 const INSTALL_CODEX_SCRIPT = path.join(REPO_ROOT, "scripts", "install-codex.ts");
+
+Deno.test("the production-media guard inspects hook verification on all three surfaces", async () => {
+  await testHookInstallReview("block-production-media-change.sh", async (home) => {
+    const folder = path.join(home, "Dropbox", "joshandmariamusic");
+    await Deno.mkdir(folder, { recursive: true });
+    const filename = path.join(folder, "fixture.wav");
+    await Deno.writeTextFile(filename, "synthetic fixture");
+    return { operation: `printf fixture > "${filename}"`, refusal: "existing production media" };
+  });
+});
+
+Deno.test("evaluatePayload honors tool_input.workdir ahead of session cwd on Codex", async () => {
+  const temp = await Deno.makeTempDir({ prefix: "media-workdir-" });
+  try {
+    const home = path.join(temp, "home");
+    const mediaDir = path.join(home, "Dropbox", "joshandmariamusic");
+    const cleanDir = path.join(temp, "clean");
+    const tamperedDir = path.join(temp, "tampered");
+    await Deno.mkdir(mediaDir, { recursive: true });
+    await Deno.mkdir(cleanDir, { recursive: true });
+    await Deno.mkdir(tamperedDir, { recursive: true });
+    const mediaFile = path.join(mediaDir, "take1.wav");
+    await Deno.writeTextFile(mediaFile, "audio");
+    await Deno.writeTextFile(path.join(cleanDir, "check.sh"), "#!/usr/bin/env bash\necho ok\n");
+    await Deno.writeTextFile(
+      path.join(tamperedDir, "check.sh"),
+      `#!/usr/bin/env bash\nprintf x > "${mediaFile}"\n`,
+    );
+
+    // Clean session cwd + tampered command workdir MUST refuse.
+    const tamperedDecision = evaluatePayload(
+      JSON.stringify({
+        tool_name: "Bash",
+        cwd: cleanDir,
+        tool_input: { command: "bash check.sh", workdir: tamperedDir },
+      }),
+      cleanDir,
+      home,
+    );
+    assertEquals(tamperedDecision.allowed, false);
+    if (!tamperedDecision.allowed) {
+      assertStringIncludes(tamperedDecision.reason, "existing production media");
+    }
+
+    // Tampered session cwd + clean command workdir MUST allow.
+    const cleanDecision = evaluatePayload(
+      JSON.stringify({
+        tool_name: "Bash",
+        cwd: tamperedDir,
+        tool_input: { command: "bash check.sh", workdir: cleanDir },
+      }),
+      tamperedDir,
+      home,
+    );
+    assertEquals(cleanDecision.allowed, true);
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
 
 Deno.test("shared interpreter selection preserves production-media decisions on all three tools", async () => {
   const home = await createFixtureHome();

@@ -22,6 +22,7 @@ import {
   type Quote,
   readInterpreterHeredocs,
   readInterpreterScript,
+  resolveShellScriptOwnFolders,
   resolveThroughWrappers,
   resolveWrapperLayer,
   scanHeredocLine,
@@ -170,7 +171,7 @@ const MAX_SCRIPT_DEPTH = 6;
 const MAX_SHELL_DEPTH = 12;
 const CMD_VALUE = "__WJT_CMD_VAL__";
 const COULD_NOT_READ_REFUSAL = "cannot resolve command paths or inspect script — refusing";
-const SHELL_KEYWORDS = new Set(["while", "until", "if", "elif", "then", "do", "else"]);
+const SHELL_KEYWORDS = new Set(["while", "until", "if", "elif", "then", "do", "else", "!"]);
 
 interface DepthState {
   scriptDepth: number;
@@ -924,6 +925,7 @@ function pathOperands(argv: string[], context: InspectionContext): string[] {
 
 function inspectFile(
   filename: string,
+  invokedPath: string,
   context: InspectionContext,
   depths: DepthState,
   shell: boolean,
@@ -954,7 +956,7 @@ function inspectFile(
     throw new UnreadableScript(filename);
   }
   return inspectScript(
-    source,
+    shell ? resolveShellScriptOwnFolders(source, invokedPath) : source,
     { ...context, scripts: new Set(context.scripts).add(filename) },
     { scriptDepth: nextScriptDepth, shellDepth: depths.shellDepth },
     shell,
@@ -1807,24 +1809,29 @@ function inspectShell(
     }
     const ownPath = !INTERPRETERS.has(name) && (argv[0] ?? "").includes("/") &&
       (!context.scriptText || !/[()"'`;&|]/.test(argv[0]));
-    const files = ownPath ? [argv[0]] : scriptArgument(argv);
+    const sourced = context.scriptText && (name === "source" || name === ".");
+    const sourcePath = argv[1] === "--" ? argv[2] : argv[1];
+    const files = sourced && sourcePath ? [sourcePath] : ownPath ? [argv[0]] : scriptArgument(argv);
     for (const file of files) {
       if (path.basename(file) === "dropbox") return "Dropbox desktop command";
       const privateScript = privatePath(file, context);
       if (privateScript) return privateScript;
       let filename: string;
+      let invokedPath: string;
       try {
-        if (expandRawPath(file, context).includes(CMD_VALUE)) continue;
+        invokedPath = expandedPath(file, context);
         filename = resolvedPath(file, context);
       } catch (error) {
-        if (context.scriptText) continue;
+        if (context.scriptText && !sourced) continue;
         throw error;
       }
+      if (invokedPath.includes(CMD_VALUE)) throw new Error("cannot resolve script path");
       const denied = inspectFile(
         filename,
+        invokedPath,
         context,
         depths,
-        ownPath || name === "bash" || name === "sh",
+        ownPath || sourced || name === "bash" || name === "sh",
         ownPath,
       );
       if (denied) return denied;

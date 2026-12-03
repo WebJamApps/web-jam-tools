@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 const INSTALL_SCRIPT = `${REPO_ROOT}scripts/install-hooks.sh`;
+const CHECK_SCRIPT = `${REPO_ROOT}scripts/check-hooks.sh`;
 const MERGE_SCRIPT = `${REPO_ROOT}scripts/merge-hooks-into-settings.ts`;
 
 interface RunResult {
@@ -203,7 +204,10 @@ Deno.test("merge-hooks-into-settings.ts with --forbid-lifecycle-hooks still merg
 // --- 2. install-hooks.sh source-level pin ---
 
 Deno.test("install-hooks.sh passes --forbid-lifecycle-hooks on both agy hooks.json invocations", async () => {
-  const src = await Deno.readTextFile(INSTALL_SCRIPT);
+  const src =
+    (await Promise.all([INSTALL_SCRIPT, CHECK_SCRIPT].map((file) => Deno.readTextFile(file)))).join(
+      "\n",
+    );
   const agyInvocations = src
     .split("\n")
     .filter((line) =>
@@ -222,7 +226,10 @@ Deno.test("install-hooks.sh passes --forbid-lifecycle-hooks on both agy hooks.js
 });
 
 Deno.test("install-hooks.sh passes --stop to agy hooks.json and never passes --session-end or SessionStart args", async () => {
-  const src = await Deno.readTextFile(INSTALL_SCRIPT);
+  const src =
+    (await Promise.all([INSTALL_SCRIPT, CHECK_SCRIPT].map((file) => Deno.readTextFile(file)))).join(
+      "\n",
+    );
   const agyInvocations = src
     .split("\n")
     .filter((line) =>

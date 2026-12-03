@@ -342,6 +342,38 @@ export const CLAUDE_CODE_HOOK_ARRAYS = [
  * reads `SUBAGENT_STOP_HOOKS` and `PRE_TOOL_USE_HOOKS` never reads
  * `CODEX_ONLY_PRE_TOOL_USE_HOOKS`.
  */
+/**
+ * The installer's registration source, in parse order. scripts/install-hooks.sh
+ * holds the hook arrays; scripts/check-hooks.sh, which it sources, holds
+ * agy_shim_arg and the agy merge loop with its skip lines. Every parser of the
+ * installer reads both, so moving code between them never hides a registration.
+ */
+export const INSTALLER_SOURCE_FILES = ["scripts/install-hooks.sh", "scripts/check-hooks.sh"];
+
+/** Reads the installer's registration source from the working tree at repoDir. */
+export function readLocalInstallerContent(repoDir: string): string {
+  return INSTALLER_SOURCE_FILES
+    .map((rel) => path.join(repoDir, rel))
+    .filter((file) => tryExistsSync(file))
+    .map((file) => Deno.readTextFileSync(file))
+    .join("\n");
+}
+
+/**
+ * Reads the installer's registration source at remoteRef. When remoteRef has no
+ * scripts/install-hooks.sh, falls back to the working tree for every file, so a
+ * remote file is never mixed with a local one.
+ */
+async function readInstallerContent(repoDir: string, remoteRef: string): Promise<string> {
+  const parts: string[] = [];
+  for (const rel of INSTALLER_SOURCE_FILES) {
+    const shown = await runGit(["show", `${remoteRef}:${rel}`], repoDir);
+    if (shown.success) parts.push(shown.stdout);
+    else if (rel === INSTALLER_SOURCE_FILES[0]) return readLocalInstallerContent(repoDir);
+  }
+  return parts.join("\n");
+}
+
 export function readInstallerHookArray(
   installerContent: string,
   arrayName: string,
@@ -442,20 +474,8 @@ export async function checkUnregisteredHooks(
 ): Promise<string[]> {
   const expectedHooks = new Set<string>();
 
-  // 1. Try to read scripts/install-hooks.sh from remoteRef, or fall back to local
-  let installerContent = "";
-  const gitShowInstaller = await runGit(
-    ["show", `${remoteRef}:scripts/install-hooks.sh`],
-    repoDir,
-  );
-  if (gitShowInstaller.success) {
-    installerContent = gitShowInstaller.stdout;
-  } else {
-    const localInstaller = path.join(repoDir, "scripts/install-hooks.sh");
-    if (tryExistsSync(localInstaller)) {
-      installerContent = Deno.readTextFileSync(localInstaller);
-    }
-  }
+  // 1. Read the installer's registration source from remoteRef, or fall back to local
+  const installerContent = await readInstallerContent(repoDir, remoteRef);
 
   let surfaceOnly = new Set<string>();
   if (installerContent) {
@@ -679,19 +699,7 @@ export async function checkAgyUnregisteredHooks(
 ): Promise<string[]> {
   const expectedHooks = new Set<string>();
 
-  let installerContent = "";
-  const gitShowInstaller = await runGit(
-    ["show", `${remoteRef}:scripts/install-hooks.sh`],
-    repoDir,
-  );
-  if (gitShowInstaller.success) {
-    installerContent = gitShowInstaller.stdout;
-  } else {
-    const localInstaller = path.join(repoDir, "scripts/install-hooks.sh");
-    if (tryExistsSync(localInstaller)) {
-      installerContent = Deno.readTextFileSync(localInstaller);
-    }
-  }
+  const installerContent = await readInstallerContent(repoDir, remoteRef);
 
   if (installerContent) {
     for (const h of extractExpectedAgyHooksFromInstaller(installerContent)) {

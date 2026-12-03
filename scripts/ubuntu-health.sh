@@ -47,7 +47,7 @@ UFW_RULE_FILES=("$ROOT/etc/ufw/user.rules" "$ROOT/etc/ufw/user6.rules")
 CHROME_POLICY="$ROOT/etc/opt/chrome/policies/managed/ubuntu-health.json"
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
-SELF_DIR="$(dirname "$SELF")"
+SELF_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # True when this is the installed copy (the weekly job's), not the one in the repository.
 FROM_INSTALLED=0
 [ "$SELF_DIR" != "$(readlink -f "$LIB" 2>/dev/null || true)" ] || FROM_INSTALLED=1

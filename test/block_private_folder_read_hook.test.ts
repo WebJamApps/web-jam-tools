@@ -22,6 +22,7 @@
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import * as path from "jsr:@std/path@^1.0.0";
+import { testHookInstallReview } from "./support/hook_install_review.ts";
 import {
   buildFolderPattern,
   checkCommandForPrivateFolder,
@@ -39,6 +40,17 @@ const INSTALL_SCRIPT_PATH = new URL(
   "../scripts/install-hooks.sh",
   import.meta.url,
 ).pathname;
+
+Deno.test("the private-folder guard inspects hook verification on all three surfaces", async () => {
+  await testHookInstallReview("block-private-folder-read.sh", async (home) => {
+    const folder = path.join(home, "Dropbox", "Apps");
+    await Deno.mkdir(folder, { recursive: true });
+    const filename = path.join(folder, "fixture.txt");
+    await Deno.writeTextFile(filename, "synthetic fixture");
+    await Deno.copyFile(FIXTURE_SETTINGS_PATH, path.join(home, "settings.json"));
+    return { operation: `cat "${filename}"`, refusal: "'Apps'" };
+  });
+});
 
 const EXPECTED_16_FOLDERS = [
   "Apps",
@@ -978,8 +990,10 @@ const REVISION_CASES: Array<
   { command: "bash /tmp/s.ts", source: "cat ~/Dropbox/$X/a.txt", deny: true },
   { command: "/tmp/s.ts", source: "#!/bin/bash\nls ~/Dropbox/Galapagos", deny: true },
   { command: "./s.sh", source: "ls ~/Dropbox/Galapagos", deny: true },
-  { command: "bash scripts/install-hooks.sh", deny: true },
-  { command: "scripts/install-hooks.sh", deny: true },
+  // Rev 1.5.0: verification reads policy as JSON data. The three-surface test
+  // above also checks that the guard inspects a changed helper.
+  { command: "bash scripts/install-hooks.sh", deny: false },
+  { command: "scripts/install-hooks.sh", deny: false },
   { command: "bash -c 'ls \"$NOT_SET_ANYWHERE/a\"'", env: { NOT_SET_ANYWHERE: "" }, deny: true },
   { command: "bash /tmp/s.ts", source: 'X=$(cat /tmp/list.txt); cat "$X"', deny: false },
   { command: "/usr/bin/git status", deny: false },

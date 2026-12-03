@@ -10,15 +10,12 @@ import {
   extractDirectCommandHookScripts,
   getGitTrackedModes,
 } from "../hooks/lib/direct_hook_commands.ts";
+import { readLocalInstallerContent } from "../hooks/lib/check_hook_install_drift.ts";
 
-const INSTALL_HOOKS_PATH = new URL(
-  "../scripts/install-hooks.sh",
-  import.meta.url,
-).pathname;
 const REPO_DIR = new URL("../", import.meta.url).pathname;
 
 Deno.test("extractDirectCommandHookScripts extracts Claude and agy direct commands from install-hooks.sh", () => {
-  const installerContent = Deno.readTextFileSync(INSTALL_HOOKS_PATH);
+  const installerContent = readLocalInstallerContent(REPO_DIR);
   const direct = extractDirectCommandHookScripts(installerContent);
 
   // Must include Claude Code SessionStart hooks
