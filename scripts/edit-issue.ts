@@ -637,6 +637,42 @@ export function splitLabelArgs(rest: string[]): { labelArgs: string[]; otherArgs
   return { labelArgs, otherArgs };
 }
 
+/** The label names in one `--add-label` / `--remove-label` value, read the way GitHub CLI reads
+ * it: as a single CSV record (pflag's string slice, Go's encoding/csv). Commas separate names, a
+ * field wrapped in double quotes may hold commas, and `""` inside one is a literal quote. Throws
+ * on a value GitHub CLI refuses: an unterminated quote, a quote inside an unquoted field, or text
+ * after a closing quote. */
+export function csvLabelNames(value: string): string[] {
+  const bad = (why: string) => new Error(`label value ${JSON.stringify(value)} ${why}`);
+  const fields: string[] = [];
+  let i = 0;
+  while (true) {
+    let field = "";
+    if (value[i] === '"') {
+      for (i++;; i++) {
+        if (i >= value.length) throw bad("has an unterminated quote");
+        if (value[i] !== '"') field += value[i];
+        else if (value[i + 1] === '"') field += value[i++];
+        else break;
+      }
+      i++;
+      if (i < value.length && value[i] !== "," && value[i] !== "\n") {
+        throw bad("has text after a closing quote");
+      }
+    } else {
+      for (; i < value.length && value[i] !== "," && value[i] !== "\n"; i++) {
+        if (value[i] === '"') throw bad("has a quote inside an unquoted name");
+        field += value[i];
+      }
+    }
+    fields.push(field.trim());
+    // GitHub CLI reads only the first CSV record, so a line break ends the value.
+    if (i >= value.length || value[i] === "\n") break;
+    i++;
+  }
+  return fields.filter(Boolean);
+}
+
 /** The title and labels the issue has once the edit flags in `rest` apply to `current`, and each
  * label the same call both adds and removes. GitHub CLI sends label additions and removals at the
  * same time, so the labels are the current ones plus every addition, less every removal, whatever
@@ -648,12 +684,11 @@ export function editedTitleAndLabels(
   let title = current.title;
   const added: string[] = [];
   const removed = new Set<string>();
-  const names = (value: string) => value.split(",").map((l) => l.trim()).filter(Boolean);
   for (const { flag, value } of editFlags(rest)) {
     if (flag === "--title" || flag === "-t") title = value;
-    else if (flag === "--add-label") added.push(...names(value));
+    else if (flag === "--add-label") added.push(...csvLabelNames(value));
     else if (flag === "--remove-label") {
-      for (const n of names(value)) removed.add(n.toLowerCase());
+      for (const n of csvLabelNames(value)) removed.add(n.toLowerCase());
     }
   }
   const labels: string[] = [];
@@ -689,9 +724,13 @@ async function checkEditedTestCommands(
       }. GitHub CLI applies label additions and removals at the same time, so the labels the issue ends with cannot be known when the body is checked. Change that label in a separate call.`,
     );
   }
+  // GitHub CLI matches label names case-insensitively, so `sol` adds the `Sol` label.
+  const modelLabels = loadModelLabels();
+  const canonical = (name: string) =>
+    [...modelLabels].find((m) => m.toLowerCase() === name.toLowerCase()) ?? name;
   const { hasModelLabel, hasJoshLabel } = resolveStepAfterMergeLabelFlags({
-    labels: edited.labels,
-    modelLabels: loadModelLabels(),
+    labels: edited.labels.map(canonical),
+    modelLabels,
   });
   if (!testCommandsChecked({ isEpic: opts.type === "Epic", hasModelLabel, hasJoshLabel })) {
     return opts.type !== undefined || splitLabelArgs(opts.rest).labelArgs.length > 0;

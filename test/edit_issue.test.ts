@@ -40,7 +40,7 @@ Deno.test("agy body replacement missing record refuses before any subprocess cal
     );
     assertEquals(calls, []);
   }));
-import { type Deps, findBodyFlags, run } from "../scripts/edit-issue.ts";
+import { csvLabelNames, type Deps, findBodyFlags, run } from "../scripts/edit-issue.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { DESIGN_EDIT_CASES } from "./support/design_body_cases.ts";
 
@@ -2146,4 +2146,47 @@ Deno.test("edit-issue --dry-run lists call-set labels and type before the body t
   const type = out.indexOf("Type to Epic");
   const body = out.indexOf("--body ");
   assertEquals(labels !== -1 && labels < type && type < body, true, out);
+});
+
+Deno.test("csvLabelNames reads a label value as one CSV record, as GitHub CLI does (web-jam-tools#2001)", () => {
+  assertEquals(csvLabelNames("sol"), ["sol"]);
+  assertEquals(csvLabelNames('"Sol"'), ["Sol"]);
+  assertEquals(csvLabelNames("Sol, Josh"), ["Sol", "Josh"]);
+  assertEquals(csvLabelNames('"Sol,Josh",x'), ["Sol,Josh", "x"]);
+  assertEquals(csvLabelNames('"a""b"'), ['a"b']);
+  assertEquals(csvLabelNames("Sol\nJosh"), ["Sol"]);
+  assertEquals(csvLabelNames(""), []);
+  for (const bad of ['"Sol', 'So"l', '"Sol"x']) {
+    let threw = false;
+    try {
+      csvLabelNames(bad);
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true, bad);
+  }
+});
+
+Deno.test("edit-issue checks the body when --add-label names a model label in another case or quoted (web-jam-tools#2001)", async () => {
+  for (const value of ["Sol", "sol", '"Sol"', "SOL,josh"]) {
+    const { deps, calls } = testCommandDeps("Run it.", ADDS_MISSING, ["Josh"]);
+    const result = await capturedRun(
+      [...BACK, "--body-file", "/tmp/b.md", "--add-label", value],
+      deps,
+    );
+    assertEquals(result.code, 1, value);
+    assertStringIncludes(result.errors.join("\n"), "`npm run missing-script`");
+    assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), false, value);
+  }
+});
+
+Deno.test("edit-issue refuses a label value GitHub CLI cannot parse, before any write (web-jam-tools#2001)", async () => {
+  const { deps, calls } = testCommandDeps("Run it.", ADDS_MISSING, ["Josh"]);
+  const result = await capturedRun(
+    [...BACK, "--body-file", "/tmp/b.md", "--add-label", '"Sol'],
+    deps,
+  );
+  assertEquals(result.code, 1);
+  assertStringIncludes(result.errors.join("\n"), "unterminated quote");
+  assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), false);
 });
