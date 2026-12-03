@@ -1,25 +1,33 @@
 #!/usr/bin/env -S deno run --allow-net=circleci.com --allow-env=CIRCLECI_TOKEN
 // scripts/ci-failure-report.ts — shared CircleCI failure report CLI (web-jam-tools#1337, #1910)
 //
-// Usage: deno task ci-failure-report --repo <Repo> --branch <branch> --head <commit>
+// Usage: deno task ci-failure-report --repo <Repo|WebJamApps/Repo> --branch <branch> --head <commit>
 //
 // Prints the newest CircleCI build on the branch when it built <commit>, each failed step with its
 // exit code, and a sanitized excerpt of its output. Raw logs and signed log links stay inside.
 // CIRCLECI_TOKEN is sent only to CircleCI API endpoints, never to presigned output_url fetches.
-import { ciFailureReport, type FetchJson, formatReport } from "../src/ci-failure-report/report.ts";
+import {
+  ciFailureReport,
+  type FetchJson,
+  formatReport,
+  normalizeRepoArg,
+} from "../src/ci-failure-report/report.ts";
 
-const USAGE = "usage: ci-failure-report --repo <Repo> --branch <branch> --head <commit>";
+const USAGE =
+  "usage: ci-failure-report --repo <Repo|WebJamApps/Repo> --branch <branch> --head <commit>";
 
 function parseArgs(args: string[]): { repo: string; branch: string; head: string } | null {
-  const out: Record<string, string> = {};
+  const out: Partial<Record<"repo" | "branch" | "head", string>> = {};
   for (let i = 0; i < args.length; i++) {
     const m = /^--(repo|branch|head)(?:=(.*))?$/.exec(args[i]);
     if (!m) return null;
-    const value = m[2] ?? args[++i];
-    if (!value) return null;
-    out[m[1]] = value;
+    const key = m[1] as "repo" | "branch" | "head";
+    const value = m[2] !== undefined ? m[2] : args[++i];
+    if (value === undefined) return null;
+    if (key !== "repo" && !value) return null;
+    out[key] = value;
   }
-  return out.repo && out.branch && out.head
+  return out.repo !== undefined && out.branch && out.head
     ? { repo: out.repo, branch: out.branch, head: out.head }
     : null;
 }
@@ -70,9 +78,16 @@ export async function main(args: string[], fetchJson?: FetchJson): Promise<numbe
     console.error(USAGE);
     return 1;
   }
+  let repo: string;
+  try {
+    repo = normalizeRepoArg(parsed.repo);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
   const token = Deno.env.get("CIRCLECI_TOKEN");
   const fetcher: FetchJson = fetchJson ?? createDefaultFetcher(token);
-  const report = await ciFailureReport(parsed.repo, parsed.branch, parsed.head, fetcher);
+  const report = await ciFailureReport(repo, parsed.branch, parsed.head, fetcher);
   console.log(formatReport(report));
   return 0;
 }

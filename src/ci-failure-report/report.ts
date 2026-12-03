@@ -25,6 +25,42 @@ export const WITHHELD_SAFETY_FAILED = "(log text withheld: safety check failed)"
 export const PUBLIC_URL_UNAVAILABLE = "(public build URL unavailable)";
 export const EXCERPT_LINES = 30;
 export const CIRCLECI_V1 = "https://circleci.com/api/v1.1/project/github/WebJamApps";
+const REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Validate and normalize a `--repo` argument to a bare WebJamApps repository name.
+ *
+ * Accepts `<Repo>` or `WebJamApps/<Repo>` (case-insensitive owner), where `<Repo>`
+ * matches `^[A-Za-z0-9._-]+$` and is neither `.` nor `..`. Refuses all other values
+ * with a `RangeError` naming both expected forms.
+ */
+export function normalizeRepoArg(raw: string): string {
+  const invalid = () =>
+    new RangeError(
+      `Invalid --repo ${JSON.stringify(raw)}: expected <Repo> or WebJamApps/<Repo>.`,
+    );
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw invalid();
+  }
+  const slashIndex = raw.indexOf("/");
+  let repoSegment: string;
+  if (slashIndex === -1) {
+    repoSegment = raw;
+  } else {
+    if (raw.indexOf("/", slashIndex + 1) !== -1) {
+      throw invalid();
+    }
+    const owner = raw.slice(0, slashIndex);
+    if (owner.toLowerCase() !== "webjamapps") {
+      throw invalid();
+    }
+    repoSegment = raw.slice(slashIndex + 1);
+  }
+  if (repoSegment === "." || repoSegment === ".." || !REPO_SEGMENT_RE.test(repoSegment)) {
+    throw invalid();
+  }
+  return repoSegment;
+}
 
 /** The statuses CircleCI gives a finished build that passed. */
 const PASSED = new Set(["success", "fixed"]);
@@ -275,7 +311,8 @@ export async function ciFailureReport(
   fetchJson: FetchJson,
   safetyDeps?: ReportSafetyDeps,
 ): Promise<CiReport> {
-  const base = `${CIRCLECI_V1}/${encodeURIComponent(repo)}`;
+  const normalizedRepo = normalizeRepoArg(repo);
+  const base = `${CIRCLECI_V1}/${encodeURIComponent(normalizedRepo)}`;
   let builds: unknown;
   try {
     builds = await fetchJson(

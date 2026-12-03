@@ -279,10 +279,11 @@ and prints each failed step with its exit code and the last 30 lines of its outp
 their signed `output_url` links never leave the script, and `src/ci-failure-report/report.ts`
 withholds every credential-like value first, multi-line private keys included. A missing build, a
 build for another commit or a failed lookup prints `CI unknown`. `CIRCLECI_TOKEN` is read from the
-environment when set; public projects need none.
+environment when set; public projects need none. `--repo` accepts a bare `<Repo>` or
+`WebJamApps/<Repo>` and refuses any other value before calling CircleCI.
 
 ```bash
-deno task ci-failure-report --repo web-jam-tools --branch <branch> --head <commit>
+deno task ci-failure-report --repo <Repo|WebJamApps/Repo> --branch <branch> --head <commit>
 ```
 
 ### `gitleaks.sh`
