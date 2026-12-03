@@ -15,6 +15,7 @@ import {
   parseInlineMarkdown,
   renderDesignDoc,
   renderDesignDocFile,
+  renderDesignDocWithMeta,
   sanitizeSvg,
   slugify,
 } from "../scripts/render_design_doc.ts";
@@ -1624,20 +1625,56 @@ Updated paragraph.
   const withoutCopy = renderDesignDoc(md);
   const withoutMain = withoutCopy.split("<main>")[1]?.split("</main>")[0] ?? "";
   assertFalse(withoutMain.includes('id="rev-banner"'));
+  assertFalse(withoutMain.includes('id="rev-missing-baseline-banner"'));
   assertFalse(withoutMain.includes("rev-changed"));
   assertFalse(withoutMain.includes("data-rev-change"));
   assertFalse(withoutMain.includes("since you approved this"));
+  assertFalse(withoutMain.includes("No approved baseline copy was found"));
 
   const planPageWithCopy = renderDesignDoc(md, "Plan Page", {
     isPlanPage: true,
     approvedMarkdown: "# Plan Page\n\n## Section\n\nOld paragraph.\n",
     approvedAt: "2026-11-20",
+    missingApprovedBaseline: true,
   });
   const planMain = planPageWithCopy.split("<main>")[1]?.split("</main>")[0] ?? "";
   assertFalse(planMain.includes('id="rev-banner"'));
+  assertFalse(planMain.includes('id="rev-missing-baseline-banner"'));
   assertFalse(planMain.includes("rev-changed"));
   assertFalse(planMain.includes("data-rev-change"));
   assertFalse(planMain.includes("since you approved this"));
+  assertFalse(planMain.includes("No approved baseline copy was found"));
+});
+
+Deno.test("Revision highlights: missingApprovedBaseline renders notice bar only for Gate 1 design docs without approvedMarkdown", () => {
+  const md = `# Sample Design
+
+## Section
+
+Revised content.
+`;
+  const missingResult = renderDesignDocWithMeta(md, "Sample Design", {
+    missingApprovedBaseline: true,
+    approvedAt: "2026-11-20",
+  });
+  assertEquals(missingResult.changeCount, 0);
+  const missingMain = missingResult.html.split("<main>")[1]?.split("</main>")[0] ?? "";
+  assertStringIncludes(missingMain, 'id="rev-missing-baseline-banner"');
+  assertStringIncludes(
+    missingMain,
+    "No approved baseline copy was found for the 2026-11-20 approval — yellow revision highlights are unavailable for this presentation; approving Gate 1 will save a fresh baseline.",
+  );
+  assertFalse(missingMain.includes('id="rev-banner"'));
+  assertFalse(missingMain.includes("data-rev-change"));
+
+  const comparedResult = renderDesignDocWithMeta(md, "Sample Design", {
+    approvedMarkdown: "# Sample Design\n\n## Section\n\nOriginal content.\n",
+    approvedAt: "2026-11-20",
+    missingApprovedBaseline: true,
+  });
+  assertEquals(comparedResult.changeCount, 1);
+  assertStringIncludes(comparedResult.html, 'id="rev-banner"');
+  assertFalse(comparedResult.html.includes('id="rev-missing-baseline-banner"'));
 });
 
 Deno.test("Revision highlights: computeNextChangeIndex advances and wraps cleanly in exported and embedded script", () => {

@@ -33,7 +33,9 @@ import {
   getGate1Status,
   recordSweepNote,
   syncApprovedCopyOnMatch,
+  type SyncApprovedCopyResult,
 } from "./gate1_record.ts";
+import { formatApprovalDateLabel } from "../../scripts/render_design_doc.ts";
 import { verifyReplyTypedByJosh } from "./gate1_reply.ts";
 import { runLintDocCli } from "./lint_doc.ts";
 import { runLintPlanCli } from "./lint_plan.ts";
@@ -53,10 +55,17 @@ export {
   runVerifyCitationsCli,
 };
 
+export type Gate1CliOptions = Partial<Gate1Options> & {
+  log?: (msg: string) => void;
+  errorLog?: (msg: string) => void;
+};
+
 export async function runGate1Cli(
   args: string[],
-  options?: Partial<Gate1Options>,
+  options?: Gate1CliOptions,
 ): Promise<number> {
+  const log = options?.log ?? console.log;
+  const errorLog = options?.errorLog ?? console.error;
   const flags = parseArgs(args, {
     boolean: ["no-open", "help"],
     string: ["doc", "screenshot-path", "state-dir", "changed", "dropbox-dir"],
@@ -71,7 +80,7 @@ export async function runGate1Cli(
   });
 
   if (flags.help) {
-    console.log(`Usage: deno task design:gate1 <doc.md> [options]
+    log(`Usage: deno task design:gate1 <doc.md> [options]
 
 Renders a markdown design document to HTML, verifies layout via headless screenshot,
 and opens the rendered HTML in Google Chrome on the active display.
@@ -94,8 +103,8 @@ Options:
   const docPath = flags.doc || (flags._.length > 0 ? String(flags._[0]) : "") ||
     options?.docPath || "";
   if (!docPath) {
-    console.error("Error: Missing required design document path.");
-    console.error("Usage: deno task design:gate1 <doc.md>");
+    errorLog("Error: Missing required design document path.");
+    errorLog("Usage: deno task design:gate1 <doc.md>");
     return 1;
   }
 
@@ -118,18 +127,18 @@ Options:
       verifyCitationsImpl: options?.verifyCitationsImpl,
     });
 
-    console.log(`[design:gate1] Rendered HTML: ${result.htmlPath}`);
-    console.log(
+    log(`[design:gate1] Rendered HTML: ${result.htmlPath}`);
+    log(
       `[design:gate1] Headless screenshot verified: ${result.screenshotPath} (${result.screenshotSizeBytes} bytes)`,
     );
     if (result.opened) {
-      console.log(`[design:gate1] Opened ${result.htmlPath} in Google Chrome`);
+      log(`[design:gate1] Opened ${result.htmlPath} in Google Chrome`);
     }
     if (result.recordPath) {
-      console.log(`[design:gate1] Gate 1 record opened: ${result.recordPath}`);
+      log(`[design:gate1] Gate 1 record opened: ${result.recordPath}`);
     }
     if (result.otherDesignSweep) {
-      console.log(
+      log(
         `[design:gate1] Checked other designs for ${
           result.otherDesignSweep.terms.map((t) => `"${t}"`).join(", ")
         }: ${result.otherDesignSweep.entries.length} hit(s)/note(s) settled`,
@@ -139,12 +148,29 @@ Options:
     const source = rows.carried
       ? ` (from ${rows.source ?? "approval/adoption"} ${rows.sourceDate ?? "date unavailable"})`
       : "";
-    console.log(
+    log(
       `[design:gate1] Premise rows: ${rows.fresh} fresh, ${rows.carried} carried${source}`,
     );
+    if (result.revisionBaseline?.status === "compared") {
+      const count = result.revisionBaseline.changeCount ?? 0;
+      const changeWord = count === 1 ? "change" : "changes";
+      const dateSuffix = result.revisionBaseline.approvedDate
+        ? ` against ${result.revisionBaseline.approvedDate} baseline`
+        : "";
+      log(
+        `[design:gate1] Revision highlights: ${count} ${changeWord} highlighted in yellow${dateSuffix}`,
+      );
+    } else if (result.revisionBaseline?.status === "missing") {
+      const lastApprovedPart = result.revisionBaseline.approvedDate
+        ? ` (last approved ${result.revisionBaseline.approvedDate})`
+        : "";
+      log(
+        `[design:gate1] WARNING: no .approved.md baseline found for previously approved document${lastApprovedPart} — rendering without yellow highlights.`,
+      );
+    }
     return 0;
   } catch (err) {
-    console.error(`[design:gate1] Error: ${err instanceof Error ? err.message : String(err)}`);
+    errorLog(`[design:gate1] Error: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 }
@@ -451,6 +477,21 @@ export interface MatchDesignCliOptions extends ResolveCanonicalDesignDocOptions 
   errorLog?: (msg: string) => void;
 }
 
+function formatMatchDesignBaselineStatus(syncResult: SyncApprovedCopyResult): string {
+  if (syncResult.action === "copied" || syncResult.action === "replaced") {
+    return `[design:match-design] Approved baseline: synced ${syncResult.copyPath}`;
+  }
+  if (syncResult.skipReason === "kept-existing") {
+    return `[design:match-design] Approved baseline: kept existing ${syncResult.copyPath}`;
+  }
+  if (syncResult.skipReason === "missing") {
+    const dateLabel = formatApprovalDateLabel(syncResult.approvedAt);
+    const approvalPhrase = dateLabel ? `its ${dateLabel} approval` : "its prior approval";
+    return `[design:match-design] Approved baseline: MISSING — document already differs from ${approvalPhrase} and no .approved.md copy exists; yellow highlights will be unavailable at Gate 1 until re-approved.`;
+  }
+  return "[design:match-design] Approved baseline: none (no prior Gate 1 approval)";
+}
+
 export async function runMatchDesignCli(
   args: string[],
   options?: MatchDesignCliOptions,
@@ -478,7 +519,8 @@ Uncertain results list candidates for Josh to choose from.
 This is the canonical-document precondition of a design run: it runs before any decision is
 put to Josh, whether or not the run will ever create a document. When resolving an approved
 document whose content still matches its Gate 1 approval fingerprint, takes or refreshes the
-temporary approved copy beside the Gate 1 record.
+approved baseline copy beside the Gate 1 record. Prints a one-line approved-baseline status after
+resolving an existing document.
 
 Options:
   --topic <topic>       Look up a path, issue citation or whole topic
@@ -502,6 +544,7 @@ Exit codes:
   }
 
   let resolution;
+  let baselineSync: SyncApprovedCopyResult | undefined;
   try {
     resolution = await resolveCanonicalDesignDoc({
       title: query,
@@ -510,7 +553,7 @@ Exit codes:
       dropboxDir: flags["dropbox-dir"] || options?.dropboxDir,
     });
     if (resolution.outcome === "existing-document" && resolution.match) {
-      await syncApprovedCopyOnMatch(resolution.match.path, undefined, {
+      baselineSync = await syncApprovedCopyOnMatch(resolution.match.path, undefined, {
         stateDir: flags["state-dir"] || options?.stateDir,
       });
     }
@@ -527,6 +570,9 @@ Exit codes:
 
   for (const line of formatCanonicalDesignDocResolution(resolution, "[design:match-design]")) {
     log(line);
+  }
+  if (baselineSync) {
+    log(formatMatchDesignBaselineStatus(baselineSync));
   }
 
   if (resolution.outcome === "could-not-tell" || !resolution.match) {

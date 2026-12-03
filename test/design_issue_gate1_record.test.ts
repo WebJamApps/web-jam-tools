@@ -1983,7 +1983,7 @@ Deno.test("loadGate1Record refuses malformed decisionRowCount", async () => {
   }
 });
 
-Deno.test("temporary approved copy lifecycle: taken/replaced at match-design, preserved across edits, deleted on gate1-approve", async () => {
+Deno.test("rolling approved baseline copy lifecycle: written/replaced on gate1-approve, synced/reported at match-design, preserved across edits", async () => {
   const tempDir = await Deno.makeTempDir({ prefix: "gate1-approved-copy-" });
   const stateDir = path.join(tempDir, "state");
   const docPath = path.join(tempDir, "topic-design.md");
@@ -1993,17 +1993,19 @@ Deno.test("temporary approved copy lifecycle: taken/replaced at match-design, pr
     const copyPath = getGate1ApprovedCopyPath(docPath, stateDir);
     assertEquals(copyPath.endsWith(".approved.md"), true);
 
-    // Unpresented/unapproved doc skips copy creation
+    // Unpresented/unapproved doc skips copy creation with no-prior-approval reason
     const skippedUnpresented = await syncApprovedCopyOnMatch(docPath, v1, { stateDir });
     assertEquals(skippedUnpresented.action, "skipped");
+    assertEquals(skippedUnpresented.skipReason, "no-prior-approval");
     await assertRejects(() => Deno.stat(copyPath), Deno.errors.NotFound);
 
-    // Present & approve v1 -> no copy left on disk after approval
+    // Present & approve v1 -> rolling approved baseline copy written atomically beside Gate 1 record
     await openGate1Record(docPath, v1, { stateDir });
     await approveGate1Record(docPath, "i approve v1", { stateDir });
-    await assertRejects(() => Deno.stat(copyPath), Deno.errors.NotFound);
+    assertEquals(await Deno.readTextFile(copyPath), v1);
 
-    // Match when document still matches approvedFingerprint -> copy taken beside Gate 1 record
+    // If .approved.md is missing while doc still matches approvedFingerprint -> match-design backfills it
+    await Deno.remove(copyPath);
     const copied = await syncApprovedCopyOnMatch(docPath, undefined, { stateDir });
     assertEquals(copied.action, "copied");
     assertEquals(await Deno.readTextFile(copyPath), v1);
@@ -2014,25 +2016,38 @@ Deno.test("temporary approved copy lifecycle: taken/replaced at match-design, pr
     assertEquals(replaced.action, "replaced");
     assertEquals(await Deno.readTextFile(copyPath), v1);
 
-    // Edit document for v2 -> match preserves approved v1 copy instead of overwriting it
+    // Edit document for v2 -> match preserves approved v1 copy (kept-existing)
     const v2 = "# Topic\n\nRevised v2 content.\n";
     await Deno.writeTextFile(docPath, v2);
     const skippedEdited = await syncApprovedCopyOnMatch(docPath, undefined, { stateDir });
     assertEquals(skippedEdited.action, "skipped");
+    assertEquals(skippedEdited.skipReason, "kept-existing");
     assertEquals(await Deno.readTextFile(copyPath), v1);
 
-    // Present v2 (open Gate 1 clears approvedFingerprint) -> copy still preserved; failed approve keeps it
+    // Present v2 (open Gate 1 clears approvedFingerprint) -> kept-existing while copy present; failed approve keeps it
     await openGate1Record(docPath, v2, { stateDir });
     assertEquals(await Deno.readTextFile(copyPath), v1);
+    const skippedOpenWithCopy = await syncApprovedCopyOnMatch(docPath, undefined, { stateDir });
+    assertEquals(skippedOpenWithCopy.action, "skipped");
+    assertEquals(skippedOpenWithCopy.skipReason, "kept-existing");
     await assertRejects(
       () => approveGate1Record(docPath, "", { stateDir }),
       Gate1RecordError,
     );
     assertEquals(await Deno.readTextFile(copyPath), v1);
 
-    // Approve v2 -> temporary approved copy deleted
-    await approveGate1Record(docPath, "i approve v2", { stateDir });
+    // Previously approved doc missing .approved.md -> match reports missing without writing v2 as baseline
+    await Deno.remove(copyPath);
+    const skippedMissing = await syncApprovedCopyOnMatch(docPath, undefined, { stateDir });
+    assertEquals(skippedMissing.action, "skipped");
+    assertEquals(skippedMissing.skipReason, "missing");
+    assertEquals(typeof skippedMissing.approvedAt, "string");
     await assertRejects(() => Deno.stat(copyPath), Deno.errors.NotFound);
+
+    // Approve v2 -> rolling approved baseline copy replaced atomically with v2 (never deleted)
+    await Deno.writeTextFile(copyPath, v1);
+    await approveGate1Record(docPath, "i approve v2", { stateDir });
+    assertEquals(await Deno.readTextFile(copyPath), v2);
 
     // Corrupt Gate 1 record fails closed on syncApprovedCopyOnMatch
     await Deno.writeTextFile(getGate1RecordPath(docPath, stateDir), "{not valid json");
@@ -2045,7 +2060,7 @@ Deno.test("temporary approved copy lifecycle: taken/replaced at match-design, pr
   }
 });
 
-Deno.test("approveGate1Record saves the approval and warns when the approved copy cannot be deleted", async () => {
+Deno.test("approveGate1Record saves the approval and warns when the approved copy cannot be written", async () => {
   const tempDir = await Deno.makeTempDir({ prefix: "gate1-copy-warning-" });
   const stateDir = path.join(tempDir, "state");
   const docPath = path.join(tempDir, "topic-design.md");
@@ -2053,7 +2068,7 @@ Deno.test("approveGate1Record saves the approval and warns when the approved cop
     const content = "# Topic\n\nBody.\n";
     await Deno.writeTextFile(docPath, content);
     await openGate1Record(docPath, content, { stateDir });
-    // A non-empty directory at the copy path makes the delete fail.
+    // A non-empty directory at the copy path makes the atomic rename fail.
     const copyPath = getGate1ApprovedCopyPath(docPath, stateDir);
     await Deno.mkdir(path.join(copyPath, "blocker"), { recursive: true });
 
