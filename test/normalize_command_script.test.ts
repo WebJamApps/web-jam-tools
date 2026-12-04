@@ -275,7 +275,8 @@ function printfThroughReader(command: string): string {
     const tokens = splitShellTokens(segment);
     if (tokens.length === 0) continue;
     assertEquals(tokens[0], "printf");
-    for (const argument of tokens.slice(2)) output += tokens[1].replace("%s", argument);
+    // A replacer function keeps `$'` and `$&` in an argument from acting as replacement patterns.
+    for (const argument of tokens.slice(2)) output += tokens[1].replace("%s", () => argument);
   }
   return output;
 }
@@ -300,4 +301,48 @@ Deno.test("a backslash between single quotes never hides the closing quote", () 
     "echo",
     "b",
   ]]);
+});
+
+// Bash ANSI-C quoting: in `$'...'` a backslash escapes the next character, an apostrophe included,
+// while an ordinary single-quoted backslash stays literal. Each case with the output Bash prints.
+const ansiCCases: Array<{ name: string; command: string; bash: string }> = [
+  {
+    name: "an ANSI-C escaped apostrophe before the next command",
+    command: "printf '<%s>' $'it\\'s'; printf '<%s>' k",
+    bash: "<it's><k>",
+  },
+  {
+    name: "ANSI-C escape sequences",
+    command: "printf '<%s>' $'a\\tb\\x41\\101\\u00e9\\q'",
+    bash: "<a\tbAAé\\q>",
+  },
+  {
+    name: "a dollar-apostrophe inside double quotes",
+    command: "printf '<%s>' \"$'x\" k",
+    bash: "<$'x><k>",
+  },
+  {
+    name: "an ordinary single-quoted backslash beside an ANSI-C string",
+    command: "printf '<%s>' 'a\\' $'b\\''; printf '<%s>' k",
+    bash: "<a\\><b'><k>",
+  },
+];
+
+for (const { name, command, bash } of ansiCCases) {
+  Deno.test(`the shared reader matches Bash for ${name}`, async () => {
+    const run = await new Deno.Command("bash", {
+      args: ["-c", command],
+      stdout: "piped",
+      stderr: "piped",
+      env: { LC_ALL: "C.UTF-8" },
+    }).output();
+    assertEquals(run.code, 0, new TextDecoder().decode(run.stderr));
+    assertEquals(new TextDecoder().decode(run.stdout), bash);
+    assertEquals(printfThroughReader(command), bash);
+  });
+}
+
+Deno.test("an ANSI-C escaped apostrophe never hides a heredoc marker", () => {
+  assertEquals(findHeredocMarker("cat $'it\\'s' - <<EOF"), ["EOF", false]);
+  assertEquals(findHeredocMarker("cat $'it\\'s <<EOF'"), null);
 });

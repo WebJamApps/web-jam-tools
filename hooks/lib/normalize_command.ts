@@ -120,7 +120,8 @@ function startsShellComment(text: string, index: number): boolean {
   return previous < 0 || (/[\s;&|()<>]/.test(text[previous]) && !escapedAt(previous));
 }
 
-export type Quote = "'" | '"' | null;
+// `$'` marks Bash ANSI-C quoting, where a backslash escapes the next character, an apostrophe included.
+export type Quote = "'" | '"' | "$'" | null;
 type Marker = [string, boolean];
 
 export function scanHeredocLine(line: string, quote: Quote = null): {
@@ -141,6 +142,15 @@ export function scanHeredocLine(line: string, quote: Quote = null): {
       i++;
       continue;
     }
+    if (quote === "$'") {
+      if (ch === "\\" && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") quote = null;
+      i++;
+      continue;
+    }
     if (quote === '"') {
       if (ch === "\\" && i + 1 < n) {
         i += 2;
@@ -152,6 +162,11 @@ export function scanHeredocLine(line: string, quote: Quote = null): {
     }
     if (startsShellComment(line, i)) {
       return { marker, markerIndex, quote, executableLine: line.slice(0, i) };
+    }
+    if (ch === "$" && line[i + 1] === "'") {
+      quote = "$'";
+      i += 2;
+      continue;
     }
     if (ch === "'") {
       quote = "'";
@@ -346,10 +361,56 @@ const PROSE_FLAGS = new Set([
   "-t",
 ]);
 
+// The characters Bash's ANSI-C quoting gives each one-letter escape.
+const ANSI_C_ESCAPES: Record<string, string> = {
+  a: "\x07",
+  b: "\b",
+  e: "\x1b",
+  E: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "\\": "\\",
+  "'": "'",
+  '"': '"',
+  "?": "?",
+};
+
+/** Decode the escape after a backslash inside `$'...'`, as Bash does; `index` follows the backslash. */
+function readAnsiCEscape(text: string, index: number): { value: string; next: number } {
+  const ch = text[index];
+  if (ch === undefined) return { value: "\\", next: index };
+  if (Object.hasOwn(ANSI_C_ESCAPES, ch)) return { value: ANSI_C_ESCAPES[ch], next: index + 1 };
+  const digitsEnd = (pattern: RegExp, start: number, max: number) => {
+    let end = start;
+    while (end < text.length && end - start < max && pattern.test(text[end])) end++;
+    return end;
+  };
+  if (/[0-7]/.test(ch)) {
+    const end = digitsEnd(/[0-7]/, index, 3);
+    return { value: String.fromCharCode(parseInt(text.slice(index, end), 8) & 0xff), next: end };
+  }
+  if (ch === "x" || ch === "u" || ch === "U") {
+    const end = digitsEnd(/[0-9A-Fa-f]/, index + 1, ch === "x" ? 2 : ch === "u" ? 4 : 8);
+    const code = parseInt(text.slice(index + 1, end), 16);
+    if (end > index + 1 && code <= 0x10ffff) {
+      return { value: String.fromCodePoint(code), next: end };
+    }
+  }
+  if (ch === "c" && index + 1 < text.length) {
+    return { value: String.fromCharCode(text.charCodeAt(index + 1) & 0x1f), next: index + 2 };
+  }
+  // Bash keeps an unrecognised escape as written, backslash included.
+  return { value: "\\" + ch, next: index + 1 };
+}
+
 export function splitShellTokens(text: string): string[] {
   const tokens: string[] = [];
   let current = "";
   let inSquote = false;
+  let inAnsiC = false;
   let inDquote = false;
   let escaped = false;
   let inToken = false;
@@ -372,6 +433,19 @@ export function splitShellTokens(text: string): string[] {
       inToken = true;
       continue;
     }
+    // In `$'...'` a backslash starts an escape sequence, so an escaped apostrophe stays in the word.
+    if (inAnsiC) {
+      if (ch === "'") {
+        inAnsiC = false;
+      } else if (ch === "\\") {
+        const escape = readAnsiCEscape(text, i + 1);
+        current += escape.value;
+        i = escape.next - 1;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
     if (ch === "\\") {
       // Outside single quotes a backslash-newline continues the line: Bash drops both characters,
       // so neither ends the word nor starts a new argument.
@@ -390,6 +464,12 @@ export function splitShellTokens(text: string): string[] {
         current += ch;
       }
       inToken = true;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "'") {
+      inAnsiC = true;
+      inToken = true;
+      i++;
       continue;
     }
     if (ch === "'") {
@@ -496,6 +576,7 @@ function splitPlainOperators(
   const operators: string[] = [];
   let current = "";
   let inSquote = false;
+  let inAnsiC = false;
   let inDquote = false;
   let escaped = false;
   let substitutionDepth = 0;
@@ -525,6 +606,18 @@ function splitPlainOperators(
       i++;
       continue;
     }
+    // In `$'...'` a backslash escapes the next character, so `\'` never closes the string.
+    if (inAnsiC) {
+      current += ch;
+      if (ch === "\\" && i + 1 < n) {
+        current += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inAnsiC = false;
+      i++;
+      continue;
+    }
     if (ch === "\\") {
       current += ch;
       escaped = true;
@@ -545,6 +638,12 @@ function splitPlainOperators(
     }
     if (shellComments && startsShellComment(text, i)) {
       while (i < n && text[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "'") {
+      inAnsiC = true;
+      current += "$'";
+      i += 2;
       continue;
     }
     if (ch === "'") {
@@ -626,7 +725,7 @@ function splitPlainOperators(
   }
   flush();
 
-  return { segments, operators, unterminated: inSquote || inDquote };
+  return { segments, operators, unterminated: inSquote || inAnsiC || inDquote };
 }
 
 function splitOnOperatorsWithDelimiters(text: string): {
