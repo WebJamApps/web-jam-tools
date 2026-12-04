@@ -13,7 +13,7 @@
 //      proof the issue's acceptance criteria ask for: a hook that decides to
 //      block actually blocks on Antigravity.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   AGY_UNTRANSLATED,
   buildToolInput,
@@ -27,9 +27,11 @@ import {
   recoverPostToolOutput,
   redactSensitiveText,
   resolveCwd,
+  resolvePostToolStdout,
   RETAINED_RECORD_BYTES,
   runShim as runShimPure,
   selectToolName,
+  stepOutputPath,
   toAgyReply,
   translateVerdict,
 } from "../hooks/lib/agy_hook_shim.ts";
@@ -2078,4 +2080,205 @@ Deno.test("suite entry points set AGY_HOOK_RECORD_PATH=off and point both workfl
       assertEquals(exists, false, `${name} sets ${variable} to ${value}, which exists`);
     }
   }
+});
+
+// --- agy's PostToolUse output recovery (web-jam-tools#1790) ---
+// One test per row of the closed case list in the hooks design's section
+// "agy's PostToolUse output recovery".
+
+/** A temporary agy brain directory, with `output.txt` written for `stepIdx` when `text` is given. */
+async function withAgyBrain(
+  stepIdx: number,
+  text: string | undefined,
+  fn: (brain: string, root: string) => Promise<void>,
+): Promise<void> {
+  const root = await Deno.makeTempDir({ prefix: "agy-step-output-" });
+  const brain = `${root}/brain`;
+  try {
+    const stepDir = `${brain}/.system_generated/steps/${stepIdx}`;
+    await Deno.mkdir(stepDir, { recursive: true });
+    if (text !== undefined) await Deno.writeTextFile(`${stepDir}/output.txt`, text);
+    await fn(brain, root);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+/** Deno.readTextFile that records every path it is asked for. */
+function recordingReader(reads: string[]) {
+  return (path: string) => {
+    reads.push(path);
+    return Deno.readTextFile(path);
+  };
+}
+
+/** More than 200 KB of text with no credential shape in it. */
+function cleanBulk(): string {
+  const line = "compiled module without warnings and wrote the bundle to dist\n";
+  return line.repeat(Math.ceil((210 * 1024) / line.length));
+}
+
+/** A synthetic GitHub token assembled at run time, never at rest in this file. */
+function syntheticGitHubToken(): string {
+  return "gh" + "p_" + variedFakeBody(36, 7);
+}
+
+Deno.test("PostToolUse output case 1: a present step output.txt is used exactly and transcriptPath is not read", async () => {
+  const text =
+    "Command exited with code 0.\n\nCommand output:\nRUNTIME_OUT_42_OK\nRUNTIME_ERR_99_OK\n";
+  await withAgyBrain(2, text, async (brain, root) => {
+    const transcriptPath = `${root}/transcript_full.jsonl`;
+    await Deno.writeTextFile(
+      transcriptPath,
+      JSON.stringify({ step_index: 1, content: "unrelated older turn" }) + "\n",
+    );
+    const reads: string[] = [];
+    const stdout = await resolvePostToolStdout(
+      { artifactDirectoryPath: brain, stepIdx: 2, transcriptPath },
+      recordingReader(reads),
+    );
+    assertEquals(stdout, text);
+    assertEquals(reads, [`${brain}/.system_generated/steps/2/output.txt`]);
+  });
+});
+
+Deno.test("PostToolUse output case 2: an empty step output.txt yields empty stdout without reading transcriptPath", async () => {
+  await withAgyBrain(3, "", async (brain, root) => {
+    const transcriptPath = `${root}/transcript_full.jsonl`;
+    await Deno.writeTextFile(
+      transcriptPath,
+      [
+        JSON.stringify({ step_index: 1, content: "older turn one" }),
+        JSON.stringify({ step_index: 2, content: "older turn two" }),
+      ].join("\n") + "\n",
+    );
+    const reads: string[] = [];
+    const stdout = await resolvePostToolStdout(
+      { artifactDirectoryPath: brain, stepIdx: 3, transcriptPath },
+      recordingReader(reads),
+    );
+    assertEquals(stdout, "");
+    assertEquals(reads, [`${brain}/.system_generated/steps/3/output.txt`]);
+  });
+});
+
+Deno.test("PostToolUse output case 3: with output.txt absent, the transcript line matching step_index is used", async () => {
+  const transcript = [
+    JSON.stringify({ step_index: 1, content: "old" }),
+    JSON.stringify({ step_index: 2, content: "live step content" }),
+  ].join("\n");
+  assertEquals(recoverPostToolOutput(transcript, 2), "live step content");
+  await withAgyBrain(2, undefined, async (brain, root) => {
+    const transcriptPath = `${root}/transcript_full.jsonl`;
+    await Deno.writeTextFile(transcriptPath, transcript + "\n");
+    const stdout = await resolvePostToolStdout({
+      artifactDirectoryPath: brain,
+      stepIdx: 2,
+      transcriptPath,
+    });
+    assertEquals(stdout, "live step content");
+  });
+});
+
+Deno.test("PostToolUse output case 4: with output.txt absent, a legacy stepIdx transcript line is used", () => {
+  const transcript = JSON.stringify({ stepIdx: 2, output: "legacy output" });
+  assertEquals(recoverPostToolOutput(transcript, 2), "legacy output");
+});
+
+Deno.test("PostToolUse output case 5: with output.txt absent, multiple matching transcript lines are joined", () => {
+  const transcript = [
+    JSON.stringify({ step_index: 4, content: "part1" }),
+    JSON.stringify({ step_index: 4, stdout: "part2" }),
+  ].join("\n");
+  assertEquals(recoverPostToolOutput(transcript, 4), "part1\npart2");
+});
+
+Deno.test("PostToolUse output case 6: with output.txt absent and no matching line, the full transcript is used", () => {
+  const transcript = "plain text with no matching step";
+  assertEquals(recoverPostToolOutput(transcript, 9), transcript);
+});
+
+Deno.test("PostToolUse output case 7: an invalid artifactDirectoryPath or stepIdx skips the step file and falls back", async () => {
+  const transcriptPath = await Deno.makeTempFile({ suffix: ".jsonl" });
+  try {
+    await Deno.writeTextFile(
+      transcriptPath,
+      JSON.stringify({ step_index: 2, content: "from the transcript" }) + "\n",
+    );
+    const invalid: Array<{ artifactDirectoryPath?: string; stepIdx?: number }> = [
+      { artifactDirectoryPath: "relative/dir", stepIdx: 2 },
+      { artifactDirectoryPath: undefined, stepIdx: 2 },
+      { artifactDirectoryPath: "/tmp/brain", stepIdx: -1 },
+      { artifactDirectoryPath: "/tmp/brain", stepIdx: 1.5 },
+      { artifactDirectoryPath: "/tmp/brain", stepIdx: undefined },
+    ];
+    for (const row of invalid) {
+      const label = JSON.stringify(row);
+      assertEquals(stepOutputPath(row.artifactDirectoryPath, row.stepIdx), undefined, label);
+      const reads: string[] = [];
+      const transcript = await Deno.readTextFile(transcriptPath);
+      const stdout = await resolvePostToolStdout(
+        { ...row, transcriptPath },
+        recordingReader(reads),
+      );
+      assertEquals(reads, [transcriptPath], label);
+      assertEquals(stdout, recoverPostToolOutput(transcript, row.stepIdx), label);
+    }
+  } finally {
+    await Deno.remove(transcriptPath);
+  }
+});
+
+Deno.test("PostToolUse output case 8: shim allows clean step output despite an older token in the transcript", async () => {
+  await withAgyBrain(5, cleanBulk(), async (brain, root) => {
+    const transcriptPath = `${root}/transcript_full.jsonl`;
+    await Deno.writeTextFile(
+      transcriptPath,
+      JSON.stringify({ step_index: 4, content: `token ${syntheticGitHubToken()}` }) + "\n",
+    );
+    const res = await runShim("PostToolUse", "Bash", "scan-output-for-secrets.sh", {
+      ...agyRunCommand("npm run build"),
+      artifactDirectoryPath: brain,
+      stepIdx: 5,
+      transcriptPath,
+    });
+    assertEquals(res.stdout.trim(), "{}", `${res.stdout}\n${res.stderr}`);
+  });
+});
+
+Deno.test("PostToolUse output case 9: shim alarms on a token in the current step output without echoing it", async () => {
+  const token = syntheticGitHubToken();
+  await withAgyBrain(6, `Command output:\n${token}\n`, async (brain, root) => {
+    const transcriptPath = `${root}/transcript_full.jsonl`;
+    await Deno.writeTextFile(
+      transcriptPath,
+      JSON.stringify({ step_index: 5, content: "clean earlier step" }) + "\n",
+    );
+    const res = await runShim("PostToolUse", "Bash", "scan-output-for-secrets.sh", {
+      ...agyRunCommand("cat config"),
+      artifactDirectoryPath: brain,
+      stepIdx: 6,
+      transcriptPath,
+    });
+    assertEquals(res.parsedKeys, ["overwrite_result"], res.stdout);
+    assert(res.overwriteResult?.startsWith("[BLOCKED BY HOOK]"), res.stdout);
+    assertStringIncludes(res.overwriteResult ?? "", "GitHub token");
+    assert(!res.stdout.includes(token), "the reply echoed the token");
+    assert(!res.stderr.includes(token), "stderr echoed the token");
+  });
+});
+
+Deno.test("PostToolUse output case 10: shim falls back to a clean transcript over 200 KB and allows", async () => {
+  await withAgyBrain(7, undefined, async (brain, root) => {
+    const transcriptPath = `${root}/transcript_full.jsonl`;
+    await Deno.writeTextFile(transcriptPath, cleanBulk());
+    const res = await runShim("PostToolUse", "Bash", "scan-output-for-secrets.sh", {
+      ...agyRunCommand("npm run build"),
+      artifactDirectoryPath: brain,
+      stepIdx: 7,
+      transcriptPath,
+    });
+    assertEquals(res.stdout.trim(), "{}", `${res.stdout}\n${res.stderr}`);
+    assert(!res.stderr.includes("Argument list too long"), res.stderr);
+  });
 });

@@ -286,13 +286,13 @@ export function buildToolInput(args: Record<string, unknown>): Record<string, un
 }
 
 /**
- * Best-effort recovery of a PostToolUse step's tool OUTPUT from agy's
- * transcript file (agy's own PostToolUse payload carries no output field at
- * all — finding 8). The transcript's exact schema is UNVERIFIED (agy is
- * closed-source); this tries a line-delimited-JSON scan for an entry
- * correlated by `stepIdx` first, and falls back to the whole file's text so
- * a detector never goes blind just because the structured guess was wrong
- * — over-inclusion only risks an extra false positive on unrelated older
+ * Fallback recovery of a PostToolUse step's tool OUTPUT from agy's transcript
+ * file, used only when the step's live `output.txt` cannot be read (see
+ * `resolvePostToolStdout`). agy writes the current step to the transcript only
+ * after PostToolUse completes, so this scans the line-delimited JSON for
+ * entries whose `step_index` (agy's live key) or `stepIdx` (legacy key) equals
+ * the step, and falls back to the whole file's text so a detector never goes
+ * blind — over-inclusion only risks an extra false positive on unrelated older
  * transcript content, never a missed real leak.
  */
 export function recoverPostToolOutput(
@@ -308,11 +308,9 @@ export function recoverPostToolOutput(
     } catch {
       continue;
     }
-    if (
-      stepIdx !== undefined && obj && typeof obj === "object" &&
-      (obj as Record<string, unknown>).stepIdx === stepIdx
-    ) {
-      const rec = obj as Record<string, unknown>;
+    if (stepIdx === undefined || !obj || typeof obj !== "object") continue;
+    const rec = obj as Record<string, unknown>;
+    if (rec.step_index === stepIdx || rec.stepIdx === stepIdx) {
       const out = rec.output ?? rec.result ?? rec.toolResult ?? rec.stdout ?? rec.content;
       if (typeof out === "string") {
         candidates.push(out);
@@ -323,6 +321,58 @@ export function recoverPostToolOutput(
   }
   if (candidates.length > 0) return candidates.join("\n");
   return transcriptText;
+}
+
+/**
+ * The path of agy's live, untruncated stdout+stderr for one step,
+ * `<artifactDirectoryPath>/.system_generated/steps/<stepIdx>/output.txt`, or
+ * undefined when `artifactDirectoryPath` is not a non-empty absolute path or
+ * `stepIdx` is not a non-negative integer.
+ */
+export function stepOutputPath(
+  artifactDirectoryPath: unknown,
+  stepIdx: unknown,
+): string | undefined {
+  if (typeof artifactDirectoryPath !== "string" || !isAbsolutePath(artifactDirectoryPath)) {
+    return undefined;
+  }
+  if (typeof stepIdx !== "number" || !Number.isInteger(stepIdx) || stepIdx < 0) {
+    return undefined;
+  }
+  const dir = artifactDirectoryPath.replace(/[\\/]+$/, "");
+  return `${dir}/.system_generated/steps/${stepIdx}/output.txt`;
+}
+
+export type ReadTextFile = (path: string) => Promise<string>;
+
+/**
+ * Resolves `tool_response.stdout` for an agy PostToolUse call, in the order
+ * the hooks design's "agy's PostToolUse output recovery" sets: the step's
+ * live `output.txt` first (used exactly, even when empty, without reading
+ * `transcriptPath`); otherwise the `transcriptPath` entries for the step; and
+ * otherwise the whole transcript.
+ */
+export async function resolvePostToolStdout(
+  payload: AgyPayload,
+  readTextFile: ReadTextFile = Deno.readTextFile,
+): Promise<string> {
+  const stepPath = stepOutputPath(payload.artifactDirectoryPath, payload.stepIdx);
+  if (stepPath !== undefined) {
+    try {
+      return await readTextFile(stepPath);
+    } catch {
+      // Unreadable or absent: fall back to the transcript below.
+    }
+  }
+  let transcriptText = "";
+  if (payload.transcriptPath) {
+    try {
+      transcriptText = await readTextFile(payload.transcriptPath);
+    } catch {
+      transcriptText = "";
+    }
+  }
+  return recoverPostToolOutput(transcriptText, payload.stepIdx);
 }
 
 export interface NormalizedPayload {
@@ -401,6 +451,7 @@ export function normalize(
   event: "PreToolUse" | "PostToolUse",
   transcriptText?: string,
   selectedName?: string,
+  postToolStdout?: string,
 ): { toolName: string; normalized: NormalizedPayload } {
   const rawName = payload.toolCall?.name ?? "";
   const args = payload.toolCall?.args ?? {};
@@ -429,7 +480,7 @@ export function normalize(
   if (untranslated) normalized.agy_tool_name = rawName;
   if (event === "PostToolUse") {
     normalized.tool_response = {
-      stdout: recoverPostToolOutput(transcriptText ?? "", payload.stepIdx),
+      stdout: postToolStdout ?? recoverPostToolOutput(transcriptText ?? "", payload.stepIdx),
     };
   }
   return { toolName, normalized };
@@ -633,16 +684,9 @@ export async function runShim(
     }
   }
 
-  let transcriptText = "";
-  if (event === "PostToolUse" && payload.transcriptPath) {
-    try {
-      transcriptText = await Deno.readTextFile(payload.transcriptPath);
-    } catch {
-      transcriptText = "";
-    }
-  }
+  const postToolStdout = event === "PostToolUse" ? await resolvePostToolStdout(payload) : undefined;
 
-  const { normalized } = normalize(payload, event, transcriptText, toolName);
+  const { normalized } = normalize(payload, event, undefined, toolName, postToolStdout);
 
   return await invokeTargetHook(targetHookPath, normalized);
 }
