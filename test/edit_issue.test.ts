@@ -1,6 +1,7 @@
 // edit_issue.test.ts — web-jam-tools#685
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { appendixFiles, stubGh } from "./support/test_commands_fixture.ts";
 import {
   addSubIssueMutation,
   PRIORITY_FIELD_ID,
@@ -39,7 +40,7 @@ Deno.test("agy body replacement missing record refuses before any subprocess cal
     );
     assertEquals(calls, []);
   }));
-import { type Deps, findBodyFlags, run } from "../scripts/edit-issue.ts";
+import { csvLabelNames, type Deps, findBodyFlags, run } from "../scripts/edit-issue.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { DESIGN_EDIT_CASES } from "./support/design_body_cases.ts";
 
@@ -1913,4 +1914,279 @@ Deno.test("edit-issue bounded read-back Case 7: unreadable or malformed read fai
     assertEquals(result.logs, [], s.name);
     assertStringIncludes(result.errors.join("\n"), s.expectStderr, s.name);
   }
+});
+
+// --- "Test commands an issue names" (web-jam-tools#2001), on a web-jam-back issue ---
+
+function testCommandDeps(
+  currentTesting: string,
+  newTesting: string,
+  labels = ["Sol"],
+  nativeType = "Task",
+  title = "lib/x: a change",
+) {
+  const body = (testing: string) =>
+    `## What this builds\n\nChanges lib/x.\n\n## How to test locally\n\n${testing}\n\n## Acceptance criteria\n\n- [ ] lib/x changes\n`;
+  const calls: string[][] = [];
+  const files = stubGh(appendixFiles());
+  const deps: Deps = {
+    signing: { env: () => undefined },
+    probeScriptPath: PROBE,
+    sleep: () => Promise.resolve(),
+    readFileText: () => Promise.resolve(body(newTesting)),
+    runCmd: (cmd) => {
+      calls.push(cmd);
+      if (cmd[0] === PROBE) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      if (cmd[0] === "gh" && cmd[2] === "view") {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            body: body(currentTesting),
+            title,
+            labels: labels.map((name) => ({ name })),
+          }),
+          stderr: "",
+        });
+      }
+      if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2].includes("/contents/")) {
+        return files(cmd.slice(1));
+      }
+      if (cmd[0] === "gh" && cmd[1] === "api") {
+        return Promise.resolve({ code: 0, stdout: `${nativeType}\n`, stderr: "" });
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  };
+  return { deps, calls };
+}
+
+const BACK = [
+  "--repo",
+  "WebJamApps/web-jam-back",
+  "--issue",
+  "7",
+  "--author",
+  "Claude Code — Opus",
+];
+
+Deno.test("edit-issue refuses a replacement body that adds npx mocha, before the body is replaced (web-jam-tools#2001)", async () => {
+  const { deps, calls } = testCommandDeps(
+    "1. `npm test` passes.",
+    "1. `npm test` passes.\n2. `npx mocha test/a.spec.ts` passes.",
+  );
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
+  assertEquals(result.code, 1);
+  for (const name of ['"lib/x: a change"', "`npx mocha`", "web-jam-back", "`package-lock.json`"]) {
+    assertStringIncludes(result.errors.join("\n"), name);
+  }
+  assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), false);
+});
+
+Deno.test("edit-issue keeps a command the current body already held (web-jam-tools#2001)", async () => {
+  const { deps, calls } = testCommandDeps(
+    "1. `npm run lint` passes.",
+    "1. `npm run lint` passes.\n2. `npm run test:lint` passes.",
+  );
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), true);
+});
+
+Deno.test("edit-issue does not check an issue labeled only Josh (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps("Run it.", "1. `npx mocha test/a.spec.ts` passes.", ["Josh"]);
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+});
+
+Deno.test("edit-issue does not check an Epic, read from its native type (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps(
+    "Run it.",
+    "1. `npx mocha test/a.spec.ts` passes.",
+    ["Opus"],
+    "Epic",
+  );
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+});
+
+// The title, type and labels checked are the ones this edit leaves the issue with.
+
+const ADDS_MISSING = "1. `npm run missing-script` passes.";
+const DECLARING_TITLE = "package.json: add missing-script";
+
+Deno.test("edit-issue passes a command the current title declares when the title stays (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"], "Task", DECLARING_TITLE);
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md", "--dry-run"], deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+});
+
+Deno.test("edit-issue checks the body against a --title given in the same call (web-jam-tools#2001)", async () => {
+  for (
+    const title of [
+      ["--title", "lib/x: a change"],
+      ["--title=lib/x: a change"],
+      ["-t", "lib/x"],
+      ["-t=lib/x"],
+      ["-tlib/x"],
+    ]
+  ) {
+    const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"], "Task", DECLARING_TITLE);
+    const args = [...BACK, "--body-file", "/tmp/b.md", ...title, "--dry-run"];
+    const result = await capturedRun(args, deps);
+    assertEquals(result.code, 1, title.join(" "));
+    assertStringIncludes(result.errors.join("\n"), "`npm run missing-script`");
+  }
+});
+
+Deno.test("edit-issue checks the body when --type changes an Epic to a Task (web-jam-tools#2001)", async () => {
+  for (const type of [["--type", "Task"], ["--type=Task"]]) {
+    const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Opus"], "Epic");
+    const result = await capturedRun(
+      [...BACK, "--body-file", "/tmp/b.md", ...type, "--dry-run"],
+      deps,
+    );
+    assertEquals(result.code, 1, type.join(" "));
+    assertStringIncludes(result.errors.join("\n"), "`npm run missing-script`");
+  }
+});
+
+Deno.test("edit-issue does not check an issue --type makes an Epic (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Opus"], "Task");
+  const args = [...BACK, "--body-file", "/tmp/b.md", "--type", "Epic", "--dry-run"];
+  const result = await capturedRun(args, deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+});
+
+Deno.test("edit-issue checks the body against labels the same call adds and removes (web-jam-tools#2001)", async () => {
+  const toJoshOnly = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"]);
+  const dropped = await capturedRun(
+    [...BACK, "--body-file", "/tmp/b.md", "--remove-label", "Sol", "--add-label=Josh", "--dry-run"],
+    toJoshOnly.deps,
+  );
+  assertEquals(dropped.code, 0, dropped.errors.join("\n"));
+
+  const toModel = testCommandDeps("Run it.", ADDS_MISSING, ["Josh"]);
+  const added = await capturedRun(
+    [...BACK, "--body-file", "/tmp/b.md", "--add-label", "Sol,Josh", "--dry-run"],
+    toModel.deps,
+  );
+  assertEquals(added.code, 1);
+  assertStringIncludes(added.errors.join("\n"), "`npm run missing-script`");
+});
+
+Deno.test("edit-issue refuses a replacement body when the same call adds and removes one label (web-jam-tools#2001)", async () => {
+  for (
+    const flags of [
+      ["--add-label", "Sol", "--remove-label", "Sol"],
+      ["--remove-label=Josh,sol", "--add-label=Sol"],
+    ]
+  ) {
+    const { deps, calls } = testCommandDeps("Run it.", ADDS_MISSING, ["Josh", "Sol"]);
+    const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md", ...flags], deps);
+    assertEquals(result.code, 1, flags.join(" "));
+    assertStringIncludes(result.errors.join("\n"), "both adds and removes the label Sol");
+    assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), false);
+  }
+});
+
+/** A gh stub over testCommandDeps whose label-only `gh issue edit` or type lookup fails. */
+function failingExemptionDeps(labels: string[], fail: "labels" | "type") {
+  const { deps, calls } = testCommandDeps("Run it.", ADDS_MISSING, labels);
+  const inner = deps.runCmd;
+  deps.runCmd = (cmd) => {
+    const labelOnlyEdit = cmd[2] === "edit" && !cmd.includes("--body");
+    const typeStep = cmd[1] === "api" && cmd.includes(".node_id");
+    if ((fail === "labels" && labelOnlyEdit) || (fail === "type" && typeStep)) {
+      calls.push(cmd);
+      return Promise.resolve({ code: 1, stdout: "", stderr: "boom" });
+    }
+    return inner(cmd);
+  };
+  return { deps, calls };
+}
+
+const bodyWritten = (calls: string[][]) =>
+  calls.some((c) => c[0] === "gh" && c[2] === "edit" && c.includes("--body"));
+
+Deno.test("edit-issue sets a --type Epic before a body it leaves unchecked, and writes no body when that fails (web-jam-tools#2001)", async () => {
+  const { deps, calls } = failingExemptionDeps(["Opus"], "type");
+  const result = await capturedRun([...BACK, "--body-file", "/tmp/b.md", "--type", "Epic"], deps);
+  assertEquals(result.code, 1);
+  assertEquals(bodyWritten(calls), false);
+});
+
+Deno.test("edit-issue applies the labels that leave a body unchecked before the body, and writes no body when they fail (web-jam-tools#2001)", async () => {
+  const { deps, calls } = failingExemptionDeps(["Sol"], "labels");
+  const args = [...BACK, "--body-file", "/tmp/b.md", "--remove-label", "Sol", "--add-label=Josh"];
+  const result = await capturedRun(args, deps);
+  assertEquals(result.code, 1);
+  const labelEdit = calls.find((c) => c[2] === "edit");
+  assertEquals(labelEdit?.slice(6), ["--remove-label", "Sol", "--add-label=Josh"]);
+  assertEquals(bodyWritten(calls), false);
+});
+
+Deno.test("edit-issue --dry-run lists call-set labels and type before the body they leave unchecked (web-jam-tools#2001)", async () => {
+  const { deps } = testCommandDeps("Run it.", ADDS_MISSING, ["Sol"]);
+  const args = [
+    ...BACK,
+    "--body-file",
+    "/tmp/b.md",
+    "--remove-label",
+    "Sol",
+    "--add-label",
+    "Josh",
+    "--type",
+    "Epic",
+    "--dry-run",
+  ];
+  const result = await capturedRun(args, deps);
+  assertEquals(result.code, 0, result.errors.join("\n"));
+  const out = result.logs.join("\n");
+  const labels = out.indexOf("--remove-label Sol --add-label Josh");
+  const type = out.indexOf("Type to Epic");
+  const body = out.indexOf("--body ");
+  assertEquals(labels !== -1 && labels < type && type < body, true, out);
+});
+
+Deno.test("csvLabelNames reads a label value as one CSV record, as GitHub CLI does (web-jam-tools#2001)", () => {
+  assertEquals(csvLabelNames("sol"), ["sol"]);
+  assertEquals(csvLabelNames('"Sol"'), ["Sol"]);
+  assertEquals(csvLabelNames("Sol, Josh"), ["Sol", "Josh"]);
+  assertEquals(csvLabelNames('"Sol,Josh",x'), ["Sol,Josh", "x"]);
+  assertEquals(csvLabelNames('"a""b"'), ['a"b']);
+  assertEquals(csvLabelNames("Sol\nJosh"), ["Sol"]);
+  assertEquals(csvLabelNames(""), []);
+  for (const bad of ['"Sol', 'So"l', '"Sol"x']) {
+    let threw = false;
+    try {
+      csvLabelNames(bad);
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true, bad);
+  }
+});
+
+Deno.test("edit-issue checks the body when --add-label names a model label in another case or quoted (web-jam-tools#2001)", async () => {
+  for (const value of ["Sol", "sol", '"Sol"', "SOL,josh"]) {
+    const { deps, calls } = testCommandDeps("Run it.", ADDS_MISSING, ["Josh"]);
+    const result = await capturedRun(
+      [...BACK, "--body-file", "/tmp/b.md", "--add-label", value],
+      deps,
+    );
+    assertEquals(result.code, 1, value);
+    assertStringIncludes(result.errors.join("\n"), "`npm run missing-script`");
+    assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), false, value);
+  }
+});
+
+Deno.test("edit-issue refuses a label value GitHub CLI cannot parse, before any write (web-jam-tools#2001)", async () => {
+  const { deps, calls } = testCommandDeps("Run it.", ADDS_MISSING, ["Josh"]);
+  const result = await capturedRun(
+    [...BACK, "--body-file", "/tmp/b.md", "--add-label", '"Sol'],
+    deps,
+  );
+  assertEquals(result.code, 1);
+  assertStringIncludes(result.errors.join("\n"), "unterminated quote");
+  assertEquals(calls.some((c) => c[0] === "gh" && c[2] === "edit"), false);
 });

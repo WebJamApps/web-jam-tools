@@ -1,3 +1,4 @@
+import { repoFileAnswer } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import * as path from "@std/path";
 import { TEST_AUTHOR, withPassingProbe } from "./authored_by_test_helpers.ts";
@@ -181,6 +182,9 @@ function makeFakeIssueAndPlanDeps(
     approvalEnv: envLookup(envVars),
     readFileText: (p) => Deno.readTextFile(p),
     runCmd(cmd: string[]) {
+      // The test-command check's file reads (web-jam-tools#2001) are answered, not recorded.
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       ghCalls.push(cmd);
       if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") {
         const title = cmd[cmd.indexOf("--title") + 1] ?? APPROVED_TITLE;
@@ -1168,6 +1172,9 @@ Deno.test("Installed Sol-to-Terra probe exercises registered Codex hook, createI
             withPassingProbe({
               readFileText: (p: string) => Deno.readTextFile(p),
               runCmd: (cmd: string[]) => {
+                // The test-command check's file reads (web-jam-tools#2001) are answered, not recorded.
+                const fileAnswer = repoFileAnswer(cmd);
+                if (fileAnswer) return Promise.resolve(fileAnswer);
                 grandchildCalls.push(cmd);
                 return Promise.resolve({ code: 0, stdout: "", stderr: "" });
               },

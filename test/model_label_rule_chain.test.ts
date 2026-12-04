@@ -1,3 +1,4 @@
+import { repoFileAnswer } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { type ExecDeps, type IssueData } from "../src/create-issue/lib.ts";
 import { filePlan, type PlanIssueItem } from "../src/design-issue/file_plan.ts";
@@ -14,6 +15,9 @@ function githubFixture() {
   const deps: ExecDeps = withPassingProbe({
     readFileText: (file: string) => Deno.readTextFile(file),
     runCmd(cmd: string[]) {
+      // The test-command check's file reads (web-jam-tools#2001) are answered, not recorded.
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       calls.push(cmd);
       const reply = (data: unknown) =>
         Promise.resolve({ code: 0, stdout: JSON.stringify(data), stderr: "" });

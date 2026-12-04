@@ -59,6 +59,7 @@ import {
   PLAN_TABLE_HEADER,
   type PlanTableRow,
 } from "./plan_table.ts";
+import { checkPlanRowTestCommands, RepoFileReader } from "../shared/test_commands.ts";
 
 /** A single cell-validation finding against the Gate 2 plan table. Report-only. */
 export interface PlanTableViolation {
@@ -1452,6 +1453,7 @@ export async function lintPlanTableFile(
       options?.runGh ?? runGhCommand,
       options?.activeRepos ?? ACTIVE_REPOS,
     ),
+    ...await checkPlanTestCommands(parsed.rows, options?.runGh ?? runGhCommand),
   );
 
   const gate1Approvals: NonNullable<LintPlanResult["gate1Approvals"]> = [];
@@ -1492,6 +1494,45 @@ export async function lintPlanTableFile(
     gate1Approval,
     gate1Approvals: gate1Approvals.length > 0 ? gate1Approvals : undefined,
   };
+}
+
+/** "Test commands an issue names": each command in a row's `Closes when` and `Tests` cells is
+ * one the row's repository provides on dev, or one the row's title names. An Epic row and a row
+ * for Josh alone are not checked. */
+async function checkPlanTestCommands(
+  rows: PlanTableRow[],
+  runner: CommandRunner,
+): Promise<PlanTableViolation[]> {
+  const reader = new RepoFileReader(runner);
+  const violations: PlanTableViolation[] = [];
+  for (const row of rows) {
+    if (isEpicRow(row, rows)) continue;
+    const tierParts = stripMdMarkers(row.cells[COL_TIER]).split("/").map((p) => p.trim())
+      .filter(Boolean);
+    if (tierParts.length > 0 && tierParts.every((p) => p.toLowerCase() === "josh")) continue;
+    const repo = normalizeRepoCell(row.cells[COL_REPO]);
+    if (isMissingValue(repo)) continue;
+    const rowNumber = stripMdMarkers(row.cells[COL_NUM]).trim() || String(rows.indexOf(row) + 1);
+    for (const [column, index] of [["Closes when", COL_CLOSES], ["Tests", COL_TESTS]] as const) {
+      const refusal = await checkPlanRowTestCommands({
+        repo,
+        rowTitle: row.cells[COL_TITLE].trim(),
+        rowNumber: Number(rowNumber) || rows.indexOf(row) + 1,
+        cells: [row.cells[index]],
+        runGh: runner,
+        reader,
+      });
+      if (refusal) {
+        violations.push({
+          rule: "test-command-not-provided",
+          line: row.line,
+          column,
+          message: refusal,
+        });
+      }
+    }
+  }
+  return violations;
 }
 
 /** Reuse the issue-creation search before Gate 2, including comparisons within the plan. */

@@ -45,6 +45,9 @@ import {
 import { verifyReadBack } from "../src/shared/github_readback.ts";
 import { checkIssueCitations, checkNoCredentialLiteral, checkNotEmpty } from "./gh-write/guard.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
+import { resolveStepAfterMergeLabelFlags } from "../hooks/lib/check_model_label_on_issue_create.ts";
+import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { checkIssueTestCommands, testCommandsChecked } from "../src/shared/test_commands.ts";
 
 export interface Options {
   repo?: string;
@@ -577,6 +580,184 @@ function validateAndParseParent(parent: string, targetRepoFull?: string, targetI
   return { ok: true, ref };
 }
 
+/** Edit flags that take a value, so the value is never read as a flag. */
+const EDIT_VALUE_FLAGS = new Set([
+  "--title",
+  "-t",
+  "--add-label",
+  "--remove-label",
+  "--body",
+  "-b",
+  "--body-file",
+  "-F",
+  "--milestone",
+  "-m",
+  "--add-assignee",
+  "--remove-assignee",
+  "--add-project",
+  "--remove-project",
+]);
+
+/** Each edit flag in `rest` with its value, in order. A flag in EDIT_VALUE_FLAGS consumes the next
+ * argument, so a value is never read as a flag. `-t` also takes its value attached, as `-tValue`
+ * or `-t=Value`, the way GitHub CLI's flag parser reads it. */
+function editFlags(rest: string[]): Array<{ flag: string; value: string; args: string[] }> {
+  const out: Array<{ flag: string; value: string; args: string[] }> = [];
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg.startsWith("-t") && arg.length > 2) {
+      out.push({ flag: "-t", value: arg.slice(2).replace(/^=/, ""), args: [arg] });
+      continue;
+    }
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (!EDIT_VALUE_FLAGS.has(flag)) {
+      out.push({ flag: arg, value: "", args: [arg] });
+      continue;
+    }
+    if (eq !== -1) out.push({ flag, value: arg.slice(eq + 1), args: [arg] });
+    else {
+      const value = rest[i + 1];
+      out.push({ flag, value: value ?? "", args: value === undefined ? [arg] : [arg, value] });
+      i++;
+    }
+  }
+  return out;
+}
+
+const isLabelFlag = (flag: string) => flag === "--add-label" || flag === "--remove-label";
+
+/** The label flags in `rest`, apart from every other argument, each keeping its order. */
+export function splitLabelArgs(rest: string[]): { labelArgs: string[]; otherArgs: string[] } {
+  const labelArgs: string[] = [];
+  const otherArgs: string[] = [];
+  for (const { flag, args } of editFlags(rest)) {
+    (isLabelFlag(flag) ? labelArgs : otherArgs).push(...args);
+  }
+  return { labelArgs, otherArgs };
+}
+
+/** The label names in one `--add-label` / `--remove-label` value, read the way GitHub CLI reads
+ * it: as a single CSV record (pflag's string slice, Go's encoding/csv). Commas separate names, a
+ * field wrapped in double quotes may hold commas, and `""` inside one is a literal quote. Throws
+ * on a value GitHub CLI refuses: an unterminated quote, a quote inside an unquoted field, or text
+ * after a closing quote. */
+export function csvLabelNames(value: string): string[] {
+  const bad = (why: string) => new Error(`label value ${JSON.stringify(value)} ${why}`);
+  const fields: string[] = [];
+  let i = 0;
+  while (true) {
+    let field = "";
+    if (value[i] === '"') {
+      for (i++;; i++) {
+        if (i >= value.length) throw bad("has an unterminated quote");
+        if (value[i] !== '"') field += value[i];
+        else if (value[i + 1] === '"') field += value[i++];
+        else break;
+      }
+      i++;
+      if (i < value.length && value[i] !== "," && value[i] !== "\n") {
+        throw bad("has text after a closing quote");
+      }
+    } else {
+      for (; i < value.length && value[i] !== "," && value[i] !== "\n"; i++) {
+        if (value[i] === '"') throw bad("has a quote inside an unquoted name");
+        field += value[i];
+      }
+    }
+    fields.push(field.trim());
+    // GitHub CLI reads only the first CSV record, so a line break ends the value.
+    if (i >= value.length || value[i] === "\n") break;
+    i++;
+  }
+  return fields.filter(Boolean);
+}
+
+/** The title and labels the issue has once the edit flags in `rest` apply to `current`, and each
+ * label the same call both adds and removes. GitHub CLI sends label additions and removals at the
+ * same time, so the labels are the current ones plus every addition, less every removal, whatever
+ * the flag order; a label both added and removed has no known end state. */
+export function editedTitleAndLabels(
+  rest: string[],
+  current: { title: string; labels: string[] },
+): { title: string; labels: string[]; addedAndRemoved: string[] } {
+  let title = current.title;
+  const added: string[] = [];
+  const removed = new Set<string>();
+  for (const { flag, value } of editFlags(rest)) {
+    if (flag === "--title" || flag === "-t") title = value;
+    else if (flag === "--add-label") added.push(...csvLabelNames(value));
+    else if (flag === "--remove-label") {
+      for (const n of csvLabelNames(value)) removed.add(n.toLowerCase());
+    }
+  }
+  const labels: string[] = [];
+  for (const name of [...current.labels, ...added]) {
+    const key = name.toLowerCase();
+    if (!removed.has(key) && !labels.some((l) => l.toLowerCase() === key)) labels.push(name);
+  }
+  const addedAndRemoved = [...new Set(added.filter((n) => removed.has(n.toLowerCase())))];
+  return { title, labels, addedAndRemoved };
+}
+
+/** "Test commands an issue names" (web-jam-tools#2001): a replacement body may add only test
+ * commands the issue's repository provides on dev. Commands the current body already holds pass,
+ * and an Epic or an issue labeled only `Josh` is not checked. The title, type and labels it
+ * checks against are the ones the issue has after this edit. Throws the refusal. Resolves true
+ * when the body goes unchecked under labels or a type this same call sets: those must then be in
+ * place before the body is written. */
+async function checkEditedTestCommands(
+  opts: Options,
+  bodyText: string,
+  current: { body: string; title?: unknown; labels?: unknown },
+  deps: Deps,
+): Promise<boolean> {
+  const currentLabels = Array.isArray(current.labels)
+    ? current.labels.map((l) => typeof l?.name === "string" ? l.name : "").filter(Boolean)
+    : [];
+  const currentTitle = typeof current.title === "string" ? current.title : "";
+  const edited = editedTitleAndLabels(opts.rest, { title: currentTitle, labels: currentLabels });
+  if (edited.addedAndRemoved.length) {
+    throw new Error(
+      `this call both adds and removes the label ${
+        edited.addedAndRemoved.join(", ")
+      }. GitHub CLI applies label additions and removals at the same time, so the labels the issue ends with cannot be known when the body is checked. Change that label in a separate call.`,
+    );
+  }
+  // GitHub CLI matches label names case-insensitively, so `sol` adds the `Sol` label.
+  const modelLabels = loadModelLabels();
+  const canonical = (name: string) =>
+    [...modelLabels].find((m) => m.toLowerCase() === name.toLowerCase()) ?? name;
+  const { hasModelLabel, hasJoshLabel } = resolveStepAfterMergeLabelFlags({
+    labels: edited.labels.map(canonical),
+    modelLabels,
+  });
+  if (!testCommandsChecked({ isEpic: opts.type === "Epic", hasModelLabel, hasJoshLabel })) {
+    return opts.type !== undefined || splitLabelArgs(opts.rest).labelArgs.length > 0;
+  }
+  const title = edited.title || `issue ${opts.issue} in ${opts.repo}`;
+  const refusal = await checkIssueTestCommands({
+    repo: opts.repo!,
+    title,
+    body: bodyText,
+    previousBody: current.body,
+    runGh: (args) => runWithRetry(deps.runCmd, ["gh", ...args], { sleep: deps.sleep }),
+  });
+  if (!refusal) return false;
+  // A --type in this call sets the type the issue ends with; without one, only a refusal needs
+  // the current native type, since an Epic is not checked.
+  if (opts.type !== undefined) throw new Error(refusal);
+  const type = await runWithRetry(deps.runCmd, [
+    "gh",
+    "api",
+    `repos/${opts.repo}/issues/${opts.issue}`,
+    "--jq",
+    '.type.name // ""',
+  ], { sleep: deps.sleep });
+  if (type.code === 0 && type.stdout.trim() === "Epic") return false;
+  throw new Error(refusal);
+}
+
 export async function run(args: string[], deps: Deps): Promise<number> {
   const opts = parseArgs(args);
   if (opts.priorityError) {
@@ -706,6 +887,8 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 1;
   }
 
+  // Set when the body goes unchecked under labels or a type this call sets: those go first.
+  let exemptionFirst = false;
   if (bodyText !== undefined) {
     try {
       const current = await runWithRetry(deps.runCmd, [
@@ -716,7 +899,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         "--repo",
         opts.repo,
         "--json",
-        "body",
+        "body,labels,title",
       ], { sleep: deps.sleep });
       if (current.code !== 0) throw new Error("could not read the current issue body");
       const parsed = JSON.parse(current.stdout);
@@ -724,26 +907,48 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         throw new Error("could not read the current issue body");
       }
       await checkDesignBody(bodyText, parsed.body);
+      exemptionFirst = await checkEditedTestCommands(opts, bodyText, parsed, deps);
     } catch (error) {
       console.error(`refusing to edit: ${error instanceof Error ? error.message : String(error)}`);
       return 1;
     }
   }
 
-  const ghArgs = ["gh", "issue", "edit", String(opts.issue), "--repo", opts.repo, ...opts.rest];
+  const { labelArgs, otherArgs } = exemptionFirst
+    ? splitLabelArgs(opts.rest)
+    : { labelArgs: [], otherArgs: opts.rest };
+  const editArgs = (args: string[]) => [
+    "gh",
+    "issue",
+    "edit",
+    String(opts.issue),
+    "--repo",
+    opts.repo!,
+    ...args,
+  ];
+  const typeFirst = exemptionFirst && opts.type !== undefined;
 
   if (opts.dryRun) {
-    if (opts.rest.length) console.log(`dry run: would edit issue via: ${ghArgs.join(" ")}`);
+    const typeLine =
+      `dry run: would set ${opts.repo}#${opts.issue} Type to ${opts.type} and read it back`;
+    if (exemptionFirst) {
+      console.log(
+        "dry run: the body goes unchecked only under labels or a type this call sets, so those are set before the body",
+      );
+    }
+    if (labelArgs.length) {
+      console.log(`dry run: would edit issue via: ${editArgs(labelArgs).join(" ")}`);
+    }
+    if (typeFirst) console.log(typeLine);
+    if (otherArgs.length) {
+      console.log(`dry run: would edit issue via: ${editArgs(otherArgs).join(" ")}`);
+    }
     if (opts.priority !== undefined) {
       console.log(
         `dry run: would set ${opts.repo}#${opts.issue} Priority to ${opts.priority} and read it back`,
       );
     }
-    if (opts.type !== undefined) {
-      console.log(
-        `dry run: would set ${opts.repo}#${opts.issue} Type to ${opts.type} and read it back`,
-      );
-    }
+    if (opts.type !== undefined && !typeFirst) console.log(typeLine);
     if (parentRef !== undefined) {
       console.log(
         `dry run: would link ${opts.repo}#${opts.issue} under parent ${parentRef.owner}/${parentRef.repo}#${parentRef.number}${
@@ -759,25 +964,27 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 0;
   }
 
-  if (opts.rest.length) {
-    const result = await runWithRetry(deps.runCmd, ghArgs, { sleep: deps.sleep });
+  const editStep = (args: string[]) => async () => {
+    const result = await runWithRetry(deps.runCmd, editArgs(args), { sleep: deps.sleep });
     if (result.code !== 0) {
-      console.error(`gh issue edit failed after ${result.attempts} attempt(s): ${result.stderr}`);
-      return 1;
+      throw new Error(`gh issue edit failed after ${result.attempts} attempt(s): ${result.stderr}`);
     }
     console.log(`edited ${opts.repo}#${opts.issue} via gh issue edit`);
-  }
-  const nativeSteps: Array<() => Promise<void>> = [];
-  if (opts.priority !== undefined) nativeSteps.push(() => setPriority(opts, deps));
-  if (opts.type !== undefined) nativeSteps.push(() => setType(opts, deps));
+  };
+  const steps: Array<() => Promise<void>> = [];
+  if (labelArgs.length) steps.push(editStep(labelArgs));
+  if (typeFirst) steps.push(() => setType(opts, deps));
+  if (otherArgs.length) steps.push(editStep(otherArgs));
+  if (opts.priority !== undefined) steps.push(() => setPriority(opts, deps));
+  if (opts.type !== undefined && !typeFirst) steps.push(() => setType(opts, deps));
   if (parentRef !== undefined) {
     const resolvedParent = parentRef;
-    nativeSteps.push(() => setParent(opts, resolvedParent, deps));
+    steps.push(() => setParent(opts, resolvedParent, deps));
   }
   if (opts.removeParent) {
-    nativeSteps.push(() => removeParent(opts, deps));
+    steps.push(() => removeParent(opts, deps));
   }
-  for (const step of nativeSteps) {
+  for (const step of steps) {
     try {
       await step();
     } catch (error) {

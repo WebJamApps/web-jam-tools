@@ -42,6 +42,7 @@ import {
 } from "./lint_plan.ts";
 export { validateIssueBodyCriteria };
 import { parsePlanTable, PLAN_TABLE_HEADER } from "./plan_table.ts";
+import { checkIssueTestCommands } from "../shared/test_commands.ts";
 
 export interface PlanIssueItem {
   id?: number | string;
@@ -614,6 +615,15 @@ export async function filePlan(
       modelLabels,
       designDocLabel: rawItemDesignDoc,
     });
+
+    // "Test commands an issue names" — refused before the first issue is filed.
+    const testCommandRefusal = await checkIssueTestCommands({
+      repo: normalizeRepo(item.repo || plan.defaultRepo).full,
+      title: item.title,
+      body,
+      runGh: (args) => deps.runCmd(["gh", ...args]),
+    });
+    if (testCommandRefusal) throw new Error(`Refused to file plan — ${testCommandRefusal}`);
   }
 
   // Validate "## Steps after the merge" commands against listed rows' acceptance criteria (web-jam-tools#1801)

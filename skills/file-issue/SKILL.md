@@ -159,6 +159,7 @@ that's what following this skill prevents.
     - Carries the exact commands with their working directory and expected result, plus the one check that exercises the change itself rather than merely running the suite.
     - Pure documentation issues are exempt (a pure documentation issue changes prose and nothing else: `docs/`, a README, or a comment block; note that a `SKILL.md` change does NOT qualify as pure documentation because skill bodies are behaviour and tested in CI).
     - Issues labeled `Josh` carry no testing section at all, as no PR is opened for them.
+    - Test commands it names follow the design section "Test commands an issue names".
 12. **Name Files Changed & State Non-Goals.**
     - **Name files changed:** Every issue body must name the actual files it changes, verified to exist during the filing run rather than guessed, so the implementing agent starts at the edit instead of at an exploratory search. Where the exact file cannot be known ahead of time, say so plainly and name where to start looking.
     - **State non-goals:** Every issue body must state its non-goals — what is deliberately not touched, what is not refactored, and what is left alone to avoid scope widening.
