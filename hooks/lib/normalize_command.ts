@@ -362,17 +362,24 @@ export function splitShellTokens(text: string): string[] {
       inToken = true;
       continue;
     }
-    if (ch === "\\") {
-      escaped = true;
-      inToken = true;
-      continue;
-    }
+    // Bash keeps every character between single quotes literally, a backslash included.
     if (inSquote) {
       if (ch === "'") {
         inSquote = false;
       } else {
         current += ch;
       }
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      // Outside single quotes a backslash-newline continues the line: Bash drops both characters,
+      // so neither ends the word nor starts a new argument.
+      if (text[i + 1] === "\n") {
+        i++;
+        continue;
+      }
+      escaped = true;
       inToken = true;
       continue;
     }
@@ -511,6 +518,13 @@ function splitPlainOperators(
       i++;
       continue;
     }
+    // A backslash between single quotes is literal, so it never hides the closing quote.
+    if (inSquote) {
+      current += ch;
+      if (ch === "'") inSquote = false;
+      i++;
+      continue;
+    }
     if (ch === "\\") {
       current += ch;
       escaped = true;
@@ -520,12 +534,6 @@ function splitPlainOperators(
     if (preserveSubstitutions && inBacktick) {
       current += ch;
       if (ch === "`") inBacktick = false;
-      i++;
-      continue;
-    }
-    if (inSquote) {
-      current += ch;
-      if (ch === "'") inSquote = false;
       i++;
       continue;
     }
