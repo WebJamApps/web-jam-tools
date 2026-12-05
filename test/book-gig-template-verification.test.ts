@@ -2,7 +2,7 @@
 // verification: every rendered email must be checked against its stored Template record, with
 // variation strictly confined to declared placeholders and the free-form [Custom Body] slot.
 
-import { assertEquals, assertNotEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertNotEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   BACKEND_DARK_WRAPPER_END,
   BACKEND_DARK_WRAPPER_START,
@@ -868,7 +868,10 @@ Deno.test("renderPitchesFromBackend: every preview carries the weekend dates bes
   const urls: URL[] = [];
   const fetchFn = ((input: string | URL | Request) => {
     urls.push(new URL(String(input)));
-    return Promise.resolve(new Response("[]", { status: 200 }));
+    const ids = urls.at(-1)!.searchParams.get("venueIds")!.split(",");
+    return Promise.resolve(
+      Response.json(ids.map((venueId) => ({ venueId, venueName: "", subject: "", body: "" }))),
+    );
   }) as typeof fetch;
 
   await renderPitchesFromBackend(
@@ -887,4 +890,27 @@ Deno.test("renderPitchesFromBackend: every preview carries the weekend dates bes
     assertEquals(url.searchParams.get("targetWeekend"), "2026-10-16 to 2026-10-18");
     assertEquals(url.searchParams.get("targetDates"), WEEKEND.label);
   }
+});
+
+Deno.test("renderPitchesFromBackend: refuses a venue the backend returns no draft for", async () => {
+  const pitched = { ...returningVenue(), lastPitchDate: "2026-09-20T12:00:00.000Z" };
+  const fresh = coldVenue();
+  const fetchFn = (() => Promise.resolve(new Response("[]", { status: 200 }))) as typeof fetch;
+
+  const err = await assertRejects(() =>
+    renderPitchesFromBackend(
+      [pitched, fresh],
+      WEEKEND,
+      { backendUrl: "http://backend.test", token: "test-token" },
+      fetchFn,
+    )
+  );
+  const message = (err as Error).message;
+  assertStringIncludes(message, "no draft for 2 venue(s)");
+  assertStringIncludes(
+    message,
+    `${pitched.name} (${pitched._id}): type PubFestivalBrewery, follow-up stage second-pitch-returning`,
+  );
+  assertStringIncludes(message, `${fresh.name} (${fresh._id}): type PubFestivalBrewery`);
+  assertStringIncludes(message, "--exclude");
 });

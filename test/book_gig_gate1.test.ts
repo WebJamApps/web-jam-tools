@@ -1133,6 +1133,13 @@ Deno.test("Gate 1 table: labels an already pitched venue in the terminal and HTM
   assertEquals(formatPitchedLabel({ ...pitched, lastPitchDate: "not a date" }), null);
 
   assertStringIncludes(renderCandidateTable([pitched], { color: false }), label);
+  // The relationship stays visible beside the label: it decides which follow-up is sent.
+  const returning = { ...pitched, statusBadge: "Returning · Last: 2026-05-01" };
+  for (const color of [false, true]) {
+    const table = renderCandidateTable([returning], { color });
+    assertStringIncludes(table, "Returning · Last: 2026-05-01");
+    assertStringIncludes(table, label);
+  }
   assertEquals(renderCandidateTable([fresh, held], { color: false }).includes("Pitched"), false);
 
   const html = (candidates: CandidateVenue[]) =>
