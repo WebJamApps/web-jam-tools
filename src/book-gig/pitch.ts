@@ -3,6 +3,8 @@
 import type {
   CandidateVenue,
   EmailTemplate,
+  FirstPitchStage,
+  FollowUpStage,
   PitchEmail,
   PitchPreview,
   TargetWeekend,
@@ -11,6 +13,23 @@ import type {
   VenueTweak,
 } from "./types.ts";
 import { fetchPitchPreviews, type FetchPitchPreviewsOptions } from "./outreach_api.ts";
+
+const FIRST_PITCH_STAGES: FirstPitchStage[] = ["cold", "returning", "upcoming"];
+
+const FOLLOW_UP_STAGE: Record<FirstPitchStage, FollowUpStage> = {
+  cold: "second-pitch",
+  returning: "second-pitch-returning",
+  upcoming: "second-pitch-upcoming",
+};
+
+const FOLLOW_UP_STAGES: FollowUpStage[] = Object.values(FOLLOW_UP_STAGE);
+
+/** What the backend writes for [First Pitch Date] when it holds no first-pitch date. */
+const FIRST_PITCH_DATE_FALLBACK = "earlier this season";
+
+// A date as the backend formats it, e.g. "Saturday, October 17".
+const PITCH_DATE_RE =
+  /(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (?:January|February|March|April|May|June|July|August|September|October|November|December) (?:3[01]|[12]\d|[1-9])(?!\d)/g;
 
 export const BANNED_VOICE_WORDS = [
   "exciting",
@@ -318,10 +337,28 @@ export function detectConversationContext(venue: CandidateVenue): ConversationCo
   return null;
 }
 
+/** True once the venue holds a pitch for the target weekend, so its next one is a follow-up. */
+export function isAlreadyPitched(venue: CandidateVenue): boolean {
+  return Boolean(venue.lastPitchDate);
+}
+
+/** The opener for a venue's first pitch. A follow-up opens with its own template's line. */
+function openerContext(venue: CandidateVenue): ConversationContext {
+  return isAlreadyPitched(venue) ? null : detectConversationContext(venue);
+}
+
 export function resolveVenueStage(
   venue: CandidateVenue,
   options?: RenderPitchOptions,
 ): TemplateStage {
+  const relationship = resolveRelationshipStage(venue, options);
+  return isAlreadyPitched(venue) ? FOLLOW_UP_STAGE[relationship] : relationship;
+}
+
+function resolveRelationshipStage(
+  venue: CandidateVenue,
+  options?: RenderPitchOptions,
+): FirstPitchStage {
   if (options?.isReturningVenue) return "returning";
   if (venue.reason?.lastGigDate && venue.reason.lastGigDate !== "never") return "returning";
   if (venue.lastGig && (venue.lastGig.datetime || venue.lastGig.date)) return "returning";
@@ -411,6 +448,7 @@ function substituteTokens(
     targetDates: string;
     bookingPeriod: string;
     nextGigDate: string;
+    firstPitchDate: string;
     customBody?: string;
   },
 ): string {
@@ -445,6 +483,9 @@ function substituteTokens(
   // 6. Replace [Next Gig Date]
   result = result.replace(/\[Next Gig Date\]/gi, () => tokens.nextGigDate);
 
+  // 7. Replace [First Pitch Date]
+  result = result.replace(/\[First Pitch Date\]/gi, () => tokens.firstPitchDate);
+
   return result;
 }
 
@@ -473,6 +514,10 @@ export function renderPitch(
 
   // Find matching template from fetched templates or default fallback pool
   const allTemplates = templates && templates.length > 0 ? templates : DEFAULT_TEMPLATES;
+  // A follow-up never falls back to another stage, matching the backend's refusal.
+  if (isAlreadyPitched(venue) && !findTemplateIn(allTemplates, type, stage)) {
+    throw new Error(`no active ${stage} template for type ${type}`);
+  }
   const template = findTemplateIn(allTemplates, type, stage) ||
     // Backend findTemplate(): a returning request with no returning variant of the type falls
     // back to that same type's cold template — never to another type's or stage's copy.
@@ -485,7 +530,7 @@ export function renderPitch(
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
   const contactName = options.contactName || venue.contactName || "";
 
-  const conversationContext = detectConversationContext(venue);
+  const conversationContext = openerContext(venue);
   const introHtml = resolveIntroHtml(template, stage, conversationContext);
 
   const hasConversationIntro = Boolean(conversationContext);
@@ -500,6 +545,7 @@ export function renderPitch(
     targetDates: weekend.label,
     bookingPeriod,
     nextGigDate: formatNextGigDate(venue),
+    firstPitchDate: FIRST_PITCH_DATE_FALLBACK,
     customBody,
   };
 
@@ -669,6 +715,7 @@ function substituteNonCustomBodyTokens(
     targetDates: string;
     bookingPeriod: string;
     nextGigDate: string;
+    firstPitchDate: string;
   },
 ): string {
   // Protect "[Custom Body]" from substituteTokens' own custom-body handling so every other
@@ -678,16 +725,23 @@ function substituteNonCustomBodyTokens(
 }
 
 // The stored templates a rendered pitch may legitimately have come from, declared stage first.
-// The backend decides the stage itself from linked gigs (past gig gives returning, else
-// upcoming gig gives upcoming, else cold, with returning/upcoming requests falling back to
-// cold when unauthored), which the local gig-history prediction cannot reproduce — so all
-// three stages of the declared type are candidates.
-function findDeclaredTemplates(pitch: PitchEmail, templates: EmailTemplate[]): EmailTemplate[] {
+// The backend decides the relationship itself from linked gigs (past gig gives returning, else
+// upcoming gig gives upcoming, else cold, with returning/upcoming first pitches falling back to
+// cold when unauthored), which the local gig-history prediction cannot reproduce — so every
+// relationship of the declared type is a candidate. An already pitched venue may match only a
+// follow-up stage, so a first pitch drafted for it is refused.
+function findDeclaredTemplates(
+  pitch: PitchEmail,
+  venue: CandidateVenue,
+  templates: EmailTemplate[],
+): EmailTemplate[] {
   const type = pitch.templateType as TemplateVenueType | undefined;
   if (!type) return [];
-  const declared: TemplateStage = (pitch.templateStage as TemplateStage) || "cold";
-  const all: TemplateStage[] = ["cold", "returning", "upcoming"];
-  const stages: TemplateStage[] = [declared, ...all.filter((st) => st !== declared)];
+  const allowed: TemplateStage[] = isAlreadyPitched(venue) ? FOLLOW_UP_STAGES : FIRST_PITCH_STAGES;
+  const declared = pitch.templateStage as TemplateStage;
+  const stages = allowed.includes(declared)
+    ? [declared, ...allowed.filter((st) => st !== declared)]
+    : allowed;
   const pool = templates && templates.length > 0 ? templates : DEFAULT_TEMPLATES;
   const found: EmailTemplate[] = [];
   for (const stage of stages) {
@@ -778,7 +832,7 @@ export function verifyPitchAgainstTemplate(
     );
   }
 
-  const candidates = findDeclaredTemplates(pitch, templates);
+  const candidates = findDeclaredTemplates(pitch, venue, templates);
   if (candidates.length === 0) {
     return violation(
       `No stored Template record found matching the declared type "${pitch.templateType}" / stage "${pitch.templateStage}" — cannot verify fidelity.`,
@@ -803,7 +857,7 @@ function divergenceFromTemplate(
   template: EmailTemplate,
 ): string | null {
   const stage: TemplateStage = template.stage || "cold";
-  const conversationContext = detectConversationContext(venue);
+  const conversationContext = openerContext(venue);
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
   const contactName = options.contactName || venue.contactName || pitch.contactName || "";
 
@@ -816,10 +870,20 @@ function divergenceFromTemplate(
   };
 
   // The backend fills a missing contact name with "there"; the local renderer drops it.
-  const tokenVariants = [tokens];
-  if (!contactName.trim()) {
-    tokenVariants.push({ ...tokens, contactName: "there" });
-  }
+  const contactNames = contactName.trim() ? [contactName] : [contactName, "there"];
+
+  // Candidates carry no first-pitch date, so the [First Pitch Date] slot is confined to a date
+  // in the backend's format, or its fallback phrase, as read from the rendered email.
+  const renderedDates = `${pitch.subject}\n${pitch.htmlBody || ""}`.match(PITCH_DATE_RE) ?? [];
+  const firstPitchDates = new Set([FIRST_PITCH_DATE_FALLBACK, ...renderedDates]);
+
+  const tokenVariants = contactNames.flatMap((name) =>
+    [...firstPitchDates].map((firstPitchDate) => ({
+      ...tokens,
+      contactName: name,
+      firstPitchDate,
+    }))
+  );
 
   // Subject carries no [Custom Body] slot: it must equal the declared template exactly.
   if (template.subject) {
@@ -923,8 +987,11 @@ export function verifyBatchAgainstTemplates(
   return { valid: violations.length === 0, violations };
 }
 
-export interface RenderPitchesFromBackendOptions
-  extends Omit<FetchPitchPreviewsOptions, "venueIds" | "targetDates" | "templateType"> {
+export interface RenderPitchesFromBackendOptions extends
+  Omit<
+    FetchPitchPreviewsOptions,
+    "venueIds" | "targetDates" | "targetWeekend" | "templateType"
+  > {
   templateType?: TemplateVenueType;
   tweaks?: VenueTweak[] | Map<string, VenueTweak>;
   templates?: EmailTemplate[];
@@ -971,7 +1038,7 @@ export function resolveConversationIntro(
   options: RenderPitchOptions = {},
   templates: EmailTemplate[] = [],
 ): string | undefined {
-  const context = detectConversationContext(venue);
+  const context = openerContext(venue);
   if (!context) return undefined;
 
   const stage = resolveVenueStage(venue, options);
@@ -993,6 +1060,7 @@ export function resolveConversationIntro(
     targetDates: weekend.label,
     bookingPeriod,
     nextGigDate: formatNextGigDate(venue),
+    firstPitchDate: FIRST_PITCH_DATE_FALLBACK,
   });
 
   return htmlToPlainText(personalizedHtml);
@@ -1028,6 +1096,9 @@ export async function renderPitchesFromBackend(
   if (eligible.length === 0) return [];
 
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
+  // The readable label is the email copy; the backend cannot parse it, so the dates go beside it
+  // and an already pitched venue is drafted its follow-up.
+  const targetWeekend = `${weekend.start} to ${weekend.end}`;
 
   const standardCandidates: CandidateVenue[] = [];
   const previewPromises: Promise<PitchPreview[]>[] = [];
@@ -1047,6 +1118,7 @@ export async function renderPitchesFromBackend(
             venueIds: [c._id],
             templateType: options.templateType,
             targetDates: weekend.label,
+            targetWeekend,
             bookingPeriod,
             customBody,
             customIntro,
@@ -1068,6 +1140,7 @@ export async function renderPitchesFromBackend(
           venueIds: standardCandidates.map((c) => c._id),
           templateType: options.templateType,
           targetDates: weekend.label,
+          targetWeekend,
           bookingPeriod,
         },
         fetchFn,

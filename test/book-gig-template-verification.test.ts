@@ -779,3 +779,112 @@ Deno.test("verifyPitchAgainstTemplate: an upcoming pitch is still refused with n
     null,
   );
 });
+
+// --- Follow-up stages for a venue already pitched for the weekend ---
+
+const FOLLOW_UP_TEMPLATES: EmailTemplate[] = ([
+  ["second-pitch", "Just following up on my note from [First Pitch Date]."],
+  ["second-pitch-returning", "We loved playing for you. I wrote on [First Pitch Date]."],
+  ["second-pitch-upcoming", "See you [Next Gig Date]. I wrote on [First Pitch Date]."],
+] as const).map(([stage, line]) => ({
+  type: "PubFestivalBrewery",
+  stage,
+  subject: "Following up — [Venue Name]",
+  introHtml: `<p>Hi [Contact Name],</p>\n<p>${line}</p>`,
+  bodyHtml: `[Custom Body]\n<p>Is [Target Dates] open?</p>`,
+}));
+
+const FOLLOW_UP_VENUES = {
+  "second-pitch": coldVenue({ lastPitchDate: "2026-09-20T12:00:00.000Z" }),
+  "second-pitch-returning": returningVenue({ lastPitchDate: "2026-09-20T12:00:00.000Z" }),
+  "second-pitch-upcoming": coldVenue({
+    lastPitchDate: "2026-09-20T12:00:00.000Z",
+    nextGig: { datetime: "2099-10-17T23:00:00.000Z" },
+  }),
+};
+
+/** The backend's rendering: the local renderer's fallback date replaced by the real one. */
+function followUpPitch(venue: CandidateVenue, firstPitchDate: string): PitchEmail {
+  const rendered = renderPitch(venue, WEEKEND, {}, FOLLOW_UP_TEMPLATES);
+  return {
+    ...rendered,
+    htmlBody: rendered.htmlBody!.replaceAll("earlier this season", firstPitchDate),
+  };
+}
+
+for (const [stage, venue] of Object.entries(FOLLOW_UP_VENUES)) {
+  Deno.test(`verifyPitchAgainstTemplate: a ${stage} follow-up passes against its template`, () => {
+    for (const date of ["Wednesday, September 2", "earlier this season"]) {
+      const pitch = followUpPitch(venue, date);
+      assertEquals(pitch.templateStage, stage);
+      assertStringIncludes(pitch.htmlBody!, date);
+      assertEquals(
+        verifyPitchAgainstTemplate(pitch, venue, WEEKEND, {}, FOLLOW_UP_TEMPLATES),
+        null,
+      );
+    }
+  });
+
+  Deno.test(`verifyPitchAgainstTemplate: a ${stage} follow-up refuses free text in the date slot`, () => {
+    for (const text of ["last Tuesday", "Wednesday, September 2 and you never replied", ""]) {
+      const pitch = followUpPitch(venue, text);
+      assertNotEquals(
+        verifyPitchAgainstTemplate(pitch, venue, WEEKEND, {}, FOLLOW_UP_TEMPLATES),
+        null,
+      );
+    }
+  });
+}
+
+Deno.test("verifyPitchAgainstTemplate: a never-pitched venue refuses follow-up copy", () => {
+  const followUp = followUpPitch(FOLLOW_UP_VENUES["second-pitch"], "Wednesday, September 2");
+  const violation = verifyPitchAgainstTemplate(
+    { ...followUp, templateStage: "cold" },
+    coldVenue(),
+    WEEKEND,
+    {},
+    [...TEMPLATES, ...FOLLOW_UP_TEMPLATES],
+  );
+  assertNotEquals(violation, null);
+});
+
+Deno.test("verifyPitchAgainstTemplate: an already pitched venue refuses a first pitch", () => {
+  for (const venue of [coldVenue(), returningVenue()]) {
+    const firstPitch = renderPitch(venue, WEEKEND, {}, TEMPLATES);
+    const pitched = { ...venue, lastPitchDate: "2026-09-20T12:00:00.000Z" };
+    for (const templateStage of [firstPitch.templateStage, "second-pitch"]) {
+      for (const templates of [TEMPLATES, [...TEMPLATES, ...FOLLOW_UP_TEMPLATES]]) {
+        const pitch = { ...firstPitch, templateStage };
+        assertNotEquals(
+          verifyPitchAgainstTemplate(pitch, pitched, WEEKEND, {}, templates),
+          null,
+        );
+      }
+    }
+  }
+});
+
+Deno.test("renderPitchesFromBackend: every preview carries the weekend dates beside the label", async () => {
+  const urls: URL[] = [];
+  const fetchFn = ((input: string | URL | Request) => {
+    urls.push(new URL(String(input)));
+    return Promise.resolve(new Response("[]", { status: 200 }));
+  }) as typeof fetch;
+
+  await renderPitchesFromBackend(
+    [coldVenue(), returningVenue()],
+    WEEKEND,
+    {
+      backendUrl: "http://backend.test",
+      token: "test-token",
+      tweaks: [{ venueId: "venue-cold-1", customBody: "A tweak." }],
+    },
+    fetchFn,
+  );
+
+  assertEquals(urls.length, 2);
+  for (const url of urls) {
+    assertEquals(url.searchParams.get("targetWeekend"), "2026-10-16 to 2026-10-18");
+    assertEquals(url.searchParams.get("targetDates"), WEEKEND.label);
+  }
+});
