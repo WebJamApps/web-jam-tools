@@ -6,6 +6,7 @@ import * as path from "@std/path";
 import { blankCapturedRuleBlocks, checkCopiedTextAcrossDesignDocs } from "./check_copies.ts";
 import { expandHome } from "./gate1.ts";
 import { loadGate1Record, type PremiseRow } from "./gate1_record.ts";
+import { checkImplementedInOverlaps } from "./implemented_in.ts";
 
 export interface LintViolation {
   rule: string;
@@ -2082,6 +2083,9 @@ export function lintDesignDoc(
   const rootDir = options.dropboxDir || options.designDocsRoot;
   if (rootDir) {
     violations.push(...checkCopiedTextAcrossDesignDocs(content, docPath, rootDir));
+    // 12. Check that no other design claims a file this one implements ("Building waits for
+    // Gate 1", web-jam-tools#1815).
+    violations.push(...checkImplementedInOverlaps(content, docPath, rootDir));
   }
 
   return {
@@ -2509,6 +2513,8 @@ Checks a design document against the skill's body rules:
     read (failing closed, naming the path).
   - Fails if the document's body shares a run of 12 or more consecutive words with another design
     document's body. When another design document cannot be read, refuses naming it.
+  - Fails if a file or folder on the "- Implemented in" line in "Where Things Live" is also
+    claimed by another design document, or such a line cannot be read.
 
 Arguments:
   <doc.md>        Path to design document markdown file
