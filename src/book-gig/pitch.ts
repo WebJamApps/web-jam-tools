@@ -251,20 +251,18 @@ export function resolveIntroHtml(
   stage: TemplateStage,
   conversationContext: ConversationContext,
 ): string {
-  // A follow-up to a venue that has booked Josh and Maria keeps the returning wording.
-  const returning = stage === "returning" || stage === "second-pitch-returning";
   if (conversationContext === "phone") {
-    return returning
+    return stage === "returning"
       ? `<p>Hi [Contact Name],</p>\n<p>Following up on our recent phone conversation — it's always great playing for you guys at [Venue Name], and we'd love to return on [Target Dates].</p>`
       : `<p>Hi [Contact Name],</p>\n<p>Following up on our recent phone conversation — wanted to check if [Target Dates] might work for an acoustic set at [Venue Name].</p>`;
   }
   if (conversationContext === "in-person") {
-    return returning
+    return stage === "returning"
       ? `<p>Hi [Contact Name],</p>\n<p>Following up on connecting in person — it's always great playing for you guys at [Venue Name], and we'd love to return on [Target Dates].</p>`
       : `<p>Hi [Contact Name],</p>\n<p>Following up on connecting in person — wanted to check if [Target Dates] might work for an acoustic set at [Venue Name].</p>`;
   }
   if (conversationContext === "general") {
-    return returning
+    return stage === "returning"
       ? `<p>Hi [Contact Name],</p>\n<p>Following up on our earlier conversation — it's always great playing for you guys at [Venue Name], and we'd love to return on [Target Dates].</p>`
       : `<p>Hi [Contact Name],</p>\n<p>Following up on our earlier conversation — wanted to check if [Target Dates] might work for an acoustic set at [Venue Name].</p>`;
   }
@@ -342,6 +340,11 @@ export function detectConversationContext(venue: CandidateVenue): ConversationCo
 /** True once the venue holds a pitch for the target weekend, so its next one is a follow-up. */
 export function isAlreadyPitched(venue: CandidateVenue): boolean {
   return Boolean(venue.lastPitchDate);
+}
+
+/** The opener for a venue's first pitch. A follow-up opens with its own template's line. */
+function openerContext(venue: CandidateVenue): ConversationContext {
+  return isAlreadyPitched(venue) ? null : detectConversationContext(venue);
 }
 
 export function resolveVenueStage(
@@ -527,7 +530,7 @@ export function renderPitch(
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
   const contactName = options.contactName || venue.contactName || "";
 
-  const conversationContext = detectConversationContext(venue);
+  const conversationContext = openerContext(venue);
   const introHtml = resolveIntroHtml(template, stage, conversationContext);
 
   const hasConversationIntro = Boolean(conversationContext);
@@ -854,7 +857,7 @@ function divergenceFromTemplate(
   template: EmailTemplate,
 ): string | null {
   const stage: TemplateStage = template.stage || "cold";
-  const conversationContext = detectConversationContext(venue);
+  const conversationContext = openerContext(venue);
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
   const contactName = options.contactName || venue.contactName || pitch.contactName || "";
 
@@ -1035,7 +1038,7 @@ export function resolveConversationIntro(
   options: RenderPitchOptions = {},
   templates: EmailTemplate[] = [],
 ): string | undefined {
-  const context = detectConversationContext(venue);
+  const context = openerContext(venue);
   if (!context) return undefined;
 
   const stage = resolveVenueStage(venue, options);
