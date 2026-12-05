@@ -1092,3 +1092,72 @@ Deno.test("installers: Claude Code, agy, and Codex register block-production-med
     await cleanupFixtureHome(tmpHome);
   }
 });
+
+// Dropbox guards design 1.5.1, "Checking the issue setup command".
+Deno.test("issue setup: both literal setup commands pass with the repository's real setup script", async () => {
+  const tmpHome = await createFixtureHome();
+  try {
+    // `~/WebJamApps/web-jam-tools` reaches this checkout, so the guard reads the actual setup script
+    // and the helpers it continues onto the next line. Nothing here runs setup or adds a worktree.
+    await Deno.mkdir(path.join(tmpHome, "WebJamApps"));
+    await Deno.symlink(REPO_ROOT, path.join(tmpHome, "WebJamApps", "web-jam-tools"));
+    const setup = await Deno.readTextFile(path.join(REPO_ROOT, "scripts", "handle-agy-tasks.sh"));
+    assertStringIncludes(
+      setup,
+      '--allow-run=gh,bash,deno \\\n    "$SCRIPT_DIR/work-issue-setup.ts"',
+    );
+    for (
+      const command of [
+        '~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only web-jam-back#1296 --author "Claude Code — Opus 5.5"',
+        '~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only web-jam-back#1296 --author "Claude Code — Opus 5.5" | head',
+      ]
+    ) {
+      assertEquals(checkShellCommand(command, REPO_ROOT, tmpHome), { allowed: true }, command);
+    }
+  } finally {
+    await cleanupFixtureHome(tmpHome);
+  }
+});
+
+Deno.test("issue setup: a helper named on the continued line is inspected", async () => {
+  const tmpHome = await createFixtureHome();
+  try {
+    const scripts = path.join(tmpHome, "caller", "scripts");
+    await Deno.mkdir(scripts, { recursive: true });
+    const caller = path.join(scripts, "setup-caller.sh");
+    await Deno.writeTextFile(
+      caller,
+      [
+        "#!/usr/bin/env bash",
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+        "deno run --allow-read \\",
+        '    "$SCRIPT_DIR/work-issue-setup.ts"',
+        "",
+      ].join("\n"),
+    );
+    const helper = path.join(scripts, "work-issue-setup.ts");
+    const command = `bash ${caller}`;
+
+    await Deno.writeTextFile(helper, 'console.log("ok");\n');
+    assertEquals(checkShellCommand(command, REPO_ROOT, tmpHome), { allowed: true });
+
+    await Deno.remove(helper);
+    const missing = checkShellCommand(command, REPO_ROOT, tmpHome);
+    assertEquals(missing.allowed, false);
+    if (!missing.allowed) {
+      assertEquals(missing.check, 4);
+      assertStringIncludes(missing.reason, helper);
+    }
+
+    const media = path.join(tmpHome, "Dropbox", "joshandmariamusic", "audio", "take1.wav");
+    await Deno.writeTextFile(helper, `Deno.removeSync("${media}");\n`);
+    const protectedMedia = checkShellCommand(command, REPO_ROOT, tmpHome);
+    assertEquals(protectedMedia.allowed, false);
+    if (!protectedMedia.allowed) {
+      assertEquals(protectedMedia.check, 4);
+      assertStringIncludes(protectedMedia.reason, media);
+    }
+  } finally {
+    await cleanupFixtureHome(tmpHome);
+  }
+});

@@ -5,6 +5,7 @@ import {
   readInterpreterHeredocs,
   readInterpreterScript,
   resolveShellScriptOwnFolders,
+  splitOnOperators,
   splitShellTokens,
 } from "../hooks/lib/normalize_command.ts";
 
@@ -232,4 +233,116 @@ Deno.test("implicit deno run reads file argument when not a subcommand", () => {
   assertEquals(readInterpreterScript(["deno", "task", "test"]), null);
   assertEquals(readInterpreterScript(["deno", "fmt"]), null);
   assertEquals(readInterpreterScript(["deno", "lint"]), null);
+});
+
+// Dropbox guards design 1.5.1, "Checking the issue setup command": each literal reader case with the
+// output Bash prints for it, as a JSON string.
+const continuationCases: Array<{ name: string; command: string; bash: string }> = [
+  {
+    name: "a continuation between arguments",
+    command: "printf '<%s>' \\\n  ok",
+    bash: "<ok>",
+  },
+  { name: "a continuation within an unquoted word", command: "printf '<%s>' o\\\nk", bash: "<ok>" },
+  {
+    name: "a continuation within a double-quoted word",
+    command: "printf '<%s>' \"o\\\nk\"",
+    bash: "<ok>",
+  },
+  {
+    name: "a single-quoted literal backslash and newline",
+    command: "printf '<%s>' 'o\\\nk'",
+    bash: "<o\\\nk>",
+  },
+  {
+    name: "an escaped backslash before a newline",
+    command: "printf '<%s>' o\\\\\nprintf '<%s>' k",
+    bash: "<o\\><k>",
+  },
+  {
+    name: "an ordinary newline between commands",
+    command: "printf '<%s>' o\nprintf '<%s>' k",
+    bash: "<o><k>",
+  },
+];
+
+/** What the printf commands print, as the shared reader splits them into commands and arguments. */
+function printfThroughReader(command: string): string {
+  const { segments, unterminated } = splitOnOperators(command);
+  assertEquals(unterminated, false);
+  let output = "";
+  for (const segment of segments) {
+    const tokens = splitShellTokens(segment);
+    if (tokens.length === 0) continue;
+    assertEquals(tokens[0], "printf");
+    // A replacer function keeps `$'` and `$&` in an argument from acting as replacement patterns.
+    for (const argument of tokens.slice(2)) output += tokens[1].replace("%s", () => argument);
+  }
+  return output;
+}
+
+for (const { name, command, bash } of continuationCases) {
+  Deno.test(`the shared reader matches Bash for ${name}`, async () => {
+    const run = await new Deno.Command("bash", {
+      args: ["-c", command],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(run.code, 0, new TextDecoder().decode(run.stderr));
+    assertEquals(new TextDecoder().decode(run.stdout), bash);
+    assertEquals(printfThroughReader(command), bash);
+  });
+}
+
+Deno.test("a backslash between single quotes never hides the closing quote", () => {
+  const { segments, unterminated } = splitOnOperators("echo 'a\\'; echo b");
+  assertEquals(unterminated, false);
+  assertEquals(segments.map((segment) => splitShellTokens(segment)), [["echo", "a\\"], [
+    "echo",
+    "b",
+  ]]);
+});
+
+// Bash ANSI-C quoting: in `$'...'` a backslash escapes the next character, an apostrophe included,
+// while an ordinary single-quoted backslash stays literal. Each case with the output Bash prints.
+const ansiCCases: Array<{ name: string; command: string; bash: string }> = [
+  {
+    name: "an ANSI-C escaped apostrophe before the next command",
+    command: "printf '<%s>' $'it\\'s'; printf '<%s>' k",
+    bash: "<it's><k>",
+  },
+  {
+    name: "ANSI-C escape sequences",
+    command: "printf '<%s>' $'a\\tb\\x41\\101\\u00e9\\q'",
+    bash: "<a\tbAAé\\q>",
+  },
+  {
+    name: "a dollar-apostrophe inside double quotes",
+    command: "printf '<%s>' \"$'x\" k",
+    bash: "<$'x><k>",
+  },
+  {
+    name: "an ordinary single-quoted backslash beside an ANSI-C string",
+    command: "printf '<%s>' 'a\\' $'b\\''; printf '<%s>' k",
+    bash: "<a\\><b'><k>",
+  },
+];
+
+for (const { name, command, bash } of ansiCCases) {
+  Deno.test(`the shared reader matches Bash for ${name}`, async () => {
+    const run = await new Deno.Command("bash", {
+      args: ["-c", command],
+      stdout: "piped",
+      stderr: "piped",
+      env: { LC_ALL: "C.UTF-8" },
+    }).output();
+    assertEquals(run.code, 0, new TextDecoder().decode(run.stderr));
+    assertEquals(new TextDecoder().decode(run.stdout), bash);
+    assertEquals(printfThroughReader(command), bash);
+  });
+}
+
+Deno.test("an ANSI-C escaped apostrophe never hides a heredoc marker", () => {
+  assertEquals(findHeredocMarker("cat $'it\\'s' - <<EOF"), ["EOF", false]);
+  assertEquals(findHeredocMarker("cat $'it\\'s <<EOF'"), null);
 });
