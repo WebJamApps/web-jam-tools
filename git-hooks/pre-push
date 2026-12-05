@@ -94,7 +94,7 @@ GITX=(git --no-replace-objects)
 new_ref_exclusions() {
   [ -n "$PUSH_REMOTE" ] || return 0
   case "$PUSH_REMOTE" in
-    *'*'* | *'?'* | *'['* | *'\'* | -*) return 0 ;;
+    *'*'* | *'?'* | *'['* | *\\* | -*) return 0 ;;
   esac
   local remotes
   remotes="$("${GITX[@]}" remote 2>/dev/null)" || return 0
