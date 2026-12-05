@@ -448,6 +448,8 @@ export interface FetchPitchPreviewsOptions extends BackendConfigOptions {
   venueIds: string[];
   templateType?: string;
   targetDates?: string;
+  /** `YYYY-MM-DD to YYYY-MM-DD`; tells the backend which weekend's pitch history to read. */
+  targetWeekend?: string;
   bookingPeriod?: string;
   customBody?: string;
   customIntro?: string;
@@ -477,6 +479,7 @@ export async function fetchPitchPreviews(
   params.set("venueIds", options.venueIds.join(","));
   if (options.templateType) params.set("templateType", options.templateType);
   if (options.targetDates) params.set("targetDates", options.targetDates);
+  if (options.targetWeekend) params.set("targetWeekend", options.targetWeekend);
   if (options.bookingPeriod) params.set("bookingPeriod", options.bookingPeriod);
   if (options.customBody) params.set("customBody", options.customBody);
   if (options.customIntro) params.set("customIntro", options.customIntro);

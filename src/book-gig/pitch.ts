@@ -722,13 +722,11 @@ function substituteNonCustomBodyTokens(
 }
 
 // The stored templates a rendered pitch may legitimately have come from, declared stage first.
-// The backend decides the stage itself from linked gigs (past gig gives returning, else
-// upcoming gig gives upcoming, else cold, with returning/upcoming requests falling back to
-// cold when unauthored), which the local gig-history prediction cannot reproduce — so all
-// three first-pitch stages of the declared type are candidates. An already pitched venue can
-// also match any follow-up stage. Its first-pitch stages stay candidates because the preview
-// route does not yet read the weekend from a readable label and renders a first pitch there;
-// the backend's fingerprint check refuses to send such a draft.
+// The backend decides the relationship itself from linked gigs (past gig gives returning, else
+// upcoming gig gives upcoming, else cold, with returning/upcoming first pitches falling back to
+// cold when unauthored), which the local gig-history prediction cannot reproduce — so every
+// relationship of the declared type is a candidate. An already pitched venue may match only a
+// follow-up stage, so a first pitch drafted for it is refused.
 function findDeclaredTemplates(
   pitch: PitchEmail,
   venue: CandidateVenue,
@@ -736,11 +734,11 @@ function findDeclaredTemplates(
 ): EmailTemplate[] {
   const type = pitch.templateType as TemplateVenueType | undefined;
   if (!type) return [];
-  const declared: TemplateStage = (pitch.templateStage as TemplateStage) || "cold";
-  const all: TemplateStage[] = isAlreadyPitched(venue)
-    ? [...FOLLOW_UP_STAGES, ...FIRST_PITCH_STAGES]
-    : FIRST_PITCH_STAGES;
-  const stages: TemplateStage[] = [declared, ...all.filter((st) => st !== declared)];
+  const allowed: TemplateStage[] = isAlreadyPitched(venue) ? FOLLOW_UP_STAGES : FIRST_PITCH_STAGES;
+  const declared = pitch.templateStage as TemplateStage;
+  const stages = allowed.includes(declared)
+    ? [declared, ...allowed.filter((st) => st !== declared)]
+    : allowed;
   const pool = templates && templates.length > 0 ? templates : DEFAULT_TEMPLATES;
   const found: EmailTemplate[] = [];
   for (const stage of stages) {
@@ -986,8 +984,11 @@ export function verifyBatchAgainstTemplates(
   return { valid: violations.length === 0, violations };
 }
 
-export interface RenderPitchesFromBackendOptions
-  extends Omit<FetchPitchPreviewsOptions, "venueIds" | "targetDates" | "templateType"> {
+export interface RenderPitchesFromBackendOptions extends
+  Omit<
+    FetchPitchPreviewsOptions,
+    "venueIds" | "targetDates" | "targetWeekend" | "templateType"
+  > {
   templateType?: TemplateVenueType;
   tweaks?: VenueTweak[] | Map<string, VenueTweak>;
   templates?: EmailTemplate[];
@@ -1092,6 +1093,9 @@ export async function renderPitchesFromBackend(
   if (eligible.length === 0) return [];
 
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
+  // The readable label is the email copy; the backend cannot parse it, so the dates go beside it
+  // and an already pitched venue is drafted its follow-up.
+  const targetWeekend = `${weekend.start} to ${weekend.end}`;
 
   const standardCandidates: CandidateVenue[] = [];
   const previewPromises: Promise<PitchPreview[]>[] = [];
@@ -1111,6 +1115,7 @@ export async function renderPitchesFromBackend(
             venueIds: [c._id],
             templateType: options.templateType,
             targetDates: weekend.label,
+            targetWeekend,
             bookingPeriod,
             customBody,
             customIntro,
@@ -1132,6 +1137,7 @@ export async function renderPitchesFromBackend(
           venueIds: standardCandidates.map((c) => c._id),
           templateType: options.templateType,
           targetDates: weekend.label,
+          targetWeekend,
           bookingPeriod,
         },
         fetchFn,
