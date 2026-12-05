@@ -7,7 +7,12 @@ import type {
   OutreachCampaignRecord,
   PitchEmail,
 } from "./types.ts";
-import { identifyCandidateBadge, normalizeEligibleBadge } from "./candidates.ts";
+import {
+  formatPitchedLabel,
+  identifyCandidateBadge,
+  isPitchableCandidate,
+  normalizeEligibleBadge,
+} from "./candidates.ts";
 import type { WeekendRunData } from "./gmail.ts";
 
 function escapeHtml(str: string): string {
@@ -504,6 +509,8 @@ export function renderDarkHtml(result: BookGigResult): string {
       const pay = escapeHtml(formatPay(c.payAmount));
       const badgeInfo = identifyCandidateBadge(c);
       const badgeText = escapeHtml(normalizeEligibleBadge(c.statusBadge || badgeInfo.badge));
+      const pitchedLabel = isPitchableCandidate(c) ? formatPitchedLabel(c) : null;
+      const pitched = pitchedLabel ? `<br>${escapeHtml(pitchedLabel)}` : "";
       return `
         <tr data-venue-id="${escapeHtml(c._id)}">
           <td class="num-col">${idx + 1}</td>
@@ -513,7 +520,7 @@ export function renderDarkHtml(result: BookGigResult): string {
           <td>${phone}</td>
           <td>${email}</td>
           <td>${pay}</td>
-          <td><span class="badge ${badgeInfo.cssClass}">${badgeText}</span></td>
+          <td><span class="badge ${badgeInfo.cssClass}">${badgeText}</span>${pitched}</td>
         </tr>`;
     }).join("\n");
 
