@@ -9,6 +9,7 @@ import {
   WEB_JAM_REPORT_BASE_URL,
   writeScratchReportHtml,
 } from "../src/book-gig/publish.ts";
+import { previewDrafts } from "./fixtures/book_gig_preview.ts";
 import { runBookGigCli } from "../src/book-gig/cli.ts";
 import type { BookGigResult, TargetWeekend } from "../src/book-gig/types.ts";
 
@@ -393,6 +394,12 @@ Deno.test("runBookGigCli: publishes HTML report and populates result.reportUrl",
 
   const mockFetch: typeof fetch = (input, init) => {
     const url = typeof input === "string" ? input : (input as Request).url;
+    const drafts = previewDrafts(String(url), [{
+      _id: "v1",
+      name: "The Glass House",
+      email: "booking@glasshouse.com",
+    }]);
+    if (drafts) return drafts;
     if (url.includes("/outreach/candidates")) {
       return Promise.resolve(
         new Response(
@@ -447,6 +454,12 @@ Deno.test("runBookGigCli: publishes HTML report and populates result.reportUrl",
 Deno.test("runBookGigCli: falls back cleanly without crashing when publish fails", async () => {
   const mockFetch: typeof fetch = (input, init) => {
     const url = typeof input === "string" ? input : (input as Request).url;
+    const drafts = previewDrafts(String(url), [{
+      _id: "v1",
+      name: "The Glass House",
+      email: "booking@glasshouse.com",
+    }]);
+    if (drafts) return drafts;
     if (url.includes("/outreach/candidates")) {
       return Promise.resolve(
         new Response(

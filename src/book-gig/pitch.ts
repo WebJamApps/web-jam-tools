@@ -1152,10 +1152,26 @@ export async function renderPitchesFromBackend(
   const previews = previewArrays.flat();
   const previewByVenueId = new Map(previews.map((p) => [String(p.venueId), p]));
 
+  // The batch preview leaves out a venue it cannot render without saying why. Refuse rather than
+  // let a venue disappear from the drafts.
+  const missing = eligible.filter((c) => !previewByVenueId.has(String(c._id)));
+  if (missing.length > 0) {
+    const details = missing.map((c) => {
+      const type = resolveVenueTemplateType(c, options.templateType);
+      const venue = `  - ${c.name} (${c._id}): type ${type}`;
+      if (!isAlreadyPitched(c)) return venue;
+      const stage = resolveVenueStage(c);
+      return `${venue}, follow-up stage ${stage} (check for an active ${stage} template)`;
+    });
+    throw new Error(
+      `Batch refused: the backend returned no draft for ${missing.length} venue(s):\n` +
+        `${details.join("\n")}\nFix the venue or its template, or leave it out with --exclude.`,
+    );
+  }
+
   const pitches: PitchEmail[] = [];
   for (const c of eligible) {
-    const preview = previewByVenueId.get(String(c._id));
-    if (!preview) continue;
+    const preview = previewByVenueId.get(String(c._id))!;
     const tweak = findTweakForCandidate(c, options.tweaks);
     const customIntro = tweak?.customIntro ||
       resolveConversationIntro(c, weekend, options, options.templates);

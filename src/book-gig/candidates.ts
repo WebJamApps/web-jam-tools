@@ -1062,10 +1062,6 @@ export function renderCandidateTable(
         ? badgeInfo.badge
         : (c.exclusionReason || "Excluded");
     }
-    if (isPitchableCandidate(c)) {
-      rawBadge = formatPitchedLabel(c) ?? rawBadge;
-    }
-
     let badgeCol: string;
     const colWidth = 50;
     if (useColor) {
@@ -1088,6 +1084,13 @@ export function renderCandidateTable(
     }
 
     lines.push(`│ ${num} │ ${name} │ ${loc} │ ${contact} │ ${phone} │ ${email} │ ${badgeCol} │`);
+
+    // The status stays above: the relationship decides which follow-up the venue is sent.
+    const pitchedLabel = isPitchableCandidate(c) ? formatPitchedLabel(c) : null;
+    if (pitchedLabel) {
+      const blank = [3, 24, 16, 16, 14, 24].map((width) => " ".repeat(width)).join(" │ ");
+      lines.push(`│ ${blank} │ ${pitchedLabel.slice(0, colWidth).padEnd(colWidth)} │`);
+    }
   });
 
   lines.push(
