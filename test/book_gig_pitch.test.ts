@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   DEFAULT_TEMPLATES,
   detectConversationContext,
@@ -1391,3 +1391,58 @@ for (const mutation of ["none", "missing-opener", "changed-body", "venue-subset"
     }
   });
 }
+
+Deno.test("resolveVenueStage: an already pitched venue gets its relationship's follow-up stage", () => {
+  const base: CandidateVenue = {
+    _id: "v1",
+    name: "Test Venue",
+    lastPitchDate: "2026-09-20T12:00:00.000Z",
+  };
+  assertEquals(resolveVenueStage(base), "second-pitch");
+  assertEquals(
+    resolveVenueStage({ ...base, reason: { lastGigDate: "2026-01-10" } }),
+    "second-pitch-returning",
+  );
+  assertEquals(
+    resolveVenueStage({ ...base, nextGig: { datetime: "2099-10-17T23:00:00.000Z" } }),
+    "second-pitch-upcoming",
+  );
+  assertEquals(resolveVenueStage({ ...base, lastPitchDate: null }), "cold");
+});
+
+Deno.test("renderPitch: refuses a follow-up with no template, naming the type and stage", () => {
+  const venue: CandidateVenue = {
+    _id: "v1",
+    name: "Test Venue",
+    venueType: "Originals",
+    lastPitchDate: "2026-09-20T12:00:00.000Z",
+  };
+  const weekend: TargetWeekend = {
+    start: "2026-10-16",
+    end: "2026-10-18",
+    rawText: "Oct 16-18 2026",
+    label: "October 16–18, 2026",
+    year: 2026,
+    month: 10,
+    days: [16, 17, 18],
+  };
+  assertThrows(
+    () => renderPitch(venue, weekend, {}, DEFAULT_TEMPLATES),
+    Error,
+    "no active second-pitch template for type Originals",
+  );
+});
+
+Deno.test("resolveIntroHtml: a returning follow-up keeps the returning conversation opener", () => {
+  const template: EmailTemplate = { type: "PubFestivalBrewery" };
+  for (const context of ["phone", "in-person", "general"] as const) {
+    assertEquals(
+      resolveIntroHtml(template, "second-pitch-returning", context),
+      resolveIntroHtml(template, "returning", context),
+    );
+    assertEquals(
+      resolveIntroHtml(template, "second-pitch", context),
+      resolveIntroHtml(template, "cold", context),
+    );
+  }
+});

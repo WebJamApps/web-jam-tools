@@ -558,6 +558,23 @@ export function normalizeEligibleBadge(badge: string): string {
 }
 
 /**
+ * The Gate 1 label for a venue already pitched for the target weekend, or null when it holds no
+ * readable last-pitch date. It states what the records hold and nothing more.
+ */
+export function formatPitchedLabel(v: CandidateVenue): string | null {
+  if (!v.lastPitchDate) return null;
+  const date = new Date(v.lastPitchDate);
+  if (Number.isNaN(date.getTime())) return null;
+  const formatted = date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "America/New_York",
+  });
+  return `Pitched ${formatted}, no reply recorded`;
+}
+
+/**
  * Identify eligibility status badge and exclusion reasoning for a candidate venue
  */
 export function identifyCandidateBadge(
@@ -1044,6 +1061,9 @@ export function renderCandidateTable(
       rawBadge = (badgeInfo.isExcluded && badgeInfo.badge)
         ? badgeInfo.badge
         : (c.exclusionReason || "Excluded");
+    }
+    if (isPitchableCandidate(c)) {
+      rawBadge = formatPitchedLabel(c) ?? rawBadge;
     }
 
     let badgeCol: string;
