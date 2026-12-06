@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # scripts/new-agent-worktree.sh — web-jam-tools#257
 #
-# Creates an isolated git worktree for a WebJamApps repo/branch, and seeds
-# gitignored .env / .env.test into it from the repo's main clone when
-# present (a fresh worktree never inherits gitignored files — that gap broke
-# local DB-backed test runs in isolated worktrees). The cp step depends on
-# hooks/block-secret-dumps.sh's cp/test exception added alongside this
-# script (#257) — without it, an agent working in the new worktree couldn't
-# `cp` the seeded files itself if it ever needed to redo this by hand.
+# Creates an isolated git worktree for a WebJamApps repo/branch, and prepares
+# its gitignored .env / .env.test from the repo's main clone through
+# scripts/prepare-worktree-settings.ts (web-jam-tools#2039): a fresh worktree
+# never inherits gitignored files, and that gap broke local DB-backed test runs
+# in isolated worktrees. The helper copies a file only when it is untracked and
+# ignored in both checkouts, writes it with mode 600, and prints one status line
+# per file on stderr without any value. A refusal or stale copy withholds local
+# tests but still hands over the worktree.
 #
 # Usage: scripts/new-agent-worktree.sh <Repo> <branch> [base]
 #   Repo   - sibling directory name under the WebJamApps workspace root
@@ -75,11 +76,16 @@ else
   git -C "$MAIN_CLONE" worktree add -b "$BRANCH" "$WORKTREE_DIR" "origin/$BASE"
 fi
 
-for f in .env .env.test; do
-  if test -f "$MAIN_CLONE/$f"; then
-    cp "$MAIN_CLONE/$f" "$WORKTREE_DIR/$f"
-    echo "Seeded $f into $WORKTREE_DIR" >&2
-  fi
-done
+# Local test settings (web-jam-tools#2039): the shared helper checks that each file is untracked
+# and ignored in both checkouts, copies it with mode 600 and prints one status line per file on
+# stderr. A refusal or stale copy withholds local tests but keeps the worktree handoff.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DENO_BIN="${DENO_BIN:-$(command -v deno 2>/dev/null || echo "$HOME/.deno/bin/deno")}"
+if ! "$DENO_BIN" run --quiet --config "$SCRIPT_DIR/../deno.json" \
+  --allow-read --allow-write="$WORKTREE_DIR" --allow-run=git \
+  "$SCRIPT_DIR/prepare-worktree-settings.ts" \
+  --main-clone "$MAIN_CLONE" --worktree "$WORKTREE_DIR" --file .env --file .env.test; then
+  echo "Local tests are withheld until the local settings above are fixed; the worktree is ready for other work." >&2
+fi
 
 echo "$WORKTREE_DIR"
