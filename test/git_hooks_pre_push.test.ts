@@ -935,6 +935,18 @@ Deno.test("filename check: a new branch excludes only what the destination adver
     assert(proven.scannerCalled);
     const bareUrl = await runHookWithStubs(work, newBranch(tip), dest, dest);
     assertContinued(bareUrl);
+
+    // A lookup that could resolve to some other repository proves nothing, even though each of
+    // these would list the destination holding the old history.
+    await git(work, "remote", "add", "decoy", dest);
+    const remoteName = await runHookWithStubs(work, newBranch(tip), "origin", "decoy");
+    assertSettingsRefusal(remoteName, "config/.env");
+    const relative = await runHookWithStubs(work, newBranch(tip), "origin", "../destination.git");
+    assertSettingsRefusal(relative, "config/.env");
+    const alias = "/nonexistent/alias.git";
+    await git(work, "config", `url.${dest}.insteadOf`, alias);
+    const rewritten = await runHookWithStubs(work, newBranch(tip), "origin", alias);
+    assertSettingsRefusal(rewritten, "config/.env");
   });
 });
 

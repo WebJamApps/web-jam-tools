@@ -94,12 +94,32 @@ DEST_TIPS_READ=0
 # prove nothing about the destination today. Writes `^<object>` for each advertised object this
 # clone holds as a commit or tag to "$FN_TMP/dest-tips". When the destination cannot be asked, the
 # file stays empty and the full history is inspected.
+#
+# `git ls-remote` resolves its argument afresh, so the listing is trusted only when that lookup is
+# tied to the URL git is pushing to: an absolute path, a `scheme://` URL or an scp-style
+# `host:path`, which `ls-remote --get-url` expands to exactly the same string. A relative path
+# could be read as a configured remote's name or against another directory, and a
+# `url.<base>.insteadOf` rule could send the lookup to a different repository.
+destination_lookup_is_literal() {
+  case "$PUSH_URL" in
+    /* | *://*) ;;
+    *)
+      local before_colon="${PUSH_URL%%:*}"
+      [ "$before_colon" != "$PUSH_URL" ] && [[ "$before_colon" != */* ]] || return 1
+      ;;
+  esac
+  local expanded
+  expanded="$("${GITX[@]}" ls-remote --get-url -- "$PUSH_URL" 2>/dev/null)" || return 1
+  [ "$expanded" = "$PUSH_URL" ]
+}
+
 read_destination_tips() {
   [ "$DEST_TIPS_READ" -eq 1 ] && return 0
   DEST_TIPS_READ=1
   : > "$FN_TMP/dest-tips"
   [ -n "$PUSH_URL" ] || return 0
   case "$PUSH_URL" in -*) return 0 ;; esac
+  destination_lookup_is_literal || return 0
   local listing oid _rest kind
   listing="$(GIT_TERMINAL_PROMPT=0 "${GITX[@]}" ls-remote -- "$PUSH_URL" 2>/dev/null)" || return 0
   local candidates=()
