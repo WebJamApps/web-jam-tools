@@ -159,14 +159,23 @@ Check the year's books with `deno task accounting:verify`, which runs `rledger c
    deno task accounting:import --statement statements/<year>/<file>.csv --importer <profile>
    ```
    It runs `rledger extract` with `--config` pointing at the books' own `importers.toml` (or the
-   file named with `--config`) and `--importer` naming the profile. Why `--config` is always
-   passed is explained under "Each month" in the design, which also holds the literal cases.
+   file named with `--config`), `--importer` naming the profile, and `--ledger` naming the year's
+   books. Why `--config` is always passed is explained under "Each month" in the design, which
+   also holds the literal cases.
+   - `--ledger` lets rustledger 0.25+ read the account's currency from its `open` directive in
+     the books. It never skips a line; only `--existing` does that.
+   - Each profile in `importers.toml` still sets `currency = "USD"`, so an import works even
+     before the account's `open` directive is in the books.
    - A line with a bank line id is matched by its id: it is left out when the books already hold
      that id as `bank_id` metadata or the file carries it earlier, and a `0.00` line is left out.
-     The rest go through `rledger extract` without `--existing`, so two identical same-day
-     purchases with their own ids are both kept, and each imported transaction gets
-     `bank_id: "<id>"`. If the extracted transactions do not match those lines one to one, in
-     order and on the same dates, it refuses.
+     The rest are sorted by date, keeping the file's order within a date, and go through
+     `rledger extract` without `--existing`, so two identical same-day purchases with their own
+     ids are both kept.
+   - rustledger prints the transactions in date order and may reorder lines that share a date,
+     so each extracted transaction is paired with its line by date and amount. The description
+     breaks a tie between lines with the same date and amount, then the file's order. Each
+     imported transaction gets its line's `bank_id: "<id>"`. If the count, a date or an amount
+     does not match the lines, it refuses.
    - A line with no id goes through `rledger extract --existing` naming the year's books.
    - Either way, running a file twice adds nothing.
    - The profile's `mappings` give each line its category, matched on the description; a line no
@@ -177,8 +186,9 @@ Check the year's books with `deno task accounting:verify`, which runs `rledger c
      must pass `rledger check` before they replace the books.
    - It refuses, and leaves the books exactly as they were, when the file is not a clean CSV or
      cannot be read, `rledger` cannot run, `importers.toml` cannot be read, the profile is not
-     found, the books cannot be read, the extracted lines do not match the file's lines, or the
-     staged books fail `rledger check`. `--dry-run` shows what it would import.
+     found, the books cannot be read, the extracted lines do not match the file's lines in count,
+     date or amount, or the staged books fail `rledger check`. `--dry-run` shows what it would
+     import.
 3. **Month-End Close**: Once the month's lines are in and match the statement:
    ```sh
    deno task accounting:close-month --year <year> --month <month> --balance <account>=<amount>
