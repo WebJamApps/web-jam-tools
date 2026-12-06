@@ -5,7 +5,6 @@ import {
   discoverTestFiles,
   HEAVY_TEST_FILES,
   inspectSentinelFile,
-  parseAllFilesLineCoverage,
   parseWorkerCount,
   partitionTestFiles,
   runCoverageWorkers,
@@ -191,15 +190,6 @@ Deno.test("buildWorkerEnv sets AGY_HOOK_RECORD_PATH sentinel and nonexistent wor
   assertEquals(env.GIT_CONFIG_COUNT, "1");
   assertEquals(env.GIT_CONFIG_KEY_0, "core.hooksPath");
   assertEquals(env.GIT_CONFIG_VALUE_0, "/dev/null");
-});
-
-Deno.test("parseAllFilesLineCoverage strips ANSI codes and extracts All files line percentage", () => {
-  const table = [
-    "| File | Branch % | Func % | Line % |",
-    "| \x1b[32mAll files\x1b[0m | 89.7 | 97.8 | \x1b[32m 91.0 \x1b[0m |",
-  ].join("\n");
-  assertEquals(parseAllFilesLineCoverage(table), 91.0);
-  assertEquals(parseAllFilesLineCoverage("no summary"), null);
 });
 
 async function runCoverageScriptWithStubCoveragePct(

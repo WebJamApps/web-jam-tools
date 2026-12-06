@@ -224,20 +224,6 @@ export async function inspectSentinelFile(
   return failures;
 }
 
-/** Parse the `All files` line coverage percentage from `deno coverage` stdout (ANSI-stripped). */
-export function parseAllFilesLineCoverage(report: string): number | null {
-  // deno-lint-ignore no-control-regex
-  const stripped = report.replace(/\x1b\[[0-9;]*m/g, "");
-  const lines = stripped.split(/\r?\n/).filter((line) => line.includes("All files"));
-  const target = lines.at(-1);
-  if (!target) return null;
-  const cols = target.split("|");
-  const rawPct = cols[4]?.trim();
-  if (!rawPct || !/^\d+(?:\.\d+)?$/.test(rawPct)) return null;
-  const parsed = Number.parseFloat(rawPct);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 async function defaultExecuteWorker(
   args: string[],
   env: Record<string, string>,

@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertMatch } from "@std/assert";
 
 const targetedCases: ReadonlyArray<readonly [file: string, filter: string]> = [
   [
@@ -36,6 +36,13 @@ Deno.test("direct hook tests leave an inherited recording sentinel unchanged", a
         stderr: "piped",
       }).output();
       assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
+      // `deno test --filter` exits 0 when the name matches nothing, so a renamed test would
+      // leave its case running nothing; require at least one passing test.
+      assertMatch(
+        new TextDecoder().decode(result.stdout),
+        /\b[1-9]\d* passed\b/,
+        `filter ${JSON.stringify(filter)} in ${file} matched no test`,
+      );
       assertEquals(await Deno.readFile(record), sentinel);
     }
   } finally {
