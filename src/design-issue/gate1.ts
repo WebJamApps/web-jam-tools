@@ -27,6 +27,10 @@ export interface Gate1Options {
   noOpen?: boolean;
   screenshotImpl?: (htmlPath: string, screenshotPath: string) => Promise<{ sizeBytes: number }>;
   openBrowserImpl?: (htmlPath: string, display?: string) => Promise<void>;
+  /** Optional dependency overrides passed to `defaultOpenBrowserImpl` when `openBrowserImpl` is omitted. */
+  openBrowserDeps?: OpenBrowserDeps;
+  /** Optional design-doc renderer override for tests. */
+  renderDesignDocImpl?: typeof renderDesignDocWithMeta;
   display?: string;
   theme?: string;
   dropboxDir?: string;
@@ -179,6 +183,166 @@ export async function defaultScreenshotImpl(
   }
 }
 
+const WARM_HANDOFF_TIMEOUT_MS = 10_000;
+const WARM_HANDOFF_MARKER = "Opening in existing browser session.";
+const COLD_START_POLL_ATTEMPTS = 6;
+const COLD_START_POLL_INTERVAL_MS = 200;
+
+export type LaunchBrowserFn = (
+  bin: string,
+  args: string[],
+  env: Record<string, string>,
+) => void | Promise<void>;
+
+export interface SyncCommandResult {
+  success: boolean;
+  code: number;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+}
+
+export interface OpenBrowserDeps {
+  /** Override for resolving an executable on PATH (defaults to scanning `env.PATH`). */
+  findExecutable?: (binName: string, pathEnv: string) => Promise<string | null>;
+  /** Override for checking whether a live `chrome` process is running (defaults to `pgrep -x chrome`). */
+  isChromeRunning?: () => Promise<boolean>;
+  /** Override for synchronous warm-handoff execution with timeout. */
+  runSync?: (
+    bin: string,
+    args: string[],
+    env: Record<string, string>,
+    timeoutMs: number,
+  ) => Promise<SyncCommandResult>;
+  /** Override for cold-start detached launch. */
+  launch?: LaunchBrowserFn;
+  /** Override for startup polling delay during cold start. */
+  waitMs?: (ms: number) => Promise<void>;
+  /** Override for warm-handoff timeout in ms (defaults to 10_000). */
+  warmHandoffTimeoutMs?: number;
+  /** Override process environment (defaults to `Deno.env.toObject()`). */
+  env?: Record<string, string>;
+}
+
+/**
+ * Verifies the rendered HTML file exists, is non-empty, and carries `data-theme="dark"`
+ * on its opening `<html>` tag. Fails closed before any Chrome process is launched.
+ */
+async function verifyDarkModeHtml(absHtmlPath: string): Promise<void> {
+  let html: string;
+  try {
+    html = await Deno.readTextFile(absHtmlPath);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `dark-mode HTML verification failed: could not read ${absHtmlPath}: ${msg}`,
+    );
+  }
+  if (html.trim() === "") {
+    throw new Error(
+      `dark-mode HTML verification failed: rendered HTML file at ${absHtmlPath} is empty`,
+    );
+  }
+  const stripped = html.replace(/<!--[\s\S]*?-->/g, "");
+  const htmlTagMatch = stripped.match(/<html(?:\s([^>]*))?>/i);
+  const attrs = htmlTagMatch?.[1] ?? "";
+  const hasDarkTheme = /(?:^|\s)data-theme\s*=\s*(?:"dark"|'dark')(?=\s|$)/i.test(attrs);
+  if (!hasDarkTheme) {
+    throw new Error(
+      `dark-mode HTML verification failed: opening <html> tag in ${absHtmlPath} must carry data-theme="dark"`,
+    );
+  }
+}
+
+/**
+ * Resolves `binName` on `pathEnv`, returning the full path only if it is an executable file.
+ */
+async function defaultFindExecutable(binName: string, pathEnv: string): Promise<string | null> {
+  if (!pathEnv) return null;
+  for (const dir of pathEnv.split(path.DELIMITER)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, binName);
+    try {
+      const info = await Deno.stat(candidate);
+      if (info.isFile && (info.mode === null || (info.mode & 0o111) !== 0)) {
+        return candidate;
+      }
+    } catch {
+      // keep searching remaining PATH entries
+    }
+  }
+  return null;
+}
+
+/** Returns true when a live `chrome` process is running. */
+async function defaultIsChromeRunning(): Promise<boolean> {
+  try {
+    const out = await new Deno.Command("pgrep", {
+      args: ["-x", "chrome"],
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    return out.success;
+  } catch {
+    return false;
+  }
+}
+
+/** Runs `bin` synchronously with piped stdout/stderr and a hard timeout, reaping on timeout. */
+async function defaultRunSync(
+  bin: string,
+  args: string[],
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<SyncCommandResult> {
+  const child = new Deno.Command(bin, {
+    args,
+    env,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+
+  let timedOut = false;
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timerId = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      reject(new Error(`timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    const output = await Promise.race([child.output(), timeoutPromise]);
+    return {
+      success: output.success,
+      code: output.code,
+      stdout: new TextDecoder().decode(output.stdout),
+      stderr: new TextDecoder().decode(output.stderr),
+      timedOut: false,
+    };
+  } catch (err) {
+    if (timedOut) {
+      await child.output().catch(() => {});
+      return {
+        success: false,
+        code: -1,
+        stdout: "",
+        stderr: "",
+        timedOut: true,
+      };
+    }
+    throw err;
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId);
+  }
+}
+
 /** Starts `bin` detached from this process. Throws when the program cannot be started. */
 function spawnDetached(bin: string, args: string[], env: Record<string, string>): void {
   const child = new Deno.Command(bin, {
@@ -191,28 +355,103 @@ function spawnDetached(bin: string, args: string[], env: Record<string, string>)
   child.unref();
 }
 
+function formatChromeLaunchError(err: unknown): Error {
+  if (err instanceof Deno.errors.NotFound) {
+    return new Error("google-chrome was not found on PATH");
+  }
+  return new Error(
+    `Failed to launch Google Chrome: ${err instanceof Error ? err.message : String(err)}`,
+  );
+}
+
 /**
- * Opens the rendered HTML in Google Chrome on the active display, without waiting for Chrome to
- * exit. Chrome is started directly, not through a backgrounded shell command, so a missing
- * executable throws instead of going unreported (web-jam-tools#1455).
+ * Opens the rendered dark-mode HTML in Google Chrome on the active display and verifies Chrome
+ * accepted it before returning:
+ * 1. Verifies the HTML file exists, is non-empty, and has `data-theme="dark"` on `<html>`.
+ * 2. Verifies an executable `google-chrome` exists on `env.PATH`.
+ * 3. Warm start (Chrome already running): runs synchronous handoff with a 10s timeout and
+ *    requires exit 0 plus `"Opening in existing browser session."` in stdout.
+ * 4. Cold start (no Chrome running): launches `setsid --fork <chrome> file://...` (with direct
+ *    detached fallback when `setsid` is absent) and confirms a live `chrome` process exists.
  */
-export function defaultOpenBrowserImpl(
+export async function defaultOpenBrowserImpl(
   htmlPath: string,
   display?: string,
-  launch: (bin: string, args: string[], env: Record<string, string>) => void = spawnDetached,
+  depsOrLaunch: OpenBrowserDeps | LaunchBrowserFn = {},
 ): Promise<void> {
   const absHtmlPath = path.resolve(htmlPath);
-  const activeDisplay = display || Deno.env.get("DISPLAY") || ":0";
-  const env = { ...Deno.env.toObject(), DISPLAY: activeDisplay };
-  try {
-    launch("google-chrome", [`file://${absHtmlPath}`], env);
-  } catch (err) {
-    const reason = err instanceof Deno.errors.NotFound
-      ? "google-chrome was not found on PATH"
-      : `Failed to launch Google Chrome: ${err instanceof Error ? err.message : String(err)}`;
-    return Promise.reject(new Error(reason));
+  await verifyDarkModeHtml(absHtmlPath);
+
+  const deps: OpenBrowserDeps = typeof depsOrLaunch === "function"
+    ? {
+      launch: depsOrLaunch,
+      isChromeRunning: () => Promise.resolve(false),
+      findExecutable: (binName) =>
+        Promise.resolve(binName === "google-chrome" ? "google-chrome" : null),
+    }
+    : depsOrLaunch;
+
+  const baseEnv = deps.env ?? Deno.env.toObject();
+  const activeDisplay = display || baseEnv["DISPLAY"] || ":0";
+  const launchEnv = { ...baseEnv, DISPLAY: activeDisplay };
+  const pathEnv = baseEnv["PATH"] ?? "";
+  const findExecutable = deps.findExecutable ?? defaultFindExecutable;
+
+  const chromeBin = await findExecutable("google-chrome", pathEnv);
+  if (!chromeBin) {
+    throw new Error("google-chrome was not found on PATH");
   }
-  return Promise.resolve();
+
+  const fileUrl = `file://${absHtmlPath}`;
+  const isChromeRunning = deps.isChromeRunning ?? defaultIsChromeRunning;
+
+  if (await isChromeRunning()) {
+    const runSync = deps.runSync ?? defaultRunSync;
+    const timeoutMs = deps.warmHandoffTimeoutMs ?? WARM_HANDOFF_TIMEOUT_MS;
+    let res: SyncCommandResult;
+    try {
+      res = await runSync(chromeBin, [fileUrl], launchEnv, timeoutMs);
+    } catch (err) {
+      throw formatChromeLaunchError(err);
+    }
+    if (res.timedOut) {
+      throw new Error(
+        `Failed to launch Google Chrome: warm handoff timed out after ${timeoutMs}ms`,
+      );
+    }
+    if (!res.success) {
+      const detail = res.stderr.trim() || `exit code ${res.code}`;
+      throw new Error(`Failed to launch Google Chrome: ${detail}`);
+    }
+    if (!res.stdout.includes(WARM_HANDOFF_MARKER)) {
+      throw new Error(
+        `Chrome handoff could not be verified: expected "${WARM_HANDOFF_MARKER}" in stdout`,
+      );
+    }
+    return;
+  }
+
+  const setsidBin = await findExecutable("setsid", pathEnv);
+  const launch = deps.launch ?? spawnDetached;
+  const waitMs = deps.waitMs ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const launchBin = setsidBin ?? chromeBin;
+  const launchArgs = setsidBin ? ["--fork", chromeBin, fileUrl] : [fileUrl];
+
+  try {
+    await launch(launchBin, launchArgs, launchEnv);
+  } catch (err) {
+    throw formatChromeLaunchError(err);
+  }
+
+  for (let attempt = 0; attempt < COLD_START_POLL_ATTEMPTS; attempt++) {
+    await waitMs(COLD_START_POLL_INTERVAL_MS);
+    if (await isChromeRunning()) {
+      return;
+    }
+  }
+  throw new Error(
+    "Failed to launch Google Chrome: Chrome did not stay running after launch",
+  );
 }
 
 /**
@@ -386,7 +625,8 @@ export async function runGate1(options: Gate1Options): Promise<Gate1Result> {
 
   const htmlPath = resolveHtmlPath(absDocPath);
   const fallbackTitle = path.basename(absDocPath, path.extname(absDocPath));
-  const { html: renderedHtml, changeCount } = renderDesignDocWithMeta(
+  const renderDesignDoc = options.renderDesignDocImpl ?? renderDesignDocWithMeta;
+  const { html: renderedHtml, changeCount } = renderDesignDoc(
     markdownContent,
     fallbackTitle,
     {
@@ -417,7 +657,9 @@ export async function runGate1(options: Gate1Options): Promise<Gate1Result> {
 
   let opened = false;
   if (!options.noOpen) {
-    const openRunner = options.openBrowserImpl || defaultOpenBrowserImpl;
+    const openRunner = options.openBrowserImpl ||
+      ((targetHtmlPath: string, targetDisplay?: string) =>
+        defaultOpenBrowserImpl(targetHtmlPath, targetDisplay, options.openBrowserDeps));
     await openRunner(htmlPath, options.display);
     opened = true;
   }

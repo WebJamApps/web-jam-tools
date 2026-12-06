@@ -480,64 +480,625 @@ Deno.test("runGate1 fails loudly when browser launch fails", async () => {
   }
 });
 
-Deno.test("defaultOpenBrowserImpl starts google-chrome directly with the file URL and the display", async () => {
-  const tempDir = await Deno.makeTempDir({ prefix: "gate1-open-browser-" });
-  const htmlPath = path.join(tempDir, "test.html");
-  await Deno.writeTextFile(htmlPath, "<h1>Test</h1>");
+// --- "Chrome launch detached session" (web-jam-tools#1887) ---
+
+const DARK_MODE_HTML = `<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head><title>Test</title></head>
+<body><h1>Test</h1></body>
+</html>
+`;
+
+async function gate1RecordExists(docPath: string, stateDir: string): Promise<boolean> {
+  return await Deno.stat(getGate1RecordPath(docPath, stateDir))
+    .then(() => true)
+    .catch(() => false);
+}
+
+async function createExecutableStub(dir: string, name: string, body: string): Promise<string> {
+  const filePath = path.join(dir, name);
+  await Deno.writeTextFile(filePath, body);
+  await Deno.chmod(filePath, 0o755);
+  return filePath;
+}
+
+Deno.test('chrome launch case 1: lacks data-theme="dark" (or missing/empty) refuses before launching Chrome and does not open Gate 1 record', async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case1-" });
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
 
   try {
-    let capturedBin = "";
-    let capturedArgs: string[] = [];
-    let capturedEnv: Record<string, string> = {};
-    await defaultOpenBrowserImpl(htmlPath, ":99", (bin, args, env) => {
-      capturedBin = bin;
-      capturedArgs = args;
-      capturedEnv = env;
-    });
-    assertEquals(capturedBin, "google-chrome");
-    assertEquals(capturedArgs, [`file://${htmlPath}`]);
-    assertEquals(capturedEnv["DISPLAY"], ":99");
-    if (Deno.env.get("PATH")) {
-      assertEquals(capturedEnv["PATH"], Deno.env.get("PATH"));
-    }
+    let finderCalled = false;
+    let runSyncCalled = false;
+    let launchCalled = false;
+    const probeDeps = {
+      findExecutable: () => {
+        finderCalled = true;
+        return Promise.resolve("/stub/google-chrome");
+      },
+      isChromeRunning: () => Promise.resolve(false),
+      runSync: () => {
+        runSyncCalled = true;
+        return Promise.resolve({ success: true, code: 0, stdout: "", stderr: "" });
+      },
+      launch: () => {
+        launchCalled = true;
+      },
+    };
+
+    // Missing file
+    await assertRejects(
+      () => defaultOpenBrowserImpl(path.join(tempDir, "missing.html"), ":0", probeDeps),
+      Error,
+      "dark-mode HTML verification failed",
+    );
+
+    // Empty file
+    const emptyHtml = path.join(tempDir, "empty.html");
+    await Deno.writeTextFile(emptyHtml, "   \n");
+    await assertRejects(
+      () => defaultOpenBrowserImpl(emptyHtml, ":0", probeDeps),
+      Error,
+      "dark-mode HTML verification failed",
+    );
+
+    // Non-dark <html> even when body text mentions data-theme="dark"
+    const lightHtml = path.join(tempDir, "light.html");
+    await Deno.writeTextFile(
+      lightHtml,
+      '<html lang="en" data-theme="light"><body>data-theme="dark"</body></html>',
+    );
+    await assertRejects(
+      () => defaultOpenBrowserImpl(lightHtml, ":0", probeDeps),
+      Error,
+      "dark-mode HTML verification failed",
+    );
+
+    assertEquals(finderCalled, false);
+    assertEquals(runSyncCalled, false);
+    assertEquals(launchCalled, false);
+
+    // Through runGate1: Gate 1 record must NOT be opened
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          renderDesignDocImpl: () => ({
+            html: '<!DOCTYPE html><html lang="en"><body>Plain</body></html>',
+            changeCount: 0,
+          }),
+          openBrowserDeps: probeDeps,
+        }),
+      Error,
+      "dark-mode HTML verification failed",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+    assertEquals(finderCalled, false);
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
 });
 
-Deno.test("defaultOpenBrowserImpl rejects when the launcher cannot start Chrome (web-jam-tools#1455)", async () => {
-  await assertRejects(
-    () =>
-      defaultOpenBrowserImpl("/tmp/x.html", ":0", () => {
-        throw new Deno.errors.NotFound("google-chrome: No such file or directory");
-      }),
-    Error,
-    "google-chrome was not found on PATH",
-  );
-  await assertRejects(
-    () =>
-      defaultOpenBrowserImpl("/tmp/x.html", ":0", () => {
-        throw new Error("spawn denied");
-      }),
-    Error,
-    "Failed to launch Google Chrome: spawn denied",
-  );
+Deno.test('chrome launch case 2: dark HTML + google-chrome on PATH + warm handoff prints "Opening in existing browser session." opens Gate 1 record', async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case2-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    const stubChrome = await createExecutableStub(
+      binDir,
+      "google-chrome",
+      '#!/bin/sh\nprintf "Opening in existing browser session.\\n"\n',
+    );
+    const result = await runGate1({
+      docPath,
+      stateDir,
+      display: ":99",
+      screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+      openBrowserDeps: {
+        env: { PATH: binDir, DISPLAY: ":1" },
+        isChromeRunning: () => Promise.resolve(true),
+      },
+    });
+    assertEquals(result.opened, true);
+    assertEquals(await gate1RecordExists(docPath, stateDir), true);
+
+    // Also verify exact args, env, and 10s timeout passed to runSync
+    let capturedBin = "";
+    let capturedArgs: string[] = [];
+    let capturedEnv: Record<string, string> = {};
+    let capturedTimeout = 0;
+    const htmlPath = path.join(tempDir, "doc.html");
+    await defaultOpenBrowserImpl(htmlPath, ":99", {
+      env: { PATH: binDir, DISPLAY: ":1" },
+      isChromeRunning: () => Promise.resolve(true),
+      runSync: (bin, args, env, timeoutMs) => {
+        capturedBin = bin;
+        capturedArgs = args;
+        capturedEnv = env;
+        capturedTimeout = timeoutMs;
+        return Promise.resolve({
+          success: true,
+          code: 0,
+          stdout: "Opening in existing browser session.\n",
+          stderr: "",
+        });
+      },
+    });
+    assertEquals(capturedBin, stubChrome);
+    assertEquals(capturedArgs, [`file://${htmlPath}`]);
+    assertEquals(capturedEnv["DISPLAY"], ":99");
+    assertEquals(capturedTimeout, 10_000);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
 });
 
-Deno.test("defaultOpenBrowserImpl reports a missing Chrome through the real launcher (web-jam-tools#1455)", async () => {
-  const emptyBin = await Deno.makeTempDir({ prefix: "gate1-no-chrome-" });
-  const originalPath = Deno.env.get("PATH");
-  Deno.env.set("PATH", emptyBin);
+Deno.test("chrome launch case 3: warm handoff exits 0 with empty stdout refuses and does not open Gate 1 record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case3-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
   try {
+    await createExecutableStub(binDir, "google-chrome", "#!/bin/sh\nexit 0\n");
     await assertRejects(
-      () => defaultOpenBrowserImpl("/tmp/x.html", ":0"),
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+            isChromeRunning: () => Promise.resolve(true),
+          },
+        }),
+      Error,
+      "Chrome handoff could not be verified",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 4: warm handoff exits 1 or times out refuses and does not open Gate 1 record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case4-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    // Non-zero exit (1)
+    await createExecutableStub(
+      binDir,
+      "google-chrome",
+      '#!/bin/sh\necho "display connection refused" >&2\nexit 1\n',
+    );
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+            isChromeRunning: () => Promise.resolve(true),
+          },
+        }),
+      Error,
+      "Failed to launch Google Chrome: display connection refused",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+
+    // Timeout via real defaultRunSync
+    await createExecutableStub(
+      binDir,
+      "google-chrome",
+      "#!/bin/sh\n/bin/sleep 5\n",
+    );
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+            isChromeRunning: () => Promise.resolve(true),
+            warmHandoffTimeoutMs: 50,
+          },
+        }),
+      Error,
+      "Failed to launch Google Chrome: warm handoff timed out",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 5: cold start with setsid on PATH launches setsid --fork and confirms live chrome process", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case5-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    const stubChrome = await createExecutableStub(binDir, "google-chrome", "#!/bin/sh\nexit 0\n");
+    const stubSetsid = await createExecutableStub(binDir, "setsid", "#!/bin/sh\nexit 0\n");
+    let checks = 0;
+    let capturedBin = "";
+    let capturedArgs: string[] = [];
+    let capturedEnv: Record<string, string> = {};
+
+    const result = await runGate1({
+      docPath,
+      stateDir,
+      display: ":42",
+      screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+      openBrowserDeps: {
+        env: { PATH: binDir },
+        isChromeRunning: () => {
+          checks++;
+          return Promise.resolve(checks >= 2);
+        },
+        waitMs: () => Promise.resolve(),
+        launch: (bin, args, env) => {
+          capturedBin = bin;
+          capturedArgs = args;
+          capturedEnv = env;
+        },
+      },
+    });
+    const htmlPath = path.join(tempDir, "doc.html");
+    assertEquals(result.opened, true);
+    assertEquals(await gate1RecordExists(docPath, stateDir), true);
+    assertEquals(capturedBin, stubSetsid);
+    assertEquals(capturedArgs, ["--fork", stubChrome, `file://${htmlPath}`]);
+    assertEquals(capturedEnv["DISPLAY"], ":42");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 6: cold start without setsid falls back to direct detached launch and confirms live chrome", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case6-" });
+  const binDir = path.join(tempDir, "bin");
+  const htmlPath = path.join(tempDir, "test.html");
+  await Deno.mkdir(binDir);
+  await Deno.writeTextFile(htmlPath, DARK_MODE_HTML);
+
+  try {
+    const stubChrome = await createExecutableStub(binDir, "google-chrome", "#!/bin/sh\nexit 0\n");
+    let checks = 0;
+    let capturedBin = "";
+    let capturedArgs: string[] = [];
+    let capturedEnv: Record<string, string> = {};
+
+    await defaultOpenBrowserImpl(htmlPath, ":55", {
+      env: { PATH: binDir },
+      isChromeRunning: () => {
+        checks++;
+        return Promise.resolve(checks >= 2);
+      },
+      waitMs: () => Promise.resolve(),
+      launch: (bin, args, env) => {
+        capturedBin = bin;
+        capturedArgs = args;
+        capturedEnv = env;
+      },
+    });
+    assertEquals(capturedBin, stubChrome);
+    assertEquals(capturedArgs, [`file://${htmlPath}`]);
+    assertEquals(capturedEnv["DISPLAY"], ":55");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 7: cold start finds no running chrome process refuses and does not open Gate 1 record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case7-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    await createExecutableStub(binDir, "google-chrome", "#!/bin/sh\nexit 0\n");
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+            isChromeRunning: () => Promise.resolve(false),
+            waitMs: () => Promise.resolve(),
+            launch: () => {},
+          },
+        }),
+      Error,
+      "Chrome did not stay running after launch",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 8: empty PATH or non-executable google-chrome refuses without spawning setsid or opening Gate 1 record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case8-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  const setsidLog = path.join(tempDir, "setsid-called.log");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    // Empty PATH
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: "" },
+          },
+        }),
       Error,
       "google-chrome was not found on PATH",
     );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+
+    // Non-executable google-chrome + executable setsid on PATH
+    const nonExecChrome = path.join(binDir, "google-chrome");
+    await Deno.writeTextFile(nonExecChrome, "#!/bin/sh\nexit 0\n");
+    await Deno.chmod(nonExecChrome, 0o644);
+    await createExecutableStub(
+      binDir,
+      "setsid",
+      `#!/usr/bin/env bash\necho "SPAWNED" >> "${setsidLog}"\n`,
+    );
+
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+          },
+        }),
+      Error,
+      "google-chrome was not found on PATH",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+    const setsidSpawned = await Deno.stat(setsidLog).then(() => true).catch(() => false);
+    assertEquals(setsidSpawned, false);
   } finally {
-    if (originalPath === undefined) Deno.env.delete("PATH");
-    else Deno.env.set("PATH", originalPath);
-    await Deno.remove(emptyBin, { recursive: true });
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch cases 9 & 10: custom injected launch throwing NotFound or spawn denied reports exact error", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-cases9-10-" });
+  const htmlPath = path.join(tempDir, "test.html");
+  await Deno.writeTextFile(htmlPath, DARK_MODE_HTML);
+
+  try {
+    // Case 9: Deno.errors.NotFound via OpenBrowserDeps and via positional LaunchBrowserFn
+    await assertRejects(
+      () =>
+        defaultOpenBrowserImpl(htmlPath, ":0", {
+          findExecutable: (b) =>
+            Promise.resolve(b === "google-chrome" ? "/stub/google-chrome" : null),
+          isChromeRunning: () => Promise.resolve(false),
+          launch: () => {
+            throw new Deno.errors.NotFound("google-chrome: No such file or directory");
+          },
+        }),
+      Error,
+      "google-chrome was not found on PATH",
+    );
+    await assertRejects(
+      () =>
+        defaultOpenBrowserImpl(htmlPath, ":0", () => {
+          throw new Deno.errors.NotFound("google-chrome: No such file or directory");
+        }),
+      Error,
+      "google-chrome was not found on PATH",
+    );
+
+    // Case 10: Error("spawn denied") via OpenBrowserDeps and via positional LaunchBrowserFn
+    await assertRejects(
+      () =>
+        defaultOpenBrowserImpl(htmlPath, ":0", {
+          findExecutable: (b) =>
+            Promise.resolve(b === "google-chrome" ? "/stub/google-chrome" : null),
+          isChromeRunning: () => Promise.resolve(false),
+          launch: () => {
+            throw new Error("spawn denied");
+          },
+        }),
+      Error,
+      "Failed to launch Google Chrome: spawn denied",
+    );
+    await assertRejects(
+      () =>
+        defaultOpenBrowserImpl(htmlPath, ":0", () => {
+          throw new Error("spawn denied");
+        }),
+      Error,
+      "Failed to launch Google Chrome: spawn denied",
+    );
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 11: real launcher with stub google-chrome and real /usr/bin/setsid runs in detached session and survives process-group teardown", async () => {
+  const setsidStat = await Deno.stat("/usr/bin/setsid").catch(() => null);
+  if (!setsidStat?.isFile) {
+    throw new Error("Expected /usr/bin/setsid to exist for session-isolation test");
+  }
+
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case11-" });
+  const binDir = path.join(tempDir, "bin");
+  const htmlPath = path.join(tempDir, "test.html");
+  const logPath = path.join(tempDir, "stub-chrome.log");
+  const runnerLogPath = path.join(tempDir, "runner.log");
+  const runnerScript = path.join(tempDir, "run-open.ts");
+  await Deno.mkdir(binDir);
+  await Deno.writeTextFile(htmlPath, DARK_MODE_HTML);
+
+  let stubPid: number | null = null;
+  try {
+    // Stub google-chrome records PID, PGID, SID, arg1, DISPLAY and sleeps so liveness & teardown can be observed.
+    await createExecutableStub(
+      binDir,
+      "google-chrome",
+      `#!/usr/bin/env bash
+set -euo pipefail
+ps_info="$(ps -o pid=,pgid=,sid= -p $$)"
+{
+  printf 'PS=%s\\n' "$ps_info"
+  printf 'ARG=%s\\n' "$1"
+  printf 'DISPLAY=%s\\n' "\${DISPLAY:-}"
+} > "${logPath}.tmp"
+mv "${logPath}.tmp" "${logPath}"
+sleep 15
+`,
+    );
+
+    const gate1ModuleUrl = new URL("../src/design-issue/gate1.ts", import.meta.url).href;
+    await Deno.writeTextFile(
+      runnerScript,
+      `import { defaultOpenBrowserImpl } from ${JSON.stringify(gate1ModuleUrl)};
+const runnerPs = new TextDecoder().decode(
+  (await new Deno.Command("ps", { args: ["-o", "pgid=,sid=", "-p", String(Deno.pid)], stdout: "piped" }).output()).stdout,
+).trim();
+await Deno.writeTextFile(${JSON.stringify(runnerLogPath)}, runnerPs);
+let calls = 0;
+await defaultOpenBrowserImpl(${JSON.stringify(htmlPath)}, ":77", {
+  env: {
+    PATH: ${JSON.stringify(`${binDir}:/usr/bin:/bin`)},
+    HOME: ${JSON.stringify(Deno.env.get("HOME") ?? tempDir)},
+  },
+  isChromeRunning: async () => {
+    calls++;
+    if (calls === 1) return false;
+    try {
+      const content = await Deno.readTextFile(${JSON.stringify(logPath)});
+      const m = content.match(/^PS=\\s*(\\d+)\\s+(\\d+)\\s+(\\d+)/m);
+      if (!m) return false;
+      Deno.kill(Number(m[1]), 0);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  waitMs: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 50))),
+});
+`,
+    );
+
+    const repoRoot = path.resolve(path.dirname(path.fromFileUrl(import.meta.url)), "..");
+    // Run the caller inside its own session/process-group via real /usr/bin/setsid --wait,
+    // mimicking agy's command runner tearing down its process group on exit.
+    const runnerOut = await new Deno.Command("/usr/bin/setsid", {
+      args: [
+        "--wait",
+        Deno.execPath(),
+        "run",
+        "--cached-only",
+        "--config",
+        path.join(repoRoot, "deno.json"),
+        "--allow-env",
+        "--allow-read",
+        "--allow-write",
+        "--allow-run",
+        runnerScript,
+      ],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(
+      runnerOut.success,
+      true,
+      `runner failed: ${new TextDecoder().decode(runnerOut.stderr)}`,
+    );
+
+    const runnerPsMatch = (await Deno.readTextFile(runnerLogPath)).match(/(\d+)\s+(\d+)/);
+    assertEquals(runnerPsMatch !== null, true);
+    const runnerPgid = Number(runnerPsMatch![1]);
+    const runnerSid = Number(runnerPsMatch![2]);
+
+    // Explicitly send SIGKILL to the runner's process group (if anything remains) to simulate teardown.
+    try {
+      Deno.kill(-runnerPgid, "SIGKILL");
+    } catch {
+      // expected once the runner exited
+    }
+
+    const logContent = await Deno.readTextFile(logPath);
+    const psMatch = logContent.match(/^PS=\s*(\d+)\s+(\d+)\s+(\d+)/m);
+    assertEquals(psMatch !== null, true, `missing PS line in ${logContent}`);
+    stubPid = Number(psMatch![1]);
+    const stubPgid = Number(psMatch![2]);
+    const stubSid = Number(psMatch![3]);
+
+    const parentPsOut = await new Deno.Command("ps", {
+      args: ["-o", "pgid=,sid=", "-p", String(Deno.pid)],
+      stdout: "piped",
+    }).output();
+    const parentMatch = new TextDecoder().decode(parentPsOut.stdout).trim().match(/(\d+)\s+(\d+)/);
+    assertEquals(parentMatch !== null, true);
+    const parentPgid = Number(parentMatch![1]);
+    const parentSid = Number(parentMatch![2]);
+
+    assertEquals(stubPgid !== parentPgid, true, "stub PGID must differ from parent Deno PGID");
+    assertEquals(stubSid !== parentSid, true, "stub SID must differ from parent Deno SID");
+    assertEquals(stubPgid !== runnerPgid, true, "stub PGID must differ from runner PGID");
+    assertEquals(stubSid !== runnerSid, true, "stub SID must differ from runner SID");
+    assertStringIncludes(logContent, `ARG=file://${htmlPath}`);
+    assertStringIncludes(logContent, "DISPLAY=:77");
+
+    // Verify stub is still alive after runner exited and survived process-group teardown
+    Deno.kill(stubPid, 0);
+  } finally {
+    if (stubPid !== null) {
+      try {
+        Deno.kill(stubPid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+    await Deno.remove(tempDir, { recursive: true });
   }
 });
 
