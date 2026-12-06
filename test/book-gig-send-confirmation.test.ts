@@ -1,6 +1,7 @@
 // test/book-gig-send-confirmation.test.ts — Unit tests for /book-gig --send draft confirmation gate
 
 import { assertEquals, assertRejects } from "@std/assert";
+import { previewDrafts } from "./fixtures/book_gig_preview.ts";
 import { runBookGigCli } from "../src/book-gig/cli.ts";
 import { parseBookGigArgs } from "../src/book-gig/parser.ts";
 
@@ -174,6 +175,12 @@ Deno.test("runBookGigCli: dispatches successfully when --send is invoked with ba
         ? input.toString()
         : input.url;
 
+      const drafts = previewDrafts(String(urlStr), [{
+        _id: "venue-1",
+        name: "Olde Salem Brewing",
+        email: "booking@oldesalembrewing.com",
+      }]);
+      if (drafts) return drafts;
       if (urlStr.includes("/outreach/candidates")) {
         return Promise.resolve(
           new Response(
@@ -259,6 +266,12 @@ Deno.test("runBookGigCli: dispatches successfully with affirmative --confirm-dra
           ? input.toString()
           : input.url;
 
+        const drafts = previewDrafts(String(urlStr), [{
+          _id: "venue-1",
+          name: "Olde Salem Brewing",
+          email: "booking@oldesalembrewing.com",
+        }]);
+        if (drafts) return drafts;
         if (urlStr.includes("/outreach/candidates")) {
           return Promise.resolve(
             new Response(

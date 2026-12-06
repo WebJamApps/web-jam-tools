@@ -558,6 +558,23 @@ export function normalizeEligibleBadge(badge: string): string {
 }
 
 /**
+ * The Gate 1 label for a venue already pitched for the target weekend, or null when it holds no
+ * readable last-pitch date. It states what the records hold and nothing more.
+ */
+export function formatPitchedLabel(v: CandidateVenue): string | null {
+  if (!v.lastPitchDate) return null;
+  const date = new Date(v.lastPitchDate);
+  if (Number.isNaN(date.getTime())) return null;
+  const formatted = date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "America/New_York",
+  });
+  return `Pitched ${formatted}, no reply recorded`;
+}
+
+/**
  * Identify eligibility status badge and exclusion reasoning for a candidate venue
  */
 export function identifyCandidateBadge(
@@ -1045,7 +1062,6 @@ export function renderCandidateTable(
         ? badgeInfo.badge
         : (c.exclusionReason || "Excluded");
     }
-
     let badgeCol: string;
     const colWidth = 50;
     if (useColor) {
@@ -1068,6 +1084,13 @@ export function renderCandidateTable(
     }
 
     lines.push(`│ ${num} │ ${name} │ ${loc} │ ${contact} │ ${phone} │ ${email} │ ${badgeCol} │`);
+
+    // The status stays above: the relationship decides which follow-up the venue is sent.
+    const pitchedLabel = isPitchableCandidate(c) ? formatPitchedLabel(c) : null;
+    if (pitchedLabel) {
+      const blank = [3, 24, 16, 16, 14, 24].map((width) => " ".repeat(width)).join(" │ ");
+      lines.push(`│ ${blank} │ ${pitchedLabel.slice(0, colWidth).padEnd(colWidth)} │`);
+    }
   });
 
   lines.push(

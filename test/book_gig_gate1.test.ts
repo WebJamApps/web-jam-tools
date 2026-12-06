@@ -8,7 +8,9 @@ import {
   lookupGate1Approval,
   recordGate1Approval,
 } from "../src/book-gig/outreach_api.ts";
-import type { TargetWeekend } from "../src/book-gig/types.ts";
+import { formatPitchedLabel, renderCandidateTable } from "../src/book-gig/candidates.ts";
+import { renderDarkHtml } from "../src/book-gig/html.ts";
+import type { BookGigResult, CandidateVenue, TargetWeekend } from "../src/book-gig/types.ts";
 
 /**
  * Runs a test action with HOME pointed to an isolated temporary directory
@@ -1117,4 +1119,39 @@ Deno.test("runBookGigCli: Gate 1 mode allows a no-op re-run when the existing ap
     assertEquals(gate1Recorded, true);
     assertEquals(capturedBody.venueIds, ["64a111111111111111111111"]);
   });
+});
+
+Deno.test("Gate 1 table: labels an already pitched venue in the terminal and HTML tables", () => {
+  const label = "Pitched Nov 11, 2026, no reply recorded";
+  const base = { name: "Test Venue", city: "Salem", usState: "VA", email: "a@b.example" };
+  const pitched: CandidateVenue = { ...base, _id: "v1", lastPitchDate: "2026-11-11T15:00:00.000Z" };
+  const fresh: CandidateVenue = { ...base, _id: "v2", lastPitchDate: null };
+  const held: CandidateVenue = { ...pitched, _id: "v3", isExcluded: true };
+
+  assertEquals(formatPitchedLabel(pitched), label);
+  assertEquals(formatPitchedLabel(fresh), null);
+  assertEquals(formatPitchedLabel({ ...pitched, lastPitchDate: "not a date" }), null);
+
+  assertStringIncludes(renderCandidateTable([pitched], { color: false }), label);
+  // The relationship stays visible beside the label: it decides which follow-up is sent.
+  const returning = { ...pitched, statusBadge: "Returning · Last: 2026-05-01" };
+  for (const color of [false, true]) {
+    const table = renderCandidateTable([returning], { color });
+    assertStringIncludes(table, "Returning · Last: 2026-05-01");
+    assertStringIncludes(table, label);
+  }
+  assertEquals(renderCandidateTable([fresh, held], { color: false }).includes("Pitched"), false);
+
+  const html = (candidates: CandidateVenue[]) =>
+    renderDarkHtml(
+      {
+        weekend: { label: "October 16–18, 2026" } as TargetWeekend,
+        location: { allLocations: true },
+        candidates,
+        pitches: [],
+        density: { count: candidates.length, isSparse: false },
+      } as unknown as BookGigResult,
+    );
+  assertStringIncludes(html([pitched]), label);
+  assertEquals(html([fresh, held]).includes("no reply recorded"), false);
 });
