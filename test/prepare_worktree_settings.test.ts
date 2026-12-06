@@ -129,12 +129,35 @@ async function prepareThenTest(f: Fixture, ...files: string[]) {
 Deno.test("an ignored regular source is copied with mode 600 and stays out of ordinary staging", async () => {
   await withFixture(async (f) => {
     await Deno.writeTextFile(path.join(f.main, SETTINGS), BLUE);
-    const report = await prepareWorktreeSettings({ mainClone: f.main, worktree: f.worktree });
+    // Record the temporary path the helper asks Git about before it writes any settings bytes.
+    const temporaryChecks: string[] = [];
+    const recording: GitRunner = (cwd, args) => {
+      if (args[0] === "check-ignore" && args.at(-1)?.includes(".tmp-")) {
+        temporaryChecks.push(args.at(-1) as string);
+      }
+      return runGit(cwd, args);
+    };
+    const report = await prepareWorktreeSettings({
+      mainClone: f.main,
+      worktree: f.worktree,
+      git: recording,
+    });
     assertEquals(only(report), { file: SETTINGS, outcome: "copied" });
     assert(report.testsCanRun);
     const copy = path.join(f.worktree, SETTINGS);
     assertEquals(await Deno.readTextFile(copy), BLUE);
     assertEquals(await modeOf(copy), 0o600);
+    assertEquals(await f.git(f.worktree, "status", "--porcelain"), "");
+    assertEquals(await f.git(f.worktree, "add", "--all", "--dry-run"), "");
+    assertEquals(await f.git(f.worktree, "ls-files", "--others", "--exclude-standard"), "");
+
+    // The temporary copy, while it holds the settings, is out of ordinary staging too.
+    assertEquals(temporaryChecks.length, 1);
+    const [folderName, name] = temporaryChecks[0].split("/");
+    assertEquals(name, SETTINGS);
+    await assertRejects(() => Deno.lstat(path.join(f.worktree, folderName)), Deno.errors.NotFound);
+    await Deno.mkdir(path.join(f.worktree, folderName), { mode: 0o700 });
+    await Deno.writeTextFile(path.join(f.worktree, folderName, name), BLUE, { mode: 0o600 });
     assertEquals(await f.git(f.worktree, "status", "--porcelain"), "");
     assertEquals(await f.git(f.worktree, "add", "--all", "--dry-run"), "");
     assertEquals(await f.git(f.worktree, "ls-files", "--others", "--exclude-standard"), "");
@@ -212,6 +235,24 @@ Deno.test("a tracked source in the main clone refuses the copy", async () => {
     assertStringIncludes(only(report).reason ?? "", "index entry in the main clone");
     assertEquals(await readOrNull(path.join(f.worktree, SETTINGS)), null);
   });
+});
+
+Deno.test("a rule that ignores only the final name refuses before writing a temporary copy", async () => {
+  await withFixture(async (f) => {
+    const copy = path.join(f.worktree, SETTINGS);
+    await Deno.writeTextFile(copy, BLUE);
+    await Deno.writeTextFile(path.join(f.main, SETTINGS), GREEN);
+    const result = await prepareThenTest(f);
+    assertEquals(result.code, 2);
+    assert(!result.testsRan);
+    assertStringIncludes(
+      result.stderr,
+      `the temporary copy of ${SETTINGS} would not be ignored by Git in the worktree`,
+    );
+    assertEquals(await Deno.readTextFile(copy), BLUE);
+    const leftovers = [...Deno.readDirSync(f.worktree)].filter((e) => e.name.includes(".tmp-"));
+    assertEquals(leftovers, []);
+  }, `/${SETTINGS}\n${TEST_SETTINGS}\n`);
 });
 
 Deno.test("a missing ignore rule refuses, and a retry after the repair copies and runs tests", async () => {

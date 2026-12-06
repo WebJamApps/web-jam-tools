@@ -12,8 +12,9 @@
  * - Each file must be untracked (no index entry) and ignored in both checkouts.
  * - The source must be a regular local file; the destination must be absent or a regular file.
  *   Symbolic links and other file types refuse the copy.
- * - The copy is written to a private temporary file beside the destination with mode 600, then
- *   renamed over the destination, so a failure leaves any earlier copy as it was.
+ * - The copy is written with mode 600 to a temporary file of the same name inside a private folder
+ *   beside the destination, after Git confirms that temporary path is ignored, then renamed over
+ *   the destination, so a failure leaves any earlier copy as it was.
  * - Status lines name the file, the outcome and the reason, never a value from the file.
  */
 import * as path from "@std/path";
@@ -168,13 +169,37 @@ async function checkIgnoredAndUntracked(
   return null;
 }
 
-/** Writes `bytes` to `destination` through a mode-600 temporary file beside it. */
-async function writePrivately(destination: string, bytes: Uint8Array): Promise<boolean> {
-  const temporary = path.join(
-    path.dirname(destination),
-    `${path.basename(destination)}.tmp-${crypto.randomUUID()}`,
-  );
+/**
+ * Writes `bytes` to `<worktree>/<file>` through a mode-600 temporary copy, then renames it over the
+ * destination. The temporary copy is named `<file>` inside a fresh mode-700 folder beside the
+ * destination, so the ignore rule that covers the destination's name also covers it; Git must
+ * confirm that before any settings bytes are written. The rename stays on one filesystem, so it is
+ * atomic. Returns null on success, or the reason the copy was not written.
+ */
+async function writePrivately(
+  worktree: string,
+  file: string,
+  bytes: Uint8Array,
+  git: GitRunner,
+): Promise<string | null> {
+  const unwritten = "the copy could not be written with mode 600; any earlier copy is unchanged";
+  const folderName = `${file}.tmp-${crypto.randomUUID()}`;
+  const folder = path.join(worktree, folderName);
+  const temporary = path.join(folder, file);
   try {
+    await Deno.mkdir(folder, { mode: 0o700 });
+  } catch {
+    return unwritten;
+  }
+  try {
+    await Deno.chmod(folder, 0o700);
+    const ignored = await git(worktree, ["check-ignore", "-q", "--", `${folderName}/${file}`]);
+    if (ignored.code === 1) {
+      return `the temporary copy of ${file} would not be ignored by Git in the worktree; any earlier copy is unchanged`;
+    }
+    if (ignored.code !== 0) {
+      return `Git could not confirm the temporary copy of ${file} is ignored in the worktree; any earlier copy is unchanged`;
+    }
     const handle = await Deno.open(temporary, { createNew: true, write: true, mode: 0o600 });
     try {
       await Deno.chmod(temporary, 0o600);
@@ -182,16 +207,16 @@ async function writePrivately(destination: string, bytes: Uint8Array): Promise<b
       while (written < bytes.length) written += await handle.write(bytes.subarray(written));
       await handle.sync();
       const info = await handle.stat();
-      if (info.mode === null || (info.mode & 0o777) !== 0o600) return false;
+      if (info.mode === null || (info.mode & 0o777) !== 0o600) return unwritten;
     } finally {
       handle.close();
     }
-    await Deno.rename(temporary, destination);
-    return true;
+    await Deno.rename(temporary, path.join(worktree, file));
+    return null;
   } catch {
-    return false;
+    return unwritten;
   } finally {
-    await Deno.remove(temporary).catch(() => {});
+    await Deno.remove(folder, { recursive: true }).catch(() => {});
   }
 }
 
@@ -263,9 +288,8 @@ async function prepareFile(
 
   const bytes = await readSameFile(path.join(mainClone, file), source.info as Deno.FileInfo);
   if (!bytes) return refused(`the main clone's ${file} could not be read`);
-  if (!(await writePrivately(destinationPath, bytes))) {
-    return refused(`the copy could not be written with mode 600; any earlier copy is unchanged`);
-  }
+  const unwritten = await writePrivately(worktree, file, bytes, git);
+  if (unwritten) return refused(unwritten);
   return { file, outcome: "copied" };
 }
 
