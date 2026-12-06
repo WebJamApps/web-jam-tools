@@ -139,3 +139,56 @@ Deno.test("parseImplementedIn reads wrapped items only under Where Things Live",
     unreadable: [],
   });
 });
+
+Deno.test("design:lint-doc refuses a file or folder spelled with . or .. components", () => {
+  const spellings: Array<[string, string]> = [
+    ["src/design-issue/../design-issue/gate1.ts", "src/design-issue/gate1.ts"],
+    ["src/./design-issue/gate1.ts", "src/design-issue/gate1.ts"],
+    ["./src//design-issue/gate1.ts", "src/design-issue/gate1.ts"],
+    ["src/other/../design-issue/gate1.ts", "src/design-issue/gate1.ts"],
+    ["skills/design-issue/../design-issue/SKILL.md", "skills/design-issue/SKILL.md"],
+    ["skills/x/../design-issue/", "skills/design-issue/"],
+  ];
+  for (const [spelling, shared] of spellings) {
+    const line = `- Implemented in \`WebJamApps/web-jam-tools\`: \`${spelling}\`.`;
+    // Either design may be the one that spells the path oddly.
+    const { violations } = lintTwo(line);
+    assertEquals(violations.map((v) => v.rule), ["implemented-in-overlap"], spelling);
+    assertStringIncludes(violations[0].message, `\`${shared.endsWith("/") ? shared : spelling}\``);
+    assertEquals(
+      lintTwo(ONE, line).violations.map((v) => v.rule),
+      ["implemented-in-overlap"],
+      spelling,
+    );
+  }
+});
+
+Deno.test("design:lint-doc refuses a path that cannot be put in normal form", () => {
+  const unsafe = [
+    "../web-jam-back/src/a.ts",
+    "src/../../a.ts",
+    "/etc/hosts",
+    ".",
+    "./",
+    "src/..",
+    "src\\design-issue\\gate1.ts",
+  ];
+  const good = "- Implemented in `web-jam-tools`: `skills/file-issue/`.";
+  for (const token of unsafe) {
+    const bad = `- Implemented in \`web-jam-tools\`: \`src/ok.ts\`, \`${token}\`.`;
+    for (const { violations } of [lintTwo(bad), lintTwo(good, bad)]) {
+      assertEquals(violations.map((v) => v.rule), ["implemented-in-unreadable"], token);
+    }
+    assertEquals(parseImplementedIn(design(bad)).entries, [], token);
+  }
+});
+
+Deno.test("parseImplementedIn keeps the token as written and stores the normal-form path", () => {
+  const parsed = parseImplementedIn(
+    design("- Implemented in `web-jam-tools`: `./src/a/../b.ts`, `src//c/`."),
+  );
+  assertEquals(parsed.entries.map((e) => [e.token, e.path]), [
+    ["./src/a/../b.ts", "src/b.ts"],
+    ["src//c/", "src/c"],
+  ]);
+});

@@ -5,6 +5,7 @@
 // check can import the parser.
 
 import * as path from "@std/path";
+import { normalize as normalizePosix } from "@std/path/posix";
 import { blankCapturedRuleBlocks, listDesignDocsUnderRoot } from "./check_copies.ts";
 import { expandHome } from "./gate1.ts";
 import type { LintViolation } from "./lint_doc.ts";
@@ -12,7 +13,7 @@ import type { LintViolation } from "./lint_doc.ts";
 export interface ImplementedPath {
   /** Repository name, lower-cased and without the `WebJamApps/` owner. */
   repo: string;
-  /** File or folder without a leading `./` or trailing `/`. */
+  /** File or folder in normal form: no `.` or `..` components, no leading `./` or trailing `/`. */
   path: string;
   /** The path as the design wrote it. */
   token: string;
@@ -47,6 +48,19 @@ function listColonIndex(text: string): number {
   return -1;
 }
 
+/**
+ * A repository-relative path in normal form (`a/./b`, `a//b` and `a/../a/b` all become `a/b`), or
+ * null when the path is empty, absolute, names the repository root, or climbs out of it. Two
+ * designs that spell one file differently must still compare equal.
+ */
+function normalizeRepoPath(token: string): string | null {
+  if (token.includes("\\")) return null;
+  const normalized = normalizePosix(token).replace(/\/+$/, "");
+  if (!normalized || normalized === "." || normalized.startsWith("/")) return null;
+  if (normalized === ".." || normalized.startsWith("../")) return null;
+  return normalized;
+}
+
 function parseItem(item: string, line: number): ImplementedPath[] {
   const rest = item.replace(ITEM_RE, "");
   const repoMatch = rest.match(/^\s+`([^`]+)`/);
@@ -62,12 +76,15 @@ function parseItem(item: string, line: number): ImplementedPath[] {
   if (!/^[\s,;.]*$/.test(separators)) return [];
   const spans = [...list.matchAll(/`([^`]+)`/g)].map((match) => match[1].trim());
   if (spans.some((token) => !token)) return [];
-  return spans.map((token) => ({
-    repo,
-    token,
-    line,
-    path: token.replace(/^\.\//, "").replace(/\/+$/, ""),
-  }));
+  const entries: ImplementedPath[] = [];
+  for (const token of spans) {
+    // A path that cannot be put in normal form makes the whole item unreadable, so it can never
+    // slip past the overlap check.
+    const normalized = normalizeRepoPath(token);
+    if (normalized === null) return [];
+    entries.push({ repo, token, line, path: normalized });
+  }
+  return entries;
 }
 
 /** Parses every `- Implemented in` item under a "Where Things Live" heading. */
