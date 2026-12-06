@@ -87,6 +87,32 @@ Deno.test("design:lint-doc refuses an unreadable line in either design", () => {
   }
 });
 
+Deno.test("design:lint-doc refuses a line where only some paths are in backticks", () => {
+  const partial = [
+    "- Implemented in `web-jam-tools`: `src/a.ts`, src/b.ts.",
+    "- Implemented in `web-jam-tools`: `src/a.ts` and src/b.ts.",
+    "- Implemented in `web-jam-tools`: `src/a.ts`, `src/b.ts` (see also src/c.ts).",
+    "- Implemented in `web-jam-tools`: `src/a.ts`, `src/b.ts.",
+    "- Implemented in `web-jam-tools`: `src/a.ts`, ``.",
+  ];
+  const good = "- Implemented in `web-jam-tools`: `skills/file-issue/`.";
+  for (const bad of partial) {
+    // Claiming src/b.ts in the other design must not slip past the check either way round.
+    for (const { violations } of [lintTwo(bad), lintTwo(good, bad)]) {
+      assertEquals(violations.map((v) => v.rule), ["implemented-in-unreadable"], bad);
+    }
+    assertEquals(parseImplementedIn(design(bad)).entries, [], bad);
+  }
+});
+
+Deno.test("parseImplementedIn accepts a list joined by commas and 'and'", () => {
+  const parsed = parseImplementedIn(
+    design("- Implemented in `web-jam-tools`: `a.ts`, `b.ts` and `c/`."),
+  );
+  assertEquals(parsed.unreadable, []);
+  assertEquals(parsed.entries.map((e) => e.path), ["a.ts", "b.ts", "c"]);
+});
+
 Deno.test("parseImplementedIn reads wrapped items only under Where Things Live", () => {
   const content = [
     "# Design",

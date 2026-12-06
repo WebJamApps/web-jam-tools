@@ -55,10 +55,19 @@ function parseItem(item: string, line: number): ImplementedPath[] {
   const colon = listColonIndex(afterRepo);
   if (colon < 0) return [];
   const repo = repoMatch[1].trim().replace(/^WebJamApps\//i, "").toLowerCase();
-  return [...afterRepo.slice(colon + 1).matchAll(/`([^`]+)`/g)].map((match) => {
-    const token = match[1].trim();
-    return { repo, token, line, path: token.replace(/^\.\//, "").replace(/\/+$/, "") };
-  });
+  const list = afterRepo.slice(colon + 1);
+  // Every path must sit in backticks. Anything left once the spans are removed, other than
+  // separators, is a path or a note the parser could not read, so the whole item is unreadable.
+  const separators = list.replace(/`[^`]+`/g, " ").replace(/\band\b/gi, " ");
+  if (!/^[\s,;.]*$/.test(separators)) return [];
+  const spans = [...list.matchAll(/`([^`]+)`/g)].map((match) => match[1].trim());
+  if (spans.some((token) => !token)) return [];
+  return spans.map((token) => ({
+    repo,
+    token,
+    line,
+    path: token.replace(/^\.\//, "").replace(/\/+$/, ""),
+  }));
 }
 
 /** Parses every `- Implemented in` item under a "Where Things Live" heading. */
