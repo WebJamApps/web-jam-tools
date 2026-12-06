@@ -48,9 +48,12 @@ The lane sets and working-model tracking follow
    in agy: use the second-process mechanism in the design, never an Anthropic-billed Claude Code
    helper. Keep every surface’s existing approval and helper-ancestry checks.
 3. Setup records the actual working model before creating or resuming a branch. Run
-   `scripts/handle-agy-tasks.sh --setup-only <Repo>#<num>`; Claude Code supplies its roster-checked
-   `--author "Claude Code — <model>"`. Codex and agy resolve their recorded session/conversation
-   identity; typed authors and launcher display names never override those records. Setup replaces
+   `~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only <Repo>#<num>` on agy or
+   Codex, or
+   `~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only --author "Claude Code — <model>" <Repo>#<num>`
+   on Claude Code (flags work before or after `<Repo>#<num>`). Codex and agy resolve their recorded session/conversation
+   identity and omit `--author`; typed authors and launcher display names never override those
+   records. Setup replaces
    model labels with that author’s single label through `deno task edit-issue`, preserves all
    non-model labels, and reads the result back. An unreadable or failed edit stops before branch
    creation and names the issue. Do not retain the earlier model labels after work starts.
@@ -299,11 +302,16 @@ When an issue's deliverables are strictly external documents (such as manual ver
 
 1. **Check for external-only deliverable**: If the issue's deliverables are strictly external to the repository (e.g., Dropbox markdown runbooks or documents with zero repository files modified), follow the instructions in **External / Dropbox-only deliverables (Skip Git branch & PR setup)** above and do NOT run `handle-agy-tasks.sh --setup-only` or create a PR.
 
-   Otherwise, for repository code or mixed deliverables, run this shell command (with the target issue the user named) and read its stdout:
+   Otherwise, for repository code or mixed deliverables, run this shell command (with the target issue the user named) and read its stdout (flags work before or after `<Repo>#<num>`):
 
-   ```
-   ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only CollegeLutheran#123
-   ```
+   - **Claude Code** (pass `--author "Claude Code — <model>"`, matching `scripts/create-draft-pr.sh`):
+     ```
+     ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only --author "Claude Code — <model>" CollegeLutheran#123
+     ```
+   - **agy / Codex** (omit `--author`; setup resolves the recorded conversation or session identity):
+     ```
+     ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only CollegeLutheran#123
+     ```
 
 2. The script prints a block like:
 

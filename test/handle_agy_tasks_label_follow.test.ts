@@ -317,3 +317,222 @@ Deno.test("setup refuses absent or contradictory recorded identity before branch
     assertEquals(result.branches, "");
   }
 });
+
+async function runArgOrderCase(
+  buildArgs: (repo: string) => string[],
+  options: {
+    initialLabels?: string[];
+    withTargetRepo?: boolean;
+    headlessStub?: boolean;
+    identityEnv?: Record<string, string>;
+  } = {},
+) {
+  const home = await Deno.makeTempDir({ prefix: "wjt-1975-" });
+  const repo = `Fixture1975-${Deno.pid}-${sequence++}`;
+  const initRepo = async (name: string) => {
+    const dir = `${home}/${name}`;
+    await Deno.mkdir(dir);
+    await command(["git", "init", "-b", "dev"], dir);
+    await command(["git", "config", "user.name", "Fixture"], dir);
+    await command(["git", "config", "user.email", "fixture@example.com"], dir);
+    await Deno.writeTextFile(`${dir}/README.md`, "fixture\n");
+    await command(["git", "add", "README.md"], dir);
+    await command(["git", "-c", "core.hooksPath=/dev/null", "commit", "-m", "fixture"], dir);
+    await command(["git", "remote", "add", "origin", dir], dir);
+    return dir;
+  };
+  const cwd = await initRepo(repo);
+  const targetDir = options.withTargetRepo ? await initRepo("TargetRepo") : undefined;
+  const issuePath = `${home}/issue.json`;
+  const ghCalledPath = `${home}/gh-called`;
+  await Deno.writeTextFile(
+    issuePath,
+    JSON.stringify({
+      title: "Setup arg order",
+      body: "Feature spec",
+      comments: [],
+      labels: (options.initialLabels ?? ["Opus"]).map((name) => ({ name })),
+    }),
+  );
+  const ghScript = options.headlessStub
+    ? fakeGh.replace(
+      'elif [ "$1 $2" = "pr list" ]; then :',
+      `elif [ "$1 $2" = "pr list" ]; then
+  for a in "$@"; do if [ "$a" = "--head" ]; then echo "123"; exit 0; fi; done
+elif [ "$1 $2" = "pr view" ]; then
+  echo -e "Closes #1975\\n\\n🤖 Work by agy — Gemini Hydrogen"`,
+    )
+    : fakeGh;
+  await Deno.writeTextFile(
+    `${home}/gh`,
+    ghScript.replace("set -euo pipefail", 'set -euo pipefail\ntouch "$TEST_GH_CALLED"'),
+  );
+  await Deno.chmod(`${home}/gh`, 0o755);
+  if (options.headlessStub) {
+    await Deno.writeTextFile(
+      `${home}/agy`,
+      '#!/usr/bin/env bash\ngit commit --allow-empty -m "feat: stub" >/dev/null 2>&1 || true\n',
+    );
+    await Deno.chmod(`${home}/agy`, 0o755);
+  }
+  try {
+    const result = await new Deno.Command("bash", {
+      args: [script, ...buildArgs(repo)],
+      cwd,
+      clearEnv: true,
+      env: {
+        HOME: home,
+        PATH: `${home}:${Deno.env.get("PATH") ?? ""}`,
+        DENO_DIR: Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`,
+        AGY_WEBJAM_ROOT: home,
+        AGY_MODELS: "Gemini 4 Hydrogen (High)",
+        ...(options.identityEnv ?? { CLAUDE_CODE_SESSION_ID: "fixture" }),
+        TEST_ISSUE: issuePath,
+        TEST_EDITED: `${home}/edited`,
+        TEST_GH_CALLED: ghCalledPath,
+      },
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const ghCalled = await Deno.stat(ghCalledPath).then(() => true, () => false);
+    const branchDir = targetDir ?? cwd;
+    return {
+      code: result.code,
+      stdout: new TextDecoder().decode(result.stdout),
+      stderr: new TextDecoder().decode(result.stderr),
+      ghCalled,
+      targetDir,
+      labels: JSON.parse(await Deno.readTextFile(issuePath)).labels.map((l: { name: string }) =>
+        l.name
+      ),
+      branches: await command([
+        "git",
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/heads/agy/",
+      ], branchDir),
+    };
+  } finally {
+    for (const dir of targetDir ? [cwd, targetDir] : [cwd]) {
+      const worktrees = await command(["git", "worktree", "list", "--porcelain"], dir);
+      for (const match of worktrees.matchAll(/^worktree (.+)$/gm)) {
+        if (match[1] !== dir) await command(["git", "worktree", "remove", match[1]], dir);
+      }
+    }
+    await Deno.remove(home, { recursive: true });
+  }
+}
+
+for (
+  const [name, buildArgs] of [
+    [
+      'row 1: --setup-only --author "Claude Code — Opus" Repo#fixture',
+      (repo: string) => ["--setup-only", "--author", "Claude Code — Opus", `${repo}#1975`],
+    ],
+    [
+      'row 2: --setup-only Repo#fixture --author "Claude Code — Opus"',
+      (repo: string) => ["--setup-only", `${repo}#1975`, "--author", "Claude Code — Opus"],
+    ],
+    [
+      'row 3: Repo#fixture --setup-only --author="Claude Code — Opus"',
+      (repo: string) => [`${repo}#1975`, "--setup-only", "--author=Claude Code — Opus"],
+    ],
+  ] as const
+) {
+  Deno.test(`setup arg order (${name}) records Opus`, async () => {
+    const result = await runArgOrderCase(buildArgs, { initialLabels: ["Sol"] });
+    assertEquals(result.code, 0, result.stderr);
+    assertEquals(result.labels, ["Opus"]);
+    assertStringIncludes(result.stdout, "=== GEMINI-TASK READY ===");
+    assertStringIncludes(result.branches, "agy/1975-");
+  });
+}
+
+Deno.test("setup arg order (row 4: --setup-only Repo#fixture --repo TargetRepo --no-land) sets target repo and NO_LAND=1", async () => {
+  await withAgySigningFixture(async (_options, identityEnv) => {
+    const setupRes = await runArgOrderCase(
+      (repo) => ["--setup-only", `${repo}#1975`, "--repo", "TargetRepo", "--no-land"],
+      { initialLabels: ["Hydrogen"], withTargetRepo: true, identityEnv },
+    );
+    assertEquals(setupRes.code, 0, setupRes.stderr);
+    assertStringIncludes(setupRes.stdout, `MAIN_CLONE: ${setupRes.targetDir} (untouched)`);
+    assertStringIncludes(setupRes.branches, "agy/1975-");
+
+    const headlessRes = await runArgOrderCase(
+      (repo) => ["--headless", `${repo}#1975`, "--repo=TargetRepo", "--no-land"],
+      { withTargetRepo: true, headlessStub: true, identityEnv },
+    );
+    assertEquals(headlessRes.code, 0, headlessRes.stderr);
+    assertStringIncludes(
+      headlessRes.stdout,
+      "(--no-land specified — skipped checkout into main clone",
+    );
+  }, AGY_IDENTITIES[2]);
+});
+
+for (
+  const [name, buildArgs, expectedToken] of [
+    [
+      "row 5: --setup-only Repo#fixture stray-arg",
+      (repo: string) => ["--setup-only", `${repo}#1975`, "stray-arg"],
+      "stray-arg",
+    ],
+    [
+      "row 6: --setup-only Repo#fixture --bogus",
+      (repo: string) => ["--setup-only", `${repo}#1975`, "--bogus"],
+      "--bogus",
+    ],
+    [
+      "row 7: --setup-only --bogus Repo#fixture",
+      (repo: string) => ["--setup-only", "--bogus", `${repo}#1975`],
+      "--bogus",
+    ],
+    [
+      "row 8a: --setup-only Repo#fixture --author",
+      (repo: string) => ["--setup-only", `${repo}#1975`, "--author"],
+      "--author",
+    ],
+    [
+      "row 8b: --setup-only Repo#fixture --author=",
+      (repo: string) => ["--setup-only", `${repo}#1975`, "--author="],
+      "--author",
+    ],
+    [
+      "row 8c: --author --setup-only Repo#fixture",
+      (repo: string) => ["--author", "--setup-only", `${repo}#1975`],
+      "--author",
+    ],
+    [
+      "row 9a: --setup-only Repo#fixture --repo",
+      (repo: string) => ["--setup-only", `${repo}#1975`, "--repo"],
+      "--repo",
+    ],
+    [
+      "row 9b: --setup-only Repo#fixture --repo=",
+      (repo: string) => ["--setup-only", `${repo}#1975`, "--repo="],
+      "--repo",
+    ],
+    [
+      "row 9c: --setup-only --repo --no-land Repo#fixture",
+      (repo: string) => ["--setup-only", "--repo", "--no-land", `${repo}#1975`],
+      "--repo",
+    ],
+    [
+      "row 10: --setup-only (missing issue argument)",
+      () => ["--setup-only"],
+      "--author",
+    ],
+  ] as const
+) {
+  Deno.test(`setup arg parser refuses (${name}) before git or gh`, async () => {
+    const result = await runArgOrderCase(buildArgs);
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.stderr, expectedToken);
+    if (name.startsWith("row 10:")) {
+      assertStringIncludes(result.stderr, "Usage:");
+    }
+    assertEquals(result.ghCalled, false);
+    assertEquals(result.branches, "");
+  });
+}

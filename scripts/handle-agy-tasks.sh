@@ -249,17 +249,19 @@ check_model_chain() {
 }
 
 # --- parse args ---
-# Interactive is the default. Leading flags (any order, before the optional task):
+# Interactive is the default. Flags (any order, before or after <Repo>#<num>):
 #   --headless / -H   run unattended (auto-approves tools)
 #   --setup-only      do the issue + git-branch setup, print the task, and
-#                     STOP without launching agy. Used by the `/work-issue` agy skill:
-#                     you're already inside agy, so agy itself does the coding.
+#                     STOP without launching agy. Used by the `/work-issue` skill:
+#                     the active agent does the coding itself.
 #   --dry-run         do the issue fetch + git-branch setup, print the
 #                     composed prompt, and STOP without launching agy. For
 #                     testing prompt composition (comments folded in, BLOCKED
 #                     guard) without spending an agy call (web-jam-tools#154).
 #   --land            force checking the branch out into the main clone after PR creation (web-jam-tools#686)
 #   --no-land         skip checking the branch out into the main clone after PR creation (web-jam-tools#513; wins if both passed)
+#   --repo <Name>     override target repository directory (web-jam-tools#517)
+#   --author <Author> setup author for Claude Code runs (web-jam-tools#1468)
 HEADLESS=0
 SETUP_ONLY=0
 DRY_RUN=0
@@ -267,6 +269,8 @@ FORCE_LAND=0
 NO_LAND=0
 SETUP_AUTHOR=""
 TARGET_REPO_OVERRIDE="${AGY_TARGET_REPO:-}"
+TASK_ARG=""
+USAGE_LINE="Usage: $(basename "$0") [--headless|-H] [--setup-only|--dry-run] [--land] [--no-land] [--repo <Name>] [--author <Author>] <Repo>#<issue-num>"
 while [ $# -gt 0 ]; do
   case "${1:-}" in
     --headless|-H) HEADLESS=1; shift ;;
@@ -275,7 +279,7 @@ while [ $# -gt 0 ]; do
     --land)        FORCE_LAND=1; shift ;;
     --no-land)     NO_LAND=1; shift ;;
     --repo)
-      if [ -z "${2:-}" ]; then
+      if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
         echo "ERROR: --repo requires a repository name argument." >&2
         exit 1
       fi
@@ -283,19 +287,66 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --repo=*)
+      if [ -z "${1#*=}" ] || [[ "${1#*=}" == -* ]]; then
+        echo "ERROR: --repo requires a repository name argument." >&2
+        exit 1
+      fi
       TARGET_REPO_OVERRIDE="${1#*=}"
       shift
       ;;
     --author)
-      [ -n "${2:-}" ] || { echo "ERROR: --author requires a value." >&2; exit 1; }
+      if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
+        echo "ERROR: --author requires a value." >&2
+        exit 1
+      fi
       SETUP_AUTHOR="$2"
       shift 2
       ;;
-    --author=*) SETUP_AUTHOR="${1#*=}"; shift ;;
-    *) break ;;
+    --author=*)
+      if [ -z "${1#*=}" ] || [[ "${1#*=}" == -* ]]; then
+        echo "ERROR: --author requires a value." >&2
+        exit 1
+      fi
+      SETUP_AUTHOR="${1#*=}"
+      shift
+      ;;
+    -*)
+      echo "ERROR: unknown flag '$1'." >&2
+      echo "$USAGE_LINE" >&2
+      exit 1
+      ;;
+    *)
+      if [ -n "$TASK_ARG" ]; then
+        echo "ERROR: unexpected extra argument '$1' (expected a single <Repo>#<issue-num>)." >&2
+        exit 1
+      elif [[ ! "$1" =~ ^([A-Za-z0-9._-]+)#([0-9]+)$ ]]; then
+        echo "ERROR: unexpected argument '$1' — must look like <Repo>#<num> (e.g. CollegeLutheran#123)." >&2
+        exit 1
+      else
+        TASK_ARG="$1"
+        shift
+      fi
+      ;;
   esac
 done
-TASK_ARG="${1:-}"
+
+# --- resolve task text + target repo ---
+# GitHub issue form only: <Repo>#<num>. web-jam-tools#249 removed the
+# alternate queue-file form (no argument -> first line of agy-tasks.txt), so a
+# no-arg (or malformed) invocation now fails cleanly here instead of falling
+# through to a queue-file lookup, before any GitHub or git call.
+if [ -z "$TASK_ARG" ]; then
+  echo "ERROR: missing required <Repo>#<issue-num> argument." >&2
+  echo "$USAGE_LINE" >&2
+  echo "  e.g. $(basename "$0") --headless \"CollegeLutheran#123\"" >&2
+  exit 1
+fi
+if [[ ! "$TASK_ARG" =~ ^([A-Za-z0-9._-]+)#([0-9]+)$ ]]; then
+  echo "ERROR: argument '$TASK_ARG' must look like <Repo>#<num> (e.g. CollegeLutheran#123)" >&2
+  exit 1
+fi
+REPO="${BASH_REMATCH[1]}"
+ISSUE_NUM="${BASH_REMATCH[2]}"
 
 # Setup runs in the caller's model, without launching agy or selecting its chain.
 if [ "$SETUP_ONLY" -eq 0 ]; then
@@ -303,24 +354,6 @@ if [ "$SETUP_ONLY" -eq 0 ]; then
   IFS='|' read -r -a MODELS <<< "${AGY_MODELS:-$DEFAULT_MODELS}"
   check_model_chain
 fi
-
-# --- resolve task text + target repo ---
-# GitHub issue form only: <Repo>#<num>. web-jam-tools#249 removed the
-# alternate queue-file form (no argument -> first line of agy-tasks.txt), so a
-# no-arg (or malformed) invocation now fails cleanly here instead of falling
-# through to a queue-file lookup.
-if [ -z "$TASK_ARG" ]; then
-  echo "ERROR: missing required <Repo>#<issue-num> argument." >&2
-  echo "Usage: $(basename "$0") [--headless|-H] [--setup-only|--dry-run] [--land] [--no-land] [--repo <Name>] <Repo>#<issue-num>" >&2
-  echo "  e.g. $(basename "$0") --headless \"CollegeLutheran#123\"" >&2
-  exit 1
-fi
-if [[ ! "$TASK_ARG" =~ ^([A-Za-z0-9._-]+)#([0-9]+)$ ]]; then
-  echo "ERROR: argument must look like <Repo>#<num> (e.g. CollegeLutheran#123)" >&2
-  exit 1
-fi
-REPO="${BASH_REMATCH[1]}"
-ISSUE_NUM="${BASH_REMATCH[2]}"
 echo "Fetching issue $REPO#$ISSUE_NUM (title + body + comments) ..."
 ISSUE_JSON=$(gh issue view "$ISSUE_NUM" -R "WebJamApps/$REPO" --json title,body,comments)
 ISSUE_TITLE=$(jq -r '.title' <<< "$ISSUE_JSON")
