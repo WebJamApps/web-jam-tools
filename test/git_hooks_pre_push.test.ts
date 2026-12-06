@@ -897,7 +897,7 @@ async function destinationHolding(dir: string, sha: string): Promise<string> {
   return dest;
 }
 
-Deno.test("filename check: a new branch excludes only what the destination advertises now", async () => {
+Deno.test("filename check: a new branch excludes only the old objects this push's own updates report", async () => {
   await withRepo("pre-push-env-exclusion-", async (dir) => {
     const work = path.join(dir, "work");
     await Deno.mkdir(work);
@@ -905,48 +905,36 @@ Deno.test("filename check: a new branch excludes only what the destination adver
     await commitFiles(work, { "config/.env": "A=1\n" }, "old mistake already on the server");
     const fixed = await commitFiles(work, { "config/.env": null }, "old fix already on the server");
     const tip = await commitFiles(work, { "feature.txt": "new\n" }, "new work");
-    const emptyDest = path.join(dir, "empty.git");
-    await git(dir, "init", "-q", "--bare", emptyDest);
-    await git(work, "remote", "add", "origin", emptyDest);
-
-    // A cached tracking ref claims origin holds the old history, but the destination is empty.
-    await git(work, "update-ref", "refs/remotes/origin/main", fixed);
-    const stale = await runHookWithStubs(work, newBranch(tip), "origin", emptyDest);
-    assertSettingsRefusal(stale, "config/.env");
-
-    // The destination cannot be asked: the tracking ref proves nothing, so everything is inspected.
-    const unreachable = await runHookWithStubs(
-      work,
-      newBranch(tip),
-      "origin",
-      "/nonexistent/origin.git",
-    );
-    assertSettingsRefusal(unreachable, "config/.env");
-
-    // A destination name that git could read as an option is never asked.
-    const dashed = await runHookWithStubs(work, newBranch(tip), "origin", "--upload-pack=x");
-    assertSettingsRefusal(dashed, "config/.env");
-
-    // The destination itself advertises the old history: only the new commit is outgoing, whether
-    // it is named as a remote or as a bare URL.
     const dest = await destinationHolding(work, fixed);
-    const proven = await runHookWithStubs(work, newBranch(tip), "origin", dest);
+    await git(work, "remote", "add", "origin", dest);
+
+    // A cached tracking ref proves nothing about the destination.
+    await git(work, "update-ref", "refs/remotes/origin/main", fixed);
+    const tracked = await runHookWithStubs(work, newBranch(tip), "origin", dest);
+    assertSettingsRefusal(tracked, "config/.env");
+
+    // Nor does a separate listing of the destination: `git ls-remote` reads the fetch side, which
+    // need not be the service receiving the push. A new branch alone inspects everything.
+    assertStringIncludes(await git(work, "ls-remote", dest), fixed);
+    const listed = await runHookWithStubs(work, newBranch(tip), dest, dest);
+    assertSettingsRefusal(listed, "config/.env");
+
+    // The same push updating main reports `fixed` as main's old object on the push side: the new
+    // branch then inspects only the new commit.
+    const withUpdate = `refs/heads/main ${tip} refs/heads/main ${fixed}\n` + newBranch(tip);
+    const proven = await runHookWithStubs(work, withUpdate, "origin", dest);
     assertContinued(proven);
     assert(proven.scannerCalled);
-    const bareUrl = await runHookWithStubs(work, newBranch(tip), dest, dest);
-    assertContinued(bareUrl);
 
-    // A lookup that could resolve to some other repository proves nothing, even though each of
-    // these would list the destination holding the old history.
-    await git(work, "remote", "add", "decoy", dest);
-    const remoteName = await runHookWithStubs(work, newBranch(tip), "origin", "decoy");
-    assertSettingsRefusal(remoteName, "config/.env");
-    const relative = await runHookWithStubs(work, newBranch(tip), "origin", "../destination.git");
-    assertSettingsRefusal(relative, "config/.env");
-    const alias = "/nonexistent/alias.git";
-    await git(work, "config", `url.${dest}.insteadOf`, alias);
-    const rewritten = await runHookWithStubs(work, newBranch(tip), "origin", alias);
-    assertSettingsRefusal(rewritten, "config/.env");
+    // An update whose old object this clone lacks proves nothing for the new branch.
+    const unknownOld = "1234567890abcdef1234567890abcdef12345678";
+    const unknown = await runHookWithStubs(
+      work,
+      `refs/heads/other ${fixed} refs/heads/other ${unknownOld}\n` + newBranch(tip),
+      "origin",
+      dest,
+    );
+    assertSettingsRefusal(unknown, "config/.env");
   });
 });
 
@@ -1042,9 +1030,20 @@ Deno.test("filename check: reaching a shallow-clone boundary refuses unless the 
     await git(shallow, "config", "commit.gpgsign", "false");
     const tip = await commitFiles(shallow, { "feature.txt": "new\n" }, "new work");
 
-    // origin's tracking ref holds the boundary commit, so only the new commit is outgoing.
-    const proven = await runHookWithStubs(shallow, newBranch(tip), "origin", `file://${src}`);
+    // Updating main reports the boundary commit as main's old object, so only the new commit is
+    // outgoing.
+    const boundary = await git(shallow, "rev-parse", "HEAD~1");
+    const proven = await runHookWithStubs(
+      shallow,
+      `refs/heads/main ${tip} refs/heads/main ${boundary}\n`,
+      "origin",
+      `file://${src}`,
+    );
     assertContinued(proven);
+
+    // A new branch alone has no push-side evidence: the walk reaches the boundary.
+    const fresh = await runHookWithStubs(shallow, newBranch(tip), "origin", `file://${src}`);
+    assertUnverifiedRefusal(fresh, "shallow clone");
 
     // A destination that cannot be asked proves nothing: the walk reaches the boundary.
     const unreachable = await runHookWithStubs(

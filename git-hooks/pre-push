@@ -85,56 +85,24 @@ fi
 # never blob contents). Any entry whose basename is exactly `.env` refuses the whole push. Anything
 # that prevents the check from completing refuses as well. Replace refs are ignored so the real
 # objects are what get inspected.
-PUSH_URL="${2:-}"
 GITX=(git --no-replace-objects)
-DEST_TIPS_READ=0
 
-# For a new ref, the only proof of what the destination already holds is what it advertises now:
-# `git ls-remote` on the URL git is pushing to. Remote-tracking refs are cached fetch results and
-# prove nothing about the destination today. Writes `^<object>` for each advertised object this
-# clone holds as a commit or tag to "$FN_TMP/dest-tips". When the destination cannot be asked, the
-# file stays empty and the full history is inspected.
-#
-# `git ls-remote` resolves its argument afresh, so the listing is trusted only when that lookup is
-# tied to the URL git is pushing to: an absolute path, a `scheme://` URL or an scp-style
-# `host:path`, which `ls-remote --get-url` expands to exactly the same string. A relative path
-# could be read as a configured remote's name or against another directory, and a
-# `url.<base>.insteadOf` rule could send the lookup to a different repository.
-destination_lookup_is_literal() {
-  case "$PUSH_URL" in
-    /* | *://*) ;;
-    *)
-      local before_colon="${PUSH_URL%%:*}"
-      [ "$before_colon" != "$PUSH_URL" ] && [[ "$before_colon" != */* ]] || return 1
-      ;;
-  esac
-  local expanded
-  expanded="$("${GITX[@]}" ls-remote --get-url -- "$PUSH_URL" 2>/dev/null)" || return 1
-  [ "$expanded" = "$PUSH_URL" ]
-}
-
+# For a new ref, the only proof of what the destination already holds is the push-side
+# advertisement, and git hands the hook just one part of it: the old object of each existing ref
+# this push updates. Remote-tracking refs are cached fetch results, and a separate `ls-remote`
+# reads the fetch side, which can be a different service from the one receiving the push, so
+# neither counts. Writes `^<object>` for each old object in this push that this clone holds as a
+# commit to "$FN_TMP/dest-tips"; with none, a new ref's full history is inspected.
 read_destination_tips() {
-  [ "$DEST_TIPS_READ" -eq 1 ] && return 0
-  DEST_TIPS_READ=1
+  [ -e "$FN_TMP/dest-tips" ] && return 0
   : > "$FN_TMP/dest-tips"
-  [ -n "$PUSH_URL" ] || return 0
-  case "$PUSH_URL" in -*) return 0 ;; esac
-  destination_lookup_is_literal || return 0
-  local listing oid _rest kind
-  listing="$(GIT_TERMINAL_PROMPT=0 "${GITX[@]}" ls-remote -- "$PUSH_URL" 2>/dev/null)" || return 0
-  local candidates=()
-  while read -r oid _rest; do
-    is_valid_oid "$oid" && candidates+=("$oid")
-  done <<< "$listing"
-  [ "${#candidates[@]}" -gt 0 ] || return 0
-  local checked
-  checked="$(printf '%s\n' "${candidates[@]}" |
-    "${GITX[@]}" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null)" || return 0
-  while read -r oid kind; do
-    if [ "$kind" = "commit" ] || [ "$kind" = "tag" ]; then
-      printf '^%s\n' "$oid" >> "$FN_TMP/dest-tips"
-    fi
-  done <<< "$checked"
+  local j old
+  for j in "${!UPD_REMOTE_OID[@]}"; do
+    is_zero_oid "${UPD_REMOTE_OID[$j]}" && continue
+    old="$("${GITX[@]}" rev-parse --verify --quiet "${UPD_REMOTE_OID[$j]}^{commit}" 2>/dev/null)" ||
+      continue
+    printf '^%s\n' "$old" >> "$FN_TMP/dest-tips"
+  done
 }
 
 if [ "${#UPD_LOCAL_OID[@]}" -gt 0 ]; then
