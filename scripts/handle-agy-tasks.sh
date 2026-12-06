@@ -279,7 +279,7 @@ while [ $# -gt 0 ]; do
     --land)        FORCE_LAND=1; shift ;;
     --no-land)     NO_LAND=1; shift ;;
     --repo)
-      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+      if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
         echo "ERROR: --repo requires a repository name argument." >&2
         exit 1
       fi
@@ -287,7 +287,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --repo=*)
-      if [ -z "${1#*=}" ]; then
+      if [ -z "${1#*=}" ] || [[ "${1#*=}" == -* ]]; then
         echo "ERROR: --repo requires a repository name argument." >&2
         exit 1
       fi
@@ -295,7 +295,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --author)
-      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+      if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
         echo "ERROR: --author requires a value." >&2
         exit 1
       fi
@@ -303,7 +303,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --author=*)
-      if [ -z "${1#*=}" ]; then
+      if [ -z "${1#*=}" ] || [[ "${1#*=}" == -* ]]; then
         echo "ERROR: --author requires a value." >&2
         exit 1
       fi

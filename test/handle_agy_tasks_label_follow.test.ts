@@ -499,6 +499,11 @@ for (
       "--author",
     ],
     [
+      "row 8c: --author --setup-only Repo#fixture",
+      (repo: string) => ["--author", "--setup-only", `${repo}#1975`],
+      "--author",
+    ],
+    [
       "row 9a: --setup-only Repo#fixture --repo",
       (repo: string) => ["--setup-only", `${repo}#1975`, "--repo"],
       "--repo",
@@ -506,6 +511,11 @@ for (
     [
       "row 9b: --setup-only Repo#fixture --repo=",
       (repo: string) => ["--setup-only", `${repo}#1975`, "--repo="],
+      "--repo",
+    ],
+    [
+      "row 9c: --setup-only --repo --no-land Repo#fixture",
+      (repo: string) => ["--setup-only", "--repo", "--no-land", `${repo}#1975`],
       "--repo",
     ],
     [
