@@ -804,6 +804,7 @@ Deno.test("an entry with a date that is not a real calendar date is refused and 
 const IMPORTERS_TOML = `[[importers]]
 name = "truist-checking"
 account = "Assets:Checking:Truist"
+currency = "USD"
 date_column = "date"
 narration_column = "description"
 amount_column = "amount"
@@ -1258,7 +1259,7 @@ Deno.test("Each month case 5: a 0.00 line is skipped and the next line keeps its
   });
 });
 
-Deno.test("Each month case 6: unsorted lines import with each id matched to its own line", async () => {
+Deno.test("Each month case 6: unsorted lines import in date order with each id matched to its own line", async () => {
   await withBooksFolder(async (dir, books, config) => {
     const result = await importLines(dir, books, config, [
       "2026-03-10,LATER,-5.00,B1",
@@ -1266,10 +1267,118 @@ Deno.test("Each month case 6: unsorted lines import with each id matched to its 
       "2026-03-01,EARLIER,-2.00,C1",
     ]);
     assertEquals(result.importedCount, 3);
-    assertEquals(bankIds(result.extracted), [["LATER", "B1"], ["COFFEE", "A2"], [
-      "EARLIER",
-      "C1",
+    assertEquals(bankIds(result.extracted), [["EARLIER", "C1"], ["COFFEE", "A2"], [
+      "LATER",
+      "B1",
     ]]);
+  });
+});
+
+/** A stand-in for rledger that prints `output` whatever it is asked, saved beside the books. */
+function fakeRledger(dir: string, output: string): string {
+  const script = path.join(dir, `fake-rledger-${crypto.randomUUID()}`);
+  Deno.writeTextFileSync(script, `#!/bin/sh\ncat <<'OUT'\n${output}OUT\n`, { mode: 0o755 });
+  return script;
+}
+
+/** One extracted transaction as rustledger prints it. */
+function extractedTx(date: string, narration: string, amount: string): string {
+  return `${date} * "${narration}"\n  Assets:Checking:Truist  ${amount} USD\n` +
+    "  Expenses:Uncategorized\n";
+}
+
+const DINNER_AND_COFFEE = ["2026-03-04,DINNER,-25.00,D1", "2026-03-04,COFFEE,-3.00,A2"];
+
+Deno.test("Each month case 7a: same-date lines with different amounts are matched by amount", async () => {
+  await withBooksFolder(async (dir, books, config) => {
+    const result = await importLines(dir, books, config, DINNER_AND_COFFEE);
+    assertEquals(result.importedCount, 2);
+    const ids = new Map(bankIds(result.extracted));
+    assertEquals(ids.get("DINNER"), "D1");
+    assertEquals(ids.get("COFFEE"), "A2");
+    assertStringIncludes(result.extracted, 'bank_id: "D1"\n  Assets:Checking:Truist  -25.00 USD');
+    assertStringIncludes(result.extracted, 'bank_id: "A2"\n  Assets:Checking:Truist   -3.00 USD');
+  });
+});
+
+Deno.test("Each month case 7a: same-date lines extracted in reversed order still match by amount", async () => {
+  await withBooksFolder(async (dir, books, config) => {
+    const reversed = extractedTx("2026-03-04", "COFFEE", "-3.00") +
+      extractedTx("2026-03-04", "DINNER", "-25.00");
+    const result = await importLines(
+      dir,
+      books,
+      config,
+      DINNER_AND_COFFEE,
+      fakeRledger(dir, reversed),
+    );
+    assertEquals(bankIds(result.extracted), [["COFFEE", "A2"], ["DINNER", "D1"]]);
+  });
+});
+
+Deno.test("Each month: same-date, same-amount lines are told apart by description, then by file order", async () => {
+  await withBooksFolder(async (dir, books, config) => {
+    const lines = [
+      "2026-03-04,TEA,-3.00,T1",
+      "2026-03-04,COFFEE,-3.00,A2",
+      "2026-03-04,COFFEE,-3.00,A3",
+    ];
+    const output = extractedTx("2026-03-04", "COFFEE", "-3.00") +
+      extractedTx("2026-03-04", "TEA", "-3.00") + extractedTx("2026-03-04", "COFFEE", "-3.00");
+    const result = await importLines(dir, books, config, lines, fakeRledger(dir, output));
+    assertEquals(bankIds(result.extracted), [["COFFEE", "A2"], ["TEA", "T1"], ["COFFEE", "A3"]]);
+  });
+});
+
+Deno.test("Each month: a narration matching no line is refused when same-date, same-amount lines differ in description", async () => {
+  await withBooksFolder(async (dir, books, config) => {
+    const lines = ["2026-03-04,TEA,-3.00,T1", "2026-03-04,COFFEE,-3.00,A2"];
+    // UNKNOWN matches neither line, even though TEA would pair with T1 on its own.
+    for (
+      const output of [
+        extractedTx("2026-03-04", "UNKNOWN", "-3.00") + extractedTx("2026-03-04", "TEA", "-3.00"),
+        extractedTx("2026-03-04", "TEA", "-3.00") + extractedTx("2026-03-04", "UNKNOWN", "-3.00"),
+      ]
+    ) {
+      await assertRejects(
+        () => importLines(dir, books, config, lines, fakeRledger(dir, output)),
+        Error,
+        "bank line ids could not be matched",
+      );
+      assertEquals(await Deno.readTextFile(books), BASE_BOOKS);
+    }
+    await assertNoCandidates(dir);
+  });
+});
+
+Deno.test("Each month: identical same-date lines pair in file order even when the narration differs", async () => {
+  await withBooksFolder(async (dir, books, config) => {
+    const output = extractedTx("2026-03-04", "COFFEE SHOP", "-3.00") +
+      extractedTx("2026-03-04", "COFFEE SHOP", "-3.00") +
+      extractedTx("2026-03-05", "RENAMED", "-9.00");
+    const result = await importLines(
+      dir,
+      books,
+      config,
+      [...COFFEES, "2026-03-05,PARKING,-9.00,P1"],
+      fakeRledger(dir, output),
+    );
+    assertEquals(bankIds(result.extracted), [["COFFEE SHOP", "A1"], ["COFFEE SHOP", "A2"], [
+      "RENAMED",
+      "P1",
+    ]]);
+  });
+});
+
+Deno.test("Each month case 7b: --ledger supplies the currency when importers.toml sets none, without skipping duplicates", async () => {
+  await withBooksFolder(async (dir, books, config) => {
+    await Deno.writeTextFile(config, IMPORTERS_TOML.replace('currency = "USD"\n', ""));
+    assert(!(await Deno.readTextFile(config)).includes("currency"));
+    await Deno.writeTextFile(books, BASE_BOOKS + COFFEE_A1);
+    const result = await importLines(dir, books, config, ["2026-03-04,COFFEE,-3.00,A2"]);
+    assertEquals(result.importedCount, 1);
+    assertEquals(bankIds(result.extracted), [["COFFEE", "A2"]]);
+    assertEquals(bankIds(await Deno.readTextFile(books)), [["COFFEE", "A1"], ["COFFEE", "A2"]]);
   });
 });
 
@@ -1306,17 +1415,20 @@ Deno.test("Each month case 8: a new id imports while a repeated line with no id 
 
 Deno.test("Each month case 9: extracted transactions that do not line up with the CSV lines are refused", async () => {
   await withBooksFolder(async (dir, books, config) => {
-    const fake = (output: string) => {
-      const script = path.join(dir, `fake-rledger-${crypto.randomUUID()}`);
-      Deno.writeTextFileSync(script, `#!/bin/sh\ncat <<'OUT'\n${output}OUT\n`, { mode: 0o755 });
-      return script;
-    };
-    const oneCoffee = '2026-03-04 * "COFFEE"\n  Assets:Checking:Truist  -3.00 USD\n' +
-      "  Expenses:Uncategorized\n";
-    const wrongDate = oneCoffee.replace("2026-03-04", "2026-03-05");
-    for (const output of [oneCoffee, oneCoffee + wrongDate]) {
+    const oneCoffee = extractedTx("2026-03-04", "COFFEE", "-3.00");
+    const wrongDate = extractedTx("2026-03-05", "COFFEE", "-3.00");
+    const wrongAmount = extractedTx("2026-03-04", "COFFEE", "-4.00");
+    const noAmount = '2026-03-04 * "COFFEE"\n  Assets:Checking:Truist\n  Expenses:Uncategorized\n';
+    for (
+      const output of [
+        oneCoffee,
+        oneCoffee + wrongDate,
+        oneCoffee + wrongAmount,
+        oneCoffee + noAmount,
+      ]
+    ) {
       await assertRejects(
-        () => importLines(dir, books, config, COFFEES, fake(output)),
+        () => importLines(dir, books, config, COFFEES, fakeRledger(dir, output)),
         Error,
         "bank line ids could not be matched",
       );

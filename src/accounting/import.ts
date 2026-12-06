@@ -1,10 +1,11 @@
 // src/accounting/import.ts
 // Import a clean CSV into the year's Beancount books through `rledger extract` (web-jam-tools#1866),
 // as "Each month" in "The accounting skill" of web-jam-music-media-design.md sets out: the books'
-// own importers.toml named with --config and the account's profile with --importer. A line carrying
-// the bank's line id is matched against the books by its `bank_id` metadata, so a second identical
-// same-day purchase with its own id is never mistaken for the first; a line with no id falls back
-// to --existing naming the year's books.
+// own importers.toml named with --config, the account's profile with --importer and the year's books
+// with --ledger, so rustledger 0.25+ can read the account's currency from its `open` directive. A
+// line carrying the bank's line id is matched against the books by its `bank_id` metadata, so a
+// second identical same-day purchase with its own id is never mistaken for the first; a line with no
+// id falls back to --existing naming the year's books.
 
 import * as path from "@std/path";
 import {
@@ -144,7 +145,17 @@ async function extractRows(
   );
   try {
     await Deno.writeTextFile(staged, cleanCsvText(rows), { createNew: true, mode: 0o600 });
-    const args = ["extract", "--config", options.configPath, "--importer", options.importer];
+    // --ledger only lets rustledger read the account's currency from its `open` directive; it
+    // never skips a line. --existing is what turns on rustledger's own duplicate detection.
+    const args = [
+      "extract",
+      "--config",
+      options.configPath,
+      "--importer",
+      options.importer,
+      "--ledger",
+      booksTarget,
+    ];
     if (existing) args.push("--existing", booksTarget);
     let run;
     try {
@@ -184,20 +195,81 @@ function transactionBlocks(output: string): string[][] {
   return blocks;
 }
 
+/** The narration on a transaction header: its last quoted string, unescaped. */
+function headerNarration(header: string): string {
+  const quoted = [...header.matchAll(/"((?:[^"\\]|\\.)*)"/g)];
+  const last = quoted[quoted.length - 1]?.[1] ?? "";
+  return last.replace(/\\(.)/g, "$1");
+}
+
+/** The amount on a transaction's first posting that carries one, or null. */
+function blockAmount(block: string[]): number | null {
+  for (const line of block.slice(1)) {
+    const match = /^\s+(?:Assets|Liabilities|Equity|Income|Expenses):\S+\s+(-?[\d,]*\.?\d+)\s+[A-Z]/
+      .exec(line);
+    if (match) return Number(match[1].replace(/,/g, ""));
+  }
+  return null;
+}
+
+/**
+ * Pairs each extracted transaction with the bank line it came from, by date and amount.
+ *
+ * rustledger 0.25+ prints transactions in date order and may reorder lines that share a date, so
+ * position alone cannot pair them. Lines on the same date with the same amount are told apart by
+ * description: every transaction whose narration equals a line's description is paired first. A
+ * transaction left over is paired by order (`rows` is sorted by date, keeping the CSV's order within
+ * a date) only when every line with its date and amount carries the same description, so the lines
+ * are identical and any pairing is right. Returns null when the counts differ, a transaction has no
+ * amount or no line left to pair with, or the lines its date and amount could belong to differ in
+ * description and none matches its narration.
+ */
+function matchBlocksToRows(blocks: string[][], rows: CleanRow[]): CleanRow[] | null {
+  if (blocks.length !== rows.length) return null;
+  const keys: Array<{ date: string; amount: number; narration: string }> = [];
+  for (const block of blocks) {
+    const amount = blockAmount(block);
+    if (amount === null) return null;
+    keys.push({ date: block[0].slice(0, 10), amount, narration: headerNarration(block[0]) });
+  }
+  const sameDateAndAmount = (row: CleanRow, key: { date: string; amount: number }) =>
+    row.date === key.date && Number(row.amount) === key.amount;
+  const unmatched = [...rows];
+  const take = (row: CleanRow) => unmatched.splice(unmatched.indexOf(row), 1)[0];
+  const matched: Array<CleanRow | undefined> = keys.map((key) => {
+    const exact = unmatched.find((row) =>
+      sameDateAndAmount(row, key) && row.description === key.narration
+    );
+    return exact ? take(exact) : undefined;
+  });
+  for (const [i, key] of keys.entries()) {
+    if (matched[i]) continue;
+    const group = rows.filter((row) => sameDateAndAmount(row, key));
+    if (new Set(group.map((row) => row.description)).size > 1) return null;
+    const next = unmatched.find((row) => sameDateAndAmount(row, key));
+    if (!next) return null;
+    matched[i] = take(next);
+  }
+  return matched as CleanRow[];
+}
+
 /**
  * Imports one clean CSV, as "Each month" in the design sets out.
  *
  * A line with a bank line id is left out when the books already hold that id as `bank_id`
  * metadata or the same file carries it earlier, and an amount of exactly zero is left out as
- * `rledger extract` leaves it out. The remaining lines go through `rledger extract` without
- * `--existing`, so two identical same-day purchases with their own ids are both kept; the import
- * refuses unless it gets back one transaction per line, in order and on the same dates, and then
- * writes each line's `bank_id`. A line with no id goes through `rledger extract --existing` naming
- * the year's books, so running the same file again adds nothing.
+ * `rledger extract` leaves it out. The remaining lines are sorted by date, keeping the file's order
+ * within a date, and go through `rledger extract --ledger` without `--existing`, so two identical
+ * same-day purchases with their own ids are both kept. Each extracted transaction is paired with its
+ * line by date and amount, using the description and then the file's order to break ties; the
+ * import refuses unless every transaction pairs with exactly one line, and then writes each line's
+ * `bank_id`. A line with no id goes through `rledger extract --existing` naming the year's books,
+ * so running the same file again adds nothing.
  *
  * It refuses, leaving the books as they were, when the CSV or the books cannot be read, `rledger`
  * cannot run, `importers.toml` cannot be read, the profile is not found, the extracted lines do
- * not match the CSV lines, or the books with the new lines would fail `rledger check`. Accounts
+ * not match the CSV lines in count, date or amount, or the books with the new lines would fail
+ * `rledger check`. Accounts
  * the new lines use are opened on January 1 of the earliest new line's year.
  */
 export async function importStatement(options: ImportOptions): Promise<ImportResult> {
@@ -243,19 +315,20 @@ export async function importStatement(options: ImportOptions): Promise<ImportRes
 
     const parts: string[] = [];
     if (withId.length > 0) {
+      // A stable sort: lines on the same date keep the file's order.
+      const sorted = [...withId].sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
       const blocks = transactionBlocks(
-        await extractRows(withId, books.target, options, rledger, false),
+        await extractRows(sorted, books.target, options, rledger, false),
       );
-      const misaligned = blocks.length !== withId.length ||
-        blocks.some((block, i) => block[0].slice(0, 10) !== withId[i].date);
-      if (misaligned) {
+      const matched = matchBlocksToRows(blocks, sorted);
+      if (!matched) {
         throw new Error(
-          `rledger extract returned ${blocks.length} transaction(s) for ${withId.length} bank line(s), or on different dates, so the bank line ids could not be matched; ${NOTHING_CHANGED}.`,
+          `rledger extract returned ${blocks.length} transaction(s) for ${sorted.length} bank line(s), or on different dates or amounts, so the bank line ids could not be matched; ${NOTHING_CHANGED}.`,
         );
       }
       parts.push(
         ...blocks.map((block, i) =>
-          [block[0], `  bank_id: ${quoteBeancount(withId[i].id)}`, ...block.slice(1)].join("\n")
+          [block[0], `  bank_id: ${quoteBeancount(matched[i].id)}`, ...block.slice(1)].join("\n")
         ),
       );
     }
