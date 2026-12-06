@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# git-hooks/pre-push — web-jam-tools#1404
-# Machine-wide push-time secret guard running Docker-driven gitleaks across all repositories.
+# git-hooks/pre-push — web-jam-tools#1404, web-jam-tools#2038
+# Machine-wide push-time guard: refuses any outgoing commit whose tree holds a file named `.env`,
+# then runs Docker-driven gitleaks and the design copy check across all repositories.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,27 +25,190 @@ if [ ! -x "$GITLEAKS_SCRIPT" ]; then
   exit 1
 fi
 
-ZERO_OID="0000000000000000000000000000000000000000"
 REF_RANGES=()
+# Parallel arrays of validated ref updates, consumed by the local-settings filename check.
+UPD_LOCAL_OID=()
+UPD_REMOTE_REF=()
+UPD_REMOTE_OID=()
+
+is_zero_oid() {
+  [[ "$1" =~ ^0+$ ]]
+}
+
+is_valid_oid() {
+  [[ "$1" =~ ^[0-9a-f]{40}$ || "$1" =~ ^[0-9a-f]{64}$ ]]
+}
+
+refuse_unverified() {
+  echo "🛑 PUSH REFUSED: the outgoing history could not be verified free of \`.env\` files." >&2
+  echo "   Reason: $1" >&2
+  echo "   Nothing was sent. Repair the repository or the ref being pushed, then push again." >&2
+  exit 1
+}
 
 if [ -n "$STDIN_DATA" ]; then
   while IFS= read -r line; do
     [ -z "$line" ] && continue
-    read -r _local_ref local_oid _remote_ref remote_oid <<< "$line"
+    fields=()
+    read -r -a fields <<< "$line"
+    if [ "${#fields[@]}" -ne 4 ]; then
+      refuse_unverified "malformed ref update from git (expected 4 fields, got ${#fields[@]})"
+    fi
+    local_oid="${fields[1]}"
+    remote_ref="${fields[2]}"
+    remote_oid="${fields[3]}"
+    if ! is_valid_oid "$local_oid" || ! is_valid_oid "$remote_oid"; then
+      refuse_unverified "malformed object name in the ref update for ${remote_ref}"
+    fi
 
-    # If local_oid is zero (or empty), this is a delete — scans nothing for that line
-    if [ "$local_oid" = "$ZERO_OID" ] || [ -z "$local_oid" ]; then
+    UPD_LOCAL_OID+=("$local_oid")
+    UPD_REMOTE_REF+=("$remote_ref")
+    UPD_REMOTE_OID+=("$remote_oid")
+
+    # If local_oid is zero, this is a delete — scans nothing for that line
+    if is_zero_oid "$local_oid"; then
       continue
     fi
 
     # If remote_oid is zero, this is a new ref (branch or tag) — scans <sha> --not --remotes
-    if [ "$remote_oid" = "$ZERO_OID" ] || [ -z "$remote_oid" ]; then
+    if is_zero_oid "$remote_oid"; then
       REF_RANGES+=("$local_oid --not --remotes")
     else
       # Existing ref updated — scans <old>..<new>
       REF_RANGES+=("$remote_oid..$local_oid")
     fi
   done <<< "$STDIN_DATA"
+fi
+
+# --- Local settings filename check (web-jam-tools#2038) -------------------------------------------
+# Every commit the destination does not already hold is read tree-by-tree (names and types only,
+# never blob contents). Any entry whose basename is exactly `.env` refuses the whole push. Anything
+# that prevents the check from completing refuses as well. Replace refs are ignored so the real
+# objects are what get inspected.
+GITX=(git --no-replace-objects)
+
+# For a new ref, the only proof of what the destination already holds is the push-side
+# advertisement, and git hands the hook just one part of it: the old object of each existing ref
+# this push updates. Remote-tracking refs are cached fetch results, and a separate `ls-remote`
+# reads the fetch side, which can be a different service from the one receiving the push, so
+# neither counts. Writes `^<object>` for each old object in this push that this clone holds as a
+# commit to "$FN_TMP/dest-tips"; with none, a new ref's full history is inspected.
+read_destination_tips() {
+  [ -e "$FN_TMP/dest-tips" ] && return 0
+  : > "$FN_TMP/dest-tips"
+  local j old
+  for j in "${!UPD_REMOTE_OID[@]}"; do
+    is_zero_oid "${UPD_REMOTE_OID[$j]}" && continue
+    old="$("${GITX[@]}" rev-parse --verify --quiet "${UPD_REMOTE_OID[$j]}^{commit}" 2>/dev/null)" ||
+      continue
+    printf '^%s\n' "$old" >> "$FN_TMP/dest-tips"
+  done
+}
+
+if [ "${#UPD_LOCAL_OID[@]}" -gt 0 ]; then
+  FN_TMP="$(mktemp -d)" || refuse_unverified "could not create a temporary directory"
+  trap 'rm -rf "$FN_TMP"' EXIT
+
+  SHALLOW_FILE=""
+  IS_SHALLOW="$("${GITX[@]}" rev-parse --is-shallow-repository 2>/dev/null)" ||
+    refuse_unverified "could not read the repository state"
+  if [ "$IS_SHALLOW" = "true" ]; then
+    SHALLOW_FILE="$("${GITX[@]}" rev-parse --git-path shallow 2>/dev/null)" ||
+      refuse_unverified "could not locate the shallow-clone boundary"
+    [ -r "$SHALLOW_FILE" ] || refuse_unverified "could not read the shallow-clone boundary"
+  fi
+
+  declare -A FN_CHECKED=()
+  FN_HITS=()
+  # One tab character, used to split ls-tree records and in the basename pattern.
+  TAB=$'\t'
+
+  for i in "${!UPD_LOCAL_OID[@]}"; do
+    l_oid="${UPD_LOCAL_OID[$i]}"
+    r_oid="${UPD_REMOTE_OID[$i]}"
+    r_ref="${UPD_REMOTE_REF[$i]}"
+
+    # A deletion introduces no objects.
+    if is_zero_oid "$l_oid"; then
+      continue
+    fi
+
+    l_type="$("${GITX[@]}" cat-file -t "$l_oid" 2>/dev/null)" ||
+      refuse_unverified "outgoing object $l_oid for $r_ref is missing or unreadable"
+    # Peel annotated tags (recursively) down to the commit they name.
+    tip="$("${GITX[@]}" rev-parse --verify --quiet "${l_oid}^{commit}" 2>/dev/null)" ||
+      refuse_unverified "$r_ref points to a $l_type that is not commit history"
+
+    # The walk starts at the tip; each `^<object>` line excludes what the destination holds.
+    printf '%s\n' "$tip" > "$FN_TMP/walk"
+    if is_zero_oid "$r_oid"; then
+      read_destination_tips
+      cat "$FN_TMP/dest-tips" >> "$FN_TMP/walk"
+    elif old_commit="$("${GITX[@]}" rev-parse --verify --quiet "${r_oid}^{commit}" 2>/dev/null)"; then
+      printf '^%s\n' "$old_commit" >> "$FN_TMP/walk"
+    fi
+    # Otherwise the destination's old object is unknown here, so the full history is inspected.
+
+    if ! "${GITX[@]}" rev-list --stdin < "$FN_TMP/walk" > "$FN_TMP/commits" 2>/dev/null; then
+      refuse_unverified "could not list the outgoing commits for $r_ref"
+    fi
+
+    if [ -n "$SHALLOW_FILE" ] && [ -s "$SHALLOW_FILE" ]; then
+      status=0
+      grep -Fxq -f "$SHALLOW_FILE" "$FN_TMP/commits" || status=$?
+      if [ "$status" -eq 0 ]; then
+        refuse_unverified "$r_ref reaches the boundary of a shallow clone, so earlier history is absent"
+      elif [ "$status" -ne 1 ]; then
+        refuse_unverified "could not search the shallow-clone boundary for $r_ref"
+      fi
+    fi
+
+    while IFS= read -r commit; do
+      [ -z "$commit" ] && continue
+      [ -n "${FN_CHECKED[$commit]:-}" ] && continue
+      FN_CHECKED[$commit]=1
+
+      if ! "${GITX[@]}" ls-tree -r -z --full-tree "$commit" > "$FN_TMP/tree" 2>/dev/null; then
+        refuse_unverified "could not read the tree of commit $commit"
+      fi
+      # Records are "<mode> <type> <object>TAB<path>" ending in NUL; trees are not listed with -r,
+      # so every record is a file, symbolic link or submodule entry. The metadata holds no tab, so
+      # the path starts after the first tab and may itself hold tabs: `fixture<TAB>.env` is one
+      # name, not a `.env`. The C locale lets `.` match any byte a path may hold.
+      status=0
+      LC_ALL=C grep -zE "^[^${TAB}]*${TAB}(.*/)?\.env\$" "$FN_TMP/tree" > "$FN_TMP/hits" || status=$?
+      if [ "$status" -eq 0 ]; then
+        while IFS= read -r -d '' rec; do
+          hit_path="${rec#*"$TAB"}"
+          FN_HITS+=("$r_ref commit $commit: ${hit_path//[^[:print:]]/?}")
+        done < "$FN_TMP/hits"
+      elif [ "$status" -ne 1 ]; then
+        refuse_unverified "could not search the tree of commit $commit"
+      fi
+    done < "$FN_TMP/commits"
+  done
+
+  if [ "${#FN_HITS[@]}" -gt 0 ]; then
+    echo "🛑 PUSH REFUSED: a local settings file (\`.env\`) is committed in the outgoing history." >&2
+    echo "   A later commit that deletes or renames it does not help: the earlier commit would still be sent." >&2
+    shown=0
+    for hit in "${FN_HITS[@]}"; do
+      if [ "$shown" -ge 20 ]; then
+        echo "   ... and $((${#FN_HITS[@]} - shown)) more" >&2
+        break
+      fi
+      echo "   - $hit" >&2
+      shown=$((shown + 1))
+    done
+    echo "" >&2
+    echo "The way out:" >&2
+    echo "  - Rewrite the unpushed commits so none of them contains \`.env\` (\`git rebase -i\` on the local branch, then \`git rm --cached .env\` in each listed commit), and list \`.env\` in \`.gitignore\`." >&2
+    echo "  - If the file ever held a real credential, rotate it as well." >&2
+    exit 1
+  fi
+
+  rm -rf "$FN_TMP"
+  trap - EXIT
 fi
 
 if [ "${#REF_RANGES[@]}" -gt 0 ]; then
