@@ -233,7 +233,10 @@ exit 1
     const out = await new Deno.Command("bash", {
       args: ["scripts/coverage-check.sh"],
       cwd: work,
+      clearEnv: true,
       env: {
+        HOME: work,
+        BASH_ENV: "",
         PATH: `${binDir}:${Deno.env.get("PATH") ?? "/usr/bin:/bin"}`,
         COVERAGE_THRESHOLD: "90",
       },
