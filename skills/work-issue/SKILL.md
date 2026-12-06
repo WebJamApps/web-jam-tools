@@ -54,6 +54,10 @@ The lane sets and working-model tracking follow
    model labels with that author’s single label through `deno task edit-issue`, preserves all
    non-model labels, and reads the result back. An unreadable or failed edit stops before branch
    creation and names the issue. Do not retain the earlier model labels after work starts.
+   When the issue carries model labels from more than one lane, setup follows "Claiming an
+   existing mixed-lane issue" in the tier-order design: if the executing model's own label is
+   there, setup claims the issue with no question to Josh; if not, it refuses like any other
+   lane mismatch below.
 
    Outside the executing model’s eligible lane, ask Josh before overruling the issue labels.
    After his explicit approval, use `deno task edit-issue --repo WebJamApps/<Repo> --issue <num>`
