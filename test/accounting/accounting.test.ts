@@ -1330,6 +1330,46 @@ Deno.test("Each month: same-date, same-amount lines are told apart by descriptio
   });
 });
 
+Deno.test("Each month: a narration matching no line is refused when same-date, same-amount lines differ in description", async () => {
+  await withBooksFolder(async (dir, books, config) => {
+    const lines = ["2026-03-04,TEA,-3.00,T1", "2026-03-04,COFFEE,-3.00,A2"];
+    // UNKNOWN matches neither line, even though TEA would pair with T1 on its own.
+    for (
+      const output of [
+        extractedTx("2026-03-04", "UNKNOWN", "-3.00") + extractedTx("2026-03-04", "TEA", "-3.00"),
+        extractedTx("2026-03-04", "TEA", "-3.00") + extractedTx("2026-03-04", "UNKNOWN", "-3.00"),
+      ]
+    ) {
+      await assertRejects(
+        () => importLines(dir, books, config, lines, fakeRledger(dir, output)),
+        Error,
+        "bank line ids could not be matched",
+      );
+      assertEquals(await Deno.readTextFile(books), BASE_BOOKS);
+    }
+    await assertNoCandidates(dir);
+  });
+});
+
+Deno.test("Each month: identical same-date lines pair in file order even when the narration differs", async () => {
+  await withBooksFolder(async (dir, books, config) => {
+    const output = extractedTx("2026-03-04", "COFFEE SHOP", "-3.00") +
+      extractedTx("2026-03-04", "COFFEE SHOP", "-3.00") +
+      extractedTx("2026-03-05", "RENAMED", "-9.00");
+    const result = await importLines(
+      dir,
+      books,
+      config,
+      [...COFFEES, "2026-03-05,PARKING,-9.00,P1"],
+      fakeRledger(dir, output),
+    );
+    assertEquals(bankIds(result.extracted), [["COFFEE SHOP", "A1"], ["COFFEE SHOP", "A2"], [
+      "RENAMED",
+      "P1",
+    ]]);
+  });
+});
+
 Deno.test("Each month case 7b: --ledger supplies the currency when importers.toml sets none, without skipping duplicates", async () => {
   await withBooksFolder(async (dir, books, config) => {
     await Deno.writeTextFile(config, IMPORTERS_TOML.replace('currency = "USD"\n', ""));

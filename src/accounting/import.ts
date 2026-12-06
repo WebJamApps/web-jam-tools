@@ -216,29 +216,41 @@ function blockAmount(block: string[]): number | null {
  * Pairs each extracted transaction with the bank line it came from, by date and amount.
  *
  * rustledger 0.25+ prints transactions in date order and may reorder lines that share a date, so
- * position alone cannot pair them. Among lines on the same date with the same amount, the one whose
- * description matches the narration is taken first, then the earliest in `rows` (which is sorted by
- * date, keeping the CSV's order within a date). Returns null when any transaction has no line left
- * to pair with or the counts differ.
+ * position alone cannot pair them. Lines on the same date with the same amount are told apart by
+ * description: every transaction whose narration equals a line's description is paired first. A
+ * transaction left over is paired by order (`rows` is sorted by date, keeping the CSV's order within
+ * a date) only when every line with its date and amount carries the same description, so the lines
+ * are identical and any pairing is right. Returns null when the counts differ, a transaction has no
+ * amount or no line left to pair with, or the lines its date and amount could belong to differ in
+ * description and none matches its narration.
  */
 function matchBlocksToRows(blocks: string[][], rows: CleanRow[]): CleanRow[] | null {
   if (blocks.length !== rows.length) return null;
-  const unmatched = [...rows];
-  const matched: CleanRow[] = [];
+  const keys: Array<{ date: string; amount: number; narration: string }> = [];
   for (const block of blocks) {
-    const date = block[0].slice(0, 10);
     const amount = blockAmount(block);
     if (amount === null) return null;
-    const candidates = unmatched.filter((row) =>
-      row.date === date && Number(row.amount) === amount
-    );
-    if (candidates.length === 0) return null;
-    const narration = headerNarration(block[0]);
-    const pick = candidates.find((row) => row.description === narration) ?? candidates[0];
-    unmatched.splice(unmatched.indexOf(pick), 1);
-    matched.push(pick);
+    keys.push({ date: block[0].slice(0, 10), amount, narration: headerNarration(block[0]) });
   }
-  return matched;
+  const sameDateAndAmount = (row: CleanRow, key: { date: string; amount: number }) =>
+    row.date === key.date && Number(row.amount) === key.amount;
+  const unmatched = [...rows];
+  const take = (row: CleanRow) => unmatched.splice(unmatched.indexOf(row), 1)[0];
+  const matched: Array<CleanRow | undefined> = keys.map((key) => {
+    const exact = unmatched.find((row) =>
+      sameDateAndAmount(row, key) && row.description === key.narration
+    );
+    return exact ? take(exact) : undefined;
+  });
+  for (const [i, key] of keys.entries()) {
+    if (matched[i]) continue;
+    const group = rows.filter((row) => sameDateAndAmount(row, key));
+    if (new Set(group.map((row) => row.description)).size > 1) return null;
+    const next = unmatched.find((row) => sameDateAndAmount(row, key));
+    if (!next) return null;
+    matched[i] = take(next);
+  }
+  return matched as CleanRow[];
 }
 
 /**

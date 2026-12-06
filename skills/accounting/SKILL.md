@@ -173,9 +173,11 @@ Check the year's books with `deno task accounting:verify`, which runs `rledger c
      ids are both kept.
    - rustledger prints the transactions in date order and may reorder lines that share a date,
      so each extracted transaction is paired with its line by date and amount. The description
-     breaks a tie between lines with the same date and amount, then the file's order. Each
-     imported transaction gets its line's `bank_id: "<id>"`. If the count, a date or an amount
-     does not match the lines, it refuses.
+     breaks a tie between lines with the same date and amount; the file's order decides only
+     between lines whose date, amount and description are all the same. Each imported
+     transaction gets its line's `bank_id: "<id>"`. If the count, a date or an amount does not
+     match the lines, or a transaction's description matches none of the differing lines it could
+     belong to, it refuses.
    - A line with no id goes through `rledger extract --existing` naming the year's books.
    - Either way, running a file twice adds nothing.
    - The profile's `mappings` give each line its category, matched on the description; a line no
