@@ -1,5 +1,5 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
-import { loadModelLabels, modelLabelViolation } from "../src/shared/model_label_rule.ts";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { createIssueAndVerify, type ExecDeps } from "../src/create-issue/lib.ts";
 import { withSigningFixture } from "./support/codex_signing_fixture.ts";
 import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
 
@@ -261,11 +261,38 @@ for (
   });
 }
 
-Deno.test("the issue filer still refuses a Sonnet and Hydrogen label set", () => {
-  assertStringIncludes(
-    modelLabelViolation(["Sonnet", "Hydrogen"], loadModelLabels()) ?? "",
+Deno.test("the issue filer still refuses a Sonnet and Hydrogen label set", async () => {
+  const commands: string[][] = [];
+  const reads: string[] = [];
+  const deps: ExecDeps = {
+    runCmd: (cmd) => {
+      commands.push(cmd);
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+    readFileText: (path) => {
+      reads.push(path);
+      return Promise.resolve("");
+    },
+  };
+  await assertRejects(
+    () =>
+      createIssueAndVerify(
+        {
+          repo: "WebJamApps/web-jam-tools",
+          title: "Mixed-lane label fixture",
+          bodyFile: "/nonexistent/body.md",
+          labels: ["Sonnet", "Hydrogen"],
+        },
+        deps,
+        () => {
+          throw new Error("the approval check must not run after a label refusal");
+        },
+      ),
+    Error,
     "forbidden model-label combination",
   );
+  assertEquals(commands, [], "no command, GitHub included, may run after a label refusal");
+  assertEquals(reads, [], "the body file is not read after a label refusal");
 });
 
 Deno.test("a mixed-lane claim that loses a non-model label refuses before branching", async () => {
