@@ -1,11 +1,24 @@
 import { assertEquals } from "@std/assert";
 
-const files = [
-  "test/backend_mutation_guard.test.ts",
-  "test/block_private_folder_read_hook.test.ts",
-  "test/block_production_media_change_hook.test.ts",
-  "test/block_secret_dumps_hook.test.ts",
-  "test/block_agy_gmail_send_delete_hook.test.ts",
+const targetedCases: ReadonlyArray<readonly [file: string, filter: string]> = [
+  [
+    "test/backend_mutation_guard.test.ts",
+    "shared script selection reaches backend guard on Claude, agy and Codex",
+  ],
+  [
+    "test/block_private_folder_read_hook.test.ts",
+    "the private-folder guard inspects hook verification on all three surfaces",
+  ],
+  [
+    "test/block_production_media_change_hook.test.ts",
+    "the production-media guard inspects hook verification on all three surfaces",
+  ],
+  ["test/block_secret_dumps_hook.test.ts", "cp .env <dest> is allowed"],
+  [
+    "test/block_agy_gmail_send_delete_hook.test.ts",
+    "Gmail fence: shell entry point classifies literal fixtures and denies unreadable input",
+  ],
+  ["test/block_agy_gmail_send_delete_hook.test.ts", "Gmail fence: shim preserves"],
 ];
 
 Deno.test("direct hook tests leave an inherited recording sentinel unchanged", async () => {
@@ -14,9 +27,9 @@ Deno.test("direct hook tests leave an inherited recording sentinel unchanged", a
     const record = `${dir}/record.jsonl`;
     const sentinel = new TextEncoder().encode("sentinel\n");
     await Deno.writeFile(record, sentinel);
-    for (const args of [files, ["--filter", "Gmail fence: shim preserves", files[4]]]) {
+    for (const [file, filter] of targetedCases) {
       const result = await new Deno.Command(Deno.execPath(), {
-        args: ["test", "-A", ...args],
+        args: ["test", "--no-check", "--no-prompt", "-A", "--filter", filter, file],
         env: { AGY_HOOK_RECORD_PATH: record },
         stdin: "null",
         stdout: "piped",

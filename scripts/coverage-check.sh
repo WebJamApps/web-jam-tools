@@ -27,11 +27,13 @@ rm -rf cov_profile
 # with no test name, and unrelated stderr `Download ...` lines directly above
 # it read as the cause. That cost a whole wrong root-cause diagnosis.
 # No test writes the real agy invocation record or Josh's workflow switch and
-# its log (hooks design, "Both surfaces"): the record is off and both switch
-# paths point at a path that does not exist. A suite test holds all three entry
-# points to this.
-AGY_HOOK_RECORD_PATH=off WORKFLOW_SWITCH_PATH=/nonexistent/workflow-switch.json WORKFLOW_SWITCH_LOG_PATH=/nonexistent/workflow-switch.log deno test --allow-env --allow-run --allow-read --allow-write --coverage=cov_profile
-report="$(deno coverage cov_profile 2>/dev/null)"
+# its log (hooks design, "Both surfaces"; CircleCI checks design, "Balanced
+# multi-process coverage runner"): `src/coverage-check/run.ts` spawns balanced
+# OS workers with `--no-prompt`, `stdin: "null"`, per-worker coverage dirs,
+# nonexistent switch paths, and a per-worker `AGY_HOOK_RECORD_PATH` sentinel
+# that fails closed if modified.
+deno run --no-prompt --allow-env --allow-run --allow-read --allow-write src/coverage-check/run.ts < /dev/null
+report="$(deno coverage cov_profile/worker-* 2>/dev/null)"
 echo "$report"
 
 # "All files" row: | All files | <branch> | <func> | <line> |  — take the Line %
