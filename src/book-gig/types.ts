@@ -42,7 +42,13 @@ export type TemplateVenueType =
   | "MidRangeCafeBar"
   | "OnlineForm";
 
-export type TemplateStage = "cold" | "returning" | "upcoming";
+/** The stage of a venue's first pitch for a weekend, by its relationship. */
+export type FirstPitchStage = "cold" | "returning" | "upcoming";
+
+/** The stage of every repeat pitch for a weekend, one per relationship. */
+export type FollowUpStage = "second-pitch" | "second-pitch-returning" | "second-pitch-upcoming";
+
+export type TemplateStage = FirstPitchStage | FollowUpStage;
 
 export interface EmailTemplate {
   _id?: string;
@@ -82,6 +88,8 @@ export interface CandidateVenue {
   templateOverride?: string;
   /** @deprecated Dropped in web-jam-tools#897 / web-jam-back#1053; returning status is derived from gig history */
   relationshipStage?: TemplateStage;
+  /** Newest pitch for the target weekend, as GET /outreach/candidates serves it; null when never pitched. */
+  lastPitchDate?: string | null;
   contactName?: string;
   phone?: string;
   notes?: string;

@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   DEFAULT_TEMPLATES,
   detectConversationContext,
@@ -1391,3 +1391,84 @@ for (const mutation of ["none", "missing-opener", "changed-body", "venue-subset"
     }
   });
 }
+
+Deno.test("resolveVenueStage: an already pitched venue gets its relationship's follow-up stage", () => {
+  const base: CandidateVenue = {
+    _id: "v1",
+    name: "Test Venue",
+    lastPitchDate: "2026-09-20T12:00:00.000Z",
+  };
+  assertEquals(resolveVenueStage(base), "second-pitch");
+  assertEquals(
+    resolveVenueStage({ ...base, reason: { lastGigDate: "2026-01-10" } }),
+    "second-pitch-returning",
+  );
+  assertEquals(
+    resolveVenueStage({ ...base, nextGig: { datetime: "2099-10-17T23:00:00.000Z" } }),
+    "second-pitch-upcoming",
+  );
+  assertEquals(resolveVenueStage({ ...base, lastPitchDate: null }), "cold");
+});
+
+Deno.test("renderPitch: refuses a follow-up with no template, naming the type and stage", () => {
+  const venue: CandidateVenue = {
+    _id: "v1",
+    name: "Test Venue",
+    venueType: "Originals",
+    lastPitchDate: "2026-09-20T12:00:00.000Z",
+  };
+  const weekend: TargetWeekend = {
+    start: "2026-10-16",
+    end: "2026-10-18",
+    rawText: "Oct 16-18 2026",
+    label: "October 16–18, 2026",
+    year: 2026,
+    month: 10,
+    days: [16, 17, 18],
+  };
+  assertThrows(
+    () => renderPitch(venue, weekend, {}, DEFAULT_TEMPLATES),
+    Error,
+    "no active second-pitch template for type Originals",
+  );
+});
+
+Deno.test("conversation opener: a first pitch takes it and a follow-up never does", () => {
+  const weekend: TargetWeekend = {
+    start: "2026-10-16",
+    end: "2026-10-18",
+    rawText: "Oct 16-18 2026",
+    label: "October 16–18, 2026",
+    year: 2026,
+    month: 10,
+    days: [16, 17, 18],
+  };
+  const templates: EmailTemplate[] = (["cold", "second-pitch"] as const).map((stage) => ({
+    type: "PubFestivalBrewery",
+    stage,
+    subject: "Booking [Venue Name]",
+    introHtml: `<p>Hi [Contact Name],</p>\n<p>The ${stage} line.</p>`,
+    bodyHtml: "<p>Is [Target Dates] open?</p>",
+  }));
+  for (const type of ["call", "visit"]) {
+    const fresh: CandidateVenue = {
+      _id: "v1",
+      name: "Test Venue",
+      venueType: "PubFestivalBrewery",
+      touches: [{ type }],
+    };
+    const pitched = { ...fresh, lastPitchDate: "2026-09-20T12:00:00.000Z" };
+    assertEquals(typeof resolveConversationIntro(fresh, weekend, {}, templates), "string");
+    assertEquals(resolveConversationIntro(pitched, weekend, {}, templates), undefined);
+    assertEquals(verificationOptionsFromTweaks([pitched], undefined, weekend, templates), {});
+
+    const followUp = renderPitch(pitched, weekend, {}, templates);
+    assertStringIncludes(followUp.htmlBody!, "The second-pitch line.");
+    const verify = (pitch: PitchEmail) =>
+      verifyBatchAgainstTemplates([pitch], [pitched], weekend, templates).valid;
+    assertEquals(verify(followUp), true);
+
+    const withOpener = renderPitch(fresh, weekend, {}, templates).htmlBody!;
+    assertEquals(verify({ ...followUp, htmlBody: withOpener }), false);
+  }
+});
