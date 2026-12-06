@@ -911,7 +911,7 @@ Deno.test("chrome launch cases 9 & 10: custom injected launch throwing NotFound 
   await Deno.writeTextFile(htmlPath, DARK_MODE_HTML);
 
   try {
-    // Case 9: Deno.errors.NotFound via OpenBrowserDeps and via positional LaunchBrowserFn
+    // Case 9: Deno.errors.NotFound via OpenBrowserDeps
     await assertRejects(
       () =>
         defaultOpenBrowserImpl(htmlPath, ":0", {
@@ -925,16 +925,8 @@ Deno.test("chrome launch cases 9 & 10: custom injected launch throwing NotFound 
       Error,
       "google-chrome was not found on PATH",
     );
-    await assertRejects(
-      () =>
-        defaultOpenBrowserImpl(htmlPath, ":0", () => {
-          throw new Deno.errors.NotFound("google-chrome: No such file or directory");
-        }),
-      Error,
-      "google-chrome was not found on PATH",
-    );
 
-    // Case 10: Error("spawn denied") via OpenBrowserDeps and via positional LaunchBrowserFn
+    // Case 10: Error("spawn denied") via OpenBrowserDeps
     await assertRejects(
       () =>
         defaultOpenBrowserImpl(htmlPath, ":0", {
@@ -944,14 +936,6 @@ Deno.test("chrome launch cases 9 & 10: custom injected launch throwing NotFound 
           launch: () => {
             throw new Error("spawn denied");
           },
-        }),
-      Error,
-      "Failed to launch Google Chrome: spawn denied",
-    );
-    await assertRejects(
-      () =>
-        defaultOpenBrowserImpl(htmlPath, ":0", () => {
-          throw new Error("spawn denied");
         }),
       Error,
       "Failed to launch Google Chrome: spawn denied",

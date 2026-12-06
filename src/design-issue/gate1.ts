@@ -377,19 +377,10 @@ function formatChromeLaunchError(err: unknown): Error {
 export async function defaultOpenBrowserImpl(
   htmlPath: string,
   display?: string,
-  depsOrLaunch: OpenBrowserDeps | LaunchBrowserFn = {},
+  deps: OpenBrowserDeps = {},
 ): Promise<void> {
   const absHtmlPath = path.resolve(htmlPath);
   await verifyDarkModeHtml(absHtmlPath);
-
-  const deps: OpenBrowserDeps = typeof depsOrLaunch === "function"
-    ? {
-      launch: depsOrLaunch,
-      isChromeRunning: () => Promise.resolve(false),
-      findExecutable: (binName) =>
-        Promise.resolve(binName === "google-chrome" ? "google-chrome" : null),
-    }
-    : depsOrLaunch;
 
   const baseEnv = deps.env ?? Deno.env.toObject();
   const activeDisplay = display || baseEnv["DISPLAY"] || ":0";
