@@ -2626,6 +2626,22 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
     "raw logs and signed links stay inside",
     "Raw logs and their signed `output_url` links never leave it",
   ],
+  [
+    "review findings helper",
+    "deno task --config ~/WebJamApps/web-jam-tools/deno.json fix-pr:review-findings --repo <Repo|WebJamApps/Repo> --pr <number>",
+  ],
+  [
+    "ci-failure-report repo form",
+    "ci-failure-report --repo <Repo|WebJamApps/Repo>",
+  ],
+  [
+    "follow-up review comments",
+    "every newer `## PR Review Summary` PR comment signed with `🤖 Reviewed by <tool> — <model>`",
+  ],
+  [
+    "fail-closed review findings",
+    "If `fix-pr:review-findings` exits non-zero, stop without assuming zero findings.",
+  ],
 ];
 
 /** The fix-pr skill's load-bearing rules (web-jam-tools#1337): who fixes, who pushes, the signed
@@ -2685,6 +2701,26 @@ Deno.test("fix-pr rule check fails when the unpushed commits guard is dropped (w
   );
   assert(unguarded !== FIX_PR_TEXT, "fixture must actually drop the guard");
   assertThrows(() => assertFixPrSkillRules(unguarded), Error, "unpushed commits guard");
+});
+
+Deno.test("fix-pr rule check fails when the review findings helper or fail-closed guard is dropped (web-jam-tools#2024)", () => {
+  const withoutHelper = FIX_PR_TEXT.replace(
+    /fix-pr:review-findings --repo <Repo\|WebJamApps\/Repo> --pr <number>/,
+    "",
+  );
+  assert(withoutHelper !== FIX_PR_TEXT, "fixture must actually drop fix-pr:review-findings");
+  assertThrows(() => assertFixPrSkillRules(withoutHelper), Error, "review findings helper");
+
+  const withoutFailClosed = FIX_PR_TEXT.replace(
+    /If `fix-pr:review-findings` exits non-zero, stop without assuming\s+zero findings\./,
+    "",
+  );
+  assert(withoutFailClosed !== FIX_PR_TEXT, "fixture must drop fail-closed guard");
+  assertThrows(
+    () => assertFixPrSkillRules(withoutFailClosed),
+    Error,
+    "fail-closed review findings",
+  );
 });
 
 Deno.test("skills/fix-pr/SKILL.md names its design and carries no revision or version (web-jam-tools#1998)", () => {

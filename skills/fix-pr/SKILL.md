@@ -56,10 +56,10 @@ Design section: "What happens when Josh types it".
    Add `--repo-dir <path>` when running from a checkout or when the call gives a bare number. A
    non-zero exit ends the run: show the refusal it printed, change nothing and start no helper. On
    success it prints `{ repo, number, branch, build }`; every later step works on that target.
-   - `gh pr view <number> --repo WebJamApps/<Repo> --json number,url,state,headRefName,baseRefName,mergeable,mergeStateStatus,reviews`,
+   - `gh pr view <number> --repo WebJamApps/<Repo> --json number,url,state,headRefName,baseRefName,mergeable,mergeStateStatus`,
      to see whether the branch is behind `dev` or conflicted.
    - CI: read it only through
-     `deno task --config ~/WebJamApps/web-jam-tools/deno.json ci-failure-report --repo <Repo> --branch <branch> --head <head commit>`.
+     `deno task --config ~/WebJamApps/web-jam-tools/deno.json ci-failure-report --repo <Repo|WebJamApps/Repo> --branch <branch> --head <head commit>`.
      - It finds the newest build on the branch through CircleCI's v1.1 `tree/<branch>` endpoint,
        because the check link `gh pr checks` shows carries workflow and job ids, not a build
        number. It uses that build only when it built the pull request's head commit.
@@ -69,10 +69,15 @@ Design section: "What happens when Josh types it".
      - Never fetch CircleCI logs any other way, and quote CI output only from its report.
      - When it reports `CI unknown`, or a build that has not passed, say so with its reason; never
        treat that as a passing build.
-   - Review: from the latest review carrying `## PR Review Summary`, take each Must Fix item and each
-     Suggestion. Nits stay as they are, with no description edit, unless the call asks for one.
+   - Review: read current automated findings through
+     `deno task --config ~/WebJamApps/web-jam-tools/deno.json fix-pr:review-findings --repo <Repo|WebJamApps/Repo> --pr <number>`
+     (Design section: "Reading current review findings"). It prints the newest review carrying
+     `## PR Review Summary` plus every newer `## PR Review Summary` PR comment signed with
+     `🤖 Reviewed by <tool> — <model>`. Act on every Must Fix item and every actionable Suggestion
+     across all returned posts. If `fix-pr:review-findings` exits non-zero, stop without assuming
+     zero findings. Nits stay as they are, with no description edit, unless the call asks for one.
    - Nothing to do (green build, no rebase or version bump needed, and neither a Must Fix item nor a
-     Suggestion): say so, mention any Nits, and end without changes.
+     Suggestion in the returned review findings): say so, mention any Nits, and end without changes.
 2. **Fix** in a throwaway worktree. Design section: "The fix worktree and throwaway branch".
    1. `git -C ~/WebJamApps/<Repo> fetch origin dev <branch>`.
    2. Run `git -C ~/WebJamApps/<Repo> worktree list`. For another worktree holding `<branch>`, run
@@ -183,6 +188,8 @@ Design section: "What it refuses to do". Obey every row of its table. This run n
 
 - picks or ranks models, starts an unrequested helper, or retries after a red build;
 - creates a worktree, starts a helper or edits a file once the step 1 check has refused;
+- ignores follow-up `## PR Review Summary` PR comments or proceeds on a non-zero
+  `deno task fix-pr:review-findings` exit;
 - acts on a call naming no pull request or two different ones, on a CircleCI link for `dev` or
   `main`, on a signed log link, or on a project page with no build or job;
 - takes over a dirty worktree or overwrites another worktree's local branch;
@@ -206,6 +213,7 @@ Design section: "Both surfaces — Claude Code, agy and Codex".
 | Linked at         | `~/.claude/skills`              | `~/.gemini/config/plugins/webjam-tasks/skills` | `~/.codex/skills`           |
 | Helper on request | On Claude Code, use the Agent tool with the model named | none; the run ends before edits | a helper on the model named |
 | Target check      | `fix-pr:resolve-target` first   | `fix-pr:resolve-target` first                  | `fix-pr:resolve-target` first |
+| Review & CI       | `fix-pr:review-findings` + `ci-failure-report` | the same                           | the same                    |
 | Fix worktree      | `/tmp/fix-pr-<number>` on `fix-pr/<number>` | the same                           | the same                    |
 | Unpushed commits  | stop and ask unless Josh said what to do    | the same                           | the same                    |
 | `/learn`          | skipped                         | step 4                                         | skipped                     |
