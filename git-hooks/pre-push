@@ -85,26 +85,36 @@ fi
 # never blob contents). Any entry whose basename is exactly `.env` refuses the whole push. Anything
 # that prevents the check from completing refuses as well. Replace refs are ignored so the real
 # objects are what get inspected.
-PUSH_REMOTE="${1:-}"
+PUSH_URL="${2:-}"
 GITX=(git --no-replace-objects)
+DEST_TIPS_READ=0
 
-# Prints the exclusion arguments proving what the destination already holds for a new ref:
-# remote-tracking refs of the named destination remote only. Prints nothing (full history) when
-# the destination is a bare URL, an unknown remote, or a name that cannot be used as a literal.
-new_ref_exclusions() {
-  [ -n "$PUSH_REMOTE" ] || return 0
-  case "$PUSH_REMOTE" in
-    *'*'* | *'?'* | *'['* | *\\* | -*) return 0 ;;
-  esac
-  local remotes
-  remotes="$("${GITX[@]}" remote 2>/dev/null)" || return 0
-  local r
-  while IFS= read -r r; do
-    if [ "$r" = "$PUSH_REMOTE" ]; then
-      printf '%s\n' "--not" "--remotes=$PUSH_REMOTE"
-      return 0
+# For a new ref, the only proof of what the destination already holds is what it advertises now:
+# `git ls-remote` on the URL git is pushing to. Remote-tracking refs are cached fetch results and
+# prove nothing about the destination today. Writes `^<object>` for each advertised object this
+# clone holds as a commit or tag to "$FN_TMP/dest-tips". When the destination cannot be asked, the
+# file stays empty and the full history is inspected.
+read_destination_tips() {
+  [ "$DEST_TIPS_READ" -eq 1 ] && return 0
+  DEST_TIPS_READ=1
+  : > "$FN_TMP/dest-tips"
+  [ -n "$PUSH_URL" ] || return 0
+  case "$PUSH_URL" in -*) return 0 ;; esac
+  local listing oid _rest kind
+  listing="$(GIT_TERMINAL_PROMPT=0 "${GITX[@]}" ls-remote -- "$PUSH_URL" 2>/dev/null)" || return 0
+  local candidates=()
+  while read -r oid _rest; do
+    is_valid_oid "$oid" && candidates+=("$oid")
+  done <<< "$listing"
+  [ "${#candidates[@]}" -gt 0 ] || return 0
+  local checked
+  checked="$(printf '%s\n' "${candidates[@]}" |
+    "${GITX[@]}" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null)" || return 0
+  while read -r oid kind; do
+    if [ "$kind" = "commit" ] || [ "$kind" = "tag" ]; then
+      printf '^%s\n' "$oid" >> "$FN_TMP/dest-tips"
     fi
-  done <<< "$remotes"
+  done <<< "$checked"
 }
 
 if [ "${#UPD_LOCAL_OID[@]}" -gt 0 ]; then
@@ -141,23 +151,27 @@ if [ "${#UPD_LOCAL_OID[@]}" -gt 0 ]; then
     tip="$("${GITX[@]}" rev-parse --verify --quiet "${l_oid}^{commit}" 2>/dev/null)" ||
       refuse_unverified "$r_ref points to a $l_type that is not commit history"
 
-    excludes=()
+    # The walk starts at the tip; each `^<object>` line excludes what the destination holds.
+    printf '%s\n' "$tip" > "$FN_TMP/walk"
     if is_zero_oid "$r_oid"; then
-      while IFS= read -r arg; do
-        [ -n "$arg" ] && excludes+=("$arg")
-      done < <(new_ref_exclusions)
+      read_destination_tips
+      cat "$FN_TMP/dest-tips" >> "$FN_TMP/walk"
     elif old_commit="$("${GITX[@]}" rev-parse --verify --quiet "${r_oid}^{commit}" 2>/dev/null)"; then
-      excludes=("^$old_commit")
+      printf '^%s\n' "$old_commit" >> "$FN_TMP/walk"
     fi
     # Otherwise the destination's old object is unknown here, so the full history is inspected.
 
-    if ! "${GITX[@]}" rev-list "$tip" "${excludes[@]}" > "$FN_TMP/commits" 2>/dev/null; then
+    if ! "${GITX[@]}" rev-list --stdin < "$FN_TMP/walk" > "$FN_TMP/commits" 2>/dev/null; then
       refuse_unverified "could not list the outgoing commits for $r_ref"
     fi
 
     if [ -n "$SHALLOW_FILE" ] && [ -s "$SHALLOW_FILE" ]; then
-      if grep -Fxq -f "$SHALLOW_FILE" "$FN_TMP/commits"; then
+      status=0
+      grep -Fxq -f "$SHALLOW_FILE" "$FN_TMP/commits" || status=$?
+      if [ "$status" -eq 0 ]; then
         refuse_unverified "$r_ref reaches the boundary of a shallow clone, so earlier history is absent"
+      elif [ "$status" -ne 1 ]; then
+        refuse_unverified "could not search the shallow-clone boundary for $r_ref"
       fi
     fi
 
@@ -170,9 +184,11 @@ if [ "${#UPD_LOCAL_OID[@]}" -gt 0 ]; then
         refuse_unverified "could not read the tree of commit $commit"
       fi
       # Records are "<mode> <type> <object>TAB<path>" ending in NUL; trees are not listed with -r,
-      # so every record is a file, symbolic link or submodule entry.
+      # so every record is a file, symbolic link or submodule entry. The metadata holds no tab, so
+      # the path starts after the first tab and may itself hold tabs: `fixture<TAB>.env` is one
+      # name, not a `.env`. The C locale lets `.` match any byte a path may hold.
       status=0
-      grep -zE "(${TAB}|/)\.env\$" "$FN_TMP/tree" > "$FN_TMP/hits" || status=$?
+      LC_ALL=C grep -zE "^[^${TAB}]*${TAB}(.*/)?\.env\$" "$FN_TMP/tree" > "$FN_TMP/hits" || status=$?
       if [ "$status" -eq 0 ]; then
         while IFS= read -r -d '' rec; do
           hit_path="${rec#*"$TAB"}"

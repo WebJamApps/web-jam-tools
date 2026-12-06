@@ -143,7 +143,7 @@ async function runHookWithStubs(
   dir: string,
   stdinText: string,
   remote = "origin",
-  url = "https://github.com/WebJamApps/test.git",
+  url = "/nonexistent/test.git",
 ): Promise<HookRun> {
   const stubDir = await Deno.makeTempDir({ prefix: "pre-push-stubs-" });
   try {
@@ -220,7 +220,7 @@ Deno.test("refs/heads/feat <sha> refs/heads/feat 0000000000000000000000000000000
     const stdinLine = `refs/heads/feat ${sha} refs/heads/feat ${ZERO_OID}\n`;
 
     const res = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinLine,
       { GITLEAKS_SCRIPT: stubPath, CHECK_COPIES_SCRIPT: copyStub },
@@ -246,7 +246,7 @@ Deno.test("refs/heads/feat <new> refs/heads/feat <old> scans <old>..<new>", asyn
     const stdinLine = `refs/heads/feat ${newSha} refs/heads/feat ${oldSha}\n`;
 
     const res = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinLine,
       { GITLEAKS_SCRIPT: stubPath, CHECK_COPIES_SCRIPT: copyStub },
@@ -270,7 +270,7 @@ Deno.test("(delete) 0000000000000000000000000000000000000000 refs/heads/feat <ol
     const stdinLine = `(delete) ${ZERO_OID} refs/heads/feat ${oldSha}\n`;
 
     const res = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinLine,
       { GITLEAKS_SCRIPT: stubPath },
@@ -298,7 +298,7 @@ Deno.test("refs/tags/v1 <sha> refs/tags/v1 0000000000000000000000000000000000000
     const stdinLine = `refs/tags/v1 ${tagSha} refs/tags/v1 ${ZERO_OID}\n`;
 
     const res = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinLine,
       { GITLEAKS_SCRIPT: stubPath, CHECK_COPIES_SCRIPT: copyStub },
@@ -328,7 +328,7 @@ Deno.test("Two lines in one push: both ranges are scanned, and any finding refus
       `refs/heads/branch-b ${sha2} refs/heads/branch-b ${ZERO_OID}\n`;
 
     const res = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinContent,
       { GITLEAKS_SCRIPT: stubPath },
@@ -355,7 +355,7 @@ Deno.test("Empty standard input: the push proceeds", async () => {
     const { stubPath, logPath } = await createStub(tempDir, 0);
 
     const res = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       "",
       { GITLEAKS_SCRIPT: stubPath },
@@ -382,7 +382,7 @@ Deno.test("Stubbed scripts/gitleaks.sh exit 0: proceeds; exit 2: refused with wa
     // 1. Exit 0: proceeds
     const { stubPath: stub0 } = await createStub(tempDir, 0);
     const res0 = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinLine,
       { GITLEAKS_SCRIPT: stub0, CHECK_COPIES_SCRIPT: copyStub },
@@ -396,7 +396,7 @@ Deno.test("Stubbed scripts/gitleaks.sh exit 0: proceeds; exit 2: refused with wa
       "leak.ts:10 -> google-api-key",
     );
     const res2 = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinLine,
       { GITLEAKS_SCRIPT: stub2 },
@@ -414,7 +414,7 @@ Deno.test("Stubbed scripts/gitleaks.sh exit 0: proceeds; exit 2: refused with wa
       "ERROR: Docker is required to run gitleaks",
     );
     const res1 = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinLine,
       { GITLEAKS_SCRIPT: stub1 },
@@ -425,7 +425,7 @@ Deno.test("Stubbed scripts/gitleaks.sh exit 0: proceeds; exit 2: refused with wa
 
     // 4. Script missing: refused
     const resMissing = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinLine,
       { GITLEAKS_SCRIPT: path.join(tempDir, "missing-scanner.sh") },
@@ -596,7 +596,7 @@ Deno.test("git-hooks/pre-push invokes copy check for each pushed range without -
       `(delete) ${ZERO_OID} refs/heads/old ${sha2}\n`;
 
     const resPass = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinContent,
       { GITLEAKS_SCRIPT: gitleaksStub, CHECK_COPIES_SCRIPT: copyPassStub },
@@ -617,7 +617,7 @@ Deno.test("git-hooks/pre-push invokes copy check for each pushed range without -
       "copy-fail.log",
     );
     const resFail = await runCmd(
-      ["bash", HOOK_PATH, "origin", "https://github.com/WebJamApps/test.git"],
+      ["bash", HOOK_PATH, "origin", "/nonexistent/test.git"],
       tempDir,
       stdinContent,
       { GITLEAKS_SCRIPT: gitleaksStub, CHECK_COPIES_SCRIPT: copyFailStub },
@@ -778,6 +778,8 @@ Deno.test("filename check: look-alike names continue to the credential scanner",
         "config/example.env": "TOKEN=\n",
         "environment": "plain\n",
         "notes/my.env.md": "plain\n",
+        "fixture\t.env": "plain\n",
+        "dir\twith tab/fixture\t.env": "plain\n",
       },
       "add look-alike names",
     );
@@ -885,43 +887,54 @@ Deno.test("filename check: clean history continues to the scanner, and a deletio
   });
 });
 
-Deno.test("filename check: commits the named destination already tracks are excluded for a new branch", async () => {
-  await withRepo("pre-push-env-exclusion-", async (dir) => {
-    await cleanRepo(dir);
-    await commitFiles(dir, { "config/.env": "A=1\n" }, "old mistake already on the server");
-    const fixed = await commitFiles(dir, { "config/.env": null }, "old fix already on the server");
-    const tip = await commitFiles(dir, { "feature.txt": "new\n" }, "new work");
-    await git(dir, "remote", "add", "origin", "/nonexistent/origin.git");
-    await git(dir, "remote", "add", "upstream", "/nonexistent/upstream.git");
+/** A bare repository standing in for the push destination, holding `sha` as its `main`. */
+async function destinationHolding(dir: string, sha: string): Promise<string> {
+  const dest = path.join(path.dirname(dir), "destination.git");
+  await git(dir, "init", "-q", "--bare", dest);
+  await git(dir, "update-ref", "refs/heads/server-main", sha);
+  await git(dest, "fetch", "-q", dir, "refs/heads/server-main:refs/heads/main");
+  await git(dir, "update-ref", "-d", "refs/heads/server-main");
+  return dest;
+}
 
-    // Only upstream tracks the old history: that proves nothing about origin.
-    await git(dir, "update-ref", "refs/remotes/upstream/main", fixed);
-    const otherRemote = await runHookWithStubs(
-      dir,
+Deno.test("filename check: a new branch excludes only what the destination advertises now", async () => {
+  await withRepo("pre-push-env-exclusion-", async (dir) => {
+    const work = path.join(dir, "work");
+    await Deno.mkdir(work);
+    await cleanRepo(work);
+    await commitFiles(work, { "config/.env": "A=1\n" }, "old mistake already on the server");
+    const fixed = await commitFiles(work, { "config/.env": null }, "old fix already on the server");
+    const tip = await commitFiles(work, { "feature.txt": "new\n" }, "new work");
+    const emptyDest = path.join(dir, "empty.git");
+    await git(dir, "init", "-q", "--bare", emptyDest);
+    await git(work, "remote", "add", "origin", emptyDest);
+
+    // A cached tracking ref claims origin holds the old history, but the destination is empty.
+    await git(work, "update-ref", "refs/remotes/origin/main", fixed);
+    const stale = await runHookWithStubs(work, newBranch(tip), "origin", emptyDest);
+    assertSettingsRefusal(stale, "config/.env");
+
+    // The destination cannot be asked: the tracking ref proves nothing, so everything is inspected.
+    const unreachable = await runHookWithStubs(
+      work,
       newBranch(tip),
       "origin",
       "/nonexistent/origin.git",
     );
-    assertSettingsRefusal(otherRemote, "config/.env");
+    assertSettingsRefusal(unreachable, "config/.env");
 
-    // origin tracks it: only the new commit is outgoing.
-    await git(dir, "update-ref", "refs/remotes/origin/main", fixed);
-    const proven = await runHookWithStubs(dir, newBranch(tip), "origin", "/nonexistent/origin.git");
+    // A destination name that git could read as an option is never asked.
+    const dashed = await runHookWithStubs(work, newBranch(tip), "origin", "--upload-pack=x");
+    assertSettingsRefusal(dashed, "config/.env");
+
+    // The destination itself advertises the old history: only the new commit is outgoing, whether
+    // it is named as a remote or as a bare URL.
+    const dest = await destinationHolding(work, fixed);
+    const proven = await runHookWithStubs(work, newBranch(tip), "origin", dest);
     assertContinued(proven);
     assert(proven.scannerCalled);
-
-    // Pushing to a bare URL cannot use any tracking refs, so the full history is inspected.
-    const bareUrl = await runHookWithStubs(
-      dir,
-      newBranch(tip),
-      "/nonexistent/origin.git",
-      "/nonexistent/origin.git",
-    );
-    assertSettingsRefusal(bareUrl, "config/.env");
-
-    // A remote name carrying glob characters is never used as a pattern.
-    const globby = await runHookWithStubs(dir, newBranch(tip), "orig*", "/nonexistent/origin.git");
-    assertSettingsRefusal(globby, "config/.env");
+    const bareUrl = await runHookWithStubs(work, newBranch(tip), dest, dest);
+    assertContinued(bareUrl);
   });
 });
 
@@ -1021,9 +1034,40 @@ Deno.test("filename check: reaching a shallow-clone boundary refuses unless the 
     const proven = await runHookWithStubs(shallow, newBranch(tip), "origin", `file://${src}`);
     assertContinued(proven);
 
-    // A bare URL has no tracking refs: the walk reaches the boundary and cannot finish.
-    const bare = await runHookWithStubs(shallow, newBranch(tip), `file://${src}`, `file://${src}`);
-    assertUnverifiedRefusal(bare, "shallow clone");
+    // A destination that cannot be asked proves nothing: the walk reaches the boundary.
+    const unreachable = await runHookWithStubs(
+      shallow,
+      newBranch(tip),
+      "origin",
+      "/nonexistent/src.git",
+    );
+    assertUnverifiedRefusal(unreachable, "shallow clone");
+
+    // The boundary search itself failing refuses instead of passing as "no boundary reached".
+    const bin = path.join(dir, "failing-grep-bin");
+    await Deno.mkdir(bin);
+    const realGrep = (await runCmd(["bash", "-c", "command -v grep"])).stdout.trim();
+    await Deno.writeTextFile(
+      path.join(bin, "grep"),
+      `#!/bin/sh\ncase " $* " in *" -Fxq "*) exit 2 ;; esac\nexec ${realGrep} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const stubDir = path.join(dir, "grep-stubs");
+    await Deno.mkdir(stubDir);
+    const { stubPath, logPath } = await createStub(stubDir, 0);
+    const failing = await runCmd(
+      ["bash", HOOK_PATH, "origin", "/nonexistent/src.git"],
+      shallow,
+      newBranch(tip),
+      {
+        PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+        GITLEAKS_SCRIPT: stubPath,
+        CHECK_COPIES_SCRIPT: await createCleanCopyStub(stubDir),
+      },
+    );
+    assertEquals(failing.code, 1, failing.stderr);
+    assertStringIncludes(failing.stderr, "could not search the shallow-clone boundary");
+    assert(!(await fileExists(logPath)));
   });
 });
 
