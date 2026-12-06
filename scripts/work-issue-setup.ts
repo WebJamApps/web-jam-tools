@@ -6,6 +6,9 @@ import {
   modelLabelViolation,
 } from "../src/shared/model_label_rule.ts";
 
+/** The start of `modelLabelViolation`'s message for a set that mixes coding lanes. */
+const FORBIDDEN_COMBINATION = "forbidden model-label combination";
+
 interface Result {
   code: number;
   stdout: string;
@@ -80,9 +83,12 @@ export async function recordWorkingModel(
     const view = ["gh", "issue", "view", issue, "--repo", `WebJamApps/${repo}`, "--json", "labels"];
     const labels = readLabels(await checked(view));
     const violation = modelLabelViolation(labels, models, undefined, false);
-    if (violation) throw new Error(violation);
+    const mixedLanes = violation?.startsWith(FORBIDDEN_COMBINATION) ?? false;
+    if (violation && !mixedLanes) throw new Error(violation);
     const matched = labels.filter((value) => models.has(value));
-    if (!canWorkModelLabels(label, matched)) {
+    // "Claiming an existing mixed-lane issue": on a set mixing lanes, only the working model's
+    // own label claims it; sharing a lane with a listed model grants nothing.
+    if (mixedLanes ? !matched.includes(label) : !canWorkModelLabels(label, matched)) {
       throw new Error(
         `${author} cannot take labels [${
           matched.join(", ")

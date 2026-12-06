@@ -1,4 +1,5 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { loadModelLabels, modelLabelViolation } from "../src/shared/model_label_rule.ts";
 import { withSigningFixture } from "./support/codex_signing_fixture.ts";
 import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
 
@@ -15,7 +16,11 @@ elif [ "$1 $2" = "issue edit" ]; then
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --add-label)
-        jq --arg v "$2" '.labels = ((.labels + [{name:$v}]) | unique_by(.name))' "$TEST_ISSUE" > "$TEST_ISSUE.tmp"
+        if [ "\${TEST_FAILURE:-}" = "drop" ]; then
+          jq --arg v "$2" '.labels = [{name:$v}]' "$TEST_ISSUE" > "$TEST_ISSUE.tmp"
+        else
+          jq --arg v "$2" '.labels = ((.labels + [{name:$v}]) | unique_by(.name))' "$TEST_ISSUE" > "$TEST_ISSUE.tmp"
+        fi
         mv "$TEST_ISSUE.tmp" "$TEST_ISSUE"; shift 2 ;;
       --remove-label)
         if [ "\${TEST_FAILURE:-}" != "mismatch" ]; then
@@ -215,8 +220,11 @@ for (
     ["Sol", ["Fable"], "ask Josh"],
     ["Fable", ["Sonnet"], "ask Josh"],
     ["Sol", ["Mystery", "Josh"], "ask Josh"],
-    ["Sol", ["Sol", "Hydrogen"], "forbidden model-label combination"],
-    ["Sol", ["Sol", "Terra"], "forbidden model-label combination"],
+    // "Claiming an existing mixed-lane issue": the working model's own label is absent.
+    ["Terra", ["Sonnet", "Hydrogen"], "cannot take labels [Sonnet, Hydrogen]; ask Josh"],
+    ["Sol", ["Hydrogen", "Sonnet"], "cannot take labels [Hydrogen, Sonnet]; ask Josh"],
+    ["Sonnet", ["Sonnet", "Argon"], "retired model label (Argon)"],
+    ["Sonnet", ["Sonnet", "Hydrogen", "Argon"], "retired model label (Argon)"],
   ] as const
 ) {
   Deno.test(`setup refuses ${model} on ${labels.join("/")} before branching`, async () => {
@@ -229,6 +237,45 @@ for (
     });
   });
 }
+
+// "Claiming an existing mixed-lane issue": the working model's own label claims the issue.
+for (
+  const [model, labels, kept] of [
+    ["Sonnet", ["Sonnet", "Hydrogen"], ["Sonnet"]],
+    ["Hydrogen", ["Hydrogen", "Sonnet", "bug"], ["Hydrogen", "bug"]],
+    ["Terra", ["Terra", "Sonnet", "Hydrogen"], ["Terra"]],
+    ["Opus", ["Sonnet", "Hydrogen", "Opus"], ["Opus"]],
+    ["Sol", ["Sol", "Hydrogen"], ["Sol"]],
+    ["Sol", ["Sol", "Terra"], ["Sol"]],
+    ["Terra", ["Sonnet"], ["Terra"]],
+  ] as const
+) {
+  Deno.test(`setup lets ${model} claim ${labels.join("/")} without a question`, async () => {
+    await withModel(model, async (env, author) => {
+      const result = await setupFixture([...labels], env, author);
+      assertEquals(result.code, 0, result.stderr);
+      assertEquals(result.labels.sort(), [...kept].sort());
+      assertEquals(result.stderr.includes("ask Josh"), false);
+      assertStringIncludes(result.branches, "agy/1468-");
+    });
+  });
+}
+
+Deno.test("the issue filer still refuses a Sonnet and Hydrogen label set", () => {
+  assertStringIncludes(
+    modelLabelViolation(["Sonnet", "Hydrogen"], loadModelLabels()) ?? "",
+    "forbidden model-label combination",
+  );
+});
+
+Deno.test("a mixed-lane claim that loses a non-model label refuses before branching", async () => {
+  await withModel("Sonnet", async (env, author) => {
+    const result = await setupFixture(["Sonnet", "Hydrogen", "bug"], env, author, "drop");
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.stderr, "could not be verified (including non-model labels)");
+    assertEquals(result.branches, "");
+  });
+});
 
 Deno.test("setup refuses absent or contradictory recorded identity before branching", async () => {
   const contexts: Record<string, string>[] = [
