@@ -901,9 +901,15 @@ export async function runBookGigCli(
   // composes what gets mailed, so the draft copy in the review artifact is
   // byte-identical to what is dispatched rather than a second, separately
   // implemented rendering that can drift from it.
-  // An excluded venue is not drafted, so --exclude gets past a venue with no draft.
+  // A venue left out of the run is not drafted, so --exclude gets past a venue with no draft, and a
+  // send drafts only the venues it names with --venues: an unselected venue with no draft must not
+  // block the approved ones.
+  const hasSendSelection = isSendMode && (parsed.includeVenues?.length ?? 0) > 0;
   const pitches = await renderPitchesFromBackend(
-    candidates.filter((c) => !matchesVenueFilter(c, parsed.excludeVenues ?? [])),
+    candidates.filter((c) =>
+      !matchesVenueFilter(c, parsed.excludeVenues ?? []) &&
+      (!hasSendSelection || matchesVenueFilter(c, parsed.includeVenues!))
+    ),
     weekend,
     { tweaks: parsed.tweaks },
     fetchFn,

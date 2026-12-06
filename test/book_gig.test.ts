@@ -6550,3 +6550,38 @@ Deno.test("runBookGigCli: a venue with no backend draft refuses discovery until 
   const result = await run(["--exclude", "v-2"]);
   assertEquals(result.pitches.map((pitch) => pitch.venueId), ["v-1", "v-3"]);
 });
+
+Deno.test("runBookGigCli --send --venues: an unselected venue with no backend draft does not block the selected venues", async () => {
+  const venues = cliVenues(3);
+  const batchBodies: Record<string, unknown>[] = [];
+  const { fetchFn } = makeCliDispatchFetch(venues, (u, body) => {
+    batchBodies.push(body);
+    if (u.endsWith("/outreach/batch/preflight")) {
+      return jsonResponse({ dispatchId: "disp-sel", venueCount: 2 });
+    }
+    return sendReply(["v-1", "v-3"], 0);
+  });
+  const withoutSecond: typeof fetch = async (url, init) => {
+    const response = await fetchFn(url, init);
+    if (!String(url).includes("/outreach/preview")) return response;
+    const drafts = await response.json() as { venueId: string }[];
+    return jsonResponse(drafts.filter((draft) => draft.venueId !== "v-2"));
+  };
+  const send = (venueArgs: string[]) =>
+    runBookGigCli(
+      ["--send", "Oct 16-18 2026", "Salem, VA", "--confirm-drafts", "--no-open", ...venueArgs],
+      withoutSecond,
+      () => Promise.resolve(true),
+    );
+
+  // The same send without a selection drafts v-2 too, and refuses.
+  const err = await assertRejects(() => send([]));
+  assertStringIncludes((err as Error).message, "Venue 2 (v-2)");
+  assertEquals(batchBodies.length, 0);
+
+  const result = await send(["--venues", "v-1,v-3"]);
+  assertEquals(result.pitches.map((pitch) => pitch.venueId), ["v-1", "v-3"]);
+  assertEquals(result.batchDispatch?.sent, 2);
+  assertEquals(batchBodies.length > 0, true);
+  assertEquals(JSON.stringify(batchBodies).includes("v-2"), false);
+});
