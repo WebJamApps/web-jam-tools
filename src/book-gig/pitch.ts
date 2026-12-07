@@ -767,19 +767,18 @@ export function renderCustomHtml(customText: string): string {
 }
 
 /**
- * How a renderer joins intro and body and fills the [Custom Body] marker. web-jam-back joins them
- * directly and replaces only the marker; the local renderer joins them with a newline and removes
- * the marker with its one trailing newline, ending inserted copy with a newline of its own. Each
- * render follows one renderer's rules throughout, so the two are never mixed.
+ * How a renderer joins intro and body and fills the [Custom Body] marker, with the copy it puts
+ * in the slot ("" for none). web-jam-back joins them directly and replaces only the marker; the
+ * local renderer joins them with a newline and replaces the marker and its one trailing newline
+ * with the copy followed by a newline. Each render follows one renderer's rules throughout, so
+ * the two are never mixed.
  */
-type SkeletonRules = "backend" | "local";
+interface SkeletonRules {
+  renderer: "backend" | "local";
+  slot: string;
+}
 
-function matchesSkeleton(
-  skeleton: string,
-  actualHtml: string,
-  rules: SkeletonRules,
-  hasCustomBody: boolean,
-): boolean {
+function matchesSkeleton(skeleton: string, actualHtml: string, rules: SkeletonRules): boolean {
   // The wrapper-injected link colour is normalised away on BOTH sides. stripDarkWrapper() already
   // removes it from a wrapped render, but the backend deliberately leaves an <a> alone when the
   // template already declares a color: of its own. A template using the same link colour as the
@@ -797,17 +796,12 @@ function matchesSkeleton(
   const prefix = normalizedSkeleton.slice(0, markerIndex);
   const suffix = normalizedSkeleton.slice(markerIndex + CUSTOM_BODY_MARKER.length);
 
-  // Every byte of fixed prose on both sides of the slot must still be present. web-jam-back's
-  // fillCustomBodyMarker replaces only the marker; the local renderer removes the marker AND its
-  // one trailing newline, and ends inserted copy with a newline.
-  const after = rules === "backend" ? suffix : suffix.replace(/^\r?\n/, "");
-  if (unwrappedHtml === prefix + after) return true;
-  // Copy in the slot is accepted only when the render was given a custom-body edit.
-  if (!hasCustomBody) return false;
-  const tail = rules === "backend" ? after : `\n${after}`;
-  return unwrappedHtml.startsWith(prefix) &&
-    unwrappedHtml.endsWith(tail) &&
-    unwrappedHtml.length > prefix.length + tail.length;
+  // The slot holds exactly the copy that renderer puts there, and every byte of fixed prose on
+  // both sides of it must still be present.
+  const filled = rules.renderer === "backend"
+    ? `${prefix}${rules.slot}${suffix}`
+    : `${prefix}${rules.slot ? `${rules.slot}\n` : ""}${suffix.replace(/^\r?\n/, "")}`;
+  return unwrappedHtml === filled;
 }
 
 /**
@@ -921,11 +915,23 @@ function divergenceFromTemplate(
 
   const unwrappedHtml = stripDarkWrapper(pitch.htmlBody || "");
   const actualHtml = stripBackendFooter(unwrappedHtml, template);
-  // The local renderer fills the slot from customBody or personalHook; a backend draft carries
-  // the customBody its tweak sent.
-  const hasCustomBody = Boolean(
-    (options.customBody || options.personalHook || pitch.customBody || "").trim(),
-  );
+  // The copy each renderer puts in the [Custom Body] slot. web-jam-back inserts the customBody
+  // its tweak sent (carried on the draft), escaped by renderCustomHtml, or nothing. The local
+  // renderer inserts the hook synthesizeCustomBodyHook makes from the options, the venue's notes
+  // or its location, exactly as renderPitch does, given the same customBody.
+  const customBody = (options.customBody || pitch.customBody || "").trim();
+  const backendRules: SkeletonRules = {
+    renderer: "backend",
+    slot: customBody ? renderCustomHtml(customBody) : "",
+  };
+  const localRules: SkeletonRules = {
+    renderer: "local",
+    slot: synthesizeCustomBodyHook(venue, weekend, {
+      ...options,
+      customBody: customBody || undefined,
+      hasConversationIntro: Boolean(conversationContext),
+    }).trim(),
+  };
 
   for (const intro of introVariants) {
     for (const tks of tokenVariants) {
@@ -940,8 +946,8 @@ function divergenceFromTemplate(
       const backend = `${introResolved}${bodyResolved}`.trim();
       const local = `${introResolved}\n${bodyResolved}`.trim();
       if (
-        matchesSkeleton(backend, actualHtml, "backend", hasCustomBody) ||
-        matchesSkeleton(local, actualHtml, "local", hasCustomBody)
+        matchesSkeleton(backend, actualHtml, backendRules) ||
+        matchesSkeleton(local, actualHtml, localRules)
       ) {
         return null;
       }

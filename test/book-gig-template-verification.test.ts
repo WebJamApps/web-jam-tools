@@ -14,6 +14,7 @@ import {
   resolveBookingPeriod,
   resolveVenueTemplateType,
   stripDarkWrapper,
+  synthesizeCustomBodyHook,
   verificationOptionsFromTweaks,
   verifyBatchAgainstTemplates,
   verifyPitchAgainstTemplate,
@@ -101,6 +102,21 @@ Deno.test("verifyPitchAgainstTemplate: a faithful render with a declared custom 
   assertEquals(violation, null);
   // Sanity: the custom body text really did make it into the rendered email.
   assertEquals(pitch.htmlBody!.includes("We drove past your marquee last week."), true);
+});
+
+Deno.test("verifyPitchAgainstTemplate: a local render's hook from venue notes or location passes", () => {
+  for (
+    const venue of [
+      coldVenue({ _id: "venue-notes", notes: "Booked through 2027" }),
+      coldVenue({ _id: "venue-lynchburg", city: "Lynchburg" }),
+    ]
+  ) {
+    const pitch = renderPitch(venue, WEEKEND, {}, TEMPLATES);
+    const hook = synthesizeCustomBodyHook(venue, WEEKEND);
+    assertNotEquals(hook, "");
+    assertEquals(pitch.htmlBody!.includes(hook), true);
+    assertEquals(verifyPitchAgainstTemplate(pitch, venue, WEEKEND, {}, TEMPLATES), null);
+  }
 });
 
 Deno.test("verifyPitchAgainstTemplate: a returning-venue render passes against the returning template", () => {
@@ -1005,6 +1021,26 @@ const BACKEND_JOIN_CASES: {
     bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
     customBody: "",
     actualHtml: "<p>Hi there,</p><p>Lead</p><p>Unrequested</p><p>Tail</p>",
+    pass: false,
+  },
+  // The slot holds the supplied custom body, escaped as the backend escapes it: a preview that
+  // dropped the edit or changed it is refused.
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Tom & Jerry's",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Tom &amp; Jerry&#39;s</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Tail</p>",
+    pass: false,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>A different paragraph</p><p>Tail</p>",
     pass: false,
   },
 ];
