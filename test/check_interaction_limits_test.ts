@@ -16,32 +16,49 @@ const FIXED_NOW = new Date("2026-12-07T12:00:00Z");
 
 async function runSubprocess(envOverrides: Record<string, string>) {
   const syntheticToken = "synthetic_ghp_SECRET_CANARY_TOKEN_98765";
-  const cmd = new Deno.Command("deno", {
-    args: [
-      "run",
-      "--allow-run=gh",
-      "--allow-env=HOME,PATH,GH_TOKEN,GITHUB_TOKEN,GITHUB_ORG_LIMITS_TEST_JSON,GITHUB_ORG_LIMITS_MOCK_FAILURE,GITHUB_ORG_LIMITS_NOW",
-      SCRIPT_PATH,
-    ],
-    env: {
-      HOME: Deno.env.get("HOME") ?? "/tmp",
-      PATH: Deno.env.get("PATH") ?? "",
-      GH_TOKEN: syntheticToken,
-      GITHUB_TOKEN: syntheticToken,
-      GITHUB_ORG_LIMITS_NOW: FIXED_NOW.toISOString(),
-      ...envOverrides,
-    },
-    stdout: "piped",
-    stderr: "piped",
-  });
-  const { code, stdout, stderr } = await cmd.output();
-  const outStr = new TextDecoder().decode(stdout);
-  const errStr = new TextDecoder().decode(stderr);
+  const stubDir = await Deno.makeTempDir({ prefix: "check-limits-gh-stub-" });
+  try {
+    // Provide a stub `gh` on PATH so `--allow-run=gh` resolves cleanly in CI environments
+    // without `gh` installed (preventing Deno's `Info Failed to resolve 'gh'` stderr notice)
+    // and ensuring env-mocked subprocess tests never invoke the real `gh` CLI.
+    const ghStub = `${stubDir}/gh`;
+    await Deno.writeTextFile(
+      ghStub,
+      '#!/usr/bin/env bash\necho "unexpected gh invocation in mocked test" >&2\nexit 1\n',
+    );
+    await Deno.chmod(ghStub, 0o755);
 
-  assertFalse(outStr.includes(syntheticToken), "token must never appear in stdout");
-  assertFalse(errStr.includes(syntheticToken), "token must never appear in stderr");
+    const existingPath = Deno.env.get("PATH") ?? "";
+    const pathEnv = existingPath ? `${stubDir}:${existingPath}` : stubDir;
+    const cmd = new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-run=gh",
+        "--allow-env=HOME,PATH,GH_TOKEN,GITHUB_TOKEN,GITHUB_ORG_LIMITS_TEST_JSON,GITHUB_ORG_LIMITS_MOCK_FAILURE,GITHUB_ORG_LIMITS_NOW",
+        SCRIPT_PATH,
+      ],
+      env: {
+        HOME: Deno.env.get("HOME") ?? "/tmp",
+        PATH: pathEnv,
+        GH_TOKEN: syntheticToken,
+        GITHUB_TOKEN: syntheticToken,
+        GITHUB_ORG_LIMITS_NOW: FIXED_NOW.toISOString(),
+        ...envOverrides,
+      },
+      stdout: "piped",
+      stderr: "piped",
+    });
+    const { code, stdout, stderr } = await cmd.output();
+    const outStr = new TextDecoder().decode(stdout);
+    const errStr = new TextDecoder().decode(stderr);
 
-  return { code, outStr, errStr };
+    assertFalse(outStr.includes(syntheticToken), "token must never appear in stdout");
+    assertFalse(errStr.includes(syntheticToken), "token must never appear in stderr");
+
+    return { code, outStr, errStr };
+  } finally {
+    await Deno.remove(stubDir, { recursive: true });
+  }
 }
 
 Deno.test("Case 1: healthy collaborators_only far from expiry returns ok silently and exits 0", async () => {
