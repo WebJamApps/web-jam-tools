@@ -1077,6 +1077,26 @@ const BACKEND_JOIN_CASES: {
     actualHtml: "<p>Hi there,</p><p>Lead</p><p>A different paragraph</p><p>Tail</p>",
     pass: false,
   },
+  // A body with no marker: the backend appends the supplied edit after the body, and nothing
+  // when none was supplied.
+  {
+    bodyHtml: "<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Body</p>\n<p>Note</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Body</p>\n<p>Note</p>",
+    pass: false,
+  },
+  {
+    bodyHtml: "<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Body</p>",
+    pass: false,
+  },
   // The backend runs its voice-rule sanitizer over the body after inserting the edit.
   {
     bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",

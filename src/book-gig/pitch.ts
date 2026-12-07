@@ -787,7 +787,8 @@ function sameRender(expected: string, actualHtml: string): boolean {
 /**
  * web-jam-back's buildPitchEmail: the intro is sanitized on its own; the body has the marker
  * replaced by `slot` (the escaped customBody, or "") and is then sanitized; the two are joined
- * directly. Sanitizing each side alone keeps a phrase from being rewritten across the join.
+ * directly. Sanitizing each side alone keeps a phrase from being rewritten across the join. A
+ * body with no marker gets the slot appended after a newline, as fillCustomBodyMarker does.
  */
 function matchesBackendRender(
   intro: string,
@@ -795,7 +796,11 @@ function matchesBackendRender(
   slot: string,
   actualHtml: string,
 ): boolean {
-  const filledBody = body.split(CUSTOM_BODY_MARKER).join(slot);
+  const filledBody = body.includes(CUSTOM_BODY_MARKER)
+    ? body.split(CUSTOM_BODY_MARKER).join(slot)
+    : slot
+    ? `${body}\n${slot}`
+    : body;
   const expected = `${sanitizeTemplateText(intro)}${sanitizeTemplateText(filledBody)}`.trim();
   return sameRender(expected, actualHtml);
 }
