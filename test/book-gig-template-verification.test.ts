@@ -459,6 +459,7 @@ Deno.test("verifyPitchAgainstTemplate: accepts a backend customBody with no newl
   const base = renderPitch(venue, WEEKEND, {}, TEMPLATES);
   const backendPitch: PitchEmail = {
     ...base,
+    customBody: "We drove past your marquee.",
     htmlBody: `${BACKEND_COLD_INTRO}<p>We drove past your marquee.</p>${BACKEND_BODY_EMPTY_SLOT}`,
   };
   assertEquals(verifyPitchAgainstTemplate(backendPitch, venue, WEEKEND, {}, TEMPLATES), null);
@@ -970,6 +971,40 @@ const BACKEND_JOIN_CASES: {
     bodyHtml: "[Custom Body]<p>Body</p>",
     customBody: "Note",
     actualHtml: "<p>Hi there,</p><p>Note</p><p>Changed</p>",
+    pass: false,
+  },
+  // A mid-body marker followed by an authored newline: the backend keeps that newline, the local
+  // renderer drops it but joins intro and body with a newline. Output with neither came from
+  // no renderer.
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]\n<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Lead</p>\n<p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]\n<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi,</p>\n<p>Lead</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]\n<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Tail</p>",
+    pass: false,
+  },
+  // Copy at a mid-body marker is accepted only when the render was given a custom body.
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Note</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Unrequested</p><p>Tail</p>",
     pass: false,
   },
 ];

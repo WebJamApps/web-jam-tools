@@ -766,7 +766,20 @@ export function renderCustomHtml(customText: string): string {
     .join("\n");
 }
 
-function matchesSkeleton(skeleton: string, actualHtml: string): boolean {
+/**
+ * How a renderer joins intro and body and fills the [Custom Body] marker. web-jam-back joins them
+ * directly and replaces only the marker; the local renderer joins them with a newline and removes
+ * the marker with its one trailing newline, ending inserted copy with a newline of its own. Each
+ * render follows one renderer's rules throughout, so the two are never mixed.
+ */
+type SkeletonRules = "backend" | "local";
+
+function matchesSkeleton(
+  skeleton: string,
+  actualHtml: string,
+  rules: SkeletonRules,
+  hasCustomBody: boolean,
+): boolean {
   // The wrapper-injected link colour is normalised away on BOTH sides. stripDarkWrapper() already
   // removes it from a wrapped render, but the backend deliberately leaves an <a> alone when the
   // template already declares a color: of its own. A template using the same link colour as the
@@ -784,30 +797,17 @@ function matchesSkeleton(skeleton: string, actualHtml: string): boolean {
   const prefix = normalizedSkeleton.slice(0, markerIndex);
   const suffix = normalizedSkeleton.slice(markerIndex + CUSTOM_BODY_MARKER.length);
 
-  // Empty custom body: the local renderer removes the marker AND its one trailing newline
-  // together; web-jam-back's fillCustomBodyMarker removes only the marker itself. Either way
-  // every byte of fixed prose on both sides must still be present.
-  if (
-    unwrappedHtml === prefix + suffix.replace(/^\r?\n/, "") ||
-    unwrappedHtml === prefix + suffix
-  ) {
-    return true;
-  }
-
-  // Non-empty custom body: the marker is replaced by free-form content, so the fixed prose on
-  // either side — suffix included, with its newline — must still reappear verbatim, with only
-  // the [Custom Body] slot's content varying. The local renderer separates intro and slot with
-  // a newline; the backend concatenates them directly, so that one newline is optional.
-  const prefixNoGap = prefix.replace(/\r?\n$/, "");
-  if (
-    unwrappedHtml.startsWith(prefixNoGap) &&
-    unwrappedHtml.endsWith(suffix) &&
-    unwrappedHtml.length > prefixNoGap.length + suffix.length
-  ) {
-    return true;
-  }
-
-  return false;
+  // Every byte of fixed prose on both sides of the slot must still be present. web-jam-back's
+  // fillCustomBodyMarker replaces only the marker; the local renderer removes the marker AND its
+  // one trailing newline, and ends inserted copy with a newline.
+  const after = rules === "backend" ? suffix : suffix.replace(/^\r?\n/, "");
+  if (unwrappedHtml === prefix + after) return true;
+  // Copy in the slot is accepted only when the render was given a custom-body edit.
+  if (!hasCustomBody) return false;
+  const tail = rules === "backend" ? after : `\n${after}`;
+  return unwrappedHtml.startsWith(prefix) &&
+    unwrappedHtml.endsWith(tail) &&
+    unwrappedHtml.length > prefix.length + tail.length;
 }
 
 /**
@@ -921,6 +921,11 @@ function divergenceFromTemplate(
 
   const unwrappedHtml = stripDarkWrapper(pitch.htmlBody || "");
   const actualHtml = stripBackendFooter(unwrappedHtml, template);
+  // The local renderer fills the slot from customBody or personalHook; a backend draft carries
+  // the customBody its tweak sent.
+  const hasCustomBody = Boolean(
+    (options.customBody || options.personalHook || pitch.customBody || "").trim(),
+  );
 
   for (const intro of introVariants) {
     for (const tks of tokenVariants) {
@@ -931,9 +936,15 @@ function divergenceFromTemplate(
         ? substituteNonCustomBodyTokens(template.bodyHtml, tks)
         : "";
       // web-jam-back's buildPitchEmail joins introHtml + bodyHtml directly; the local renderer
-      // joins them with a newline. Either join is faithful.
-      const skeletons = [`${introResolved}${bodyResolved}`, `${introResolved}\n${bodyResolved}`];
-      if (skeletons.some((s) => matchesSkeleton(s.trim(), actualHtml))) return null;
+      // joins them with a newline. Each join is checked with its own renderer's marker rule.
+      const backend = `${introResolved}${bodyResolved}`.trim();
+      const local = `${introResolved}\n${bodyResolved}`.trim();
+      if (
+        matchesSkeleton(backend, actualHtml, "backend", hasCustomBody) ||
+        matchesSkeleton(local, actualHtml, "local", hasCustomBody)
+      ) {
+        return null;
+      }
     }
   }
 
