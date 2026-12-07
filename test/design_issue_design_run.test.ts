@@ -398,3 +398,80 @@ Deno.test("design:match-design starts a run on resolving a design, and resumes o
     assertStringIncludes(out.join("\n"), "[design:match-design] Refused: No design run");
   });
 });
+
+Deno.test("a superseded revision restored without a record is refused from every run", async () => {
+  await withFixture(async (f) => {
+    const runA = await start(f);
+    const runB = await start(f);
+    await f.write(f.a, "1.1.0", "B's first edit");
+    await record(f, runB.runId, f.a);
+    await f.write(f.a, "1.2.0", "B's second edit");
+    await record(f, runB.runId, f.a);
+
+    // B's first revision is restored and nobody records the restore.
+    await f.write(f.a, "1.1.0", "B's first edit");
+    const b = await check(f, runB.runId);
+    assertStringIncludes(b.problems[0], `recorded version 1.2.0`);
+    const a = await check(f, runA.runId);
+    assertEquals(a.otherRuns, []);
+    assertStringIncludes(a.problems[0], `${f.a} changed since design run ${runA.runId} started`);
+  });
+});
+
+Deno.test("the run's inventory and its records follow the step-zero path rule", async () => {
+  await withFixture(async (f) => {
+    const atRoot = path.join(f.root, "root-design.md");
+    await Deno.writeTextFile(atRoot, doc("1.0.0"));
+    const run = await start(f);
+    assertEquals(Object.keys(run.snapshot).sort(), [f.b, f.a, f.c].sort());
+
+    const excluded = path.join(f.root, "resume-records", "backup-design.md");
+    await Deno.writeTextFile(excluded, doc("1.1.0"));
+    await Deno.writeTextFile(atRoot, doc("1.1.0"));
+    for (const file of [excluded, atRoot]) {
+      await assertRejects(() => record(f, run.runId, file), DesignRunError, "is not a design");
+    }
+    const result = await check(f, run.runId);
+    assertEquals(result, { runId: run.runId, revised: [], otherRuns: [], problems: [] });
+  });
+});
+
+Deno.test("design:match-design resolves a resumed run under its recorded root only", async () => {
+  await withFixture(async (f) => {
+    const otherRoot = path.join(path.dirname(f.root), "other-root");
+    const otherDoc = path.join(otherRoot, "Ops", "a-design.md");
+    await Deno.mkdir(path.dirname(otherDoc), { recursive: true });
+    await Deno.writeTextFile(otherDoc, doc("1.0.0"));
+    const run = await start(f);
+    const out: string[] = [];
+    const io = { log: (m: string) => out.push(m), errorLog: (m: string) => out.push(m) };
+    const state = ["--state-dir", f.stateDir, "--run", run.runId];
+
+    // A conflicting --dropbox-dir is refused before anything resolves.
+    assertEquals(await runMatchDesignCli([otherDoc, "--dropbox-dir", otherRoot, ...state], io), 2);
+    assertStringIncludes(out.join("\n"), `started under ${f.root}, not ${otherRoot}`);
+
+    // So is a conflicting root from the environment.
+    out.length = 0;
+    const saved = Deno.env.get("DESIGN_DOCS_ROOT");
+    Deno.env.set("DESIGN_DOCS_ROOT", otherRoot);
+    try {
+      assertEquals(await runMatchDesignCli([otherDoc, ...state], io), 2);
+      assertStringIncludes(out.join("\n"), `started under ${f.root}, not ${otherRoot}`);
+
+      // With no override at all, a document outside the run's root does not resolve.
+      Deno.env.delete("DESIGN_DOCS_ROOT");
+      out.length = 0;
+      assertEquals(await runMatchDesignCli([otherDoc, ...state], io), 2);
+
+      // The run's own root resolves, with or without naming it.
+      out.length = 0;
+      assertEquals(await runMatchDesignCli([f.a, ...state], io), 0);
+      assertEquals(await runMatchDesignCli([f.a, "--dropbox-dir", f.root, ...state], io), 0);
+      assertStringIncludes(out.join("\n"), `Design run ${run.runId} resumed`);
+    } finally {
+      if (saved === undefined) Deno.env.delete("DESIGN_DOCS_ROOT");
+      else Deno.env.set("DESIGN_DOCS_ROOT", saved);
+    }
+  });
+});

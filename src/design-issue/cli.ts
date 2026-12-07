@@ -16,6 +16,7 @@ import { parseArgs } from "@std/cli/parse-args";
 import { runCandidatesCli } from "./candidates.ts";
 import { runCheckCopiesCli } from "./check_copies.ts";
 import {
+  type DesignRunRecord,
   formatDesignRunStarted,
   loadDesignRun,
   runDesignRunCli,
@@ -550,6 +551,30 @@ Exit codes:
     return 1;
   }
 
+  const stateDir = flags["state-dir"] || options?.stateDir;
+  const requestedRoot = flags["dropbox-dir"] || options?.dropboxDir;
+
+  // A resumed run resolves the document under the root its snapshot was taken in, so its check
+  // scans the same designs. A different root asked for by flag or environment is refused.
+  let resumed: DesignRunRecord | undefined;
+  if (flags.run) {
+    try {
+      resumed = await loadDesignRun(flags.run, stateDir);
+      const envRoot = Deno.env.get("DESIGN_DOCS_ROOT") || Deno.env.get("DROPBOX_BASE_DIR");
+      const override = requestedRoot || envRoot ? resolveDesignDocsRoot(requestedRoot) : null;
+      if (override !== null && override !== resumed.root) {
+        throw new Error(
+          `design run ${resumed.runId} started under ${resumed.root}, not ${override}; resume it without a different design-documents root.`,
+        );
+      }
+    } catch (err) {
+      errorLog(
+        `[design:match-design] Refused: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 2;
+    }
+  }
+
   let resolution;
   let baselineSync: SyncApprovedCopyResult | undefined;
   try {
@@ -557,7 +582,7 @@ Exit codes:
       title: query,
       runner: options?.runner,
       theme: flags.theme || options?.theme,
-      dropboxDir: flags["dropbox-dir"] || options?.dropboxDir,
+      dropboxDir: resumed?.root ?? requestedRoot,
     });
     if (resolution.outcome === "existing-document" && resolution.match) {
       baselineSync = await syncApprovedCopyOnMatch(resolution.match.path, undefined, {
@@ -587,17 +612,12 @@ Exit codes:
   }
 
   try {
-    const stateDir = flags["state-dir"] || options?.stateDir;
-    if (flags.run) {
-      const run = await loadDesignRun(flags.run, stateDir);
+    if (resumed) {
       log(
-        `[design:match-design] Design run ${run.runId} resumed with its starting snapshot of ${run.createdAt}.`,
+        `[design:match-design] Design run ${resumed.runId} resumed with its starting snapshot of ${resumed.createdAt}.`,
       );
     } else {
-      const run = await startDesignRun({
-        stateDir,
-        root: flags["dropbox-dir"] || options?.dropboxDir,
-      });
+      const run = await startDesignRun({ stateDir, root: requestedRoot });
       log(formatDesignRunStarted(run, "[design:match-design]"));
     }
   } catch (err) {

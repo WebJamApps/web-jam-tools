@@ -13,10 +13,9 @@
 import * as path from "@std/path";
 import { parseArgs } from "@std/cli/parse-args";
 import { listDesignDocsUnderRoot } from "./check_copies.ts";
-import { expandHome, resolveDesignDocsRoot } from "./gate1.ts";
+import { expandHome, isCanonicalDesignPath, resolveDesignDocsRoot } from "./gate1.ts";
 import { computeFingerprint, getGate1StateDir, withGate1RecordLock } from "./gate1_record.ts";
 import { isTableSeparatorRow, splitTableRow, stripCellDecoration } from "./lint_doc.ts";
-import { isDesignDocFilename } from "../shared/design_body.ts";
 
 export interface DesignRunRevision {
   path: string;
@@ -97,6 +96,11 @@ export function newestRevisionVersion(markdown: string): string | null {
     if (cmp > 0) best = { parts, raw };
   }
   return best?.raw ?? null;
+}
+
+/** The run's inventory: every design under the root that passes the step-zero path rule. */
+function listRunDesigns(root: string): string[] {
+  return listDesignDocsUnderRoot(root, "design:run").filter((p) => isCanonicalDesignPath(root, p));
 }
 
 async function readDoc(absPath: string): Promise<string> {
@@ -188,7 +192,7 @@ export async function startDesignRun(
   const root = resolveDesignDocsRoot(options.root);
   let docs: string[];
   try {
-    docs = listDesignDocsUnderRoot(root, "design:run");
+    docs = listRunDesigns(root);
   } catch (err) {
     throw new DesignRunError(err instanceof Error ? err.message : String(err));
   }
@@ -224,10 +228,9 @@ export async function recordDesignRevision(
   const absPath = resolveDocPath(docPath);
   return await withRunLock(recordPath, async () => {
     const record = await loadDesignRun(runId, options.stateDir);
-    const rel = path.relative(record.root, absPath);
-    if (rel.startsWith("..") || path.isAbsolute(rel) || !isDesignDocFilename(absPath)) {
+    if (!isCanonicalDesignPath(record.root, absPath)) {
       throw new DesignRunError(
-        `${absPath} is not a design document under ${record.root}, the root design run ${runId} started in.`,
+        `${absPath} is not a design document directly inside an eligible theme folder of ${record.root}, the root design run ${runId} started in.`,
       );
     }
     const content = await readDoc(absPath);
@@ -305,7 +308,11 @@ async function otherRunRevisions(
     if (!entry.isDirectory || entry.name === runId || !RUN_ID_RE.test(entry.name)) continue;
     try {
       const other = await loadDesignRun(entry.name, stateDir);
-      for (const r of other.revisions) revisions.push({ ...r, runId: other.runId });
+      // Only each path's latest association counts: a revision the run itself superseded is no
+      // longer its record of that design, exactly as in the run's own check.
+      const latest = new Map<string, DesignRunRevision>();
+      for (const r of other.revisions) latest.set(r.path, r);
+      for (const r of latest.values()) revisions.push({ ...r, runId: other.runId });
     } catch {
       unreadable.push(path.join(dir, entry.name, "run.json"));
     }
@@ -315,7 +322,7 @@ async function otherRunRevisions(
 
 /**
  * Compares the current designs with the run's starting snapshot. A changed or new design must be
- * accounted for by this run's latest association or by another run's recorded revision matching
+ * accounted for by this run's latest association or by another run's latest association matching
  * its current contents; otherwise, or when a file is unreadable or gone, the check names it.
  */
 export async function checkDesignRun(
@@ -326,7 +333,7 @@ export async function checkDesignRun(
   const result: DesignRunCheck = { runId, revised: [], otherRuns: [], problems: [] };
   let current: string[];
   try {
-    current = listDesignDocsUnderRoot(record.root, "design:run");
+    current = listRunDesigns(record.root);
   } catch (err) {
     result.problems.push(err instanceof Error ? err.message : String(err));
     return result;

@@ -1538,15 +1538,21 @@ function designMatch(file: string, topic: string): ExistingDesignDocMatch {
   };
 }
 
+/**
+ * The step-zero path rule: a design file sits directly inside a theme folder of the root, and
+ * that folder is neither hidden nor excluded. Design runs apply the same rule to their inventory
+ * and to every revision they record.
+ */
+export function isCanonicalDesignPath(root: string, candidate: string): boolean {
+  const parts = path.relative(root, candidate).split(path.SEPARATOR);
+  return parts.length === 2 && !EXCLUDED_DESIGN_FOLDERS.has(parts[0]) &&
+    !parts[0].startsWith(".") && isDesignDocFilename(parts[1]);
+}
+
 async function readableDesignPath(file: string, root: string): Promise<string> {
-  const eligible = (candidate: string) => {
-    const parts = path.relative(root, candidate).split(path.SEPARATOR);
-    return parts.length === 2 && !EXCLUDED_DESIGN_FOLDERS.has(parts[0]) &&
-      !parts[0].startsWith(".") && isDesignDocFilename(parts[1]);
-  };
   try {
     const canonical = await Deno.realPath(file);
-    if (!eligible(canonical)) {
+    if (!isCanonicalDesignPath(root, canonical)) {
       throw new Error("not a design document under the root");
     }
     const info = await Deno.stat(canonical);
