@@ -12,9 +12,9 @@
  * - Each file must be untracked (no index entry) and ignored in both checkouts.
  * - The source must be a regular local file; the destination must be absent or a regular file.
  *   Symbolic links and other file types refuse the copy.
- * - The copy is written with mode 600 to a temporary file of the same name inside a private folder
- *   beside the destination, after Git confirms that temporary path is ignored, then renamed over
- *   the destination, so a failure leaves any earlier copy as it was.
+ * - The copy is written with mode 600 to a temporary file under a `.git` folder inside a private
+ *   folder beside the destination, after Git confirms that path is outside ordinary staging, then
+ *   renamed over the destination, so a failure leaves any earlier copy as it was.
  * - Status lines name the file, the outcome and the reason, never a value from the file.
  */
 import * as path from "@std/path";
@@ -171,10 +171,12 @@ async function checkIgnoredAndUntracked(
 
 /**
  * Writes `bytes` to `<worktree>/<file>` through a mode-600 temporary copy, then renames it over the
- * destination. The temporary copy is named `<file>` inside a fresh mode-700 folder beside the
- * destination, so the ignore rule that covers the destination's name also covers it; Git must
- * confirm that before any settings bytes are written. The rename stays on one filesystem, so it is
- * atomic. Returns null on success, or the reason the copy was not written.
+ * destination. The temporary copy is `<file>.tmp-<id>/.git/<file>`, inside a fresh mode-700 folder
+ * beside the destination. Git never lists, stages or adds a path with a `.git` component, whatever
+ * the ignore rules say, so an ignore rule anchored to the root still works. Git must confirm the
+ * empty temporary file is outside ordinary staging before any settings bytes are written. The
+ * rename stays on one filesystem, so it is atomic. Returns null on success, or the reason the copy
+ * was not written.
  */
 async function writePrivately(
   worktree: string,
@@ -185,7 +187,8 @@ async function writePrivately(
   const unwritten = "the copy could not be written with mode 600; any earlier copy is unchanged";
   const folderName = `${file}.tmp-${crypto.randomUUID()}`;
   const folder = path.join(worktree, folderName);
-  const temporary = path.join(folder, file);
+  const hidden = path.join(folder, ".git");
+  const temporary = path.join(hidden, file);
   try {
     await Deno.mkdir(folder, { mode: 0o700 });
   } catch {
@@ -193,16 +196,16 @@ async function writePrivately(
   }
   try {
     await Deno.chmod(folder, 0o700);
-    const ignored = await git(worktree, ["check-ignore", "-q", "--", `${folderName}/${file}`]);
-    if (ignored.code === 1) {
-      return `the temporary copy of ${file} would not be ignored by Git in the worktree; any earlier copy is unchanged`;
-    }
-    if (ignored.code !== 0) {
-      return `Git could not confirm the temporary copy of ${file} is ignored in the worktree; any earlier copy is unchanged`;
-    }
+    await Deno.mkdir(hidden, { mode: 0o700 });
+    await Deno.chmod(hidden, 0o700);
     const handle = await Deno.open(temporary, { createNew: true, write: true, mode: 0o600 });
     try {
       await Deno.chmod(temporary, 0o600);
+      // No --exclude-standard: the temporary file must be invisible to Git without any ignore rule.
+      const listed = await git(worktree, ["ls-files", "-z", "--others", "--", folderName]);
+      if (listed.code !== 0 || listed.stdout !== "") {
+        return `Git could not confirm the temporary copy of ${file} is outside ordinary staging; any earlier copy is unchanged`;
+      }
       let written = 0;
       while (written < bytes.length) written += await handle.write(bytes.subarray(written));
       await handle.sync();
