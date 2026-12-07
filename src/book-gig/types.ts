@@ -402,5 +402,7 @@ export interface BookGigResult {
   draftReview?: DraftReview;
   htmlPath?: string;
   reportUrl?: string;
+  /** Set only by a successful publish; makes the printed report link unique to that publish. */
+  reportPublishId?: string;
   openedBrowser?: boolean;
 }

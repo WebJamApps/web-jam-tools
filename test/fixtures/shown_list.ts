@@ -61,7 +61,7 @@ export function namingShown(args: string[], reportHtml: string | null | undefine
   }
   const gate2 = args.includes("--record-gate2") || args.includes("--gate2");
   if (gate2 && !args.includes("--shown-drafts") && data?.shownDrafts) {
-    out.push("--shown-drafts", emailDraftsId(data.shownDrafts));
+    out.push("--shown-drafts", emailDraftsId(data.shownDrafts, data.draftReview));
   }
   return out;
 }

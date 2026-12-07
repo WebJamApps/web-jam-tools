@@ -22,6 +22,7 @@ import {
   shownReportLink,
 } from "../src/book-gig/html.ts";
 import { type Gate1Run, venuesNotPitchedSinceApproval } from "../src/book-gig/run_review.ts";
+import { publishAndOpenReport } from "../src/book-gig/publish.ts";
 import { FakeOutreachBackend } from "./fixtures/fake_outreach_backend.ts";
 import { namingShown } from "./fixtures/shown_list.ts";
 
@@ -205,7 +206,10 @@ Deno.test("Send: an unreadable pitch history refuses an empty run instead of rep
 /** The IDs the stored report shows, as the command that published it printed them. */
 function shownIds(backend: FakeOutreachBackend): { list: string; drafts: string } {
   const data = extractRunDataFromHtml(backend.report!)!;
-  return { list: eligibleListId(data.shownEligibleIds!), drafts: emailDraftsId(data.shownDrafts!) };
+  return {
+    list: eligibleListId(data.shownEligibleIds!),
+    drafts: emailDraftsId(data.shownDrafts!, data.draftReview),
+  };
 }
 
 Deno.test("Gate 1: an approval names the list Josh was shown and refuses once the report is replaced", async () => {
@@ -278,20 +282,102 @@ Deno.test("Gate 2: copy approval names the drafts Josh was shown and refuses a n
   });
 });
 
-Deno.test("The report link carries the shown IDs, so a cached copy of an older page is never served", () => {
+Deno.test("Gate 2: a drafts ID shown for an earlier Gate 1 revision refuses a later one with identical copy", async () => {
+  await quietly(async () => {
+    const { backend, run } = fixture();
+    await run(APRIL, "all");
+    await run("--record-gate1", APRIL, "all");
+    await run("--gate2", APRIL);
+    const earlier = shownIds(backend).drafts;
+    const earlierRevision = backend.gate1!.revision;
+
+    // Gate 1 is recorded again for the same venues; the copy renders exactly as before.
+    await run(APRIL, "all");
+    await run("--record-gate1", APRIL, "all");
+    assert(backend.gate1!.revision !== earlierRevision, "a new Gate 1 revision");
+    await run("--gate2", APRIL);
+    const current = shownIds(backend).drafts;
+    assert(current !== earlier, "the same copy under a new revision shows a new ID");
+
+    const err = await assertRejects(() =>
+      run("--record-gate2", APRIL, "--confirm-all", "--shown-drafts", earlier)
+    );
+    assertStringIncludes(
+      (err as Error).message,
+      `Josh was shown email drafts ${earlier}, but the weekend's report now shows drafts ${current}`,
+    );
+    assertEquals(backend.gate2, null);
+
+    await run("--record-gate2", APRIL, "--confirm-all", "--shown-drafts", current);
+    assert(backend.gate2, "approval recorded for the ID shown for this revision");
+  });
+});
+
+Deno.test("The report link carries the shown IDs and a token for its publish alone", () => {
   const result = {
     mode: "preview",
     candidates: [venue(1)],
     pitches: [],
     reportUrl: "https://www.web-jam.com/outreach/report/2027-04-02-to-2027-04-04",
+    reportPublishId: "p1",
   } as unknown as BookGigResult;
   const { shownListId, shownDraftsId } = shownOnPage(result);
   assertEquals(
     shownReportLink(result),
-    `${result.reportUrl}?list=${shownListId}&drafts=${shownDraftsId}`,
+    `${result.reportUrl}?list=${shownListId}&drafts=${shownDraftsId}&v=p1`,
   );
+  assertEquals(shownReportLink({ ...result, reportPublishId: undefined }), null);
   assertEquals(eligibleListId(["b", "a"]), eligibleListId(["a", "b"]));
   assert(eligibleListId(["a"]) !== eligibleListId(["a", "b"]));
+});
+
+Deno.test("Report link: after a replacement and a republish, the printed link opens the copy it names", async () => {
+  // The report is served by weekend with a five-minute public cache keyed on the full URL. This
+  // cache stands in for a browser or shared cache: the first visit to a URL stores the page the
+  // server returned then, and every later visit to that URL gets the stored page.
+  const backend = new FakeOutreachBackend({ weekend: WEEKEND, candidates: [venue(1), venue(2)] });
+  const cache = new Map<string, string>();
+  const open = (link: string): string => {
+    if (!cache.has(link)) cache.set(link, backend.report!);
+    return cache.get(link)!;
+  };
+  const shownDraftsOn = (html: string) =>
+    html.match(/Email drafts ID: <code>([0-9a-f]+)<\/code>/)![1];
+  const publish = async (body: string) => {
+    const result = {
+      mode: "gate2",
+      weekend: WEEKEND,
+      candidates: [venue(1)],
+      density: { count: 1, isSparse: true },
+      pitches: [{ venueId: venue(1)._id, venueName: venue(1).name, subject: "Apr 2-4", body }],
+      _alreadyConsolidated: true,
+    } as unknown as BookGigResult;
+    const { result: published } = await publishAndOpenReport(
+      result,
+      { noOpen: true, backendUrl: "https://backend.invalid", token: "t" },
+      backend.fetch,
+    );
+    const link = shownReportLink(published)!;
+    assert(link, "a published report prints a link");
+    return { link, drafts: shownOnPage(published).shownDraftsId };
+  };
+
+  await quietly(async () => {
+    const first = await publish("Copy Josh reads first.");
+    const replaced = await publish("Copy another run published.");
+    // The earlier link is opened after the replacement: the cache now holds the replacement
+    // under it.
+    assertEquals(shownDraftsOn(open(first.link)), replaced.drafts);
+
+    const republished = await publish("Copy Josh reads first.");
+    assertEquals(republished.drafts, first.drafts, "the same copy shows the same ID");
+    assert(republished.link !== first.link, "the republish prints a link never opened before");
+    assertEquals(
+      shownDraftsOn(open(republished.link)),
+      republished.drafts,
+      "the printed link opens the page carrying the ID printed with it",
+    );
+  });
 });
 
 const gate1Run = (approvedAt: unknown, id = venue(1)._id) =>

@@ -209,7 +209,8 @@ export async function publishAndOpenReport(
 ): Promise<PublishAndOpenReportResult> {
   const weekendSlug = weekendReportSlug(result);
 
-  let merged = result;
+  // A token from an earlier publish never names this one's link.
+  let merged: BookGigResult = { ...result, reportPublishId: undefined };
   let priorReportReadError: string | null = null;
   const alreadyConsolidated = (result as unknown as { _alreadyConsolidated?: boolean })
     ._alreadyConsolidated;
@@ -241,7 +242,9 @@ export async function publishAndOpenReport(
   if (priorReportReadError === null) {
     const publishRes = await publishOutreachReport(merged, finalHtml, options, fetchFn);
     if (publishRes.success && publishRes.url) {
-      merged = { ...merged, reportUrl: publishRes.url };
+      // A token for this publish alone: the link printed for it is never one a browser or
+      // shared cache already holds a different copy of the weekend's report under.
+      merged = { ...merged, reportUrl: publishRes.url, reportPublishId: crypto.randomUUID() };
     }
   } else {
     console.warn(

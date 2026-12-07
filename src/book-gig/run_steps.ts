@@ -251,7 +251,10 @@ export async function runGate2Review(
     );
   }
   const displayed = forRun.review;
-  const reportDraftsId = emailDraftsId(displayed.drafts);
+  const reportDraftsId = emailDraftsId(displayed.drafts, {
+    batchId,
+    venueApprovalRevision: run.revision,
+  });
   if (!parsed.shownDrafts) {
     throw new Error(
       `Gate 2 approval refused: name the email drafts ID Josh was shown with --shown-drafts <id>. ` +

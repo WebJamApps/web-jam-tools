@@ -1170,10 +1170,24 @@ export function eligibleListId(ids: string[]): string {
   return computeDraftFingerprint(["eligible-list", ...[...ids].sort()].join("\n")).slice(0, 12);
 }
 
-/** A short ID for the email cards a page shows: the same drafts give the same ID. */
-export function emailDraftsId(drafts: { venueId: string; fingerprint: string }[]): string {
+/**
+ * A short ID for the email cards a page shows, bound to the batch and Gate 1 revision they were
+ * reviewed for: the same drafts give the same ID only within one run, so an ID shown for an
+ * earlier revision never approves a later one, even when the copy is identical.
+ */
+export function emailDraftsId(
+  drafts: { venueId: string; fingerprint: string }[],
+  run: { batchId?: string; venueApprovalRevision?: string } | null | undefined,
+): string {
   const pairs = drafts.map((d) => `${d.venueId}:${d.fingerprint}`).sort();
-  return computeDraftFingerprint(["email-drafts", ...pairs].join("\n")).slice(0, 12);
+  return computeDraftFingerprint(
+    [
+      "email-drafts",
+      `batch:${run?.batchId ?? ""}`,
+      `revision:${run?.venueApprovalRevision ?? ""}`,
+      ...pairs,
+    ].join("\n"),
+  ).slice(0, 12);
 }
 
 /**
@@ -1198,7 +1212,7 @@ export function shownOnPage(result: BookGigResult): {
     shownEligibleIds,
     shownDrafts,
     shownListId: eligibleListId(shownEligibleIds),
-    shownDraftsId: emailDraftsId(shownDrafts),
+    shownDraftsId: emailDraftsId(shownDrafts, result.draftReview),
   };
 }
 
@@ -1228,14 +1242,17 @@ export function formatShownReport(
 }
 
 /**
- * The report link to give Josh, carrying the shown IDs so a browser never serves a copy it
- * cached (the report is served with a five-minute cache) in place of the page just published.
+ * The report link to give Josh. The report is served by weekend alone with a five-minute public
+ * cache keyed on the full URL, so a link printed twice could show what an earlier visit cached
+ * under it. Each publish carries its own token, so no printed link has been requested before
+ * and the page it opens is the one just published, with the shown IDs on it.
  */
-export function shownReportLink(result: BookGigResult & { reportUrl?: string }): string | null {
-  if (!result.reportUrl) return null;
+export function shownReportLink(result: BookGigResult): string | null {
+  if (!result.reportUrl || !result.reportPublishId) return null;
   const { shownListId, shownDraftsId } = shownOnPage(result);
   const sep = result.reportUrl.includes("?") ? "&" : "?";
-  return `${result.reportUrl}${sep}list=${shownListId}&drafts=${shownDraftsId}`;
+  return `${result.reportUrl}${sep}list=${shownListId}&drafts=${shownDraftsId}` +
+    `&v=${encodeURIComponent(result.reportPublishId)}`;
 }
 
 /**
