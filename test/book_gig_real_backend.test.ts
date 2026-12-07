@@ -61,9 +61,19 @@ async function cli(backend: Backend, home: string, ...args: string[]): Promise<C
   return { code: out.code, output: dec.decode(out.stdout) + dec.decode(out.stderr) };
 }
 
+/** The IDs the last publishing invocation printed: what Josh was shown, and what he approves. */
+const lastShown: { list?: string; drafts?: string } = {};
+
 async function ok(backend: Backend, home: string, ...args: string[]) {
-  const r = await cli(backend, home, ...args);
-  assertEquals(r.code, 0, `book-gig ${args.join(" ")} failed:\n${r.output.slice(-3000)}`);
+  const named = [...args];
+  if (args.includes("--record-gate1") && lastShown.list) named.push("--shown-list", lastShown.list);
+  if (args.includes("--record-gate2") && lastShown.drafts) {
+    named.push("--shown-drafts", lastShown.drafts);
+  }
+  const r = await cli(backend, home, ...named);
+  assertEquals(r.code, 0, `book-gig ${named.join(" ")} failed:\n${r.output.slice(-3000)}`);
+  lastShown.list = r.output.match(/Eligible list ID shown: (\w+)/)?.[1] ?? lastShown.list;
+  lastShown.drafts = r.output.match(/Email drafts ID shown: (\w+)/)?.[1] ?? lastShown.drafts;
   return r;
 }
 

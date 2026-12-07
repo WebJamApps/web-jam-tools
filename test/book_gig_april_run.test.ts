@@ -14,6 +14,7 @@ import { extractRunDataFromHtml } from "../src/book-gig/html.ts";
 import { parseTargetWeekend } from "../src/book-gig/parser.ts";
 import type { CandidateVenue, Gate1ApprovalRecord } from "../src/book-gig/types.ts";
 import { CC, FakeOutreachBackend } from "./fixtures/fake_outreach_backend.ts";
+import { namingShown } from "./fixtures/shown_list.ts";
 
 const APRIL = "Apr 2-4 2027";
 const WEEKEND = parseTargetWeekend(APRIL);
@@ -105,7 +106,11 @@ async function withIsolatedHome<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 const run = (f: AprilFixture, ...args: string[]) =>
-  runBookGigCli([...args, "--no-open"], f.backend.fetch, () => Promise.resolve(false));
+  runBookGigCli(
+    [...namingShown(args, f.backend.report), "--no-open"],
+    f.backend.fetch,
+    () => Promise.resolve(false),
+  );
 
 const storedReview = (f: AprilFixture) => extractRunDataFromHtml(f.backend.report!)!.draftReview!;
 const edited = (f: AprilFixture) => f.followUps[4];
@@ -399,7 +404,7 @@ Deno.test("A different weekend uses its own eligible count", async () => {
       () => Promise.resolve(false),
     );
     await runBookGigCli(
-      ["--record-gate1", "May 7-9 2027", "all", "--no-open"],
+      namingShown(["--record-gate1", "May 7-9 2027", "all", "--no-open"], backend.report),
       backend.fetch,
       () => Promise.resolve(false),
     );

@@ -11,11 +11,11 @@ import {
 import { formatPitchedLabel, renderCandidateTable } from "../src/book-gig/candidates.ts";
 import { renderDarkHtml } from "../src/book-gig/html.ts";
 import type { BookGigResult, CandidateVenue, TargetWeekend } from "../src/book-gig/types.ts";
-import { withShownList } from "./fixtures/shown_list.ts";
+import { namingDiscoveredList, withShownList } from "./fixtures/shown_list.ts";
 
 /** Gate 1 after discovery: the stored report lists the eligible venues Josh was shown. */
-const gate1Cli = (args: string[], fetchFn: typeof fetch) =>
-  runBookGigCli(args, withShownList(fetchFn, args));
+const gate1Cli = async (args: string[], fetchFn: typeof fetch) =>
+  runBookGigCli(await namingDiscoveredList(fetchFn, args), withShownList(fetchFn, args));
 
 /**
  * Runs a test action with HOME pointed to an isolated temporary directory

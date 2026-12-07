@@ -49,14 +49,24 @@ export function approvedRunRoutes(
   };
 }
 
-/** Josh reads the run's drafts in one invocation and approves them all in the next. */
+/**
+ * Josh reads the run's drafts in one invocation and approves them all in the next, naming the
+ * email drafts ID the first one printed.
+ */
 export async function approveRun(fetchFn: typeof fetch, weekend = "Oct 16-18 2026") {
   const quiet = { log: console.log, warn: console.warn };
-  console.log = console.warn = () => {};
+  const printed: string[] = [];
+  console.log = (...args: unknown[]) => printed.push(args.map(String).join(" "));
+  console.warn = () => {};
   try {
     const opener = () => Promise.resolve(false);
     await runBookGigCli(["--gate2", weekend, "--no-open"], fetchFn, opener);
-    await runBookGigCli(["--record-gate2", weekend, "--confirm-all", "--no-open"], fetchFn, opener);
+    const shown = printed.join("\n").match(/Email drafts ID shown: (\w+)/)?.[1] ?? "none-printed";
+    await runBookGigCli(
+      ["--record-gate2", weekend, "--confirm-all", "--shown-drafts", shown, "--no-open"],
+      fetchFn,
+      opener,
+    );
   } finally {
     Object.assign(console, quiet);
   }

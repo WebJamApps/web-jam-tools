@@ -76,6 +76,8 @@ export function parseBookGigArgs(args: string[]): ParsedBookGigArgs {
   let approver: string | undefined;
   let notes: string | undefined;
   let batchId: string | undefined;
+  let shownList: string | undefined;
+  let shownDrafts: string | undefined;
   let explicitLocationStr: string | undefined;
   let isAllLocations = false;
   const includeVenues: string[] = [];
@@ -153,6 +155,16 @@ export function parseBookGigArgs(args: string[]): ParsedBookGigArgs {
     } else if (lower.startsWith("--notes=")) {
       const eqIdx = arg.indexOf("=");
       notes = arg.slice(eqIdx + 1).trim();
+    } else if (lower === "--shown-list" || lower === "--shown-drafts") {
+      if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
+        i++;
+        if (lower === "--shown-list") shownList = args[i].trim();
+        else shownDrafts = args[i].trim();
+      }
+    } else if (lower.startsWith("--shown-list=") || lower.startsWith("--shown-drafts=")) {
+      const value = arg.slice(arg.indexOf("=") + 1).trim();
+      if (lower.startsWith("--shown-list=")) shownList = value;
+      else shownDrafts = value;
     } else if (lower === "--batch-id" || lower === "--batchid") {
       if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
         i++;
@@ -295,6 +307,8 @@ export function parseBookGigArgs(args: string[]): ParsedBookGigArgs {
     approver: resApprover,
     notes: resNotes,
     batchId: resBatchId,
+    shownList: shownList || undefined,
+    shownDrafts: shownDrafts || undefined,
     tweakVenue,
     customBody,
     customIntro,

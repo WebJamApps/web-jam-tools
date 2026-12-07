@@ -103,26 +103,35 @@ export function runCandidates(
   return { present, absentIds };
 }
 
-const day = (value: unknown): string | null => {
-  const t = new Date(value as string).getTime();
-  return Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : null;
-};
+/**
+ * web-jam-back's `timestamp` (pitch-eligibility.ts): a Date, string or number with a finite time.
+ * Anything else, null included, is unknown rather than the Unix epoch.
+ */
+export function backendTimestamp(value: unknown): number | null {
+  if (!(value instanceof Date) && typeof value !== "string" && typeof value !== "number") {
+    return null;
+  }
+  const time = new Date(value).getTime();
+  return Number.isFinite(time) ? time : null;
+}
 
-/** When Gate 1 last approved this venue, or null unless exactly one approval time is recorded. */
+/** When Gate 1 last approved this venue, or null unless exactly one valid time is recorded. */
 function venueApprovedAt(run: Gate1Run, venueId: string): number | null {
   const entries = (run.record.venueApprovals ?? []).filter((a) =>
     String(a.venueId).toLowerCase() === venueId.toLowerCase()
   );
-  if (entries.length !== 1) return null;
-  const t = new Date(entries[0].approvedAt).getTime();
-  return Number.isFinite(t) ? t : null;
+  return entries.length === 1 ? backendTimestamp(entries[0].approvedAt) : null;
 }
 
 /**
  * The run venues among `ids` that were not pitched for this weekend since Gate 1 approved them,
- * by the rule web-jam-back's preflight applies: such a venue dropped out (a reply, a hold, a
- * filled weekend), so the selection changed and needs a revised approval. A venue whose approval
- * time or pitch date cannot be read counts as dropped.
+ * by the rule web-jam-back's preflight applies (`pitchedSinceApproval` over the records its
+ * weekend query returns): such a venue dropped out (a reply, a hold, a filled weekend), so the
+ * selection changed and needs a revised approval.
+ * - The weekend is the one preflight is sent, its days read as full timestamps; a record counts
+ *   when its own range starts no later than the weekend's end and ends no earlier than its start.
+ * - The newest valid pitch time must be at or after a valid approval time. An unknown approval
+ *   time, or no valid pitch time, counts as dropped: completion is never assumed.
  */
 export function venuesNotPitchedSinceApproval(
   run: Gate1Run,
@@ -130,18 +139,22 @@ export function venuesNotPitchedSinceApproval(
   records: OutreachCampaignRecord[],
   weekend: TargetWeekend,
 ): string[] {
+  const weekendStart = backendTimestamp(weekend.start);
+  const weekendEnd = backendTimestamp(weekend.end);
+  if (weekendStart === null || weekendEnd === null) return [...ids];
+  const overlaps = (r: OutreachCampaignRecord) => {
+    const start = backendTimestamp(r.targetWeekend?.start);
+    const end = backendTimestamp(r.targetWeekend?.end);
+    return start !== null && end !== null && start <= weekendEnd && end >= weekendStart;
+  };
   return ids.filter((id) => {
     const approvedAt = venueApprovedAt(run, id);
     if (approvedAt === null) return true;
-    const pitches = records.filter((r) => {
-      if (String(r.venueId) !== id || !r.targetWeekend) return false;
-      const start = day(r.targetWeekend.start);
-      const end = day(r.targetWeekend.end);
-      return start !== null && end !== null && start <= weekend.end && end >= weekend.start;
-    });
-    const times = pitches.map((r) => new Date((r.sentAt ?? r.created_at) as string).getTime());
-    if (times.length === 0 || times.some((t) => !Number.isFinite(t))) return true;
-    return Math.max(...times) < approvedAt;
+    const times = records
+      .filter((r) => String(r.venueId).toLowerCase() === id.toLowerCase() && overlaps(r))
+      .map((r) => backendTimestamp(r.sentAt ?? r.created_at))
+      .filter((t): t is number => t !== null);
+    return times.length === 0 || Math.max(...times) < approvedAt;
   });
 }
 

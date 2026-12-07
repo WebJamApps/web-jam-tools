@@ -21,6 +21,7 @@ import { executeLinkGig } from "./venue_link.ts";
 import { executeClearVenueHold, executeVenueHold, parseHoldField } from "./cooldown.ts";
 import { prepareApprovedSend, runGate2Review } from "./run_steps.ts";
 import { readShownEligibleIds } from "./run_review.ts";
+import { eligibleListId, formatShownReport } from "./html.ts";
 import {
   BatchDispatchError,
   dispatchBatchOutreach,
@@ -145,15 +146,25 @@ export function formatLocationDisplay(location?: TargetLocation): string {
 }
 
 /**
- * Gate 1 records only the eligible list Josh was shown. Refuses when the shown list cannot be
- * read or differs from the current one, printing the revised list for a fresh approval.
+ * Gate 1 records only the eligible list Josh was shown. Refuses when the command names no shown
+ * list ID, when the weekend's report has since been replaced with another list, or when the
+ * shown list cannot be read or differs from the current one, printing the revised list for a
+ * fresh approval.
  */
 async function refuseUnlessListShown(
   eligible: CandidateVenue[],
   listed: CandidateVenue[],
   weekend: TargetWeekend,
+  namedListId: string | undefined,
   fetchFn: typeof fetch,
 ): Promise<void> {
+  if (!namedListId) {
+    throw new Error(
+      `Gate 1 refused: name the eligible list ID Josh was shown with --shown-list <id>. ` +
+        `Discovery prints it after publishing, and the report shows it above the table. ` +
+        `Nothing was recorded.`,
+    );
+  }
   const shown = await readShownEligibleIds(weekend, {}, fetchFn);
   if (shown.status === "failed") {
     throw new Error(
@@ -165,6 +176,15 @@ async function refuseUnlessListShown(
     throw new Error(
       `Gate 1 refused: ${shown.reason}. Run discovery for ${weekend.label} so Josh sees the ` +
         `eligible list, then record his approval with --record-gate1.`,
+    );
+  }
+  const reportListId = eligibleListId(shown.ids);
+  if (namedListId !== reportListId) {
+    throw new Error(
+      `Gate 1 refused: Josh was shown eligible list ${namedListId}, but the weekend's report now ` +
+        `shows list ${reportListId}; another run replaced it. Run discovery for ${weekend.label} ` +
+        `to display the current list, let Josh approve it, then record it with --record-gate1 ` +
+        `--shown-list <the ID it prints>. Nothing was recorded.`,
     );
   }
   const shownIds = new Set(shown.ids);
@@ -297,9 +317,7 @@ export async function runBookGigCli(
       fetchFn,
     );
     const finalResult = published.result;
-    if (finalResult.reportUrl) {
-      console.log(`\n🌐 Live web-jam.com Report URL: ${finalResult.reportUrl}`);
-    }
+    for (const line of formatShownReport(finalResult, "\n")) console.log(line);
     if (published.htmlPath) {
       const absHtmlPath = path.resolve(published.htmlPath);
       console.log(
@@ -456,7 +474,7 @@ export async function runBookGigCli(
     if (!parsed.weekend) {
       console.error("Error: Missing required target weekend for Gate 1 approval.");
       console.error(
-        'Usage: deno task book-gig --record-gate1 "<weekend>" [location] [--venues <ids>] [--skip <ids>] [--approver <name>] [--notes <notes>]',
+        'Usage: deno task book-gig --record-gate1 "<weekend>" [location] --shown-list <id> [--venues <ids>] [--skip <ids>] [--approver <name>] [--notes <notes>]',
       );
       throw new Error("Missing target weekend argument for Gate 1 approval");
     }
@@ -481,7 +499,7 @@ export async function runBookGigCli(
     // the weekend's report page lists. A different current list is shown again, never recorded.
     // The run is the distinct venue IDs selected: a venue the backend listed twice counts once.
     let eligibleVenues = distinctById(candidates.filter(isPitchableCandidate));
-    await refuseUnlessListShown(eligibleVenues, candidates, weekend, fetchFn);
+    await refuseUnlessListShown(eligibleVenues, candidates, weekend, parsed.shownList, fetchFn);
 
     if (parsed.includeVenues && parsed.includeVenues.length > 0) {
       const unmatched = parsed.includeVenues.filter(
@@ -826,9 +844,7 @@ export async function runBookGigCli(
     throw publishErr;
   }
   const finalResult = published.result;
-  if (finalResult.reportUrl) {
-    console.log(`🌐 Live web-jam.com Report URL: ${finalResult.reportUrl}`);
-  }
+  for (const line of formatShownReport(finalResult)) console.log(line);
   if (published.htmlPath) {
     const absHtmlPath = path.resolve(published.htmlPath);
     console.log(

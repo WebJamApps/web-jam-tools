@@ -362,6 +362,10 @@ export interface ParsedBookGigArgs {
   approver?: string;
   notes?: string;
   batchId?: string;
+  /** The eligible list ID Josh was shown, which --record-gate1 must name. */
+  shownList?: string;
+  /** The email drafts ID Josh was shown, which copy approval must name. */
+  shownDrafts?: string;
   tweakVenue?: string;
   customBody?: string;
   customIntro?: string;

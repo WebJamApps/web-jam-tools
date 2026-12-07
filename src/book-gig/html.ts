@@ -292,6 +292,7 @@ function renderPendingReplyCard(r: OutreachCampaignRecord, idx: number): string 
 }
 
 export function renderDarkHtml(result: BookGigResult): string {
+  const shown = shownOnPage(result);
   const weekend = result.weekend;
   const weekendLabel = weekend
     ? escapeHtml(weekend.label || `${weekend.start} to ${weekend.end}`)
@@ -529,6 +530,7 @@ export function renderDarkHtml(result: BookGigResult): string {
     candidatesSectionHtml = `
       <section class="section-block" id="candidates-table">
         <h2 class="section-title">📊 Eligible Candidates</h2>
+        <p class="section-note">Eligible list ID: <code>${shown.shownListId}</code></p>
         <div class="table-wrap">
           <table class="candidate-table">
             <thead>
@@ -559,6 +561,7 @@ export function renderDarkHtml(result: BookGigResult): string {
     pitchesSectionHtml = `
       <section class="section-block">
         <h2 class="section-title">✉️ Personalized Pitches</h2>
+        <p class="section-note">Email drafts ID: <code>${shown.shownDraftsId}</code></p>
         <div class="pitch-list">
           ${pitchCards}
         </div>
@@ -701,6 +704,11 @@ export function renderDarkHtml(result: BookGigResult): string {
 
     section.section-block {
       margin-bottom: 2.5rem;
+    }
+
+    p.section-note {
+      color: var(--text-secondary);
+      margin: 0 0 1rem;
     }
 
     h2.section-title {
@@ -1132,7 +1140,7 @@ ${
       draftReview: result.draftReview,
       // What this page shows, kept beside the stored review: the eligible venues its table lists
       // and the fingerprint of each email card. Gate 1 and Gate 2 approve only what was shown.
-      ...shownOnPage(result),
+      ...shown,
       batches: (result as unknown as { _runDataBatches?: WeekendRunData["batches"] })
         ._runDataBatches ?? (result.batchDispatch
           ? [{
@@ -1157,20 +1165,77 @@ ${SORTING_SCRIPT}
 </html>`;
 }
 
-/** The eligible venue IDs in the page's candidate table and the fingerprints of its email cards. */
+/** A short ID for the eligible list a page shows: the same venues give the same ID. */
+export function eligibleListId(ids: string[]): string {
+  return computeDraftFingerprint(["eligible-list", ...[...ids].sort()].join("\n")).slice(0, 12);
+}
+
+/** A short ID for the email cards a page shows: the same drafts give the same ID. */
+export function emailDraftsId(drafts: { venueId: string; fingerprint: string }[]): string {
+  const pairs = drafts.map((d) => `${d.venueId}:${d.fingerprint}`).sort();
+  return computeDraftFingerprint(["email-drafts", ...pairs].join("\n")).slice(0, 12);
+}
+
+/**
+ * The eligible venue IDs in the page's candidate table and the fingerprints of its email cards,
+ * with the IDs printed on the page and by the command that published it. An approval names the ID
+ * Josh was shown and is refused once the weekend's report shows something else.
+ */
 export function shownOnPage(result: BookGigResult): {
   shownEligibleIds: string[];
   shownDrafts: { venueId: string; fingerprint: string }[];
+  shownListId: string;
+  shownDraftsId: string;
 } {
+  const shownEligibleIds = [
+    ...new Set((result.candidates || []).filter(isPitchableCandidate).map((c) => String(c._id))),
+  ];
+  const shownDrafts = (result.pitches || []).map((p) => ({
+    venueId: String(p.venueId),
+    fingerprint: computeDraftFingerprint({ subject: p.subject, body: p.htmlBody || p.body }),
+  }));
   return {
-    shownEligibleIds: [
-      ...new Set((result.candidates || []).filter(isPitchableCandidate).map((c) => String(c._id))),
-    ],
-    shownDrafts: (result.pitches || []).map((p) => ({
-      venueId: String(p.venueId),
-      fingerprint: computeDraftFingerprint({ subject: p.subject, body: p.htmlBody || p.body }),
-    })),
+    shownEligibleIds,
+    shownDrafts,
+    shownListId: eligibleListId(shownEligibleIds),
+    shownDraftsId: emailDraftsId(shownDrafts),
   };
+}
+
+/**
+ * What a command prints after publishing: the report link, and the IDs Josh is shown, which the
+ * approvals name with --shown-list and --shown-drafts. Nothing when the report was not published.
+ */
+export function formatShownReport(
+  result: BookGigResult & { reportUrl?: string },
+  leading = "",
+): string[] {
+  const link = shownReportLink(result);
+  if (!link) return [];
+  const { shownListId, shownDraftsId } = shownOnPage(result);
+  const lines = [`${leading}🌐 Live web-jam.com Report URL: ${link}`];
+  if (result.candidates.some(isPitchableCandidate)) {
+    lines.push(
+      `🆔 Eligible list ID shown: ${shownListId} (record Gate 1 with --shown-list ${shownListId})`,
+    );
+  }
+  if (result.pitches.length) {
+    lines.push(
+      `🆔 Email drafts ID shown: ${shownDraftsId} (approve copy with --shown-drafts ${shownDraftsId})`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * The report link to give Josh, carrying the shown IDs so a browser never serves a copy it
+ * cached (the report is served with a five-minute cache) in place of the page just published.
+ */
+export function shownReportLink(result: BookGigResult & { reportUrl?: string }): string | null {
+  if (!result.reportUrl) return null;
+  const { shownListId, shownDraftsId } = shownOnPage(result);
+  const sep = result.reportUrl.includes("?") ? "&" : "?";
+  return `${result.reportUrl}${sep}list=${shownListId}&drafts=${shownDraftsId}`;
 }
 
 /**

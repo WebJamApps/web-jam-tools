@@ -29,6 +29,7 @@ import {
 import { isExplicitWholeBatchApproval } from "./gate2.ts";
 import { resolveBookingPeriod } from "./parser.ts";
 import { publishAndOpenReport } from "./publish.ts";
+import { emailDraftsId, formatShownReport } from "./html.ts";
 import {
   buildDraftReview,
   carriedTweaks,
@@ -85,9 +86,7 @@ async function publishAndPrint(
 ): Promise<BookGigResult> {
   const published = await publishAndOpenReport(result, { noOpen, openBrowser }, fetchFn);
   const finalResult = published.result;
-  if (finalResult.reportUrl) {
-    console.log(`🌐 Live web-jam.com Report URL: ${finalResult.reportUrl}`);
-  }
+  for (const line of formatShownReport(finalResult)) console.log(line);
   if (published.htmlPath) {
     const absHtmlPath = path.resolve(published.htmlPath);
     console.log(
@@ -252,6 +251,21 @@ export async function runGate2Review(
     );
   }
   const displayed = forRun.review;
+  const reportDraftsId = emailDraftsId(displayed.drafts);
+  if (!parsed.shownDrafts) {
+    throw new Error(
+      `Gate 2 approval refused: name the email drafts ID Josh was shown with --shown-drafts <id>. ` +
+        `--gate2 prints it after publishing, and the report shows it above the email cards.`,
+    );
+  }
+  if (parsed.shownDrafts !== reportDraftsId) {
+    throw new Error(
+      `Gate 2 approval refused: Josh was shown email drafts ${parsed.shownDrafts}, but the ` +
+        `weekend's report now shows drafts ${reportDraftsId}; another run replaced them. Display ` +
+        `this run's drafts with --gate2, let Josh read them, then approve with --shown-drafts ` +
+        `<the ID it prints>.`,
+    );
+  }
   const comparison = compareReviewedDrafts(displayed.drafts, review.drafts);
   if (!comparisonIsClean(comparison)) {
     await publishAndPrint(

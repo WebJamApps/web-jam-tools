@@ -20,6 +20,7 @@ import {
 } from "../src/book-gig/gate2.ts";
 import { renderPitch } from "../src/book-gig/pitch.ts";
 import type { CandidateVenue, PitchEmail, TargetWeekend } from "../src/book-gig/types.ts";
+import { namingShown } from "./fixtures/shown_list.ts";
 
 /**
  * Runs a test action with HOME pointed to an isolated temporary directory
@@ -943,8 +944,9 @@ Deno.test("runBookGigCli: --record-gate2 with --confirm-all records draft finger
       () => Promise.resolve(false),
     );
     assertEquals(gate2Recorded, false, "displaying the drafts records nothing");
+    const shownPage = await (await mockFetch("http://backend/outreach/report/x")).text();
     const result = await runBookGigCli(
-      [
+      namingShown([
         "--record-gate2",
         "Oct 16-18 2026",
         "Salem, VA",
@@ -952,7 +954,7 @@ Deno.test("runBookGigCli: --record-gate2 with --confirm-all records draft finger
         "--approver",
         "Josh",
         "--no-open",
-      ],
+      ], shownPage),
       mockFetch,
       () => Promise.resolve(false),
     );

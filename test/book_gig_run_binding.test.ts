@@ -9,8 +9,21 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { runBookGigCli } from "../src/book-gig/cli.ts";
 import { parseTargetWeekend } from "../src/book-gig/parser.ts";
-import type { CandidateVenue } from "../src/book-gig/types.ts";
+import type {
+  BookGigResult,
+  CandidateVenue,
+  OutreachCampaignRecord,
+} from "../src/book-gig/types.ts";
+import {
+  eligibleListId,
+  emailDraftsId,
+  extractRunDataFromHtml,
+  shownOnPage,
+  shownReportLink,
+} from "../src/book-gig/html.ts";
+import { type Gate1Run, venuesNotPitchedSinceApproval } from "../src/book-gig/run_review.ts";
 import { FakeOutreachBackend } from "./fixtures/fake_outreach_backend.ts";
+import { namingShown } from "./fixtures/shown_list.ts";
 
 const APRIL = "Apr 2-4 2027";
 const WEEKEND = parseTargetWeekend(APRIL);
@@ -48,7 +61,7 @@ const cli = (fetchFn: typeof fetch, ...args: string[]) =>
 function fixture(count = 2) {
   const venues = Array.from({ length: count }, (_, i) => venue(i + 1));
   const backend = new FakeOutreachBackend({ weekend: WEEKEND, candidates: [...venues] });
-  const run = (...args: string[]) => cli(backend.fetch, ...args);
+  const run = (...args: string[]) => cli(backend.fetch, ...namingShown(args, backend.report));
   return { venues, backend, run };
 }
 
@@ -82,7 +95,9 @@ Deno.test("Gate 1: a venue gone from the list since it was shown refuses the rec
 Deno.test("Gate 1: no shown list, or an unreadable one, records nothing", async () => {
   await quietly(async () => {
     const { backend, run } = fixture();
-    const none = await assertRejects(() => run("--record-gate1", APRIL, "all"));
+    const none = await assertRejects(() =>
+      run("--record-gate1", APRIL, "all", "--shown-list", "0123456789ab")
+    );
     assertStringIncludes((none as Error).message, "no eligible list has been shown");
 
     await run(APRIL, "all");
@@ -90,7 +105,9 @@ Deno.test("Gate 1: no shown list, or an unreadable one, records nothing", async 
       String(input).includes("/outreach/report") && (init?.method ?? "GET") === "GET"
         ? Promise.resolve(new Response("upstream down", { status: 502 }))
         : backend.fetch(input, init);
-    const failed = await assertRejects(() => cli(failing, "--record-gate1", APRIL, "all"));
+    const failed = await assertRejects(() =>
+      cli(failing, "--record-gate1", APRIL, "all", "--shown-list", "0123456789ab")
+    );
     assertStringIncludes((failed as Error).message, "Cannot read the eligible list shown");
     assertEquals(backend.calls("POST", "/outreach/approval/venue-set").length, 0);
   });
@@ -183,4 +200,151 @@ Deno.test("Send: an unreadable pitch history refuses an empty run instead of rep
     assertStringIncludes((err as Error).message, "could not be read to confirm the run finished");
     assertEquals(backend.delivered.length, 0);
   });
+});
+
+/** The IDs the stored report shows, as the command that published it printed them. */
+function shownIds(backend: FakeOutreachBackend): { list: string; drafts: string } {
+  const data = extractRunDataFromHtml(backend.report!)!;
+  return { list: eligibleListId(data.shownEligibleIds!), drafts: emailDraftsId(data.shownDrafts!) };
+}
+
+Deno.test("Gate 1: an approval names the list Josh was shown and refuses once the report is replaced", async () => {
+  await quietly(async () => {
+    const { venues, backend, run } = fixture();
+    await run(APRIL, "all");
+    const seen = shownIds(backend).list;
+    assertStringIncludes(backend.report!, `Eligible list ID: <code>${seen}</code>`);
+
+    const unnamed = await assertRejects(() => cli(backend.fetch, "--record-gate1", APRIL, "all"));
+    assertStringIncludes((unnamed as Error).message, "name the eligible list ID Josh was shown");
+
+    // Another invocation publishes a revised list while Josh is still reading the first one.
+    backend.candidates = [...venues, venue(9)];
+    await run(APRIL, "all");
+    const replaced = shownIds(backend).list;
+    assert(replaced !== seen);
+    const err = await assertRejects(() =>
+      run("--record-gate1", APRIL, "all", "--shown-list", seen)
+    );
+    assertStringIncludes(
+      (err as Error).message,
+      `Josh was shown eligible list ${seen}, but the weekend's report now shows list ${replaced}`,
+    );
+    assertEquals(backend.calls("POST", "/outreach/approval/venue-set").length, 0);
+
+    await run("--record-gate1", APRIL, "all", "--shown-list", replaced);
+    assertEquals(backend.gate1!.activeVenueIds!.length, 3);
+  });
+});
+
+Deno.test("Gate 2: copy approval names the drafts Josh was shown and refuses a newer edit under the same revision", async () => {
+  await quietly(async () => {
+    const { venues, backend, run } = fixture();
+    await run(APRIL, "all");
+    await run("--record-gate1", APRIL, "all");
+    const tweak = (body: string) => ["--tweak-venue", venues[0].name, "--custom-body", body];
+    await run("--gate2", APRIL, ...tweak(EDIT));
+    const seen = shownIds(backend).drafts;
+    assertStringIncludes(backend.report!, `Email drafts ID: <code>${seen}</code>`);
+
+    // Another review publishes a different edit under the same Gate 1 revision; its page agrees
+    // with its stored review, so only the ID Josh was shown tells the two apart.
+    const other = "A different edit Josh has not read.";
+    await run("--gate2", APRIL, ...tweak(other));
+    const replaced = shownIds(backend).drafts;
+    assert(replaced !== seen);
+
+    const unnamed = await assertRejects(() =>
+      cli(backend.fetch, "--record-gate2", APRIL, "--confirm-all")
+    );
+    assertStringIncludes((unnamed as Error).message, "name the email drafts ID Josh was shown");
+    const err = await assertRejects(() =>
+      run("--record-gate2", APRIL, "--confirm-all", "--shown-drafts", seen)
+    );
+    assertStringIncludes(
+      (err as Error).message,
+      `Josh was shown email drafts ${seen}, but the weekend's report now shows drafts ${replaced}`,
+    );
+    assertEquals(backend.gate2, null);
+
+    await run(
+      "--record-gate2",
+      APRIL,
+      "--confirm-all",
+      "--shown-drafts",
+      replaced,
+    );
+    assert(backend.gate2, "approval recorded for the drafts Josh was shown");
+  });
+});
+
+Deno.test("The report link carries the shown IDs, so a cached copy of an older page is never served", () => {
+  const result = {
+    mode: "preview",
+    candidates: [venue(1)],
+    pitches: [],
+    reportUrl: "https://www.web-jam.com/outreach/report/2027-04-02-to-2027-04-04",
+  } as unknown as BookGigResult;
+  const { shownListId, shownDraftsId } = shownOnPage(result);
+  assertEquals(
+    shownReportLink(result),
+    `${result.reportUrl}?list=${shownListId}&drafts=${shownDraftsId}`,
+  );
+  assertEquals(eligibleListId(["b", "a"]), eligibleListId(["a", "b"]));
+  assert(eligibleListId(["a"]) !== eligibleListId(["a", "b"]));
+});
+
+const gate1Run = (approvedAt: unknown, id = venue(1)._id) =>
+  ({
+    revision: "r1",
+    record: { venueApprovals: [{ venueId: id, approvedAt }] },
+  }) as unknown as Gate1Run;
+const pitch = (sentAt: unknown, start: string, end: string) =>
+  ({
+    venueId: venue(1)._id,
+    status: "sent",
+    sentAt,
+    targetWeekend: { start, end },
+  }) as unknown as OutreachCampaignRecord;
+const APPROVED = "2026-12-01T12:00:00.000Z";
+const AFTER = "2026-12-02T12:00:00.000Z";
+
+Deno.test("Completion check: the backend's timestamp and overlap rules decide a finished run", () => {
+  const id = venue(1)._id;
+  const inWeekend = pitch(AFTER, WEEKEND.start, WEEKEND.end);
+  assertEquals(venuesNotPitchedSinceApproval(gate1Run(APPROVED), [id], [inWeekend], WEEKEND), []);
+  // Venue IDs match regardless of case, as the backend's history lookup does.
+  assertEquals(
+    venuesNotPitchedSinceApproval(gate1Run(APPROVED, id.toUpperCase()), [id], [inWeekend], WEEKEND),
+    [],
+  );
+
+  // An unknown approval time is never the Unix epoch: an earlier pitch does not finish the run.
+  for (const unknown of [null, undefined, "not a date", {}]) {
+    const early = pitch("2026-11-01T12:00:00.000Z", WEEKEND.start, WEEKEND.end);
+    assertEquals(venuesNotPitchedSinceApproval(gate1Run(unknown), [id], [early], WEEKEND), [id]);
+  }
+
+  // A range starting later on the day the weekend ends does not overlap, as on the server.
+  const sameDayLater = pitch(AFTER, `${WEEKEND.end}T18:00:00.000Z`, `${WEEKEND.end}T23:00:00.000Z`);
+  assertEquals(venuesNotPitchedSinceApproval(gate1Run(APPROVED), [id], [sameDayLater], WEEKEND), [
+    id,
+  ]);
+  // One ending earlier on the day the weekend starts overlaps only at its start instant.
+  const endsAtStart = pitch(AFTER, "2027-03-30", WEEKEND.start);
+  assertEquals(venuesNotPitchedSinceApproval(gate1Run(APPROVED), [id], [endsAtStart], WEEKEND), []);
+  const endsBefore = pitch(AFTER, "2027-03-30", "2027-04-01T23:59:59.000Z");
+  assertEquals(venuesNotPitchedSinceApproval(gate1Run(APPROVED), [id], [endsBefore], WEEKEND), [
+    id,
+  ]);
+
+  // An unreadable pitch time is left out of the newest pitch, not treated as epoch.
+  const unreadable = pitch("garbage", WEEKEND.start, WEEKEND.end);
+  assertEquals(
+    venuesNotPitchedSinceApproval(gate1Run(APPROVED), [id], [unreadable, inWeekend], WEEKEND),
+    [],
+  );
+  assertEquals(venuesNotPitchedSinceApproval(gate1Run(APPROVED), [id], [unreadable], WEEKEND), [
+    id,
+  ]);
 });
