@@ -15,6 +15,13 @@ import * as path from "@std/path";
 import { parseArgs } from "@std/cli/parse-args";
 import { runCandidatesCli } from "./candidates.ts";
 import { runCheckCopiesCli } from "./check_copies.ts";
+import {
+  type DesignRunRecord,
+  formatDesignRunStarted,
+  loadDesignRun,
+  runDesignRunCli,
+  startDesignRun,
+} from "./design_run.ts";
 import { runFilePlanCli } from "./file_plan.ts";
 import {
   DesignDocResolutionRefusal,
@@ -501,7 +508,7 @@ export async function runMatchDesignCli(
 
   const flags = parseArgs(args, {
     boolean: ["help"],
-    string: ["topic", "theme", "dropbox-dir", "state-dir"],
+    string: ["topic", "theme", "dropbox-dir", "state-dir", "run"],
     alias: {
       h: "help",
     },
@@ -527,6 +534,7 @@ Options:
   --theme <theme>       Scope search to specific theme directory
   --dropbox-dir <path>  Override the design-documents root (also DESIGN_DOCS_ROOT)
   --state-dir <path>    Override Gate 1 state directory
+  --run <run-id>        Resume this design run instead of starting a new one
   -h, --help            Show this help message
 
 Exit codes:
@@ -543,6 +551,30 @@ Exit codes:
     return 1;
   }
 
+  const stateDir = flags["state-dir"] || options?.stateDir;
+  const requestedRoot = flags["dropbox-dir"] || options?.dropboxDir;
+
+  // A resumed run resolves the document under the root its snapshot was taken in, so its check
+  // scans the same designs. A different root asked for by flag or environment is refused.
+  let resumed: DesignRunRecord | undefined;
+  if (flags.run) {
+    try {
+      resumed = await loadDesignRun(flags.run, stateDir);
+      const envRoot = Deno.env.get("DESIGN_DOCS_ROOT") || Deno.env.get("DROPBOX_BASE_DIR");
+      const override = requestedRoot || envRoot ? resolveDesignDocsRoot(requestedRoot) : null;
+      if (override !== null && override !== resumed.root) {
+        throw new Error(
+          `design run ${resumed.runId} started under ${resumed.root}, not ${override}; resume it without a different design-documents root.`,
+        );
+      }
+    } catch (err) {
+      errorLog(
+        `[design:match-design] Refused: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 2;
+    }
+  }
+
   let resolution;
   let baselineSync: SyncApprovedCopyResult | undefined;
   try {
@@ -550,7 +582,7 @@ Exit codes:
       title: query,
       runner: options?.runner,
       theme: flags.theme || options?.theme,
-      dropboxDir: flags["dropbox-dir"] || options?.dropboxDir,
+      dropboxDir: resumed?.root ?? requestedRoot,
     });
     if (resolution.outcome === "existing-document" && resolution.match) {
       baselineSync = await syncApprovedCopyOnMatch(resolution.match.path, undefined, {
@@ -576,6 +608,22 @@ Exit codes:
   }
 
   if (resolution.outcome === "could-not-tell" || !resolution.match) {
+    return 2;
+  }
+
+  try {
+    if (resumed) {
+      log(
+        `[design:match-design] Design run ${resumed.runId} resumed with its starting snapshot of ${resumed.createdAt}.`,
+      );
+    } else {
+      const run = await startDesignRun({ stateDir, root: requestedRoot });
+      log(formatDesignRunStarted(run, "[design:match-design]"));
+    }
+  } catch (err) {
+    errorLog(
+      `[design:match-design] Refused: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return 2;
   }
 
@@ -704,6 +752,10 @@ export async function runCli(
     firstArg === "find-design" || firstArg === "find_design"
   ) {
     return await runMatchDesignCli(args.slice(1));
+  }
+
+  if (firstArg === "run") {
+    return await runDesignRunCli(args.slice(1));
   }
 
   if (firstArg === "stale-bodies" || firstArg === "stale_bodies") {

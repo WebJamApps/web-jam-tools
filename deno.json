@@ -46,6 +46,7 @@
     "design:gate1-status": "deno run -A src/design-issue/cli.ts gate1-status",
     "design:rename-doc": "deno run -A src/design-issue/cli.ts rename-doc",
     "design:match-design": "deno run -A src/design-issue/cli.ts match-design",
+    "design:run": "deno run -A src/design-issue/cli.ts run",
     "design:cli": "deno run -A src/design-issue/cli.ts",
     "design:lint-doc": "deno run -A src/design-issue/cli.ts lint-doc",
     "design:check-copies": "deno run -A src/design-issue/cli.ts check-copies",
