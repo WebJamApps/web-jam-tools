@@ -226,6 +226,12 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   (`AGY_CONVERSATION_ID`, `AGY_MODEL_NAME`, `AGY_TRANSCRIPT_PATH`, `AGY_HOOK_RECORD_PATH`,
   `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`) in both spawned test subprocesses and in-process
   signing defaults (`signing: { env: () => undefined }`).
+- **Stub External CLIs on `PATH` in `--allow-run=<bin>` Subprocess Tests:** CircleCI's `cimg/node`
+  gate container does not install host CLIs like `gh`, causing `deno run --allow-run=gh` to emit
+  `Info Failed to resolve 'gh' for allow-run: cannot find binary path` to stderr and break clean
+  stderr assertions (`assertEquals(stderr, "")`). Subprocess tests using scoped `--allow-run=<bin>`
+  must prepend a temporary directory with an executable fail-closed stub `<bin>` to `PATH` when
+  mocking via environment variables.
 
 ## Hook Guards & Verifier Discipline
 
