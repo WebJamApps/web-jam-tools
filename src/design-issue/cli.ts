@@ -15,6 +15,12 @@ import * as path from "@std/path";
 import { parseArgs } from "@std/cli/parse-args";
 import { runCandidatesCli } from "./candidates.ts";
 import { runCheckCopiesCli } from "./check_copies.ts";
+import {
+  formatDesignRunStarted,
+  loadDesignRun,
+  runDesignRunCli,
+  startDesignRun,
+} from "./design_run.ts";
 import { runFilePlanCli } from "./file_plan.ts";
 import {
   DesignDocResolutionRefusal,
@@ -501,7 +507,7 @@ export async function runMatchDesignCli(
 
   const flags = parseArgs(args, {
     boolean: ["help"],
-    string: ["topic", "theme", "dropbox-dir", "state-dir"],
+    string: ["topic", "theme", "dropbox-dir", "state-dir", "run"],
     alias: {
       h: "help",
     },
@@ -527,6 +533,7 @@ Options:
   --theme <theme>       Scope search to specific theme directory
   --dropbox-dir <path>  Override the design-documents root (also DESIGN_DOCS_ROOT)
   --state-dir <path>    Override Gate 1 state directory
+  --run <run-id>        Resume this design run instead of starting a new one
   -h, --help            Show this help message
 
 Exit codes:
@@ -576,6 +583,27 @@ Exit codes:
   }
 
   if (resolution.outcome === "could-not-tell" || !resolution.match) {
+    return 2;
+  }
+
+  try {
+    const stateDir = flags["state-dir"] || options?.stateDir;
+    if (flags.run) {
+      const run = await loadDesignRun(flags.run, stateDir);
+      log(
+        `[design:match-design] Design run ${run.runId} resumed with its starting snapshot of ${run.createdAt}.`,
+      );
+    } else {
+      const run = await startDesignRun({
+        stateDir,
+        root: flags["dropbox-dir"] || options?.dropboxDir,
+      });
+      log(formatDesignRunStarted(run, "[design:match-design]"));
+    }
+  } catch (err) {
+    errorLog(
+      `[design:match-design] Refused: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return 2;
   }
 
@@ -704,6 +732,10 @@ export async function runCli(
     firstArg === "find-design" || firstArg === "find_design"
   ) {
     return await runMatchDesignCli(args.slice(1));
+  }
+
+  if (firstArg === "run") {
+    return await runDesignRunCli(args.slice(1));
   }
 
   if (firstArg === "stale-bodies" || firstArg === "stale_bodies") {

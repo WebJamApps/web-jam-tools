@@ -1512,7 +1512,7 @@ Deno.test("runMatchDesignCli CLI prints match and returns 0 or 1 appropriately",
   try {
     // Matching query returns 0
     const exitCode0 = await runMatchDesignCli(
-      ["design-issue", "--dropbox-dir", tempDir],
+      ["design-issue", "--dropbox-dir", tempDir, "--state-dir", path.join(tempDir, ".state")],
     );
     assertEquals(exitCode0, 0);
 
@@ -1536,6 +1536,8 @@ Deno.test("runMatchDesignCli CLI prints match and returns 0 or 1 appropriately",
       "design-issue",
       "--dropbox-dir",
       tempDir,
+      "--state-dir",
+      path.join(tempDir, ".state"),
     ]);
     assertEquals(exitCodeRouted, 0);
   } finally {
@@ -1688,7 +1690,7 @@ Deno.test("web-jam-tools#942 outcome 1: a topic with an existing canonical docum
     // The CLI surfaces the decisions record alongside the path, and exits 0.
     const logs: string[] = [];
     const exitCode = await runMatchDesignCli(
-      ["book-gig", "--dropbox-dir", tempDir],
+      ["book-gig", "--dropbox-dir", tempDir, "--state-dir", path.join(tempDir, ".state")],
       { log: (msg) => logs.push(msg) },
     );
     assertEquals(exitCode, 0);
