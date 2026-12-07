@@ -1150,6 +1150,26 @@ export async function renderPitchesFromBackend(
 
   const previewArrays = await Promise.all(previewPromises);
   const previews = previewArrays.flat();
+  // A preview for a venue nobody asked for, or two previews for one venue, leaves no single
+  // draft that is the one reviewed; refuse rather than pick one (design 4.15.0).
+  const requested = new Set(eligible.map((c) => String(c._id)));
+  const seen = new Set<string>();
+  const duplicated = new Set<string>();
+  const unrequested = new Set<string>();
+  for (const p of previews) {
+    const id = String(p.venueId);
+    if (!requested.has(id)) unrequested.add(id);
+    else if (seen.has(id)) duplicated.add(id);
+    seen.add(id);
+  }
+  if (duplicated.size > 0 || unrequested.size > 0) {
+    throw new Error(
+      `Batch refused: the backend's previews do not match the venues requested` +
+        (duplicated.size ? `; more than one draft for: ${[...duplicated].join(", ")}` : "") +
+        (unrequested.size ? `; drafts nobody requested for: ${[...unrequested].join(", ")}` : "") +
+        `. No draft can be approved until the previews match one-for-one.`,
+    );
+  }
   const previewByVenueId = new Map(previews.map((p) => [String(p.venueId), p]));
 
   // The batch preview leaves out a venue it cannot render without saying why. Refuse rather than

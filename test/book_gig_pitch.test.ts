@@ -1355,6 +1355,7 @@ for (const mutation of ["none", "missing-opener", "changed-body", "venue-subset"
       approver: "Josh",
       batchId: "mixed-batch",
       explicitApproval: true,
+      venueApprovalRevision: "rev-1",
     });
     assertEquals(approved.size, 4);
 

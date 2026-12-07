@@ -6,6 +6,7 @@ import {
   filterAndRankCandidates,
   formatCandidateBreakdown,
   formatExcludedAuditSummary,
+  formatPitchedLabel,
   isPitchableCandidate,
   renderCandidateTable,
 } from "./candidates.ts";
@@ -18,7 +19,9 @@ import {
 import { publishAndOpenReport } from "./publish.ts";
 import { executeLinkGig } from "./venue_link.ts";
 import { executeClearVenueHold, executeVenueHold, parseHoldField } from "./cooldown.ts";
-import { Gate2ReviewSession, isExplicitWholeBatchApproval } from "./gate2.ts";
+import { prepareApprovedSend, runGate2Review } from "./run_steps.ts";
+import { readShownEligibleIds } from "./run_review.ts";
+import { eligibleListId, formatShownReport } from "./html.ts";
 import {
   BatchDispatchError,
   dispatchBatchOutreach,
@@ -28,10 +31,10 @@ import {
   fetchVenueMap,
   recordGate1Approval,
 } from "./outreach_api.ts";
-import type { Gate1RevisionOutcome } from "./outreach_api.ts";
 import type {
   BatchDispatchResult,
   BookGigResult,
+  CandidateVenue,
   OutreachCampaignRecord,
   TargetLocation,
   TargetWeekend,
@@ -142,6 +145,80 @@ export function formatLocationDisplay(location?: TargetLocation): string {
   return location.raw;
 }
 
+/**
+ * Gate 1 records only the eligible list Josh was shown. Refuses when the command names no shown
+ * list ID, when the weekend's report has since been replaced with another list, or when the
+ * shown list cannot be read or differs from the current one, printing the revised list for a
+ * fresh approval.
+ */
+async function refuseUnlessListShown(
+  eligible: CandidateVenue[],
+  listed: CandidateVenue[],
+  weekend: TargetWeekend,
+  namedListId: string | undefined,
+  fetchFn: typeof fetch,
+): Promise<void> {
+  if (!namedListId) {
+    throw new Error(
+      `Gate 1 refused: name the eligible list ID Josh was shown with --shown-list <id>. ` +
+        `Discovery prints it after publishing, and the report shows it above the table. ` +
+        `Nothing was recorded.`,
+    );
+  }
+  const shown = await readShownEligibleIds(weekend, {}, fetchFn);
+  if (shown.status === "failed") {
+    throw new Error(
+      `Cannot read the eligible list shown for ${weekend.label}: ${shown.error}. Nothing was ` +
+        `recorded; re-run once the backend is reachable.`,
+    );
+  }
+  if (shown.status === "none") {
+    throw new Error(
+      `Gate 1 refused: ${shown.reason}. Run discovery for ${weekend.label} so Josh sees the ` +
+        `eligible list, then record his approval with --record-gate1.`,
+    );
+  }
+  const reportListId = eligibleListId(shown.ids);
+  if (namedListId !== reportListId) {
+    throw new Error(
+      `Gate 1 refused: Josh was shown eligible list ${namedListId}, but the weekend's report now ` +
+        `shows list ${reportListId}; another run replaced it. Run discovery for ${weekend.label} ` +
+        `to display the current list, let Josh approve it, then record it with --record-gate1 ` +
+        `--shown-list <the ID it prints>. Nothing was recorded.`,
+    );
+  }
+  const shownIds = new Set(shown.ids);
+  const currentIds = new Set(eligible.map((c) => String(c._id)));
+  const added = eligible.filter((c) => !shownIds.has(String(c._id)));
+  const removed = shown.ids.filter((id) => !currentIds.has(id));
+  if (added.length === 0 && removed.length === 0) return;
+  console.log(`\nThe eligible list for ${weekend.label} changed since Josh was shown it.`);
+  if (added.length) console.log(`  Now eligible: ${added.map((c) => c.name).join(", ")}`);
+  if (removed.length) {
+    const names = new Map(listed.map((c) => [String(c._id), c.name]));
+    console.log(`  No longer eligible: ${removed.map((id) => names.get(id) || id).join(", ")}`);
+  }
+  console.log(`\nRevised eligible list (${eligible.length}):`);
+  console.log(renderCandidateTable(eligible));
+  throw new Error(
+    `Gate 1 refused: the eligible list changed since Josh was shown it (${added.length} added, ` +
+      `${removed.length} removed). Run discovery for ${weekend.label} to display the revised list, ` +
+      `let Josh approve it, then record it with --record-gate1. Nothing was recorded.`,
+  );
+}
+
+/** Each venue once, by `_id`, keeping the first; a venue with no id is kept as listed. */
+export function distinctById<T extends CandidateVenue>(candidates: T[]): T[] {
+  const seen = new Set<string>();
+  return candidates.filter((c) => {
+    if (!c._id) return true;
+    const id = String(c._id);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
 export async function runBookGigCli(
   args: string[],
   fetchFn: typeof fetch = fetch,
@@ -240,9 +317,7 @@ export async function runBookGigCli(
       fetchFn,
     );
     const finalResult = published.result;
-    if (finalResult.reportUrl) {
-      console.log(`\n🌐 Live web-jam.com Report URL: ${finalResult.reportUrl}`);
-    }
+    for (const line of formatShownReport(finalResult, "\n")) console.log(line);
     if (published.htmlPath) {
       const absHtmlPath = path.resolve(published.htmlPath);
       console.log(
@@ -399,7 +474,7 @@ export async function runBookGigCli(
     if (!parsed.weekend) {
       console.error("Error: Missing required target weekend for Gate 1 approval.");
       console.error(
-        'Usage: deno task book-gig --record-gate1 "<weekend>" [location] [--venues <ids>] [--skip <ids>] [--approver <name>] [--notes <notes>]',
+        'Usage: deno task book-gig --record-gate1 "<weekend>" [location] --shown-list <id> [--venues <ids>] [--skip <ids>] [--approver <name>] [--notes <notes>]',
       );
       throw new Error("Missing target weekend argument for Gate 1 approval");
     }
@@ -420,8 +495,11 @@ export async function runBookGigCli(
       targetWeekend: weekend,
     });
 
-    // 2. Resolve approved venue IDs
-    let eligibleVenues = candidates.filter(isPitchableCandidate);
+    // 2. Resolve approved venue IDs from exactly the list Josh was shown: the eligible venues
+    // the weekend's report page lists. A different current list is shown again, never recorded.
+    // The run is the distinct venue IDs selected: a venue the backend listed twice counts once.
+    let eligibleVenues = distinctById(candidates.filter(isPitchableCandidate));
+    await refuseUnlessListShown(eligibleVenues, candidates, weekend, parsed.shownList, fetchFn);
 
     if (parsed.includeVenues && parsed.includeVenues.length > 0) {
       const unmatched = parsed.includeVenues.filter(
@@ -450,46 +528,36 @@ export async function runBookGigCli(
       throw new Error("No eligible candidate venues found to approve for Gate 1");
     }
 
-    console.log(`Recording Gate 1 approval for ${venueIds.length} candidate venue(s)...`);
+    // Each selected venue already pitched for the weekend is shown with its label and renewed
+    // explicitly, so it becomes due a repeat pitch (design, "Pitching a venue again").
+    const pitchedVenues = eligibleVenues.filter((c) => formatPitchedLabel(c) !== null);
+    if (pitchedVenues.length > 0) {
+      console.log(`Already pitched for ${weekend.label}, approved again in this run:`);
+      for (const c of pitchedVenues) console.log(`  • ${c.name}: ${formatPitchedLabel(c)}`);
+    }
 
-    // D-54: how the requested set related to the stored one, so the operator-facing message
-    // below reports a widening, an idempotent re-record, or a first recording rather than
-    // describing every outcome as a fresh approval. A non-widening difference and an
-    // undeterminable lookup both throw inside recordGate1Approval and never reach here.
-    // Held in an object rather than a plain `let`: the callback fires inside
-    // recordGate1Approval, which TypeScript's control-flow analysis cannot see, so a bare
-    // local would stay narrowed to its initial literal type.
-    const revision: { current: Gate1RevisionOutcome } = { current: "new" };
+    console.log(`Recording Gate 1 approval for ${venueIds.length} candidate venue(s)...`);
 
     const gate1Record = await recordGate1Approval(
       {
         batchId: parsed.batchId,
         weekend,
         venueIds,
+        pitchedVenueIds: pitchedVenues.map((c) => c._id),
         approver,
         notes: parsed.notes || `Gate 1 venue-set approval (${venueIds.length} venues approved)`,
-        onRevision: (outcome) => {
-          revision.current = outcome;
-        },
       },
       fetchFn,
     );
 
-    if (revision.current === "widening") {
-      console.log(`\n✅ Gate 1 venue-set approval WIDENED and re-recorded successfully!`);
-    } else if (revision.current === "identical") {
-      console.log(
-        `\n✅ Gate 1 venue-set approval re-recorded unchanged (idempotent — same venue set).`,
-      );
-    } else {
-      console.log(`\n✅ Gate 1 venue-set approval recorded successfully!`);
-    }
+    console.log(`\n✅ Gate 1 venue approval recorded for this run (${venueIds.length} venue(s)).`);
     console.log(`  • Batch ID:     ${gate1Record.batchId}`);
     if (gate1Record._id) {
       console.log(`  • Approval ID:  ${gate1Record._id}`);
     }
     console.log(`  • Approved At:  ${gate1Record.approvedAt || new Date().toISOString()}`);
     console.log(`  • Approver:     ${gate1Record.approver}`);
+    console.log(`  • Revision:     ${gate1Record.revision}`);
     console.log(`  • Venue Count:  ${venueIds.length}`);
 
     console.log(`\n🛑 IMPORTANT INVARIANT (D-39 / D-41):`);
@@ -519,286 +587,7 @@ export async function runBookGigCli(
   // Mode: Record Gate 2 Pitch Copy Approval & Review Loop (--record-gate2 / --gate2)
   // -------------------------------------------------------------------------
   if (parsed.mode === "gate2") {
-    console.log(`\n======================================================`);
-    console.log(`  🛡️ book-gig: Gate 2 Pitch Copy Review & Approval`);
-    console.log(`======================================================`);
-    if (!parsed.weekend) {
-      console.error("Error: Missing required target weekend for Gate 2 review.");
-      console.error(
-        'Usage: deno task book-gig --record-gate2 "<weekend>" [location] [--confirm-all] [--tweak-venue <name> --custom-body <text>]',
-      );
-      throw new Error("Missing target weekend argument for Gate 2 review");
-    }
-
-    const weekend = parsed.weekend;
-    const location = parsed.location;
-    const approver = parsed.approver || "Josh";
-
-    console.log(`Target Weekend:  ${weekend.label} (${weekend.start} to ${weekend.end})`);
-    console.log(`Target Location: ${formatLocationDisplay(location)}`);
-    console.log(`Approver:        ${approver}`);
-    console.log(`------------------------------------------------------\n`);
-
-    // 1. Fetch eligible candidates from web-jam-back
-    console.log(`Fetching candidate venues from backend...`);
-    const rawCandidates = await fetchCandidates({ weekend }, fetchFn);
-    const candidates = filterAndRankCandidates(rawCandidates, location, {
-      targetWeekend: weekend,
-    });
-
-    // 2. Resolve eligible venues
-    let eligibleVenues = candidates.filter(isPitchableCandidate);
-
-    if (parsed.includeVenues && parsed.includeVenues.length > 0) {
-      const unmatched = parsed.includeVenues.filter(
-        (filterEntry) => !eligibleVenues.some((c) => matchesVenueFilter(c, [filterEntry])),
-      );
-      if (unmatched.length > 0) {
-        console.error(
-          `\n⚠️  No eligible candidate venues matched --venues filter: ${unmatched.join(", ")}`,
-        );
-        throw new Error(
-          `No eligible candidate venues matched --venues filter: ${unmatched.join(", ")}`,
-        );
-      }
-      eligibleVenues = eligibleVenues.filter((c) => matchesVenueFilter(c, parsed.includeVenues!));
-    }
-
-    if (parsed.excludeVenues && parsed.excludeVenues.length > 0) {
-      eligibleVenues = eligibleVenues.filter((c) => !matchesVenueFilter(c, parsed.excludeVenues!));
-    }
-
-    if (eligibleVenues.length === 0) {
-      console.error(`\n⚠️  No eligible candidate venues found to review for ${weekend.label}.`);
-      throw new Error("No eligible candidate venues found for Gate 2 review");
-    }
-
-    const density = assessDensity(eligibleVenues, location);
-
-    // 3. Render pitches via backend with any tweaks
-    const pitches = await renderPitchesFromBackend(
-      eligibleVenues,
-      weekend,
-      { tweaks: parsed.tweaks },
-      fetchFn,
-    );
-
-    console.log(`Rendered ${pitches.length} pitch draft(s) via backend rendering.`);
-
-    // 4. Verify templates
-    const templates = await fetchTemplates({}, fetchFn);
-    const templateVerification = verifyBatchAgainstTemplates(
-      pitches,
-      eligibleVenues,
-      weekend,
-      templates,
-      verificationOptionsFromTweaks(eligibleVenues, parsed.tweaks, weekend, templates),
-    );
-    if (!templateVerification.valid) {
-      const details = templateVerification.violations
-        .map((v) => `  - ${v.venueName} (${v.venueId}): ${v.reason}`)
-        .join("\n");
-      throw new Error(
-        `Batch refused: ${templateVerification.violations.length} rendered email(s) diverge from ` +
-          `their stored Template record outside declared placeholders:\n${details}`,
-      );
-    }
-    console.log(`✅ Every rendered email verified against its stored template — no divergence.`);
-
-    // 5. Handle tweaks if present (D-44)
-    const hasTweaks = Boolean(
-      (parsed.tweakVenue && parsed.tweakVenue.trim()) ||
-        (parsed.tweaks && parsed.tweaks.length > 0),
-    );
-
-    if (hasTweaks) {
-      console.log(`\n✏️  Gate 2 Tweak Applied:`);
-      for (const t of (parsed.tweaks || [])) {
-        console.log(`  • Venue: "${t.venueName || t.venueId}"`);
-        if (t.customBody) console.log(`    customBody: "${t.customBody.slice(0, 60)}..."`);
-        if (t.customIntro) console.log(`    customIntro: "${t.customIntro.slice(0, 60)}..."`);
-      }
-      console.log(`\n🛑 GATE 2 IS HOLDING IN REVIEW LOOP (D-44, D-45):`);
-      console.log(`   Per-venue tweak has been re-rendered into the review artifact.`);
-      console.log(`   All other venues' draft copy remains strictly untouched.`);
-      console.log(`   Draft fingerprints are NOT recorded server-side.`);
-      console.log(
-        `   Approval is NEVER inferred from tweak submissions, partial reviews, or silence.`,
-      );
-      console.log(
-        `   Next step: Review updated drafts in Chrome. Submit further tweaks or explicitly approve all drafts.\n`,
-      );
-
-      const result: BookGigResult = {
-        mode: "gate2",
-        weekend,
-        location,
-        includeVenues: parsed.includeVenues,
-        excludeVenues: parsed.excludeVenues,
-        candidates: eligibleVenues,
-        density,
-        pitches,
-        tweaksApplied: parsed.tweaks,
-        gate2Status: "tweaked",
-      };
-
-      const published = await publishAndOpenReport(
-        result,
-        { noOpen: parsed.noOpen, openBrowser: openBrowserImpl },
-        fetchFn,
-      );
-      const finalResult = published.result;
-      if (finalResult.reportUrl) {
-        console.log(`🌐 Live web-jam.com Report URL: ${finalResult.reportUrl}`);
-      }
-      if (published.htmlPath) {
-        const absHtmlPath = path.resolve(published.htmlPath);
-        console.log(
-          `📁 Local Review HTML Artifact: [${
-            path.basename(published.htmlPath)
-          }](file://${absHtmlPath})`,
-        );
-        console.log(`📁 File URL: file://${absHtmlPath}`);
-        if (published.opened) {
-          console.log(`🚀 Automatically opened review artifact in Google Chrome.`);
-        }
-      }
-      return finalResult;
-    }
-
-    // 6. Check explicit affirmative whole-batch approval (D-45).
-    // Only --confirm-all and a deliberate --notes statement count. `rawArgs` carries the
-    // weekend and location text, so reading approval out of it would let an incidental
-    // word in a positional argument close Gate 2.
-    const explicitApproval = Boolean(
-      parsed.confirmAll || isExplicitWholeBatchApproval(parsed.notes),
-    );
-
-    if (!explicitApproval) {
-      if (parsed.recordGate2) {
-        console.error(
-          "\n❌ Gate 2 approval forbidden: approval cannot be inferred from silence, partial reviews, " +
-            "tweak submissions, or venue-list approval. Explicit affirmative whole-batch approval is required via --confirm-all or whole-batch approval statement.",
-        );
-        throw new Error(
-          "Gate 2 approval forbidden: approval cannot be inferred from silence, partial reviews, " +
-            "tweak submissions, or venue-list approval. Explicit affirmative whole-batch approval is required.",
-        );
-      }
-
-      console.log(`\n🛑 GATE 2 IS HOLDING IN REVIEW LOOP (D-44, D-45):`);
-      console.log(`   Every draft is written out in full in the review artifact.`);
-      console.log(
-        `   Approval is NOT recorded until explicit affirmative whole-batch approval is given.`,
-      );
-      console.log(
-        `   Next step: Review drafts in Chrome. Request tweaks or run with --confirm-all to approve.\n`,
-      );
-
-      const result: BookGigResult = {
-        mode: "gate2",
-        weekend,
-        location,
-        includeVenues: parsed.includeVenues,
-        excludeVenues: parsed.excludeVenues,
-        candidates: eligibleVenues,
-        density,
-        pitches,
-        gate2Status: "holding",
-      };
-
-      const published = await publishAndOpenReport(
-        result,
-        { noOpen: parsed.noOpen, openBrowser: openBrowserImpl },
-        fetchFn,
-      );
-      const finalResult = published.result;
-      if (finalResult.reportUrl) {
-        console.log(`🌐 Live web-jam.com Report URL: ${finalResult.reportUrl}`);
-      }
-      if (published.htmlPath) {
-        const absHtmlPath = path.resolve(published.htmlPath);
-        console.log(
-          `📁 Local Review HTML Artifact: [${
-            path.basename(published.htmlPath)
-          }](file://${absHtmlPath})`,
-        );
-        console.log(`📁 File URL: file://${absHtmlPath}`);
-        if (published.opened) {
-          console.log(`🚀 Automatically opened review artifact in Google Chrome.`);
-        }
-      }
-      return finalResult;
-    }
-
-    // 7. Explicit whole-batch approval is confirmed — record fingerprints server-side
-    console.log(`Explicit whole-batch approval confirmed. Computing draft fingerprints...`);
-    const session = new Gate2ReviewSession({
-      weekend,
-      location,
-      candidates: eligibleVenues,
-      pitches,
-      fetchFn,
-    });
-
-    const gate2Record = await session.approveWholeBatch({
-      approver,
-      notes: parsed.notes,
-      batchId: parsed.batchId,
-      explicitApproval: true,
-    });
-
-    console.log(`\n✅ Gate 2 draft copy approval recorded successfully!`);
-    console.log(`  • Batch ID:            ${gate2Record.batchId}`);
-    if (gate2Record._id) {
-      console.log(`  • Approval ID:         ${gate2Record._id}`);
-    }
-    console.log(`  • Approved At:         ${gate2Record.approvedAt || new Date().toISOString()}`);
-    console.log(`  • Approver:            ${gate2Record.approver}`);
-    console.log(
-      `  • Draft Fingerprints:  ${gate2Record.draftFingerprints.length} email draft(s) fingerprinted`,
-    );
-
-    console.log(`\n🛑 IMPORTANT INVARIANT (D-39 / D-41 / D-45):`);
-    console.log(`   Gate 2 authorizes draft email copy and nothing else.`);
-    console.log(`   Any subsequent tweak to copy or venue set invalidates these fingerprints.`);
-    console.log(`   Batch outreach dispatch (--send --confirm-drafts) may now proceed.\n`);
-
-    const result: BookGigResult = {
-      mode: "gate2",
-      weekend,
-      location,
-      includeVenues: parsed.includeVenues,
-      excludeVenues: parsed.excludeVenues,
-      candidates: eligibleVenues,
-      density,
-      pitches,
-      gate2Record,
-      gate2Status: "approved",
-    };
-
-    const published = await publishAndOpenReport(
-      result,
-      { noOpen: parsed.noOpen, openBrowser: openBrowserImpl },
-      fetchFn,
-    );
-    const finalResult = published.result;
-    if (finalResult.reportUrl) {
-      console.log(`🌐 Live web-jam.com Report URL: ${finalResult.reportUrl}`);
-    }
-    if (published.htmlPath) {
-      const absHtmlPath = path.resolve(published.htmlPath);
-      console.log(
-        `📁 Local Review HTML Artifact: [${
-          path.basename(published.htmlPath)
-        }](file://${absHtmlPath})`,
-      );
-      console.log(`📁 File URL: file://${absHtmlPath}`);
-      if (published.opened) {
-        console.log(`🚀 Automatically opened review artifact in Google Chrome.`);
-      }
-    }
-    return finalResult;
+    return await runGate2Review(parsed, fetchFn, openBrowserImpl);
   }
 
   // -------------------------------------------------------------------------
@@ -862,14 +651,18 @@ export async function runBookGigCli(
   console.log(`Target Location: ${formatLocationDisplay(location)}`);
   console.log(`------------------------------------------------------\n`);
 
+  // A send dispatches the run the current Gate 1 approval names, with the drafts Josh approved;
+  // it never re-selects venues or re-renders copy (design 4.15.0).
+  const approvedSend = isSendMode ? await prepareApprovedSend(parsed, weekend, fetchFn) : undefined;
+
   // 1. Fetch eligible candidates from web-jam-back
   console.log(`Fetching candidate venues from backend...`);
   const rawCandidates = await fetchCandidates({ weekend }, fetchFn);
 
-  // 2. Filter & rank by location
-  const candidates = filterAndRankCandidates(rawCandidates, location, {
+  // 2. Filter & rank by location; the total counts each distinct venue once.
+  const candidates = distinctById(filterAndRankCandidates(rawCandidates, location, {
     targetWeekend: weekend,
-  });
+  }));
   const density = assessDensity(candidates, location);
   console.log(formatCandidateBreakdown(candidates));
 
@@ -900,84 +693,67 @@ export async function runBookGigCli(
   // rendering (web-jam-tools#948) — the same `buildPitchEmail()` function that
   // composes what gets mailed, so the draft copy in the review artifact is
   // byte-identical to what is dispatched rather than a second, separately
-  // implemented rendering that can drift from it.
-  // A venue left out of the run is not drafted, so --exclude gets past a venue with no draft, and a
-  // send drafts only the venues it names with --venues: an unselected venue with no draft must not
-  // block the approved ones.
-  const hasSendSelection = isSendMode && (parsed.includeVenues?.length ?? 0) > 0;
-  const pitches = await renderPitchesFromBackend(
-    candidates.filter((c) =>
-      !matchesVenueFilter(c, parsed.excludeVenues ?? []) &&
-      (!hasSendSelection || matchesVenueFilter(c, parsed.includeVenues!))
-    ),
+  // implemented rendering that can drift from it. A send carries the approved drafts instead.
+  // A venue left out of the run is not drafted, so --exclude gets past a venue with no draft.
+  const pitches = approvedSend ? approvedSend.pitches : await renderPitchesFromBackend(
+    candidates.filter((c) => !matchesVenueFilter(c, parsed.excludeVenues ?? [])),
     weekend,
     { tweaks: parsed.tweaks },
     fetchFn,
   );
 
-  console.log(`\nDrafted ${pitches.length} personalized pitch email(s) via backend rendering.`);
+  if (!approvedSend) {
+    console.log(`\nDrafted ${pitches.length} personalized pitch email(s) via backend rendering.`);
 
-  // 5b. Verify every rendered email against its stored template before Gate 2 artifact
-  // emission or dispatch — a divergence outside declared placeholders refuses the batch (D-50).
-  const templates = await fetchTemplates({}, fetchFn);
-  const templateVerification = verifyBatchAgainstTemplates(
-    pitches,
-    candidates,
-    weekend,
-    templates,
-    verificationOptionsFromTweaks(candidates, parsed.tweaks, weekend, templates),
-  );
-  if (!templateVerification.valid) {
-    const details = templateVerification.violations
-      .map((v) => `  - ${v.venueName} (${v.venueId}): ${v.reason}`)
-      .join("\n");
-    throw new Error(
-      `Batch refused: ${templateVerification.violations.length} rendered email(s) diverge from ` +
-        `their stored Template record outside declared placeholders:\n${details}`,
+    // 5b. Verify every rendered email against its stored template before Gate 2 artifact
+    // emission — a divergence outside declared placeholders refuses the batch (D-50).
+    const templates = await fetchTemplates({}, fetchFn);
+    const templateVerification = verifyBatchAgainstTemplates(
+      pitches,
+      candidates,
+      weekend,
+      templates,
+      verificationOptionsFromTweaks(candidates, parsed.tweaks, weekend, templates),
     );
+    if (!templateVerification.valid) {
+      const details = templateVerification.violations
+        .map((v) => `  - ${v.venueName} (${v.venueId}): ${v.reason}`)
+        .join("\n");
+      throw new Error(
+        `Batch refused: ${templateVerification.violations.length} rendered email(s) diverge from ` +
+          `their stored Template record outside declared placeholders:\n${details}`,
+      );
+    }
+    console.log(`✅ Every rendered email verified against its stored template — no divergence.`);
   }
-  console.log(`✅ Every rendered email verified against its stored template — no divergence.`);
   let batchDispatch: BatchDispatchResult | undefined;
   let dispatchError: BatchDispatchError | undefined;
 
   // 6. If in --send mode, pre-flight the whole batch, then dispatch it via POST /outreach/batch
-  if (isSendMode) {
-    let eligibleVenues = candidates.filter(isPitchableCandidate);
-
-    if (parsed.includeVenues && parsed.includeVenues.length > 0) {
-      console.log(
-        `Filtering candidate dispatch to approved venues: ${parsed.includeVenues.join(", ")}`,
-      );
-      eligibleVenues = eligibleVenues.filter((c) => matchesVenueFilter(c, parsed.includeVenues!));
-    }
-    if (parsed.excludeVenues && parsed.excludeVenues.length > 0) {
-      console.log(
-        `Excluding skipped venues from dispatch: ${parsed.excludeVenues.join(", ")}`,
-      );
-      eligibleVenues = eligibleVenues.filter((c) => !matchesVenueFilter(c, parsed.excludeVenues!));
-    }
-
-    const venueIds = eligibleVenues.map((c) => c._id);
+  if (approvedSend) {
+    const venueIds = approvedSend.venueIds;
 
     if (venueIds.length === 0) {
       console.log(
-        `\n⚠️  No eligible venues with valid emails found to dispatch matching filter criteria.`,
+        `\n✅ Every venue in this run was pitched under this approval; nothing left to send.`,
       );
       batchDispatch = { requested: 0, sent: 0, skipped: [], records: [] };
     } else {
       console.log(
-        `\nChecking the whole batch of ${venueIds.length} candidate venue(s) before sending ` +
+        `\nChecking the whole batch of ${venueIds.length} approved venue(s) before sending ` +
           `(pre-flight), then dispatching until none remain...`,
       );
-      const venueNames: Record<string, string> = {};
-      for (const c of eligibleVenues) venueNames[c._id] = c.name;
+      const venueNames = approvedSend.venueNames;
       try {
         batchDispatch = await dispatchBatchOutreach(
           {
-            weekend,
+            weekend: approvedSend.weekend,
             venueIds,
             venueNames,
             pitches,
+            bookingPeriod: approvedSend.bookingPeriod,
+            batchId: approvedSend.batchId,
+            venueApprovalRevision: approvedSend.run.revision,
             onProgress: (p) => {
               console.log(
                 `  → Send call ${p.callNumber}: ${p.sent} sent so far, ` +
@@ -1068,9 +844,7 @@ export async function runBookGigCli(
     throw publishErr;
   }
   const finalResult = published.result;
-  if (finalResult.reportUrl) {
-    console.log(`🌐 Live web-jam.com Report URL: ${finalResult.reportUrl}`);
-  }
+  for (const line of formatShownReport(finalResult)) console.log(line);
   if (published.htmlPath) {
     const absHtmlPath = path.resolve(published.htmlPath);
     console.log(

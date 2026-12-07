@@ -11,6 +11,11 @@ import {
 import { formatPitchedLabel, renderCandidateTable } from "../src/book-gig/candidates.ts";
 import { renderDarkHtml } from "../src/book-gig/html.ts";
 import type { BookGigResult, CandidateVenue, TargetWeekend } from "../src/book-gig/types.ts";
+import { namingDiscoveredList, withShownList } from "./fixtures/shown_list.ts";
+
+/** Gate 1 after discovery: the stored report lists the eligible venues Josh was shown. */
+const gate1Cli = async (args: string[], fetchFn: typeof fetch) =>
+  runBookGigCli(await namingDiscoveredList(fetchFn, args), withShownList(fetchFn, args));
 
 /**
  * Runs a test action with HOME pointed to an isolated temporary directory
@@ -91,6 +96,7 @@ Deno.test("recordGate1Approval: posts payload to /outreach/approval/venue-set an
           approver: capturedBody.approver,
           notes: capturedBody.notes,
           approvedAt: "2026-09-07T12:00:00.000Z",
+          revision: "rev-1",
         }),
         { status: 201, headers: { "Content-Type": "application/json" } },
       ),
@@ -147,7 +153,7 @@ Deno.test("recordGate1Approval: handles string weekend and defaults approver to 
     }
     capturedBody = JSON.parse((init?.body as string) || "{}");
     return Promise.resolve(
-      new Response(JSON.stringify(capturedBody), {
+      new Response(JSON.stringify({ ...capturedBody, revision: "rev-1" }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       }),
@@ -316,6 +322,7 @@ Deno.test("runBookGigCli: records Gate 1 approval and strictly never calls batch
               venueIds: capturedApprovalBody.venueIds,
               approver: capturedApprovalBody.approver,
               approvedAt: "2026-09-07T12:00:00.000Z",
+              revision: "rev-1",
             }),
             { status: 201, headers: { "Content-Type": "application/json" } },
           ),
@@ -334,7 +341,7 @@ Deno.test("runBookGigCli: records Gate 1 approval and strictly never calls batch
       return Promise.resolve(new Response("{}", { status: 200 }));
     };
 
-    const result = await runBookGigCli(
+    const result = await gate1Cli(
       ["--record-gate1", "Oct 16-18 2026", "Salem, VA"],
       mockFetch,
     );
@@ -402,14 +409,16 @@ Deno.test("runBookGigCli: filters candidates by --venues in Gate 1 mode (isolate
         const body = JSON.parse((init?.body as string) || "{}");
         capturedVenueIds = body.venueIds || [];
         return Promise.resolve(
-          new Response(JSON.stringify({ _id: "doc-1", ...body }), { status: 201 }),
+          new Response(JSON.stringify({ _id: "doc-1", ...body, revision: "rev-1" }), {
+            status: 201,
+          }),
         );
       }
 
       return Promise.resolve(new Response("{}", { status: 200 }));
     };
 
-    const result = await runBookGigCli(
+    const result = await gate1Cli(
       [
         "--record-gate1",
         "Oct 16-18 2026",
@@ -472,7 +481,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed when --venues matches no elig
       if (urlStr.includes("/outreach/approval/venue-set")) {
         gate1Recorded = true;
         return Promise.resolve(
-          new Response(JSON.stringify({ _id: "gate1-doc" }), { status: 201 }),
+          new Response(JSON.stringify({ _id: "gate1-doc", revision: "rev-1" }), { status: 201 }),
         );
       }
 
@@ -481,7 +490,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed when --venues matches no elig
 
     await assertRejects(
       async () => {
-        await runBookGigCli(
+        await gate1Cli(
           [
             "--record-gate1",
             "Oct 16-18 2026",
@@ -536,7 +545,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed when --venues contains unmatc
       if (urlStr.includes("/outreach/approval/venue-set")) {
         gate1Recorded = true;
         return Promise.resolve(
-          new Response(JSON.stringify({ _id: "gate1-doc" }), { status: 201 }),
+          new Response(JSON.stringify({ _id: "gate1-doc", revision: "rev-1" }), { status: 201 }),
         );
       }
 
@@ -545,7 +554,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed when --venues contains unmatc
 
     await assertRejects(
       async () => {
-        await runBookGigCli(
+        await gate1Cli(
           [
             "--record-gate1",
             "Oct 16-18 2026",
@@ -617,14 +626,16 @@ Deno.test("runBookGigCli: Gate 1 mode excludes candidate venues without email ad
         const body = JSON.parse((init?.body as string) || "{}");
         capturedVenueIds = body.venueIds || [];
         return Promise.resolve(
-          new Response(JSON.stringify({ _id: "doc-1", ...body }), { status: 201 }),
+          new Response(JSON.stringify({ _id: "doc-1", ...body, revision: "rev-1" }), {
+            status: 201,
+          }),
         );
       }
 
       return Promise.resolve(new Response("{}", { status: 200 }));
     };
 
-    const result = await runBookGigCli(
+    const result = await gate1Cli(
       ["--record-gate1", "Oct 16-18 2026", "Salem, VA"],
       mockFetch,
     );
@@ -663,7 +674,7 @@ Deno.test("recordGate1Approval: widens an existing approval when every stored ve
     postCalled = true;
     capturedBody = JSON.parse(String(init?.body));
     return Promise.resolve(
-      new Response(JSON.stringify({ _id: "widened-approval" }), { status: 200 }),
+      new Response(JSON.stringify({ _id: "widened-approval", revision: "rev-1" }), { status: 200 }),
     );
   };
 
@@ -687,8 +698,11 @@ Deno.test("recordGate1Approval: widens an existing approval when every stored ve
   );
 });
 
-Deno.test("recordGate1Approval: refuses a non-widening revision that drops a stored venue (D-54)", async () => {
-  let postCalled = false;
+// Run revisions (web-jam-back#1299 "Outreach approvals: preserve weekend history and authorize
+// this run's recipients and reviewed drafts") replaced the D-54 refusal: a venue left out of the
+// new run stays in the weekend's history and is simply not in the run.
+Deno.test("recordGate1Approval: keeps a dropped venue in the history and out of the run", async () => {
+  let capturedBody: Record<string, unknown> = {};
 
   const mockFetch: typeof fetch = (_input: string | URL | Request, init?: RequestInit) => {
     if (!init?.method || init.method === "GET") {
@@ -698,36 +712,60 @@ Deno.test("recordGate1Approval: refuses a non-widening revision that drops a sto
             _id: "existing-approval-1",
             batchId: "2026-10-16-to-2026-10-18",
             venueIds: ["64a111111111111111111111", "64a222222222222222222222"],
+            revision: "rev-stored",
             approver: "Josh",
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         ),
       );
     }
-    postCalled = true;
-    return Promise.resolve(new Response("{}", { status: 200 }));
+    capturedBody = JSON.parse(String(init?.body));
+    return Promise.resolve(new Response(JSON.stringify({ revision: "rev-2" }), { status: 200 }));
   };
 
+  await recordGate1Approval(
+    {
+      backendUrl: "https://test.example.com",
+      weekend: "2026-10-16-to-2026-10-18",
+      // Drops the second stored venue and adds a third.
+      venueIds: ["64a111111111111111111111", "64a333333333333333333333"],
+      pitchedVenueIds: ["64a111111111111111111111"],
+    },
+    mockFetch,
+  );
+
+  assertEquals(capturedBody.venueIds, [
+    "64a111111111111111111111",
+    "64a222222222222222222222",
+    "64a333333333333333333333",
+  ]);
+  assertEquals(capturedBody.activeVenueIds, [
+    "64a111111111111111111111",
+    "64a333333333333333333333",
+  ]);
+  assertEquals(capturedBody.reapproveVenueIds, ["64a111111111111111111111"]);
+  assertEquals(capturedBody.expectedRevision, "rev-stored");
+});
+
+Deno.test("recordGate1Approval: a 409 says another approval was recorded since it was read", async () => {
+  const mockFetch: typeof fetch = (_input: string | URL | Request, init?: RequestInit) =>
+    Promise.resolve(
+      !init?.method || init.method === "GET"
+        ? new Response("not found", { status: 404 })
+        : new Response("revision changed", { status: 409 }),
+    );
   await assertRejects(
-    async () => {
-      await recordGate1Approval(
+    () =>
+      recordGate1Approval(
         {
           backendUrl: "https://test.example.com",
           weekend: "2026-10-16-to-2026-10-18",
-          // Replaces the second stored venue with a third — a removal, not a widening.
-          venueIds: ["64a111111111111111111111", "64a333333333333333333333"],
+          venueIds: ["64a111111111111111111111"],
         },
         mockFetch,
-      );
-    },
+      ),
     Error,
-    "is not a widening of it",
-  );
-
-  assertEquals(
-    postCalled,
-    false,
-    "POST /outreach/approval/venue-set must not be called when a stored venue would be dropped",
+    "HTTP 409",
   );
 });
 
@@ -864,7 +902,7 @@ Deno.test("recordGate1Approval: succeeds as a no-op when re-recording the identi
     }
     capturedBody = JSON.parse((init?.body as string) || "{}");
     return Promise.resolve(
-      new Response(JSON.stringify({ _id: "updated-doc", ...capturedBody }), {
+      new Response(JSON.stringify({ _id: "updated-doc", ...capturedBody, revision: "rev-1" }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       }),
@@ -882,7 +920,12 @@ Deno.test("recordGate1Approval: succeeds as a no-op when re-recording the identi
   );
 
   assertEquals(record._id, "updated-doc");
+  // The history keeps the stored order; the run is the set requested, in its order.
   assertEquals(capturedBody.venueIds, [
+    "64a222222222222222222222",
+    "64a111111111111111111111",
+  ]);
+  assertEquals(capturedBody.activeVenueIds, [
     "64a111111111111111111111",
     "64a222222222222222222222",
   ]);
@@ -927,7 +970,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed on partially unmatched --venu
         }
         gate1Recorded = true;
         return Promise.resolve(
-          new Response(JSON.stringify({ _id: "gate1-doc" }), { status: 201 }),
+          new Response(JSON.stringify({ _id: "gate1-doc", revision: "rev-1" }), { status: 201 }),
         );
       }
 
@@ -936,7 +979,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed on partially unmatched --venu
 
     await assertRejects(
       async () => {
-        await runBookGigCli(
+        await gate1Cli(
           [
             "--record-gate1",
             "Oct 16-18 2026",
@@ -1022,7 +1065,7 @@ Deno.test("runBookGigCli: Gate 1 mode widens an existing approval rather than re
         }
         gate1Recorded = true;
         return Promise.resolve(
-          new Response(JSON.stringify({ _id: "gate1-doc" }), { status: 201 }),
+          new Response(JSON.stringify({ _id: "gate1-doc", revision: "rev-1" }), { status: 201 }),
         );
       }
 
@@ -1030,7 +1073,7 @@ Deno.test("runBookGigCli: Gate 1 mode widens an existing approval rather than re
     };
 
     // This run approves BOTH venues — a wider set than the existing approval.
-    await runBookGigCli(
+    await gate1Cli(
       ["--record-gate1", "Oct 16-18 2026", "Salem, VA"],
       mockFetch,
     );
@@ -1100,6 +1143,7 @@ Deno.test("runBookGigCli: Gate 1 mode allows a no-op re-run when the existing ap
               batchId: capturedBody.batchId,
               venueIds: capturedBody.venueIds,
               approver: capturedBody.approver,
+              revision: "rev-1",
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
           ),
@@ -1110,7 +1154,7 @@ Deno.test("runBookGigCli: Gate 1 mode allows a no-op re-run when the existing ap
     };
 
     // Same single venue as the existing approval — must succeed as a harmless no-op.
-    const result = await runBookGigCli(
+    const result = await gate1Cli(
       ["--record-gate1", "Oct 16-18 2026", "Salem, VA"],
       mockFetch,
     );
