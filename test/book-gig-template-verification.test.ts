@@ -104,6 +104,32 @@ Deno.test("verifyPitchAgainstTemplate: a faithful render with a declared custom 
   assertEquals(pitch.htmlBody!.includes("We drove past your marquee last week."), true);
 });
 
+Deno.test("verifyPitchAgainstTemplate: the backend sanitizes intro and body apart, never across the join", () => {
+  // buildPitchEmail sanitizes the intro and the filled body separately, then joins them, so a
+  // banned phrase split across the join is left as authored.
+  const template: EmailTemplate = {
+    type: "PubFestivalBrewery",
+    stage: "cold",
+    introHtml: "<p>Hi [Contact Name], we can reach ",
+    bodyHtml: "out after rehearsal.</p>[Custom Body]<p>Tail</p>",
+  };
+  const venue = coldVenue({ _id: "venue-join-sanitize", contactName: undefined });
+  const pitch = (htmlBody: string): PitchEmail => ({
+    venueId: venue._id,
+    venueName: venue.name,
+    to: venue.email!,
+    subject: "Subject",
+    body: "",
+    htmlBody,
+    templateType: "PubFestivalBrewery",
+    templateStage: "cold",
+  });
+  const verify = (html: string) =>
+    verifyPitchAgainstTemplate(pitch(html), venue, WEEKEND, {}, [template]);
+  assertEquals(verify("<p>Hi there, we can reach out after rehearsal.</p><p>Tail</p>"), null);
+  assertNotEquals(verify("<p>Hi there, we can connect after rehearsal.</p><p>Tail</p>"), null);
+});
+
 Deno.test("verifyPitchAgainstTemplate: a local render's hook from venue notes or location passes", () => {
   for (
     const venue of [
