@@ -119,6 +119,14 @@ Deno.test("verifyPitchAgainstTemplate: a local render's hook from venue notes or
   }
 });
 
+Deno.test("verifyPitchAgainstTemplate: a local hook's placeholders are filled as renderPitch fills them", () => {
+  const venue = coldVenue({ _id: "venue-hook-token" });
+  const options = { personalHook: "See you on [Target Dates]." };
+  const pitch = renderPitch(venue, WEEKEND, options, TEMPLATES);
+  assertStringIncludes(pitch.htmlBody!, `<p>See you on ${WEEKEND.label}.</p>`);
+  assertEquals(verifyPitchAgainstTemplate(pitch, venue, WEEKEND, options, TEMPLATES), null);
+});
+
 Deno.test("verifyPitchAgainstTemplate: a returning-venue render passes against the returning template", () => {
   const venue = returningVenue();
   const pitch = renderPitch(venue, WEEKEND, {}, TEMPLATES);
@@ -1041,6 +1049,19 @@ const BACKEND_JOIN_CASES: {
     bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
     customBody: "Note",
     actualHtml: "<p>Hi there,</p><p>Lead</p><p>A different paragraph</p><p>Tail</p>",
+    pass: false,
+  },
+  // The backend runs its voice-rule sanitizer over the body after inserting the edit.
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Reaching out because Friday is open.",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Connecting because Friday is open.</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Reaching out because Friday is open.",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Reaching out because Friday is open.</p><p>Tail</p>",
     pass: false,
   },
 ];

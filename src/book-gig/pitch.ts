@@ -768,14 +768,23 @@ export function renderCustomHtml(customText: string): string {
 
 /**
  * How a renderer joins intro and body and fills the [Custom Body] marker, with the copy it puts
- * in the slot ("" for none). web-jam-back joins them directly and replaces only the marker; the
- * local renderer joins them with a newline and replaces the marker and its one trailing newline
- * with the copy followed by a newline. Each render follows one renderer's rules throughout, so
- * the two are never mixed.
+ * in the slot ("" for none). web-jam-back joins them directly, replaces only the marker, then
+ * applies its voice-rule sanitizer; the local renderer joins them with a newline and replaces the
+ * marker and its one trailing newline with the copy followed by a newline. Each render follows
+ * one renderer's rules throughout, so the two are never mixed.
  */
 interface SkeletonRules {
   renderer: "backend" | "local";
   slot: string;
+}
+
+// Mirrors web-jam-back's sanitizeTemplateText(): buildPitchEmail runs it over the whole body after
+// the custom body is inserted, so banned phrases in the edit are rewritten too.
+export function sanitizeTemplateText(text: string): string {
+  return text
+    .replace(/\breaching out\b/gi, (m) => (m[0] === "R" ? "Connecting" : "connecting"))
+    .replace(/\breach out\b/gi, (m) => (m[0] === "R" ? "Connect" : "connect"))
+    .replace(/\bperfect fit\b/gi, (m) => (m[0] === "P" ? "Great match" : "great match"));
 }
 
 function matchesSkeleton(skeleton: string, actualHtml: string, rules: SkeletonRules): boolean {
@@ -799,7 +808,7 @@ function matchesSkeleton(skeleton: string, actualHtml: string, rules: SkeletonRu
   // The slot holds exactly the copy that renderer puts there, and every byte of fixed prose on
   // both sides of it must still be present.
   const filled = rules.renderer === "backend"
-    ? `${prefix}${rules.slot}${suffix}`
+    ? sanitizeTemplateText(`${prefix}${rules.slot}${suffix}`)
     : `${prefix}${rules.slot ? `${rules.slot}\n` : ""}${suffix.replace(/^\r?\n/, "")}`;
   return unwrappedHtml === filled;
 }
@@ -918,20 +927,18 @@ function divergenceFromTemplate(
   // The copy each renderer puts in the [Custom Body] slot. web-jam-back inserts the customBody
   // its tweak sent (carried on the draft), escaped by renderCustomHtml, or nothing. The local
   // renderer inserts the hook synthesizeCustomBodyHook makes from the options, the venue's notes
-  // or its location, exactly as renderPitch does, given the same customBody.
+  // or its location, exactly as renderPitch does, given the same customBody; the backend
+  // inserts its edit after filling placeholders, so none are filled in it.
   const customBody = (options.customBody || pitch.customBody || "").trim();
   const backendRules: SkeletonRules = {
     renderer: "backend",
     slot: customBody ? renderCustomHtml(customBody) : "",
   };
-  const localRules: SkeletonRules = {
-    renderer: "local",
-    slot: synthesizeCustomBodyHook(venue, weekend, {
-      ...options,
-      customBody: customBody || undefined,
-      hasConversationIntro: Boolean(conversationContext),
-    }).trim(),
-  };
+  const localHook = synthesizeCustomBodyHook(venue, weekend, {
+    ...options,
+    customBody: customBody || undefined,
+    hasConversationIntro: Boolean(conversationContext),
+  }).trim();
 
   for (const intro of introVariants) {
     for (const tks of tokenVariants) {
@@ -947,7 +954,11 @@ function divergenceFromTemplate(
       const local = `${introResolved}\n${bodyResolved}`.trim();
       if (
         matchesSkeleton(backend, actualHtml, backendRules) ||
-        matchesSkeleton(local, actualHtml, localRules)
+        // renderPitch inserts the hook, then fills the placeholders, the hook's own included.
+        matchesSkeleton(local, actualHtml, {
+          renderer: "local",
+          slot: substituteTokens(localHook, { ...tks, customBody: undefined }),
+        })
       ) {
         return null;
       }
