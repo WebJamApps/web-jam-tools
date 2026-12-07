@@ -1623,6 +1623,50 @@ const DENO_SUBCOMMANDS = new Set([
 ]);
 
 /**
+ * Deno module specifiers that name no local file: registry, built-in and web modules, and the
+ * private-folder guard's slash-free stand-in for a web address. Lower case only, as Deno writes
+ * them; anything else stays a local path, which a guard reads or refuses.
+ */
+const DENO_NON_LOCAL_MODULE = /^(?:npm:|jsr:|node:|https?:\/\/)|^https:wjt-url$/;
+
+/** The local path a `file://` or `file://localhost` address names, or null for anything else. */
+function denoFileUrlPath(value: string): string | null {
+  const match = /^file:\/\/(?:localhost)?(\/[\s\S]*)$/.exec(value);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+/**
+ * The code a `data:` address carries: the text after the first comma, base64-decoded when the
+ * media type ends in `;base64`, otherwise percent-decoded. Text that does not decode is handed on
+ * as written, so a guard still reads it.
+ */
+function denoDataUrlCode(value: string): string | null {
+  if (!value.startsWith("data:")) return null;
+  const comma = value.indexOf(",");
+  if (comma < 0) return value.slice("data:".length);
+  const meta = value.slice("data:".length, comma);
+  const payload = value.slice(comma + 1);
+  if (/;base64$/i.test(meta)) {
+    try {
+      const bytes = Uint8Array.from(atob(decodeURIComponent(payload)), (c) => c.charCodeAt(0));
+      return new TextDecoder().decode(bytes);
+    } catch {
+      return payload;
+    }
+  }
+  try {
+    return decodeURIComponent(payload);
+  } catch {
+    return payload;
+  }
+}
+
+/**
  * Select an interpreter's script without reading or executing it. Only flags
  * before the script are options; everything after it belongs to the script.
  * Redirections should already be removed; heredoc markers on a header line are
@@ -1684,6 +1728,14 @@ export function readInterpreterScript(
     result.args = args.slice(from);
     return result;
   };
+  // `deno run` takes a module specifier: a registry, built-in or web module is no local script
+  // (like `python3 -m`), a file:// address names a local file, and a data: address is inline code.
+  const denoScript = (value: string): InterpreterScript | null => {
+    if (DENO_NON_LOCAL_MODULE.test(value)) return null;
+    const code = denoDataUrlCode(value);
+    if (code !== null) return { kind: "inline", code };
+    return { kind: "file", path: denoFileUrlPath(value) ?? value };
+  };
   const positional = (value: string | undefined, from: number) =>
     finish(
       value === undefined
@@ -1692,6 +1744,8 @@ export function readInterpreterScript(
         ? { kind: "heredoc" }
         : evalMode
         ? { kind: "inline", code: value }
+        : deno
+        ? denoScript(value)
         : { kind: "file", path: value },
       from,
     );
@@ -1700,10 +1754,14 @@ export function readInterpreterScript(
     const executes = deno
       ? flag === "--preload" || flag === "--require"
       : node && ["-r", "--require", "--import"].includes(flag);
-    // Node package specifiers such as dotenv/config are not local script files.
-    if (executes && (deno || /^(?:[./~$]|file:|[A-Za-z]:[\\/])/.test(value))) {
-      result.preloads.push(value);
+    if (!executes) return;
+    if (deno) {
+      // Registry, built-in and web preloads are not local files, like Node's package preloads.
+      if (!DENO_NON_LOCAL_MODULE.test(value)) result.preloads.push(denoFileUrlPath(value) ?? value);
+      return;
     }
+    // Node package specifiers such as dotenv/config are not local script files.
+    if (/^(?:[./~$]|file:|[A-Za-z]:[\\/])/.test(value)) result.preloads.push(value);
   };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];

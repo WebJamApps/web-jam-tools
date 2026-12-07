@@ -743,6 +743,38 @@ const SHELL_SYNTAX_CASES: Array<{
     command: '[[ "$X" =~ ^[[:digit:]]+/x ]] && cat /home/joshua/Dropbox/financial/a.txt',
     deny: true,
   },
+  // Deno module specifiers (command-reader-design.md 1.3.0, "Which argument is the script" and
+  // "Both surfaces"): registry and web modules are no local script, their arguments are still
+  // checked, file:// names a file on disk, and data: is inline code.
+  { command: "deno run -A npm:jscpd /tmp/scratch", deny: false },
+  { command: "deno run -A jsr:@std/cli /tmp/scratch", deny: false },
+  // This guard strips a web address before the reader sees the command; web-jam-tools#2080
+  // "private-folder guard: stop web-address stripping at unquoted parentheses and preserve the
+  // URL slot with a stand-in token" makes it hand in this stand-in instead.
+  { command: "deno run -A https:wjt-url /tmp/scratch", deny: false },
+  { command: "deno run -A npm:jscpd /home/joshua/Dropbox/financial/a.txt", deny: true },
+  {
+    command: "deno run -A file:///tmp/s.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  { command: "deno run -A file:///tmp/zz-missing-script.ts", deny: true, scriptWording: true },
+  {
+    command:
+      `deno run -A "data:application/typescript,Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')"`,
+    deny: true,
+  },
+  {
+    command:
+      `deno run -A "data:text/javascript;base64,RGVuby5yZWFkVGV4dEZpbGVTeW5jKCcvaG9tZS9qb3NodWEvRHJvcGJveC9maW5hbmNpYWwvYS50eHQnKQ=="`,
+    deny: true,
+  },
+  { command: 'deno run -A "data:application/typescript,console.log(1)"', deny: false },
 ];
 
 for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
@@ -753,7 +785,8 @@ for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
     const command = entry.command
       .replace("~/WebJamApps/web-jam-tools", repo)
       .replace("/tmp/s.sh", filename)
-      .replace("/tmp/zz-missing-script.sh", missing);
+      .replace("/tmp/zz-missing-script.sh", missing)
+      .replace("/tmp/zz-missing-script.ts", missing);
     if (entry.source) {
       writeFixture(filename, entry.source.replaceAll("/tmp/zz-missing-script.sh", missing));
     }
