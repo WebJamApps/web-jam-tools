@@ -20,7 +20,12 @@ import {
   verificationOptionsFromTweaks,
   verifyBatchAgainstTemplates,
 } from "./pitch.ts";
-import { fetchGate2Approval, fetchTemplates, recordGate2Approval } from "./outreach_api.ts";
+import {
+  fetchGate2Approval,
+  fetchOutreachRecordsStrict,
+  fetchTemplates,
+  recordGate2Approval,
+} from "./outreach_api.ts";
 import { isExplicitWholeBatchApproval } from "./gate2.ts";
 import { resolveBookingPeriod } from "./parser.ts";
 import { publishAndOpenReport } from "./publish.ts";
@@ -36,8 +41,10 @@ import {
   resolveRunBatchId,
   resolveTweaks,
   reviewForRun,
+  reviewShownOnPage,
   runCandidates,
   toReviewedDrafts,
+  venuesNotPitchedSinceApproval,
 } from "./run_review.ts";
 
 const ALL_LOCATIONS = { allLocations: true } as TargetLocation;
@@ -216,9 +223,10 @@ export async function runGate2Review(
       fetchFn,
     );
     if (!shown.reportUrl) {
-      console.warn(
-        `⚠️  The review was not stored with the weekend's report, so approving these drafts ` +
-          `will be refused until a review is stored.`,
+      throw new Error(
+        `The review could not be saved with the weekend's report, so the drafts on screen are ` +
+          `not the drafts Josh can approve. Nothing was recorded; re-run --gate2 once the report ` +
+          `can be saved.`,
       );
     }
     console.log(`\n🛑 GATE 2 IS HOLDING IN REVIEW LOOP (D-44, D-45):`);
@@ -234,6 +242,13 @@ export async function runGate2Review(
     throw new Error(
       `Gate 2 approval refused: ${forRun.reason}. Display this run's drafts with --gate2 and ` +
         `let Josh read them before approving.`,
+    );
+  }
+  if (!reviewShownOnPage(stored)) {
+    throw new Error(
+      `Gate 2 approval refused: the weekend's report page does not show the stored review's ` +
+        `drafts (a later run replaced them, or the review was never saved there). Display this ` +
+        `run's drafts with --gate2 and let Josh read them before approving.`,
     );
   }
   const displayed = forRun.review;
@@ -295,6 +310,36 @@ export interface ApprovedSend {
   pitches: PitchEmail[];
 }
 
+async function refuseDroppedVenues(
+  run: Gate1Run,
+  ids: string[],
+  weekend: TargetWeekend,
+  draftById: Map<string, { venueName: string }>,
+  fetchFn: typeof fetch,
+): Promise<void> {
+  let records;
+  try {
+    records = await fetchOutreachRecordsStrict({}, fetchFn);
+  } catch (err) {
+    throw new Error(
+      `Batch dispatch refused: no venue in this run is still listed as due, and the weekend's ` +
+        `pitch records could not be read to confirm the run finished (${
+          (err as Error).message
+        }). ` +
+        `Nothing was sent.`,
+    );
+  }
+  const dropped = venuesNotPitchedSinceApproval(run, ids, records, weekend);
+  if (dropped.length > 0) {
+    const names = dropped.map((id) => draftById.get(id)?.venueName || id).join(", ");
+    throw new Error(
+      `Batch dispatch refused: no longer due a pitch since this run's Gate 1 approval: ${names}. ` +
+        `Refresh the list, show Josh the revised batch and record it with --record-gate1. ` +
+        `Nothing was sent.`,
+    );
+  }
+}
+
 /**
  * Everything the send step carries into preflight: the run's revision, its venues still due,
  * and the approved drafts with their edits. Refuses unless the copy approval belongs to this
@@ -346,8 +391,13 @@ export async function prepareApprovedSend(
   // A run venue no longer a candidate was pitched under this approval or dropped out; the
   // preflight leaves out the first and refuses the second, naming it.
   const candidates = await allCandidates(weekend, fetchFn);
-  const { present } = runCandidates(run, candidates);
+  const { present, absentIds } = runCandidates(run, candidates);
   const draftById = new Map(review.drafts.map((d) => [d.venueId, d]));
+  if (present.length === 0) {
+    // With nothing left to preflight, the client makes the server's check itself: the run is
+    // complete only if every venue was pitched under this approval (design, "Step 6: Dispatch").
+    await refuseDroppedVenues(run, absentIds, weekend, draftById, fetchFn);
+  }
   const undrafted = present.filter((c) => !draftById.has(c._id));
   if (undrafted.length > 0) {
     throw new Error(

@@ -413,6 +413,22 @@ export async function fetchOutreachCampaigns(
 }
 
 /**
+ * Every outreach record via GET /outreach, failing closed: a failed or malformed read throws,
+ * because the send step decides from these whether a run finished or a venue dropped out.
+ */
+export async function fetchOutreachRecordsStrict(
+  options: BackendConfigOptions = {},
+  fetchFn: typeof fetch = fetch,
+): Promise<OutreachCampaignRecord[]> {
+  const { baseUrl, token } = await resolveBackendConfig(options);
+  const res = await fetchFn(`${baseUrl}/outreach`, { method: "GET", headers: buildHeaders(token) });
+  if (!res.ok) throw new Error(`GET /outreach returned HTTP ${res.status}`);
+  const data = await res.json();
+  if (!Array.isArray(data)) throw new Error("GET /outreach did not return a list of records");
+  return data;
+}
+
+/**
  * Fetch venue directory from GET /venue to build an ID-to-metadata mapping.
  */
 export async function fetchVenueMap(

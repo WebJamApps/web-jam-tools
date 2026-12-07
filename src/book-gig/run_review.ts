@@ -10,6 +10,7 @@ import type {
   CandidateVenue,
   DraftReview,
   Gate1ApprovalRecord,
+  OutreachCampaignRecord,
   PitchEmail,
   ReviewedDraft,
   TargetWeekend,
@@ -100,6 +101,48 @@ export function runCandidates(
     else absentIds.push(id);
   }
   return { present, absentIds };
+}
+
+const day = (value: unknown): string | null => {
+  const t = new Date(value as string).getTime();
+  return Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : null;
+};
+
+/** When Gate 1 last approved this venue, or null unless exactly one approval time is recorded. */
+function venueApprovedAt(run: Gate1Run, venueId: string): number | null {
+  const entries = (run.record.venueApprovals ?? []).filter((a) =>
+    String(a.venueId).toLowerCase() === venueId.toLowerCase()
+  );
+  if (entries.length !== 1) return null;
+  const t = new Date(entries[0].approvedAt).getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * The run venues among `ids` that were not pitched for this weekend since Gate 1 approved them,
+ * by the rule web-jam-back's preflight applies: such a venue dropped out (a reply, a hold, a
+ * filled weekend), so the selection changed and needs a revised approval. A venue whose approval
+ * time or pitch date cannot be read counts as dropped.
+ */
+export function venuesNotPitchedSinceApproval(
+  run: Gate1Run,
+  ids: string[],
+  records: OutreachCampaignRecord[],
+  weekend: TargetWeekend,
+): string[] {
+  return ids.filter((id) => {
+    const approvedAt = venueApprovedAt(run, id);
+    if (approvedAt === null) return true;
+    const pitches = records.filter((r) => {
+      if (String(r.venueId) !== id || !r.targetWeekend) return false;
+      const start = day(r.targetWeekend.start);
+      const end = day(r.targetWeekend.end);
+      return start !== null && end !== null && start <= weekend.end && end >= weekend.start;
+    });
+    const times = pitches.map((r) => new Date((r.sentAt ?? r.created_at) as string).getTime());
+    if (times.length === 0 || times.some((t) => !Number.isFinite(t))) return true;
+    return Math.max(...times) < approvedAt;
+  });
 }
 
 /**
@@ -257,7 +300,12 @@ export function buildDraftReview(
 }
 
 export type StoredReviewRead =
-  | { status: "found"; review: DraftReview }
+  | {
+    status: "found";
+    review: DraftReview;
+    /** The fingerprint of each email card the stored report page shows. */
+    shownDrafts?: { venueId: string; fingerprint: string }[];
+  }
   | { status: "none" }
   | { status: "failed"; error: string };
 
@@ -279,7 +327,50 @@ export async function readStoredDraftReview(
   if (!isDraftReview(review)) {
     return { status: "failed", error: "the stored review is incomplete" };
   }
-  return { status: "found", review };
+  return { status: "found", review, shownDrafts: data?.shownDrafts };
+}
+
+/**
+ * Whether the stored report page shows exactly the stored review's drafts: the same venues, each
+ * card with the review's fingerprint. A later run that replaced the cards, or a report stored
+ * before pages recorded their cards, leaves the review unshown, and copy approval refuses it.
+ */
+export function reviewShownOnPage(read: StoredReviewRead): boolean {
+  if (read.status !== "found" || !Array.isArray(read.shownDrafts)) return false;
+  const shown = new Map<string, string>();
+  for (const d of read.shownDrafts) {
+    if (!d || typeof d.venueId !== "string" || shown.has(d.venueId)) return false;
+    shown.set(d.venueId, d.fingerprint);
+  }
+  const drafts = read.review.drafts;
+  return shown.size === drafts.length &&
+    drafts.every((d) => shown.get(d.venueId) === d.fingerprint);
+}
+
+export type ShownListRead =
+  | { status: "found"; ids: string[] }
+  | { status: "none"; reason: string }
+  | { status: "failed"; error: string };
+
+/**
+ * The eligible venue IDs the weekend's stored report page listed when Josh was shown it. Gate 1
+ * records only that list, so a venue that became eligible since cannot join the run unseen.
+ */
+export async function readShownEligibleIds(
+  weekend: TargetWeekend,
+  options: BackendConfigOptions = {},
+  fetchFn: typeof fetch = fetch,
+): Promise<ShownListRead> {
+  const prior = await fetchOutreachReport(`${weekend.start}-to-${weekend.end}`, options, fetchFn);
+  if (prior.status === "failed") return { status: "failed", error: prior.error };
+  if (prior.status === "none") {
+    return { status: "none", reason: "no eligible list has been shown for this weekend" };
+  }
+  const ids = extractRunDataFromHtml(prior.html)?.shownEligibleIds;
+  if (!ids) {
+    return { status: "none", reason: "the weekend's report does not record the list it shows" };
+  }
+  return { status: "found", ids };
 }
 
 function isDraftReview(value: unknown): value is DraftReview {

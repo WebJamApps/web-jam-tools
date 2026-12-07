@@ -132,6 +132,7 @@ Deno.test("April run: discovery counts exactly the 208 distinct eligible venues"
 Deno.test("April run: Gate 1 approves the 208, renews the 193 and leaves the 18 in the history", async () => {
   await withIsolatedHome(async () => {
     const f = aprilFixture();
+    await run(f, APRIL, "all");
     await run(f, "--record-gate1", APRIL, "all");
     const posted = f.backend.calls("POST", "/outreach/approval/venue-set")[0].body!;
     const run208 = [...f.followUps, ...f.mined, ...f.otherFirst].map((v) => v._id);
@@ -155,6 +156,7 @@ Deno.test("April run: Gate 1 approves the 208, renews the 193 and leaves the 18 
 Deno.test("April run: the review drafts exactly the run with relationship follow-ups, dates and label", async () => {
   await withIsolatedHome(async () => {
     const f = aprilFixture();
+    await run(f, APRIL, "all");
     await run(f, "--record-gate1", APRIL, "all");
     await run(f, "--gate2", APRIL);
     const review = storedReview(f);
@@ -185,6 +187,7 @@ Deno.test("April run: the review drafts exactly the run with relationship follow
 Deno.test("April run: an edit carries across invocations and approval records the drafts displayed", async () => {
   await withIsolatedHome(async () => {
     const f = aprilFixture();
+    await run(f, APRIL, "all");
     await run(f, "--record-gate1", APRIL, "all");
     await run(f, "--gate2", APRIL);
     const before = storedReview(f);
@@ -292,6 +295,7 @@ Deno.test("April run: preflight rejects a partial batch, an extra historical ven
 Deno.test("April run: a changed email refuses approval and dispatch until it is reviewed again", async () => {
   await withIsolatedHome(async () => {
     const f = aprilFixture();
+    await run(f, APRIL, "all");
     await run(f, "--record-gate1", APRIL, "all");
     await run(f, "--gate2", APRIL);
     // The backend now renders one email differently from the one Josh was shown.
@@ -320,6 +324,7 @@ Deno.test("April run: a changed email refuses approval and dispatch until it is 
 Deno.test("April run: a newer venue approval makes the review and copy approval stale", async () => {
   await withIsolatedHome(async () => {
     const f = aprilFixture();
+    await run(f, APRIL, "all");
     await run(f, "--record-gate1", APRIL, "all");
     await run(f, "--gate2", APRIL);
     await run(f, "--record-gate1", APRIL, "all");
@@ -348,10 +353,15 @@ Deno.test("April run: missing, duplicate and unrequested previews prevent copy a
   ) {
     await withIsolatedHome(async () => {
       const f = aprilFixture();
+      await run(f, APRIL, "all");
       await run(f, "--record-gate1", APRIL, "all");
       f.backend.previewTamper = tamper;
       await assertRejects(() => run(f, "--gate2", APRIL), Error, undefined, label);
-      assertEquals(f.backend.report, null, `${label}: a review was stored`);
+      assertEquals(
+        extractRunDataFromHtml(f.backend.report!)?.draftReview,
+        undefined,
+        `${label}: a review was stored`,
+      );
     });
   }
 });
@@ -383,6 +393,11 @@ Deno.test("A different weekend uses its own eligible count", async () => {
     const may = parseTargetWeekend("May 7-9 2027");
     const venues = Array.from({ length: 7 }, (_, i) => venue(id("my", i + 1), i + 1));
     const backend = new FakeOutreachBackend({ weekend: may, candidates: venues });
+    await runBookGigCli(
+      ["May 7-9 2027", "all", "--no-open"],
+      backend.fetch,
+      () => Promise.resolve(false),
+    );
     await runBookGigCli(
       ["--record-gate1", "May 7-9 2027", "all", "--no-open"],
       backend.fetch,

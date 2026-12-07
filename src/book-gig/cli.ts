@@ -20,6 +20,7 @@ import { publishAndOpenReport } from "./publish.ts";
 import { executeLinkGig } from "./venue_link.ts";
 import { executeClearVenueHold, executeVenueHold, parseHoldField } from "./cooldown.ts";
 import { prepareApprovedSend, runGate2Review } from "./run_steps.ts";
+import { readShownEligibleIds } from "./run_review.ts";
 import {
   BatchDispatchError,
   dispatchBatchOutreach,
@@ -141,6 +142,49 @@ export function formatLocationDisplay(location?: TargetLocation): string {
     return `${location.city}, ${location.state}`;
   }
   return location.raw;
+}
+
+/**
+ * Gate 1 records only the eligible list Josh was shown. Refuses when the shown list cannot be
+ * read or differs from the current one, printing the revised list for a fresh approval.
+ */
+async function refuseUnlessListShown(
+  eligible: CandidateVenue[],
+  listed: CandidateVenue[],
+  weekend: TargetWeekend,
+  fetchFn: typeof fetch,
+): Promise<void> {
+  const shown = await readShownEligibleIds(weekend, {}, fetchFn);
+  if (shown.status === "failed") {
+    throw new Error(
+      `Cannot read the eligible list shown for ${weekend.label}: ${shown.error}. Nothing was ` +
+        `recorded; re-run once the backend is reachable.`,
+    );
+  }
+  if (shown.status === "none") {
+    throw new Error(
+      `Gate 1 refused: ${shown.reason}. Run discovery for ${weekend.label} so Josh sees the ` +
+        `eligible list, then record his approval with --record-gate1.`,
+    );
+  }
+  const shownIds = new Set(shown.ids);
+  const currentIds = new Set(eligible.map((c) => String(c._id)));
+  const added = eligible.filter((c) => !shownIds.has(String(c._id)));
+  const removed = shown.ids.filter((id) => !currentIds.has(id));
+  if (added.length === 0 && removed.length === 0) return;
+  console.log(`\nThe eligible list for ${weekend.label} changed since Josh was shown it.`);
+  if (added.length) console.log(`  Now eligible: ${added.map((c) => c.name).join(", ")}`);
+  if (removed.length) {
+    const names = new Map(listed.map((c) => [String(c._id), c.name]));
+    console.log(`  No longer eligible: ${removed.map((id) => names.get(id) || id).join(", ")}`);
+  }
+  console.log(`\nRevised eligible list (${eligible.length}):`);
+  console.log(renderCandidateTable(eligible));
+  throw new Error(
+    `Gate 1 refused: the eligible list changed since Josh was shown it (${added.length} added, ` +
+      `${removed.length} removed). Run discovery for ${weekend.label} to display the revised list, ` +
+      `let Josh approve it, then record it with --record-gate1. Nothing was recorded.`,
+  );
 }
 
 /** Each venue once, by `_id`, keeping the first; a venue with no id is kept as listed. */
@@ -433,8 +477,11 @@ export async function runBookGigCli(
       targetWeekend: weekend,
     });
 
-    // 2. Resolve approved venue IDs
-    let eligibleVenues = candidates.filter(isPitchableCandidate);
+    // 2. Resolve approved venue IDs from exactly the list Josh was shown: the eligible venues
+    // the weekend's report page lists. A different current list is shown again, never recorded.
+    // The run is the distinct venue IDs selected: a venue the backend listed twice counts once.
+    let eligibleVenues = distinctById(candidates.filter(isPitchableCandidate));
+    await refuseUnlessListShown(eligibleVenues, candidates, weekend, fetchFn);
 
     if (parsed.includeVenues && parsed.includeVenues.length > 0) {
       const unmatched = parsed.includeVenues.filter(
@@ -455,8 +502,6 @@ export async function runBookGigCli(
       eligibleVenues = eligibleVenues.filter((c) => !matchesVenueFilter(c, parsed.excludeVenues!));
     }
 
-    // The run is the distinct venue IDs selected: a venue the backend listed twice counts once.
-    eligibleVenues = distinctById(eligibleVenues);
     const venueIds = eligibleVenues.map((c) => c._id);
     const density = assessDensity(eligibleVenues, location);
 
@@ -671,7 +716,9 @@ export async function runBookGigCli(
     const venueIds = approvedSend.venueIds;
 
     if (venueIds.length === 0) {
-      console.log(`\n⚠️  No venue in this run is still due a pitch; nothing to send.`);
+      console.log(
+        `\n✅ Every venue in this run was pitched under this approval; nothing left to send.`,
+      );
       batchDispatch = { requested: 0, sent: 0, skipped: [], records: [] };
     } else {
       console.log(

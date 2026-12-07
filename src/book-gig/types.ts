@@ -210,6 +210,7 @@ export interface OutreachCampaignRecord {
     end: string | Date;
   };
   sentAt?: string | Date;
+  created_at?: string | Date;
   status: string; // 'sent' | 'replied' | 'interested' | 'booked' | 'not-interested' | 'no-response' | 'target-filled'
   replySnippet?: string;
   repliedAt?: string | Date;

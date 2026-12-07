@@ -15,6 +15,7 @@ import {
   normalizeEligibleBadge,
 } from "./candidates.ts";
 import type { WeekendRunData } from "./gmail.ts";
+import { computeDraftFingerprint } from "./outreach_api.ts";
 
 function escapeHtml(str: string): string {
   return str
@@ -1129,6 +1130,9 @@ ${
       location: result.location,
       reportUrl: result.reportUrl,
       draftReview: result.draftReview,
+      // What this page shows, kept beside the stored review: the eligible venues its table lists
+      // and the fingerprint of each email card. Gate 1 and Gate 2 approve only what was shown.
+      ...shownOnPage(result),
       batches: (result as unknown as { _runDataBatches?: WeekendRunData["batches"] })
         ._runDataBatches ?? (result.batchDispatch
           ? [{
@@ -1153,6 +1157,22 @@ ${SORTING_SCRIPT}
 </html>`;
 }
 
+/** The eligible venue IDs in the page's candidate table and the fingerprints of its email cards. */
+export function shownOnPage(result: BookGigResult): {
+  shownEligibleIds: string[];
+  shownDrafts: { venueId: string; fingerprint: string }[];
+} {
+  return {
+    shownEligibleIds: [
+      ...new Set((result.candidates || []).filter(isPitchableCandidate).map((c) => String(c._id))),
+    ],
+    shownDrafts: (result.pitches || []).map((p) => ({
+      venueId: String(p.venueId),
+      fingerprint: computeDraftFingerprint({ subject: p.subject, body: p.htmlBody || p.body }),
+    })),
+  };
+}
+
 /**
  * Extract structured run data from an existing Dark Mode HTML artifact.
  * Reads the embedded JSON script tag if present, falling back to DOM regex parsing.
@@ -1164,6 +1184,8 @@ export function extractRunDataFromHtml(htmlContent: string): {
   reportUrl?: string;
   batches?: WeekendRunData["batches"];
   draftReview?: DraftReview;
+  shownEligibleIds?: string[];
+  shownDrafts?: { venueId: string; fingerprint: string }[];
 } | null {
   const scriptMatch = htmlContent.match(
     /<script\s+id=["']book-gig-run-data["']\s+type=["']application\/json["']>([\s\S]*?)<\/script>/i,
@@ -1180,6 +1202,10 @@ export function extractRunDataFromHtml(htmlContent: string): {
         draftReview: parsed.draftReview && typeof parsed.draftReview === "object"
           ? parsed.draftReview
           : undefined,
+        shownEligibleIds: Array.isArray(parsed.shownEligibleIds)
+          ? parsed.shownEligibleIds.map(String)
+          : undefined,
+        shownDrafts: Array.isArray(parsed.shownDrafts) ? parsed.shownDrafts : undefined,
       };
     } catch {
       // Fall through to DOM parsing

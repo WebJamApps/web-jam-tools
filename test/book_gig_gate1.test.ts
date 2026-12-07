@@ -11,6 +11,11 @@ import {
 import { formatPitchedLabel, renderCandidateTable } from "../src/book-gig/candidates.ts";
 import { renderDarkHtml } from "../src/book-gig/html.ts";
 import type { BookGigResult, CandidateVenue, TargetWeekend } from "../src/book-gig/types.ts";
+import { withShownList } from "./fixtures/shown_list.ts";
+
+/** Gate 1 after discovery: the stored report lists the eligible venues Josh was shown. */
+const gate1Cli = (args: string[], fetchFn: typeof fetch) =>
+  runBookGigCli(args, withShownList(fetchFn, args));
 
 /**
  * Runs a test action with HOME pointed to an isolated temporary directory
@@ -336,7 +341,7 @@ Deno.test("runBookGigCli: records Gate 1 approval and strictly never calls batch
       return Promise.resolve(new Response("{}", { status: 200 }));
     };
 
-    const result = await runBookGigCli(
+    const result = await gate1Cli(
       ["--record-gate1", "Oct 16-18 2026", "Salem, VA"],
       mockFetch,
     );
@@ -413,7 +418,7 @@ Deno.test("runBookGigCli: filters candidates by --venues in Gate 1 mode (isolate
       return Promise.resolve(new Response("{}", { status: 200 }));
     };
 
-    const result = await runBookGigCli(
+    const result = await gate1Cli(
       [
         "--record-gate1",
         "Oct 16-18 2026",
@@ -485,7 +490,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed when --venues matches no elig
 
     await assertRejects(
       async () => {
-        await runBookGigCli(
+        await gate1Cli(
           [
             "--record-gate1",
             "Oct 16-18 2026",
@@ -549,7 +554,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed when --venues contains unmatc
 
     await assertRejects(
       async () => {
-        await runBookGigCli(
+        await gate1Cli(
           [
             "--record-gate1",
             "Oct 16-18 2026",
@@ -630,7 +635,7 @@ Deno.test("runBookGigCli: Gate 1 mode excludes candidate venues without email ad
       return Promise.resolve(new Response("{}", { status: 200 }));
     };
 
-    const result = await runBookGigCli(
+    const result = await gate1Cli(
       ["--record-gate1", "Oct 16-18 2026", "Salem, VA"],
       mockFetch,
     );
@@ -974,7 +979,7 @@ Deno.test("runBookGigCli: Gate 1 mode fails closed on partially unmatched --venu
 
     await assertRejects(
       async () => {
-        await runBookGigCli(
+        await gate1Cli(
           [
             "--record-gate1",
             "Oct 16-18 2026",
@@ -1068,7 +1073,7 @@ Deno.test("runBookGigCli: Gate 1 mode widens an existing approval rather than re
     };
 
     // This run approves BOTH venues — a wider set than the existing approval.
-    await runBookGigCli(
+    await gate1Cli(
       ["--record-gate1", "Oct 16-18 2026", "Salem, VA"],
       mockFetch,
     );
@@ -1149,7 +1154,7 @@ Deno.test("runBookGigCli: Gate 1 mode allows a no-op re-run when the existing ap
     };
 
     // Same single venue as the existing approval — must succeed as a harmless no-op.
-    const result = await runBookGigCli(
+    const result = await gate1Cli(
       ["--record-gate1", "Oct 16-18 2026", "Salem, VA"],
       mockFetch,
     );

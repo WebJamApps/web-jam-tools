@@ -12,6 +12,7 @@ import type {
   EmailTemplate,
   Gate1ApprovalRecord,
   Gate2ApprovalRecord,
+  OutreachCampaignRecord,
   TargetWeekend,
 } from "../../src/book-gig/types.ts";
 
@@ -50,6 +51,7 @@ export interface Delivery {
   cc: string[];
   subject: string;
   html: string;
+  sentAt: string;
 }
 
 export interface FakeBackendOptions {
@@ -91,6 +93,8 @@ export class FakeOutreachBackend {
   previewTamper?: (drafts: Record<string, unknown>[]) => Record<string, unknown>[];
   /** Set to intercept the delivery route: POST /outreach/batch is refused before it runs. */
   blockDelivery = false;
+  /** Outreach records GET /outreach lists besides one per delivery; set to fail the read. */
+  outreachRecords: OutreachCampaignRecord[] | "fail" = [];
   private readonly dispatches = new Map<string, Dispatch>();
   private readonly sendsPerCall: number;
   private sequence = 0;
@@ -137,10 +141,24 @@ export class FakeOutreachBackend {
         ? new Response("not found", { status: 404 })
         : new Response(this.report, { status: 200 });
     }
+    if (method === "GET" && p === "/outreach") {
+      if (this.outreachRecords === "fail") return refuse(500, "outreach records unavailable");
+      return json([...this.outreachRecords, ...this.delivered.map((d) => this.record(d))]);
+    }
     if (method === "POST" && p === "/outreach/batch/preflight") return this.preflight(body!);
     if (method === "POST" && p === "/outreach/batch") return await this.send(body!);
     return new Response(`fake backend has no route ${method} ${p}`, { status: 404 });
   };
+
+  private record(d: Delivery): OutreachCampaignRecord {
+    return {
+      _id: `outreach-${d.venueId}`,
+      venueId: d.venueId,
+      status: "sent",
+      sentAt: d.sentAt,
+      targetWeekend: { start: this.weekend.start, end: this.weekend.end },
+    };
+  }
 
   private read(record: unknown) {
     return record ? json(record) : new Response("not found", { status: 404 });
@@ -341,6 +359,7 @@ export class FakeOutreachBackend {
         cc: CC,
         subject: r.subject,
         html: r.html,
+        sentAt: new Date().toISOString(),
       });
       records.push({ venueId: id });
       await Promise.resolve();
