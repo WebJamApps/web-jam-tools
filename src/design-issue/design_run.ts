@@ -22,12 +22,22 @@ export interface DesignRunRevision {
   version: string;
   fingerprint: string;
   recordedAt: string;
+  /**
+   * The association's place in the one order shared by every run: one more than the highest
+   * sequence any run held when it was written, under the shared lock.
+   */
+  seq: number;
 }
 
 export interface DesignRunRecord {
   schema: 1;
   runId: string;
   createdAt: string;
+  /**
+   * The highest sequence any run held when the snapshot was taken, under the same lock. An
+   * association with a higher sequence was written after this run started.
+   */
+  startSeq: number;
   /** The design-documents root the snapshot was taken under. */
   root: string;
   /** Absolute path → fingerprint of every active design when the run started. */
@@ -186,13 +196,22 @@ async function writeRunAtomic(recordPath: string, record: DesignRunRecord): Prom
 function isRunRecord(value: unknown, runId: string): value is DesignRunRecord {
   if (!value || typeof value !== "object") return false;
   const r = value as Record<string, unknown>;
+  const startSeq = r.startSeq;
+  // Every field the revision order depends on is required: a record missing one cannot place its
+  // revisions, so it is refused as unreadable rather than read as having none.
   return r.schema === 1 && r.runId === runId && typeof r.root === "string" &&
-    typeof r.createdAt === "string" && Array.isArray(r.revisions) &&
-    r.revisions.every((v) =>
-      v && typeof v === "object" && typeof (v as DesignRunRevision).path === "string" &&
-      typeof (v as DesignRunRevision).fingerprint === "string" &&
-      typeof (v as DesignRunRevision).version === "string"
-    );
+    typeof r.createdAt === "string" && isSequence(startSeq) && Array.isArray(r.revisions) &&
+    r.revisions.every((v) => {
+      if (!v || typeof v !== "object") return false;
+      const rev = v as DesignRunRevision;
+      return typeof rev.path === "string" && typeof rev.fingerprint === "string" &&
+        typeof rev.version === "string" && typeof rev.recordedAt === "string" &&
+        isSequence(rev.seq) && rev.seq > (startSeq as number);
+    });
+}
+
+function isSequence(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 /** Reads a run's record, refusing a missing, unreadable or baseline-less one by path. */
@@ -238,39 +257,50 @@ export async function loadDesignRun(runId: string, stateDir?: string): Promise<D
   return parsed;
 }
 
-/** The step-zero snapshot: a new run identifier and the fingerprint of every active design. */
+/**
+ * The step-zero snapshot: a new run identifier and the fingerprint of every active design. It is
+ * taken under the lock every run's writes share, together with the highest sequence any run holds
+ * at that moment, so each association is unambiguously before or after the snapshot.
+ */
 export async function startDesignRun(
   options: DesignRunOptions & { root?: string } = {},
 ): Promise<DesignRunRecord> {
   const root = resolveDesignDocsRoot(options.root);
-  let docs: string[];
-  try {
-    docs = await listRunDesigns(root);
-  } catch (err) {
-    if (err instanceof DesignRunError) throw err;
-    throw new DesignRunError(err instanceof Error ? err.message : String(err));
-  }
-  const snapshot: Record<string, string> = {};
-  for (const doc of docs) snapshot[doc] = computeFingerprint(await readDoc(doc));
   const now = (options.now ?? (() => new Date()))();
-  const record: DesignRunRecord = {
-    schema: 1,
-    runId: newDesignRunId(now),
-    createdAt: now.toISOString(),
-    root,
-    snapshot,
-    revisions: [],
-  };
-  await writeRunAtomic(getDesignRunRecordPath(record.runId, options.stateDir), record);
-  return record;
+  const runId = newDesignRunId(now);
+  return await withRunLock(getRunsLockPath(options.stateDir), async () => {
+    const history = await readRunHistory(runId, options.stateDir);
+    refuseUnreadableHistory(history, "start a design run");
+    let docs: string[];
+    try {
+      docs = await listRunDesigns(root);
+    } catch (err) {
+      if (err instanceof DesignRunError) throw err;
+      throw new DesignRunError(err instanceof Error ? err.message : String(err));
+    }
+    const snapshot: Record<string, string> = {};
+    for (const doc of docs) snapshot[doc] = computeFingerprint(await readDoc(doc));
+    const record: DesignRunRecord = {
+      schema: 1,
+      runId,
+      createdAt: now.toISOString(),
+      startSeq: history.highestSeq,
+      root,
+      snapshot,
+      revisions: [],
+    };
+    await writeRunAtomic(getDesignRunRecordPath(runId, options.stateDir), record);
+    return record;
+  });
 }
 
 /**
- * Associates the document's current contents with the run. Every run records under one shared
- * lock, and each association is stamped later than every association already recorded, so the
- * newest association of a path is well defined across runs. Recording contents that are already
- * the newest association of this run is a no-op, so a retried command leaves one association; any
- * other recording, a restore of earlier contents included, is a fresh association.
+ * Associates the document's current contents with the run, under the lock every run shares. The
+ * association takes the next sequence after every one any run holds, so the newest association
+ * of a path is well defined across runs. Recording contents that are already the newest
+ * association of this run is a no-op, so a retried command leaves one association; any other
+ * recording, a restore of earlier contents included, is a fresh association. When any run's
+ * record cannot be read, the order cannot be established and the record is refused.
  */
 export async function recordDesignRevision(
   runId: string,
@@ -280,6 +310,8 @@ export async function recordDesignRevision(
   const recordPath = getDesignRunRecordPath(runId, options.stateDir);
   return await withRunLock(getRunsLockPath(options.stateDir), async () => {
     const record = await loadDesignRun(runId, options.stateDir);
+    const history = await readRunHistory(runId, options.stateDir, record);
+    refuseUnreadableHistory(history, "record a revision");
     const canonical = await canonicalRunDesignPath(record.root, docPath, runId);
     const content = await readDoc(canonical);
     const version = newestRevisionVersion(content);
@@ -287,9 +319,8 @@ export async function recordDesignRevision(
       throw new DesignRunError(`${canonical} has no version in its "## Revision History" table.`);
     }
     const fingerprint = computeFingerprint(content);
-    const all = allRevisions(record, (await otherRunRevisions(runId, options.stateDir)).revisions);
-    const newest = newestAssociation(all, canonical);
-    const touched = newest !== undefined && newest.recordedAt >= record.createdAt;
+    const newest = newestAssociation(history.revisions, canonical);
+    const touched = newest !== undefined && newest.seq > record.startSeq;
     if (!touched && record.snapshot[canonical] === fingerprint) {
       throw new DesignRunError(
         `${canonical} has not changed since design run ${runId} started; there is no revision to record.`,
@@ -303,7 +334,8 @@ export async function recordDesignRevision(
       path: canonical,
       version,
       fingerprint,
-      recordedAt: laterThanAll(all, (options.now ?? (() => new Date()))(), record.createdAt),
+      recordedAt: (options.now ?? (() => new Date()))().toISOString(),
+      seq: history.highestSeq + 1,
     };
     record.revisions.push(revision);
     await writeRunAtomic(recordPath, record);
@@ -313,35 +345,37 @@ export async function recordDesignRevision(
 
 type RunRevision = DesignRunRevision & { runId: string };
 
-/** The lock every run's record command shares, so associations are ordered across runs. */
+interface RunHistory {
+  /** Every association in every readable run, the given run's included. */
+  revisions: RunRevision[];
+  /** The highest sequence any readable run holds, as a revision or as its starting point. */
+  highestSeq: number;
+  /** Run records that could not be read; the order is unknown while any remain. */
+  unreadable: string[];
+}
+
+/** The lock every run's start, record and check share, so all of them see one order. */
 function getRunsLockPath(stateDir?: string): string {
   return path.join(getDesignRunsDir(stateDir), "records");
 }
 
-function allRevisions(record: DesignRunRecord, others: RunRevision[]): RunRevision[] {
-  return [...others, ...record.revisions.map((r) => ({ ...r, runId: record.runId }))];
-}
-
-/** The most recently recorded association of a path in any run. */
+/** The most recent association of a path in any run. */
 function newestAssociation(all: RunRevision[], p: string): RunRevision | undefined {
   let newest: RunRevision | undefined;
   for (const r of all) {
-    if (r.path === p && (!newest || r.recordedAt >= newest.recordedAt)) newest = r;
+    if (r.path === p && (!newest || r.seq > newest.seq)) newest = r;
   }
   return newest;
 }
 
-/**
- * A timestamp strictly later than every recorded association and no earlier than the recording
- * run's start, so a slow or skewed clock can never place a fresh association before either.
- */
-function laterThanAll(all: RunRevision[], now: Date, runCreatedAt: string): string {
-  let latest = Math.max(now.getTime(), Date.parse(runCreatedAt) || 0);
-  for (const r of all) {
-    const t = Date.parse(r.recordedAt);
-    if (Number.isFinite(t) && t >= latest) latest = t + 1;
+function refuseUnreadableHistory(history: RunHistory, action: string): void {
+  if (history.unreadable.length) {
+    throw new DesignRunError(
+      `Cannot ${action}: these design run records could not be read, so the order of revisions is unknown: ${
+        history.unreadable.join(", ")
+      }.`,
+    );
   }
-  return new Date(latest).toISOString();
 }
 
 /** The Gate 1 record lock, reported as a run-record failure. */
@@ -376,30 +410,41 @@ export interface DesignRunCheck {
   problems: string[];
 }
 
-async function otherRunRevisions(
+/**
+ * Reads every run's associations. `self` is the given run's record when it is already loaded;
+ * otherwise only the other runs are read (a run being started has no record yet).
+ */
+async function readRunHistory(
   runId: string,
   stateDir?: string,
-): Promise<{ revisions: RunRevision[]; unreadable: string[] }> {
-  const revisions: RunRevision[] = [];
-  const unreadable: string[] = [];
+  self?: DesignRunRecord,
+): Promise<RunHistory> {
+  const history: RunHistory = { revisions: [], highestSeq: 0, unreadable: [] };
+  const add = (run: DesignRunRecord) => {
+    history.highestSeq = Math.max(history.highestSeq, run.startSeq);
+    for (const r of run.revisions) {
+      history.revisions.push({ ...r, runId: run.runId });
+      history.highestSeq = Math.max(history.highestSeq, r.seq);
+    }
+  };
+  if (self) add(self);
   const dir = getDesignRunsDir(stateDir);
   let entries: Deno.DirEntry[];
   try {
     entries = [...Deno.readDirSync(dir)];
   } catch (err) {
-    if (err instanceof Deno.errors.NotFound) return { revisions, unreadable };
-    return { revisions, unreadable: [dir] };
+    if (!(err instanceof Deno.errors.NotFound)) history.unreadable.push(dir);
+    return history;
   }
   for (const entry of entries) {
     if (!entry.isDirectory || entry.name === runId || !RUN_ID_RE.test(entry.name)) continue;
     try {
-      const other = await loadDesignRun(entry.name, stateDir);
-      for (const r of other.revisions) revisions.push({ ...r, runId: other.runId });
+      add(await loadDesignRun(entry.name, stateDir));
     } catch {
-      unreadable.push(path.join(dir, entry.name, "run.json"));
+      history.unreadable.push(path.join(dir, entry.name, "run.json"));
     }
   }
-  return { revisions, unreadable };
+  return history;
 }
 
 /**
@@ -413,6 +458,17 @@ export async function checkDesignRun(
   runId: string,
   options: DesignRunOptions = {},
 ): Promise<DesignRunCheck> {
+  // Under the shared lock, so no start or record lands between reading the order and the files.
+  return await withRunLock(
+    getRunsLockPath(options.stateDir),
+    () => checkDesignRunLocked(runId, options),
+  );
+}
+
+async function checkDesignRunLocked(
+  runId: string,
+  options: DesignRunOptions,
+): Promise<DesignRunCheck> {
   const record = await loadDesignRun(runId, options.stateDir);
   const result: DesignRunCheck = { runId, revised: [], otherRuns: [], problems: [] };
   let current: string[];
@@ -422,15 +478,15 @@ export async function checkDesignRun(
     result.problems.push(err instanceof Error ? err.message : String(err));
     return result;
   }
-  const others = await otherRunRevisions(runId, options.stateDir);
-  if (others.unreadable.length) {
+  const history = await readRunHistory(runId, options.stateDir, record);
+  if (history.unreadable.length) {
     result.problems.push(
       `These design run records could not be read, so the check cannot tell which revision of a design is newest: ${
-        others.unreadable.join(", ")
+        history.unreadable.join(", ")
       }.`,
     );
   }
-  const all = allRevisions(record, others.revisions);
+  const all = history.revisions;
   const mine = new Map<string, DesignRunRevision>();
   for (const r of record.revisions) mine.set(r.path, r);
   const paths = [...new Set([...current, ...Object.keys(record.snapshot), ...mine.keys()])].sort();
@@ -451,7 +507,8 @@ export async function checkDesignRun(
       continue;
     }
     const newest = newestAssociation(all, p);
-    if (newest && newest.recordedAt >= record.createdAt) {
+    const touched = newest !== undefined && newest.seq > record.startSeq;
+    if (newest && touched) {
       if (newest.fingerprint === fingerprint) {
         if (newest.runId === runId) result.revised.push({ path: p, version: newest.version });
         else if (ours) {
@@ -470,7 +527,7 @@ export async function checkDesignRun(
     const how = all.some((r) => r.path === p && r.fingerprint === fingerprint)
       ? "and its current contents match only a superseded revision"
       : "and no run recorded its current contents";
-    const latest = newest && newest.recordedAt >= record.createdAt
+    const latest = newest && touched
       ? ` The newest recorded revision is version ${newest.version}, recorded by run ${newest.runId}.`
       : "";
     result.problems.push(

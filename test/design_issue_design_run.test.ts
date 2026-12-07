@@ -543,16 +543,87 @@ Deno.test("a design reached through a link is recorded and checked under its rea
   });
 });
 
+/** This run records a revision of design a; another run's record is then made unreadable. */
+async function recordThenCorruptAnotherRun(f: Fixture) {
+  const run = await start(f);
+  const other = await start(f);
+  await f.write(f.a, "1.1.0");
+  await record(f, run.runId, f.a);
+  const otherPath = getDesignRunRecordPath(other.runId, f.stateDir);
+  await Deno.writeTextFile(otherPath, "not json");
+  return { run, otherPath };
+}
+
 Deno.test("another run's unreadable record stops the check even when this run's revision matches", async () => {
   await withFixture(async (f) => {
-    const run = await start(f);
-    const other = await start(f);
-    await f.write(f.a, "1.1.0");
-    await record(f, run.runId, f.a);
-    const otherPath = getDesignRunRecordPath(other.runId, f.stateDir);
-    await Deno.writeTextFile(otherPath, "not json");
+    const { run, otherPath } = await recordThenCorruptAnotherRun(f);
     const result = await check(f, run.runId);
     assertEquals(result.problems.length, 1);
     assertStringIncludes(result.problems[0], otherPath);
+  });
+});
+
+Deno.test("a run started after two writes with the same clock reading sees both as before its start", async () => {
+  await withFixture(async (f) => {
+    const now = () => new Date("2026-12-07T12:00:00.000Z");
+    const writer = await startDesignRun({ root: f.root, stateDir: f.stateDir, now });
+    await f.write(f.a, "1.1.0");
+    await recordDesignRevision(writer.runId, f.a, { stateDir: f.stateDir, now });
+    await f.write(f.b, "1.1.0");
+    await recordDesignRevision(writer.runId, f.b, { stateDir: f.stateDir, now });
+
+    const clean = await startDesignRun({ root: f.root, stateDir: f.stateDir, now });
+    assertEquals(clean.startSeq, 2);
+    assertEquals(await check(f, clean.runId), {
+      runId: clean.runId,
+      revised: [],
+      otherRuns: [],
+      problems: [],
+    });
+    for (const file of [f.a, f.b]) {
+      await assertRejects(() => record(f, clean.runId, file), DesignRunError, "has not changed");
+    }
+  });
+});
+
+Deno.test("an unreadable run record refuses start and record, a retried record included", async () => {
+  await withFixture(async (f) => {
+    const { run, otherPath } = await recordThenCorruptAnotherRun(f);
+
+    // A retry of the same contents is no longer answered as an existing association.
+    await assertRejects(() => record(f, run.runId, f.a), DesignRunError, otherPath);
+    await f.write(f.b, "1.1.0");
+    await assertRejects(() => record(f, run.runId, f.b), DesignRunError, otherPath);
+    await assertRejects(() => start(f), DesignRunError, otherPath);
+    assertEquals((await loadDesignRun(run.runId, f.stateDir)).revisions.length, 1);
+  });
+});
+
+Deno.test("a record missing a field the revision order needs is refused as unreadable", async () => {
+  await withFixture(async (f) => {
+    const run = await start(f);
+    const other = await start(f);
+    const original = await Deno.readTextFile(f.a);
+    await f.write(f.a, "1.1.0");
+    await record(f, other.runId, f.a);
+    const otherPath = getDesignRunRecordPath(other.runId, f.stateDir);
+
+    for (const field of ["recordedAt", "seq"]) {
+      const stored = JSON.parse(await Deno.readTextFile(otherPath));
+      const intact = structuredClone(stored);
+      delete stored.revisions[0][field];
+      await Deno.writeTextFile(otherPath, JSON.stringify(stored));
+      await assertRejects(() => loadDesignRun(other.runId, f.stateDir), DesignRunError, otherPath);
+
+      // A restore of the starting contents is not silently accepted while the order is unknown.
+      await Deno.writeTextFile(f.a, original);
+      const result = await check(f, run.runId);
+      assertStringIncludes(result.problems[0], otherPath);
+      await Deno.writeTextFile(otherPath, JSON.stringify(intact));
+    }
+    const stored = JSON.parse(await Deno.readTextFile(otherPath));
+    delete stored.startSeq;
+    await Deno.writeTextFile(otherPath, JSON.stringify(stored));
+    await assertRejects(() => loadDesignRun(other.runId, f.stateDir), DesignRunError, otherPath);
   });
 });
