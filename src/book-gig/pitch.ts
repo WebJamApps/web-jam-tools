@@ -766,45 +766,58 @@ export function renderCustomHtml(customText: string): string {
     .join("\n");
 }
 
-function matchesSkeleton(skeleton: string, actualHtml: string): boolean {
-  // The wrapper-injected link colour is normalised away on BOTH sides. stripDarkWrapper() already
-  // removes it from a wrapped render, but the backend deliberately leaves an <a> alone when the
-  // template already declares a color: of its own. A template using the same link colour as the
-  // wrapper would therefore keep it in the skeleton while the render lost it, and a faithful email
-  // would be refused as a divergence. Normalising both sides makes the comparison symmetric by
-  // construction, rather than relying on the strip being a perfect inverse of what was applied.
-  const unwrappedHtml = stripInlineLinkColor(stripDarkWrapper(actualHtml));
-  const normalizedSkeleton = stripInlineLinkColor(skeleton);
-  const markerIndex = normalizedSkeleton.indexOf(CUSTOM_BODY_MARKER);
-  if (markerIndex === -1) {
-    // No declared [Custom Body] slot in this template: the fixed prose must match exactly.
-    return unwrappedHtml === normalizedSkeleton;
-  }
+// Mirrors web-jam-back's sanitizeTemplateText(), the voice-rule rewrite buildPitchEmail applies.
+export function sanitizeTemplateText(text: string): string {
+  return text
+    .replace(/\breaching out\b/gi, (m) => (m[0] === "R" ? "Connecting" : "connecting"))
+    .replace(/\breach out\b/gi, (m) => (m[0] === "R" ? "Connect" : "connect"))
+    .replace(/\bperfect fit\b/gi, (m) => (m[0] === "P" ? "Great match" : "great match"));
+}
 
-  const prefix = normalizedSkeleton.slice(0, markerIndex);
-  const suffix = normalizedSkeleton.slice(markerIndex + CUSTOM_BODY_MARKER.length);
+// The wrapper-injected link colour is normalised away on BOTH sides. stripDarkWrapper() already
+// removes it from a wrapped render, but the backend deliberately leaves an <a> alone when the
+// template already declares a color: of its own. A template using the same link colour as the
+// wrapper would therefore keep it in the expectation while the render lost it, and a faithful
+// email would be refused as a divergence. Normalising both sides makes the comparison symmetric
+// by construction, rather than relying on the strip being a perfect inverse of what was applied.
+function sameRender(expected: string, actualHtml: string): boolean {
+  return stripInlineLinkColor(stripDarkWrapper(actualHtml)) === stripInlineLinkColor(expected);
+}
 
-  // Empty custom body: the real renderer removes the marker AND its one trailing newline
-  // together, so no gap remains at all.
-  const emptyVariant = prefix + suffix.replace(/^\r?\n/, "");
-  if (unwrappedHtml === emptyVariant) {
-    return true;
-  }
+/**
+ * web-jam-back's buildPitchEmail: the intro is sanitized on its own; the body has the marker
+ * replaced by `slot` (the escaped customBody, or "") and is then sanitized; the two are joined
+ * directly. Sanitizing each side alone keeps a phrase from being rewritten across the join. A
+ * body with no marker gets the slot appended after a newline, as fillCustomBodyMarker does.
+ */
+function matchesBackendRender(
+  intro: string,
+  body: string,
+  slot: string,
+  actualHtml: string,
+): boolean {
+  const filledBody = body.includes(CUSTOM_BODY_MARKER)
+    ? body.split(CUSTOM_BODY_MARKER).join(slot)
+    : slot
+    ? `${body}\n${slot}`
+    : body;
+  // The backend never trims, so authored whitespace at either end is part of the render.
+  const expected = `${sanitizeTemplateText(intro)}${sanitizeTemplateText(filledBody)}`;
+  return sameRender(expected, actualHtml);
+}
 
-  // Non-empty custom body: the marker is replaced by free-form content, so the fixed prose on
-  // either side — suffix included, with its newline — must still reappear verbatim, with only
-  // the [Custom Body] slot's content varying. The local renderer separates intro and slot with
-  // a newline; the backend concatenates them directly, so that one newline is optional.
-  const prefixNoGap = prefix.replace(/\r?\n$/, "");
-  if (
-    unwrappedHtml.startsWith(prefixNoGap) &&
-    unwrappedHtml.endsWith(suffix) &&
-    unwrappedHtml.length > prefixNoGap.length + suffix.length
-  ) {
-    return true;
-  }
-
-  return false;
+/**
+ * renderPitch: intro and body are joined with a newline, and the marker and its one trailing
+ * newline are replaced by `slot` (the hook, placeholders filled) followed by a newline, or
+ * removed when there is no hook.
+ */
+function matchesLocalRender(intro: string, body: string, slot: string, actualHtml: string) {
+  const skeleton = `${intro}\n${body}`.trim();
+  const markerIndex = skeleton.indexOf(CUSTOM_BODY_MARKER);
+  if (markerIndex === -1) return sameRender(skeleton, actualHtml);
+  const prefix = skeleton.slice(0, markerIndex);
+  const suffix = skeleton.slice(markerIndex + CUSTOM_BODY_MARKER.length).replace(/^\r?\n/, "");
+  return sameRender(`${prefix}${slot ? `${slot}\n` : ""}${suffix}`, actualHtml);
 }
 
 /**
@@ -918,6 +931,18 @@ function divergenceFromTemplate(
 
   const unwrappedHtml = stripDarkWrapper(pitch.htmlBody || "");
   const actualHtml = stripBackendFooter(unwrappedHtml, template);
+  // The copy each renderer puts in the [Custom Body] slot. web-jam-back inserts the customBody
+  // its tweak sent (carried on the draft), escaped by renderCustomHtml, or nothing. The local
+  // renderer inserts the hook synthesizeCustomBodyHook makes from the options, the venue's notes
+  // or its location, exactly as renderPitch does, given the same customBody; the backend
+  // inserts its edit after filling placeholders, so none are filled in it.
+  const customBody = (options.customBody || pitch.customBody || "").trim();
+  const backendSlot = customBody ? renderCustomHtml(customBody) : "";
+  const localHook = synthesizeCustomBodyHook(venue, weekend, {
+    ...options,
+    customBody: customBody || undefined,
+    hasConversationIntro: Boolean(conversationContext),
+  }).trim();
 
   for (const intro of introVariants) {
     for (const tks of tokenVariants) {
@@ -927,8 +952,15 @@ function divergenceFromTemplate(
       const bodyResolved = template.bodyHtml
         ? substituteNonCustomBodyTokens(template.bodyHtml, tks)
         : "";
-      const skeleton = `${introResolved}\n${bodyResolved}`.trim();
-      if (matchesSkeleton(skeleton, actualHtml)) return null;
+      // Each renderer's join, marker and sanitizer rules are applied together, never mixed.
+      // renderPitch inserts the hook, then fills the placeholders, the hook's own included.
+      const localSlot = substituteTokens(localHook, { ...tks, customBody: undefined });
+      if (
+        matchesBackendRender(introResolved, bodyResolved, backendSlot, actualHtml) ||
+        matchesLocalRender(introResolved, bodyResolved, localSlot, actualHtml)
+      ) {
+        return null;
+      }
     }
   }
 
