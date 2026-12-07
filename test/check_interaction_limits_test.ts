@@ -125,6 +125,7 @@ Deno.test("Case 4: already expired returns warning naming expired date and runbo
 });
 
 Deno.test("Case 5: '{}' (no active limit) warns no limit is active and names runbook", async () => {
+  assertEquals(evaluateInteractionLimits("{}", FIXED_NOW).status, "warning");
   const sub = await runSubprocess({ GITHUB_ORG_LIMITS_TEST_JSON: "{}" });
   assertEquals(sub.code, 0);
   assert(sub.errStr.toLowerCase().includes("no github organization interaction limit is active"));
@@ -132,6 +133,7 @@ Deno.test("Case 5: '{}' (no active limit) warns no limit is active and names run
 });
 
 Deno.test("Case 6: empty HTTP 200 body '' warns no limit is active and names runbook", async () => {
+  assertEquals(evaluateInteractionLimits("", FIXED_NOW).status, "warning");
   const sub = await runSubprocess({ GITHUB_ORG_LIMITS_TEST_JSON: "" });
   assertEquals(sub.code, 0);
   assert(sub.errStr.toLowerCase().includes("no github organization interaction limit is active"));
@@ -141,6 +143,7 @@ Deno.test("Case 6: empty HTTP 200 body '' warns no limit is active and names run
 Deno.test("Case 7: weaker limit 'existing_users' warns and names runbook", async () => {
   const payload =
     '{"limit":"existing_users","origin":"organization","expires_at":"2027-06-07T12:00:00Z"}';
+  assertEquals(evaluateInteractionLimits(payload, FIXED_NOW).status, "warning");
   const sub = await runSubprocess({ GITHUB_ORG_LIMITS_TEST_JSON: payload });
   assertEquals(sub.code, 0);
   assert(sub.errStr.includes("existing_users"), sub.errStr);
@@ -151,6 +154,7 @@ Deno.test("Case 7: weaker limit 'existing_users' warns and names runbook", async
 Deno.test("Case 8: weaker limit 'contributors_only' warns and names runbook", async () => {
   const payload =
     '{"limit":"contributors_only","origin":"organization","expires_at":"2027-06-07T12:00:00Z"}';
+  assertEquals(evaluateInteractionLimits(payload, FIXED_NOW).status, "warning");
   const sub = await runSubprocess({ GITHUB_ORG_LIMITS_TEST_JSON: payload });
   assertEquals(sub.code, 0);
   assert(sub.errStr.includes("contributors_only"), sub.errStr);
@@ -161,6 +165,7 @@ Deno.test("Case 8: weaker limit 'contributors_only' warns and names runbook", as
 Deno.test("Case 9: unparseable expiry date warns naming 'not-a-date' and runbook", async () => {
   const payload =
     '{"limit":"collaborators_only","origin":"organization","expires_at":"not-a-date"}';
+  assertEquals(evaluateInteractionLimits(payload, FIXED_NOW).status, "warning");
   const sub = await runSubprocess({ GITHUB_ORG_LIMITS_TEST_JSON: payload });
   assertEquals(sub.code, 0);
   assert(sub.errStr.includes("not-a-date"), sub.errStr);
@@ -169,6 +174,7 @@ Deno.test("Case 9: unparseable expiry date warns naming 'not-a-date' and runbook
 
 Deno.test("Case 10: missing expires_at field warns missing expiry date and names runbook", async () => {
   const payload = '{"limit":"collaborators_only","origin":"organization"}';
+  assertEquals(evaluateInteractionLimits(payload, FIXED_NOW).status, "warning");
   const sub = await runSubprocess({ GITHUB_ORG_LIMITS_TEST_JSON: payload });
   assertEquals(sub.code, 0);
   assert(sub.errStr.toLowerCase().includes("missing expiry date"), sub.errStr);
