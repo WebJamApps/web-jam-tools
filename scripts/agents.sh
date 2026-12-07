@@ -58,6 +58,15 @@
 # Nothing here starts the agents on login or boot; the session starts only when
 # `agents` is typed.
 #
+# Whenever it creates, restarts or attaches to the session, it also starts the
+# Tailscale-only mobile web server (`deno task agents:web`, web-jam-tools#2070) in
+# the background unless ~/.config/agent-alerts/web-server.pid names a running one.
+# The server is detached from this terminal and logs to web-server.log beside its
+# PID file. If it exits straight away (Tailscale down, an unreadable token), the
+# command prints a warning with the server's reason and carries on; it waits at most
+# two seconds and never changes the exit code. Override the command with
+# AGENTS_WEB_CMD and the folder with AGENTS_WEB_DIR.
+#
 # Design reference:
 #   ~/Dropbox/web-jam-llms/Operations/agent-remote-access-design-2026-09-26.md
 #   ("The `agents` command").
@@ -120,6 +129,10 @@ UPDATE_SCRIPTS_CMD="${AGENTS_UPDATE_SCRIPTS_CMD:-$REPO_DIR/scripts/update-script
 FETCH_REPOS_CMD="${AGENTS_FETCH_REPOS_CMD:-}"
 HEALTH_REPORT_CMD="${AGENTS_HEALTH_REPORT_CMD:-deno task --config "$REPO_DIR/deno.json" health-report}"
 AGY_CONFIG_CMD="${AGENTS_AGY_CONFIG_CMD:-agy -p /config}"
+WEB_CMD="${AGENTS_WEB_CMD:-deno task --config "$REPO_DIR/deno.json" agents:web}"
+WEB_DIR="${AGENTS_WEB_DIR:-$HOME/.config/agent-alerts}"
+# Tenths of a second to watch a new web server for an early exit.
+WEB_START_WAIT="${AGENTS_WEB_START_WAIT:-20}"
 # agy skips the laptop's login keyring whenever any SSH_* variable is set, so a
 # session started over SSH (tablet or phone) made agy ask to log in again
 # (measured 2026-09-28, agy 1.2.12). Every tab starts without them, so the session
@@ -177,6 +190,42 @@ maybe_open_laptop_window() {
   return 0
 }
 
+# True (exit 0) when the PID file names a running mobile web server.
+web_server_running() {
+  local pid
+  pid=$(head -n 1 "$WEB_DIR/web-server.pid" 2>/dev/null) || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+# Start the mobile web server in the background unless one is running. Never blocks
+# for more than WEB_START_WAIT, never fails: a server that exits at once is reported
+# as a warning carrying the last line it logged.
+start_web_server() {
+  web_server_running && return 0
+  if [ ! -d "$WEB_DIR" ] && ! { mkdir -p "$WEB_DIR" && chmod 700 "$WEB_DIR"; } 2>/dev/null; then
+    echo "warning: mobile web server not started: cannot create $WEB_DIR; starting the agents anyway" >&2
+    return 0
+  fi
+  local log="$WEB_DIR/web-server.log" log_size pid i status reason
+  log_size=$(stat -c %s "$log" 2>/dev/null || echo 0)
+  setsid bash -c "$WEB_CMD" </dev/null >>"$log" 2>&1 &
+  pid=$!
+  for ((i = 0; i < WEB_START_WAIT; i++)); do
+    web_server_running && return 0
+    if ! kill -0 "$pid" 2>/dev/null; then
+      status=0
+      wait "$pid" || status=$?
+      [ "$status" -ne 0 ] || return 0
+      reason=$(tail -c +"$((log_size + 1))" "$log" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 || true)
+      echo "warning: mobile web server did not start (exit $status)${reason:+: $reason}; starting the agents anyway (log: $log)" >&2
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 0
+}
+
 # Return parked clients before removing the temporary session. Also runs on
 # failure: if the old agents session survived, its clients are switched back.
 # The holding session keeps the server alive without changing exit-empty.
@@ -197,6 +246,7 @@ finish_restart() {
 # Attach to the session (or switch to it from inside tmux), then exit.
 attach_and_exit() {
   finish_restart
+  start_web_server || true
   maybe_open_laptop_window || true
   # The invoking client was switched back by finish_restart. Its old pane and
   # tty are gone, so don't try to create a second attachment from this process.
