@@ -58,6 +58,19 @@
 # Nothing here starts the agents on login or boot; the session starts only when
 # `agents` is typed.
 #
+# Whenever it creates, restarts or attaches to the session, it also starts the
+# Tailscale-only mobile web server (`deno task agents:web`, web-jam-tools#2070) in
+# the background unless one is running. A server is running when it holds the lock
+# on ~/.config/agent-alerts/web-server.lock (checked with flock; the file is never
+# removed) and has recorded its live PID in web-server.pid; a leftover record, or one
+# naming some unrelated process, does not count. The server is told the tmux socket this command uses (-L / -S), so it acts
+# on the same session; a server already running for another socket is left alone
+# with a warning. It is detached from this terminal and logs to web-server.log
+# beside its PID file. If it exits straight away (Tailscale down, an unreadable token), the
+# command prints a warning with the server's reason and carries on; it waits at most
+# two seconds and never changes the exit code. Override the command with
+# AGENTS_WEB_CMD and the folder with AGENTS_WEB_DIR.
+#
 # Design reference:
 #   ~/Dropbox/web-jam-llms/Operations/agent-remote-access-design-2026-09-26.md
 #   ("The `agents` command").
@@ -120,6 +133,10 @@ UPDATE_SCRIPTS_CMD="${AGENTS_UPDATE_SCRIPTS_CMD:-$REPO_DIR/scripts/update-script
 FETCH_REPOS_CMD="${AGENTS_FETCH_REPOS_CMD:-}"
 HEALTH_REPORT_CMD="${AGENTS_HEALTH_REPORT_CMD:-deno task --config "$REPO_DIR/deno.json" health-report}"
 AGY_CONFIG_CMD="${AGENTS_AGY_CONFIG_CMD:-agy -p /config}"
+WEB_CMD="${AGENTS_WEB_CMD:-deno task --config "$REPO_DIR/deno.json" agents:web}"
+WEB_DIR="${AGENTS_WEB_DIR:-$HOME/.config/agent-alerts}"
+# Tenths of a second to watch a new web server for an early exit.
+WEB_START_WAIT="${AGENTS_WEB_START_WAIT:-20}"
 # agy skips the laptop's login keyring whenever any SSH_* variable is set, so a
 # session started over SSH (tablet or phone) made agy ask to log in again
 # (measured 2026-09-28, agy 1.2.12). Every tab starts without them, so the session
@@ -177,6 +194,86 @@ maybe_open_laptop_window() {
   return 0
 }
 
+# True (exit 0) while a mobile web server holds the lock on web-server.lock, from the
+# moment it claims it, before it is listening.
+web_server_claimed() {
+  local file="$WEB_DIR/web-server.lock" status=0
+  [ -f "$file" ] || return 1
+  flock -n -E 75 "$file" true 2>/dev/null || status=$?
+  [ "$status" -eq 75 ]
+}
+
+# Prints the tmux socket of the running mobile web server and returns 0, or returns 1
+# when none runs. Running: it holds the lock and has recorded a live PID, which it does
+# once it is listening.
+web_server_running() {
+  local pid="" socket=""
+  web_server_claimed || return 1
+  { read -r pid && read -r socket; } <"$WEB_DIR/web-server.pid" 2>/dev/null || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s\n' "${socket:-default}"
+}
+
+# The tmux socket this run uses, split for the web server. As in tmux, the last -L or
+# -S wins and -S overrides -L.
+web_socket() {
+  WEB_SOCKET_NAME=""
+  WEB_SOCKET_PATH=""
+  local i
+  for ((i = 0; i + 1 < ${#TMUX_ARGS[@]}; i += 2)); do
+    case "${TMUX_ARGS[i]}" in
+      -L) WEB_SOCKET_NAME="${TMUX_ARGS[i + 1]}" ;;
+      -S) WEB_SOCKET_PATH="${TMUX_ARGS[i + 1]}" ;;
+    esac
+  done
+  if [ -n "$WEB_SOCKET_PATH" ]; then
+    WEB_SOCKET_NAME=""
+    WEB_SOCKET_SPEC="-S $WEB_SOCKET_PATH"
+  elif [ -n "$WEB_SOCKET_NAME" ]; then
+    WEB_SOCKET_SPEC="-L $WEB_SOCKET_NAME"
+  else
+    WEB_SOCKET_SPEC="default"
+  fi
+}
+
+# Start the mobile web server in the background unless one is running. Never blocks
+# for more than WEB_START_WAIT, never fails: a server that exits at once is reported
+# as a warning carrying the last line it logged.
+start_web_server() {
+  local running
+  web_socket
+  if running=$(web_server_running); then
+    if [ "$running" != "$WEB_SOCKET_SPEC" ]; then
+      echo "warning: a mobile web server for tmux socket '$running' is already running; not starting one for '$WEB_SOCKET_SPEC'" >&2
+    fi
+    return 0
+  fi
+  if [ ! -d "$WEB_DIR" ] && ! { mkdir -p "$WEB_DIR" && chmod 700 "$WEB_DIR"; } 2>/dev/null; then
+    echo "warning: mobile web server not started: cannot create $WEB_DIR; starting the agents anyway" >&2
+    return 0
+  fi
+  local log="$WEB_DIR/web-server.log" log_size pid i status reason
+  log_size=$(stat -c %s "$log" 2>/dev/null || echo 0)
+  AGENTS_WEB_TMUX_SOCKET_NAME="$WEB_SOCKET_NAME" AGENTS_WEB_TMUX_SOCKET_PATH="$WEB_SOCKET_PATH" \
+    setsid bash -c "$WEB_CMD" </dev/null >>"$log" 2>&1 &
+  pid=$!
+  for ((i = 0; i < WEB_START_WAIT; i++)); do
+    web_server_running >/dev/null && return 0
+    if ! kill -0 "$pid" 2>/dev/null; then
+      status=0
+      wait "$pid" || status=$?
+      [ "$status" -ne 0 ] || return 0
+      # Another start won the claim on the PID file: that server is the one running.
+      web_server_claimed && return 0
+      reason=$(tail -c +"$((log_size + 1))" "$log" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 || true)
+      echo "warning: mobile web server did not start (exit $status)${reason:+: $reason}; starting the agents anyway (log: $log)" >&2
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 0
+}
+
 # Return parked clients before removing the temporary session. Also runs on
 # failure: if the old agents session survived, its clients are switched back.
 # The holding session keeps the server alive without changing exit-empty.
@@ -197,6 +294,7 @@ finish_restart() {
 # Attach to the session (or switch to it from inside tmux), then exit.
 attach_and_exit() {
   finish_restart
+  start_web_server || true
   maybe_open_laptop_window || true
   # The invoking client was switched back by finish_restart. Its old pane and
   # tty are gone, so don't try to create a second attachment from this process.

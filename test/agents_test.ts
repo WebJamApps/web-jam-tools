@@ -8,12 +8,17 @@
 // 5. A tab drops to a plain shell prompt when its agent exits instead of closing.
 // 6. The update command runs before a new session is created, never on attach, and a failure only warns.
 // 7. CLI flags (-L, -S, --no-attach, --help, unknown args) behave correctly.
+// 8. The mobile web server starts in the background unless one is running, and a failed start
+//    only warns (web-jam-tools#2070).
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { ACTIVE_REPOS } from "../src/shared/repos.ts";
 
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 const AGENTS_SCRIPT = `${REPO_ROOT}scripts/agents.sh`;
+// Every run gets a throwaway folder for the web server's PID file and log, so no test reads or
+// writes the live ~/.config/agent-alerts.
+const DEFAULT_WEB_DIR = Deno.makeTempDirSync({ prefix: "agents-web-dir-" });
 
 interface RunResult {
   code: number;
@@ -48,6 +53,9 @@ async function run(
       // which pulls dev into the canonical clone and reinstalls the machine's hooks from it.
       AGENTS_UPDATE_CMD: "true",
       AGENTS_UPDATE_SCRIPTS_CMD: "true",
+      // Unstubbed, this started the real mobile web server on the laptop's Tailscale address.
+      AGENTS_WEB_CMD: "true",
+      AGENTS_WEB_DIR: DEFAULT_WEB_DIR,
       ...(env ?? {}),
     },
   });
@@ -2198,3 +2206,186 @@ Deno.test(
     });
   },
 );
+
+// --- Mobile web server startup (web-jam-tools#2070) ---
+
+const AGENT_STUBS = {
+  AGENTS_CLAUDE_CMD: "sleep 60",
+  AGENTS_CODEX_CMD: "sleep 60",
+  AGENTS_AGY_CMD: "sleep 60",
+};
+
+/** Ends a background stub whose PID it wrote to a file, if it is still running. */
+async function stopRecorded(pidFile: string): Promise<void> {
+  try {
+    const pid = Number((await Deno.readTextFile(pidFile)).split("\n")[0]);
+    if (pid > 0) Deno.kill(pid, "SIGTERM");
+  } catch {
+    // already gone
+  }
+}
+
+function isRunning(pid: number): boolean {
+  try {
+    Deno.kill(pid, "SIGCONT");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A shell command standing in for the server: it takes the lock on web-server.lock with flock,
+ * records its PID and the tmux socket it serves in web-server.pid, and keeps running.
+ */
+function lockedServer(pidFile: string, socket: string): string {
+  const lockFile = pidFile.replace(/\.pid$/, ".lock");
+  return `exec flock ${lockFile} sh -c 'printf "%s\\n%s\\n" "$$" "${socket}" > ${pidFile}; exec sleep 30'`;
+}
+
+Deno.test("agents.sh starts the mobile web server in the background when it creates the session", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const webDir = `${tmpDir}/web`;
+    const pidFile = `${webDir}/web-server.pid`;
+    const seen = `${tmpDir}/socket-seen`;
+    try {
+      const res = await run("bash", [AGENTS_SCRIPT, "-L", socketName], {
+        TMUX_TMPDIR: tmpDir,
+        ...AGENT_STUBS,
+        AGENTS_WEB_DIR: webDir,
+        AGENTS_WEB_CMD: `echo listening; ` +
+          `echo "$AGENTS_WEB_TMUX_SOCKET_NAME|$AGENTS_WEB_TMUX_SOCKET_PATH" > ${seen}; ` +
+          lockedServer(pidFile, `-L ${socketName}`),
+      });
+      assertEquals(res.code, 0, res.stderr);
+      assert(!res.stderr.includes("mobile web server"), res.stderr);
+      const pid = Number((await Deno.readTextFile(pidFile)).split("\n")[0]);
+      assert(isRunning(pid), "the web server keeps running after agents.sh returns");
+      assertEquals((await Deno.stat(webDir)).mode! & 0o777, 0o700);
+      assert((await Deno.readTextFile(`${webDir}/web-server.log`)).includes("listening"));
+      // The server is told the socket this run used, so it acts on the same tmux session.
+      assertEquals((await Deno.readTextFile(seen)).trim(), `${socketName}|`);
+    } finally {
+      await stopRecorded(pidFile);
+    }
+  });
+});
+
+Deno.test("agents.sh leaves a running mobile web server alone and starts one on attach when none runs", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const webDir = `${tmpDir}/web`;
+    const pidFile = `${webDir}/web-server.pid`;
+    await Deno.mkdir(webDir, { recursive: true });
+    const marker = `${tmpDir}/web-started`;
+    const env = {
+      TMUX_TMPDIR: tmpDir,
+      ...AGENT_STUBS,
+      AGENTS_WEB_DIR: webDir,
+      AGENTS_WEB_CMD: `echo start >> ${marker}`,
+    };
+    const holder = new Deno.Command("bash", {
+      args: ["-c", lockedServer(pidFile, `-L ${socketName}`)],
+    }).spawn();
+    try {
+      for (let i = 0; i < 50 && !(await Deno.readTextFile(pidFile).catch(() => "")); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      // A server holding the lock, with a live PID, for this socket: left alone, no warning.
+      const first = await run("bash", [AGENTS_SCRIPT, "-L", socketName], env);
+      assertEquals(first.code, 0, first.stderr);
+      assert(!first.stderr.includes("mobile web server"), first.stderr);
+      await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+    } finally {
+      await stopRecorded(pidFile);
+      await holder.status;
+    }
+
+    // The file now names a live but unrelated process (this test) and nobody holds its lock:
+    // that is no server, so attaching starts one.
+    await Deno.writeTextFile(pidFile, `${Deno.pid}\n-L ${socketName}\n`);
+    const attach = await run("bash", [AGENTS_SCRIPT, "-L", socketName], env);
+    assertEquals(attach.code, 0, attach.stderr);
+    assertEquals((await Deno.readTextFile(marker)).trim(), "start");
+  });
+});
+
+Deno.test("agents.sh warns and starts no second server when one runs for another tmux socket", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const webDir = `${tmpDir}/web`;
+    const pidFile = `${webDir}/web-server.pid`;
+    await Deno.mkdir(webDir, { recursive: true });
+    const marker = `${tmpDir}/web-started`;
+    const holder = new Deno.Command("bash", { args: ["-c", lockedServer(pidFile, "default")] })
+      .spawn();
+    try {
+      for (let i = 0; i < 50 && !(await Deno.readTextFile(pidFile).catch(() => "")); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const res = await run("bash", [AGENTS_SCRIPT, "-L", socketName], {
+        TMUX_TMPDIR: tmpDir,
+        ...AGENT_STUBS,
+        AGENTS_WEB_DIR: webDir,
+        AGENTS_WEB_CMD: `echo start >> ${marker}`,
+      });
+      assertEquals(res.code, 0, res.stderr);
+      assert(
+        res.stderr.includes(
+          `warning: a mobile web server for tmux socket 'default' is already running; ` +
+            `not starting one for '-L ${socketName}'`,
+        ),
+        res.stderr,
+      );
+      await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+    } finally {
+      await stopRecorded(pidFile);
+      await holder.status;
+    }
+  });
+});
+
+Deno.test("agents.sh warns with the server's reason and starts the agents when the web server fails", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const res = await run("bash", [AGENTS_SCRIPT, "-L", socketName], {
+      TMUX_TMPDIR: tmpDir,
+      ...AGENT_STUBS,
+      AGENTS_WEB_DIR: `${tmpDir}/web`,
+      AGENTS_WEB_CMD:
+        "echo 'agents-web: refusing to start: tailscale ip -4 failed: not running' >&2; exit 1",
+    });
+    assertEquals(res.code, 0, res.stderr);
+    assert(
+      res.stderr.includes(
+        "warning: mobile web server did not start (exit 1): agents-web: refusing to start: " +
+          "tailscale ip -4 failed: not running; starting the agents anyway",
+      ),
+      res.stderr,
+    );
+    const hasSession = await run("tmux", ["-L", socketName, "has-session", "-t", "agents"], {
+      TMUX_TMPDIR: tmpDir,
+    });
+    assertEquals(hasSession.code, 0, "the agents start anyway");
+  });
+});
+
+Deno.test("agents.sh does not wait on a web server that is still starting", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const bgPid = `${tmpDir}/bg.pid`;
+    try {
+      const started = Date.now();
+      const res = await run("bash", [AGENTS_SCRIPT, "-L", socketName], {
+        TMUX_TMPDIR: tmpDir,
+        ...AGENT_STUBS,
+        AGENTS_WEB_DIR: `${tmpDir}/web`,
+        AGENTS_WEB_START_WAIT: "3",
+        // Never writes a PID file and never exits within the wait.
+        AGENTS_WEB_CMD: `echo $$ > ${bgPid}; exec sleep 30`,
+      });
+      assertEquals(res.code, 0, res.stderr);
+      assert(!res.stderr.includes("mobile web server"), res.stderr);
+      assert(Date.now() - started < 15_000, "agents.sh returned without waiting on the server");
+      assert(isRunning(Number((await Deno.readTextFile(bgPid)).trim())));
+    } finally {
+      await stopRecorded(bgPid);
+    }
+  });
+});
