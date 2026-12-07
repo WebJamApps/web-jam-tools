@@ -45,6 +45,7 @@ async function run(
       TMUX_PANE: "",
       AGENTS_LAPTOP_WINDOW_CMD: "true",
       AGENTS_CHECK_TOKEN_EXPIRY_CMD: "true",
+      AGENTS_CHECK_ORG_LIMITS_CMD: "true",
       AGENTS_CHECK_SNAP_UPDATES_CMD: "true",
       AGENTS_HEALTH_REPORT_CMD: "true",
       AGENTS_AGY_CONFIG_CMD: "printf 'toolPermission\\trequest-review\\n'",
@@ -731,6 +732,74 @@ Deno.test(
       const res2 = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
       assertEquals(res2.code, 0, res2.stderr);
       assertEquals((await Deno.readTextFile(marker)).trim().split("\n"), expected);
+    });
+  },
+);
+
+Deno.test(
+  "agents.sh runs check-org-interaction-limits after check-token-expiry and before snap updates on new session, and skips on attach (web-jam-tools#2075)",
+  async () => {
+    await withThrowawayTmux(async (socketName, tmpDir) => {
+      const marker = `${tmpDir}/order.txt`;
+      const env = {
+        TMUX_TMPDIR: tmpDir,
+        AGENTS_CLAUDE_CMD: "sleep 60",
+        AGENTS_CODEX_CMD: "sleep 60",
+        AGENTS_AGY_CMD: "sleep 60",
+        AGENTS_UPDATE_CMD: "true",
+        AGENTS_CHECK_TOKEN_EXPIRY_CMD: `echo check-token-expiry >> "${marker}"`,
+        AGENTS_CHECK_ORG_LIMITS_CMD: `echo check-org-limits >> "${marker}"`,
+        AGENTS_CHECK_SNAP_UPDATES_CMD: `echo check-snap-updates >> "${marker}"`,
+        AGENTS_UPDATE_SCRIPTS_CMD: `echo update-scripts >> "${marker}"`,
+      };
+      const expected = [
+        "check-token-expiry",
+        "check-org-limits",
+        "check-snap-updates",
+        "update-scripts",
+      ];
+      const res1 = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+      assertEquals(res1.code, 0, res1.stderr);
+      assertEquals((await Deno.readTextFile(marker)).trim().split("\n"), expected);
+
+      // Attaching to an existing session must not re-run check-org-limits.
+      const res2 = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+      assertEquals(res2.code, 0, res2.stderr);
+      assertEquals((await Deno.readTextFile(marker)).trim().split("\n"), expected);
+    });
+  },
+);
+
+Deno.test(
+  "agents.sh starts the agents and exits 0 whatever check-org-interaction-limits reports (web-jam-tools#2075)",
+  async () => {
+    await withThrowawayTmux(async (socketName, tmpDir) => {
+      const res = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], {
+        TMUX_TMPDIR: tmpDir,
+        AGENTS_CLAUDE_CMD: "sleep 60",
+        AGENTS_CODEX_CMD: "sleep 60",
+        AGENTS_AGY_CMD: "sleep 60",
+        AGENTS_UPDATE_CMD: "true",
+        AGENTS_CHECK_ORG_LIMITS_CMD:
+          "echo 'warning: no GitHub organization interaction limit is active' >&2; exit 1",
+        AGENTS_UPDATE_SCRIPTS_CMD: "true",
+        AGENTS_LAPTOP_WINDOW_CMD: "true",
+      });
+      assertEquals(res.code, 0, res.stderr);
+      assert(
+        res.stderr.includes("warning: no GitHub organization interaction limit is active"),
+        `expected check warning in: ${res.stderr}`,
+      );
+      assert(
+        res.stderr.includes(
+          "warning: GitHub org interaction-limits check failed; starting the agents anyway",
+        ),
+        `expected failure warning in: ${res.stderr}`,
+      );
+      const has = await run("tmux", ["-L", socketName, "has-session", "-t", "agents"], {
+        TMUX_TMPDIR: tmpDir,
+      });
+      assertEquals(has.code, 0);
     });
   },
 );

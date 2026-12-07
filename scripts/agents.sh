@@ -28,6 +28,11 @@
 # and warns from 14 days before expiry. A failed check only warns and never stops the agents
 # from starting. Override the command with AGENTS_CHECK_TOKEN_EXPIRY_CMD.
 #
+# Straight after that, in the same situations, it checks WebJamApps GitHub organization
+# interaction limits (web-jam-tools#2075) and warns when missing, weaker than
+# collaborators_only, or within 14 days of expiry. A failed check only warns and never stops
+# the agents from starting. Override the command with AGENTS_CHECK_ORG_LIMITS_CMD.
+#
 # Straight after that, in the same situations, it warns about snap updates that have been
 # waiting for 3 days or more, in the terminal and as a desktop notification. A failed check only
 # warns and never stops the agents from starting. Override the command with
@@ -128,6 +133,7 @@ CODEX_CMD="${AGENTS_CODEX_CMD:-codex -c 'hooks.PermissionRequest=[{matcher=\".*\
 AGY_CMD="${AGENTS_AGY_CMD:-agy}"
 UPDATE_CMD="${AGENTS_UPDATE_CMD:-$REPO_DIR/scripts/update-all.sh}"
 CHECK_TOKEN_EXPIRY_CMD="${AGENTS_CHECK_TOKEN_EXPIRY_CMD:-deno task --config "$REPO_DIR/deno.json" check-token-expiry}"
+CHECK_ORG_LIMITS_CMD="${AGENTS_CHECK_ORG_LIMITS_CMD:-deno task --config "$REPO_DIR/deno.json" check-org-interaction-limits}"
 CHECK_SNAP_UPDATES_CMD="${AGENTS_CHECK_SNAP_UPDATES_CMD:-deno task --config "$REPO_DIR/deno.json" check-snap-updates}"
 UPDATE_SCRIPTS_CMD="${AGENTS_UPDATE_SCRIPTS_CMD:-$REPO_DIR/scripts/update-scripts.sh}"
 FETCH_REPOS_CMD="${AGENTS_FETCH_REPOS_CMD:-}"
@@ -389,6 +395,12 @@ fi
 # A failed check or warning must never stop the agents from starting.
 if ! bash -c "$CHECK_TOKEN_EXPIRY_CMD"; then
   echo "warning: GitHub token expiry check failed; starting the agents anyway" >&2
+fi
+
+# Check WebJamApps GitHub org interaction limits right after token expiry (not when only attaching, web-jam-tools#2075).
+# A failed check or warning must never stop the agents from starting.
+if ! bash -c "$CHECK_ORG_LIMITS_CMD"; then
+  echo "warning: GitHub org interaction-limits check failed; starting the agents anyway" >&2
 fi
 
 # Warn about snap updates that have stopped arriving (same situations; never blocks startup).
