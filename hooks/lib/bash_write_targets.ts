@@ -406,7 +406,12 @@ function inlineCode(name: string, args: string[]): string | null {
     : name;
   const invocation = readInterpreterScript([canonical, ...args]);
   if (invocation) {
-    return invocation.script?.kind === "inline" ? invocation.script.code : null;
+    // Code preloaded before the script runs too, so its writes count.
+    const code = [
+      ...invocation.inlinePreloads,
+      ...(invocation.script?.kind === "inline" ? [invocation.script.code] : []),
+    ];
+    return code.length ? code.join("\n") : null;
   }
   if (name === "deno") return null;
   const codeFlags = ["-e", "-E", "-p", "--eval", "--print"];

@@ -775,6 +775,39 @@ const SHELL_SYNTAX_CASES: Array<{
     deny: true,
   },
   { command: 'deno run -A "data:application/typescript,console.log(1)"', deny: false },
+  // A file address's query and fragment are not part of the file Deno opens (review of
+  // web-jam-tools#2082, first Must Fix item).
+  {
+    command: 'deno run -A "file:///tmp/s.sh?v=1#top" /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s.sh?v=1#top"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    // Deno runs s.sh; the query must not steer the check to a safe file that exists.
+    command: 'deno run -A "file:///tmp/s.sh?/../../../etc/hostname"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: 'deno run -A --preload "file:///tmp/s.sh#top" npm:jscpd /tmp/scratch',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // A data: preload is inline code that runs first (second Must Fix item).
+  {
+    command:
+      `deno run -A --preload "data:application/typescript,Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')" npm:jscpd /tmp/scratch`,
+    deny: true,
+  },
+  {
+    command: 'deno run -A --preload "data:application/typescript,console.log(1)" npm:jscpd /tmp/x',
+    deny: false,
+  },
 ];
 
 for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {

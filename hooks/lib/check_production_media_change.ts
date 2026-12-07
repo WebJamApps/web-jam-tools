@@ -596,6 +596,7 @@ function findScriptArgument(
   if (invocation) {
     return [
       ...invocation.preloads.map((path) => ({ kind: "file" as const, path })),
+      ...invocation.inlinePreloads.map((code) => ({ kind: "inline" as const, code })),
       ...(invocation.script && invocation.script.kind !== "heredoc" ? [invocation.script] : []),
     ];
   }

@@ -114,6 +114,15 @@ Deno.test("shared interpreter selection preserves production-media decisions on 
         true,
       ],
       [`node -r ${missing} -e 'console.log(1)'`, true],
+      // Deno file addresses name only their path; a data: preload is inline code (review of
+      // web-jam-tools#2082).
+      [`deno run "file://${safe}?v=1#top"`, false],
+      [`deno run --preload "file://${preload}#top" ${safe}`, true],
+      [
+        `deno run --preload 'data:,Deno.removeSync("${home}/Dropbox/joshandmariamusic/audio/take1.wav")' ${safe}`,
+        true,
+      ],
+      [`deno run --preload 'data:,console.log(1)' ${safe}`, false],
     ];
     const shim = path.join(REPO_ROOT, "hooks/agy-hook-shim.sh");
     for (const [command, deny] of cases) {

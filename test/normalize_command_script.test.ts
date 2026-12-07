@@ -150,6 +150,19 @@ Deno.test("Deno specifiers: file preloads, encoded data, bare deno, eval code an
   ]);
   assertEquals(read("run", "--require=jsr:@std/dotenv/load", "/tmp/s.ts")?.preloads, []);
   assertEquals(read("run", "--preload", "https://x.test/p.ts", "/tmp/s.ts")?.preloads, []);
+  // A file address names only its path, as Deno opens it: never a query or fragment.
+  assertEquals(read("run", "file:///tmp/s.ts?x=%2Fa#frag")?.script, file("/tmp/s.ts"));
+  assertEquals(
+    read("run", "--preload", "file:///tmp/pre.ts?v=1#top", "/tmp/s.ts")?.preloads,
+    ["/tmp/pre.ts"],
+  );
+  assertEquals(read("run", "file://localhost/tmp/a%2Fb.ts#x")?.script, file("/tmp/a/b.ts"));
+  assertEquals(read("run", "file:/tmp/s.ts")?.script, file("/tmp/s.ts"));
+  // A data: preload is code that runs first: it goes to the inline checks, not the file list.
+  const inline = read("run", "--preload", "data:,Deno.readTextFileSync(%22/a%22)", "/tmp/s.ts");
+  assertEquals(inline?.preloads, []);
+  assertEquals(inline?.inlinePreloads, ['Deno.readTextFileSync("/a")']);
+  assertEquals(read("run", "--preload", "/tmp/pre.ts", "/tmp/s.ts")?.inlinePreloads, []);
   // Percent-encoded file and data addresses are decoded.
   assertEquals(read("run", "file:///tmp/a%20b.ts")?.script, file("/tmp/a b.ts"));
   assertEquals(read("run", "data:,console.log(%22hi%22)")?.script, code('console.log("hi")'));

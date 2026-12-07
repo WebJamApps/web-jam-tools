@@ -107,6 +107,11 @@ Deno.test("script file naming: argument aliases, reassignment, comments and unre
   assertEquals(targets(`python3 -c 'import sys; open(sys.argv[1],"w")' "$HOME/a"`), [CWD]);
   assertEquals(targets(`python3 -c 'p = "/tmp/a"; open(p,"w") # p = "AGENTS.md"'`), ["/tmp/a"]);
   assertEquals(targets(`python3 main.py -c 'open("AGENTS.md","w")'`), []);
+  // A Deno data: preload is inline code, so its writes count (review of web-jam-tools#2082).
+  assertEquals(
+    targets(`deno run --preload 'data:,Deno.writeTextFileSync("/tmp/a.md","x")' npm:jscpd /tmp/x`),
+    ["/tmp/a.md"],
+  );
   assertEquals(targets("cd $S; echo x > /tmp/a; cd /repo && echo x > b"), ["/tmp/a", "/repo/b"]);
 });
 

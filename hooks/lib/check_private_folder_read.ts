@@ -18,6 +18,7 @@
 import * as path from "jsr:@std/path@^1.0.0";
 import {
   ASSIGN_RE,
+  fileUrlPath,
   MAX_WRAPPER_ITERATIONS,
   type Quote,
   readInterpreterHeredocs,
@@ -259,8 +260,16 @@ function withoutWebAddresses(text: string): string {
   // Command substitutions, backtick substitutions, and unspaced shell operators
   // (; | &) execute locally even when embedded in or directly adjacent to a URL.
   // Leave them visible to the command/path checks.
-  return text.replace(/https?:\/\/(?:(?!\$\()[^\s"'`<>;&|])+/g, "").replaceAll("file://", "");
+  return text.replace(/https?:\/\/(?:(?!\$\()[^\s"'`<>;&|])+/g, "").replace(
+    FILE_ADDRESS,
+    (address) => fileUrlPath(address) ?? address.slice("file://".length),
+  );
 }
+
+// A file:// address, up to shell syntax: its path (which may hold $VAR), then any query or
+// fragment. It is read as the path Deno and curl open, so a query such as `?/../x` cannot point
+// the checks at a different file than the one that runs.
+const FILE_ADDRESS = /file:\/\/[^\s"'`<>;&|?#()]*(?:[?#][^\s"'`<>;&|()$]*)?/g;
 
 function namedSocket(text: string): boolean {
   return /\.dropbox\/(?:command_socket|iface_socket)(?=$|[\s"'`),;\/])/m.test(text);
@@ -1837,8 +1846,13 @@ function inspectShell(
       if (denied) return denied;
     }
     const scriptCall = readInterpreterScript(argv.map(unprotectSingleQuotedMetachars));
-    if (scriptCall?.script?.kind === "inline") {
-      const denied = inspectScript(scriptCall.script.code, { ...context }, {
+    // Inline code: the script given as code, and any code preloaded before it.
+    const inlineCode = [
+      ...(scriptCall?.inlinePreloads ?? []),
+      ...(scriptCall?.script?.kind === "inline" ? [scriptCall.script.code] : []),
+    ];
+    for (const code of inlineCode) {
+      const denied = inspectScript(code, { ...context }, {
         scriptDepth: depths.scriptDepth,
         shellDepth: depths.shellDepth + 1,
       });

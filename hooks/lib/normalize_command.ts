@@ -1532,7 +1532,10 @@ export type InterpreterScript =
 export interface InterpreterInvocation {
   language: "python" | "javascript" | "typescript";
   script: InterpreterScript | null;
+  /** Local files that run before the script; read and judged like a script file. */
   preloads: string[];
+  /** Code that runs before the script (a Deno `data:` preload); judged like inline code. */
+  inlinePreloads: string[];
   args: string[];
 }
 
@@ -1629,14 +1632,26 @@ const DENO_SUBCOMMANDS = new Set([
  */
 const DENO_NON_LOCAL_MODULE = /^(?:npm:|jsr:|node:|https?:\/\/)|^https:wjt-url$/;
 
-/** The local path a `file://` or `file://localhost` address names, or null for anything else. */
-function denoFileUrlPath(value: string): string | null {
-  const match = /^file:\/\/(?:localhost)?(\/[\s\S]*)$/.exec(value);
-  if (!match) return null;
+/**
+ * The local path a `file:` address names, read as a URL the way Deno reads it: only the path
+ * counts (never a query or fragment), percent-decoded like `fromFileUrl`, and only for an empty
+ * or `localhost` host. Anything else is null, so the caller keeps the text as a path to refuse.
+ */
+export function fileUrlPath(value: string): string | null {
+  if (!value.startsWith("file:")) return null;
+  let url: URL;
   try {
-    return decodeURIComponent(match[1]);
+    url = new URL(value);
   } catch {
-    return match[1];
+    return null;
+  }
+  if (url.protocol !== "file:" || (url.hostname !== "" && url.hostname !== "localhost")) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(url.pathname.replace(/%(?![0-9A-Fa-f]{2})/g, "%25"));
+  } catch {
+    return url.pathname;
   }
 }
 
@@ -1687,7 +1702,13 @@ export function readInterpreterScript(
   const deno = name === "deno";
   if (!python && !node && !deno) return null;
   const language = python ? "python" : node ? "javascript" : "typescript";
-  const result: InterpreterInvocation = { language, script: null, preloads: [], args: [] };
+  const result: InterpreterInvocation = {
+    language,
+    script: null,
+    preloads: [],
+    inlinePreloads: [],
+    args: [],
+  };
   // Headers retain <<EOF or << EOF; their bodies are handled by the caller.
   const words: string[] = [];
   for (let i = 1; i < argv.length; i++) {
@@ -1734,7 +1755,7 @@ export function readInterpreterScript(
     if (DENO_NON_LOCAL_MODULE.test(value)) return null;
     const code = denoDataUrlCode(value);
     if (code !== null) return { kind: "inline", code };
-    return { kind: "file", path: denoFileUrlPath(value) ?? value };
+    return { kind: "file", path: fileUrlPath(value) ?? value };
   };
   const positional = (value: string | undefined, from: number) =>
     finish(
@@ -1757,7 +1778,11 @@ export function readInterpreterScript(
     if (!executes) return;
     if (deno) {
       // Registry, built-in and web preloads are not local files, like Node's package preloads.
-      if (!DENO_NON_LOCAL_MODULE.test(value)) result.preloads.push(denoFileUrlPath(value) ?? value);
+      if (DENO_NON_LOCAL_MODULE.test(value)) return;
+      // A data: preload is code that runs before the script, judged like inline code.
+      const code = denoDataUrlCode(value);
+      if (code !== null) result.inlinePreloads.push(code);
+      else result.preloads.push(fileUrlPath(value) ?? value);
       return;
     }
     // Node package specifiers such as dotenv/config are not local script files.
@@ -1767,7 +1792,7 @@ export function readInterpreterScript(
     const arg = args[i];
     if (arg === "--") return positional(args[i + 1], i + 2);
     if (["--help", "--version", "-h", ...(node ? ["-v"] : ["-V"])].includes(arg)) {
-      return { ...result, preloads: [] };
+      return { ...result, preloads: [], inlinePreloads: [] };
     }
     if (denoRepl) continue;
     if (python && arg === "-m") return finish(heredocScript, i + 2);
