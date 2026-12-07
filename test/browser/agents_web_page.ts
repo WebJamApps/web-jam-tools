@@ -22,8 +22,18 @@ function held() {
   return { ready, release };
 }
 
-/** A state answer: the pane text, or the whole answer when a test needs no pane or no session. */
-type Answer = string | { sessionRunning: boolean; paneRead: boolean; output: string };
+/**
+ * A state answer: the pane text, the whole answer when a test needs no pane or no session, an
+ * HTTP error status, or a dropped connection.
+ */
+type Answer =
+  | string
+  | { sessionRunning: boolean; paneRead: boolean; output: string }
+  | { status: number }
+  | "network error";
+
+/** A state request that never answers. */
+const never = () => new Promise<Answer>(() => {});
 
 async function openPage(
   browser: Browser,
@@ -44,6 +54,10 @@ async function openPage(
       counts.set(tab, nth);
       asked++;
       const answer = await paneFor(tab, nth);
+      if (answer === "network error") return await route.abort("failed");
+      if (typeof answer === "object" && "status" in answer) {
+        return await route.fulfill({ status: answer.status, body: "" });
+      }
       const shape = typeof answer === "string"
         ? { sessionRunning: true, paneRead: true, output: answer }
         : answer;
@@ -160,6 +174,51 @@ Deno.test("the phone page keeps the pane on screen and its controls on the same 
         await keyButton(page, "y").click({ force: true });
         await page.waitForTimeout(100);
         assertEquals(posted.filter((p) => p.path !== "/api/select"), []);
+        await page.close();
+      },
+    );
+
+    await t.step("a request that never answers is abandoned and polling carries on", async () => {
+      // The first request hangs. Past the page's 6-second deadline the timer asks again.
+      const { page, asked } = await openPage(
+        browser,
+        (tab, nth) => nth === 1 ? never() : Promise.resolve(`${tab.toUpperCase()} PANE`),
+      );
+      await page.waitForTimeout(3000);
+      assertEquals(asked(), 1, "no second request while the first is within its deadline");
+      assert(await keyButton(page, "y").isDisabled());
+      await page.locator("#out", { hasText: "CLAUDE PANE" }).waitFor({ timeout: 10000 });
+      assert(await keyButton(page, "y").isEnabled());
+      await page.close();
+    });
+
+    await t.step(
+      "a failed refresh clears the pane and locks the controls until a fresh one",
+      async () => {
+        // A good pane, then a dropped connection, then a 500, then a good pane again.
+        const answers: Answer[] = ["CLAUDE PANE", "network error", { status: 500 }, "CLAUDE AGAIN"];
+        const { page, posted } = await openPage(
+          browser,
+          (_tab, nth) => Promise.resolve(answers[Math.min(nth, answers.length) - 1]),
+        );
+        await page.locator("#out", { hasText: "CLAUDE PANE" }).waitFor();
+        assert(await keyButton(page, "y").isEnabled());
+
+        await page.locator("#status", { hasText: "Laptop unreachable" }).waitFor({ timeout: 5000 });
+        assertEquals(await page.locator("#out").textContent(), "");
+        assert(await keyButton(page, "y").isDisabled());
+        assert(await page.locator("#send").isDisabled());
+        await keyButton(page, "y").click({ force: true });
+
+        await page.locator("#status", { hasText: "Could not read the agents (500)" }).waitFor({
+          timeout: 5000,
+        });
+        assertEquals(await page.locator("#out").textContent(), "");
+        assert(await keyButton(page, "y").isDisabled());
+
+        await page.locator("#out", { hasText: "CLAUDE AGAIN" }).waitFor({ timeout: 5000 });
+        assert(await keyButton(page, "y").isEnabled());
+        assertEquals(posted.filter((p) => p.path === "/api/key"), [], "nothing sent while stale");
         await page.close();
       },
     );

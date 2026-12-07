@@ -391,6 +391,8 @@ export const PAGE_HTML = `<!DOCTYPE html>
   let latest = 0;
   let pending = 0;
   let follow = true;
+  // Longer than the two-second poll, so a slow laptop still answers, but finite.
+  const STATE_DEADLINE_MS = 6000;
 
   function setShown(value) {
     shown = value;
@@ -405,27 +407,40 @@ export const PAGE_HTML = `<!DOCTYPE html>
     }).then((r) => { if (!r.ok) status.textContent = "Not sent (" + r.status + ")"; return r; });
   }
 
+  // The current request failed: drop the pane it would have replaced and lock the controls until
+  // a fresh pane arrives, so nothing is sent against output that may be stale.
+  function failed(message) {
+    out.textContent = "";
+    setShown(null);
+    status.textContent = message;
+  }
+
   // The timer polls only when no request is waiting, so a reply slower than the timer still
-  // lands. A tab switch or an action asks again at once (fresh), which drops the older request.
+  // lands; one that never answers is abandoned at STATE_DEADLINE_MS. A tab switch or an action
+  // asks again at once (fresh), which drops the older request.
   async function refresh(fresh) {
     if (pending !== 0 && !fresh) return;
     const seq = ++latest;
     pending = seq;
     const want = tab;
+    // A request that has not answered by the deadline is abandoned, so polling carries on.
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), STATE_DEADLINE_MS);
     let r, s;
     try {
-      r = await fetch("/api/state?tab=" + want, { cache: "no-store" });
+      r = await fetch("/api/state?tab=" + want, { cache: "no-store", signal: deadline.signal });
       s = r.status === 200 ? await r.json() : null;
     } catch {
-      if (seq === latest) status.textContent = "Laptop unreachable; is Tailscale on?";
+      if (seq === latest) failed("Laptop unreachable; is Tailscale on?");
       return;
     } finally {
+      clearTimeout(timer);
       if (pending === seq) pending = 0;
     }
     // A dropped request's answer, or one for a tab no longer picked, never replaces the screen.
     if (seq !== latest || want !== tab) return;
-    if (r.status === 401) { status.textContent = "Signed out: open the bookmarked link again."; return; }
-    if (!s) { status.textContent = "Could not read the agents (" + r.status + ")"; return; }
+    if (r.status === 401) { failed("Signed out: open the bookmarked link again."); return; }
+    if (!s) { failed("Could not read the agents (" + r.status + ")"); return; }
     status.textContent = !s.sessionRunning ? "The agents session is not running." :
       s.paneRead ? "" : "The " + want + " tab is not open.";
     for (const b of document.querySelectorAll("#tabs button")) {
