@@ -1,25 +1,79 @@
 // test/integration/book_gig_backend/fixture.ts — the fictitious April 2–4, 2027 data the
-// real-backend /book-gig test seeds: three silent follow-ups (cold, returning, upcoming), one
-// newly mined and one other first pitch, and two historically approved venues that since
-// replied or filled, with the stored approval naming the follow-ups and the dropped two.
+// real-backend /book-gig test seeds, at the dated example's counts: 211 historically approved
+// venues (193 silent venues pitched twice and 18 that since replied, declined or filled) and
+// 15 eligible first pitches, 13 of them newly mined. The expected run is exactly the 208
+// eligible IDs. Follow-ups cycle through cold, returning (a past gig) and upcoming (a booked
+// gig). The named venues below are the ones the test checks one by one.
 
 export const BATCH = "2027-04-02-to-2027-04-04";
 
 export const oid = (n: number) => `66000000000000000000${String(n).padStart(4, "0")}`;
-export const V = {
-  coldFollowUp: { _id: oid(1), name: "Fixture Cold Follow-up Taproom", contact: "Avery" },
-  returningFollowUp: { _id: oid(2), name: "Fixture Returning Hall", contact: "Blake" },
-  upcomingFollowUp: { _id: oid(3), name: "Fixture Upcoming Cellar", contact: "Casey" },
-  mined: { _id: oid(4), name: "Fixture Newly Mined Brewery", contact: "Devon" },
-  otherFirst: { _id: oid(5), name: "Fixture First Pitch Cafe", contact: "Emery" },
-  replied: { _id: oid(6), name: "Fixture Replied Pub", contact: "Finley" },
-  filled: { _id: oid(7), name: "Fixture Filled Saloon", contact: "Gray" },
+
+export type Relation = "cold" | "returning" | "upcoming";
+export interface FixtureVenue {
+  _id: string;
+  name: string;
+  contact: string;
+  relation?: Relation;
+  /** For a dropped venue: the outreach status that took it out of the run. */
+  status?: string;
+}
+
+let next = 0;
+const make = (name: string, extra: Partial<FixtureVenue> = {}): FixtureVenue => {
+  next += 1;
+  return { _id: oid(next), name, contact: `Contact${next}`, ...extra };
 };
-export const FOLLOW_UPS = [V.coldFollowUp, V.returningFollowUp, V.upcomingFollowUp];
-export const RUN = [...FOLLOW_UPS, V.mined, V.otherFirst].map((v) => v._id);
-export const DROPPED = [V.replied, V.filled].map((v) => v._id);
+
+export const V = {
+  coldFollowUp: make("Fixture Cold Follow-up Taproom", { contact: "Avery", relation: "cold" }),
+  returningFollowUp: make("Fixture Returning Hall", { contact: "Blake", relation: "returning" }),
+  upcomingFollowUp: make("Fixture Upcoming Cellar", { contact: "Casey", relation: "upcoming" }),
+  mined: make("Fixture Newly Mined Brewery", { contact: "Devon" }),
+  otherFirst: make("Fixture First Pitch Cafe", { contact: "Emery" }),
+  replied: make("Fixture Replied Pub", { contact: "Finley", status: "replied" }),
+  filled: make("Fixture Filled Saloon", { contact: "Gray", status: "target-filled" }),
+};
+
+const RELATIONS: Relation[] = ["cold", "returning", "upcoming"];
+const DROP_STATUSES = ["replied", "not-interested", "target-filled"];
+
+export const FOLLOW_UPS: FixtureVenue[] = [
+  V.coldFollowUp,
+  V.returningFollowUp,
+  V.upcomingFollowUp,
+  ...Array.from(
+    { length: 190 },
+    (_, i) => make(`Fixture Follow-up Venue ${i + 1}`, { relation: RELATIONS[i % 3] }),
+  ),
+];
+export const MINED: FixtureVenue[] = [
+  V.mined,
+  ...Array.from({ length: 12 }, (_, i) => make(`Fixture Mined Venue ${i + 1}`)),
+];
+export const OTHER_FIRST: FixtureVenue[] = [V.otherFirst, make("Fixture First Pitch Bistro")];
+export const DROPPED_VENUES: FixtureVenue[] = [
+  V.replied,
+  V.filled,
+  ...Array.from(
+    { length: 16 },
+    (_, i) => make(`Fixture Dropped Venue ${i + 1}`, { status: DROP_STATUSES[i % 3] }),
+  ),
+];
+
+export const RUN = [...FOLLOW_UPS, ...MINED, ...OTHER_FIRST].map((v) => v._id);
+export const DROPPED = DROPPED_VENUES.map((v) => v._id);
 export const OLD_APPROVAL = "2026-10-20T12:00:00.000Z";
+/** The two earlier pitches of every historically approved venue; the first fills the date. */
+export const PITCHES = ["2026-10-15T12:00:00.000Z", "2026-11-01T12:00:00.000Z"];
 export const emailOf = (id: string) => `booking-${id}@example.invalid`;
+
+/** The follow-up template stage each relationship takes. */
+export const FOLLOW_UP_STAGE: Record<Relation, string> = {
+  cold: "second-pitch",
+  returning: "second-pitch-returning",
+  upcoming: "second-pitch-upcoming",
+};
 
 export const template = (stage: string, line: string) => ({
   type: "PubFestivalBrewery",
@@ -39,7 +93,8 @@ export function seedScript(): string {
   const ejson = (v: unknown) => `EJSON.parse(${JSON.stringify(JSON.stringify(v))})`;
   const id = (hex: string) => ({ $oid: hex });
   const date = (iso: string) => ({ $date: iso });
-  const venues = Object.values(V).map((v) => ({
+  const all = [...FOLLOW_UPS, ...MINED, ...OTHER_FIRST, ...DROPPED_VENUES];
+  const venues = all.map((v) => ({
     _id: id(v._id),
     name: v.name,
     contactName: v.contact,
@@ -55,16 +110,37 @@ export function seedScript(): string {
     start: date("2027-04-02T00:00:00.000Z"),
     end: date("2027-04-04T00:00:00.000Z"),
   };
-  const pitched = (venueId: string, status: string) => ({
+  const pitched = (venueId: string, status: string, sentAt: string, step: number) => ({
     venueId: id(venueId),
     templateUsed: "PubFestivalBrewery",
     targetDates: "April 2–4, 2027",
     targetWeekend: weekend,
     bookingPeriod: "April 2027",
     status,
-    sentAt: date("2026-11-01T12:00:00.000Z"),
-    step: 1,
+    sentAt: date(sentAt),
+    step,
   });
+  const gig = (v: FixtureVenue, iso: string) => ({
+    venue: v.name,
+    venueId: id(v._id),
+    datetime: date(iso),
+    city: "Salem",
+    usState: "VA",
+  });
+  const gigs = FOLLOW_UPS.flatMap((v) =>
+    v.relation === "returning"
+      ? [gig(v, "2026-01-10T23:00:00.000Z")]
+      : v.relation === "upcoming"
+      ? [gig(v, "2027-06-19T23:00:00.000Z")]
+      : []
+  );
+  const outreaches = [
+    ...FOLLOW_UPS.flatMap((v) => PITCHES.map((at, i) => pitched(v._id, "sent", at, i + 1))),
+    ...DROPPED_VENUES.flatMap((v) => [
+      pitched(v._id, "sent", PITCHES[0], 1),
+      pitched(v._id, v.status!, PITCHES[1], 2),
+    ]),
+  ];
   const history = [...FOLLOW_UPS.map((v) => v._id), ...DROPPED];
   return `
     db.venues.insertMany(${ejson(venues)});
@@ -81,31 +157,8 @@ export function seedScript(): string {
       template("second-pitch-upcoming", "See you [Next Gig Date]. I wrote on [First Pitch Date]."),
     ])
   });
-    db.gigs.insertMany(${
-    ejson([
-      {
-        venue: V.returningFollowUp.name,
-        venueId: id(V.returningFollowUp._id),
-        datetime: date("2026-01-10T23:00:00.000Z"),
-        city: "Salem",
-        usState: "VA",
-      },
-      {
-        venue: V.upcomingFollowUp.name,
-        venueId: id(V.upcomingFollowUp._id),
-        datetime: date("2027-06-19T23:00:00.000Z"),
-        city: "Salem",
-        usState: "VA",
-      },
-    ])
-  });
-    db.outreaches.insertMany(${
-    ejson([
-      ...FOLLOW_UPS.map((v) => pitched(v._id, "sent")),
-      pitched(V.replied._id, "replied"),
-      pitched(V.filled._id, "target-filled"),
-    ])
-  });
+    db.gigs.insertMany(${ejson(gigs)});
+    db.outreaches.insertMany(${ejson(outreaches)});
     db.outreachvenueapprovals.insertOne(${
     ejson({
       batchId: BATCH,

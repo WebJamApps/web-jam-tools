@@ -1,7 +1,8 @@
 // test/book_gig_real_backend.test.ts — /book-gig against an isolated, real web-jam-back, one
-// separate command invocation per step, as Josh runs it: venue approval, the review with one
-// edited follow-up, copy approval, a real preflight with delivery intercepted, then the send
-// loop with the backend's mail transport replaced by a recording fake.
+// separate command invocation per step, as Josh runs it, on the full synthetic April set:
+// discovery of the 208 eligible venues, venue approval, the review with one edited follow-up,
+// copy approval, a real preflight for exactly those 208 with delivery intercepted, then the
+// send loop with the backend's mail transport replaced by a recording fake.
 //
 // Design: ~/Dropbox/web-jam-llms/gig-outreach/gig-outreach-design-2026-09-18.md, "Sending the
 // April eligible list through both approvals", "What proves the blocker fixed".
@@ -22,8 +23,11 @@ import {
   BATCH,
   DROPPED,
   emailOf,
+  FOLLOW_UP_STAGE,
   FOLLOW_UPS,
+  MINED,
   OLD_APPROVAL,
+  OTHER_FIRST,
   RUN,
   seedScript,
   V,
@@ -102,9 +106,11 @@ Deno.test({
       let revision = "";
       let review!: DraftReview;
 
-      await t.step("discovery lists exactly the five eligible venues", async () => {
+      await t.step("discovery lists exactly the 208 eligible venues", async () => {
+        assertEquals(RUN.length, 208);
+        assertEquals(new Set(RUN).size, 208);
         const r = await ok(backend, home, APRIL, "all");
-        assertStringIncludes(r.output, `Eligible Candidate Venues for ${WEEKEND.label} (5):`);
+        assertStringIncludes(r.output, `Eligible Candidate Venues for ${WEEKEND.label} (208):`);
       });
 
       await t.step(
@@ -155,11 +161,14 @@ Deno.test({
           assertEquals(byId.get(V.returningFollowUp._id)!.templateStage, "second-pitch-returning");
           assertEquals(byId.get(V.upcomingFollowUp._id)!.templateStage, "second-pitch-upcoming");
           for (const v of FOLLOW_UPS) {
-            const html = byId.get(v._id)!.htmlBody;
-            assert(!html.includes("[First Pitch Date]"), `${v.name}: date left unfilled`);
-            assertStringIncludes(html, "November");
+            const d = byId.get(v._id)!;
+            assertEquals(d.templateStage, FOLLOW_UP_STAGE[v.relation!], v.name);
+            assert(!d.htmlBody.includes("[First Pitch Date]"), `${v.name}: date left unfilled`);
+            // The first of its two pitches, October 15, not the later one.
+            assertStringIncludes(d.htmlBody, "October", v.name);
           }
-          for (const v of [V.mined, V.otherFirst]) {
+          for (const v of [...MINED, ...OTHER_FIRST]) {
+            assertEquals(byId.get(v._id)!.templateStage, "cold", v.name);
             assertStringIncludes(byId.get(v._id)!.htmlBody, WEEKEND.label);
           }
           const edited = byId.get(V.coldFollowUp._id)!;
@@ -258,6 +267,7 @@ Deno.test({
           await ok(backend, home, "--send", APRIL, "--confirm-drafts");
           const mail = await backend.deliveries();
           const byEmail = new Map(review.drafts.map((d) => [emailOf(d.venueId), d]));
+          assertEquals(mail.length, 208);
           sameSet(mail.map((m) => String(m.to)), [...byEmail.keys()]);
           const cc = JSON.stringify(mail[0].cc);
           for (const m of mail) {
@@ -271,6 +281,16 @@ Deno.test({
             String(mail.find((m) => m.to === emailOf(V.coldFollowUp._id))!.html),
             EDIT,
           );
+        },
+      );
+
+      await t.step(
+        "sending again finds every venue pitched under this approval and mails nothing",
+        async () => {
+          const before = (await backend.deliveries()).length;
+          const r = await ok(backend, home, "--send", APRIL, "--confirm-drafts");
+          assertStringIncludes(r.output, "Every venue in this run was pitched under this approval");
+          assertEquals((await backend.deliveries()).length, before, "nothing was mailed twice");
         },
       );
     } finally {

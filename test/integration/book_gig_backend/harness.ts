@@ -116,14 +116,21 @@ export async function startBackend(backendDir: string, seedScript: string): Prom
     await waitFor(async () => (await mongo("db.runCommand({ ping: 1 }).ok")) === "1", "Mongo");
 
     const userId = "6600000000000000000000aa";
-    await mongo(`
+    // The seed is larger than one command-line argument may be, so it runs from a file.
+    const seedFile = `${work}/seed.js`;
+    await Deno.writeTextFile(
+      seedFile,
+      `
       db.users.insertOne({
         _id: ObjectId("${userId}"), name: "Integration Approver", email: "approver@example.invalid",
         userType: "Developer", privileges: ["outreach:create", "outreach:approve", "template:edit", "venue:edit"],
       });
       const USER_ID = "${userId}";
       ${seedScript}
-    `);
+    `,
+    );
+    await run("docker", ["cp", seedFile, `${container}:/seed.js`]);
+    await run("docker", ["exec", container, "mongosh", "--quiet", db, "/seed.js"]);
 
     const secret = crypto.randomUUID();
     const port = freePort();
