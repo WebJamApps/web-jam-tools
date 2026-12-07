@@ -475,3 +475,84 @@ Deno.test("design:match-design resolves a resumed run under its recorded root on
     }
   });
 });
+
+Deno.test("a revision another run superseded no longer accounts for a restore, until it is recorded again", async () => {
+  await withFixture(async (f) => {
+    const runA = await start(f);
+    const runB = await start(f);
+    // The same clock reading for both records: the later record is still the newer association.
+    const now = () => new Date("2026-12-07T12:00:00.000Z");
+    await f.write(f.a, "1.1.0", "A's edit");
+    await recordDesignRevision(runA.runId, f.a, { stateDir: f.stateDir, now });
+    await f.write(f.a, "1.2.0", "B's edit");
+    await recordDesignRevision(runB.runId, f.a, { stateDir: f.stateDir, now });
+
+    // A's revision is restored and nobody records the restore: both runs refuse it.
+    await f.write(f.a, "1.1.0", "A's edit");
+    const a = await check(f, runA.runId);
+    assertEquals(a.revised, []);
+    assertStringIncludes(a.problems[0], "match only a superseded revision");
+    assertStringIncludes(a.problems[0], `version 1.2.0, recorded by run ${runB.runId}`);
+    const b = await check(f, runB.runId);
+    assertEquals(b.revised, []);
+    assertStringIncludes(b.problems[0], `${f.a} changed since design run ${runB.runId}`);
+
+    // Recording the restore is a fresh association, though A recorded the same contents before.
+    const again = await recordDesignRevision(runA.runId, f.a, { stateDir: f.stateDir, now });
+    assertEquals(again.added, true);
+    assertEquals((await check(f, runA.runId)).revised, [{ path: f.a, version: "1.1.0" }]);
+    assertEquals((await check(f, runB.runId)).revised, [
+      { path: f.a, version: "1.2.0", supersededBy: runA.runId },
+    ]);
+  });
+});
+
+Deno.test("a restore of the starting contents after a recorded revision is refused until recorded", async () => {
+  await withFixture(async (f) => {
+    const run = await start(f);
+    const original = await Deno.readTextFile(f.a);
+    await f.write(f.a, "1.1.0");
+    await record(f, run.runId, f.a);
+    await Deno.writeTextFile(f.a, original);
+    const refused = await check(f, run.runId);
+    assertStringIncludes(refused.problems[0], `recorded version 1.1.0`);
+
+    assertEquals((await record(f, run.runId, f.a)).added, true);
+    assertEquals((await check(f, run.runId)).problems, []);
+  });
+});
+
+Deno.test("a design reached through a link is recorded and checked under its real path, once", async () => {
+  await withFixture(async (f) => {
+    const alias = path.join(f.root, "Ops", "alias-design.md");
+    await Deno.symlink(f.a, alias);
+    const outsideRule = path.join(f.root, "Ops", "sneaky-design.md");
+    await Deno.symlink(path.join(f.root, "resume-records", "x-design.md"), outsideRule);
+    const run = await start(f);
+    assertEquals(Object.keys(run.snapshot).sort(), [f.b, f.a, f.c].sort());
+
+    await f.write(f.a, "1.1.0");
+    const viaAlias = await record(f, run.runId, alias);
+    assertEquals(viaAlias.revision.path, f.a);
+    assertEquals((await record(f, run.runId, f.a)).added, false);
+    await assertRejects(() => record(f, run.runId, outsideRule), DesignRunError, "is not a design");
+
+    const result = await check(f, run.runId);
+    assertEquals(result.problems, []);
+    assertEquals(result.revised, [{ path: f.a, version: "1.1.0" }]);
+  });
+});
+
+Deno.test("another run's unreadable record stops the check even when this run's revision matches", async () => {
+  await withFixture(async (f) => {
+    const run = await start(f);
+    const other = await start(f);
+    await f.write(f.a, "1.1.0");
+    await record(f, run.runId, f.a);
+    const otherPath = getDesignRunRecordPath(other.runId, f.stateDir);
+    await Deno.writeTextFile(otherPath, "not json");
+    const result = await check(f, run.runId);
+    assertEquals(result.problems.length, 1);
+    assertStringIncludes(result.problems[0], otherPath);
+  });
+});

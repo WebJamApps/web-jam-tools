@@ -98,9 +98,62 @@ export function newestRevisionVersion(markdown: string): string | null {
   return best?.raw ?? null;
 }
 
-/** The run's inventory: every design under the root that passes the step-zero path rule. */
-function listRunDesigns(root: string): string[] {
-  return listDesignDocsUnderRoot(root, "design:run").filter((p) => isCanonicalDesignPath(root, p));
+/**
+ * The run's inventory, keyed exactly as step zero resolves a design: the file's real path, which
+ * must pass the step-zero path rule against the root's real path. A link and its target are one
+ * design. An entry whose real path cannot be read keeps its listed path, so the read names it.
+ */
+async function listRunDesigns(root: string): Promise<string[]> {
+  const listed = listDesignDocsUnderRoot(root, "design:run");
+  const physicalRoot = await realRoot(root);
+  const found = new Set<string>();
+  for (const p of listed) {
+    let real: string;
+    try {
+      real = await Deno.realPath(p);
+    } catch {
+      found.add(p);
+      continue;
+    }
+    if (isCanonicalDesignPath(physicalRoot, real)) found.add(real);
+  }
+  return [...found].sort();
+}
+
+function resolveDocPath(docPath: string): string {
+  return path.resolve(expandHome(docPath.trim()));
+}
+
+async function realRoot(root: string): Promise<string> {
+  try {
+    return await Deno.realPath(root);
+  } catch (err) {
+    throw new DesignRunError(
+      `The design-documents root ${root} cannot be read: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+}
+
+/** The real path step zero would resolve for a design the run records, or a refusal. */
+async function canonicalRunDesignPath(root: string, docPath: string, runId: string) {
+  const absPath = resolveDocPath(docPath);
+  const physicalRoot = await realRoot(root);
+  let real: string;
+  try {
+    real = await Deno.realPath(absPath);
+  } catch (err) {
+    throw new DesignRunError(
+      `${absPath} cannot be read: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!isCanonicalDesignPath(physicalRoot, real)) {
+    throw new DesignRunError(
+      `${absPath} is not a design document directly inside an eligible theme folder of ${root}, the root design run ${runId} started in.`,
+    );
+  }
+  return real;
 }
 
 async function readDoc(absPath: string): Promise<string> {
@@ -192,8 +245,9 @@ export async function startDesignRun(
   const root = resolveDesignDocsRoot(options.root);
   let docs: string[];
   try {
-    docs = listRunDesigns(root);
+    docs = await listRunDesigns(root);
   } catch (err) {
+    if (err instanceof DesignRunError) throw err;
     throw new DesignRunError(err instanceof Error ? err.message : String(err));
   }
   const snapshot: Record<string, string> = {};
@@ -211,13 +265,12 @@ export async function startDesignRun(
   return record;
 }
 
-function resolveDocPath(docPath: string): string {
-  return path.resolve(expandHome(docPath.trim()));
-}
-
 /**
- * Associates the document's current contents with the run, under the run's lock. Recording the
- * same contents again is a no-op, so a retried command leaves one association.
+ * Associates the document's current contents with the run. Every run records under one shared
+ * lock, and each association is stamped later than every association already recorded, so the
+ * newest association of a path is well defined across runs. Recording contents that are already
+ * the newest association of this run is a no-op, so a retried command leaves one association; any
+ * other recording, a restore of earlier contents included, is a fresh association.
  */
 export async function recordDesignRevision(
   runId: string,
@@ -225,37 +278,70 @@ export async function recordDesignRevision(
   options: DesignRunOptions = {},
 ): Promise<{ record: DesignRunRecord; revision: DesignRunRevision; added: boolean }> {
   const recordPath = getDesignRunRecordPath(runId, options.stateDir);
-  const absPath = resolveDocPath(docPath);
-  return await withRunLock(recordPath, async () => {
+  return await withRunLock(getRunsLockPath(options.stateDir), async () => {
     const record = await loadDesignRun(runId, options.stateDir);
-    if (!isCanonicalDesignPath(record.root, absPath)) {
-      throw new DesignRunError(
-        `${absPath} is not a design document directly inside an eligible theme folder of ${record.root}, the root design run ${runId} started in.`,
-      );
-    }
-    const content = await readDoc(absPath);
+    const canonical = await canonicalRunDesignPath(record.root, docPath, runId);
+    const content = await readDoc(canonical);
     const version = newestRevisionVersion(content);
     if (!version) {
-      throw new DesignRunError(`${absPath} has no version in its "## Revision History" table.`);
+      throw new DesignRunError(`${canonical} has no version in its "## Revision History" table.`);
     }
     const fingerprint = computeFingerprint(content);
-    if (record.snapshot[absPath] === fingerprint) {
+    const all = allRevisions(record, (await otherRunRevisions(runId, options.stateDir)).revisions);
+    const newest = newestAssociation(all, canonical);
+    const touched = newest !== undefined && newest.recordedAt >= record.createdAt;
+    if (!touched && record.snapshot[canonical] === fingerprint) {
       throw new DesignRunError(
-        `${absPath} has not changed since design run ${runId} started; there is no revision to record.`,
+        `${canonical} has not changed since design run ${runId} started; there is no revision to record.`,
       );
     }
-    const latest = record.revisions.findLast((r) => r.path === absPath);
-    if (latest?.fingerprint === fingerprint) return { record, revision: latest, added: false };
+    if (newest?.runId === runId && newest.fingerprint === fingerprint) {
+      const { runId: _runId, ...revision } = newest;
+      return { record, revision, added: false };
+    }
     const revision: DesignRunRevision = {
-      path: absPath,
+      path: canonical,
       version,
       fingerprint,
-      recordedAt: (options.now ?? (() => new Date()))().toISOString(),
+      recordedAt: laterThanAll(all, (options.now ?? (() => new Date()))(), record.createdAt),
     };
     record.revisions.push(revision);
     await writeRunAtomic(recordPath, record);
     return { record, revision, added: true };
   });
+}
+
+type RunRevision = DesignRunRevision & { runId: string };
+
+/** The lock every run's record command shares, so associations are ordered across runs. */
+function getRunsLockPath(stateDir?: string): string {
+  return path.join(getDesignRunsDir(stateDir), "records");
+}
+
+function allRevisions(record: DesignRunRecord, others: RunRevision[]): RunRevision[] {
+  return [...others, ...record.revisions.map((r) => ({ ...r, runId: record.runId }))];
+}
+
+/** The most recently recorded association of a path in any run. */
+function newestAssociation(all: RunRevision[], p: string): RunRevision | undefined {
+  let newest: RunRevision | undefined;
+  for (const r of all) {
+    if (r.path === p && (!newest || r.recordedAt >= newest.recordedAt)) newest = r;
+  }
+  return newest;
+}
+
+/**
+ * A timestamp strictly later than every recorded association and no earlier than the recording
+ * run's start, so a slow or skewed clock can never place a fresh association before either.
+ */
+function laterThanAll(all: RunRevision[], now: Date, runCreatedAt: string): string {
+  let latest = Math.max(now.getTime(), Date.parse(runCreatedAt) || 0);
+  for (const r of all) {
+    const t = Date.parse(r.recordedAt);
+    if (Number.isFinite(t) && t >= latest) latest = t + 1;
+  }
+  return new Date(latest).toISOString();
 }
 
 /** The Gate 1 record lock, reported as a run-record failure. */
@@ -293,8 +379,8 @@ export interface DesignRunCheck {
 async function otherRunRevisions(
   runId: string,
   stateDir?: string,
-): Promise<{ revisions: Array<DesignRunRevision & { runId: string }>; unreadable: string[] }> {
-  const revisions: Array<DesignRunRevision & { runId: string }> = [];
+): Promise<{ revisions: RunRevision[]; unreadable: string[] }> {
+  const revisions: RunRevision[] = [];
   const unreadable: string[] = [];
   const dir = getDesignRunsDir(stateDir);
   let entries: Deno.DirEntry[];
@@ -308,11 +394,7 @@ async function otherRunRevisions(
     if (!entry.isDirectory || entry.name === runId || !RUN_ID_RE.test(entry.name)) continue;
     try {
       const other = await loadDesignRun(entry.name, stateDir);
-      // Only each path's latest association counts: a revision the run itself superseded is no
-      // longer its record of that design, exactly as in the run's own check.
-      const latest = new Map<string, DesignRunRevision>();
-      for (const r of other.revisions) latest.set(r.path, r);
-      for (const r of latest.values()) revisions.push({ ...r, runId: other.runId });
+      for (const r of other.revisions) revisions.push({ ...r, runId: other.runId });
     } catch {
       unreadable.push(path.join(dir, entry.name, "run.json"));
     }
@@ -321,9 +403,11 @@ async function otherRunRevisions(
 }
 
 /**
- * Compares the current designs with the run's starting snapshot. A changed or new design must be
- * accounted for by this run's latest association or by another run's latest association matching
- * its current contents; otherwise, or when a file is unreadable or gone, the check names it.
+ * Compares the current designs with the run's starting snapshot. A path some run recorded since
+ * this run started must hold the contents of its newest association in any run: an earlier
+ * association, this run's or another's, no longer accounts for it. An untouched path must still
+ * hold its snapshot contents. Otherwise, or when a file or another run's record cannot be read,
+ * the check names it.
  */
 export async function checkDesignRun(
   runId: string,
@@ -333,15 +417,23 @@ export async function checkDesignRun(
   const result: DesignRunCheck = { runId, revised: [], otherRuns: [], problems: [] };
   let current: string[];
   try {
-    current = listRunDesigns(record.root);
+    current = await listRunDesigns(record.root);
   } catch (err) {
     result.problems.push(err instanceof Error ? err.message : String(err));
     return result;
   }
+  const others = await otherRunRevisions(runId, options.stateDir);
+  if (others.unreadable.length) {
+    result.problems.push(
+      `These design run records could not be read, so the check cannot tell which revision of a design is newest: ${
+        others.unreadable.join(", ")
+      }.`,
+    );
+  }
+  const all = allRevisions(record, others.revisions);
   const mine = new Map<string, DesignRunRevision>();
   for (const r of record.revisions) mine.set(r.path, r);
   const paths = [...new Set([...current, ...Object.keys(record.snapshot), ...mine.keys()])].sort();
-  let others: Awaited<ReturnType<typeof otherRunRevisions>> | null = null;
 
   for (const p of paths) {
     const ours = mine.get(p);
@@ -358,19 +450,16 @@ export async function checkDesignRun(
       );
       continue;
     }
-    if (ours?.fingerprint === fingerprint) {
-      result.revised.push({ path: p, version: ours.version });
-      continue;
-    }
-    if (record.snapshot[p] === fingerprint) {
-      if (ours) result.revised.push({ path: p, version: ours.version });
-      continue;
-    }
-    others ??= await otherRunRevisions(runId, options.stateDir);
-    const match = others.revisions.findLast((r) => r.path === p && r.fingerprint === fingerprint);
-    if (match) {
-      if (ours) result.revised.push({ path: p, version: ours.version, supersededBy: match.runId });
-      else result.otherRuns.push({ path: p, runId: match.runId, version: match.version });
+    const newest = newestAssociation(all, p);
+    if (newest && newest.recordedAt >= record.createdAt) {
+      if (newest.fingerprint === fingerprint) {
+        if (newest.runId === runId) result.revised.push({ path: p, version: newest.version });
+        else if (ours) {
+          result.revised.push({ path: p, version: ours.version, supersededBy: newest.runId });
+        } else result.otherRuns.push({ path: p, runId: newest.runId, version: newest.version });
+        continue;
+      }
+    } else if (record.snapshot[p] === fingerprint) {
       continue;
     }
     const why = ours
@@ -378,11 +467,14 @@ export async function checkDesignRun(
       : record.snapshot[p]
       ? `changed since design run ${runId} started`
       : `was created after design run ${runId} started`;
-    const unreadable = others.unreadable.length
-      ? ` These run records could not be read: ${others.unreadable.join(", ")}.`
+    const how = all.some((r) => r.path === p && r.fingerprint === fingerprint)
+      ? "and its current contents match only a superseded revision"
+      : "and no run recorded its current contents";
+    const latest = newest && newest.recordedAt >= record.createdAt
+      ? ` The newest recorded revision is version ${newest.version}, recorded by run ${newest.runId}.`
       : "";
     result.problems.push(
-      `${p} ${why}, and no run recorded its current contents. Record it with \`deno task design:run record --run ${runId} ${p}\` if this run made the edit.${unreadable}`,
+      `${p} ${why}, ${how}.${latest} Record it with \`deno task design:run record --run ${runId} ${p}\` if this run made the edit.`,
     );
   }
   return result;
