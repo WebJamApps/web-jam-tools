@@ -24,6 +24,8 @@ export interface PublishReportPayload {
   candidatesCount: number;
   dispatchedCount: number;
   metadata?: Record<string, unknown>;
+  /** The publish this HTML belongs to; a report link carrying another token is refused. */
+  publishToken?: string;
 }
 
 /**
@@ -59,6 +61,7 @@ export function formatReportPayload(
       location: result.location?.raw,
       timestamp: new Date().toISOString(),
     },
+    publishToken: result.reportPublishId,
   };
 }
 
@@ -238,13 +241,18 @@ export async function publishAndOpenReport(
     }
   }
 
+  // A token for this publish alone, made before rendering so the page's run data and drafts
+  // ID carry it, and sent as the report's publishToken (D-113). The server serves a link
+  // carrying it only while this publish is the stored one.
+  const reportPublishId = crypto.randomUUID();
+  merged = { ...merged, reportPublishId };
   const finalHtml = renderDarkHtml(merged);
+  let published = false;
   if (priorReportReadError === null) {
     const publishRes = await publishOutreachReport(merged, finalHtml, options, fetchFn);
     if (publishRes.success && publishRes.url) {
-      // A token for this publish alone: the link printed for it is never one a browser or
-      // shared cache already holds a different copy of the weekend's report under.
-      merged = { ...merged, reportUrl: publishRes.url, reportPublishId: crypto.randomUUID() };
+      merged = { ...merged, reportUrl: publishRes.url };
+      published = true;
     }
   } else {
     console.warn(
@@ -253,6 +261,9 @@ export async function publishAndOpenReport(
         `earlier batches stored for that weekend. This batch is only in the local scratch file.`,
     );
   }
+
+  // The server holds no publish under this token, so no link may name it.
+  if (!published) merged = { ...merged, reportPublishId: undefined };
 
   let htmlPath: string | null = null;
   let opened = false;

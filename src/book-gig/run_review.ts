@@ -318,6 +318,8 @@ export type StoredReviewRead =
     review: DraftReview;
     /** The fingerprint of each email card the stored report page shows. */
     shownDrafts?: { venueId: string; fingerprint: string }[];
+    /** The publish the stored report page belongs to (D-113). */
+    reportPublishId?: string;
   }
   | { status: "none" }
   | { status: "failed"; error: string };
@@ -340,7 +342,12 @@ export async function readStoredDraftReview(
   if (!isDraftReview(review)) {
     return { status: "failed", error: "the stored review is incomplete" };
   }
-  return { status: "found", review, shownDrafts: data?.shownDrafts };
+  return {
+    status: "found",
+    review,
+    shownDrafts: data?.shownDrafts,
+    reportPublishId: data?.reportPublishId,
+  };
 }
 
 /**

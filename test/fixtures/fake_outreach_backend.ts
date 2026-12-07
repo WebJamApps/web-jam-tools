@@ -78,6 +78,10 @@ interface Dispatch {
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 const refuse = (status: number, message: string) => json({ message }, status);
 
+/** What web-jam-back serves a report link whose publish was replaced (D-113). */
+export const REPLACED_REPORT_PAGE =
+  "<!DOCTYPE html><html><body><h1>This report link has been replaced</h1></body></html>";
+
 export class FakeOutreachBackend {
   readonly weekend: TargetWeekend;
   candidates: CandidateVenue[];
@@ -85,6 +89,8 @@ export class FakeOutreachBackend {
   gate1: Gate1ApprovalRecord | null;
   gate2: Gate2ApprovalRecord | null = null;
   report: string | null = null;
+  /** The stored report's publishToken; a `?v=` naming another publish gets 410. */
+  reportPublishToken: string | null = null;
   readonly delivered: Delivery[] = [];
   readonly requests: { method: string; path: string; body?: Record<string, unknown> }[] = [];
   /** Every preview request's query, so tests can check the weekend and label sent. */
@@ -134,12 +140,27 @@ export class FakeOutreachBackend {
     }
     if (p.startsWith("/outreach/report")) {
       if (method === "POST") {
+        const token = body!.publishToken;
+        if (token !== undefined && typeof token !== "string") {
+          return refuse(400, "publishToken must be a string");
+        }
         this.report = String(body!.htmlContent);
+        this.reportPublishToken = token?.trim() || null;
         return json({ ok: true }, 201);
       }
-      return this.report === null
-        ? new Response("not found", { status: 404 })
-        : new Response(this.report, { status: 200 });
+      if (this.report === null) return new Response("not found", { status: 404 });
+      // web-jam-back's publish-token check (D-113): a link naming another publish is refused.
+      const v = url.searchParams.getAll("v");
+      if (v.length && (v.length > 1 || !v[0].trim() || v[0].trim() !== this.reportPublishToken)) {
+        return new Response(REPLACED_REPORT_PAGE, {
+          status: 410,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+      return new Response(this.report, {
+        status: 200,
+        headers: { "Cache-Control": "public, max-age=300" },
+      });
     }
     if (method === "GET" && p === "/outreach") {
       if (this.outreachRecords === "fail") return refuse(500, "outreach records unavailable");

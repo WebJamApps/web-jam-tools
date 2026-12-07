@@ -254,6 +254,7 @@ export async function runGate2Review(
   const reportDraftsId = emailDraftsId(displayed.drafts, {
     batchId,
     venueApprovalRevision: run.revision,
+    reportPublishId: stored.status === "found" ? stored.reportPublishId : undefined,
   });
   if (!parsed.shownDrafts) {
     throw new Error(

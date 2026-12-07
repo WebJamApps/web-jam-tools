@@ -208,7 +208,10 @@ function shownIds(backend: FakeOutreachBackend): { list: string; drafts: string 
   const data = extractRunDataFromHtml(backend.report!)!;
   return {
     list: eligibleListId(data.shownEligibleIds!),
-    drafts: emailDraftsId(data.shownDrafts!, data.draftReview),
+    drafts: emailDraftsId(data.shownDrafts!, {
+      ...data.draftReview,
+      reportPublishId: data.reportPublishId,
+    }),
   };
 }
 
@@ -241,13 +244,19 @@ Deno.test("Gate 1: an approval names the list Josh was shown and refuses once th
   });
 });
 
+/** Gate 1 recorded for every venue, then a Gate 2 review published with the first venue edited. */
+async function reviewedWithEdit() {
+  const { venues, backend, run } = fixture();
+  await run(APRIL, "all");
+  await run("--record-gate1", APRIL, "all");
+  const tweak = (body: string) => ["--tweak-venue", venues[0].name, "--custom-body", body];
+  await run("--gate2", APRIL, ...tweak(EDIT));
+  return { backend, run, tweak };
+}
+
 Deno.test("Gate 2: copy approval names the drafts Josh was shown and refuses a newer edit under the same revision", async () => {
   await quietly(async () => {
-    const { venues, backend, run } = fixture();
-    await run(APRIL, "all");
-    await run("--record-gate1", APRIL, "all");
-    const tweak = (body: string) => ["--tweak-venue", venues[0].name, "--custom-body", body];
-    await run("--gate2", APRIL, ...tweak(EDIT));
+    const { backend, run, tweak } = await reviewedWithEdit();
     const seen = shownIds(backend).drafts;
     assertStringIncludes(backend.report!, `Email drafts ID: <code>${seen}</code>`);
 
@@ -331,18 +340,21 @@ Deno.test("The report link carries the shown IDs and a token for its publish alo
   assert(eligibleListId(["a"]) !== eligibleListId(["a", "b"]));
 });
 
-Deno.test("Report link: after a replacement and a republish, the printed link opens the copy it names", async () => {
-  // The report is served by weekend with a five-minute public cache keyed on the full URL. This
-  // cache stands in for a browser or shared cache: the first visit to a URL stores the page the
-  // server returned then, and every later visit to that URL gets the stored page.
+Deno.test("Report link: a link printed before a replacement opens a replaced page, never another run's copy", async () => {
+  // A cache stands in for a browser or shared cache: it keeps a page only when the server lets
+  // it (a 200 with a public max-age), and every later visit to that URL gets the kept page.
   const backend = new FakeOutreachBackend({ weekend: WEEKEND, candidates: [venue(1), venue(2)] });
-  const cache = new Map<string, string>();
-  const open = (link: string): string => {
-    if (!cache.has(link)) cache.set(link, backend.report!);
-    return cache.get(link)!;
+  const cache = new Map<string, { status: number; html: string }>();
+  const open = async (link: string) => {
+    const kept = cache.get(link);
+    if (kept) return kept;
+    const res = await backend.fetch(link);
+    const page = { status: res.status, html: await res.text() };
+    if (res.headers.get("Cache-Control")?.startsWith("public")) cache.set(link, page);
+    return page;
   };
   const shownDraftsOn = (html: string) =>
-    html.match(/Email drafts ID: <code>([0-9a-f]+)<\/code>/)![1];
+    html.match(/Email drafts ID: <code>([0-9a-f]+)<\/code>/)?.[1];
   const publish = async (body: string) => {
     const result = {
       mode: "gate2",
@@ -359,24 +371,55 @@ Deno.test("Report link: after a replacement and a republish, the printed link op
     );
     const link = shownReportLink(published)!;
     assert(link, "a published report prints a link");
+    assertEquals(new URL(link).searchParams.get("v"), backend.reportPublishToken);
     return { link, drafts: shownOnPage(published).shownDraftsId };
   };
 
   await quietly(async () => {
     const first = await publish("Copy Josh reads first.");
     const replaced = await publish("Copy another run published.");
-    // The earlier link is opened after the replacement: the cache now holds the replacement
-    // under it.
-    assertEquals(shownDraftsOn(open(first.link)), replaced.drafts);
 
+    // The first visit to the earlier link comes after the replacement: it says so, and shows no
+    // drafts or drafts ID at all, nor is the refusal kept for a later visit.
+    const stale = await open(first.link);
+    assertEquals(stale.status, 410);
+    assertStringIncludes(stale.html, "replaced");
+    assertEquals(shownDraftsOn(stale.html), undefined);
+    assert(!cache.has(first.link));
+    assertEquals(shownDraftsOn((await open(replaced.link)).html), replaced.drafts);
+
+    // Republishing the first copy prints a new link and a new drafts ID; the earlier link still
+    // opens the replaced page.
     const republished = await publish("Copy Josh reads first.");
-    assertEquals(republished.drafts, first.drafts, "the same copy shows the same ID");
-    assert(republished.link !== first.link, "the republish prints a link never opened before");
-    assertEquals(
-      shownDraftsOn(open(republished.link)),
-      republished.drafts,
-      "the printed link opens the page carrying the ID printed with it",
+    assert(republished.drafts !== first.drafts, "a republish of the same copy shows a new ID");
+    assertEquals((await open(first.link)).status, 410);
+    assertEquals(shownDraftsOn((await open(republished.link)).html), republished.drafts);
+  });
+});
+
+Deno.test("Gate 2: a drafts ID printed before a replacement never approves the same copy republished", async () => {
+  await quietly(async () => {
+    const { backend, run, tweak } = await reviewedWithEdit();
+    const original = shownIds(backend).drafts;
+
+    // Another review replaces the page, then the original copy is published again under the same
+    // Gate 1 revision.
+    await run("--gate2", APRIL, ...tweak("An intervening edit Josh has not read."));
+    await run("--gate2", APRIL, ...tweak(EDIT));
+    const republished = shownIds(backend).drafts;
+    assert(republished !== original, "the republished page shows a new drafts ID");
+
+    const err = await assertRejects(() =>
+      run("--record-gate2", APRIL, "--confirm-all", "--shown-drafts", original)
     );
+    assertStringIncludes(
+      (err as Error).message,
+      `Josh was shown email drafts ${original}, but the weekend's report now shows drafts ${republished}`,
+    );
+    assertEquals(backend.gate2, null);
+
+    await run("--record-gate2", APRIL, "--confirm-all", "--shown-drafts", republished);
+    assert(backend.gate2, "approval recorded for the ID printed with the current page");
   });
 });
 

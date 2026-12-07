@@ -1137,6 +1137,7 @@ ${
       weekend: result.weekend,
       location: result.location,
       reportUrl: result.reportUrl,
+      reportPublishId: result.reportPublishId,
       draftReview: result.draftReview,
       // What this page shows, kept beside the stored review: the eligible venues its table lists
       // and the fingerprint of each email card. Gate 1 and Gate 2 approve only what was shown.
@@ -1172,12 +1173,16 @@ export function eligibleListId(ids: string[]): string {
 
 /**
  * A short ID for the email cards a page shows, bound to the batch and Gate 1 revision they were
- * reviewed for: the same drafts give the same ID only within one run, so an ID shown for an
- * earlier revision never approves a later one, even when the copy is identical.
+ * reviewed for and to the one publish that showed them (D-113): an ID shown for an earlier
+ * revision, or printed before the report was replaced, never approves a later page, even when
+ * the copy is identical.
  */
 export function emailDraftsId(
   drafts: { venueId: string; fingerprint: string }[],
-  run: { batchId?: string; venueApprovalRevision?: string } | null | undefined,
+  run:
+    | { batchId?: string; venueApprovalRevision?: string; reportPublishId?: string }
+    | null
+    | undefined,
 ): string {
   const pairs = drafts.map((d) => `${d.venueId}:${d.fingerprint}`).sort();
   return computeDraftFingerprint(
@@ -1185,6 +1190,7 @@ export function emailDraftsId(
       "email-drafts",
       `batch:${run?.batchId ?? ""}`,
       `revision:${run?.venueApprovalRevision ?? ""}`,
+      `publish:${run?.reportPublishId ?? ""}`,
       ...pairs,
     ].join("\n"),
   ).slice(0, 12);
@@ -1212,7 +1218,10 @@ export function shownOnPage(result: BookGigResult): {
     shownEligibleIds,
     shownDrafts,
     shownListId: eligibleListId(shownEligibleIds),
-    shownDraftsId: emailDraftsId(shownDrafts, result.draftReview),
+    shownDraftsId: emailDraftsId(shownDrafts, {
+      ...result.draftReview,
+      reportPublishId: result.reportPublishId,
+    }),
   };
 }
 
@@ -1242,10 +1251,10 @@ export function formatShownReport(
 }
 
 /**
- * The report link to give Josh. The report is served by weekend alone with a five-minute public
- * cache keyed on the full URL, so a link printed twice could show what an earlier visit cached
- * under it. Each publish carries its own token, so no printed link has been requested before
- * and the page it opens is the one just published, with the shown IDs on it.
+ * The report link to give Josh. Each publish sends its own token as the report's publishToken,
+ * and the link carries it as `v`: the server serves the page only while it is still that
+ * publish, and answers a replaced one with a page saying so (D-113). No printed link has been
+ * requested before, so no cache holds a different copy under it.
  */
 export function shownReportLink(result: BookGigResult): string | null {
   if (!result.reportUrl || !result.reportPublishId) return null;
@@ -1266,6 +1275,7 @@ export function extractRunDataFromHtml(htmlContent: string): {
   reportUrl?: string;
   batches?: WeekendRunData["batches"];
   draftReview?: DraftReview;
+  reportPublishId?: string;
   shownEligibleIds?: string[];
   shownDrafts?: { venueId: string; fingerprint: string }[];
 } | null {
@@ -1283,6 +1293,9 @@ export function extractRunDataFromHtml(htmlContent: string): {
         batches: Array.isArray(parsed.batches) ? parsed.batches : undefined,
         draftReview: parsed.draftReview && typeof parsed.draftReview === "object"
           ? parsed.draftReview
+          : undefined,
+        reportPublishId: typeof parsed.reportPublishId === "string"
+          ? parsed.reportPublishId
           : undefined,
         shownEligibleIds: Array.isArray(parsed.shownEligibleIds)
           ? parsed.shownEligibleIds.map(String)
