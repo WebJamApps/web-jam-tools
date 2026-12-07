@@ -255,6 +255,12 @@ jobs:
               bash scripts/gitleaks.sh --log-opts="${MERGE_BASE}..HEAD"
             fi
       - run:
+          # test/agents_web_browser_test.ts drives the agents-web phone page in Chromium
+          # (web-jam-tools#2070). Installs the Chromium build and system libraries that the
+          # locked Playwright version expects.
+          name: Install Chromium for the Playwright browser tests
+          command: deno run -A npm:playwright@^1.63.0 install --with-deps chromium
+      - run:
           name: Unit tests + coverage (>=90% all-files line, incl. skills/ validation)
           command: COVERAGE_NO_CHECK=1 deno task coverage:check
       - run:

@@ -7,6 +7,7 @@
 
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
+  claimPidFile,
   createHandler,
   isTailscaleAddress,
   KEYS,
@@ -15,6 +16,8 @@ import {
   prepareStartup,
   type Tmux,
   type TmuxResult,
+  tmuxRunner,
+  tmuxSocketArgs,
 } from "../src/agents-web/server.ts";
 
 const TOKEN = "0123456789abcdef".repeat(4);
@@ -118,8 +121,8 @@ Deno.test("GET /api/state while the session runs returns the three tabs, their m
     output: "Approve? (y/n)\n",
   });
   assertEquals(calls, [
-    ["list-windows", "-t", "agents", "-F", "#{window_index}\t#{window_name}\t#{@waiting}"],
-    ["capture-pane", "-p", "-S", "-200", "-t", "agents:claude"],
+    ["list-windows", "-t", "=agents", "-F", "#{window_index}\t#{window_name}\t#{@waiting}"],
+    ["capture-pane", "-p", "-S", "-200", "-t", "=agents:=claude"],
   ]);
 });
 
@@ -152,8 +155,8 @@ Deno.test("POST /api/send types the text literally, then Enter", async () => {
   );
   assertEquals(res.status, 200);
   assertEquals(calls, [
-    ["send-keys", "-t", "agents:claude", "-l", "--", "yes option 1"],
-    ["send-keys", "-t", "agents:claude", "Enter"],
+    ["send-keys", "-t", "=agents:=claude", "-l", "--", "yes option 1"],
+    ["send-keys", "-t", "=agents:=claude", "Enter"],
   ]);
 });
 
@@ -161,7 +164,7 @@ Deno.test("POST /api/send with C-c and submit false sends the literal text and n
   const { calls, handler } = fakeTmux();
   const res = await handler(post("/api/send", { tab: "claude", text: "C-c", submit: false }));
   assertEquals(res.status, 200);
-  assertEquals(calls, [["send-keys", "-t", "agents:claude", "-l", "--", "C-c"]]);
+  assertEquals(calls, [["send-keys", "-t", "=agents:=claude", "-l", "--", "C-c"]]);
 });
 
 Deno.test("refuses a POST without X-Requested-With: agents-web: 403, no tmux command", async () => {
@@ -177,7 +180,7 @@ Deno.test("POST /api/key sends each allowlisted key to the tab", async () => {
   for (const key of KEYS) {
     assertEquals((await handler(post("/api/key", { tab: "codex", key }))).status, 200, key);
   }
-  assertEquals(calls, KEYS.map((key) => ["send-keys", "-t", "agents:codex", key]));
+  assertEquals(calls, KEYS.map((key) => ["send-keys", "-t", "=agents:=codex", key]));
 });
 
 Deno.test("refuses a key outside the allowlist: 400, no tmux command", async () => {
@@ -201,7 +204,7 @@ Deno.test("refuses empty or oversized text and an oversized body without running
 Deno.test("POST /api/select switches to the tab", async () => {
   const { calls, handler } = fakeTmux();
   assertEquals((await handler(post("/api/select", { tab: "agy" }))).status, 200);
-  assertEquals(calls, [["select-window", "-t", "agents:agy"]]);
+  assertEquals(calls, [["select-window", "-t", "=agents:=agy"]]);
 });
 
 async function withHome(fn: (home: string) => Promise<void>) {
@@ -239,7 +242,7 @@ Deno.test("the CLI refuses --host 0.0.0.0 with a non-zero exit and writes nothin
       args: [
         "run",
         "--no-prompt",
-        "--allow-env=HOME,AGENTS_WEB_PORT",
+        "--allow-env=HOME,AGENTS_WEB_PORT,AGENTS_WEB_TMUX_SOCKET_NAME,AGENTS_WEB_TMUX_SOCKET_PATH",
         `--allow-read=${home}`,
         `--allow-write=${home}`,
         "--allow-run=tailscale,tmux",
@@ -295,4 +298,199 @@ Deno.test("Tailscale addresses are exactly 100.64.0.0/10", () => {
   for (const host of ["100.63.0.1", "100.128.0.1", "10.0.0.1", "0.0.0.0", "100.64.0.256", "x"]) {
     assert(!isTailscaleAddress(host), host);
   }
+});
+
+// --- Review fixes on web-jam-tools#2078: exact tmux targets, one running server, task bind ---
+
+Deno.test("GET /api/state reads no pane when the tab's window is missing", async () => {
+  const { calls, handler } = fakeTmux((args) =>
+    args[0] === "list-windows" ? ok("1\tclaude\t\n2\tclaudex\t\n") : ok("pane")
+  );
+  const res = await handler(new Request(`${BASE}/api/state?tab=codex`, { headers: authed }));
+  const body = await res.json();
+  assertEquals([res.status, body.sessionRunning, body.output], [200, true, ""]);
+  assertEquals(calls.map((c) => c[0]), ["list-windows"]);
+});
+
+Deno.test("an action on a tab that is not open answers 409", async () => {
+  const { handler } = fakeTmux(() => ({ code: 1, stdout: "", stderr: "can't find window" }));
+  const res = await handler(post("/api/key", { tab: "claude", key: "y" }));
+  assertEquals(res.status, 409);
+});
+
+Deno.test("the tmux socket comes from -L or -S, never both", () => {
+  assertEquals(tmuxSocketArgs(undefined, undefined), []);
+  assertEquals(tmuxSocketArgs("", ""), []);
+  assertEquals(tmuxSocketArgs("probe", undefined), ["-L", "probe"]);
+  assertEquals(tmuxSocketArgs(undefined, "/tmp/sock"), ["-S", "/tmp/sock"]);
+  let refused = false;
+  try {
+    tmuxSocketArgs("probe", "/tmp/sock");
+  } catch {
+    refused = true;
+  }
+  assert(refused);
+});
+
+async function tmuxOn(socketPath: string, ...args: string[]) {
+  const out = await new Deno.Command("tmux", { args: ["-S", socketPath, ...args] }).output();
+  return out.code;
+}
+
+Deno.test("on a real tmux server, only the exact session and window are reached", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "agents-web-tmux-" });
+  const sock = `${dir}/sock`;
+  const handler = createHandler({
+    token: TOKEN,
+    tmux: tmuxRunner(tmuxSocketArgs(undefined, sock)),
+  });
+  const state = async () =>
+    await (await handler(new Request(`${BASE}/api/state?tab=claude`, { headers: authed }))).json();
+  try {
+    // A session merely starting with "agents" is not the agents session.
+    assertEquals(
+      await tmuxOn(sock, "new-session", "-d", "-s", "agents2", "-n", "claude", "cat"),
+      0,
+    );
+    assertEquals((await state()).sessionRunning, false);
+    assertEquals((await handler(post("/api/send", { tab: "claude", text: "hi" }))).status, 409);
+
+    // A window merely starting with "claude" is not the claude tab.
+    assertEquals(
+      await tmuxOn(sock, "new-session", "-d", "-s", "agents", "-n", "claudex", "cat"),
+      0,
+    );
+    const missing = await state();
+    assertEquals([missing.sessionRunning, missing.output], [true, ""]);
+    assertEquals((await handler(post("/api/send", { tab: "claude", text: "hi" }))).status, 409);
+    assertEquals((await handler(post("/api/select", { tab: "claude" }))).status, 409);
+
+    // The exact window is reached, on the socket given.
+    assertEquals(await tmuxOn(sock, "new-window", "-t", "=agents", "-n", "claude", "cat"), 0);
+    const send = await handler(
+      post("/api/send", { tab: "claude", text: "exact-hit", submit: false }),
+    );
+    assertEquals(send.status, 200);
+    let seen = "";
+    for (let i = 0; i < 20 && !seen.includes("exact-hit"); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      seen = (await state()).output;
+    }
+    assertStringIncludes(seen, "exact-hit");
+  } finally {
+    await tmuxOn(sock, "kill-server");
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("the PID file claim refuses a second server and takes over a leftover file", async () => {
+  await withHome(async (home) => {
+    const path = `${home}/web-server.pid`;
+    // A leftover file naming a live but unrelated process (this test) carries no lock.
+    await Deno.writeTextFile(path, `${Deno.pid}\ndefault\n`);
+    const first = await claimPidFile(path);
+    assertEquals(await Deno.readTextFile(path), "", "the claim empties the leftover record");
+    await assertRejects(() => claimPidFile(path, 2), Error, "another agents-web server is running");
+    await first.publish(4242, ["-L", "probe"]);
+    assertEquals(await Deno.readTextFile(path), "4242\n-L probe\n");
+    await assertRejects(() => claimPidFile(path, 2), Error, "(pid 4242)");
+    await first.release();
+    await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
+    const second = await claimPidFile(path);
+    await second.release();
+  });
+});
+
+const DENO_DIR = Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`;
+const REPO_ROOT = new URL("..", import.meta.url).pathname;
+
+function freePort(): number {
+  return 20000 + Math.floor(Math.random() * 30000);
+}
+
+/** A PATH whose `tailscale` prints the given output and exits with the given code. */
+async function stubTailscale(dir: string, output: string, code: number): Promise<string> {
+  const bin = `${dir}/bin`;
+  await Deno.mkdir(bin);
+  await Deno.writeTextFile(`${bin}/tailscale`, `#!/bin/sh\necho '${output}'\nexit ${code}\n`);
+  await Deno.chmod(`${bin}/tailscale`, 0o755);
+  return `${bin}:${Deno.env.get("PATH")}`;
+}
+
+async function waitForPid(path: string): Promise<number> {
+  for (let i = 0; i < 150; i++) {
+    try {
+      const pid = Number((await Deno.readTextFile(path)).split("\n")[0]);
+      if (pid > 0) return pid;
+    } catch {
+      // not yet
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`no PID recorded in ${path}`);
+}
+
+async function httpStatus(url: string): Promise<string> {
+  const out = await new Deno.Command("curl", {
+    args: ["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "3", url],
+    stdout: "piped",
+  }).output();
+  return new TextDecoder().decode(out.stdout);
+}
+
+function startTask(home: string, path: string, args: string[]) {
+  return new Deno.Command(Deno.execPath(), {
+    args: ["task", "--config", `${REPO_ROOT}deno.json`, "agents:web", ...args],
+    env: { HOME: home, PATH: path, DENO_DIR },
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+}
+
+Deno.test("deno task agents:web binds the --host 127.0.0.1 it was given while Tailscale is up", async () => {
+  await withHome(async (home) => {
+    const path = await stubTailscale(home, "100.66.248.113", 0);
+    const port = freePort();
+    const child = startTask(home, path, ["--host", "127.0.0.1", "--port", String(port)]);
+    const pidFile = `${home}/.config/agent-alerts/web-server.pid`;
+    try {
+      const pid = await waitForPid(pidFile);
+      assertEquals(await httpStatus(`http://127.0.0.1:${port}/`), "401");
+
+      // A second server, even on another allowed port, refuses while the first holds the file.
+      const second = await startTask(home, path, [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port + 1),
+      ])
+        .output();
+      assertEquals(second.code, 1);
+      assertStringIncludes(
+        new TextDecoder().decode(second.stderr),
+        `another agents-web server is running (pid ${pid})`,
+      );
+      assertEquals(await httpStatus(`http://127.0.0.1:${port + 1}/`), "000");
+
+      Deno.kill(pid, "SIGTERM");
+      const status = await child.output();
+      assertEquals(status.code, 0, new TextDecoder().decode(status.stderr));
+      await assertRejects(() => Deno.stat(pidFile), Deno.errors.NotFound);
+    } finally {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already ended
+      }
+    }
+  });
+});
+
+Deno.test("deno task agents:web refuses to start when tailscale ip -4 fails", async () => {
+  await withHome(async (home) => {
+    const path = await stubTailscale(home, "Tailscale is stopped.", 1);
+    const out = await startTask(home, path, ["--port", String(freePort())]).output();
+    assertEquals(out.code, 1);
+    assertStringIncludes(new TextDecoder().decode(out.stderr), "refusing to start: tailscale");
+  });
 });

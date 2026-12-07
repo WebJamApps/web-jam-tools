@@ -1,20 +1,27 @@
-// scripts/agents-web.ts — `deno task agents:web`: serve the mobile web page for the `agents`
-// tmux session on the laptop's Tailscale address only (web-jam-tools#2070).
+// scripts/agents-web.ts — serve the mobile web page for the `agents` tmux session on the
+// laptop's Tailscale address only (web-jam-tools#2070). `deno task agents:web` runs it through
+// scripts/agents-web.sh, which grants network access to the one address it binds.
 //
-// Usage: deno task agents:web [--host 127.0.0.1] [--port 8787]
+// Usage: agents-web.ts [--host <address>] [--port 8787]
 //   --host  only 127.0.0.1 (tests) or a Tailscale address; default: `tailscale ip -4`
 //   --port  default AGENTS_WEB_PORT, else 8787
+// AGENTS_WEB_TMUX_SOCKET_NAME / AGENTS_WEB_TMUX_SOCKET_PATH: the tmux socket `agents` used
+// (tmux -L / -S); neither means the default socket.
 //
-// Writes its PID to ~/.config/agent-alerts/web-server.pid once it is listening and removes it on
-// exit. It never prints the token.
+// It claims ~/.config/agent-alerts/web-server.pid before binding and refuses to start while
+// another server holds it, records its PID there once listening, and gives the file up on exit.
+// It never prints the token.
 
 import { parseArgs } from "@std/cli/parse-args";
 import {
+  claimPidFile,
   createHandler,
   DEFAULT_PORT,
+  type PidClaim,
   prepareStartup,
   realTailscaleIp,
-  realTmux,
+  tmuxRunner,
+  tmuxSocketArgs,
 } from "../src/agents-web/server.ts";
 
 async function main(): Promise<number> {
@@ -27,11 +34,18 @@ async function main(): Promise<number> {
   const portText = args.port ?? Deno.env.get("AGENTS_WEB_PORT") ?? String(DEFAULT_PORT);
 
   let startup;
+  let socket: string[];
+  let claim: PidClaim;
   try {
+    socket = tmuxSocketArgs(
+      Deno.env.get("AGENTS_WEB_TMUX_SOCKET_NAME"),
+      Deno.env.get("AGENTS_WEB_TMUX_SOCKET_PATH"),
+    );
     startup = await prepareStartup(
       { host: args.host, port: Number(portText), home },
       realTailscaleIp,
     );
+    claim = await claimPidFile(startup.pidPath);
   } catch (err) {
     console.error(`agents-web: refusing to start: ${(err as Error).message}`);
     return 1;
@@ -48,28 +62,20 @@ async function main(): Promise<number> {
         onListen: ({ hostname, port }) =>
           console.log(`agents-web: listening on http://${hostname}:${port}/`),
       },
-      createHandler({ token: startup.token, tmux: realTmux }),
+      createHandler({ token: startup.token, tmux: tmuxRunner(socket) }),
     );
   } catch (err) {
+    await claim.release();
     console.error(`agents-web: refusing to start: ${(err as Error).message}`);
     return 1;
   }
 
-  const pid = String(Deno.pid);
-  await Deno.writeTextFile(startup.pidPath, `${pid}\n`, { mode: 0o600 });
-  const stop = async () => {
-    try {
-      if ((await Deno.readTextFile(startup.pidPath)).trim() === pid) {
-        await Deno.remove(startup.pidPath);
-      }
-    } catch {
-      // Already gone or replaced by another server: leave it.
-    }
-    controller.abort();
-  };
+  await claim.publish(Deno.pid, socket);
+  const stop = () => controller.abort();
   Deno.addSignalListener("SIGTERM", stop);
   Deno.addSignalListener("SIGINT", stop);
   await server.finished;
+  await claim.release();
   return 0;
 }
 

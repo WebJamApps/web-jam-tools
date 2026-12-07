@@ -29,11 +29,39 @@ export interface TmuxResult {
 /** Runs one tmux command; tests pass a fake so no live session is ever touched. */
 export type Tmux = (args: string[]) => Promise<TmuxResult>;
 
-export const realTmux: Tmux = async (args) => {
-  const out = await new Deno.Command("tmux", { args, stdout: "piped", stderr: "piped" }).output();
-  const decoder = new TextDecoder();
-  return { code: out.code, stdout: decoder.decode(out.stdout), stderr: decoder.decode(out.stderr) };
-};
+/**
+ * The tmux socket the `agents` command used, as `agents.sh` hands it over: a socket name (`-L`)
+ * or a socket path (`-S`), never both. Neither means tmux's default socket.
+ */
+export function tmuxSocketArgs(name: string | undefined, path: string | undefined): string[] {
+  if (name && path) throw new Error("give a tmux socket name or a socket path, not both");
+  if (name) return ["-L", name];
+  if (path) return ["-S", path];
+  return [];
+}
+
+/** The real tmux, always on the given socket. */
+export function tmuxRunner(socketArgs: string[]): Tmux {
+  return async (args) => {
+    const out = await new Deno.Command("tmux", {
+      args: [...socketArgs, ...args],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const decoder = new TextDecoder();
+    return {
+      code: out.code,
+      stdout: decoder.decode(out.stdout),
+      stderr: decoder.decode(out.stderr),
+    };
+  };
+}
+
+/** tmux targets that match only the exact `agents` session and the exact tab window. */
+export const SESSION_TARGET = `=${SESSION}`;
+export function windowTarget(tab: Tab): string {
+  return `=${SESSION}:=${tab}`;
+}
 
 /** Compares two secrets in constant time by comparing their SHA-256 digests. */
 export async function tokensMatch(given: string, expected: string): Promise<boolean> {
@@ -203,7 +231,7 @@ export function createHandler(
     const windows = await tmux([
       "list-windows",
       "-t",
-      SESSION,
+      SESSION_TARGET,
       "-F",
       "#{window_index}\t#{window_name}\t#{@waiting}",
     ]);
@@ -212,7 +240,12 @@ export function createHandler(
       const [index, name, waiting] = line.split("\t");
       return isTab(name) ? [{ index: Number(index), name, waiting: waiting === "1" }] : [];
     });
-    const pane = await tmux(["capture-pane", "-p", "-S", "-200", "-t", `${SESSION}:${tab}`]);
+    // Read the pane only when exactly one window carries the tab's name; the exact target refuses
+    // a missing or doubled name anyway, and then the pane shows nothing.
+    const open = tabs.filter((t) => t.name === tab).length === 1;
+    const pane = open
+      ? await tmux(["capture-pane", "-p", "-S", "-200", "-t", windowTarget(tab)])
+      : { code: 1, stdout: "", stderr: "" };
     const output = pane.code === 0 ? stripAnsi(pane.stdout) : "";
     return json(200, { sessionRunning: true, tabs, activeTab: tab, output });
   };
@@ -220,7 +253,9 @@ export function createHandler(
   const act = async (args: string[][]): Promise<Response> => {
     for (const a of args) {
       const res = await tmux(a);
-      if (res.code !== 0) return json(409, { error: "the agents session is not running" });
+      if (res.code !== 0) {
+        return json(409, { error: "the agents session or that tab is not open" });
+      }
     }
     return json(200, { ok: true });
   };
@@ -272,7 +307,7 @@ export function createHandler(
     }
     const tab = body.tab;
     if (!isTab(tab)) return json(400, { error: "unknown tab" });
-    const target = `${SESSION}:${tab}`;
+    const target = windowTarget(tab);
 
     if (url.pathname === "/api/select") return await act([["select-window", "-t", target]]);
 
@@ -308,6 +343,7 @@ export const PAGE_HTML = `<!DOCTYPE html>
   #keys { flex-wrap: wrap; }
   button { background: #2a2f36; color: #e6e6e6; border: 1px solid #3a4048; border-radius: 8px;
     font-size: 17px; padding: 10px 12px; }
+  button:disabled { opacity: 0.4; }
   #tabs button { flex: 1; font-size: 18px; position: relative; }
   #tabs button.active { background: #3b5bdb; border-color: #3b5bdb; }
   .badge { color: #ff6b6b; font-weight: bold; margin-left: 4px; }
@@ -344,23 +380,43 @@ export const PAGE_HTML = `<!DOCTYPE html>
   const jump = document.getElementById("jump");
   const status = document.getElementById("status");
   const text = document.getElementById("text");
+  const controls = document.querySelectorAll("#keys button, #send");
+  // tab: the tab Josh picked. shown: the tab whose pane is on screen, or null while a switch
+  // waits for that tab's first pane. Keys and Send act only on the shown tab, and are disabled
+  // until the picked tab's pane is on screen.
   let tab = localStorage.getItem("agents-web-tab") || "claude";
+  let shown = null;
+  let latest = 0;
   let follow = true;
 
-  function post(path, body) {
+  function setShown(value) {
+    shown = value;
+    for (const c of controls) c.disabled = shown === null;
+  }
+
+  function post(path, target, body) {
     return fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Requested-With": "agents-web" },
-      body: JSON.stringify(Object.assign({ tab }, body)),
+      body: JSON.stringify(Object.assign({ tab: target }, body)),
     }).then((r) => { if (!r.ok) status.textContent = "Not sent (" + r.status + ")"; return r; });
   }
 
   async function refresh() {
-    let r;
-    try { r = await fetch("/api/state?tab=" + tab, { cache: "no-store" }); }
-    catch { status.textContent = "Laptop unreachable; is Tailscale on?"; return; }
+    const seq = ++latest;
+    const want = tab;
+    let r, s;
+    try {
+      r = await fetch("/api/state?tab=" + want, { cache: "no-store" });
+      s = r.status === 200 ? await r.json() : null;
+    } catch {
+      if (seq === latest) status.textContent = "Laptop unreachable; is Tailscale on?";
+      return;
+    }
+    // A slower, older answer, or one for a tab no longer picked, never replaces the screen.
+    if (seq !== latest || want !== tab) return;
     if (r.status === 401) { status.textContent = "Signed out: open the bookmarked link again."; return; }
-    const s = await r.json();
+    if (!s) { status.textContent = "Could not read the agents (" + r.status + ")"; return; }
     status.textContent = s.sessionRunning ? "" : "The agents session is not running.";
     for (const b of document.querySelectorAll("#tabs button")) {
       const t = (s.tabs || []).find((x) => x.name === b.dataset.tab);
@@ -375,7 +431,17 @@ export const PAGE_HTML = `<!DOCTYPE html>
       }
     }
     out.textContent = s.output || "";
+    setShown(want);
     if (follow) out.scrollTop = out.scrollHeight;
+  }
+
+  // Sends to the tab on screen, never to one picked but not yet shown.
+  async function act(path, body) {
+    const target = shown;
+    if (target === null || target !== tab) return null;
+    const r = await post(path, target, body);
+    refresh();
+    return r;
   }
 
   out.addEventListener("scroll", () => {
@@ -384,23 +450,31 @@ export const PAGE_HTML = `<!DOCTYPE html>
   });
   jump.addEventListener("click", () => { follow = true; out.scrollTop = out.scrollHeight; });
   for (const b of document.querySelectorAll("#tabs button")) {
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
+      if (b.dataset.tab === tab && shown === tab) return;
       tab = b.dataset.tab;
       localStorage.setItem("agents-web-tab", tab);
+      // Drop the old pane and lock the controls until this tab's own pane arrives.
+      setShown(null);
+      out.textContent = "";
+      status.textContent = "Loading " + tab + "...";
+      for (const t of document.querySelectorAll("#tabs button")) {
+        t.classList.toggle("active", t.dataset.tab === tab);
+      }
       follow = true;
-      await post("/api/select", {});
+      post("/api/select", tab, {});
       refresh();
     });
   }
   for (const b of document.querySelectorAll("#keys button")) {
-    b.addEventListener("click", async () => { await post("/api/key", { key: b.dataset.key }); refresh(); });
+    b.addEventListener("click", () => act("/api/key", { key: b.dataset.key }));
   }
   document.getElementById("send").addEventListener("click", async () => {
     if (!text.value) return;
-    const r = await post("/api/send", { text: text.value, submit: true });
-    if (r.ok) text.value = "";
-    refresh();
+    const r = await act("/api/send", { text: text.value, submit: true });
+    if (r && r.ok) text.value = "";
   });
+  setShown(null);
   refresh();
   setInterval(refresh, 2000);
 </script>
@@ -419,6 +493,62 @@ export interface Startup {
   port: number;
   token: string;
   pidPath: string;
+}
+
+/**
+ * The running server's claim on web-server.pid. The server holds an exclusive lock on the file
+ * for as long as it runs, so the kernel drops the claim however the process ends; `agents.sh`
+ * tests the same lock with `flock`. The file stays empty until the server is listening, then
+ * holds its PID and the tmux socket it serves.
+ */
+export interface PidClaim {
+  /** Records the PID and socket once listening. */
+  publish(pid: number, socket: string[]): Promise<void>;
+  /** Empties and removes the file if it is still this server's, then lets go of the lock. */
+  release(): Promise<void>;
+}
+
+/**
+ * Claims web-server.pid, or refuses when another server holds it. A file left by a server that
+ * died, or naming some unrelated live process, carries no lock and is taken over.
+ */
+export async function claimPidFile(path: string, attempts = 5): Promise<PidClaim> {
+  // Opened without truncating, so a refused claim never wipes the running server's record.
+  const file = await Deno.open(path, { read: true, write: true, create: true, mode: 0o600 });
+  let locked = false;
+  for (let i = 0; i < attempts && !locked; i++) {
+    // A brief `flock -n` check by agents.sh can hold the lock for a moment; try again shortly.
+    if (i > 0) await new Promise((r) => setTimeout(r, 50));
+    locked = await file.tryLock(true);
+  }
+  if (!locked) {
+    file.close();
+    let holder = "";
+    try {
+      holder = (await Deno.readTextFile(path)).split("\n")[0].trim();
+    } catch {
+      // unreadable: name no PID
+    }
+    throw new Error(`another agents-web server is running${holder ? ` (pid ${holder})` : ""}`);
+  }
+  await file.truncate(0);
+  const { ino } = await file.stat();
+  return {
+    async publish(pid, socket) {
+      const record = new TextEncoder().encode(`${pid}\n${socket.join(" ") || "default"}\n`);
+      await file.truncate(0);
+      await file.seek(0, Deno.SeekMode.Start);
+      for (let n = 0; n < record.length;) n += await file.write(record.subarray(n));
+    },
+    async release() {
+      try {
+        if ((await Deno.stat(path)).ino === ino) await Deno.remove(path);
+      } catch {
+        // already gone
+      }
+      file.close();
+    },
+  };
 }
 
 /** Everything that must hold before binding; any failure refuses to start. */

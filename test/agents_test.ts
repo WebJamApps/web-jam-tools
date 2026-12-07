@@ -2218,7 +2218,7 @@ const AGENT_STUBS = {
 /** Ends a background stub whose PID it wrote to a file, if it is still running. */
 async function stopRecorded(pidFile: string): Promise<void> {
   try {
-    const pid = Number((await Deno.readTextFile(pidFile)).trim());
+    const pid = Number((await Deno.readTextFile(pidFile)).split("\n")[0]);
     if (pid > 0) Deno.kill(pid, "SIGTERM");
   } catch {
     // already gone
@@ -2234,24 +2234,36 @@ function isRunning(pid: number): boolean {
   }
 }
 
+/**
+ * A shell command standing in for the server: it takes the lock on the PID file with flock,
+ * records its PID and the tmux socket it serves, and keeps running.
+ */
+function lockedServer(pidFile: string, socket: string): string {
+  return `exec flock ${pidFile} sh -c 'printf "%s\\n%s\\n" "$$" "${socket}" > ${pidFile}; exec sleep 30'`;
+}
+
 Deno.test("agents.sh starts the mobile web server in the background when it creates the session", async () => {
   await withThrowawayTmux(async (socketName, tmpDir) => {
     const webDir = `${tmpDir}/web`;
     const pidFile = `${webDir}/web-server.pid`;
+    const seen = `${tmpDir}/socket-seen`;
     try {
       const res = await run("bash", [AGENTS_SCRIPT, "-L", socketName], {
         TMUX_TMPDIR: tmpDir,
         ...AGENT_STUBS,
         AGENTS_WEB_DIR: webDir,
-        // Stands in for the server: records its PID once "listening" and keeps running.
-        AGENTS_WEB_CMD: `echo "listening" ; echo $$ > ${pidFile}; exec sleep 30`,
+        AGENTS_WEB_CMD: `echo listening; ` +
+          `echo "$AGENTS_WEB_TMUX_SOCKET_NAME|$AGENTS_WEB_TMUX_SOCKET_PATH" > ${seen}; ` +
+          lockedServer(pidFile, `-L ${socketName}`),
       });
       assertEquals(res.code, 0, res.stderr);
       assert(!res.stderr.includes("mobile web server"), res.stderr);
-      const pid = Number((await Deno.readTextFile(pidFile)).trim());
+      const pid = Number((await Deno.readTextFile(pidFile)).split("\n")[0]);
       assert(isRunning(pid), "the web server keeps running after agents.sh returns");
       assertEquals((await Deno.stat(webDir)).mode! & 0o777, 0o700);
       assert((await Deno.readTextFile(`${webDir}/web-server.log`)).includes("listening"));
+      // The server is told the socket this run used, so it acts on the same tmux session.
+      assertEquals((await Deno.readTextFile(seen)).trim(), `${socketName}|`);
     } finally {
       await stopRecorded(pidFile);
     }
@@ -2261,6 +2273,7 @@ Deno.test("agents.sh starts the mobile web server in the background when it crea
 Deno.test("agents.sh leaves a running mobile web server alone and starts one on attach when none runs", async () => {
   await withThrowawayTmux(async (socketName, tmpDir) => {
     const webDir = `${tmpDir}/web`;
+    const pidFile = `${webDir}/web-server.pid`;
     await Deno.mkdir(webDir, { recursive: true });
     const marker = `${tmpDir}/web-started`;
     const env = {
@@ -2269,16 +2282,63 @@ Deno.test("agents.sh leaves a running mobile web server alone and starts one on 
       AGENTS_WEB_DIR: webDir,
       AGENTS_WEB_CMD: `echo start >> ${marker}`,
     };
-    // A PID file naming a running process (this test) means a server is already up.
-    await Deno.writeTextFile(`${webDir}/web-server.pid`, `${Deno.pid}\n`);
-    assertEquals((await run("bash", [AGENTS_SCRIPT, "-L", socketName], env)).code, 0);
-    await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+    const holder = new Deno.Command("bash", {
+      args: ["-c", lockedServer(pidFile, `-L ${socketName}`)],
+    }).spawn();
+    try {
+      for (let i = 0; i < 50 && !(await Deno.readTextFile(pidFile).catch(() => "")); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      // A server holding the lock, with a live PID, for this socket: left alone, no warning.
+      const first = await run("bash", [AGENTS_SCRIPT, "-L", socketName], env);
+      assertEquals(first.code, 0, first.stderr);
+      assert(!first.stderr.includes("mobile web server"), first.stderr);
+      await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+    } finally {
+      await stopRecorded(pidFile);
+      await holder.status;
+    }
 
-    // On attach with no running server, it starts one.
-    await Deno.writeTextFile(`${webDir}/web-server.pid`, "999999999\n");
+    // The file now names a live but unrelated process (this test) and nobody holds its lock:
+    // that is no server, so attaching starts one.
+    await Deno.writeTextFile(pidFile, `${Deno.pid}\n-L ${socketName}\n`);
     const attach = await run("bash", [AGENTS_SCRIPT, "-L", socketName], env);
     assertEquals(attach.code, 0, attach.stderr);
     assertEquals((await Deno.readTextFile(marker)).trim(), "start");
+  });
+});
+
+Deno.test("agents.sh warns and starts no second server when one runs for another tmux socket", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const webDir = `${tmpDir}/web`;
+    const pidFile = `${webDir}/web-server.pid`;
+    await Deno.mkdir(webDir, { recursive: true });
+    const marker = `${tmpDir}/web-started`;
+    const holder = new Deno.Command("bash", { args: ["-c", lockedServer(pidFile, "default")] })
+      .spawn();
+    try {
+      for (let i = 0; i < 50 && !(await Deno.readTextFile(pidFile).catch(() => "")); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const res = await run("bash", [AGENTS_SCRIPT, "-L", socketName], {
+        TMUX_TMPDIR: tmpDir,
+        ...AGENT_STUBS,
+        AGENTS_WEB_DIR: webDir,
+        AGENTS_WEB_CMD: `echo start >> ${marker}`,
+      });
+      assertEquals(res.code, 0, res.stderr);
+      assert(
+        res.stderr.includes(
+          `warning: a mobile web server for tmux socket 'default' is already running; ` +
+            `not starting one for '-L ${socketName}'`,
+        ),
+        res.stderr,
+      );
+      await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+    } finally {
+      await stopRecorded(pidFile);
+      await holder.status;
+    }
   });
 });
 
