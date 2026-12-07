@@ -784,10 +784,13 @@ function matchesSkeleton(skeleton: string, actualHtml: string): boolean {
   const prefix = normalizedSkeleton.slice(0, markerIndex);
   const suffix = normalizedSkeleton.slice(markerIndex + CUSTOM_BODY_MARKER.length);
 
-  // Empty custom body: the real renderer removes the marker AND its one trailing newline
-  // together, so no gap remains at all.
-  const emptyVariant = prefix + suffix.replace(/^\r?\n/, "");
-  if (unwrappedHtml === emptyVariant) {
+  // Empty custom body: the local renderer removes the marker AND its one trailing newline
+  // together; web-jam-back's fillCustomBodyMarker removes only the marker itself. Either way
+  // every byte of fixed prose on both sides must still be present.
+  if (
+    unwrappedHtml === prefix + suffix.replace(/^\r?\n/, "") ||
+    unwrappedHtml === prefix + suffix
+  ) {
     return true;
   }
 
@@ -927,8 +930,10 @@ function divergenceFromTemplate(
       const bodyResolved = template.bodyHtml
         ? substituteNonCustomBodyTokens(template.bodyHtml, tks)
         : "";
-      const skeleton = `${introResolved}\n${bodyResolved}`.trim();
-      if (matchesSkeleton(skeleton, actualHtml)) return null;
+      // web-jam-back's buildPitchEmail joins introHtml + bodyHtml directly; the local renderer
+      // joins them with a newline. Either join is faithful.
+      const skeletons = [`${introResolved}${bodyResolved}`, `${introResolved}\n${bodyResolved}`];
+      if (skeletons.some((s) => matchesSkeleton(s.trim(), actualHtml))) return null;
     }
   }
 

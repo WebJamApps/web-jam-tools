@@ -914,3 +914,99 @@ Deno.test("renderPitchesFromBackend: refuses a venue the backend returns no draf
   assertStringIncludes(message, `${fresh.name} (${fresh._id}): type PubFestivalBrewery`);
   assertStringIncludes(message, "--exclude");
 });
+
+// Closed template fidelity verification case list (design "Template fidelity matching against
+// backend rendering", D-111): web-jam-back joins introHtml + bodyHtml directly and removes only
+// the literal [Custom Body] marker, so a template with no line break after the marker must pass.
+const BACKEND_JOIN_CASES: {
+  bodyHtml: string;
+  customBody: string;
+  actualHtml: string;
+  pass: boolean;
+}[] = [
+  {
+    bodyHtml: "[Custom Body]\n<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p>\n<p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "[Custom Body]<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "[Custom Body]\n<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Note</p>\n<p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "[Custom Body]<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Note</p><p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "[Custom Body]<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Invented</p>",
+    pass: false,
+  },
+  {
+    bodyHtml: "[Custom Body]<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Note</p><p>Changed</p>",
+    pass: false,
+  },
+];
+
+for (const c of BACKEND_JOIN_CASES) {
+  const label = `${JSON.stringify(c.bodyHtml)} / customBody ${JSON.stringify(c.customBody)}`;
+  Deno.test(
+    `verifyPitchAgainstTemplate: backend direct join ${label} ${c.pass ? "passes" : "is refused"}`,
+    () => {
+      const template: EmailTemplate = {
+        type: "PubFestivalBrewery",
+        stage: "cold",
+        introHtml: "<p>Hi [Contact Name],</p>",
+        bodyHtml: c.bodyHtml,
+      };
+      const venue = coldVenue({ _id: "venue-join-1", contactName: undefined });
+      const pitch: PitchEmail = {
+        venueId: venue._id,
+        venueName: venue.name,
+        to: venue.email!,
+        subject: "Subject",
+        body: "",
+        htmlBody: c.actualHtml,
+        templateType: "PubFestivalBrewery",
+        templateStage: "cold",
+        customBody: c.customBody || undefined,
+      };
+      const violation = verifyPitchAgainstTemplate(pitch, venue, WEEKEND, {}, [template]);
+      if (c.pass) {
+        assertEquals(violation, null);
+        // Wrapped in the backend's dark-mode markup, the same email is judged identically.
+        const wrapped = { ...pitch, htmlBody: wrapDarkEmail(c.actualHtml) };
+        assertEquals(verifyPitchAgainstTemplate(wrapped, venue, WEEKEND, {}, [template]), null);
+      } else {
+        assertNotEquals(violation, null);
+        assertStringIncludes(violation!.reason, "diverges from stored template");
+      }
+    },
+  );
+}
