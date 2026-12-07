@@ -4,6 +4,7 @@ import type {
   BatchDispatchResult,
   BookGigResult,
   CandidateVenue,
+  DraftReview,
   OutreachCampaignRecord,
   PitchEmail,
 } from "./types.ts";
@@ -1127,6 +1128,7 @@ ${
       weekend: result.weekend,
       location: result.location,
       reportUrl: result.reportUrl,
+      draftReview: result.draftReview,
       batches: (result as unknown as { _runDataBatches?: WeekendRunData["batches"] })
         ._runDataBatches ?? (result.batchDispatch
           ? [{
@@ -1161,6 +1163,7 @@ export function extractRunDataFromHtml(htmlContent: string): {
   batchDispatch?: BatchDispatchResult;
   reportUrl?: string;
   batches?: WeekendRunData["batches"];
+  draftReview?: DraftReview;
 } | null {
   const scriptMatch = htmlContent.match(
     /<script\s+id=["']book-gig-run-data["']\s+type=["']application\/json["']>([\s\S]*?)<\/script>/i,
@@ -1174,6 +1177,9 @@ export function extractRunDataFromHtml(htmlContent: string): {
         batchDispatch: parsed.batchDispatch,
         reportUrl: parsed.reportUrl,
         batches: Array.isArray(parsed.batches) ? parsed.batches : undefined,
+        draftReview: parsed.draftReview && typeof parsed.draftReview === "object"
+          ? parsed.draftReview
+          : undefined,
       };
     } catch {
       // Fall through to DOM parsing

@@ -123,6 +123,10 @@ export interface DispatchBatchOptions extends BackendConfigOptions {
   customIntro?: string;
   customBody?: string;
   pitches?: PitchEmail[];
+  /** The batch the two approvals were recorded under. */
+  batchId?: string;
+  /** The Gate 1 revision the run was reviewed against; preflight refuses a stale one. */
+  venueApprovalRevision?: string;
   onProgress?: (progress: DispatchProgress) => void;
 }
 
@@ -223,6 +227,10 @@ export async function dispatchBatchOutreach(
     templateType: options.templateType,
     bookingPeriod,
   };
+  if (options.batchId) preflightPayload.batchId = options.batchId;
+  if (options.venueApprovalRevision) {
+    preflightPayload.venueApprovalRevision = options.venueApprovalRevision;
+  }
   if (options.customIntro) preflightPayload.customIntro = options.customIntro;
   if (options.customBody) preflightPayload.customBody = options.customBody;
   if (venueCustomizations.length > 0) preflightPayload.venueCustomizations = venueCustomizations;
@@ -541,7 +549,13 @@ export interface RecordGate1ApprovalOptions extends BackendConfigOptions {
     start: string | Date;
     end: string | Date;
   };
+  /** The venues Josh approved for this run: the current eligible selection. */
   venueIds: string[];
+  /**
+   * The selected venues already pitched for the weekend. Each one the stored approval already
+   * holds is renewed explicitly (`reapproveVenueIds`), so it becomes due a repeat pitch.
+   */
+  pitchedVenueIds?: string[];
   approver?: string;
   notes?: string;
   metadata?: Record<string, unknown>;
@@ -617,11 +631,11 @@ export async function recordGate1Approval(
   // as two independent batch approvals"), so a second --record-gate1 run for the same
   // weekend rewrites whatever is stored — exactly what web-jam-back#1079 "model/outreach:
   // refuse batch dispatch unless both approvals exist and match this batch" checks dispatch
-  // against. D-54 (web-jam-tools#959 "book-gig: provide a deliberate path to revise an
-  // already-recorded Gate 1 venue-set approval") gives that rewrite four outcomes, below.
+  // against. The write is conditional on the revision read here, and the stored set is the
+  // weekend's history, so this client posts the union and names the run (design 4.15.1).
   const lookup = await lookupGate1Approval(batchId, options, fetchFn);
 
-  // Outcome 4: the lookup could not determine whether a prior approval exists. Refuse
+  // The lookup could not determine whether a prior approval exists. Refuse
   // (fail closed) WITHOUT posting. Proceeding here would replace an approval through the
   // backend's upsert on the strength of a failed network call.
   if (lookup.status === "indeterminate") {
@@ -633,41 +647,41 @@ export async function recordGate1Approval(
     );
   }
 
-  let revision: Gate1RevisionOutcome = "new";
+  // The run is the distinct current selection. The stored set is the weekend's history: the
+  // backend lets it only widen, so the clients post the union and name the run separately
+  // (design 4.15.1, "Approving all eligible venues"). A historical venue left out of this run —
+  // one that replied, declined or filled the weekend — stays in the history and is not renewed.
+  const runIds = [...new Set(options.venueIds.map(String))];
+  const stored = lookup.status === "found" ? lookup.record : null;
+  const storedIds = [...new Set((stored?.venueIds || []).map(String))];
+  const storedSet = new Set(storedIds);
+  const historyIds = [...storedIds, ...runIds.filter((id) => !storedSet.has(id))];
+  const pitched = new Set((options.pitchedVenueIds || []).map(String));
+  const renewedIds = runIds.filter((id) => storedSet.has(id) && pitched.has(id));
+  // The revision this client read, or null when it read none; the server refuses a stale one.
+  const expectedRevision = stored && typeof stored.revision === "string" && stored.revision
+    ? stored.revision
+    : null;
+  const revision = classifyGate1Revision(storedIds, historyIds);
 
-  if (lookup.status === "found") {
-    const storedIds = (lookup.record.venueIds || []).map(String);
-    const requestedIds = options.venueIds.map(String);
-    revision = classifyGate1Revision(storedIds, requestedIds);
-
-    // Outcome 3: a non-widening difference — a stored venue was removed or replaced.
-    if (revision === "non-widening") {
-      const requestedSet = new Set(requestedIds);
-      const dropped = storedIds.filter((id) => !requestedSet.has(id));
-      throw new Error(
-        `Gate 1 venue-set approval already exists for batch '${batchId}' and the requested set ` +
-          `is not a widening of it (stored: ${storedIds.join(", ") || "none"}; requested: ${
-            requestedIds.join(", ")
-          }; dropped: ${dropped.join(", ")}). Per D-54 an approved set may be widened by adding ` +
-          `venues, but removing or replacing an approved venue is refused — nothing was recorded. ` +
-          `Re-run with every stored venue still present, or record a different batch.`,
-      );
-    }
-
-    // Outcome 2: a widening. Print the stored set beside the new one BEFORE writing, so the
-    // change is visible rather than implicit (design Step 4, "An approved venue set can be
-    // widened afterwards").
-    if (revision === "widening") {
-      const added = requestedIds.filter((id) => !new Set(storedIds).has(id));
-      console.log(`\n📋 Widening the stored Gate 1 venue set for batch '${batchId}':`);
-      console.log(`  • Stored (${storedIds.length}):    ${storedIds.join(", ") || "none"}`);
-      console.log(`  • Requested (${requestedIds.length}): ${requestedIds.join(", ")}`);
-      console.log(`  • Added (${added.length}):      ${added.join(", ")}`);
-      console.log(
-        `  Dispatch will reach only the venues in the approved set carrying no outreach\n` +
-          `  record for this weekend, so widening never re-mails an already-pitched venue.`,
-      );
-    }
+  if (stored) {
+    // Print the stored set beside the new one BEFORE writing, so the change is visible rather
+    // than implicit (design Step 4, "An approved venue set can be widened afterwards").
+    const runSet = new Set(runIds);
+    const added = runIds.filter((id) => !storedSet.has(id));
+    const leftOut = storedIds.filter((id) => !runSet.has(id));
+    console.log(`\n📋 Stored Gate 1 venue approval for batch '${batchId}' beside this run:`);
+    console.log(`  • Stored weekend history: ${storedIds.length} venue(s)`);
+    console.log(`  • This run:               ${runIds.length} venue(s)`);
+    console.log(`  • New to the weekend:     ${added.length} — ${added.join(", ") || "none"}`);
+    console.log(
+      `  • Renewed for a repeat:   ${renewedIds.length} — ${renewedIds.join(", ") || "none"}`,
+    );
+    console.log(
+      `  • Kept in the history, not in this run: ${leftOut.length} — ${
+        leftOut.join(", ") || "none"
+      }`,
+    );
   }
 
   options.onRevision?.(revision);
@@ -675,7 +689,10 @@ export async function recordGate1Approval(
   const payload: Record<string, unknown> = {
     batchId,
     weekend: weekendStr,
-    venueIds: options.venueIds,
+    venueIds: historyIds,
+    activeVenueIds: runIds,
+    reapproveVenueIds: renewedIds,
+    expectedRevision,
     approver,
   };
 
@@ -708,11 +725,26 @@ export async function recordGate1Approval(
 
     if (!res.ok) {
       const errText = await res.text();
+      if (res.status === 409) {
+        throw new Error(
+          `Gate 1 venue-set approval returned HTTP 409: ${errText}. Another approval was recorded ` +
+            `since this run read it; nothing was recorded. Show Josh the list again and re-run ` +
+            `--record-gate1 once he approves it.`,
+        );
+      }
       throw new Error(`Gate 1 venue-set approval returned HTTP ${res.status}: ${errText}`);
     }
 
-    const data = await res.json();
-    return data as Gate1ApprovalRecord;
+    const data = await res.json() as Gate1ApprovalRecord;
+    if (typeof data?.revision !== "string" || !data.revision) {
+      throw new Error(
+        `Gate 1 venue-set approval for batch '${batchId}' came back with no revision, so copy ` +
+          `approval and preflight cannot be bound to it. The backend predates run revisions ` +
+          `(web-jam-back#1299 "Outreach approvals: preserve weekend history and authorize this ` +
+          `run's recipients and reviewed drafts").`,
+      );
+    }
+    return data;
   } catch (err) {
     console.error(`[book-gig] Error recording Gate 1 approval: ${(err as Error).message}`);
     throw err;
@@ -830,6 +862,8 @@ export interface RecordGate2ApprovalOptions extends BackendConfigOptions {
     end: string | Date;
   };
   draftFingerprints: DraftFingerprintItem[];
+  /** The Gate 1 revision the drafts were reviewed against; the server refuses a stale one. */
+  venueApprovalRevision: string;
   approver?: string;
   notes?: string;
   metadata?: Record<string, unknown>;
@@ -874,40 +908,22 @@ export async function recordGate2Approval(
 
   const batchId = (options.batchId || weekendStr).trim();
   const approver = (options.approver || "Josh").trim();
-
-  // Refuse silent overwrite if an existing Gate 2 approval exists for the same batch with different fingerprints
-  const existing = await fetchGate2Approval(batchId, options, fetchFn);
-  if (existing) {
-    const existingMap = new Map(
-      (existing.draftFingerprints || []).map((f) => [String(f.venueId), f.fingerprint]),
+  const venueApprovalRevision = (options.venueApprovalRevision || "").trim();
+  if (!venueApprovalRevision) {
+    throw new Error(
+      `Gate 2 copy approval for batch '${batchId}' needs the Gate 1 revision the drafts were ` +
+        `reviewed against; nothing was recorded.`,
     );
-    const newMap = new Map(
-      options.draftFingerprints.map((f) => [String(f.venueId), f.fingerprint]),
-    );
-    const allMatches = [...newMap.entries()].every(([id, fp]) => existingMap.get(id) === fp);
-    const sameFps = existingMap.size === newMap.size && allMatches;
-    if (sameFps) {
-      return existing as unknown as Gate2ApprovalRecord;
-    }
-    const hasDivergedOrNew = [...newMap.entries()].some(([id, fp]) => existingMap.get(id) !== fp);
-    if (hasDivergedOrNew) {
-      throw new Error(
-        `Gate 2 draft fingerprint approval already exists for batch '${batchId}' with different ` +
-          `fingerprints. Refusing to silently overwrite a prior approval — recording revised ` +
-          `draft copy for this batch is a decision Josh must make explicitly, not something this ` +
-          `command does automatically.`,
-      );
-    }
-    console.log(
-      `\n📋 Updating Gate 2 draft fingerprints for batch '${batchId}' (${newMap.size} unpitched venue(s) remaining):`,
-    );
-    console.log(`  • All ${newMap.size} draft fingerprints match the previously approved copy.`);
   }
 
+  // A fresh approval of the displayed drafts replaces this run's earlier fingerprints, even when
+  // the weekend already holds a copy approval; the server binds it to the Gate 1 revision and
+  // refuses one that is stale (design, "Step 5: Pitch Copy and GATE 2").
   const payload: Record<string, unknown> = {
     batchId,
     weekend: weekendStr,
     draftFingerprints: options.draftFingerprints,
+    venueApprovalRevision,
     approver,
   };
 
@@ -940,7 +956,13 @@ export async function recordGate2Approval(
 
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`Gate 2 draft copy approval returned HTTP ${res.status}: ${errText}`);
+      const reload = res.status === 409
+        ? ". The venue approval changed since these drafts were reviewed; nothing was recorded. " +
+          "Review the drafts again for the current approval"
+        : "";
+      throw new Error(
+        `Gate 2 draft copy approval returned HTTP ${res.status}: ${errText}${reload}`,
+      );
     }
 
     const data = await res.json();

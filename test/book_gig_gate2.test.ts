@@ -335,6 +335,7 @@ Deno.test("Gate2ReviewSession: approveWholeBatch throws if explicitApproval is f
     async () => {
       await session.approveWholeBatch({
         explicitApproval: false,
+        venueApprovalRevision: "rev-1",
       });
     },
     Error,
@@ -383,6 +384,7 @@ Deno.test("Gate2ReviewSession: approveWholeBatch records fingerprints on explici
     approver: "Josh",
     notes: "approved in full",
     explicitApproval: true,
+    venueApprovalRevision: "rev-1",
   });
 
   assertEquals(session.status, "approved");
@@ -390,6 +392,7 @@ Deno.test("Gate2ReviewSession: approveWholeBatch records fingerprints on explici
   assertEquals(record._id, "gate2-rec-xyz");
   assertEquals(record.approver, "Josh");
   assertEquals((capturedBody.draftFingerprints as unknown[]).length, 2);
+  assertEquals(capturedBody.venueApprovalRevision, "rev-1");
 });
 
 // ============================================================================
@@ -400,6 +403,7 @@ Deno.test("recordGate2Approval: validates non-empty draftFingerprints", async ()
     async () => {
       await recordGate2Approval({
         weekend: sampleWeekend,
+        venueApprovalRevision: "rev-1",
         draftFingerprints: [],
       });
     },
@@ -413,6 +417,7 @@ Deno.test("recordGate2Approval: validates venueId and fingerprint fields", async
     async () => {
       await recordGate2Approval({
         weekend: sampleWeekend,
+        venueApprovalRevision: "rev-1",
         draftFingerprints: [{ venueId: "", fingerprint: "abc" }],
       });
     },
@@ -424,6 +429,7 @@ Deno.test("recordGate2Approval: validates venueId and fingerprint fields", async
     async () => {
       await recordGate2Approval({
         weekend: sampleWeekend,
+        venueApprovalRevision: "rev-1",
         draftFingerprints: [{ venueId: "v1", fingerprint: "" }],
       });
     },
@@ -432,44 +438,35 @@ Deno.test("recordGate2Approval: validates venueId and fingerprint fields", async
   );
 });
 
-Deno.test("recordGate2Approval: refuses silent overwrite when existing approval has different fingerprints", async () => {
-  const mockFetch: typeof fetch = (input: string | URL | Request, init?: RequestInit) => {
-    const urlStr = typeof input === "string"
-      ? input
-      : input instanceof URL
-      ? input.toString()
-      : input.url;
-
-    if (urlStr.includes("/outreach/approval/draft-fingerprints")) {
-      if (!init?.method || init.method === "GET") {
-        return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              _id: "existing-gate2",
-              batchId: "2026-10-16-to-2026-10-18",
-              draftFingerprints: [{ venueId: "64a1", fingerprint: "old-hash-1" }],
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          ),
-        );
-      }
-    }
-    return Promise.resolve(new Response("{}", { status: 200 }));
-  };
-
+// Copy approval is bound to one Gate 1 revision (web-jam-back#1299 "Outreach approvals: preserve
+// weekend history and authorize this run's recipients and reviewed drafts"): the server, not a
+// client-side pre-read, refuses a stale one, and the client says to review the drafts again.
+Deno.test("recordGate2Approval: requires the Gate 1 revision and explains a stale one", async () => {
   await assertRejects(
-    async () => {
-      await recordGate2Approval(
+    () =>
+      recordGate2Approval({
+        weekend: sampleWeekend,
+        venueApprovalRevision: "",
+        draftFingerprints: [{ venueId: "64a1", fingerprint: "hash" }],
+      }),
+    Error,
+    "needs the Gate 1 revision",
+  );
+
+  const stale: typeof fetch = () => Promise.resolve(new Response("stale", { status: 409 }));
+  await assertRejects(
+    () =>
+      recordGate2Approval(
         {
           backendUrl: "https://test.example.com",
           weekend: sampleWeekend,
+          venueApprovalRevision: "rev-old",
           draftFingerprints: [{ venueId: "64a1", fingerprint: "new-hash-diverged" }],
         },
-        mockFetch,
-      );
-    },
+        stale,
+      ),
     Error,
-    "Gate 2 draft fingerprint approval already exists for batch '2026-10-16-to-2026-10-18' with different fingerprints",
+    "Review the drafts again for the current approval",
   );
 });
 
@@ -512,6 +509,7 @@ Deno.test("recordGate2Approval: succeeds as no-op when re-recording identical fi
     {
       backendUrl: "https://test.example.com",
       weekend: sampleWeekend,
+      venueApprovalRevision: "rev-1",
       draftFingerprints: [{ venueId: "64a1", fingerprint: "identical-hash" }],
     },
     mockFetch,
@@ -566,6 +564,7 @@ Deno.test("recordGate2Approval: updates Gate 2 draft fingerprints when recording
     {
       backendUrl: "https://test.example.com",
       weekend: sampleWeekend,
+      venueApprovalRevision: "rev-1",
       draftFingerprints: [{ venueId: "v2", fingerprint: "hash-2" }],
     },
     mockFetch,
@@ -706,6 +705,36 @@ function mockPreviewResponse(
   });
 }
 
+/**
+ * The Gate 1 approval for the sample run (with the revision and run list copy approval is bound
+ * to) and a stored weekend report, so the review one --gate2 call displays is there for the next.
+ */
+function runRoutes() {
+  let report: string | null = null;
+  const ids = sampleCandidates.map((c) => c._id);
+  return (urlStr: string, init?: RequestInit): Promise<Response> | null => {
+    if (urlStr.includes("/outreach/approval/venue-set")) {
+      return Promise.resolve(Response.json({
+        batchId: "2026-10-16-to-2026-10-18",
+        venueIds: ids,
+        activeVenueIds: ids,
+        revision: "rev-1",
+        approver: "Josh",
+      }));
+    }
+    if (urlStr.includes("/outreach/report")) {
+      if (init?.method === "POST") {
+        report = JSON.parse(String(init.body)).htmlContent;
+        return Promise.resolve(Response.json({ ok: true }, { status: 201 }));
+      }
+      return Promise.resolve(
+        report === null ? new Response("not found", { status: 404 }) : new Response(report),
+      );
+    }
+    return null;
+  };
+}
+
 // ============================================================================
 // 6. runBookGigCli in Gate 2 Mode (isolated HOME)
 // ============================================================================
@@ -782,13 +811,16 @@ Deno.test("runBookGigCli: --tweak-venue applies tweak, re-renders, holds in loop
     let gate2Recorded = false;
     let batchDispatched = false;
     let previewWithCustomBody = false;
+    const routes = runRoutes();
 
-    const mockFetch: typeof fetch = (input: string | URL | Request) => {
+    const mockFetch: typeof fetch = (input: string | URL | Request, init?: RequestInit) => {
       const urlStr = typeof input === "string"
         ? input
         : input instanceof URL
         ? input.toString()
         : input.url;
+      const routed = routes(urlStr, init);
+      if (routed) return routed;
 
       if (urlStr.includes("/outreach/candidates")) {
         return Promise.resolve(
@@ -855,6 +887,8 @@ Deno.test("runBookGigCli: --record-gate2 with --confirm-all records draft finger
     let gate2Recorded = false;
     let batchDispatched = false;
     let capturedFingerprints: Array<{ venueId: string; fingerprint: string }> = [];
+    let capturedRevision: unknown;
+    const routes = runRoutes();
 
     const mockFetch: typeof fetch = (input: string | URL | Request, init?: RequestInit) => {
       const urlStr = typeof input === "string"
@@ -862,6 +896,8 @@ Deno.test("runBookGigCli: --record-gate2 with --confirm-all records draft finger
         : input instanceof URL
         ? input.toString()
         : input.url;
+      const routed = routes(urlStr, init);
+      if (routed) return routed;
 
       if (urlStr.includes("/outreach/candidates")) {
         return Promise.resolve(
@@ -881,6 +917,7 @@ Deno.test("runBookGigCli: --record-gate2 with --confirm-all records draft finger
         gate2Recorded = true;
         const body = JSON.parse((init?.body as string) || "{}");
         capturedFingerprints = body.draftFingerprints || [];
+        capturedRevision = body.venueApprovalRevision;
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -899,6 +936,13 @@ Deno.test("runBookGigCli: --record-gate2 with --confirm-all records draft finger
       return Promise.resolve(new Response("{}", { status: 200 }));
     };
 
+    // Josh reads the drafts in one invocation and approves them in the next.
+    await runBookGigCli(
+      ["--gate2", "Oct 16-18 2026", "--no-open"],
+      mockFetch,
+      () => Promise.resolve(false),
+    );
+    assertEquals(gate2Recorded, false, "displaying the drafts records nothing");
     const result = await runBookGigCli(
       [
         "--record-gate2",
@@ -927,6 +971,7 @@ Deno.test("runBookGigCli: --record-gate2 with --confirm-all records draft finger
     assertEquals(capturedFingerprints[1].venueId, "64a222222222222222222222");
     assertEquals(capturedFingerprints[1].fingerprint.length, 64);
     assertEquals(result.gate2Record?._id, "gate2-approval-doc-123");
+    assertEquals(capturedRevision, "rev-1");
   });
 });
 

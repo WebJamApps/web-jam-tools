@@ -227,6 +227,7 @@ export async function publishAndOpenReport(
             batchDispatch: existingData.batchDispatch,
             reportUrl: existingData.reportUrl,
             batches: existingData.batches,
+            draftReview: existingData.draftReview,
           },
           result,
         );

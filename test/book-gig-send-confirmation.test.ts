@@ -2,6 +2,7 @@
 
 import { assertEquals, assertRejects } from "@std/assert";
 import { previewDrafts } from "./fixtures/book_gig_preview.ts";
+import { approvedRunRoutes, approveRun } from "./fixtures/book_gig_approved_run.ts";
 import { runBookGigCli } from "../src/book-gig/cli.ts";
 import { parseBookGigArgs } from "../src/book-gig/parser.ts";
 
@@ -164,6 +165,7 @@ Deno.test("runBookGigCli: dispatches successfully when --send is invoked with ba
   await withIsolatedHome(async () => {
     let batchEndpointCalled = false;
     let dispatchedVenueIds: string[] = [];
+    const routes = approvedRunRoutes(["venue-1"]);
 
     const mockFetch: typeof fetch = (
       input: string | URL | Request,
@@ -174,6 +176,8 @@ Deno.test("runBookGigCli: dispatches successfully when --send is invoked with ba
         : input instanceof URL
         ? input.toString()
         : input.url;
+      const routed = routes(urlStr, init);
+      if (routed) return routed;
 
       const drafts = previewDrafts(String(urlStr), [{
         _id: "venue-1",
@@ -235,6 +239,7 @@ Deno.test("runBookGigCli: dispatches successfully when --send is invoked with ba
     };
 
     const mockOpener = () => Promise.resolve(true);
+    await approveRun(mockFetch);
 
     const result = await runBookGigCli(
       ["--send", "Oct 16-18 2026", "Salem, VA", "--confirm-drafts"],
@@ -258,13 +263,16 @@ Deno.test("runBookGigCli: dispatches successfully with affirmative --confirm-dra
   await withIsolatedHome(async () => {
     for (const flag of ["--confirm-drafts=true", "--confirm-drafts=yes", "--confirm-drafts=1"]) {
       let batchEndpointCalled = false;
+      const routes = approvedRunRoutes(["venue-1"]);
 
-      const mockFetch: typeof fetch = (input: string | URL | Request) => {
+      const mockFetch: typeof fetch = (input: string | URL | Request, init?: RequestInit) => {
         const urlStr = typeof input === "string"
           ? input
           : input instanceof URL
           ? input.toString()
           : input.url;
+        const routed = routes(urlStr, init);
+        if (routed) return routed;
 
         const drafts = previewDrafts(String(urlStr), [{
           _id: "venue-1",
@@ -322,6 +330,7 @@ Deno.test("runBookGigCli: dispatches successfully with affirmative --confirm-dra
       };
 
       const mockOpener = () => Promise.resolve(true);
+      await approveRun(mockFetch);
 
       const result = await runBookGigCli(
         ["--send", "Oct 16-18 2026", "Salem, VA", flag],

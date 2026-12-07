@@ -1,0 +1,281 @@
+// test/book_gig_real_backend.test.ts — /book-gig against an isolated, real web-jam-back, one
+// separate command invocation per step, as Josh runs it: venue approval, the review with one
+// edited follow-up, copy approval, a real preflight with delivery intercepted, then the send
+// loop with the backend's mail transport replaced by a recording fake.
+//
+// Design: ~/Dropbox/web-jam-llms/gig-outreach/gig-outreach-design-2026-09-18.md, "Sending the
+// April eligible list through both approvals", "What proves the blocker fixed".
+//
+// Opt-in, because it needs Docker (mongo:7) and a built web-jam-back checkout at the dev branch
+// (npm ci --ignore-scripts && npx tsc -p tsconfig.prod.json):
+//   BOOK_GIG_BACKEND_DIR=/path/to/web-jam-back deno test -A test/book_gig_real_backend.test.ts
+// Nothing is mailed: the backend's nodemailer is the fake in test/integration/book_gig_backend.
+
+import { assert, assertEquals, assertNotEquals, assertStringIncludes } from "@std/assert";
+import { fromFileUrl } from "@std/path";
+import { BatchDispatchError, dispatchBatchOutreach } from "../src/book-gig/outreach_api.ts";
+import { extractRunDataFromHtml } from "../src/book-gig/html.ts";
+import { parseTargetWeekend } from "../src/book-gig/parser.ts";
+import type { DraftReview, PitchEmail } from "../src/book-gig/types.ts";
+import { type Backend, startBackend } from "./integration/book_gig_backend/harness.ts";
+import {
+  BATCH,
+  DROPPED,
+  emailOf,
+  FOLLOW_UPS,
+  OLD_APPROVAL,
+  RUN,
+  seedScript,
+  V,
+} from "./integration/book_gig_backend/fixture.ts";
+
+const BACKEND_DIR = Deno.env.get("BOOK_GIG_BACKEND_DIR");
+const CLI = fromFileUrl(new URL("../src/book-gig/cli.ts", import.meta.url));
+const APRIL = "Apr 2-4 2027";
+const WEEKEND = parseTargetWeekend(APRIL);
+const EDIT = "We just added a Saturday matinee if that suits you better.";
+
+interface CliRun {
+  code: number;
+  output: string;
+}
+
+async function cli(backend: Backend, home: string, ...args: string[]): Promise<CliRun> {
+  const out = await new Deno.Command(Deno.execPath(), {
+    args: ["run", "--allow-all", CLI, ...args, "--no-open"],
+    env: {
+      HOME: home,
+      WEB_JAM_BACK_URL: backend.url,
+      WEB_JAM_LLM_TOKEN: backend.token,
+      NO_COLOR: "1",
+    },
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  const dec = new TextDecoder();
+  return { code: out.code, output: dec.decode(out.stdout) + dec.decode(out.stderr) };
+}
+
+async function ok(backend: Backend, home: string, ...args: string[]) {
+  const r = await cli(backend, home, ...args);
+  assertEquals(r.code, 0, `book-gig ${args.join(" ")} failed:\n${r.output.slice(-3000)}`);
+  return r;
+}
+
+async function readJson(backend: Backend, path: string) {
+  const res = await fetch(`${backend.directUrl}${path}`, {
+    headers: { Authorization: `Bearer ${backend.token}` },
+  });
+  assert(res.ok, `GET ${path}: HTTP ${res.status}`);
+  return await res.json();
+}
+
+async function storedReview(backend: Backend): Promise<DraftReview> {
+  const res = await fetch(`${backend.directUrl}/outreach/report/${BATCH}`, {
+    headers: { Authorization: `Bearer ${backend.token}` },
+  });
+  assert(res.ok, `report: HTTP ${res.status}`);
+  const text = await res.text();
+  let html = text;
+  try {
+    const parsed = JSON.parse(text);
+    html = parsed.htmlContent ?? parsed.report?.htmlContent ?? text;
+  } catch { /* already HTML */ }
+  const review = extractRunDataFromHtml(html)?.draftReview;
+  assert(review, "no review stored with the weekend report");
+  return review;
+}
+
+const sameSet = (a: string[], b: string[]) => assertEquals([...a].sort(), [...b].sort());
+
+Deno.test({
+  name:
+    "real backend: separate invocations carry the approved run and reviewed copy to a real preflight",
+  ignore: !BACKEND_DIR,
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn(t) {
+    const backend = await startBackend(BACKEND_DIR!, seedScript());
+    const home = await Deno.makeTempDir({ prefix: "book-gig-it-home-" });
+    try {
+      let revision = "";
+      let review!: DraftReview;
+
+      await t.step("discovery lists exactly the five eligible venues", async () => {
+        const r = await ok(backend, home, APRIL, "all");
+        assertStringIncludes(r.output, `Eligible Candidate Venues for ${WEEKEND.label} (5):`);
+      });
+
+      await t.step(
+        "venue approval keeps the history, approves the run and renews follow-ups",
+        async () => {
+          await ok(backend, home, "--record-gate1", APRIL, "all");
+          const gate1 = await readJson(backend, `/outreach/approval/venue-set/${BATCH}`);
+          revision = gate1.revision;
+          assert(revision && revision !== "seeded-revision-1", "a new revision was recorded");
+          sameSet(gate1.activeVenueIds.map(String), RUN);
+          sameSet(gate1.venueIds.map(String), [...RUN, ...DROPPED]);
+          const times = new Map<string, string>(
+            gate1.venueApprovals.map((a: { venueId: string; approvedAt: string }) => [
+              String(a.venueId),
+              a.approvedAt,
+            ]),
+          );
+          for (const id of DROPPED) assertEquals(times.get(id), OLD_APPROVAL, `${id} was renewed`);
+          for (const v of FOLLOW_UPS) {
+            assertNotEquals(times.get(v._id), OLD_APPROVAL, `${v.name} not renewed`);
+          }
+        },
+      );
+
+      await t.step(
+        "the review drafts the run, and an edit carries into the next invocation",
+        async () => {
+          await ok(backend, home, "--gate2", APRIL);
+          const first = await storedReview(backend);
+          await ok(
+            backend,
+            home,
+            "--gate2",
+            APRIL,
+            "--tweak-venue",
+            V.coldFollowUp.name,
+            "--custom-body",
+            EDIT,
+          );
+          await ok(backend, home, "--gate2", APRIL);
+          review = await storedReview(backend);
+          sameSet(review.drafts.map((d) => d.venueId), RUN);
+          assertEquals(review.venueApprovalRevision, revision);
+          assertEquals(review.targetWeekend, "2027-04-02 to 2027-04-04");
+          assertEquals(review.targetDates, WEEKEND.label);
+          const byId = new Map(review.drafts.map((d) => [d.venueId, d]));
+          assertEquals(byId.get(V.coldFollowUp._id)!.templateStage, "second-pitch");
+          assertEquals(byId.get(V.returningFollowUp._id)!.templateStage, "second-pitch-returning");
+          assertEquals(byId.get(V.upcomingFollowUp._id)!.templateStage, "second-pitch-upcoming");
+          for (const v of FOLLOW_UPS) {
+            const html = byId.get(v._id)!.htmlBody;
+            assert(!html.includes("[First Pitch Date]"), `${v.name}: date left unfilled`);
+            assertStringIncludes(html, "November");
+          }
+          for (const v of [V.mined, V.otherFirst]) {
+            assertStringIncludes(byId.get(v._id)!.htmlBody, WEEKEND.label);
+          }
+          const edited = byId.get(V.coldFollowUp._id)!;
+          assertEquals(edited.customBody, EDIT);
+          assertStringIncludes(edited.htmlBody, EDIT);
+          const changed = review.drafts.filter((d) =>
+            first.drafts.find((f) => f.venueId === d.venueId)!.fingerprint !== d.fingerprint
+          );
+          assertEquals(changed.map((d) => d.venueId), [V.coldFollowUp._id]);
+        },
+      );
+
+      await t.step("copy approval records the fingerprints of the drafts displayed", async () => {
+        await ok(backend, home, "--record-gate2", APRIL, "--confirm-all");
+        const gate2 = await readJson(backend, `/outreach/approval/draft-fingerprints/${BATCH}`);
+        assertEquals(gate2.venueApprovalRevision, revision);
+        assertEquals(
+          new Map(gate2.draftFingerprints.map((f: { venueId: string; fingerprint: string }) => [
+            String(f.venueId),
+            f.fingerprint,
+          ])),
+          new Map(review.drafts.map((d) => [d.venueId, d.fingerprint])),
+        );
+      });
+
+      await t.step("preflight refuses partial, extra, changed and stale batches", async () => {
+        const config = { backendUrl: backend.directUrl, token: backend.token };
+        const pitches: PitchEmail[] = review.drafts.map((d) => ({
+          venueId: d.venueId,
+          venueName: d.venueName,
+          to: emailOf(d.venueId),
+          subject: d.subject,
+          body: d.htmlBody,
+          htmlBody: d.htmlBody,
+          ...(d.customBody ? { customBody: d.customBody } : {}),
+        }));
+        const attempt = (
+          venueIds: string[],
+          venueApprovalRevision: string,
+          drafts: PitchEmail[] = pitches,
+        ) =>
+          dispatchBatchOutreach({
+            ...config,
+            weekend: WEEKEND,
+            venueIds,
+            pitches: drafts,
+            bookingPeriod: review.bookingPeriod,
+            batchId: BATCH,
+            venueApprovalRevision,
+          }).then(() => "sent", (e) => e);
+        const changedCopy = pitches.map((p) =>
+          p.venueId === V.coldFollowUp._id ? { ...p, customBody: "Changed after approval." } : p
+        );
+        for (
+          const [label, outcome] of [
+            ["partial", await attempt(RUN.slice(1), revision)],
+            ["extra", await attempt([...RUN, DROPPED[0]], revision)],
+            ["changed", await attempt(RUN, revision, changedCopy)],
+            ["stale", await attempt(RUN, "seeded-revision-1")],
+          ] as const
+        ) {
+          assert(outcome instanceof BatchDispatchError, `${label}: not refused (${outcome})`);
+          assertEquals(outcome.stage, "preflight", label);
+          assert([403, 409].includes(outcome.status ?? 0), `${label}: HTTP ${outcome.status}`);
+        }
+        assertEquals((await backend.deliveries()).length, 0);
+      });
+
+      await t.step(
+        "send reaches a real dispatch ID for the exact run and copy; delivery intercepted",
+        async () => {
+          backend.blockDelivery = true;
+          const r = await cli(backend, home, "--send", APRIL, "--confirm-drafts");
+          backend.blockDelivery = false;
+          assertNotEquals(r.code, 0, "an intercepted delivery ends the send with an error");
+          const preflight = backend.records.filter((x) =>
+            x.method === "POST" && x.path === "/outreach/batch/preflight" && x.status === 200
+          ).at(-1)!;
+          assert(preflight, `no successful preflight:\n${r.output.slice(-2000)}`);
+          assert(typeof preflight.reply?.dispatchId === "string" && preflight.reply.dispatchId);
+          sameSet(preflight.body!.venueIds as string[], RUN);
+          assertEquals(preflight.body!.venueApprovalRevision, revision);
+          assertEquals(preflight.body!.batchId, BATCH);
+          assertEquals(preflight.body!.targetDates, WEEKEND.label);
+          assertEquals(preflight.body!.venueCustomizations, [
+            { venueId: V.coldFollowUp._id, customBody: EDIT },
+          ]);
+          assert(backend.records.some((x) => x.path === "/outreach/batch" && x.status === 503));
+          assertEquals((await backend.deliveries()).length, 0, "nothing was delivered");
+        },
+      );
+
+      await t.step(
+        "the send loop delivers the reviewed copy to the approved envelopes (fake transport)",
+        async () => {
+          await ok(backend, home, "--send", APRIL, "--confirm-drafts");
+          const mail = await backend.deliveries();
+          const byEmail = new Map(review.drafts.map((d) => [emailOf(d.venueId), d]));
+          sameSet(mail.map((m) => String(m.to)), [...byEmail.keys()]);
+          const cc = JSON.stringify(mail[0].cc);
+          for (const m of mail) {
+            const d = byEmail.get(String(m.to))!;
+            assertEquals(m.subject, d.subject);
+            assertStringIncludes(String(m.html), d.htmlBody);
+            assertEquals(JSON.stringify(m.cc), cc);
+            assert(!cc.includes(String(m.to)));
+          }
+          assertStringIncludes(
+            String(mail.find((m) => m.to === emailOf(V.coldFollowUp._id))!.html),
+            EDIT,
+          );
+        },
+      );
+    } finally {
+      await backend.stop();
+      await Deno.remove(home, { recursive: true }).catch(() => {});
+    }
+  },
+});

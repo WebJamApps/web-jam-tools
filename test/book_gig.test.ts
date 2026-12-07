@@ -1,6 +1,7 @@
 // test/book_gig.test.ts — Unit tests for /book-gig skill and CLI
 
 import { previewDrafts } from "./fixtures/book_gig_preview.ts";
+import { approvedRunRoutes, approveRun } from "./fixtures/book_gig_approved_run.ts";
 import {
   assert,
   assertEquals,
@@ -2114,8 +2115,11 @@ function makeCliDispatchFetch(
 ): { fetchFn: typeof fetch; batchUrls: string[]; reportPosts: Record<string, unknown>[] } {
   const batchUrls: string[] = [];
   const reportPosts: Record<string, unknown>[] = [];
+  const routes = approvedRunRoutes(venues.map((v) => v._id), reportPosts);
   const fetchFn: typeof fetch = (url, init) => {
     const u = String(url);
+    const routed = routes(u, init);
+    if (routed) return routed;
     if (u.includes("/venue/candidates") || u.includes("/outreach/candidates")) {
       return Promise.resolve(jsonResponse(venues));
     }
@@ -2136,12 +2140,6 @@ function makeCliDispatchFetch(
     if (u.includes("/outreach/batch")) {
       batchUrls.push(u);
       return Promise.resolve(batchHandler(u, JSON.parse(String(init?.body || "{}"))));
-    }
-    if (u.includes("/outreach/report")) {
-      // GET of a prior report: none stored yet, so the run starts fresh.
-      if (init?.method !== "POST") return Promise.resolve(new Response("", { status: 404 }));
-      reportPosts.push(JSON.parse(String(init?.body || "{}")));
-      return Promise.resolve(jsonResponse({ success: true, url: "https://web-jam.com/report/1" }));
     }
     return Promise.resolve(new Response("{}", { status: 200 }));
   };
@@ -2170,6 +2168,8 @@ Deno.test("runBookGigCli --send: a refusal on a later send call publishes the pa
     if (sendCalls === 1) return sendReply(["v-1", "v-2"], 2);
     return jsonResponse({ message: "dispatch refused: approval records changed" }, 403);
   });
+  await approveRun(fetchFn);
+  reportPosts.length = 0;
 
   const err = await assertRejects(
     () =>
@@ -2197,6 +2197,8 @@ Deno.test("runBookGigCli --send: a pre-flight refusal makes no send call and pub
     venues,
     () => jsonResponse({ message: "dispatch refused: Gate 2 fingerprint mismatch" }, 403),
   );
+  await approveRun(fetchFn);
+  reportPosts.length = 0;
 
   const err = await assertRejects(
     () =>
@@ -2225,6 +2227,7 @@ Deno.test("runBookGigCli --send: success repeats send calls until remaining is 0
     sendCalls++;
     return sendCalls === 1 ? sendReply(["v-1", "v-2"], 1) : sendReply(["v-3"], 0);
   });
+  await approveRun(fetchFn);
 
   const result = await runBookGigCli(
     ["--send", "Oct 16-18 2026", "Salem, VA", "--confirm-drafts", "--no-open"],
@@ -2388,8 +2391,11 @@ Deno.test("runBookGigCli: executes in discovery, --send, and --replies modes wit
     },
   ];
 
-  const mockFetch: typeof fetch = (url, _init) => {
+  const routes = approvedRunRoutes(["v1"]);
+  const mockFetch: typeof fetch = (url, init) => {
     const u = String(url);
+    const routed = routes(u, init);
+    if (routed) return routed;
     if (u.includes("/outreach/candidates")) {
       return Promise.resolve(
         new Response(JSON.stringify(mockVenues), {
@@ -2505,7 +2511,8 @@ Deno.test("runBookGigCli: executes in discovery, --send, and --replies modes wit
   assertEquals(resultDiscovery.candidates.length, 1);
   assertEquals(resultDiscovery.pitches.length, 1);
 
-  // Batch send mode (--send)
+  // Batch send mode (--send), once Josh has read and approved the run's drafts
+  await approveRun(mockFetch);
   const resultSend = await runBookGigCli(
     ["--send", "Oct 16-18 2026", "Salem, VA", "--confirm-drafts"],
     mockFetch,
@@ -2673,8 +2680,11 @@ Deno.test("runBookGigCli: filters candidates in --send mode when --venues or --s
   ];
 
   let lastDispatchedIds: string[] = [];
+  const routes = approvedRunRoutes(mockVenues.map((v) => v._id));
   const mockFetch: typeof fetch = (url, init) => {
     const u = String(url);
+    const routed = routes(u, init);
+    if (routed) return routed;
     const drafts = previewDrafts(String(url), mockVenues);
     if (drafts) return drafts;
     if (u.includes("/outreach/candidates")) {
@@ -2716,118 +2726,33 @@ Deno.test("runBookGigCli: filters candidates in --send mode when --venues or --s
 
   const mockOpener = () => Promise.resolve(true);
 
-  // Test 1: Send all without --venues / --skip
+  // The send dispatches exactly the run approved at Gate 1, with the drafts approved at Gate 2.
+  await approveRun(mockFetch);
   const resAll = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts"],
+    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--no-open"],
     mockFetch,
     mockOpener,
   );
   assertEquals(resAll.batchDispatch?.sent, 3);
   assertEquals(lastDispatchedIds, ["v1", "v2", "v3"]);
 
-  // Test 2: Send with --venues (approved subset by ID)
-  const resSubsetId = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--venues", "v1,v3"],
-    mockFetch,
-    mockOpener,
-  );
-  assertEquals(resSubsetId.batchDispatch?.sent, 2);
-  assertEquals(lastDispatchedIds, ["v1", "v3"]);
-
-  // Test 3: Send with --venues (approved subset by Name)
-  const resSubsetName = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--venues", "Parkway Brewing"],
-    mockFetch,
-    mockOpener,
-  );
-  assertEquals(resSubsetName.batchDispatch?.sent, 1);
-  assertEquals(lastDispatchedIds, ["v2"]);
-
-  // Test 4: Send with --skip (exclude specific ID)
-  const resSkip = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--skip", "v2"],
-    mockFetch,
-    mockOpener,
-  );
-  assertEquals(resSkip.batchDispatch?.sent, 2);
-  assertEquals(lastDispatchedIds, ["v1", "v3"]);
-
-  // Test 5: Send with non-matching --venues
-  const resNone = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--venues", "non-existent-id"],
-    mockFetch,
-    mockOpener,
-  );
-  assertEquals(resNone.batchDispatch?.sent, 0);
-  assertEquals(resNone.batchDispatch?.requested, 0);
-
-  // Test 6: Send mode automatically filters out venues with isExcluded: true
-  const mockVenuesWithExcluded: CandidateVenue[] = [
-    {
-      _id: "v1",
-      name: "Olde Salem Brewing",
-      city: "Salem",
-      usState: "VA",
-      email: "booking@oldesalem.com",
-      isExcluded: false,
-    },
-    {
-      _id: "v-hold",
-      name: "Hold Brewery",
-      city: "Salem",
-      usState: "VA",
-      email: "hold@brewery.com",
-      isExcluded: true,
-      statusBadge: "Seasonal Hold: Jan 2027",
-    },
-  ];
-  const mockFetchWithExcluded: typeof fetch = (url, init) => {
-    const u = String(url);
-    const drafts = previewDrafts(u, mockVenuesWithExcluded);
-    if (drafts) return drafts;
-    if (u.includes("/outreach/candidates")) {
-      return Promise.resolve(
-        new Response(JSON.stringify(mockVenuesWithExcluded), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
-      );
-    }
-    if (u.endsWith("/outreach/batch/preflight")) {
-      const body = JSON.parse(String(init?.body || "{}"));
-      lastDispatchedIds = body.venueIds;
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({ dispatchId: "disp-mock", venueCount: body.venueIds.length }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
+  // Re-selecting venues at send time is refused: the run is changed only at Gate 1.
+  lastDispatchedIds = [];
+  for (
+    const selection of [["--venues", "v1,v3"], ["--venues", "Parkway Brewing"], ["--skip", "v2"]]
+  ) {
+    await assertRejects(
+      () =>
+        runBookGigCli(
+          ["--send", "Oct 16-18 2026", "--confirm-drafts", "--no-open", ...selection],
+          mockFetch,
+          mockOpener,
         ),
-      );
-    }
-    if (u.includes("/outreach/batch")) {
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({
-            sent: lastDispatchedIds.length,
-            skipped: [],
-            records: lastDispatchedIds.map((id: string) => ({
-              _id: `outreach_${id}`,
-              venueId: id,
-            })),
-            remaining: 0,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      );
-    }
-    return Promise.resolve(new Response("{}", { status: 200 }));
-  };
-  const resExcluded = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts"],
-    mockFetchWithExcluded,
-    mockOpener,
-  );
-  assertEquals(resExcluded.batchDispatch?.sent, 1);
-  assertEquals(lastDispatchedIds, ["v1"]);
+      Error,
+      "--record-gate1",
+    );
+  }
+  assertEquals(lastDispatchedIds, [], "a refused selection makes no preflight call");
 });
 
 Deno.test("openHtmlInBrowser: executes shell command with active display", async () => {
@@ -6551,37 +6476,35 @@ Deno.test("runBookGigCli: a venue with no backend draft refuses discovery until 
   assertEquals(result.pitches.map((pitch) => pitch.venueId), ["v-1", "v-3"]);
 });
 
-Deno.test("runBookGigCli --send --venues: an unselected venue with no backend draft does not block the selected venues", async () => {
+Deno.test("runBookGigCli --send: sends the approved drafts without drafting again, so a preview gap at send time changes nothing", async () => {
   const venues = cliVenues(3);
   const batchBodies: Record<string, unknown>[] = [];
+  let previewsAtSend = 0;
+  let sending = false;
   const { fetchFn } = makeCliDispatchFetch(venues, (u, body) => {
     batchBodies.push(body);
     if (u.endsWith("/outreach/batch/preflight")) {
-      return jsonResponse({ dispatchId: "disp-sel", venueCount: 2 });
+      return jsonResponse({ dispatchId: "disp-sel", venueCount: 3 });
     }
-    return sendReply(["v-1", "v-3"], 0);
+    return sendReply(["v-1", "v-2", "v-3"], 0);
   });
   const withoutSecond: typeof fetch = async (url, init) => {
     const response = await fetchFn(url, init);
-    if (!String(url).includes("/outreach/preview")) return response;
+    if (!String(url).includes("/outreach/preview") || !sending) return response;
+    previewsAtSend++;
     const drafts = await response.json() as { venueId: string }[];
     return jsonResponse(drafts.filter((draft) => draft.venueId !== "v-2"));
   };
-  const send = (venueArgs: string[]) =>
-    runBookGigCli(
-      ["--send", "Oct 16-18 2026", "Salem, VA", "--confirm-drafts", "--no-open", ...venueArgs],
-      withoutSecond,
-      () => Promise.resolve(true),
-    );
+  await approveRun(withoutSecond);
+  sending = true;
 
-  // The same send without a selection drafts v-2 too, and refuses.
-  const err = await assertRejects(() => send([]));
-  assertStringIncludes((err as Error).message, "Venue 2 (v-2)");
-  assertEquals(batchBodies.length, 0);
-
-  const result = await send(["--venues", "v-1,v-3"]);
-  assertEquals(result.pitches.map((pitch) => pitch.venueId), ["v-1", "v-3"]);
-  assertEquals(result.batchDispatch?.sent, 2);
-  assertEquals(batchBodies.length > 0, true);
-  assertEquals(JSON.stringify(batchBodies).includes("v-2"), false);
+  const result = await runBookGigCli(
+    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--no-open"],
+    withoutSecond,
+    () => Promise.resolve(true),
+  );
+  assertEquals(previewsAtSend, 0);
+  assertEquals(result.pitches.map((pitch) => pitch.venueId), ["v-1", "v-2", "v-3"]);
+  assertEquals(result.batchDispatch?.sent, 3);
+  assertEquals(batchBodies[0].venueIds, ["v-1", "v-2", "v-3"]);
 });
