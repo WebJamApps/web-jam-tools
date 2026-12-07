@@ -7,7 +7,7 @@
 
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
-  claimPidFile,
+  claimServer,
   createHandler,
   isTailscaleAddress,
   KEYS,
@@ -118,6 +118,7 @@ Deno.test("GET /api/state while the session runs returns the three tabs, their m
       { index: 3, name: "agy", waiting: false },
     ],
     activeTab: "claude",
+    paneRead: true,
     output: "Approve? (y/n)\n",
   });
   assertEquals(calls, [
@@ -308,7 +309,12 @@ Deno.test("GET /api/state reads no pane when the tab's window is missing", async
   );
   const res = await handler(new Request(`${BASE}/api/state?tab=codex`, { headers: authed }));
   const body = await res.json();
-  assertEquals([res.status, body.sessionRunning, body.output], [200, true, ""]);
+  assertEquals([res.status, body.sessionRunning, body.paneRead, body.output], [
+    200,
+    true,
+    false,
+    "",
+  ]);
   assertEquals(calls.map((c) => c[0]), ["list-windows"]);
 });
 
@@ -361,7 +367,7 @@ Deno.test("on a real tmux server, only the exact session and window are reached"
       0,
     );
     const missing = await state();
-    assertEquals([missing.sessionRunning, missing.output], [true, ""]);
+    assertEquals([missing.sessionRunning, missing.paneRead, missing.output], [true, false, ""]);
     assertEquals((await handler(post("/api/send", { tab: "claude", text: "hi" }))).status, 409);
     assertEquals((await handler(post("/api/select", { tab: "claude" }))).status, 409);
 
@@ -383,20 +389,53 @@ Deno.test("on a real tmux server, only the exact session and window are reached"
   }
 });
 
-Deno.test("the PID file claim refuses a second server and takes over a leftover file", async () => {
+async function lockHeld(lockPath: string): Promise<boolean> {
+  const out = await new Deno.Command("flock", { args: ["-n", "-E", "75", lockPath, "true"] })
+    .output();
+  return out.code === 75;
+}
+
+Deno.test("the server claim refuses a second server and clears a leftover record", async () => {
   await withHome(async (home) => {
-    const path = `${home}/web-server.pid`;
-    // A leftover file naming a live but unrelated process (this test) carries no lock.
-    await Deno.writeTextFile(path, `${Deno.pid}\ndefault\n`);
-    const first = await claimPidFile(path);
-    assertEquals(await Deno.readTextFile(path), "", "the claim empties the leftover record");
-    await assertRejects(() => claimPidFile(path, 2), Error, "another agents-web server is running");
+    const lockPath = `${home}/web-server.lock`;
+    const pidPath = `${home}/web-server.pid`;
+    // A leftover record naming a live but unrelated process (this test) sits beside a free lock.
+    await Deno.writeTextFile(pidPath, `${Deno.pid}\ndefault\n`);
+    const first = await claimServer(lockPath, pidPath);
+    await assertRejects(() => Deno.stat(pidPath), Deno.errors.NotFound);
+    assert(await lockHeld(lockPath), "agents.sh's flock sees the lock");
+    await assertRejects(
+      () => claimServer(lockPath, pidPath, 2),
+      Error,
+      "another agents-web server is running",
+    );
     await first.publish(4242, ["-L", "probe"]);
-    assertEquals(await Deno.readTextFile(path), "4242\n-L probe\n");
-    await assertRejects(() => claimPidFile(path, 2), Error, "(pid 4242)");
+    assertEquals(await Deno.readTextFile(pidPath), "4242\n-L probe\n");
+    await assertRejects(() => claimServer(lockPath, pidPath, 2), Error, "(pid 4242)");
     await first.release();
-    await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
-    const second = await claimPidFile(path);
+    await assertRejects(() => Deno.stat(pidPath), Deno.errors.NotFound);
+    assert((await Deno.stat(lockPath)).isFile, "the lock file is never removed");
+    assert(!(await lockHeld(lockPath)));
+  });
+});
+
+Deno.test("a start that overlaps a shutdown takes over the same lock file and is visible", async () => {
+  await withHome(async (home) => {
+    const lockPath = `${home}/web-server.lock`;
+    const pidPath = `${home}/web-server.pid`;
+    const first = await claimServer(lockPath, pidPath);
+    await first.publish(1111, []);
+    const { ino } = await Deno.stat(lockPath);
+    // The contender has already opened the lock file and keeps retrying while the first stops.
+    const contender = claimServer(lockPath, pidPath, 40);
+    await new Promise((r) => setTimeout(r, 120));
+    await first.release();
+    const second = await contender;
+    await second.publish(2222, []);
+    assertEquals((await Deno.stat(lockPath)).ino, ino, "both servers locked the same file");
+    assert(await lockHeld(lockPath), "agents.sh's flock sees the new server's lock");
+    assertEquals(await Deno.readTextFile(pidPath), "2222\ndefault\n");
+    await assertRejects(() => claimServer(lockPath, pidPath, 2), Error, "(pid 2222)");
     await second.release();
   });
 });

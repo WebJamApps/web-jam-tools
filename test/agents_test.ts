@@ -2235,11 +2235,12 @@ function isRunning(pid: number): boolean {
 }
 
 /**
- * A shell command standing in for the server: it takes the lock on the PID file with flock,
- * records its PID and the tmux socket it serves, and keeps running.
+ * A shell command standing in for the server: it takes the lock on web-server.lock with flock,
+ * records its PID and the tmux socket it serves in web-server.pid, and keeps running.
  */
 function lockedServer(pidFile: string, socket: string): string {
-  return `exec flock ${pidFile} sh -c 'printf "%s\\n%s\\n" "$$" "${socket}" > ${pidFile}; exec sleep 30'`;
+  const lockFile = pidFile.replace(/\.pid$/, ".lock");
+  return `exec flock ${lockFile} sh -c 'printf "%s\\n%s\\n" "$$" "${socket}" > ${pidFile}; exec sleep 30'`;
 }
 
 Deno.test("agents.sh starts the mobile web server in the background when it creates the session", async () => {

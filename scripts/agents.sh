@@ -61,9 +61,9 @@
 # Whenever it creates, restarts or attaches to the session, it also starts the
 # Tailscale-only mobile web server (`deno task agents:web`, web-jam-tools#2070) in
 # the background unless one is running. A server is running when it holds the lock
-# on ~/.config/agent-alerts/web-server.pid (checked with flock) and has recorded its
-# live PID there; a leftover file, or one naming some unrelated process, does not
-# count. The server is told the tmux socket this command uses (-L / -S), so it acts
+# on ~/.config/agent-alerts/web-server.lock (checked with flock; the file is never
+# removed) and has recorded its live PID in web-server.pid; a leftover record, or one
+# naming some unrelated process, does not count. The server is told the tmux socket this command uses (-L / -S), so it acts
 # on the same session; a server already running for another socket is left alone
 # with a warning. It is detached from this terminal and logs to web-server.log
 # beside its PID file. If it exits straight away (Tailscale down, an unreadable token), the
@@ -194,10 +194,10 @@ maybe_open_laptop_window() {
   return 0
 }
 
-# True (exit 0) while a mobile web server holds the lock on its PID file, from the
-# moment it claims the file, before it is listening.
+# True (exit 0) while a mobile web server holds the lock on web-server.lock, from the
+# moment it claims it, before it is listening.
 web_server_claimed() {
-  local file="$WEB_DIR/web-server.pid" status=0
+  local file="$WEB_DIR/web-server.lock" status=0
   [ -f "$file" ] || return 1
   flock -n -E 75 "$file" true 2>/dev/null || status=$?
   [ "$status" -eq 75 ]

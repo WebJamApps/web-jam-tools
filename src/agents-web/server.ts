@@ -246,8 +246,10 @@ export function createHandler(
     const pane = open
       ? await tmux(["capture-pane", "-p", "-S", "-200", "-t", windowTarget(tab)])
       : { code: 1, stdout: "", stderr: "" };
-    const output = pane.code === 0 ? stripAnsi(pane.stdout) : "";
-    return json(200, { sessionRunning: true, tabs, activeTab: tab, output });
+    const paneRead = pane.code === 0;
+    const output = paneRead ? stripAnsi(pane.stdout) : "";
+    // paneRead: the tab's pane was captured just now. The page enables its keys and Send only then.
+    return json(200, { sessionRunning: true, tabs, activeTab: tab, paneRead, output });
   };
 
   const act = async (args: string[][]): Promise<Response> => {
@@ -387,6 +389,7 @@ export const PAGE_HTML = `<!DOCTYPE html>
   let tab = localStorage.getItem("agents-web-tab") || "claude";
   let shown = null;
   let latest = 0;
+  let pending = 0;
   let follow = true;
 
   function setShown(value) {
@@ -402,8 +405,12 @@ export const PAGE_HTML = `<!DOCTYPE html>
     }).then((r) => { if (!r.ok) status.textContent = "Not sent (" + r.status + ")"; return r; });
   }
 
-  async function refresh() {
+  // The timer polls only when no request is waiting, so a reply slower than the timer still
+  // lands. A tab switch or an action asks again at once (fresh), which drops the older request.
+  async function refresh(fresh) {
+    if (pending !== 0 && !fresh) return;
     const seq = ++latest;
+    pending = seq;
     const want = tab;
     let r, s;
     try {
@@ -412,12 +419,15 @@ export const PAGE_HTML = `<!DOCTYPE html>
     } catch {
       if (seq === latest) status.textContent = "Laptop unreachable; is Tailscale on?";
       return;
+    } finally {
+      if (pending === seq) pending = 0;
     }
-    // A slower, older answer, or one for a tab no longer picked, never replaces the screen.
+    // A dropped request's answer, or one for a tab no longer picked, never replaces the screen.
     if (seq !== latest || want !== tab) return;
     if (r.status === 401) { status.textContent = "Signed out: open the bookmarked link again."; return; }
     if (!s) { status.textContent = "Could not read the agents (" + r.status + ")"; return; }
-    status.textContent = s.sessionRunning ? "" : "The agents session is not running.";
+    status.textContent = !s.sessionRunning ? "The agents session is not running." :
+      s.paneRead ? "" : "The " + want + " tab is not open.";
     for (const b of document.querySelectorAll("#tabs button")) {
       const t = (s.tabs || []).find((x) => x.name === b.dataset.tab);
       b.classList.toggle("active", b.dataset.tab === tab);
@@ -431,7 +441,8 @@ export const PAGE_HTML = `<!DOCTYPE html>
       }
     }
     out.textContent = s.output || "";
-    setShown(want);
+    // Keys and Send work only while the picked tab's pane was just read.
+    setShown(s.sessionRunning && s.paneRead ? want : null);
     if (follow) out.scrollTop = out.scrollHeight;
   }
 
@@ -440,7 +451,7 @@ export const PAGE_HTML = `<!DOCTYPE html>
     const target = shown;
     if (target === null || target !== tab) return null;
     const r = await post(path, target, body);
-    refresh();
+    refresh(true);
     return r;
   }
 
@@ -463,7 +474,7 @@ export const PAGE_HTML = `<!DOCTYPE html>
       }
       follow = true;
       post("/api/select", tab, {});
-      refresh();
+      refresh(true);
     });
   }
   for (const b of document.querySelectorAll("#keys button")) {
@@ -475,8 +486,8 @@ export const PAGE_HTML = `<!DOCTYPE html>
     if (r && r.ok) text.value = "";
   });
   setShown(null);
-  refresh();
-  setInterval(refresh, 2000);
+  refresh(true);
+  setInterval(() => refresh(false), 2000);
 </script>
 </body>
 </html>
@@ -493,60 +504,68 @@ export interface Startup {
   port: number;
   token: string;
   pidPath: string;
+  lockPath: string;
 }
 
 /**
- * The running server's claim on web-server.pid. The server holds an exclusive lock on the file
- * for as long as it runs, so the kernel drops the claim however the process ends; `agents.sh`
- * tests the same lock with `flock`. The file stays empty until the server is listening, then
- * holds its PID and the tmux socket it serves.
+ * The running server's claim. Two files in ~/.config/agent-alerts:
+ * - web-server.lock: never removed. The server holds an exclusive lock on it for as long as it
+ *   runs, so the kernel drops the claim however the process ends; `agents.sh` tests the same lock
+ *   with `flock`. Because the file is never unlinked, every contender locks the same file.
+ * - web-server.pid: the record, written whole (temporary file, then rename) once the server is
+ *   listening, holding its PID and the tmux socket it serves; removed when it exits.
  */
-export interface PidClaim {
+export interface ServerClaim {
   /** Records the PID and socket once listening. */
   publish(pid: number, socket: string[]): Promise<void>;
-  /** Empties and removes the file if it is still this server's, then lets go of the lock. */
+  /** Removes the record if it is still this server's, then lets go of the lock. */
   release(): Promise<void>;
 }
 
 /**
- * Claims web-server.pid, or refuses when another server holds it. A file left by a server that
- * died, or naming some unrelated live process, carries no lock and is taken over.
+ * Takes the lock, or refuses when another server holds it. A record left by a server that died,
+ * or naming some unrelated live process, sits beside a free lock and is removed.
  */
-export async function claimPidFile(path: string, attempts = 5): Promise<PidClaim> {
-  // Opened without truncating, so a refused claim never wipes the running server's record.
-  const file = await Deno.open(path, { read: true, write: true, create: true, mode: 0o600 });
+export async function claimServer(
+  lockPath: string,
+  pidPath: string,
+  attempts = 5,
+): Promise<ServerClaim> {
+  const lock = await Deno.open(lockPath, { read: true, write: true, create: true, mode: 0o600 });
   let locked = false;
   for (let i = 0; i < attempts && !locked; i++) {
     // A brief `flock -n` check by agents.sh can hold the lock for a moment; try again shortly.
     if (i > 0) await new Promise((r) => setTimeout(r, 50));
-    locked = await file.tryLock(true);
+    locked = await lock.tryLock(true);
   }
   if (!locked) {
-    file.close();
+    lock.close();
     let holder = "";
     try {
-      holder = (await Deno.readTextFile(path)).split("\n")[0].trim();
+      holder = (await Deno.readTextFile(pidPath)).split("\n")[0].trim();
     } catch {
-      // unreadable: name no PID
+      // no record yet: name no PID
     }
     throw new Error(`another agents-web server is running${holder ? ` (pid ${holder})` : ""}`);
   }
-  await file.truncate(0);
-  const { ino } = await file.stat();
+  await Deno.remove(pidPath).catch(() => {});
+  let published = "";
   return {
     async publish(pid, socket) {
-      const record = new TextEncoder().encode(`${pid}\n${socket.join(" ") || "default"}\n`);
-      await file.truncate(0);
-      await file.seek(0, Deno.SeekMode.Start);
-      for (let n = 0; n < record.length;) n += await file.write(record.subarray(n));
+      const temp = `${pidPath}.${pid}.tmp`;
+      await Deno.writeTextFile(temp, `${pid}\n${socket.join(" ") || "default"}\n`, { mode: 0o600 });
+      await Deno.rename(temp, pidPath);
+      published = String(pid);
     },
     async release() {
       try {
-        if ((await Deno.stat(path)).ino === ino) await Deno.remove(path);
+        // Only this server writes the record while it holds the lock; check anyway.
+        const first = (await Deno.readTextFile(pidPath)).split("\n")[0];
+        if (published && first === published) await Deno.remove(pidPath);
       } catch {
         // already gone
       }
-      file.close();
+      lock.close();
     },
   };
 }
@@ -562,5 +581,11 @@ export async function prepareStartup(
   const host = await resolveBindHost(options.host, tailscaleIp);
   const dir = `${options.home}/.config/agent-alerts`;
   const token = await loadOrCreateToken(`${dir}/web-token`);
-  return { host, port: options.port, token, pidPath: `${dir}/web-server.pid` };
+  return {
+    host,
+    port: options.port,
+    token,
+    pidPath: `${dir}/web-server.pid`,
+    lockPath: `${dir}/web-server.lock`,
+  };
 }

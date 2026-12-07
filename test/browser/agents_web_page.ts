@@ -22,13 +22,17 @@ function held() {
   return { ready, release };
 }
 
+/** A state answer: the pane text, or the whole answer when a test needs no pane or no session. */
+type Answer = string | { sessionRunning: boolean; paneRead: boolean; output: string };
+
 async function openPage(
   browser: Browser,
-  paneFor: (tab: string, nth: number) => Promise<string>,
-): Promise<{ page: Page; posted: Posted[] }> {
+  paneFor: (tab: string, nth: number) => Promise<Answer>,
+): Promise<{ page: Page; posted: Posted[]; asked: () => number }> {
   const page = await browser.newPage();
   const posted: Posted[] = [];
   const counts = new Map<string, number>();
+  let asked = 0;
   await page.route(`${ORIGIN}/**`, async (route: Route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/") {
@@ -38,7 +42,11 @@ async function openPage(
       const tab = url.searchParams.get("tab")!;
       const nth = (counts.get(tab) ?? 0) + 1;
       counts.set(tab, nth);
-      const output = await paneFor(tab, nth);
+      asked++;
+      const answer = await paneFor(tab, nth);
+      const shape = typeof answer === "string"
+        ? { sessionRunning: true, paneRead: true, output: answer }
+        : answer;
       const tabs = ["claude", "codex", "agy"].map((name, i) => ({
         index: i + 1,
         name,
@@ -46,14 +54,14 @@ async function openPage(
       }));
       return await route.fulfill({
         contentType: "application/json",
-        body: JSON.stringify({ sessionRunning: true, tabs, activeTab: tab, output }),
+        body: JSON.stringify({ tabs, activeTab: tab, ...shape }),
       });
     }
     posted.push({ path: url.pathname, body: JSON.parse(route.request().postData() ?? "{}") });
     return await route.fulfill({ contentType: "application/json", body: '{"ok":true}' });
   });
   await page.goto(`${ORIGIN}/`);
-  return { page, posted };
+  return { page, posted, asked: () => asked };
 }
 
 const keyButton = (page: Page, key: string) => page.locator(`#keys button[data-key="${key}"]`);
@@ -118,6 +126,43 @@ Deno.test("the phone page keeps the pane on screen and its controls on the same 
       ]);
       await page.close();
     });
+
+    await t.step("a pane slower than the two-second poll still shows", async () => {
+      // Every answer takes 2.6 s. The timer must wait for the request already out instead of
+      // dropping it and asking again, or no pane would ever show.
+      const { page, asked } = await openPage(browser, async (tab) => {
+        await new Promise((r) => setTimeout(r, 2600));
+        return `${tab.toUpperCase()} PANE`;
+      });
+      await page.locator("#out", { hasText: "CLAUDE PANE" }).waitFor({ timeout: 8000 });
+      assert(await keyButton(page, "y").isEnabled());
+      assertEquals(asked(), 1, "no second request while the first was still out");
+      await page.close();
+    });
+
+    await t.step(
+      "no session, or a tab whose pane was not read, keeps the controls off",
+      async () => {
+        const { page, posted } = await openPage(browser, (tab) =>
+          Promise.resolve(
+            tab === "claude"
+              ? { sessionRunning: false, paneRead: false, output: "" }
+              : { sessionRunning: true, paneRead: false, output: "" },
+          ));
+        await page.locator("#status", { hasText: "The agents session is not running." }).waitFor();
+        assert(await keyButton(page, "y").isDisabled());
+        assert(await page.locator("#send").isDisabled());
+
+        await tabButton(page, "codex").click();
+        await page.locator("#status", { hasText: "The codex tab is not open." }).waitFor();
+        assert(await keyButton(page, "y").isDisabled());
+        assert(await page.locator("#send").isDisabled());
+        await keyButton(page, "y").click({ force: true });
+        await page.waitForTimeout(100);
+        assertEquals(posted.filter((p) => p.path !== "/api/select"), []);
+        await page.close();
+      },
+    );
   } finally {
     await browser.close();
   }
