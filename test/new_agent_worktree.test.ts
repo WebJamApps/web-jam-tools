@@ -248,9 +248,83 @@ Deno.test("all three successful branch cases copy both environment files", async
           await Deno.readTextFile(path.join(f.worktree, name)),
           await Deno.readTextFile(path.join(f.repo, name)),
         );
+        assertEquals((await Deno.lstat(path.join(f.worktree, name))).mode! & 0o777, 0o600);
       }
     } finally {
       await Deno.remove(f.root, { recursive: true });
     }
+  }
+});
+
+// ---- Local test settings in agent worktrees (web-jam-tools#2039) ----
+
+const HELPER = path.fromFileUrl(
+  new URL("../scripts/prepare-worktree-settings.ts", import.meta.url),
+);
+const CONFIG = path.fromFileUrl(new URL("../deno.json", import.meta.url));
+const LOCAL_SETTINGS = ".env";
+
+async function modeOf(filename: string): Promise<number> {
+  return ((await Deno.lstat(filename)).mode ?? 0) & 0o777;
+}
+
+Deno.test("setup copies the current settings privately, and a later helper call refreshes them", async () => {
+  const f = await fixture();
+  try {
+    const source = path.join(f.repo, LOCAL_SETTINGS);
+    const copy = path.join(f.worktree, LOCAL_SETTINGS);
+    await Deno.writeTextFile(source, "EXAMPLE_COLOR=blue\n");
+    const result = await f.run();
+    await f.checkWorktree(f.dev, result);
+    assertStringIncludes(result.stderr, `local settings ${LOCAL_SETTINGS}: copied`);
+    assertStringIncludes(result.stderr, `local settings ${LOCAL_SETTINGS}.test: absent`);
+    assert(!result.stderr.includes("blue"), "status must not disclose a value");
+    assertEquals(await Deno.readTextFile(copy), "EXAMPLE_COLOR=blue\n");
+    assertEquals(await modeOf(copy), 0o600);
+    assertEquals(await f.git("-C", f.worktree, "status", "--porcelain"), "");
+
+    await Deno.writeTextFile(source, "EXAMPLE_COLOR=green\n");
+    const refresh = await new Deno.Command("deno", {
+      args: [
+        "run",
+        "--quiet",
+        "--config",
+        CONFIG,
+        "--allow-read",
+        `--allow-write=${f.worktree}`,
+        "--allow-run=git",
+        HELPER,
+        "--main-clone",
+        f.repo,
+        "--worktree",
+        f.worktree,
+      ],
+      stdin: "null",
+    }).output();
+    const refreshErr = decoder.decode(refresh.stderr);
+    assertEquals(refresh.code, 0, refreshErr);
+    assert(!refreshErr.includes("green"), "status must not disclose a value");
+    assertEquals(await Deno.readTextFile(copy), "EXAMPLE_COLOR=green\n");
+    assertEquals(await modeOf(copy), 0o600);
+    assertEquals(await f.git("-C", f.worktree, "status", "--porcelain"), "");
+  } finally {
+    await Deno.remove(f.root, { recursive: true });
+  }
+});
+
+Deno.test("setup keeps its worktree handoff when local settings are refused", async () => {
+  const f = await fixture();
+  try {
+    const target = path.join(f.root, "linked-settings");
+    await Deno.writeTextFile(target, "EXAMPLE_COLOR=blue\n");
+    await Deno.symlink(target, path.join(f.repo, LOCAL_SETTINGS));
+    const result = await f.run();
+    await f.checkWorktree(f.dev, result);
+    assertStringIncludes(result.stderr, `local settings ${LOCAL_SETTINGS}: not copied`);
+    assertStringIncludes(result.stderr, "Local tests are withheld");
+    assert(!result.stderr.includes("blue"), "status must not disclose a value");
+    assertEquals(await exists(path.join(f.worktree, LOCAL_SETTINGS)), false);
+  } finally {
+    await Deno.remove(f.root, { recursive: true });
   }
 });
