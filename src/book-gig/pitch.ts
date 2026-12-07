@@ -801,7 +801,8 @@ function matchesBackendRender(
     : slot
     ? `${body}\n${slot}`
     : body;
-  const expected = `${sanitizeTemplateText(intro)}${sanitizeTemplateText(filledBody)}`.trim();
+  // The backend never trims, so authored whitespace at either end is part of the render.
+  const expected = `${sanitizeTemplateText(intro)}${sanitizeTemplateText(filledBody)}`;
   return sameRender(expected, actualHtml);
 }
 

@@ -130,6 +130,39 @@ Deno.test("verifyPitchAgainstTemplate: the backend sanitizes intro and body apar
   assertNotEquals(verify("<p>Hi there, we can connect after rehearsal.</p><p>Tail</p>"), null);
 });
 
+Deno.test("verifyPitchAgainstTemplate: authored whitespace in a backend render is kept, wrapper and footer included", () => {
+  // buildPitchEmail never trims: an intro that starts with a newline keeps it, and a markerless
+  // body gets the supplied edit appended after a newline, then the footer and the wrapper.
+  const template: EmailTemplate = {
+    type: "PubFestivalBrewery",
+    stage: "cold",
+    introHtml: "\n<p>Hi [Contact Name],</p>",
+    bodyHtml: "<p>Body</p>",
+    footerPhotoRef: "footer-josh-maria",
+  };
+  const venue = coldVenue({ _id: "venue-whitespace", contactName: undefined });
+  const verify = (inner: string) =>
+    verifyPitchAgainstTemplate(
+      {
+        venueId: venue._id,
+        venueName: venue.name,
+        to: venue.email!,
+        subject: "Subject",
+        body: "",
+        htmlBody: wrapDarkEmail(`${inner}${BACKEND_FOOTER_HTML}`),
+        templateType: "PubFestivalBrewery",
+        templateStage: "cold",
+        customBody: "Note",
+      },
+      venue,
+      WEEKEND,
+      {},
+      [template],
+    );
+  assertEquals(verify("\n<p>Hi there,</p><p>Body</p>\n<p>Note</p>"), null);
+  assertNotEquals(verify("<p>Hi there,</p><p>Body</p>\n<p>Note</p>"), null);
+});
+
 Deno.test("verifyPitchAgainstTemplate: a local render's hook from venue notes or location passes", () => {
   for (
     const venue of [
