@@ -727,18 +727,22 @@ Deno.test("skills/design-issue/SKILL.md contains the both-surfaces rule and refu
   );
 });
 
-Deno.test("skills/design-issue/SKILL.md uses <topic>-manual-steps-<YYYY-MM-DD>.md runbook naming convention with no josh-steps", async () => {
+Deno.test("skills/design-issue/SKILL.md uses <topic>-runbook.md runbook naming convention with no josh-steps", async () => {
   const designIssuePath = `${SKILLS_DIR}design-issue/SKILL.md`;
   const text = await Deno.readTextFile(designIssuePath);
 
   assertStringIncludes(
     text,
-    "~/Dropbox/web-jam-llms/<Theme>/<topic>-manual-steps-<YYYY-MM-DD>.md",
+    "~/Dropbox/web-jam-llms/<Theme>/<topic>-runbook.md",
   );
   assertStringIncludes(
     text,
-    "Runbooks are named `<topic>-manual-steps-<YYYY-MM-DD>.md`.",
+    "Runbooks are named `<topic>-runbook.md`.",
   );
+  assertFalse(text.includes("manual-steps-"));
+  const workIssue = await Deno.readTextFile(`${SKILLS_DIR}work-issue/SKILL.md`);
+  assertStringIncludes(workIssue, "design-issue-runbook.md");
+  assertFalse(workIssue.includes("manual-steps-"));
   assertFalse(
     text.includes("josh-steps"),
     "skills/design-issue/SKILL.md must not contain any occurrences of 'josh-steps'",
@@ -1111,7 +1115,7 @@ Deno.test("skills/design-issue/SKILL.md contains Manual Steps & Verification Pai
   );
   assertStringIncludes(
     text,
-    "~/Dropbox/web-jam-llms/<Theme>/<topic>-manual-steps-<YYYY-MM-DD>.md",
+    "~/Dropbox/web-jam-llms/<Theme>/<topic>-runbook.md",
   );
   assertStringIncludes(
     text,
