@@ -853,6 +853,23 @@ const SHELL_SYNTAX_CASES: Array<{
     deny: true,
     source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
   },
+  // The same address attached to its option (`--preload=…`) is read whole too (review of
+  // web-jam-tools#2082 at 54e9d8b0, Must Fix item).
+  {
+    command: 'deno run -A --preload="file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A --preload="file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: "deno run -A --preload='file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
   // A data: address's fragment is not code: the base64 before it still decodes (second item).
   {
     command:

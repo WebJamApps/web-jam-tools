@@ -278,10 +278,14 @@ function localFileAddress(address: string): string {
     address.slice("file://".length);
 }
 
-// One shell argument's file:// addresses as local paths. An argument that is an address is read
+// One shell argument's file:// addresses as local paths. An argument that is an address, or an
+// option or assignment whose value after its first `=` is one (`--preload=file://…`), is read
 // whole, so a quoted space cannot cut it short.
 function localFileArgument(token: string): string {
-  return token.startsWith("file://") ? localFileAddress(token) : localFileAddresses(token);
+  const name = /^(?:[^=]*=)?(?=file:\/\/)/.exec(token)?.[0];
+  return name === undefined
+    ? localFileAddresses(token)
+    : name + localFileAddress(token.slice(name.length));
 }
 
 // A file:// address, up to shell syntax: its path (which may hold $VAR), then any query or
