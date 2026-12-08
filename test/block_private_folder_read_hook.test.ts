@@ -1435,6 +1435,44 @@ Deno.test("private-folder cd into a single-quoted directory whose name holds [ ]
   }
 });
 
+Deno.test("private-folder loop wildcard after a single-quoted directory reads that directory literally", () => {
+  // Review of web-jam-tools#2082 at 8e9f8a82: a quoted directory component followed by a real
+  // wildcard is read from the directory whose name holds the quoted characters themselves.
+  const home = createFixtureDir();
+  try {
+    const star = path.join(home, "scratch/b*");
+    const brackets = path.join(home, "scratch/a[1]");
+    const decoy = path.join(home, "scratch/bz");
+    const privateDir = path.join(home, "Dropbox/Private*");
+    for (const dir of [star, brackets, decoy, privateDir]) fixtureIO("mkdir", [dir]);
+    for (const dir of [star, brackets, privateDir]) {
+      writeFixture(path.join(dir, "notes.txt"), "x\n");
+    }
+    for (const dir of [star, brackets]) {
+      assertEquals(
+        checkPrivateFolderCommand(
+          `for f in '${dir}'/*.txt; do cat "$f"; done`,
+          EXPECTED_16_FOLDERS,
+          home,
+          home,
+        ),
+        null,
+        dir,
+      );
+    }
+    // Refused as a private folder, not because its directory could not be read.
+    const refusal = checkPrivateFolderCommand(
+      `for f in '${privateDir}'/*.txt; do cat "$f"; done`,
+      EXPECTED_16_FOLDERS,
+      home,
+      home,
+    );
+    assert(refusal !== null && !refusal.includes("cannot resolve"), String(refusal));
+  } finally {
+    removeFixture(home, { recursive: true });
+  }
+});
+
 Deno.test("private-folder policy resolves symlinks and parent traversal before allowing a path", () => {
   const home = createFixtureDir();
   try {

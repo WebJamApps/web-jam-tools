@@ -220,14 +220,29 @@ function protectSingleQuotedMetachars(text: string): string {
   return out;
 }
 
+// Each literal shell character and the placeholder that keeps it from being expanded or globbed.
+const QUOTED_LITERALS: [placeholder: string, literal: string][] = [
+  ["__WJT_SQ_DOLLAR__", "$"],
+  ["__WJT_SQ_BACKTICK__", "`"],
+  ["__WJT_SQ_STAR__", "*"],
+  ["__WJT_SQ_QMARK__", "?"],
+  ["__WJT_SQ_LBRACK__", "["],
+  ["__WJT_SQ_RBRACK__", "]"],
+];
+
 function unprotectSingleQuotedMetachars(text: string): string {
-  return text
-    .replaceAll("__WJT_SQ_DOLLAR__", "$")
-    .replaceAll("__WJT_SQ_BACKTICK__", "`")
-    .replaceAll("__WJT_SQ_STAR__", "*")
-    .replaceAll("__WJT_SQ_QMARK__", "?")
-    .replaceAll("__WJT_SQ_LBRACK__", "[")
-    .replaceAll("__WJT_SQ_RBRACK__", "]");
+  return QUOTED_LITERALS.reduce(
+    (out, [placeholder, literal]) => out.replaceAll(placeholder, literal),
+    text,
+  );
+}
+
+// A name read from disk is literal text, so it carries the same placeholders as quoted text.
+function protectLiteral(text: string): string {
+  return QUOTED_LITERALS.reduce(
+    (out, [placeholder, literal]) => out.replaceAll(literal, placeholder),
+    text,
+  );
 }
 
 interface InspectionContext {
@@ -1016,6 +1031,13 @@ function globSegmentToRegExp(segment: string): RegExp {
   let pattern = "^";
   for (let i = 0; i < segment.length; i++) {
     const ch = segment[i];
+    // A quoted or percent-decoded character matches only itself.
+    const quoted = QUOTED_LITERALS.find(([placeholder]) => segment.startsWith(placeholder, i));
+    if (quoted) {
+      pattern += quoted[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      i += quoted[0].length - 1;
+      continue;
+    }
     if (ch === "*") pattern += ".*";
     else if (ch === "?") pattern += ".";
     else if (ch === "[") {
@@ -1071,9 +1093,10 @@ function expandWildcardWord(rawWord: string, context: InspectionContext): string
     const regex = globSegmentToRegExp(seg);
     const includeHidden = seg.startsWith(".");
     for (const prefix of prefixes) {
-      const fsDir = prefix
-        ? (isAbs ? prefix : path.join(context.cwd, prefix))
-        : (isAbs ? "/" : context.cwd);
+      // The directory on disk has the quoted characters themselves, not their placeholders.
+      const fsDir = unprotectSingleQuotedMetachars(
+        prefix ? (isAbs ? prefix : path.join(context.cwd, prefix)) : (isAbs ? "/" : context.cwd),
+      );
       let entries: Deno.DirEntry[];
       try {
         entries = [...Deno.readDirSync(fsDir)];
@@ -1084,9 +1107,8 @@ function expandWildcardWord(rawWord: string, context: InspectionContext): string
         if (!includeHidden && entry.name.startsWith(".")) continue;
         if (!regex.test(entry.name)) continue;
         if ((!isLast || trailingSlash) && !isDirEntry(fsDir, entry)) continue;
-        next.push(
-          prefix === "/" ? `/${entry.name}` : prefix ? `${prefix}/${entry.name}` : entry.name,
-        );
+        const name = protectLiteral(entry.name);
+        next.push(prefix === "/" ? `/${name}` : prefix ? `${prefix}/${name}` : name);
       }
     }
     prefixes = next;
