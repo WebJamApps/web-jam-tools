@@ -1,6 +1,8 @@
 // src/design-issue/lint_doc.ts
 // Linter for design documents checking against skill body rules (web-jam-tools#742).
 
+import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
+import { markdownContentLines } from "../shared/markdown_lines.ts";
 import { parseArgs } from "@std/cli/parse-args";
 import * as path from "@std/path";
 import { blankCapturedRuleBlocks, checkCopiedTextAcrossDesignDocs } from "./check_copies.ts";
@@ -2076,6 +2078,14 @@ export function lintDesignDoc(
   // fenced code blocks, the revision table, Load-bearing Premises, Appendix* sections, and
   // "Where Things Live" itself must be covered by "Where Things Live".
   violations.push(...validateBodyPathsListedInWhereThingsLive(lines));
+  for (const match of findDatedRunbookNames(content, "design")) {
+    violations.push({
+      rule: "no-dated-runbook-name",
+      line: match.line,
+      lineContent: lines[match.line - 1],
+      message: datedRunbookMessage(`design document "${docPath}" at line ${match.line}`, [match]),
+    });
+  }
 
   // 11. Check for copied text of 12 or more consecutive words from another design document's body
   // ("One document owns each rule", web-jam-tools#1636) when the design-documents root option is
@@ -2180,91 +2190,6 @@ function isBodyPathCovered(bodyPath: string, whereThingsLiveTokens: string[]): b
   return false;
 }
 
-interface OpenFenceState {
-  char: "`" | "~";
-  length: number;
-  quoteDepth: number;
-  listIndent: number;
-}
-
-function peelBlockQuotes(
-  line: string,
-  maxQuotes?: number,
-): { quoteDepth: number; content: string } {
-  let rest = line;
-  let quoteDepth = 0;
-  while (maxQuotes === undefined || quoteDepth < maxQuotes) {
-    const match = rest.match(/^\s{0,3}>(?: ?)(.*)$/);
-    if (!match) break;
-    quoteDepth++;
-    rest = match[1];
-  }
-  return { quoteDepth, content: rest };
-}
-
-function columnWidth(text: string): number {
-  let cols = 0;
-  for (const ch of text) {
-    if (ch === "\t") {
-      cols += 4 - (cols % 4);
-    } else {
-      cols++;
-    }
-  }
-  return cols;
-}
-
-function leadingIndentWidth(text: string): number {
-  let indent = 0;
-  for (const ch of text) {
-    if (ch === " ") {
-      indent++;
-    } else if (ch === "\t") {
-      indent += 4 - (indent % 4);
-    } else {
-      break;
-    }
-  }
-  return indent;
-}
-
-function stripIndentColumns(text: string, maxCols: number): string {
-  if (maxCols <= 0) return text;
-  let cols = 0;
-  let idx = 0;
-  while (idx < text.length && cols < maxCols) {
-    const ch = text[idx];
-    if (ch === " ") {
-      cols++;
-      idx++;
-    } else if (ch === "\t") {
-      const step = 4 - (cols % 4);
-      if (cols + step <= maxCols) {
-        cols += step;
-        idx++;
-      } else {
-        const remainSpaces = " ".repeat(cols + step - maxCols);
-        return remainSpaces + text.slice(idx + 1);
-      }
-    } else {
-      break;
-    }
-  }
-  return text.slice(idx);
-}
-
-function parseOpeningFence(text: string): { char: "`" | "~"; length: number } | null {
-  const match = text.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
-  if (!match) return null;
-  const fenceRun = match[1];
-  const infoString = match[2];
-  const fenceChar = fenceRun[0] as "`" | "~";
-  if (fenceChar === "`" && infoString.includes("`")) {
-    return null;
-  }
-  return { char: fenceChar, length: fenceRun.length };
-}
-
 /**
  * Validates that every backtick-quoted path named in the document body is covered by an entry
  * in the "Where Things Live" section. Excludes fenced code blocks (including inside Markdown
@@ -2275,78 +2200,13 @@ export function validateBodyPathsListedInWhereThingsLive(lines: string[]): LintV
   const whereThingsLiveTokens: string[] = [];
   const bodyPathOccurrences: Array<{ line: number; lineContent: string; token: string }> = [];
 
-  let openFence: OpenFenceState | null = null;
-  const listIndentByDepth = new Map<number, number>();
   let loadBearingLevel: number | null = null;
   let appendixLevel: number | null = null;
   let whereThingsLiveLevel: number | null = null;
   let revisionLevel: number | null = null;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const lineNum = i + 1;
-
-    if (openFence !== null) {
-      const peeled = peelBlockQuotes(line, openFence.quoteDepth);
-      if (peeled.quoteDepth < openFence.quoteDepth) {
-        openFence = null;
-      } else {
-        const isBlank = !/\S/.test(peeled.content);
-        if (
-          !isBlank &&
-          openFence.listIndent > 0 &&
-          leadingIndentWidth(peeled.content) < openFence.listIndent
-        ) {
-          openFence = null;
-        } else {
-          const inner = stripIndentColumns(peeled.content, openFence.listIndent);
-          const closeMatch = inner.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
-          if (
-            closeMatch &&
-            closeMatch[1][0] === openFence.char &&
-            closeMatch[1].length >= openFence.length
-          ) {
-            openFence = null;
-          }
-          continue;
-        }
-      }
-    }
-
-    const { quoteDepth, content } = peelBlockQuotes(line);
-    const isBlank = !/\S/.test(content);
-    const indent = leadingIndentWidth(content);
-    const activeListIndent = listIndentByDepth.get(quoteDepth) ?? 0;
-
-    if (!isBlank && indent < activeListIndent) {
-      listIndentByDepth.delete(quoteDepth);
-    }
-
-    const listMarkerMatch = content.match(/^(\s{0,3}(?:[-+*]|\d{1,9}[.)])\s+)(.*)$/);
-    if (listMarkerMatch) {
-      const markerIndent = columnWidth(listMarkerMatch[1]);
-      listIndentByDepth.set(quoteDepth, markerIndent);
-      const markerFence = parseOpeningFence(listMarkerMatch[2]);
-      if (markerFence) {
-        openFence = { ...markerFence, quoteDepth, listIndent: markerIndent };
-        continue;
-      }
-    } else {
-      const containerIndent = listIndentByDepth.get(quoteDepth) ?? 0;
-      const fenceCandidate = containerIndent > 0 && indent >= containerIndent
-        ? stripIndentColumns(content, containerIndent)
-        : content;
-      const fence = parseOpeningFence(fenceCandidate);
-      if (fence) {
-        openFence = {
-          ...fence,
-          quoteDepth,
-          listIndent: indent >= containerIndent ? containerIndent : 0,
-        };
-        continue;
-      }
-    }
-
+  for (const { lineNum, line, content, quoteDepth, fenced } of markdownContentLines(lines)) {
+    if (fenced) continue;
     if (quoteDepth === 0) {
       const headingMatch = content.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*$/);
       if (headingMatch) {
@@ -2509,6 +2369,7 @@ Checks a design document against the skill's body rules:
     tokens (backtick spans, repo paths, CLI long flags), or if new decision-record rows after the
     stored Gate 1 count fail to name an existing heading in double quotation marks.
   - Fails if the document's body names a path not covered by "Where Things Live".
+  - Fails if the document's body names a dated runbook filename. Use <topic>-runbook.md.
   - Fails if a local Markdown image file (.png, .jpg, .webp, .svg) does not exist or cannot be
     read (failing closed, naming the path).
   - Fails if the document's body shares a run of 12 or more consecutive words with another design

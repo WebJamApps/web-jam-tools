@@ -42,6 +42,7 @@ import {
 } from "./lint_plan.ts";
 export { validateIssueBodyCriteria };
 import { parsePlanTable, PLAN_TABLE_HEADER } from "./plan_table.ts";
+import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
 import { checkIssueTestCommands } from "../shared/test_commands.ts";
 import { checkJoshBodyRunbookHtmlPages } from "../shared/runbook_html_page.ts";
 import { resolveStepAfterMergeLabelFlags } from "../../hooks/lib/check_model_label_on_issue_create.ts";
@@ -260,14 +261,9 @@ export async function linkIssueDependency(
 }
 
 async function prepareBodyFile(
-  item: PlanIssueItem,
+  bodyContent: string,
   tempFiles: string[],
 ): Promise<string> {
-  const explicitBodyFile = item.bodyFile || item.body_file || item.bodyPath;
-  if (explicitBodyFile) {
-    return path.resolve(expandHome(explicitBodyFile));
-  }
-  const bodyContent = item.body ?? `## What this builds\n\n${item.title}\n`;
   const tempPath = await Deno.makeTempFile({
     prefix: "design-plan-body-",
     suffix: ".md",
@@ -275,6 +271,10 @@ async function prepareBodyFile(
   tempFiles.push(tempPath);
   await Deno.writeTextFile(tempPath, bodyContent);
   return tempPath;
+}
+
+function defaultPlanBody(item: PlanIssueItem): string {
+  return `## What this builds\n\n${item.title}\n`;
 }
 
 /** Resolve parents before filing, using the same epic-first, then child order as the filer. */
@@ -432,6 +432,12 @@ export async function filePlan(
   const bodies = new Map<PlanIssueItem, string>();
   for (const { item } of allItems) {
     const body = await resolvePlanItemBody(item, deps);
+    const datedNames = findDatedRunbookNames(body ?? defaultPlanBody(item), "issue");
+    if (datedNames.length) {
+      throw new Error(
+        `Refused to file plan — ${datedRunbookMessage(`issue "${item.title}"`, datedNames)}`,
+      );
+    }
     if (body !== undefined) {
       await checkDesignBody(body);
       bodies.set(item, body);
@@ -654,17 +660,14 @@ export async function filePlan(
         }`,
       );
     }
-    await validatePlanStepsAfterMergeBodies(planDocContent, allItems, deps);
+    validatePlanStepsAfterMergeBodies(planDocContent, allItems, bodies);
   }
 
   if (options.dryRun) {
     console.log(`[design:file-plan] Dry run verified: ${allItems.length} issue(s) approved.`);
     if (isCodexSession(deps.signing) || isAgySession(deps.signing)) {
       for (const { item } of allItems) {
-        const bodyPath = item.bodyFile || item.body_file || item.bodyPath;
-        const body = bodyPath
-          ? await deps.readFileText(path.resolve(expandHome(bodyPath)))
-          : item.body ?? `## What this builds\n\n${item.title}\n`;
+        const body = bodies.get(item) ?? defaultPlanBody(item);
         console.log(withFooter(body, options.author!));
       }
     }
@@ -747,11 +750,18 @@ export async function filePlan(
       }
     }
 
+    // File the same bodies validated above, even if an input file has since changed.
+    const bodyFiles = new Map<PlanIssueItem, string>();
+    for (const { item } of allItems) {
+      const body = bodies.get(item) ?? defaultPlanBody(item);
+      bodyFiles.set(item, await prepareBodyFile(body, tempFiles));
+    }
+
     // 1. File the Epic first if present
     if (plan.epic) {
       const epicItem = plan.epic;
       const epicRepo = normalizeRepo(epicItem.repo || plan.defaultRepo);
-      const epicBodyFile = await prepareBodyFile(epicItem, tempFiles);
+      const epicBodyFile = bodyFiles.get(epicItem)!;
       const epicLabels = resolvedLabels.get(epicItem)!;
       const epicMilestone = epicItem.milestone !== undefined
         ? String(epicItem.milestone)
@@ -807,7 +817,7 @@ export async function filePlan(
     for (let i = 0; i < plan.children.length; i++) {
       const childItem = plan.children[i];
       const childRepo = normalizeRepo(childItem.repo || plan.defaultRepo);
-      const childBodyFile = await prepareBodyFile(childItem, tempFiles);
+      const childBodyFile = bodyFiles.get(childItem)!;
       const childLabels = resolvedLabels.get(childItem)!;
       const childMilestone = childItem.milestone !== undefined
         ? String(childItem.milestone)
@@ -1086,11 +1096,11 @@ async function resolvePlanItemBody(
   return item.body;
 }
 
-async function validatePlanStepsAfterMergeBodies(
+function validatePlanStepsAfterMergeBodies(
   planDocContent: string,
   allItems: Array<{ item: PlanIssueItem; isEpic: boolean }>,
-  deps: ExecDeps,
-): Promise<void> {
+  bodies: ReadonlyMap<PlanIssueItem, string>,
+): void {
   const parsedSteps = parseStepsAfterMerge(planDocContent);
   if (!parsedSteps.foundSection) {
     throw new Error(
@@ -1156,7 +1166,7 @@ async function validatePlanStepsAfterMergeBodies(
       );
     }
 
-    const body = await resolvePlanItemBody(matched.item, deps);
+    const body = bodies.get(matched.item);
     if (body === undefined) {
       throw new Error(
         `Refused to file plan — row ${entry.rowNumber} ("${matched.item.title}") body has no "## Acceptance criteria" section.`,

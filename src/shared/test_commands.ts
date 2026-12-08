@@ -193,7 +193,7 @@ function shellTokens(command: string): ShellToken[] {
 }
 
 /** The unquoted words of the first command in `part`. */
-function shellWords(part: string): string[] {
+export function shellWords(part: string): string[] {
   const words: string[] = [];
   for (const token of shellTokens(part)) {
     if ("op" in token) break;

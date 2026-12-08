@@ -47,6 +47,7 @@ import { checkIssueCitations, checkNoCredentialLiteral, checkNotEmpty } from "./
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
 import { resolveStepAfterMergeLabelFlags } from "../hooks/lib/check_model_label_on_issue_create.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { datedRunbookMessage, newDatedRunbookNames } from "../src/shared/dated_runbook_names.ts";
 import { checkIssueTestCommands, testCommandsChecked } from "../src/shared/test_commands.ts";
 
 export interface Options {
@@ -905,6 +906,10 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       const parsed = JSON.parse(current.stdout);
       if (typeof parsed?.body !== "string") {
         throw new Error("could not read the current issue body");
+      }
+      const datedNames = newDatedRunbookNames(bodyText, parsed.body);
+      if (datedNames.length) {
+        throw new Error(datedRunbookMessage(`issue ${opts.repo}#${opts.issue}`, datedNames));
       }
       await checkDesignBody(bodyText, parsed.body);
       exemptionFirst = await checkEditedTestCommands(opts, bodyText, parsed, deps);

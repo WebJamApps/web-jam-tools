@@ -31,6 +31,7 @@ import { loadModelLabels, modelLabelViolation } from "../shared/model_label_rule
 import { checkDesignBody, designPathsInBody } from "../shared/design_body.ts";
 import { extractDesignHeadings, validateIssueBodyCriteria } from "../design-issue/lint_plan.ts";
 import { checkIssueCitations } from "../../scripts/gh-write/guard.ts";
+import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
 import { checkIssueTestCommands } from "../shared/test_commands.ts";
 import {
   checkJoshBodyRunbookHtmlPages,
@@ -810,6 +811,12 @@ export async function createIssueAndVerify(
       `Refused to file issue — cannot read body file "${options.bodyFile}": ${
         err instanceof Error ? err.message : String(err)
       }`,
+    );
+  }
+  const datedNames = findDatedRunbookNames(fileBody, "issue");
+  if (datedNames.length) {
+    throw new Error(
+      `Refused to file issue — ${datedRunbookMessage(`issue "${options.title}"`, datedNames)}`,
     );
   }
   const citations = checkIssueCitations(fileBody);
