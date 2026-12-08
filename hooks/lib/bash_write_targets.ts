@@ -397,8 +397,11 @@ function perlInPlaceFiles(args: string[]): string[] {
   return hasCode ? positional : positional.slice(1);
 }
 
-/** Inline code passed to an interpreter by flag (`-c`, `-e`, `-p`) or `deno eval`, or null. */
-function inlineCode(name: string, args: string[]): string | null {
+/**
+ * Inline code passed to an interpreter by flag (`-c`, `-e`, `-p`) or `deno eval`, and any code
+ * Deno preloads before it: one entry per separate program, since each is its own module scope.
+ */
+function inlineCode(name: string, args: string[]): string[] {
   const canonical = name === "nodejs"
     ? "node"
     : /^python\d+(?:\.\d+)*$/.test(name)
@@ -406,9 +409,13 @@ function inlineCode(name: string, args: string[]): string | null {
     : name;
   const invocation = readInterpreterScript([canonical, ...args]);
   if (invocation) {
-    return invocation.script?.kind === "inline" ? invocation.script.code : null;
+    // Code preloaded before the script runs too, so its writes count.
+    return [
+      ...invocation.inlinePreloads,
+      ...(invocation.script?.kind === "inline" ? [invocation.script.code] : []),
+    ];
   }
-  if (name === "deno") return null;
+  if (name === "deno") return [];
   const codeFlags = ["-e", "-E", "-p", "--eval", "--print"];
   const parts: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -419,7 +426,7 @@ function inlineCode(name: string, args: string[]): string | null {
       parts.push(args[++i]);
     }
   }
-  return parts.length ? parts.join("\n") : null;
+  return parts.length ? [parts.join("\n")] : [];
 }
 
 interface ArgvResult {
@@ -676,9 +683,8 @@ function argvTargets(
         : { targets: [], entries: files };
     }
     case "perl": {
-      const code = inlineCode(name, args);
       return {
-        targets: code ? scriptTargets(code) : [],
+        targets: inlineCode(name, args).flatMap(scriptTargets),
         entries: resolveAll(perlInPlaceFiles(args)),
       };
     }
@@ -723,8 +729,7 @@ function argvTargets(
         return { targets: [], nested: c >= 0 && args[c + 1] ? args[c + 1] : undefined };
       }
       if (SCRIPT_INTERPRETER.test(name)) {
-        const code = inlineCode(name, args);
-        return { targets: code ? scriptTargets(code) : [] };
+        return { targets: inlineCode(name, args).flatMap(scriptTargets) };
       }
       return { targets: [] };
     }

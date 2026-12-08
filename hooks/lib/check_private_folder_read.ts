@@ -18,6 +18,7 @@
 import * as path from "jsr:@std/path@^1.0.0";
 import {
   ASSIGN_RE,
+  fileUrlPath,
   MAX_WRAPPER_ITERATIONS,
   type Quote,
   readInterpreterHeredocs,
@@ -219,14 +220,29 @@ function protectSingleQuotedMetachars(text: string): string {
   return out;
 }
 
+// Each literal shell character and the placeholder that keeps it from being expanded or globbed.
+const QUOTED_LITERALS: [placeholder: string, literal: string][] = [
+  ["__WJT_SQ_DOLLAR__", "$"],
+  ["__WJT_SQ_BACKTICK__", "`"],
+  ["__WJT_SQ_STAR__", "*"],
+  ["__WJT_SQ_QMARK__", "?"],
+  ["__WJT_SQ_LBRACK__", "["],
+  ["__WJT_SQ_RBRACK__", "]"],
+];
+
 function unprotectSingleQuotedMetachars(text: string): string {
-  return text
-    .replaceAll("__WJT_SQ_DOLLAR__", "$")
-    .replaceAll("__WJT_SQ_BACKTICK__", "`")
-    .replaceAll("__WJT_SQ_STAR__", "*")
-    .replaceAll("__WJT_SQ_QMARK__", "?")
-    .replaceAll("__WJT_SQ_LBRACK__", "[")
-    .replaceAll("__WJT_SQ_RBRACK__", "]");
+  return QUOTED_LITERALS.reduce(
+    (out, [placeholder, literal]) => out.replaceAll(placeholder, literal),
+    text,
+  );
+}
+
+// A name read from disk is literal text, so it carries the same placeholders as quoted text.
+function protectLiteral(text: string): string {
+  return QUOTED_LITERALS.reduce(
+    (out, [placeholder, literal]) => out.replaceAll(literal, placeholder),
+    text,
+  );
 }
 
 interface InspectionContext {
@@ -255,12 +271,57 @@ class UnreadableScript extends Error {
   }
 }
 
-function withoutWebAddresses(text: string): string {
+// Shell text keeps its file:// addresses (`files` false): decoding one there could turn %20 or %3B
+// into a space or an operator and move the shell's argument boundaries, so the shell checks
+// resolve each address only after splitting the command into arguments (localFileAddresses).
+function withoutWebAddresses(text: string, files = true): string {
   // Command substitutions, backtick substitutions, and unspaced shell operators
   // (; | &) execute locally even when embedded in or directly adjacent to a URL.
   // Leave them visible to the command/path checks.
-  return text.replace(/https?:\/\/(?:(?!\$\()[^\s"'`<>;&|])+/g, "").replaceAll("file://", "");
+  const local = text.replace(/https?:\/\/(?:(?!\$\()[^\s"'`<>;&|])+/g, "");
+  return files ? localFileAddresses(local) : local;
 }
+
+function localFileAddresses(text: string): string {
+  return text.replace(FILE_ADDRESS, localFileAddress);
+}
+
+// Characters the path checks would expand or glob, as the placeholders single quotes give them, so
+// one that percent-decoding produces stays literal.
+const DECODED_LITERAL: Record<string, string> = {
+  "24": "__WJT_SQ_DOLLAR__",
+  "60": "__WJT_SQ_BACKTICK__",
+  "2A": "__WJT_SQ_STAR__",
+  "3F": "__WJT_SQ_QMARK__",
+  "5B": "__WJT_SQ_LBRACK__",
+  "5D": "__WJT_SQ_RBRACK__",
+};
+
+// The path Deno and curl open for one file:// address. A single-quoted `?` is still a placeholder
+// in shell arguments, so it is read as the `?` that starts the query. A character the address
+// carries percent-encoded is a literal one in the filename, never a shell expansion.
+function localFileAddress(address: string): string {
+  const url = address.replaceAll("__WJT_SQ_QMARK__", "?").replace(
+    /%(24|60|2A|3F|5B|5D)/gi,
+    (_, hex: string) => DECODED_LITERAL[hex.toUpperCase()],
+  );
+  return fileUrlPath(url) ?? address.slice("file://".length);
+}
+
+// One shell argument's file:// addresses as local paths. An argument that is an address, or an
+// option or assignment whose value after its first `=` is one (`--preload=file://…`), is read
+// whole, so a quoted space cannot cut it short.
+function localFileArgument(token: string): string {
+  const name = /^(?:[^=]*=)?(?=file:\/\/)/.exec(token)?.[0];
+  return name === undefined
+    ? localFileAddresses(token)
+    : name + localFileAddress(token.slice(name.length));
+}
+
+// A file:// address, up to shell syntax: its path (which may hold $VAR), then any query or
+// fragment. It is read as the path Deno and curl open, so a query such as `?/../x` cannot point
+// the checks at a different file than the one that runs.
+const FILE_ADDRESS = /file:\/\/[^\s"'`<>;&|?#()]*(?:[?#][^\s"'`<>;&|()$]*)?/g;
 
 function namedSocket(text: string): boolean {
   return /\.dropbox\/(?:command_socket|iface_socket)(?=$|[\s"'`),;\/])/m.test(text);
@@ -533,7 +594,10 @@ function expandedPath(value: string, context: InspectionContext): string {
 }
 
 function resolvedPath(value: string, context: InspectionContext): string {
-  const expanded = expandedPath(value, context);
+  // Single-quoted and percent-decoded characters stay placeholders through expansion and every
+  // wildcard check, so they are never read as shell syntax; the file on disk has the characters
+  // themselves, so they are restored only here, where the path meets the filesystem.
+  const expanded = unprotectSingleQuotedMetachars(expandedPath(value, context));
   const root = path.parse(expanded).root;
   if (!root) throw new Error("unresolved path root");
   let current = root;
@@ -771,7 +835,7 @@ function inspectScript(
   if (depths.scriptDepth > MAX_SCRIPT_DEPTH) throw new Error("script nesting limit");
   if (depths.shellDepth > MAX_SHELL_DEPTH) throw new Error("script/wrapper nesting limit");
   context = { ...context, scriptText: true };
-  const text = withoutWebAddresses(source.replace(/^\s*(?:#|\/\/).*$/gm, ""));
+  const text = withoutWebAddresses(source.replace(/^\s*(?:#|\/\/).*$/gm, ""), !shell);
   if (namedSocket(text)) return "Dropbox desktop socket";
   const named = checkCommandForPrivateFolder(text, context.folders);
   if (named) return named;
@@ -967,6 +1031,13 @@ function globSegmentToRegExp(segment: string): RegExp {
   let pattern = "^";
   for (let i = 0; i < segment.length; i++) {
     const ch = segment[i];
+    // A quoted or percent-decoded character matches only itself.
+    const quoted = QUOTED_LITERALS.find(([placeholder]) => segment.startsWith(placeholder, i));
+    if (quoted) {
+      pattern += quoted[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      i += quoted[0].length - 1;
+      continue;
+    }
     if (ch === "*") pattern += ".*";
     else if (ch === "?") pattern += ".";
     else if (ch === "[") {
@@ -1022,9 +1093,10 @@ function expandWildcardWord(rawWord: string, context: InspectionContext): string
     const regex = globSegmentToRegExp(seg);
     const includeHidden = seg.startsWith(".");
     for (const prefix of prefixes) {
-      const fsDir = prefix
-        ? (isAbs ? prefix : path.join(context.cwd, prefix))
-        : (isAbs ? "/" : context.cwd);
+      // The directory on disk has the quoted characters themselves, not their placeholders.
+      const fsDir = unprotectSingleQuotedMetachars(
+        prefix ? (isAbs ? prefix : path.join(context.cwd, prefix)) : (isAbs ? "/" : context.cwd),
+      );
       let entries: Deno.DirEntry[];
       try {
         entries = [...Deno.readDirSync(fsDir)];
@@ -1035,9 +1107,8 @@ function expandWildcardWord(rawWord: string, context: InspectionContext): string
         if (!includeHidden && entry.name.startsWith(".")) continue;
         if (!regex.test(entry.name)) continue;
         if ((!isLast || trailingSlash) && !isDirEntry(fsDir, entry)) continue;
-        next.push(
-          prefix === "/" ? `/${entry.name}` : prefix ? `${prefix}/${entry.name}` : entry.name,
-        );
+        const name = protectLiteral(entry.name);
+        next.push(prefix === "/" ? `/${name}` : prefix ? `${prefix}/${name}` : name);
       }
     }
     prefixes = next;
@@ -1607,7 +1678,7 @@ function inspectShell(
     if (denied) return denied;
   }
 
-  const text = withoutWebAddresses(shellLines.join("\n")).replace(
+  const text = withoutWebAddresses(shellLines.join("\n"), false).replace(
     /\$\{([A-Za-z_][A-Za-z0-9_]*)\}(?![A-Za-z0-9_])/g,
     (_, name) => `$${name}`,
   );
@@ -1638,7 +1709,9 @@ function inspectShell(
     const named = checkCommandForPrivateFolder(segment, context.folders);
     if (named) return named;
     const rawTokens = splitShellTokens(protectSingleQuotedMetachars(segment));
-    const tokens = rawTokens.map(replaceSubstitutions)
+    // Each argument's file:// addresses become the paths Deno and curl open, once the shell's
+    // argument boundaries are fixed.
+    const tokens = rawTokens.map(replaceSubstitutions).map(localFileArgument)
       .filter((token) => token && !/^__WJT_REDIRECT_\d+__$/.test(token));
     let assignments = 0;
     while (assignments < tokens.length && ASSIGN_RE.test(tokens[assignments])) {
@@ -1837,8 +1910,13 @@ function inspectShell(
       if (denied) return denied;
     }
     const scriptCall = readInterpreterScript(argv.map(unprotectSingleQuotedMetachars));
-    if (scriptCall?.script?.kind === "inline") {
-      const denied = inspectScript(scriptCall.script.code, { ...context }, {
+    // Inline code: the script given as code, and any code preloaded before it.
+    const inlineCode = [
+      ...(scriptCall?.inlinePreloads ?? []),
+      ...(scriptCall?.script?.kind === "inline" ? [scriptCall.script.code] : []),
+    ];
+    for (const code of inlineCode) {
+      const denied = inspectScript(code, { ...context }, {
         scriptDepth: depths.scriptDepth,
         shellDepth: depths.shellDepth + 1,
       });

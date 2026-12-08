@@ -1532,7 +1532,10 @@ export type InterpreterScript =
 export interface InterpreterInvocation {
   language: "python" | "javascript" | "typescript";
   script: InterpreterScript | null;
+  /** Local files that run before the script; read and judged like a script file. */
   preloads: string[];
+  /** Code that runs before the script (a Deno `data:` preload); judged like inline code. */
+  inlinePreloads: string[];
   args: string[];
 }
 
@@ -1623,6 +1626,74 @@ const DENO_SUBCOMMANDS = new Set([
 ]);
 
 /**
+ * Deno module specifiers that name no local file: registry, built-in and web modules, and the
+ * private-folder guard's slash-free stand-in for a web address. Lower case only, as Deno writes
+ * them; anything else stays a local path, which a guard reads or refuses.
+ */
+const DENO_NON_LOCAL_MODULE = /^(?:npm:|jsr:|node:|https?:\/\/)|^https:wjt-url$/;
+
+/**
+ * The local path a `file:` address names, read as a URL the way Deno reads it: only the path
+ * counts (never a query or fragment), percent-decoded like `fromFileUrl`, and only for an empty
+ * or `localhost` host. Anything else is null, so the caller keeps the text as a path to refuse.
+ */
+export function fileUrlPath(value: string): string | null {
+  if (!value.startsWith("file:")) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "file:" || (url.hostname !== "" && url.hostname !== "localhost")) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(url.pathname.replace(/%(?![0-9A-Fa-f]{2})/g, "%25"));
+  } catch {
+    return url.pathname;
+  }
+}
+
+/** What a `data:` address holds: the code it carries, or an address Deno cannot decode. */
+type DenoDataUrl = { kind: "code"; code: string } | { kind: "undecodable" };
+
+/**
+ * Read a `data:` address the way Deno loads it: parsed as a URL, so a fragment is dropped and a
+ * query stays part of the code; the body after the first comma is percent-decoded (a `%` without
+ * two hex digits stays as written), then base64-decoded when the media type ends in `;base64`.
+ * Deno refuses to load an address with no comma, that does not parse, or whose base64 does not
+ * decode, so no code runs from it: that is returned as `undecodable`, never as code.
+ */
+function denoDataUrl(value: string): DenoDataUrl | null {
+  if (!value.startsWith("data:")) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return { kind: "undecodable" };
+  }
+  url.hash = "";
+  const body = url.href.slice("data:".length);
+  const comma = body.indexOf(",");
+  if (comma < 0) return { kind: "undecodable" };
+  const bytes = body.slice(comma + 1).replace(
+    /%([0-9A-Fa-f]{2})/g,
+    (_, hex) => String.fromCharCode(parseInt(hex, 16)),
+  );
+  let decoded = bytes;
+  if (/;[ ]*base64$/i.test(body.slice(0, comma).trimEnd())) {
+    try {
+      decoded = atob(bytes);
+    } catch {
+      return { kind: "undecodable" };
+    }
+  }
+  const code = new TextDecoder().decode(Uint8Array.from(decoded, (c) => c.charCodeAt(0)));
+  return { kind: "code", code };
+}
+
+/**
  * Select an interpreter's script without reading or executing it. Only flags
  * before the script are options; everything after it belongs to the script.
  * Redirections should already be removed; heredoc markers on a header line are
@@ -1643,7 +1714,13 @@ export function readInterpreterScript(
   const deno = name === "deno";
   if (!python && !node && !deno) return null;
   const language = python ? "python" : node ? "javascript" : "typescript";
-  const result: InterpreterInvocation = { language, script: null, preloads: [], args: [] };
+  const result: InterpreterInvocation = {
+    language,
+    script: null,
+    preloads: [],
+    inlinePreloads: [],
+    args: [],
+  };
   // Headers retain <<EOF or << EOF; their bodies are handled by the caller.
   const words: string[] = [];
   for (let i = 1; i < argv.length; i++) {
@@ -1684,6 +1761,15 @@ export function readInterpreterScript(
     result.args = args.slice(from);
     return result;
   };
+  // `deno run` takes a module specifier: a registry, built-in or web module is no local script
+  // (like `python3 -m`), a file:// address names a local file, and a data: address is inline code
+  // (or, when Deno cannot decode it, no script: Deno refuses to load it).
+  const denoScript = (value: string): InterpreterScript | null => {
+    if (DENO_NON_LOCAL_MODULE.test(value)) return null;
+    const data = denoDataUrl(value);
+    if (data) return data.kind === "code" ? { kind: "inline", code: data.code } : null;
+    return { kind: "file", path: fileUrlPath(value) ?? value };
+  };
   const positional = (value: string | undefined, from: number) =>
     finish(
       value === undefined
@@ -1692,6 +1778,8 @@ export function readInterpreterScript(
         ? { kind: "heredoc" }
         : evalMode
         ? { kind: "inline", code: value }
+        : deno
+        ? denoScript(value)
         : { kind: "file", path: value },
       from,
     );
@@ -1700,16 +1788,26 @@ export function readInterpreterScript(
     const executes = deno
       ? flag === "--preload" || flag === "--require"
       : node && ["-r", "--require", "--import"].includes(flag);
-    // Node package specifiers such as dotenv/config are not local script files.
-    if (executes && (deno || /^(?:[./~$]|file:|[A-Za-z]:[\\/])/.test(value))) {
-      result.preloads.push(value);
+    if (!executes) return;
+    if (deno) {
+      // Registry, built-in and web preloads are not local files, like Node's package preloads.
+      if (DENO_NON_LOCAL_MODULE.test(value)) return;
+      // A data: preload is code that runs before the script, judged like inline code; one Deno
+      // cannot decode runs nothing.
+      const data = denoDataUrl(value);
+      if (data) {
+        if (data.kind === "code") result.inlinePreloads.push(data.code);
+      } else result.preloads.push(fileUrlPath(value) ?? value);
+      return;
     }
+    // Node package specifiers such as dotenv/config are not local script files.
+    if (/^(?:[./~$]|file:|[A-Za-z]:[\\/])/.test(value)) result.preloads.push(value);
   };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") return positional(args[i + 1], i + 2);
     if (["--help", "--version", "-h", ...(node ? ["-v"] : ["-V"])].includes(arg)) {
-      return { ...result, preloads: [] };
+      return { ...result, preloads: [], inlinePreloads: [] };
     }
     if (denoRepl) continue;
     if (python && arg === "-m") return finish(heredocScript, i + 2);

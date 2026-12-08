@@ -103,7 +103,97 @@ const rows: Array<{
   { command: "deno eval 'console.log(1)'", script: code("console.log(1)") },
   { command: "deno run --help", script: null },
   { command: "deno task design:lint-doc /tmp/x-design.md", script: null },
+  // Deno module specifiers (command-reader-design.md 1.3.0, "Which argument is the script").
+  { command: "deno run -A npm:jscpd /tmp/scratch", script: null, args: ["/tmp/scratch"] },
+  { command: "deno run -A jsr:@std/cli /tmp/scratch", script: null, args: ["/tmp/scratch"] },
+  { command: "deno run -A node:test /tmp/scratch", script: null, args: ["/tmp/scratch"] },
+  {
+    command: "deno run -A https://deno.land/std/examples/welcome.ts /tmp/scratch",
+    script: null,
+    args: ["/tmp/scratch"],
+  },
+  {
+    command: "deno run -A http://127.0.0.1:8799/tool.ts /tmp/scratch",
+    script: null,
+    args: ["/tmp/scratch"],
+  },
+  { command: "deno run -A https:wjt-url /tmp/scratch", script: null, args: ["/tmp/scratch"] },
+  { command: "deno run --preload npm:foo/init /tmp/s.ts", script: file("/tmp/s.ts") },
+  {
+    command: "deno run -A file:///tmp/s.ts /tmp/scratch",
+    script: file("/tmp/s.ts"),
+    args: ["/tmp/scratch"],
+  },
+  { command: "deno run -A file://localhost/tmp/s.ts", script: file("/tmp/s.ts") },
+  {
+    command:
+      `deno run -A "data:application/typescript,Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')"`,
+    script: code("Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')"),
+  },
+  {
+    command:
+      `deno run -A "data:text/javascript;base64,RGVuby5yZWFkVGV4dEZpbGVTeW5jKCcvaG9tZS9qb3NodWEvRHJvcGJveC9maW5hbmNpYWwvYS50eHQnKQ=="`,
+    script: code("Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')"),
+  },
+  {
+    command: "deno run -A npm:jscpd /home/joshua/Dropbox/financial/a.txt",
+    script: null,
+    args: ["/home/joshua/Dropbox/financial/a.txt"],
+  },
 ];
+
+Deno.test("Deno specifiers: file preloads, encoded data, bare deno, eval code and unknown schemes", () => {
+  const read = (...argv: string[]) => readInterpreterScript(["deno", ...argv]);
+  // A file:// preload is a local file to read; registry and web preloads are skipped.
+  assertEquals(read("run", "--preload", "file:///tmp/pre.ts", "/tmp/s.ts")?.preloads, [
+    "/tmp/pre.ts",
+  ]);
+  assertEquals(read("run", "--require=jsr:@std/dotenv/load", "/tmp/s.ts")?.preloads, []);
+  assertEquals(read("run", "--preload", "https://x.test/p.ts", "/tmp/s.ts")?.preloads, []);
+  // A file address names only its path, as Deno opens it: never a query or fragment.
+  assertEquals(read("run", "file:///tmp/s.ts?x=%2Fa#frag")?.script, file("/tmp/s.ts"));
+  assertEquals(
+    read("run", "--preload", "file:///tmp/pre.ts?v=1#top", "/tmp/s.ts")?.preloads,
+    ["/tmp/pre.ts"],
+  );
+  assertEquals(read("run", "file://localhost/tmp/a%2Fb.ts#x")?.script, file("/tmp/a/b.ts"));
+  assertEquals(read("run", "file:/tmp/s.ts")?.script, file("/tmp/s.ts"));
+  // A data: preload is code that runs first: it goes to the inline checks, not the file list.
+  const inline = read("run", "--preload", "data:,Deno.readTextFileSync(%22/a%22)", "/tmp/s.ts");
+  assertEquals(inline?.preloads, []);
+  assertEquals(inline?.inlinePreloads, ['Deno.readTextFileSync("/a")']);
+  assertEquals(read("run", "--preload", "/tmp/pre.ts", "/tmp/s.ts")?.inlinePreloads, []);
+  // Percent-encoded file and data addresses are decoded.
+  assertEquals(read("run", "file:///tmp/a%20b.ts")?.script, file("/tmp/a b.ts"));
+  assertEquals(read("run", "data:,console.log(%22hi%22)")?.script, code('console.log("hi")'));
+  // A data: address is read as Deno loads it (review of web-jam-tools#2082, second Must Fix
+  // item): the fragment is dropped, a query stays in the code, and a lone % stays as written.
+  const b64 = "data:text/javascript;base64,Y29uc29sZS5sb2coInJhbiIp";
+  assertEquals(read("run", `${b64}#frag`)?.script, code('console.log("ran")'));
+  assertEquals(
+    read("run", "--preload", `${b64}#frag`, "/tmp/s.ts")?.inlinePreloads,
+    ['console.log("ran")'],
+  );
+  assertEquals(read("run", "data:,a()?x=1#y")?.script, code("a()?x=1"));
+  assertEquals(read("run", "data:,a(%22%zz%22)")?.script, code('a("%zz")'));
+  // Deno refuses to load one it cannot decode, so it is no code at all, never its encoded text.
+  const bad = read("run", "--preload", "data:;base64,@@@", "data:,main()");
+  assertEquals(bad?.inlinePreloads, []);
+  assertEquals(bad?.preloads, []);
+  assertEquals(read("run", "data:;base64,@@@", "/tmp/x")?.script, null);
+  assertEquals(read("run", "data:no-comma")?.script, null);
+  // Bare `deno <specifier>` runs it like `deno run`.
+  assertEquals(read("npm:jscpd", "/tmp/scratch")?.script, null);
+  assertEquals(read("npm:jscpd", "/tmp/scratch")?.args, ["/tmp/scratch"]);
+  // `deno eval` code is code, whatever it starts with.
+  assertEquals(read("eval", "npm:x")?.script, code("npm:x"));
+  // Anything else stays a local path for a guard to read: upper case, other hosts, other schemes.
+  assertEquals(read("run", "NPM:jscpd")?.script, file("NPM:jscpd"));
+  assertEquals(read("run", "file://otherhost/tmp/s.ts")?.script, file("file://otherhost/tmp/s.ts"));
+  assertEquals(read("run", "https:other")?.script, file("https:other"));
+  // Node keeps its own rules.
+  assertEquals(readInterpreterScript(["node", "npm:x"])?.script, file("npm:x"));
+});
 
 for (const row of rows) {
   Deno.test(row.command.replaceAll("\n", "\\n"), () => {

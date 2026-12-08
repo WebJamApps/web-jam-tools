@@ -107,6 +107,19 @@ Deno.test("script file naming: argument aliases, reassignment, comments and unre
   assertEquals(targets(`python3 -c 'import sys; open(sys.argv[1],"w")' "$HOME/a"`), [CWD]);
   assertEquals(targets(`python3 -c 'p = "/tmp/a"; open(p,"w") # p = "AGENTS.md"'`), ["/tmp/a"]);
   assertEquals(targets(`python3 main.py -c 'open("AGENTS.md","w")'`), []);
+  // A Deno data: preload is inline code, so its writes count (review of web-jam-tools#2082).
+  assertEquals(
+    targets(`deno run --preload 'data:,Deno.writeTextFileSync("/tmp/a.md","x")' npm:jscpd /tmp/x`),
+    ["/tmp/a.md"],
+  );
+  // Each preload and the entry point is its own module: a name reused across them is no
+  // reassignment (review of web-jam-tools#2082, third Must Fix item).
+  assertEquals(
+    targets(
+      `deno run --preload 'data:,const p = "/tmp/a.md"; Deno.writeTextFileSync(p,"x")' 'data:,const p = "/tmp/b.md"; Deno.writeTextFileSync(p,"x")'`,
+    ),
+    ["/tmp/a.md", "/tmp/b.md"],
+  );
   assertEquals(targets("cd $S; echo x > /tmp/a; cd /repo && echo x > b"), ["/tmp/a", "/repo/b"]);
 });
 

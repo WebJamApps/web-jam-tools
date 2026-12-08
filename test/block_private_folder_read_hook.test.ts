@@ -743,6 +743,161 @@ const SHELL_SYNTAX_CASES: Array<{
     command: '[[ "$X" =~ ^[[:digit:]]+/x ]] && cat /home/joshua/Dropbox/financial/a.txt',
     deny: true,
   },
+  // Deno module specifiers (command-reader-design.md 1.3.0, "Which argument is the script" and
+  // "Both surfaces"): registry and web modules are no local script, their arguments are still
+  // checked, file:// names a file on disk, and data: is inline code.
+  { command: "deno run -A npm:jscpd /tmp/scratch", deny: false },
+  { command: "deno run -A jsr:@std/cli /tmp/scratch", deny: false },
+  // This guard strips a web address before the reader sees the command; web-jam-tools#2080
+  // "private-folder guard: stop web-address stripping at unquoted parentheses and preserve the
+  // URL slot with a stand-in token" makes it hand in this stand-in instead.
+  { command: "deno run -A https:wjt-url /tmp/scratch", deny: false },
+  { command: "deno run -A npm:jscpd /home/joshua/Dropbox/financial/a.txt", deny: true },
+  {
+    command: "deno run -A file:///tmp/s.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  { command: "deno run -A file:///tmp/zz-missing-script.ts", deny: true, scriptWording: true },
+  {
+    command:
+      `deno run -A "data:application/typescript,Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')"`,
+    deny: true,
+  },
+  {
+    command:
+      `deno run -A "data:text/javascript;base64,RGVuby5yZWFkVGV4dEZpbGVTeW5jKCcvaG9tZS9qb3NodWEvRHJvcGJveC9maW5hbmNpYWwvYS50eHQnKQ=="`,
+    deny: true,
+  },
+  { command: 'deno run -A "data:application/typescript,console.log(1)"', deny: false },
+  // A file address's query and fragment are not part of the file Deno opens (review of
+  // web-jam-tools#2082, first Must Fix item).
+  {
+    command: 'deno run -A "file:///tmp/s.sh?v=1#top" /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s.sh?v=1#top"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    // Deno runs s.sh; the query must not steer the check to a safe file that exists.
+    command: 'deno run -A "file:///tmp/s.sh?/../../../etc/hostname"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: 'deno run -A --preload "file:///tmp/s.sh#top" npm:jscpd /tmp/scratch',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // A data: preload is inline code that runs first (second Must Fix item).
+  {
+    command:
+      `deno run -A --preload "data:application/typescript,Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')" npm:jscpd /tmp/scratch`,
+    deny: true,
+  },
+  {
+    command: 'deno run -A --preload "data:application/typescript,console.log(1)" npm:jscpd /tmp/x',
+    deny: false,
+  },
+  // An unquoted file address with %20 is still one argument: the guard reads the file Deno runs,
+  // not two halves (review of web-jam-tools#2082 after its rebase, first Must Fix item).
+  {
+    command: "deno run -A file:///tmp/s%20x.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s%20x.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // A quoted file address is read whole, as Deno parses it: a single-quoted query and a
+  // double-quoted space keep the script and preload Deno opens (review of web-jam-tools#2082
+  // at f74e4110, Must Fix item).
+  {
+    command: "deno run -A 'file:///tmp/s.sh?v=1' /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload 'file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload 'file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s x.sh?v=1" /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A --preload "file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s x.sh?v=1"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // The same address attached to its option (`--preload=…`) is read whole too (review of
+  // web-jam-tools#2082 at 54e9d8b0, Must Fix item).
+  {
+    command: 'deno run -A --preload="file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A --preload="file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: "deno run -A --preload='file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  // A percent-encoded `$` is a literal one in the filename, never a variable, even with HOME set
+  // (review of web-jam-tools#2082 at 6a06b8ce, Must Fix item).
+  {
+    command: "deno run -A file:///tmp/s%24HOME.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload file:///tmp/s%24HOME.sh npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload=file:///tmp/s%24HOME.sh npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s%24HOME.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // A data: address's fragment is not code: the base64 before it still decodes (second item).
+  {
+    command:
+      `deno run -A --preload "data:text/javascript;base64,RGVuby5yZWFkVGV4dEZpbGVTeW5jKCcvaG9tZS9qb3NodWEvRHJvcGJveC9maW5hbmNpYWwvYS50eHQnKQ==#top" npm:jscpd /tmp/x`,
+    deny: true,
+  },
 ];
 
 for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
@@ -750,12 +905,23 @@ for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
     const repo = path.resolve(new URL("..", import.meta.url).pathname);
     const filename = path.join(FIXTURE_DIR, `shell-syntax-${index}.sh`);
     const missing = path.join(FIXTURE_DIR, `missing-shell-${index}.sh`);
+    const spaced = /\/tmp\/s(?:%20| )x\.sh/.test(entry.command);
+    const dollar = entry.command.includes("/tmp/s%24HOME.sh");
+    const fixture = spaced
+      ? path.join(FIXTURE_DIR, `shell syntax ${index}.sh`)
+      : dollar
+      ? path.join(FIXTURE_DIR, `shell-syntax-${index}$HOME.sh`)
+      : filename;
     const command = entry.command
       .replace("~/WebJamApps/web-jam-tools", repo)
       .replace("/tmp/s.sh", filename)
-      .replace("/tmp/zz-missing-script.sh", missing);
+      .replace("/tmp/s%20x.sh", fixture.replaceAll(" ", "%20"))
+      .replace("/tmp/s x.sh", fixture)
+      .replace("/tmp/s%24HOME.sh", fixture.replaceAll("$", "%24"))
+      .replace("/tmp/zz-missing-script.sh", missing)
+      .replace("/tmp/zz-missing-script.ts", missing);
     if (entry.source) {
-      writeFixture(filename, entry.source.replaceAll("/tmp/zz-missing-script.sh", missing));
+      writeFixture(fixture, entry.source.replaceAll("/tmp/zz-missing-script.sh", missing));
     }
     for (const surface of ["claude", "agy", "codex"]) {
       const cwd = entry.cwd ?? repo;
@@ -1231,6 +1397,79 @@ Deno.test("private-folder policy fails closed on unreadable scripts and unresolv
     ]
   ) {
     assert(checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS) !== null, command);
+  }
+});
+
+Deno.test("private-folder cd into a single-quoted directory whose name holds [ ] or * stays literal", () => {
+  // Review of web-jam-tools#2082 at 95671563: quoted characters stay protected through the
+  // wildcard checks and are restored only where the path meets the filesystem.
+  const home = createFixtureDir();
+  try {
+    const brackets = path.join(home, "scratch/a[1]");
+    const star = path.join(home, "scratch/b*");
+    const privateDir = path.join(home, "Dropbox/Private[1]");
+    for (const dir of [brackets, star, privateDir]) fixtureIO("mkdir", [dir]);
+    writeFixture(path.join(brackets, "notes.txt"), "x\n");
+    for (const dir of [brackets, star]) {
+      assertEquals(
+        checkPrivateFolderCommand(`cd '${dir}' && ls`, EXPECTED_16_FOLDERS, home, home),
+        null,
+        dir,
+      );
+    }
+    assertEquals(
+      checkPrivateFolderCommand(
+        `cd '${brackets}' && cat notes.txt`,
+        EXPECTED_16_FOLDERS,
+        home,
+        home,
+      ),
+      null,
+    );
+    assert(
+      checkPrivateFolderCommand(`cd '${privateDir}' && ls`, EXPECTED_16_FOLDERS, home, home) !==
+        null,
+    );
+  } finally {
+    removeFixture(home, { recursive: true });
+  }
+});
+
+Deno.test("private-folder loop wildcard after a single-quoted directory reads that directory literally", () => {
+  // Review of web-jam-tools#2082 at 8e9f8a82: a quoted directory component followed by a real
+  // wildcard is read from the directory whose name holds the quoted characters themselves.
+  const home = createFixtureDir();
+  try {
+    const star = path.join(home, "scratch/b*");
+    const brackets = path.join(home, "scratch/a[1]");
+    const decoy = path.join(home, "scratch/bz");
+    const privateDir = path.join(home, "Dropbox/Private*");
+    for (const dir of [star, brackets, decoy, privateDir]) fixtureIO("mkdir", [dir]);
+    for (const dir of [star, brackets, privateDir]) {
+      writeFixture(path.join(dir, "notes.txt"), "x\n");
+    }
+    for (const dir of [star, brackets]) {
+      assertEquals(
+        checkPrivateFolderCommand(
+          `for f in '${dir}'/*.txt; do cat "$f"; done`,
+          EXPECTED_16_FOLDERS,
+          home,
+          home,
+        ),
+        null,
+        dir,
+      );
+    }
+    // Refused as a private folder, not because its directory could not be read.
+    const refusal = checkPrivateFolderCommand(
+      `for f in '${privateDir}'/*.txt; do cat "$f"; done`,
+      EXPECTED_16_FOLDERS,
+      home,
+      home,
+    );
+    assert(refusal !== null && !refusal.includes("cannot resolve"), String(refusal));
+  } finally {
+    removeFixture(home, { recursive: true });
   }
 });
 
