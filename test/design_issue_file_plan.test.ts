@@ -2631,3 +2631,113 @@ Deno.test("filePlan refuses a web-jam-back child that runs npx mocha before the 
     await Deno.remove(tmpDir, { recursive: true });
   }
 });
+
+// --- "Manual Steps & Runbooks" Josh-body runbook HTML check (web-jam-tools#1565) ---
+
+Deno.test("filePlan enforces runbook HTML check for Josh-labeled items before the first issue is filed (web-jam-tools#1565)", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "file-plan-runbook-html-" });
+  try {
+    const designPath = path.join(tmpDir, "test-design.md");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+
+    const presentMd = path.join(tmpDir, "present-runbook.md");
+    const presentHtml = path.join(tmpDir, "present-runbook.html");
+    await Deno.writeTextFile(presentMd, "# Present\n");
+    await Deno.writeTextFile(presentHtml, '<html lang="en" data-theme="dark"></html>');
+
+    const missingMd = path.join(tmpDir, "missing-runbook.md");
+    await Deno.writeTextFile(missingMd, "# Missing\n");
+
+    const runPlan = async (
+      joshBody: string,
+      dryRun = true,
+      statPath?: ExecDeps["statPath"],
+    ) => {
+      const planPath = path.join(tmpDir, "plan.json");
+      await Deno.writeTextFile(
+        planPath,
+        JSON.stringify({
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          epic: {
+            title: "Coordinate manual verification",
+            type: "Epic",
+            tier: "Sol",
+            body:
+              `## What this builds\n\nEpic.\n\n## Design reference\n\n\`${designPath}\`\n\n## Acceptance criteria\n\n- [ ] Closes when all child sub-issues close.\n`,
+          },
+          children: [
+            {
+              title: "Author runbook",
+              tier: "Hydrogen",
+              body:
+                `## What this builds\n\nAuthors \`${missingMd}\`.\n\n## Design reference\n\n\`${designPath}\`\n\n## Files changed\n\n- docs/a.md\n\n## Acceptance criteria\n\n- [ ] Builds "Manual Steps & Runbooks"\n`,
+            },
+            {
+              title: "Manual verification: run the check",
+              tier: "Josh",
+              labels: ["Josh"],
+              body: joshBody,
+            },
+          ],
+        }),
+      );
+      const calls: string[][] = [];
+      const deps: ExecDeps = {
+        approvalEnv: (k) => k === "HOME" ? tmpDir : undefined,
+        readFileText: (p) => Deno.readTextFile(p),
+        statPath,
+        runCmd: (cmd) => {
+          calls.push(cmd);
+          throw new Error("Unexpected gh call before validation");
+        },
+      };
+      return {
+        calls,
+        run: () => filePlan({ planPath, dryRun, approvalCheck: APPROVE_ALL, deps }),
+      };
+    };
+
+    // 1. Page present -> passes
+    const presentCase = await runPlan(
+      `## What this builds\n\nFollow \`${presentMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    const presentRes = await presentCase.run();
+    assertEquals(presentRes.children.length, 2);
+    assertEquals(presentCase.calls, []);
+
+    // 2. Page missing -> refuses BEFORE the Epic or first child is filed (dryRun: false)
+    const missingCase = await runPlan(
+      `## What this builds\n\nFollow \`${missingMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+      false,
+    );
+    const missingErr = await assertRejects(missingCase.run, Error, "Refused to file plan");
+    assertStringIncludes(missingErr.message, missingMd);
+    assertStringIncludes(missingErr.message, "has no HTML page beside it");
+    assertEquals(missingCase.calls, []);
+
+    // 3. No runbook named -> passes
+    const noneCase = await runPlan(
+      "## What this builds\n\nManual walkthrough.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n",
+    );
+    assertEquals((await noneCase.run()).children.length, 2);
+
+    // 4. .md path inside a fence -> passes
+    const fencedCase = await runPlan(
+      `## What this builds\n\n\`\`\`\n${missingMd}\n\`\`\`\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    assertEquals((await fencedCase.run()).children.length, 2);
+
+    // 5. Outcome 3 (cannot be told) -> refuses fail-closed before filing anything
+    const errCase = await runPlan(
+      `## What this builds\n\nFollow \`${presentMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+      false,
+      () => Promise.reject(new Deno.errors.PermissionDenied("EACCES")),
+    );
+    const errOut = await assertRejects(errCase.run, Error, "cannot verify HTML page");
+    assertStringIncludes(errOut.message, presentMd);
+    assertEquals(errCase.calls, []);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
