@@ -256,11 +256,19 @@ class UnreadableScript extends Error {
   }
 }
 
-function withoutWebAddresses(text: string): string {
+// Shell text keeps its file:// addresses (`files` false): decoding one there could turn %20 or %3B
+// into a space or an operator and move the shell's argument boundaries, so the shell checks
+// resolve each address only after splitting the command into arguments (localFileAddresses).
+function withoutWebAddresses(text: string, files = true): string {
   // Command substitutions, backtick substitutions, and unspaced shell operators
   // (; | &) execute locally even when embedded in or directly adjacent to a URL.
   // Leave them visible to the command/path checks.
-  return text.replace(/https?:\/\/(?:(?!\$\()[^\s"'`<>;&|])+/g, "").replace(
+  const local = text.replace(/https?:\/\/(?:(?!\$\()[^\s"'`<>;&|])+/g, "");
+  return files ? localFileAddresses(local) : local;
+}
+
+function localFileAddresses(text: string): string {
+  return text.replace(
     FILE_ADDRESS,
     (address) => fileUrlPath(address) ?? address.slice("file://".length),
   );
@@ -780,7 +788,7 @@ function inspectScript(
   if (depths.scriptDepth > MAX_SCRIPT_DEPTH) throw new Error("script nesting limit");
   if (depths.shellDepth > MAX_SHELL_DEPTH) throw new Error("script/wrapper nesting limit");
   context = { ...context, scriptText: true };
-  const text = withoutWebAddresses(source.replace(/^\s*(?:#|\/\/).*$/gm, ""));
+  const text = withoutWebAddresses(source.replace(/^\s*(?:#|\/\/).*$/gm, ""), !shell);
   if (namedSocket(text)) return "Dropbox desktop socket";
   const named = checkCommandForPrivateFolder(text, context.folders);
   if (named) return named;
@@ -1616,7 +1624,7 @@ function inspectShell(
     if (denied) return denied;
   }
 
-  const text = withoutWebAddresses(shellLines.join("\n")).replace(
+  const text = withoutWebAddresses(shellLines.join("\n"), false).replace(
     /\$\{([A-Za-z_][A-Za-z0-9_]*)\}(?![A-Za-z0-9_])/g,
     (_, name) => `$${name}`,
   );
@@ -1647,7 +1655,9 @@ function inspectShell(
     const named = checkCommandForPrivateFolder(segment, context.folders);
     if (named) return named;
     const rawTokens = splitShellTokens(protectSingleQuotedMetachars(segment));
-    const tokens = rawTokens.map(replaceSubstitutions)
+    // Each argument's file:// addresses become the paths Deno and curl open, once the shell's
+    // argument boundaries are fixed.
+    const tokens = rawTokens.map(replaceSubstitutions).map(localFileAddresses)
       .filter((token) => token && !/^__WJT_REDIRECT_\d+__$/.test(token));
     let assignments = 0;
     while (assignments < tokens.length && ASSIGN_RE.test(tokens[assignments])) {

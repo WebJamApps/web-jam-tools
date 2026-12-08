@@ -1655,30 +1655,42 @@ export function fileUrlPath(value: string): string | null {
   }
 }
 
+/** What a `data:` address holds: the code it carries, or an address Deno cannot decode. */
+type DenoDataUrl = { kind: "code"; code: string } | { kind: "undecodable" };
+
 /**
- * The code a `data:` address carries: the text after the first comma, base64-decoded when the
- * media type ends in `;base64`, otherwise percent-decoded. Text that does not decode is handed on
- * as written, so a guard still reads it.
+ * Read a `data:` address the way Deno loads it: parsed as a URL, so a fragment is dropped and a
+ * query stays part of the code; the body after the first comma is percent-decoded (a `%` without
+ * two hex digits stays as written), then base64-decoded when the media type ends in `;base64`.
+ * Deno refuses to load an address with no comma, that does not parse, or whose base64 does not
+ * decode, so no code runs from it: that is returned as `undecodable`, never as code.
  */
-function denoDataUrlCode(value: string): string | null {
+function denoDataUrl(value: string): DenoDataUrl | null {
   if (!value.startsWith("data:")) return null;
-  const comma = value.indexOf(",");
-  if (comma < 0) return value.slice("data:".length);
-  const meta = value.slice("data:".length, comma);
-  const payload = value.slice(comma + 1);
-  if (/;base64$/i.test(meta)) {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return { kind: "undecodable" };
+  }
+  url.hash = "";
+  const body = url.href.slice("data:".length);
+  const comma = body.indexOf(",");
+  if (comma < 0) return { kind: "undecodable" };
+  const bytes = body.slice(comma + 1).replace(
+    /%([0-9A-Fa-f]{2})/g,
+    (_, hex) => String.fromCharCode(parseInt(hex, 16)),
+  );
+  let decoded = bytes;
+  if (/;[ ]*base64$/i.test(body.slice(0, comma).trimEnd())) {
     try {
-      const bytes = Uint8Array.from(atob(decodeURIComponent(payload)), (c) => c.charCodeAt(0));
-      return new TextDecoder().decode(bytes);
+      decoded = atob(bytes);
     } catch {
-      return payload;
+      return { kind: "undecodable" };
     }
   }
-  try {
-    return decodeURIComponent(payload);
-  } catch {
-    return payload;
-  }
+  const code = new TextDecoder().decode(Uint8Array.from(decoded, (c) => c.charCodeAt(0)));
+  return { kind: "code", code };
 }
 
 /**
@@ -1750,11 +1762,12 @@ export function readInterpreterScript(
     return result;
   };
   // `deno run` takes a module specifier: a registry, built-in or web module is no local script
-  // (like `python3 -m`), a file:// address names a local file, and a data: address is inline code.
+  // (like `python3 -m`), a file:// address names a local file, and a data: address is inline code
+  // (or, when Deno cannot decode it, no script: Deno refuses to load it).
   const denoScript = (value: string): InterpreterScript | null => {
     if (DENO_NON_LOCAL_MODULE.test(value)) return null;
-    const code = denoDataUrlCode(value);
-    if (code !== null) return { kind: "inline", code };
+    const data = denoDataUrl(value);
+    if (data) return data.kind === "code" ? { kind: "inline", code: data.code } : null;
     return { kind: "file", path: fileUrlPath(value) ?? value };
   };
   const positional = (value: string | undefined, from: number) =>
@@ -1779,10 +1792,12 @@ export function readInterpreterScript(
     if (deno) {
       // Registry, built-in and web preloads are not local files, like Node's package preloads.
       if (DENO_NON_LOCAL_MODULE.test(value)) return;
-      // A data: preload is code that runs before the script, judged like inline code.
-      const code = denoDataUrlCode(value);
-      if (code !== null) result.inlinePreloads.push(code);
-      else result.preloads.push(fileUrlPath(value) ?? value);
+      // A data: preload is code that runs before the script, judged like inline code; one Deno
+      // cannot decode runs nothing.
+      const data = denoDataUrl(value);
+      if (data) {
+        if (data.kind === "code") result.inlinePreloads.push(data.code);
+      } else result.preloads.push(fileUrlPath(value) ?? value);
       return;
     }
     // Node package specifiers such as dotenv/config are not local script files.

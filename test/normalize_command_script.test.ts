@@ -166,6 +166,22 @@ Deno.test("Deno specifiers: file preloads, encoded data, bare deno, eval code an
   // Percent-encoded file and data addresses are decoded.
   assertEquals(read("run", "file:///tmp/a%20b.ts")?.script, file("/tmp/a b.ts"));
   assertEquals(read("run", "data:,console.log(%22hi%22)")?.script, code('console.log("hi")'));
+  // A data: address is read as Deno loads it (review of web-jam-tools#2082, second Must Fix
+  // item): the fragment is dropped, a query stays in the code, and a lone % stays as written.
+  const b64 = "data:text/javascript;base64,Y29uc29sZS5sb2coInJhbiIp";
+  assertEquals(read("run", `${b64}#frag`)?.script, code('console.log("ran")'));
+  assertEquals(
+    read("run", "--preload", `${b64}#frag`, "/tmp/s.ts")?.inlinePreloads,
+    ['console.log("ran")'],
+  );
+  assertEquals(read("run", "data:,a()?x=1#y")?.script, code("a()?x=1"));
+  assertEquals(read("run", "data:,a(%22%zz%22)")?.script, code('a("%zz")'));
+  // Deno refuses to load one it cannot decode, so it is no code at all, never its encoded text.
+  const bad = read("run", "--preload", "data:;base64,@@@", "data:,main()");
+  assertEquals(bad?.inlinePreloads, []);
+  assertEquals(bad?.preloads, []);
+  assertEquals(read("run", "data:;base64,@@@", "/tmp/x")?.script, null);
+  assertEquals(read("run", "data:no-comma")?.script, null);
   // Bare `deno <specifier>` runs it like `deno run`.
   assertEquals(read("npm:jscpd", "/tmp/scratch")?.script, null);
   assertEquals(read("npm:jscpd", "/tmp/scratch")?.args, ["/tmp/scratch"]);

@@ -112,6 +112,14 @@ Deno.test("script file naming: argument aliases, reassignment, comments and unre
     targets(`deno run --preload 'data:,Deno.writeTextFileSync("/tmp/a.md","x")' npm:jscpd /tmp/x`),
     ["/tmp/a.md"],
   );
+  // Each preload and the entry point is its own module: a name reused across them is no
+  // reassignment (review of web-jam-tools#2082, third Must Fix item).
+  assertEquals(
+    targets(
+      `deno run --preload 'data:,const p = "/tmp/a.md"; Deno.writeTextFileSync(p,"x")' 'data:,const p = "/tmp/b.md"; Deno.writeTextFileSync(p,"x")'`,
+    ),
+    ["/tmp/a.md", "/tmp/b.md"],
+  );
   assertEquals(targets("cd $S; echo x > /tmp/a; cd /repo && echo x > b"), ["/tmp/a", "/repo/b"]);
 });
 

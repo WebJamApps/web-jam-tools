@@ -808,6 +808,24 @@ const SHELL_SYNTAX_CASES: Array<{
     command: 'deno run -A --preload "data:application/typescript,console.log(1)" npm:jscpd /tmp/x',
     deny: false,
   },
+  // An unquoted file address with %20 is still one argument: the guard reads the file Deno runs,
+  // not two halves (review of web-jam-tools#2082 after its rebase, first Must Fix item).
+  {
+    command: "deno run -A file:///tmp/s%20x.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s%20x.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // A data: address's fragment is not code: the base64 before it still decodes (second item).
+  {
+    command:
+      `deno run -A --preload "data:text/javascript;base64,RGVuby5yZWFkVGV4dEZpbGVTeW5jKCcvaG9tZS9qb3NodWEvRHJvcGJveC9maW5hbmNpYWwvYS50eHQnKQ==#top" npm:jscpd /tmp/x`,
+    deny: true,
+  },
 ];
 
 for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
@@ -815,13 +833,16 @@ for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
     const repo = path.resolve(new URL("..", import.meta.url).pathname);
     const filename = path.join(FIXTURE_DIR, `shell-syntax-${index}.sh`);
     const missing = path.join(FIXTURE_DIR, `missing-shell-${index}.sh`);
+    const spaced = entry.command.includes("/tmp/s%20x.sh");
+    const fixture = spaced ? path.join(FIXTURE_DIR, `shell syntax ${index}.sh`) : filename;
     const command = entry.command
       .replace("~/WebJamApps/web-jam-tools", repo)
       .replace("/tmp/s.sh", filename)
+      .replace("/tmp/s%20x.sh", fixture.replaceAll(" ", "%20"))
       .replace("/tmp/zz-missing-script.sh", missing)
       .replace("/tmp/zz-missing-script.ts", missing);
     if (entry.source) {
-      writeFixture(filename, entry.source.replaceAll("/tmp/zz-missing-script.sh", missing));
+      writeFixture(fixture, entry.source.replaceAll("/tmp/zz-missing-script.sh", missing));
     }
     for (const surface of ["claude", "agy", "codex"]) {
       const cwd = entry.cwd ?? repo;
