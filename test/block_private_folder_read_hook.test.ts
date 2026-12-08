@@ -870,6 +870,28 @@ const SHELL_SYNTAX_CASES: Array<{
     deny: false,
     source: "console.log(Deno.args[0]);\n",
   },
+  // A percent-encoded `$` is a literal one in the filename, never a variable, even with HOME set
+  // (review of web-jam-tools#2082 at 6a06b8ce, Must Fix item).
+  {
+    command: "deno run -A file:///tmp/s%24HOME.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload file:///tmp/s%24HOME.sh npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload=file:///tmp/s%24HOME.sh npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s%24HOME.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
   // A data: address's fragment is not code: the base64 before it still decodes (second item).
   {
     command:
@@ -884,12 +906,18 @@ for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
     const filename = path.join(FIXTURE_DIR, `shell-syntax-${index}.sh`);
     const missing = path.join(FIXTURE_DIR, `missing-shell-${index}.sh`);
     const spaced = /\/tmp\/s(?:%20| )x\.sh/.test(entry.command);
-    const fixture = spaced ? path.join(FIXTURE_DIR, `shell syntax ${index}.sh`) : filename;
+    const dollar = entry.command.includes("/tmp/s%24HOME.sh");
+    const fixture = spaced
+      ? path.join(FIXTURE_DIR, `shell syntax ${index}.sh`)
+      : dollar
+      ? path.join(FIXTURE_DIR, `shell-syntax-${index}$HOME.sh`)
+      : filename;
     const command = entry.command
       .replace("~/WebJamApps/web-jam-tools", repo)
       .replace("/tmp/s.sh", filename)
       .replace("/tmp/s%20x.sh", fixture.replaceAll(" ", "%20"))
       .replace("/tmp/s x.sh", fixture)
+      .replace("/tmp/s%24HOME.sh", fixture.replaceAll("$", "%24"))
       .replace("/tmp/zz-missing-script.sh", missing)
       .replace("/tmp/zz-missing-script.ts", missing);
     if (entry.source) {

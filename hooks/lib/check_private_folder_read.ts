@@ -271,11 +271,26 @@ function localFileAddresses(text: string): string {
   return text.replace(FILE_ADDRESS, localFileAddress);
 }
 
+// Characters the path checks would expand or glob, as the placeholders single quotes give them, so
+// one that percent-decoding produces stays literal.
+const DECODED_LITERAL: Record<string, string> = {
+  "24": "__WJT_SQ_DOLLAR__",
+  "60": "__WJT_SQ_BACKTICK__",
+  "2A": "__WJT_SQ_STAR__",
+  "3F": "__WJT_SQ_QMARK__",
+  "5B": "__WJT_SQ_LBRACK__",
+  "5D": "__WJT_SQ_RBRACK__",
+};
+
 // The path Deno and curl open for one file:// address. A single-quoted `?` is still a placeholder
-// in shell arguments, so it is read as the `?` that starts the query.
+// in shell arguments, so it is read as the `?` that starts the query. A character the address
+// carries percent-encoded is a literal one in the filename, never a shell expansion.
 function localFileAddress(address: string): string {
-  return fileUrlPath(address.replaceAll("__WJT_SQ_QMARK__", "?")) ??
-    address.slice("file://".length);
+  const url = address.replaceAll("__WJT_SQ_QMARK__", "?").replace(
+    /%(24|60|2A|3F|5B|5D)/gi,
+    (_, hex: string) => DECODED_LITERAL[hex.toUpperCase()],
+  );
+  return fileUrlPath(url) ?? address.slice("file://".length);
 }
 
 // One shell argument's file:// addresses as local paths. An argument that is an address, or an
@@ -510,7 +525,9 @@ function expandRawPath(value: string, context: InspectionContext): string {
   if (expanded.includes("$") || expanded.includes("`")) {
     throw new UnresolvedPathError("unresolved path");
   }
-  return expanded;
+  // Single-quoted and percent-decoded characters were kept as placeholders so they were never
+  // expanded; the file on disk has the characters themselves.
+  return unprotectSingleQuotedMetachars(expanded);
 }
 
 type ProcKind = "metadata" | "bare-cwd" | "bare-exe" | "traversal";
