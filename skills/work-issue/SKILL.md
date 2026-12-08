@@ -293,7 +293,7 @@ When an issue's deliverables are strictly external documents (such as manual ver
 2. **Do NOT bump `deno.json` or `package.json`.**
 3. **Do NOT call `create-draft-pr.sh` or open a PR.** Creating a git PR whose only change is an artificial version bump produces a hollow PR and causes merge/rebase confusion.
 4. **Execution steps for external-only deliverables:**
-   - Author and edit the external document directly at its target path (e.g. `~/Dropbox/web-jam-llms/Token_Savings/design-issue-manual-steps-<YYYY-MM-DD>.md`).
+   - Author and edit the external document directly at its target path (e.g. `~/Dropbox/web-jam-llms/Token_Savings/design-issue-runbook.md`).
    - Execute all required format or content validators against the document (e.g. `deno task design:lint-runbook <path>` or `deno task design:lint-doc <path>`).
    - Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure.
 5. **Mixed deliverables:** If an issue modifies *both* external files (e.g. Dropbox docs) *and* tracked repository files (e.g. code, tests, configs), it continues to follow the standard git worktree branch, test, and PR creation workflow.
