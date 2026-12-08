@@ -268,10 +268,20 @@ function withoutWebAddresses(text: string, files = true): string {
 }
 
 function localFileAddresses(text: string): string {
-  return text.replace(
-    FILE_ADDRESS,
-    (address) => fileUrlPath(address) ?? address.slice("file://".length),
-  );
+  return text.replace(FILE_ADDRESS, localFileAddress);
+}
+
+// The path Deno and curl open for one file:// address. A single-quoted `?` is still a placeholder
+// in shell arguments, so it is read as the `?` that starts the query.
+function localFileAddress(address: string): string {
+  return fileUrlPath(address.replaceAll("__WJT_SQ_QMARK__", "?")) ??
+    address.slice("file://".length);
+}
+
+// One shell argument's file:// addresses as local paths. An argument that is an address is read
+// whole, so a quoted space cannot cut it short.
+function localFileArgument(token: string): string {
+  return token.startsWith("file://") ? localFileAddress(token) : localFileAddresses(token);
 }
 
 // A file:// address, up to shell syntax: its path (which may hold $VAR), then any query or
@@ -1657,7 +1667,7 @@ function inspectShell(
     const rawTokens = splitShellTokens(protectSingleQuotedMetachars(segment));
     // Each argument's file:// addresses become the paths Deno and curl open, once the shell's
     // argument boundaries are fixed.
-    const tokens = rawTokens.map(replaceSubstitutions).map(localFileAddresses)
+    const tokens = rawTokens.map(replaceSubstitutions).map(localFileArgument)
       .filter((token) => token && !/^__WJT_REDIRECT_\d+__$/.test(token));
     let assignments = 0;
     while (assignments < tokens.length && ASSIGN_RE.test(tokens[assignments])) {

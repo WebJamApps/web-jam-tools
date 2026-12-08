@@ -820,6 +820,39 @@ const SHELL_SYNTAX_CASES: Array<{
     deny: true,
     source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
   },
+  // A quoted file address is read whole, as Deno parses it: a single-quoted query and a
+  // double-quoted space keep the script and preload Deno opens (review of web-jam-tools#2082
+  // at f74e4110, Must Fix item).
+  {
+    command: "deno run -A 'file:///tmp/s.sh?v=1' /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload 'file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload 'file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s x.sh?v=1" /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A --preload "file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s x.sh?v=1"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
   // A data: address's fragment is not code: the base64 before it still decodes (second item).
   {
     command:
@@ -833,12 +866,13 @@ for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
     const repo = path.resolve(new URL("..", import.meta.url).pathname);
     const filename = path.join(FIXTURE_DIR, `shell-syntax-${index}.sh`);
     const missing = path.join(FIXTURE_DIR, `missing-shell-${index}.sh`);
-    const spaced = entry.command.includes("/tmp/s%20x.sh");
+    const spaced = /\/tmp\/s(?:%20| )x\.sh/.test(entry.command);
     const fixture = spaced ? path.join(FIXTURE_DIR, `shell syntax ${index}.sh`) : filename;
     const command = entry.command
       .replace("~/WebJamApps/web-jam-tools", repo)
       .replace("/tmp/s.sh", filename)
       .replace("/tmp/s%20x.sh", fixture.replaceAll(" ", "%20"))
+      .replace("/tmp/s x.sh", fixture)
       .replace("/tmp/zz-missing-script.sh", missing)
       .replace("/tmp/zz-missing-script.ts", missing);
     if (entry.source) {
