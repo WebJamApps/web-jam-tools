@@ -5,7 +5,7 @@ import { filePlan } from "../src/design-issue/file_plan.ts";
 import { lintDesignDoc, lintDesignDocFile } from "../src/design-issue/lint_doc.ts";
 import { lintPlanTableFile, validatePlanTable } from "../src/design-issue/lint_plan.ts";
 import { parsePlanTable, PLAN_TABLE_HEADER } from "../src/design-issue/plan_table.ts";
-import { findDatedRunbookNames } from "../src/shared/dated_runbook_names.ts";
+import { findDatedRunbookNames, newDatedRunbookNames } from "../src/shared/dated_runbook_names.ts";
 import { TEST_AUTHOR, withPassingProbe } from "./authored_by_test_helpers.ts";
 import { repoFileAnswer } from "./support/test_commands_fixture.ts";
 
@@ -244,6 +244,29 @@ for (
     }
   });
 }
+
+Deno.test("dated runbook prose recognizes punctuation and Markdown emphasis", () => {
+  for (
+    const reference of [
+      `${operations}/${dated}:`,
+      `**${dated}**`,
+      `_${dated}_`,
+      `{file:///fixture/${dated}}.`,
+    ]
+  ) {
+    const body = `Update ${reference} next.`;
+    assertEquals(findDatedRunbookNames(body, "issue").map((hit) => hit.filename), [dated]);
+    assertEquals(newDatedRunbookNames(`Update \`${dated}\` next.`, body), []);
+  }
+  assertEquals(
+    newDatedRunbookNames(`Use \`${dated}\`.`, `Use _${dated}:`).map((hit) => hit.filename),
+    [dated],
+  );
+  assertEquals(
+    findDatedRunbookNames(`Rename **${rename}** to _laptop-ssh-lockdown-runbook.md_.`, "issue"),
+    [],
+  );
+});
 
 Deno.test("dated runbook rule still checks commands in nested fences and refuses an unreadable lint input", async () => {
   const fenced =

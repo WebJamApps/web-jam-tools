@@ -21,10 +21,15 @@ const PLAN_OR_CHECKPOINT = /-issue-plan-\d{4}-\d{2}-\d{2}\.md$|^session-checkpoi
 
 function filenameReferences(text: string) {
   return [...text.matchAll(/[^\s`"'()[\]<>|,;!?→#]+/g)].flatMap((match) => {
-    const token = match[0].replace(/\.+$/, "");
+    const token = match[0].replace(/[.:}*_]+$/, "");
     if (!/\.(?:md|html)$/i.test(token)) return [];
+    const emphasis = match[0].slice(token.length);
+    // A leading underscore can be part of a filename. Strip it when it closes as emphasis.
+    const pathToken = emphasis.includes("_")
+      ? token.replace(/^[*_]+/, "")
+      : token.replace(/^\*+/, "");
     return [{
-      filename: path.basename(token),
+      filename: path.basename(pathToken),
       start: match.index!,
       end: match.index! + token.length,
     }];
