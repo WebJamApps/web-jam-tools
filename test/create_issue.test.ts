@@ -2724,3 +2724,135 @@ Deno.test("createIssueAndVerify refuses a web-jam-back issue that runs npx mocha
   }
   assertEquals(calls.every((c) => c[1] === "api" && c[2].includes("/contents/")), true);
 });
+
+// --- "Manual Steps & Runbooks" Josh-body runbook HTML check (web-jam-tools#1565) ---
+
+Deno.test("createIssueAndVerify enforces runbook HTML check for Josh-labeled bodies across all fixtures and outcomes (web-jam-tools#1565)", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "create-issue-runbook-html-" });
+  try {
+    const presentMd = `${tempDir}/present-runbook.md`;
+    const presentHtml = `${tempDir}/present-runbook.html`;
+    await Deno.writeTextFile(presentMd, "# Present\n");
+    await Deno.writeTextFile(presentHtml, '<html lang="en" data-theme="dark"></html>');
+
+    const missingMd = `${tempDir}/missing-runbook.md`;
+    await Deno.writeTextFile(missingMd, "# Missing\n");
+
+    const runWithBody = (
+      body: string,
+      labels: string[] = ["Josh"],
+      statPath?: ExecDeps["statPath"],
+    ) => {
+      const calls: string[][] = [];
+      const deps: ExecDeps = {
+        signing: { env: () => undefined },
+        approvalEnv: (k) => k === "HOME" ? tempDir : undefined,
+        runCmd(cmd: string[]) {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
+          calls.push(cmd);
+          return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+        },
+        readFileText: () => Promise.resolve(body),
+        statPath,
+      };
+      return {
+        calls,
+        run: () =>
+          createIssueAndVerify(
+            {
+              title: "Manual verification: check runbook HTML",
+              bodyFile: "/tmp/josh-body.md",
+              type: "Task",
+              labels,
+              dryRun: true,
+            },
+            deps,
+            APPROVE_ALL,
+          ),
+      };
+    };
+
+    // 1. Page present -> passes
+    const presentCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${presentMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    const presentOut = await presentCase.run();
+    assertStringIncludes(presentOut, "dry run: would create issue");
+    assertEquals(presentCase.calls, []);
+
+    // 2. Page missing -> refused naming the runbook, no gh calls
+    const missingCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${missingMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    const missingErr = await assertRejects(missingCase.run, Error, "Refused to file issue");
+    assertStringIncludes(missingErr.message, missingMd);
+    assertStringIncludes(missingErr.message, "has no HTML page beside it");
+    assertEquals(missingCase.calls, []);
+
+    // 3. No runbook named -> passes
+    const noneCase = runWithBody(
+      "## What this builds\n\nManual walkthrough.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n",
+    );
+    assertStringIncludes(await noneCase.run(), "dry run: would create issue");
+
+    // 4. .md path inside a fence -> passes
+    const fencedCase = runWithBody(
+      `## What this builds\n\nExample:\n\`\`\`sh\ncat ${missingMd}\n\`\`\`\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    assertStringIncludes(await fencedCase.run(), "dry run: would create issue");
+
+    // 5. Outcome 3 (cannot be told) -> refuses fail-closed, no gh calls
+    const unreadableCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${presentMd}\`.\n`,
+      ["Josh"],
+      () => Promise.reject(new Deno.errors.PermissionDenied("EACCES")),
+    );
+    const unreadableErr = await assertRejects(
+      unreadableCase.run,
+      Error,
+      "cannot verify HTML page",
+    );
+    assertStringIncludes(unreadableErr.message, presentMd);
+    assertEquals(unreadableCase.calls, []);
+
+    // 6. Non-Josh agent issue (authoring the runbook before .html exists) -> passes
+    const agentCase = runWithBody(
+      `## What this builds\n\nAuthor \`${missingMd}\`.\n\n## Files changed\n\n- docs/x.md\n\n## Acceptance criteria\n\n- [ ] \`deno task test\` passes\n`,
+      ["Hydrogen"],
+    );
+    assertStringIncludes(await agentCase.run(), "dry run: would create issue");
+
+    // 7. Anchored runbook path with missing .html -> refused (must not bypass via #anchor)
+    const anchoredMissingCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${missingMd}#step-3\`.\n`,
+    );
+    const anchoredMissingErr = await assertRejects(
+      anchoredMissingCase.run,
+      Error,
+      "has no HTML page beside it",
+    );
+    assertStringIncludes(anchoredMissingErr.message, "missing-runbook.html");
+
+    // 8. Percent-decoded file:// path with .html present -> passes
+    const spacedDir = `${tempDir}/My Ops`;
+    await Deno.mkdir(spacedDir);
+    await Deno.writeTextFile(
+      `${spacedDir}/spaced-runbook.html`,
+      '<html lang="en" data-theme="dark"></html>',
+    );
+    const encodedUriCase = runWithBody(
+      `## What this builds\n\nRunbook at \`file://${tempDir}/My%20Ops/spaced-runbook.md#step-1\`.\n`,
+    );
+    assertStringIncludes(await encodedUriCase.run(), "dry run: would create issue");
+
+    // 9. Bare/relative runbook name without a full path -> refused ("cannot be told")
+    const bareNameCase = runWithBody(
+      "## Acceptance criteria\n\n- [ ] Josh has run every step in `x-runbook.md`\n",
+    );
+    const bareErr = await assertRejects(bareNameCase.run, Error, "not a full path");
+    assertStringIncludes(bareErr.message, "x-runbook.md");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});

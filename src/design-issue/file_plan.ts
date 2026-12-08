@@ -43,6 +43,8 @@ import {
 export { validateIssueBodyCriteria };
 import { parsePlanTable, PLAN_TABLE_HEADER } from "./plan_table.ts";
 import { checkIssueTestCommands } from "../shared/test_commands.ts";
+import { checkJoshBodyRunbookHtmlPages } from "../shared/runbook_html_page.ts";
+import { resolveStepAfterMergeLabelFlags } from "../../hooks/lib/check_model_label_on_issue_create.ts";
 
 export interface PlanIssueItem {
   id?: number | string;
@@ -602,6 +604,18 @@ export async function filePlan(
     const labels = resolvedLabels.get(item) ?? [];
     const tier = item.tier ?? item.model ?? item.modelTier;
     const hasModelLabel = labels.some((l) => modelLabels.has(l));
+    const { hasJoshLabel } = resolveStepAfterMergeLabelFlags({
+      labels,
+      modelLabels,
+    });
+    if ((hasJoshLabel || tier?.trim().toLowerCase() === "josh") && body !== undefined) {
+      await checkJoshBodyRunbookHtmlPages(body, {
+        commandPrefix: "Refused to file plan",
+        issueTitle: item.title,
+        env: deps.approvalEnv,
+        statPath: deps.statPath,
+      });
+    }
     if (!hasModelLabel && (labels.includes("Josh") || tier?.trim() === "Josh")) continue;
 
     if (body === undefined) {

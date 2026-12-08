@@ -32,6 +32,10 @@ import { checkDesignBody, designPathsInBody } from "../shared/design_body.ts";
 import { extractDesignHeadings, validateIssueBodyCriteria } from "../design-issue/lint_plan.ts";
 import { checkIssueCitations } from "../../scripts/gh-write/guard.ts";
 import { checkIssueTestCommands } from "../shared/test_commands.ts";
+import {
+  checkJoshBodyRunbookHtmlPages,
+  type RunbookStatResult,
+} from "../shared/runbook_html_page.ts";
 
 export interface CreateIssueOptions {
   repo?: string;
@@ -93,6 +97,8 @@ export interface ExecDeps {
     stdin?: string,
   ) => Promise<{ code: number; stdout: string; stderr: string }>;
   readFileText: (path: string) => Promise<string>;
+  /** Optional stat override for runbook HTML existence/readability checks (tests only). */
+  statPath?: (path: string) => Promise<RunbookStatResult>;
   /** Overrides the roster probe script path (tests only). */
   probeScriptPath?: string;
 }
@@ -824,6 +830,14 @@ export async function createIssueAndVerify(
       labels: options.labels ?? [],
       modelLabels,
     });
+    if (hasJoshLabel) {
+      await checkJoshBodyRunbookHtmlPages(fileBody, {
+        commandPrefix: "Refused to file issue",
+        issueTitle: options.title,
+        env: deps.approvalEnv,
+        statPath: deps.statPath,
+      });
+    }
     const isJoshOnly = !hasModelLabel && hasJoshLabel;
     if (!isJoshOnly) {
       const designPaths = designPathsInBody(fileBody);
