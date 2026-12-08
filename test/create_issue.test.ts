@@ -2822,6 +2822,36 @@ Deno.test("createIssueAndVerify enforces runbook HTML check for Josh-labeled bod
       ["Hydrogen"],
     );
     assertStringIncludes(await agentCase.run(), "dry run: would create issue");
+
+    // 7. Anchored runbook path with missing .html -> refused (must not bypass via #anchor)
+    const anchoredMissingCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${missingMd}#step-3\`.\n`,
+    );
+    const anchoredMissingErr = await assertRejects(
+      anchoredMissingCase.run,
+      Error,
+      "has no HTML page beside it",
+    );
+    assertStringIncludes(anchoredMissingErr.message, "missing-runbook.html");
+
+    // 8. Percent-decoded file:// path with .html present -> passes
+    const spacedDir = `${tempDir}/My Ops`;
+    await Deno.mkdir(spacedDir);
+    await Deno.writeTextFile(
+      `${spacedDir}/spaced-runbook.html`,
+      '<html lang="en" data-theme="dark"></html>',
+    );
+    const encodedUriCase = runWithBody(
+      `## What this builds\n\nRunbook at \`file://${tempDir}/My%20Ops/spaced-runbook.md#step-1\`.\n`,
+    );
+    assertStringIncludes(await encodedUriCase.run(), "dry run: would create issue");
+
+    // 9. Bare/relative runbook name without a full path -> refused ("cannot be told")
+    const bareNameCase = runWithBody(
+      "## Acceptance criteria\n\n- [ ] Josh has run every step in `x-runbook.md`\n",
+    );
+    const bareErr = await assertRejects(bareNameCase.run, Error, "not a full path");
+    assertStringIncludes(bareErr.message, "x-runbook.md");
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }

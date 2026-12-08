@@ -6,6 +6,11 @@ export interface RunbookMarkdownRef {
   resolved: string;
 }
 
+export interface RunbookBodyExtraction {
+  resolved: RunbookMarkdownRef[];
+  unresolved: string[];
+}
+
 export interface RunbookStatResult {
   isFile: boolean;
 }
@@ -60,16 +65,33 @@ export function isRunbookMarkdownFilename(filename: string): boolean {
   return /(?:^|[-_])(?:runbook|manual-steps)(?:[-_.]|$)/i.test(base.slice(0, -3));
 }
 
+function stripFragmentAndQueryAfterMd(rawPath: string): string {
+  return rawPath.trim().replace(/(\.md)[?#].*$/i, "$1");
+}
+
+function isFullLocalPath(rawPath: string): boolean {
+  return /^(?:file:\/\/|\/|~\/|\$HOME\/|\$\{HOME\}\/)/i.test(rawPath);
+}
+
 function normalizeLocalPath(
   rawPath: string,
   env?: (name: string) => string | undefined,
 ): string {
   const home = (env?.("HOME") ?? Deno.env.get("HOME") ?? "/home/joshua").replace(/\/+$/, "");
-  let cleaned = rawPath.trim();
+  let cleaned = stripFragmentAndQueryAfterMd(rawPath);
   if (/^file:\/\//i.test(cleaned)) {
     cleaned = cleaned.replace(/^file:\/\//i, "");
     if (/^localhost\//i.test(cleaned)) {
       cleaned = cleaned.slice("localhost".length);
+    }
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch (err) {
+      throw new Error(
+        `Cannot decode file:// runbook path "${rawPath}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
   }
   if (cleaned.startsWith("~/")) {
@@ -85,6 +107,90 @@ function normalizeLocalPath(
 }
 
 /**
+ * Scans `body` outside fenced code blocks for runbook `.md` paths, separating resolved full local
+ * paths from unresolved bare or relative runbook names (ignoring bare names whose basename matches
+ * an already-resolved full path in the same body).
+ */
+export function extractRunbookMarkdownRefs(
+  body: string,
+  env?: (name: string) => string | undefined,
+): RunbookBodyExtraction {
+  const outsideFences = stripFencedCodeBlocks(body);
+  const candidates: string[] = [];
+
+  const remainder = outsideFences.replace(
+    /[`"'<]([^`"'<>\r\n]+\.md(?:[?#][^`"'<>\r\n]*)?)[`"'>]/gi,
+    (full, value: string) => {
+      if (/\s(?:https?:\/\/|file:\/\/|~\/|\$HOME\/|\$\{HOME\}\/|\/)/i.test(value)) {
+        return full;
+      }
+      if (/^[a-z0-9._-]+$/i.test(value.trim()) === false && !isFullLocalPath(value.trim())) {
+        // Skip multi-word shell commands inside backticks (e.g. `cat foo-runbook.md`);
+        // tokenRegex below extracts the path token itself.
+        if (
+          /\s/.test(value.trim()) &&
+          !/^(?:file:\/\/|\/|~\/|\$HOME\/|\$\{HOME\}\/)/i.test(value.trim())
+        ) {
+          return full;
+        }
+      }
+      candidates.push(value.trim());
+      return " ";
+    },
+  );
+
+  const tokenRegex = /(?:^|[\s`"'(<[\]|])([^\s`<>"'|)\](\[]+)/g;
+  for (const match of remainder.matchAll(tokenRegex)) {
+    const cleaned = match[1].replace(/[.,;:!?]+$/, "");
+    if (/\.md(?:[?#].*)?$/i.test(cleaned)) {
+      candidates.push(cleaned);
+    }
+  }
+
+  const byResolved = new Map<string, RunbookMarkdownRef>();
+  const rawUnresolved: string[] = [];
+
+  for (const candidate of candidates) {
+    if (/^https?:\/\//i.test(candidate)) continue;
+    const raw = stripFragmentAndQueryAfterMd(candidate);
+    if (!raw.toLowerCase().endsWith(".md")) continue;
+
+    if (isFullLocalPath(raw)) {
+      let resolved: string;
+      try {
+        resolved = normalizeLocalPath(raw, env);
+      } catch (err) {
+        if (isRunbookMarkdownFilename(path.basename(raw))) {
+          throw err;
+        }
+        continue;
+      }
+      if (!isRunbookMarkdownFilename(path.basename(resolved))) continue;
+      if (!byResolved.has(resolved)) {
+        byResolved.set(resolved, { raw, resolved });
+      }
+    } else if (isRunbookMarkdownFilename(path.basename(raw))) {
+      rawUnresolved.push(raw);
+    }
+  }
+
+  const resolved = [...byResolved.values()];
+  const resolvedBasenames = new Set(
+    resolved.map((r) => path.basename(r.resolved).toLowerCase()),
+  );
+  const unresolvedSet = new Set<string>();
+  for (const item of rawUnresolved) {
+    const isBare = !item.includes("/") && !item.includes("\\");
+    if (isBare && resolvedBasenames.has(path.basename(item).toLowerCase())) {
+      continue;
+    }
+    unresolvedSet.add(item);
+  }
+
+  return { resolved, unresolved: [...unresolvedSet] };
+}
+
+/**
  * Extracts unique local runbook `.md` paths named outside fenced code blocks.
  * Matches paths rooted at `~/`, `$HOME/`, `${HOME}/`, `/`, or `file:///...`.
  */
@@ -92,39 +198,7 @@ export function runbookMarkdownPathsInBody(
   body: string,
   env?: (name: string) => string | undefined,
 ): RunbookMarkdownRef[] {
-  const outsideFences = stripFencedCodeBlocks(body);
-  const candidates: string[] = [];
-
-  const remainder = outsideFences.replace(
-    /[`"'<]((?:file:\/\/(?:localhost)?)?(?:~\/|\$HOME\/|\$\{HOME\}\/|\/)[^`"'<>\r\n]+\.md)[`"'>]/gi,
-    (full, value: string) => {
-      if (/\s(?:file:\/\/|~\/|\$HOME\/|\$\{HOME\}\/|\/)/i.test(value)) {
-        return full;
-      }
-      candidates.push(value);
-      return " ";
-    },
-  );
-
-  const tokenRegex =
-    /(?:^|[\s`"'(<[\]|])((?:file:\/\/(?:localhost)?)?(?:~\/|\$HOME\/|\$\{HOME\}\/|\/)[^\s`<>"'|)\]]+)/gi;
-  for (const match of remainder.matchAll(tokenRegex)) {
-    const cleaned = match[1].replace(/[.,;:!?]+$/, "");
-    if (/\.md$/i.test(cleaned)) {
-      candidates.push(cleaned);
-    }
-  }
-
-  const byResolved = new Map<string, RunbookMarkdownRef>();
-  for (const raw of candidates) {
-    const resolved = normalizeLocalPath(raw, env);
-    if (!isRunbookMarkdownFilename(path.basename(resolved))) continue;
-    if (!byResolved.has(resolved)) {
-      byResolved.set(resolved, { raw, resolved });
-    }
-  }
-
-  return [...byResolved.values()];
+  return extractRunbookMarkdownRefs(body, env).resolved;
 }
 
 /** Returns the sibling `.html` path expected beside a runbook `.md` file. */
@@ -134,21 +208,30 @@ export function resolveSiblingHtmlPath(resolvedMdPath: string): string {
 
 /**
  * Refuses a `Josh`-labeled issue body that names a runbook `.md` with no readable `.html` page
- * beside it, failing closed when the `.html` path cannot be inspected or read.
+ * beside it, failing closed when the `.html` path cannot be inspected or read or when the runbook
+ * is named only as an unresolvable bare or relative path.
  */
 export async function checkJoshBodyRunbookHtmlPages(
   body: string,
   options: CheckJoshRunbookHtmlOptions = {},
 ): Promise<void> {
-  const refs = runbookMarkdownPathsInBody(body, options.env);
-  if (refs.length === 0) return;
-
   const prefix = options.commandPrefix ?? "Refused to file issue";
   const subject = options.issueTitle
     ? `Josh-labeled issue "${options.issueTitle}"`
     : "Josh-labeled issue";
 
-  for (const ref of refs) {
+  let extracted: RunbookBodyExtraction;
+  try {
+    extracted = extractRunbookMarkdownRefs(body, options.env);
+  } catch (err) {
+    throw new Error(
+      `${prefix} — ${subject} has an unreadable runbook path: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+
+  for (const ref of extracted.resolved) {
     const htmlPath = resolveSiblingHtmlPath(ref.resolved);
     let info: RunbookStatResult;
 
@@ -180,5 +263,11 @@ export async function checkJoshBodyRunbookHtmlPages(
         `${prefix} — HTML page path ${htmlPath} beside runbook "${ref.raw}" in ${subject} is not a regular file.`,
       );
     }
+  }
+
+  for (const unresolved of extracted.unresolved) {
+    throw new Error(
+      `${prefix} — ${subject} names runbook "${unresolved}", which is not a full path, so its sibling HTML page cannot be checked. Name the full path (e.g. \`~/Dropbox/web-jam-llms/<Theme>/<topic>-runbook.md\`).`,
+    );
   }
 }

@@ -2,6 +2,7 @@ import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import * as path from "@std/path";
 import {
   checkJoshBodyRunbookHtmlPages,
+  extractRunbookMarkdownRefs,
   isRunbookMarkdownFilename,
   resolveSiblingHtmlPath,
   runbookMarkdownPathsInBody,
@@ -42,7 +43,7 @@ Deno.test("stripFencedCodeBlocks removes backtick and tilde fences including nes
   assertEquals(stripped.includes("tilde-fenced-runbook.md"), false);
 });
 
-Deno.test("runbookMarkdownPathsInBody extracts local runbook paths and ignores fenced blocks and URLs", () => {
+Deno.test("runbookMarkdownPathsInBody extracts local runbook paths including anchors, queries, and percent-decoded file:// URIs", () => {
   const home = "/tmp/fake-home";
   const body = [
     "## Verification",
@@ -50,13 +51,16 @@ Deno.test("runbookMarkdownPathsInBody extracts local runbook paths and ignores f
     "file:///tmp/in-fence-runbook.html",
     "~/Dropbox/web-jam-llms/Ops/in-fence-runbook.md",
     "```",
-    "See `~/Dropbox/web-jam-llms/Ops/cloudflare-runbook.md` and `/tmp/my dir/spaced-runbook.md`.",
-    "Also $HOME/Dropbox/web-jam-llms/Ops/env-runbook.md and [link](file:///tmp/linked-runbook.md).",
+    "See `~/Dropbox/web-jam-llms/Ops/cloudflare-runbook.md#step-3` and `/tmp/my dir/spaced-runbook.md?raw=1#s2`.",
+    "Also $HOME/Dropbox/web-jam-llms/Ops/env-runbook.md and [link](file:///tmp/My%20Ops/linked-runbook.md#step-1).",
     "Non-runbook: `~/Dropbox/web-jam-llms/Ops/ops-design.md`, https://example.com/remote-runbook.md, and `cloudflare-runbook.md`.",
   ].join("\n");
 
-  const refs = runbookMarkdownPathsInBody(body, (name) => name === "HOME" ? home : undefined);
-  assertEquals(refs, [
+  const extracted = extractRunbookMarkdownRefs(
+    body,
+    (name) => name === "HOME" ? home : undefined,
+  );
+  assertEquals(extracted.resolved, [
     {
       raw: "~/Dropbox/web-jam-llms/Ops/cloudflare-runbook.md",
       resolved: `${home}/Dropbox/web-jam-llms/Ops/cloudflare-runbook.md`,
@@ -70,28 +74,42 @@ Deno.test("runbookMarkdownPathsInBody extracts local runbook paths and ignores f
       resolved: `${home}/Dropbox/web-jam-llms/Ops/env-runbook.md`,
     },
     {
-      raw: "file:///tmp/linked-runbook.md",
-      resolved: "/tmp/linked-runbook.md",
+      raw: "file:///tmp/My%20Ops/linked-runbook.md",
+      resolved: "/tmp/My Ops/linked-runbook.md",
     },
   ]);
+  assertEquals(extracted.unresolved, []);
   assertEquals(
-    resolveSiblingHtmlPath("/tmp/linked-runbook.md"),
-    "/tmp/linked-runbook.html",
+    runbookMarkdownPathsInBody(body, (name) => name === "HOME" ? home : undefined),
+    extracted.resolved,
+  );
+  assertEquals(
+    resolveSiblingHtmlPath("/tmp/My Ops/linked-runbook.md"),
+    "/tmp/My Ops/linked-runbook.html",
   );
 });
 
-Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 1 (page present, no runbook named, path inside fence) passes", async () => {
+Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 1 (page present, anchored, percent-decoded file://, checkbox basename repeat, no runbook, fenced) passes", async () => {
   const tempDir = await Deno.makeTempDir({ prefix: "runbook-html-pass-" });
   try {
-    const mdPath = path.join(tempDir, "setup-runbook.md");
-    const htmlPath = path.join(tempDir, "setup-runbook.html");
+    const opsDir = path.join(tempDir, "My Ops");
+    await Deno.mkdir(opsDir);
+    const mdPath = path.join(opsDir, "setup-runbook.md");
+    const htmlPath = path.join(opsDir, "setup-runbook.html");
     await Deno.writeTextFile(mdPath, "# Setup\n");
     await Deno.writeTextFile(htmlPath, '<html lang="en" data-theme="dark"></html>');
 
-    // Page present
+    // Page present with #anchor and repeated bare basename in checkbox
     await checkJoshBodyRunbookHtmlPages(
-      `## Runbook\n\n\`${mdPath}\`\n`,
-      { issueTitle: "Manual verification: setup" },
+      `## Runbook\n\n\`${mdPath}#step-3\`\n\n- [ ] Josh has run every step in \`setup-runbook.md\`\n`,
+      { issueTitle: "Manual verification: setup anchored" },
+    );
+
+    // Percent-encoded file:// URI with query and anchor
+    const encodedUri = `file://${tempDir}/My%20Ops/setup-runbook.md?view=1#step-2`;
+    await checkJoshBodyRunbookHtmlPages(
+      `## Runbook\n\n${encodedUri}\n`,
+      { issueTitle: "Manual verification: file URI decoded" },
     );
 
     // No runbook named
@@ -111,7 +129,7 @@ Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 1 (page present, no runbook na
   }
 });
 
-Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 2 (page missing) refuses naming the runbook", async () => {
+Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 2 (page missing, including anchored and decoded file:// paths) refuses naming the runbook", async () => {
   const tempDir = await Deno.makeTempDir({ prefix: "runbook-html-missing-" });
   try {
     const mdPath = path.join(tempDir, "missing-page-runbook.md");
@@ -132,12 +150,45 @@ Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 2 (page missing) refuses namin
     assertStringIncludes(error.message, mdPath);
     assertStringIncludes(error.message, "missing-page-runbook.html");
     assertStringIncludes(error.message, "deno task design:lint-runbook");
+
+    // Anchored path without sibling .html must not bypass the check
+    const anchoredErr = await assertRejects(
+      () =>
+        checkJoshBodyRunbookHtmlPages(
+          `## Runbook\n\nFollow \`${mdPath}#step-3\`.\n`,
+          {
+            commandPrefix: "Refused to file issue",
+            issueTitle: "Manual verification: anchored missing",
+          },
+        ),
+      Error,
+      "has no HTML page beside it",
+    );
+    assertStringIncludes(anchoredErr.message, "missing-page-runbook.html");
+
+    // Percent-encoded file:// path without sibling .html must refuse naming decoded .html path
+    const spacesDir = path.join(tempDir, "My Ops");
+    await Deno.mkdir(spacesDir);
+    const missingEncodedUri = `file://${tempDir}/My%20Ops/absent-runbook.md`;
+    const uriErr = await assertRejects(
+      () =>
+        checkJoshBodyRunbookHtmlPages(
+          `## Runbook\n\n${missingEncodedUri}\n`,
+          {
+            commandPrefix: "Refused to file issue",
+            issueTitle: "Manual verification: file uri missing",
+          },
+        ),
+      Error,
+      "has no HTML page beside it",
+    );
+    assertStringIncludes(uriErr.message, path.join(spacesDir, "absent-runbook.html"));
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
 });
 
-Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 3 (cannot be told) fails closed on directory or unreadable HTML", async () => {
+Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 3 (cannot be told) fails closed on directory, unreadable HTML, malformed file:// URI, and bare/relative runbook names", async () => {
   const tempDir = await Deno.makeTempDir({ prefix: "runbook-html-cannot-tell-" });
   try {
     // 1. Sibling .html path is a directory instead of a regular file
@@ -169,6 +220,46 @@ Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 3 (cannot be told) fails close
       "cannot verify HTML page",
     );
     assertStringIncludes(error.message, mdForErr);
+
+    // 3. Malformed percent-encoding in file:// path fails closed
+    const badUriErr = await assertRejects(
+      () =>
+        checkJoshBodyRunbookHtmlPages(
+          "Follow `file:///tmp/%ZZ/bad-runbook.md`.\n",
+          { issueTitle: "Manual verification: bad file URI" },
+        ),
+      Error,
+      "unreadable runbook path",
+    );
+    assertStringIncludes(badUriErr.message, "bad-runbook.md");
+
+    // 4. Bare runbook name with no full path in the body fails closed
+    const bareErr = await assertRejects(
+      () =>
+        checkJoshBodyRunbookHtmlPages(
+          "- [ ] Josh has run every step in `x-runbook.md`\n",
+          { issueTitle: "Manual verification: bare name" },
+        ),
+      Error,
+      "not a full path",
+    );
+    assertStringIncludes(bareErr.message, "x-runbook.md");
+
+    // 5. Relative runbook path fails closed even if same basename is elsewhere
+    const presentMd = path.join(tempDir, "x-runbook.md");
+    const presentHtml = path.join(tempDir, "x-runbook.html");
+    await Deno.writeTextFile(presentMd, "# Present\n");
+    await Deno.writeTextFile(presentHtml, '<html lang="en" data-theme="dark"></html>');
+    const relErr = await assertRejects(
+      () =>
+        checkJoshBodyRunbookHtmlPages(
+          `Run \`${presentMd}\` and check \`Ops/x-runbook.md\`.\n`,
+          { issueTitle: "Manual verification: relative path" },
+        ),
+      Error,
+      "not a full path",
+    );
+    assertStringIncludes(relErr.message, "Ops/x-runbook.md");
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
