@@ -9,6 +9,7 @@
 // leaked in two days in three shapes nobody had. This one ignores HOW the value
 // was printed and matches only that something credential-shaped appeared.
 import { assertEquals } from "@std/assert";
+import { urlQueryCases } from "./support/credential_url_cases.ts";
 import { variedFakeBody, variedFakeBodyUpper } from "./support/varied_fake_value.ts";
 
 const SCRIPT_PATH = new URL(
@@ -69,6 +70,44 @@ function runHook(toolResponse: string): Promise<RunResult> {
 }
 
 const largeOutput = "x".repeat(205_000);
+
+Deno.test("PostToolUse checks URL query placeholders and literals on all three surfaces", async (t) => {
+  const shim = new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname;
+  const transcriptPath = await Deno.makeTempFile({ suffix: ".jsonl" });
+  try {
+    for (const surface of ["claude", "agy", "codex"]) {
+      for (const [label, output, expected] of urlQueryCases) {
+        await t.step(surface + " " + label, async () => {
+          const tool = { command: "echo harmless" };
+          const stepIdx = 1;
+          const payload = surface === "agy"
+            ? {
+              toolCall: { name: "run_command", args: { CommandLine: tool.command } },
+              transcriptPath,
+              stepIdx,
+            }
+            : { tool_name: "Bash", tool_input: tool, tool_response: { stdout: output } };
+          if (surface === "agy") {
+            await Deno.writeTextFile(transcriptPath, JSON.stringify({ stepIdx, output }));
+          }
+          const args = surface === "agy"
+            ? [shim, "PostToolUse", btoa("Bash"), SCRIPT_PATH]
+            : [SCRIPT_PATH];
+          const result = await runHookRaw(JSON.stringify(payload), args, surface);
+          const blocked = expected !== null;
+          assertEquals(result.code, blocked && surface !== "agy" ? 2 : 0);
+          const diagnostic = surface === "agy"
+            ? JSON.parse(result.stdout).overwrite_result ?? ""
+            : result.stderr;
+          assertEquals(expected === null ? diagnostic === "" : diagnostic.includes(expected), true);
+          assertEquals((result.stdout + result.stderr).includes(output), false);
+        });
+      }
+    }
+  } finally {
+    await Deno.remove(transcriptPath);
+  }
+});
 
 Deno.test("clean stdout over 200 KB passes the output scanner", async () => {
   const result = await runHook(largeOutput);

@@ -21,6 +21,7 @@ import {
   hasReservedHost,
   isFlaggableMongoDbUri,
 } from "../hooks/lib/detect_credential_literal.ts";
+import { urlQueryCases } from "./support/credential_url_cases.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 
 const shortHeaderFlag = "-H";
@@ -95,6 +96,12 @@ const FAKE = {
   github: "ghp_" + variedFakeBody(36, 0),
   githubOther: "ghp_" + variedFakeBody(36, 1),
 };
+
+for (const [name, input, expected] of urlQueryCases) {
+  Deno.test("URL query parameter: " + name, () => {
+    assertEquals(findCredentialLiteral(input), expected);
+  });
+}
 
 async function runDetector(args: string[], input?: string, legacyInput?: string) {
   const detector = new URL("../hooks/lib/detect_credential_literal.ts", import.meta.url).pathname;

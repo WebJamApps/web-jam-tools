@@ -18,19 +18,27 @@
 // PostToolUse output scanner or any secret-scanning CI step.
 
 import { assertEquals } from "@std/assert";
+import { urlQueryCases } from "./support/credential_url_cases.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 
 const SCRIPT_PATH = new URL("../hooks/block-secret-literals.sh", import.meta.url).pathname;
 
 interface RunResult {
   code: number;
+  stdout: string;
   stderr: string;
 }
 
-async function runHook(command: string): Promise<RunResult> {
-  const input = JSON.stringify({ tool_input: { command } });
+async function runHook(command: string, surface = "claude"): Promise<RunResult> {
+  const input = JSON.stringify(
+    surface === "agy"
+      ? { toolCall: { name: "run_command", args: { CommandLine: command } } }
+      : { tool_name: "Bash", tool_input: { command } },
+  );
+  const shim = new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname;
   const cmd = new Deno.Command("bash", {
-    args: [SCRIPT_PATH],
+    args: surface === "agy" ? [shim, "PreToolUse", btoa("Bash"), SCRIPT_PATH] : [SCRIPT_PATH],
+    env: { WJT_SURFACE: surface, AGY_HOOK_RECORD_PATH: "off" },
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -39,8 +47,9 @@ async function runHook(command: string): Promise<RunResult> {
   const writer = child.stdin.getWriter();
   await writer.write(new TextEncoder().encode(input));
   await writer.close();
-  const { code, stderr } = await child.output();
-  return { code, stderr: new TextDecoder().decode(stderr) };
+  const { code, stdout, stderr } = await child.output();
+  const decoder = new TextDecoder();
+  return { code, stdout: decoder.decode(stdout), stderr: decoder.decode(stderr) };
 }
 
 function assertBlocked(stderr: string) {
@@ -218,6 +227,28 @@ Deno.test("a curl command carrying a placeholder query token (e.g. token=<token>
 
   const res3 = await runHook('curl "https://example.com/api?token=YOUR_TOKEN_HERE"');
   assertEquals(res3.code, 0, res3.stderr);
+});
+
+Deno.test("PreToolUse checks URL query placeholders and literals on all three surfaces", async (t) => {
+  for (const surface of ["claude", "agy", "codex"]) {
+    for (const [label, input, expected] of urlQueryCases) {
+      await t.step(surface + " " + label, async () => {
+        const result = await runHook("echo " + input, surface);
+        const blocked = expected !== null;
+        let diagnostic = result.stderr;
+        if (surface === "agy") {
+          assertEquals(result.code, 0);
+          const reply = JSON.parse(result.stdout);
+          assertEquals(reply.decision, blocked ? "deny" : "allow");
+          diagnostic = reply.reason ?? "";
+        } else {
+          assertEquals(result.code, blocked ? 2 : 0);
+        }
+        assertEquals(expected === null ? diagnostic === "" : diagnostic.includes(expected), true);
+        assertEquals((result.stdout + result.stderr).includes(input), false);
+      });
+    }
+  }
 });
 
 // Literal rows from "The output scanner's header pattern" in the secret-guards design.

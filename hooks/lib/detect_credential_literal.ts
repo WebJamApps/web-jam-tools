@@ -103,15 +103,14 @@ const PLACEHOLDER_WORDS = [
 ];
 const GENERIC_STANDIN_WORDS = new Set(["user", "password", "secret", "token"]);
 
-/** Rule 2 (general half): a placeholder word anywhere in the matched text. */
-export function hasPlaceholderWording(text: string): boolean {
+function hasPlaceholderWord(text: string): boolean {
   const lower = text.toLowerCase();
-  for (const word of PLACEHOLDER_WORDS) {
-    if (lower.includes(word)) return true;
-  }
-  if (/your[-_]/i.test(text)) return true;
-  if (text.includes("<") && text.includes(">")) return true;
-  return false;
+  return PLACEHOLDER_WORDS.some((word) => lower.includes(word)) || /your[-_]/i.test(text);
+}
+
+/** Rule 2 (general half): placeholder wording or angle brackets in the matched text. */
+export function hasPlaceholderWording(text: string): boolean {
+  return hasPlaceholderWord(text) || (text.includes("<") && text.includes(">"));
 }
 
 /** Rule 2 (userinfo half): the user or password segment of `user[:pass]` IS, verbatim, a generic standin noun. */
@@ -234,15 +233,12 @@ export function isCircleCiPresignedOutputUrlToken(text: string, value: string): 
 }
 
 export function isPlaceholderValue(val: string): boolean {
-  if (!val) return true;
   const trimmed = val.trim();
-  if (!trimmed) return true;
+  return (trimmed.startsWith("<") && trimmed.endsWith(">")) || isNonAnglePlaceholder(trimmed);
+}
 
-  if (trimmed.startsWith("<") && trimmed.endsWith(">")) {
-    return true;
-  }
-
-  if (/^\.{2,}|…$/.test(trimmed)) {
+function isNonAnglePlaceholder(trimmed: string): boolean {
+  if (!trimmed || /^\.{2,}|…$/.test(trimmed)) {
     return true;
   }
 
@@ -335,8 +331,11 @@ function toGlobal(pattern: RegExp): RegExp {
   return new RegExp(pattern.source, flags);
 }
 
+// Keep a complete placeholder's closing bracket. In bare values, keep interior brackets
+// and leave a closing Markdown autolink bracket outside the match.
 const URL_QUERY_PARAM_RE =
-  /(?:[?&])(token|api[-_]?key|apikey|access[-_]?token|accesstoken|secret(?:[-_]?key)?|auth[-_]?token|authtoken|app[-_]?key)=(?:"([^"&\s]+)"|'([^'&]+)'|([^&\s"'\)`>]+))/i;
+  /[?&](token|api[-_]?key|apikey|access[-_]?token|accesstoken|secret(?:[-_]?key)?|auth[-_]?token|authtoken|app[-_]?key)=(?:"([^"&\s]+)"|'([^'&]+)'|(<[^<>&\s"')`]+>(?=$|[&\s"')`#>]|[.,;:](?=$|\s))|[^&\s"')`>]+(?:>[^&\s"')`>]+)*))/i;
+const URL_ANGLE_PLACEHOLDER_RE = /^<[^<>]+>$/;
 const GENERIC_EXPORT_RE =
   /\bexport\s+[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']*))/;
 
@@ -423,13 +422,16 @@ export function findCredentialLiteral(text: string): string | null {
   let urlMatch: RegExpExecArray | null;
   while ((urlMatch = urlQueryParamRe.exec(text)) !== null) {
     const val = urlMatch[2] ?? urlMatch[3] ?? urlMatch[4] ?? "";
-    if (!val || val.startsWith("$") || isPlaceholderValue(val)) {
+    const trimmed = val.trim();
+    if (
+      val.startsWith("$") || URL_ANGLE_PLACEHOLDER_RE.test(trimmed) ||
+      isNonAnglePlaceholder(trimmed)
+    ) {
       continue;
     }
-    if (val.length < 8) {
+    if (val.length < 8 || hasPlaceholderWord(val) || hasDegenerateEntropy(val)) {
       continue;
     }
-    if (looksSynthetic(val)) continue;
     if (JWT_TOKEN_PATTERN.test(val) && isCircleCiPresignedOutputUrlToken(text, val)) continue;
     const lineIndex = lineIndexForOffset(text, urlMatch.index);
     if (isPragmaSuppressedForLine(lines, lineIndex)) continue;
