@@ -1400,6 +1400,41 @@ Deno.test("private-folder policy fails closed on unreadable scripts and unresolv
   }
 });
 
+Deno.test("private-folder cd into a single-quoted directory whose name holds [ ] or * stays literal", () => {
+  // Review of web-jam-tools#2082 at 95671563: quoted characters stay protected through the
+  // wildcard checks and are restored only where the path meets the filesystem.
+  const home = createFixtureDir();
+  try {
+    const brackets = path.join(home, "scratch/a[1]");
+    const star = path.join(home, "scratch/b*");
+    const privateDir = path.join(home, "Dropbox/Private[1]");
+    for (const dir of [brackets, star, privateDir]) fixtureIO("mkdir", [dir]);
+    writeFixture(path.join(brackets, "notes.txt"), "x\n");
+    for (const dir of [brackets, star]) {
+      assertEquals(
+        checkPrivateFolderCommand(`cd '${dir}' && ls`, EXPECTED_16_FOLDERS, home, home),
+        null,
+        dir,
+      );
+    }
+    assertEquals(
+      checkPrivateFolderCommand(
+        `cd '${brackets}' && cat notes.txt`,
+        EXPECTED_16_FOLDERS,
+        home,
+        home,
+      ),
+      null,
+    );
+    assert(
+      checkPrivateFolderCommand(`cd '${privateDir}' && ls`, EXPECTED_16_FOLDERS, home, home) !==
+        null,
+    );
+  } finally {
+    removeFixture(home, { recursive: true });
+  }
+});
+
 Deno.test("private-folder policy resolves symlinks and parent traversal before allowing a path", () => {
   const home = createFixtureDir();
   try {

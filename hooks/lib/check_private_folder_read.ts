@@ -525,9 +525,7 @@ function expandRawPath(value: string, context: InspectionContext): string {
   if (expanded.includes("$") || expanded.includes("`")) {
     throw new UnresolvedPathError("unresolved path");
   }
-  // Single-quoted and percent-decoded characters were kept as placeholders so they were never
-  // expanded; the file on disk has the characters themselves.
-  return unprotectSingleQuotedMetachars(expanded);
+  return expanded;
 }
 
 type ProcKind = "metadata" | "bare-cwd" | "bare-exe" | "traversal";
@@ -581,7 +579,10 @@ function expandedPath(value: string, context: InspectionContext): string {
 }
 
 function resolvedPath(value: string, context: InspectionContext): string {
-  const expanded = expandedPath(value, context);
+  // Single-quoted and percent-decoded characters stay placeholders through expansion and every
+  // wildcard check, so they are never read as shell syntax; the file on disk has the characters
+  // themselves, so they are restored only here, where the path meets the filesystem.
+  const expanded = unprotectSingleQuotedMetachars(expandedPath(value, context));
   const root = path.parse(expanded).root;
   if (!root) throw new Error("unresolved path root");
   let current = root;
