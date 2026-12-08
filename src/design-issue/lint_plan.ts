@@ -59,6 +59,7 @@ import {
   PLAN_TABLE_HEADER,
   type PlanTableRow,
 } from "./plan_table.ts";
+import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
 import { checkPlanRowTestCommands, RepoFileReader } from "../shared/test_commands.ts";
 
 /** A single cell-validation finding against the Gate 2 plan table. Report-only. */
@@ -578,6 +579,16 @@ export function validatePlanTable(
 
   for (const bad of malformedRows) {
     violations.push(malformedRowViolation(bad));
+  }
+  for (const row of [...rows, ...malformedRows]) {
+    const datedNames = row.cells.flatMap((cell) => findDatedRunbookNames(cell, "plan-cell"));
+    if (datedNames.length) {
+      violations.push({
+        rule: "no-dated-runbook-name",
+        line: row.line,
+        message: datedRunbookMessage(`plan row at line ${row.line}`, datedNames),
+      });
+    }
   }
 
   const canonicalTiers = options.modelLabels
