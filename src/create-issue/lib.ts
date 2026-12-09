@@ -35,6 +35,7 @@ import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runb
 import { checkIssueTestCommands } from "../shared/test_commands.ts";
 import {
   checkJoshBodyRunbookHtmlPages,
+  parseRunbookBlockerView,
   type RunbookStatResult,
 } from "../shared/runbook_html_page.ts";
 
@@ -577,6 +578,14 @@ export function parseIssueRef(
   );
 }
 
+/** The `--blocked-by` issues requested for a new issue, resolved against its repository. */
+function parseRequestedBlockers(options: CreateIssueOptions): ParsedIssueRef[] {
+  const repoInfo = normalizeRepo(options.repo);
+  return (options.blockedBy || []).map((b) =>
+    parseIssueRef(b, { owner: repoInfo.owner, name: repoInfo.name })
+  );
+}
+
 export async function getIssueAncestors(
   repoInfo: { owner: string; name: string; full?: string },
   startIssueNumber: number,
@@ -838,11 +847,27 @@ export async function createIssueAndVerify(
       modelLabels,
     });
     if (hasJoshLabel) {
+      const blockerRefs = parseRequestedBlockers(options);
       await checkJoshBodyRunbookHtmlPages(fileBody, {
         commandPrefix: "Refused to file issue",
         issueTitle: options.title,
         env: deps.approvalEnv,
         statPath: deps.statPath,
+        loadBlockers: () =>
+          Promise.all(blockerRefs.map(async (ref) => {
+            const label = `${ref.owner}/${ref.repo}#${ref.number}`;
+            const result = await deps.runCmd([
+              "gh",
+              "issue",
+              "view",
+              String(ref.number),
+              "--repo",
+              `${ref.owner}/${ref.repo}`,
+              "--json",
+              "state,body",
+            ]);
+            return parseRunbookBlockerView(label, result);
+          })),
       });
     }
     const isJoshOnly = !hasModelLabel && hasJoshLabel;
@@ -884,9 +909,7 @@ export async function createIssueAndVerify(
   const repoInfo = normalizeRepo(options.repo);
 
   // Parse requested blockers (if any)
-  const parsedBlockers = (options.blockedBy || []).map((b) =>
-    parseIssueRef(b, { owner: repoInfo.owner, name: repoInfo.name })
-  );
+  const parsedBlockers = parseRequestedBlockers(options);
 
   // Parse requested parent if any
   let parentRef: ParsedIssueRef | undefined;

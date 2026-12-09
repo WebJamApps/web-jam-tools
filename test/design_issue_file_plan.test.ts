@@ -2775,3 +2775,109 @@ Deno.test("filePlan enforces runbook HTML check for Josh-labeled items before th
     await Deno.remove(tmpDir, { recursive: true });
   }
 });
+
+// --- "Paired Josh issues and the runbook HTML page check" (web-jam-tools#2095) ---
+
+Deno.test("filePlan reads in-plan and external blocked_by blockers for a missing runbook HTML page (web-jam-tools#2095)", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "file-plan-paired-josh-" });
+  try {
+    const designPath = path.join(tmpDir, "test-design.md");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    const LLC_MD =
+      "/home/joshua/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md";
+    const LINT_LLC = `\`deno task design:lint-runbook ${LLC_MD}\``;
+
+    const runPlan = async (
+      joshBlockedBy: unknown[],
+      joshRunbookPath: string,
+      view2093?: { code: number; stdout: string; stderr: string },
+    ) => {
+      const planPath = path.join(tmpDir, "plan.json");
+      await Deno.writeTextFile(
+        planPath,
+        JSON.stringify({
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          children: [
+            {
+              title: "Write the LLC income runbook",
+              tier: "Hydrogen",
+              body:
+                `## What this builds\n\nWrites the runbook and renders it with ${LINT_LLC}.\n\n## Design reference\n\n\`${designPath}\`\n\n## Files changed\n\n- docs/a.md\n\n## Acceptance criteria\n\n- [ ] Builds "Manual Steps & Runbooks"\n`,
+            },
+            {
+              title: "Manual step: run the LLC income runbook",
+              tier: "Josh",
+              labels: ["Josh"],
+              blocked_by: joshBlockedBy,
+              body:
+                `## What this builds\n\nRun \`${joshRunbookPath}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+            },
+          ],
+        }),
+      );
+      const views: string[][] = [];
+      const deps: ExecDeps = {
+        approvalEnv: (k) => k === "HOME" ? "/home/joshua" : undefined,
+        readFileText: (p) => Deno.readTextFile(p),
+        statPath: (p) => Promise.reject(new Deno.errors.NotFound(p)),
+        runCmd: (cmd) => {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
+          if (cmd[1] === "issue" && cmd[2] === "view") {
+            views.push(cmd);
+            return Promise.resolve(view2093 ?? { code: 1, stdout: "", stderr: "no stub" });
+          }
+          throw new Error(`Unexpected command before validation: ${cmd.join(" ")}`);
+        },
+      };
+      return {
+        views,
+        run: () => filePlan({ planPath, dryRun: true, approvalCheck: APPROVE_ALL, deps }),
+      };
+    };
+
+    // In-plan blocker 1 runs design:lint-runbook on the exact path -> pass, no gh call
+    const inPlan = await runPlan(
+      [1],
+      "~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md",
+    );
+    assertEquals((await inPlan.run()).children.length, 2);
+    assertEquals(inPlan.views, []);
+
+    // External blocker object WebJamApps/web-jam-tools#2093, OPEN and rendering it -> pass
+    const external = await runPlan(
+      [{ repo: "WebJamApps/web-jam-tools", number: 2093 }],
+      LLC_MD,
+      { code: 0, stdout: JSON.stringify({ state: "OPEN", body: LINT_LLC }), stderr: "" },
+    );
+    assertEquals((await external.run()).children.length, 2);
+    assertEquals(external.views, [[
+      "gh",
+      "issue",
+      "view",
+      "2093",
+      "--repo",
+      "WebJamApps/web-jam-tools",
+      "--json",
+      "state,body",
+    ]]);
+
+    // External blocker CLOSED -> refused before filing
+    const closed = await runPlan(
+      [{ repo: "WebJamApps/web-jam-tools", number: 2093 }],
+      LLC_MD,
+      { code: 0, stdout: JSON.stringify({ state: "CLOSED", body: LINT_LLC }), stderr: "" },
+    );
+    await assertRejects(closed.run, Error, "no open blocked_by blocker");
+
+    // Unresolvable in-plan reference "nonexistent-id" -> refused (fail closed), naming it
+    const missingRef = await runPlan(["nonexistent-id"], LLC_MD);
+    const err = await assertRejects(missingRef.run, Error, "Refused to file plan");
+    assertStringIncludes(err.message, '"nonexistent-id"');
+    assertStringIncludes(err.message, "blocked_by blocker");
+    assertEquals(missingRef.views, []);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});

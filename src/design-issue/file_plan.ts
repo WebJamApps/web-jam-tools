@@ -44,7 +44,11 @@ export { validateIssueBodyCriteria };
 import { parsePlanTable, PLAN_TABLE_HEADER } from "./plan_table.ts";
 import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
 import { checkIssueTestCommands } from "../shared/test_commands.ts";
-import { checkJoshBodyRunbookHtmlPages } from "../shared/runbook_html_page.ts";
+import {
+  checkJoshBodyRunbookHtmlPages,
+  parseRunbookBlockerView,
+  type RunbookBlocker,
+} from "../shared/runbook_html_page.ts";
 import { resolveStepAfterMergeLabelFlags } from "../../hooks/lib/check_model_label_on_issue_create.ts";
 
 export interface PlanIssueItem {
@@ -271,6 +275,197 @@ async function prepareBodyFile(
   tempFiles.push(tempPath);
   await Deno.writeTextFile(tempPath, bodyContent);
   return tempPath;
+}
+
+type PlanDependencyRef = number | string | { repo?: string; number?: number; id?: number };
+
+/** The issues a plan's `blocked_by` reference can name, indexed by each resolution namespace. */
+interface PlanDependencyIndex<T> {
+  byExplicitId: Map<string, T>;
+  byPosition: Map<number, T>;
+  byTitle: Map<string, T>;
+  byGitHubCitation: Map<string, T>;
+  epic?: T;
+}
+
+interface PlanDependencyTarget<T> {
+  target?: T;
+  externalRepoFull?: string;
+  externalNumber?: number;
+  externalDbId?: number;
+}
+
+// Resolves a `blocked_by` reference deterministically. Resolution precedence:
+// 1. Role aliases ("epic", "parent")
+// 2. Explicit position prefixes ("pos:1", "position:2", "step:1", "p:1")
+// 3. Explicit plan ID (`item.id`)
+// 4. 1-based child position index (e.g. 1, 2, "1", "#1")
+// 5. Issue title in plan (case-insensitive)
+// 6. GitHub citation created during this filing run (#501, repo#501)
+// 7. External GitHub issue citation (e.g. "web-jam-tools#747" or "#747")
+function resolvePlanDependency<T>(
+  depRef: PlanDependencyRef,
+  currentRepoFull: string,
+  index: PlanDependencyIndex<T>,
+): PlanDependencyTarget<T> {
+  const { byExplicitId, byPosition, byTitle, byGitHubCitation } = index;
+  const filedEpic = index.epic;
+  if (typeof depRef === "number") {
+    // Check explicit ID first
+    const strKey = String(depRef);
+    if (byExplicitId.has(strKey)) {
+      return { target: byExplicitId.get(strKey) };
+    }
+    // Check 1-based child position
+    if (byPosition.has(depRef)) {
+      return { target: byPosition.get(depRef) };
+    }
+    // External GitHub issue number in current repository
+    return {
+      externalRepoFull: currentRepoFull,
+      externalNumber: depRef,
+    };
+  }
+
+  if (typeof depRef === "string") {
+    const trimmed = depRef.trim();
+    const lower = trimmed.toLowerCase();
+    const stripped = lower.replace(/^#/, "");
+
+    // 1. Special role aliases
+    if (lower === "epic" || lower === "parent") {
+      if (!filedEpic) {
+        throw new Error(`Dependency references "${depRef}", but no Epic was defined or filed.`);
+      }
+      return { target: filedEpic };
+    }
+
+    // 2. Explicit position namespaces
+    const posMatch = trimmed.match(/^(?:#?pos(?:ition)?|step|p):?(\d+)$/i);
+    if (posMatch) {
+      const pos = parseInt(posMatch[1], 10);
+      if (byPosition.has(pos)) {
+        return { target: byPosition.get(pos) };
+      }
+    }
+
+    // 3. Explicit plan ID
+    if (byExplicitId.has(lower)) {
+      return { target: byExplicitId.get(lower) };
+    }
+    if (byExplicitId.has(stripped)) {
+      return { target: byExplicitId.get(stripped) };
+    }
+
+    // 4. Numeric string -> 1-based position index
+    const numOnlyMatch = trimmed.match(/^#?(\d+)$/);
+    if (numOnlyMatch) {
+      const numVal = parseInt(numOnlyMatch[1], 10);
+      if (byPosition.has(numVal)) {
+        return { target: byPosition.get(numVal) };
+      }
+    }
+
+    // 5. In-plan issue title
+    if (byTitle.has(lower)) {
+      return { target: byTitle.get(lower) };
+    }
+
+    // 6. In-session GitHub citation
+    if (byGitHubCitation.has(trimmed)) {
+      return { target: byGitHubCitation.get(trimmed) };
+    }
+    if (byGitHubCitation.has(lower)) {
+      return { target: byGitHubCitation.get(lower) };
+    }
+
+    // 7. External GitHub issue citation
+    const extMatch = trimmed.match(/^(?:([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)?)#)?(\d+)$/);
+    if (extMatch) {
+      const repoFull = extMatch[1] ? normalizeRepo(extMatch[1]).full : currentRepoFull;
+      const num = parseInt(extMatch[2], 10);
+      return {
+        externalRepoFull: repoFull,
+        externalNumber: num,
+      };
+    }
+  }
+
+  if (typeof depRef === "object" && depRef !== null) {
+    if (depRef.id) {
+      return { externalDbId: depRef.id };
+    }
+    return {
+      externalRepoFull: depRef.repo ? normalizeRepo(depRef.repo).full : currentRepoFull,
+      externalNumber: depRef.number,
+    };
+  }
+
+  throw new Error(`Unrecognized dependency reference format: ${JSON.stringify(depRef)}`);
+}
+
+/**
+ * Reads the `blocked_by` blockers of a plan item before anything is filed: an in-plan blocker is
+ * open by definition and carries its plan body; an external one is read with `gh issue view`.
+ * Rejects, naming the reference, when a reference resolves to nothing readable.
+ */
+async function loadPlanItemBlockers(
+  plan: ParsedPlan,
+  item: PlanIssueItem,
+  bodies: Map<PlanIssueItem, string>,
+  deps: ExecDeps,
+): Promise<RunbookBlocker[]> {
+  const index: PlanDependencyIndex<PlanIssueItem> = {
+    byExplicitId: new Map(),
+    byPosition: new Map(),
+    byTitle: new Map(),
+    byGitHubCitation: new Map(),
+    epic: plan.epic,
+  };
+  for (const planItem of plan.epic ? [plan.epic, ...plan.children] : plan.children) {
+    if (planItem.id !== undefined) {
+      const idKey = String(planItem.id).trim().toLowerCase();
+      index.byExplicitId.set(idKey, planItem);
+      index.byExplicitId.set(idKey.replace(/^#/, ""), planItem);
+    }
+    index.byTitle.set(planItem.title.trim().toLowerCase(), planItem);
+  }
+  plan.children.forEach((child, i) => index.byPosition.set(i + 1, child));
+
+  const itemRepoFull = normalizeRepo(item.repo || plan.defaultRepo).full;
+  const refs = item.blocked_by || item.blockedBy || item.dependencies || [];
+  return await Promise.all(refs.map(async (ref) => {
+    const label = JSON.stringify(ref);
+    let resolved: PlanDependencyTarget<PlanIssueItem>;
+    try {
+      resolved = resolvePlanDependency(ref, itemRepoFull, index);
+    } catch (err) {
+      throw new Error(
+        `blocker ${label} cannot be resolved: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (resolved.target) {
+      const target = resolved.target;
+      return { label, state: "OPEN", body: bodies.get(target) ?? defaultPlanBody(target) };
+    }
+    if (resolved.externalRepoFull && resolved.externalNumber !== undefined) {
+      const result = await deps.runCmd([
+        "gh",
+        "issue",
+        "view",
+        String(resolved.externalNumber),
+        "--repo",
+        resolved.externalRepoFull,
+        "--json",
+        "state,body",
+      ]);
+      return parseRunbookBlockerView(
+        `${resolved.externalRepoFull}#${resolved.externalNumber}`,
+        result,
+      );
+    }
+    throw new Error(`blocker ${label} cannot be resolved to a plan item or a GitHub issue`);
+  }));
 }
 
 function defaultPlanBody(item: PlanIssueItem): string {
@@ -620,6 +815,7 @@ export async function filePlan(
         issueTitle: item.title,
         env: deps.approvalEnv,
         statPath: deps.statPath,
+        loadBlockers: () => loadPlanItemBlockers(plan, item, bodies, deps),
       });
     }
     if (!hasModelLabel && (labels.includes("Josh") || tier?.trim() === "Josh")) continue;
@@ -894,117 +1090,18 @@ export async function filePlan(
       );
     }
 
-    // Helper: resolves dependency references deterministically
-    // Resolution precedence:
-    // 1. Role aliases ("epic", "parent")
-    // 2. Explicit position prefixes ("pos:1", "position:2", "step:1", "p:1")
-    // 3. Explicit plan ID (`item.id`)
-    // 4. 1-based child position index (e.g. 1, 2, "1", "#1")
-    // 5. Issue title in plan (case-insensitive)
-    // 6. GitHub citation created during this filing run (#501, repo#501)
-    // 7. External GitHub issue citation (e.g. "web-jam-tools#747" or "#747")
+    // Resolves dependency references against the issues filed in this run.
     const resolveDependencyTarget = (
-      depRef: number | string | { repo?: string; number?: number; id?: number },
+      depRef: PlanDependencyRef,
       currentRepoFull: string,
-    ): {
-      target?: FiledIssueInfo;
-      externalRepoFull?: string;
-      externalNumber?: number;
-      externalDbId?: number;
-    } => {
-      if (typeof depRef === "number") {
-        // Check explicit ID first
-        const strKey = String(depRef);
-        if (byExplicitId.has(strKey)) {
-          return { target: byExplicitId.get(strKey) };
-        }
-        // Check 1-based child position
-        if (byPosition.has(depRef)) {
-          return { target: byPosition.get(depRef) };
-        }
-        // External GitHub issue number in current repository
-        return {
-          externalRepoFull: currentRepoFull,
-          externalNumber: depRef,
-        };
-      }
-
-      if (typeof depRef === "string") {
-        const trimmed = depRef.trim();
-        const lower = trimmed.toLowerCase();
-        const stripped = lower.replace(/^#/, "");
-
-        // 1. Special role aliases
-        if (lower === "epic" || lower === "parent") {
-          if (!filedEpic) {
-            throw new Error(`Dependency references "${depRef}", but no Epic was defined or filed.`);
-          }
-          return { target: filedEpic };
-        }
-
-        // 2. Explicit position namespaces
-        const posMatch = trimmed.match(/^(?:#?pos(?:ition)?|step|p):?(\d+)$/i);
-        if (posMatch) {
-          const pos = parseInt(posMatch[1], 10);
-          if (byPosition.has(pos)) {
-            return { target: byPosition.get(pos) };
-          }
-        }
-
-        // 3. Explicit plan ID
-        if (byExplicitId.has(lower)) {
-          return { target: byExplicitId.get(lower) };
-        }
-        if (byExplicitId.has(stripped)) {
-          return { target: byExplicitId.get(stripped) };
-        }
-
-        // 4. Numeric string -> 1-based position index
-        const numOnlyMatch = trimmed.match(/^#?(\d+)$/);
-        if (numOnlyMatch) {
-          const numVal = parseInt(numOnlyMatch[1], 10);
-          if (byPosition.has(numVal)) {
-            return { target: byPosition.get(numVal) };
-          }
-        }
-
-        // 5. In-plan issue title
-        if (byTitle.has(lower)) {
-          return { target: byTitle.get(lower) };
-        }
-
-        // 6. In-session GitHub citation
-        if (byGitHubCitation.has(trimmed)) {
-          return { target: byGitHubCitation.get(trimmed) };
-        }
-        if (byGitHubCitation.has(lower)) {
-          return { target: byGitHubCitation.get(lower) };
-        }
-
-        // 7. External GitHub issue citation
-        const extMatch = trimmed.match(/^(?:([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)?)#)?(\d+)$/);
-        if (extMatch) {
-          const repoFull = extMatch[1] ? normalizeRepo(extMatch[1]).full : currentRepoFull;
-          const num = parseInt(extMatch[2], 10);
-          return {
-            externalRepoFull: repoFull,
-            externalNumber: num,
-          };
-        }
-      }
-
-      if (typeof depRef === "object" && depRef !== null) {
-        if (depRef.id) {
-          return { externalDbId: depRef.id };
-        }
-        return {
-          externalRepoFull: depRef.repo ? normalizeRepo(depRef.repo).full : currentRepoFull,
-          externalNumber: depRef.number,
-        };
-      }
-
-      throw new Error(`Unrecognized dependency reference format: ${JSON.stringify(depRef)}`);
-    };
+    ): PlanDependencyTarget<FiledIssueInfo> =>
+      resolvePlanDependency(depRef, currentRepoFull, {
+        byExplicitId,
+        byPosition,
+        byTitle,
+        byGitHubCitation,
+        epic: filedEpic,
+      });
 
     // 3. Link native `blocked_by` dependencies
     let dependencyLinksCount = 0;

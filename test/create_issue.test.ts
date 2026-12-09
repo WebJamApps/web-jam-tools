@@ -2856,3 +2856,224 @@ Deno.test("createIssueAndVerify enforces runbook HTML check for Josh-labeled bod
     await Deno.remove(tempDir, { recursive: true });
   }
 });
+
+// --- "Paired Josh issues and the runbook HTML page check" (web-jam-tools#2095) ---
+
+Deno.test("createIssueAndVerify reads --blocked-by blockers for a missing runbook HTML page and fails closed (web-jam-tools#2095)", async () => {
+  const FIN = "/home/joshua/Dropbox/web-jam-llms/financial";
+  const LLC_MD = `${FIN}/llc-income-for-penalty-check-runbook.md`;
+  const LLC_HTML = `${FIN}/llc-income-for-penalty-check-runbook.html`;
+  const LINT_LLC = `\`deno task design:lint-runbook ${LLC_MD}\``;
+  const VIEW_2093 = [
+    "gh",
+    "issue",
+    "view",
+    "2093",
+    "--repo",
+    "WebJamApps/web-jam-tools",
+    "--json",
+    "state,body",
+  ];
+  type View = { code: number; stdout: string; stderr: string };
+  const open2093 = (body: string): View => ({
+    code: 0,
+    stdout: JSON.stringify({ state: "OPEN", body }),
+    stderr: "",
+  });
+
+  const run = (opts: {
+    body: string;
+    blockedBy?: string[];
+    files?: string[];
+    dirs?: string[];
+    denied?: string[];
+    view2093?: View;
+  }) => {
+    const views: string[][] = [];
+    const deps: ExecDeps = {
+      signing: { env: () => undefined },
+      approvalEnv: (k) => k === "HOME" ? "/home/joshua" : undefined,
+      runCmd(cmd: string[]) {
+        const fileAnswer = repoFileAnswer(cmd);
+        if (fileAnswer) return Promise.resolve(fileAnswer);
+        if (cmd[1] === "issue" && cmd[2] === "view") {
+          views.push(cmd);
+          assertEquals(cmd, VIEW_2093);
+          return Promise.resolve(opts.view2093 ?? { code: 1, stdout: "", stderr: "no stub" });
+        }
+        return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+      },
+      readFileText: () => Promise.resolve(opts.body),
+      statPath: (p) => {
+        if (opts.files?.includes(p)) return Promise.resolve({ isFile: true });
+        if (opts.dirs?.includes(p)) return Promise.resolve({ isFile: false });
+        if (opts.denied?.includes(p)) {
+          return Promise.reject(new Deno.errors.PermissionDenied("EACCES"));
+        }
+        return Promise.reject(new Deno.errors.NotFound(p));
+      },
+    };
+    return {
+      views,
+      run: () =>
+        createIssueAndVerify(
+          {
+            title: "Manual step: run the LLC income runbook",
+            bodyFile: "/tmp/josh-body.md",
+            type: "Task",
+            labels: ["Josh"],
+            blockedBy: opts.blockedBy,
+            dryRun: true,
+          },
+          deps,
+          APPROVE_ALL,
+        ),
+    };
+  };
+  const joshBody = (...paths: string[]) =>
+    `## What this builds\n\nRun ${
+      paths.map((p) => `\`${p}\``).join(" and ")
+    }.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`;
+  const passes = async (c: ReturnType<typeof run>) =>
+    assertStringIncludes(await c.run(), "dry run: would create issue");
+  const refuses = async (c: ReturnType<typeof run>, ...fragments: string[]) => {
+    const err = await assertRejects(c.run, Error, "Refused to file issue");
+    for (const f of fragments) assertStringIncludes(err.message, f);
+  };
+
+  // .html exists, no --blocked-by -> pass with no blocker lookup
+  const present = run({
+    body: joshBody(`${FIN}/tax-return-figures-runbook.md`),
+    files: [`${FIN}/tax-return-figures-runbook.html`],
+  });
+  await passes(present);
+  assertEquals(present.views, []);
+
+  // OPEN 2093 runs design:lint-runbook on the exact path -> pass
+  const inline = run({ body: joshBody(LLC_MD), blockedBy: ["2093"], view2093: open2093(LINT_LLC) });
+  await passes(inline);
+  assertEquals(inline.views.length, 1);
+
+  // Fenced block with ~ -> pass (normalized path matches)
+  await passes(run({
+    body: joshBody(LLC_MD),
+    blockedBy: ["2093"],
+    view2093: open2093(
+      "```sh\ndeno task design:lint-runbook ~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md\n```",
+    ),
+  }));
+
+  // Body names ~ path; blocker uses a leading flag, --runbook and $HOME -> pass
+  await passes(run({
+    body: joshBody("~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md"),
+    blockedBy: ["2093"],
+    view2093: open2093(
+      '`deno task design:lint-runbook --strict --runbook "$HOME/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md"`',
+    ),
+  }));
+
+  // a.html exists; b.html NotFound and OPEN 2093 renders b -> pass
+  await passes(run({
+    body: joshBody(`${FIN}/a-runbook.md`, `${FIN}/b-runbook.md`),
+    blockedBy: ["2093"],
+    files: [`${FIN}/a-runbook.html`],
+    view2093: open2093(`\`deno task design:lint-runbook ${FIN}/b-runbook.md\``),
+  }));
+
+  // No --blocked-by, .html NotFound -> refused, no blocker lookup
+  const unblocked = run({ body: joshBody(LLC_MD) });
+  await refuses(unblocked, "llc-income-for-penalty-check-runbook.md", LLC_HTML);
+  assertEquals(unblocked.views, []);
+
+  // CLOSED 2093 -> refused
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: {
+        code: 0,
+        stdout: JSON.stringify({ state: "CLOSED", body: LINT_LLC }),
+        stderr: "",
+      },
+    }),
+    "llc-income-for-penalty-check-runbook.md",
+  );
+
+  // OPEN 2093 mentions the path only in prose -> refused
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: open2093(`Writes \`${LLC_MD}\`.`),
+    }),
+    "no open blocked_by blocker",
+  );
+
+  // OPEN 2093 renders a different runbook -> refused
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: open2093(`\`deno task design:lint-runbook ${FIN}/other-runbook.md\``),
+    }),
+    "llc-income-for-penalty-check-runbook.md",
+  );
+
+  // Both .html NotFound; OPEN 2093 renders only a -> refused naming b
+  await refuses(
+    run({
+      body: joshBody(`${FIN}/a-runbook.md`, `${FIN}/b-runbook.md`),
+      blockedBy: ["2093"],
+      view2093: open2093(`\`deno task design:lint-runbook ${FIN}/a-runbook.md\``),
+    }),
+    "b-runbook.md",
+  );
+
+  // gh issue view 2093 exits 1, or prints invalid JSON -> refused (fail closed), naming 2093
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: { code: 1, stdout: "", stderr: "HTTP 401" },
+    }),
+    "WebJamApps/web-jam-tools#2093",
+    "cannot be read",
+  );
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: { code: 0, stdout: "{not json", stderr: "" },
+    }),
+    "WebJamApps/web-jam-tools#2093",
+    "invalid JSON",
+  );
+
+  // .html is a directory, or stat throws PermissionDenied -> refused; never defers to the blocker
+  const dir = run({
+    body: joshBody(LLC_MD),
+    blockedBy: ["2093"],
+    dirs: [LLC_HTML],
+    view2093: open2093(LINT_LLC),
+  });
+  await refuses(dir, "not a regular file");
+  assertEquals(dir.views, []);
+  const denied = run({
+    body: joshBody(LLC_MD),
+    blockedBy: ["2093"],
+    denied: [LLC_HTML],
+    view2093: open2093(LINT_LLC),
+  });
+  await refuses(denied, "cannot verify HTML page");
+  assertEquals(denied.views, []);
+
+  // Bare runbook name -> refused even though OPEN 2093 renders the full path
+  await refuses(
+    run({
+      body: joshBody("llc-income-for-penalty-check-runbook.md"),
+      blockedBy: ["2093"],
+      view2093: open2093(LINT_LLC),
+    }),
+    "not a full path",
+  );
+});

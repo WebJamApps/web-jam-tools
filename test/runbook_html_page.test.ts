@@ -1,10 +1,13 @@
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import * as path from "@std/path";
 import {
+  blockerRendersRunbook,
   checkJoshBodyRunbookHtmlPages,
   extractRunbookMarkdownRefs,
   isRunbookMarkdownFilename,
+  parseRunbookBlockerView,
   resolveSiblingHtmlPath,
+  type RunbookBlocker,
   runbookMarkdownPathsInBody,
   stripFencedCodeBlocks,
 } from "../src/shared/runbook_html_page.ts";
@@ -262,5 +265,240 @@ Deno.test("checkJoshBodyRunbookHtmlPages: Outcome 3 (cannot be told) fails close
     assertStringIncludes(relErr.message, "Ops/x-runbook.md");
   } finally {
     await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+// --- "Paired Josh issues and the runbook HTML page check" (web-jam-tools#2095) ---
+
+const FIN = "/home/joshua/Dropbox/web-jam-llms/financial";
+const LLC_MD = `${FIN}/llc-income-for-penalty-check-runbook.md`;
+const LLC_HTML = `${FIN}/llc-income-for-penalty-check-runbook.html`;
+const LINT_LLC = `\`deno task design:lint-runbook ${LLC_MD}\``;
+const homeEnv = (name: string) => name === "HOME" ? "/home/joshua" : undefined;
+
+/** Stats a fake filesystem: `files` are readable regular files, `dirs` are directories, `denied`
+ * throws PermissionDenied, and every other path is NotFound. */
+function fakeStat(
+  files: string[] = [],
+  dirs: string[] = [],
+  denied: string[] = [],
+): (p: string) => Promise<{ isFile: boolean }> {
+  return (p) => {
+    if (files.includes(p)) return Promise.resolve({ isFile: true });
+    if (dirs.includes(p)) return Promise.resolve({ isFile: false });
+    if (denied.includes(p)) return Promise.reject(new Deno.errors.PermissionDenied("EACCES"));
+    return Promise.reject(new Deno.errors.NotFound(p));
+  };
+}
+
+const open2093 = (body: string): RunbookBlocker[] => [{ label: "2093", state: "OPEN", body }];
+
+interface PairedCase {
+  name: string;
+  body: string;
+  stat: (p: string) => Promise<{ isFile: boolean }>;
+  loadBlockers?: () => Promise<RunbookBlocker[]>;
+  refusal?: string[];
+}
+
+const PAIRED_CASES: PairedCase[] = [
+  {
+    name: "1. no blocked_by, .html exists -> pass without a blocker lookup",
+    body: `Run \`${FIN}/tax-return-figures-runbook.md\`.`,
+    stat: fakeStat([`${FIN}/tax-return-figures-runbook.html`]),
+    loadBlockers: () => Promise.reject(new Error("blocker lookup must not run")),
+  },
+  {
+    name: "2. OPEN 2093 runs design:lint-runbook on the exact path inline -> pass",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    loadBlockers: () => Promise.resolve(open2093(`Then run ${LINT_LLC}.`)),
+  },
+  {
+    name: "3. OPEN 2093 runs it in a fenced block with ~ -> pass (normalized path matches)",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    loadBlockers: () =>
+      Promise.resolve(
+        open2093(
+          "```sh\ndeno task design:lint-runbook ~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md\n```",
+        ),
+      ),
+  },
+  {
+    name: "4. body names ~ path; blocker uses leading flag, --runbook and $HOME -> pass",
+    body: "Run `~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md`.",
+    stat: fakeStat(),
+    loadBlockers: () =>
+      Promise.resolve(
+        open2093(
+          '`deno task design:lint-runbook --strict --runbook "$HOME/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md"`',
+        ),
+      ),
+  },
+  {
+    name: "5. in-plan blocker (open by definition) runs it -> pass",
+    body: "Run `~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md`.",
+    stat: fakeStat(),
+    loadBlockers: () =>
+      Promise.resolve([{ label: "1", state: "OPEN", body: `Render with ${LINT_LLC}.` }]),
+  },
+  {
+    name: "6. external blocker object WebJamApps/web-jam-tools#2093 runs it -> pass",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    loadBlockers: () =>
+      Promise.resolve([{ label: "WebJamApps/web-jam-tools#2093", state: "OPEN", body: LINT_LLC }]),
+  },
+  {
+    name: "7. a.html exists, b.html NotFound and OPEN 2093 renders b -> pass",
+    body: `Run \`${FIN}/a-runbook.md\` then \`${FIN}/b-runbook.md\`.`,
+    stat: fakeStat([`${FIN}/a-runbook.html`]),
+    loadBlockers: () =>
+      Promise.resolve(open2093(`\`deno task design:lint-runbook ${FIN}/b-runbook.md\``)),
+  },
+  {
+    name: "8. no blocked_by, .html NotFound -> refused",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    refusal: ["llc-income-for-penalty-check-runbook.md", LLC_HTML],
+  },
+  {
+    name: "9. CLOSED 2093 runs it -> refused",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    loadBlockers: () => Promise.resolve([{ label: "2093", state: "CLOSED", body: LINT_LLC }]),
+    refusal: ["llc-income-for-penalty-check-runbook.md", "no open blocked_by blocker"],
+  },
+  {
+    name: "10. OPEN 2093 mentions the path only in prose -> refused",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    loadBlockers: () => Promise.resolve(open2093(`Write \`${LLC_MD}\` for Josh.`)),
+    refusal: ["llc-income-for-penalty-check-runbook.md", "no open blocked_by blocker"],
+  },
+  {
+    name: "11. OPEN 2093 renders a different runbook -> refused",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    loadBlockers: () =>
+      Promise.resolve(open2093(`\`deno task design:lint-runbook ${FIN}/other-runbook.md\``)),
+    refusal: ["llc-income-for-penalty-check-runbook.md"],
+  },
+  {
+    name: "12. both .html NotFound, OPEN 2093 renders only a -> refused naming b",
+    body: `Run \`${FIN}/a-runbook.md\` then \`${FIN}/b-runbook.md\`.`,
+    stat: fakeStat(),
+    loadBlockers: () =>
+      Promise.resolve(open2093(`\`deno task design:lint-runbook ${FIN}/a-runbook.md\``)),
+    refusal: ["b-runbook.md"],
+  },
+  {
+    name: "13. blocker 2093 cannot be read -> refused (fail closed), naming 2093",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    loadBlockers: () =>
+      Promise.reject(new Error("blocker WebJamApps/web-jam-tools#2093 cannot be read")),
+    refusal: ["2093", "cannot be read"],
+  },
+  {
+    name: '14. in-plan blocker "nonexistent-id" resolves to nothing -> refused, naming it',
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat(),
+    loadBlockers: () => Promise.reject(new Error('blocker "nonexistent-id" cannot be resolved')),
+    refusal: ['"nonexistent-id"'],
+  },
+  {
+    name: "15a. .html is a directory -> refused (never defers to blockers)",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat([], [LLC_HTML]),
+    loadBlockers: () => Promise.resolve(open2093(LINT_LLC)),
+    refusal: ["not a regular file"],
+  },
+  {
+    name: "15b. .html stat throws PermissionDenied -> refused (never defers to blockers)",
+    body: `Run \`${LLC_MD}\`.`,
+    stat: fakeStat([], [], [LLC_HTML]),
+    loadBlockers: () => Promise.resolve(open2093(LINT_LLC)),
+    refusal: ["cannot verify HTML page"],
+  },
+  {
+    name: "16. bare runbook name -> refused even when OPEN 2093 renders the full path",
+    body: "Run `llc-income-for-penalty-check-runbook.md`.",
+    stat: fakeStat(),
+    loadBlockers: () => Promise.resolve(open2093(LINT_LLC)),
+    refusal: ["not a full path", "llc-income-for-penalty-check-runbook.md"],
+  },
+];
+
+for (const c of PAIRED_CASES) {
+  Deno.test(`checkJoshBodyRunbookHtmlPages paired Josh case ${c.name}`, async () => {
+    const run = () =>
+      checkJoshBodyRunbookHtmlPages(c.body, {
+        issueTitle: "Manual step: run the runbook",
+        env: homeEnv,
+        statPath: c.stat,
+        loadBlockers: c.loadBlockers,
+      });
+    if (!c.refusal) {
+      await run();
+      return;
+    }
+    const err = await assertRejects(run, Error, "Refused to file issue");
+    for (const fragment of c.refusal) assertStringIncludes(err.message, fragment);
+  });
+}
+
+Deno.test("blockerRendersRunbook matches only a design:lint-runbook argument naming the exact path", () => {
+  assertEquals(blockerRendersRunbook(LINT_LLC, LLC_MD, homeEnv), true);
+  assertEquals(
+    blockerRendersRunbook(
+      "`deno task design:lint-runbook -- ${HOME}/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md`",
+      LLC_MD,
+      homeEnv,
+    ),
+    true,
+  );
+  assertEquals(
+    blockerRendersRunbook(
+      `\`deno task design:lint-runbook file://${LLC_MD}\``,
+      LLC_MD,
+      homeEnv,
+    ),
+    true,
+  );
+  assertEquals(blockerRendersRunbook(`Writes \`${LLC_MD}\`.`, LLC_MD, homeEnv), false);
+  assertEquals(
+    blockerRendersRunbook(
+      "`deno task design:lint-runbook llc-income-for-penalty-check-runbook.md`",
+      LLC_MD,
+      homeEnv,
+    ),
+    false,
+  );
+});
+
+Deno.test("parseRunbookBlockerView reads state and body and fails closed naming the blocker", () => {
+  assertEquals(
+    parseRunbookBlockerView("WebJamApps/web-jam-tools#2093", {
+      code: 0,
+      stdout: JSON.stringify({ state: "OPEN", body: LINT_LLC }),
+      stderr: "",
+    }),
+    { label: "WebJamApps/web-jam-tools#2093", state: "OPEN", body: LINT_LLC },
+  );
+  for (
+    const result of [
+      { code: 1, stdout: "", stderr: "HTTP 401" },
+      { code: 0, stdout: "not json", stderr: "" },
+      { code: 0, stdout: JSON.stringify({ state: "OPEN" }), stderr: "" },
+      { code: 0, stdout: JSON.stringify({ body: "x" }), stderr: "" },
+      { code: 0, stdout: "null", stderr: "" },
+    ]
+  ) {
+    const err = assertThrows(() =>
+      parseRunbookBlockerView("WebJamApps/web-jam-tools#2093", result)
+    );
+    assertStringIncludes((err as Error).message, "WebJamApps/web-jam-tools#2093");
   }
 });
