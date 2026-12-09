@@ -4,8 +4,10 @@
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
+  bodyCommandParts,
   checkIssueTestCommands,
   checkPlanRowTestCommands,
+  shellWords,
   testCommandsChecked,
 } from "../src/shared/test_commands.ts";
 import { appendixFiles, type Stub, stubGh } from "./support/test_commands_fixture.ts";
@@ -455,4 +457,20 @@ Deno.test("test commands: a string bin entry provides the package's own name", a
     await runIssue({ repo: "web-jam-back", body: issueBody(span("npx eslint .")) }),
     null,
   );
+});
+
+Deno.test("a shell comment ends tokenizing before any operator inside it, keeping quoted and escaped hashes", () => {
+  assertEquals(
+    bodyCommandParts("`cat notes.md # see && deno task design:lint-runbook /tmp/x-runbook.md`"),
+    ["cat notes.md"],
+  );
+  assertEquals(
+    bodyCommandParts("```sh\necho hi #; deno task test\ndeno task lint\n```"),
+    ["echo hi", "deno task lint"],
+  );
+  assertEquals(shellWords("deno task t '/tmp/a #b.md'"), ["deno", "task", "t", "/tmp/a #b.md"]);
+  assertEquals(shellWords('deno task t "/tmp/a #b.md"'), ["deno", "task", "t", "/tmp/a #b.md"]);
+  assertEquals(shellWords("deno task t /tmp/a\\#b.md"), ["deno", "task", "t", "/tmp/a#b.md"]);
+  assertEquals(shellWords("deno task t \\#b.md"), ["deno", "task", "t", "#b.md"]);
+  assertEquals(shellWords("deno task t a#b.md"), ["deno", "task", "t", "a#b.md"]);
 });

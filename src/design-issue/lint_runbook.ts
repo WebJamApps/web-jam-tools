@@ -612,11 +612,21 @@ function parseRunbookCliArgs(args: string[]) {
   });
 }
 
-/** The runbook path `deno task design:lint-runbook <args>` lints and renders: `--runbook`, then
- * `--doc`, then the first positional argument, or "" when none is given. */
-export function runbookPathFromArgs(args: string[]): string {
+/** What `deno task design:lint-runbook <args>` does: print usage (`--help`/`-h`, which reads and
+ * renders nothing), or lint and render `runbookPath`, chosen as `--runbook`, then `--doc`, then the
+ * first positional argument ("" when none is given). */
+export type RunbookCliAction =
+  | { help: true }
+  | { help: false; json: boolean; runbookPath: string };
+
+export function runbookCliAction(args: string[]): RunbookCliAction {
   const flags = parseRunbookCliArgs(args);
-  return flags.runbook || flags.doc || (flags._.length > 0 ? String(flags._[0]) : "");
+  if (flags.help) return { help: true };
+  return {
+    help: false,
+    json: flags.json,
+    runbookPath: flags.runbook || flags.doc || (flags._.length > 0 ? String(flags._[0]) : ""),
+  };
 }
 
 /**
@@ -626,9 +636,9 @@ export async function runLintRunbookCli(
   args: string[],
   options?: LintAndRenderRunbookOptions,
 ): Promise<number> {
-  const flags = parseRunbookCliArgs(args);
+  const action = runbookCliAction(args);
 
-  if (flags.help) {
+  if (action.help) {
     console.log(`Usage: deno task design:lint-runbook <runbook.md> [options]
 
 Checks a manual verification runbook against required format rules and renders a dark-mode HTML page on pass:
@@ -652,7 +662,7 @@ Options:
     return 0;
   }
 
-  const runbookPath = runbookPathFromArgs(args);
+  const runbookPath = action.runbookPath;
   if (!runbookPath || runbookPath.trim() === "") {
     console.error("Error: Missing required runbook path.");
     console.error("Usage: deno task design:lint-runbook <runbook.md>");
@@ -662,7 +672,7 @@ Options:
   try {
     const result = await lintAndRenderRunbookFile(runbookPath, options);
 
-    if (flags.json) {
+    if (action.json) {
       console.log(JSON.stringify(result, null, 2));
     } else if (result.valid) {
       console.log(

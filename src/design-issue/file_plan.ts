@@ -625,6 +625,18 @@ export async function filePlan(
 
   // Validate every body, including epics and manual steps, before any issue is filed.
   const bodies = new Map<PlanIssueItem, string>();
+  // One blocker lookup per plan item for this whole run: the runbook HTML page check before
+  // anything is filed and the same check while filing read the same result, so a lookup can never
+  // pass first and fail after an issue has been created.
+  const itemBlockers = new Map<PlanIssueItem, Promise<RunbookBlocker[]>>();
+  const blockersOf = (item: PlanIssueItem): Promise<RunbookBlocker[]> => {
+    let blockers = itemBlockers.get(item);
+    if (!blockers) {
+      blockers = loadPlanItemBlockers(plan, item, bodies, deps);
+      itemBlockers.set(item, blockers);
+    }
+    return blockers;
+  };
   for (const { item } of allItems) {
     const body = await resolvePlanItemBody(item, deps);
     const datedNames = findDatedRunbookNames(body ?? defaultPlanBody(item), "issue");
@@ -815,7 +827,7 @@ export async function filePlan(
         issueTitle: item.title,
         env: deps.approvalEnv,
         statPath: deps.statPath,
-        loadBlockers: () => loadPlanItemBlockers(plan, item, bodies, deps),
+        loadBlockers: () => blockersOf(item),
       });
     }
     if (!hasModelLabel && (labels.includes("Josh") || tier?.trim() === "Josh")) continue;
@@ -1047,8 +1059,8 @@ export async function filePlan(
         parent: parentOption,
         author: options.author,
         // Its native blocked_by links are made after every child is filed, so the runbook HTML
-        // page check reads the same plan blockers here as it did before anything was filed.
-        runbookBlockers: () => loadPlanItemBlockers(plan, childItem, bodies, deps),
+        // page check reuses the blockers it read before anything was filed.
+        runbookBlockers: () => blockersOf(childItem),
       };
 
       console.log(

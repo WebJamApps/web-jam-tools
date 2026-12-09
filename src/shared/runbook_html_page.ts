@@ -1,6 +1,6 @@
 import * as path from "@std/path";
 import { isDesignDocFilename } from "./design_body.ts";
-import { runbookPathFromArgs } from "../design-issue/lint_runbook.ts";
+import { runbookCliAction } from "../design-issue/lint_runbook.ts";
 import { isFullLocalPath, normalizeLocalPath } from "./local_path.ts";
 import { bodyCommandParts, shellWords } from "./test_commands.ts";
 
@@ -66,18 +66,17 @@ const DENO_TASK_VALUE_FLAGS = new Set(["--config", "-c", "--cwd"]);
 
 /**
  * The runbook path a `deno task design:lint-runbook` invocation renders, read with the task's own
- * option precedence (`--runbook`, then `--doc`, then the first positional argument), or undefined
- * when `commandPart` is not that invocation. A word starting with `#` begins a shell comment.
+ * argument handling (`--runbook`, then `--doc`, then the first positional argument), or undefined
+ * when `commandPart` is not that invocation or only prints usage (`--help`/`-h`).
  */
 export function lintRunbookInvocationPath(commandPart: string): string | undefined {
   const words = shellWords(commandPart);
-  const comment = words.findIndex((word) => word.startsWith("#"));
-  if (comment !== -1) words.length = comment;
   if (words[0] !== "deno" || words[1] !== "task") return undefined;
   let i = 2;
   while (words[i]?.startsWith("-")) i += DENO_TASK_VALUE_FLAGS.has(words[i]) ? 2 : 1;
   if (words[i] !== "design:lint-runbook") return undefined;
-  return runbookPathFromArgs(words.slice(i + 1)) || undefined;
+  const action = runbookCliAction(words.slice(i + 1));
+  return action.help ? undefined : action.runbookPath || undefined;
 }
 
 /** True when `blockerBody` invokes `deno task design:lint-runbook` on exactly `resolvedMdPath`,

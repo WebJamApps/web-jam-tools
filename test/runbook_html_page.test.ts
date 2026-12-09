@@ -565,3 +565,64 @@ Deno.test("lintRunbookInvocationPath follows the task's option precedence: --run
     false,
   );
 });
+
+Deno.test("a design:lint-runbook --help invocation renders nothing, so it never satisfies the check", () => {
+  for (
+    const command of [
+      `deno task design:lint-runbook --help ${LLC_MD}`,
+      `deno task design:lint-runbook -h ${LLC_MD}`,
+      `deno task design:lint-runbook --runbook ${LLC_MD} --help`,
+    ]
+  ) {
+    assertEquals(lintRunbookInvocationPath(command), undefined, command);
+    assertEquals(blockerRendersRunbook(`\`${command}\``, LLC_MD, homeEnv), false, command);
+  }
+});
+
+Deno.test("an operator inside a trailing shell comment never yields a render command", () => {
+  assertEquals(
+    blockerRendersRunbook(
+      `\`cat notes.md # then && deno task design:lint-runbook ${LLC_MD}\``,
+      LLC_MD,
+      homeEnv,
+    ),
+    false,
+  );
+  assertEquals(
+    blockerRendersRunbook(
+      `\`\`\`sh\necho done #; deno task design:lint-runbook ${LLC_MD}\n\`\`\``,
+      LLC_MD,
+      homeEnv,
+    ),
+    false,
+  );
+});
+
+Deno.test("a file:// URL naming another host is refused rather than read as a local relative path", async () => {
+  const remote =
+    "file://fileserver/home/joshua/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md";
+  assertEquals(
+    blockerRendersRunbook(`\`deno task design:lint-runbook ${remote}\``, LLC_MD, homeEnv),
+    false,
+  );
+  const err = await assertRejects(
+    () =>
+      checkJoshBodyRunbookHtmlPages(`Run \`${remote}\`.`, {
+        env: homeEnv,
+        statPath: fakeStat(),
+        loadBlockers: () => Promise.resolve(open2093(LINT_LLC)),
+      }),
+    Error,
+    "unreadable runbook path",
+  );
+  assertStringIncludes(err.message, "only a local absolute file URL");
+  // file://localhost/ and file:/// still name local files
+  assertEquals(
+    blockerRendersRunbook(
+      `\`deno task design:lint-runbook file://localhost${LLC_MD}\``,
+      LLC_MD,
+      homeEnv,
+    ),
+    true,
+  );
+});

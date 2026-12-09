@@ -1003,3 +1003,30 @@ Deno.test("an undecodable file:// runbook path fails in the task and never satis
     false,
   );
 });
+
+Deno.test("design:lint-runbook refuses a file:// URL naming another host and leaves local files alone (web-jam-tools#2095)", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "lint-runbook-remote-uri-" });
+  const cwd = Deno.cwd();
+  try {
+    // Before the fix, file://otherhost/x-runbook.md resolved to <cwd>/otherhost/x-runbook.md.
+    Deno.chdir(tempDir);
+    await Deno.mkdir(path.join(tempDir, "otherhost"));
+    const strayHtml = path.join(tempDir, "otherhost", "x-runbook.html");
+    await Deno.writeTextFile(strayHtml, "<html></html>");
+    await Deno.copyFile(
+      path.join(FIXTURES_DIR, "valid-runbook.md"),
+      path.join(tempDir, "otherhost", "x-runbook.md"),
+    );
+    const uri = "file://otherhost/x-runbook.md";
+    assertEquals(await runLintRunbookCli([uri]), 1);
+    await assertRejects(
+      () => lintAndRenderRunbookFile(uri),
+      Error,
+      "only a local absolute file URL",
+    );
+    assertEquals(await Deno.readTextFile(strayHtml), "<html></html>");
+  } finally {
+    Deno.chdir(cwd);
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});

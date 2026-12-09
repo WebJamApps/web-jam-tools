@@ -2891,7 +2891,14 @@ Deno.test("filePlan live filing carries plan blockers into issue creation, files
       "/home/joshua/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md";
     const LINT_LLC = `\`deno task design:lint-runbook ${LLC_MD}\``;
 
-    const filePaired = async (joshBlockedBy: unknown[]) => {
+    type View = { code: number; stdout: string; stderr: string };
+    const OPEN_VIEW: View = {
+      code: 0,
+      stdout: JSON.stringify({ state: "OPEN", body: LINT_LLC }),
+      stderr: "",
+    };
+    // viewResults answers each successive `gh issue view` in turn; any read past its end fails.
+    const filePaired = async (joshBlockedBy: unknown[], viewResults: View[] = [OPEN_VIEW]) => {
       const planPath = path.join(tmpDir, "plan.json");
       await Deno.writeTextFile(
         planPath,
@@ -2931,11 +2938,9 @@ Deno.test("filePlan live filing carries plan blockers into issue creation, files
           const cmdStr = cmd.join(" ");
           if (cmd[1] === "issue" && cmd[2] === "view") {
             views.push(cmd);
-            return Promise.resolve({
-              code: 0,
-              stdout: JSON.stringify({ state: "OPEN", body: LINT_LLC }),
-              stderr: "",
-            });
+            return Promise.resolve(
+              viewResults[views.length - 1] ?? { code: 1, stdout: "", stderr: "HTTP 502" },
+            );
           }
           if (cmdStr.includes("gh issue create")) {
             const num = nextNum++;
@@ -2985,12 +2990,17 @@ Deno.test("filePlan live filing carries plan blockers into issue creation, files
           return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
         },
       };
-      const result = await filePlan({ planPath, approvalCheck: APPROVE_ALL, deps });
-      return { result, filed, views, links };
+      return {
+        run: () => filePlan({ planPath, approvalCheck: APPROVE_ALL, deps }),
+        filed,
+        views,
+        links,
+      };
     };
 
     // In-plan blocker: both issues filed, child 2 linked to child 1, no gh issue view needed
-    const inPlan = await filePaired([1]);
+    const inPlanRun = await filePaired([1]);
+    const inPlan = { ...inPlanRun, result: await inPlanRun.run() };
     assertEquals(inPlan.result.children.map((c) => c.number), [901, 902]);
     assertEquals(inPlan.filed[902].title, "Manual step: run the LLC income runbook");
     assertEquals(inPlan.result.dependencyLinksCount, 1);
@@ -2999,13 +3009,25 @@ Deno.test("filePlan live filing carries plan blockers into issue creation, files
     assertEquals(inPlan.links[0].includes("issue_id=90100"), true);
     assertEquals(inPlan.views, []);
 
-    // External blocker: read before filing and again when the Josh issue is created
-    const external = await filePaired([{ repo: "WebJamApps/web-jam-tools", number: 2093 }]);
+    // External blocker: read once, before filing, and that result is reused when the Josh issue is
+    // created. A second read would fail here (viewResults holds one answer), so filing proves reuse.
+    const externalRun = await filePaired([{ repo: "WebJamApps/web-jam-tools", number: 2093 }]);
+    const external = { ...externalRun, result: await externalRun.run() };
     assertEquals(external.result.children.map((c) => c.number), [901, 902]);
     assertEquals(external.result.dependencyLinksCount, 1);
     assertStringIncludes(external.links[0].join(" "), "issues/902/dependencies/blocked_by");
     assertEquals(external.links[0].includes("issue_id=209300"), true);
-    assertEquals(external.views.length, 2);
+    assertEquals(external.views.length, 1);
+
+    // External lookup fails before filing -> refused, and no issue is created
+    const failing = await filePaired(
+      [{ repo: "WebJamApps/web-jam-tools", number: 2093 }],
+      [{ code: 1, stdout: "", stderr: "HTTP 502" }],
+    );
+    const failErr = await assertRejects(failing.run, Error, "Refused to file plan");
+    assertStringIncludes(failErr.message, "WebJamApps/web-jam-tools#2093");
+    assertEquals(Object.keys(failing.filed), []);
+    assertEquals(failing.links, []);
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }

@@ -7,8 +7,8 @@ export function isFullLocalPath(rawPath: string): boolean {
 
 /**
  * Resolves a local path to an absolute one, decoding a `file://` URI (with or without
- * `localhost`) and expanding `~`, `$HOME` and `${HOME}`. Throws when a `file://` URI cannot be
- * decoded. Shared by the runbook renderer and the runbook HTML page check so both read a path the
+ * `localhost`) and expanding `~`, `$HOME` and `${HOME}`. Throws when a `file://` URI names another
+ * host or no absolute path, or cannot be decoded. Shared by the runbook renderer and the runbook HTML page check so both read a path the
  * same way.
  */
 export function normalizeLocalPath(
@@ -21,6 +21,11 @@ export function normalizeLocalPath(
     cleaned = cleaned.replace(/^file:\/\//i, "");
     if (/^localhost\//i.test(cleaned)) {
       cleaned = cleaned.slice("localhost".length);
+    }
+    if (!cleaned.startsWith("/")) {
+      throw new Error(
+        `Refusing file:// runbook path "${rawPath}": only a local absolute file URL (file:///path or file://localhost/path) names a file on this machine`,
+      );
     }
     try {
       cleaned = decodeURIComponent(cleaned);
