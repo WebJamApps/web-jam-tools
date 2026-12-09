@@ -626,3 +626,26 @@ Deno.test("a file:// URL naming another host is refused rather than read as a lo
     true,
   );
 });
+
+Deno.test("an option before the task name that is not known to run the task never satisfies the check", () => {
+  for (
+    const command of [
+      `deno task --help design:lint-runbook ${LLC_MD}`,
+      `deno task -h design:lint-runbook ${LLC_MD}`,
+      `deno task --eval design:lint-runbook ${LLC_MD}`,
+      `deno task --config deno.json --help design:lint-runbook ${LLC_MD}`,
+    ]
+  ) {
+    assertEquals(lintRunbookInvocationPath(command), undefined, command);
+    assertEquals(blockerRendersRunbook(`\`${command}\``, LLC_MD, homeEnv), false, command);
+  }
+  for (
+    const command of [
+      `deno task --config ~/WebJamApps/web-jam-tools/deno.json design:lint-runbook ${LLC_MD}`,
+      `deno task --config=deno.json -q design:lint-runbook ${LLC_MD}`,
+      `deno task --cwd /tmp --quiet design:lint-runbook ${LLC_MD}`,
+    ]
+  ) {
+    assertEquals(lintRunbookInvocationPath(command), LLC_MD, command);
+  }
+});

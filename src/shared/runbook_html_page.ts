@@ -61,19 +61,35 @@ export function parseRunbookBlockerView(
   return { label, state: record.state, body: record.body };
 }
 
-/** `deno task` options that take the next word as their value. */
+/** `deno task` options before the task name that still run that task, taking the next word as their value. */
 const DENO_TASK_VALUE_FLAGS = new Set(["--config", "-c", "--cwd"]);
+/** `deno task` options before the task name that still run that task and take no value. */
+const DENO_TASK_PLAIN_FLAGS = new Set(["--quiet", "-q"]);
+
+/** How many words the `deno task` option at `word` spans, or 0 when it is not one known to still
+ * run the named task (`--help` and every unrecognized option are refused, so they never count). */
+function denoTaskOptionWidth(word: string): number {
+  if (DENO_TASK_VALUE_FLAGS.has(word)) return 2;
+  if (DENO_TASK_PLAIN_FLAGS.has(word)) return 1;
+  const eq = word.indexOf("=");
+  return eq > 0 && DENO_TASK_VALUE_FLAGS.has(word.slice(0, eq)) ? 1 : 0;
+}
 
 /**
  * The runbook path a `deno task design:lint-runbook` invocation renders, read with the task's own
  * argument handling (`--runbook`, then `--doc`, then the first positional argument), or undefined
- * when `commandPart` is not that invocation or only prints usage (`--help`/`-h`).
+ * when `commandPart` is not that invocation or only prints usage (`--help`/`-h` after the task
+ * name, or any option before it other than `--config`/`-c`/`--cwd`/`--quiet`/`-q`).
  */
 export function lintRunbookInvocationPath(commandPart: string): string | undefined {
   const words = shellWords(commandPart);
   if (words[0] !== "deno" || words[1] !== "task") return undefined;
   let i = 2;
-  while (words[i]?.startsWith("-")) i += DENO_TASK_VALUE_FLAGS.has(words[i]) ? 2 : 1;
+  while (words[i]?.startsWith("-")) {
+    const width = denoTaskOptionWidth(words[i]);
+    if (width === 0) return undefined;
+    i += width;
+  }
   if (words[i] !== "design:lint-runbook") return undefined;
   const action = runbookCliAction(words.slice(i + 1));
   return action.help ? undefined : action.runbookPath || undefined;
