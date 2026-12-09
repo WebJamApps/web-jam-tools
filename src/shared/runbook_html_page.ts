@@ -1,6 +1,8 @@
 import * as path from "@std/path";
 import { isDesignDocFilename } from "./design_body.ts";
-import { lintRunbookCommandPaths } from "./dated_runbook_names.ts";
+import { runbookPathFromArgs } from "../design-issue/lint_runbook.ts";
+import { isFullLocalPath, normalizeLocalPath } from "./local_path.ts";
+import { bodyCommandParts, shellWords } from "./test_commands.ts";
 
 export interface RunbookMarkdownRef {
   raw: string;
@@ -59,14 +61,35 @@ export function parseRunbookBlockerView(
   return { label, state: record.state, body: record.body };
 }
 
-/** True when `blockerBody` runs `design:lint-runbook` on exactly `resolvedMdPath`. */
+/** `deno task` options that take the next word as their value. */
+const DENO_TASK_VALUE_FLAGS = new Set(["--config", "-c", "--cwd"]);
+
+/**
+ * The runbook path a `deno task design:lint-runbook` invocation renders, read with the task's own
+ * option precedence (`--runbook`, then `--doc`, then the first positional argument), or undefined
+ * when `commandPart` is not that invocation. A word starting with `#` begins a shell comment.
+ */
+export function lintRunbookInvocationPath(commandPart: string): string | undefined {
+  const words = shellWords(commandPart);
+  const comment = words.findIndex((word) => word.startsWith("#"));
+  if (comment !== -1) words.length = comment;
+  if (words[0] !== "deno" || words[1] !== "task") return undefined;
+  let i = 2;
+  while (words[i]?.startsWith("-")) i += DENO_TASK_VALUE_FLAGS.has(words[i]) ? 2 : 1;
+  if (words[i] !== "design:lint-runbook") return undefined;
+  return runbookPathFromArgs(words.slice(i + 1)) || undefined;
+}
+
+/** True when `blockerBody` invokes `deno task design:lint-runbook` on exactly `resolvedMdPath`,
+ * inline in a backtick span or on a fenced code line; a mention in prose or a comment never counts. */
 export function blockerRendersRunbook(
   blockerBody: string,
   resolvedMdPath: string,
   env?: (name: string) => string | undefined,
 ): boolean {
-  return lintRunbookCommandPaths(blockerBody).some((argument) => {
-    if (!isFullLocalPath(argument)) return false;
+  return bodyCommandParts(blockerBody).some((part) => {
+    const argument = lintRunbookInvocationPath(part);
+    if (argument === undefined || !isFullLocalPath(argument)) return false;
     try {
       return normalizeLocalPath(argument, env) === resolvedMdPath;
     } catch {
@@ -120,43 +143,6 @@ export function isRunbookMarkdownFilename(filename: string): boolean {
 
 function stripFragmentAndQueryAfterMd(rawPath: string): string {
   return rawPath.trim().replace(/(\.md)[?#].*$/i, "$1");
-}
-
-function isFullLocalPath(rawPath: string): boolean {
-  return /^(?:file:\/\/|\/|~\/|\$HOME\/|\$\{HOME\}\/)/i.test(rawPath);
-}
-
-function normalizeLocalPath(
-  rawPath: string,
-  env?: (name: string) => string | undefined,
-): string {
-  const home = (env?.("HOME") ?? Deno.env.get("HOME") ?? "/home/joshua").replace(/\/+$/, "");
-  let cleaned = stripFragmentAndQueryAfterMd(rawPath);
-  if (/^file:\/\//i.test(cleaned)) {
-    cleaned = cleaned.replace(/^file:\/\//i, "");
-    if (/^localhost\//i.test(cleaned)) {
-      cleaned = cleaned.slice("localhost".length);
-    }
-    try {
-      cleaned = decodeURIComponent(cleaned);
-    } catch (err) {
-      throw new Error(
-        `Cannot decode file:// runbook path "${rawPath}": ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-    }
-  }
-  if (cleaned.startsWith("~/")) {
-    cleaned = `${home}/${cleaned.slice(2)}`;
-  } else if (cleaned === "~") {
-    cleaned = home;
-  } else if (cleaned.startsWith("$HOME/")) {
-    cleaned = `${home}/${cleaned.slice("$HOME/".length)}`;
-  } else if (cleaned.startsWith("${HOME}/")) {
-    cleaned = `${home}/${cleaned.slice("${HOME}/".length)}`;
-  }
-  return path.resolve(cleaned);
 }
 
 /**

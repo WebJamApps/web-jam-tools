@@ -1046,6 +1046,9 @@ export async function filePlan(
         priority: childItem.priority,
         parent: parentOption,
         author: options.author,
+        // Its native blocked_by links are made after every child is filed, so the runbook HTML
+        // page check reads the same plan blockers here as it did before anything was filed.
+        runbookBlockers: () => loadPlanItemBlockers(plan, childItem, bodies, deps),
       };
 
       console.log(

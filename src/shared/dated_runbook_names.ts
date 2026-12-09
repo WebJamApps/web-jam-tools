@@ -36,9 +36,7 @@ function filenameReferences(text: string) {
   });
 }
 
-/** The path argument of each `design:lint-runbook` command in `text`, as written: leading flags are
- * skipped, `--runbook`, `--doc` and `--` take the next word, and trailing punctuation is dropped. */
-export function lintRunbookCommandPaths(text: string): string[] {
+function commandArguments(text: string): string[] {
   const paths: string[] = [];
   for (const match of text.matchAll(/(?:^|[\s`"'(])design:lint-runbook(?=[ \t])/g)) {
     const rest = text.slice(match.index! + match[0].length).split("`", 1)[0];
@@ -57,11 +55,7 @@ export function lintRunbookCommandPaths(text: string): string[] {
       break;
     }
   }
-  return paths.map((argument) => argument.replace(/[.,;:!?)}\]]+$/, ""));
-}
-
-function commandArguments(text: string): string[] {
-  return lintRunbookCommandPaths(text).map((argument) => path.basename(argument));
+  return paths.map((argument) => path.basename(argument.replace(/[.,;:!?)}\]]+$/, "")));
 }
 
 function datedNamesOnLine(text: string, line: number, fenced: boolean): DatedRunbookName[] {

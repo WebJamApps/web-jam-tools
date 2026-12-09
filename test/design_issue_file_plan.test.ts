@@ -2881,3 +2881,132 @@ Deno.test("filePlan reads in-plan and external blocked_by blockers for a missing
     await Deno.remove(tmpDir, { recursive: true });
   }
 });
+
+Deno.test("filePlan live filing carries plan blockers into issue creation, files both issues and links the dependency (web-jam-tools#2095)", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "file-plan-paired-josh-live-" });
+  try {
+    const designPath = path.join(tmpDir, "test-design.md");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    const LLC_MD =
+      "/home/joshua/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md";
+    const LINT_LLC = `\`deno task design:lint-runbook ${LLC_MD}\``;
+
+    const filePaired = async (joshBlockedBy: unknown[]) => {
+      const planPath = path.join(tmpDir, "plan.json");
+      await Deno.writeTextFile(
+        planPath,
+        JSON.stringify({
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          children: [
+            {
+              title: "Write the LLC income runbook",
+              tier: "Hydrogen",
+              body:
+                `## What this builds\n\nWrites the runbook and renders it with ${LINT_LLC}.\n\n## Design reference\n\n\`${designPath}\`\n\n## Files changed\n\n- docs/a.md\n\n## Acceptance criteria\n\n- [ ] Builds "Manual Steps & Runbooks"\n`,
+            },
+            {
+              title: "Manual step: run the LLC income runbook",
+              tier: "Josh",
+              labels: ["Josh"],
+              blocked_by: joshBlockedBy,
+              body:
+                `## What this builds\n\nRun \`${LLC_MD}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+            },
+          ],
+        }),
+      );
+
+      let nextNum = 901;
+      const filed: Record<number, { title: string; labels: string[] }> = {};
+      const views: string[][] = [];
+      const links: string[][] = [];
+      const deps: ExecDeps = {
+        approvalEnv: (k) => k === "HOME" ? "/home/joshua" : undefined,
+        readFileText: (p) => Deno.readTextFile(p),
+        statPath: (p) => Promise.reject(new Deno.errors.NotFound(p)),
+        runCmd(cmd: string[]) {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
+          const cmdStr = cmd.join(" ");
+          if (cmd[1] === "issue" && cmd[2] === "view") {
+            views.push(cmd);
+            return Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({ state: "OPEN", body: LINT_LLC }),
+              stderr: "",
+            });
+          }
+          if (cmdStr.includes("gh issue create")) {
+            const num = nextNum++;
+            const labels = cmd.flatMap((arg, i) => cmd[i - 1] === "--label" ? arg.split(",") : []);
+            filed[num] = { title: cmd[cmd.indexOf("--title") + 1], labels };
+            return Promise.resolve({
+              code: 0,
+              stdout: `https://github.com/WebJamApps/web-jam-tools/issues/${num}\n`,
+              stderr: "",
+            });
+          }
+          if (cmdStr.includes("graphql")) {
+            return Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    issue: { id: "N" },
+                    issueTypes: { nodes: [{ id: "T", name: "Task" }] },
+                  },
+                },
+              }),
+              stderr: "",
+            });
+          }
+          if (cmdStr.includes("dependencies/blocked_by")) {
+            if (cmd.includes("--method")) links.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+          }
+          if (cmd[1] === "api" && cmd[2].includes("/issues?state=open")) {
+            return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+          }
+          if (cmd[0] === "gh" && cmd[1] === "api" && !cmd.includes("--method")) {
+            const num = parseInt(cmd[2].match(/\/issues\/(\d+)/)?.[1] ?? "0", 10);
+            return Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({
+                id: num * 100,
+                number: num,
+                title: filed[num]?.title ?? `Issue ${num}`,
+                type: { name: "Task" },
+                labels: (filed[num]?.labels ?? []).map((name) => ({ name })),
+              }),
+              stderr: "",
+            });
+          }
+          return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+        },
+      };
+      const result = await filePlan({ planPath, approvalCheck: APPROVE_ALL, deps });
+      return { result, filed, views, links };
+    };
+
+    // In-plan blocker: both issues filed, child 2 linked to child 1, no gh issue view needed
+    const inPlan = await filePaired([1]);
+    assertEquals(inPlan.result.children.map((c) => c.number), [901, 902]);
+    assertEquals(inPlan.filed[902].title, "Manual step: run the LLC income runbook");
+    assertEquals(inPlan.result.dependencyLinksCount, 1);
+    assertEquals(inPlan.links.length, 1);
+    assertStringIncludes(inPlan.links[0].join(" "), "issues/902/dependencies/blocked_by");
+    assertEquals(inPlan.links[0].includes("issue_id=90100"), true);
+    assertEquals(inPlan.views, []);
+
+    // External blocker: read before filing and again when the Josh issue is created
+    const external = await filePaired([{ repo: "WebJamApps/web-jam-tools", number: 2093 }]);
+    assertEquals(external.result.children.map((c) => c.number), [901, 902]);
+    assertEquals(external.result.dependencyLinksCount, 1);
+    assertStringIncludes(external.links[0].join(" "), "issues/902/dependencies/blocked_by");
+    assertEquals(external.links[0].includes("issue_id=209300"), true);
+    assertEquals(external.views.length, 2);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});

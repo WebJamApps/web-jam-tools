@@ -14,6 +14,11 @@ import {
   runLintRunbookCli,
 } from "../src/design-issue/lint_runbook.ts";
 import { runCli } from "../src/design-issue/cli.ts";
+import {
+  blockerRendersRunbook,
+  checkJoshBodyRunbookHtmlPages,
+  lintRunbookInvocationPath,
+} from "../src/shared/runbook_html_page.ts";
 
 const FIXTURES_DIR = path.resolve(
   new URL("../test/fixtures/design-issue", import.meta.url).pathname,
@@ -953,4 +958,48 @@ Rendered screenshot appears cleanly with exit code 0.
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
+});
+
+Deno.test("a file:// runbook path the HTML page check accepts from a blocker renders through design:lint-runbook (web-jam-tools#2095)", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "lint-runbook-file-uri-" });
+  try {
+    const opsDir = path.join(tempDir, "My Ops");
+    await Deno.mkdir(opsDir);
+    const runbookPath = path.join(opsDir, "valid-runbook.md");
+    await Deno.copyFile(path.join(FIXTURES_DIR, "valid-runbook.md"), runbookPath);
+    const uri = `file://${encodeURI(runbookPath)}`;
+    const blockerBody = `Render it with \`deno task design:lint-runbook ${uri}\`.`;
+
+    // The guard reads the blocker's command as rendering exactly this runbook...
+    assertEquals(blockerRendersRunbook(blockerBody, runbookPath), true);
+    const argument = lintRunbookInvocationPath(`deno task design:lint-runbook ${uri}`);
+    assertEquals(argument, uri);
+
+    // ...and the task, given that same argument, lints and renders the page beside it.
+    assertEquals(await runLintRunbookCli([argument!]), 0);
+    const html = await Deno.readTextFile(path.join(opsDir, "valid-runbook.html"));
+    assertStringIncludes(html, '<html lang="en" data-theme="dark">');
+
+    // The Josh issue naming the runbook now passes on the rendered page itself.
+    await checkJoshBodyRunbookHtmlPages(`Run \`${runbookPath}\`.`);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("an undecodable file:// runbook path fails in the task and never satisfies the HTML page check (web-jam-tools#2095)", async () => {
+  const uri = "file:///tmp/bad%E0%A4%A-runbook.md";
+  assertEquals(await runLintRunbookCli([uri]), 1);
+  await assertRejects(
+    () => lintAndRenderRunbookFile(uri),
+    Error,
+    "Cannot decode file:// runbook path",
+  );
+  assertEquals(
+    blockerRendersRunbook(
+      `\`deno task design:lint-runbook ${uri}\``,
+      "/tmp/bad%E0%A4%A-runbook.md",
+    ),
+    false,
+  );
 });

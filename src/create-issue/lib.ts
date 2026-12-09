@@ -36,10 +36,14 @@ import { checkIssueTestCommands } from "../shared/test_commands.ts";
 import {
   checkJoshBodyRunbookHtmlPages,
   parseRunbookBlockerView,
+  type RunbookBlocker,
   type RunbookStatResult,
 } from "../shared/runbook_html_page.ts";
 
 export interface CreateIssueOptions {
+  /** Supplies the blockers the runbook HTML page check reads in place of `blockedBy`, for a caller
+   * that links them only after filing (`design:file-plan`). Not a command-line option. */
+  runbookBlockers?: () => Promise<RunbookBlocker[]>;
   repo?: string;
   title: string;
   bodyFile: string;
@@ -853,7 +857,7 @@ export async function createIssueAndVerify(
         issueTitle: options.title,
         env: deps.approvalEnv,
         statPath: deps.statPath,
-        loadBlockers: () =>
+        loadBlockers: options.runbookBlockers ?? (() =>
           Promise.all(blockerRefs.map(async (ref) => {
             const label = `${ref.owner}/${ref.repo}#${ref.number}`;
             const result = await deps.runCmd([
@@ -867,7 +871,7 @@ export async function createIssueAndVerify(
               "state,body",
             ]);
             return parseRunbookBlockerView(label, result);
-          })),
+          }))),
       });
     }
     const isJoshOnly = !hasModelLabel && hasJoshLabel;

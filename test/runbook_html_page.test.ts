@@ -5,6 +5,7 @@ import {
   checkJoshBodyRunbookHtmlPages,
   extractRunbookMarkdownRefs,
   isRunbookMarkdownFilename,
+  lintRunbookInvocationPath,
   parseRunbookBlockerView,
   resolveSiblingHtmlPath,
   type RunbookBlocker,
@@ -501,4 +502,66 @@ Deno.test("parseRunbookBlockerView reads state and body and fails closed naming 
     );
     assertStringIncludes((err as Error).message, "WebJamApps/web-jam-tools#2093");
   }
+});
+
+Deno.test("blockerRendersRunbook counts only real design:lint-runbook invocations, never comments or prose", () => {
+  const notInvocations = [
+    // Prose naming the task and path, outside any code span
+    `After design:lint-runbook ${LLC_MD} has run, Josh reads it.`,
+    // A shell comment in a fenced block
+    `\`\`\`sh\n# deno task design:lint-runbook ${LLC_MD}\n\`\`\``,
+    // A trailing comment after another command
+    `\`\`\`sh\ncat notes.md # deno task design:lint-runbook ${LLC_MD}\n\`\`\``,
+    // The task name in a code span with no deno task invocation
+    `\`design:lint-runbook ${LLC_MD}\``,
+    // A different task whose argument mentions the task name
+    `\`deno task design:lint-doc design:lint-runbook ${LLC_MD}\``,
+    // The path only in a comment after the invocation
+    `\`\`\`sh\ndeno task design:lint-runbook # ${LLC_MD}\n\`\`\``,
+  ];
+  for (const body of notInvocations) {
+    assertEquals(blockerRendersRunbook(body, LLC_MD, homeEnv), false, body);
+  }
+
+  const invocations = [
+    `\`\`\`sh\ncd ~/WebJamApps/web-jam-tools && deno task design:lint-runbook ${LLC_MD}\n\`\`\``,
+    `\`deno task --config ~/WebJamApps/web-jam-tools/deno.json design:lint-runbook ${LLC_MD}\``,
+  ];
+  for (const body of invocations) {
+    assertEquals(blockerRendersRunbook(body, LLC_MD, homeEnv), true, body);
+  }
+});
+
+Deno.test("lintRunbookInvocationPath follows the task's option precedence: --runbook, then --doc, then the first argument", () => {
+  assertEquals(
+    lintRunbookInvocationPath(
+      `deno task design:lint-runbook /tmp/other-runbook.md --runbook ${LLC_MD}`,
+    ),
+    LLC_MD,
+  );
+  assertEquals(
+    lintRunbookInvocationPath(
+      `deno task design:lint-runbook --doc ${LLC_MD} /tmp/other-runbook.md`,
+    ),
+    LLC_MD,
+  );
+  assertEquals(
+    lintRunbookInvocationPath(
+      `deno task design:lint-runbook --runbook=${LLC_MD} --doc /tmp/other-runbook.md`,
+    ),
+    LLC_MD,
+  );
+  assertEquals(lintRunbookInvocationPath(`deno task design:lint-runbook -- ${LLC_MD}`), LLC_MD);
+  assertEquals(lintRunbookInvocationPath("deno task design:lint-runbook --json"), undefined);
+  assertEquals(lintRunbookInvocationPath(`deno task design:lint-doc ${LLC_MD}`), undefined);
+
+  // A blocker whose first argument names the runbook but whose --runbook renders another one
+  assertEquals(
+    blockerRendersRunbook(
+      `\`deno task design:lint-runbook ${LLC_MD} --runbook ${FIN}/other-runbook.md\``,
+      LLC_MD,
+      homeEnv,
+    ),
+    false,
+  );
 });

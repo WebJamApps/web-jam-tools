@@ -274,6 +274,13 @@ export function testCommandParts(body: string): string[] {
   return parts;
 }
 
+/** Every command part anywhere in `body`: its backtick spans outside fences and its fenced lines,
+ * with shell comment lines dropped. */
+export function bodyCommandParts(body: string): string[] {
+  const { fenced, prose } = splitFences(body.split(/\r?\n/));
+  return [...backtickSpans(prose), ...fenced].flatMap(commandParts);
+}
+
 /** Every command part in the backtick spans of `cells`. */
 export function cellCommandParts(cells: string[]): string[] {
   return cells.flatMap((cell) => backtickSpans(cell).flatMap(commandParts));
