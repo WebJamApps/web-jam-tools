@@ -43,7 +43,9 @@ All accounting files reside in `~/Dropbox/web-jam-llms/financial/books/`:
   same way
 - `closed/<year>-<month>/` — the dated copy of the books and the month's reports, saved by the close
 - `reports/<year>/` — year-to-date and annual balance sheets and profit & loss reports
-- `tax/<year>/` — quarterly penalty worksheets and the annual tax package
+- `tax/<year>/` — penalty-check inputs (`return-figures.md`, `withholding-josh.md`,
+  `withholding-maria.md`, `estimated-payments.md`, `llc-income.md`),
+  `penalty-check-worksheet.md`, and the annual tax package
 - `mileage-<year>.csv` — gig and business travel mileage log
 - `repeating-charges.md` — inventory of known recurring business subscriptions
 
