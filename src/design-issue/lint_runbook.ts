@@ -5,7 +5,8 @@
 import { parseArgs } from "@std/cli/parse-args";
 import * as path from "@std/path";
 import { renderDesignDoc, type RenderDesignDocOptions } from "../../scripts/render_design_doc.ts";
-import { expandHome, resolveHtmlPath } from "./gate1.ts";
+import { resolveHtmlPath } from "./gate1.ts";
+import { normalizeLocalPath } from "../shared/local_path.ts";
 
 export interface LintRunbookViolation {
   rule: string;
@@ -459,7 +460,7 @@ async function readRunbookFile(
     throw new Error("Runbook path is required");
   }
 
-  const absPath = path.resolve(expandHome(filePath.trim()));
+  const absPath = normalizeLocalPath(filePath);
 
   let content: string;
   try {
@@ -528,9 +529,15 @@ export async function lintAndRenderRunbookFile(
     ({ absPath, content } = await readRunbookFile(filePath));
   } catch (err) {
     if (filePath && filePath.trim() !== "") {
-      const candidatePath = path.resolve(expandHome(filePath.trim()));
-      const isDir = await Deno.stat(candidatePath).then((s) => s.isDirectory).catch(() => false);
-      if (!isDir) {
+      let candidatePath: string | undefined;
+      try {
+        candidatePath = normalizeLocalPath(filePath);
+      } catch {
+        // An undecodable file:// path names no file, so there is no stale page to remove.
+      }
+      const isDir = candidatePath !== undefined &&
+        await Deno.stat(candidatePath).then((s) => s.isDirectory).catch(() => false);
+      if (candidatePath !== undefined && !isDir) {
         await removeStaleHtmlIfFile(resolveHtmlPath(candidatePath)).catch(() => {});
       }
     }
@@ -590,14 +597,8 @@ export async function lintAndRenderRunbookFile(
   };
 }
 
-/**
- * CLI runner for deno task design:lint-runbook <runbook.md>.
- */
-export async function runLintRunbookCli(
-  args: string[],
-  options?: LintAndRenderRunbookOptions,
-): Promise<number> {
-  const flags = parseArgs(args, {
+function parseRunbookCliArgs(args: string[]) {
+  return parseArgs(args, {
     boolean: ["help", "json"],
     string: ["runbook", "doc"],
     alias: {
@@ -609,8 +610,35 @@ export async function runLintRunbookCli(
       json: false,
     },
   });
+}
 
-  if (flags.help) {
+/** What `deno task design:lint-runbook <args>` does: print usage (`--help`/`-h`, which reads and
+ * renders nothing), or lint and render `runbookPath`, chosen as `--runbook`, then `--doc`, then the
+ * first positional argument ("" when none is given). */
+export type RunbookCliAction =
+  | { help: true }
+  | { help: false; json: boolean; runbookPath: string };
+
+export function runbookCliAction(args: string[]): RunbookCliAction {
+  const flags = parseRunbookCliArgs(args);
+  if (flags.help) return { help: true };
+  return {
+    help: false,
+    json: flags.json,
+    runbookPath: flags.runbook || flags.doc || (flags._.length > 0 ? String(flags._[0]) : ""),
+  };
+}
+
+/**
+ * CLI runner for deno task design:lint-runbook <runbook.md>.
+ */
+export async function runLintRunbookCli(
+  args: string[],
+  options?: LintAndRenderRunbookOptions,
+): Promise<number> {
+  const action = runbookCliAction(args);
+
+  if (action.help) {
     console.log(`Usage: deno task design:lint-runbook <runbook.md> [options]
 
 Checks a manual verification runbook against required format rules and renders a dark-mode HTML page on pass:
@@ -634,7 +662,7 @@ Options:
     return 0;
   }
 
-  const runbookPath = flags.runbook || flags.doc || (flags._.length > 0 ? String(flags._[0]) : "");
+  const runbookPath = action.runbookPath;
   if (!runbookPath || runbookPath.trim() === "") {
     console.error("Error: Missing required runbook path.");
     console.error("Usage: deno task design:lint-runbook <runbook.md>");
@@ -644,7 +672,7 @@ Options:
   try {
     const result = await lintAndRenderRunbookFile(runbookPath, options);
 
-    if (flags.json) {
+    if (action.json) {
       console.log(JSON.stringify(result, null, 2));
     } else if (result.valid) {
       console.log(

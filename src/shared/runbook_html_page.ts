@@ -1,5 +1,8 @@
 import * as path from "@std/path";
 import { isDesignDocFilename } from "./design_body.ts";
+import { runbookCliAction } from "../design-issue/lint_runbook.ts";
+import { isFullLocalPath, normalizeLocalPath } from "./local_path.ts";
+import { bodyCommandParts, shellWords } from "./test_commands.ts";
 
 export interface RunbookMarkdownRef {
   raw: string;
@@ -15,11 +18,99 @@ export interface RunbookStatResult {
   isFile: boolean;
 }
 
+/** An issue the `Josh` issue waits on (`blocked_by`), named by `label` in refusals. */
+export interface RunbookBlocker {
+  label: string;
+  state: string;
+  body: string;
+}
+
 export interface CheckJoshRunbookHtmlOptions {
   commandPrefix?: string;
   issueTitle?: string;
   env?: (name: string) => string | undefined;
   statPath?: (filePath: string) => Promise<RunbookStatResult>;
+  /** Reads the issue's `blocked_by` blockers. Called only when a runbook's `.html` page is
+   * `NotFound`; it rejects, naming the blocker, when any blocker cannot be read. */
+  loadBlockers?: () => Promise<RunbookBlocker[]>;
+}
+
+/** Reads one blocker from `gh issue view <n> --repo <repo> --json state,body` output, throwing an
+ * error naming `label` when the command failed or its output lacks a string `state` or `body`. */
+export function parseRunbookBlockerView(
+  label: string,
+  result: { code: number; stdout: string; stderr: string },
+): RunbookBlocker {
+  if (result.code !== 0) {
+    throw new Error(
+      `blocker ${label} cannot be read: gh issue view exited ${result.code}${
+        result.stderr.trim() ? ` (${result.stderr.trim()})` : ""
+      }`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result.stdout);
+  } catch {
+    throw new Error(`blocker ${label} cannot be read: gh issue view printed invalid JSON`);
+  }
+  const record = parsed as { state?: unknown; body?: unknown } | null;
+  if (typeof record?.state !== "string" || typeof record?.body !== "string") {
+    throw new Error(`blocker ${label} cannot be read: gh issue view output lacks state or body`);
+  }
+  return { label, state: record.state, body: record.body };
+}
+
+/** `deno task` options before the task name that still run that task, taking the next word as their value. */
+const DENO_TASK_VALUE_FLAGS = new Set(["--config", "-c", "--cwd"]);
+/** `deno task` options before the task name that still run that task and take no value. */
+const DENO_TASK_PLAIN_FLAGS = new Set(["--quiet", "-q"]);
+
+/** How many words the `deno task` option at `word` spans, or 0 when it is not one known to still
+ * run the named task (`--help` and every unrecognized option are refused, so they never count). */
+function denoTaskOptionWidth(word: string): number {
+  if (DENO_TASK_VALUE_FLAGS.has(word)) return 2;
+  if (DENO_TASK_PLAIN_FLAGS.has(word)) return 1;
+  const eq = word.indexOf("=");
+  return eq > 0 && DENO_TASK_VALUE_FLAGS.has(word.slice(0, eq)) ? 1 : 0;
+}
+
+/**
+ * The runbook path a `deno task design:lint-runbook` invocation renders, read with the task's own
+ * argument handling (`--runbook`, then `--doc`, then the first positional argument), or undefined
+ * when `commandPart` is not that invocation or only prints usage (`--help`/`-h` after the task
+ * name, or any option before it other than `--config`/`-c`/`--cwd`/`--quiet`/`-q`).
+ */
+export function lintRunbookInvocationPath(commandPart: string): string | undefined {
+  const words = shellWords(commandPart);
+  if (words[0] !== "deno" || words[1] !== "task") return undefined;
+  let i = 2;
+  while (words[i]?.startsWith("-")) {
+    const width = denoTaskOptionWidth(words[i]);
+    if (width === 0) return undefined;
+    i += width;
+  }
+  if (words[i] !== "design:lint-runbook") return undefined;
+  const action = runbookCliAction(words.slice(i + 1));
+  return action.help ? undefined : action.runbookPath || undefined;
+}
+
+/** True when `blockerBody` invokes `deno task design:lint-runbook` on exactly `resolvedMdPath`,
+ * inline in a backtick span or on a fenced code line; a mention in prose or a comment never counts. */
+export function blockerRendersRunbook(
+  blockerBody: string,
+  resolvedMdPath: string,
+  env?: (name: string) => string | undefined,
+): boolean {
+  return bodyCommandParts(blockerBody).some((part) => {
+    const argument = lintRunbookInvocationPath(part);
+    if (argument === undefined || !isFullLocalPath(argument)) return false;
+    try {
+      return normalizeLocalPath(argument, env) === resolvedMdPath;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** Strips CommonMark fenced code blocks (``` or ~~~) so example paths in fences are ignored. */
@@ -67,43 +158,6 @@ export function isRunbookMarkdownFilename(filename: string): boolean {
 
 function stripFragmentAndQueryAfterMd(rawPath: string): string {
   return rawPath.trim().replace(/(\.md)[?#].*$/i, "$1");
-}
-
-function isFullLocalPath(rawPath: string): boolean {
-  return /^(?:file:\/\/|\/|~\/|\$HOME\/|\$\{HOME\}\/)/i.test(rawPath);
-}
-
-function normalizeLocalPath(
-  rawPath: string,
-  env?: (name: string) => string | undefined,
-): string {
-  const home = (env?.("HOME") ?? Deno.env.get("HOME") ?? "/home/joshua").replace(/\/+$/, "");
-  let cleaned = stripFragmentAndQueryAfterMd(rawPath);
-  if (/^file:\/\//i.test(cleaned)) {
-    cleaned = cleaned.replace(/^file:\/\//i, "");
-    if (/^localhost\//i.test(cleaned)) {
-      cleaned = cleaned.slice("localhost".length);
-    }
-    try {
-      cleaned = decodeURIComponent(cleaned);
-    } catch (err) {
-      throw new Error(
-        `Cannot decode file:// runbook path "${rawPath}": ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-    }
-  }
-  if (cleaned.startsWith("~/")) {
-    cleaned = `${home}/${cleaned.slice(2)}`;
-  } else if (cleaned === "~") {
-    cleaned = home;
-  } else if (cleaned.startsWith("$HOME/")) {
-    cleaned = `${home}/${cleaned.slice("$HOME/".length)}`;
-  } else if (cleaned.startsWith("${HOME}/")) {
-    cleaned = `${home}/${cleaned.slice("${HOME}/".length)}`;
-  }
-  return path.resolve(cleaned);
 }
 
 /**
@@ -208,8 +262,10 @@ export function resolveSiblingHtmlPath(resolvedMdPath: string): string {
 
 /**
  * Refuses a `Josh`-labeled issue body that names a runbook `.md` with no readable `.html` page
- * beside it, failing closed when the `.html` path cannot be inspected or read or when the runbook
- * is named only as an unresolvable bare or relative path.
+ * beside it, unless the page is absent (`NotFound`) and an open `blocked_by` blocker runs
+ * `design:lint-runbook` on that exact runbook path. Fails closed when the `.html` path cannot be
+ * inspected or read, when a blocker cannot be read, or when the runbook is named only as an
+ * unresolvable bare or relative path.
  */
 export async function checkJoshBodyRunbookHtmlPages(
   body: string,
@@ -231,6 +287,8 @@ export async function checkJoshBodyRunbookHtmlPages(
     );
   }
 
+  let blockers: Promise<RunbookBlocker[]> | undefined;
+
   for (const ref of extracted.resolved) {
     const htmlPath = resolveSiblingHtmlPath(ref.resolved);
     let info: RunbookStatResult;
@@ -247,8 +305,24 @@ export async function checkJoshBodyRunbookHtmlPages(
       }
     } catch (err) {
       if (err instanceof Deno.errors.NotFound) {
+        let loaded: RunbookBlocker[];
+        try {
+          blockers ??= options.loadBlockers?.() ?? Promise.resolve([]);
+          loaded = await blockers;
+        } catch (blockerErr) {
+          throw new Error(
+            `${prefix} — ${subject} names runbook "${ref.raw}", which has no HTML page beside it at ${htmlPath}, and its blocked_by ${
+              blockerErr instanceof Error ? blockerErr.message : String(blockerErr)
+            }`,
+          );
+        }
+        const renderedByBlocker = loaded.some((blocker) =>
+          blocker.state.toUpperCase() === "OPEN" &&
+          blockerRendersRunbook(blocker.body, ref.resolved, options.env)
+        );
+        if (renderedByBlocker) continue;
         throw new Error(
-          `${prefix} — ${subject} names runbook "${ref.raw}", which has no HTML page beside it at ${htmlPath}. Run \`deno task design:lint-runbook ${ref.raw}\` first.`,
+          `${prefix} — ${subject} names runbook "${ref.raw}", which has no HTML page beside it at ${htmlPath}, and no open blocked_by blocker runs \`deno task design:lint-runbook\` on that exact path. Run \`deno task design:lint-runbook ${ref.raw}\` first.`,
         );
       }
       throw new Error(

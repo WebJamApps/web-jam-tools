@@ -14,6 +14,11 @@ import {
   runLintRunbookCli,
 } from "../src/design-issue/lint_runbook.ts";
 import { runCli } from "../src/design-issue/cli.ts";
+import {
+  blockerRendersRunbook,
+  checkJoshBodyRunbookHtmlPages,
+  lintRunbookInvocationPath,
+} from "../src/shared/runbook_html_page.ts";
 
 const FIXTURES_DIR = path.resolve(
   new URL("../test/fixtures/design-issue", import.meta.url).pathname,
@@ -951,6 +956,77 @@ Rendered screenshot appears cleanly with exit code 0.
     assertStringIncludes(html, 'alt="Dashboard Screenshot"');
     assert(!html.includes("![Dashboard Screenshot](screenshot.png)"));
   } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("a file:// runbook path the HTML page check accepts from a blocker renders through design:lint-runbook (web-jam-tools#2095)", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "lint-runbook-file-uri-" });
+  try {
+    const opsDir = path.join(tempDir, "My Ops");
+    await Deno.mkdir(opsDir);
+    const runbookPath = path.join(opsDir, "valid-runbook.md");
+    await Deno.copyFile(path.join(FIXTURES_DIR, "valid-runbook.md"), runbookPath);
+    const uri = `file://${encodeURI(runbookPath)}`;
+    const blockerBody = `Render it with \`deno task design:lint-runbook ${uri}\`.`;
+
+    // The guard reads the blocker's command as rendering exactly this runbook...
+    assertEquals(blockerRendersRunbook(blockerBody, runbookPath), true);
+    const argument = lintRunbookInvocationPath(`deno task design:lint-runbook ${uri}`);
+    assertEquals(argument, uri);
+
+    // ...and the task, given that same argument, lints and renders the page beside it.
+    assertEquals(await runLintRunbookCli([argument!]), 0);
+    const html = await Deno.readTextFile(path.join(opsDir, "valid-runbook.html"));
+    assertStringIncludes(html, '<html lang="en" data-theme="dark">');
+
+    // The Josh issue naming the runbook now passes on the rendered page itself.
+    await checkJoshBodyRunbookHtmlPages(`Run \`${runbookPath}\`.`);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("an undecodable file:// runbook path fails in the task and never satisfies the HTML page check (web-jam-tools#2095)", async () => {
+  const uri = "file:///tmp/bad%E0%A4%A-runbook.md";
+  assertEquals(await runLintRunbookCli([uri]), 1);
+  await assertRejects(
+    () => lintAndRenderRunbookFile(uri),
+    Error,
+    "Cannot decode file:// runbook path",
+  );
+  assertEquals(
+    blockerRendersRunbook(
+      `\`deno task design:lint-runbook ${uri}\``,
+      "/tmp/bad%E0%A4%A-runbook.md",
+    ),
+    false,
+  );
+});
+
+Deno.test("design:lint-runbook refuses a file:// URL naming another host and leaves local files alone (web-jam-tools#2095)", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "lint-runbook-remote-uri-" });
+  const cwd = Deno.cwd();
+  try {
+    // Before the fix, file://otherhost/x-runbook.md resolved to <cwd>/otherhost/x-runbook.md.
+    Deno.chdir(tempDir);
+    await Deno.mkdir(path.join(tempDir, "otherhost"));
+    const strayHtml = path.join(tempDir, "otherhost", "x-runbook.html");
+    await Deno.writeTextFile(strayHtml, "<html></html>");
+    await Deno.copyFile(
+      path.join(FIXTURES_DIR, "valid-runbook.md"),
+      path.join(tempDir, "otherhost", "x-runbook.md"),
+    );
+    const uri = "file://otherhost/x-runbook.md";
+    assertEquals(await runLintRunbookCli([uri]), 1);
+    await assertRejects(
+      () => lintAndRenderRunbookFile(uri),
+      Error,
+      "only a local absolute file URL",
+    );
+    assertEquals(await Deno.readTextFile(strayHtml), "<html></html>");
+  } finally {
+    Deno.chdir(cwd);
     await Deno.remove(tempDir, { recursive: true });
   }
 });

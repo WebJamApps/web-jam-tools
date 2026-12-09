@@ -159,6 +159,13 @@ function shellTokens(command: string): ShellToken[] {
       i++;
       continue;
     }
+    // An unquoted, unescaped `#` that starts a word begins a shell comment, which runs to the end of
+    // the line: nothing in it is a word or an operator.
+    if (c === "#" && start === -1) {
+      const lineEnd = command.indexOf("\n", i);
+      i = lineEnd === -1 ? command.length : lineEnd;
+      continue;
+    }
     const op = ["&&", "||", ";", "|"].find((o) => command.startsWith(o, i));
     if (op) {
       end(i);
@@ -272,6 +279,13 @@ export function testCommandParts(body: string): string[] {
     }
   }
   return parts;
+}
+
+/** Every command part anywhere in `body`: its backtick spans outside fences and its fenced lines,
+ * with shell comment lines dropped. */
+export function bodyCommandParts(body: string): string[] {
+  const { fenced, prose } = splitFences(body.split(/\r?\n/));
+  return [...backtickSpans(prose), ...fenced].flatMap(commandParts);
 }
 
 /** Every command part in the backtick spans of `cells`. */
