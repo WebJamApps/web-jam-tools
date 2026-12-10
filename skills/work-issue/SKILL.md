@@ -293,9 +293,32 @@ When an issue's deliverables are strictly external documents (such as manual ver
 2. **Do NOT bump `deno.json` or `package.json`.**
 3. **Do NOT call `create-draft-pr.sh` or open a PR.** Creating a git PR whose only change is an artificial version bump produces a hollow PR and causes merge/rebase confusion.
 4. **Execution steps for external-only deliverables:**
+   - Before starting, leave only the working model's label on the issue: remove every other model label with `deno task edit-issue --repo WebJamApps/<Repo> --issue <num> --remove-label <label>`, keeping all non-model labels. When Sonnet works an issue labeled `Sonnet` and `Terra`, remove `Terra`, so Josh can see who did the work and ask Terra to review it. "Model Label Check & Approval" above still decides whether this model may work the issue.
+   - Before starting, set the issue's Workflow Status to `In progress` (command below).
    - Author and edit the external document directly at its target path (e.g. `~/Dropbox/web-jam-llms/Token_Savings/design-issue-runbook.md`).
    - Execute all required format or content validators against the document (e.g. `deno task design:lint-runbook <path>` or `deno task design:lint-doc <path>`).
-   - Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure.
+   - **Record the work on the issue.** No PR will show it, so work reported only in chat is invisible on GitHub:
+     - Check off each acceptance criterion you verified, using `deno task edit-issue --repo WebJamApps/<Repo> --issue <num> --body-file <path> --author "<tool — model>"` (a numbered criterion becomes `- [x]`). Leave an unverified one unchecked.
+     - Post a comment with `deno task post-issue-comment --repo WebJamApps/<Repo> --issue <num> --body-file <path>` giving the deliverable path, what it covers, the checks run and their results, and what is not verified or not done.
+     - Set Workflow Status to `In review`.
+   - If the work stops before it is finished, post a comment saying where it stopped and why.
+   - Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure. Never close the issue.
+
+   To set Workflow Status, use option `IFSSO_kgDOBSWASg` for `In progress` or `IFSSO_kgDOBSWASw` for `In review`:
+
+   ```bash
+   gh api graphql \
+     -F issueId="$(gh api repos/WebJamApps/<Repo>/issues/<num> --jq .node_id)" \
+     -F optionId=<option-id> \
+     -f query='mutation($issueId: ID!, $optionId: ID!) { updateIssueFieldValue(input: {issueId: $issueId, issueField: {fieldId: "IFSS_kgDOAvCHiQ", singleSelectOptionId: $optionId}}) { clientMutationId } }'
+   ```
+
+   Read it back (the new value can take a few seconds to appear):
+
+   ```bash
+   gh api repos/WebJamApps/<Repo>/issues/<num> \
+     --jq '.issue_field_values[] | select(.issue_field_name == "Workflow Status") | .single_select_option.name'
+   ```
 5. **Mixed deliverables:** If an issue modifies *both* external files (e.g. Dropbox docs) *and* tracked repository files (e.g. code, tests, configs), it continues to follow the standard git worktree branch, test, and PR creation workflow.
 
 ## Steps
