@@ -14,6 +14,7 @@ import {
   createEntry,
 } from "./entry.ts";
 import { importStatement } from "./import.ts";
+import { runPenaltyCheck } from "./penalty_check.ts";
 import { fileReceipt } from "./receipt.ts";
 import { checkBooks } from "./verify.ts";
 
@@ -72,6 +73,9 @@ export async function runCli(args: string[]): Promise<number> {
       "books-dir",
       "year",
       "month",
+      "quarter",
+      "as-of",
+      "revision",
     ],
     collect: ["balance"],
     alias: {
@@ -103,6 +107,7 @@ Usage:
   deno task accounting:import [options]
   deno task accounting:close-month [options]
   deno task accounting:verify [options]
+  deno task accounting:penalty-check --year <YYYY> --quarter <1-4> [options]
 
 Commands:
   entry         Add an entry to the year's Beancount books (--books, default <year>.beancount)
@@ -113,6 +118,10 @@ Commands:
                 check the books, and save a dated copy and reports under closed/<year>-<month>/
   verify        Check the year's Beancount books with rledger check (--books)
   init-books    Scaffold the private books directory hierarchy
+  penalty-check Work the quarterly federal and Virginia underpayment worksheet from the five
+                summary tables under books/tax/<year>/ and write a new
+                penalty-check-q<1-4>-<YYYY-MM-DD>.md (--year, --quarter, --as-of default today,
+                --revision <N> for a same-day correction, --books-dir, --dry-run prints it)
 `);
     return 0;
   }
@@ -301,6 +310,40 @@ Commands:
         }
         console.error(`[accounting:verify] REFUSED: ${result.message}`);
         return 2;
+      }
+
+      case "penalty-check": {
+        if (flags.year === undefined || flags.quarter === undefined) {
+          console.error("Error: --year and --quarter are required for penalty-check.");
+          return 1;
+        }
+        const quarterRaw = String(flags.quarter).trim();
+        const revisionRaw = flags.revision === undefined
+          ? undefined
+          : String(flags.revision).trim();
+        const today = new Date();
+        const result = await runPenaltyCheck({
+          year: parseYearFlag(String(flags.year)),
+          quarter: /^[1-4]$/.test(quarterRaw) ? Number(quarterRaw) : NaN,
+          asOf: flags["as-of"] ?? [
+            today.getFullYear(),
+            String(today.getMonth() + 1).padStart(2, "0"),
+            String(today.getDate()).padStart(2, "0"),
+          ].join("-"),
+          revision: revisionRaw === undefined
+            ? undefined
+            : /^\d+$/.test(revisionRaw)
+            ? Number(revisionRaw)
+            : NaN,
+          booksDir,
+          dryRun: flags["dry-run"],
+        });
+        if (result.written === null) {
+          console.log(result.markdown);
+        } else {
+          console.log(`[accounting:penalty-check] Wrote ${result.written}`);
+        }
+        return 0;
       }
 
       case "init-books": {
