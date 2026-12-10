@@ -9,9 +9,11 @@
 //   exit 0 — valid input; dry-run previewed, or --apply created what was missing.
 //   exit 1 — invalid or mismatched input (bad schema, slugs, statuses, flags); nothing written.
 //   exit 2 — refused: an unreadable file, a missing token, or a non-2xx, unparseable or
-//            unreachable ClickUp response. Each create is saved in the state record as pending
-//            before it is sent, so re-running --apply checks ClickUp for an unconfirmed create,
-//            records it if it is there, and continues where it stopped without duplicating it.
+//            unreachable ClickUp response, or a pending create it cannot identify. Each create
+//            is saved in the state record as pending before it is sent, with the ids of
+//            same-name records already there. Re-running --apply records the one new matching
+//            record; when there is none or several, it keeps the create pending and asks the
+//            operator to check ClickUp and settle it with --resolve-pending.
 //
 // Run:
 //   deno task clc:clickup-setup            # dry-run (default): reads only, zero writes
@@ -40,6 +42,10 @@ Options:
   --dry-run   Preview what would be created (the default). Reads only; zero writes.
   --apply     Create every Folder, List, Task, Checklist, Checklist item, Dependency and
               Folder Board view that the state record does not already hold.
+  --resolve-pending=<id|none>
+              With --apply, settle a create an interrupted run left pending once you have
+              checked ClickUp: the id of the record this tool created, or "none" when it
+              was not created.
   -h, --help  Show this help.
 
 Files (all in ~${DATA_DIR_SUFFIX}/):
@@ -67,6 +73,12 @@ or ClickUp API failure; re-run --apply to continue).`;
 
 export class InvalidInputError extends Error {}
 export class RefusalError extends Error {}
+/** ClickUp answered with a non-2xx status. */
+export class HttpError extends RefusalError {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
 
 // ---------- board definition ----------
 
@@ -288,7 +300,12 @@ const PENDING_FIELDS: Record<PendingKind, ("slug" | "item" | "edge" | "taskId")[
  * request goes out, so a lost response or a failed state write leaves it behind for the next run
  * to check against ClickUp instead of sending the create a second time.
  */
-export interface Pending {
+export interface Pending extends PendingDraft {
+  /** Ids of matching records ClickUp already held before the create was sent. */
+  existing: string[];
+}
+
+export interface PendingDraft {
   kind: PendingKind;
   describe: string;
   /** The id in the create request's path: the Space, Folder, List, Task or Checklist. */
@@ -339,8 +356,9 @@ function isPending(v: unknown): v is Pending {
   if (!isObject(v) || !(PENDING_KINDS as readonly unknown[]).includes(v.kind)) return false;
   const required = ["describe", "parentId", "name", ...PENDING_FIELDS[v.kind as PendingKind]];
   return Object.keys(v).every((k) =>
-    k === "kind" || required.includes(k) || OPTIONAL_PENDING_FIELDS.includes(k)
+    k === "kind" || k === "existing" || required.includes(k) || OPTIONAL_PENDING_FIELDS.includes(k)
   ) &&
+    Array.isArray(v.existing) && v.existing.every(isNonEmptyString) &&
     required.every((k) => isNonEmptyString(v[k])) &&
     OPTIONAL_PENDING_FIELDS.every((k) => v[k] === undefined || isNonEmptyString(v[k]));
 }
@@ -521,7 +539,7 @@ export class ClickUpClient {
         const code = typeof parsed.ECODE === "string" ? ` ${parsed.ECODE}` : "";
         detail = ` (${this.redact(parsed.err)}${this.redact(code)})`;
       }
-      throw new RefusalError(`${where}: ClickUp answered HTTP ${res.status}${detail}`);
+      throw new HttpError(res.status, `${where}: ClickUp answered HTTP ${res.status}${detail}`);
     }
     if (!isObject(parsed)) {
       throw new RefusalError(`${where}: ClickUp sent a response that is not a JSON object`);
@@ -633,7 +651,7 @@ export async function resolveTarget(
 export interface Step {
   describe: string;
   /** Called at apply time, once earlier steps have recorded the ids this one needs. */
-  prepare: () => { pending: Pending; path: string; body: unknown };
+  prepare: () => { pending: PendingDraft; path: string; body: unknown };
 }
 
 // Create Folder View requires every one of these body fields (ClickUp API v2 reference).
@@ -818,7 +836,7 @@ export function planSteps(board: Board, state: BoardState, target: Target): Step
 }
 
 /** The id ClickUp's response to a create gives the new record (a dependency has none). */
-export function createdId(pending: Pending, res: Json): string {
+export function createdId(pending: PendingDraft, res: Json): string {
   const what = `Create ${pending.describe}`;
   switch (pending.kind) {
     case "checklist":
@@ -840,7 +858,7 @@ export function createdId(pending: Pending, res: Json): string {
 }
 
 /** Stores a created record's id where the plan looks for it. */
-export function recordId(state: BoardState, pending: Pending, id: string): void {
+export function recordId(state: BoardState, pending: PendingDraft, id: string): void {
   const slug = () => need(pending.slug, `the slug of ${pending.describe}`);
   switch (pending.kind) {
     case "folder":
@@ -881,14 +899,25 @@ function knownIds(state: BoardState): Set<string> {
   return ids;
 }
 
-function idsNamed(res: Json, key: string, name: string, what: string): string[] {
+function idsNamed(
+  res: Json,
+  key: string,
+  name: string,
+  what: string,
+  match: (item: Json) => boolean = () => true,
+): string[] {
   const items = res[key];
   if (!Array.isArray(items)) throw new RefusalError(`ClickUp's ${what} response has no "${key}"`);
-  return items.filter((i) => isObject(i) && i.name === name).map((i) => idOf(i.id, what));
+  return items.filter((i) => isObject(i) && i.name === name && match(i)).map((i) =>
+    idOf(i.id, what)
+  );
 }
 
-/** Read-only GETs: the ids of every ClickUp record matching a pending create. */
-async function findCreated(client: ClickUpClient, p: Pending): Promise<string[]> {
+/**
+ * Read-only GETs: the ids of every ClickUp record of the create's kind, name and parent (a Board
+ * view must also be of type board). For a dependency, its edge when the dependency exists.
+ */
+export async function findMatches(client: ClickUpClient, p: PendingDraft): Promise<string[]> {
   switch (p.kind) {
     case "folder":
       return idsNamed(
@@ -910,6 +939,7 @@ async function findCreated(client: ClickUpClient, p: Pending): Promise<string[]>
         "views",
         p.name,
         "Get Folder Views",
+        (view) => view.type === "board",
       );
     case "task": {
       const ids: string[] = [];
@@ -951,54 +981,117 @@ async function findCreated(client: ClickUpClient, p: Pending): Promise<string[]>
   }
 }
 
+/** The --resolve-pending value that says the operator confirmed the create is not in ClickUp. */
+export const RESOLVE_NONE = "none";
+
 /**
- * Settles a create an earlier --apply sent without saving its result: records the one matching
- * ClickUp record, clears the marker when there is none, and refuses when there are several.
- * Returns a line saying what it found, or null when nothing was pending.
+ * Settles a create an earlier --apply saved as pending without saving its result. It records a
+ * record only when it is positively identified: exactly one record of the create's kind, name and
+ * parent that ClickUp did not hold before the create was sent and the state does not already
+ * hold. Anything else keeps the marker and refuses, telling the operator to verify in ClickUp and
+ * settle it with --resolve-pending. Returns a line saying what it did, or null when nothing was
+ * pending.
  */
 export async function reconcilePending(
   client: ClickUpClient,
   state: BoardState,
+  resolution?: string,
 ): Promise<string | null> {
   const p = state.pending;
   if (p === undefined) return null;
+  const matches = await findMatches(client, p);
   const known = knownIds(state);
-  const ids = (await findCreated(client, p)).filter((id) => !known.has(id));
-  if (ids.length > 1) {
-    throw new RefusalError(
-      `an earlier --apply sent the create for ${p.describe} without saving its result, and ` +
-        `ClickUp now holds ${ids.length} matching records (ids ${ids.join(", ")}). ` +
-        `Delete the extra copies in ClickUp so that one remains (or none, to have it created ` +
-        `again), then re-run; the state record keeps the create marked as pending until then.`,
-    );
-  }
-  delete state.pending;
-  if (ids.length === 1) {
-    recordId(state, p, ids[0]);
+  if (p.kind === "dependency" && matches.length > 0) {
+    // A dependency is a link, not a record: if it is there, the board holds what was asked for.
+    delete state.pending;
+    recordId(state, p, matches[0]);
     return `found ${p.describe} from an interrupted run already in ClickUp, so it is not created again`;
   }
-  return `${p.describe} from an interrupted run is not in ClickUp; it will be created`;
+  const fresh = matches.filter((id) => !p.existing.includes(id) && !known.has(id));
+  const settle = `--apply --resolve-pending=<id>`;
+
+  if (resolution === RESOLVE_NONE) {
+    if (fresh.length > 0) {
+      throw new RefusalError(
+        `--resolve-pending=${RESOLVE_NONE} says ${p.describe} was not created, but ClickUp now ` +
+          `holds ${fresh.length} matching record(s) made since the create was sent ` +
+          `(ids ${fresh.join(", ")}). Check them in ClickUp and pass the one this tool created ` +
+          `with ${settle}.`,
+      );
+    }
+    delete state.pending;
+    return `${p.describe} is confirmed absent from ClickUp; it will be created`;
+  }
+  if (resolution !== undefined) {
+    if (p.kind === "dependency" || !matches.includes(resolution) || known.has(resolution)) {
+      throw new InvalidInputError(
+        `--resolve-pending=${resolution} names no ${p.describe} in ClickUp that the state ` +
+          `record lacks (matching ids: ${
+            matches.filter((id) => !known.has(id)).join(", ") || "none"
+          })`,
+      );
+    }
+    delete state.pending;
+    recordId(state, p, resolution);
+    return `recorded ${p.describe} as ClickUp id ${resolution}, as --resolve-pending says`;
+  }
+
+  if (fresh.length === 1) {
+    delete state.pending;
+    recordId(state, p, fresh[0]);
+    return `found ${p.describe} from an interrupted run already in ClickUp, so it is not created again`;
+  }
+  const already = p.existing.length > 0
+    ? ` It ignored ${p.existing.length} record(s) of that name that were there before the ` +
+      `create was sent (ids ${p.existing.join(", ")}).`
+    : "";
+  if (fresh.length === 0) {
+    throw new RefusalError(
+      `an earlier --apply saved ${p.describe} as pending, and ClickUp shows no record of it ` +
+        `made since then.${already} The request may not have been sent, may have failed, or may ` +
+        `still be completing, so it stays pending. Wait a minute and re-run --apply. If it is ` +
+        `still missing, check ClickUp: if you find the record this tool created, pass its id ` +
+        `with ${settle}; once you are sure it was not created, re-run with ` +
+        `--apply --resolve-pending=${RESOLVE_NONE} to create it.`,
+    );
+  }
+  throw new RefusalError(
+    `an earlier --apply saved ${p.describe} as pending, and ClickUp now holds ` +
+      `${fresh.length} records of that name made since then (ids ${fresh.join(", ")}).` +
+      `${already} It stays pending. Check each one in ClickUp to tell which this tool created, ` +
+      `then re-run with ${settle}. Remove a record only after you have confirmed it is a ` +
+      `duplicate.`,
+  );
 }
 
 // ---------- CLI ----------
 
-export function parseArgs(args: string[]): { apply: boolean; help: boolean } {
+export function parseArgs(
+  args: string[],
+): { apply: boolean; help: boolean; resolvePending?: string } {
   let apply = false;
   let dryRun = false;
   let help = false;
+  let resolvePending: string | undefined;
   for (const arg of args) {
     if (arg === "--apply") apply = true;
     else if (arg === "--dry-run") dryRun = true;
     else if (arg === "--help" || arg === "-h") help = true;
-    else throw new InvalidInputError(`unknown argument "${arg}"\n\n${USAGE}`);
+    else if (arg.startsWith("--resolve-pending=") && arg.length > "--resolve-pending=".length) {
+      resolvePending = arg.slice("--resolve-pending=".length);
+    } else throw new InvalidInputError(`unknown argument "${arg}"\n\n${USAGE}`);
   }
   if (apply && dryRun) throw new InvalidInputError("--apply and --dry-run cannot be combined");
-  return { apply, help };
+  if (resolvePending !== undefined && !apply) {
+    throw new InvalidInputError("--resolve-pending needs --apply");
+  }
+  return { apply, help, resolvePending };
 }
 
 export async function run(args: string[], deps: Deps): Promise<number> {
   let token: string | undefined;
-  let applying = false;
+  // What the state record holds if the run stops here; printed after a refusal while applying.
+  let resume = "";
   try {
     const opts = parseArgs(args);
     if (opts.help) {
@@ -1032,12 +1125,16 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       }
     }
 
+    if (opts.resolvePending !== undefined && state.pending === undefined) {
+      throw new InvalidInputError("--resolve-pending was given, but nothing is pending");
+    }
+
     token = await loadToken(deps.env, dir);
     const client = new ClickUpClient(token, deps);
     const target = await resolveTarget(client, board, state);
     const where = `Workspace "${target.workspace.name}", Space "${target.space.name}"`;
     const mode = opts.apply ? "[apply]" : "[dry-run]";
-    const settled = await reconcilePending(client, state);
+    const settled = await reconcilePending(client, state, opts.resolvePending);
     if (settled !== null) {
       // A dry-run keeps the result in memory only; --apply saves it before creating anything.
       if (opts.apply) await saveState(statePath, state);
@@ -1060,19 +1157,43 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       deps.log(`[apply] ${where}: the board is up to date; nothing to create.`);
       return EXIT_OK;
     }
-    applying = true;
     state.workspaceId = target.workspace.id;
     state.spaceId = target.space.id;
+    const rerun = "re-run --apply to continue.";
     for (const [i, step] of steps.entries()) {
-      const { pending, path, body } = step.prepare();
+      const { pending: draft, path, body } = step.prepare();
+      resume = `${step.describe} was not sent; ${rerun}`;
+      // Records of the same name that are already there can never be taken for this create.
+      const existing = draft.kind === "dependency" ? [] : await findMatches(client, draft);
+      const pending: Pending = { ...draft, existing };
       // Saved before the request: a lost response or a failed write below leaves the create
       // marked pending, and the next run checks ClickUp for it instead of sending it again.
       state.pending = pending;
       await saveState(statePath, state);
-      const res = await client.request("POST", path, body);
-      recordId(state, pending, createdId(pending, res));
+      resume = `The result of ${step.describe} is unknown, so it stays marked pending in the ` +
+        `state record; the next --apply checks ClickUp for it before creating anything.`;
+      let res: Json;
+      try {
+        res = await client.request("POST", path, body);
+      } catch (e) {
+        // A 4xx answer (other than a timeout) means ClickUp refused the create: nothing to find.
+        if (e instanceof HttpError && e.status >= 400 && e.status < 500 && e.status !== 408) {
+          delete state.pending;
+          await saveState(statePath, state);
+          resume = `ClickUp refused ${step.describe}, so it was not created; ${rerun}`;
+        }
+        throw e;
+      }
+      resume = `ClickUp accepted ${step.describe} but its answer carried no id, so it stays ` +
+        `marked pending in the state record; the next --apply checks ClickUp for it.`;
+      const id = createdId(pending, res);
+      recordId(state, pending, id);
       delete state.pending;
+      resume = `ClickUp created ${step.describe} (id ${id}), but the state record could not ` +
+        `record it; the record still marks it pending, and the next --apply finds it in ` +
+        `ClickUp and records it instead of creating it again.`;
       await saveState(statePath, state);
+      resume = "";
       deps.log(`[apply] (${i + 1}/${steps.length}) created ${step.describe}`);
     }
     deps.log(`[apply] ${where}: created ${steps.length}; state saved to ${statePath}`);
@@ -1084,12 +1205,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       deps.error(`clc:clickup-setup: invalid input; nothing written.\n${message}`);
       return EXIT_INVALID;
     }
-    const resume = applying
-      ? "\nEvery create ClickUp confirmed is in the state record. A create sent without a " +
-        "confirmed result stays marked pending there, and the next run checks ClickUp for it " +
-        "before creating anything; re-run --apply to continue."
-      : "";
-    deps.error(`clc:clickup-setup: refused: ${message}${resume}`);
+    deps.error(`clc:clickup-setup: refused: ${message}${resume ? `\n${resume}` : ""}`);
     return EXIT_REFUSED;
   }
 }

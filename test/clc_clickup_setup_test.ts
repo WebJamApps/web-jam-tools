@@ -50,8 +50,8 @@ interface FakeOptions {
   teams?: { id: string; name: string }[];
   spaces?: { id: string; name: string; statuses: { status: string }[] }[];
   world?: World;
-  /** Return a Response to answer one call instead of the fake (nothing is created). */
-  override?: (call: Call, postIndex: number) => Response | undefined;
+  /** Answer one call instead of the fake, creating nothing: a Response, or an Error to lose it. */
+  override?: (call: Call, postIndex: number) => Response | Error | undefined;
   /** Runs after the fake made a create: a Response replaces its answer, an Error loses it. */
   afterCommit?: (call: Call, postIndex: number) => Response | Error | undefined;
 }
@@ -195,6 +195,7 @@ function fakeClickUp(opts: FakeOptions = {}) {
     calls.push(call);
     const postIndex = call.method === "POST" ? posts++ : -1;
     const overridden = opts.override?.(call, postIndex);
+    if (overridden instanceof Error) return Promise.reject(overridden);
     if (overridden) return Promise.resolve(overridden);
     if (call.method !== "POST") return Promise.resolve(read(path));
     const res = create(path, call.body);
@@ -207,6 +208,8 @@ function fakeClickUp(opts: FakeOptions = {}) {
     calls,
     world,
     posts: () => calls.filter((c) => c.method === "POST"),
+    /** Makes a create the fake answered without making, as a request that lands late would. */
+    commit: (call: Call) => create(call.path, call.body),
   };
 }
 
@@ -424,7 +427,27 @@ Deno.test("appended stories and checklist items are the only things created late
   ]);
 });
 
-Deno.test("an interrupted --apply saves progress, refuses, and a re-run finishes without duplicates", async () => {
+Deno.test("a create ClickUp refused with a 4xx is not left pending; the re-run creates it", async () => {
+  const { home, dir } = await makeHome();
+  const failing = fakeClickUp({
+    override: (_c, i) => i === 5 ? Response.json({ err: "bad" }, { status: 400 }) : undefined,
+  });
+  const h = harness(home, failing.fetch);
+  assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
+  assertStringIncludes(h.err.join("\n"), "HTTP 400");
+  assertStringIncludes(h.err.join("\n"), "was not created; re-run --apply to continue");
+  const partial = await readState(dir);
+  assertEquals(Object.keys(partial.tasks as object), ["a"]);
+  assertEquals(partial.pending, undefined);
+
+  const resume = fakeClickUp({ world: failing.world });
+  assertEquals(await run(["--apply"], harness(home, resume.fetch).deps), EXIT_OK);
+  // 5 creates succeeded before the failure; the re-run makes exactly the rest.
+  assertEquals(resume.posts().length, FULL_CREATES - 5);
+  assertEquals(totals(failing.world), FULL_TOTALS);
+});
+
+Deno.test("an unknown result stays pending until ClickUp shows the record or the operator settles it", async () => {
   const { home, dir } = await makeHome();
   const failing = fakeClickUp({
     override: (_c, i) => i === 5 ? new Response("boom", { status: 500 }) : undefined,
@@ -432,18 +455,59 @@ Deno.test("an interrupted --apply saves progress, refuses, and a re-run finishes
   const h = harness(home, failing.fetch);
   assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
   assertStringIncludes(h.err.join("\n"), "HTTP 500");
-  assertStringIncludes(h.err.join("\n"), "re-run --apply to continue");
-  const partial = await readState(dir);
-  assertEquals(Object.keys(partial.tasks as object), ["a"]);
-  assertEquals((partial.pending as Record<string, unknown>).kind, "checklistItem");
+  assertStringIncludes(h.err.join("\n"), "is unknown, so it stays marked pending");
+  assertEquals(((await readState(dir)).pending as Record<string, unknown>).kind, "checklistItem");
 
+  // ClickUp shows nothing new: the create stays pending and nothing is sent again.
+  for (const args of [["--apply"], []]) {
+    const again = fakeClickUp({ world: failing.world });
+    const h2 = harness(home, again.fetch);
+    assertEquals(await run(args, h2.deps), EXIT_REFUSED);
+    assertStringIncludes(h2.err.join("\n"), "shows no record of it made since then");
+    assertStringIncludes(h2.err.join("\n"), "--apply --resolve-pending=none");
+    assertEquals(again.posts().length, 0);
+  }
+  assert((await readState(dir)).pending !== undefined);
+
+  // Once the operator has confirmed it is not in ClickUp, the re-run creates it.
   const resume = fakeClickUp({ world: failing.world });
-  const h2 = harness(home, resume.fetch);
-  assertEquals(await run(["--apply"], h2.deps), EXIT_OK);
-  assertStringIncludes(h2.out.join("\n"), "is not in ClickUp; it will be created");
-  // 5 creates succeeded before the failure; the re-run makes exactly the rest.
+  const h3 = harness(home, resume.fetch);
+  assertEquals(await run(["--apply", "--resolve-pending=none"], h3.deps), EXIT_OK);
+  assertStringIncludes(h3.out.join("\n"), "confirmed absent from ClickUp; it will be created");
   assertEquals(resume.posts().length, FULL_CREATES - 5);
   assertEquals(totals(failing.world), FULL_TOTALS);
+  assertEquals((await readState(dir)).pending, undefined);
+});
+
+Deno.test("a create that becomes visible after the first recovery read is recorded, not sent twice", async () => {
+  const { home, dir } = await makeHome();
+  let lost: Parameters<ReturnType<typeof fakeClickUp>["commit"]>[0] | undefined;
+  const first = fakeClickUp({
+    override: (c, i) => {
+      if (i !== 2) return undefined;
+      lost = c;
+      return new Error("connection reset");
+    },
+  });
+  assertEquals(await run(["--apply"], harness(home, first.fetch).deps), EXIT_REFUSED);
+
+  // The original request has not landed yet: the first recovery read finds nothing.
+  const early = fakeClickUp({ world: first.world });
+  const h = harness(home, early.fetch);
+  assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
+  assertStringIncludes(h.err.join("\n"), "may still be completing, so it stays pending");
+  assertEquals(early.posts().length, 0);
+
+  // It lands; the next run records it and never sends a second Task create.
+  first.commit(lost!);
+  const resume = fakeClickUp({ world: first.world });
+  const h2 = harness(home, resume.fetch);
+  assertEquals(await run(["--apply"], h2.deps), EXIT_OK, h2.err.join("\n"));
+  assertStringIncludes(h2.out.join("\n"), 'found Task "Title a"');
+  // The lost request was sent once and landed late; nothing was sent a second time.
+  assertEquals(first.posts().length + resume.posts().length, FULL_CREATES);
+  assertEquals(resume.posts().filter((c) => c.body?.name === "Title a").length, 0);
+  assertEquals(totals(first.world), FULL_TOTALS);
   assertEquals((await readState(dir)).pending, undefined);
 });
 
@@ -485,6 +549,8 @@ Deno.test("a state write that fails after a create leaves it pending; the re-run
   const h = harness(home, api.fetch);
   assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
   assertStringIncludes(h.err.join("\n"), "cannot write the state record");
+  assertStringIncludes(h.err.join("\n"), 'ClickUp created Task "Title a"');
+  assertStringIncludes(h.err.join("\n"), "the record still marks it pending");
   const saved = await Deno.readTextFile(`${dir}/${STATE_FILE}`);
   const pending = JSON.parse(saved).pending as Record<string, unknown>;
   assertEquals([pending.kind, pending.slug], ["task", "a"]);
@@ -504,27 +570,89 @@ Deno.test("a state write that fails after a create leaves it pending; the re-run
   assertEquals(totals(api.world), FULL_TOTALS);
 });
 
-Deno.test("a pending create matching several ClickUp records refuses with recovery steps", async () => {
+Deno.test("a record of the same name that was already there is never taken for a pending create", async () => {
+  const { home, dir } = await makeHome();
+  const api = fakeClickUp({
+    // The process stops with the Folder create saved as pending but never sent.
+    override: (_c, i) => i === 0 ? new Error("killed before sending") : undefined,
+  });
+  api.world.folders.set("S1", [{ id: "old", name: "Vision and Action Team" }]);
+  api.world.lists.set("old", []);
+  api.world.views.set("old", []);
+  assertEquals(await run(["--apply"], harness(home, api.fetch).deps), EXIT_REFUSED);
+  const pending = (await readState(dir)).pending as Record<string, unknown>;
+  assertEquals(pending.existing, ["old"]);
+
+  const again = fakeClickUp({ world: api.world });
+  const h = harness(home, again.fetch);
+  assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
+  assertStringIncludes(h.err.join("\n"), "ignored 1 record(s) of that name");
+  assertEquals(again.posts().length, 0);
+
+  // Once the operator confirms nothing was created, the board goes into a new Folder and the old
+  // one is left untouched.
+  const resume = fakeClickUp({ world: api.world });
+  assertEquals(
+    await run(["--apply", "--resolve-pending=none"], harness(home, resume.fetch).deps),
+    EXIT_OK,
+  );
+  assertEquals(api.world.lists.get("old"), []);
+  const state = await readState(dir);
+  assert(state.folderId !== "old");
+  assertEquals(api.world.lists.get(state.folderId as string)!.length, 2);
+});
+
+Deno.test("a view named Board that is not a board view is never taken for the Board view", async () => {
+  const { home, dir } = await makeHome();
+  const first = fakeClickUp({
+    override: (_c, i) => i === FULL_CREATES - 1 ? new Error("connection reset") : undefined,
+  });
+  assertEquals(await run(["--apply"], harness(home, first.fetch).deps), EXIT_REFUSED);
+  const folderId = (await readState(dir)).folderId as string;
+  first.world.views.get(folderId)!.push({ id: "listview", name: "Board", type: "list" } as never);
+
+  const again = fakeClickUp({ world: first.world });
+  const h = harness(home, again.fetch);
+  assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
+  assertStringIncludes(h.err.join("\n"), "shows no record of it made since then");
+  // Naming the list view is refused as well: it is not a match.
+  const named = harness(home, fakeClickUp({ world: first.world }).fetch);
+  assertEquals(await run(["--apply", "--resolve-pending=listview"], named.deps), EXIT_INVALID);
+  assertEquals((await readState(dir)).boardViewId, undefined);
+});
+
+Deno.test("several new matching records refuse until the operator names the right one", async () => {
   const { home, dir } = await makeHome();
   const first = fakeClickUp({
     afterCommit: (_c, i) => i === 0 ? new Error("connection reset") : undefined,
   });
   assertEquals(await run(["--apply"], harness(home, first.fetch).deps), EXIT_REFUSED);
   first.world.folders.get("S1")!.push({ id: "copy", name: "Vision and Action Team" });
+  first.world.lists.set("copy", []);
 
   const again = fakeClickUp({ world: first.world });
   const h = harness(home, again.fetch);
   assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
-  assertStringIncludes(h.err.join("\n"), "2 matching records (ids id1, copy)");
-  assertStringIncludes(h.err.join("\n"), "Delete the extra copies in ClickUp");
+  assertStringIncludes(h.err.join("\n"), "2 records of that name made since then (ids id1, copy)");
+  assertStringIncludes(h.err.join("\n"), "Check each one in ClickUp");
+  assertStringIncludes(h.err.join("\n"), "only after you have confirmed it is a duplicate");
   assertEquals(again.posts().length, 0);
+
+  // "none" is refused while new matches exist, and so is an id that matches nothing.
+  const none = harness(home, fakeClickUp({ world: first.world }).fetch);
+  assertEquals(await run(["--apply", "--resolve-pending=none"], none.deps), EXIT_REFUSED);
+  assertStringIncludes(none.err.join("\n"), "pass the one this tool created");
+  const wrong = harness(home, fakeClickUp({ world: first.world }).fetch);
+  assertEquals(await run(["--apply", "--resolve-pending=nope"], wrong.deps), EXIT_INVALID);
   assertEquals(((await readState(dir)).pending as Record<string, unknown>).kind, "folder");
 
-  // Once the copy is deleted, the re-run records the remaining Folder and finishes.
-  first.world.folders.set("S1", first.world.folders.get("S1")!.filter((f) => f.id !== "copy"));
   const resume = fakeClickUp({ world: first.world });
-  assertEquals(await run(["--apply"], harness(home, resume.fetch).deps), EXIT_OK);
-  assertEquals(totals(first.world), FULL_TOTALS);
+  const h2 = harness(home, resume.fetch);
+  assertEquals(await run(["--apply", "--resolve-pending=id1"], h2.deps), EXIT_OK);
+  assertStringIncludes(h2.out.join("\n"), "as ClickUp id id1");
+  assertEquals((await readState(dir)).folderId, "id1");
+  assertEquals(first.world.lists.get("copy"), []);
+  assertEquals(first.world.lists.get("id1")!.length, 2);
 });
 
 Deno.test("slugs and checklist items named like Object properties are created and resumed", async () => {
@@ -547,7 +675,7 @@ Deno.test("slugs and checklist items named like Object properties are created an
 
   // Fail the "toString" item after the "constructor" item is saved, then resume.
   const first = fakeClickUp({
-    override: (_c, i) => i === 5 ? new Response("boom", { status: 500 }) : undefined,
+    override: (_c, i) => i === 5 ? Response.json({ err: "bad" }, { status: 400 }) : undefined,
   });
   assertEquals(await run(["--apply"], harness(home, first.fetch).deps), EXIT_REFUSED);
   const partial = await readState(dir);
@@ -575,10 +703,14 @@ Deno.test("slugs and checklist items named like Object properties are created an
 
 Deno.test("requests are paced to stay under ClickUp's 100-per-minute limit", async () => {
   const { home } = await makeHome();
-  const h = harness(home, fakeClickUp().fetch);
+  const api = fakeClickUp();
+  const h = harness(home, api.fetch);
   h.deps.minIntervalMs = 650;
   assertEquals(await run(["--apply"], h.deps), EXIT_OK);
-  assertEquals(h.sleeps.length, FULL_CREATES + 1);
+  // Every request after the first waits: 2 lookups, a read before each create but the 2
+  // dependencies, and the creates.
+  assertEquals(api.calls.length, 2 + (FULL_CREATES - 2) + FULL_CREATES);
+  assertEquals(h.sleeps.length, api.calls.length - 1);
   assert(h.sleeps.every((ms) => ms === 650));
 });
 
@@ -765,7 +897,17 @@ Deno.test("a state record from another Space fails closed", async () => {
 
 Deno.test("flags: unknown, malformed and conflicting flags are refused; --help prints usage", async () => {
   const { home } = await makeHome();
-  for (const args of [["--apply=yes"], ["--force"], ["--apply", "--dry-run"], ["apply"]]) {
+  for (
+    const args of [
+      ["--apply=yes"],
+      ["--force"],
+      ["--apply", "--dry-run"],
+      ["apply"],
+      ["--resolve-pending=none"],
+      ["--apply", "--resolve-pending="],
+      ["--apply", "--resolve-pending=none"],
+    ]
+  ) {
     const api = fakeClickUp();
     const h = harness(home, api.fetch);
     assertEquals(await run(args, h.deps), EXIT_INVALID, args.join(" "));
