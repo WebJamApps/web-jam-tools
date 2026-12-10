@@ -9,8 +9,9 @@
 //   exit 0 — valid input; dry-run previewed, or --apply created what was missing.
 //   exit 1 — invalid or mismatched input (bad schema, slugs, statuses, flags); nothing written.
 //   exit 2 — refused: an unreadable file, a missing token, or a non-2xx, unparseable or
-//            unreachable ClickUp response. Anything already created is in the state record, so
-//            re-running --apply continues where it stopped.
+//            unreachable ClickUp response. Each create is saved in the state record as pending
+//            before it is sent, so re-running --apply checks ClickUp for an unconfirmed create,
+//            records it if it is there, and continues where it stopped without duplicating it.
 //
 // Run:
 //   deno task clc:clickup-setup            # dry-run (default): reads only, zero writes
@@ -260,25 +261,92 @@ export function edgeKey(storySlug: string, dependsOnSlug: string): string {
 
 // ---------- state record ----------
 
+export const PENDING_KINDS = [
+  "folder",
+  "list",
+  "task",
+  "checklist",
+  "checklistItem",
+  "dependency",
+  "view",
+] as const;
+export type PendingKind = typeof PENDING_KINDS[number];
+
+/** Fields each kind of pending create must carry besides kind, describe, parentId and name. */
+const PENDING_FIELDS: Record<PendingKind, ("slug" | "item" | "edge" | "taskId")[]> = {
+  folder: [],
+  list: ["slug"],
+  task: ["slug"],
+  checklist: ["slug"],
+  checklistItem: ["slug", "item", "taskId"],
+  dependency: ["edge"],
+  view: [],
+};
+
+/**
+ * A create sent to ClickUp whose result is not yet in the state record. It is saved before the
+ * request goes out, so a lost response or a failed state write leaves it behind for the next run
+ * to check against ClickUp instead of sending the create a second time.
+ */
+export interface Pending {
+  kind: PendingKind;
+  describe: string;
+  /** The id in the create request's path: the Space, Folder, List, Task or Checklist. */
+  parentId: string;
+  /** The name sent; for a dependency, the prerequisite Task's id. */
+  name: string;
+  slug?: string;
+  item?: string;
+  edge?: string;
+  /** For a Checklist item: the Task that holds the Checklist. */
+  taskId?: string;
+}
+
+// Maps hold only the keys stored in them, so a slug or checklist item such as "constructor" never
+// resolves to an inherited object property.
 export interface BoardState {
   version: 1;
   workspaceId?: string;
   spaceId?: string;
   folderId?: string;
   boardViewId?: string;
-  lists: Record<string, string>;
-  tasks: Record<string, string>;
-  checklists: Record<string, string>;
-  checklistItems: Record<string, Record<string, string>>;
+  lists: Map<string, string>;
+  tasks: Map<string, string>;
+  checklists: Map<string, string>;
+  checklistItems: Map<string, Map<string, string>>;
   dependencies: string[];
+  pending?: Pending;
 }
 
 export function emptyState(): BoardState {
-  return { version: 1, lists: {}, tasks: {}, checklists: {}, checklistItems: {}, dependencies: [] };
+  return {
+    version: 1,
+    lists: new Map(),
+    tasks: new Map(),
+    checklists: new Map(),
+    checklistItems: new Map(),
+    dependencies: [],
+  };
 }
 
 function isStringRecord(v: unknown): v is Record<string, string> {
   return isObject(v) && Object.values(v).every((x) => typeof x === "string");
+}
+
+const OPTIONAL_PENDING_FIELDS = ["slug", "item", "edge", "taskId"];
+
+function isPending(v: unknown): v is Pending {
+  if (!isObject(v) || !(PENDING_KINDS as readonly unknown[]).includes(v.kind)) return false;
+  const required = ["describe", "parentId", "name", ...PENDING_FIELDS[v.kind as PendingKind]];
+  return Object.keys(v).every((k) =>
+    k === "kind" || required.includes(k) || OPTIONAL_PENDING_FIELDS.includes(k)
+  ) &&
+    required.every((k) => isNonEmptyString(v[k])) &&
+    OPTIONAL_PENDING_FIELDS.every((k) => v[k] === undefined || isNonEmptyString(v[k]));
+}
+
+function toMap(record: Record<string, string>): Map<string, string> {
+  return new Map(Object.entries(record));
 }
 
 /** A malformed state record is refused: guessing at it could create the board twice. */
@@ -294,19 +362,62 @@ export function parseState(raw: unknown): BoardState {
     isObject(raw.checklistItems) &&
     Object.values(raw.checklistItems).every(isStringRecord) &&
     Array.isArray(raw.dependencies) &&
-    raw.dependencies.every((d) => typeof d === "string");
+    raw.dependencies.every((d) => typeof d === "string") &&
+    (raw.pending === undefined || isPending(raw.pending));
   if (!ok) {
     throw new RefusalError(
       "the state record is malformed; refusing rather than risk creating the board twice",
     );
   }
-  return raw as unknown as BoardState;
+  const state: BoardState = {
+    version: 1,
+    lists: toMap(raw.lists as Record<string, string>),
+    tasks: toMap(raw.tasks as Record<string, string>),
+    checklists: toMap(raw.checklists as Record<string, string>),
+    checklistItems: new Map(
+      Object.entries(raw.checklistItems as Record<string, Record<string, string>>).map((
+        [slug, items],
+      ) => [slug, toMap(items)]),
+    ),
+    dependencies: [...raw.dependencies as string[]],
+  };
+  for (const k of ["workspaceId", "spaceId", "folderId", "boardViewId"] as const) {
+    if (raw[k] !== undefined) state[k] = raw[k] as string;
+  }
+  if (raw.pending !== undefined) state.pending = raw.pending as Pending;
+  return state;
+}
+
+export function serializeState(state: BoardState): string {
+  return JSON.stringify(
+    {
+      version: state.version,
+      workspaceId: state.workspaceId,
+      spaceId: state.spaceId,
+      folderId: state.folderId,
+      boardViewId: state.boardViewId,
+      lists: Object.fromEntries(state.lists),
+      tasks: Object.fromEntries(state.tasks),
+      checklists: Object.fromEntries(state.checklists),
+      checklistItems: Object.fromEntries(
+        [...state.checklistItems].map(([slug, items]) => [slug, Object.fromEntries(items)]),
+      ),
+      dependencies: state.dependencies,
+      pending: state.pending,
+    },
+    null,
+    2,
+  ) + "\n";
 }
 
 async function saveState(path: string, state: BoardState): Promise<void> {
   const tmp = `${path}.tmp`;
-  await Deno.writeTextFile(tmp, JSON.stringify(state, null, 2) + "\n");
-  await Deno.rename(tmp, path);
+  try {
+    await Deno.writeTextFile(tmp, serializeState(state));
+    await Deno.rename(tmp, path);
+  } catch (e) {
+    throw new RefusalError(`cannot write the state record ${path}: ${errorMessage(e)}`);
+  }
 }
 
 // ---------- files and token ----------
@@ -521,7 +632,8 @@ export async function resolveTarget(
 
 export interface Step {
   describe: string;
-  apply: () => Promise<void>;
+  /** Called at apply time, once earlier steps have recorded the ids this one needs. */
+  prepare: () => { pending: Pending; path: string; body: unknown };
 }
 
 // Create Folder View requires every one of these body fields (ClickUp API v2 reference).
@@ -529,7 +641,7 @@ export const BOARD_VIEW_BODY = {
   name: BOARD_VIEW_NAME,
   type: "board",
   grouping: { field: "status", dir: 1, collapsed: [], ignore: false },
-  divide: { field: null, dir: null, collapsed: false },
+  divide: { field: null, dir: null, collapsed: [] },
   sorting: { fields: [] },
   filters: { op: "AND", fields: [], search: "", show_closed: false },
   columns: { fields: [] },
@@ -554,87 +666,114 @@ function need(id: string | undefined, what: string): string {
 }
 
 /** Lists, in order, every entity the state record does not yet hold. */
-export function planSteps(
-  board: Board,
-  state: BoardState,
-  target: Target,
-  client: ClickUpClient,
-): Step[] {
+export function planSteps(board: Board, state: BoardState, target: Target): Step[] {
   const steps: Step[] = [];
   const titles = new Map<string, string>();
   for (const epic of board.epics) for (const s of epic.stories) titles.set(s.slug, s.title);
 
   if (state.folderId === undefined) {
+    const describe = `Folder "${board.folder}"`;
     steps.push({
-      describe: `Folder "${board.folder}"`,
-      apply: async () => {
-        const res = await client.request("POST", `/space/${target.space.id}/folder`, {
-          name: board.folder,
-        });
-        state.folderId = idOf(res.id, "Create Folder");
-      },
+      describe,
+      prepare: () => ({
+        pending: { kind: "folder", describe, parentId: target.space.id, name: board.folder },
+        path: `/space/${target.space.id}/folder`,
+        body: { name: board.folder },
+      }),
     });
   }
 
   for (const epic of board.epics) {
-    if (state.lists[epic.slug] === undefined) {
+    if (!state.lists.has(epic.slug)) {
+      const describe = `List "${epic.name}"`;
       steps.push({
-        describe: `List "${epic.name}"`,
-        apply: async () => {
+        describe,
+        prepare: () => {
           const folderId = need(state.folderId, "the Folder");
-          const res = await client.request("POST", `/folder/${folderId}/list`, {
-            name: epic.name,
-          });
-          state.lists[epic.slug] = idOf(res.id, "Create List");
+          return {
+            pending: {
+              kind: "list",
+              describe,
+              parentId: folderId,
+              name: epic.name,
+              slug: epic.slug,
+            },
+            path: `/folder/${folderId}/list`,
+            body: { name: epic.name },
+          };
         },
       });
     }
     for (const story of epic.stories) {
-      if (state.tasks[story.slug] === undefined) {
+      if (!state.tasks.has(story.slug)) {
+        const describe = `Task "${story.title}" in List "${epic.name}"`;
         steps.push({
-          describe: `Task "${story.title}" in List "${epic.name}"`,
-          apply: async () => {
-            const listId = need(state.lists[epic.slug], `List "${epic.name}"`);
-            const res = await client.request("POST", `/list/${listId}/task`, {
-              name: story.title,
-              description: story.description,
-              status: target.statuses.get(story.status.toLowerCase()),
-            });
-            state.tasks[story.slug] = idOf(res.id, "Create Task");
+          describe,
+          prepare: () => {
+            const listId = need(state.lists.get(epic.slug), `List "${epic.name}"`);
+            return {
+              pending: {
+                kind: "task",
+                describe,
+                parentId: listId,
+                name: story.title,
+                slug: story.slug,
+              },
+              path: `/list/${listId}/task`,
+              body: {
+                name: story.title,
+                description: story.description,
+                status: target.statuses.get(story.status.toLowerCase()),
+              },
+            };
           },
         });
       }
       if (story.checklist.length === 0) continue;
-      if (state.checklists[story.slug] === undefined) {
+      if (!state.checklists.has(story.slug)) {
+        const describe = `Checklist on Task "${story.title}"`;
         steps.push({
-          describe: `Checklist on Task "${story.title}"`,
-          apply: async () => {
-            const taskId = need(state.tasks[story.slug], `Task "${story.title}"`);
-            const res = await client.request("POST", `/task/${taskId}/checklist`, {
-              name: CHECKLIST_NAME,
-            });
-            state.checklists[story.slug] = idOf(
-              isObject(res.checklist) ? res.checklist.id : undefined,
-              "Create Checklist",
-            );
+          describe,
+          prepare: () => {
+            const taskId = need(state.tasks.get(story.slug), `Task "${story.title}"`);
+            return {
+              pending: {
+                kind: "checklist",
+                describe,
+                parentId: taskId,
+                name: CHECKLIST_NAME,
+                slug: story.slug,
+              },
+              path: `/task/${taskId}/checklist`,
+              body: { name: CHECKLIST_NAME },
+            };
           },
         });
       }
       for (const item of story.checklist) {
-        if (state.checklistItems[story.slug]?.[item] !== undefined) continue;
+        if (state.checklistItems.get(story.slug)?.has(item)) continue;
+        const describe = `Checklist item "${item}" on Task "${story.title}"`;
         steps.push({
-          describe: `Checklist item "${item}" on Task "${story.title}"`,
-          apply: async () => {
-            const checklistId = need(state.checklists[story.slug], `Checklist on "${story.title}"`);
-            const res = await client.request("POST", `/checklist/${checklistId}/checklist_item`, {
-              name: item,
-            });
-            const items = isObject(res.checklist) && Array.isArray(res.checklist.items)
-              ? res.checklist.items
-              : [];
-            const created = items.filter((i) => isObject(i) && i.name === item).at(-1);
-            const id = idOf(isObject(created) ? created.id : undefined, "Create Checklist Item");
-            (state.checklistItems[story.slug] ??= {})[item] = id;
+          describe,
+          prepare: () => {
+            const taskId = need(state.tasks.get(story.slug), `Task "${story.title}"`);
+            const checklistId = need(
+              state.checklists.get(story.slug),
+              `Checklist on "${story.title}"`,
+            );
+            return {
+              pending: {
+                kind: "checklistItem",
+                describe,
+                parentId: checklistId,
+                name: item,
+                slug: story.slug,
+                item,
+                taskId,
+              },
+              path: `/checklist/${checklistId}/checklist_item`,
+              body: { name: item },
+            };
           },
         });
       }
@@ -642,32 +781,203 @@ export function planSteps(
   }
 
   for (const dep of board.dependencies) {
-    const key = edgeKey(dep.storySlug, dep.dependsOnSlug);
-    if (state.dependencies.includes(key)) continue;
+    const edge = edgeKey(dep.storySlug, dep.dependsOnSlug);
+    if (state.dependencies.includes(edge)) continue;
     const story = titles.get(dep.storySlug);
     const prerequisite = titles.get(dep.dependsOnSlug);
+    const describe = `Dependency "${story}" waits on "${prerequisite}"`;
     steps.push({
-      describe: `Dependency "${story}" waits on "${prerequisite}"`,
-      apply: async () => {
-        const taskId = need(state.tasks[dep.storySlug], `Task "${story}"`);
-        const dependsOn = need(state.tasks[dep.dependsOnSlug], `Task "${prerequisite}"`);
-        await client.request("POST", `/task/${taskId}/dependency`, { depends_on: dependsOn });
-        state.dependencies.push(key);
+      describe,
+      prepare: () => {
+        const taskId = need(state.tasks.get(dep.storySlug), `Task "${story}"`);
+        const dependsOn = need(state.tasks.get(dep.dependsOnSlug), `Task "${prerequisite}"`);
+        return {
+          pending: { kind: "dependency", describe, parentId: taskId, name: dependsOn, edge },
+          path: `/task/${taskId}/dependency`,
+          body: { depends_on: dependsOn },
+        };
       },
     });
   }
 
   if (state.boardViewId === undefined) {
+    const describe = `Folder Board view "${BOARD_VIEW_NAME}"`;
     steps.push({
-      describe: `Folder Board view "${BOARD_VIEW_NAME}"`,
-      apply: async () => {
+      describe,
+      prepare: () => {
         const folderId = need(state.folderId, "the Folder");
-        const res = await client.request("POST", `/folder/${folderId}/view`, BOARD_VIEW_BODY);
-        state.boardViewId = idOf(isObject(res.view) ? res.view.id : undefined, "Create View");
+        return {
+          pending: { kind: "view", describe, parentId: folderId, name: BOARD_VIEW_NAME },
+          path: `/folder/${folderId}/view`,
+          body: BOARD_VIEW_BODY,
+        };
       },
     });
   }
   return steps;
+}
+
+/** The id ClickUp's response to a create gives the new record (a dependency has none). */
+export function createdId(pending: Pending, res: Json): string {
+  const what = `Create ${pending.describe}`;
+  switch (pending.kind) {
+    case "checklist":
+      return idOf(isObject(res.checklist) ? res.checklist.id : undefined, what);
+    case "checklistItem": {
+      const items = isObject(res.checklist) && Array.isArray(res.checklist.items)
+        ? res.checklist.items
+        : [];
+      const created = items.filter((i) => isObject(i) && i.name === pending.item).at(-1);
+      return idOf(isObject(created) ? created.id : undefined, what);
+    }
+    case "dependency":
+      return need(pending.edge, "the dependency");
+    case "view":
+      return idOf(isObject(res.view) ? res.view.id : undefined, what);
+    default:
+      return idOf(res.id, what);
+  }
+}
+
+/** Stores a created record's id where the plan looks for it. */
+export function recordId(state: BoardState, pending: Pending, id: string): void {
+  const slug = () => need(pending.slug, `the slug of ${pending.describe}`);
+  switch (pending.kind) {
+    case "folder":
+      state.folderId = id;
+      break;
+    case "list":
+      state.lists.set(slug(), id);
+      break;
+    case "task":
+      state.tasks.set(slug(), id);
+      break;
+    case "checklist":
+      state.checklists.set(slug(), id);
+      break;
+    case "checklistItem": {
+      const items = state.checklistItems.get(slug()) ?? new Map<string, string>();
+      items.set(need(pending.item, `the item of ${pending.describe}`), id);
+      state.checklistItems.set(slug(), items);
+      break;
+    }
+    case "dependency":
+      state.dependencies.push(need(pending.edge, `the edge of ${pending.describe}`));
+      break;
+    case "view":
+      state.boardViewId = id;
+      break;
+  }
+}
+
+function knownIds(state: BoardState): Set<string> {
+  const ids = new Set<string>([
+    ...state.lists.values(),
+    ...state.tasks.values(),
+    ...state.checklists.values(),
+  ]);
+  for (const items of state.checklistItems.values()) for (const id of items.values()) ids.add(id);
+  for (const id of [state.folderId, state.boardViewId]) if (id !== undefined) ids.add(id);
+  return ids;
+}
+
+function idsNamed(res: Json, key: string, name: string, what: string): string[] {
+  const items = res[key];
+  if (!Array.isArray(items)) throw new RefusalError(`ClickUp's ${what} response has no "${key}"`);
+  return items.filter((i) => isObject(i) && i.name === name).map((i) => idOf(i.id, what));
+}
+
+/** Read-only GETs: the ids of every ClickUp record matching a pending create. */
+async function findCreated(client: ClickUpClient, p: Pending): Promise<string[]> {
+  switch (p.kind) {
+    case "folder":
+      return idsNamed(
+        await client.request("GET", `/space/${p.parentId}/folder?archived=false`),
+        "folders",
+        p.name,
+        "Get Folders",
+      );
+    case "list":
+      return idsNamed(
+        await client.request("GET", `/folder/${p.parentId}/list?archived=false`),
+        "lists",
+        p.name,
+        "Get Lists",
+      );
+    case "view":
+      return idsNamed(
+        await client.request("GET", `/folder/${p.parentId}/view`),
+        "views",
+        p.name,
+        "Get Folder Views",
+      );
+    case "task": {
+      const ids: string[] = [];
+      for (let page = 0;; page++) {
+        const res = await client.request(
+          "GET",
+          `/list/${p.parentId}/task?archived=false&include_closed=true&page=${page}`,
+        );
+        ids.push(...idsNamed(res, "tasks", p.name, "Get Tasks"));
+        if (!Array.isArray(res.tasks) || res.tasks.length === 0 || res.last_page !== false) break;
+      }
+      return ids;
+    }
+    case "checklist":
+      return idsNamed(
+        await client.request("GET", `/task/${p.parentId}`),
+        "checklists",
+        p.name,
+        "Get Task",
+      );
+    case "checklistItem": {
+      const res = await client.request("GET", `/task/${need(p.taskId, p.describe)}`);
+      if (!Array.isArray(res.checklists)) {
+        throw new RefusalError(`ClickUp's Get Task response has no "checklists"`);
+      }
+      const checklist = res.checklists.find((c) => isObject(c) && c.id === p.parentId);
+      return isObject(checklist) ? idsNamed(checklist, "items", p.name, "Get Task") : [];
+    }
+    case "dependency": {
+      const res = await client.request("GET", `/task/${p.parentId}`);
+      if (!Array.isArray(res.dependencies)) {
+        throw new RefusalError(`ClickUp's Get Task response has no "dependencies"`);
+      }
+      const found = res.dependencies.some((d) =>
+        isObject(d) && d.task_id === p.parentId && d.depends_on === p.name
+      );
+      return found ? [need(p.edge, p.describe)] : [];
+    }
+  }
+}
+
+/**
+ * Settles a create an earlier --apply sent without saving its result: records the one matching
+ * ClickUp record, clears the marker when there is none, and refuses when there are several.
+ * Returns a line saying what it found, or null when nothing was pending.
+ */
+export async function reconcilePending(
+  client: ClickUpClient,
+  state: BoardState,
+): Promise<string | null> {
+  const p = state.pending;
+  if (p === undefined) return null;
+  const known = knownIds(state);
+  const ids = (await findCreated(client, p)).filter((id) => !known.has(id));
+  if (ids.length > 1) {
+    throw new RefusalError(
+      `an earlier --apply sent the create for ${p.describe} without saving its result, and ` +
+        `ClickUp now holds ${ids.length} matching records (ids ${ids.join(", ")}). ` +
+        `Delete the extra copies in ClickUp so that one remains (or none, to have it created ` +
+        `again), then re-run; the state record keeps the create marked as pending until then.`,
+    );
+  }
+  delete state.pending;
+  if (ids.length === 1) {
+    recordId(state, p, ids[0]);
+    return `found ${p.describe} from an interrupted run already in ClickUp, so it is not created again`;
+  }
+  return `${p.describe} from an interrupted run is not in ClickUp; it will be created`;
 }
 
 // ---------- CLI ----------
@@ -725,8 +1035,15 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     token = await loadToken(deps.env, dir);
     const client = new ClickUpClient(token, deps);
     const target = await resolveTarget(client, board, state);
-    const steps = planSteps(board, state, target, client);
     const where = `Workspace "${target.workspace.name}", Space "${target.space.name}"`;
+    const mode = opts.apply ? "[apply]" : "[dry-run]";
+    const settled = await reconcilePending(client, state);
+    if (settled !== null) {
+      // A dry-run keeps the result in memory only; --apply saves it before creating anything.
+      if (opts.apply) await saveState(statePath, state);
+      deps.log(`${mode} ${settled}`);
+    }
+    const steps = planSteps(board, state, target);
 
     if (!opts.apply) {
       if (steps.length === 0) {
@@ -747,7 +1064,14 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     state.workspaceId = target.workspace.id;
     state.spaceId = target.space.id;
     for (const [i, step] of steps.entries()) {
-      await step.apply();
+      const { pending, path, body } = step.prepare();
+      // Saved before the request: a lost response or a failed write below leaves the create
+      // marked pending, and the next run checks ClickUp for it instead of sending it again.
+      state.pending = pending;
+      await saveState(statePath, state);
+      const res = await client.request("POST", path, body);
+      recordId(state, pending, createdId(pending, res));
+      delete state.pending;
       await saveState(statePath, state);
       deps.log(`[apply] (${i + 1}/${steps.length}) created ${step.describe}`);
     }
@@ -761,7 +1085,9 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       return EXIT_INVALID;
     }
     const resume = applying
-      ? "\nEverything created so far is in the state record; re-run --apply to continue."
+      ? "\nEvery create ClickUp confirmed is in the state record. A create sent without a " +
+        "confirmed result stays marked pending there, and the next run checks ClickUp for it " +
+        "before creating anything; re-run --apply to continue."
       : "";
     deps.error(`clc:clickup-setup: refused: ${message}${resume}`);
     return EXIT_REFUSED;

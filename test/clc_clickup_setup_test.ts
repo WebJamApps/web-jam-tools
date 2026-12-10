@@ -23,11 +23,37 @@ interface Call {
   auth: string | null;
 }
 
+interface Rec {
+  id: string;
+  name: string;
+}
+
+interface TaskRec extends Rec {
+  checklists: { id: string; name: string; items: Rec[] }[];
+  dependencies: { task_id: string; depends_on: string }[];
+}
+
+/** What the fake ClickUp holds; pass one fake's world to the next to share it across runs. */
+interface World {
+  nextId: number;
+  folders: Map<string, Rec[]>;
+  lists: Map<string, Rec[]>;
+  tasks: Map<string, TaskRec[]>;
+  views: Map<string, Rec[]>;
+}
+
+function newWorld(): World {
+  return { nextId: 1, folders: new Map(), lists: new Map(), tasks: new Map(), views: new Map() };
+}
+
 interface FakeOptions {
   teams?: { id: string; name: string }[];
   spaces?: { id: string; name: string; statuses: { status: string }[] }[];
-  /** Return a Response to override the fake's normal answer for one call. */
+  world?: World;
+  /** Return a Response to answer one call instead of the fake (nothing is created). */
   override?: (call: Call, postIndex: number) => Response | undefined;
+  /** Runs after the fake made a create: a Response replaces its answer, an Error loses it. */
+  afterCommit?: (call: Call, postIndex: number) => Response | Error | undefined;
 }
 
 const SPACE_STATUSES = [
@@ -38,12 +64,124 @@ const SPACE_STATUSES = [
   { status: "done" },
 ];
 
+const VIEW_FIELDS = [
+  "name",
+  "type",
+  "grouping",
+  "divide",
+  "sorting",
+  "filters",
+  "columns",
+  "team_sidebar",
+  "settings",
+];
+
+function isStringArray(v: unknown): boolean {
+  return Array.isArray(v) && v.every((x) => typeof x === "string");
+}
+
+/** Checks a Create Folder View body against the ClickUp v2 schema's required fields. */
+function viewBodyError(body: Record<string, unknown> | undefined): string | null {
+  const missing = VIEW_FIELDS.filter((k) => body?.[k] === undefined);
+  if (missing.length > 0) return `missing ${missing.join(", ")}`;
+  const divide = body?.divide as Record<string, unknown> | null;
+  const grouping = body?.grouping as Record<string, unknown> | null;
+  if (!isStringArray(divide?.collapsed)) return "divide.collapsed must be an array of strings";
+  if (!isStringArray(grouping?.collapsed)) return "grouping.collapsed must be an array of strings";
+  return null;
+}
+
 /** A minimal in-memory ClickUp that hands out sequential ids. */
 function fakeClickUp(opts: FakeOptions = {}) {
+  const world = opts.world ?? newWorld();
   const calls: Call[] = [];
-  const checklistItems = new Map<string, { id: string; name: string }[]>();
-  let nextId = 1;
   let posts = 0;
+  const id = () => `id${world.nextId++}`;
+  const allTasks = () => [...world.tasks.values()].flat();
+  const findTask = (taskId: string) => allTasks().find((t) => t.id === taskId);
+  const json = (v: unknown) => Response.json(v);
+  const notFound = () => new Response("not found", { status: 404 });
+
+  const read = (path: string): Response => {
+    if (path === "/team") return json({ teams: opts.teams ?? [{ id: "W1", name: "Church" }] });
+    if (/^\/team\/[^/]+\/space\?archived=false$/.test(path)) {
+      return json({
+        spaces: opts.spaces ?? [{ id: "S1", name: "Committee", statuses: SPACE_STATUSES }],
+      });
+    }
+    let m = path.match(/^\/space\/([^/]+)\/folder\?archived=false$/);
+    if (m) return json({ folders: world.folders.get(m[1]) ?? [] });
+    m = path.match(/^\/folder\/([^/]+)\/list\?archived=false$/);
+    if (m) return world.lists.has(m[1]) ? json({ lists: world.lists.get(m[1]) }) : notFound();
+    m = path.match(/^\/folder\/([^/]+)\/view$/);
+    if (m) return world.views.has(m[1]) ? json({ views: world.views.get(m[1]) }) : notFound();
+    m = path.match(/^\/list\/([^/]+)\/task\?archived=false&include_closed=true&page=(\d+)$/);
+    if (m) {
+      const tasks = world.tasks.get(m[1]);
+      if (!tasks) return notFound();
+      const page = tasks.slice(Number(m[2]) * 100, Number(m[2]) * 100 + 100);
+      return json({ tasks: page, last_page: (Number(m[2]) + 1) * 100 >= tasks.length });
+    }
+    m = path.match(/^\/task\/([^/]+)$/);
+    if (m) {
+      const task = findTask(m[1]);
+      return task ? json(task) : notFound();
+    }
+    return notFound();
+  };
+
+  const create = (path: string, body: Record<string, unknown> | undefined): Response => {
+    const name = String(body?.name);
+    let m = path.match(/^\/space\/([^/]+)\/folder$/);
+    if (m) {
+      const folder = { id: id(), name };
+      world.folders.set(m[1], [...world.folders.get(m[1]) ?? [], folder]);
+      world.lists.set(folder.id, []);
+      world.views.set(folder.id, []);
+      return json({ id: folder.id });
+    }
+    m = path.match(/^\/folder\/([^/]+)\/list$/);
+    if (m && world.lists.has(m[1])) {
+      const list = { id: id(), name };
+      world.lists.get(m[1])!.push(list);
+      world.tasks.set(list.id, []);
+      return json({ id: list.id });
+    }
+    m = path.match(/^\/list\/([^/]+)\/task$/);
+    if (m && world.tasks.has(m[1])) {
+      const task: TaskRec = { id: id(), name, checklists: [], dependencies: [] };
+      world.tasks.get(m[1])!.push(task);
+      return json({ id: task.id });
+    }
+    m = path.match(/^\/task\/([^/]+)\/checklist$/);
+    if (m && findTask(m[1])) {
+      const checklist = { id: id(), name, items: [] };
+      findTask(m[1])!.checklists.push(checklist);
+      return json({ checklist });
+    }
+    m = path.match(/^\/checklist\/([^/]+)\/checklist_item$/);
+    const checklist = m &&
+      allTasks().flatMap((t) => t.checklists).find((c) => c.id === m![1]);
+    if (checklist) {
+      checklist.items.push({ id: id(), name });
+      return json({ checklist });
+    }
+    m = path.match(/^\/task\/([^/]+)\/dependency$/);
+    if (m && findTask(m[1]) && findTask(String(body?.depends_on))) {
+      findTask(m[1])!.dependencies.push({ task_id: m[1], depends_on: String(body?.depends_on) });
+      return json({});
+    }
+    m = path.match(/^\/folder\/([^/]+)\/view$/);
+    if (m && world.views.has(m[1])) {
+      const error = viewBodyError(body);
+      if (error) return Response.json({ err: error, ECODE: "VIEW_400" }, { status: 400 });
+      const view = { id: id(), name, type: String(body?.type) };
+      world.views.get(m[1])!.push(view);
+      return json({ view });
+    }
+    return notFound();
+  };
+
   const fetchFn = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input));
     const path = url.pathname.replace(/^\/api\/v2/, "") + url.search;
@@ -58,40 +196,32 @@ function fakeClickUp(opts: FakeOptions = {}) {
     const postIndex = call.method === "POST" ? posts++ : -1;
     const overridden = opts.override?.(call, postIndex);
     if (overridden) return Promise.resolve(overridden);
-    const json = (v: unknown) => Promise.resolve(Response.json(v));
-    const id = () => `id${nextId++}`;
-    if (call.method === "GET" && path === "/team") {
-      return json({ teams: opts.teams ?? [{ id: "W1", name: "Church" }] });
-    }
-    if (call.method === "GET" && /^\/team\/[^/]+\/space\?archived=false$/.test(path)) {
-      return json({
-        spaces: opts.spaces ?? [{ id: "S1", name: "Committee", statuses: SPACE_STATUSES }],
-      });
-    }
-    if (call.method === "POST") {
-      if (/^\/task\/[^/]+\/checklist$/.test(path)) {
-        const cid = id();
-        checklistItems.set(cid, []);
-        return json({ checklist: { id: cid, name: call.body?.name, items: [] } });
-      }
-      const item = path.match(/^\/checklist\/([^/]+)\/checklist_item$/);
-      if (item) {
-        const items = checklistItems.get(item[1]) ?? [];
-        items.push({ id: id(), name: String(call.body?.name) });
-        return json({ checklist: { id: item[1], items } });
-      }
-      if (/^\/task\/[^/]+\/dependency$/.test(path)) return json({});
-      if (/^\/folder\/[^/]+\/view$/.test(path)) return json({ view: { id: id(), type: "board" } });
-      if (/^\/(space|folder|list)\/[^/]+\/(folder|list|task)$/.test(path)) {
-        return json({ id: id() });
-      }
-    }
-    return Promise.resolve(new Response("not found", { status: 404 }));
+    if (call.method !== "POST") return Promise.resolve(read(path));
+    const res = create(path, call.body);
+    const after = res.ok ? opts.afterCommit?.(call, postIndex) : undefined;
+    if (after instanceof Error) return Promise.reject(after);
+    return Promise.resolve(after ?? res);
   };
   return {
     fetch: fetchFn as typeof fetch,
     calls,
+    world,
     posts: () => calls.filter((c) => c.method === "POST"),
+  };
+}
+
+/** How many of each record the fake holds. */
+function totals(world: World): Record<string, number> {
+  const tasks = [...world.tasks.values()].flat();
+  const checklists = tasks.flatMap((t) => t.checklists);
+  return {
+    folders: [...world.folders.values()].flat().length,
+    lists: [...world.lists.values()].flat().length,
+    tasks: tasks.length,
+    checklists: checklists.length,
+    items: checklists.flatMap((c) => c.items).length,
+    dependencies: tasks.flatMap((t) => t.dependencies).length,
+    views: [...world.views.values()].flat().length,
   };
 }
 
@@ -121,6 +251,15 @@ function sampleBoard(): Record<string, unknown> {
 
 // Folder 1 + Lists 2 + Tasks 3 + Checklists 2 + items 3 + Dependencies 2 + Board view 1
 const FULL_CREATES = 14;
+const FULL_TOTALS = {
+  folders: 1,
+  lists: 2,
+  tasks: 3,
+  checklists: 2,
+  items: 3,
+  dependencies: 2,
+  views: 1,
+};
 
 async function makeHome(
   board: unknown = sampleBoard(),
@@ -230,6 +369,9 @@ Deno.test("--apply creates every entity, records ids, and sends the token as the
   const view = posts.at(-1)!;
   assertEquals(view.path, "/folder/id1/view");
   assertEquals(view.body?.type, "board");
+  // ClickUp v2 requires divide.collapsed to be an array of strings; [] is an undivided view.
+  assertEquals(view.body?.divide, { field: null, dir: null, collapsed: [] });
+  assertEquals(totals(api.world), FULL_TOTALS);
 
   const state = await readState(dir);
   assertEquals(state.workspaceId, "W1");
@@ -262,14 +404,15 @@ Deno.test("re-running --apply on a complete board creates nothing", async () => 
 
 Deno.test("appended stories and checklist items are the only things created later", async () => {
   const { home, dir } = await makeHome();
-  assertEquals(await run(["--apply"], harness(home, fakeClickUp().fetch).deps), EXIT_OK);
+  const first = fakeClickUp();
+  assertEquals(await run(["--apply"], harness(home, first.fetch).deps), EXIT_OK);
   const board = sampleBoard();
   const epics = board.epics as { stories: unknown[] }[];
   (epics[0].stories[0] as { checklist: string[] }).checklist.push("four");
   epics[1].stories.push(story("d"));
   (board.dependencies as unknown[]).push({ storySlug: "d", dependsOnSlug: "c" });
   await Deno.writeTextFile(`${dir}/${BOARD_FILE}`, JSON.stringify(board));
-  const api = fakeClickUp();
+  const api = fakeClickUp({ world: first.world });
   assertEquals(await run(["--apply"], harness(home, api.fetch).deps), EXIT_OK);
   const state = await readState(dir);
   const tasks = state.tasks as Record<string, string>;
@@ -292,11 +435,142 @@ Deno.test("an interrupted --apply saves progress, refuses, and a re-run finishes
   assertStringIncludes(h.err.join("\n"), "re-run --apply to continue");
   const partial = await readState(dir);
   assertEquals(Object.keys(partial.tasks as object), ["a"]);
+  assertEquals((partial.pending as Record<string, unknown>).kind, "checklistItem");
 
-  const resume = fakeClickUp();
-  assertEquals(await run(["--apply"], harness(home, resume.fetch).deps), EXIT_OK);
+  const resume = fakeClickUp({ world: failing.world });
+  const h2 = harness(home, resume.fetch);
+  assertEquals(await run(["--apply"], h2.deps), EXIT_OK);
+  assertStringIncludes(h2.out.join("\n"), "is not in ClickUp; it will be created");
   // 5 creates succeeded before the failure; the re-run makes exactly the rest.
   assertEquals(resume.posts().length, FULL_CREATES - 5);
+  assertEquals(totals(failing.world), FULL_TOTALS);
+  assertEquals((await readState(dir)).pending, undefined);
+});
+
+Deno.test("a create ClickUp made whose response was lost is found and recorded, never sent twice", async () => {
+  for (let lost = 0; lost < FULL_CREATES; lost++) {
+    const { home, dir } = await makeHome();
+    const first = fakeClickUp({
+      afterCommit: (_c, i) => i === lost ? new Error("connection reset") : undefined,
+    });
+    const h = harness(home, first.fetch);
+    assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED, `lost=${lost}`);
+    assertStringIncludes(h.err.join("\n"), "stays marked pending");
+    assert((await readState(dir)).pending !== undefined, `lost=${lost}`);
+
+    const resume = fakeClickUp({ world: first.world });
+    const h2 = harness(home, resume.fetch);
+    assertEquals(await run(["--apply"], h2.deps), EXIT_OK, `lost=${lost}: ${h2.err}`);
+    assertStringIncludes(h2.out.join("\n"), "already in ClickUp, so it is not created again");
+    assertEquals(first.posts().length + resume.posts().length, FULL_CREATES, `lost=${lost}`);
+    assertEquals(totals(first.world), FULL_TOTALS, `lost=${lost}`);
+    assertEquals((await readState(dir)).pending, undefined);
+
+    const again = fakeClickUp({ world: first.world });
+    assertEquals(await run(["--apply"], harness(home, again.fetch).deps), EXIT_OK);
+    assertEquals(again.posts().length, 0, `lost=${lost}`);
+  }
+});
+
+Deno.test("a state write that fails after a create leaves it pending; the re-run records it", async () => {
+  const { home, dir } = await makeHome();
+  const tmp = `${dir}/${STATE_FILE}.tmp`;
+  // A directory where the state's temp file goes makes the write after the Task create fail.
+  const api = fakeClickUp({
+    afterCommit: (_c, i) => {
+      if (i === 2) Deno.mkdirSync(tmp);
+      return undefined;
+    },
+  });
+  const h = harness(home, api.fetch);
+  assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
+  assertStringIncludes(h.err.join("\n"), "cannot write the state record");
+  const saved = await Deno.readTextFile(`${dir}/${STATE_FILE}`);
+  const pending = JSON.parse(saved).pending as Record<string, unknown>;
+  assertEquals([pending.kind, pending.slug], ["task", "a"]);
+  await Deno.remove(tmp);
+
+  // A dry-run checks ClickUp but writes nothing.
+  const dry = fakeClickUp({ world: api.world });
+  const hd = harness(home, dry.fetch);
+  assertEquals(await run([], hd.deps), EXIT_OK);
+  assertStringIncludes(hd.out.join("\n"), '[dry-run] found Task "Title a"');
+  assertEquals(dry.posts().length, 0);
+  assertEquals(await Deno.readTextFile(`${dir}/${STATE_FILE}`), saved);
+
+  const resume = fakeClickUp({ world: api.world });
+  assertEquals(await run(["--apply"], harness(home, resume.fetch).deps), EXIT_OK);
+  assertEquals(api.posts().length + resume.posts().length, FULL_CREATES);
+  assertEquals(totals(api.world), FULL_TOTALS);
+});
+
+Deno.test("a pending create matching several ClickUp records refuses with recovery steps", async () => {
+  const { home, dir } = await makeHome();
+  const first = fakeClickUp({
+    afterCommit: (_c, i) => i === 0 ? new Error("connection reset") : undefined,
+  });
+  assertEquals(await run(["--apply"], harness(home, first.fetch).deps), EXIT_REFUSED);
+  first.world.folders.get("S1")!.push({ id: "copy", name: "Vision and Action Team" });
+
+  const again = fakeClickUp({ world: first.world });
+  const h = harness(home, again.fetch);
+  assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
+  assertStringIncludes(h.err.join("\n"), "2 matching records (ids id1, copy)");
+  assertStringIncludes(h.err.join("\n"), "Delete the extra copies in ClickUp");
+  assertEquals(again.posts().length, 0);
+  assertEquals(((await readState(dir)).pending as Record<string, unknown>).kind, "folder");
+
+  // Once the copy is deleted, the re-run records the remaining Folder and finishes.
+  first.world.folders.set("S1", first.world.folders.get("S1")!.filter((f) => f.id !== "copy"));
+  const resume = fakeClickUp({ world: first.world });
+  assertEquals(await run(["--apply"], harness(home, resume.fetch).deps), EXIT_OK);
+  assertEquals(totals(first.world), FULL_TOTALS);
+});
+
+Deno.test("slugs and checklist items named like Object properties are created and resumed", async () => {
+  const items = ["constructor", "toString", "__proto__", "hasOwnProperty"];
+  const board = {
+    folder: "Team",
+    epics: [{
+      slug: "constructor",
+      name: "Epic: Constructor",
+      stories: [story("constructor", items), story("valueof")],
+    }],
+    dependencies: [{ storySlug: "valueof", dependsOnSlug: "constructor" }],
+  };
+  // Folder 1 + List 1 + Tasks 2 + Checklist 1 + items 4 + Dependency 1 + Board view 1
+  const creates = 11;
+  const { home, dir } = await makeHome(board);
+  const dry = harness(home, fakeClickUp().fetch);
+  assertEquals(await run([], dry.deps), EXIT_OK);
+  assertStringIncludes(dry.out.join("\n"), `${creates} to create`);
+
+  // Fail the "toString" item after the "constructor" item is saved, then resume.
+  const first = fakeClickUp({
+    override: (_c, i) => i === 5 ? new Response("boom", { status: 500 }) : undefined,
+  });
+  assertEquals(await run(["--apply"], harness(home, first.fetch).deps), EXIT_REFUSED);
+  const partial = await readState(dir);
+  assertEquals(Object.keys(partial.lists as object), ["constructor"]);
+  assertEquals(
+    Object.keys((partial.checklistItems as Record<string, object>).constructor),
+    ["constructor"],
+  );
+
+  const resume = fakeClickUp({ world: first.world });
+  const h = harness(home, resume.fetch);
+  assertEquals(await run(["--apply"], h.deps), EXIT_OK, h.err.join("\n"));
+  assertEquals(resume.posts().length, creates - 5);
+  const t = totals(first.world);
+  assertEquals([t.lists, t.tasks, t.items, t.dependencies, t.views], [1, 2, 4, 1, 1]);
+  const state = await readState(dir);
+  const saved = (state.checklistItems as Record<string, Record<string, string>>).constructor;
+  assertEquals(Object.keys(saved).sort(), [...items].sort());
+  assert(Object.values(saved).every((id) => /^id\d+$/.test(id)));
+
+  const again = fakeClickUp({ world: first.world });
+  assertEquals(await run(["--apply"], harness(home, again.fetch).deps), EXIT_OK);
+  assertEquals(again.posts().length, 0);
 });
 
 Deno.test("requests are paced to stay under ClickUp's 100-per-minute limit", async () => {
