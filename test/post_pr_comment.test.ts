@@ -431,14 +431,14 @@ Deno.test("post-pr-comment: exits 0 and posts for a body with Sol or Sonnet 5.5 
   assertEquals(ghCommentPosted, true);
 });
 
-Deno.test("post-pr-comment: posts a body whose footer line is 🤖 Work by Codex — GPT-6.2 Astra (high)", async () => {
+Deno.test("post-pr-comment: posts a body whose footer line is 🤖 Work by Codex — GPT-6.3 Astra (high)", async () => {
   let probeCheckedAuthor = "";
   let ghCommentPosted = false;
 
   const code = await run(
     ARGS,
     fakeDeps({
-      readFileText: () => Promise.resolve("Done.\n\n🤖 Work by Codex — GPT-6.2 Astra (high)\n"),
+      readFileText: () => Promise.resolve("Done.\n\n🤖 Work by Codex — GPT-6.3 Astra (high)\n"),
       runCmd: (cmd) => {
         if (cmd.includes("--check-author")) {
           probeCheckedAuthor = cmd[cmd.length - 1];
@@ -452,7 +452,7 @@ Deno.test("post-pr-comment: posts a body whose footer line is 🤖 Work by Codex
     }),
   );
   assertEquals(code, 0);
-  assertEquals(probeCheckedAuthor, "Codex — GPT-6.2 Astra (high)");
+  assertEquals(probeCheckedAuthor, "Codex — GPT-6.3 Astra (high)");
   assertEquals(ghCommentPosted, true);
 });
 

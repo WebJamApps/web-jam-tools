@@ -194,8 +194,8 @@ const successfulCases = [
   },
   {
     case: "c: Astra",
-    text: '{"type":"turn_context","payload":{"model":"gpt-6.2-astra"}}',
-    signature: "Codex — GPT-6.2 Astra",
+    text: '{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}',
+    signature: "Codex — GPT-6.3 Astra",
   },
   {
     case: "d: torn last line",
@@ -301,7 +301,7 @@ for (const id of [undefined, ""]) {
     }));
 }
 
-for (const model of ["gpt-6.1-sol", "gpt-6-astra"]) {
+for (const model of ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra"]) {
   Deno.test(`retired ${model} session refuses to sign (web-jam-tools#1868)`, () =>
     fixture(async (options) => {
       await refuses(options, `Model ${model} has no author roster entry`);
@@ -310,7 +310,7 @@ for (const model of ["gpt-6.1-sol", "gpt-6-astra"]) {
 
 Deno.test("p: real roster probe supplies the normalized model names", async () => {
   const names = (await readAuthorRoster()).map((entry) => entry.toLowerCase().replaceAll(" ", "-"));
-  for (const model of ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra"]) {
+  for (const model of ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"]) {
     assertEquals(names.filter((name) => name === model).length, 1);
   }
 });

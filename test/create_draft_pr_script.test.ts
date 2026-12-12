@@ -82,7 +82,7 @@ Deno.test("signing PR: update mode also uses the running model", () =>
     const dir = await makeFixtureRepo();
     try {
       const result = await runScript(dir, [
-        ...baseArgs({ author: "Codex — GPT-6.2 Astra" }),
+        ...baseArgs({ author: "Codex — GPT-6.3 Astra" }),
         "--update",
       ], env);
       assertEquals(result.code, 0, result.stderr);
@@ -181,7 +181,7 @@ Deno.test("--list-roster is read-only and needs no git repository", async () => 
         "Claude Fable 5.2",
         "GPT-6 Luna",
         "GPT-6.2 Sol",
-        "GPT-6.2 Astra",
+        "GPT-6.3 Astra",
       ]
     ) {
       assertEquals(entries.includes(entry), true);
@@ -191,6 +191,7 @@ Deno.test("--list-roster is read-only and needs no git repository", async () => 
     assertEquals(entries.includes("Gemini Flash"), false);
     assertEquals(entries.includes("GPT-6.1 Sol"), false);
     assertEquals(entries.includes("GPT-6 Astra"), false);
+    assertEquals(entries.includes("GPT-6.2 Astra"), false);
     assertEquals(entries.includes("Claude Fable 5"), false);
     assertEquals(Array.from(Deno.readDirSync(dir)).map((entry) => entry.name), ["git"]);
   } finally {
@@ -1547,7 +1548,7 @@ const MODEL_LABEL_CASES = [
   ["agy — Gemini Neon", "Neon"],
   ["agy — Gemini Carbon", "Carbon"],
   ["Codex — GPT-6.2 Sol", "Sol"],
-  ["Codex — GPT-6.2 Astra", "Astra"],
+  ["Codex — GPT-6.3 Astra", "Astra"],
   ["Claude Code — Claude Sonnet 5.5", "Sonnet"],
   ["Claude Code — Claude Opus", "Opus"],
   ["agy — Claude Opus", "Opus"],
@@ -1692,7 +1693,7 @@ Deno.test("model label: Codex session resolves Sol instead of the typed Astra au
     await withModelLabelFixture(async ({ repo, env, invocations }) => {
       const result = await runScriptWithoutDryRun(
         repo,
-        baseArgs({ author: "Codex — GPT-6.2 Astra" }),
+        baseArgs({ author: "Codex — GPT-6.3 Astra" }),
         {
           ...env,
           ...signingEnv,
@@ -1879,9 +1880,9 @@ Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6 still exits non-ze
   assertMatch(new TextDecoder().decode(stderr), /does not name a model on the roster/);
 });
 
-Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.2 Astra exits 0", async () => {
+Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.3 Astra exits 0", async () => {
   const cmd = new Deno.Command("bash", {
-    args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6.2 Astra"],
+    args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6.3 Astra"],
     env: isolatedScriptEnv("/tmp"),
     stdout: "piped",
     stderr: "piped",
@@ -1891,7 +1892,7 @@ Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.2 Astra exits 0", 
   assertMatch(new TextDecoder().decode(stdout), /names a model on the roster/);
 });
 
-for (const author of ["Codex — GPT-6.1 Sol", "Codex — GPT-6 Astra"]) {
+for (const author of ["Codex — GPT-6.1 Sol", "Codex — GPT-6 Astra", "Codex — GPT-6.2 Astra"]) {
   Deno.test(`create-draft-pr.sh --check-author: retired ${author} exits non-zero (web-jam-tools#1868)`, async () => {
     const { code, stderr } = await new Deno.Command("bash", {
       args: [SCRIPT_PATH, "--check-author", author],
@@ -1904,7 +1905,7 @@ for (const author of ["Codex — GPT-6.1 Sol", "Codex — GPT-6 Astra"]) {
   });
 }
 
-for (const model of ["gpt-6.1-sol", "gpt-6-astra"]) {
+for (const model of ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra"]) {
   Deno.test(`signing PR: a Codex session still on ${model} refuses and opens nothing (web-jam-tools#1868)`, () =>
     withSigningFixture(async (_options, signingEnv, sessionPath) => {
       await Deno.writeTextFile(

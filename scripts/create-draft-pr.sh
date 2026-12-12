@@ -190,9 +190,9 @@ ROSTER=(
   # Codex CLI running GPT-6.2 Sol — hardest coding work, on the Opus rung. Replaced
   # GPT-6.1 Sol when Josh moved the team to GPT-6.2 (web-jam-tools#1868).
   "GPT-6.2 Sol"
-  # Codex CLI running GPT-6.2 Astra — architect with Neon: design-issue runs and only work
-  # Josh names; takes no audio. Replaced GPT-6 Astra (web-jam-tools#1868).
-  "GPT-6.2 Astra"
+  # Codex CLI running GPT-6.3 Astra — architect with Neon: design-issue runs and default
+  # reviews; takes no audio. Replaced the 6.2 release (web-jam-tools#2119).
+  "GPT-6.3 Astra"
 )
 
 MATCHED_AUTHOR_MODEL=""
@@ -224,7 +224,7 @@ author_roster_check() {
         "Gemini Neon") PR_MODEL_LABEL="Neon" ;;
         "Gemini Carbon") PR_MODEL_LABEL="Carbon" ;;
         "GPT-6.2 Sol") PR_MODEL_LABEL="Sol" ;;
-        "GPT-6.2 Astra") PR_MODEL_LABEL="Astra" ;;
+        "GPT-6.3 Astra") PR_MODEL_LABEL="Astra" ;;
         "Claude Sonnet 5.5") PR_MODEL_LABEL="Sonnet" ;;
         "Claude Opus") PR_MODEL_LABEL="Opus" ;;
         *) PR_MODEL_LABEL="" ;;

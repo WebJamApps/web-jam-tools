@@ -102,7 +102,7 @@ async function refuses(fixture: Fixture, reason: string): Promise<void> {
 
 for (
   const [slug, name] of [
-    ["gpt-6.2-astra", "GPT-6.2 Astra"],
+    ["gpt-6.3-astra", "GPT-6.3 Astra"],
     ["gpt-6.2-sol", "GPT-6.2 Sol"],
     ["gpt-6-luna", "GPT-6 Luna"],
   ]
@@ -118,7 +118,7 @@ for (
 Deno.test("running-model reads the newest Codex turn instead of the first model", () =>
   withFixture(async (fixture) => {
     fixture.env.CODEX_THREAD_ID = CODEX_ID;
-    await fixture.codex("gpt-6.2-astra");
+    await fixture.codex("gpt-6.3-astra");
     await Deno.writeTextFile(
       join(fixture.env.CODEX_HOME, "sessions", "one", `rollout-${CODEX_ID}.jsonl`),
       '\n{"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}',

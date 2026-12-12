@@ -71,7 +71,7 @@ for (const surface of ["claude", "codex"]) {
       "claude-fable-5-2",
       "gpt-6-luna",
       "gpt-6.2-sol",
-      "gpt-6.2-astra",
+      "gpt-6.3-astra",
       "gemini-4-argon-high",
       "gemini-4-hydrogen-high",
     ]
@@ -83,7 +83,7 @@ for (const surface of ["claude", "codex"]) {
       for (const tool of ["search_emails", "read_email", "modify_email"]) {
         const note = await probe(surface, model, prefix + tool);
         const expensive = surface === "codex"
-          ? model === "gpt-6.2-astra"
+          ? model === "gpt-6.3-astra"
           : /opus|fable/.test(model);
         if (expensive) {
           assertStringIncludes(note!, "Gmail model note: this session runs on");
