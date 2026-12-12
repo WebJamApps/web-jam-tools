@@ -13,7 +13,8 @@
 //            is saved in the state record as pending before it is sent, with the ids of
 //            same-name records already there. Re-running --apply records the one new matching
 //            record; when there is none or several, it keeps the create pending and asks the
-//            operator to check ClickUp and settle it with --resolve-pending.
+//            operator to check ClickUp and settle it with --resolve-pending. An --apply is
+//            also refused while another one is running for the same board.
 //
 // Run:
 //   deno task clc:clickup-setup            # dry-run (default): reads only, zero writes
@@ -69,7 +70,7 @@ Board JSON schema (unknown keys are refused):
   }
 
 Exit codes: 0 ok, 1 invalid input (nothing written), 2 refused (unreadable file, missing token,
-or ClickUp API failure; re-run --apply to continue).`;
+another --apply running, or ClickUp API failure; re-run --apply to continue).`;
 
 export class InvalidInputError extends Error {}
 export class RefusalError extends Error {}
@@ -149,7 +150,9 @@ function parseStory(s: unknown, where: string, slugs: Set<string>, errors: strin
   checkKeys(s, ["slug", "title", "description", "status", "checklist"], where, errors);
   const slug = checkSlug(s.slug, `${where}.slug`, slugs, errors);
   if (!isNonEmptyString(s.title)) errors.push(`${where}.title: must be a non-empty string`);
-  if (typeof s.description !== "string") errors.push(`${where}.description: must be a string`);
+  if (!isNonEmptyString(s.description)) {
+    errors.push(`${where}.description: must be a non-empty string`);
+  }
   if (!isNonEmptyString(s.status)) errors.push(`${where}.status: must be a non-empty string`);
   const checklist: string[] = [];
   if (s.checklist !== undefined) {
@@ -442,6 +445,25 @@ async function saveState(path: string, state: BoardState): Promise<void> {
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Lets one --apply at a time run for a board: two that both read the state record before either
+ * saved to it would each create the whole board. The lock is on the board's folder itself, since
+ * the state record is replaced on every save and a lock file would be left behind in Dropbox. The
+ * system drops it when the returned file is closed or the process ends, however it ends.
+ */
+async function lockBoard(dir: string): Promise<Deno.FsFile> {
+  try {
+    const folder = await Deno.open(dir, { read: true });
+    if (await folder.tryLock(true)) return folder;
+    folder.close();
+  } catch (e) {
+    throw new RefusalError(`cannot lock the board's folder ${dir}: ${errorMessage(e)}`);
+  }
+  throw new RefusalError(
+    "another --apply is running for this board; wait for it to finish, then re-run",
+  );
 }
 
 async function readText(path: string, what: string): Promise<string | null> {
@@ -835,8 +857,12 @@ export function planSteps(board: Board, state: BoardState, target: Target): Step
   return steps;
 }
 
-/** The id ClickUp's response to a create gives the new record (a dependency has none). */
-export function createdId(pending: PendingDraft, res: Json): string {
+/**
+ * The id ClickUp's response to a create gives the new record (a dependency has none). Create
+ * Checklist Item answers with the whole Checklist, so the new item is the only one of its name
+ * that was not there before; an answer that does not show exactly one is refused.
+ */
+export function createdId(pending: Pending, res: Json): string {
   const what = `Create ${pending.describe}`;
   switch (pending.kind) {
     case "checklist":
@@ -845,8 +871,16 @@ export function createdId(pending: PendingDraft, res: Json): string {
       const items = isObject(res.checklist) && Array.isArray(res.checklist.items)
         ? res.checklist.items
         : [];
-      const created = items.filter((i) => isObject(i) && i.name === pending.item).at(-1);
-      return idOf(isObject(created) ? created.id : undefined, what);
+      const created = items.filter((i) => isObject(i) && i.name === pending.item)
+        .map((i) => idOf(i.id, what))
+        .filter((id) => !pending.existing.includes(id));
+      if (created.length !== 1) {
+        throw new RefusalError(
+          `ClickUp's response for ${what} does not single out the new item ` +
+            `(it shows ${created.length} new items of that name)`,
+        );
+      }
+      return created[0];
     }
     case "dependency":
       return need(pending.edge, "the dependency");
@@ -1023,12 +1057,10 @@ export async function reconcilePending(
     return `${p.describe} is confirmed absent from ClickUp; it will be created`;
   }
   if (resolution !== undefined) {
-    if (p.kind === "dependency" || !matches.includes(resolution) || known.has(resolution)) {
+    if (p.kind === "dependency" || !fresh.includes(resolution)) {
       throw new InvalidInputError(
-        `--resolve-pending=${resolution} names no ${p.describe} in ClickUp that the state ` +
-          `record lacks (matching ids: ${
-            matches.filter((id) => !known.has(id)).join(", ") || "none"
-          })`,
+        `--resolve-pending=${resolution} names no ${p.describe} in ClickUp made since the ` +
+          `create was sent (new matching ids: ${fresh.join(", ") || "none"})`,
       );
     }
     delete state.pending;
@@ -1092,6 +1124,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   let token: string | undefined;
   // What the state record holds if the run stops here; printed after a refusal while applying.
   let resume = "";
+  let lock: Deno.FsFile | undefined;
   try {
     const opts = parseArgs(args);
     if (opts.help) {
@@ -1114,6 +1147,8 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     }
     const board = parseBoard(boardJson);
 
+    // Held from before the state record is read until the run has saved to it for the last time.
+    if (opts.apply) lock = await lockBoard(dir);
     const stateText = await readText(statePath, "state record");
     let state = emptyState();
     if (stateText !== null) {
@@ -1184,8 +1219,9 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         }
         throw e;
       }
-      resume = `ClickUp accepted ${step.describe} but its answer carried no id, so it stays ` +
-        `marked pending in the state record; the next --apply checks ClickUp for it.`;
+      resume = `ClickUp accepted ${step.describe} but its answer did not identify the new ` +
+        `record, so it stays marked pending in the state record; the next --apply checks ` +
+        `ClickUp for it.`;
       const id = createdId(pending, res);
       recordId(state, pending, id);
       delete state.pending;
@@ -1207,6 +1243,8 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     }
     deps.error(`clc:clickup-setup: refused: ${message}${resume ? `\n${resume}` : ""}`);
     return EXIT_REFUSED;
+  } finally {
+    lock?.close();
   }
 }
 

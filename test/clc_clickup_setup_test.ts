@@ -405,6 +405,77 @@ Deno.test("re-running --apply on a complete board creates nothing", async () => 
   assertStringIncludes(dry.out.join("\n"), "up to date");
 });
 
+Deno.test("a second --apply is refused while one is running, so the board is created once", async () => {
+  const { home } = await makeHome();
+  const api = fakeClickUp();
+  // Hold the first run at its first GET: by then it has read the empty state record.
+  let atFirstGet = () => {};
+  const reached = new Promise<void>((resolve) => atFirstGet = resolve);
+  let letGo = () => {};
+  const gate = new Promise<void>((resolve) => letGo = resolve);
+  const paused = (async (input: string | URL | Request, init?: RequestInit) => {
+    atFirstGet();
+    await gate;
+    return await api.fetch(input, init);
+  }) as typeof fetch;
+  const h1 = harness(home, paused);
+  const first = run(["--apply"], h1.deps);
+  await reached;
+
+  const overlapping = fakeClickUp({ world: api.world });
+  const h2 = harness(home, overlapping.fetch);
+  const code = await run(["--apply"], h2.deps);
+  // A dry-run writes nothing, so it does not wait for the running --apply.
+  const dry = harness(home, fakeClickUp({ world: api.world }).fetch);
+  const dryCode = await run([], dry.deps);
+  letGo();
+  assertEquals(await first, EXIT_OK, h1.err.join("\n"));
+
+  assertEquals(code, EXIT_REFUSED);
+  assertStringIncludes(h2.err.join("\n"), "another --apply is running for this board");
+  assertEquals(overlapping.calls.length, 0);
+  assertEquals(dryCode, EXIT_OK, dry.err.join("\n"));
+  assertEquals(totals(api.world), FULL_TOTALS);
+
+  // The lock went with the first run: the next one reads the finished state record.
+  const again = fakeClickUp({ world: api.world });
+  const h3 = harness(home, again.fetch);
+  assertEquals(await run(["--apply"], h3.deps), EXIT_OK, h3.err.join("\n"));
+  assertEquals(again.posts().length, 0);
+});
+
+Deno.test("another process's --apply lock is respected, and goes when that process is killed", async () => {
+  const { home, dir } = await makeHome();
+  const holder = new Deno.Command("deno", {
+    args: [
+      "eval",
+      `const f = await Deno.open(${JSON.stringify(dir)}); await f.tryLock(true); ` +
+      `console.log("held"); setInterval(() => {}, 1000);`,
+    ],
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).spawn();
+  const reader = holder.stdout.getReader();
+  try {
+    assertStringIncludes(new TextDecoder().decode((await reader.read()).value), "held");
+    const blocked = fakeClickUp();
+    const h = harness(home, blocked.fetch);
+    assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
+    assertStringIncludes(h.err.join("\n"), "another --apply is running for this board");
+    assertEquals(blocked.calls.length, 0);
+    assertEquals(await exists(`${dir}/${STATE_FILE}`), false);
+  } finally {
+    holder.kill("SIGKILL");
+    await holder.status;
+    await reader.cancel();
+  }
+  const api = fakeClickUp();
+  const h = harness(home, api.fetch);
+  assertEquals(await run(["--apply"], h.deps), EXIT_OK, h.err.join("\n"));
+  assertEquals(totals(api.world), FULL_TOTALS);
+});
+
 Deno.test("appended stories and checklist items are the only things created later", async () => {
   const { home, dir } = await makeHome();
   const first = fakeClickUp();
@@ -589,6 +660,18 @@ Deno.test("a record of the same name that was already there is never taken for a
   assertStringIncludes(h.err.join("\n"), "ignored 1 record(s) of that name");
   assertEquals(again.posts().length, 0);
 
+  // Naming it is refused too: it was there before the create was sent.
+  const before = await Deno.readTextFile(`${dir}/${STATE_FILE}`);
+  const named = fakeClickUp({ world: api.world });
+  const hn = harness(home, named.fetch);
+  assertEquals(await run(["--apply", "--resolve-pending=old"], hn.deps), EXIT_INVALID);
+  assertStringIncludes(
+    hn.err.join("\n"),
+    "made since the create was sent (new matching ids: none)",
+  );
+  assertEquals(named.posts().length, 0);
+  assertEquals(await Deno.readTextFile(`${dir}/${STATE_FILE}`), before);
+
   // Once the operator confirms nothing was created, the board goes into a new Folder and the old
   // one is left untouched.
   const resume = fakeClickUp({ world: api.world });
@@ -600,6 +683,71 @@ Deno.test("a record of the same name that was already there is never taken for a
   const state = await readState(dir);
   assert(state.folderId !== "old");
   assertEquals(api.world.lists.get(state.folderId as string)!.length, 2);
+});
+
+/** Stops a first run before Checklist item "two", then adds one by hand under that name. */
+async function handMadeItemTwo() {
+  const { home, dir } = await makeHome();
+  const first = fakeClickUp({
+    override: (_c, i) => i === 5 ? Response.json({ err: "bad" }, { status: 400 }) : undefined,
+  });
+  assertEquals(await run(["--apply"], harness(home, first.fetch).deps), EXIT_REFUSED);
+  const checklist = [...first.world.tasks.values()].flat()[0].checklists[0];
+  checklist.items.push({ id: "old", name: "two" });
+  const savedTwo = async () =>
+    ((await readState(dir)).checklistItems as Record<string, Record<string, string>>).a.two;
+  return { home, dir, world: first.world, checklist, savedTwo };
+}
+
+Deno.test("a new Checklist item is told from an older one of its name in either order", async () => {
+  for (const newestFirst of [true, false]) {
+    const { home, world, checklist, savedTwo } = await handMadeItemTwo();
+    const api = fakeClickUp({
+      world,
+      afterCommit: (_c, i) => {
+        if (i !== 0) return undefined;
+        const items = newestFirst ? checklist.items.toReversed() : checklist.items;
+        return Response.json({ checklist: { ...checklist, items } });
+      },
+    });
+    const h = harness(home, api.fetch);
+    assertEquals(await run(["--apply"], h.deps), EXIT_OK, h.err.join("\n"));
+    const created = checklist.items.filter((i) => i.name === "two" && i.id !== "old");
+    assertEquals(created.length, 1);
+    assertEquals(await savedTwo(), created[0].id, `newestFirst=${newestFirst}`);
+  }
+});
+
+Deno.test("a Checklist item answer that does not single out the new item stays pending", async () => {
+  const answers: ((items: Rec[]) => Rec[])[] = [
+    (items) => items.filter((i) => i.id === "old"),
+    (items) => [...items, { id: "other", name: "two" }],
+  ];
+  for (const answer of answers) {
+    const { home, dir, world, checklist, savedTwo } = await handMadeItemTwo();
+    const api = fakeClickUp({
+      world,
+      afterCommit: (_c, i) =>
+        i === 0
+          ? Response.json({ checklist: { ...checklist, items: answer(checklist.items) } })
+          : undefined,
+    });
+    const h = harness(home, api.fetch);
+    assertEquals(await run(["--apply"], h.deps), EXIT_REFUSED);
+    assertStringIncludes(h.err.join("\n"), "does not single out the new item");
+    assertStringIncludes(h.err.join("\n"), "stays marked pending");
+    assertEquals(api.posts().length, 1);
+    const pending = (await readState(dir)).pending as Record<string, unknown>;
+    assertEquals([pending.kind, pending.existing], ["checklistItem", ["old"]]);
+    assertEquals(await savedTwo(), undefined);
+
+    // ClickUp itself holds exactly one new item, so the next run records that one.
+    const resume = fakeClickUp({ world });
+    const h2 = harness(home, resume.fetch);
+    assertEquals(await run(["--apply"], h2.deps), EXIT_OK, h2.err.join("\n"));
+    assertEquals(resume.posts().filter((c) => c.body?.name === "two").length, 0);
+    assertEquals(await savedTwo(), checklist.items.at(-1)!.id);
+  }
 });
 
 Deno.test("a view named Board that is not a board view is never taken for the Board view", async () => {
@@ -781,6 +929,20 @@ const INVALID_BOARDS: [string, unknown, string][] = [
       (b.epics as { stories: Record<string, unknown>[] }[])[0].stories[1].slug = "Not A Slug";
     }),
     "kebab-case",
+  ],
+  [
+    "empty description",
+    boardWith((b) => {
+      (b.epics as { stories: Record<string, unknown>[] }[])[0].stories[1].description = "";
+    }),
+    "board.epics[0].stories[1].description: must be a non-empty string",
+  ],
+  [
+    "blank description",
+    boardWith((b) => {
+      (b.epics as { stories: Record<string, unknown>[] }[])[0].stories[1].description = " \n\t";
+    }),
+    "board.epics[0].stories[1].description: must be a non-empty string",
   ],
   [
     "duplicate checklist item",
@@ -1057,16 +1219,19 @@ Deno.test("deno task clc:clickup-setup runs under its scoped permissions", async
   const denoDir = Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`;
   // An empty CLICKUP_API_TOKEN counts as unset, so a token in the caller's environment is ignored.
   const env: Record<string, string> = { HOME: home, DENO_DIR: denoDir, CLICKUP_API_TOKEN: "" };
-  const refused = await new Deno.Command("deno", {
-    args: ["task", "-q", "clc:clickup-setup"],
-    cwd: REPO_ROOT,
-    env,
-    clearEnv: false,
-    stdin: "null",
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
-  const stderr = new TextDecoder().decode(refused.stderr);
-  assertEquals(refused.code, EXIT_REFUSED, stderr);
-  assertStringIncludes(stderr, "no ClickUp token");
+  // --apply also locks the board's folder first, which the same permissions must allow.
+  for (const args of [[], ["--apply"]]) {
+    const refused = await new Deno.Command("deno", {
+      args: ["task", "-q", "clc:clickup-setup", ...args],
+      cwd: REPO_ROOT,
+      env,
+      clearEnv: false,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const stderr = new TextDecoder().decode(refused.stderr);
+    assertEquals(refused.code, EXIT_REFUSED, stderr);
+    assertStringIncludes(stderr, "no ClickUp token");
+  }
 });
