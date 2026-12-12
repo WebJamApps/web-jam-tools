@@ -236,7 +236,7 @@ for (const surface of ["claude", "codex"] as const) {
       : "Codex — GPT-6 Luna";
     const outsider = surface === "claude"
       ? "Claude Code — Claude Sonnet 5.5"
-      : "Codex — GPT-6.2 Astra";
+      : "Codex — GPT-6.3 Astra";
     try {
       await fixture.writeSession([fixCall.text]);
       if (surface === "codex") {
