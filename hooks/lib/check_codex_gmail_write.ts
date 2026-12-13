@@ -4,7 +4,9 @@ import {
   type GmailWriteDecision,
 } from "./check_gmail_write.ts";
 
-const PREFIX = "mcp__codex_apps__gmail_";
+// Codex's tool registry ends the namespace with one underscore, while the before-call hook event can
+// carry two. The longer spelling comes first so that exactly one whole prefix is removed.
+const PREFIXES = ["mcp__codex_apps__gmail__", "mcp__codex_apps__gmail_"];
 
 // Translate the hosted plugin's vocabulary to the shared classifier's operations.
 const aliases = new Map<string, typeof GMAIL_TOOL_NAMES[number]>([
@@ -65,8 +67,9 @@ function labelBatch(
 
 export function checkCodexGmailWrite(tool: unknown, input: unknown): GmailWriteDecision {
   if (typeof tool !== "string" || !tool) return "deny";
-  if (!tool.startsWith(PREFIX)) return "unrelated";
-  const name = tool.slice(PREFIX.length);
+  const prefix = PREFIXES.find((spelling) => tool.startsWith(spelling));
+  if (prefix === undefined) return "unrelated";
+  const name = tool.slice(prefix.length);
   const alias = aliases.get(name);
   if (alias) return checkGmailWrite(alias, input);
   if (!isObject(input)) return "deny";

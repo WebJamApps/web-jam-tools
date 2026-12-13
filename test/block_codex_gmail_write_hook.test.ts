@@ -58,12 +58,100 @@ Deno.test("Codex Gmail hook allows reads and denies sending or Trash on stderr w
   }
 });
 
+const draft = {
+  subject: "Fixture",
+  payload: { mime_type: "text/plain", body: { content: "fixture only" } },
+};
+const recipient = "fixture@example.invalid";
+const ids = { message_ids: ["fixture"] };
+
+type Outcome = "allow" | "deny" | "trash";
+const refusals = {
+  deny: "unclassifiable safety payload",
+  trash: "requires a verified permission prompt",
+};
+
+/** The literal offline cases of web-jam-tools#2138, each submitted under both spellings. */
+const literalCases: [operation: string, input: unknown, outcome: Outcome][] = [
+  ["batch_read_email", ids, "allow"],
+  ["batch_read_email_threads", { thread_ids: ["fixture"], max_messages: 1 }, "allow"],
+  ["create_draft", draft, "allow"],
+  ["create_label", { name: "Fixture label" }, "allow"],
+  ["get_profile", {}, "allow"],
+  ["list_drafts", { max_results: 1 }, "allow"],
+  ["list_labels", {}, "allow"],
+  ["read_attachment", { message_id: "fixture", attachment_id: "fixture-attachment" }, "allow"],
+  ["read_email", { message_id: "fixture", format: "metadata" }, "allow"],
+  ["read_email_thread", { thread_id: "fixture" }, "allow"],
+  ["search_email_ids", { query: "subject:fixture", max_results: 1 }, "allow"],
+  ["search_emails", { query: "subject:fixture", max_results: 1 }, "allow"],
+  ["update_draft", { draft_id: "fixture", ...draft }, "allow"],
+  ["archive_emails", { thread_ids: ["fixture"] }, "allow"],
+  ["batch_modify_email", { ...ids, add_labels: ["IMPORTANT"] }, "allow"],
+  ["batch_modify_email", { ...ids, remove_labels: ["TRASH"] }, "allow"],
+  ["apply_labels_to_emails", { ...ids, add_label_names: ["Fixture label"] }, "allow"],
+  ["bulk_label_matching_emails", { query: "is:unread", label_name: "Fixture label" }, "allow"],
+  ["send_email", { ...draft, to: recipient }, "deny"],
+  ["send_email", null, "deny"],
+  ["send_draft", { draft_id: "fixture" }, "deny"],
+  ["send_draft", [], "deny"],
+  ["forward_emails", { ...ids, to: recipient }, "deny"],
+  ["forward_emails", null, "deny"],
+  ["delete_emails", ids, "trash"],
+  ["batch_modify_email", { ...ids, add_labels: ["TRASH"] }, "trash"],
+  ["apply_labels_to_emails", { ...ids, add_label_names: ["Trash"] }, "trash"],
+  ["bulk_label_matching_emails", { query: "is:read", label_name: "Trash" }, "trash"],
+  ["batch_modify_email", { ...ids, add_labels: "TRASH" }, "deny"],
+  ["search_emails", null, "deny"],
+  ["search_emails", [], "deny"],
+  ["create_draft", null, "deny"],
+  ["create_draft", [], "deny"],
+  ["", draft, "deny"],
+  ["unknown", draft, "deny"],
+  ["constructor", draft, "deny"],
+  ["list_sending_addresses", {}, "deny"],
+  ["set_label_color", { label_name: "Fixture label" }, "deny"],
+];
+
+/** Every text value in an input except a Trash label, which the Trash refusal names itself. */
+function mailText(input: unknown): string[] {
+  if (typeof input === "string") return /^trash$/i.test(input) ? [] : [input];
+  return input !== null && typeof input === "object" ? Object.values(input).flatMap(mailText) : [];
+}
+
+async function assertOutcome(tool: string, input: unknown, outcome: Outcome) {
+  const { code, stdout, stderr } = await invokeHook(
+    JSON.stringify({ hook_event_name: "PreToolUse", tool_name: tool, tool_input: input }),
+  );
+  assertEquals(code, outcome === "allow" ? 0 : 2, tool);
+  assertEquals(stdout, "", tool);
+  if (outcome === "allow") assertEquals(stderr, "", tool);
+  else assertStringIncludes(stderr, refusals[outcome], tool);
+  for (const text of mailText(input)) assertEquals(stderr.includes(text), false, tool);
+}
+
+for (const [operation, input, outcome] of literalCases) {
+  const label = `${operation || "an empty operation"} ${JSON.stringify(input)}`;
+  Deno.test(`Codex Gmail hook: both spellings ${outcome} ${label}`, async () => {
+    await assertOutcome(`mcp__codex_apps__gmail_${operation}`, input, outcome);
+    await assertOutcome(`mcp__codex_apps__gmail__${operation}`, input, outcome);
+  });
+}
+
+Deno.test("Codex Gmail hook refuses a third underscore and leaves other connectors alone", async () => {
+  await assertOutcome("mcp__codex_apps__gmail___create_draft", draft, "deny");
+  await assertOutcome("mcp__gmail__send_email", { ...draft, to: recipient }, "allow");
+  await assertOutcome("mcp__codex_apps__google_drive_list_files", {}, "allow");
+});
+
 Deno.test("Codex Gmail hook refuses malformed or missing payloads without printing input", async () => {
   for (
     const payload of [
       "",
       '{"body":"fixture text"',
+      '{"tool_name":',
       "null",
+      "[]",
       "{}",
       preToolUse("batch_modify_email", { message_ids: ["fixture-message"], add_labels: "TRASH" }),
     ]
