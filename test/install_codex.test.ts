@@ -168,6 +168,61 @@ Deno.test("fresh home: exact nested registrations, matcher fidelity, sandbox and
   });
 });
 
+Deno.test("installed Gmail matchers select both spellings of every operation and no other connector", () => {
+  const operations = [
+    "apply_labels_to_emails",
+    "archive_emails",
+    "batch_modify_email",
+    "batch_read_email",
+    "batch_read_email_threads",
+    "bulk_label_matching_emails",
+    "create_draft",
+    "create_label",
+    "delete_emails",
+    "forward_emails",
+    "get_profile",
+    "list_drafts",
+    "list_labels",
+    "read_attachment",
+    "read_email",
+    "read_email_thread",
+    "search_email_ids",
+    "search_emails",
+    "send_draft",
+    "send_email",
+    "update_draft",
+    // Names the fence refuses must reach it too.
+    "",
+    "_create_draft",
+    "unknown",
+    "constructor",
+    "list_sending_addresses",
+    "set_label_color",
+  ];
+  fixture((home, repo) => {
+    assertEquals(installCodex({ home, repo }), 0);
+    const config = parse(Deno.readTextFileSync(join(home, ".codex/config.toml")));
+    const groups = (config.hooks as {
+      PreToolUse: { matcher: string; hooks: { command: string }[] }[];
+    }).PreToolUse;
+    for (const script of ["block-codex-gmail-write.sh", "haiku-only-gmail-gate.sh"]) {
+      const matchers = groups
+        .filter((group) => group.hooks.some((hook) => hook.command.includes(script)))
+        .map((group) => group.matcher);
+      assertEquals(matchers.length, 1, script);
+      const whole = new RegExp(`^(?:${matchers[0]})$`);
+      for (const operation of operations) {
+        for (const prefix of ["mcp__codex_apps__gmail_", "mcp__codex_apps__gmail__"]) {
+          assert(whole.test(prefix + operation), `${script}: ${prefix + operation}`);
+        }
+      }
+      for (const other of ["mcp__gmail__send_email", "mcp__codex_apps__google_drive_list_files"]) {
+        assertEquals(whole.test(other), false, `${script}: ${other}`);
+      }
+    }
+  });
+});
+
 Deno.test("unmanaged values and files survive; repeat install/check preserve every byte", () => {
   fixture((home, repo) => {
     const path = putConfig(home, PRESERVED);
