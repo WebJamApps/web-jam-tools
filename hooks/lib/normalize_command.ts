@@ -728,7 +728,200 @@ function splitPlainOperators(
   return { segments, operators, unterminated: inSquote || inAnsiC || inDquote };
 }
 
-function splitOnOperatorsWithDelimiters(text: string): {
+const HEREDOC_OPERATOR = /<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>'"\\])+)/y;
+
+/** The index after the `<<` at `index`; a heredoc's delimiter is added to `markers`. */
+function skipHeredocOperator(text: string, index: number, markers: Marker[]): number {
+  if (text[index + 2] === "<") return index + 3; // `<<<` is a here-string, with no body.
+  HEREDOC_OPERATOR.lastIndex = index;
+  const match = HEREDOC_OPERATOR.exec(text);
+  if (!match) return index + 2;
+  markers.push([match[2].replace(/['"]/g, "").replace(/\\(.)/g, "$1"), match[1] === "-"]);
+  return HEREDOC_OPERATOR.lastIndex;
+}
+
+function lineEnd(text: string, index: number): number {
+  const newline = text.indexOf("\n", index);
+  return newline < 0 ? text.length : newline;
+}
+
+/** The newline that ends the last delimiter of `markers`, whose first body starts at `index`. */
+function skipHeredocBodies(text: string, index: number, markers: Marker[]): number {
+  for (const [word, stripTabs] of markers) {
+    while (index < text.length) {
+      const end = lineEnd(text, index);
+      const line = text.slice(index, end);
+      index = end + 1;
+      if ((stripTabs ? line.replace(/^\t+/, "") : line).replace(/\r$/, "") === word) break;
+    }
+  }
+  return index - 1;
+}
+
+/** The index after a `'...'` or `$'...'` string starting at `index`, or null when none does. */
+function skipLiteral(text: string, index: number): number | null {
+  const ansiC = text.startsWith("$'", index);
+  if (!ansiC && text[index] !== "'") return null;
+  let i = index + (ansiC ? 2 : 1);
+  while (i < text.length && text[i] !== "'") i += ansiC && text[i] === "\\" ? 2 : 1;
+  return i + 1;
+}
+
+/**
+ * The index after the character at `index`, or after the whole quoted string or expansion it opens.
+ * Inside double quotes an apostrophe is an ordinary character, but Bash pairs it inside `${...}`.
+ */
+function skipShellPiece(text: string, index: number, inDquote: boolean): number {
+  if (text[index] === "\\") return index + 2;
+  if (text[index] === '"') return skipThrough(text, index + 1, '"', true);
+  if (text[index] === "`") {
+    let i = index + 1;
+    while (i < text.length && text[i] !== "`") i += text[i] === "\\" ? 2 : 1;
+    return i + 1;
+  }
+  if (text.startsWith("${", index)) return skipThrough(text, index + 2, "}", false);
+  if (text.startsWith("$(", index)) {
+    return arithmeticEnd(text, index) ?? substitutionEnd(text, index + 2);
+  }
+  return (inDquote ? null : skipLiteral(text, index)) ?? index + 1;
+}
+
+function skipThrough(text: string, index: number, closer: string, inDquote: boolean): number {
+  while (index < text.length && text[index] !== closer) {
+    index = skipShellPiece(text, index, inDquote);
+  }
+  return index + 1;
+}
+
+/** The index after a `$((...))` starting at `index`; null when it is `$( (...) ...)` instead. */
+function arithmeticEnd(text: string, index: number): number | null {
+  if (!text.startsWith("$((", index)) return null;
+  let depth = 0;
+  for (let i = index + 3; i < text.length;) {
+    if (text[i] === ")" && depth-- === 0) return text[i + 1] === ")" ? i + 2 : null;
+    if (text[i] === "(") depth++;
+    i = /[()]/.test(text[i]) ? i + 1 : skipShellPiece(text, i, false);
+  }
+  return null;
+}
+
+/**
+ * The index after the `)` closing the command substitution or group whose commands start at
+ * `start`. Quotes, comments, heredoc bodies and `case` patterns may each hold a `)` that closes
+ * nothing. An unclosed one throws, so a guard answers it as it answers any command it cannot read.
+ */
+function substitutionEnd(text: string, start: number): number {
+  const WORD = /(?:[A-Za-z]+|[!{])(?=[\s;&|()]|$)/y;
+  let openCases = 0;
+  let commandPosition = true;
+  let markers: Marker[] = [];
+  for (let i = start; i < text.length;) {
+    const ch = text[i];
+    if (ch === ")" && openCases === 0) return i + 1;
+    if (startsShellComment(text, i)) {
+      i = lineEnd(text, i);
+      continue;
+    }
+    if (ch === "\n" && markers.length) {
+      i = skipHeredocBodies(text, i + 1, markers);
+      markers = [];
+      continue;
+    }
+    if (/[\s;&|()]/.test(ch)) {
+      if (!/[^\S\n]/.test(ch)) commandPosition = true;
+      i = ch === "(" ? substitutionEnd(text, i + 1) : i + 1;
+      continue;
+    }
+    if (text.startsWith("<<", i)) {
+      i = skipHeredocOperator(text, i, markers);
+      continue;
+    }
+    WORD.lastIndex = i;
+    const word = WORD.exec(text)?.[0];
+    if (word === "case" && commandPosition && /\s/.test(text[i + 4] ?? "")) openCases++;
+    else if (word === "esac" && commandPosition && openCases > 0) openCases--;
+    commandPosition = word !== undefined &&
+      ((commandPosition && (word === "{" || SHELL_FLOW_PREFIXES.has(word))) ||
+        (word === "in" && openCases > 0));
+    i = word ? i + word.length : skipShellPiece(text, i, false);
+  }
+  throw new Error("unterminated command substitution");
+}
+
+const QUOTED_OUTPUT = /\$\{__WJT_OUTPUT_(\d+)__\}/g;
+
+/**
+ * Take every `$(...)` out of double quotes: Bash runs it, while the splitter reads quoted text as
+ * one argument. Its output stays a single unresolved word where it was, as a variable no guard can
+ * give a value, and its commands are appended to `taken`. A heredoc body is left as it is.
+ */
+function takeQuotedSubstitutions(text: string, taken: string[]): string {
+  let result = "";
+  let copied = 0;
+  let inDquote = false;
+  let markers: Marker[] = [];
+  for (let i = 0; i < text.length;) {
+    if (inDquote) {
+      if (text[i] === '"') inDquote = false;
+      if (!text.startsWith("$(", i)) i += text[i] === "\\" ? 2 : 1;
+      // Arithmetic runs nothing itself, but a substitution inside it runs.
+      else if (arithmeticEnd(text, i) !== null) i += 3;
+      else {
+        const end = substitutionEnd(text, i + 2);
+        result += text.slice(copied, i) + `\${__WJT_OUTPUT_${taken.length}__}`;
+        taken.push(text.slice(i + 2, end - 1));
+        i = copied = end;
+      }
+      continue;
+    }
+    if (startsShellComment(text, i)) {
+      i = lineEnd(text, i);
+    } else if (text[i] === "\n" && markers.length) {
+      i = skipHeredocBodies(text, i + 1, markers);
+      markers = [];
+    } else if (text.startsWith("<<", i)) {
+      i = skipHeredocOperator(text, i, markers);
+    } else {
+      inDquote = text[i] === '"';
+      i = skipLiteral(text, i) ?? i + (text[i] === "\\" ? 2 : 1);
+    }
+  }
+  return result + text.slice(copied);
+}
+
+/** Which substitutions' output stands in `text`, in the order Bash runs them. */
+export function quotedSubstitutionsIn(text: string): number[] {
+  return [...text.matchAll(QUOTED_OUTPUT)].map((match) => Number(match[1]));
+}
+
+/** Put each substitution back as written, so a guard judges and names the argument Bash was given. */
+export function restoreQuotedSubstitutions(text: string, substitutions: string[]): string {
+  return text.replace(QUOTED_OUTPUT, (output, index) => {
+    const command = substitutions[Number(index)];
+    return command === undefined ? output : `$(${command})`;
+  });
+}
+
+/**
+ * `splitOnOperators`, plus the commands Bash runs inside double-quoted `$(...)`. Each segment holds
+ * the output in its argument position; `text` is the command as it was split. The caller inspects
+ * each entry of `substitutions` as a command of its own, in the folder and with the variables in
+ * effect at the segment holding it.
+ */
+export function splitWithQuotedSubstitutions(command: string): {
+  segments: string[];
+  unterminated: boolean;
+  text: string;
+  substitutions: string[];
+} {
+  const substitutions: string[] = [];
+  const text = takeQuotedSubstitutions(command, substitutions);
+  const { segments, unterminated } = splitOnOperatorsWithDelimiters(text, substitutions);
+  return { segments, unterminated, text, substitutions };
+}
+
+/** `taken` collects the double-quoted substitutions of heredoc bodies that a shell runs. */
+function splitOnOperatorsWithDelimiters(text: string, taken?: string[]): {
   segments: string[];
   operators: string[];
   unterminated: boolean;
@@ -740,7 +933,10 @@ function splitOnOperatorsWithDelimiters(text: string): {
   for (const region of parsed.regions) {
     if (region.kind === "data" && region.closing !== undefined) continue;
     const result = region.kind === "shell" && region.closing !== undefined
-      ? splitOnOperatorsWithDelimiters(region.text)
+      ? splitOnOperatorsWithDelimiters(
+        taken ? takeQuotedSubstitutions(region.text, taken) : region.text,
+        taken,
+      )
       : splitPlainOperators(region.text, region.kind !== "script");
     segments.push(...result.segments);
     operators.push(...result.operators);

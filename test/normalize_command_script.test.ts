@@ -1,12 +1,15 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import {
   findHeredocMarker,
   type InterpreterScript,
+  quotedSubstitutionsIn,
   readInterpreterHeredocs,
   readInterpreterScript,
   resolveShellScriptOwnFolders,
+  restoreQuotedSubstitutions,
   splitOnOperators,
   splitShellTokens,
+  splitWithQuotedSubstitutions,
 } from "../hooks/lib/normalize_command.ts";
 
 const file = (path: string): InterpreterScript => ({ kind: "file", path });
@@ -435,4 +438,138 @@ for (const { name, command, bash } of ansiCCases) {
 Deno.test("an ANSI-C escaped apostrophe never hides a heredoc marker", () => {
   assertEquals(findHeredocMarker("cat $'it\\'s' - <<EOF"), ["EOF", false]);
   assertEquals(findHeredocMarker("cat $'it\\'s <<EOF'"), null);
+});
+
+/** Every command the reader hands a guard, the ones inside double-quoted `$(...)` at their place. */
+function commandsSeen(command: string): string[][] {
+  const { segments, unterminated, substitutions } = splitWithQuotedSubstitutions(command);
+  assertEquals(unterminated, false, command);
+  return segments.flatMap((segment) => [
+    ...quotedSubstitutionsIn(segment).flatMap((index) => commandsSeen(substitutions[index])),
+    splitShellTokens(segment).map((word) => restoreQuotedSubstitutions(word, substitutions)),
+  ]).filter((words) => words.length > 0);
+}
+
+const runner = '"$HOOK_DIR/lib/run_hook.sh"';
+const RUNNER = ["$HOOK_DIR/lib/run_hook.sh"];
+// "Commands inside quoted assignments" in command-reader-design.md, row by row.
+const quotedAssignmentRows: Array<{ fragment: string; seen: string[][] }> = [
+  // Outside quotes the splitter already separates the command, and the lone `$` stays behind.
+  { fragment: `result=$(${runner})`, seen: [["result=$"], RUNNER] },
+  { fragment: `result="$(${runner})"`, seen: [RUNNER, [`result=$(${runner})`]] },
+  {
+    fragment: `if ! msg="$(${runner})"; then echo failed; fi`,
+    seen: [RUNNER, ["if", "!", `msg=$(${runner})`], ["then", "echo", "failed"], ["fi"]],
+  },
+  {
+    fragment: `msg="$(printf x | ${runner} | cat)"`,
+    seen: [["printf", "x"], RUNNER, ["cat"], [`msg=$(printf x | ${runner} | cat)`]],
+  },
+  {
+    fragment: `msg="$(MSG_FOR_PY="$msg" ${runner} 2>/dev/null || true)"`,
+    seen: [
+      ["MSG_FOR_PY=$msg", ...RUNNER, "2>/dev/null"],
+      ["true"],
+      [`msg=$(MSG_FOR_PY="$msg" ${runner} 2>/dev/null || true)`],
+    ],
+  },
+  {
+    fragment: `out="$(printf %s "$(${runner})")"; echo done`,
+    seen: [
+      RUNNER,
+      ["printf", "%s", `$(${runner})`],
+      [`out=$(printf %s "$(${runner})")`],
+      ["echo", "done"],
+    ],
+  },
+  { fragment: `msg='$(${runner})'`, seen: [[`msg=$(${runner})`]] },
+  { fragment: 'msg="\\$(echo data)"', seen: [["msg=$(echo data)"]] },
+];
+
+for (const { fragment, seen } of quotedAssignmentRows) {
+  Deno.test(`quoted assignment, commands seen: ${fragment}`, () => {
+    assertEquals(commandsSeen(fragment), seen);
+  });
+}
+
+Deno.test("the shared splitter still reads a double-quoted substitution as one argument", () => {
+  // The other guards' reading is unchanged: only a caller that asks is handed the inner commands.
+  assertEquals(splitOnOperators(`result="$(${runner})"`).segments, [`result="$(${runner})"`]);
+});
+
+async function bashParses(command: string): Promise<boolean> {
+  const { success } = await new Deno.Command("bash", {
+    args: ["-n", "-c", command],
+    stdout: "null",
+    stderr: "null",
+  }).output();
+  return success;
+}
+
+// Each body holds a `)` or a quote that does not close the substitution. Bash's own parser confirms
+// that each is valid, and that the command after it is outside the quotes.
+const bodies: Record<string, string> = {
+  "nested quotes": `printf '%s' "$a" "b c"`,
+  "a parenthesis in quotes": `printf ')' ")" $'\\')'`,
+  "an escaped parenthesis": 'echo \\) \\"',
+  "a double quote in single quotes": `echo a | sed 's/"//'`,
+  "a comment": `echo a # don't stop ) "\n`,
+  "a group and a subshell": "(echo a); { echo b; }",
+  "parameter expansions": `echo "\${x:-)}" \${y%)} \${#z} "\${w//'"'/)}" "\${v:-'"'}"`,
+  "arithmetic": "echo $(( (1 + 2) << 3 ))",
+  "a subshell right after the opening": "(echo a) | (cat)",
+  "backticks": "echo `echo \\`date\\` ')'`",
+  "a here-string": `cat <<< ")" `,
+  "process substitution": "diff <(echo a) <(echo b)",
+  "a case block": `case "$x" in a) echo b ;; (c) echo d ;; *) echo case ;; esac`,
+  "a case block inside a condition":
+    "if true; then case $x in\n  esac_) echo a ;;\n  in) echo b ;;\nesac; fi",
+  "case as an argument": "echo case in esac",
+  "a quoted heredoc": `cat <<'EOF'\nit's :) and "half\nEOF\n`,
+  "a tabbed heredoc with a dashed delimiter": `cat <<-"END-IT"\n\tit's :)\n\tEND-IT\n`,
+  "two heredocs on one line": "cat <<A - 3<<B\n)\nA\n)\nB\n",
+};
+
+for (const [name, body] of Object.entries(bodies)) {
+  Deno.test(`a double-quoted substitution ends where Bash ends it: ${name}`, async () => {
+    const command = `x="a $(${body}) b"; echo after`;
+    assertEquals(await bashParses(command), true, command);
+    const read = splitWithQuotedSubstitutions(command);
+    assertEquals(read.substitutions, [body]);
+    assertEquals(read.segments.map((segment) => segment.trim()), [
+      'x="a ${__WJT_OUTPUT_0__} b"',
+      "echo after",
+    ]);
+    assertEquals(read.unterminated, false);
+  });
+}
+
+Deno.test("only text Bash runs is read as a quoted substitution", () => {
+  const taken = (command: string) => splitWithQuotedSubstitutions(command).substitutions;
+  assertEquals(taken(`echo hi # "$(date)"\necho "$(id)"`), ["id"]);
+  assertEquals(taken(`cat <<'EOF'\n"$(date)" it's\nEOF\necho "$(id)"`), ["id"]);
+  assertEquals(taken(`python3 - <<'EOF'\nx = "$(date)"\nEOF\necho "$(id)"`), ["id"]);
+  assertEquals(taken(`echo $'\\'"$(date)"' "$(id)"`), ["id"]);
+  assertEquals(taken(`echo "$((1 + 2))" "$(( $(id) + 1 ))"`), ["id"]);
+  assertEquals(taken(`x=$(echo "$(id)")`), ["id"]);
+  // A shell runs this heredoc's body, so its quoted substitutions run too.
+  assertEquals(taken(`bash <<'EOF'\nx="$(id)"\nEOF`), ["id"]);
+});
+
+Deno.test("an unclosed quoted substitution is refused as Bash refuses it", async () => {
+  for (
+    const command of [
+      'msg="$(echo x"',
+      `msg="$(${runner}"; echo done`,
+      'msg="$(case a in b) echo c)"',
+      'msg="$(cat <<EOF\nbody)"',
+    ]
+  ) {
+    assertEquals(await bashParses(command), false, command);
+    assertThrows(
+      () => splitWithQuotedSubstitutions(command),
+      Error,
+      "unterminated command substitution",
+    );
+  }
 });
