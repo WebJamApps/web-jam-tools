@@ -468,6 +468,12 @@ default `~/WebJamApps/web-jam-tools`) and then runs `install-hooks.sh`, passing 
 through (for example `--check`). It runs from any directory and refuses, exiting 1, unless the clone
 is on `dev`.
 
+After the hooks it runs `scripts/install-agy-config.sh`, so agy's `~/.gemini/config/mcp_config.json`
+is put back as a link to `agy/config/mcp_config.json` whenever it is missing or replaced. With
+`--check` only that flag reaches the agy installer, which then changes nothing. A failure there
+prints one `warning:` line and the script still exits with `install-hooks.sh`'s status, so `agents`
+starts the agents anyway.
+
 `install-hooks.sh` symlinks it into `~/.local/bin/update-scripts`, so after the first install you
 update by typing just `update-scripts` in any terminal. For the first install after this change
 merges, confirm the clone is on `dev`:
