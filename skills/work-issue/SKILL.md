@@ -293,7 +293,17 @@ When an issue's deliverables are strictly external documents (such as manual ver
 2. **Do NOT bump `deno.json` or `package.json`.**
 3. **Do NOT call `create-draft-pr.sh` or open a PR.** Creating a git PR whose only change is an artificial version bump produces a hollow PR and causes merge/rebase confusion.
 4. **Execution steps for external-only deliverables:**
-   - Before starting, leave only the working model's label on the issue: remove every other model label with `deno task edit-issue --repo WebJamApps/<Repo> --issue <num> --remove-label <label>`, keeping all non-model labels. When Sonnet works an issue labeled `Sonnet` and `Terra`, remove `Terra`, so Josh can see who did the work and ask Terra to review it. "Model Label Check & Approval" above still decides whether this model may work the issue.
+   - Before starting, leave only the working model's label on the issue. This path skips
+     `handle-agy-tasks.sh --setup-only`, which otherwise does it, so do it here in one
+     `deno task edit-issue --repo WebJamApps/<Repo> --issue <num>` call: `--remove-label <label>` for
+     every model label other than the working model's, and `--add-label <label>` for the working
+     model's own label when the issue does not already carry it. Keep all non-model labels. When
+     Sonnet works an issue labeled `Sonnet` and `Terra`, remove `Terra`, so Josh can see who did the
+     work and ask Terra to review it. When Sol works an issue labeled only `Opus`, which permits both,
+     remove `Opus` and add `Sol`, so the issue never ends with no model label. Read the labels back
+     with `gh issue view <num> --repo WebJamApps/<Repo> --json labels --jq '[.labels[].name]'` and
+     stop if the working model's label is missing or another model label remains. "Model Label Check
+     & Approval" above still decides whether this model may work the issue.
    - Before starting, set the issue's Workflow Status to `In progress` (command below).
    - Author and edit the external document directly at its target path (e.g. `~/Dropbox/web-jam-llms/Token_Savings/design-issue-runbook.md`).
    - Execute all required format or content validators against the document (e.g. `deno task design:lint-runbook <path>` or `deno task design:lint-doc <path>`).
