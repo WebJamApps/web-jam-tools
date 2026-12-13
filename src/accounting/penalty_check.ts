@@ -532,10 +532,12 @@ export function computeWorksheets(
   if (spouseIncome.every((s) => s > v.spouseTaxAdjustmentThreshold)) {
     sta = v.spouseTaxAdjustmentMax;
   } else if (spouseIncome.every((s) => s > 0)) {
-    const separate = spouseIncome.reduce(
-      (t, s) => t + bracketTax(Math.max(0, s - v.standardDeduction / 2), v.brackets),
-      0,
-    );
+    // Form 760 Spouse Tax Adjustment Worksheet, lines 5 to 12: tax the joint taxable income as two
+    // shares, the lower earner's amount capped at half of it and the rest.
+    const lower = Math.min(...spouseIncome);
+    const half = Math.round(vaTaxable / 2);
+    const separate = bracketTax(Math.min(lower, half), v.brackets) +
+      bracketTax(Math.max(vaTaxable - lower, half), v.brackets);
     sta = Math.max(0, Math.min(v.spouseTaxAdjustmentMax, vaTax - separate));
   }
   const vaNet = Math.max(0, vaTax - sta);

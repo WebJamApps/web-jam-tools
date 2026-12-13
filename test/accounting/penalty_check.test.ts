@@ -93,8 +93,15 @@ const llcIncome = ([g, e, n]: string[]) =>
 | Net profit | ${n} |
 `;
 
+/** Books folders writeBooks made itself, removed once this file's tests finish. */
+const tempBooks: string[] = [];
+Deno.test.afterAll(async () => {
+  for (const dir of tempBooks) await Deno.remove(dir, { recursive: true });
+});
+
 async function writeBooks(f: Fixture, dir?: string): Promise<string> {
   const books = dir ?? await Deno.makeTempDir({ prefix: "penalty-check-" });
+  if (!dir) tempBooks.push(books);
   const y = path.join(books, "tax", "2027");
   await Deno.mkdir(y, { recursive: true });
   await Deno.mkdir(path.join(books, "tax", "2026"), { recursive: true });
@@ -276,10 +283,31 @@ Deno.test("Spouse Tax Adjustment is worked out, not assumed, when one spouse is 
   f.maria = ["$10,000.00", "$10,000.00", "$0.00", "$0.00"];
   f.llc = ["$0.00", "$0.00", "$0.00"];
   const { virginia } = await computed(f);
-  // Josh 70,000 - 930 = 69,070; Maria 10,000 - 930 = 9,070; each takes half of $18,400.
-  // Separate: tax(59,870) = 3,185.03 + tax(-130 -> 0) = 0. Joint: tax(80,000 - 20,260 = 59,740)
-  // = 720 + 5.75% of 42,740 = 3,177.55. Joint less separate is negative, so no adjustment.
-  assertEquals(virginia.spouseTaxAdjustment, 0);
+  // Joint taxable 80,000 - 20,260 = 59,740; the lower earner has 10,000 - 930 = 9,070.
+  // Shares: tax(9,070) = 323.50 and tax(59,740 - 9,070 = 50,670) = 2,656.03.
+  // Joint tax(59,740) = 3,177.55, so the adjustment is 3,177.55 - 2,979.53 = 198.02.
+  assertEquals(virginia.spouseTaxAdjustment, 19_802);
+});
+
+Deno.test("Spouse Tax Adjustment meets the $259 maximum at the $17,000 line", async () => {
+  const f = base();
+  f.maria = ["$17,930.00", "$17,930.00", "$0.00", "$0.00"];
+  f.llc = ["$0.00", "$0.00", "$0.00"];
+  const { virginia } = await computed(f);
+  // Maria's amount is exactly 17,000, so it is worked out: joint tax(67,670) = 3,633.53 less
+  // tax(17,000) = 720.00 and tax(50,670) = 2,656.03 is 257.50, within $1.50 of the shortcut.
+  assertEquals(virginia.spouseTaxAdjustment, 25_750);
+});
+
+Deno.test("Spouse Tax Adjustment caps the lower earner's share at half the joint taxable income", async () => {
+  const f = base();
+  f.josh = ["$15,000.00", "$15,000.00", "$0.00", "$0.00"];
+  f.maria = ["$14,000.00", "$14,000.00", "$0.00", "$0.00"];
+  f.llc = ["$0.00", "$0.00", "$0.00"];
+  const { virginia } = await computed(f);
+  // Joint taxable 29,000 - 20,260 = 8,740; both shares are its half, 4,370, taxed 101.10 each.
+  // Joint tax(8,740) = 307.00, so the adjustment is 307.00 - 202.20 = 104.80.
+  assertEquals(virginia.spouseTaxAdjustment, 10_480);
 });
 
 Deno.test("literal: an LLC loss means no SE tax, no SE or QBI deduction, and the loss reduces AGI", async () => {

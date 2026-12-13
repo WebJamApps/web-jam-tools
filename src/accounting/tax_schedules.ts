@@ -103,15 +103,17 @@ export const TAX_SCHEDULES: Record<number, TaxYearSchedule> = {
       standardDeduction: dollars(18_400),
       // Same publication: $930 per personal exemption.
       personalExemption: dollars(930),
-      // Virginia Form 760 instructions, Spouse Tax Adjustment: up to $259 when each spouse's
-      // Virginia AGI less exemptions exceeds $17,000.
+      // Virginia Form 760 instructions, Spouse Tax Adjustment Worksheet (2025): up to $259, and the
+      // maximum when each spouse's Virginia AGI less exemptions exceeds $17,000. The worksheet's
+      // shortcut also requires joint taxable income over $34,000, which the accounting skill's design
+      // does not state, so that condition is not applied.
       spouseTaxAdjustmentMax: dollars(259),
       spouseTaxAdjustmentThreshold: dollars(17_000),
       // Code of Virginia section 58.1-492: May 1, June 15, September 15 and January 15.
       installmentDueDates: ["2027-05-01", "2027-06-15", "2027-09-15", "2028-01-15"],
       sources: [
         "Virginia Tax, Withholding Tables Package effective January 1, 2027 (https://www.tax.virginia.gov/sites/default/files/taxforms/withholding/any/employer-withholding-tables-january-2027-and-later-any.pdf)",
-        "Virginia Form 760 instructions, Spouse Tax Adjustment",
+        "Virginia Form 760 instructions, Spouse Tax Adjustment Worksheet (https://www.tax.virginia.gov/sites/default/files/vatax-pdf/2025-760-instructions.pdf)",
         "Code of Virginia section 58.1-492 (estimated tax installment dates)",
       ],
     },
