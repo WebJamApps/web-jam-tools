@@ -127,6 +127,10 @@ function runUpdate(sb: Sandbox, args: string[] = []) {
       UPDATE_HOOKS_MARKER: sb.marker,
       UPDATE_ORDER_LOG: sb.log,
       HOME: sb.home,
+      // run() merges the ambient environment; blank these so a developer's own overrides
+      // can never redirect the real installer away from the sandbox.
+      AGY_MCP_CONFIG_PATH: "",
+      AGY_MCP_SRC_CONFIG: "",
       DENO_DIR: Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`,
     },
   });
