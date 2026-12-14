@@ -836,6 +836,40 @@ Deno.test(
 );
 
 Deno.test(
+  "piped rg searches the stream without sweeping unrelated files in the working folder",
+  withFixtureHome(() => {
+    const cwd = `${FIX}/tmp/piped-search`;
+    put(`${cwd}/private.txt`, "SSN: 123-45-6789\n");
+    for (
+      const command of [
+        "gh api example | base64 -d | rg -n -A 40 -B 8 'updateVenue|createVenueWithOutcome'",
+        "printf text | rg text | rg -i text",
+      ]
+    ) {
+      assertEquals(shell(command, cwd).kind, "allow", command);
+    }
+    for (
+      const command of [
+        "cat private.txt | rg text",
+        "printf text | rg text private.txt",
+        "printf text | rg text .",
+        "printf text | rg text < private.txt",
+        "printf text | rg -f private.txt",
+        "printf text | rg --ignore-file private.txt text",
+        "printf text | rg -f -",
+        "printf text | rg --files",
+        "printf text | grep -r text",
+        "printf text || rg text",
+        "printf '|' && rg text",
+        "printf text | rg text; rg text",
+      ]
+    ) {
+      assertEquals(shell(command, cwd).kind, "found", command);
+    }
+  }),
+);
+
+Deno.test(
   "an input given to grep -r or rg is searched instead of the folder they run in",
   withFixtureHome(() => {
     const cwd = `${FIX}/tmp/search-cwd`;
