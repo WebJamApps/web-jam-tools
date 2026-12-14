@@ -2746,3 +2746,15 @@ for (const control of AGY_NEGATIVE_CONTROLS.filter(({ inProcessOnly }) => !inPro
       });
     }, NEON_XHIGH));
 }
+
+Deno.test("multi-line bullet summary and fenced evidence avoid pipefail SIGPIPE on grep -q", async () => {
+  const trailing = Array.from({ length: 2000 }, (_, i) => `- item ${i} extra detail padding`)
+    .join("\n");
+  const summary = `- First bullet\n${trailing}`;
+  const evidence = `\`\`\`\nok\n${trailing}\n\`\`\``;
+  for (let i = 0; i < 5; i++) {
+    const result = await runScript(repoDir, baseArgs({ summary, evidence }));
+    assertEquals(result.code, 0, result.stderr);
+    assertStringIncludes(result.stdout, "- First bullet");
+  }
+});
