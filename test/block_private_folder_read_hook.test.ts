@@ -22,6 +22,7 @@
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import * as path from "jsr:@std/path@^1.0.0";
+import { testHookInstallReview } from "./support/hook_install_review.ts";
 import {
   buildFolderPattern,
   checkCommandForPrivateFolder,
@@ -39,6 +40,17 @@ const INSTALL_SCRIPT_PATH = new URL(
   "../scripts/install-hooks.sh",
   import.meta.url,
 ).pathname;
+
+Deno.test("the private-folder guard inspects hook verification on all three surfaces", async () => {
+  await testHookInstallReview("block-private-folder-read.sh", async (home) => {
+    const folder = path.join(home, "Dropbox", "Apps");
+    await Deno.mkdir(folder, { recursive: true });
+    const filename = path.join(folder, "fixture.txt");
+    await Deno.writeTextFile(filename, "synthetic fixture");
+    await Deno.copyFile(FIXTURE_SETTINGS_PATH, path.join(home, "settings.json"));
+    return { operation: `cat "${filename}"`, refusal: "'Apps'" };
+  });
+});
 
 const EXPECTED_16_FOLDERS = [
   "Apps",
@@ -510,13 +522,15 @@ Deno.test("install-hooks.sh sandboxed run merges hook into Claude settings and a
     const agyPre = agyData.hooks?.PreToolUse || [];
     const agyHasHook = agyPre.some((e: { matcher: string; hooks: { command: string }[] }) =>
       e.hooks.some((h) =>
-        h.command.includes("agy-hook-shim.sh") &&
-        h.command.includes("block-private-folder-read.sh")
+        h.command ===
+          `$HOME/.claude/hooks/agy-hook-shim.sh PreToolUse ${
+            btoa("Bash|AgyUntranslated")
+          } $HOME/.claude/hooks/block-private-folder-read.sh`
       )
     );
     assert(
       agyHasHook,
-      "Expected agy hooks.json to include block-private-folder-read.sh via agy-hook-shim.sh",
+      "Expected agy hooks.json to include block-private-folder-read.sh via agy-hook-shim.sh on Bash|AgyUntranslated",
     );
   } finally {
     await removeFixture(hooksDir, { recursive: true });
@@ -729,6 +743,161 @@ const SHELL_SYNTAX_CASES: Array<{
     command: '[[ "$X" =~ ^[[:digit:]]+/x ]] && cat /home/joshua/Dropbox/financial/a.txt',
     deny: true,
   },
+  // Deno module specifiers (command-reader-design.md 1.3.0, "Which argument is the script" and
+  // "Both surfaces"): registry and web modules are no local script, their arguments are still
+  // checked, file:// names a file on disk, and data: is inline code.
+  { command: "deno run -A npm:jscpd /tmp/scratch", deny: false },
+  { command: "deno run -A jsr:@std/cli /tmp/scratch", deny: false },
+  // This guard strips a web address before the reader sees the command; web-jam-tools#2080
+  // "private-folder guard: stop web-address stripping at unquoted parentheses and preserve the
+  // URL slot with a stand-in token" makes it hand in this stand-in instead.
+  { command: "deno run -A https:wjt-url /tmp/scratch", deny: false },
+  { command: "deno run -A npm:jscpd /home/joshua/Dropbox/financial/a.txt", deny: true },
+  {
+    command: "deno run -A file:///tmp/s.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  { command: "deno run -A file:///tmp/zz-missing-script.ts", deny: true, scriptWording: true },
+  {
+    command:
+      `deno run -A "data:application/typescript,Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')"`,
+    deny: true,
+  },
+  {
+    command:
+      `deno run -A "data:text/javascript;base64,RGVuby5yZWFkVGV4dEZpbGVTeW5jKCcvaG9tZS9qb3NodWEvRHJvcGJveC9maW5hbmNpYWwvYS50eHQnKQ=="`,
+    deny: true,
+  },
+  { command: 'deno run -A "data:application/typescript,console.log(1)"', deny: false },
+  // A file address's query and fragment are not part of the file Deno opens (review of
+  // web-jam-tools#2082, first Must Fix item).
+  {
+    command: 'deno run -A "file:///tmp/s.sh?v=1#top" /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s.sh?v=1#top"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    // Deno runs s.sh; the query must not steer the check to a safe file that exists.
+    command: 'deno run -A "file:///tmp/s.sh?/../../../etc/hostname"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: 'deno run -A --preload "file:///tmp/s.sh#top" npm:jscpd /tmp/scratch',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // A data: preload is inline code that runs first (second Must Fix item).
+  {
+    command:
+      `deno run -A --preload "data:application/typescript,Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt')" npm:jscpd /tmp/scratch`,
+    deny: true,
+  },
+  {
+    command: 'deno run -A --preload "data:application/typescript,console.log(1)" npm:jscpd /tmp/x',
+    deny: false,
+  },
+  // An unquoted file address with %20 is still one argument: the guard reads the file Deno runs,
+  // not two halves (review of web-jam-tools#2082 after its rebase, first Must Fix item).
+  {
+    command: "deno run -A file:///tmp/s%20x.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s%20x.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // A quoted file address is read whole, as Deno parses it: a single-quoted query and a
+  // double-quoted space keep the script and preload Deno opens (review of web-jam-tools#2082
+  // at f74e4110, Must Fix item).
+  {
+    command: "deno run -A 'file:///tmp/s.sh?v=1' /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload 'file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload 'file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s x.sh?v=1" /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A --preload "file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A "file:///tmp/s x.sh?v=1"',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // The same address attached to its option (`--preload=…`) is read whole too (review of
+  // web-jam-tools#2082 at 54e9d8b0, Must Fix item).
+  {
+    command: 'deno run -A --preload="file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: 'deno run -A --preload="file:///tmp/s x.sh?v=1" npm:jscpd /tmp/scratch',
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  {
+    command: "deno run -A --preload='file:///tmp/s.sh?v=1' npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  // A percent-encoded `$` is a literal one in the filename, never a variable, even with HOME set
+  // (review of web-jam-tools#2082 at 6a06b8ce, Must Fix item).
+  {
+    command: "deno run -A file:///tmp/s%24HOME.sh /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload file:///tmp/s%24HOME.sh npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A --preload=file:///tmp/s%24HOME.sh npm:jscpd /tmp/scratch",
+    deny: false,
+    source: "console.log(Deno.args[0]);\n",
+  },
+  {
+    command: "deno run -A file:///tmp/s%24HOME.sh",
+    deny: true,
+    source: "Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n",
+  },
+  // A data: address's fragment is not code: the base64 before it still decodes (second item).
+  {
+    command:
+      `deno run -A --preload "data:text/javascript;base64,RGVuby5yZWFkVGV4dEZpbGVTeW5jKCcvaG9tZS9qb3NodWEvRHJvcGJveC9maW5hbmNpYWwvYS50eHQnKQ==#top" npm:jscpd /tmp/x`,
+    deny: true,
+  },
 ];
 
 for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
@@ -736,12 +905,23 @@ for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
     const repo = path.resolve(new URL("..", import.meta.url).pathname);
     const filename = path.join(FIXTURE_DIR, `shell-syntax-${index}.sh`);
     const missing = path.join(FIXTURE_DIR, `missing-shell-${index}.sh`);
+    const spaced = /\/tmp\/s(?:%20| )x\.sh/.test(entry.command);
+    const dollar = entry.command.includes("/tmp/s%24HOME.sh");
+    const fixture = spaced
+      ? path.join(FIXTURE_DIR, `shell syntax ${index}.sh`)
+      : dollar
+      ? path.join(FIXTURE_DIR, `shell-syntax-${index}$HOME.sh`)
+      : filename;
     const command = entry.command
       .replace("~/WebJamApps/web-jam-tools", repo)
       .replace("/tmp/s.sh", filename)
-      .replace("/tmp/zz-missing-script.sh", missing);
+      .replace("/tmp/s%20x.sh", fixture.replaceAll(" ", "%20"))
+      .replace("/tmp/s x.sh", fixture)
+      .replace("/tmp/s%24HOME.sh", fixture.replaceAll("$", "%24"))
+      .replace("/tmp/zz-missing-script.sh", missing)
+      .replace("/tmp/zz-missing-script.ts", missing);
     if (entry.source) {
-      writeFixture(filename, entry.source.replaceAll("/tmp/zz-missing-script.sh", missing));
+      writeFixture(fixture, entry.source.replaceAll("/tmp/zz-missing-script.sh", missing));
     }
     for (const surface of ["claude", "agy", "codex"]) {
       const cwd = entry.cwd ?? repo;
@@ -757,7 +937,11 @@ for (const [index, entry] of SHELL_SYNTAX_CASES.entries()) {
             SCRIPT_PATH,
           ]
           : [SCRIPT_PATH],
-        env: { CLAUDE_SETTINGS_PATH: FIXTURE_SETTINGS_PATH, WJT_SURFACE: surface },
+        env: {
+          AGY_HOOK_RECORD_PATH: "off",
+          CLAUDE_SETTINGS_PATH: FIXTURE_SETTINGS_PATH,
+          WJT_SURFACE: surface,
+        },
         stdin: "piped",
         stdout: "piped",
         stderr: "piped",
@@ -972,8 +1156,10 @@ const REVISION_CASES: Array<
   { command: "bash /tmp/s.ts", source: "cat ~/Dropbox/$X/a.txt", deny: true },
   { command: "/tmp/s.ts", source: "#!/bin/bash\nls ~/Dropbox/Galapagos", deny: true },
   { command: "./s.sh", source: "ls ~/Dropbox/Galapagos", deny: true },
-  { command: "bash scripts/install-hooks.sh", deny: true },
-  { command: "scripts/install-hooks.sh", deny: true },
+  // Rev 1.5.0: verification reads policy as JSON data. The three-surface test
+  // above also checks that the guard inspects a changed helper.
+  { command: "bash scripts/install-hooks.sh", deny: false },
+  { command: "scripts/install-hooks.sh", deny: false },
   { command: "bash -c 'ls \"$NOT_SET_ANYWHERE/a\"'", env: { NOT_SET_ANYWHERE: "" }, deny: true },
   { command: "bash /tmp/s.ts", source: 'X=$(cat /tmp/list.txt); cat "$X"', deny: false },
   { command: "/usr/bin/git status", deny: false },
@@ -1058,7 +1244,9 @@ const REVISION_CASES: Array<
 ];
 
 Deno.test("private-folder pattern operands preserve relative sed reads and known variables", () => {
-  assert(checkPrivateFolderCommand("sed '`unknown`' /tmp/a.md", EXPECTED_16_FOLDERS) !== null);
+  // Under revision 2.27.0, single-quoted text holds no command substitution even with backticks.
+  assertEquals(checkPrivateFolderCommand("sed '`unknown`' /tmp/a.md", EXPECTED_16_FOLDERS), null);
+  assert(checkPrivateFolderCommand('sed "$UNSET" /tmp/a.md', EXPECTED_16_FOLDERS) !== null);
   assert(
     checkPrivateFolderCommand(
       "sed 'r financial/a.txt' /tmp/a.md",
@@ -1212,6 +1400,79 @@ Deno.test("private-folder policy fails closed on unreadable scripts and unresolv
   }
 });
 
+Deno.test("private-folder cd into a single-quoted directory whose name holds [ ] or * stays literal", () => {
+  // Review of web-jam-tools#2082 at 95671563: quoted characters stay protected through the
+  // wildcard checks and are restored only where the path meets the filesystem.
+  const home = createFixtureDir();
+  try {
+    const brackets = path.join(home, "scratch/a[1]");
+    const star = path.join(home, "scratch/b*");
+    const privateDir = path.join(home, "Dropbox/Private[1]");
+    for (const dir of [brackets, star, privateDir]) fixtureIO("mkdir", [dir]);
+    writeFixture(path.join(brackets, "notes.txt"), "x\n");
+    for (const dir of [brackets, star]) {
+      assertEquals(
+        checkPrivateFolderCommand(`cd '${dir}' && ls`, EXPECTED_16_FOLDERS, home, home),
+        null,
+        dir,
+      );
+    }
+    assertEquals(
+      checkPrivateFolderCommand(
+        `cd '${brackets}' && cat notes.txt`,
+        EXPECTED_16_FOLDERS,
+        home,
+        home,
+      ),
+      null,
+    );
+    assert(
+      checkPrivateFolderCommand(`cd '${privateDir}' && ls`, EXPECTED_16_FOLDERS, home, home) !==
+        null,
+    );
+  } finally {
+    removeFixture(home, { recursive: true });
+  }
+});
+
+Deno.test("private-folder loop wildcard after a single-quoted directory reads that directory literally", () => {
+  // Review of web-jam-tools#2082 at 8e9f8a82: a quoted directory component followed by a real
+  // wildcard is read from the directory whose name holds the quoted characters themselves.
+  const home = createFixtureDir();
+  try {
+    const star = path.join(home, "scratch/b*");
+    const brackets = path.join(home, "scratch/a[1]");
+    const decoy = path.join(home, "scratch/bz");
+    const privateDir = path.join(home, "Dropbox/Private*");
+    for (const dir of [star, brackets, decoy, privateDir]) fixtureIO("mkdir", [dir]);
+    for (const dir of [star, brackets, privateDir]) {
+      writeFixture(path.join(dir, "notes.txt"), "x\n");
+    }
+    for (const dir of [star, brackets]) {
+      assertEquals(
+        checkPrivateFolderCommand(
+          `for f in '${dir}'/*.txt; do cat "$f"; done`,
+          EXPECTED_16_FOLDERS,
+          home,
+          home,
+        ),
+        null,
+        dir,
+      );
+    }
+    // Refused as a private folder, not because its directory could not be read.
+    const refusal = checkPrivateFolderCommand(
+      `for f in '${privateDir}'/*.txt; do cat "$f"; done`,
+      EXPECTED_16_FOLDERS,
+      home,
+      home,
+    );
+    assert(refusal !== null && !refusal.includes("cannot resolve"), String(refusal));
+  } finally {
+    removeFixture(home, { recursive: true });
+  }
+});
+
 Deno.test("private-folder policy resolves symlinks and parent traversal before allowing a path", () => {
   const home = createFixtureDir();
   try {
@@ -1313,4 +1574,594 @@ Deno.test("private-folder path variables come only from real assignments in the 
     checkPrivateFolderCommand('D=~/Dropbox/web-jam-llms; cat "$D/file"', EXPECTED_16_FOLDERS),
     null,
   );
+});
+
+// --- Revision 2.27.0 literal case table (web-jam-tools#1785, 28 rows on all 3 surfaces) ---
+
+interface Revision227Case {
+  name: string;
+  command: string;
+  outcome: "allow" | "refuse-dropbox" | "cannot-tell";
+  expectedText?: string;
+  useFixtureGlobDir?: boolean;
+  useFixtureHome?: boolean;
+}
+
+const MERMAID_COMMAND =
+  "cd /home/joshua/WebJamApps/JaMmusic && V=$(git show origin/dev:package-lock.json | python3 -c \"import json,sys;print(json.load(sys.stdin)['packages']['node_modules/mermaid']['version'])\") && echo mermaid=$V && D=/tmp/claude-1000/s/scratchpad/mermaid-$V && mkdir -p $D/x && cd $D && npm pack mermaid@$V --silent >/dev/null && tar -xzf mermaid-$V.tgz -C x && cd x/package/dist && grep -rn flowchart .";
+
+const REVISION_227_CASES: Revision227Case[] = [
+  {
+    name: "row 01: mermaid scratchpad command substitution workflow",
+    command: MERMAID_COMMAND,
+    outcome: "allow",
+  },
+  {
+    name: "row 02: V=$(echo 1.2.3) && ls /tmp/m-$V",
+    command: "V=$(echo 1.2.3) && ls /tmp/m-$V",
+    outcome: "allow",
+  },
+  {
+    name: 'row 03: x=$(cat /tmp/list.txt); cat "$x"',
+    command: 'x=$(cat /tmp/list.txt); cat "$x"',
+    outcome: "allow",
+  },
+  {
+    name: 'row 04: head -3 "$(ls -t /tmp/*.md | head -1)"',
+    command: 'head -3 "$(ls -t /tmp/*.md | head -1)"',
+    outcome: "allow",
+  },
+  {
+    name: 'row 05: ls | while read f; do head -1 "$f"; done',
+    command: 'ls | while read f; do head -1 "$f"; done',
+    outcome: "allow",
+  },
+  {
+    name: 'row 06: h=$(git grep ...); for f in $h; do echo "$f"; done',
+    command: "h=$(git grep -l x origin/dev -- 'hooks/*.sh'); for f in $h; do echo \"$f\"; done",
+    outcome: "allow",
+  },
+  {
+    name: "row 07: bash -c 'V=$(echo 1.2.3); ls /tmp/m-$V'",
+    command: "bash -c 'V=$(echo 1.2.3); ls /tmp/m-$V'",
+    outcome: "allow",
+  },
+  {
+    name: "row 08: V=$(echo financial); cat /home/joshua/Dropbox/$V/a.txt",
+    command: "V=$(echo financial); cat /home/joshua/Dropbox/$V/a.txt",
+    outcome: "cannot-tell",
+    useFixtureHome: true,
+  },
+  {
+    name: "row 09: V=$(echo x); cat ~/Dropbox/$V",
+    command: "V=$(echo x); cat ~/Dropbox/$V",
+    outcome: "cannot-tell",
+    useFixtureHome: true,
+  },
+  {
+    name: "row 10: V=$(echo x); cat ~/$V/a.txt",
+    command: "V=$(echo x); cat ~/$V/a.txt",
+    outcome: "cannot-tell",
+    useFixtureHome: true,
+  },
+  {
+    name: 'row 11: V=$(echo x); ls "$HOME/$V"',
+    command: 'V=$(echo x); ls "$HOME/$V"',
+    outcome: "cannot-tell",
+    useFixtureHome: true,
+  },
+  {
+    name: 'row 12: V=$(cat /home/joshua/Dropbox/financial/a.txt); echo "$V"',
+    command: 'V=$(cat /home/joshua/Dropbox/financial/a.txt); echo "$V"',
+    outcome: "refuse-dropbox",
+    expectedText: "financial",
+  },
+  {
+    name: "row 13: D=$(echo /home/joshua/Dropbox/financial); cat $D/a.txt",
+    command: "D=$(echo /home/joshua/Dropbox/financial); cat $D/a.txt",
+    outcome: "refuse-dropbox",
+    expectedText: "financial",
+  },
+  {
+    name: 'row 14: for f in *.md; do head -1 "$f"; done',
+    command: 'for f in *.md; do head -1 "$f"; done',
+    outcome: "allow",
+    useFixtureGlobDir: true,
+  },
+  {
+    name: 'row 15: cd $HOME/WebJamApps && for r in */; do ls "$r"; done',
+    command: 'cd /home/joshua/WebJamApps && for r in */; do ls "$r"; done',
+    outcome: "allow",
+    useFixtureHome: true,
+  },
+  {
+    name: 'row 16: for f in /tmp/zz-none-*.md; do echo "$f"; done',
+    command: 'for f in /tmp/zz-none-*.md; do echo "$f"; done',
+    outcome: "allow",
+  },
+  {
+    name: 'row 17: for f in /home/joshua/Dropbox/*/a.txt; do cat "$f"; done',
+    command: 'for f in /home/joshua/Dropbox/*/a.txt; do cat "$f"; done',
+    outcome: "refuse-dropbox",
+    expectedText: "protected Dropbox location",
+  },
+  {
+    name: 'row 18: cd /home/joshua/Dropbox && for d in */; do ls "$d"; done',
+    command: 'cd /home/joshua/Dropbox && for d in */; do ls "$d"; done',
+    outcome: "refuse-dropbox",
+    expectedText: "protected Dropbox location",
+    useFixtureHome: true,
+  },
+  {
+    name: "row 19: sed -n '/^@@/,$p' /tmp/a.md",
+    command: "sed -n '/^@@/,$p' /tmp/a.md",
+    outcome: "allow",
+  },
+  {
+    name: "row 20: git show HEAD -- a.ts | sed -n '/^@@/,$p'",
+    command: "git show HEAD -- a.ts | sed -n '/^@@/,$p'",
+    outcome: "allow",
+  },
+  {
+    name: "row 21: sed -i 's#a#`b`#' /tmp/a.md",
+    command: "sed -i 's#a#`b`#' /tmp/a.md",
+    outcome: "allow",
+  },
+  {
+    name: "row 22: sed -n '1r /home/joshua/Dropbox/financial/a.txt' /tmp/a.md",
+    command: "sed -n '1r /home/joshua/Dropbox/financial/a.txt' /tmp/a.md",
+    outcome: "refuse-dropbox",
+    expectedText: "financial",
+  },
+  {
+    name: 'row 23: n=$(grep -n x /tmp/a.md | cut -d: -f1); sed -n "$((n-3)),$((n))p" /tmp/a.md',
+    command: 'n=$(grep -n x /tmp/a.md | cut -d: -f1); sed -n "$((n-3)),$((n))p" /tmp/a.md',
+    outcome: "allow",
+  },
+  {
+    name:
+      'row 24: F=/home/joshua/Dropbox/web-jam-llms/a.md; L=$(grep -n x "$F" | cut -d: -f1); sed -n "$((L-3)),$((L-1))p" "$F"',
+    command:
+      'F=/home/joshua/Dropbox/web-jam-llms/a.md; L=$(grep -n x "$F" | cut -d: -f1); sed -n "$((L-3)),$((L-1))p" "$F"',
+    outcome: "allow",
+    useFixtureHome: true,
+  },
+  {
+    name: "row 25: for n in 37 41; do sed -n ${n}p /tmp/a.md; done",
+    command: "for n in 37 41; do sed -n ${n}p /tmp/a.md; done",
+    outcome: "allow",
+  },
+  {
+    name: 'row 26: for r in JaMmusic web-jam-back; do gh label list ... | sed "s/^/$r\\t/"; done',
+    command:
+      'for r in JaMmusic web-jam-back; do gh label list --repo WebJamApps/$r | sed "s/^/$r\\t/"; done',
+    outcome: "allow",
+  },
+  {
+    name: 'row 27: ls "$NOT_SET_ANYWHERE/a" (could-not-read message)',
+    command: 'ls "$NOT_SET_ANYWHERE/a"',
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 28: unreadable wildcard loop directory refuses with could-not-read message",
+    command: 'for f in /tmp/zz-missing-glob-dir-1785/*.md; do echo "$f"; done',
+    outcome: "cannot-tell",
+  },
+];
+
+for (const entry of REVISION_227_CASES) {
+  Deno.test(`private-folder revision 2.27.0 (${entry.outcome}): ${entry.name}`, async () => {
+    const tempDir = entry.useFixtureGlobDir || entry.useFixtureHome ? createFixtureDir() : "";
+    try {
+      const testHome = entry.useFixtureHome ? tempDir : FIXTURE_DIR;
+      let command = entry.command;
+      let cwd = path.resolve(new URL("..", import.meta.url).pathname);
+      if (entry.useFixtureGlobDir) {
+        writeFixture(path.join(tempDir, "a.md"), "# a\n");
+        writeFixture(path.join(tempDir, "b.md"), "# b\n");
+        cwd = tempDir;
+      }
+      if (entry.useFixtureHome) {
+        fixtureIO("mkdir", [path.join(testHome, "WebJamApps", "repo-a")]);
+        fixtureIO("mkdir", [path.join(testHome, "Dropbox", "Apps")]);
+        fixtureIO("mkdir", [path.join(testHome, "Dropbox", "web-jam-llms")]);
+        command = command.replaceAll("/home/joshua", testHome);
+      }
+
+      for (const surface of ["claude", "agy", "codex"] as const) {
+        const payload = surface === "agy"
+          ? { toolCall: { name: "run_command", args: { CommandLine: command, Cwd: cwd } } }
+          : { tool_name: "Bash", cwd, tool_input: { command } };
+        const child = new Deno.Command("bash", {
+          args: surface === "agy"
+            ? [
+              new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname,
+              "PreToolUse",
+              btoa("Bash"),
+              SCRIPT_PATH,
+            ]
+            : [SCRIPT_PATH],
+          env: {
+            AGY_HOOK_RECORD_PATH: path.join(FIXTURE_DIR, "agy-hook-invocations.jsonl"),
+            HOME: testHome,
+            DENO_DIR: Deno.env.get("DENO_DIR") ??
+              path.join(Deno.env.get("HOME") || "/home/joshua", ".cache/deno"),
+            CLAUDE_SETTINGS_PATH: FIXTURE_SETTINGS_PATH,
+            WJT_SURFACE: surface,
+          },
+          stdin: "piped",
+          stdout: "piped",
+          stderr: "piped",
+        }).spawn();
+        const writer = child.stdin.getWriter();
+        await writer.write(new TextEncoder().encode(JSON.stringify(payload)));
+        await writer.close();
+        const output = await child.output();
+        const stderr = new TextDecoder().decode(output.stderr);
+        const stdout = new TextDecoder().decode(output.stdout);
+        const reason = surface === "agy" ? JSON.parse(stdout).reason ?? "" : stderr;
+        const expectedDeny = entry.outcome !== "allow";
+
+        assertEquals(
+          output.code,
+          surface === "agy" ? 0 : expectedDeny ? 2 : 0,
+          `${surface}: ${stderr}`,
+        );
+        if (surface === "agy") {
+          assertEquals(JSON.parse(stdout).decision, expectedDeny ? "deny" : "allow", reason);
+        } else {
+          assertEquals(stdout, "", surface);
+        }
+
+        if (entry.outcome === "cannot-tell") {
+          assertStringIncludes(reason, "nothing protected was found", surface);
+          assertStringIncludes(
+            reason,
+            "You may restate the same action in a form this guard can read.",
+            surface,
+          );
+          assert(
+            !reason.includes("Private Dropbox folders are protected"),
+            `${surface}: ${reason}`,
+          );
+          assert(!reason.includes("protected Dropbox location"), `${surface}: ${reason}`);
+        } else if (entry.outcome === "refuse-dropbox") {
+          assertStringIncludes(reason, "Private Dropbox folders are protected", surface);
+          if (entry.expectedText) assertStringIncludes(reason, entry.expectedText, surface);
+        } else {
+          assertEquals(stderr, "", surface);
+        }
+      }
+    } finally {
+      if (tempDir) removeFixture(tempDir, { recursive: true });
+    }
+  });
+}
+
+// --- Revision 1.1.0 (dropbox-guards-design.md) 20 new literal cases on all 3 surfaces (web-jam-tools#1894) ---
+
+interface Revision110Case {
+  name: string;
+  buildCommand: (dir: string) => string;
+  outcome: "allow" | "refuse-dropbox" | "cannot-tell";
+  expectedText?: string;
+}
+
+const REVISION_110_CASES: Revision110Case[] = [
+  {
+    name: "row 01 (D-124): nested script + loop + $(...) allowed within depth caps",
+    buildCommand: (dir) => {
+      const step = path.join(dir, "step.sh");
+      const runCases = path.join(dir, "run_cases.sh");
+      writeFixture(
+        step,
+        [
+          "#!/usr/bin/env bash",
+          "for x in one two; do",
+          "  v=$(echo $x)",
+          "  echo /tmp/$v",
+          "done",
+        ].join("\n"),
+      );
+      writeFixture(
+        runCases,
+        [
+          "#!/usr/bin/env bash",
+          "for f in a b; do",
+          '  bash -e "$STEP"',
+          `  bash -e ${step}`,
+          "done",
+        ].join("\n"),
+      );
+      return `bash ${runCases}`;
+    },
+    outcome: "allow",
+  },
+  {
+    name: "row 02 (D-124): nested helper script reading private Dropbox still refused",
+    buildCommand: (dir) => {
+      const bad = path.join(dir, "bad.sh");
+      const runCases = path.join(dir, "run_cases_bad.sh");
+      writeFixture(bad, "#!/usr/bin/env bash\ncat ~/Dropbox/financial/a.txt\n");
+      writeFixture(
+        runCases,
+        `#!/usr/bin/env bash\nfor f in a; do\n  bash -e ${bad}\ndone\n`,
+      );
+      return `bash ${runCases}`;
+    },
+    outcome: "refuse-dropbox",
+    expectedText: "financial",
+  },
+  {
+    name: "row 03 (D-124): mutual script cycle refuses as recursive script reference",
+    buildCommand: (dir) => {
+      const a = path.join(dir, "a.sh");
+      const b = path.join(dir, "b.sh");
+      writeFixture(a, `#!/usr/bin/env bash\nbash ${b}\n`);
+      writeFixture(b, `#!/usr/bin/env bash\nbash ${a}\n`);
+      return `bash ${a}`;
+    },
+    outcome: "cannot-tell",
+    expectedText: "recursive script reference",
+  },
+  {
+    name: "row 04 (D-122): bash parameter expansions ${p%:*} and ${p#*:} in loop",
+    buildCommand: () =>
+      'for p in AppersonAuto:264 CollegeLutheran:864; do r=${p%:*}; n=${p#*:}; grep -A3 "name: run all tests" /tmp/v1848/$r.yml; done',
+    outcome: "allow",
+  },
+  {
+    name: "row 05 (D-122): ${p%:*} resolving to financial under Dropbox still refused",
+    buildCommand: () =>
+      "for p in financial:1; do r=${p%:*}; cat /home/joshua/Dropbox/$r/a.txt; done",
+    outcome: "refuse-dropbox",
+    expectedText: "financial",
+  },
+  {
+    name: "row 06 (D-122): balanced nested for loops keep outer variable in scope",
+    buildCommand: () => "for r in a b; do for f in 1 2; do echo $r $f; done; cat /tmp/$r.txt; done",
+    outcome: "allow",
+  },
+  {
+    name: "row 07 (D-122): safe prefix /tmp/scratch/ with unresolved variable tail allowed",
+    buildCommand: () => 'ls "/tmp/scratch/$NOT_SET_ANYWHERE.yml"',
+    outcome: "allow",
+  },
+  {
+    name:
+      "row 08 (D-122): safe prefix /home/joshua/WebJamApps/web-jam-tools/ with unresolved tail allowed",
+    buildCommand: () => 'ls "/home/joshua/WebJamApps/web-jam-tools/$NOT_SET_ANYWHERE"',
+    outcome: "allow",
+  },
+  {
+    name: "row 09 (D-122): unresolved tail after literal .. still refused",
+    buildCommand: () => 'ls "/tmp/scratch/../$NOT_SET_ANYWHERE"',
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 10a (D-122): unresolved variable directly under ~ still refused",
+    buildCommand: () => 'ls "~/$NOT_SET_ANYWHERE"',
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 10b (D-122): unresolved variable directly under $HOME still refused",
+    buildCommand: () => 'ls "$HOME/$NOT_SET_ANYWHERE"',
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 11 (D-122): unresolved variable under ~/Dropbox/ still refused",
+    buildCommand: () => 'ls "~/Dropbox/$NOT_SET_ANYWHERE"',
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 12 (D-123): readlink on bare /proc/$p/cwd allowed",
+    buildCommand: () => "for p in 123 456; do readlink /proc/$p/cwd; done",
+    outcome: "allow",
+  },
+  {
+    name: "row 13 (D-123): readlink on bare /proc/self/exe allowed",
+    buildCommand: () => "readlink /proc/self/exe",
+    outcome: "allow",
+  },
+  {
+    name: "row 14a (D-123): non-traversal /proc/123/comm metadata allowed",
+    buildCommand: () => "cat /proc/123/comm",
+    outcome: "allow",
+  },
+  {
+    name: "row 14b (D-123): non-traversal /proc/meminfo metadata allowed",
+    buildCommand: () => "cat /proc/meminfo",
+    outcome: "allow",
+  },
+  {
+    name: "row 15a (D-123): ls /proc/self/cwd refused",
+    buildCommand: () => "ls /proc/self/cwd",
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 15b (D-123): cd /proc/self/cwd refused",
+    buildCommand: () => "cd /proc/self/cwd",
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 16a (D-123): cat /proc/123/fd/3 refused",
+    buildCommand: () => "cat /proc/123/fd/3",
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 16b (D-123): cat /proc/self/root/home/joshua/Dropbox/financial/a.txt refused",
+    buildCommand: () => "cat /proc/self/root/home/joshua/Dropbox/financial/a.txt",
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 17 (D-123): python script mentioning bare /proc/1234/cwd and /proc/$p/cwd allowed",
+    buildCommand: (dir) => {
+      const py = path.join(dir, "splice.py");
+      writeFixture(py, 's = "readlink /proc/1234/cwd and /proc/$p/cwd"\n');
+      return `python3 ${py}`;
+    },
+    outcome: "allow",
+  },
+  {
+    name: "row 18a (D-123): python script opening /proc/1234/cwd/secret.txt refused",
+    buildCommand: (dir) => {
+      const py = path.join(dir, "bad_cwd.py");
+      writeFixture(py, 'open("/proc/1234/cwd/secret.txt")\n');
+      return `python3 ${py}`;
+    },
+    outcome: "cannot-tell",
+  },
+  {
+    name: "row 18b (D-123): python script opening /proc/1234/fd/3 refused",
+    buildCommand: (dir) => {
+      const py = path.join(dir, "bad_fd.py");
+      writeFixture(py, 'open("/proc/1234/fd/3")\n');
+      return `python3 ${py}`;
+    },
+    outcome: "cannot-tell",
+  },
+  {
+    name:
+      "row 19 (D-124): python heredoc containing shell loop syntax followed by trailing command allowed",
+    buildCommand: () =>
+      "python3 - <<'EOF'\ns = \"for p in 1 2; do readlink /proc/$p/cwd; done\"\nEOF\necho after",
+    outcome: "allow",
+  },
+  {
+    name: "row 20 (D-124): <<EOF inside multi-line single quotes never opens a heredoc",
+    buildCommand: () => `deno eval 'const x = "a\n<<EOF\nb"; console.log(x)'`,
+    outcome: "allow",
+  },
+];
+
+for (const entry of REVISION_110_CASES) {
+  Deno.test(`private-folder revision 1.1.0 (${entry.outcome}): ${entry.name}`, async () => {
+    const tempDir = createFixtureDir({ prefix: "pfr-110-" });
+    try {
+      const command = entry.buildCommand(tempDir);
+      const cwd = path.resolve(new URL("..", import.meta.url).pathname);
+
+      for (const surface of ["claude", "agy", "codex"] as const) {
+        const payload = surface === "agy"
+          ? { toolCall: { name: "run_command", args: { CommandLine: command, Cwd: cwd } } }
+          : { tool_name: "Bash", cwd, tool_input: { command } };
+        const child = new Deno.Command("bash", {
+          args: surface === "agy"
+            ? [
+              new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname,
+              "PreToolUse",
+              btoa("Bash"),
+              SCRIPT_PATH,
+            ]
+            : [SCRIPT_PATH],
+          env: {
+            AGY_HOOK_RECORD_PATH: "off",
+            HOME: FIXTURE_DIR,
+            DENO_DIR: Deno.env.get("DENO_DIR") ??
+              path.join(Deno.env.get("HOME") || "/home/joshua", ".cache/deno"),
+            CLAUDE_SETTINGS_PATH: FIXTURE_SETTINGS_PATH,
+            WJT_SURFACE: surface,
+            NOT_SET_ANYWHERE: "",
+          },
+          stdin: "piped",
+          stdout: "piped",
+          stderr: "piped",
+        }).spawn();
+        const writer = child.stdin.getWriter();
+        await writer.write(new TextEncoder().encode(JSON.stringify(payload)));
+        await writer.close();
+        const output = await child.output();
+        const stderr = new TextDecoder().decode(output.stderr);
+        const stdout = new TextDecoder().decode(output.stdout);
+        const reason = surface === "agy" ? JSON.parse(stdout).reason ?? "" : stderr;
+        const expectedDeny = entry.outcome !== "allow";
+
+        assertEquals(
+          output.code,
+          surface === "agy" ? 0 : expectedDeny ? 2 : 0,
+          `${surface}: ${stderr}`,
+        );
+        if (surface === "agy") {
+          assertEquals(JSON.parse(stdout).decision, expectedDeny ? "deny" : "allow", reason);
+        } else {
+          assertEquals(stdout, "", surface);
+        }
+
+        if (entry.outcome === "cannot-tell") {
+          assertStringIncludes(reason, "nothing protected was found", surface);
+          if (entry.expectedText) assertStringIncludes(reason, entry.expectedText, surface);
+        } else if (entry.outcome === "refuse-dropbox") {
+          assertStringIncludes(reason, "Private Dropbox folders are protected", surface);
+          if (entry.expectedText) assertStringIncludes(reason, entry.expectedText, surface);
+        } else {
+          assertEquals(stderr, "", surface);
+        }
+      }
+    } finally {
+      removeFixture(tempDir, { recursive: true });
+    }
+  });
+}
+
+Deno.test("private-folder revision 1.1.0 unit checks: parameter expansions, depth limits, and /proc edge cases", () => {
+  const dir = createFixtureDir({ prefix: "pfr-110-unit-" });
+  try {
+    // Parameter expansions: %%, #, ##, :offset:len, :-, -
+    assertEquals(
+      checkPrivateFolderCommand(
+        "for p in a:b:c; do x=${p%%:*}; y=${p##*:}; z=${p:2:1}; d=${MISSING:-tmp}; ls /$d/$x/$y/$z; done",
+        EXPECTED_16_FOLDERS,
+      ),
+      null,
+    );
+    assert(
+      checkPrivateFolderCommand(
+        "for p in financial:extra; do d=${p%%:*}; cat /home/joshua/Dropbox/$d/a.txt; done",
+        EXPECTED_16_FOLDERS,
+      )?.includes("financial"),
+    );
+
+    // Script nesting depth cap 6 (6 scripts allowed, 7th refused)
+    const scripts: string[] = [];
+    for (let i = 6; i >= 1; i--) {
+      const f = path.join(dir, `s${i}.sh`);
+      scripts[i] = f;
+      writeFixture(
+        f,
+        i === 6
+          ? "#!/usr/bin/env bash\necho leaf\n"
+          : `#!/usr/bin/env bash\nbash ${scripts[i + 1]}\n`,
+      );
+    }
+    assertEquals(
+      checkPrivateFolderCommand(`bash ${scripts[1]}`, EXPECTED_16_FOLDERS),
+      null,
+    );
+    const s0 = path.join(dir, "s0.sh");
+    writeFixture(s0, `#!/usr/bin/env bash\nbash ${scripts[1]}\n`);
+    assertStringIncludes(
+      checkPrivateFolderCommand(`bash ${s0}`, EXPECTED_16_FOLDERS) ?? "",
+      "script nesting limit",
+    );
+
+    // /proc traversal subpaths via .., task, and env readlink
+    assertEquals(
+      checkPrivateFolderCommand("env readlink /proc/123/cwd", EXPECTED_16_FOLDERS),
+      null,
+    );
+    assert(
+      checkPrivateFolderCommand("readlink /proc/self/cwd/a.txt", EXPECTED_16_FOLDERS) !== null,
+    );
+    assert(
+      checkPrivateFolderCommand("cat /proc/self/cwd/..", EXPECTED_16_FOLDERS) !== null,
+    );
+    assert(
+      checkPrivateFolderCommand("cat /proc/self/task/1/fd/3", EXPECTED_16_FOLDERS) !== null,
+    );
+    assert(
+      checkPrivateFolderCommand("ls /proc", EXPECTED_16_FOLDERS) !== null,
+    );
+  } finally {
+    removeFixture(dir, { recursive: true });
+  }
 });

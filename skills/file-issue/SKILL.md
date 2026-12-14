@@ -106,15 +106,8 @@ that's what following this skill prevents.
    contradictions, then a leaked pre-post CircleCI fetch, then an invalid `gh` selector.
    See item 15 below for the three-outcome specification and model floor governing any guard, gate, or permission check.
 
-   When genuinely unsure between two tiers, say so in the issue body rather than guessing — but
-   choose labels allowed by the tier-order design cited above. **`Sonnet` and `Opus` require an
-   explicit escalation reason** — `--escalation-reason` on the CLI, `escalation_reason` in the
-   MCP `issue_write` input — before `hooks/lib/check_model_label_on_issue_create.ts`
-   (`ESCALATION_LABELS`, web-jam-tools#709 "Guard denies issue-create carrying Sonnet/Opus model
-   label without an explicit escalation justification") lets the create through. The hook only
-   checks that the field is non-empty and deliberately never judges what it says, so the reason
-   must do the work the hook can't: say **why the tier above the one you chose is not needed**,
-   not merely why the chosen tier is plausible.
+   When genuinely unsure between two tiers, say so in the issue body and use the model-label
+   combinations in "How the order is used" in the tier-order design cited above.
 3. **Draft acceptance criteria that let the issue CLOSE (Epics close when children close).**
    Concrete, checkable conditions — not a standing tracker that never resolves. A non-epic closes
    when its work is done; **an epic closes when its children close** (epics are not implementable
@@ -166,6 +159,7 @@ that's what following this skill prevents.
     - Carries the exact commands with their working directory and expected result, plus the one check that exercises the change itself rather than merely running the suite.
     - Pure documentation issues are exempt (a pure documentation issue changes prose and nothing else: `docs/`, a README, or a comment block; note that a `SKILL.md` change does NOT qualify as pure documentation because skill bodies are behaviour and tested in CI).
     - Issues labeled `Josh` carry no testing section at all, as no PR is opened for them.
+    - Test commands it names follow the design section "Test commands an issue names".
 12. **Name Files Changed & State Non-Goals.**
     - **Name files changed:** Every issue body must name the actual files it changes, verified to exist during the filing run rather than guessed, so the implementing agent starts at the edit instead of at an exploratory search. Where the exact file cannot be known ahead of time, say so plainly and name where to start looking.
     - **State non-goals:** Every issue body must state its non-goals — what is deliberately not touched, what is not refactored, and what is left alone to avoid scope widening.
@@ -228,9 +222,9 @@ Before the first issue write of a filing run, state how many permission prompts 
 
 **Step 0 — write the approval token before calling `create-issue`.** `deno task create-issue` is
 gated by `hooks/lib/check_issue_approval_token.ts`, which requires a valid approval token at
-`$HOME/.claude/state/issue-approval-tokens/<session-id>.json` matching the current session id, the target repo,
-the exact issue title(s), and an unexpired `expires_at`. Nothing writes that token automatically —
-run the sanctioned writer yourself, before `deno task create-issue`:
+`$HOME/.claude/state/issue-approval-tokens/<session-id>.json` matching the current session id, the target repo
+paired with the exact issue title, and an unexpired `expires_at`. Nothing writes that token automatically —
+run the sanctioned writer yourself, ONCE for the whole approved plan, before `deno task create-issue`:
 
 ```sh
 deno run --allow-env --allow-read --allow-write scripts/write_issue_approval_token.ts \
@@ -239,7 +233,11 @@ deno run --allow-env --allow-read --allow-write scripts/write_issue_approval_tok
   --title "Short, specific title"
 ```
 
-Pass one `--title` per issue being filed in this run (repeat the flag). **Each `--title` here must
+Pass one `--title` per issue being filed in this run (repeat the flag). When the approved issues
+span several repositories, write one token covering all of them: each `--title` belongs to the
+`--repo` written before it, e.g. `--repo WebJamApps/JaMmusic --title "A" --repo
+WebJamApps/web-jam-back --title "B"`. A later write replaces the whole token, so never write one
+repository at a time. A title approved in one repository is not approved in another. **Each `--title` here must
 match the `--title` passed to `deno task create-issue` below EXACTLY** — the token binds the
 titles, so any mismatch (even punctuation or casing) means the create-issue call is denied even
 though a token exists.
@@ -289,12 +287,11 @@ deno task create-issue \
 
 - Require native type (`Task`, `Bug`, `Feature`, `Epic`) via `scripts/create-issue.ts --type <Type>` or GitHub MCP `issue_write` (`"type": "<Type>"`).
 - Specify `--milestone "<name>"` when an open repo Milestone matches the scope. If no open Milestone fits, explicitly note "no fitting milestone — leaving unassigned" in chat or body.
-- Choose model labels according to the tier-order design cited above. `deno task create-issue`
-  checks them before any create, including in `--dry-run`.
-- For `Sonnet` or `Opus`, also supply `--escalation-reason "<why the tier above is not needed>"`
-  (CLI) or `escalation_reason: "<...>"` (MCP `issue_write`). The shared check and the hook refuse
-  a missing or blank reason. The create task records the reason in the issue body. The reason
-  must compare against the tier above, not just justify the tier chosen.
+- Choose model labels and determine whether an escalation reason is required using "How the order
+  is used" in the tier-order design cited above. Supply any required reason with
+  `--escalation-reason "<why this work calls for the chosen tier>"` (CLI) or
+  `escalation_reason` (MCP `issue_write`). The creation task checks the rule before any create,
+  including in `--dry-run`, and records a supplied reason in the issue body.
 - Set dependencies natively: When an issue depends on another GitHub issue, set native GitHub `blocked_by` dependencies via `--blocked-by <issue>` (e.g. `scripts/create-issue.ts --blocked-by <issue_num>`) ONLY and do NOT add the `Blocked` label (native dependencies clear automatically on close). Note: A `--blocked-by` value that matches the issue's parent or ancestor is refused at parse time.
 - Add non-model status labels (`Needs Design`, `Josh`, ...) alongside the model labels freely; the shared check applies the tier-order design to the model labels. A `Josh` manual step may carry no model label. Apply the `Blocked` label ONLY for external, non-GitHub blockers (credentials, vendor delays, assets from Josh, physical prerequisites; web-jam-tools#725).
 - Set native `Priority` field (`Urgent`, `High`, `Medium`, `Low`) via `scripts/create-issue.ts --priority <Level>`.

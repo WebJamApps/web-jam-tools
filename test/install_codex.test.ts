@@ -95,7 +95,7 @@ function capture(run: () => number): { code: number; output: string } {
   }
 }
 
-Deno.test("fresh home: exact 28 nested registrations, matcher fidelity, sandbox and regular rules", () => {
+Deno.test("fresh home: exact nested registrations, matcher fidelity, sandbox and regular rules", () => {
   fixture((home, repo) => {
     assertEquals(installCodex({ home, repo }), 0);
     const text = Deno.readTextFileSync(join(home, ".codex/config.toml"));
@@ -120,19 +120,24 @@ Deno.test("fresh home: exact 28 nested registrations, matcher fidelity, sandbox 
         ["Bash", "block-agy-non-flash-model.sh"],
         ["Bash|Edit|Write", "block-human-only-credentials.sh"],
         ["Bash|Edit|Write", "feature-branch-guard.sh"],
-        ["mcp__(gmail|claude_ai_Gmail)__.*", "haiku-only-gmail-gate.sh"],
+        ["mcp__codex_apps__gmail_.*", "haiku-only-gmail-gate.sh"],
         ["Bash|mcp__.*__issue_write", "require-model-label-on-issue-create.sh"],
         ["Write|Edit|NotebookEdit", "block-out-of-tree-write.sh"],
         ["Bash|Write|Edit|NotebookEdit", "opus-delegation-gate.sh"],
         ["Bash|mcp__.*__(issue_write|sub_issue_write)", "require-approval-token-on-issue-write.sh"],
         ["Bash", "block-raw-gh-write.sh"],
+        ["Bash", "block-canonical-clone-change.sh"],
         ["Bash", "block-backend-mutation.sh"],
         ["Bash", "block-private-folder-read.sh"],
+        // Codex reads files only through its shell tool (web-jam-tools#1860).
+        ["Bash", "block-personal-numbers-read.sh"],
         ["Bash|Edit|Write|NotebookEdit", "block-production-media-change.sh"],
         [
           "Bash|(?:mcp__.*__)?(issue_write|pull_request_review_write|add_comment_to_pending_review|add_reply_to_pull_request_comment|update_issue_comment|add_issue_comment)",
           "check-issue-citation-on-write.sh",
         ],
+        [".*", "block-tool-after-question.sh"],
+        ["mcp__codex_apps__gmail_.*", "block-codex-gmail-write.sh"],
       ],
       PostToolUse: [
         ["Bash", "scan-output-for-secrets.sh"],
@@ -142,6 +147,8 @@ Deno.test("fresh home: exact 28 nested registrations, matcher fidelity, sandbox 
         undefined,
         "require-clear-communication.sh",
       ]],
+      // The prompt check is a UserPromptSubmit hook on Codex (web-jam-tools#1861).
+      UserPromptSubmit: [[undefined, "block-personal-numbers-prompt.sh"]],
     };
     const hooks = config.hooks as Record<string, { matcher?: string; hooks: unknown[] }[]>;
     for (const event of EVENTS) {
@@ -158,6 +165,61 @@ Deno.test("fresh home: exact 28 nested registrations, matcher fidelity, sandbox 
     const path = join(home, ".codex/rules/web-jam-tools.rules");
     assert(Deno.lstatSync(path).isFile);
     assertEquals(Deno.readTextFileSync(path), RULES);
+  });
+});
+
+Deno.test("installed Gmail matchers select both spellings of every operation and no other connector", () => {
+  const operations = [
+    "apply_labels_to_emails",
+    "archive_emails",
+    "batch_modify_email",
+    "batch_read_email",
+    "batch_read_email_threads",
+    "bulk_label_matching_emails",
+    "create_draft",
+    "create_label",
+    "delete_emails",
+    "forward_emails",
+    "get_profile",
+    "list_drafts",
+    "list_labels",
+    "read_attachment",
+    "read_email",
+    "read_email_thread",
+    "search_email_ids",
+    "search_emails",
+    "send_draft",
+    "send_email",
+    "update_draft",
+    // Names the fence refuses must reach it too.
+    "",
+    "_create_draft",
+    "unknown",
+    "constructor",
+    "list_sending_addresses",
+    "set_label_color",
+  ];
+  fixture((home, repo) => {
+    assertEquals(installCodex({ home, repo }), 0);
+    const config = parse(Deno.readTextFileSync(join(home, ".codex/config.toml")));
+    const groups = (config.hooks as {
+      PreToolUse: { matcher: string; hooks: { command: string }[] }[];
+    }).PreToolUse;
+    for (const script of ["block-codex-gmail-write.sh", "haiku-only-gmail-gate.sh"]) {
+      const matchers = groups
+        .filter((group) => group.hooks.some((hook) => hook.command.includes(script)))
+        .map((group) => group.matcher);
+      assertEquals(matchers.length, 1, script);
+      const whole = new RegExp(`^(?:${matchers[0]})$`);
+      for (const operation of operations) {
+        for (const prefix of ["mcp__codex_apps__gmail_", "mcp__codex_apps__gmail__"]) {
+          assert(whole.test(prefix + operation), `${script}: ${prefix + operation}`);
+        }
+      }
+      for (const other of ["mcp__gmail__send_email", "mcp__codex_apps__google_drive_list_files"]) {
+        assertEquals(whole.test(other), false, `${script}: ${other}`);
+      }
+    }
   });
 });
 
@@ -237,7 +299,7 @@ Deno.test("invalid TOML, missing hook, missing rules and unreadable arrays refus
   }
 });
 
-Deno.test("links every shared skill except Gmail; no agents folder; conflicted skill is skipped", () => {
+Deno.test("links every shared skill including Gmail; no agents folder; conflicted skill is skipped", () => {
   for (const conflict of [false, true]) {
     fixture((home, repo) => {
       if (conflict) Deno.mkdirSync(join(home, ".codex/skills/pr-review"), { recursive: true });
@@ -245,9 +307,12 @@ Deno.test("links every shared skill except Gmail; no agents folder; conflicted s
       assertEquals(result.code, conflict ? 1 : 0);
       const files = snapshot(home);
       assert(!Object.keys(files).some((path) => path.startsWith(".agents")));
-      assertEquals(files[".codex/skills/handle-gmails"], undefined);
+      assertEquals(
+        files[".codex/skills/handle-gmails"],
+        `link:${join(repo, "skills/handle-gmails")}`,
+      );
       for (const entry of Deno.readDirSync(join(repo, "skills"))) {
-        if (!entry.isDirectory || entry.name === "handle-gmails") continue;
+        if (!entry.isDirectory) continue;
         const target = join(home, ".codex/skills", entry.name);
         if (conflict && entry.name === "pr-review") {
           assert(Deno.lstatSync(target).isDirectory);
@@ -367,13 +432,16 @@ Deno.test("literal array reader rejects shell expansion, malformed entries and m
     assert(failed, replacement);
   }
   const start = HOOKS.slice(HOOKS.indexOf("SESSION_START_HOOKS=("));
-  assertEquals(readHookRegistrations(start, "/tmp/home").SessionStart.length, 5);
+  assertEquals(
+    readHookRegistrations(start, "/tmp/home").SessionStart,
+    readHookRegistrations(HOOKS, "/tmp/home").SessionStart,
+  );
   assertEquals(
     readHookRegistrations(
       HOOKS.replace("PRE_TOOL_USE_HOOKS=(", "PRE_TOOL_USE_HOOKS=(\n# comment"),
       "/tmp/home",
-    ).PreToolUse.length,
-    20,
+    ).PreToolUse,
+    readHookRegistrations(HOOKS, "/tmp/home").PreToolUse,
   );
 });
 
@@ -753,4 +821,21 @@ Deno.test("Gmail switches refuse non-table ancestors and unsafe nested represent
       }
     });
   }
+});
+
+Deno.test("Codex registrations leave out the Claude Code only subagent cap hooks (web-jam-tools#708)", () => {
+  const registrations = readHookRegistrations(HOOKS, "/home/u");
+  const commands = Object.values(registrations).flat().flatMap((r) =>
+    r.hooks.map((h) => h.command)
+  );
+  for (
+    const name of [
+      "cap-concurrent-subagents.sh",
+      "track-subagent-start.sh",
+      "track-subagent-stop.sh",
+    ]
+  ) {
+    assert(!commands.some((c) => c.includes(name)), `${name} must not be registered on Codex`);
+  }
+  assert(!(EVENTS as readonly string[]).some((event) => event.startsWith("Subagent")));
 });

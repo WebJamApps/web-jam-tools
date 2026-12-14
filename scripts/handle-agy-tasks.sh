@@ -159,16 +159,13 @@ agy_env_args() {
   done
 }
 
-# Model chain (Antigravity PAID account — Josh's prepaid Google
-# credit): Gemini Flash (high effort only) is the default lane; the medium level is retired
-# (web-jam-tools#1202) and 3.1 Pro was removed as too expensive. Claude models are deliberately
-# NOT in the default chain (they drain the credit fastest — the old
-# most-capable-first order was a free-tier assumption). Override with:
+# Model chain: Hydrogen at high is the sole default on Josh's Gemini allowance.
+# Argon, Neon and Sonnet at high are allowed when explicitly selected, and are never
+# added to the default retry chain. Override with:
 #   AGY_MODELS="Model A|Model B" handle-agy-tasks.sh    (pipe-separated; the
 # names contain spaces, so pipes — not spaces — separate them).
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-DEFAULT_MODELS=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --default-models 2>/dev/null || echo 'Gemini 3.8 Flash (High)')
-IFS='|' read -r -a MODELS <<< "${AGY_MODELS:-$DEFAULT_MODELS}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODELS=()
 
 # --- PR author spelling for the running model (web-jam-tools#912) ----------
 # The model chain's display names are VERSION-QUALIFIED — they come from
@@ -198,22 +195,34 @@ IFS='|' read -r -a MODELS <<< "${AGY_MODELS:-$DEFAULT_MODELS}"
 pr_author_for_model() {
   local model="$1"
   case "$model" in
+    gemini-4-hydrogen-high)
+      printf 'agy — Gemini Hydrogen'
+      return 0
+      ;;
     gemini-*-flash-high|gemini-*-flash-tiered)
       printf 'agy — Gemini Flash'
       return 0
       ;;
-    gemini-4-argon-high)
-      printf 'agy — Gemini Argon'
+    gemini-4-neon-high)
+      printf 'agy — Gemini Neon'
+      return 0
+      ;;
+    gemini-4-carbon-high)
+      printf 'agy — Gemini Carbon'
       return 0
       ;;
     claude-sonnet-5-5-high)
       printf 'agy — Claude Sonnet 5.5'
       return 0
       ;;
+    claude-opus-5-5-high|"Claude Opus 5.5 (High)")
+      printf 'agy — Claude Opus'
+      return 0
+      ;;
   esac
-  # agy models (Gemini Flash, Gemini Argon, Claude Sonnet 5.5) run at high effort only, so the
-  # "(High)" effort suffix is dropped too: the roster names the model ("Gemini Flash",
-  # "Gemini Argon", "Claude Sonnet 5.5", web-jam-tools#1202, web-jam-tools#1465). A "(Low)" or
+  # agy models (Gemini Hydrogen, Gemini Neon, Gemini Carbon, Claude Sonnet 5.5, Claude Opus) run at high effort only, so the
+  # "(High)" effort suffix is dropped too: the roster names the model ("Gemini Hydrogen",
+  # "Gemini Neon", "Gemini Carbon", "Claude Sonnet 5.5", "Claude Opus", web-jam-tools#1202, web-jam-tools#1465). A "(Low)" or
   # "(Medium)" suffix is kept so the roster refuses it.
   printf 'agy — %s' "$(printf '%s' "$model" | sed -E 's/^([[:alpha:]]+)[[:space:]]+[0-9]+(\.[0-9]+)*[[:space:]]+/\1 /; s/[[:space:]]+\(High\)$//')"
 }
@@ -223,38 +232,45 @@ pr_author_for_model() {
 # which is the precise condition that produced web-jam-tools#912's alarm. The
 # check is delegated to create-draft-pr.sh's own --check-author mode so the
 # roster is read from its single source of truth, never copied here.
-for _m in "${MODELS[@]}"; do
-  _candidate="$(pr_author_for_model "$_m")"
-  if ! "$SCRIPT_DIR/create-draft-pr.sh" --check-author "$_candidate" >/dev/null 2>&1; then
-    echo "ERROR: model '$_m' yields PR author '$_candidate', which create-draft-pr.sh's" >&2
-    echo "       roster will refuse — this run could not open a PR through that script," >&2
-    echo "       so agy would be pushed into bypassing it (web-jam-tools#912)." >&2
-    echo "       Fix the model chain (AGY_MODELS / hooks/lib/check_agy_model.ts) or the" >&2
-    echo "       roster in scripts/create-draft-pr.sh so the two agree. Roster refusal:" >&2
-    "$SCRIPT_DIR/create-draft-pr.sh" --check-author "$_candidate" >&2 || true
-    exit 1
-  fi
-done
-unset _m _candidate
+check_model_chain() {
+  for _m in "${MODELS[@]}"; do
+    _candidate="$(pr_author_for_model "$_m")"
+    if ! "$SCRIPT_DIR/create-draft-pr.sh" --check-author "$_candidate" >/dev/null 2>&1; then
+      echo "ERROR: model '$_m' yields PR author '$_candidate', which create-draft-pr.sh's" >&2
+      echo "       roster will refuse — this run could not open a PR through that script," >&2
+      echo "       so agy would be pushed into bypassing it (web-jam-tools#912)." >&2
+      echo "       Fix the model chain (AGY_MODELS / hooks/lib/check_agy_model.ts) or the" >&2
+      echo "       roster in scripts/create-draft-pr.sh so the two agree. Roster refusal:" >&2
+      "$SCRIPT_DIR/create-draft-pr.sh" --check-author "$_candidate" >&2 || true
+      exit 1
+    fi
+  done
+  unset _m _candidate
+}
 
 # --- parse args ---
-# Interactive is the default. Leading flags (any order, before the optional task):
+# Interactive is the default. Flags (any order, before or after <Repo>#<num>):
 #   --headless / -H   run unattended (auto-approves tools)
 #   --setup-only      do the issue + git-branch setup, print the task, and
-#                     STOP without launching agy. Used by the `/work-issue` agy skill:
-#                     you're already inside agy, so agy itself does the coding.
+#                     STOP without launching agy. Used by the `/work-issue` skill:
+#                     the active agent does the coding itself.
 #   --dry-run         do the issue fetch + git-branch setup, print the
 #                     composed prompt, and STOP without launching agy. For
 #                     testing prompt composition (comments folded in, BLOCKED
 #                     guard) without spending an agy call (web-jam-tools#154).
 #   --land            force checking the branch out into the main clone after PR creation (web-jam-tools#686)
 #   --no-land         skip checking the branch out into the main clone after PR creation (web-jam-tools#513; wins if both passed)
+#   --repo <Name>     override target repository directory (web-jam-tools#517)
+#   --author <Author> setup author for Claude Code runs (web-jam-tools#1468)
 HEADLESS=0
 SETUP_ONLY=0
 DRY_RUN=0
 FORCE_LAND=0
 NO_LAND=0
+SETUP_AUTHOR=""
 TARGET_REPO_OVERRIDE="${AGY_TARGET_REPO:-}"
+TASK_ARG=""
+USAGE_LINE="Usage: $(basename "$0") [--headless|-H] [--setup-only|--dry-run] [--land] [--no-land] [--repo <Name>] [--author <Author>] <Repo>#<issue-num>"
 while [ $# -gt 0 ]; do
   case "${1:-}" in
     --headless|-H) HEADLESS=1; shift ;;
@@ -263,7 +279,7 @@ while [ $# -gt 0 ]; do
     --land)        FORCE_LAND=1; shift ;;
     --no-land)     NO_LAND=1; shift ;;
     --repo)
-      if [ -z "${2:-}" ]; then
+      if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
         echo "ERROR: --repo requires a repository name argument." >&2
         exit 1
       fi
@@ -271,31 +287,73 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --repo=*)
+      if [ -z "${1#*=}" ] || [[ "${1#*=}" == -* ]]; then
+        echo "ERROR: --repo requires a repository name argument." >&2
+        exit 1
+      fi
       TARGET_REPO_OVERRIDE="${1#*=}"
       shift
       ;;
-    *) break ;;
+    --author)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
+        echo "ERROR: --author requires a value." >&2
+        exit 1
+      fi
+      SETUP_AUTHOR="$2"
+      shift 2
+      ;;
+    --author=*)
+      if [ -z "${1#*=}" ] || [[ "${1#*=}" == -* ]]; then
+        echo "ERROR: --author requires a value." >&2
+        exit 1
+      fi
+      SETUP_AUTHOR="${1#*=}"
+      shift
+      ;;
+    -*)
+      echo "ERROR: unknown flag '$1'." >&2
+      echo "$USAGE_LINE" >&2
+      exit 1
+      ;;
+    *)
+      if [ -n "$TASK_ARG" ]; then
+        echo "ERROR: unexpected extra argument '$1' (expected a single <Repo>#<issue-num>)." >&2
+        exit 1
+      elif [[ ! "$1" =~ ^([A-Za-z0-9._-]+)#([0-9]+)$ ]]; then
+        echo "ERROR: unexpected argument '$1' — must look like <Repo>#<num> (e.g. CollegeLutheran#123)." >&2
+        exit 1
+      else
+        TASK_ARG="$1"
+        shift
+      fi
+      ;;
   esac
 done
-TASK_ARG="${1:-}"
 
 # --- resolve task text + target repo ---
 # GitHub issue form only: <Repo>#<num>. web-jam-tools#249 removed the
 # alternate queue-file form (no argument -> first line of agy-tasks.txt), so a
 # no-arg (or malformed) invocation now fails cleanly here instead of falling
-# through to a queue-file lookup.
+# through to a queue-file lookup, before any GitHub or git call.
 if [ -z "$TASK_ARG" ]; then
   echo "ERROR: missing required <Repo>#<issue-num> argument." >&2
-  echo "Usage: $(basename "$0") [--headless|-H] [--setup-only|--dry-run] [--land] [--no-land] [--repo <Name>] <Repo>#<issue-num>" >&2
+  echo "$USAGE_LINE" >&2
   echo "  e.g. $(basename "$0") --headless \"CollegeLutheran#123\"" >&2
   exit 1
 fi
 if [[ ! "$TASK_ARG" =~ ^([A-Za-z0-9._-]+)#([0-9]+)$ ]]; then
-  echo "ERROR: argument must look like <Repo>#<num> (e.g. CollegeLutheran#123)" >&2
+  echo "ERROR: argument '$TASK_ARG' must look like <Repo>#<num> (e.g. CollegeLutheran#123)" >&2
   exit 1
 fi
 REPO="${BASH_REMATCH[1]}"
 ISSUE_NUM="${BASH_REMATCH[2]}"
+
+# Setup runs in the caller's model, without launching agy or selecting its chain.
+if [ "$SETUP_ONLY" -eq 0 ]; then
+  DEFAULT_MODELS=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --default-models 2>/dev/null || echo 'Gemini 4 Hydrogen (High)')
+  IFS='|' read -r -a MODELS <<< "${AGY_MODELS:-$DEFAULT_MODELS}"
+  check_model_chain
+fi
 echo "Fetching issue $REPO#$ISSUE_NUM (title + body + comments) ..."
 ISSUE_JSON=$(gh issue view "$ISSUE_NUM" -R "WebJamApps/$REPO" --json title,body,comments)
 ISSUE_TITLE=$(jq -r '.title' <<< "$ISSUE_JSON")
@@ -537,6 +595,12 @@ if [ ! -d "$REPO_DIR" ]; then
 fi
 cd "$REPO_DIR"
 
+if [ "$SETUP_ONLY" -eq 1 ]; then
+  SETUP_AUTHOR=$(deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=gh,bash,deno \
+    "$SCRIPT_DIR/work-issue-setup.ts" "$REPO" "$ISSUE_NUM" "$SETUP_AUTHOR") || exit 1
+  MODELS=("$SETUP_AUTHOR")
+fi
+
 # --- worktree isolation (web-jam-tools#239 item 2) --------------------------
 # agy runs in an isolated git worktree under /tmp instead of cd-ing/branching
 # in Josh's main clone directly, so the main clone stays free (on whatever
@@ -746,6 +810,15 @@ else
   have (web-jam-tools#235)."
 fi
 
+PROMPT_AUTHOR='agy — <the model you are running as>'
+AUTHOR_INSTRUCTIONS='This agy launch exports FORCED_PR_AUTHOR with the selected author.
+  create-draft-pr.sh resolves the signing author through the recorded model.'
+if [ "$SETUP_ONLY" -eq 1 ]; then
+  PROMPT_AUTHOR="$SETUP_AUTHOR"
+  AUTHOR_INSTRUCTIONS="Setup verified the author as $SETUP_AUTHOR and recorded its model label.
+  Codex and agy signing continue to use the recorded session/conversation identity."
+fi
+
 # --- composed prompt: standing rules wrapped around the task ---
 read -r -d '' PROMPT <<EOF || true
 You are working in the $TARGET_REPO repo on branch $BRANCH, already created off the latest dev.
@@ -774,13 +847,9 @@ Rules:
   (e.g. "chore: fold /learn updates into rules") — do not open a separate PR or defer it to a follow-up step. If
   \`/learn\` makes no changes or is running on a non-Antigravity surface (e.g. Claude Code), that's fine; just continue.
 - When lint and tests are green, finish by opening a draft PR — run:
-    ~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --author "agy — <the model you are running as>" \\
+    ~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --author "$PROMPT_AUTHOR" \\
       --summary-file /tmp/pr-summary.md --test-plan-file /tmp/pr-test-plan.md --test-evidence-file /tmp/pr-test-evidence.md
-  NOTE (web-jam-tools#190): this session already exports FORCED_PR_AUTHOR with
-  the correct value, so create-draft-pr.sh will use that regardless of what you
-  pass to --author — pass the flag anyway (it's still validated against a
-  roster if the override weren't there), but don't worry about getting your own
-  model name exactly right.
+  $AUTHOR_INSTRUCTIONS
   IMPORTANT (web-jam-tools#145): a multi-line value passed inline (e.g.
   \`--test-plan "1. ...\\n2. ...\\n3. ..."\`) gets FLATTENED to one line before the
   script sees it — the newlines are lost and a numbered test plan renders as one

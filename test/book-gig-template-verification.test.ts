@@ -2,7 +2,7 @@
 // verification: every rendered email must be checked against its stored Template record, with
 // variation strictly confined to declared placeholders and the free-form [Custom Body] slot.
 
-import { assertEquals, assertNotEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertNotEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   BACKEND_DARK_WRAPPER_END,
   BACKEND_DARK_WRAPPER_START,
@@ -14,6 +14,7 @@ import {
   resolveBookingPeriod,
   resolveVenueTemplateType,
   stripDarkWrapper,
+  synthesizeCustomBodyHook,
   verificationOptionsFromTweaks,
   verifyBatchAgainstTemplates,
   verifyPitchAgainstTemplate,
@@ -101,6 +102,88 @@ Deno.test("verifyPitchAgainstTemplate: a faithful render with a declared custom 
   assertEquals(violation, null);
   // Sanity: the custom body text really did make it into the rendered email.
   assertEquals(pitch.htmlBody!.includes("We drove past your marquee last week."), true);
+});
+
+Deno.test("verifyPitchAgainstTemplate: the backend sanitizes intro and body apart, never across the join", () => {
+  // buildPitchEmail sanitizes the intro and the filled body separately, then joins them, so a
+  // banned phrase split across the join is left as authored.
+  const template: EmailTemplate = {
+    type: "PubFestivalBrewery",
+    stage: "cold",
+    introHtml: "<p>Hi [Contact Name], we can reach ",
+    bodyHtml: "out after rehearsal.</p>[Custom Body]<p>Tail</p>",
+  };
+  const venue = coldVenue({ _id: "venue-join-sanitize", contactName: undefined });
+  const pitch = (htmlBody: string): PitchEmail => ({
+    venueId: venue._id,
+    venueName: venue.name,
+    to: venue.email!,
+    subject: "Subject",
+    body: "",
+    htmlBody,
+    templateType: "PubFestivalBrewery",
+    templateStage: "cold",
+  });
+  const verify = (html: string) =>
+    verifyPitchAgainstTemplate(pitch(html), venue, WEEKEND, {}, [template]);
+  assertEquals(verify("<p>Hi there, we can reach out after rehearsal.</p><p>Tail</p>"), null);
+  assertNotEquals(verify("<p>Hi there, we can connect after rehearsal.</p><p>Tail</p>"), null);
+});
+
+Deno.test("verifyPitchAgainstTemplate: authored whitespace in a backend render is kept, wrapper and footer included", () => {
+  // buildPitchEmail never trims: an intro that starts with a newline keeps it, and a markerless
+  // body gets the supplied edit appended after a newline, then the footer and the wrapper.
+  const template: EmailTemplate = {
+    type: "PubFestivalBrewery",
+    stage: "cold",
+    introHtml: "\n<p>Hi [Contact Name],</p>",
+    bodyHtml: "<p>Body</p>",
+    footerPhotoRef: "footer-josh-maria",
+  };
+  const venue = coldVenue({ _id: "venue-whitespace", contactName: undefined });
+  const verify = (inner: string) =>
+    verifyPitchAgainstTemplate(
+      {
+        venueId: venue._id,
+        venueName: venue.name,
+        to: venue.email!,
+        subject: "Subject",
+        body: "",
+        htmlBody: wrapDarkEmail(`${inner}${BACKEND_FOOTER_HTML}`),
+        templateType: "PubFestivalBrewery",
+        templateStage: "cold",
+        customBody: "Note",
+      },
+      venue,
+      WEEKEND,
+      {},
+      [template],
+    );
+  assertEquals(verify("\n<p>Hi there,</p><p>Body</p>\n<p>Note</p>"), null);
+  assertNotEquals(verify("<p>Hi there,</p><p>Body</p>\n<p>Note</p>"), null);
+});
+
+Deno.test("verifyPitchAgainstTemplate: a local render's hook from venue notes or location passes", () => {
+  for (
+    const venue of [
+      coldVenue({ _id: "venue-notes", notes: "Booked through 2027" }),
+      coldVenue({ _id: "venue-lynchburg", city: "Lynchburg" }),
+    ]
+  ) {
+    const pitch = renderPitch(venue, WEEKEND, {}, TEMPLATES);
+    const hook = synthesizeCustomBodyHook(venue, WEEKEND);
+    assertNotEquals(hook, "");
+    assertEquals(pitch.htmlBody!.includes(hook), true);
+    assertEquals(verifyPitchAgainstTemplate(pitch, venue, WEEKEND, {}, TEMPLATES), null);
+  }
+});
+
+Deno.test("verifyPitchAgainstTemplate: a local hook's placeholders are filled as renderPitch fills them", () => {
+  const venue = coldVenue({ _id: "venue-hook-token" });
+  const options = { personalHook: "See you on [Target Dates]." };
+  const pitch = renderPitch(venue, WEEKEND, options, TEMPLATES);
+  assertStringIncludes(pitch.htmlBody!, `<p>See you on ${WEEKEND.label}.</p>`);
+  assertEquals(verifyPitchAgainstTemplate(pitch, venue, WEEKEND, options, TEMPLATES), null);
 });
 
 Deno.test("verifyPitchAgainstTemplate: a returning-venue render passes against the returning template", () => {
@@ -459,6 +542,7 @@ Deno.test("verifyPitchAgainstTemplate: accepts a backend customBody with no newl
   const base = renderPitch(venue, WEEKEND, {}, TEMPLATES);
   const backendPitch: PitchEmail = {
     ...base,
+    customBody: "We drove past your marquee.",
     htmlBody: `${BACKEND_COLD_INTRO}<p>We drove past your marquee.</p>${BACKEND_BODY_EMPTY_SLOT}`,
   };
   assertEquals(verifyPitchAgainstTemplate(backendPitch, venue, WEEKEND, {}, TEMPLATES), null);
@@ -779,3 +863,321 @@ Deno.test("verifyPitchAgainstTemplate: an upcoming pitch is still refused with n
     null,
   );
 });
+
+// --- Follow-up stages for a venue already pitched for the weekend ---
+
+const FOLLOW_UP_TEMPLATES: EmailTemplate[] = ([
+  ["second-pitch", "Just following up on my note from [First Pitch Date]."],
+  ["second-pitch-returning", "We loved playing for you. I wrote on [First Pitch Date]."],
+  ["second-pitch-upcoming", "See you [Next Gig Date]. I wrote on [First Pitch Date]."],
+] as const).map(([stage, line]) => ({
+  type: "PubFestivalBrewery",
+  stage,
+  subject: "Following up — [Venue Name]",
+  introHtml: `<p>Hi [Contact Name],</p>\n<p>${line}</p>`,
+  bodyHtml: `[Custom Body]\n<p>Is [Target Dates] open?</p>`,
+}));
+
+const FOLLOW_UP_VENUES = {
+  "second-pitch": coldVenue({ lastPitchDate: "2026-09-20T12:00:00.000Z" }),
+  "second-pitch-returning": returningVenue({ lastPitchDate: "2026-09-20T12:00:00.000Z" }),
+  "second-pitch-upcoming": coldVenue({
+    lastPitchDate: "2026-09-20T12:00:00.000Z",
+    nextGig: { datetime: "2099-10-17T23:00:00.000Z" },
+  }),
+};
+
+/** The backend's rendering: the local renderer's fallback date replaced by the real one. */
+function followUpPitch(venue: CandidateVenue, firstPitchDate: string): PitchEmail {
+  const rendered = renderPitch(venue, WEEKEND, {}, FOLLOW_UP_TEMPLATES);
+  return {
+    ...rendered,
+    htmlBody: rendered.htmlBody!.replaceAll("earlier this season", firstPitchDate),
+  };
+}
+
+for (const [stage, venue] of Object.entries(FOLLOW_UP_VENUES)) {
+  Deno.test(`verifyPitchAgainstTemplate: a ${stage} follow-up passes against its template`, () => {
+    for (const date of ["Wednesday, September 2", "earlier this season"]) {
+      const pitch = followUpPitch(venue, date);
+      assertEquals(pitch.templateStage, stage);
+      assertStringIncludes(pitch.htmlBody!, date);
+      assertEquals(
+        verifyPitchAgainstTemplate(pitch, venue, WEEKEND, {}, FOLLOW_UP_TEMPLATES),
+        null,
+      );
+    }
+  });
+
+  Deno.test(`verifyPitchAgainstTemplate: a ${stage} follow-up refuses free text in the date slot`, () => {
+    for (const text of ["last Tuesday", "Wednesday, September 2 and you never replied", ""]) {
+      const pitch = followUpPitch(venue, text);
+      assertNotEquals(
+        verifyPitchAgainstTemplate(pitch, venue, WEEKEND, {}, FOLLOW_UP_TEMPLATES),
+        null,
+      );
+    }
+  });
+}
+
+Deno.test("verifyPitchAgainstTemplate: a never-pitched venue refuses follow-up copy", () => {
+  const followUp = followUpPitch(FOLLOW_UP_VENUES["second-pitch"], "Wednesday, September 2");
+  const violation = verifyPitchAgainstTemplate(
+    { ...followUp, templateStage: "cold" },
+    coldVenue(),
+    WEEKEND,
+    {},
+    [...TEMPLATES, ...FOLLOW_UP_TEMPLATES],
+  );
+  assertNotEquals(violation, null);
+});
+
+Deno.test("verifyPitchAgainstTemplate: an already pitched venue refuses a first pitch", () => {
+  for (const venue of [coldVenue(), returningVenue()]) {
+    const firstPitch = renderPitch(venue, WEEKEND, {}, TEMPLATES);
+    const pitched = { ...venue, lastPitchDate: "2026-09-20T12:00:00.000Z" };
+    for (const templateStage of [firstPitch.templateStage, "second-pitch"]) {
+      for (const templates of [TEMPLATES, [...TEMPLATES, ...FOLLOW_UP_TEMPLATES]]) {
+        const pitch = { ...firstPitch, templateStage };
+        assertNotEquals(
+          verifyPitchAgainstTemplate(pitch, pitched, WEEKEND, {}, templates),
+          null,
+        );
+      }
+    }
+  }
+});
+
+Deno.test("renderPitchesFromBackend: every preview carries the weekend dates beside the label", async () => {
+  const urls: URL[] = [];
+  const fetchFn = ((input: string | URL | Request) => {
+    urls.push(new URL(String(input)));
+    const ids = urls.at(-1)!.searchParams.get("venueIds")!.split(",");
+    return Promise.resolve(
+      Response.json(ids.map((venueId) => ({ venueId, venueName: "", subject: "", body: "" }))),
+    );
+  }) as typeof fetch;
+
+  await renderPitchesFromBackend(
+    [coldVenue(), returningVenue()],
+    WEEKEND,
+    {
+      backendUrl: "http://backend.test",
+      token: "test-token",
+      tweaks: [{ venueId: "venue-cold-1", customBody: "A tweak." }],
+    },
+    fetchFn,
+  );
+
+  assertEquals(urls.length, 2);
+  for (const url of urls) {
+    assertEquals(url.searchParams.get("targetWeekend"), "2026-10-16 to 2026-10-18");
+    assertEquals(url.searchParams.get("targetDates"), WEEKEND.label);
+  }
+});
+
+Deno.test("renderPitchesFromBackend: refuses a venue the backend returns no draft for", async () => {
+  const pitched = { ...returningVenue(), lastPitchDate: "2026-09-20T12:00:00.000Z" };
+  const fresh = coldVenue();
+  const fetchFn = (() => Promise.resolve(new Response("[]", { status: 200 }))) as typeof fetch;
+
+  const err = await assertRejects(() =>
+    renderPitchesFromBackend(
+      [pitched, fresh],
+      WEEKEND,
+      { backendUrl: "http://backend.test", token: "test-token" },
+      fetchFn,
+    )
+  );
+  const message = (err as Error).message;
+  assertStringIncludes(message, "no draft for 2 venue(s)");
+  assertStringIncludes(
+    message,
+    `${pitched.name} (${pitched._id}): type PubFestivalBrewery, follow-up stage second-pitch-returning`,
+  );
+  assertStringIncludes(message, `${fresh.name} (${fresh._id}): type PubFestivalBrewery`);
+  assertStringIncludes(message, "--exclude");
+});
+
+// Closed template fidelity verification case list (design "Template fidelity matching against
+// backend rendering", D-111): web-jam-back joins introHtml + bodyHtml directly and removes only
+// the literal [Custom Body] marker, so a template with no line break after the marker must pass.
+const BACKEND_JOIN_CASES: {
+  bodyHtml: string;
+  customBody: string;
+  actualHtml: string;
+  pass: boolean;
+}[] = [
+  {
+    bodyHtml: "[Custom Body]\n<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p>\n<p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "[Custom Body]<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "[Custom Body]\n<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Note</p>\n<p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "[Custom Body]<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Note</p><p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Body</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "[Custom Body]<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Invented</p>",
+    pass: false,
+  },
+  {
+    bodyHtml: "[Custom Body]<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Note</p><p>Changed</p>",
+    pass: false,
+  },
+  // A mid-body marker followed by an authored newline: the backend keeps that newline, the local
+  // renderer drops it but joins intro and body with a newline. Output with neither came from
+  // no renderer.
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]\n<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Lead</p>\n<p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]\n<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi,</p>\n<p>Lead</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]\n<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Tail</p>",
+    pass: false,
+  },
+  // Copy at a mid-body marker is accepted only when the render was given a custom body.
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Note</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Unrequested</p><p>Tail</p>",
+    pass: false,
+  },
+  // The slot holds the supplied custom body, escaped as the backend escapes it: a preview that
+  // dropped the edit or changed it is refused.
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Tom & Jerry's",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Tom &amp; Jerry&#39;s</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Tail</p>",
+    pass: false,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>A different paragraph</p><p>Tail</p>",
+    pass: false,
+  },
+  // A body with no marker: the backend appends the supplied edit after the body, and nothing
+  // when none was supplied.
+  {
+    bodyHtml: "<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Body</p>\n<p>Note</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Body</p>",
+    customBody: "",
+    actualHtml: "<p>Hi there,</p><p>Body</p>\n<p>Note</p>",
+    pass: false,
+  },
+  {
+    bodyHtml: "<p>Body</p>",
+    customBody: "Note",
+    actualHtml: "<p>Hi there,</p><p>Body</p>",
+    pass: false,
+  },
+  // The backend runs its voice-rule sanitizer over the body after inserting the edit.
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Reaching out because Friday is open.",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Connecting because Friday is open.</p><p>Tail</p>",
+    pass: true,
+  },
+  {
+    bodyHtml: "<p>Lead</p>[Custom Body]<p>Tail</p>",
+    customBody: "Reaching out because Friday is open.",
+    actualHtml: "<p>Hi there,</p><p>Lead</p><p>Reaching out because Friday is open.</p><p>Tail</p>",
+    pass: false,
+  },
+];
+
+for (const c of BACKEND_JOIN_CASES) {
+  const label = `${JSON.stringify(c.bodyHtml)} / customBody ${JSON.stringify(c.customBody)}`;
+  Deno.test(
+    `verifyPitchAgainstTemplate: backend direct join ${label} ${c.pass ? "passes" : "is refused"}`,
+    () => {
+      const template: EmailTemplate = {
+        type: "PubFestivalBrewery",
+        stage: "cold",
+        introHtml: "<p>Hi [Contact Name],</p>",
+        bodyHtml: c.bodyHtml,
+      };
+      const venue = coldVenue({ _id: "venue-join-1", contactName: undefined });
+      const pitch: PitchEmail = {
+        venueId: venue._id,
+        venueName: venue.name,
+        to: venue.email!,
+        subject: "Subject",
+        body: "",
+        htmlBody: c.actualHtml,
+        templateType: "PubFestivalBrewery",
+        templateStage: "cold",
+        customBody: c.customBody || undefined,
+      };
+      const violation = verifyPitchAgainstTemplate(pitch, venue, WEEKEND, {}, [template]);
+      if (c.pass) {
+        assertEquals(violation, null);
+        // Wrapped in the backend's dark-mode markup, the same email is judged identically.
+        const wrapped = { ...pitch, htmlBody: wrapDarkEmail(c.actualHtml) };
+        assertEquals(verifyPitchAgainstTemplate(wrapped, venue, WEEKEND, {}, [template]), null);
+      } else {
+        assertNotEquals(violation, null);
+        assertStringIncludes(violation!.reason, "diverges from stored template");
+      }
+    },
+  );
+}

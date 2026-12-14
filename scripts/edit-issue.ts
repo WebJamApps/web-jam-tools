@@ -18,18 +18,37 @@
  * roster-checked, and the new body ends with one `🤖 Authored by` footer
  * naming the editing model in place of any earlier one.
  *
- * `--priority` is consumed here too: it uses the issue-creation library's
- * native-field mutation, then reads the level back before reporting success.
+ * `--priority`, `--type`, `--parent`, `--replace-parent`, and `--remove-parent` are
+ * consumed here too: they use the issue-creation library's native-field
+ * mutations, check live parent state where needed, and read each value back
+ * before reporting success.
  */
 import { checkAuthorOnRoster, withFooter } from "../hooks/lib/authored_by_footer.ts";
 import { checkDesignBody } from "../src/shared/design_body.ts";
-import { PRIORITY_FIELD_ID, PRIORITY_MAP, priorityMutation } from "../src/create-issue/lib.ts";
+import {
+  addSubIssueMutation,
+  issueTypeMutation,
+  isValidIssueNodeId,
+  normalizeRepo,
+  type ParsedIssueRef,
+  parseIssueRef,
+  PRIORITY_FIELD_ID,
+  PRIORITY_MAP,
+  priorityMutation,
+  removeSubIssueMutation,
+  VALID_ISSUE_TYPES,
+} from "../src/create-issue/lib.ts";
 import {
   resolveSigningAuthor,
   type RunningModelOptions,
 } from "../src/shared/codex_running_model.ts";
-import { checkNoCredentialLiteral, checkNotEmpty } from "./gh-write/guard.ts";
+import { verifyReadBack } from "../src/shared/github_readback.ts";
+import { checkIssueCitations, checkNoCredentialLiteral, checkNotEmpty } from "./gh-write/guard.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
+import { resolveStepAfterMergeLabelFlags } from "../hooks/lib/check_model_label_on_issue_create.ts";
+import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { datedRunbookMessage, newDatedRunbookNames } from "../src/shared/dated_runbook_names.ts";
+import { checkIssueTestCommands, testCommandsChecked } from "../src/shared/test_commands.ts";
 
 export interface Options {
   repo?: string;
@@ -38,11 +57,32 @@ export interface Options {
   author?: string;
   priority?: string;
   priorityError?: string;
+  type?: string;
+  typeError?: string;
+  parent?: string;
+  parentError?: string;
+  replaceParent: boolean;
+  replaceParentError?: string;
+  removeParent: boolean;
+  removeParentError?: string;
   rest: string[];
 }
 
+function consumeFlagValue(
+  args: string[],
+  index: number,
+  flag: string,
+): { matched: boolean; value?: string; nextIndex: number } {
+  const arg = args[index];
+  if (arg === flag) return { matched: true, value: args[index + 1] ?? "", nextIndex: index + 1 };
+  if (arg.startsWith(`${flag}=`)) {
+    return { matched: true, value: arg.slice(flag.length + 1), nextIndex: index };
+  }
+  return { matched: false, nextIndex: index };
+}
+
 export function parseArgs(args: string[]): Options {
-  const opts: Options = { dryRun: false, rest: [] };
+  const opts: Options = { dryRun: false, replaceParent: false, removeParent: false, rest: [] };
   const bodyValues = new Set(
     findBodyFlags(args).filter((flag) => flag.span === 2)
       .map((flag) => flag.index + 1),
@@ -53,9 +93,40 @@ export function parseArgs(args: string[]): Options {
     else if (arg === "--issue") opts.issue = Number(args[++i]);
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (!bodyValues.has(i) && (arg === "--priority" || arg.startsWith("--priority="))) {
-      const value = arg === "--priority" ? args[++i] ?? "" : arg.slice("--priority=".length);
+      const parsed = consumeFlagValue(args, i, "--priority");
+      i = parsed.nextIndex;
       if (opts.priority !== undefined) opts.priorityError = "--priority is given more than once.";
-      else opts.priority = value;
+      else opts.priority = parsed.value;
+    } else if (!bodyValues.has(i) && (arg === "--type" || arg.startsWith("--type="))) {
+      const parsed = consumeFlagValue(args, i, "--type");
+      i = parsed.nextIndex;
+      if (opts.type !== undefined) opts.typeError = "--type is given more than once.";
+      else opts.type = parsed.value;
+    } else if (!bodyValues.has(i) && (arg === "--parent" || arg.startsWith("--parent="))) {
+      const parsed = consumeFlagValue(args, i, "--parent");
+      i = parsed.nextIndex;
+      if (opts.parent !== undefined) opts.parentError = "--parent is given more than once.";
+      else opts.parent = parsed.value;
+    } else if (
+      !bodyValues.has(i) && (arg === "--replace-parent" || arg.startsWith("--replace-parent="))
+    ) {
+      if (arg.startsWith("--replace-parent=")) {
+        opts.replaceParentError = "--replace-parent takes no value.";
+      } else if (opts.replaceParent) {
+        opts.replaceParentError = "--replace-parent is given more than once.";
+      } else {
+        opts.replaceParent = true;
+      }
+    } else if (
+      !bodyValues.has(i) && (arg === "--remove-parent" || arg.startsWith("--remove-parent="))
+    ) {
+      if (arg.startsWith("--remove-parent=")) {
+        opts.removeParentError = "--remove-parent takes no value.";
+      } else if (opts.removeParent) {
+        opts.removeParentError = "--remove-parent is given more than once.";
+      } else {
+        opts.removeParent = true;
+      }
     } else if (arg === "--author") opts.author = args[++i] ?? "";
     else if (arg.startsWith("--author=")) opts.author = arg.slice("--author=".length);
     else opts.rest.push(arg);
@@ -114,61 +185,610 @@ export interface Deps {
 }
 
 const USAGE =
-  "usage: edit-issue --repo <owner/repo> --issue <n> [--priority Urgent|High|Medium|Low] [--author <tool — model>] [gh issue edit flags...] [--dry-run]\n  Outside Codex, --author is required whenever the body is replaced (--body, -b, --body-file or -F, in any form). Codex looks up the running model.";
+  "usage: edit-issue --repo <owner/repo> --issue <n> [--priority Urgent|High|Medium|Low] [--type Task|Bug|Feature|Epic] [--parent <n|owner/repo#n> [--replace-parent] | --remove-parent] [--author <tool — model>] [gh issue edit flags...] [--dry-run]\n  Outside Codex, --author is required whenever the body is replaced (--body, -b, --body-file or -F, in any form). Codex looks up the running model.";
 
-/** Set the native field and refuse success until REST confirms the requested level. */
+type CmdCall = (cmd: string[]) => ReturnType<typeof runWithRetry>;
+
+/** Resolve an issue's GraphQL node ID via REST and enforce the shared ID check. */
+async function resolveIssueNodeId(
+  call: CmdCall,
+  repoFull: string,
+  issueNum: number,
+): Promise<string> {
+  const node = await call([
+    "gh",
+    "api",
+    `repos/${repoFull}/issues/${issueNum}`,
+    "--jq",
+    ".node_id",
+  ]);
+  const nodeId = node.stdout.trim();
+  if (node.code !== 0 || !isValidIssueNodeId(nodeId)) {
+    throw new Error("could not resolve the issue node ID");
+  }
+  return nodeId;
+}
+
+/** Execute a GraphQL query/mutation and verify exit code, JSON response, and requested data key. */
+async function runGraphql(
+  call: CmdCall,
+  query: string,
+  dataKey: string,
+  label: string,
+): Promise<Record<string, unknown>> {
+  const res = await call(["gh", "api", "graphql", "-f", `query=${query}`]);
+  if (res.code !== 0) throw new Error(`${label} call failed`);
+  const parsed = JSON.parse(res.stdout);
+  if (parsed?.errors?.length || !parsed?.data?.[dataKey]) {
+    throw new Error(`${label} call did not confirm success`);
+  }
+  return parsed.data as Record<string, unknown>;
+}
+
+/** Set the native Priority field and refuse success until REST confirms the requested level. */
 async function setPriority(opts: Options, deps: Deps): Promise<void> {
   const target = `${opts.repo}#${opts.issue}`;
   const context = `Priority ${opts.priority} for ${target}`;
   const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
-  const call = (cmd: string[]) => runWithRetry(deps.runCmd, cmd, { sleep: deps.sleep });
+  const call: CmdCall = (cmd) => runWithRetry(deps.runCmd, cmd, { sleep: deps.sleep });
   try {
-    const node = await call(["gh", "api", endpoint, "--jq", ".node_id"]);
-    if (node.code !== 0 || !/^I_[A-Za-z0-9_-]+$/.test(node.stdout.trim())) {
-      throw new Error("could not resolve the issue node ID");
-    }
+    const nodeId = await resolveIssueNodeId(call, opts.repo!, opts.issue!);
     const spec = PRIORITY_MAP[opts.priority!.toLowerCase()];
-    const mutation = await call([
-      "gh",
-      "api",
-      "graphql",
-      "-f",
-      `query=${priorityMutation(node.stdout.trim(), spec.node_id)}`,
-    ]);
-    if (mutation.code !== 0) throw new Error("field call failed");
-    const response = JSON.parse(mutation.stdout);
-    if (response?.errors?.length || !response?.data?.updateIssueFieldValue) {
-      throw new Error("field call did not confirm success");
-    }
+    await runGraphql(
+      call,
+      priorityMutation(nodeId, spec.node_id),
+      "updateIssueFieldValue",
+      "field",
+    );
   } catch (error) {
     throw new Error(
       `Failed to set ${context}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
-  let fields;
-  try {
-    const read = await call(["gh", "api", endpoint, "--jq", ".issue_field_values"]);
-    if (read.code !== 0) throw new Error("read-back failed");
-    fields = JSON.parse(read.stdout);
-    if (!Array.isArray(fields)) throw new Error("read-back is not an array of fields");
-  } catch {
-    throw new Error(`${context} is unverified: could not read back the native Priority.`);
-  }
-  const field = fields.find((value) =>
-    value && (value.issue_field_id === PRIORITY_FIELD_ID || value.issue_field_name === "Priority")
-  );
-  const actual = field?.single_select_option?.name ?? "none";
-  if (actual !== opts.priority) {
-    throw new Error(`${target}: Priority mismatch: expected "${opts.priority}", got "${actual}".`);
-  }
+  const { value: actual } = await verifyReadBack({
+    read: async () => {
+      const read = await call(["gh", "api", endpoint, "--jq", ".issue_field_values"]);
+      if (read.code !== 0) throw new Error("read-back failed");
+      const fields = JSON.parse(read.stdout);
+      if (!Array.isArray(fields)) throw new Error("read-back is not an array of fields");
+      const field = fields.find((value) =>
+        value &&
+        (value.issue_field_id === PRIORITY_FIELD_ID || value.issue_field_name === "Priority")
+      );
+      const optionName = field?.single_select_option?.name;
+      if (optionName !== undefined && optionName !== null && typeof optionName !== "string") {
+        throw new Error("malformed priority option");
+      }
+      return optionName ?? "none";
+    },
+    matches: (observed) => observed === opts.priority,
+    unreadableMessage: `${context} is unverified: could not read back the native Priority.`,
+    mismatchMessage: (observed, attempts) =>
+      `${target}: Priority mismatch: expected "${opts.priority}", got "${observed}" after ${attempts} read-back attempts.`,
+    sleep: deps.sleep,
+  });
   console.log(`set ${target} Priority to ${actual}; read-back verified`);
+}
+
+/** Set the native issue type via `updateIssue` and refuse success until REST confirms it. */
+async function setType(opts: Options, deps: Deps): Promise<void> {
+  const target = `${opts.repo}#${opts.issue}`;
+  const context = `Type ${opts.type} for ${target}`;
+  const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
+  const call: CmdCall = (cmd) => runWithRetry(deps.runCmd, cmd, { sleep: deps.sleep });
+  const [owner, repoName] = opts.repo!.split("/");
+  try {
+    const nodeId = await resolveIssueNodeId(call, opts.repo!, opts.issue!);
+    const typeQuery = `
+      query GetIssueTypes {
+        repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(repoName)}) {
+          issueTypes(first: 25) {
+            nodes { id name }
+          }
+        }
+      }
+    `;
+    const data = await runGraphql(call, typeQuery, "repository", "issue types");
+    const repository = data.repository as {
+      issueTypes?: { nodes?: Array<{ id?: string; name?: string }> };
+    };
+    const nodes = repository?.issueTypes?.nodes;
+    const matched = Array.isArray(nodes)
+      ? nodes.find((tn) => tn?.name === opts.type && typeof tn?.id === "string" && tn.id.length > 0)
+      : undefined;
+    if (!matched?.id) {
+      throw new Error(`issue type "${opts.type}" is not available in ${opts.repo}`);
+    }
+    await runGraphql(call, issueTypeMutation(nodeId, matched.id), "updateIssue", "type");
+  } catch (error) {
+    throw new Error(
+      `Failed to set ${context}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const { value: actual } = await verifyReadBack({
+    read: async () => {
+      const read = await call(["gh", "api", endpoint, "--jq", ".type"]);
+      if (read.code !== 0) throw new Error("read-back failed");
+      const parsedType = JSON.parse(read.stdout);
+      if (parsedType !== null && (typeof parsedType !== "object" || Array.isArray(parsedType))) {
+        throw new Error("unexpected type payload");
+      }
+      const name = parsedType?.name;
+      if (name !== undefined && name !== null && typeof name !== "string") {
+        throw new Error("unexpected type name");
+      }
+      return name ?? "none";
+    },
+    matches: (observed) => observed === opts.type,
+    unreadableMessage: `${context} is unverified: could not read back the native Type.`,
+    mismatchMessage: (observed, attempts) =>
+      `${target}: Type mismatch: expected "${opts.type}", got "${observed}" after ${attempts} read-back attempts.`,
+    sleep: deps.sleep,
+  });
+  console.log(`set ${target} Type to ${actual}; read-back verified`);
+}
+
+interface ParentIssueInfo {
+  repo: string;
+  number: number;
+  display: string;
+}
+
+const PARENT_ISSUE_URL_RE =
+  /^https:\/\/(?:api\.github\.com\/repos|github\.com)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+)\/?$/;
+
+/** Parse a GitHub `parent_issue_url` into repo + issue number, or return null for `null`. */
+function parseParentIssueUrl(rawParentUrl: unknown): ParentIssueInfo | null {
+  if (rawParentUrl === null) return null;
+  if (typeof rawParentUrl !== "string") {
+    throw new Error("malformed parent_issue_url");
+  }
+  const match = rawParentUrl.trim().match(PARENT_ISSUE_URL_RE);
+  if (!match) {
+    throw new Error("malformed parent_issue_url");
+  }
+  const repo = match[1];
+  const number = Number.parseInt(match[2], 10);
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    throw new Error("malformed parent_issue_url");
+  }
+  return { repo, number, display: `${repo}#${number}` };
+}
+
+/** Resolve an issue's GraphQL node ID and live `parent_issue_url` on one REST fetch. */
+async function resolveIssueNodeAndParent(
+  call: CmdCall,
+  repoFull: string,
+  issueNum: number,
+): Promise<{ nodeId: string; parent: ParentIssueInfo | null }> {
+  const res = await call([
+    "gh",
+    "api",
+    `repos/${repoFull}/issues/${issueNum}`,
+    "--jq",
+    "{node_id, parent_issue_url}",
+  ]);
+  if (res.code !== 0) {
+    throw new Error("could not read the issue node ID and parent");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch {
+    throw new Error("malformed issue REST payload");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("malformed issue REST payload");
+  }
+  const record = parsed as Record<string, unknown>;
+  const nodeId = typeof record.node_id === "string" ? record.node_id.trim() : "";
+  if (!isValidIssueNodeId(nodeId) || !("parent_issue_url" in record)) {
+    throw new Error("could not resolve the issue node ID and parent");
+  }
+  return {
+    nodeId,
+    parent: parseParentIssueUrl(record.parent_issue_url),
+  };
+}
+
+/** Read `.parent_issue_url` once as JSON and parse it, throwing on non-zero exit or invalid payload. */
+async function readParentOnce(call: CmdCall, endpoint: string): Promise<ParentIssueInfo | null> {
+  const read = await call(["gh", "api", endpoint, "--jq", ".parent_issue_url | tojson"]);
+  if (read.code !== 0) throw new Error("read-back failed");
+  return parseParentIssueUrl(JSON.parse(read.stdout) as unknown);
+}
+
+/** Link `opts.issue` under `parentRef` via `addSubIssue` and refuse success until REST confirms it. */
+async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): Promise<void> {
+  const target = `${opts.repo}#${opts.issue}`;
+  const parentFull = `${parentRef.owner}/${parentRef.repo}`;
+  const parentDisplay = `${parentFull}#${parentRef.number}`;
+  const context = `Parent ${parentDisplay} for ${target}`;
+  const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
+  const call: CmdCall = (cmd) => runWithRetry(deps.runCmd, cmd, { sleep: deps.sleep });
+
+  let childNodeId: string;
+  let existingParent: ParentIssueInfo | null;
+  try {
+    ({ nodeId: childNodeId, parent: existingParent } = await resolveIssueNodeAndParent(
+      call,
+      opts.repo!,
+      opts.issue!,
+    ));
+  } catch (error) {
+    throw new Error(
+      `Failed to set ${context}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  if (existingParent !== null) {
+    const sameParent = existingParent.repo.toLowerCase() === parentFull.toLowerCase() &&
+      existingParent.number === parentRef.number;
+    if (sameParent) {
+      console.log(`${target}: Parent is already linked to ${parentDisplay}; no change`);
+      return;
+    }
+    if (!opts.replaceParent) {
+      throw new Error(
+        `refusing to edit: ${target} already has parent ${existingParent.display}; pass --replace-parent to move it to ${parentDisplay}.`,
+      );
+    }
+  }
+
+  const useReplaceParent = existingParent !== null && opts.replaceParent;
+  try {
+    const parentNodeId = await resolveIssueNodeId(call, parentFull, parentRef.number);
+    await runGraphql(
+      call,
+      addSubIssueMutation(parentNodeId, childNodeId, useReplaceParent),
+      "addSubIssue",
+      "sub-issue",
+    );
+  } catch (error) {
+    throw new Error(
+      `Failed to set ${context}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  await verifyReadBack({
+    read: () => readParentOnce(call, endpoint),
+    matches: (observed) =>
+      observed !== null &&
+      observed.repo.toLowerCase() === parentFull.toLowerCase() &&
+      observed.number === parentRef.number,
+    unreadableMessage: `${context} is unverified: could not read back the native Parent.`,
+    mismatchMessage: (observed, attempts) =>
+      observed === null
+        ? `${target}: Parent mismatch: expected ${parentDisplay}, got none after ${attempts} read-back attempts.`
+        : `${target}: Parent mismatch: expected ${parentDisplay}, got ${observed.display} after ${attempts} read-back attempts.`,
+    sleep: deps.sleep,
+  });
+  if (existingParent !== null) {
+    console.log(
+      `replaced ${target} Parent from ${existingParent.display} to ${parentDisplay}; read-back verified`,
+    );
+  } else {
+    console.log(`set ${target} Parent to ${parentDisplay}; read-back verified`);
+  }
+}
+
+/** Detach `opts.issue` from its current parent via `removeSubIssue` and verify read-back `null`. */
+async function removeParent(opts: Options, deps: Deps): Promise<void> {
+  const target = `${opts.repo}#${opts.issue}`;
+  const context = `Parent removal for ${target}`;
+  const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
+  const call: CmdCall = (cmd) => runWithRetry(deps.runCmd, cmd, { sleep: deps.sleep });
+
+  let childNodeId: string;
+  let existingParent: ParentIssueInfo | null;
+  try {
+    ({ nodeId: childNodeId, parent: existingParent } = await resolveIssueNodeAndParent(
+      call,
+      opts.repo!,
+      opts.issue!,
+    ));
+  } catch (error) {
+    throw new Error(
+      `Failed to remove Parent for ${target}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  if (existingParent === null) {
+    console.log(`${target}: issue has no parent; no change`);
+    return;
+  }
+
+  try {
+    const parentNodeId = await resolveIssueNodeId(
+      call,
+      existingParent.repo,
+      existingParent.number,
+    );
+    await runGraphql(
+      call,
+      removeSubIssueMutation(parentNodeId, childNodeId),
+      "removeSubIssue",
+      "sub-issue removal",
+    );
+  } catch (error) {
+    throw new Error(
+      `Failed to remove Parent for ${target}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  await verifyReadBack({
+    read: () => readParentOnce(call, endpoint),
+    matches: (observed) => observed === null,
+    unreadableMessage: `${context} is unverified: could not read back the native Parent.`,
+    mismatchMessage: (observed, attempts) =>
+      `${target}: Parent removal mismatch: expected none, still linked to ${
+        observed?.display ?? "unknown"
+      } after ${attempts} read-back attempts.`,
+    sleep: deps.sleep,
+  });
+  console.log(`removed ${target} Parent ${existingParent.display}; read-back verified`);
+}
+
+function validateAndParseParent(parent: string, targetRepoFull?: string, targetIssue?: number): {
+  ok: true;
+  ref: ParsedIssueRef;
+} | {
+  ok: false;
+  error: string;
+} {
+  let ref: ParsedIssueRef;
+  try {
+    const defaultRepo = targetRepoFull && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(targetRepoFull)
+      ? normalizeRepo(targetRepoFull)
+      : { owner: "WebJamApps", name: "web-jam-tools" };
+    ref = parseIssueRef(parent, defaultRepo);
+  } catch {
+    return {
+      ok: false,
+      error: "refusing to edit: --parent requires a positive issue number or repo#n reference.",
+    };
+  }
+  if (!Number.isSafeInteger(ref.number) || ref.number <= 0) {
+    return {
+      ok: false,
+      error: "refusing to edit: --parent requires a positive issue number or repo#n reference.",
+    };
+  }
+  if (
+    targetRepoFull &&
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(targetRepoFull) &&
+    Number.isSafeInteger(targetIssue) &&
+    (targetIssue ?? 0) > 0
+  ) {
+    const targetRepo = normalizeRepo(targetRepoFull);
+    if (
+      ref.owner.toLowerCase() === targetRepo.owner.toLowerCase() &&
+      ref.repo.toLowerCase() === targetRepo.name.toLowerCase() &&
+      ref.number === targetIssue
+    ) {
+      return {
+        ok: false,
+        error: `refusing to edit: issue ${targetRepoFull}#${targetIssue} cannot be its own parent.`,
+      };
+    }
+  }
+  return { ok: true, ref };
+}
+
+/** Edit flags that take a value, so the value is never read as a flag. */
+const EDIT_VALUE_FLAGS = new Set([
+  "--title",
+  "-t",
+  "--add-label",
+  "--remove-label",
+  "--body",
+  "-b",
+  "--body-file",
+  "-F",
+  "--milestone",
+  "-m",
+  "--add-assignee",
+  "--remove-assignee",
+  "--add-project",
+  "--remove-project",
+]);
+
+/** Each edit flag in `rest` with its value, in order. A flag in EDIT_VALUE_FLAGS consumes the next
+ * argument, so a value is never read as a flag. `-t` also takes its value attached, as `-tValue`
+ * or `-t=Value`, the way GitHub CLI's flag parser reads it. */
+function editFlags(rest: string[]): Array<{ flag: string; value: string; args: string[] }> {
+  const out: Array<{ flag: string; value: string; args: string[] }> = [];
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg.startsWith("-t") && arg.length > 2) {
+      out.push({ flag: "-t", value: arg.slice(2).replace(/^=/, ""), args: [arg] });
+      continue;
+    }
+    const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (!EDIT_VALUE_FLAGS.has(flag)) {
+      out.push({ flag: arg, value: "", args: [arg] });
+      continue;
+    }
+    if (eq !== -1) out.push({ flag, value: arg.slice(eq + 1), args: [arg] });
+    else {
+      const value = rest[i + 1];
+      out.push({ flag, value: value ?? "", args: value === undefined ? [arg] : [arg, value] });
+      i++;
+    }
+  }
+  return out;
+}
+
+const isLabelFlag = (flag: string) => flag === "--add-label" || flag === "--remove-label";
+
+/** The label flags in `rest`, apart from every other argument, each keeping its order. */
+export function splitLabelArgs(rest: string[]): { labelArgs: string[]; otherArgs: string[] } {
+  const labelArgs: string[] = [];
+  const otherArgs: string[] = [];
+  for (const { flag, args } of editFlags(rest)) {
+    (isLabelFlag(flag) ? labelArgs : otherArgs).push(...args);
+  }
+  return { labelArgs, otherArgs };
+}
+
+/** The label names in one `--add-label` / `--remove-label` value, read the way GitHub CLI reads
+ * it: as a single CSV record (pflag's string slice, Go's encoding/csv). Commas separate names, a
+ * field wrapped in double quotes may hold commas, and `""` inside one is a literal quote. Throws
+ * on a value GitHub CLI refuses: an unterminated quote, a quote inside an unquoted field, or text
+ * after a closing quote. */
+export function csvLabelNames(value: string): string[] {
+  const bad = (why: string) => new Error(`label value ${JSON.stringify(value)} ${why}`);
+  const fields: string[] = [];
+  let i = 0;
+  while (true) {
+    let field = "";
+    if (value[i] === '"') {
+      for (i++;; i++) {
+        if (i >= value.length) throw bad("has an unterminated quote");
+        if (value[i] !== '"') field += value[i];
+        else if (value[i + 1] === '"') field += value[i++];
+        else break;
+      }
+      i++;
+      if (i < value.length && value[i] !== "," && value[i] !== "\n") {
+        throw bad("has text after a closing quote");
+      }
+    } else {
+      for (; i < value.length && value[i] !== "," && value[i] !== "\n"; i++) {
+        if (value[i] === '"') throw bad("has a quote inside an unquoted name");
+        field += value[i];
+      }
+    }
+    fields.push(field.trim());
+    // GitHub CLI reads only the first CSV record, so a line break ends the value.
+    if (i >= value.length || value[i] === "\n") break;
+    i++;
+  }
+  return fields.filter(Boolean);
+}
+
+/** The title and labels the issue has once the edit flags in `rest` apply to `current`, and each
+ * label the same call both adds and removes. GitHub CLI sends label additions and removals at the
+ * same time, so the labels are the current ones plus every addition, less every removal, whatever
+ * the flag order; a label both added and removed has no known end state. */
+export function editedTitleAndLabels(
+  rest: string[],
+  current: { title: string; labels: string[] },
+): { title: string; labels: string[]; addedAndRemoved: string[] } {
+  let title = current.title;
+  const added: string[] = [];
+  const removed = new Set<string>();
+  for (const { flag, value } of editFlags(rest)) {
+    if (flag === "--title" || flag === "-t") title = value;
+    else if (flag === "--add-label") added.push(...csvLabelNames(value));
+    else if (flag === "--remove-label") {
+      for (const n of csvLabelNames(value)) removed.add(n.toLowerCase());
+    }
+  }
+  const labels: string[] = [];
+  for (const name of [...current.labels, ...added]) {
+    const key = name.toLowerCase();
+    if (!removed.has(key) && !labels.some((l) => l.toLowerCase() === key)) labels.push(name);
+  }
+  const addedAndRemoved = [...new Set(added.filter((n) => removed.has(n.toLowerCase())))];
+  return { title, labels, addedAndRemoved };
+}
+
+/** "Test commands an issue names" (web-jam-tools#2001): a replacement body may add only test
+ * commands the issue's repository provides on dev. Commands the current body already holds pass,
+ * and an Epic or an issue labeled only `Josh` is not checked. The title, type and labels it
+ * checks against are the ones the issue has after this edit. Throws the refusal. Resolves true
+ * when the body goes unchecked under labels or a type this same call sets: those must then be in
+ * place before the body is written. */
+async function checkEditedTestCommands(
+  opts: Options,
+  bodyText: string,
+  current: { body: string; title?: unknown; labels?: unknown },
+  deps: Deps,
+): Promise<boolean> {
+  const currentLabels = Array.isArray(current.labels)
+    ? current.labels.map((l) => typeof l?.name === "string" ? l.name : "").filter(Boolean)
+    : [];
+  const currentTitle = typeof current.title === "string" ? current.title : "";
+  const edited = editedTitleAndLabels(opts.rest, { title: currentTitle, labels: currentLabels });
+  if (edited.addedAndRemoved.length) {
+    throw new Error(
+      `this call both adds and removes the label ${
+        edited.addedAndRemoved.join(", ")
+      }. GitHub CLI applies label additions and removals at the same time, so the labels the issue ends with cannot be known when the body is checked. Change that label in a separate call.`,
+    );
+  }
+  // GitHub CLI matches label names case-insensitively, so `sol` adds the `Sol` label.
+  const modelLabels = loadModelLabels();
+  const canonical = (name: string) =>
+    [...modelLabels].find((m) => m.toLowerCase() === name.toLowerCase()) ?? name;
+  const { hasModelLabel, hasJoshLabel } = resolveStepAfterMergeLabelFlags({
+    labels: edited.labels.map(canonical),
+    modelLabels,
+  });
+  if (!testCommandsChecked({ isEpic: opts.type === "Epic", hasModelLabel, hasJoshLabel })) {
+    return opts.type !== undefined || splitLabelArgs(opts.rest).labelArgs.length > 0;
+  }
+  const title = edited.title || `issue ${opts.issue} in ${opts.repo}`;
+  const refusal = await checkIssueTestCommands({
+    repo: opts.repo!,
+    title,
+    body: bodyText,
+    previousBody: current.body,
+    runGh: (args) => runWithRetry(deps.runCmd, ["gh", ...args], { sleep: deps.sleep }),
+  });
+  if (!refusal) return false;
+  // A --type in this call sets the type the issue ends with; without one, only a refusal needs
+  // the current native type, since an Epic is not checked.
+  if (opts.type !== undefined) throw new Error(refusal);
+  const type = await runWithRetry(deps.runCmd, [
+    "gh",
+    "api",
+    `repos/${opts.repo}/issues/${opts.issue}`,
+    "--jq",
+    '.type.name // ""',
+  ], { sleep: deps.sleep });
+  if (type.code === 0 && type.stdout.trim() === "Epic") return false;
+  throw new Error(refusal);
 }
 
 export async function run(args: string[], deps: Deps): Promise<number> {
   const opts = parseArgs(args);
   if (opts.priorityError) {
     console.error(`refusing to edit: ${opts.priorityError}`);
+    return 1;
+  }
+  if (opts.typeError) {
+    console.error(`refusing to edit: ${opts.typeError}`);
+    return 1;
+  }
+  if (opts.parentError) {
+    console.error(`refusing to edit: ${opts.parentError}`);
+    return 1;
+  }
+  if (opts.replaceParentError) {
+    console.error(`refusing to edit: ${opts.replaceParentError}`);
+    return 1;
+  }
+  if (opts.removeParentError) {
+    console.error(`refusing to edit: ${opts.removeParentError}`);
+    return 1;
+  }
+  if (opts.removeParent && (opts.parent !== undefined || opts.replaceParent)) {
+    console.error(
+      "refusing to edit: --remove-parent cannot be combined with --parent or --replace-parent.",
+    );
+    return 1;
+  }
+  if (opts.replaceParent && opts.parent === undefined) {
+    console.error("refusing to edit: --replace-parent requires --parent.");
     return 1;
   }
   if (
@@ -181,16 +801,39 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 1;
   }
   if (
-    opts.priority !== undefined &&
+    opts.type !== undefined &&
+    !(VALID_ISSUE_TYPES as readonly string[]).includes(opts.type)
+  ) {
+    console.error(
+      "refusing to edit: --type requires Task, Bug, Feature or Epic (case-sensitive).",
+    );
+    return 1;
+  }
+  let parentRef: ParsedIssueRef | undefined;
+  if (opts.parent !== undefined) {
+    const validated = validateAndParseParent(opts.parent, opts.repo, opts.issue);
+    if (!validated.ok) {
+      console.error(validated.error);
+      return 1;
+    }
+    parentRef = validated.ref;
+  }
+  if (
+    (opts.priority !== undefined || opts.type !== undefined || opts.parent !== undefined ||
+      opts.removeParent) &&
     (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo ?? "") ||
       !Number.isSafeInteger(opts.issue) || (opts.issue ?? 0) <= 0)
   ) {
     console.error(
-      "refusing to edit Priority: give an owner/repo and a positive integer issue number.",
+      "refusing to edit native fields: give an owner/repo and a positive integer issue number.",
     );
     return 1;
   }
-  if (!opts.repo || !opts.issue || (opts.rest.length === 0 && opts.priority === undefined)) {
+  if (
+    !opts.repo || !opts.issue ||
+    (opts.rest.length === 0 && opts.priority === undefined && opts.type === undefined &&
+      opts.parent === undefined && !opts.removeParent)
+  ) {
     console.error(USAGE);
     return 1;
   }
@@ -217,6 +860,11 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       console.error(notEmpty.error);
       return 1;
     }
+    const citations = checkIssueCitations(bodyText);
+    if (!citations.ok) {
+      console.error(citations.error);
+      return 1;
+    }
     // Authored-by footer (web-jam-tools#1205): the replacement body names the editing model.
     try {
       opts.author = await resolveSigningAuthor(opts.author, deps.signing);
@@ -240,6 +888,8 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 1;
   }
 
+  // Set when the body goes unchecked under labels or a type this call sets: those go first.
+  let exemptionFirst = false;
   if (bodyText !== undefined) {
     try {
       const current = await runWithRetry(deps.runCmd, [
@@ -250,43 +900,98 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         "--repo",
         opts.repo,
         "--json",
-        "body",
+        "body,labels,title",
       ], { sleep: deps.sleep });
       if (current.code !== 0) throw new Error("could not read the current issue body");
       const parsed = JSON.parse(current.stdout);
       if (typeof parsed?.body !== "string") {
         throw new Error("could not read the current issue body");
       }
+      const datedNames = newDatedRunbookNames(bodyText, parsed.body);
+      if (datedNames.length) {
+        throw new Error(datedRunbookMessage(`issue ${opts.repo}#${opts.issue}`, datedNames));
+      }
       await checkDesignBody(bodyText, parsed.body);
+      exemptionFirst = await checkEditedTestCommands(opts, bodyText, parsed, deps);
     } catch (error) {
       console.error(`refusing to edit: ${error instanceof Error ? error.message : String(error)}`);
       return 1;
     }
   }
 
-  const ghArgs = ["gh", "issue", "edit", String(opts.issue), "--repo", opts.repo, ...opts.rest];
+  const { labelArgs, otherArgs } = exemptionFirst
+    ? splitLabelArgs(opts.rest)
+    : { labelArgs: [], otherArgs: opts.rest };
+  const editArgs = (args: string[]) => [
+    "gh",
+    "issue",
+    "edit",
+    String(opts.issue),
+    "--repo",
+    opts.repo!,
+    ...args,
+  ];
+  const typeFirst = exemptionFirst && opts.type !== undefined;
 
   if (opts.dryRun) {
-    if (opts.rest.length) console.log(`dry run: would edit issue via: ${ghArgs.join(" ")}`);
+    const typeLine =
+      `dry run: would set ${opts.repo}#${opts.issue} Type to ${opts.type} and read it back`;
+    if (exemptionFirst) {
+      console.log(
+        "dry run: the body goes unchecked only under labels or a type this call sets, so those are set before the body",
+      );
+    }
+    if (labelArgs.length) {
+      console.log(`dry run: would edit issue via: ${editArgs(labelArgs).join(" ")}`);
+    }
+    if (typeFirst) console.log(typeLine);
+    if (otherArgs.length) {
+      console.log(`dry run: would edit issue via: ${editArgs(otherArgs).join(" ")}`);
+    }
     if (opts.priority !== undefined) {
       console.log(
         `dry run: would set ${opts.repo}#${opts.issue} Priority to ${opts.priority} and read it back`,
       );
     }
+    if (opts.type !== undefined && !typeFirst) console.log(typeLine);
+    if (parentRef !== undefined) {
+      console.log(
+        `dry run: would link ${opts.repo}#${opts.issue} under parent ${parentRef.owner}/${parentRef.repo}#${parentRef.number}${
+          opts.replaceParent ? " (replacing existing parent if set)" : ""
+        } and read it back`,
+      );
+    }
+    if (opts.removeParent) {
+      console.log(
+        `dry run: would detach ${opts.repo}#${opts.issue} from its parent and read it back`,
+      );
+    }
     return 0;
   }
 
-  if (opts.rest.length) {
-    const result = await runWithRetry(deps.runCmd, ghArgs, { sleep: deps.sleep });
+  const editStep = (args: string[]) => async () => {
+    const result = await runWithRetry(deps.runCmd, editArgs(args), { sleep: deps.sleep });
     if (result.code !== 0) {
-      console.error(`gh issue edit failed after ${result.attempts} attempt(s): ${result.stderr}`);
-      return 1;
+      throw new Error(`gh issue edit failed after ${result.attempts} attempt(s): ${result.stderr}`);
     }
     console.log(`edited ${opts.repo}#${opts.issue} via gh issue edit`);
+  };
+  const steps: Array<() => Promise<void>> = [];
+  if (labelArgs.length) steps.push(editStep(labelArgs));
+  if (typeFirst) steps.push(() => setType(opts, deps));
+  if (otherArgs.length) steps.push(editStep(otherArgs));
+  if (opts.priority !== undefined) steps.push(() => setPriority(opts, deps));
+  if (opts.type !== undefined && !typeFirst) steps.push(() => setType(opts, deps));
+  if (parentRef !== undefined) {
+    const resolvedParent = parentRef;
+    steps.push(() => setParent(opts, resolvedParent, deps));
   }
-  if (opts.priority !== undefined) {
+  if (opts.removeParent) {
+    steps.push(() => removeParent(opts, deps));
+  }
+  for (const step of steps) {
     try {
-      await setPriority(opts, deps);
+      await step();
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       return 1;

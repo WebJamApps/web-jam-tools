@@ -2,7 +2,17 @@
 
 import type { LinkGigResult } from "./venue_link.ts";
 
-export type BookGigMode = "preview" | "send" | "replies" | "link-gig" | "hold" | "gate1" | "gate2";
+export type BookGigMode =
+  | "preview"
+  | "send"
+  | "replies"
+  | "link-gig"
+  | "hold"
+  | "clear-hold"
+  | "gate1"
+  | "gate2";
+
+export type HoldField = "resumeBooking" | "bookedThrough";
 
 export interface TargetWeekend {
   start: string; // ISO date string (YYYY-MM-DD), usually Friday
@@ -32,7 +42,13 @@ export type TemplateVenueType =
   | "MidRangeCafeBar"
   | "OnlineForm";
 
-export type TemplateStage = "cold" | "returning" | "upcoming";
+/** The stage of a venue's first pitch for a weekend, by its relationship. */
+export type FirstPitchStage = "cold" | "returning" | "upcoming";
+
+/** The stage of every repeat pitch for a weekend, one per relationship. */
+export type FollowUpStage = "second-pitch" | "second-pitch-returning" | "second-pitch-upcoming";
+
+export type TemplateStage = FirstPitchStage | FollowUpStage;
 
 export interface EmailTemplate {
   _id?: string;
@@ -72,6 +88,8 @@ export interface CandidateVenue {
   templateOverride?: string;
   /** @deprecated Dropped in web-jam-tools#897 / web-jam-back#1053; returning status is derived from gig history */
   relationshipStage?: TemplateStage;
+  /** Newest pitch for the target weekend, as GET /outreach/candidates serves it; null when never pitched. */
+  lastPitchDate?: string | null;
   contactName?: string;
   phone?: string;
   notes?: string;
@@ -192,6 +210,7 @@ export interface OutreachCampaignRecord {
     end: string | Date;
   };
   sentAt?: string | Date;
+  created_at?: string | Date;
   status: string; // 'sent' | 'replied' | 'interested' | 'booked' | 'not-interested' | 'no-response' | 'target-filled'
   replySnippet?: string;
   repliedAt?: string | Date;
@@ -219,6 +238,14 @@ export interface VenueHoldResult {
   message: string;
 }
 
+export interface ClearVenueHoldResult {
+  venueId: string;
+  venueName: string;
+  clearedField: HoldField;
+  previousValue?: string;
+  message: string;
+}
+
 export interface PitchPreview {
   venueId: string;
   venueName: string;
@@ -240,7 +267,14 @@ export interface Gate1ApprovalRecord {
     start: string | Date;
     end: string | Date;
   };
+  /** Every venue ever approved for the weekend: the run's history, only ever widened. */
   venueIds: string[];
+  /** The venues approved for the current run (design 4.15.1); absent on a legacy record. */
+  activeVenueIds?: string[];
+  /** Server-generated revision of this approval; absent on a legacy record. */
+  revision?: string;
+  /** Per-venue approval times, the newest approval of each venue for the weekend. */
+  venueApprovals?: { venueId: string; approvedAt: string | Date }[];
   approver: string;
   approvedAt?: string | Date;
   notes?: string;
@@ -264,12 +298,44 @@ export interface Gate2ApprovalRecord {
     end: string | Date;
   };
   draftFingerprints: DraftFingerprintItem[];
+  /** The Gate 1 revision this copy approval is bound to (design 4.15.1). */
+  venueApprovalRevision?: string;
+  revision?: string;
   approver: string;
   approvedAt?: string | Date;
   notes?: string;
   metadata?: Record<string, unknown>;
   createdAt?: string | Date;
   updatedAt?: string | Date;
+}
+
+/** One draft exactly as the review artifact displayed it, with the edits that produced it. */
+export interface ReviewedDraft {
+  venueId: string;
+  venueName: string;
+  subject: string;
+  /** The backend's rendered HTML, or its plain text when it rendered none. */
+  htmlBody: string;
+  templateStage?: string;
+  customIntro?: string;
+  customBody?: string;
+  fingerprint: string;
+}
+
+/**
+ * The drafts a Gate 2 review displayed for one Gate 1 revision of a run. It rides in the stored
+ * report's run data, so a later invocation approves exactly what was displayed (design 4.15.0,
+ * "Sending the April eligible list through both approvals").
+ */
+export interface DraftReview {
+  batchId: string;
+  venueApprovalRevision: string;
+  /** `YYYY-MM-DD to YYYY-MM-DD`. */
+  targetWeekend: string;
+  /** The readable date label the copy uses, such as `Apr 2-4`. */
+  targetDates: string;
+  bookingPeriod: string;
+  drafts: ReviewedDraft[];
 }
 
 export interface VenueTweak {
@@ -292,9 +358,14 @@ export interface ParsedBookGigArgs {
   holdVenue?: string;
   holdUntil?: string;
   bookedThrough?: string;
+  clearHoldField?: string;
   approver?: string;
   notes?: string;
   batchId?: string;
+  /** The eligible list ID Josh was shown, which --record-gate1 must name. */
+  shownList?: string;
+  /** The email drafts ID Josh was shown, which copy approval must name. */
+  shownDrafts?: string;
   tweakVenue?: string;
   customBody?: string;
   customIntro?: string;
@@ -322,11 +393,16 @@ export interface BookGigResult {
   repliesTracking?: RepliesTrackingResult;
   linkGig?: LinkGigResult;
   holdResult?: VenueHoldResult;
+  clearHoldResult?: ClearVenueHoldResult;
   gate1Record?: Gate1ApprovalRecord;
   gate2Record?: Gate2ApprovalRecord;
   tweaksApplied?: VenueTweak[];
   gate2Status?: "holding" | "tweaked" | "approved";
+  /** The drafts a Gate 2 review displayed, carried in the stored report for a later approval. */
+  draftReview?: DraftReview;
   htmlPath?: string;
   reportUrl?: string;
+  /** Set only by a successful publish; makes the printed report link unique to that publish. */
+  reportPublishId?: string;
   openedBrowser?: boolean;
 }

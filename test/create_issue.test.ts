@@ -2,10 +2,17 @@
  * Unit tests for scripts/create-issue.ts and src/create-issue/lib.ts (web-jam-tools#514)
  */
 
+import { appendixFiles, repoFileAnswer, stubGh } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { TEST_AUTHOR, withPassingProbe } from "./authored_by_test_helpers.ts";
+import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
 import { MODEL_LABEL_CASES } from "./support/model_label_cases.ts";
 import { DESIGN_BODY_CASES } from "./support/design_body_cases.ts";
+import { STEP_AFTER_MERGE_CASES } from "./support/step_after_merge_cases.ts";
+import {
+  OUTCOME_WORDING_CASES,
+  OUTCOME_WORDING_DESIGN_DOC,
+} from "./support/outcome_wording_cases.ts";
 
 for (const row of DESIGN_BODY_CASES) {
   Deno.test(`create-issue one design: ${row.name}`, async () => {
@@ -15,7 +22,7 @@ for (const row of DESIGN_BODY_CASES) {
         {
           title: "Design body fixture",
           bodyFile: "/fixture.md",
-          labels: ["Flash"],
+          labels: ["Terra"],
           author: TEST_AUTHOR,
           dryRun: !row.refused,
         },
@@ -57,6 +64,50 @@ import {
 // down this file.
 const APPROVE_ALL: (repoFull: string, title: string) => ApprovalCheckResult = () => ({ ok: true });
 
+for (const identity of AGY_IDENTITIES) {
+  Deno.test(`agy issue creation resolves ${identity.conversationId} before publishing`, () =>
+    withAgySigningFixture(async (signing) => {
+      const { deps, calls } = probeDeps("## What this builds\nBody", { code: 0, stderr: "" });
+      deps.signing = signing;
+      const result = await realCreateIssueAndVerify(
+        {
+          title: "Signing fixture",
+          bodyFile: "/tmp/b.md",
+          labels: ["Terra"],
+          author: "agy — Gemini Flash",
+          dryRun: true,
+        },
+        deps,
+        APPROVE_ALL,
+      );
+      assertEquals(result.trimEnd().endsWith(`🤖 Authored by ${identity.author}`), true);
+      assertEquals(calls, []);
+    }, identity));
+}
+
+Deno.test("agy issue creation refuses missing record before any GitHub call", () =>
+  withAgySigningFixture(async (signing, _env, recordPath) => {
+    const { deps, calls } = probeDeps("Body", { code: 0, stderr: "" });
+    deps.signing = signing;
+    await Deno.remove(recordPath);
+    await assertRejects(
+      () =>
+        realCreateIssueAndVerify(
+          {
+            title: "Signing fixture",
+            bodyFile: "/tmp/b.md",
+            labels: ["Terra"],
+            author: "agy — Gemini Flash",
+          },
+          deps,
+          APPROVE_ALL,
+        ),
+      Error,
+      "Cannot read",
+    );
+    assertEquals(calls, []);
+  }));
+
 for (const { labels, reason, error } of MODEL_LABEL_CASES) {
   Deno.test(`create-issue enforces the shared rule: ${JSON.stringify(labels)}, reason ${JSON.stringify(reason)}`, async () => {
     const { deps, calls } = probeDeps("## What this builds\n\nFixture.", { code: 0, stderr: "" });
@@ -82,7 +133,7 @@ for (const { labels, reason, error } of MODEL_LABEL_CASES) {
         APPROVE_ALL,
       );
       assertStringIncludes(result, "dry run: would create issue");
-      if (reason) assertStringIncludes(result, reason);
+      if (reason?.trim()) assertStringIncludes(result, reason);
     }
     assertEquals(calls, []);
   });
@@ -96,15 +147,15 @@ Deno.test("signing issue k: dry run replaces the typed author with Luna", () =>
       {
         title: "Signing fixture",
         bodyFile: "/tmp/b.md",
-        labels: ["Flash"],
-        author: "Codex — GPT-6.1 Sol",
+        labels: ["Terra"],
+        author: "Codex — GPT-6.2 Sol",
         dryRun: true,
       },
       deps,
       APPROVE_ALL,
     );
     assertEquals(result.trimEnd().endsWith(`🤖 Authored by ${LUNA_SIGNATURE}`), true);
-    assertEquals(result.includes("🤖 Authored by Codex — GPT-6.1 Sol"), false);
+    assertEquals(result.includes("🤖 Authored by Codex — GPT-6.2 Sol"), false);
     assertEquals(calls.some((cmd) => cmd.includes("create") || cmd.includes("graphql")), false);
   }));
 
@@ -119,7 +170,7 @@ Deno.test("signing issue n: missing session refuses before any GitHub call", () 
           {
             title: "Signing fixture",
             bodyFile: "/tmp/b.md",
-            labels: ["Flash"],
+            labels: ["Terra"],
             author: LUNA_SIGNATURE,
           },
           deps,
@@ -140,7 +191,7 @@ const createIssueAndVerify = (
   approvalCheck?: (repoFull: string, title: string) => ApprovalCheckResult,
 ) =>
   realCreateIssueAndVerify(
-    { author: TEST_AUTHOR, labels: ["Flash"], ...options },
+    { author: TEST_AUTHOR, labels: ["Terra"], ...options },
     withPassingProbe(deps ?? defaultExecDeps),
     approvalCheck,
   );
@@ -156,7 +207,7 @@ Deno.test("parseArgs parses all supported CLI flags and formats", () => {
     "-t",
     "Bug",
     "-l",
-    "Flash, Blocked",
+    "Terra, Blocked",
     "-m",
     "v1.2",
     "--priority",
@@ -172,7 +223,7 @@ Deno.test("parseArgs parses all supported CLI flags and formats", () => {
   assertEquals(parsed.title, "Fix everything");
   assertEquals(parsed.bodyFile, "/tmp/body.md");
   assertEquals(parsed.type, "Bug");
-  assertEquals(parsed.labels, ["Flash", "Blocked"]);
+  assertEquals(parsed.labels, ["Terra", "Blocked"]);
   assertEquals(parsed.milestone, "v1.2");
   assertEquals(parsed.priority, "High");
   assertEquals(parsed.parent, 437);
@@ -226,7 +277,7 @@ Deno.test("verifyIssueAttributes passes when all requested attributes match", ()
   const actual: IssueData = {
     number: 514,
     title: "Add create-issue script",
-    labels: [{ name: "Flash" }, { name: "Task" }],
+    labels: [{ name: "Terra" }, { name: "Task" }],
     type: { name: "Task" },
     milestone: { title: "token-savings", number: 13 },
     issue_field_values: [
@@ -242,7 +293,7 @@ Deno.test("verifyIssueAttributes passes when all requested attributes match", ()
     title: "Add create-issue script",
     bodyFile: "/tmp/b.md",
     type: "Task",
-    labels: ["Flash"],
+    labels: ["Terra"],
     milestone: "token-savings",
     priority: "High",
     parent: 437,
@@ -310,12 +361,12 @@ Deno.test("verifyIssueAttributes fails when requested label is missing", () => {
   const actual: IssueData = {
     number: 10,
     title: "Test",
-    labels: [{ name: "Flash" }],
+    labels: [{ name: "Terra" }],
   };
   const requested = {
     title: "Test",
     bodyFile: "/tmp/b.md",
-    labels: ["Flash", "Needs Design"],
+    labels: ["Terra", "Needs Design"],
   };
 
   const res = verifyIssueAttributes(actual, requested);
@@ -481,7 +532,7 @@ Deno.test("createIssueAndVerify succeeds and returns formatted issue string with
         const mockIssue: IssueData = {
           number: 515,
           title: "My New Issue",
-          labels: [{ name: "Flash" }],
+          labels: [{ name: "Terra" }],
           type: { name: "Task" },
           milestone: { title: "token-savings" },
           parent: { number: 437 },
@@ -507,7 +558,7 @@ Deno.test("createIssueAndVerify succeeds and returns formatted issue string with
     title: "My New Issue",
     bodyFile: "/tmp/body.md",
     type: "Task",
-    labels: ["Flash"],
+    labels: ["Terra"],
     milestone: "token-savings",
     priority: "High",
     parent: 437,
@@ -562,7 +613,7 @@ Deno.test("createIssueAndVerify setting type to Epic succeeds with mocked GraphQ
         const mockIssue: IssueData = {
           number: 516,
           title: "My Epic Issue",
-          labels: [{ name: "Flash" }],
+          labels: [{ name: "Terra" }],
           type: { name: "Epic" },
         };
         return Promise.resolve({ code: 0, stdout: JSON.stringify(mockIssue), stderr: "" });
@@ -625,7 +676,7 @@ Deno.test("createIssueAndVerify fallback GraphQL parent check when parent missin
         const mockIssue: IssueData = {
           number: 515,
           title: "My New Issue",
-          labels: [{ name: "Flash" }],
+          labels: [{ name: "Terra" }],
         };
         return Promise.resolve({ code: 0, stdout: JSON.stringify(mockIssue), stderr: "" });
       }
@@ -1128,7 +1179,7 @@ Deno.test("checkApprovalToken: token scoped to a different repo is refused", asy
         tokenPath,
       );
       assertEquals(res.ok, false);
-      assertStringIncludes(res.reason ?? "", "scoped to WebJamApps/JaMmusic");
+      assertStringIncludes(res.reason ?? "", "No approval in WebJamApps/web-jam-tools");
     },
   );
 });
@@ -1147,7 +1198,19 @@ async function withDefaultTokenDir(
   const dir = `${homeDir}/.claude/state/issue-approval-tokens`;
   const prevHome = Deno.env.get("HOME");
   const prevOverride = Deno.env.get("ISSUE_APPROVAL_TOKEN_PATH");
+  const prevCodexThread = Deno.env.get("CODEX_THREAD_ID");
+  const prevCodexHome = Deno.env.get("CODEX_HOME");
+  const prevSurface = Deno.env.get("WJT_SURFACE");
+  const prevAgyConv = Deno.env.get("AGY_CONVERSATION_ID");
+  const prevAgyTranscript = Deno.env.get("AGY_TRANSCRIPT_PATH");
+  const prevAgyModel = Deno.env.get("AGY_MODEL_NAME");
   Deno.env.delete("ISSUE_APPROVAL_TOKEN_PATH");
+  Deno.env.delete("CODEX_THREAD_ID");
+  Deno.env.delete("CODEX_HOME");
+  Deno.env.delete("WJT_SURFACE");
+  Deno.env.delete("AGY_CONVERSATION_ID");
+  Deno.env.delete("AGY_TRANSCRIPT_PATH");
+  Deno.env.delete("AGY_MODEL_NAME");
   Deno.env.set("HOME", homeDir);
   try {
     await fn(dir);
@@ -1156,6 +1219,18 @@ async function withDefaultTokenDir(
     else Deno.env.set("HOME", prevHome);
     if (prevOverride === undefined) Deno.env.delete("ISSUE_APPROVAL_TOKEN_PATH");
     else Deno.env.set("ISSUE_APPROVAL_TOKEN_PATH", prevOverride);
+    if (prevCodexThread === undefined) Deno.env.delete("CODEX_THREAD_ID");
+    else Deno.env.set("CODEX_THREAD_ID", prevCodexThread);
+    if (prevCodexHome === undefined) Deno.env.delete("CODEX_HOME");
+    else Deno.env.set("CODEX_HOME", prevCodexHome);
+    if (prevSurface === undefined) Deno.env.delete("WJT_SURFACE");
+    else Deno.env.set("WJT_SURFACE", prevSurface);
+    if (prevAgyConv === undefined) Deno.env.delete("AGY_CONVERSATION_ID");
+    else Deno.env.set("AGY_CONVERSATION_ID", prevAgyConv);
+    if (prevAgyTranscript === undefined) Deno.env.delete("AGY_TRANSCRIPT_PATH");
+    else Deno.env.set("AGY_TRANSCRIPT_PATH", prevAgyTranscript);
+    if (prevAgyModel === undefined) Deno.env.delete("AGY_MODEL_NAME");
+    else Deno.env.set("AGY_MODEL_NAME", prevAgyModel);
     await Deno.remove(homeDir, { recursive: true });
   }
 }
@@ -1287,6 +1362,18 @@ Deno.test("createIssueAndVerify (default approvalCheck, no third arg): succeeds 
     },
     async (tokenPath) => {
       const prevEnv = Deno.env.get("ISSUE_APPROVAL_TOKEN_PATH");
+      const prevCodexThread = Deno.env.get("CODEX_THREAD_ID");
+      const prevCodexHome = Deno.env.get("CODEX_HOME");
+      const prevSurface = Deno.env.get("WJT_SURFACE");
+      const prevAgyConv = Deno.env.get("AGY_CONVERSATION_ID");
+      const prevAgyTranscript = Deno.env.get("AGY_TRANSCRIPT_PATH");
+      const prevAgyModel = Deno.env.get("AGY_MODEL_NAME");
+      Deno.env.delete("CODEX_THREAD_ID");
+      Deno.env.delete("CODEX_HOME");
+      Deno.env.delete("WJT_SURFACE");
+      Deno.env.delete("AGY_CONVERSATION_ID");
+      Deno.env.delete("AGY_TRANSCRIPT_PATH");
+      Deno.env.delete("AGY_MODEL_NAME");
       Deno.env.set("ISSUE_APPROVAL_TOKEN_PATH", tokenPath);
       try {
         const mockDeps: ExecDeps = {
@@ -1306,7 +1393,7 @@ Deno.test("createIssueAndVerify (default approvalCheck, no third arg): succeeds 
               const mockIssue: IssueData = {
                 number: 999,
                 title: "My Approved Issue",
-                labels: [{ name: "Flash" }],
+                labels: [{ name: "Terra" }],
               };
               return Promise.resolve({ code: 0, stdout: JSON.stringify(mockIssue), stderr: "" });
             }
@@ -1325,6 +1412,18 @@ Deno.test("createIssueAndVerify (default approvalCheck, no third arg): succeeds 
         } else {
           Deno.env.set("ISSUE_APPROVAL_TOKEN_PATH", prevEnv);
         }
+        if (prevCodexThread === undefined) Deno.env.delete("CODEX_THREAD_ID");
+        else Deno.env.set("CODEX_THREAD_ID", prevCodexThread);
+        if (prevCodexHome === undefined) Deno.env.delete("CODEX_HOME");
+        else Deno.env.set("CODEX_HOME", prevCodexHome);
+        if (prevSurface === undefined) Deno.env.delete("WJT_SURFACE");
+        else Deno.env.set("WJT_SURFACE", prevSurface);
+        if (prevAgyConv === undefined) Deno.env.delete("AGY_CONVERSATION_ID");
+        else Deno.env.set("AGY_CONVERSATION_ID", prevAgyConv);
+        if (prevAgyTranscript === undefined) Deno.env.delete("AGY_TRANSCRIPT_PATH");
+        else Deno.env.set("AGY_TRANSCRIPT_PATH", prevAgyTranscript);
+        if (prevAgyModel === undefined) Deno.env.delete("AGY_MODEL_NAME");
+        else Deno.env.set("AGY_MODEL_NAME", prevAgyModel);
       }
     },
   );
@@ -1551,7 +1650,7 @@ Deno.test("createIssueAndVerify: accepted sibling dependency is registered and v
         const issueData: IssueData = {
           number: 850,
           title: "Sibling child",
-          labels: [{ name: "Flash" }],
+          labels: [{ name: "Terra" }],
           parent: { number: 737 },
         };
         return Promise.resolve({ code: 0, stdout: JSON.stringify(issueData), stderr: "" });
@@ -1719,7 +1818,7 @@ Deno.test("createIssueAndVerify: no similar OPEN issue proceeds unchanged", asyn
         const mockIssue: IssueData = {
           number: 902,
           title: "docs: fix a broken link in the README",
-          labels: [{ name: "Flash" }],
+          labels: [{ name: "Terra" }],
         };
         return Promise.resolve({ code: 0, stdout: JSON.stringify(mockIssue), stderr: "" });
       }
@@ -1785,7 +1884,7 @@ Deno.test("createIssueAndVerify: --dedup-override clears a duplicate deny and re
         const mockIssue: IssueData = {
           number: 903,
           title: "skills/design-issue: support and validate structured Revision History tables",
-          labels: [{ name: "Flash" }],
+          labels: [{ name: "Terra" }],
         };
         return Promise.resolve({ code: 0, stdout: JSON.stringify(mockIssue), stderr: "" });
       }
@@ -1822,6 +1921,10 @@ function recordingDeps(body: string): { deps: ExecDeps; calls: string[][] } {
     calls,
     deps: {
       runCmd(cmd: string[]) {
+        // The test-command check's read-only file reads are answered, not recorded: `calls`
+        // holds every other gh call, which these tests assert never happens.
+        const answer = repoFileAnswer(cmd);
+        if (answer) return Promise.resolve(answer);
         calls.push(cmd);
         return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
       },
@@ -1835,7 +1938,7 @@ Deno.test("createIssueAndVerify refuses a deferred-verification body before any 
   await assertRejects(
     () =>
       createIssueAndVerify(
-        { title: "T", bodyFile: "/tmp/b.md", type: "Task", labels: ["Flash"] },
+        { title: "T", bodyFile: "/tmp/b.md", type: "Task", labels: ["Terra"] },
         deps,
         APPROVE_ALL,
       ),
@@ -1850,7 +1953,7 @@ Deno.test("createIssueAndVerify refuses an unresolvable-pointer body before any 
   await assertRejects(
     () =>
       createIssueAndVerify(
-        { title: "T", bodyFile: "/tmp/b.md", type: "Task", labels: ["Flash"] },
+        { title: "T", bodyFile: "/tmp/b.md", type: "Task", labels: ["Terra"] },
         deps,
         APPROVE_ALL,
       ),
@@ -1867,7 +1970,7 @@ Deno.test("createIssueAndVerify lets a deferred-verification body through with N
       title: "T",
       bodyFile: "/tmp/b.md",
       type: "Task",
-      labels: ["Flash", "Needs Design"],
+      labels: ["Terra", "Needs Design"],
       dryRun: true,
     },
     deps,
@@ -1885,7 +1988,7 @@ Deno.test("createIssueAndVerify skips both body checks for --type Epic (web-jam-
     "See the epic. The old helper is assumed but not confirmed unused.",
   );
   const result = await createIssueAndVerify(
-    { title: "T", bodyFile: "/tmp/b.md", type: "Epic", labels: ["Flash"], dryRun: true },
+    { title: "T", bodyFile: "/tmp/b.md", type: "Epic", labels: ["Terra"], dryRun: true },
     deps,
     APPROVE_ALL,
   );
@@ -1934,7 +2037,7 @@ Deno.test("createIssueAndVerify writes the Authored-by footer as the last line, 
       bodyFile: "/tmp/b.md",
       author: "Claude Code — Opus",
       dedupOverrideReason: "different scope",
-      labels: ["Flash"],
+      labels: ["Terra"],
       dryRun: true,
     },
     deps,
@@ -1955,7 +2058,7 @@ Deno.test("createIssueAndVerify: a body already ending in a footer, filed with a
       bodyFile: "/tmp/b.md",
       author: "Claude Code — Opus",
       dedupOverrideReason: "different scope",
-      labels: ["Flash"],
+      labels: ["Terra"],
       dryRun: true,
     },
     deps,
@@ -1972,7 +2075,7 @@ Deno.test("createIssueAndVerify refuses a missing --author and files nothing", a
   await assertRejects(
     () =>
       realCreateIssueAndVerify(
-        { title: "T", bodyFile: "/tmp/b.md", labels: ["Flash"] },
+        { title: "T", bodyFile: "/tmp/b.md", labels: ["Terra"] },
         deps,
         APPROVE_ALL,
       ),
@@ -1987,7 +2090,7 @@ Deno.test("createIssueAndVerify refuses an empty --author and files nothing", as
   await assertRejects(
     () =>
       realCreateIssueAndVerify(
-        { title: "T", bodyFile: "/tmp/b.md", labels: ["Flash"], author: "  " },
+        { title: "T", bodyFile: "/tmp/b.md", labels: ["Terra"], author: "  " },
         deps,
         APPROVE_ALL,
       ),
@@ -2004,7 +2107,7 @@ Deno.test("createIssueAndVerify refuses an author not on the roster, names it an
   });
   const err = await assertRejects(() =>
     realCreateIssueAndVerify(
-      { title: "T", bodyFile: "/tmp/b.md", labels: ["Flash"], author: "Codex — GPT-6" },
+      { title: "T", bodyFile: "/tmp/b.md", labels: ["Terra"], author: "Codex — GPT-6" },
       deps,
       APPROVE_ALL,
     )
@@ -2014,6 +2117,32 @@ Deno.test("createIssueAndVerify refuses an author not on the roster, names it an
   assertEquals(calls.length, 0);
 });
 
+for (const author of ["Codex — GPT-6.1 Sol", "Codex — GPT-6 Astra"]) {
+  Deno.test(`createIssueAndVerify refuses retired ${author} through the real roster and files nothing (web-jam-tools#1868)`, async () => {
+    const { deps, calls } = probeDeps("Body", { code: 0, stderr: "" });
+    const realProbe = new URL("../scripts/create-draft-pr.sh", import.meta.url).pathname;
+    deps.probeScriptPath = realProbe;
+    const recordOthers = deps.runCmd;
+    deps.runCmd = async (cmd: string[]) => {
+      if (cmd[0] !== realProbe) return recordOthers(cmd);
+      const out = await new Deno.Command("bash", { args: cmd, stdout: "piped", stderr: "piped" })
+        .output();
+      const text = new TextDecoder();
+      return { code: out.code, stdout: text.decode(out.stdout), stderr: text.decode(out.stderr) };
+    };
+    const err = await assertRejects(() =>
+      realCreateIssueAndVerify(
+        { title: "T", bodyFile: "/tmp/b.md", labels: ["Sol"], author },
+        deps,
+        APPROVE_ALL,
+      )
+    );
+    assertStringIncludes((err as Error).message, author);
+    assertStringIncludes((err as Error).message, "GPT-6.2 Sol");
+    assertEquals(calls.length, 0);
+  });
+}
+
 Deno.test("createIssueAndVerify: a probe that cannot run refuses with a different message than not-on-roster", async () => {
   const messages: string[] = [];
   for (
@@ -2022,7 +2151,7 @@ Deno.test("createIssueAndVerify: a probe that cannot run refuses with a differen
     const { deps, calls } = probeDeps("Body", probe);
     const err = await assertRejects(() =>
       realCreateIssueAndVerify(
-        { title: "T", bodyFile: "/tmp/b.md", labels: ["Flash"], author: "Claude Code — Opus" },
+        { title: "T", bodyFile: "/tmp/b.md", labels: ["Terra"], author: "Claude Code — Opus" },
         deps,
         APPROVE_ALL,
       )
@@ -2034,7 +2163,7 @@ Deno.test("createIssueAndVerify: a probe that cannot run refuses with a differen
   const { deps } = probeDeps("Body", { code: 1, stderr: ROSTER_REFUSAL });
   const notOnRoster = await assertRejects(() =>
     realCreateIssueAndVerify(
-      { title: "T", bodyFile: "/tmp/b.md", labels: ["Flash"], author: "X" },
+      { title: "T", bodyFile: "/tmp/b.md", labels: ["Terra"], author: "X" },
       deps,
       APPROVE_ALL,
     )
@@ -2052,7 +2181,7 @@ Deno.test("createIssueAndVerify: a body already ending in a footer gets exactly 
     {
       title: "T",
       bodyFile: "/tmp/b.md",
-      labels: ["Flash"],
+      labels: ["Terra"],
       author: "Claude Code — Opus",
       dryRun: true,
     },
@@ -2111,7 +2240,7 @@ Deno.test("epics case 13: create-issue --parent <N> in web-jam-tools links the i
         const mockIssue: IssueData = {
           number: 300,
           title: "Same-repo child",
-          labels: [{ name: "Flash" }],
+          labels: [{ name: "Terra" }],
           parent: {
             number: 1355,
             repository: { name: "web-jam-tools", owner: { login: "WebJamApps" } },
@@ -2186,7 +2315,7 @@ Deno.test("epics case 14: create-issue --parent WebJamApps/web-jam-tools#<N> fro
         const mockIssue: IssueData = {
           number: 200,
           title: "Cross-repo child",
-          labels: [{ name: "Flash" }],
+          labels: [{ name: "Terra" }],
           parent: {
             number: 1355,
             repository: { name: "web-jam-tools", owner: { login: "WebJamApps" } },
@@ -2342,4 +2471,609 @@ Deno.test("epics case 16: create-issue --parent WebJamApps/web-jam-tools#<N> is 
     "HTTP 502: Bad Gateway",
   );
   assertEquals(failingCalls.some((c) => c.includes("gh issue create")), false);
+});
+
+// --- Appendix D — "A step after the merge and its commands" (web-jam-tools#1724) ---
+
+for (const c of STEP_AFTER_MERGE_CASES) {
+  const type = c.isEpic ? "Epic" : "Task";
+  const escalationReason = c.labels.includes("Opus") ? "Container epic" : undefined;
+  Deno.test(`Appendix D step-after-merge (create-issue) ${c.name}`, async () => {
+    const body = `## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] ${c.criterion}\n`;
+    const { deps, calls } = recordingDeps(body);
+    if (c.expectedError) {
+      const error = await assertRejects(
+        () =>
+          createIssueAndVerify(
+            {
+              title: "Step after merge create-issue check",
+              bodyFile: "/tmp/b.md",
+              type,
+              labels: c.labels,
+              escalationReason,
+            },
+            deps,
+            APPROVE_ALL,
+          ),
+        Error,
+        c.expectedError,
+      );
+      assertStringIncludes(error.message, c.criterion);
+      assertEquals(calls.length, 0);
+    } else {
+      const result = await createIssueAndVerify(
+        {
+          title: "Step after merge create-issue check",
+          bodyFile: "/tmp/b.md",
+          type,
+          labels: c.labels,
+          escalationReason,
+          dryRun: true,
+        },
+        deps,
+        APPROVE_ALL,
+      );
+      assertStringIncludes(result, "dry run: would create issue");
+      assertEquals(calls.length, 0);
+    }
+  });
+}
+
+Deno.test("Appendix D step-after-merge (create-issue) case 24: unreadable body file is refused, naming the file", async () => {
+  const calls: string[][] = [];
+  const missingBodyPath = "/tmp/does-not-exist-step-after-merge-create-issue-24.md";
+  const deps: ExecDeps = {
+    runCmd(cmd: string[]) {
+      calls.push(cmd);
+      return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+    },
+    readFileText: () => Promise.reject(new Deno.errors.NotFound("No such file or directory")),
+  };
+  const error = await assertRejects(
+    () =>
+      createIssueAndVerify(
+        {
+          title: "Unreadable body file check",
+          bodyFile: missingBodyPath,
+          type: "Task",
+          labels: ["Terra"],
+        },
+        deps,
+        APPROVE_ALL,
+      ),
+    Error,
+    "cannot read body file",
+  );
+  assertStringIncludes(error.message, missingBodyPath);
+  assertEquals(calls.length, 0);
+});
+
+// --- Appendix D — "Outcome wording in a criterion" (web-jam-tools#1775) ---
+
+const READABLE_DESIGN_REF =
+  "~/Dropbox/web-jam-llms/Operations/outcome-wording-fixture-design-2026-11-12.md";
+const UNREADABLE_DESIGN_REF =
+  "~/Dropbox/web-jam-llms/Operations/unreadable-outcome-wording-design-2026-11-12.md";
+
+for (const c of OUTCOME_WORDING_CASES) {
+  Deno.test(`Appendix D "Outcome wording in a criterion" (create-issue) ${c.name}`, async () => {
+    const designSection = c.namesDesign === false
+      ? ""
+      : `\n## Design reference\n\n${
+        c.unreadableDesign ? UNREADABLE_DESIGN_REF : READABLE_DESIGN_REF
+      }\n`;
+    const body =
+      `## What this builds\n\nTask\n${designSection}\n## Acceptance criteria\n\n${c.criterion}\n`;
+    const calls: string[][] = [];
+    const deps: ExecDeps = {
+      signing: { env: () => undefined },
+      runCmd(cmd: string[]) {
+        // The test-command check's read-only file reads are answered, not recorded: `calls`
+        // holds every other gh call, which these tests assert never happens.
+        const answer = repoFileAnswer(cmd);
+        if (answer) return Promise.resolve(answer);
+        calls.push(cmd);
+        return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+      },
+      readFileText(filePath: string) {
+        if (filePath.endsWith("unreadable-outcome-wording-design-2026-11-12.md")) {
+          return Promise.reject(new Deno.errors.NotFound("No such file or directory"));
+        }
+        if (filePath.endsWith("outcome-wording-fixture-design-2026-11-12.md")) {
+          return Promise.resolve(OUTCOME_WORDING_DESIGN_DOC);
+        }
+        return Promise.resolve(body);
+      },
+    };
+
+    const type = c.isEpic ? "Epic" : "Task";
+    const escalationReason = c.labels.includes("Opus") ? "Container epic" : undefined;
+
+    if (c.unreadableDesign) {
+      const error = await assertRejects(
+        () =>
+          createIssueAndVerify(
+            {
+              title: "Outcome wording create-issue check",
+              bodyFile: "/tmp/b.md",
+              type,
+              labels: c.labels,
+              escalationReason,
+            },
+            deps,
+            APPROVE_ALL,
+          ),
+        Error,
+        "cannot be read",
+      );
+      assertStringIncludes(error.message, "unreadable-outcome-wording-design-2026-11-12.md");
+      assertEquals(calls.length, 0);
+    } else if (c.expectedOutcomeWord) {
+      const error = await assertRejects(
+        () =>
+          createIssueAndVerify(
+            {
+              title: "Outcome wording create-issue check",
+              bodyFile: "/tmp/b.md",
+              type,
+              labels: c.labels,
+              escalationReason,
+            },
+            deps,
+            APPROVE_ALL,
+          ),
+        Error,
+        "Refused to file issue",
+      );
+      assertStringIncludes(error.message, 'issue "Outcome wording create-issue check"');
+      assertStringIncludes(error.message, c.criterion);
+      assertStringIncludes(error.message, c.expectedOutcomeWord);
+      assertEquals(calls.length, 0);
+    } else {
+      const result = await createIssueAndVerify(
+        {
+          title: "Outcome wording create-issue check",
+          bodyFile: "/tmp/b.md",
+          type,
+          labels: c.labels,
+          escalationReason,
+          dryRun: true,
+        },
+        deps,
+        APPROVE_ALL,
+      );
+      assertStringIncludes(result, "dry run: would create issue");
+      assertEquals(calls.length, 0);
+    }
+  });
+}
+
+Deno.test('Issues filed from a design (create-issue): `- [ ] builds "Nope" as written` against a design without that heading is refused', async () => {
+  const body =
+    `## What this builds\n\nTask\n\n## Design reference\n\n${READABLE_DESIGN_REF}\n\n## Acceptance criteria\n\n- [ ] builds "Nope" as written\n`;
+  const calls: string[][] = [];
+  const deps: ExecDeps = {
+    signing: { env: () => undefined },
+    runCmd(cmd: string[]) {
+      calls.push(cmd);
+      return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+    },
+    readFileText(filePath: string) {
+      if (filePath.endsWith("outcome-wording-fixture-design-2026-11-12.md")) {
+        return Promise.resolve(OUTCOME_WORDING_DESIGN_DOC);
+      }
+      return Promise.resolve(body);
+    },
+  };
+  const error = await assertRejects(
+    () =>
+      createIssueAndVerify(
+        {
+          title: "Unknown heading create-issue check",
+          bodyFile: "/tmp/b.md",
+          type: "Task",
+          labels: ["Sol"],
+          dryRun: true,
+        },
+        deps,
+        APPROVE_ALL,
+      ),
+    Error,
+    "Refused to file issue",
+  );
+  assertStringIncludes(error.message, 'issue "Unknown heading create-issue check"');
+  assertStringIncludes(error.message, '- [ ] builds "Nope" as written');
+  assertStringIncludes(error.message, "Nope");
+  assertEquals(calls.length, 0);
+});
+
+// --- "Test commands an issue names" (web-jam-tools#2001) ---
+
+Deno.test("createIssueAndVerify refuses a web-jam-back issue that runs npx mocha, before the dry run (web-jam-tools#2001)", async () => {
+  const body =
+    "## What this builds\n\nChanges lib/x.\n\n## How to test locally\n\n1. `npx mocha test/a.spec.ts` passes.\n\n## Acceptance criteria\n\n- [ ] lib/x changes\n";
+  const calls: string[][] = [];
+  const deps: ExecDeps = {
+    signing: { env: () => undefined },
+    runCmd(cmd: string[]) {
+      calls.push(cmd);
+      return Promise.resolve(stubGh(appendixFiles())(cmd.slice(1)));
+    },
+    readFileText: () => Promise.resolve(body),
+  };
+  const error = await assertRejects(
+    () =>
+      createIssueAndVerify(
+        {
+          repo: "WebJamApps/web-jam-back",
+          title: "probe: test command check",
+          bodyFile: "/tmp/b.md",
+          type: "Task",
+          labels: ["Hydrogen"],
+          author: "Claude Code — Claude Opus 5.5",
+          dryRun: true,
+        },
+        deps,
+        APPROVE_ALL,
+      ),
+    Error,
+    "Refused to file issue",
+  );
+  for (const name of ["`npx mocha`", "web-jam-back", "`package-lock.json`"]) {
+    assertStringIncludes(error.message, name);
+  }
+  assertEquals(calls.every((c) => c[1] === "api" && c[2].includes("/contents/")), true);
+});
+
+// --- "Manual Steps & Runbooks" Josh-body runbook HTML check (web-jam-tools#1565) ---
+
+Deno.test("createIssueAndVerify enforces runbook HTML check for Josh-labeled bodies across all fixtures and outcomes (web-jam-tools#1565)", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "create-issue-runbook-html-" });
+  try {
+    const presentMd = `${tempDir}/present-runbook.md`;
+    const presentHtml = `${tempDir}/present-runbook.html`;
+    await Deno.writeTextFile(presentMd, "# Present\n");
+    await Deno.writeTextFile(presentHtml, '<html lang="en" data-theme="dark"></html>');
+
+    const missingMd = `${tempDir}/missing-runbook.md`;
+    await Deno.writeTextFile(missingMd, "# Missing\n");
+
+    const runWithBody = (
+      body: string,
+      labels: string[] = ["Josh"],
+      statPath?: ExecDeps["statPath"],
+    ) => {
+      const calls: string[][] = [];
+      const deps: ExecDeps = {
+        signing: { env: () => undefined },
+        approvalEnv: (k) => k === "HOME" ? tempDir : undefined,
+        runCmd(cmd: string[]) {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
+          calls.push(cmd);
+          return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+        },
+        readFileText: () => Promise.resolve(body),
+        statPath,
+      };
+      return {
+        calls,
+        run: () =>
+          createIssueAndVerify(
+            {
+              title: "Manual verification: check runbook HTML",
+              bodyFile: "/tmp/josh-body.md",
+              type: "Task",
+              labels,
+              dryRun: true,
+            },
+            deps,
+            APPROVE_ALL,
+          ),
+      };
+    };
+
+    // 1. Page present -> passes
+    const presentCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${presentMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    const presentOut = await presentCase.run();
+    assertStringIncludes(presentOut, "dry run: would create issue");
+    assertEquals(presentCase.calls, []);
+
+    // 2. Page missing -> refused naming the runbook, no gh calls
+    const missingCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${missingMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    const missingErr = await assertRejects(missingCase.run, Error, "Refused to file issue");
+    assertStringIncludes(missingErr.message, missingMd);
+    assertStringIncludes(missingErr.message, "has no HTML page beside it");
+    assertEquals(missingCase.calls, []);
+
+    // 3. No runbook named -> passes
+    const noneCase = runWithBody(
+      "## What this builds\n\nManual walkthrough.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n",
+    );
+    assertStringIncludes(await noneCase.run(), "dry run: would create issue");
+
+    // 4. .md path inside a fence -> passes
+    const fencedCase = runWithBody(
+      `## What this builds\n\nExample:\n\`\`\`sh\ncat ${missingMd}\n\`\`\`\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    assertStringIncludes(await fencedCase.run(), "dry run: would create issue");
+
+    // 5. Outcome 3 (cannot be told) -> refuses fail-closed, no gh calls
+    const unreadableCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${presentMd}\`.\n`,
+      ["Josh"],
+      () => Promise.reject(new Deno.errors.PermissionDenied("EACCES")),
+    );
+    const unreadableErr = await assertRejects(
+      unreadableCase.run,
+      Error,
+      "cannot verify HTML page",
+    );
+    assertStringIncludes(unreadableErr.message, presentMd);
+    assertEquals(unreadableCase.calls, []);
+
+    // 6. Non-Josh agent issue (authoring the runbook before .html exists) -> passes
+    const agentCase = runWithBody(
+      `## What this builds\n\nAuthor \`${missingMd}\`.\n\n## Files changed\n\n- docs/x.md\n\n## Acceptance criteria\n\n- [ ] \`deno task test\` passes\n`,
+      ["Hydrogen"],
+    );
+    assertStringIncludes(await agentCase.run(), "dry run: would create issue");
+
+    // 7. Anchored runbook path with missing .html -> refused (must not bypass via #anchor)
+    const anchoredMissingCase = runWithBody(
+      `## What this builds\n\nRunbook at \`${missingMd}#step-3\`.\n`,
+    );
+    const anchoredMissingErr = await assertRejects(
+      anchoredMissingCase.run,
+      Error,
+      "has no HTML page beside it",
+    );
+    assertStringIncludes(anchoredMissingErr.message, "missing-runbook.html");
+
+    // 8. Percent-decoded file:// path with .html present -> passes
+    const spacedDir = `${tempDir}/My Ops`;
+    await Deno.mkdir(spacedDir);
+    await Deno.writeTextFile(
+      `${spacedDir}/spaced-runbook.html`,
+      '<html lang="en" data-theme="dark"></html>',
+    );
+    const encodedUriCase = runWithBody(
+      `## What this builds\n\nRunbook at \`file://${tempDir}/My%20Ops/spaced-runbook.md#step-1\`.\n`,
+    );
+    assertStringIncludes(await encodedUriCase.run(), "dry run: would create issue");
+
+    // 9. Bare/relative runbook name without a full path -> refused ("cannot be told")
+    const bareNameCase = runWithBody(
+      "## Acceptance criteria\n\n- [ ] Josh has run every step in `x-runbook.md`\n",
+    );
+    const bareErr = await assertRejects(bareNameCase.run, Error, "not a full path");
+    assertStringIncludes(bareErr.message, "x-runbook.md");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+// --- "Paired Josh issues and the runbook HTML page check" (web-jam-tools#2095) ---
+
+Deno.test("createIssueAndVerify reads --blocked-by blockers for a missing runbook HTML page and fails closed (web-jam-tools#2095)", async () => {
+  const FIN = "/home/joshua/Dropbox/web-jam-llms/financial";
+  const LLC_MD = `${FIN}/llc-income-for-penalty-check-runbook.md`;
+  const LLC_HTML = `${FIN}/llc-income-for-penalty-check-runbook.html`;
+  const LINT_LLC = `\`deno task design:lint-runbook ${LLC_MD}\``;
+  const VIEW_2093 = [
+    "gh",
+    "issue",
+    "view",
+    "2093",
+    "--repo",
+    "WebJamApps/web-jam-tools",
+    "--json",
+    "state,body",
+  ];
+  type View = { code: number; stdout: string; stderr: string };
+  const open2093 = (body: string): View => ({
+    code: 0,
+    stdout: JSON.stringify({ state: "OPEN", body }),
+    stderr: "",
+  });
+
+  const run = (opts: {
+    body: string;
+    blockedBy?: string[];
+    files?: string[];
+    dirs?: string[];
+    denied?: string[];
+    view2093?: View;
+  }) => {
+    const views: string[][] = [];
+    const deps: ExecDeps = {
+      signing: { env: () => undefined },
+      approvalEnv: (k) => k === "HOME" ? "/home/joshua" : undefined,
+      runCmd(cmd: string[]) {
+        const fileAnswer = repoFileAnswer(cmd);
+        if (fileAnswer) return Promise.resolve(fileAnswer);
+        if (cmd[1] === "issue" && cmd[2] === "view") {
+          views.push(cmd);
+          assertEquals(cmd, VIEW_2093);
+          return Promise.resolve(opts.view2093 ?? { code: 1, stdout: "", stderr: "no stub" });
+        }
+        return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+      },
+      readFileText: () => Promise.resolve(opts.body),
+      statPath: (p) => {
+        if (opts.files?.includes(p)) return Promise.resolve({ isFile: true });
+        if (opts.dirs?.includes(p)) return Promise.resolve({ isFile: false });
+        if (opts.denied?.includes(p)) {
+          return Promise.reject(new Deno.errors.PermissionDenied("EACCES"));
+        }
+        return Promise.reject(new Deno.errors.NotFound(p));
+      },
+    };
+    return {
+      views,
+      run: () =>
+        createIssueAndVerify(
+          {
+            title: "Manual step: run the LLC income runbook",
+            bodyFile: "/tmp/josh-body.md",
+            type: "Task",
+            labels: ["Josh"],
+            blockedBy: opts.blockedBy,
+            dryRun: true,
+          },
+          deps,
+          APPROVE_ALL,
+        ),
+    };
+  };
+  const joshBody = (...paths: string[]) =>
+    `## What this builds\n\nRun ${
+      paths.map((p) => `\`${p}\``).join(" and ")
+    }.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`;
+  const passes = async (c: ReturnType<typeof run>) =>
+    assertStringIncludes(await c.run(), "dry run: would create issue");
+  const refuses = async (c: ReturnType<typeof run>, ...fragments: string[]) => {
+    const err = await assertRejects(c.run, Error, "Refused to file issue");
+    for (const f of fragments) assertStringIncludes(err.message, f);
+  };
+
+  // .html exists, no --blocked-by -> pass with no blocker lookup
+  const present = run({
+    body: joshBody(`${FIN}/tax-return-figures-runbook.md`),
+    files: [`${FIN}/tax-return-figures-runbook.html`],
+  });
+  await passes(present);
+  assertEquals(present.views, []);
+
+  // OPEN 2093 runs design:lint-runbook on the exact path -> pass
+  const inline = run({ body: joshBody(LLC_MD), blockedBy: ["2093"], view2093: open2093(LINT_LLC) });
+  await passes(inline);
+  assertEquals(inline.views.length, 1);
+
+  // Fenced block with ~ -> pass (normalized path matches)
+  await passes(run({
+    body: joshBody(LLC_MD),
+    blockedBy: ["2093"],
+    view2093: open2093(
+      "```sh\ndeno task design:lint-runbook ~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md\n```",
+    ),
+  }));
+
+  // Body names ~ path; blocker uses a leading flag, --runbook and $HOME -> pass
+  await passes(run({
+    body: joshBody("~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md"),
+    blockedBy: ["2093"],
+    view2093: open2093(
+      '`deno task design:lint-runbook --strict --runbook "$HOME/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md"`',
+    ),
+  }));
+
+  // a.html exists; b.html NotFound and OPEN 2093 renders b -> pass
+  await passes(run({
+    body: joshBody(`${FIN}/a-runbook.md`, `${FIN}/b-runbook.md`),
+    blockedBy: ["2093"],
+    files: [`${FIN}/a-runbook.html`],
+    view2093: open2093(`\`deno task design:lint-runbook ${FIN}/b-runbook.md\``),
+  }));
+
+  // No --blocked-by, .html NotFound -> refused, no blocker lookup
+  const unblocked = run({ body: joshBody(LLC_MD) });
+  await refuses(unblocked, "llc-income-for-penalty-check-runbook.md", LLC_HTML);
+  assertEquals(unblocked.views, []);
+
+  // CLOSED 2093 -> refused
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: {
+        code: 0,
+        stdout: JSON.stringify({ state: "CLOSED", body: LINT_LLC }),
+        stderr: "",
+      },
+    }),
+    "llc-income-for-penalty-check-runbook.md",
+  );
+
+  // OPEN 2093 mentions the path only in prose -> refused
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: open2093(`Writes \`${LLC_MD}\`.`),
+    }),
+    "no open blocked_by blocker",
+  );
+
+  // OPEN 2093 renders a different runbook -> refused
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: open2093(`\`deno task design:lint-runbook ${FIN}/other-runbook.md\``),
+    }),
+    "llc-income-for-penalty-check-runbook.md",
+  );
+
+  // Both .html NotFound; OPEN 2093 renders only a -> refused naming b
+  await refuses(
+    run({
+      body: joshBody(`${FIN}/a-runbook.md`, `${FIN}/b-runbook.md`),
+      blockedBy: ["2093"],
+      view2093: open2093(`\`deno task design:lint-runbook ${FIN}/a-runbook.md\``),
+    }),
+    "b-runbook.md",
+  );
+
+  // gh issue view 2093 exits 1, or prints invalid JSON -> refused (fail closed), naming 2093
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: { code: 1, stdout: "", stderr: "HTTP 401" },
+    }),
+    "WebJamApps/web-jam-tools#2093",
+    "cannot be read",
+  );
+  await refuses(
+    run({
+      body: joshBody(LLC_MD),
+      blockedBy: ["2093"],
+      view2093: { code: 0, stdout: "{not json", stderr: "" },
+    }),
+    "WebJamApps/web-jam-tools#2093",
+    "invalid JSON",
+  );
+
+  // .html is a directory, or stat throws PermissionDenied -> refused; never defers to the blocker
+  const dir = run({
+    body: joshBody(LLC_MD),
+    blockedBy: ["2093"],
+    dirs: [LLC_HTML],
+    view2093: open2093(LINT_LLC),
+  });
+  await refuses(dir, "not a regular file");
+  assertEquals(dir.views, []);
+  const denied = run({
+    body: joshBody(LLC_MD),
+    blockedBy: ["2093"],
+    denied: [LLC_HTML],
+    view2093: open2093(LINT_LLC),
+  });
+  await refuses(denied, "cannot verify HTML page");
+  assertEquals(denied.views, []);
+
+  // Bare runbook name -> refused even though OPEN 2093 renders the full path
+  await refuses(
+    run({
+      body: joshBody("llc-income-for-penalty-check-runbook.md"),
+      blockedBy: ["2093"],
+      view2093: open2093(LINT_LLC),
+    }),
+    "not a full path",
+  );
 });

@@ -7,6 +7,7 @@
 // cells, deno.json task registration, and the four repo-wide gates. One test per acceptance-
 // criteria case (13 cases, web-jam-tools#796).
 
+import { withRepoFiles } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import * as path from "@std/path";
 import { parsePlanTable } from "../src/design-issue/plan_table.ts";
@@ -16,12 +17,14 @@ import {
   checkNeedsDesignRemovals,
   extractDesignHeadings,
   findNarrowedDirective,
+  findOutcomeWordingViolation,
   type IssueBodyFetcher,
   type LintPlanOptions,
   lintPlanTableFile as lintPlanFile,
   parseNeedsDesignRemovals,
   type PlanTableViolation,
   runLintPlanCli as lintPlanCli,
+  validateIssueBodyCriteria,
   validatePlanTable,
 } from "../src/design-issue/lint_plan.ts";
 import {
@@ -33,9 +36,16 @@ import type { Schema } from "../src/fix-labels/diff.ts";
 import { ACTIVE_REPOS } from "../src/shared/repos.ts";
 import denoJson from "../deno.json" with { type: "json" };
 import type { CommandRunner, OpenIssueSummary } from "../hooks/lib/detect_duplicate_issue.ts";
+import { STEP_AFTER_MERGE_CASES } from "./support/step_after_merge_cases.ts";
+import {
+  OUTCOME_WORDING_CASES,
+  OUTCOME_WORDING_DESIGN_DOC,
+} from "./support/outcome_wording_cases.ts";
 
 // File/CLI tests never call the workstation's gh or use the live backlog.
-const emptyOpenIssues: CommandRunner = () => Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+const emptyOpenIssues: CommandRunner = withRepoFiles(() =>
+  Promise.resolve({ code: 0, stdout: "[]", stderr: "" })
+);
 function lintPlanTableFile(file: string, options?: Parameters<typeof lintPlanFile>[1]) {
   return lintPlanFile(file, { runGh: emptyOpenIssues, ...options });
 }
@@ -50,27 +60,32 @@ function runLintPlanCli(args: string[], options?: Parameters<typeof lintPlanCli>
 }
 
 const HEADER_LINE =
-  "| # | Proposed title | Epic / child of | Model tier | Priority | Repo | Tests | Closes when |";
-const ALIGNMENT_LINE = "|---|---|---|---|---|---|---|---|";
+  "| # | Proposed title | Epic / child of | Model tier | Priority | Repo | Design | Tests | Closes when |";
+const ALIGNMENT_LINE = "|---|---|---|---|---|---|---|---|---|";
 
-function planTableDoc(rows: string[]): string {
-  return `# Plan\n\n## Phase 2\n\n${HEADER_LINE}\n${ALIGNMENT_LINE}\n${rows.join("\n")}\n`;
+function planTableDoc(rows: string[], stepsAfterMerge: string | null = "none"): string {
+  const base = `# Plan\n\n## Phase 2\n\n${HEADER_LINE}\n${ALIGNMENT_LINE}\n${rows.join("\n")}\n`;
+  if (stepsAfterMerge === null) return base;
+  return `${base}\n## Steps after the merge\n\n${stepsAfterMerge}\n`;
 }
 
-/** A minimal, deterministic model-tier schema -- decoupled from the live labels.yaml file so
- * these unit tests never drift with real-world label edits. Mirrors labels.yaml's shape: five
- * `modelTier: true` entries, plus `Josh` present but NOT modelTier (exactly as labels.yaml has
- * it -- Josh is a status label the plan table's Manual Steps convention reuses as a tier value). */
+/** Fixture model-tier schema. The plan table also uses the Josh status label for manual steps. */
 const TEST_SCHEMA: Schema = {
   repoClasses: { frontend: [], other: [] },
   keep: {},
   milestoneTopics: [],
   labels: [
+    { name: "Astra", hex: "1D76DB", repos: "all", modelTier: true },
+    { name: "Carbon", hex: "36454F", repos: "all", modelTier: true },
+    { name: "Fable", hex: "B392F0", repos: "all", modelTier: true },
     { name: "Haiku", hex: "0E8A16", repos: "all", modelTier: true },
+    { name: "Hydrogen", hex: "A5D6A7", repos: "all", modelTier: true },
+    { name: "Luna", hex: "0E8A16", repos: "all", modelTier: true },
+    { name: "Neon", hex: "3BFD98", repos: "all", modelTier: true },
     { name: "Sonnet", hex: "1D76DB", repos: "all", modelTier: true },
     { name: "Sol", hex: "006B75", repos: "all", modelTier: true },
     { name: "Opus", hex: "B392F0", repos: "all", modelTier: true },
-    { name: "Flash", hex: "E67E22", repos: "all", modelTier: true },
+    { name: "Terra", hex: "E67E22", repos: "all", modelTier: true },
     { name: "Josh", hex: "795548", repos: "all" },
   ],
 };
@@ -95,27 +110,29 @@ function findRule(violations: PlanTableViolation[], rule: string): PlanTableViol
 // A clean baseline epic + child row pair, reused (with mutations) by every test below so each
 // test isolates exactly the one cell/case it targets.
 const EPIC_ROW =
-  "| 1 | Coordinate plan validation delivery | Epic | Opus | High | web-jam-tools | Unit tests covering every validator rule | all children close |";
+  "| 1 | Coordinate plan validation delivery | Epic | Opus | High | web-jam-tools | design.md | Unit tests covering every validator rule | all children close |";
 function childRow(overrides: Partial<{
   title: string;
   epicChild: string;
   tier: string;
   priority: string;
   repo: string;
+  design: string;
   tests: string;
   closes: string;
 }> = {}): string {
   const c = {
     title: "Reject missing model tiers",
     epicChild: "Epic #1",
-    tier: "Flash",
+    tier: "Terra",
     priority: "High",
     repo: "web-jam-tools",
+    design: "design.md",
     tests: "Unit tests, one per acceptance criterion",
     closes: "the `deno task test` suite passes",
     ...overrides,
   };
-  return `| 2 | ${c.title} | ${c.epicChild} | ${c.tier} | ${c.priority} | ${c.repo} | ${c.tests} | ${c.closes} |`;
+  return `| 2 | ${c.title} | ${c.epicChild} | ${c.tier} | ${c.priority} | ${c.repo} | ${c.design} | ${c.tests} | ${c.closes} |`;
 }
 
 // Duplicate-title acceptance fixtures (web-jam-tools#1356).
@@ -129,27 +146,27 @@ function duplicateRow(
   title: string,
   id = 1,
   repo = "web-jam-tools",
-  tier = "Flash",
+  tier = "Terra",
   epic = "Epic #1",
 ): string {
-  return `| ${id} | ${title} | ${epic} | ${tier} | Medium | ${repo} | Unit tests cover each acceptance case | the \`deno task test\` suite passes |`;
+  return `| ${id} | ${title} | ${epic} | ${tier} | Medium | ${repo} | design.md | Unit tests cover each acceptance case | the \`deno task test\` suite passes |`;
 }
 
 function issueRunner(issues: OpenIssueSummary[]): CommandRunner {
-  return (args) => {
+  return withRepoFiles((args) => {
     assertEquals(args, [
       "api",
       "repos/WebJamApps/web-jam-tools/issues?state=open&per_page=100&page=1",
     ]);
     return Promise.resolve({ code: 0, stdout: JSON.stringify(issues), stderr: "" });
-  };
+  });
 }
 
 async function lintDuplicateRows(rows: string[], runGh: CommandRunner) {
   const file = await Deno.makeTempFile({ suffix: ".md" });
   try {
     await Deno.writeTextFile(file, planTableDoc(rows));
-    return await lintPlanTableFile(file, { schema: TEST_SCHEMA, runGh });
+    return await lintPlanTableFile(file, { schema: TEST_SCHEMA, runGh: withRepoFiles(runGh) });
   } finally {
     await Deno.remove(file);
   }
@@ -375,7 +392,7 @@ Deno.test("AC1: empty, whitespace-only, and -/—/N/A cells are all reported as 
 // --- 2. Unknown model tier (including case variants) ---
 
 Deno.test("AC2: a model tier absent from labels.yaml is reported, including case/hyphen variants", () => {
-  const cases = ["Flash-High", "flash high", "FLASH HIGH", "Gemini Ultra"];
+  const cases = ["Terra-High", "flash high", "FLASH HIGH", "Gemini Ultra"];
   for (const tier of cases) {
     const doc = planTableDoc([EPIC_ROW, childRow({ tier })]);
     const violations = findRule(validate(doc), "tier-unknown");
@@ -383,14 +400,35 @@ Deno.test("AC2: a model tier absent from labels.yaml is reported, including case
   }
 });
 
-Deno.test("lint-plan applies the shared plan reader and pair rule without an escalation column", () => {
-  for (const tier of ["Sonnet / Sol", "Sol / Sonnet", "Sonnet/Sol", "**Sonnet  /  Sol**"]) {
+Deno.test("lint-plan applies the shared plan reader and lane sets without an escalation column", () => {
+  for (
+    const tier of [
+      "Terra / Sonnet",
+      "Sonnet / Terra",
+      "Sonnet/Terra",
+      "**Terra  /  Sonnet**",
+      "Hydrogen",
+      "Carbon",
+      "Sol / Opus",
+      "Neon",
+      "Fable / Sonnet",
+      "Opus / Fable",
+      "Fable",
+    ]
+  ) {
     assertEquals(validate(planTableDoc([EPIC_ROW, childRow({ tier })])), [], tier);
   }
   for (
     const tier of [
-      "Sonnet / Flash",
-      "Sol / Opus",
+      "Sonnet / Sol",
+      "Terra / Hydrogen",
+      "Sol / Argon",
+      "Sol / Hydrogen",
+      "Sol / Argon / Hydrogen",
+      "Argon / Astra",
+      "Argon / Hydrogen",
+      "Hydrogen / Astra",
+      "Neon / Carbon",
       "Sol / Sonnet / Opus",
       "Sonnet / Bogus",
       "Sonnet / ",
@@ -434,7 +472,7 @@ Deno.test("validatePlanTable: an omitted schema skips tier validation entirely (
 // --- 3. Markdown-wrapped tier still validates ---
 
 Deno.test("AC3: a tier wrapped in backticks or bold still validates correctly", () => {
-  const cases = ["`Flash`", "**Flash**", "**`Flash`**", "_Flash_"];
+  const cases = ["`Terra`", "**Terra**", "**`Terra`**", "_Terra_"];
   for (const tier of cases) {
     const doc = planTableDoc([EPIC_ROW, childRow({ tier })]);
     const violations = validate(doc);
@@ -521,7 +559,7 @@ Deno.test("AC7: a priority outside the native Priority levels is reported", () =
 Deno.test("AC8: a Josh-labeled manual row with no paired agent row is reported", () => {
   // Lone Josh row: no sibling row anywhere shares its "Epic / child of" parent.
   const doc = planTableDoc([
-    "| 1 | Manual verification: confirm the CLI output | Epic #9 | Josh | Medium | web-jam-tools | none | Josh confirms he ran it |",
+    "| 1 | Manual verification: confirm the CLI output | Epic #9 | Josh | Medium | web-jam-tools | design.md | none | Josh confirms he ran it |",
   ]);
   const violations = findRule(validate(doc), "josh-row-unpaired");
   assertEquals(violations.length, 1);
@@ -531,7 +569,7 @@ Deno.test("AC8 (paired case): a Josh row sharing its parent with a valid agent r
   const doc = planTableDoc([
     EPIC_ROW,
     childRow({ epicChild: "Epic #1" }),
-    "| 3 | Manual verification: confirm the CLI output | Epic #1 | Josh | Medium | web-jam-tools | none | Josh confirms he ran it |",
+    "| 3 | Manual verification: confirm the CLI output | Epic #1 | Josh | Medium | web-jam-tools | design.md | none | Josh confirms he ran it |",
   ]);
   const violations = findRule(validate(doc), "josh-row-unpaired");
   assertEquals(violations.length, 0);
@@ -544,7 +582,7 @@ Deno.test("AC9: a composite manual row combining artifact/doc review with a live
   const doc = planTableDoc([
     EPIC_ROW,
     childRow({ epicChild: "Epic #1" }),
-    "| 3 | Manual verification: verify shoelace reference guide in Google Chrome | Epic #1 | Josh | Medium | web-jam-tools | none | Josh confirms he reviewed and taught the shoelace-tying walkthrough |",
+    "| 3 | Manual verification: verify shoelace reference guide in Google Chrome | Epic #1 | Josh | Medium | web-jam-tools | design.md | none | Josh confirms he reviewed and taught the shoelace-tying walkthrough |",
   ]);
   const violations = findRule(validate(doc), "josh-row-composite");
   assertEquals(violations.length, 1);
@@ -554,7 +592,7 @@ Deno.test("AC9 (non-composite case): a single-surface Josh row is not reported c
   const doc = planTableDoc([
     EPIC_ROW,
     childRow({ epicChild: "Epic #1" }),
-    "| 3 | Manual verification: confirm validator output in Google Chrome | Epic #1 | Josh | Medium | web-jam-tools | none | Josh confirms he reviewed it |",
+    "| 3 | Manual verification: confirm validator output in Google Chrome | Epic #1 | Josh | Medium | web-jam-tools | design.md | none | Josh confirms he reviewed it |",
   ]);
   const violations = findRule(validate(doc), "josh-row-composite");
   assertEquals(violations.length, 0);
@@ -618,7 +656,7 @@ Deno.test("a task mentioning an epic in its test description still requires a pa
 Deno.test("cross-repo epic validation resolves qualified parent citations", () => {
   const title = "Coordinate cross-repo music features";
   const epic =
-    `| 1 | ${title} | Epic | Opus | High | JaMmusic | Tests cover both child repositories | all children close |`;
+    `| 1 | ${title} | Epic | Opus | High | JaMmusic | design.md | Tests cover both child repositories | all children close |`;
   for (const prefix of ["", "Epic "]) {
     for (const repo of ["JaMmusic", "WebJamApps/JaMmusic"]) {
       const epicChild = `${prefix}${repo}#1355 "${title}"`;
@@ -639,7 +677,7 @@ Deno.test("cross-repo epic validation resolves qualified parent citations", () =
 Deno.test("qualified parent citations do not match a different repository or owner", () => {
   const title = "Coordinate cross-repo music features";
   const epic =
-    `| 1 | ${title} | Epic | Opus | High | JaMmusic | Tests cover both child repositories | all children close |`;
+    `| 1 | ${title} | Epic | Opus | High | JaMmusic | design.md | Tests cover both child repositories | all children close |`;
   for (const repo of ["AppersonAuto", "OtherOrg/JaMmusic"]) {
     const epicChild = `${repo}#1355 "${title}"`;
     const doc = planTableDoc([
@@ -653,7 +691,7 @@ Deno.test("qualified parent citations do not match a different repository or own
 
 Deno.test("AC5 (#1398): an Epic row whose children sit in more than one repo fails when Repo is not web-jam-tools", () => {
   const epicJaMmusic =
-    "| 1 | Coordinate cross-repo music features | Epic | Opus | High | JaMmusic | Unit tests | all children close |";
+    "| 1 | Coordinate cross-repo music features | Epic | Opus | High | JaMmusic | design.md | Unit tests | all children close |";
   const doc = planTableDoc([
     epicJaMmusic,
     childRow({ epicChild: "row 1", repo: "JaMmusic" }),
@@ -677,7 +715,7 @@ Deno.test("AC5 (#1398): an Epic row whose children sit in more than one repo pas
 
 Deno.test("AC5 (#1398): an Epic row whose children sit in a single repo passes when Repo matches that repo", () => {
   const epicJaMmusic =
-    "| 1 | Coordinate single-repo music features | Epic | Opus | High | JaMmusic | Unit tests | all children close |";
+    "| 1 | Coordinate single-repo music features | Epic | Opus | High | JaMmusic | design.md | Unit tests | all children close |";
   const doc = planTableDoc([
     epicJaMmusic,
     childRow({ epicChild: "row 1", repo: "JaMmusic" }),
@@ -734,7 +772,7 @@ Deno.test("AC13: a fully clean plan table (every rule satisfied) reports zero vi
   const doc = planTableDoc([
     EPIC_ROW,
     childRow({ epicChild: "Epic #1" }),
-    "| 3 | Manual verification: confirm validator output in Google Chrome | Epic #1 | Josh | Medium | web-jam-tools | none | Josh confirms he reviewed it |",
+    "| 3 | Manual verification: confirm validator output in Google Chrome | Epic #1 | Josh | Medium | web-jam-tools | design.md | none | Josh confirms he reviewed it |",
   ]);
   const violations = validate(doc);
   assertEquals(violations, []);
@@ -808,7 +846,7 @@ Deno.test("runLintPlanCli: valid document passes with exit code 0", async () => 
     const doc = planTableDoc([
       EPIC_ROW,
       childRow({ epicChild: "Epic #1" }),
-      "| 3 | Manual verification: confirm validator output in Google Chrome | Epic #1 | Josh | Medium | web-jam-tools | none | Josh confirms he reviewed it |",
+      "| 3 | Manual verification: confirm validator output in Google Chrome | Epic #1 | Josh | Medium | web-jam-tools | design.md | none | Josh confirms he reviewed it |",
     ]);
     await Deno.writeTextFile(planFile, doc);
 
@@ -849,7 +887,7 @@ Deno.test("runLintPlanCli: document with violations exits with code 1", async ()
 
     const doc = planTableDoc([
       EPIC_ROW,
-      childRow({ tier: "Flash-High" }),
+      childRow({ tier: "Terra-High" }),
     ]);
     await Deno.writeTextFile(planFile, doc);
 
@@ -1002,7 +1040,7 @@ Deno.test("AC1 (#1156): passes ONLY when Gate 1 disk record shows an approved, u
     const doc = planTableDoc([
       EPIC_ROW,
       childRow({ epicChild: "Epic #1" }),
-      "| 3 | Manual verification: test in browser | Epic #1 | Josh | Medium | web-jam-tools | none | Josh confirms review |",
+      "| 3 | Manual verification: test in browser | Epic #1 | Josh | Medium | web-jam-tools | design.md | none | Josh confirms review |",
     ]);
     await Deno.writeTextFile(planFile, doc);
 
@@ -1428,9 +1466,20 @@ Deno.test("lint-plan CLI warns when Chrome is absent using the real browser laun
     const binDir = path.join(tmpDir, "bin");
     await Deno.mkdir(binDir);
     await Deno.symlink("/bin/bash", path.join(binDir, "bash"));
-    await Deno.writeTextFile(path.join(binDir, "gh"), "#!/bin/bash\nprintf '[]\\n'\n", {
-      mode: 0o755,
-    });
+    // The fake gh answers the test-command check's file reads (web-jam-tools#2001): this
+    // checkout's deno.json for web-jam-tools, GitHub's 404 for every other file.
+    const denoJson = path.resolve(path.dirname(path.fromFileUrl(import.meta.url)), "../deno.json");
+    await Deno.writeTextFile(
+      path.join(binDir, "gh"),
+      [
+        "#!/bin/bash",
+        `if [[ "$2" == repos/WebJamApps/web-jam-tools/contents/deno.json* ]]; then exec /bin/cat '${denoJson}'; fi`,
+        `if [[ "$2" == */contents/* ]]; then echo 'gh: Not Found (HTTP 404)' >&2; exit 1; fi`,
+        "printf '[]\\n'",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
     const planFile = path.join(tmpDir, "plan.md");
     const designDoc = path.join(tmpDir, "design.md");
     const designContent = "# Approved Design\n";
@@ -1539,7 +1588,7 @@ Deno.test("epics case 03: a non-epic row whose Epic / child of cell is row 1, wh
 
 Deno.test('epics case 04: a non-epic row citing web-jam-tools#<N> "<title>" of an epic row passes', () => {
   const epic =
-    `| 1 | ${CASE_EPIC_TITLE} | Epic | Opus | High | web-jam-tools | Unit tests covering every validator rule | all children close |`;
+    `| 1 | ${CASE_EPIC_TITLE} | Epic | Opus | High | web-jam-tools | design.md | Unit tests covering every validator rule | all children close |`;
   const violations = validate(planTableDoc([epic, childRow({ epicChild: CASE_EPIC_CITATION })]));
   assertEquals(violations, []);
 });
@@ -1558,7 +1607,7 @@ Deno.test("epics case 05: none with a Tests cell mentioning an epic still fails:
 
 Deno.test("epics case 06: an epic row in JaMmusic with children in JaMmusic and web-jam-back fails: cross-repository work lives in web-jam-tools", () => {
   const epic =
-    "| 1 | Coordinate cross-repo music features | Epic | Opus | High | JaMmusic | Tests cover both child repositories | all children close |";
+    "| 1 | Coordinate cross-repo music features | Epic | Opus | High | JaMmusic | design.md | Tests cover both child repositories | all children close |";
   const doc = planTableDoc([
     epic,
     childRow({ epicChild: "row 1", repo: "JaMmusic" }),
@@ -1581,7 +1630,7 @@ Deno.test("epics case 07: an epic row in web-jam-tools with children in JaMmusic
 Deno.test('epics case 08: an epic row cited as JaMmusic#<N> "<title>" in JaMmusic, with a web-jam-back child citing it, fails', () => {
   const title = "Coordinate cross-repo music features";
   const epic =
-    `| 1 | ${title} | Epic | Opus | High | JaMmusic | Tests cover both child repositories | all children close |`;
+    `| 1 | ${title} | Epic | Opus | High | JaMmusic | design.md | Tests cover both child repositories | all children close |`;
   const doc = planTableDoc([
     epic,
     childRow({ epicChild: `JaMmusic#1355 "${title}"`, repo: "web-jam-back" }),
@@ -1727,7 +1776,7 @@ Deno.test("Appendix D Case 4: Closes when cell `PR merges` fails, naming the row
 Deno.test("Appendix D Case 5: Closes when cell `PR merges` on a row whose Epic / child of cell reads Epic passes — an epic closes when its children close", () => {
   const headings = extractDesignHeadings(APPENDIX_D_DESIGN_DOC);
   const epic =
-    "| 1 | Coordinate plan validation | Epic | Opus | High | web-jam-tools | Unit tests | PR merges |";
+    "| 1 | Coordinate plan validation | Epic | Opus | High | web-jam-tools | design.md | Unit tests | PR merges |";
   const doc = planTableDoc([
     epic,
     childRow({ epicChild: "row 1", closes: "the `deno task test` suite passes" }),
@@ -1740,7 +1789,7 @@ Deno.test("Appendix D Case 5: Closes when cell `PR merges` on a row whose Epic /
 Deno.test("Appendix D Case 6: Closes when cell `Josh confirms he ran it` on a row whose Model tier is Josh passes — a manual step", () => {
   const headings = extractDesignHeadings(APPENDIX_D_DESIGN_DOC);
   const joshRow =
-    "| 3 | Manual verification run | row 1 | Josh | Medium | web-jam-tools | None | Josh confirms he ran it |";
+    "| 3 | Manual verification run | row 1 | Josh | Medium | web-jam-tools | design.md | None | Josh confirms he ran it |";
   const doc = planTableDoc([
     EPIC_ROW,
     childRow({ epicChild: "row 1", closes: "the `deno task test` suite passes" }),
@@ -1749,4 +1798,875 @@ Deno.test("Appendix D Case 6: Closes when cell `Josh confirms he ran it` on a ro
   const violations = validate(doc, { designHeadings: headings });
   assertEquals(findRule(violations, "closes-when-unknown-heading").length, 0);
   assertEquals(findRule(violations, "closes-when-neither-heading-nor-command").length, 0);
+});
+
+// --- Appendix D — "A step after the merge and its commands" (web-jam-tools#1724) ---
+
+const STEP_AFTER_MERGE_DESIGN_DOC = `
+# Step After Merge Design Fixture
+
+### Manual Steps & Runbooks
+
+Requirements text here.
+`;
+
+for (const c of STEP_AFTER_MERGE_CASES) {
+  Deno.test(`Appendix D step-after-merge (lint-plan) ${c.name}`, () => {
+    const headings = extractDesignHeadings(STEP_AFTER_MERGE_DESIGN_DOC);
+    if (!c.isEpic && c.tier !== "Josh") {
+      const tierParts = c.tier.split("/").map((p) => p.trim()).filter(Boolean);
+      const direct = checkCriterionOrClosesCell(c.criterion, headings, {
+        hasModelLabel: true,
+        hasJoshLabel: tierParts.includes("Josh"),
+      });
+      if (c.expectedReason) {
+        assertEquals(direct.valid, false);
+        assertEquals(direct.reason, c.expectedReason);
+      } else {
+        assertEquals(direct.valid, true);
+      }
+    }
+
+    const rows = c.isEpic
+      ? [
+        `| 1 | Coordinate delivery | Epic | ${c.tier} | High | web-jam-tools | design.md | Unit tests covering every validator rule | ${c.criterion} |`,
+        childRow({ epicChild: "row 1", closes: "the `deno task test` suite passes" }),
+      ]
+      : c.tier === "Josh"
+      ? [
+        EPIC_ROW,
+        childRow({ epicChild: "row 1", closes: "the `deno task test` suite passes" }),
+        `| 3 | Manual step | row 1 | Josh | Medium | web-jam-tools | design.md | none | ${c.criterion} |`,
+      ]
+      : [
+        EPIC_ROW,
+        childRow({ epicChild: "row 1", tier: c.tier, closes: c.criterion }),
+      ];
+
+    const violations = validate(planTableDoc(rows), { designHeadings: headings });
+    if (c.expectedReason === "step-after-merge-missing-command") {
+      const found = findRule(violations, "closes-when-step-after-merge-missing-command");
+      assertEquals(found.length, 1);
+      assertStringIncludes(found[0].message, c.criterion);
+      assertStringIncludes(found[0].message, "command that starts the step is missing");
+    } else if (c.expectedReason === "step-after-merge-missing-josh") {
+      const found = findRule(violations, "closes-when-step-after-merge-missing-josh");
+      assertEquals(found.length, 1);
+      assertStringIncludes(found[0].message, c.criterion);
+      assertStringIncludes(found[0].message, "Josh");
+    } else {
+      assertEquals(violations, []);
+    }
+  });
+}
+
+// --- Appendix D — "Outcome wording in a criterion" (web-jam-tools#1775) ---
+
+for (const c of OUTCOME_WORDING_CASES) {
+  Deno.test(`Appendix D "Outcome wording in a criterion" (lint_plan helper) ${c.name}`, () => {
+    const headings = extractDesignHeadings(OUTCOME_WORDING_DESIGN_DOC);
+    if (c.unreadableDesign || c.isEpic) return;
+    if (c.namesDesign === false) {
+      const result = checkCriterionOrClosesCell(c.criterion, headings, {
+        labels: c.labels,
+        checkHeadingAndCommand: false,
+        checkOutcomeWording: false,
+      });
+      assertEquals(result.valid, true);
+      return;
+    }
+    const direct = checkCriterionOrClosesCell(c.criterion, headings, {
+      labels: c.labels,
+      checkHeadingAndCommand: c.labels.includes("Sol"),
+      checkOutcomeWording: true,
+    });
+    if (c.expectedOutcomeWord) {
+      assertEquals(direct.valid, false);
+      assertEquals(direct.reason, "outcome-wording");
+      assertEquals(direct.outcomeWord, c.expectedOutcomeWord);
+    } else {
+      assertEquals(direct.valid, true);
+    }
+  });
+}
+
+Deno.test("findOutcomeWordingViolation matches all banned phrases in any capitalisation outside quotes/backticks", () => {
+  for (
+    const phrase of [
+      "outcome",
+      "outcomes",
+      "OUTCOME",
+      "refuse",
+      "refused",
+      "Refuses",
+      "proceed",
+      "proceeds",
+      "PROCEEDING",
+      "fails closed",
+      "Fails Closed",
+      "FAILS OPEN",
+      "cannot tell",
+      "Cannot Tell",
+      "cannot be read",
+      "CANNOT BE READ",
+      "unable to determine",
+      "Unable To Determine",
+    ]
+  ) {
+    const hit = findOutcomeWordingViolation(`- [ ] check ${phrase} on "Priority Levels"`);
+    assertEquals(hit !== null, true, `Expected violation for "${phrase}"`);
+    assertEquals(
+      findOutcomeWordingViolation(`- [ ] builds "${phrase}" as written`),
+      null,
+      `Double-quoted "${phrase}" must be ignored`,
+    );
+    assertEquals(
+      findOutcomeWordingViolation(`- [ ] \`cmd --flag-${phrase.replace(/\s+/g, "-")}\` passes`),
+      null,
+      `Backtick-quoted "${phrase}" must be ignored`,
+    );
+  }
+  assertEquals(findOutcomeWordingViolation("- [ ] builds unrefused rows"), null);
+  assertEquals(findOutcomeWordingViolation("- [ ] Josh proceeds", { labels: ["Josh"] }), null);
+  // Smoke-check validateIssueBodyCriteria throws on outcome wording when enabled
+  const headings = extractDesignHeadings(OUTCOME_WORDING_DESIGN_DOC);
+  try {
+    validateIssueBodyCriteria(
+      "Item X",
+      "## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] Unable To Determine state fails",
+      headings,
+      { checkOutcomeWording: true },
+    );
+    throw new Error("Expected refusal");
+  } catch (err) {
+    assertStringIncludes((err as Error).message, 'issue "Item X"');
+    assertStringIncludes((err as Error).message, "Unable To Determine");
+  }
+});
+
+// --- Appendix D — "The plan's steps after the merge" (web-jam-tools#1801, Cases 1–7) ---
+
+function threeRowPlanDoc(opts: {
+  row2Tier: string;
+  row2Tests?: string;
+  row2Closes?: string;
+  stepsAfterMerge: string | null;
+}): string {
+  const row2Tests = opts.row2Tests ??
+    (opts.row2Tier === "Josh" ? "none — manual step" : "Unit tests verify the installers");
+  const row2Closes = opts.row2Closes ??
+    (opts.row2Tier === "Josh"
+      ? "Josh confirms he ran them"
+      : "`deno task install-skills` and `deno task install-codex` succeed");
+  return planTableDoc(
+    [
+      "| 1 | Coordinate skill updates | Epic | Opus | High | web-jam-tools | design.md | Unit tests cover validator rules | all children close |",
+      `| 2 | Update skill installers | row 1 | ${opts.row2Tier} | High | web-jam-tools | design.md | ${row2Tests} | ${row2Closes} |`,
+      "| 3 | Add unit tests for plan check | row 1 | Terra | High | web-jam-tools | design.md | Unit tests cover every case | `deno task test` passes |",
+    ],
+    opts.stepsAfterMerge,
+  );
+}
+
+async function lintTempPlanMarkdown(markdown: string) {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const planFile = path.join(tmpDir, "plan.md");
+    await Deno.writeTextFile(planFile, markdown);
+    return await lintPlanTableFile(planFile, { schema: TEST_SCHEMA });
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+}
+
+Deno.test("Appendix D plan steps after merge case 1: No ## Steps after the merge section refuses, naming the section", async () => {
+  const result = await lintTempPlanMarkdown(
+    threeRowPlanDoc({ row2Tier: "Hydrogen / Josh", stepsAfterMerge: null }),
+  );
+  assertEquals(result.valid, false);
+  const found = findRule(result.violations, "steps-after-merge-section-missing");
+  assertEquals(found.length, 1);
+  assertStringIncludes(found[0].message, "## Steps after the merge");
+});
+
+Deno.test("Appendix D plan steps after merge case 2: The section reads none -> pass", async () => {
+  const result = await lintTempPlanMarkdown(
+    threeRowPlanDoc({
+      row2Tier: "Hydrogen",
+      row2Closes: "`deno task test` passes",
+      stepsAfterMerge: "none",
+    }),
+  );
+  assertEquals(result.valid, true, JSON.stringify(result.violations));
+  assertEquals(result.violations, []);
+});
+
+Deno.test("Appendix D plan steps after merge case 3: - row 2 with install-skills and install-codex, row 2 tier Hydrogen / Josh -> pass", async () => {
+  const result = await lintTempPlanMarkdown(
+    threeRowPlanDoc({
+      row2Tier: "Hydrogen / Josh",
+      stepsAfterMerge: "- row 2: `deno task install-skills` and `deno task install-codex`",
+    }),
+  );
+  assertEquals(result.valid, true, JSON.stringify(result.violations));
+  assertEquals(result.violations, []);
+});
+
+Deno.test("Appendix D plan steps after merge case 4: - row 2 with commands, row 2 tier Hydrogen -> refused, naming row 2 and missing Josh label", async () => {
+  const result = await lintTempPlanMarkdown(
+    threeRowPlanDoc({
+      row2Tier: "Hydrogen",
+      stepsAfterMerge: "- row 2: `deno task install-skills` and `deno task install-codex`",
+    }),
+  );
+  assertEquals(result.valid, false);
+  const found = findRule(result.violations, "steps-after-merge-missing-josh");
+  assertEquals(found.length, 1);
+  assertStringIncludes(found[0].message, "row 2");
+  assertStringIncludes(found[0].message, "missing");
+  assertStringIncludes(found[0].message, "Josh");
+});
+
+Deno.test("Appendix D plan steps after merge case 5: - row 2 with commands, row 2 tier Josh -> refused, naming row 2 and missing model label", async () => {
+  const result = await lintTempPlanMarkdown(
+    threeRowPlanDoc({
+      row2Tier: "Josh",
+      stepsAfterMerge: "- row 2: `deno task install-skills` and `deno task install-codex`",
+    }),
+  );
+  assertEquals(result.valid, false);
+  const found = findRule(result.violations, "steps-after-merge-missing-model-label");
+  assertEquals(found.length, 1);
+  assertStringIncludes(found[0].message, "row 2");
+  assertStringIncludes(found[0].message, "missing");
+  assertStringIncludes(found[0].message, "model label");
+});
+
+Deno.test("Appendix D plan steps after merge case 6: - row 4 with install-skills -> refused, naming row 4", async () => {
+  const result = await lintTempPlanMarkdown(
+    threeRowPlanDoc({
+      row2Tier: "Hydrogen / Josh",
+      stepsAfterMerge: "- row 4: `deno task install-skills`",
+    }),
+  );
+  assertEquals(result.valid, false);
+  const found = findRule(result.violations, "steps-after-merge-unknown-row");
+  assertEquals(found.length, 1);
+  assertStringIncludes(found[0].message, "row 4");
+});
+
+Deno.test("Appendix D plan steps after merge case 7: - row 2: install the skill -> refused, naming row 2: no command", async () => {
+  const result = await lintTempPlanMarkdown(
+    threeRowPlanDoc({
+      row2Tier: "Hydrogen / Josh",
+      stepsAfterMerge: "- row 2: install the skill",
+    }),
+  );
+  assertEquals(result.valid, false);
+  const found = findRule(result.violations, "steps-after-merge-missing-command");
+  assertEquals(found.length, 1);
+  assertStringIncludes(found[0].message, "row 2: no command");
+});
+
+// --- Appendix D — "A plan built from several designs" ---
+
+Deno.test("Appendix D several designs, row 1: the eight-column header is refused, naming the expected header", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const planFile = path.join(tmpDir, "plan.md");
+    await Deno.writeTextFile(
+      planFile,
+      [
+        "# Old 8-Column Plan",
+        "",
+        "| # | Proposed title | Epic / child of | Model tier | Priority | Repo | Tests | Closes when |",
+        "|---|---|---|---|---|---|---|---|",
+        "| 1 | Coordinate work | Epic | Opus | High | web-jam-tools | Unit tests | all children close |",
+        "",
+      ].join("\n"),
+    );
+    const err = await assertRejects(
+      () => lintPlanFile(planFile, { schema: TEST_SCHEMA }),
+      Error,
+      "No Gate 2 plan table found",
+    );
+    assertStringIncludes(
+      err.message,
+      "| # | Proposed title | Epic / child of | Model tier | Priority | Repo | Design | Tests | Closes when |",
+    );
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("Appendix D several designs, row 6: a blank Design cell is refused, naming the row", () => {
+  for (const design of ["", "**"]) {
+    const plan = planTableDoc([
+      `| 1 | Coordinate delivery | Epic | Opus | High | web-jam-tools | ${design} | Unit tests cover every validator rule | All child sub-issues close |`,
+    ]);
+    const violations = findRule(
+      validate(plan, { designDocPaths: ["/tmp/Ops/a-design.md"] }),
+      "cell-missing",
+    );
+    assertEquals(violations.length, 1);
+    assertEquals(violations[0].column, "Design");
+    assertStringIncludes(violations[0].message, "Row 1");
+  }
+});
+
+Deno.test("Appendix D several designs, row 7: two paths in one Design cell are refused", () => {
+  const plan = planTableDoc([
+    "| 1 | Implement work | web-jam-tools#1 | Terra | High | web-jam-tools | Ops/a-design.md, Hooks/b-design.md | Unit tests cover every validator rule | `deno task test` passes |",
+  ]);
+  const violations = findRule(
+    validate(plan, { designDocPaths: ["/tmp/Ops/a-design.md", "/tmp/Hooks/b-design.md"] }),
+    "design-multiple",
+  );
+  assertEquals(violations.length, 1);
+  assertStringIncludes(violations[0].message, "Row 1");
+  assertStringIncludes(violations[0].message, "one design per row");
+});
+
+Deno.test("A Design basename shared by two supplied designs is ambiguous", () => {
+  const plan = planTableDoc([
+    "| 1 | Coordinate work | Epic | Opus | High | web-jam-tools | Ops/x-design.md | Unit tests cover every validator rule | all children close |",
+    "| 2 | Implement shared name | row 1 | Terra | High | web-jam-tools | x-design.md | Unit tests cover every validator rule | `deno task test` passes |",
+    "| 3 | Implement hooks part | row 1 | Terra | High | web-jam-tools | Hooks/x-design.md | Unit tests cover every validator rule | `deno task test` passes |",
+  ]);
+  const violations = findRule(
+    validate(plan, {
+      designDocPaths: ["/tmp/Ops/x-design.md", "/tmp/Hooks/x-design.md"],
+    }),
+    "design-ambiguous",
+  );
+  assertEquals(violations.length, 1);
+  assertStringIncludes(violations[0].message, "Row 2");
+  assertStringIncludes(violations[0].message, "Ops/x-design.md");
+  assertStringIncludes(violations[0].message, "Hooks/x-design.md");
+});
+
+// The Appendix D fixture uses two designs with one shared heading.
+
+async function multiDesignRoot(): Promise<
+  { root: string; docA: string; docB: string; contentA: string; contentB: string }
+> {
+  const root = await Deno.makeTempDir();
+  await Deno.mkdir(path.join(root, "Ops"));
+  await Deno.mkdir(path.join(root, "Hooks"));
+  const docA = path.join(root, "Ops", "a-design.md");
+  const docB = path.join(root, "Hooks", "b-design.md");
+  const contentA = "# A\n\n### The command\n\nText.\n\n## Both surfaces\n\nText.\n";
+  const contentB = "# B\n\n### The private-folder guard\n\nText.\n\n## Both surfaces\n\nText.\n";
+  await Deno.writeTextFile(docA, contentA);
+  await Deno.writeTextFile(docB, contentB);
+  return { root, docA, docB, contentA, contentB };
+}
+
+async function recordDesignApprovals(
+  r: { root: string; docA: string; docB: string; contentA: string; contentB: string },
+  approveSecond = true,
+) {
+  await openGate1Record(r.docA, r.contentA, { stateDir: r.root });
+  await approveGate1Record(r.docA, "Approved A.", { stateDir: r.root });
+  await openGate1Record(r.docB, r.contentB, { stateDir: r.root });
+  if (approveSecond) {
+    await approveGate1Record(r.docB, "Approved B.", { stateDir: r.root });
+  }
+}
+
+const MD_EPIC =
+  "| 1 | Coordinate the shared work | Epic | Opus | High | web-jam-tools | Ops/a-design.md | Unit tests cover every validator rule | All child sub-issues close |";
+function mdRow(
+  n: number,
+  title: string,
+  design: string,
+  closes: string,
+): string {
+  return `| ${n} | ${title} | row 1 | Terra | High | web-jam-tools | ${design} | Unit tests cover every validator rule | ${closes} |`;
+}
+
+Deno.test("Appendix D several designs, rows 2, 3, 5, 12 and 14: each row passes against its own design and the CLI prints both Gate 1 approvals", async () => {
+  const r = await multiDesignRoot();
+  try {
+    await recordDesignApprovals(r);
+    const planFile = path.join(r.root, "plan.md");
+    await Deno.writeTextFile(
+      planFile,
+      planTableDoc([
+        MD_EPIC,
+        mdRow(2, "Add the command parser", "Ops/a-design.md", 'builds "The command" as written'),
+        mdRow(
+          3,
+          "Block the private folder reads",
+          "Hooks/b-design.md",
+          'builds "The private-folder guard" as written',
+        ),
+        mdRow(
+          4,
+          "Explain denials to the user",
+          "Ops/a-design.md",
+          'builds "Both surfaces" as written',
+        ),
+      ]),
+    );
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const code = await lintPlanCli(
+      [
+        planFile,
+        "--design-doc",
+        r.docA,
+        "--design-doc",
+        r.docB,
+        "--state-dir",
+        r.root,
+        "--no-open",
+      ],
+      {
+        schema: TEST_SCHEMA,
+        runGh: emptyOpenIssues,
+        log: (line) => logs.push(line),
+        errorLog: (line) => errors.push(line),
+        renderDesignDocFileImpl: () => {},
+      },
+    );
+    assertEquals(code, 0, errors.join("\n"));
+    const approvals = logs.filter((line) => line.startsWith("Gate 1 approval recorded "));
+    assertEquals(approvals.length, 2);
+    assertStringIncludes(approvals[0], "Ops/a-design.md");
+    assertStringIncludes(approvals[0], '"Approved A."');
+    assertStringIncludes(approvals[1], "Hooks/b-design.md");
+    assertStringIncludes(approvals[1], '"Approved B."');
+  } finally {
+    await Deno.remove(r.root, { recursive: true });
+  }
+});
+
+Deno.test("Appendix D several designs, row 4: a heading from another design is refused, naming the row, heading and design", async () => {
+  const r = await multiDesignRoot();
+  try {
+    await recordDesignApprovals(r);
+    const planFile = path.join(r.root, "plan.md");
+    await Deno.writeTextFile(
+      planFile,
+      planTableDoc([
+        MD_EPIC,
+        mdRow(
+          2,
+          "Block the private folder reads",
+          "Hooks/b-design.md",
+          'builds "The command" as written',
+        ),
+      ]),
+    );
+    const res = await lintPlanFile(planFile, {
+      schema: TEST_SCHEMA,
+      designDocPaths: [r.docA, r.docB],
+      stateDir: r.root,
+      runGh: emptyOpenIssues,
+    });
+    assertEquals(res.valid, false);
+    const v = findRule(res.violations, "closes-when-unknown-heading");
+    assertEquals(v.length, 1);
+    assertStringIncludes(v[0].message, "Row 2");
+    assertStringIncludes(v[0].message, "The command");
+    assertStringIncludes(v[0].message, "Hooks/b-design.md");
+  } finally {
+    await Deno.remove(r.root, { recursive: true });
+  }
+});
+
+Deno.test("Appendix D several designs, rows 8 and 9: an unlisted cell path and an unused flag path are both refused", async () => {
+  const r = await multiDesignRoot();
+  try {
+    await recordDesignApprovals(r);
+    const planFile = path.join(r.root, "plan.md");
+    await Deno.writeTextFile(
+      planFile,
+      planTableDoc([
+        MD_EPIC,
+        mdRow(2, "Add the command parser", "Ops/c-design.md", 'builds "The command" as written'),
+      ]),
+    );
+    const res = await lintPlanFile(planFile, {
+      schema: TEST_SCHEMA,
+      designDocPaths: [r.docA, r.docB],
+      stateDir: r.root,
+      runGh: emptyOpenIssues,
+    });
+    assertEquals(res.valid, false);
+    const notGiven = findRule(res.violations, "design-not-provided");
+    assertEquals(notGiven.length, 1);
+    assertStringIncludes(notGiven[0].message, "Row 2");
+    assertStringIncludes(notGiven[0].message, "Ops/c-design.md");
+    const unused = findRule(res.violations, "unused-design-doc");
+    assertEquals(unused.length, 1);
+    assertStringIncludes(unused[0].message, "Hooks/b-design.md");
+  } finally {
+    await Deno.remove(r.root, { recursive: true });
+  }
+});
+
+for (
+  const gate of [
+    { row: 10, description: "still open at Gate 1", changed: false },
+    { row: 11, description: "changed after Gate 1 approval", changed: true },
+  ]
+) {
+  Deno.test(`Appendix D several designs, row ${gate.row}: a design ${gate.description} is refused, naming the design`, async () => {
+    const r = await multiDesignRoot();
+    try {
+      await recordDesignApprovals(r, gate.changed);
+      if (gate.changed) {
+        await Deno.writeTextFile(r.docB, r.contentB + "\n## Added after approval\n");
+      }
+      const planFile = path.join(r.root, "plan.md");
+      await Deno.writeTextFile(
+        planFile,
+        planTableDoc([
+          MD_EPIC,
+          mdRow(2, "Add the command parser", "Ops/a-design.md", 'builds "The command" as written'),
+          mdRow(
+            3,
+            "Block the private folder reads",
+            "Hooks/b-design.md",
+            'builds "The private-folder guard" as written',
+          ),
+        ]),
+      );
+      const res = await lintPlanFile(planFile, {
+        schema: TEST_SCHEMA,
+        designDocPaths: [r.docA, r.docB],
+        stateDir: r.root,
+        runGh: emptyOpenIssues,
+      });
+      assertEquals(res.valid, false);
+      const v = findRule(res.violations, "gate1-approval-missing");
+      assertEquals(v.length, 1);
+      assertStringIncludes(v[0].message, "Hooks/b-design.md");
+    } finally {
+      await Deno.remove(r.root, { recursive: true });
+    }
+  });
+}
+
+Deno.test("Appendix D several designs, row 13: lint renders one plan table with all 11 rows visible in filing order and the total above it", async () => {
+  const r = await multiDesignRoot();
+  try {
+    await recordDesignApprovals(r);
+    const aTitles = [
+      "Add the command parser",
+      "Wire the retry loop",
+      "Persist the ledger totals",
+      "Render the weekly digest",
+      "Guard the export path",
+      "Rotate the signing key",
+    ];
+    const bTitles = [
+      "Block the private folder reads",
+      "Log each denied hook call",
+      "Allow the safe temp folder",
+      "Explain denials to the user",
+    ];
+    const rows = [MD_EPIC];
+    aTitles.forEach((t, i) =>
+      rows.push(mdRow(i + 2, t, "Ops/a-design.md", 'builds "The command" as written'))
+    );
+    bTitles.forEach((t, i) =>
+      rows.push(
+        mdRow(i + 8, t, "Hooks/b-design.md", 'builds "The private-folder guard" as written'),
+      )
+    );
+    assertEquals(rows.length, 11);
+    const planFile = path.join(r.root, "plan.md");
+    await Deno.writeTextFile(planFile, planTableDoc(rows));
+
+    const errors: string[] = [];
+    let renders = 0;
+    const { renderDesignDocFile } = await import("../scripts/render_design_doc.ts");
+    const code = await lintPlanCli(
+      [
+        planFile,
+        "--design-doc",
+        r.docA,
+        "--design-doc",
+        r.docB,
+        "--state-dir",
+        r.root,
+        "--no-open",
+      ],
+      {
+        schema: TEST_SCHEMA,
+        runGh: emptyOpenIssues,
+        log: () => {},
+        errorLog: (e) => errors.push(e),
+        renderDesignDocFileImpl: (i, o, opts) => {
+          renders++;
+          renderDesignDocFile(i, o, opts);
+        },
+      },
+    );
+    assertEquals(code, 0, errors.join("\n"));
+    assertEquals(renders, 1);
+    const html = await Deno.readTextFile(path.join(r.root, "plan.html"));
+    assertEquals(html.match(/<table[ >]/g)?.length, 1);
+    const total = '<p class="plan-table-total">Total rows: 11</p>';
+    assertStringIncludes(html, total);
+    assertEquals(html.indexOf(total) < html.indexOf("<table"), true);
+    assertEquals(html.match(/data-default-size="all"/g)?.length, 1);
+    assertStringIncludes(
+      html,
+      'var initialOptionValue = defaultSizeAttr === "all" ? "all" : String(DEFAULT_PAGE_SIZE);',
+    );
+    const order = ["Coordinate the shared work", ...aTitles, ...bTitles].map((t) =>
+      html.indexOf(t)
+    );
+    assertEquals(order.every((n) => n > 0), true);
+    assertEquals([...order].sort((x, y) => x - y), order);
+  } finally {
+    await Deno.remove(r.root, { recursive: true });
+  }
+});
+
+// --- Appendix D — Case Lists: Retiring code (web-jam-tools#1526) ---
+
+Deno.test("Retiring code Case 1: retiring row naming removed key and package passes", () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "model/outreach: retire the server's reply scan",
+      closes: "removes REPLY_SORTER_API_KEY and the sorter package; tests pass",
+    }),
+  ]);
+  assertEquals(findRule(validate(doc), "retiring-row-missing-cleanup"), []);
+});
+
+Deno.test("Retiring code Case 2: retiring row naming nothing it removes fails and names the row", () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "model/outreach: retire the server's reply scan",
+      closes: 'builds "The reply scan" as written; `deno task test` passes',
+    }),
+  ]);
+  const hits = findRule(validate(doc), "retiring-row-missing-cleanup");
+  assertEquals(hits.length, 1);
+  assertEquals(hits[0].column, "Closes when");
+  assertStringIncludes(hits[0].message, "Row 2");
+  assertStringIncludes(hits[0].message, "model/outreach: retire the server's reply scan");
+});
+
+Deno.test('Retiring code Case 3: retiring row reading "nothing else to remove" passes', () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "scripts: remove the old backup script",
+      closes: "`nothing else to remove`; `deno task test` passes",
+    }),
+  ]);
+  assertEquals(findRule(validate(doc), "retiring-row-missing-cleanup"), []);
+});
+
+Deno.test("Retiring code Case 4: delete row with no cleanup named fails and names the row", () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "hooks: delete the unused reminder hook",
+      tests: "Unit tests verify the hook is unregistered",
+      closes: "—",
+    }),
+  ]);
+  const hits = findRule(validate(doc), "retiring-row-missing-cleanup");
+  assertEquals(hits.length, 1);
+  assertStringIncludes(hits[0].message, "Row 2");
+  assertStringIncludes(hits[0].message, "hooks: delete the unused reminder hook");
+});
+
+Deno.test("Retiring code Case 5: drop row naming the index it removes passes", () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "db: drop the legacy venues collection",
+      closes: "drops `venues` collection and `venues_legacy_idx` index; `npm test` passes",
+    }),
+  ]);
+  assertEquals(findRule(validate(doc), "retiring-row-missing-cleanup"), []);
+});
+
+Deno.test("Retiring code Case 6: non-retiring row passes without cleanup text", () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "JaMmusic: add the admin menu",
+      closes: 'builds "The admin menu" as written',
+    }),
+  ]);
+  assertEquals(findRule(validate(doc), "retiring-row-missing-cleanup"), []);
+});
+
+Deno.test('Retiring code: quoting a heading containing "Retiring" or mentioning package.json does not bypass the check', () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "scripts: retire the legacy sync command",
+      tests: "Unit tests check `package.json` script registration",
+      closes: 'builds "Retiring code" as written',
+    }),
+  ]);
+  const hits = findRule(validate(doc), "retiring-row-missing-cleanup");
+  assertEquals(hits.length, 1);
+});
+
+Deno.test("Retiring code: cleanup named in Tests cell passes, while compound non-retiring verbs are not misread", () => {
+  const docWithTestsCleanup = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "outreach: remove legacy reply sorter client",
+      tests: "Tests prove REPLY_SORTER_API_KEY and `reply-sorter` package are removed",
+      closes: 'builds "The reply sorter" as written',
+    }),
+    childRow({
+      title: "ui: add drag-and-drop venue ordering",
+      closes: 'builds "Ordering UI" as written',
+    }),
+  ]);
+  assertEquals(findRule(validate(docWithTestsCleanup), "retiring-row-missing-cleanup"), []);
+});
+
+Deno.test("Retiring code: prose removal verbs and generic nouns without named items fail", () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "model/outreach: retire the server's reply scan",
+      closes: "the reply scan is removed; deno task test passes",
+    }),
+    childRow({
+      title: "hooks: delete the unused reminder hook",
+      tests: "Unit tests verify the hook is deleted",
+      closes: "—",
+    }),
+    childRow({
+      title: "scripts: remove the old backup script",
+      closes: "the script is gone and nothing calls it",
+    }),
+    childRow({
+      title: "model/outreach: retire the server's reply scan",
+      tests: "Tests cover the settings page",
+      closes: "—",
+    }),
+    childRow({
+      title: "db: drop the legacy venues collection",
+      closes: "the venues index page still loads",
+    }),
+  ]);
+  const hits = findRule(validate(doc), "retiring-row-missing-cleanup");
+  assertEquals(hits.length, 5);
+});
+
+Deno.test("Retiring code: backticked packages, paths, and settings pass while backticked commands alone fail", () => {
+  const passingDoc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "scripts: remove the old backup script",
+      tests: "Tests confirm `scripts/backup.sh` and `backupEnabled` are removed",
+      closes: "`deno task test` passes",
+    }),
+    childRow({
+      title: "outreach: retire sorter package",
+      closes: "removes `@webjam/sorter`",
+    }),
+  ]);
+  assertEquals(findRule(validate(passingDoc), "retiring-row-missing-cleanup"), []);
+
+  const commandOnlyDoc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "scripts: remove the old backup script",
+      tests: "`npm test` and `deno task check` pass",
+      closes: "script is `deleted`",
+    }),
+  ]);
+  assertEquals(findRule(validate(commandOnlyDoc), "retiring-row-missing-cleanup").length, 1);
+});
+
+Deno.test("Retiring code: backticked tokens without removal in the same clause fail", () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "model/outreach: retire the server's reply scan",
+      tests: "New cases in `test/outreach_reply.test.ts` pass",
+      closes: "—",
+    }),
+    childRow({
+      title: "model/outreach: retire the server's reply scan",
+      closes: "`design:lint-plan` passes",
+    }),
+    childRow({
+      title: "routes: drop the delete-many routes",
+      tests: "Vitest cases with `gig:announce` granted",
+      closes: "—",
+    }),
+    childRow({
+      title: "hooks: delete the unused reminder hook",
+      closes: "CI passes on `web-jam-tools`",
+    }),
+    childRow({
+      title: "hooks: delete the unused reminder hook",
+      tests: "New cases in `test/outreach_reply.test.ts` pass; old hook is deleted",
+      closes: "—",
+    }),
+  ]);
+  assertEquals(findRule(validate(doc), "retiring-row-missing-cleanup").length, 5);
+});
+
+Deno.test("Retiring code: hyphenated non-retiring titles pass without cleanup text", () => {
+  const doc = planTableDoc([
+    EPIC_ROW,
+    childRow({
+      title: "ui: add a drop-down venue filter",
+      closes: 'builds "Drop-down filter" as written',
+    }),
+    childRow({
+      title: "ui: add a drop-in admin panel",
+      closes: 'builds "Admin panel" as written',
+    }),
+    childRow({
+      title: "ui: add a remove-gig button",
+      closes: 'builds "Remove-gig button" as written',
+    }),
+    childRow({
+      title: "routes: stop serving delete-many routes",
+      tests: "Vitest cases with `gig:announce` granted",
+      closes: 'builds "Stop serving routes" as written',
+    }),
+  ]);
+  assertEquals(findRule(validate(doc), "retiring-row-missing-cleanup"), []);
+});
+
+// --- "Test commands an issue names" (web-jam-tools#2001) ---
+
+Deno.test("lint-plan refuses a web-jam-back row whose Closes when cell runs npx mocha, naming the row (web-jam-tools#2001)", async () => {
+  const file = await Deno.makeTempFile({ suffix: ".md" });
+  try {
+    await Deno.writeTextFile(
+      file,
+      planTableDoc([
+        EPIC_ROW,
+        childRow({
+          repo: "web-jam-back",
+          closes: "`npx mocha test/a.spec.ts` passes",
+          tests: "unit tests, `npm run test:lint`",
+        }),
+      ]),
+    );
+    const result = await lintPlanTableFile(file, { schema: TEST_SCHEMA });
+    const found = result.violations.filter((v) => v.rule === "test-command-not-provided");
+    assertEquals(found.length, 1);
+    assertEquals(found[0].column, "Closes when");
+    assertStringIncludes(found[0].message, 'Row 2 ("Reject missing model tiers")');
+    assertStringIncludes(found[0].message, "`npx mocha`");
+    assertEquals(result.valid, false);
+  } finally {
+    await Deno.remove(file);
+  }
 });

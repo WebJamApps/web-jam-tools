@@ -3,6 +3,8 @@
 import type {
   CandidateVenue,
   EmailTemplate,
+  FirstPitchStage,
+  FollowUpStage,
   PitchEmail,
   PitchPreview,
   TargetWeekend,
@@ -11,6 +13,23 @@ import type {
   VenueTweak,
 } from "./types.ts";
 import { fetchPitchPreviews, type FetchPitchPreviewsOptions } from "./outreach_api.ts";
+
+const FIRST_PITCH_STAGES: FirstPitchStage[] = ["cold", "returning", "upcoming"];
+
+const FOLLOW_UP_STAGE: Record<FirstPitchStage, FollowUpStage> = {
+  cold: "second-pitch",
+  returning: "second-pitch-returning",
+  upcoming: "second-pitch-upcoming",
+};
+
+const FOLLOW_UP_STAGES: FollowUpStage[] = Object.values(FOLLOW_UP_STAGE);
+
+/** What the backend writes for [First Pitch Date] when it holds no first-pitch date. */
+const FIRST_PITCH_DATE_FALLBACK = "earlier this season";
+
+// A date as the backend formats it, e.g. "Saturday, October 17".
+const PITCH_DATE_RE =
+  /(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (?:January|February|March|April|May|June|July|August|September|October|November|December) (?:3[01]|[12]\d|[1-9])(?!\d)/g;
 
 export const BANNED_VOICE_WORDS = [
   "exciting",
@@ -318,10 +337,28 @@ export function detectConversationContext(venue: CandidateVenue): ConversationCo
   return null;
 }
 
+/** True once the venue holds a pitch for the target weekend, so its next one is a follow-up. */
+export function isAlreadyPitched(venue: CandidateVenue): boolean {
+  return Boolean(venue.lastPitchDate);
+}
+
+/** The opener for a venue's first pitch. A follow-up opens with its own template's line. */
+function openerContext(venue: CandidateVenue): ConversationContext {
+  return isAlreadyPitched(venue) ? null : detectConversationContext(venue);
+}
+
 export function resolveVenueStage(
   venue: CandidateVenue,
   options?: RenderPitchOptions,
 ): TemplateStage {
+  const relationship = resolveRelationshipStage(venue, options);
+  return isAlreadyPitched(venue) ? FOLLOW_UP_STAGE[relationship] : relationship;
+}
+
+function resolveRelationshipStage(
+  venue: CandidateVenue,
+  options?: RenderPitchOptions,
+): FirstPitchStage {
   if (options?.isReturningVenue) return "returning";
   if (venue.reason?.lastGigDate && venue.reason.lastGigDate !== "never") return "returning";
   if (venue.lastGig && (venue.lastGig.datetime || venue.lastGig.date)) return "returning";
@@ -411,6 +448,7 @@ function substituteTokens(
     targetDates: string;
     bookingPeriod: string;
     nextGigDate: string;
+    firstPitchDate: string;
     customBody?: string;
   },
 ): string {
@@ -445,6 +483,9 @@ function substituteTokens(
   // 6. Replace [Next Gig Date]
   result = result.replace(/\[Next Gig Date\]/gi, () => tokens.nextGigDate);
 
+  // 7. Replace [First Pitch Date]
+  result = result.replace(/\[First Pitch Date\]/gi, () => tokens.firstPitchDate);
+
   return result;
 }
 
@@ -473,6 +514,10 @@ export function renderPitch(
 
   // Find matching template from fetched templates or default fallback pool
   const allTemplates = templates && templates.length > 0 ? templates : DEFAULT_TEMPLATES;
+  // A follow-up never falls back to another stage, matching the backend's refusal.
+  if (isAlreadyPitched(venue) && !findTemplateIn(allTemplates, type, stage)) {
+    throw new Error(`no active ${stage} template for type ${type}`);
+  }
   const template = findTemplateIn(allTemplates, type, stage) ||
     // Backend findTemplate(): a returning request with no returning variant of the type falls
     // back to that same type's cold template — never to another type's or stage's copy.
@@ -485,7 +530,7 @@ export function renderPitch(
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
   const contactName = options.contactName || venue.contactName || "";
 
-  const conversationContext = detectConversationContext(venue);
+  const conversationContext = openerContext(venue);
   const introHtml = resolveIntroHtml(template, stage, conversationContext);
 
   const hasConversationIntro = Boolean(conversationContext);
@@ -500,6 +545,7 @@ export function renderPitch(
     targetDates: weekend.label,
     bookingPeriod,
     nextGigDate: formatNextGigDate(venue),
+    firstPitchDate: FIRST_PITCH_DATE_FALLBACK,
     customBody,
   };
 
@@ -669,6 +715,7 @@ function substituteNonCustomBodyTokens(
     targetDates: string;
     bookingPeriod: string;
     nextGigDate: string;
+    firstPitchDate: string;
   },
 ): string {
   // Protect "[Custom Body]" from substituteTokens' own custom-body handling so every other
@@ -678,16 +725,23 @@ function substituteNonCustomBodyTokens(
 }
 
 // The stored templates a rendered pitch may legitimately have come from, declared stage first.
-// The backend decides the stage itself from linked gigs (past gig gives returning, else
-// upcoming gig gives upcoming, else cold, with returning/upcoming requests falling back to
-// cold when unauthored), which the local gig-history prediction cannot reproduce — so all
-// three stages of the declared type are candidates.
-function findDeclaredTemplates(pitch: PitchEmail, templates: EmailTemplate[]): EmailTemplate[] {
+// The backend decides the relationship itself from linked gigs (past gig gives returning, else
+// upcoming gig gives upcoming, else cold, with returning/upcoming first pitches falling back to
+// cold when unauthored), which the local gig-history prediction cannot reproduce — so every
+// relationship of the declared type is a candidate. An already pitched venue may match only a
+// follow-up stage, so a first pitch drafted for it is refused.
+function findDeclaredTemplates(
+  pitch: PitchEmail,
+  venue: CandidateVenue,
+  templates: EmailTemplate[],
+): EmailTemplate[] {
   const type = pitch.templateType as TemplateVenueType | undefined;
   if (!type) return [];
-  const declared: TemplateStage = (pitch.templateStage as TemplateStage) || "cold";
-  const all: TemplateStage[] = ["cold", "returning", "upcoming"];
-  const stages: TemplateStage[] = [declared, ...all.filter((st) => st !== declared)];
+  const allowed: TemplateStage[] = isAlreadyPitched(venue) ? FOLLOW_UP_STAGES : FIRST_PITCH_STAGES;
+  const declared = pitch.templateStage as TemplateStage;
+  const stages = allowed.includes(declared)
+    ? [declared, ...allowed.filter((st) => st !== declared)]
+    : allowed;
   const pool = templates && templates.length > 0 ? templates : DEFAULT_TEMPLATES;
   const found: EmailTemplate[] = [];
   for (const stage of stages) {
@@ -712,45 +766,58 @@ export function renderCustomHtml(customText: string): string {
     .join("\n");
 }
 
-function matchesSkeleton(skeleton: string, actualHtml: string): boolean {
-  // The wrapper-injected link colour is normalised away on BOTH sides. stripDarkWrapper() already
-  // removes it from a wrapped render, but the backend deliberately leaves an <a> alone when the
-  // template already declares a color: of its own. A template using the same link colour as the
-  // wrapper would therefore keep it in the skeleton while the render lost it, and a faithful email
-  // would be refused as a divergence. Normalising both sides makes the comparison symmetric by
-  // construction, rather than relying on the strip being a perfect inverse of what was applied.
-  const unwrappedHtml = stripInlineLinkColor(stripDarkWrapper(actualHtml));
-  const normalizedSkeleton = stripInlineLinkColor(skeleton);
-  const markerIndex = normalizedSkeleton.indexOf(CUSTOM_BODY_MARKER);
-  if (markerIndex === -1) {
-    // No declared [Custom Body] slot in this template: the fixed prose must match exactly.
-    return unwrappedHtml === normalizedSkeleton;
-  }
+// Mirrors web-jam-back's sanitizeTemplateText(), the voice-rule rewrite buildPitchEmail applies.
+export function sanitizeTemplateText(text: string): string {
+  return text
+    .replace(/\breaching out\b/gi, (m) => (m[0] === "R" ? "Connecting" : "connecting"))
+    .replace(/\breach out\b/gi, (m) => (m[0] === "R" ? "Connect" : "connect"))
+    .replace(/\bperfect fit\b/gi, (m) => (m[0] === "P" ? "Great match" : "great match"));
+}
 
-  const prefix = normalizedSkeleton.slice(0, markerIndex);
-  const suffix = normalizedSkeleton.slice(markerIndex + CUSTOM_BODY_MARKER.length);
+// The wrapper-injected link colour is normalised away on BOTH sides. stripDarkWrapper() already
+// removes it from a wrapped render, but the backend deliberately leaves an <a> alone when the
+// template already declares a color: of its own. A template using the same link colour as the
+// wrapper would therefore keep it in the expectation while the render lost it, and a faithful
+// email would be refused as a divergence. Normalising both sides makes the comparison symmetric
+// by construction, rather than relying on the strip being a perfect inverse of what was applied.
+function sameRender(expected: string, actualHtml: string): boolean {
+  return stripInlineLinkColor(stripDarkWrapper(actualHtml)) === stripInlineLinkColor(expected);
+}
 
-  // Empty custom body: the real renderer removes the marker AND its one trailing newline
-  // together, so no gap remains at all.
-  const emptyVariant = prefix + suffix.replace(/^\r?\n/, "");
-  if (unwrappedHtml === emptyVariant) {
-    return true;
-  }
+/**
+ * web-jam-back's buildPitchEmail: the intro is sanitized on its own; the body has the marker
+ * replaced by `slot` (the escaped customBody, or "") and is then sanitized; the two are joined
+ * directly. Sanitizing each side alone keeps a phrase from being rewritten across the join. A
+ * body with no marker gets the slot appended after a newline, as fillCustomBodyMarker does.
+ */
+function matchesBackendRender(
+  intro: string,
+  body: string,
+  slot: string,
+  actualHtml: string,
+): boolean {
+  const filledBody = body.includes(CUSTOM_BODY_MARKER)
+    ? body.split(CUSTOM_BODY_MARKER).join(slot)
+    : slot
+    ? `${body}\n${slot}`
+    : body;
+  // The backend never trims, so authored whitespace at either end is part of the render.
+  const expected = `${sanitizeTemplateText(intro)}${sanitizeTemplateText(filledBody)}`;
+  return sameRender(expected, actualHtml);
+}
 
-  // Non-empty custom body: the marker is replaced by free-form content, so the fixed prose on
-  // either side — suffix included, with its newline — must still reappear verbatim, with only
-  // the [Custom Body] slot's content varying. The local renderer separates intro and slot with
-  // a newline; the backend concatenates them directly, so that one newline is optional.
-  const prefixNoGap = prefix.replace(/\r?\n$/, "");
-  if (
-    unwrappedHtml.startsWith(prefixNoGap) &&
-    unwrappedHtml.endsWith(suffix) &&
-    unwrappedHtml.length > prefixNoGap.length + suffix.length
-  ) {
-    return true;
-  }
-
-  return false;
+/**
+ * renderPitch: intro and body are joined with a newline, and the marker and its one trailing
+ * newline are replaced by `slot` (the hook, placeholders filled) followed by a newline, or
+ * removed when there is no hook.
+ */
+function matchesLocalRender(intro: string, body: string, slot: string, actualHtml: string) {
+  const skeleton = `${intro}\n${body}`.trim();
+  const markerIndex = skeleton.indexOf(CUSTOM_BODY_MARKER);
+  if (markerIndex === -1) return sameRender(skeleton, actualHtml);
+  const prefix = skeleton.slice(0, markerIndex);
+  const suffix = skeleton.slice(markerIndex + CUSTOM_BODY_MARKER.length).replace(/^\r?\n/, "");
+  return sameRender(`${prefix}${slot ? `${slot}\n` : ""}${suffix}`, actualHtml);
 }
 
 /**
@@ -778,7 +845,7 @@ export function verifyPitchAgainstTemplate(
     );
   }
 
-  const candidates = findDeclaredTemplates(pitch, templates);
+  const candidates = findDeclaredTemplates(pitch, venue, templates);
   if (candidates.length === 0) {
     return violation(
       `No stored Template record found matching the declared type "${pitch.templateType}" / stage "${pitch.templateStage}" — cannot verify fidelity.`,
@@ -803,7 +870,7 @@ function divergenceFromTemplate(
   template: EmailTemplate,
 ): string | null {
   const stage: TemplateStage = template.stage || "cold";
-  const conversationContext = detectConversationContext(venue);
+  const conversationContext = openerContext(venue);
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
   const contactName = options.contactName || venue.contactName || pitch.contactName || "";
 
@@ -816,10 +883,20 @@ function divergenceFromTemplate(
   };
 
   // The backend fills a missing contact name with "there"; the local renderer drops it.
-  const tokenVariants = [tokens];
-  if (!contactName.trim()) {
-    tokenVariants.push({ ...tokens, contactName: "there" });
-  }
+  const contactNames = contactName.trim() ? [contactName] : [contactName, "there"];
+
+  // Candidates carry no first-pitch date, so the [First Pitch Date] slot is confined to a date
+  // in the backend's format, or its fallback phrase, as read from the rendered email.
+  const renderedDates = `${pitch.subject}\n${pitch.htmlBody || ""}`.match(PITCH_DATE_RE) ?? [];
+  const firstPitchDates = new Set([FIRST_PITCH_DATE_FALLBACK, ...renderedDates]);
+
+  const tokenVariants = contactNames.flatMap((name) =>
+    [...firstPitchDates].map((firstPitchDate) => ({
+      ...tokens,
+      contactName: name,
+      firstPitchDate,
+    }))
+  );
 
   // Subject carries no [Custom Body] slot: it must equal the declared template exactly.
   if (template.subject) {
@@ -854,6 +931,18 @@ function divergenceFromTemplate(
 
   const unwrappedHtml = stripDarkWrapper(pitch.htmlBody || "");
   const actualHtml = stripBackendFooter(unwrappedHtml, template);
+  // The copy each renderer puts in the [Custom Body] slot. web-jam-back inserts the customBody
+  // its tweak sent (carried on the draft), escaped by renderCustomHtml, or nothing. The local
+  // renderer inserts the hook synthesizeCustomBodyHook makes from the options, the venue's notes
+  // or its location, exactly as renderPitch does, given the same customBody; the backend
+  // inserts its edit after filling placeholders, so none are filled in it.
+  const customBody = (options.customBody || pitch.customBody || "").trim();
+  const backendSlot = customBody ? renderCustomHtml(customBody) : "";
+  const localHook = synthesizeCustomBodyHook(venue, weekend, {
+    ...options,
+    customBody: customBody || undefined,
+    hasConversationIntro: Boolean(conversationContext),
+  }).trim();
 
   for (const intro of introVariants) {
     for (const tks of tokenVariants) {
@@ -863,8 +952,15 @@ function divergenceFromTemplate(
       const bodyResolved = template.bodyHtml
         ? substituteNonCustomBodyTokens(template.bodyHtml, tks)
         : "";
-      const skeleton = `${introResolved}\n${bodyResolved}`.trim();
-      if (matchesSkeleton(skeleton, actualHtml)) return null;
+      // Each renderer's join, marker and sanitizer rules are applied together, never mixed.
+      // renderPitch inserts the hook, then fills the placeholders, the hook's own included.
+      const localSlot = substituteTokens(localHook, { ...tks, customBody: undefined });
+      if (
+        matchesBackendRender(introResolved, bodyResolved, backendSlot, actualHtml) ||
+        matchesLocalRender(introResolved, bodyResolved, localSlot, actualHtml)
+      ) {
+        return null;
+      }
     }
   }
 
@@ -923,8 +1019,11 @@ export function verifyBatchAgainstTemplates(
   return { valid: violations.length === 0, violations };
 }
 
-export interface RenderPitchesFromBackendOptions
-  extends Omit<FetchPitchPreviewsOptions, "venueIds" | "targetDates" | "templateType"> {
+export interface RenderPitchesFromBackendOptions extends
+  Omit<
+    FetchPitchPreviewsOptions,
+    "venueIds" | "targetDates" | "targetWeekend" | "templateType"
+  > {
   templateType?: TemplateVenueType;
   tweaks?: VenueTweak[] | Map<string, VenueTweak>;
   templates?: EmailTemplate[];
@@ -971,7 +1070,7 @@ export function resolveConversationIntro(
   options: RenderPitchOptions = {},
   templates: EmailTemplate[] = [],
 ): string | undefined {
-  const context = detectConversationContext(venue);
+  const context = openerContext(venue);
   if (!context) return undefined;
 
   const stage = resolveVenueStage(venue, options);
@@ -993,6 +1092,7 @@ export function resolveConversationIntro(
     targetDates: weekend.label,
     bookingPeriod,
     nextGigDate: formatNextGigDate(venue),
+    firstPitchDate: FIRST_PITCH_DATE_FALLBACK,
   });
 
   return htmlToPlainText(personalizedHtml);
@@ -1028,6 +1128,9 @@ export async function renderPitchesFromBackend(
   if (eligible.length === 0) return [];
 
   const bookingPeriod = resolveBookingPeriod(weekend, options.bookingPeriod);
+  // The readable label is the email copy; the backend cannot parse it, so the dates go beside it
+  // and an already pitched venue is drafted its follow-up.
+  const targetWeekend = `${weekend.start} to ${weekend.end}`;
 
   const standardCandidates: CandidateVenue[] = [];
   const previewPromises: Promise<PitchPreview[]>[] = [];
@@ -1047,6 +1150,7 @@ export async function renderPitchesFromBackend(
             venueIds: [c._id],
             templateType: options.templateType,
             targetDates: weekend.label,
+            targetWeekend,
             bookingPeriod,
             customBody,
             customIntro,
@@ -1068,6 +1172,7 @@ export async function renderPitchesFromBackend(
           venueIds: standardCandidates.map((c) => c._id),
           templateType: options.templateType,
           targetDates: weekend.label,
+          targetWeekend,
           bookingPeriod,
         },
         fetchFn,
@@ -1077,12 +1182,48 @@ export async function renderPitchesFromBackend(
 
   const previewArrays = await Promise.all(previewPromises);
   const previews = previewArrays.flat();
+  // A preview for a venue nobody asked for, or two previews for one venue, leaves no single
+  // draft that is the one reviewed; refuse rather than pick one (design 4.15.0).
+  const requested = new Set(eligible.map((c) => String(c._id)));
+  const seen = new Set<string>();
+  const duplicated = new Set<string>();
+  const unrequested = new Set<string>();
+  for (const p of previews) {
+    const id = String(p.venueId);
+    if (!requested.has(id)) unrequested.add(id);
+    else if (seen.has(id)) duplicated.add(id);
+    seen.add(id);
+  }
+  if (duplicated.size > 0 || unrequested.size > 0) {
+    throw new Error(
+      `Batch refused: the backend's previews do not match the venues requested` +
+        (duplicated.size ? `; more than one draft for: ${[...duplicated].join(", ")}` : "") +
+        (unrequested.size ? `; drafts nobody requested for: ${[...unrequested].join(", ")}` : "") +
+        `. No draft can be approved until the previews match one-for-one.`,
+    );
+  }
   const previewByVenueId = new Map(previews.map((p) => [String(p.venueId), p]));
+
+  // The batch preview leaves out a venue it cannot render without saying why. Refuse rather than
+  // let a venue disappear from the drafts.
+  const missing = eligible.filter((c) => !previewByVenueId.has(String(c._id)));
+  if (missing.length > 0) {
+    const details = missing.map((c) => {
+      const type = resolveVenueTemplateType(c, options.templateType);
+      const venue = `  - ${c.name} (${c._id}): type ${type}`;
+      if (!isAlreadyPitched(c)) return venue;
+      const stage = resolveVenueStage(c);
+      return `${venue}, follow-up stage ${stage} (check for an active ${stage} template)`;
+    });
+    throw new Error(
+      `Batch refused: the backend returned no draft for ${missing.length} venue(s):\n` +
+        `${details.join("\n")}\nFix the venue or its template, or leave it out with --exclude.`,
+    );
+  }
 
   const pitches: PitchEmail[] = [];
   for (const c of eligible) {
-    const preview = previewByVenueId.get(String(c._id));
-    if (!preview) continue;
+    const preview = previewByVenueId.get(String(c._id))!;
     const tweak = findTweakForCandidate(c, options.tweaks);
     const customIntro = tweak?.customIntro ||
       resolveConversationIntro(c, weekend, options, options.templates);

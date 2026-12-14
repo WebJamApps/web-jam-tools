@@ -41,8 +41,16 @@ import {
   runGhCommand,
   tokenizeTitle,
 } from "../../hooks/lib/detect_duplicate_issue.ts";
+import {
+  checkStepAfterMergeCriterion,
+  type IssueBodyCheckOptions,
+  resolveStepAfterMergeLabelFlags,
+} from "../../hooks/lib/check_model_label_on_issue_create.ts";
 import { defaultOpenBrowserImpl, expandHome, resolveHtmlPath } from "./gate1.ts";
-import { renderDesignDocFile } from "../../scripts/render_design_doc.ts";
+import {
+  renderDesignDocFile,
+  type RenderDesignDocOptions,
+} from "../../scripts/render_design_doc.ts";
 import { type Gate1StatusResult, type Gate1StatusType, getGate1Status } from "./gate1_record.ts";
 import {
   type MalformedPlanTableRow,
@@ -51,6 +59,8 @@ import {
   PLAN_TABLE_HEADER,
   type PlanTableRow,
 } from "./plan_table.ts";
+import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
+import { checkPlanRowTestCommands, RepoFileReader } from "../shared/test_commands.ts";
 
 /** A single cell-validation finding against the Gate 2 plan table. Report-only. */
 export interface PlanTableViolation {
@@ -82,6 +92,12 @@ export interface LintPlanResult {
     reply: string;
     approvalLine: string;
   };
+  gate1Approvals?: Array<{
+    docPath: string;
+    approvedAt: string;
+    reply: string;
+    approvalLine: string;
+  }>;
 }
 
 export interface LintPlanOptions {
@@ -102,10 +118,16 @@ export interface LintPlanOptions {
   runGh?: CommandRunner;
   /** Canonical design document path to check Gate 1 approval against. */
   designDocPath?: string;
+  /** One or more canonical design document paths passed via `--design-doc`. */
+  designDocPaths?: readonly string[];
   /** In-memory design document markdown for checking Closes when headings without disk reads. */
   designDocMarkdown?: string;
   /** Explicit design document headings set for checking Closes when headings. */
   designHeadings?: ReadonlySet<string>;
+  /** Headings per resolved design document path for multi-design plan validation. */
+  designHeadingsByDoc?: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Full plan markdown content, used to validate `## Steps after the merge`. */
+  markdown?: string;
   /** Gate 1 state directory override (for testing). */
   stateDir?: string;
 }
@@ -121,6 +143,7 @@ const COL_EPIC = PLAN_TABLE_HEADER.indexOf("Epic / child of");
 const COL_TIER = PLAN_TABLE_HEADER.indexOf("Model tier");
 const COL_PRIORITY = PLAN_TABLE_HEADER.indexOf("Priority");
 const COL_REPO = PLAN_TABLE_HEADER.indexOf("Repo");
+const COL_DESIGN = PLAN_TABLE_HEADER.indexOf("Design");
 const COL_TESTS = PLAN_TABLE_HEADER.indexOf("Tests");
 const COL_CLOSES = PLAN_TABLE_HEADER.indexOf("Closes when");
 
@@ -163,6 +186,108 @@ const TESTS_INSUFFICIENT_VALUES = new Set([
 ]);
 
 const PERSONAL_NAME_PREFIX = /^josh\s*[-:—]\s?/i;
+
+const RETIRING_TITLE_VERB =
+  /(?<![a-zA-Z-])(?:retire[sd]?|retiring|remove[sd]?|removing|delete[sd]?|deleting|drop(?:s|ped|ping)?)(?![\w-])/i;
+
+const CLAUSE_REMOVAL_VERB =
+  /(?<![a-zA-Z-])(?:retire[sd]?|retiring|remove[sd]?|removing|delete[sd]?|deleting|drop(?:s|ped|ping)?|uninstall(?:s|ed|ing)?|unset(?:s|ting)?|prune[sd]?|pruning|strip(?:s|ped|ping)?|revoke[sd]?|revoking|gone)(?![\w-])/i;
+
+const NOTHING_ELSE_TO_REMOVE = /\bnothing\s+else\s+to\s+remove\b/i;
+
+const UPPER_SNAKE_KEY = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/;
+
+const IGNORED_BACKTICK_TOKENS = new Set([
+  "deno",
+  "npm",
+  "npx",
+  "yarn",
+  "pnpm",
+  "bun",
+  "node",
+  "git",
+  "gh",
+  "bash",
+  "sh",
+  "zsh",
+  "curl",
+  "docker",
+  "heroku",
+  "atlas",
+  "gcloud",
+  "make",
+  "pytest",
+  "vitest",
+  "jest",
+  "eslint",
+  "prettier",
+  "tsc",
+  "rledger",
+  "semgrep",
+  "trivy",
+  "gitleaks",
+  "shellcheck",
+  "package.json",
+  "deno.json",
+  "package-lock.json",
+  "deno.lock",
+  "test",
+  "tests",
+  "unit",
+  "pass",
+  "passes",
+  "passed",
+  "fail",
+  "fails",
+  "failed",
+  "remove",
+  "removes",
+  "removed",
+  "removing",
+  "retire",
+  "retires",
+  "retired",
+  "retiring",
+  "delete",
+  "deletes",
+  "deleted",
+  "deleting",
+  "drop",
+  "drops",
+  "dropped",
+  "dropping",
+  "gone",
+  "absent",
+  "none",
+  "nothing",
+  "n/a",
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "dev",
+  "main",
+  "settings",
+  "setting",
+  "keys",
+  "key",
+  "index",
+  "indexes",
+  "packages",
+  "package",
+  "callers",
+  "caller",
+  "collection",
+  "collections",
+  "hook",
+  "hooks",
+  "script",
+  "scripts",
+  "page",
+  "pages",
+  "cron",
+  "crons",
+]);
 
 const REVIEW_KEYWORDS = [
   /\bchrome\b/i,
@@ -308,6 +433,143 @@ function checkCrossRepoEpic(
 /** Validates every well-formed row of a parsed Gate 2 plan table. Parser-level malformed rows
  * (cell count didn't match the header -- `web-jam-tools#795`) are passed through as their own
  * violation rather than silently dropped. */
+interface ResolvedDesignDocArg {
+  rawPath: string;
+  absPath: string;
+}
+
+function resolveDesignDocArgs(options: LintPlanOptions): ResolvedDesignDocArg[] {
+  const rawList: string[] = [];
+  if (options.designDocPaths) {
+    for (const p of options.designDocPaths) {
+      if (p.trim() !== "") rawList.push(p.trim());
+    }
+  }
+  if (options.designDocPath && options.designDocPath.trim() !== "") {
+    rawList.push(options.designDocPath.trim());
+  }
+  const seen = new Set<string>();
+  const resolved: ResolvedDesignDocArg[] = [];
+  for (const rawPath of rawList) {
+    const absPath = path.resolve(expandHome(rawPath));
+    if (seen.has(absPath)) continue;
+    seen.add(absPath);
+    resolved.push({ rawPath, absPath });
+  }
+  return resolved;
+}
+
+function stripDesignCellMarkers(cell: string): string {
+  return cell.trim().replace(/[`*]/g, "").replace(/^_+/, "").replace(/_+$/, "").trim();
+}
+
+function splitDesignCellEntries(raw: string): string[] {
+  const cleaned = stripDesignCellMarkers(raw);
+  const delimited = cleaned
+    .split(/[,;\n]+|\s+(?:\/|&|and)\s+/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (delimited.length > 1) return delimited;
+  const mdTokens = cleaned.match(/[^\s,;]+\.md\b/gi);
+  if (mdTokens && mdTokens.length > 1) return mdTokens;
+  return cleaned ? [cleaned] : [];
+}
+
+function normalizeForDesignMatch(raw: string): string {
+  const expanded = raw.startsWith("$HOME/")
+    ? expandHome(`~/${raw.slice("$HOME/".length)}`)
+    : expandHome(raw);
+  return expanded.replace(/\\/g, "/");
+}
+
+function matchDesignCellToArgs(
+  cellValue: string,
+  docs: readonly ResolvedDesignDocArg[],
+): ResolvedDesignDocArg[] {
+  const normalizedCell = normalizeForDesignMatch(cellValue).replace(/^\.\//, "");
+  const isHomeOrAbs = cellValue.startsWith("/") || cellValue.startsWith("~/") ||
+    cellValue.startsWith("$HOME/");
+  const resolvedCell = path.resolve(expandHome(
+    cellValue.startsWith("$HOME/") ? `~/${cellValue.slice("$HOME/".length)}` : cellValue,
+  ));
+
+  const exact = docs.filter((d) =>
+    (isHomeOrAbs && d.absPath === resolvedCell) || d.rawPath === cellValue
+  );
+  if (exact.length > 0) return exact;
+
+  if (normalizedCell.includes("/")) {
+    return docs.filter((d) => {
+      const absSlash = d.absPath.replace(/\\/g, "/");
+      const rawSlash = d.rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+      return absSlash.endsWith(`/${normalizedCell}`) || rawSlash === normalizedCell;
+    });
+  }
+
+  return docs.filter((d) => path.basename(d.absPath) === normalizedCell);
+}
+
+function checkRowDesignCell(
+  row: PlanTableRow,
+  allRows: PlanTableRow[],
+  docs: readonly ResolvedDesignDocArg[],
+  usedDocs: Set<string>,
+  violations: PlanTableViolation[],
+): ResolvedDesignDocArg | undefined {
+  const raw = row.cells[COL_DESIGN];
+  const rowNum = stripMdMarkers(row.cells[COL_NUM]).trim() || String(allRows.indexOf(row) + 1);
+  if (isMissingValue(stripDesignCellMarkers(raw))) {
+    violations.push({
+      rule: "cell-missing",
+      line: row.line,
+      column: "Design",
+      message: `Row ${rowNum}: Design cell is missing ("${raw}")`,
+    });
+    return undefined;
+  }
+
+  const entries = splitDesignCellEntries(raw);
+  if (entries.length > 1) {
+    violations.push({
+      rule: "design-multiple",
+      line: row.line,
+      column: "Design",
+      message: `Row ${rowNum}: Design cell "${
+        stripDesignCellMarkers(raw)
+      }" lists multiple designs — one design per row only`,
+    });
+    return undefined;
+  }
+
+  const entry = entries[0];
+  if (docs.length === 0) return undefined;
+
+  const matches = matchDesignCellToArgs(entry, docs);
+  if (matches.length === 0) {
+    violations.push({
+      rule: "design-not-provided",
+      line: row.line,
+      column: "Design",
+      message: `Row ${rowNum}: Design cell "${entry}" was not passed with --design-doc`,
+    });
+    return undefined;
+  }
+  if (matches.length > 1) {
+    violations.push({
+      rule: "design-ambiguous",
+      line: row.line,
+      column: "Design",
+      message: `Row ${rowNum}: Design cell "${entry}" matches multiple --design-doc paths: ${
+        matches.map((m) => m.rawPath).join(", ")
+      }`,
+    });
+    return undefined;
+  }
+
+  usedDocs.add(matches[0].absPath);
+  return matches[0];
+}
+
 export function validatePlanTable(
   parsed: ParsedPlanTable,
   options: LintPlanOptions,
@@ -318,11 +580,23 @@ export function validatePlanTable(
   for (const bad of malformedRows) {
     violations.push(malformedRowViolation(bad));
   }
+  for (const row of [...rows, ...malformedRows]) {
+    const datedNames = row.cells.flatMap((cell) => findDatedRunbookNames(cell, "plan-cell"));
+    if (datedNames.length) {
+      violations.push({
+        rule: "no-dated-runbook-name",
+        line: row.line,
+        message: datedRunbookMessage(`plan row at line ${row.line}`, datedNames),
+      });
+    }
+  }
 
   const canonicalTiers = options.modelLabels
     ? [...options.modelLabels]
     : resolveTierVocabulary(options.schema);
   const activeRepos = options.activeRepos ?? ACTIVE_REPOS;
+  const resolvedDesignDocs = resolveDesignDocArgs(options);
+  const usedDesignDocs = new Set<string>();
   const designHeadings = options.designHeadings ??
     (options.designDocMarkdown !== undefined
       ? extractDesignHeadings(options.designDocMarkdown)
@@ -332,16 +606,41 @@ export function validatePlanTable(
     checkMissingAndTier(row, canonicalTiers, violations);
     checkPriority(row, violations);
     checkRepo(row, activeRepos, violations);
+    const matchedDoc = checkRowDesignCell(
+      row,
+      rows,
+      resolvedDesignDocs,
+      usedDesignDocs,
+      violations,
+    );
     checkTests(row, violations);
     checkTitlePersonalName(row, violations);
-    if (designHeadings !== undefined) {
-      checkClosesWhen(row, rows, designHeadings, violations);
+    checkRetiringCodeRow(row, rows, violations);
+    const rowHeadings = matchedDoc && options.designHeadingsByDoc
+      ? options.designHeadingsByDoc.get(matchedDoc.absPath)
+      : resolvedDesignDocs.length > 0 && !matchedDoc
+      ? undefined
+      : designHeadings;
+    checkClosesWhen(row, rows, rowHeadings, violations, matchedDoc?.rawPath);
+  }
+
+  for (const doc of resolvedDesignDocs) {
+    if (!usedDesignDocs.has(doc.absPath)) {
+      violations.push({
+        rule: "unused-design-doc",
+        line: 1,
+        column: "Design",
+        message: `--design-doc "${doc.rawPath}" is not named in any row's Design cell`,
+      });
     }
   }
 
   checkJoshPairingAndComposite(rows, violations);
   checkEpicBelonging(rows, violations);
   checkCrossRepoEpic(rows, violations);
+  if (options.markdown !== undefined) {
+    violations.push(...checkStepsAfterMerge(options.markdown, rows, canonicalTiers));
+  }
 
   return violations;
 }
@@ -487,6 +786,80 @@ function checkTitlePersonalName(row: PlanTableRow, violations: PlanTableViolatio
   }
 }
 
+function isNamedCleanupToken(rawToken: string): boolean {
+  const token = rawToken.trim();
+  if (!token || /\s/.test(token)) return false;
+  if (token.startsWith("-")) return false;
+  if (IGNORED_BACKTICK_TOKENS.has(token.toLowerCase())) return false;
+  return /[a-zA-Z]/.test(token) && /^[a-zA-Z0-9_@./:+-]+$/.test(token);
+}
+
+function clauseNamesRemovedItem(clause: string): boolean {
+  // Strip backticked spans, double-quoted heading names (e.g. `"Retiring code"`), and
+  // `package.json`/`deno.json` references so both the removal word and any plain UPPER_SNAKE
+  // key must appear in the clause prose itself rather than inside quotes or commands.
+  const plain = clause
+    .replace(/`[^`]*`/g, " ")
+    .replace(/"[^"]*"/g, " ")
+    .replace(/\b(?:package|deno)\.json\b/gi, " ")
+    .replace(/\*/g, "");
+
+  if (!CLAUSE_REMOVAL_VERB.test(plain)) return false;
+  if (UPPER_SNAKE_KEY.test(plain)) return true;
+
+  for (const match of clause.matchAll(/`([^`]+)`/g)) {
+    if (isNamedCleanupToken(match[1])) return true;
+  }
+  return false;
+}
+
+function hasNamedRetiringCleanup(rawCells: readonly string[]): boolean {
+  for (const cell of rawCells) {
+    const trimmed = cell.trim();
+    if (!trimmed) continue;
+
+    // Allow `"nothing else to remove"` even when wrapped in backticks or emphasis markers.
+    if (NOTHING_ELSE_TO_REMOVE.test(stripMdMarkers(trimmed))) return true;
+
+    // Split each cell independently on `;`, newlines, or sentence ends so a named token
+    // (e.g. a test file or task) passes only when the same clause says it is removed.
+    for (const clause of trimmed.split(/(?:;|\n|\.(?=\s|$)|[!?]+(?=\s|$))+/)) {
+      if (clauseNamesRemovedItem(clause)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether a retiring plan row (whose title says retire, remove, delete, or drop) names the
+ * settings, keys, packages, jobs, callers, or indexes it removes, or explicitly reads
+ * "nothing else to remove" (`"Retiring code"`, web-jam-tools#1526).
+ */
+export function checkRetiringCodeRow(
+  row: PlanTableRow,
+  allRows: readonly PlanTableRow[],
+  violations: PlanTableViolation[],
+): void {
+  if (isEpicRow(row, allRows as PlanTableRow[])) return;
+
+  const title = stripMdMarkers(row.cells[COL_TITLE]);
+  if (!RETIRING_TITLE_VERB.test(title)) return;
+
+  const rawScopeCells = [row.cells[COL_TESTS], row.cells[COL_CLOSES]]
+    .filter((c) => !isMissingValue(c));
+  if (hasNamedRetiringCleanup(rawScopeCells)) return;
+
+  const rowNum = stripMdMarkers(row.cells[COL_NUM]).trim() || String(allRows.indexOf(row) + 1);
+  violations.push({
+    rule: "retiring-row-missing-cleanup",
+    line: row.line,
+    column: "Closes when",
+    message:
+      `Row ${rowNum} ("${title}") retires code without naming the settings, keys, packages, or ` +
+      `cleanup it removes (or reading "nothing else to remove")`,
+  });
+}
+
 /** A row is "paired" when another row sharing the same `Epic / child of` value (i.e. the same
  * parent -- siblings under one epic, per the Manual Steps & Verification Pairs table in
  * `skills/design-issue/SKILL.md`) carries a valid, non-`Josh` model tier. */
@@ -565,19 +938,56 @@ export function extractDesignHeadings(markdown: string): Set<string> {
 
 export interface CriterionHeadingCheckResult {
   valid: boolean;
-  reason?: "unknown-heading" | "neither-heading-nor-command";
+  reason?:
+    | "unknown-heading"
+    | "neither-heading-nor-command"
+    | "step-after-merge-missing-command"
+    | "step-after-merge-missing-josh"
+    | "outcome-wording";
   unknownHeading?: string;
+  outcomeWord?: string;
+}
+
+export interface CriterionCheckOptions extends IssueBodyCheckOptions {
+  /** Defaults to true. Set to false when designHeadings was not provided to validatePlanTable. */
+  checkHeadingAndCommand?: boolean;
+  /** Defaults to false. Set to true when checking issue bodies against a design document (create-issue & design:file-plan). */
+  checkOutcomeWording?: boolean;
+}
+
+const OUTCOME_WORDING_REGEX =
+  /\b(?:outcome|refuse|proceed|fails\s+closed|fails\s+open|cannot\s+tell|cannot\s+be\s+read|unable\s+to\s+determine)[a-z]*/i;
+
+/**
+ * Strips double-quoted spans and backtick spans from a criterion line and returns the first
+ * outcome-wording match in what remains, or null when clean or exempt (web-jam-tools#1775).
+ */
+export function findOutcomeWordingViolation(
+  text: string,
+  options?: IssueBodyCheckOptions,
+): string | null {
+  const { hasModelLabel } = resolveStepAfterMergeLabelFlags(options);
+  if (!hasModelLabel) return null;
+  const stripped = text.replace(/`([^`\n]*)`|"([^"\n]*)"/g, " ");
+  const match = stripped.match(OUTCOME_WORDING_REGEX);
+  return match ? match[0] : null;
 }
 
 /**
- * Validates a Closes when cell or an issue body acceptance criterion against design headings.
+ * Validates a Closes when cell or an issue body acceptance criterion against design headings,
+ * the step-after-merge rule (web-jam-tools#1724), and outcome wording when enabled
+ * (web-jam-tools#1775).
  * Each criterion/cell must name a design heading in double quotes or carry a backtick-quoted command.
  * Any double-quoted heading must exist in designHeadings (matched case-insensitively).
+ * Any criterion describing a step after the merge must carry the command that starts it, and
+ * its row/issue must also carry the `Josh` label alongside a model label.
  */
 export function checkCriterionOrClosesCell(
   text: string,
   designHeadings: ReadonlySet<string>,
+  options?: CriterionCheckOptions,
 ): CriterionHeadingCheckResult {
+  const checkHeadingAndCommand = options?.checkHeadingAndCommand !== false;
   const quotedHeadings: string[] = [];
   let hasCommand = false;
 
@@ -592,17 +1002,38 @@ export function checkCriterionOrClosesCell(
     }
   }
 
-  for (const heading of quotedHeadings) {
-    if (heading === "" || !designHeadings.has(heading.toLowerCase())) {
+  if (checkHeadingAndCommand) {
+    for (const heading of quotedHeadings) {
+      if (heading === "" || !designHeadings.has(heading.toLowerCase())) {
+        return {
+          valid: false,
+          reason: "unknown-heading",
+          unknownHeading: heading,
+        };
+      }
+    }
+  }
+
+  const stepViolation = checkStepAfterMergeCriterion(text, options);
+  if (stepViolation !== null) {
+    return {
+      valid: false,
+      reason: stepViolation,
+    };
+  }
+
+  if (options?.checkOutcomeWording) {
+    const outcomeWord = findOutcomeWordingViolation(text, options);
+    if (outcomeWord !== null) {
       return {
         valid: false,
-        reason: "unknown-heading",
-        unknownHeading: heading,
+        reason: "outcome-wording",
+        outcomeWord,
       };
     }
   }
 
-  if (quotedHeadings.length === 0 && !hasCommand) {
+  if (checkHeadingAndCommand && quotedHeadings.length === 0 && !hasCommand) {
     return {
       valid: false,
       reason: "neither-heading-nor-command",
@@ -612,40 +1043,232 @@ export function checkCriterionOrClosesCell(
   return { valid: true };
 }
 
+export interface IssueBodyCriteriaOptions extends CriterionCheckOptions {
+  /** Defaults to "Refused to file plan". */
+  commandPrefix?: string;
+  /** Defaults to true (design:file-plan requires ## Acceptance criteria). */
+  requireAcceptanceCriteriaSection?: boolean;
+  /** Design document path or label cited in error messages when headings do not match. */
+  designDocLabel?: string;
+}
+
+/**
+ * Validates every acceptance criterion in an issue body against design headings,
+ * the step-after-merge rule, and outcome wording when enabled (web-jam-tools#1775).
+ * Shared by `design:file-plan` and `create-issue`.
+ */
+export function validateIssueBodyCriteria(
+  title: string,
+  body: string,
+  designHeadings: ReadonlySet<string>,
+  options?: IssueBodyCriteriaOptions,
+): void {
+  const prefix = options?.commandPrefix ?? "Refused to file plan";
+  const requireSection = options?.requireAcceptanceCriteriaSection !== false;
+  const checkOptions: CriterionCheckOptions = {
+    ...options,
+    checkOutcomeWording: options?.checkOutcomeWording ?? true,
+  };
+  const { hasModelLabel, hasJoshLabel } = resolveStepAfterMergeLabelFlags(checkOptions);
+  if (!hasModelLabel && hasJoshLabel) {
+    return;
+  }
+  const lines = body.split(/\r?\n/);
+  let inCriteria = false;
+  let foundCriteriaSection = false;
+  let criteriaLevel = 2;
+  const sectionCriteria: { text: string; lineNum: number }[] = [];
+  const checkboxCriteria: { text: string; lineNum: number }[] = [];
+  let currentCriterion: { text: string; lineNum: number } | null = null;
+  let currentCheckbox: { text: string; lineNum: number } | null = null;
+
+  const flushSection = () => {
+    if (currentCriterion !== null) {
+      const trimmedText = currentCriterion.text.trim();
+      if (trimmedText.length > 0) {
+        sectionCriteria.push({ text: trimmedText, lineNum: currentCriterion.lineNum });
+      }
+      currentCriterion = null;
+    }
+  };
+
+  const flushCheckbox = () => {
+    if (currentCheckbox !== null) {
+      const trimmedText = currentCheckbox.text.trim();
+      if (trimmedText.length > 0) {
+        checkboxCriteria.push({ text: trimmedText, lineNum: currentCheckbox.lineNum });
+      }
+      currentCheckbox = null;
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    if (!inCriteria) {
+      const criteriaHeaderMatch = trimmed.match(/^(#{1,6})\s+Acceptance\s+criteria\b/i);
+      if (criteriaHeaderMatch) {
+        flushCheckbox();
+        inCriteria = true;
+        foundCriteriaSection = true;
+        criteriaLevel = criteriaHeaderMatch[1].length;
+        continue;
+      }
+      if (!requireSection && !foundCriteriaSection) {
+        if (trimmed === "" || trimmed.startsWith("<!--") || trimmed.startsWith("🤖 Authored by ")) {
+          flushCheckbox();
+          continue;
+        }
+        if (/^(#{1,6})\s+/.test(trimmed)) {
+          flushCheckbox();
+          continue;
+        }
+        const isCheckbox = /^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]\s+/.test(rawLine);
+        const isListItem = /^\s*(?:[-*+]|\d+[.)])\s+/.test(rawLine);
+        if (isCheckbox) {
+          flushCheckbox();
+          currentCheckbox = { text: trimmed, lineNum: i + 1 };
+        } else if (currentCheckbox !== null && !isListItem) {
+          currentCheckbox.text += " " + trimmed;
+        } else {
+          flushCheckbox();
+        }
+      }
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      if (level <= criteriaLevel) {
+        flushSection();
+        inCriteria = false;
+        continue;
+      } else {
+        // Nested subsection within Acceptance criteria (e.g. ### Behavior)
+        flushSection();
+        continue;
+      }
+    }
+
+    if (trimmed === "" || trimmed.startsWith("<!--") || trimmed.startsWith("🤖 Authored by ")) {
+      flushSection();
+      continue;
+    }
+
+    const isListItem = /^\s*(?:[-*+]|\d+[.)])\s+/.test(rawLine);
+    if (isListItem) {
+      flushSection();
+      currentCriterion = { text: trimmed, lineNum: i + 1 };
+    } else if (currentCriterion !== null) {
+      currentCriterion.text += " " + trimmed;
+    } else {
+      currentCriterion = { text: trimmed, lineNum: i + 1 };
+    }
+  }
+
+  flushSection();
+  flushCheckbox();
+
+  if (requireSection && (!foundCriteriaSection || sectionCriteria.length === 0)) {
+    throw new Error(
+      `${prefix} — issue "${title}" body has no "## Acceptance criteria" section.`,
+    );
+  }
+
+  const criteria = foundCriteriaSection ? sectionCriteria : checkboxCriteria;
+  for (const { text, lineNum } of criteria) {
+    const check = checkCriterionOrClosesCell(text, designHeadings, checkOptions);
+    if (!check.valid) {
+      if (check.reason === "unknown-heading") {
+        const docPhrase = options?.designDocLabel
+          ? `design document "${options.designDocLabel}"`
+          : "the design document";
+        throw new Error(
+          `${prefix} — issue "${title}" criterion line ${lineNum} ("${text}"): names heading "${check.unknownHeading}", which does not exist in ${docPhrase}.`,
+        );
+      } else if (check.reason === "step-after-merge-missing-command") {
+        throw new Error(
+          `${prefix} — issue "${title}" criterion line ${lineNum} ("${text}"): describes a step after the merge, but the command that starts the step is missing.`,
+        );
+      } else if (check.reason === "step-after-merge-missing-josh") {
+        throw new Error(
+          `${prefix} — issue "${title}" criterion line ${lineNum} ("${text}"): describes a step after the merge, but the issue is missing the "Josh" label.`,
+        );
+      } else if (check.reason === "outcome-wording") {
+        throw new Error(
+          `${prefix} — issue "${title}" criterion line ${lineNum} ("${text}"): contains outcome wording ("${check.outcomeWord}"); point to a design heading in quotation marks or a backtick-quoted command instead.`,
+        );
+      } else {
+        throw new Error(
+          `${prefix} — issue "${title}" criterion line ${lineNum} ("${text}"): neither a heading nor a command.`,
+        );
+      }
+    }
+  }
+}
+
 function checkClosesWhen(
   row: PlanTableRow,
   allRows: PlanTableRow[],
-  designHeadings: ReadonlySet<string>,
+  designHeadings: ReadonlySet<string> | undefined,
   violations: PlanTableViolation[],
+  designDocLabel?: string,
 ): void {
   // Case 5: an epic closes when its children close
   if (isEpicRow(row, allRows)) return;
-  // Case 6: a manual step (Josh)
+  // Case 6: a manual step (Josh alone)
   const tier = stripMdMarkers(row.cells[COL_TIER]).trim();
-  if (tier === "Josh") return;
+  const tierParts = tier.split("/").map((p) => p.trim()).filter(Boolean);
+  if (tierParts.length > 0 && tierParts.every((p) => p.toLowerCase() === "josh")) return;
 
   const raw = row.cells[COL_CLOSES];
   const rowNum = stripMdMarkers(row.cells[COL_NUM]).trim() || String(allRows.indexOf(row) + 1);
 
   if (isMissingValue(raw)) {
-    violations.push({
-      rule: "closes-when-missing",
-      line: row.line,
-      column: "Closes when",
-      message: `Row ${rowNum}: Closes when cell is missing ("${raw}")`,
-    });
+    if (designHeadings !== undefined) {
+      violations.push({
+        rule: "closes-when-missing",
+        line: row.line,
+        column: "Closes when",
+        message: `Row ${rowNum}: Closes when cell is missing ("${raw}")`,
+      });
+    }
     return;
   }
 
-  const check = checkCriterionOrClosesCell(raw, designHeadings);
+  const hasJoshLabel = tierParts.some((p) => p.toLowerCase() === "josh");
+  const check = checkCriterionOrClosesCell(raw, designHeadings ?? new Set(), {
+    hasModelLabel: true,
+    hasJoshLabel,
+    checkHeadingAndCommand: designHeadings !== undefined,
+  });
   if (!check.valid) {
     if (check.reason === "unknown-heading") {
+      const targetDoc = designDocLabel ?? "the design document";
       violations.push({
         rule: "closes-when-unknown-heading",
         line: row.line,
         column: "Closes when",
         message:
-          `Row ${rowNum}: Closes when cell names heading "${check.unknownHeading}", which the design document does not have`,
+          `Row ${rowNum}: Closes when cell names heading "${check.unknownHeading}", which ${targetDoc} does not have`,
+      });
+    } else if (check.reason === "step-after-merge-missing-command") {
+      violations.push({
+        rule: "closes-when-step-after-merge-missing-command",
+        line: row.line,
+        column: "Closes when",
+        message:
+          `Row ${rowNum}: Closes when cell "${raw.trim()}" describes a step after the merge, but the command that starts the step is missing`,
+      });
+    } else if (check.reason === "step-after-merge-missing-josh") {
+      violations.push({
+        rule: "closes-when-step-after-merge-missing-josh",
+        line: row.line,
+        column: "Closes when",
+        message:
+          `Row ${rowNum}: Closes when cell "${raw.trim()}" describes a step after the merge, but the row is missing the "Josh" label`,
       });
     } else if (check.reason === "neither-heading-nor-command") {
       violations.push({
@@ -770,32 +1393,69 @@ export async function lintPlanTableFile(
   const markdown = await Deno.readTextFile(filePath);
   const parsed = parsePlanTable(markdown);
   if (parsed === null) {
-    throw new Error(`No Gate 2 plan table found in ${filePath}`);
+    throw new Error(
+      `No Gate 2 plan table found in ${filePath} (expected header: | ${
+        PLAN_TABLE_HEADER.join(" | ")
+      } |)`,
+    );
+  }
+
+  const rawDesignDocs: string[] = [];
+  if (options?.designDocPaths) {
+    for (const p of options.designDocPaths) rawDesignDocs.push(p);
+  }
+  if (options?.designDocPath !== undefined) {
+    rawDesignDocs.push(options.designDocPath);
+  }
+
+  const designHeadingsByDoc = new Map<string, ReadonlySet<string>>(
+    options?.designHeadingsByDoc ?? [],
+  );
+  if (rawDesignDocs.length === 1 && rawDesignDocs[0].trim() !== "") {
+    const singleAbs = path.resolve(expandHome(rawDesignDocs[0].trim()));
+    if (options?.designHeadings !== undefined) {
+      designHeadingsByDoc.set(singleAbs, options.designHeadings);
+    } else if (options?.designDocMarkdown !== undefined) {
+      designHeadingsByDoc.set(singleAbs, extractDesignHeadings(options.designDocMarkdown));
+    }
+  }
+
+  const seenAbsDocs = new Set<string>();
+  const uniqueRawDesignDocs: string[] = [];
+  for (const rawDoc of rawDesignDocs) {
+    const trimmed = rawDoc.trim();
+    if (trimmed === "") {
+      uniqueRawDesignDocs.push(rawDoc);
+      continue;
+    }
+    const absDocPath = path.resolve(expandHome(trimmed));
+    if (seenAbsDocs.has(absDocPath)) continue;
+    seenAbsDocs.add(absDocPath);
+    uniqueRawDesignDocs.push(trimmed);
+    if (!designHeadingsByDoc.has(absDocPath)) {
+      try {
+        const designMarkdown = await Deno.readTextFile(absDocPath);
+        designHeadingsByDoc.set(absDocPath, extractDesignHeadings(designMarkdown));
+      } catch {
+        // checkGate1ApprovalRecord will record any unreadable design doc violation
+      }
+    }
   }
 
   let designHeadings: ReadonlySet<string> | undefined = options?.designHeadings;
   if (!designHeadings && options?.designDocMarkdown !== undefined) {
     designHeadings = extractDesignHeadings(options.designDocMarkdown);
   }
-  if (
-    !designHeadings &&
-    options?.designDocPath !== undefined &&
-    options.designDocPath.trim() !== ""
-  ) {
-    try {
-      const absDocPath = path.resolve(expandHome(options.designDocPath.trim()));
-      const designMarkdown = await Deno.readTextFile(absDocPath);
-      designHeadings = extractDesignHeadings(designMarkdown);
-    } catch {
-      // checkGate1ApprovalRecord will record any unreadable design doc violation
-    }
-  }
 
   const violations = validatePlanTable(parsed, {
     schema: options?.schema,
     modelLabels: options?.modelLabels ?? (options?.schema ? undefined : loadModelLabels()),
     activeRepos: options?.activeRepos,
+    designDocPaths: options?.designDocPaths,
+    designDocPath: options?.designDocPath,
     designHeadings,
+    designHeadingsByDoc,
+    markdown,
   });
   violations.push(
     ...await checkNeedsDesignRemovals(markdown, options?.fetchIssueBody ?? ghIssueBody),
@@ -804,12 +1464,13 @@ export async function lintPlanTableFile(
       options?.runGh ?? runGhCommand,
       options?.activeRepos ?? ACTIVE_REPOS,
     ),
+    ...await checkPlanTestCommands(parsed.rows, options?.runGh ?? runGhCommand),
   );
 
-  let gate1Approval: LintPlanResult["gate1Approval"];
-  if (options?.designDocPath !== undefined) {
-    const gate1 = await checkGate1ApprovalRecord(options.designDocPath, {
-      stateDir: options.stateDir,
+  const gate1Approvals: NonNullable<LintPlanResult["gate1Approvals"]> = [];
+  for (const rawDoc of uniqueRawDesignDocs) {
+    const gate1 = await checkGate1ApprovalRecord(rawDoc, {
+      stateDir: options?.stateDir,
     });
     if (!gate1.valid) {
       violations.push({
@@ -818,20 +1479,71 @@ export async function lintPlanTableFile(
         message: gate1.error ?? "Gate 1 approval check failed",
       });
     } else {
-      gate1Approval = {
+      const approvalLine = uniqueRawDesignDocs.length > 1
+        ? `Gate 1 approval recorded ${gate1.approvedAt ?? ""} (${rawDoc}): "${gate1.reply ?? ""}"`
+        : gate1.approvalLine!;
+      gate1Approvals.push({
+        docPath: rawDoc,
         approvedAt: gate1.approvedAt!,
         reply: gate1.reply!,
-        approvalLine: gate1.approvalLine!,
-      };
+        approvalLine,
+      });
     }
   }
+  const gate1Approval: LintPlanResult["gate1Approval"] = gate1Approvals[0]
+    ? {
+      approvedAt: gate1Approvals[0].approvedAt,
+      reply: gate1Approvals[0].reply,
+      approvalLine: gate1Approvals[0].approvalLine,
+    }
+    : undefined;
 
   return {
     docPath: filePath,
     valid: violations.length === 0,
     violations,
     gate1Approval,
+    gate1Approvals: gate1Approvals.length > 0 ? gate1Approvals : undefined,
   };
+}
+
+/** "Test commands an issue names": each command in a row's `Closes when` and `Tests` cells is
+ * one the row's repository provides on dev, or one the row's title names. An Epic row and a row
+ * for Josh alone are not checked. */
+async function checkPlanTestCommands(
+  rows: PlanTableRow[],
+  runner: CommandRunner,
+): Promise<PlanTableViolation[]> {
+  const reader = new RepoFileReader(runner);
+  const violations: PlanTableViolation[] = [];
+  for (const row of rows) {
+    if (isEpicRow(row, rows)) continue;
+    const tierParts = stripMdMarkers(row.cells[COL_TIER]).split("/").map((p) => p.trim())
+      .filter(Boolean);
+    if (tierParts.length > 0 && tierParts.every((p) => p.toLowerCase() === "josh")) continue;
+    const repo = normalizeRepoCell(row.cells[COL_REPO]);
+    if (isMissingValue(repo)) continue;
+    const rowNumber = stripMdMarkers(row.cells[COL_NUM]).trim() || String(rows.indexOf(row) + 1);
+    for (const [column, index] of [["Closes when", COL_CLOSES], ["Tests", COL_TESTS]] as const) {
+      const refusal = await checkPlanRowTestCommands({
+        repo,
+        rowTitle: row.cells[COL_TITLE].trim(),
+        rowNumber: Number(rowNumber) || rows.indexOf(row) + 1,
+        cells: [row.cells[index]],
+        runGh: runner,
+        reader,
+      });
+      if (refusal) {
+        violations.push({
+          rule: "test-command-not-provided",
+          line: row.line,
+          column,
+          message: refusal,
+        });
+      }
+    }
+  }
+  return violations;
 }
 
 /** Reuse the issue-creation search before Gate 2, including comparisons within the plan. */
@@ -1048,6 +1760,259 @@ export async function checkNeedsDesignRemovals(
   return violations;
 }
 
+// --- Steps after the merge (web-jam-tools#1801) ---
+
+const STEPS_AFTER_MERGE_HEADING = /^(#{1,6})\s+Steps after the merge\b\s*(?:#+\s*)?$/i;
+const STEP_ROW_LINE = /^\s*[-*]\s+row\s+(\d+)\s*:\s*(.*)$/i;
+
+/** One parsed row entry from a plan file's `## Steps after the merge` section. */
+export interface StepAfterMergeEntry {
+  /** 1-based line number in the plan markdown file. */
+  line: number;
+  /** Row number cited in `- row <n>:`. */
+  rowNumber: number;
+  /** Backtick-quoted command spans listed on that line. */
+  commands: string[];
+}
+
+/** Parsed result of a plan file's `## Steps after the merge` section. */
+export interface ParsedStepsAfterMerge {
+  foundSection: boolean;
+  sectionLine: number;
+  isNone: boolean;
+  emptySection: boolean;
+  entries: StepAfterMergeEntry[];
+  invalidLines: Array<{ line: number; text: string }>;
+}
+
+/** Extracts non-empty trimmed backtick spans from a markdown text string. */
+export function extractBacktickCommands(text: string): string[] {
+  const cmds: string[] = [];
+  for (const match of text.matchAll(/`([^`\n]+)`/g)) {
+    const cmd = match[1].trim();
+    if (cmd.length > 0) cmds.push(cmd);
+  }
+  return cmds;
+}
+
+/** Indexes parsed plan-table rows by their numeric `#` cell when numeric, or 1-based position otherwise. */
+export function indexPlanRowsByNumber(rows: readonly PlanTableRow[]): Map<number, PlanTableRow> {
+  const map = new Map<number, PlanTableRow>();
+  const hasNumeric = rows.some((r) => /^\d+$/.test(stripMdMarkers(r.cells[COL_NUM]).trim()));
+  rows.forEach((row, idx) => {
+    const rawNum = stripMdMarkers(row.cells[COL_NUM]).trim();
+    const num = hasNumeric && /^\d+$/.test(rawNum) ? Number(rawNum) : idx + 1;
+    if (!map.has(num)) {
+      map.set(num, row);
+    }
+  });
+  return map;
+}
+
+/** Parses the required `## Steps after the merge` section from a Gate 2 plan markdown file. */
+export function parseStepsAfterMerge(markdown: string): ParsedStepsAfterMerge {
+  const lines = markdown.split(/\r?\n/);
+  let inFence = false;
+  let fenceMarker = "";
+  let foundSection = false;
+  let sectionLevel = 0;
+  let sectionLine = 0;
+  let inSection = false;
+  const contentLines: Array<{ line: number; raw: string; trimmed: string }> = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0];
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = marker;
+      } else if (marker === fenceMarker) {
+        inFence = false;
+        fenceMarker = "";
+      }
+      continue;
+    }
+    if (inFence) continue;
+
+    const heading = rawLine.match(/^\s*(#{1,6})\s+(.+?)\s*$/);
+    if (heading) {
+      if (!foundSection && STEPS_AFTER_MERGE_HEADING.test(rawLine.trim())) {
+        foundSection = true;
+        sectionLevel = heading[1].length;
+        sectionLine = i + 1;
+        inSection = true;
+      } else if (inSection && heading[1].length <= sectionLevel) {
+        inSection = false;
+      }
+      continue;
+    }
+
+    if (!inSection) continue;
+    if (trimmed === "" || trimmed.startsWith("<!--")) continue;
+    contentLines.push({ line: i + 1, raw: rawLine, trimmed });
+  }
+
+  if (!foundSection) {
+    return {
+      foundSection: false,
+      sectionLine: 0,
+      isNone: false,
+      emptySection: false,
+      entries: [],
+      invalidLines: [],
+    };
+  }
+
+  if (contentLines.length === 0) {
+    return {
+      foundSection: true,
+      sectionLine,
+      isNone: false,
+      emptySection: true,
+      entries: [],
+      invalidLines: [],
+    };
+  }
+
+  if (
+    contentLines.length === 1 &&
+    /^none\.?$/i.test(stripMdMarkers(contentLines[0].trimmed))
+  ) {
+    return {
+      foundSection: true,
+      sectionLine,
+      isNone: true,
+      emptySection: false,
+      entries: [],
+      invalidLines: [],
+    };
+  }
+
+  const entries: StepAfterMergeEntry[] = [];
+  const invalidLines: Array<{ line: number; text: string }> = [];
+  for (const item of contentLines) {
+    const match = item.raw.match(STEP_ROW_LINE);
+    if (!match) {
+      invalidLines.push({ line: item.line, text: item.trimmed });
+      continue;
+    }
+    entries.push({
+      line: item.line,
+      rowNumber: Number(match[1]),
+      commands: extractBacktickCommands(match[2]),
+    });
+  }
+
+  return {
+    foundSection: true,
+    sectionLine,
+    isNone: false,
+    emptySection: false,
+    entries,
+    invalidLines,
+  };
+}
+
+/** Validates the `## Steps after the merge` section against the parsed plan table rows. */
+export function checkStepsAfterMerge(
+  markdown: string,
+  rows: readonly PlanTableRow[],
+  canonicalTiers: readonly string[],
+): PlanTableViolation[] {
+  const parsed = parseStepsAfterMerge(markdown);
+  if (!parsed.foundSection) {
+    return [{
+      rule: "steps-after-merge-section-missing",
+      line: 1,
+      message:
+        'Plan is missing required "## Steps after the merge" section -- write "none" or list each row with steps after the merge as "- row <n>: `<command>`"',
+    }];
+  }
+
+  const violations: PlanTableViolation[] = [];
+  if (parsed.emptySection) {
+    violations.push({
+      rule: "steps-after-merge-section-empty",
+      line: parsed.sectionLine,
+      message:
+        '"## Steps after the merge" section is empty -- write "none" or list each row as "- row <n>: `<command>`"',
+    });
+    return violations;
+  }
+
+  for (const bad of parsed.invalidLines) {
+    violations.push({
+      rule: "steps-after-merge-invalid-line",
+      line: bad.line,
+      message:
+        `Invalid line in "## Steps after the merge" ("${bad.text}") -- expected "none" or "- row <n>: \`<command>\`"`,
+    });
+  }
+
+  if (parsed.isNone) return violations;
+
+  const rowByNumber = indexPlanRowsByNumber(rows);
+  const modelVocabulary = canonicalTiers.length > 0
+    ? new Set(canonicalTiers.filter((name) => name !== "Josh"))
+    : undefined;
+
+  for (const entry of parsed.entries) {
+    const row = rowByNumber.get(entry.rowNumber);
+    if (!row) {
+      violations.push({
+        rule: "steps-after-merge-unknown-row",
+        line: entry.line,
+        message:
+          `## Steps after the merge names row ${entry.rowNumber}, which the plan table does not have`,
+      });
+      continue;
+    }
+
+    if (entry.commands.length === 0) {
+      violations.push({
+        rule: "steps-after-merge-missing-command",
+        line: entry.line,
+        message:
+          `## Steps after the merge lists row ${entry.rowNumber}: no command found (expected backtick-quoted command(s))`,
+      });
+    }
+
+    const rawTier = row.cells[COL_TIER];
+    const cleanTier = stripMdMarkers(rawTier);
+    const tierParts = isMissingValue(rawTier)
+      ? []
+      : cleanTier.split("/").map((p) => p.trim()).filter(Boolean);
+    const hasJosh = tierParts.some((p) => p.toLowerCase() === "josh");
+    const hasModelLabel = modelVocabulary
+      ? tierParts.some((p) => modelVocabulary.has(p))
+      : tierParts.some((p) => p.toLowerCase() !== "josh");
+
+    if (!hasJosh) {
+      violations.push({
+        rule: "steps-after-merge-missing-josh",
+        line: row.line,
+        column: "Model tier",
+        message:
+          `Steps after the merge lists row ${entry.rowNumber}, whose Model tier cell ("${cleanTier}") is missing the "Josh" label`,
+      });
+    }
+    if (!hasModelLabel) {
+      violations.push({
+        rule: "steps-after-merge-missing-model-label",
+        line: row.line,
+        column: "Model tier",
+        message:
+          `Steps after the merge lists row ${entry.rowNumber}, whose Model tier cell ("${cleanTier}") is missing the model label beside "Josh"`,
+      });
+    }
+  }
+
+  return violations;
+}
+
 /** Default `IssueBodyFetcher`: a read-only `gh issue view`. Throws on any non-zero exit. */
 export async function ghIssueBody(repo: string, number: number): Promise<string> {
   const slug = repo.includes("/") ? repo : `WebJamApps/${repo}`;
@@ -1071,14 +2036,19 @@ export interface LintPlanCliOptions {
   activeRepos?: string[];
   stateDir?: string;
   designDoc?: string;
+  designDocs?: readonly string[];
   noOpen?: boolean;
   display?: string;
   openBrowserImpl?: (htmlPath: string, display?: string) => Promise<void>;
-  renderDesignDocFileImpl?: (inputPath: string, outputPath: string) => void;
+  renderDesignDocFileImpl?: (
+    inputPath: string,
+    outputPath: string,
+    options?: RenderDesignDocOptions,
+  ) => void;
 }
 
 /**
- * CLI runner for `deno task design:lint-plan <plan.md> --design-doc <doc.md>`.
+ * CLI runner for `deno task design:lint-plan <plan.md> --design-doc <doc.md> [...]`.
  */
 export async function runLintPlanCli(
   args: string[],
@@ -1090,6 +2060,7 @@ export async function runLintPlanCli(
   const flags = parseArgs(args, {
     boolean: ["help", "json", "no-open", "no_open"],
     string: ["doc", "design-doc", "design_doc", "state-dir", "state_dir", "display"],
+    collect: ["design-doc", "design_doc"],
     alias: {
       h: "help",
       j: "json",
@@ -1106,11 +2077,14 @@ export async function runLintPlanCli(
     log(`Usage: deno task design:lint-plan <plan.md> --design-doc <doc.md> [options]
 
 Validates the Gate 2 plan table's cell values in a design document:
-  - verifies Gate 1 approval record on disk for --design-doc <doc.md>
+  - verifies the Gate 1 approval record on disk for each --design-doc
+  - each Design cell names one supplied design and each supplied design is used
+  - required Closes when headings exist in the design named by that row
   - missing values (empty, whitespace-only, "-"/"—"/"N/A")
   - unknown model tiers (against skills/fix-labels/labels.yaml)
   - unknown repos (against ACTIVE_REPOS in src/shared/repos.ts)
   - personal-name title prefixes ("Josh:", "Josh -", ...)
+  - retiring rows (titles with retire/remove/delete/drop) without cleanup scope or "nothing else to remove"
   - out-of-range priorities (Urgent/High/Medium/Low only)
   - a Josh-labeled manual row with no paired agent row
   - a composite Josh-labeled manual row (doc review + live walkthrough)
@@ -1122,6 +2096,8 @@ Validates the Gate 2 plan table's cell values in a design document:
   - a "Needs Design label removals" item whose "Not resolved" part quotes or
     narrows a directive line of that issue's own body (read with gh; a body
     that cannot be read fails the check)
+  - a required "## Steps after the merge" section ("none", or "- row <n>:" lines
+    with backtick commands whose listed rows hold both Josh and a model label)
 
 When validation passes, renders <plan>.html and opens it in Google Chrome.
 
@@ -1131,7 +2107,7 @@ Arguments:
   <plan.md>               Path to markdown file containing the plan table
 
 Options:
-  --design-doc <path>     Canonical design document path to verify Gate 1 approval
+  --design-doc <path>     Repeat once per design named in the Design column
   --doc <path>            Explicit plan document path
   --display <display>     X11 display to open browser on (defaults to $DISPLAY or :0)
   --no-open               Skip opening <plan>.html in Google Chrome
@@ -1148,12 +2124,19 @@ Options:
     return 1;
   }
 
-  const designDocRaw = flags["design-doc"] ??
-    flags.design_doc ??
-    options?.designDoc;
-  const designDocPath = typeof designDocRaw === "string" ? designDocRaw.trim() : "";
+  const collectStrings = (val: unknown): string[] => {
+    if (Array.isArray(val)) return val.map((v) => String(v).trim()).filter(Boolean);
+    if (typeof val === "string" && val.trim() !== "") return [val.trim()];
+    return [];
+  };
+  const designDocPaths = [
+    ...collectStrings(flags["design-doc"]),
+    ...collectStrings(flags.design_doc),
+    ...(options?.designDocs ?? []).map((s) => s.trim()).filter(Boolean),
+    ...(options?.designDoc?.trim() ? [options.designDoc.trim()] : []),
+  ];
 
-  if (!designDocPath) {
+  if (designDocPaths.length === 0) {
     errorLog("Error: Missing required --design-doc argument.");
     errorLog("Usage: deno task design:lint-plan <plan.md> --design-doc <doc.md>");
     return 1;
@@ -1170,14 +2153,14 @@ Options:
       fetchIssueBody: options?.fetchIssueBody,
       runGh: options?.runGh,
       activeRepos: options?.activeRepos,
-      designDocPath,
+      designDocPaths,
       stateDir,
     });
 
     if (result.valid) {
       const htmlPath = resolveHtmlPath(result.docPath);
       const renderFile = options?.renderDesignDocFileImpl ?? renderDesignDocFile;
-      renderFile(result.docPath, htmlPath);
+      renderFile(result.docPath, htmlPath, { isPlanPage: true });
 
       const noOpen = flags["no-open"] || flags.no_open || options?.noOpen;
       if (!noOpen) {
@@ -1196,7 +2179,11 @@ Options:
     if (flags.json) {
       log(JSON.stringify(result, null, 2));
     } else if (result.valid) {
-      if (result.gate1Approval) {
+      if (result.gate1Approvals && result.gate1Approvals.length > 0) {
+        for (const approval of result.gate1Approvals) {
+          log(approval.approvalLine);
+        }
+      } else if (result.gate1Approval) {
         log(result.gate1Approval.approvalLine);
       }
       log(`[design:lint-plan] PASS: ${result.docPath}'s plan table has no violations.`);

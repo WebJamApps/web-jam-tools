@@ -62,7 +62,7 @@ if [ -z "$output" ]; then
   output="$input"
 fi
 
-match=$(CMD_FOR_PY="$output" "$HOOK_DIR/lib/run_hook.sh" --group safety --name scan-output-for-secrets deno run --no-config --allow-env "$HOOK_DIR/lib/detect_credential_literal.ts")
+match=$(printf '%s' "$output" | "$HOOK_DIR/lib/run_hook.sh" --group safety --event PostToolUse --name scan-output-for-secrets deno run --no-config --allow-env "$HOOK_DIR/lib/detect_credential_literal.ts" --stdin)
 
 if [ -n "$match" ]; then
   echo "🔴 CREDENTIAL-SHAPED LITERAL DETECTED: a $match appeared in what this command printed." >&2

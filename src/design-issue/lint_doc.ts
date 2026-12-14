@@ -1,15 +1,14 @@
 // src/design-issue/lint_doc.ts
 // Linter for design documents checking against skill body rules (web-jam-tools#742).
 
+import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
+import { markdownContentLines } from "../shared/markdown_lines.ts";
 import { parseArgs } from "@std/cli/parse-args";
 import * as path from "@std/path";
-import {
-  capturedRuleEndMarker,
-  isValidSlug,
-  parseCapturedRuleMarker,
-} from "../../scripts/consume_memory_rules.ts";
-import { expandHome, isDesignDocFilename } from "./gate1.ts";
+import { blankCapturedRuleBlocks, checkCopiedTextAcrossDesignDocs } from "./check_copies.ts";
+import { expandHome } from "./gate1.ts";
 import { loadGate1Record, type PremiseRow } from "./gate1_record.ts";
+import { checkImplementedInOverlaps } from "./implemented_in.ts";
 
 export interface LintViolation {
   rule: string;
@@ -39,9 +38,28 @@ export interface LintDocOptions {
 export interface LintDesignDocOptions {
   nowImpl?: () => Date;
   premiseRows?: PremiseRow[];
+  decisionRowCount?: number;
   stateDir?: string;
   dropboxDir?: string;
   designDocsRoot?: string;
+  docDir?: string;
+  realPathImpl?: (targetPath: string) => string;
+  statImpl?: (targetPath: string) => Deno.FileInfo;
+  checkReadableImpl?: (targetPath: string) => void;
+}
+
+/**
+ * Converts a text heading into a URL-friendly slug.
+ * Shared with `scripts/render_design_doc.ts` so link-anchor validation and HTML rendering
+ * produce identical slugs.
+ */
+export function slugify(text: string): string {
+  return text
+    .toLowerCase()
+    .trim()
+    .replace(/[^\w\s-]/g, "")
+    .replace(/[\s_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
 }
 
 /** A half-open character range `[start, end)` on a single line that is a mention (inline code
@@ -537,7 +555,7 @@ function computeBacktickSpanRanges(line: string): Array<{ start: number; end: nu
 /** A single row of a markdown table, split on unescaped `|` that is not inside a backtick code
  * span and not escaped as `\|`, trimmed, with the leading/trailing empty cells produced by a
  * `| a | b |`-style line dropped. */
-function splitTableRow(line: string): string[] {
+export function splitTableRow(line: string): string[] {
   const trimmed = line.trim();
   const codeSpans = computeBacktickSpanRanges(trimmed);
   const isInCodeSpan = (idx: number) => codeSpans.some((r) => idx >= r.start && idx < r.end);
@@ -903,16 +921,412 @@ function validateLoadBearingPremisesTable(
 }
 
 /**
+ * Extracts `##`, `###`, and `####` headings outside fenced code blocks and tracks the valid
+ * `#slug` anchors each heading produces (matching `scripts/render_design_doc.ts`).
+ */
+export function collectDocumentHeadings(lines: string[]): Map<string, Set<string>> {
+  const headings = new Map<string, Set<string>>();
+  const usedSlugs = new Set<string>();
+  let inCodeBlock = false;
+
+  for (const line of lines) {
+    if (/^\s*```/.test(line) || /^\s*~~~/.test(line)) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock) continue;
+
+    const match = line.match(/^\s*(#{2,4})\s+(.+?)\s*$/);
+    if (!match) continue;
+
+    const headingText = match[2].replace(/\s+#+\s*$/, "").trim();
+    if (!headingText) continue;
+
+    const baseSlug = slugify(headingText) || "section";
+    let slug = baseSlug;
+    let counter = 2;
+    while (usedSlugs.has(slug)) {
+      slug = `${baseSlug}-${counter++}`;
+    }
+    usedSlugs.add(slug);
+
+    let key = headings.get(headingText.toLowerCase());
+    if (!key) {
+      key = new Set<string>();
+      headings.set(headingText.toLowerCase(), key);
+    }
+    key.add(slug);
+  }
+
+  return headings;
+}
+
+const DECISION_RECORD_HEADING_REGEX = /\b(?:decisions?\s+record|decision\s+log)\b|^decisions$/i;
+
+export interface DecisionRecordDataRow {
+  rowIndex: number; // 1-based data row index across decision-record tables
+  line: string;
+  lineNum: number;
+  outcomeCell: string;
+}
+
+/**
+ * Reads data rows from every decision-record table in the document (under headings matching
+ * `Decision record`, `Decisions record`, `Decision log`, or `Decisions` as a whole, matching
+ * `scripts/render_design_doc.ts`).
+ */
+export function readDecisionRecordDataRows(lines: string[]): DecisionRecordDataRow[] {
+  const results: DecisionRecordDataRow[] = [];
+  let inCodeBlock = false;
+  let inDecisionSection = false;
+  let currentHeader: TableRow | null = null;
+  let outcomeColIdx = -1;
+  let rowIndex = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line) || /^\s*~~~/.test(line)) {
+      inCodeBlock = !inCodeBlock;
+      currentHeader = null;
+      outcomeColIdx = -1;
+      continue;
+    }
+    if (inCodeBlock) continue;
+
+    const headingMatch = line.match(/^\s*#{1,6}\s+(.+?)\s*$/);
+    if (headingMatch) {
+      const headingText = headingMatch[1]
+        .replace(/\s+#+\s*$/, "")
+        .replace(/[*_`]/g, "")
+        .trim();
+      inDecisionSection = DECISION_RECORD_HEADING_REGEX.test(headingText);
+      currentHeader = null;
+      outcomeColIdx = -1;
+      continue;
+    }
+
+    if (!inDecisionSection) continue;
+
+    if (!line.trim().startsWith("|")) {
+      currentHeader = null;
+      outcomeColIdx = -1;
+      continue;
+    }
+
+    const cells = splitTableRow(line);
+    if (cells.length === 0 || isTableSeparatorRow(cells)) continue;
+
+    if (!currentHeader) {
+      currentHeader = { line, lineNum: i + 1, cells };
+      outcomeColIdx = currentHeader.cells.findIndex((c) =>
+        /\boutcome\b/i.test(stripCellDecoration(c))
+      );
+      continue;
+    }
+
+    rowIndex++;
+    const outcomeCell = outcomeColIdx !== -1
+      ? (cells[outcomeColIdx] ?? "")
+      : (cells[cells.length - 1] ?? "");
+    results.push({ rowIndex, line, lineNum: i + 1, outcomeCell });
+  }
+
+  return results;
+}
+
+function extractDoubleQuotedSpans(text: string): string[] {
+  const spans: string[] = [];
+  const regex = new RegExp(
+    `"([^"]+)"|${CURLY_DOUBLE_OPEN}([^${CURLY_DOUBLE_CLOSE}]+)${CURLY_DOUBLE_CLOSE}`,
+    "g",
+  );
+  for (const match of text.matchAll(regex)) {
+    const value = (match[1] ?? match[2] ?? "").trim();
+    if (value) spans.push(value);
+  }
+  return spans;
+}
+
+function validateDecisionRecordRows(
+  lines: string[],
+  docHeadings: Map<string, Set<string>>,
+  decisionRowCount: number | undefined,
+): LintViolation[] {
+  if (decisionRowCount === undefined) return [];
+  const rows = readDecisionRecordDataRows(lines);
+  const violations: LintViolation[] = [];
+
+  for (const row of rows) {
+    if (row.rowIndex <= decisionRowCount) continue;
+    const quotedSpans = extractDoubleQuotedSpans(row.outcomeCell);
+    if (quotedSpans.length === 0) {
+      violations.push({
+        rule: "history-table-must-point-at-body",
+        message:
+          `Decision record row ${row.rowIndex} outcome has no double-quoted heading name — cite at least one existing heading in double quotation marks.`,
+        line: row.lineNum,
+        lineContent: row.line,
+      });
+      continue;
+    }
+
+    const hasValidHeading = quotedSpans.some((q) => docHeadings.has(q.toLowerCase()));
+    if (!hasValidHeading) {
+      violations.push({
+        rule: "history-table-must-point-at-body",
+        message: `Decision record row ${row.rowIndex} outcome quotes unknown heading(s) (${
+          quotedSpans.map((q) => `"${q}"`).join(", ")
+        }) — cite an existing heading in the document.`,
+        line: row.lineNum,
+        lineContent: row.line,
+      });
+    }
+  }
+
+  return violations;
+}
+
+const REPO_PATH_TOKEN_REGEX =
+  /(?:^|[\s(\["'“‘])((?:scripts|src|skills|hooks|test|docs|git-hooks|\.github)\/[^\s)\]"'”’>,;]*)/g;
+const CLI_LONG_FLAG_REGEX = /(?:^|[\s(\["'“‘])(--[a-z][a-z0-9-]*)(?=$|[\s.,;:!?)\]"'”’>=])/g;
+
+function validateMarkdownSectionLink(
+  linkText: string,
+  href: string,
+  rawVersion: string,
+  lineNum: number,
+  line: string,
+  docHeadings: Map<string, Set<string>>,
+): LintViolation | null {
+  if (!href.startsWith("#")) {
+    return {
+      rule: "history-table-must-point-at-body",
+      message:
+        `Revision History row ${rawVersion} uses non-anchor link "${href}" for "${linkText}" — use a clickable section link (#slug).`,
+      line: lineNum,
+      lineContent: line,
+    };
+  }
+  const slug = href.slice(1);
+  const validSlugs = docHeadings.get(linkText.trim().toLowerCase());
+  if (!validSlugs) {
+    return {
+      rule: "history-table-must-point-at-body",
+      message:
+        `Revision History row ${rawVersion} links unknown section heading "${linkText}" (${href}) — link an existing ##, ###, or #### heading in the document.`,
+      line: lineNum,
+      lineContent: line,
+    };
+  }
+  if (!validSlugs.has(slug)) {
+    return {
+      rule: "history-table-must-point-at-body",
+      message:
+        `Revision History row ${rawVersion} link for "${linkText}" uses broken anchor #${slug} (expected #${
+          slugify(linkText)
+        }).`,
+      line: lineNum,
+      lineContent: line,
+    };
+  }
+  return null;
+}
+
+function stripHeadingMentionsForCodeReviewScan(
+  cellText: string,
+  docHeadings: Map<string, Set<string>>,
+): string {
+  let remaining = cellText.replace(
+    /\[([^\]]+)\]\((#[^)\s]+)\)/g,
+    (full, linkText) => (docHeadings.has(String(linkText).trim().toLowerCase()) ? " " : full),
+  );
+  const quoteRegex = new RegExp(
+    `"([^"]+)"|${CURLY_DOUBLE_OPEN}([^${CURLY_DOUBLE_CLOSE}]+)${CURLY_DOUBLE_CLOSE}`,
+    "g",
+  );
+  remaining = remaining.replace(quoteRegex, (full, straight, curly) => {
+    const inner = String(straight ?? curly ?? "").trim().toLowerCase();
+    return docHeadings.has(inner) ? " " : full;
+  });
+  return remaining;
+}
+
+function findCodeReviewArtifacts(
+  cellText: string,
+  docHeadings: Map<string, Set<string>>,
+): string[] {
+  const remaining = stripHeadingMentionsForCodeReviewScan(cellText, docHeadings);
+  const offending: string[] = [];
+
+  const backtickRanges = computeBacktickSpanRanges(remaining);
+  for (const r of backtickRanges) {
+    offending.push(remaining.slice(r.start, r.end));
+  }
+
+  let withoutBackticks = "";
+  let cursor = 0;
+  for (const r of backtickRanges) {
+    withoutBackticks += remaining.slice(cursor, r.start) + " ";
+    cursor = r.end;
+  }
+  withoutBackticks += remaining.slice(cursor);
+
+  REPO_PATH_TOKEN_REGEX.lastIndex = 0;
+  let pathMatch: RegExpExecArray | null;
+  while ((pathMatch = REPO_PATH_TOKEN_REGEX.exec(withoutBackticks)) !== null) {
+    const cleaned = pathMatch[1].replace(/[.,;:!?]+$/, "");
+    if (cleaned) offending.push(cleaned);
+  }
+
+  CLI_LONG_FLAG_REGEX.lastIndex = 0;
+  let flagMatch: RegExpExecArray | null;
+  while ((flagMatch = CLI_LONG_FLAG_REGEX.exec(withoutBackticks)) !== null) {
+    offending.push(flagMatch[1]);
+  }
+
+  return offending;
+}
+
+function validateNewestRevisionHistoryRow(
+  newestRow: TableRow,
+  rawVersion: string,
+  headerRow: TableRow,
+  docHeadings: Map<string, Set<string>>,
+): LintViolation[] {
+  const violations: LintViolation[] = [];
+  const reqColIdx = headerRow.cells.findIndex((c) =>
+    /^added\s*\/\s*modified\s+requirements$/i.test(stripCellDecoration(c))
+  );
+  const whyColIdx = headerRow.cells.findIndex((c) => /^why$/i.test(stripCellDecoration(c)));
+  const summaryColIdx = headerRow.cells.findIndex((c) => /^summary$/i.test(stripCellDecoration(c)));
+
+  if (reqColIdx !== -1) {
+    const reqCell = newestRow.cells[reqColIdx] ?? "";
+    const links = Array.from(reqCell.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g));
+    if (links.length === 0) {
+      violations.push({
+        rule: "history-table-must-point-at-body",
+        message:
+          `Revision History row ${rawVersion} 'Added / Modified Requirements' must carry at least one clickable section link labeled 'Added:' or 'Modified:'${
+            reqCell.trim() ? ` (found "${reqCell.trim()}")` : ""
+          }.`,
+        line: newestRow.lineNum,
+        lineContent: newestRow.line,
+      });
+    } else {
+      const clauses = reqCell.split(";").map((c) => c.trim()).filter(Boolean);
+      for (const clause of clauses) {
+        if (!/^(?:added|modified)\s*:/i.test(clause)) {
+          violations.push({
+            rule: "history-table-must-point-at-body",
+            message:
+              `Revision History row ${rawVersion} 'Added / Modified Requirements' clause "${clause}" must be preceded by 'Added:' or 'Modified:'.`,
+            line: newestRow.lineNum,
+            lineContent: newestRow.line,
+          });
+        }
+      }
+
+      for (const m of links) {
+        const err = validateMarkdownSectionLink(
+          m[1],
+          m[2],
+          rawVersion,
+          newestRow.lineNum,
+          newestRow.line,
+          docHeadings,
+        );
+        if (err) violations.push(err);
+      }
+
+      const leftover = reqCell
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, " ")
+        .replace(/\b(?:added|modified)\s*:/gi, " ")
+        .replace(/\b(?:and)\b/gi, " ")
+        .replace(/[,;&\s]+/g, "")
+        .trim();
+      if (leftover.length > 0) {
+        violations.push({
+          rule: "history-table-must-point-at-body",
+          message:
+            `Revision History row ${rawVersion} 'Added / Modified Requirements' contains unlinked text ("${leftover}") — use clickable [Heading Text](#slug) links.`,
+          line: newestRow.lineNum,
+          lineContent: newestRow.line,
+        });
+      }
+    }
+  } else if (summaryColIdx !== -1) {
+    const summaryCell = newestRow.cells[summaryColIdx] ?? "";
+    const links = Array.from(summaryCell.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g));
+    let hasValidLink = false;
+    let hasBrokenLink = false;
+    for (const m of links) {
+      const err = validateMarkdownSectionLink(
+        m[1],
+        m[2],
+        rawVersion,
+        newestRow.lineNum,
+        newestRow.line,
+        docHeadings,
+      );
+      if (err) {
+        hasBrokenLink = true;
+        violations.push(err);
+      } else {
+        hasValidLink = true;
+      }
+    }
+    const quotedSpans = extractDoubleQuotedSpans(summaryCell);
+    const hasValidQuotedHeading = quotedSpans.some((q) => docHeadings.has(q.toLowerCase()));
+    if (!hasValidLink && !hasValidQuotedHeading && !hasBrokenLink) {
+      const unknownDetail = quotedSpans.length > 0
+        ? ` (quoted text ${
+          quotedSpans.map((q) => `"${q}"`).join(", ")
+        } matches no heading in the document)`
+        : "";
+      violations.push({
+        rule: "history-table-must-point-at-body",
+        message:
+          `Revision History row ${rawVersion} Summary must name at least one existing heading in double quotation marks or via a clickable section link${unknownDetail}.`,
+        line: newestRow.lineNum,
+        lineContent: newestRow.line,
+      });
+    }
+  }
+
+  const proseCell = whyColIdx !== -1
+    ? (newestRow.cells[whyColIdx] ?? "")
+    : (reqColIdx === -1 && summaryColIdx !== -1 ? (newestRow.cells[summaryColIdx] ?? "") : null);
+  if (proseCell !== null) {
+    const offending = findCodeReviewArtifacts(proseCell, docHeadings);
+    if (offending.length > 0) {
+      violations.push({
+        rule: "revision-history-code-review-detail",
+        message: `Revision History row ${rawVersion} contains code-review detail (${
+          offending.join(", ")
+        }) — the revision table is for human readers (state why the design changed and link added/modified requirement headings, not code-review detail).`,
+        line: newestRow.lineNum,
+        lineContent: newestRow.line,
+      });
+    }
+  }
+
+  return violations;
+}
+
+/**
  * Validates the `## Revision History` table:
  * - Table must have at least one data row
  * - Table must have a 'Version' column and a 'Date' column
  * - Every version must parse as a semantic version (MAJOR.MINOR.PATCH)
  * - Every date must parse as an ISO date (YYYY-MM-DD)
  * - Rows must be ordered oldest to newest (not newest-first)
+ * - Newest row must satisfy "History tables point at the body" (links/quotes and no code-review tokens)
  */
 function validateRevisionHistoryTable(
   tableLines: Array<{ line: string; lineNum: number }>,
   headingLineNum: number,
+  docHeadings: Map<string, Set<string>>,
 ): LintViolation[] {
   const violations: LintViolation[] = [];
   const rows = tableLines
@@ -1067,6 +1481,18 @@ function validateRevisionHistoryTable(
     }
   }
 
+  const newestParsed = parsedRows[parsedRows.length - 1];
+  if (newestParsed) {
+    violations.push(
+      ...validateNewestRevisionHistoryRow(
+        newestParsed.row,
+        newestParsed.rawVersion || "(unknown)",
+        headerRow,
+        docHeadings,
+      ),
+    );
+  }
+
   return violations;
 }
 
@@ -1160,11 +1586,165 @@ function validateBothSurfacesSection(
  * 8. Fails if the document names a target issue it was invoked on but carries no verbatim
  *    blockquote of that issue's directive anywhere after naming it (web-jam-tools#815).
  * 9. Fails if a '## Revision History' table is present and lacks a 'Version' or 'Date' column, has
- *    no data rows, carries an unparseable version or date, or lists rows newest-first (web-jam-tools#892).
+ *    no data rows, carries an unparseable version or date, or lists rows newest-first (web-jam-tools#892);
+ *    or if '## Revision History' is present and is not the document's first section.
  * 10. Fails if the '## Load-bearing premises' table has no 'Proved' column, or a row's 'Proved'
  *     date is missing, malformed, or earlier than today without an exact stored-row match —
  *     matched by header name, never by position.
+ * 11. Fails if a Markdown image target naming a `.png`, `.jpg`, `.webp`, or `.svg` file in the
+ *     document's folder does not exist or cannot be read (failing closed, naming the path).
  */
+const ALLOWED_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".webp", ".svg"]);
+const MARKDOWN_IMAGE_REGEX = /!\[([^\]]*)\]\(([^)\r\n]+)\)/g;
+
+/**
+ * Returns true when character index `idx` falls inside a backtick inline code span on `line`.
+ */
+function isInsideBacktickCodeSpan(
+  idx: number,
+  exemptRanges: ExemptRange[],
+  line: string,
+): boolean {
+  return exemptRanges.some((r) => line[r.start] === "`" && idx >= r.start && idx < r.end);
+}
+
+/**
+ * Returns true when `rel` escapes a root folder (empty, ".", starts with "..", or absolute).
+ */
+function escapesFolder(rel: string): boolean {
+  return !rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel);
+}
+
+/**
+ * Validates Markdown image targets (`![alt](target)`) on a single non-fenced line against the
+ * rendered-page image rules: remote URIs, absolute paths, backslash paths, outside-folder paths,
+ * and non-image extensions are rendered as literal text and ignored; local `.png`/`.jpg`/`.webp`/
+ * `.svg` targets inside the document's folder must exist as readable regular files, failing
+ * closed when missing, non-file, or unreadable.
+ */
+function validateMarkdownImagesOnLine(
+  line: string,
+  lineNum: number,
+  exemptRanges: ExemptRange[],
+  docPath: string,
+  options: LintDesignDocOptions,
+): LintViolation[] {
+  const violations: LintViolation[] = [];
+  const regex = new RegExp(MARKDOWN_IMAGE_REGEX.source, "g");
+  let match: RegExpExecArray | null;
+
+  const realPath = options.realPathImpl ?? Deno.realPathSync;
+  const statSync = options.statImpl ?? Deno.statSync;
+  const checkReadable = options.checkReadableImpl ?? ((filePath: string) => {
+    const file = Deno.openSync(filePath, { read: true });
+    file.close();
+  });
+
+  while ((match = regex.exec(line)) !== null) {
+    if (
+      isEscapedAt(line, match.index) || isInsideBacktickCodeSpan(match.index, exemptRanges, line)
+    ) {
+      continue;
+    }
+
+    const target = match[2].trim();
+    if (
+      !target ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) ||
+      target.startsWith("/") ||
+      target.includes("\\")
+    ) {
+      continue;
+    }
+
+    const ext = path.extname(target).toLowerCase();
+    if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
+      continue;
+    }
+
+    const virtualBase = "/doc-root";
+    const virtualRel = path.relative(virtualBase, path.resolve(virtualBase, target));
+    if (escapesFolder(virtualRel)) {
+      continue;
+    }
+
+    const baseDir = options.docDir?.trim() ||
+      (docPath.trim() ? path.dirname(path.resolve(expandHome(docPath.trim()))) : "");
+    if (!baseDir) {
+      violations.push({
+        rule: "unreadable-image-file",
+        message: `Cannot verify image file "${target}" because the document directory is unknown.`,
+        line: lineNum,
+        lineContent: line,
+      });
+      continue;
+    }
+
+    const resolvedDocDir = path.resolve(baseDir);
+    const resolvedFile = path.resolve(resolvedDocDir, target);
+    const rel = path.relative(resolvedDocDir, resolvedFile);
+    if (escapesFolder(rel)) {
+      continue;
+    }
+
+    let realDocDir: string;
+    try {
+      realDocDir = realPath(resolvedDocDir);
+    } catch (err) {
+      violations.push({
+        rule: "unreadable-image-file",
+        message: `Cannot verify image file "${target}": unable to inspect document folder (${
+          err instanceof Error ? err.message : String(err)
+        }).`,
+        line: lineNum,
+        lineContent: line,
+      });
+      continue;
+    }
+
+    let realFile: string;
+    let stat: Deno.FileInfo;
+    try {
+      realFile = realPath(resolvedFile);
+      const realRel = path.relative(realDocDir, realFile);
+      if (escapesFolder(realRel)) {
+        continue;
+      }
+      stat = statSync(realFile);
+      if (!stat.isFile) {
+        violations.push({
+          rule: "missing-image-file",
+          message: `Design document image target "${target}" is not a file.`,
+          line: lineNum,
+          lineContent: line,
+        });
+        continue;
+      }
+      checkReadable(realFile);
+    } catch (err) {
+      if (err instanceof Deno.errors.NotFound) {
+        violations.push({
+          rule: "missing-image-file",
+          message: `Design document references missing image file "${target}".`,
+          line: lineNum,
+          lineContent: line,
+        });
+      } else {
+        violations.push({
+          rule: "unreadable-image-file",
+          message: `Cannot verify image file "${target}": ${
+            err instanceof Error ? err.message : String(err)
+          }.`,
+          line: lineNum,
+          lineContent: line,
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
 export function toLocalIsoDate(d: Date): string {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
@@ -1177,407 +1757,6 @@ export function presentingDay(now: Date): string {
   const utc = now.toISOString().slice(0, 10);
   const local = toLocalIsoDate(now);
   return local < utc ? local : utc;
-}
-
-const EXCLUDED_COPIED_TEXT_FOLDERS = new Set(["resume-records", "claude-backup", "backups"]);
-const MIN_COPIED_WORD_RUN = 12;
-
-interface BodyWord {
-  norm: string;
-  raw: string;
-  line: number;
-}
-
-function isExcludedCopiedTextSectionHeading(headingText: string): boolean {
-  const h = headingText.trim();
-  if (/^Revision\s+History\b/i.test(h)) return true;
-  if (/\bdecisions?\b/i.test(h) && /\b(?:record|log|table|appendix)\b/i.test(h)) return true;
-  if (/^Decisions?\b/i.test(h)) return true;
-  if (/^Load-bearing\s+premises\b/i.test(h)) return true;
-  if (/^Both\s+surfaces\b/i.test(h)) return true;
-  if (/^Where\s+things\s+live\b/i.test(h)) return true;
-  if (/^Appendix\b/i.test(h)) return true;
-  return false;
-}
-
-function preserveNewlinesAsSpaces(match: string): string {
-  return match.replace(/[^\n]/g, " ");
-}
-
-const HTML_BLOCK_TAGS =
-  "address|article|aside|blockquote|body|center|dd|details|dialog|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|html|iframe|li|main|nav|ol|p|pre|section|summary|table|tbody|td|tfoot|th|thead|tr|ul";
-const HTML_BLOCK_OPEN = new RegExp(`^ {0,3}<(${HTML_BLOCK_TAGS})(?=[\\s/>]|$)`, "i");
-
-const HTML_OPEN_TAG = /<([a-z0-9]+)(?=[\s/>])[^>]*?(\/?)>/gi;
-const HTML_CLOSE_TAG = /<\/([a-z0-9]+)\s*>/gi;
-
-/** The line a block-level HTML element closes on, or null when its tag is never closed. */
-function htmlBlockEnd(lines: string[], start: number, tag: string): number | null {
-  const targetTag = tag.toLowerCase();
-  let depth = 0;
-  for (let i = start; i < lines.length; i++) {
-    for (const open of lines[i].matchAll(HTML_OPEN_TAG)) {
-      if (open[1].toLowerCase() === targetTag && open[2] !== "/") depth++;
-    }
-    for (const close of lines[i].matchAll(HTML_CLOSE_TAG)) {
-      if (close[1].toLowerCase() === targetTag) depth--;
-    }
-    if (depth <= 0) return i;
-  }
-  return null;
-}
-
-/**
- * Blanks every complete block-level HTML element, from its opening line to its closing line, so
- * the text inside it is not compared. An element that is never closed ends at the next blank line.
- * Line positions are kept.
- */
-function blankHtmlBlocks(lines: string[]): string[] {
-  const kept = [...lines];
-  for (let i = 0; i < kept.length; i++) {
-    const open = kept[i].match(HTML_BLOCK_OPEN);
-    if (!open) continue;
-    let end = htmlBlockEnd(kept, i, open[1]);
-    if (end === null) {
-      end = i;
-      while (end + 1 < kept.length && kept[end + 1].trim() !== "") end++;
-    }
-    for (let j = i; j <= end; j++) kept[j] = "";
-    i = end;
-  }
-  return kept;
-}
-
-/**
- * Extracts normalized consecutive words from a design document's body for "One document owns each
- * rule". Leaves out captured rule blocks, fenced code blocks, anything in backticks or double
- * quotes, raw HTML, verbatim quotes (`>`), the revision table, the decision record, the
- * `Load-bearing Premises`, `Both Surfaces` and `Where Things Live` sections, and every section
- * whose heading begins `Appendix`.
- */
-function extractDesignBodyWords(content: string): BodyWord[] {
-  const { lines } = blankCapturedRuleBlocks(content.split(/\r?\n/));
-  const keptLines: string[] = [];
-  // The opening fence's character and length: only a fence of the same character, at least as
-  // long and with nothing after it closes the block, so a shorter fence inside it is plain text.
-  let openFence: { char: string; length: number } | null = null;
-  let excludedSectionLevel: number | null = null;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const fence = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
-    if (openFence) {
-      if (
-        fence && fence[1][0] === openFence.char && fence[1].length >= openFence.length &&
-        fence[2].trim() === ""
-      ) openFence = null;
-      keptLines.push("");
-      continue;
-    }
-    // A backtick fence's info string holds no backtick, so a line like ```code``` is inline code.
-    if (fence && !(fence[1][0] === "`" && fence[2].includes("`"))) {
-      openFence = { char: fence[1][0], length: fence[1].length };
-      keptLines.push("");
-      continue;
-    }
-
-    const headingMatch = line.match(/^\s*(#{1,6})\s+(.*)$/);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      const headingText = headingMatch[2].trim();
-      if (excludedSectionLevel !== null && level <= excludedSectionLevel) {
-        excludedSectionLevel = null;
-      }
-      if (excludedSectionLevel === null && isExcludedCopiedTextSectionHeading(headingText)) {
-        excludedSectionLevel = level;
-      }
-      keptLines.push("");
-      continue;
-    }
-
-    if (excludedSectionLevel !== null || blockquoteLineRegex.test(line)) {
-      keptLines.push("");
-      continue;
-    }
-
-    keptLines.push(line);
-  }
-
-  let bodyText = blankHtmlBlocks(keptLines).join("\n");
-  // Strip raw HTML comments, multi-line SVG/style blocks, and HTML tags while preserving line count
-  bodyText = bodyText.replace(/<!--[\s\S]*?-->/g, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<svg\b[\s\S]*?<\/svg>/gi, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<style\b[\s\S]*?<\/style>/gi, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/<\/?[A-Za-z!][^>\n]*>/g, preserveNewlinesAsSpaces);
-
-  // Strip inline backtick spans and double-quoted spans (straight and curly)
-  bodyText = bodyText.replace(/(`+)(?:[^`\n]|\n(?!\s*\n))*?\1/g, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(/"(?:\\.|[^"\\\n]|\n(?!\s*\n))*"/g, preserveNewlinesAsSpaces);
-  bodyText = bodyText.replace(
-    /\u201c(?:[^\u201d\n]|\n(?!\s*\n))*\u201d/g,
-    preserveNewlinesAsSpaces,
-  );
-
-  const cleanedLines = bodyText.split("\n");
-  const words: BodyWord[] = [];
-  for (let i = 0; i < cleanedLines.length; i++) {
-    const line = cleanedLines[i];
-    for (const match of line.matchAll(/[A-Za-z0-9]+(?:['\u2019-][A-Za-z0-9]+)*/g)) {
-      const raw = match[0];
-      const norm = raw.toLowerCase().replace(/[^a-z0-9]/g, "");
-      if (norm) {
-        words.push({ norm, raw, line: i + 1 });
-      }
-    }
-  }
-  return words;
-}
-
-function listDesignDocsUnderRoot(rootDir: string): string[] {
-  const absRoot = path.resolve(expandHome(rootDir.trim()));
-  let rootEntries: Deno.DirEntry[];
-  try {
-    rootEntries = [...Deno.readDirSync(absRoot)];
-  } catch (err) {
-    if (err instanceof Deno.errors.NotFound) {
-      return [];
-    }
-    throw new Error(
-      `Refusing design:lint-doc: design-documents root cannot be read at ${absRoot}: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
-
-  const found: string[] = [];
-  for (const entry of rootEntries) {
-    if (entry.name.startsWith(".") || EXCLUDED_COPIED_TEXT_FOLDERS.has(entry.name)) {
-      continue;
-    }
-    const entryPath = path.join(absRoot, entry.name);
-    if (entry.isDirectory) {
-      let themeEntries: Deno.DirEntry[];
-      try {
-        themeEntries = [...Deno.readDirSync(entryPath)];
-      } catch (err) {
-        throw new Error(
-          `Refusing design:lint-doc: theme folder cannot be read at ${entryPath}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
-      for (const child of themeEntries) {
-        if (child.isFile && isDesignDocFilename(child.name)) {
-          found.push(path.join(entryPath, child.name));
-        }
-      }
-    } else if (entry.isFile && isDesignDocFilename(entry.name)) {
-      found.push(entryPath);
-    }
-  }
-
-  return found.sort();
-}
-
-function checkCopiedTextAcrossDesignDocs(
-  content: string,
-  docPath: string,
-  rootDir: string,
-): LintViolation[] {
-  const otherPaths = listDesignDocsUnderRoot(rootDir);
-  if (otherPaths.length === 0) return [];
-
-  const absDocPath = docPath ? path.resolve(expandHome(docPath.trim())) : "";
-  let realDocPath: string | null = null;
-  if (absDocPath) {
-    try {
-      realDocPath = Deno.realPathSync(absDocPath);
-    } catch {
-      realDocPath = absDocPath;
-    }
-  }
-
-  const docWords = extractDesignBodyWords(content);
-  const violations: LintViolation[] = [];
-
-  for (const otherPath of otherPaths) {
-    const resolvedOther = path.resolve(otherPath);
-    if (absDocPath && resolvedOther === absDocPath) {
-      continue;
-    }
-    if (realDocPath !== null) {
-      let realOther: string | null = null;
-      try {
-        realOther = Deno.realPathSync(resolvedOther);
-      } catch {
-        realOther = null;
-      }
-      if (realOther !== null && realOther === realDocPath) {
-        continue;
-      }
-    }
-
-    let otherContent: string;
-    try {
-      otherContent = Deno.readTextFileSync(resolvedOther);
-    } catch (err) {
-      throw new Error(
-        `Refusing design:lint-doc: another design document cannot be read at ${resolvedOther}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-    }
-
-    if (docWords.length < MIN_COPIED_WORD_RUN) {
-      continue;
-    }
-
-    const otherWords = extractDesignBodyWords(otherContent);
-    if (otherWords.length < MIN_COPIED_WORD_RUN) {
-      continue;
-    }
-
-    const otherGrams = new Map<string, number[]>();
-    for (let j = 0; j + MIN_COPIED_WORD_RUN <= otherWords.length; j++) {
-      const gram = otherWords
-        .slice(j, j + MIN_COPIED_WORD_RUN)
-        .map((w) => w.norm)
-        .join(" ");
-      const list = otherGrams.get(gram);
-      if (list) {
-        list.push(j);
-      } else {
-        otherGrams.set(gram, [j]);
-      }
-    }
-
-    for (let i = 0; i + MIN_COPIED_WORD_RUN <= docWords.length; i++) {
-      const gram = docWords
-        .slice(i, i + MIN_COPIED_WORD_RUN)
-        .map((w) => w.norm)
-        .join(" ");
-      const matchStarts = otherGrams.get(gram);
-      if (!matchStarts) continue;
-
-      let bestLen = MIN_COPIED_WORD_RUN;
-      for (const j of matchStarts) {
-        let len = MIN_COPIED_WORD_RUN;
-        while (
-          i + len < docWords.length &&
-          j + len < otherWords.length &&
-          docWords[i + len].norm === otherWords[j + len].norm
-        ) {
-          len++;
-        }
-        if (len > bestLen) {
-          bestLen = len;
-        }
-      }
-
-      const sharedWords = docWords
-        .slice(i, i + bestLen)
-        .map((w) => w.raw)
-        .join(" ");
-      violations.push({
-        rule: "no-copied-text",
-        message: `Design document ${
-          docPath || "<document>"
-        } shares a run of ${bestLen} consecutive words with ${resolvedOther}: "${sharedWords}"`,
-        line: docWords[i].line,
-      });
-      i += bestLen - 1;
-    }
-  }
-
-  return violations;
-}
-
-/**
- * Finds captured memory rule blocks (web-jam-tools#1317). Returns the document lines with every
- * line of a well-formed block blanked (line numbers unchanged) plus one violation per malformed
- * marker. Malformed markers exempt nothing (fail closed): a block holding a malformed marker is
- * not blanked. The first whole-line END marker with the block's slug closes it, as in
- * captureAndVerifyRulesInDesignDoc; markers inside a fenced code block are not markers.
- */
-function blankCapturedRuleBlocks(
-  rawLines: string[],
-): { lines: string[]; violations: LintViolation[] } {
-  const lines = [...rawLines];
-  const violations: LintViolation[] = [];
-  const isFence = (line: string) => /^\s*```/.test(line) || /^\s*~~~/.test(line);
-  const malformed = (i: number, why: string) =>
-    violations.push({
-      rule: "captured-rule-block-malformed",
-      message: `Captured rule marker is malformed (${why}): "${rawLines[i].trim()}"`,
-      line: i + 1,
-      lineContent: rawLines[i],
-    });
-  let inFence = false;
-  // An unmatched START stays open to the end of the document, so nothing after it is exempted.
-  let unclosedStartOpen = false;
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i];
-    if (isFence(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const marker = parseCapturedRuleMarker(line);
-    if (!marker) continue;
-    if (!isValidSlug(marker.slug)) {
-      malformed(i, "invalid slug");
-      continue;
-    }
-    if (marker.kind === "END") {
-      malformed(i, "END marker with no open block");
-      continue;
-    }
-    if (unclosedStartOpen) {
-      malformed(i, "START marker while another block is open");
-      continue;
-    }
-    const endMarker = capturedRuleEndMarker(marker.slug);
-    const end = rawLines.findIndex((l, j) => j > i && l.trimEnd() === endMarker);
-    if (end === -1) {
-      malformed(i, "START marker with no later END marker of the same slug");
-      unclosedStartOpen = true;
-      continue;
-    }
-    // Inspect every marker inside the block; any malformed one leaves the whole block linted.
-    let innerFence = false;
-    let clean = true;
-    const nestedOpen = new Map<string, number>();
-    for (let j = i + 1; j < end; j++) {
-      if (isFence(rawLines[j])) {
-        innerFence = !innerFence;
-        continue;
-      }
-      if (innerFence) continue;
-      const inner = parseCapturedRuleMarker(rawLines[j]);
-      if (!inner) continue;
-      if (!isValidSlug(inner.slug)) {
-        malformed(j, "invalid slug");
-        clean = false;
-      } else if (inner.kind === "START") {
-        malformed(j, "START marker while another block is open");
-        nestedOpen.set(inner.slug, (nestedOpen.get(inner.slug) ?? 0) + 1);
-        clean = false;
-      } else if (inner.kind === "END") {
-        const open = nestedOpen.get(inner.slug) ?? 0;
-        if (open > 0) {
-          nestedOpen.set(inner.slug, open - 1);
-        } else {
-          malformed(j, "END marker with no open block");
-          clean = false;
-        }
-      }
-    }
-    if (clean) {
-      for (let j = i; j <= end; j++) lines[j] = "";
-    }
-    i = end;
-  }
-  return { lines, violations };
 }
 
 export function lintDesignDoc(
@@ -1606,6 +1785,9 @@ export function lintDesignDoc(
   let revisionHistoryHeadingFound = false;
   let revisionHistoryHeadingLineNum = 0;
   const revisionHistoryTableLines: Array<{ line: string; lineNum: number }> = [];
+  let sawDocumentTitle = false;
+  let firstPriorSection: { heading: string; line: number } | null = null;
+  let revisionHistoryNotFirstEmitted = false;
 
   // Patterns for rules
   const statusLineRegex =
@@ -1686,13 +1868,32 @@ export function lintDesignDoc(
 
     // Track the '## Revision History' section (web-jam-tools#892): on, from its heading, until the
     // next heading of any level (or end of document). Table rows collected while inside it are
-    // validated after this loop by validateRevisionHistoryTable.
+    // validated after this loop by validateRevisionHistoryTable. Also record whether any non-title
+    // section heading appears before '## Revision History' (web-jam-tools#1562).
     if (revisionHistoryHeadingRegex.test(line)) {
       revisionHistoryHeadingFound = true;
       revisionHistoryHeadingLineNum = lineNum;
       inRevisionHistorySection = true;
-    } else if (inRevisionHistorySection && anyHeadingRegex.test(line)) {
-      inRevisionHistorySection = false;
+      if (firstPriorSection !== null && !revisionHistoryNotFirstEmitted) {
+        violations.push({
+          rule: "revision-history-not-first-section",
+          message:
+            `Design document's '## Revision History' section must be its first section (directly under the title), not after '${firstPriorSection.heading}' (line ${firstPriorSection.line}).`,
+          line: lineNum,
+          lineContent: line,
+        });
+        revisionHistoryNotFirstEmitted = true;
+      }
+    } else if (anyHeadingRegex.test(line)) {
+      if (inRevisionHistorySection) {
+        inRevisionHistorySection = false;
+      }
+      const headingLevelMatch = line.match(/^\s*(#{1,6})\s+/);
+      if (!sawDocumentTitle && headingLevelMatch?.[1].length === 1) {
+        sawDocumentTitle = true;
+      } else if (!revisionHistoryHeadingFound && firstPriorSection === null) {
+        firstPriorSection = { heading: line.trim(), line: lineNum };
+      }
     } else if (inRevisionHistorySection && line.trim().startsWith("|")) {
       revisionHistoryTableLines.push({ line, lineNum });
     }
@@ -1821,6 +2022,11 @@ export function lintDesignDoc(
         });
       }
     }
+
+    // 6b. Local Markdown image existence & readability check ("The Rendered Page")
+    violations.push(
+      ...validateMarkdownImagesOnLine(line, lineNum, exemptRanges, docPath, options),
+    );
   }
 
   // 7. Check for Both surfaces section (web-jam-tools#1146)
@@ -1855,14 +2061,30 @@ export function lintDesignDoc(
     });
   }
 
-  // 10. Check Revision History table if section is present (web-jam-tools#892)
+  // 10. Check Revision History table and new decision-record rows ("History tables point at the body")
+  const docHeadings = collectDocumentHeadings(lines);
   if (revisionHistoryHeadingFound) {
     violations.push(
       ...validateRevisionHistoryTable(
         revisionHistoryTableLines,
         revisionHistoryHeadingLineNum,
+        docHeadings,
       ),
     );
+  }
+  violations.push(...validateDecisionRecordRows(lines, docHeadings, options.decisionRowCount));
+
+  // 10. Body-path check ("Paths the design names"): every path named in the body outside
+  // fenced code blocks, the revision table, Load-bearing Premises, Appendix* sections, and
+  // "Where Things Live" itself must be covered by "Where Things Live".
+  violations.push(...validateBodyPathsListedInWhereThingsLive(lines));
+  for (const match of findDatedRunbookNames(content, "design")) {
+    violations.push({
+      rule: "no-dated-runbook-name",
+      line: match.line,
+      lineContent: lines[match.line - 1],
+      message: datedRunbookMessage(`design document "${docPath}" at line ${match.line}`, [match]),
+    });
   }
 
   // 11. Check for copied text of 12 or more consecutive words from another design document's body
@@ -1871,6 +2093,9 @@ export function lintDesignDoc(
   const rootDir = options.dropboxDir || options.designDocsRoot;
   if (rootDir) {
     violations.push(...checkCopiedTextAcrossDesignDocs(content, docPath, rootDir));
+    // 12. Check that no other design claims a file this one implements ("Building waits for
+    // Gate 1", web-jam-tools#1815).
+    violations.push(...checkImplementedInOverlaps(content, docPath, rootDir));
   }
 
   return {
@@ -1878,6 +2103,181 @@ export function lintDesignDoc(
     valid: violations.length === 0,
     violations,
   };
+}
+
+function hasSpaceOutsideAnglePlaceholders(token: string): boolean {
+  let i = 0;
+  while (i < token.length) {
+    if (token[i] === "<") {
+      const closeIdx = token.indexOf(">", i + 1);
+      if (closeIdx !== -1) {
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    if (/\s/.test(token[i])) {
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+
+function isWhereThingsLivePathToken(token: string): boolean {
+  if (hasSpaceOutsideAnglePlaceholders(token)) {
+    return false;
+  }
+  if (token.startsWith("~/")) {
+    return token.length > 2;
+  }
+  if (token.startsWith("/")) {
+    return token.length > 1 && token[1] !== "/";
+  }
+  return false;
+}
+
+function isDesignBodyPathToken(token: string): boolean {
+  if (!isWhereThingsLivePathToken(token)) {
+    return false;
+  }
+  if (token.startsWith("~/")) {
+    return true;
+  }
+  return token.indexOf("/", 1) > 1;
+}
+
+function extractBacktickCodeTokens(line: string): string[] {
+  const ranges = computeBacktickSpanRanges(line);
+  const tokens: string[] = [];
+  for (const { start, end } of ranges) {
+    const rawSpan = line.slice(start, end);
+    let runLen = 0;
+    while (runLen < rawSpan.length && rawSpan[runLen] === "`") {
+      runLen++;
+    }
+    if (runLen > 0 && rawSpan.length >= runLen * 2) {
+      tokens.push(rawSpan.slice(runLen, rawSpan.length - runLen));
+    }
+  }
+  return tokens;
+}
+
+function stripOneTrailingSlash(pathStr: string): string {
+  return pathStr.length > 1 && pathStr.endsWith("/") ? pathStr.slice(0, -1) : pathStr;
+}
+
+function coversPath(coveredRoot: string, normBodyPath: string): boolean {
+  if (coveredRoot === "/") {
+    return normBodyPath === "/" || normBodyPath.startsWith("/");
+  }
+  return normBodyPath === coveredRoot || normBodyPath.startsWith(`${coveredRoot}/`);
+}
+
+function isBodyPathCovered(bodyPath: string, whereThingsLiveTokens: string[]): boolean {
+  const normBody = stripOneTrailingSlash(bodyPath);
+  for (const entry of whereThingsLiveTokens) {
+    if (coversPath(stripOneTrailingSlash(entry), normBody)) {
+      return true;
+    }
+    const angleIdx = entry.indexOf("<");
+    if (angleIdx !== -1) {
+      const coveredRoot = stripOneTrailingSlash(entry.slice(0, angleIdx));
+      if (coveredRoot.length > 0 && coversPath(coveredRoot, normBody)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates that every backtick-quoted path named in the document body is covered by an entry
+ * in the "Where Things Live" section. Excludes fenced code blocks (including inside Markdown
+ * block quotes and list containers), the revision table, Load-bearing Premises, any Appendix
+ * section, and "Where Things Live" itself.
+ */
+export function validateBodyPathsListedInWhereThingsLive(lines: string[]): LintViolation[] {
+  const whereThingsLiveTokens: string[] = [];
+  const bodyPathOccurrences: Array<{ line: number; lineContent: string; token: string }> = [];
+
+  let loadBearingLevel: number | null = null;
+  let appendixLevel: number | null = null;
+  let whereThingsLiveLevel: number | null = null;
+  let revisionLevel: number | null = null;
+
+  for (const { lineNum, line, content, quoteDepth, fenced } of markdownContentLines(lines)) {
+    if (fenced) continue;
+    if (quoteDepth === 0) {
+      const headingMatch = content.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*$/);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        const headingText = headingMatch[2].replace(/\s+#+\s*$/, "").trim();
+
+        if (loadBearingLevel !== null && level <= loadBearingLevel) loadBearingLevel = null;
+        if (appendixLevel !== null && level <= appendixLevel) appendixLevel = null;
+        if (whereThingsLiveLevel !== null && level <= whereThingsLiveLevel) {
+          whereThingsLiveLevel = null;
+        }
+        if (revisionLevel !== null && level <= revisionLevel) revisionLevel = null;
+
+        if (loadBearingLevel === null && appendixLevel === null) {
+          if (/^load-bearing\s+premises\b/i.test(headingText)) {
+            loadBearingLevel = level;
+          } else if (/^appendix\b/i.test(headingText)) {
+            appendixLevel = level;
+          } else if (
+            whereThingsLiveLevel === null &&
+            /^["']?where\s+things\s+live["']?\b/i.test(headingText)
+          ) {
+            whereThingsLiveLevel = level;
+          } else if (
+            whereThingsLiveLevel === null &&
+            revisionLevel === null &&
+            /^revision\s+history\b/i.test(headingText)
+          ) {
+            revisionLevel = level;
+          }
+        }
+      }
+    }
+
+    if (loadBearingLevel !== null || appendixLevel !== null) {
+      continue;
+    }
+
+    if (whereThingsLiveLevel !== null) {
+      for (const token of extractBacktickCodeTokens(content)) {
+        if (isWhereThingsLivePathToken(token)) {
+          whereThingsLiveTokens.push(token);
+        }
+      }
+      continue;
+    }
+
+    if (quoteDepth === 0 && revisionLevel !== null && content.trim().startsWith("|")) {
+      continue;
+    }
+
+    for (const token of extractBacktickCodeTokens(content)) {
+      if (isDesignBodyPathToken(token)) {
+        bodyPathOccurrences.push({ line: lineNum, lineContent: line, token });
+      }
+    }
+  }
+
+  const violations: LintViolation[] = [];
+  for (const occ of bodyPathOccurrences) {
+    if (!isBodyPathCovered(occ.token, whereThingsLiveTokens)) {
+      violations.push({
+        rule: "body-path-missing-from-where-things-live",
+        line: occ.line,
+        lineContent: occ.lineContent,
+        message:
+          `Line ${occ.line}: path "${occ.token}" named in the design body is not covered by "Where Things Live"`,
+      });
+    }
+  }
+  return violations;
 }
 
 /**
@@ -1909,7 +2309,11 @@ export async function lintDesignDocFile(
   }
 
   const record = await loadGate1Record(absPath, { stateDir: options.stateDir });
-  return lintDesignDoc(content, absPath, { ...options, premiseRows: record?.premiseRows ?? [] });
+  return lintDesignDoc(content, absPath, {
+    ...options,
+    premiseRows: record?.premiseRows ?? [],
+    decisionRowCount: options.decisionRowCount ?? record?.decisionRowCount,
+  });
 }
 
 /**
@@ -1919,7 +2323,14 @@ export async function runLintDocCli(
   args: string[],
   options: Pick<
     LintDesignDocOptions,
-    "nowImpl" | "stateDir" | "dropboxDir" | "designDocsRoot"
+    | "nowImpl"
+    | "stateDir"
+    | "dropboxDir"
+    | "designDocsRoot"
+    | "docDir"
+    | "realPathImpl"
+    | "statImpl"
+    | "checkReadableImpl"
   > = {},
 ): Promise<number> {
   const flags = parseArgs(args, {
@@ -1951,10 +2362,20 @@ Checks a design document against the skill's body rules:
   - Fails if the "## Load-bearing premises" table has no "Proved" column, or a row's Proved date
     is missing or malformed; an earlier date passes only when the premise, proof and date
     exactly match a stored Gate 1 row. An unreadable record refuses the check.
+  - Fails if "## Revision History" is present and is not the document's first section.
   - Fails if the document names a target issue it was invoked on but carries no verbatim
     blockquote of that issue's directive lines.
+  - Fails if the newest Revision History row lacks valid section links/headings or carries code-review
+    tokens (backtick spans, repo paths, CLI long flags), or if new decision-record rows after the
+    stored Gate 1 count fail to name an existing heading in double quotation marks.
+  - Fails if the document's body names a path not covered by "Where Things Live".
+  - Fails if the document's body names a dated runbook filename. Use <topic>-runbook.md.
+  - Fails if a local Markdown image file (.png, .jpg, .webp, .svg) does not exist or cannot be
+    read (failing closed, naming the path).
   - Fails if the document's body shares a run of 12 or more consecutive words with another design
     document's body. When another design document cannot be read, refuses naming it.
+  - Fails if a file or folder on the "- Implemented in" line in "Where Things Live" is also
+    claimed by another design document, or such a line cannot be read.
 
 Arguments:
   <doc.md>        Path to design document markdown file

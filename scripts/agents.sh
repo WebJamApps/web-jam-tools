@@ -28,6 +28,11 @@
 # and warns from 14 days before expiry. A failed check only warns and never stops the agents
 # from starting. Override the command with AGENTS_CHECK_TOKEN_EXPIRY_CMD.
 #
+# Straight after that, in the same situations, it checks WebJamApps GitHub organization
+# interaction limits (web-jam-tools#2075) and warns when missing, weaker than
+# collaborators_only, or within 14 days of expiry. A failed check only warns and never stops
+# the agents from starting. Override the command with AGENTS_CHECK_ORG_LIMITS_CMD.
+#
 # Straight after that, in the same situations, it warns about snap updates that have been
 # waiting for 3 days or more, in the terminal and as a desktop notification. A failed check only
 # warns and never stops the agents from starting. Override the command with
@@ -38,10 +43,13 @@
 # warning and the agents start anyway; it never changes the exit code. Override the
 # command with AGENTS_UPDATE_SCRIPTS_CMD.
 #
-# Right after that, in the same situations, it fetches dev for all eight WebJamApps
-# clones so tab 1 measures their rules files from origin/dev (web-jam-tools#1738).
-# A failed fetch prints a warning and the agents start anyway. Override the
-# command with AGENTS_FETCH_REPOS_CMD.
+# Right after that, in the same situations, it fetches dev concurrently for all eight
+# WebJamApps clones so tab 1 measures their rules files from origin/dev
+# (web-jam-tools#1738, web-jam-tools#1922). Each fetch has a 10-second timeout
+# followed by a 1-second grace period before KILL (overridable in tests via
+# AGENTS_FETCH_TIMEOUT and AGENTS_FETCH_KILL_AFTER). A failed or timed-out fetch
+# prints a warning naming the repository and outcome and never stops startup.
+# Override the whole stage with AGENTS_FETCH_REPOS_CMD.
 #
 # When `agents` is typed over SSH (SSH_CONNECTION is set) and no laptop-screen
 # window is showing the session, it also opens a gnome-terminal window on the laptop
@@ -54,6 +62,19 @@
 # (run via `bash -c` instead of gnome-terminal; tests use it so no real window opens).
 # Nothing here starts the agents on login or boot; the session starts only when
 # `agents` is typed.
+#
+# Whenever it creates, restarts or attaches to the session, it also starts the
+# Tailscale-only mobile web server (`deno task agents:web`, web-jam-tools#2070) in
+# the background unless one is running. A server is running when it holds the lock
+# on ~/.config/agent-alerts/web-server.lock (checked with flock; the file is never
+# removed) and has recorded its live PID in web-server.pid; a leftover record, or one
+# naming some unrelated process, does not count. The server is told the tmux socket this command uses (-L / -S), so it acts
+# on the same session; a server already running for another socket is left alone
+# with a warning. It is detached from this terminal and logs to web-server.log
+# beside its PID file. If it exits straight away (Tailscale down, an unreadable token), the
+# command prints a warning with the server's reason and carries on; it waits at most
+# two seconds and never changes the exit code. Override the command with
+# AGENTS_WEB_CMD and the folder with AGENTS_WEB_DIR.
 #
 # Design reference:
 #   ~/Dropbox/web-jam-llms/Operations/agent-remote-access-design-2026-09-26.md
@@ -112,11 +133,16 @@ CODEX_CMD="${AGENTS_CODEX_CMD:-codex -c 'hooks.PermissionRequest=[{matcher=\".*\
 AGY_CMD="${AGENTS_AGY_CMD:-agy}"
 UPDATE_CMD="${AGENTS_UPDATE_CMD:-$REPO_DIR/scripts/update-all.sh}"
 CHECK_TOKEN_EXPIRY_CMD="${AGENTS_CHECK_TOKEN_EXPIRY_CMD:-deno task --config "$REPO_DIR/deno.json" check-token-expiry}"
+CHECK_ORG_LIMITS_CMD="${AGENTS_CHECK_ORG_LIMITS_CMD:-deno task --config "$REPO_DIR/deno.json" check-org-interaction-limits}"
 CHECK_SNAP_UPDATES_CMD="${AGENTS_CHECK_SNAP_UPDATES_CMD:-deno task --config "$REPO_DIR/deno.json" check-snap-updates}"
 UPDATE_SCRIPTS_CMD="${AGENTS_UPDATE_SCRIPTS_CMD:-$REPO_DIR/scripts/update-scripts.sh}"
 FETCH_REPOS_CMD="${AGENTS_FETCH_REPOS_CMD:-}"
 HEALTH_REPORT_CMD="${AGENTS_HEALTH_REPORT_CMD:-deno task --config "$REPO_DIR/deno.json" health-report}"
 AGY_CONFIG_CMD="${AGENTS_AGY_CONFIG_CMD:-agy -p /config}"
+WEB_CMD="${AGENTS_WEB_CMD:-deno task --config "$REPO_DIR/deno.json" agents:web}"
+WEB_DIR="${AGENTS_WEB_DIR:-$HOME/.config/agent-alerts}"
+# Tenths of a second to watch a new web server for an early exit.
+WEB_START_WAIT="${AGENTS_WEB_START_WAIT:-20}"
 # agy skips the laptop's login keyring whenever any SSH_* variable is set, so a
 # session started over SSH (tablet or phone) made agy ask to log in again
 # (measured 2026-09-28, agy 1.2.12). Every tab starts without them, so the session
@@ -174,6 +200,86 @@ maybe_open_laptop_window() {
   return 0
 }
 
+# True (exit 0) while a mobile web server holds the lock on web-server.lock, from the
+# moment it claims it, before it is listening.
+web_server_claimed() {
+  local file="$WEB_DIR/web-server.lock" status=0
+  [ -f "$file" ] || return 1
+  flock -n -E 75 "$file" true 2>/dev/null || status=$?
+  [ "$status" -eq 75 ]
+}
+
+# Prints the tmux socket of the running mobile web server and returns 0, or returns 1
+# when none runs. Running: it holds the lock and has recorded a live PID, which it does
+# once it is listening.
+web_server_running() {
+  local pid="" socket=""
+  web_server_claimed || return 1
+  { read -r pid && read -r socket; } <"$WEB_DIR/web-server.pid" 2>/dev/null || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s\n' "${socket:-default}"
+}
+
+# The tmux socket this run uses, split for the web server. As in tmux, the last -L or
+# -S wins and -S overrides -L.
+web_socket() {
+  WEB_SOCKET_NAME=""
+  WEB_SOCKET_PATH=""
+  local i
+  for ((i = 0; i + 1 < ${#TMUX_ARGS[@]}; i += 2)); do
+    case "${TMUX_ARGS[i]}" in
+      -L) WEB_SOCKET_NAME="${TMUX_ARGS[i + 1]}" ;;
+      -S) WEB_SOCKET_PATH="${TMUX_ARGS[i + 1]}" ;;
+    esac
+  done
+  if [ -n "$WEB_SOCKET_PATH" ]; then
+    WEB_SOCKET_NAME=""
+    WEB_SOCKET_SPEC="-S $WEB_SOCKET_PATH"
+  elif [ -n "$WEB_SOCKET_NAME" ]; then
+    WEB_SOCKET_SPEC="-L $WEB_SOCKET_NAME"
+  else
+    WEB_SOCKET_SPEC="default"
+  fi
+}
+
+# Start the mobile web server in the background unless one is running. Never blocks
+# for more than WEB_START_WAIT, never fails: a server that exits at once is reported
+# as a warning carrying the last line it logged.
+start_web_server() {
+  local running
+  web_socket
+  if running=$(web_server_running); then
+    if [ "$running" != "$WEB_SOCKET_SPEC" ]; then
+      echo "warning: a mobile web server for tmux socket '$running' is already running; not starting one for '$WEB_SOCKET_SPEC'" >&2
+    fi
+    return 0
+  fi
+  if [ ! -d "$WEB_DIR" ] && ! { mkdir -p "$WEB_DIR" && chmod 700 "$WEB_DIR"; } 2>/dev/null; then
+    echo "warning: mobile web server not started: cannot create $WEB_DIR; starting the agents anyway" >&2
+    return 0
+  fi
+  local log="$WEB_DIR/web-server.log" log_size pid i status reason
+  log_size=$(stat -c %s "$log" 2>/dev/null || echo 0)
+  AGENTS_WEB_TMUX_SOCKET_NAME="$WEB_SOCKET_NAME" AGENTS_WEB_TMUX_SOCKET_PATH="$WEB_SOCKET_PATH" \
+    setsid bash -c "$WEB_CMD" </dev/null >>"$log" 2>&1 &
+  pid=$!
+  for ((i = 0; i < WEB_START_WAIT; i++)); do
+    web_server_running >/dev/null && return 0
+    if ! kill -0 "$pid" 2>/dev/null; then
+      status=0
+      wait "$pid" || status=$?
+      [ "$status" -ne 0 ] || return 0
+      # Another start won the claim on the PID file: that server is the one running.
+      web_server_claimed && return 0
+      reason=$(tail -c +"$((log_size + 1))" "$log" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 || true)
+      echo "warning: mobile web server did not start (exit $status)${reason:+: $reason}; starting the agents anyway (log: $log)" >&2
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 0
+}
+
 # Return parked clients before removing the temporary session. Also runs on
 # failure: if the old agents session survived, its clients are switched back.
 # The holding session keeps the server alive without changing exit-empty.
@@ -194,6 +300,7 @@ finish_restart() {
 # Attach to the session (or switch to it from inside tmux), then exit.
 attach_and_exit() {
   finish_restart
+  start_web_server || true
   maybe_open_laptop_window || true
   # The invoking client was switched back by finish_restart. Its old pane and
   # tty are gone, so don't try to create a second attachment from this process.
@@ -257,7 +364,12 @@ if has_session_err=$(tmux "${TMUX_ARGS[@]}" has-session -t "$SESSION" 2>&1); the
       exit 1
     fi
     if [ "$inside_target_session" -eq 1 ]; then
-      exec </dev/null >/dev/null 2>&1
+      hold_tty=$(tmux "${TMUX_ARGS[@]}" list-panes -t "=$restart_hold" -F '#{pane_tty}' 2>/dev/null | head -n 1 || true)
+      if [ -n "$hold_tty" ] && [ -w "$hold_tty" ]; then
+        exec </dev/null >"$hold_tty" 2>&1
+      else
+        exec </dev/null >/dev/null 2>&1
+      fi
     fi
   else
     attach_and_exit
@@ -285,6 +397,12 @@ if ! bash -c "$CHECK_TOKEN_EXPIRY_CMD"; then
   echo "warning: GitHub token expiry check failed; starting the agents anyway" >&2
 fi
 
+# Check WebJamApps GitHub org interaction limits right after token expiry (not when only attaching, web-jam-tools#2075).
+# A failed check or warning must never stop the agents from starting.
+if ! bash -c "$CHECK_ORG_LIMITS_CMD"; then
+  echo "warning: GitHub org interaction-limits check failed; starting the agents anyway" >&2
+fi
+
 # Warn about snap updates that have stopped arriving (same situations; never blocks startup).
 if ! bash -c "$CHECK_SNAP_UPDATES_CMD"; then
   echo "warning: snap update check failed; starting the agents anyway" >&2
@@ -295,10 +413,22 @@ if ! bash -c "$UPDATE_SCRIPTS_CMD"; then
   echo "warning: update-scripts failed; starting the agents with the hooks already installed" >&2
 fi
 
-# Fetch dev for the eight clones before tab 1 opens (web-jam-tools#1738).
-# A failed fetch prints a warning and never stops the agents from starting.
+# Fetch dev concurrently for the eight clones before tab 1 opens (web-jam-tools#1738, web-jam-tools#1922).
+# Each fetch gets 10s before TERM with a 1s grace period before KILL; failures and timeouts warn and never block startup.
+FETCH_REPORT_LINES=()
+emit_fetch_info() {
+  echo "$1"
+  FETCH_REPORT_LINES+=("$1")
+}
+emit_fetch_warn() {
+  echo "$1" >&2
+  FETCH_REPORT_LINES+=("$1")
+}
+
 fetch_repos_dev() {
   local base_dir="${AGENTS_WEBJAMAPPS_DIR:-$HOME/WebJamApps}"
+  local fetch_timeout="${AGENTS_FETCH_TIMEOUT:-10s}"
+  local fetch_kill_after="${AGENTS_FETCH_KILL_AFTER:-1s}"
   local repos=(
     "web-jam-tools"
     "JaMmusic"
@@ -309,17 +439,30 @@ fetch_repos_dev() {
     "TimShermanMusic"
     "HenricksonForSalem"
   )
+  emit_fetch_info "Fetching dev for the session-load report..."
+  local pids=()
   for repo in "${repos[@]}"; do
     local repo_dir="$base_dir/$repo"
-    if ! git -C "$repo_dir" fetch origin dev 2>/dev/null; then
-      echo "warning: fetch dev failed for $repo; starting the agents anyway" >&2
+    timeout --kill-after="$fetch_kill_after" "$fetch_timeout" \
+      git -C "$repo_dir" fetch origin dev </dev/null >/dev/null 2>&1 &
+    pids+=("$!")
+  done
+  local i=0
+  for repo in "${repos[@]}"; do
+    local status=0
+    wait "${pids[$i]}" || status=$?
+    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+      emit_fetch_warn "warning: fetch dev timed out for $repo after $fetch_timeout; starting the agents anyway"
+    elif [ "$status" -ne 0 ]; then
+      emit_fetch_warn "warning: fetch dev failed for $repo (exit $status); starting the agents anyway"
     fi
+    i=$((i + 1))
   done
 }
 
 if [ -n "$FETCH_REPOS_CMD" ]; then
   if ! bash -c "$FETCH_REPOS_CMD"; then
-    echo "warning: fetch dev failed; starting the agents anyway" >&2
+    emit_fetch_warn "warning: fetch dev failed; starting the agents anyway"
   fi
 else
   fetch_repos_dev
@@ -347,10 +490,16 @@ fi
 
 # Create session with tab 1: claude in Josh's home folder.
 # Drop to a plain shell prompt when the agent exits instead of closing the tab.
+# When restarting from inside the session, also replay fetch progress/warnings at the top of tab 1
+# so returning clients still see them after the temporary holding session closes.
 # Another `agents` run (laptop and tablet connecting at once) can create the
 # session between the check above and this line; when it did, attach to that
 # session instead of failing with "duplicate session".
-if ! new_session_err=$(tmux "${TMUX_ARGS[@]}" new-session -d -s "$SESSION" -n claude -c "$HOME" "$TAB_ENV $CLAUDE_CMD; exec $USER_SHELL" 2>&1); then
+TAB1_PREAMBLE=""
+if [ "$inside_target_session" -eq 1 ] && [ ${#FETCH_REPORT_LINES[@]} -gt 0 ]; then
+  printf -v TAB1_PREAMBLE 'printf "%%s\\n" %s; ' "$(printf '%q ' "${FETCH_REPORT_LINES[@]}")"
+fi
+if ! new_session_err=$(tmux "${TMUX_ARGS[@]}" new-session -d -s "$SESSION" -n claude -c "$HOME" "$TAB_ENV ${TAB1_PREAMBLE}$CLAUDE_CMD; exec $USER_SHELL" 2>&1); then
   if tmux "${TMUX_ARGS[@]}" has-session -t "$SESSION" 2>/dev/null; then
     attach_and_exit
   fi

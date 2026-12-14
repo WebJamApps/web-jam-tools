@@ -1038,16 +1038,13 @@ Deno.test(
 Deno.test(
   "install-hooks.sh's real ALLOW_RULES set merges cleanly and is idempotent (sandboxed CLAUDE_SETTINGS_PATH via --settings-path)",
   async () => {
-    // Mirrors install-hooks.sh's ALLOW_RULES array (web-jam-tools#685, §3a)
-    // rather than parsing it out of the shell script, same convention as the
-    // DENY_RULES test above.
-    const ALLOW_RULES = [
-      "Bash(deno task post-pr-review *)",
-      "Bash(deno task post-pr-comment *)",
-      "Bash(deno task post-issue-comment *)",
-      "Bash(deno task edit-issue *)",
-      "Bash(deno task unblock-issue *)",
-    ];
+    // Read from install-hooks.sh itself (web-jam-tools#685, §3a), so the entries
+    // proved here are the ones the installer writes.
+    const policy = new URL("../scripts/install-hooks-config.json", import.meta.url);
+    const { allow: ALLOW_RULES } = JSON.parse(await Deno.readTextFile(policy)).permissions;
+    assert(ALLOW_RULES.includes("Bash(deno task block-issue *)"), ALLOW_RULES.join("\n"));
+    assert(ALLOW_RULES.includes("Bash(deno task unblock-issue *)"), ALLOW_RULES.join("\n"));
+    assertEquals(ALLOW_RULES.length, 6, ALLOW_RULES.join("\n"));
     await withTempSettings(undefined, async (path) => {
       const first = await runMerge(path, ["--allow", ...ALLOW_RULES]);
       assertEquals(first.code, 0, first.stderr);
@@ -2288,5 +2285,93 @@ Deno.test("secret-scan gate refuses a skillOverrides that carries a credential l
     assert(res.stderr.includes("skillOverrides.bad-skill: JWT token"), res.stderr);
     assert(!res.stderr.includes(jwtSecret), "secret value must not be printed");
     assertEquals(await readSettingsWithSkillOverrides(path), { model: "opus" });
+  });
+});
+
+// --- SubagentStart / SubagentStop (web-jam-tools#708) ------------------------------------------
+
+const SUBAGENT_ARGS = [
+  "--subagent-start",
+  "$HOME/.claude/hooks/track-subagent-start.sh",
+  "--subagent-stop",
+  "$HOME/.claude/hooks/track-subagent-stop.sh",
+];
+
+Deno.test("subagent hooks: SubagentStart and SubagentStop are added once, in the flat Stop shape", async () => {
+  await withTempSettings({ model: "opus" }, async (path) => {
+    assertEquals((await runMerge(path, SUBAGENT_ARGS)).code, 0);
+    const data = JSON.parse(await Deno.readTextFile(path));
+    assertEquals(data.hooks.SubagentStart, [{
+      hooks: [{ type: "command", command: "$HOME/.claude/hooks/track-subagent-start.sh" }],
+    }]);
+    assertEquals(data.hooks.SubagentStop, [{
+      hooks: [{ type: "command", command: "$HOME/.claude/hooks/track-subagent-stop.sh" }],
+    }]);
+
+    const before = await Deno.readTextFile(path);
+    assertEquals((await runMerge(path, ["--check", ...SUBAGENT_ARGS])).code, 0);
+    assertEquals((await runMerge(path, SUBAGENT_ARGS)).code, 0);
+    assertEquals(await Deno.readTextFile(path), before);
+  });
+});
+
+Deno.test("subagent hooks: --check names a missing SubagentStart and SubagentStop hook", async () => {
+  await withTempSettings({ hooks: {} }, async (path) => {
+    const res = await runMerge(path, ["--check", ...SUBAGENT_ARGS]);
+    assertEquals(res.code, 1);
+    assert(
+      res.stderr.includes("missing SubagentStart hook $HOME/.claude/hooks/track-subagent-start.sh"),
+    );
+    assert(
+      res.stderr.includes("missing SubagentStop hook $HOME/.claude/hooks/track-subagent-stop.sh"),
+    );
+    assertEquals(JSON.parse(await Deno.readTextFile(path)), { hooks: {} });
+  });
+});
+
+Deno.test("subagent hooks: a retired installer-managed hook is removed and the user's own is kept", async () => {
+  await withTempSettings({
+    hooks: {
+      SubagentStop: [
+        { hooks: [{ type: "command", command: "$HOME/.claude/hooks/retired-subagent-hook.sh" }] },
+        { hooks: [{ type: "command", command: "/usr/local/bin/my-own-hook" }] },
+      ],
+    },
+  }, async (path) => {
+    const res = await runMerge(path, SUBAGENT_ARGS);
+    assertEquals(res.code, 0, res.stderr);
+    assert(
+      res.stdout.includes(
+        "removed retired SubagentStop hook $HOME/.claude/hooks/retired-subagent-hook.sh",
+      ),
+    );
+    const commands = JSON.parse(await Deno.readTextFile(path)).hooks.SubagentStop
+      .flatMap((e: HookEntry) => e.hooks.map((h) => h.command));
+    assertEquals(commands.sort(), [
+      "$HOME/.claude/hooks/track-subagent-stop.sh",
+      "/usr/local/bin/my-own-hook",
+    ]);
+  });
+});
+
+Deno.test("subagent hooks: a call that passes no subagent section leaves those keys alone", async () => {
+  await withTempSettings({
+    hooks: { SubagentStart: [{ hooks: [{ type: "command", command: "x" }] }] },
+  }, async (path) => {
+    const before = await Deno.readTextFile(path);
+    assertEquals((await runMerge(path, ["--stop", "$HOME/.claude/hooks/a.sh"])).code, 0);
+    const data = JSON.parse(await Deno.readTextFile(path));
+    assertEquals(data.hooks.SubagentStart, JSON.parse(before).hooks.SubagentStart);
+    assertEquals(data.hooks.SubagentStop, undefined);
+  });
+});
+
+Deno.test("subagent hooks: the agy target refuses them and writes nothing", async () => {
+  await withTempSettings({ hooks: {} }, async (path) => {
+    const before = await Deno.readTextFile(path);
+    const res = await runMerge(path, ["--forbid-lifecycle-hooks", ...SUBAGENT_ARGS]);
+    assertEquals(res.code, 1);
+    assert(res.stderr.includes("Claude Code only"), res.stderr);
+    assertEquals(await Deno.readTextFile(path), before);
   });
 });

@@ -176,43 +176,61 @@ Deno.test("pr_author_for_model is idempotent on an already-unversioned name", as
   assertEquals(await derivedAuthor("Gemini Flash"), ROSTER_HIGH_AUTHOR);
 });
 
-Deno.test("every model in the default chain yields an author the roster accepts", async () => {
+Deno.test("default-chain authors are checked against the roster, including retired Flash refusal", async () => {
   // The structural impossibility that caused web-jam-tools#912 was that the
-  // default chain and the roster disagreed and nothing checked. This is that
-  // check, run against both real sources.
+  // default chain and the roster disagreed and nothing checked. Retired Flash
+  // now intentionally refuses until the downstream dispatcher migration lands.
   for (const spec of DEFAULT_AGY_MODELS) {
     const author = await derivedAuthor(spec.displayName);
     assertEquals(
       await rosterAccepts(author),
-      true,
+      !author.includes("Gemini Flash"),
       `create-draft-pr.sh's roster refuses '${author}', derived from '${spec.displayName}' — ` +
         "a dispatch on this model could not open a PR through that script at all",
     );
   }
 });
 
-Deno.test("every allowed agy model (displayName and slug) yields a roster-accepted author, and low/medium names are refused", async () => {
+Deno.test("allowed agy model names stay roster-checked; retired Flash and low/medium names are refused", async () => {
   for (const spec of ALLOWED_AGY_MODELS) {
     for (const input of [spec.displayName, spec.slug]) {
       const author = await derivedAuthor(input);
+      // Retired Argon stays on the agy allowlist until web-jam-tools#1899 removes it, but it can
+      // no longer sign (web-jam-tools#1952).
       assertEquals(
         await rosterAccepts(author),
-        true,
+        !author.includes("Gemini Flash") && !/argon/i.test(input),
         `create-draft-pr.sh's roster refuses '${author}', derived from '${input}'`,
       );
     }
   }
-  assertEquals(await derivedAuthor("Gemini 4 Argon (High)"), "agy — Gemini Argon");
-  assertEquals(await derivedAuthor("gemini-4-argon-high"), "agy — Gemini Argon");
+  assertEquals(await derivedAuthor("Gemini 4 Carbon (High)"), "agy — Gemini Carbon");
+  assertEquals(await derivedAuthor("gemini-4-carbon-high"), "agy — Gemini Carbon");
+  assertEquals(await rosterAccepts(await derivedAuthor("gemini-4-carbon-high")), true);
+  for (const retired of ["Gemini 4 Argon (High)", "gemini-4-argon-high"]) {
+    assertEquals(await rosterAccepts(await derivedAuthor(retired)), false, retired);
+  }
+  assertEquals(await derivedAuthor("Gemini 4 Neon (High)"), "agy — Gemini Neon");
+  assertEquals(await derivedAuthor("gemini-4-neon-high"), "agy — Gemini Neon");
   assertEquals(await derivedAuthor("Claude Sonnet 5.5 (High)"), "agy — Claude Sonnet 5.5");
   assertEquals(await derivedAuthor("claude-sonnet-5-5-high"), "agy — Claude Sonnet 5.5");
+  assertEquals(await derivedAuthor("Claude Opus 5.5 (High)"), "agy — Claude Opus");
+  assertEquals(await derivedAuthor("claude-opus-5-5-high"), "agy — Claude Opus");
+  assertEquals(await rosterAccepts(await derivedAuthor("Claude Opus 5.5 (High)")), true);
+  assertEquals(await rosterAccepts(await derivedAuthor("claude-opus-5-5-high")), true);
 
   for (
     const rejected of [
       "Gemini 4 Argon (Low)",
       "Gemini 4 Argon (Medium)",
+      "Gemini 4 Carbon (Low)",
+      "Gemini 4 Carbon (Medium)",
       "Claude Sonnet 5.5 (Low)",
       "Claude Sonnet 5.5 (Medium)",
+      "Claude Opus 5.5 (Low)",
+      "Claude Opus 5.5 (Medium)",
+      "claude-opus-5-5-low",
+      "claude-opus-5-5-medium",
     ]
   ) {
     assertEquals(await rosterAccepts(await derivedAuthor(rejected)), false, rejected);
@@ -313,4 +331,28 @@ Deno.test("FORCED_PR_AUTHOR is derived, never the raw --model string", async () 
 Deno.test("create-draft-pr.sh --check-author is a read-only probe of the real roster", async () => {
   assertEquals(await rosterAccepts("Claude Code — Claude Opus"), true);
   assertEquals(await rosterAccepts("Claude Code — Some Model That Does Not Exist"), false);
+});
+
+Deno.test("Hydrogen dispatch author and footer agree with the roster for slug and display names", async () => {
+  const expected = "agy — Gemini Hydrogen";
+  for (const model of ["gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", "Gemini Hydrogen"]) {
+    assertEquals(await derivedAuthor(model), expected);
+    assertEquals(await rosterAccepts(await derivedAuthor(model)), true);
+    const result = await runFooterCheck(`## Summary\n- fixture\n\n🤖 Work by ${expected}`, model);
+    assertEquals(result.code, 0, result.stderr);
+    const wrong = await runFooterCheck(
+      "## Summary\n- fixture\n\n🤖 Work by agy — Gemini Argon",
+      model,
+    );
+    assertEquals(wrong.code, 1, wrong.stderr);
+  }
+  for (
+    const model of [
+      "gemini-4-hydrogen-low",
+      "gemini-4-hydrogen-medium",
+      "Gemini 4 Hydrogen (Medium)",
+    ]
+  ) {
+    assertEquals(await rosterAccepts(await derivedAuthor(model)), false, model);
+  }
 });

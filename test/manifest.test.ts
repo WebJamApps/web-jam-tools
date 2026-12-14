@@ -18,17 +18,15 @@ import {
   extractDirectCommandHookScripts,
   getGitTrackedModes,
 } from "../hooks/lib/direct_hook_commands.ts";
+import { readLocalInstallerContent } from "../hooks/lib/check_hook_install_drift.ts";
 
 const SKILLS_DIR = new URL("../skills/", import.meta.url).pathname;
 const HOOKS_DIR = new URL("../hooks/", import.meta.url).pathname;
-const INSTALL_HOOKS_PATH = new URL(
-  "../scripts/install-hooks.sh",
-  import.meta.url,
-).pathname;
 const REPO_DIR = new URL("../", import.meta.url).pathname;
 
 // Pinned set of skills/*/ directory names. Update deliberately.
 const EXPECTED_SKILL_DIRS = [
+  "accounting",
   "backlog-groom",
   "book-gig",
   "delegate",
@@ -37,6 +35,8 @@ const EXPECTED_SKILL_DIRS = [
   "drive-cleanup",
   "file-issue",
   "fix-labels",
+  // web-jam-tools#1337: fix one pull request on the model set in the terminal, one push.
+  "fix-pr",
   "handle-gmails",
   "memory-cleanup",
   "pr-review",
@@ -68,10 +68,15 @@ const EXPECTED_HOOK_SCRIPTS = [
   // Unconditional send/delete fence for Gmail on the agy surface
   // (web-jam-tools#432 scope item 3) — agy-only.
   "block-agy-gmail-send-delete.sh",
+  // Codex-only hosted Gmail safety adapter.
+  "block-codex-gmail-write.sh",
   "block-agy-non-flash-model.sh",
   // PreToolUse guard (web-jam-tools#1021) — prevents unauthorized HTTP mutations
   // against the production backend and enforces venue-mining skill boundaries.
   "block-backend-mutation.sh",
+  // PreToolUse guard (web-jam-tools#1819) — refuses a git command that changes
+  // the web-jam-tools canonical clone's checkout or history on Claude Code and Codex.
+  "block-canonical-clone-change.sh",
   "block-dangerous-git-deploy.sh",
   "block-human-only-credentials.sh",
   "block-irreversible-operations.sh",
@@ -81,6 +86,12 @@ const EXPECTED_HOOK_SCRIPTS = [
   // PreToolUse guard (web-jam-tools#1141) — refuses shell command naming any
   // of the 16 private Dropbox folders.
   "block-private-folder-read.sh",
+  // PreToolUse guard (web-jam-tools#1860) — refuses an agent read of a file
+  // holding a Social Security, card, routing or bank account number.
+  "block-personal-numbers-read.sh",
+  // UserPromptSubmit / agy PreInvocation check (web-jam-tools#1861) — refuses a
+  // typed message holding one of those numbers before the model sees it.
+  "block-personal-numbers-prompt.sh",
   // PreToolUse guard (web-jam-tools#1580) — refuses changing existing production
   // media or removing/moving lead-sheet documents in ~/Dropbox/joshandmariamusic.
   "block-production-media-change.sh",
@@ -94,6 +105,14 @@ const EXPECTED_HOOK_SCRIPTS = [
   // carries a credential-shaped LITERAL, before it can be approved and
   // persisted verbatim into permissions.allow.
   "block-secret-literals.sh",
+  // PreToolUse workflow guard (web-jam-tools#1892) — refuses tool calls
+  // emitted after an unanswered prose question in the current turn across agy,
+  // Codex, and Claude Code.
+  "block-tool-after-question.sh",
+  // PreToolUse hook on the `Agent` tool (web-jam-tools#708) — at most two
+  // Anthropic-billed subagents run at once; a third launch is refused and queued,
+  // and an agent-selected or fork-inherited Fable launch is refused. Claude Code only.
+  "cap-concurrent-subagents.sh",
   // PreToolUse guard (web-jam-tools#1056) — checks issue citations in bodies
   // written to GitHub via CLI and MCP.
   "check-issue-citation-on-write.sh",
@@ -135,6 +154,10 @@ const EXPECTED_HOOK_SCRIPTS = [
   // guard here, and the only one that inspects output rather than commands.
   "scan-output-for-secrets.sh",
   "semver-push-reminder.sh",
+  // SubagentStart and SubagentStop hooks (web-jam-tools#708) — keep the
+  // running-subagent list the cap counts. Claude Code only.
+  "track-subagent-start.sh",
+  "track-subagent-stop.sh",
 ];
 
 function listSkillDirs(): string[] {
@@ -236,11 +259,12 @@ Deno.test("every hooks/*.sh has a corresponding behaviour test", () => {
 Deno.test(
   "every hook script registered as a direct command is tracked 100755 in git",
   async () => {
-    const installerContent = Deno.readTextFileSync(INSTALL_HOOKS_PATH);
+    const installerContent = readLocalInstallerContent(REPO_DIR);
     const directHookScripts = extractDirectCommandHookScripts(installerContent);
     // Codex's dedicated registration uses a stable path and WJT_SURFACE env
     // assignment, outside the Claude/agy arrays parsed by that helper.
     directHookScripts.add("codex-reaper-startup-check.sh");
+    directHookScripts.add("block-codex-gmail-write.sh");
     const trackedModes = await getGitTrackedModes(REPO_DIR);
 
     const nonExecutable: string[] = [];

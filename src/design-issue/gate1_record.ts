@@ -12,6 +12,7 @@ import {
   isTableSeparatorRow,
   isValidIsoDate,
   type LoadBearingPremisesTable,
+  readDecisionRecordDataRows,
   readLoadBearingPremisesTable,
   stripCellDecoration,
   toLocalIsoDate,
@@ -25,6 +26,33 @@ export interface PremiseRow {
   proved: string; // the row's Proved cell, trimmed
 }
 
+/** One sweep note recorded by `deno task design:sweep-note <doc.md> <other.md> --reason "<why>"`. */
+export interface SweepNote {
+  otherPath: string;
+  reason: string;
+  recordedAt: string;
+}
+
+export type OtherDesignSweepStatus = "revised" | "noted" | "unreadable-noted";
+
+/** One entry in the Gate 1 cross-design sweep record shown on the Gate 1 page. */
+export interface OtherDesignSweepEntry {
+  otherPath: string;
+  lines: number[];
+  terms: string[];
+  status: OtherDesignSweepStatus;
+  reason?: string;
+  revisionDate?: string;
+}
+
+/** Snapshot of the cross-design sweep checked at Gate 1. */
+export interface OtherDesignSweepResult {
+  terms: string[];
+  checkedAt: string;
+  presentingDay: string;
+  entries: OtherDesignSweepEntry[];
+}
+
 export interface Gate1Record {
   docPath: string; // Absolute path to design document
   presentedFingerprint: string; // SHA-256 hex of document content when presented
@@ -36,6 +64,9 @@ export interface Gate1Record {
   premiseRowsSource?: "approval" | "adoption"; // where premiseRows came from
   premiseRowsStoredAt?: string; // ISO 8601 timestamp the rows were stored
   premiseRowsAdoptionReply?: string; // Josh's reply verbatim, adoption only
+  decisionRowCount?: number; // number of decision-record data rows at last approval
+  sweepNotes?: SweepNote[]; // Active sweep notes recorded for the current revision
+  otherDesignSweep?: OtherDesignSweepResult; // Cross-design sweep recorded at Gate 1
 }
 
 export type Gate1StatusType =
@@ -124,6 +155,424 @@ export function getGate1RecordPath(docPath: string, stateDir?: string): string {
   return path.join(dir, `${hash}.json`);
 }
 
+/**
+ * Resolves the absolute path to the rolling last-approved baseline copy (`<hash>.approved.md`)
+ * kept beside a design document's Gate 1 record ("The Rendered Page").
+ */
+export function getGate1ApprovedCopyPath(docPath: string, stateDir?: string): string {
+  const absDocPath = path.resolve(expandHome(docPath.trim()));
+  const hash = hashDocPath(absDocPath);
+  const dir = getGate1StateDir(stateDir);
+  return path.join(dir, `${hash}.approved.md`);
+}
+
+/** Whether anything, a symlink included, sits at `copyPath`; fails closed when that cannot be told. */
+async function approvedCopyExists(copyPath: string): Promise<boolean> {
+  try {
+    await Deno.lstat(copyPath);
+    return true;
+  } catch (err) {
+    if (err instanceof Deno.errors.NotFound) {
+      return false;
+    }
+    throw new Gate1RecordError(
+      `Cannot check for a approved baseline copy at ${copyPath}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+}
+
+/**
+ * Writes `content` to `copyPath` atomically inside `copyPath`'s directory, replacing any earlier
+ * copy or symlink without partial writes.
+ */
+async function writeApprovedCopyAtomic(copyPath: string, content: string): Promise<void> {
+  const dir = path.dirname(copyPath);
+  await Deno.mkdir(dir, { recursive: true });
+  const tempPath = path.join(
+    dir,
+    `.approved-tmp-${crypto.randomUUID()}.md`,
+  );
+  try {
+    await Deno.writeTextFile(tempPath, content);
+    await Deno.rename(tempPath, copyPath);
+  } catch (err) {
+    try {
+      await Deno.remove(tempPath);
+    } catch {
+      // Ignore cleanup failure for temp file.
+    }
+    throw new Gate1RecordError(
+      `Cannot write approved baseline copy at ${copyPath}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+}
+
+export type ApprovedCopySkipReason =
+  | "no-prior-approval"
+  | "kept-existing"
+  | "missing";
+
+export interface SyncApprovedCopyResult {
+  action: "copied" | "replaced" | "skipped";
+  copyPath: string;
+  skipReason?: ApprovedCopySkipReason;
+  approvedAt?: string;
+}
+
+/**
+ * Syncs `<hash>.approved.md` when `design:match-design` resolves an existing canonical document:
+ * - If its content matches its Gate 1 record's `approvedFingerprint`, copies the approved text
+ *   beside the record (atomically replacing any earlier copy).
+ * - If the document is already modified since approval or is open at Gate 1, keeps any existing
+ *   approved copy untouched (`kept-existing`) so highlights continue comparing against the last
+ *   approved baseline, or reports `missing` when no `.approved.md` copy exists.
+ */
+export async function syncApprovedCopyOnMatch(
+  docPath: string,
+  content?: string,
+  options?: { stateDir?: string },
+): Promise<SyncApprovedCopyResult> {
+  const absDocPath = path.resolve(expandHome(docPath.trim()));
+  const dir = getGate1StateDir(options?.stateDir);
+  const recordPath = getGate1RecordPath(absDocPath, dir);
+  const copyPath = getGate1ApprovedCopyPath(absDocPath, dir);
+
+  const record = await readExistingRecord(recordPath);
+  const approvedAt = record?.approvedAt ??
+    (record?.premiseRowsSource === "approval" ? record.premiseRowsStoredAt : undefined);
+  const wasPreviouslyApproved = Boolean(
+    record?.approvedAt || record?.premiseRowsSource === "approval",
+  );
+  if (!wasPreviouslyApproved) {
+    return { action: "skipped", copyPath, skipReason: "no-prior-approval" };
+  }
+
+  let docContent: string;
+  if (content !== undefined) {
+    docContent = content;
+  } else {
+    try {
+      docContent = await Deno.readTextFile(absDocPath);
+    } catch (err) {
+      throw new Gate1RecordError(
+        `Cannot read design document at ${absDocPath}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  if (
+    record?.approvedAt &&
+    record.approvedFingerprint &&
+    computeFingerprint(docContent) === record.approvedFingerprint
+  ) {
+    const existed = await approvedCopyExists(copyPath);
+    await writeApprovedCopyAtomic(copyPath, docContent);
+    return {
+      action: existed ? "replaced" : "copied",
+      copyPath,
+      approvedAt: record.approvedAt,
+    };
+  }
+
+  const exists = await approvedCopyExists(copyPath);
+  if (exists) {
+    return {
+      action: "skipped",
+      copyPath,
+      skipReason: "kept-existing",
+      approvedAt,
+    };
+  }
+
+  return {
+    action: "skipped",
+    copyPath,
+    skipReason: "missing",
+    approvedAt,
+  };
+}
+
+export interface PruneApprovedCopiesResult {
+  removed: string[];
+  kept: string[];
+  errors: Array<{ path: string; reason: string }>;
+}
+
+const EXCLUDED_PRUNE_SCAN_DIRS = new Set([
+  ".git",
+  ".trash",
+  "Trash",
+  "backups",
+  "claude-backup",
+  "node_modules",
+  "resume-records",
+]);
+
+async function collectDesignDocHashes(dropboxDir: string): Promise<Set<string>> {
+  const hashes = new Set<string>();
+  const rootStat = await Deno.stat(dropboxDir);
+  if (!rootStat.isDirectory) {
+    throw new Error(`${dropboxDir} is not a directory`);
+  }
+  async function visit(dir: string) {
+    for await (const entry of Deno.readDir(dir)) {
+      if (entry.name.startsWith(".")) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory) {
+        if (!EXCLUDED_PRUNE_SCAN_DIRS.has(entry.name)) {
+          await visit(fullPath);
+        }
+      } else if (entry.isFile && entry.name.toLowerCase().endsWith(".md")) {
+        const absPath = path.resolve(fullPath);
+        hashes.add(hashDocPath(absPath));
+        try {
+          hashes.add(hashDocPath(await Deno.realPath(absPath)));
+        } catch {
+          // Non-fatal if realPath differs or is unavailable; resolved path hash already recorded.
+        }
+      }
+    }
+  }
+  await visit(path.resolve(dropboxDir));
+  return hashes;
+}
+
+/**
+ * Deletes `<hash>.approved.md` files under the Gate 1 state directory whose design document no
+ * longer exists ("The Rendered Page"), failing closed when the state folder, companion record, or
+ * design document existence check errors.
+ */
+export async function pruneOrphanedApprovedCopies(options?: {
+  stateDir?: string;
+  homeDir?: string;
+  dropboxDir?: string;
+}): Promise<PruneApprovedCopiesResult> {
+  const resolvedHome = options?.homeDir ?? Deno.env.get("HOME") ?? Deno.env.get("USERPROFILE") ??
+    "";
+  const dir = options?.stateDir ??
+    (options?.homeDir
+      ? path.join(path.resolve(options.homeDir), ".claude", "state", "design-gate1")
+      : getGate1StateDir());
+
+  const removed: string[] = [];
+  const kept: string[] = [];
+  const errors: Array<{ path: string; reason: string }> = [];
+
+  const copyEntries: Array<{ hash: string; copyPath: string }> = [];
+  try {
+    for await (const entry of Deno.readDir(dir)) {
+      if (entry.name.endsWith(".approved.md")) {
+        copyEntries.push({
+          hash: entry.name.slice(0, -".approved.md".length),
+          copyPath: path.join(dir, entry.name),
+        });
+      }
+    }
+  } catch (err) {
+    if (err instanceof Deno.errors.NotFound) {
+      return { removed, kept, errors };
+    }
+    errors.push({
+      path: dir,
+      reason: `Cannot inspect Gate 1 state directory ${dir}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    });
+    return { removed, kept, errors };
+  }
+
+  copyEntries.sort((a, b) => a.copyPath.localeCompare(b.copyPath));
+
+  let cachedDocHashes: Set<string> | null | undefined;
+  let dropboxScanError: string | null = null;
+  const resolveDropboxHashes = async (): Promise<Set<string> | null> => {
+    if (cachedDocHashes !== undefined) return cachedDocHashes;
+    const dropboxDir = options?.dropboxDir ??
+      Deno.env.get("DESIGN_DOCS_ROOT") ??
+      (resolvedHome ? path.join(resolvedHome, "Dropbox", "web-jam-llms") : "");
+    if (!dropboxDir) {
+      cachedDocHashes = null;
+      return cachedDocHashes;
+    }
+    try {
+      cachedDocHashes = await collectDesignDocHashes(dropboxDir);
+    } catch (err) {
+      if (err instanceof Deno.errors.NotFound) {
+        cachedDocHashes = new Set<string>();
+      } else {
+        dropboxScanError = err instanceof Error ? err.message : String(err);
+        cachedDocHashes = null;
+      }
+    }
+    return cachedDocHashes;
+  };
+
+  for (const { hash, copyPath } of copyEntries) {
+    const recordPath = path.join(dir, `${hash}.json`);
+    let docPath: string | null = null;
+    let recordMissing = false;
+
+    try {
+      const raw = await Deno.readTextFile(recordPath);
+      const parsed = JSON.parse(raw) as Partial<Gate1Record>;
+      if (typeof parsed.docPath !== "string" || parsed.docPath.trim() === "") {
+        errors.push({
+          path: copyPath,
+          reason: `Malformed Gate 1 record ${recordPath}: missing docPath`,
+        });
+        continue;
+      }
+      docPath = parsed.docPath;
+    } catch (err) {
+      if (err instanceof Deno.errors.NotFound) {
+        recordMissing = true;
+      } else {
+        errors.push({
+          path: copyPath,
+          reason: `Cannot read Gate 1 record ${recordPath}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        });
+        continue;
+      }
+    }
+
+    let docExists = false;
+    if (recordMissing) {
+      const hashes = await resolveDropboxHashes();
+      if (hashes === null) {
+        errors.push({
+          path: copyPath,
+          reason: dropboxScanError
+            ? `Cannot verify whether orphaned approved copy belongs to an existing design document: ${dropboxScanError}`
+            : `Cannot verify orphaned approved copy without Gate 1 record or design-documents root`,
+        });
+        continue;
+      }
+      docExists = hashes.has(hash);
+    } else {
+      try {
+        const stat = await Deno.stat(docPath!);
+        docExists = stat.isFile;
+      } catch (err) {
+        if (err instanceof Deno.errors.NotFound) {
+          docExists = false;
+        } else {
+          errors.push({
+            path: copyPath,
+            reason: `Cannot check design document ${docPath}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          });
+          continue;
+        }
+      }
+    }
+
+    if (docExists) {
+      kept.push(copyPath);
+    } else {
+      try {
+        await Deno.remove(copyPath);
+        removed.push(copyPath);
+      } catch (err) {
+        if (!(err instanceof Deno.errors.NotFound)) {
+          errors.push({
+            path: copyPath,
+            reason: `Cannot remove orphaned approved copy ${copyPath}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          });
+        }
+      }
+    }
+  }
+
+  return { removed, kept, errors };
+}
+
+const RECORD_LOCK_WAIT_MS = 10_000;
+const RECORD_LOCK_RETRY_MS = 25;
+
+/**
+ * Runs `fn` while holding an exclusive OS file lock (flock) on `<record>.lock`, so a presentation,
+ * approval, adoption or sweep note never writes over another's read-then-write of the same record
+ * (web-jam-tools#1412). The kernel ties the lock to the open file and releases it only when the
+ * holder unlocks or exits, so a paused holder keeps it and a dead one never needs evicting. The
+ * lock file is never removed: removing it would let a waiter lock an unlinked file while another
+ * command locks a new one. Refuses when the lock is held past `waitMs` or cannot be taken at all.
+ */
+export async function withGate1RecordLock<T>(
+  recordPath: string,
+  fn: () => Promise<T>,
+  waitMs = RECORD_LOCK_WAIT_MS,
+): Promise<T> {
+  const lockPath = `${recordPath}.lock`;
+  const cannotLock = (err: unknown) =>
+    new Gate1RecordError(
+      `Cannot lock Gate 1 record at ${recordPath}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  let file: Deno.FsFile;
+  try {
+    await Deno.mkdir(path.dirname(recordPath), { recursive: true });
+    file = await Deno.open(lockPath, { create: true, write: true });
+  } catch (err) {
+    throw cannotLock(err);
+  }
+  try {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      let locked: boolean;
+      try {
+        locked = await file.tryLock(true);
+      } catch (err) {
+        throw cannotLock(err);
+      }
+      if (locked) break;
+      if (Date.now() >= deadline) {
+        throw new Gate1RecordError(
+          `Gate 1 record at ${recordPath} is locked by another command (${lockPath}); try again.`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, RECORD_LOCK_RETRY_MS));
+    }
+    try {
+      return await fn();
+    } finally {
+      await file.unlock();
+    }
+  } finally {
+    file.close();
+  }
+}
+
+/** Refuses when the design document can no longer be read or no longer has `fingerprint`. */
+async function refuseIfDocChanged(
+  absDocPath: string,
+  fingerprint: string,
+  refusal: string,
+): Promise<void> {
+  let latest: string;
+  try {
+    latest = await Deno.readTextFile(absDocPath);
+  } catch (err) {
+    throw new Gate1RecordError(
+      `Cannot read design document at ${absDocPath}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+  if (computeFingerprint(latest) !== fingerprint) throw new Gate1RecordError(refusal);
+}
+
 export interface ParsedPremisesTable {
   headingFound: boolean;
   headerFound: boolean;
@@ -164,6 +613,11 @@ export function parsePremisesTable(content: string): ParsedPremisesTable {
 /** Rows stored on approval: the rows as they stand; a document without a table stores none. */
 function premiseRowsForApproval(content: string): PremiseRow[] {
   return parsePremisesTable(content).rows;
+}
+
+/** Count of decision-record data rows in the document (0 when no decision record exists). */
+export function countDecisionRecordRows(content: string): number {
+  return readDecisionRecordDataRows(content.split(/\r?\n/)).length;
 }
 
 /** Strict reading for adoption: refuses a missing or malformed table or a bad Proved date. */
@@ -265,45 +719,101 @@ async function readExistingRecord(recordPath: string): Promise<Gate1Record | nul
       `Cannot parse Gate 1 record at ${recordPath}: malformed premise rows`,
     );
   }
+  const sweepNotes = (parsed as Gate1Record).sweepNotes;
+  const decisionRowCount = (parsed as Gate1Record).decisionRowCount;
+  if (
+    decisionRowCount !== undefined &&
+    (typeof decisionRowCount !== "number" || !Number.isInteger(decisionRowCount) ||
+      decisionRowCount < 0)
+  ) {
+    throw new Gate1RecordError(
+      `Cannot parse Gate 1 record at ${recordPath}: malformed decisionRowCount`,
+    );
+  }
+  if (
+    sweepNotes !== undefined &&
+    (!Array.isArray(sweepNotes) ||
+      sweepNotes.some((note) =>
+        note === null || typeof note !== "object" ||
+        typeof note.otherPath !== "string" || typeof note.reason !== "string" ||
+        typeof note.recordedAt !== "string"
+      ))
+  ) {
+    throw new Gate1RecordError(
+      `Cannot parse Gate 1 record at ${recordPath}: malformed sweepNotes`,
+    );
+  }
+  const otherDesignSweep = (parsed as Gate1Record).otherDesignSweep;
+  if (otherDesignSweep !== undefined) {
+    const validStatus = (s: unknown) =>
+      s === "revised" || s === "noted" || s === "unreadable-noted";
+    if (
+      otherDesignSweep === null || typeof otherDesignSweep !== "object" ||
+      !Array.isArray(otherDesignSweep.terms) ||
+      otherDesignSweep.terms.some((t) => typeof t !== "string") ||
+      typeof otherDesignSweep.checkedAt !== "string" ||
+      typeof otherDesignSweep.presentingDay !== "string" ||
+      !Array.isArray(otherDesignSweep.entries) ||
+      otherDesignSweep.entries.some((e) =>
+        e === null || typeof e !== "object" ||
+        typeof e.otherPath !== "string" ||
+        !Array.isArray(e.lines) || e.lines.some((l) => typeof l !== "number") ||
+        !Array.isArray(e.terms) || e.terms.some((t) => typeof t !== "string") ||
+        !validStatus(e.status)
+      )
+    ) {
+      throw new Gate1RecordError(
+        `Cannot parse Gate 1 record at ${recordPath}: malformed otherDesignSweep`,
+      );
+    }
+  }
   return parsed as Gate1Record;
 }
 
 /**
  * Opens a Gate 1 record on disk each time a design document is presented.
- * Clears any earlier approval, keeps the stored premise rows, and refuses (leaving the file
- * untouched) when an existing record cannot be read or parsed.
+ * Clears any earlier approval, keeps the stored premise rows and active sweep notes, and refuses
+ * (leaving the file untouched) when an existing record cannot be read or parsed.
  */
 export async function openGate1Record(
   docPath: string,
   content: string,
-  options?: { stateDir?: string },
+  options?: { stateDir?: string; otherDesignSweep?: OtherDesignSweepResult },
 ): Promise<{ record: Gate1Record; recordPath: string }> {
   const absDocPath = path.resolve(expandHome(docPath.trim()));
   const dir = getGate1StateDir(options?.stateDir);
   const recordPath = getGate1RecordPath(absDocPath, dir);
+  return await withGate1RecordLock(recordPath, async () => {
+    const existing = await readExistingRecord(recordPath);
 
-  const existing = await readExistingRecord(recordPath);
+    const record: Gate1Record = {
+      docPath: absDocPath,
+      presentedFingerprint: computeFingerprint(content),
+      presentedAt: new Date().toISOString(),
+    };
+    if (existing?.premiseRows !== undefined) record.premiseRows = existing.premiseRows;
+    if (existing?.premiseRowsSource !== undefined) {
+      record.premiseRowsSource = existing.premiseRowsSource;
+    }
+    if (existing?.premiseRowsStoredAt !== undefined) {
+      record.premiseRowsStoredAt = existing.premiseRowsStoredAt;
+    }
+    if (existing?.premiseRowsAdoptionReply !== undefined) {
+      record.premiseRowsAdoptionReply = existing.premiseRowsAdoptionReply;
+    }
+    if (existing?.decisionRowCount !== undefined) {
+      record.decisionRowCount = existing.decisionRowCount;
+    }
+    if (existing?.sweepNotes !== undefined && existing.sweepNotes.length > 0) {
+      record.sweepNotes = existing.sweepNotes;
+    }
+    if (options?.otherDesignSweep !== undefined) {
+      record.otherDesignSweep = options.otherDesignSweep;
+    }
 
-  await Deno.mkdir(dir, { recursive: true });
-
-  const record: Gate1Record = {
-    docPath: absDocPath,
-    presentedFingerprint: computeFingerprint(content),
-    presentedAt: new Date().toISOString(),
-  };
-  if (existing?.premiseRows !== undefined) record.premiseRows = existing.premiseRows;
-  if (existing?.premiseRowsSource !== undefined) {
-    record.premiseRowsSource = existing.premiseRowsSource;
-  }
-  if (existing?.premiseRowsStoredAt !== undefined) {
-    record.premiseRowsStoredAt = existing.premiseRowsStoredAt;
-  }
-  if (existing?.premiseRowsAdoptionReply !== undefined) {
-    record.premiseRowsAdoptionReply = existing.premiseRowsAdoptionReply;
-  }
-
-  await Deno.writeTextFile(recordPath, JSON.stringify(record, null, 2) + "\n");
-  return { record, recordPath };
+    await Deno.writeTextFile(recordPath, JSON.stringify(record, null, 2) + "\n");
+    return { record, recordPath };
+  });
 }
 
 /**
@@ -316,12 +826,19 @@ export async function openGate1Record(
  * - Refuses if document fingerprint has changed since it was presented
  * - Otherwise records the approving reply verbatim and current document fingerprint, and
  *   stores the document's premise rows as they stand, replacing any stored before
+ * - Writes/replaces the rolling approved baseline copy (`<hash>.approved.md`) atomically; once
+ *   the approval is saved, a baseline copy that cannot be written is returned as `copyWarning`
+ *   rather than thrown
  */
 export async function approveGate1Record(
   docPath: string,
   reply: string,
-  options?: { stateDir?: string },
-): Promise<{ record: Gate1Record; recordPath: string }> {
+  options?: {
+    stateDir?: string;
+    /** Refuses (throws) unless Josh typed the reply after `presentedAt` (web-jam-tools#1412). */
+    verifyReply?: (presentedAt: string) => Promise<unknown>;
+  },
+): Promise<{ record: Gate1Record; recordPath: string; copyWarning?: string }> {
   const absDocPath = path.resolve(expandHome(docPath.trim()));
 
   if (!reply || reply.trim() === "") {
@@ -390,16 +907,130 @@ export async function approveGate1Record(
     );
   }
 
-  record.approvedAt = new Date().toISOString();
-  record.reply = reply;
-  record.approvedFingerprint = currentFingerprint;
-  record.premiseRows = premiseRowsForApproval(content);
-  record.premiseRowsSource = "approval";
-  record.premiseRowsStoredAt = record.approvedAt;
-  delete record.premiseRowsAdoptionReply;
+  // The reply check needs a real presentation time: without one it would have no cutoff, and a
+  // reply to any earlier presentation would pass (web-jam-tools#1412).
+  if (typeof record.presentedAt !== "string" || Number.isNaN(Date.parse(record.presentedAt))) {
+    throw new Gate1RecordError(
+      `Gate 1 record for ${absDocPath} holds no usable presentation time (${
+        JSON.stringify(record.presentedAt)
+      }) — refusing to approve Gate 1. Present the document with deno task design:gate1 first.`,
+    );
+  }
 
-  await Deno.writeTextFile(recordPath, JSON.stringify(record, null, 2) + "\n");
-  return { record, recordPath };
+  if (options?.verifyReply) await options.verifyReply(record.presentedAt);
+
+  // The reply check can take a while; approve only the presentation it checked against, reading
+  // the record and document again under the lock so a newer presentation is never written over.
+  return await withGate1RecordLock(recordPath, async () => {
+    const current = await readExistingRecord(recordPath);
+    if (
+      !current || current.presentedAt !== record.presentedAt ||
+      current.presentedFingerprint !== record.presentedFingerprint
+    ) {
+      throw new Gate1RecordError(
+        `Gate 1 record for ${absDocPath} was presented again while the reply was being checked — refusing to approve the earlier presentation. Approve the current presentation instead.`,
+      );
+    }
+    if (current.approvedAt) {
+      throw new Gate1RecordError(
+        `Gate 1 record for ${absDocPath} is not open (already approved at ${current.approvedAt}). Re-present the document with deno task design:gate1 to clear approval and re-open.`,
+      );
+    }
+    await refuseIfDocChanged(
+      absDocPath,
+      currentFingerprint,
+      `Document changed while the reply was being checked — refusing to approve Gate 1. Re-present the document with deno task design:gate1 first.`,
+    );
+
+    current.approvedAt = new Date().toISOString();
+    current.reply = reply;
+    current.approvedFingerprint = currentFingerprint;
+    current.premiseRows = premiseRowsForApproval(content);
+    current.premiseRowsSource = "approval";
+    current.premiseRowsStoredAt = current.approvedAt;
+    current.decisionRowCount = countDecisionRecordRows(content);
+    delete current.premiseRowsAdoptionReply;
+    // Clear active sweep notes after approval (the presented sweep snapshot stays in
+    // otherDesignSweep) so a later revision must re-verify or re-note any hits in other designs.
+    delete current.sweepNotes;
+
+    await Deno.writeTextFile(recordPath, JSON.stringify(current, null, 2) + "\n");
+    try {
+      await writeApprovedCopyAtomic(getGate1ApprovedCopyPath(absDocPath, dir), content);
+    } catch (err) {
+      const copyWarning = err instanceof Error ? err.message : String(err);
+      return { record: current, recordPath, copyWarning };
+    }
+    return { record: current, recordPath };
+  });
+}
+
+/**
+ * Records a sweep note (`deno task design:sweep-note <doc.md> <other.md> --reason "<why>"`) on
+ * `<doc.md>`'s Gate 1 record explaining why `<other.md>` is unaffected or cannot be read.
+ * Refuses when `<doc.md>`, `<other.md>`, or `--reason` is empty, when `<other.md>` resolves to
+ * `<doc.md>` itself, or when an existing Gate 1 record cannot be read or parsed. Creates the
+ * record if none exists yet without approving Gate 1.
+ */
+export async function recordSweepNote(
+  docPath: string,
+  otherPath: string,
+  reason: string,
+  options?: { stateDir?: string; nowImpl?: () => Date },
+): Promise<{ record: Gate1Record; recordPath: string }> {
+  if (!docPath || docPath.trim() === "") {
+    throw new Gate1RecordError("Design document path is required.");
+  }
+  if (!otherPath || otherPath.trim() === "") {
+    throw new Gate1RecordError("Other design document path is required.");
+  }
+  if (!reason || reason.trim() === "") {
+    throw new Gate1RecordError("Reason is empty — refusing to record sweep note.");
+  }
+
+  const absDocPath = path.resolve(expandHome(docPath.trim()));
+  const absOtherPath = path.resolve(expandHome(otherPath.trim()));
+  const resolveReal = (p: string): string => {
+    try {
+      return Deno.realPathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  if (absDocPath === absOtherPath || resolveReal(absDocPath) === resolveReal(absOtherPath)) {
+    throw new Gate1RecordError(
+      `Cannot record a sweep note for the presented document itself (${absOtherPath}).`,
+    );
+  }
+
+  const dir = getGate1StateDir(options?.stateDir);
+  const recordPath = getGate1RecordPath(absDocPath, dir);
+  return await withGate1RecordLock(recordPath, async () => {
+    const existing = await readExistingRecord(recordPath);
+    const now = options?.nowImpl?.() ?? new Date();
+    const trimmedReason = reason.trim();
+
+    const record: Gate1Record = existing ?? {
+      docPath: absDocPath,
+      presentedFingerprint: "",
+      presentedAt: "",
+    };
+
+    const realOther = resolveReal(absOtherPath);
+    const nextNotes = (record.sweepNotes ?? []).filter((n) => {
+      const absExisting = path.resolve(expandHome(n.otherPath));
+      return absExisting !== absOtherPath && resolveReal(absExisting) !== realOther;
+    });
+    nextNotes.push({
+      otherPath: absOtherPath,
+      reason: trimmedReason,
+      recordedAt: now.toISOString(),
+    });
+    record.sweepNotes = nextNotes;
+
+    await Deno.writeTextFile(recordPath, JSON.stringify(record, null, 2) + "\n");
+    return { record, recordPath };
+  });
 }
 
 /**
@@ -412,7 +1043,12 @@ export async function approveGate1Record(
 export async function adoptGate1Record(
   docPath: string,
   reply: string,
-  options?: { stateDir?: string; now?: Date },
+  options?: {
+    stateDir?: string;
+    now?: Date;
+    /** Refuses (throws) unless Josh typed the reply (web-jam-tools#1412). */
+    verifyReply?: () => Promise<unknown>;
+  },
 ): Promise<{ record: Gate1Record; recordPath: string }> {
   const absDocPath = path.resolve(expandHome(docPath.trim()));
   if (!reply || reply.trim() === "") {
@@ -440,20 +1076,36 @@ export async function adoptGate1Record(
   }
   const now = options?.now ?? new Date();
   const rows = premiseRowsForAdoption(content, toLocalIsoDate(now));
+  if (options?.verifyReply) await options.verifyReply();
 
-  const record: Gate1Record = existing ?? {
-    docPath: absDocPath,
-    presentedFingerprint: "",
-    presentedAt: "",
-  };
-  record.premiseRows = rows;
-  record.premiseRowsSource = "adoption";
-  record.premiseRowsStoredAt = now.toISOString();
-  record.premiseRowsAdoptionReply = reply;
+  // Read the record again under the lock: the reply check can take a while, and a presentation
+  // or sweep note written meanwhile must be kept.
+  return await withGate1RecordLock(recordPath, async () => {
+    const latest = await readExistingRecord(recordPath);
+    if (latest?.premiseRows && latest.premiseRows.length > 0) {
+      throw new Gate1RecordError(
+        `Gate 1 record for ${absDocPath} already holds ${latest.premiseRows.length} premise row(s) — adoption happens once per document; the stored rows now change only through Gate 1.`,
+      );
+    }
+    // The rows were read before the reply check; store them only if the document still holds them.
+    await refuseIfDocChanged(
+      absDocPath,
+      computeFingerprint(content),
+      `Document changed while the reply was being checked — refusing to adopt its premise rows. Run deno task design:gate1-adopt again on the current document.`,
+    );
+    const record: Gate1Record = latest ?? {
+      docPath: absDocPath,
+      presentedFingerprint: "",
+      presentedAt: "",
+    };
+    record.premiseRows = rows;
+    record.premiseRowsSource = "adoption";
+    record.premiseRowsStoredAt = now.toISOString();
+    record.premiseRowsAdoptionReply = reply;
 
-  await Deno.mkdir(dir, { recursive: true });
-  await Deno.writeTextFile(recordPath, JSON.stringify(record, null, 2) + "\n");
-  return { record, recordPath };
+    await Deno.writeTextFile(recordPath, JSON.stringify(record, null, 2) + "\n");
+    return { record, recordPath };
+  });
 }
 
 /**
@@ -614,6 +1266,14 @@ export function formatGate1Status(result: Gate1StatusResult): string[] {
   }
   const rowLine = formatStoredRowsLine(result.record);
   if (rowLine) lines.push(rowLine);
+  const sweep = result.record?.otherDesignSweep;
+  if (sweep) {
+    lines.push(
+      `  Other designs sweep: ${sweep.entries.length} hit(s)/note(s) for ${
+        sweep.terms.map((t) => `"${t}"`).join(", ")
+      } (${sweep.presentingDay})`,
+    );
+  }
   return lines;
 }
 

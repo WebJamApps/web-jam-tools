@@ -10,21 +10,50 @@
 // resolves an issue number and never calls `gh` — the guards under test here
 // all fire before any gh call, so this keeps the suite network-free.
 
-import { assertEquals, assertMatch, assertNotMatch } from "@std/assert";
+import { assertEquals, assertMatch, assertNotMatch, assertStringIncludes } from "@std/assert";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
+import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
 
 const SCRIPT_PATH = new URL("../scripts/create-draft-pr.sh", import.meta.url).pathname;
+
+for (const identity of AGY_IDENTITIES) {
+  Deno.test(`agy draft and update use ${identity.conversationId} with no typed author`, () =>
+    withAgySigningFixture(async (_options, env) => {
+      const dir = await makeFixtureRepo();
+      try {
+        const args = baseArgs().slice(2);
+        for (const extra of [[], ["--update"]]) {
+          const result = await runScript(dir, [...args, ...extra], env);
+          assertEquals(result.code, 0, result.stderr);
+          assertStringIncludes(result.stdout, `🤖 Work by ${identity.author}`);
+        }
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    }, identity));
+}
+
+Deno.test("agy missing record refuses draft creation before push or GitHub write", () =>
+  withModelLabelFixture(async ({ repo, env, invocations }) => {
+    const result = await runScriptWithoutDryRun(repo, baseArgs({ author: "agy — Gemini Flash" }), {
+      ...env,
+      WJT_SURFACE: "agy",
+    });
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.stderr, "Cannot read");
+    assertEquals(await invocations(), []);
+  }));
 
 for (
   const [name, author, forced, expected] of [
     ["c/i: empty Codex session keeps Opus", "Claude Code — Opus", "", "Claude Code — Opus"],
     [
-      "d: forced Flash replaces typed Opus",
+      "d: forced Flash without context refuses",
       "Claude Code — Opus",
       "agy — Gemini Flash",
-      "agy — Gemini Flash",
+      undefined,
     ],
-    ["e: forced author alone", undefined, "agy — Gemini Flash", "agy — Gemini Flash"],
+    ["e: forced author alone refuses", undefined, "agy — Gemini Flash", undefined],
     ["j: no author source", undefined, "", undefined],
   ] as const
 ) {
@@ -36,7 +65,12 @@ for (
       const result = await runScript(dir, args, { CODEX_THREAD_ID: "", FORCED_PR_AUTHOR: forced });
       assertEquals(result.code, expected ? 0 : 1, result.stderr);
       if (expected) assertEquals(result.stdout.includes(`🤖 Work by ${expected}`), true);
-      else assertEquals(result.stderr.includes("--author is required"), true);
+      else {
+        assertEquals(
+          result.stderr.includes(forced ? "Cannot read" : "--author is required"),
+          true,
+        );
+      }
     } finally {
       await Deno.remove(dir, { recursive: true });
     }
@@ -48,7 +82,7 @@ Deno.test("signing PR: update mode also uses the running model", () =>
     const dir = await makeFixtureRepo();
     try {
       const result = await runScript(dir, [
-        ...baseArgs({ author: "Codex — GPT-6 Astra" }),
+        ...baseArgs({ author: "Codex — GPT-6.3 Astra" }),
         "--update",
       ], env);
       assertEquals(result.code, 0, result.stderr);
@@ -64,7 +98,10 @@ Deno.test("signing PR: roster probes remain read-only with conflicting Codex sur
     const result = await new Deno.Command("bash", {
       args: [SCRIPT_PATH, ...args],
       cwd: "/tmp",
-      env: { CODEX_THREAD_ID: "missing-session", FORCED_PR_AUTHOR: "agy — Gemini Flash (High)" },
+      env: isolatedScriptEnv("/tmp", {
+        CODEX_THREAD_ID: "missing-session",
+        FORCED_PR_AUTHOR: "agy — Gemini Hydrogen (High)",
+      }),
       stdout: "piped",
       stderr: "piped",
     }).output();
@@ -72,7 +109,7 @@ Deno.test("signing PR: roster probes remain read-only with conflicting Codex sur
   }
 });
 
-for (const author of ["Codex — GPT-6.1 Sol", undefined]) {
+for (const author of ["Codex — GPT-6.2 Sol", undefined]) {
   Deno.test(`signing PR a/b: dry run uses lookup with ${author ?? "no typed author"}`, () =>
     withSigningFixture(async (_options, env) => {
       const dir = await makeFixtureRepo();
@@ -82,19 +119,19 @@ for (const author of ["Codex — GPT-6.1 Sol", undefined]) {
         const result = await runScript(dir, args, env);
         assertEquals(result.code, 0, result.stderr);
         assertEquals(result.stdout.includes(`🤖 Work by ${LUNA_SIGNATURE}`), true);
-        assertEquals(result.stdout.includes("🤖 Work by Codex — GPT-6.1 Sol"), false);
+        assertEquals(result.stdout.includes("🤖 Work by Codex — GPT-6.2 Sol"), false);
       } finally {
         await Deno.remove(dir, { recursive: true });
       }
     }));
 }
 
-for (const author of [undefined, "Codex — GPT-6.1 Sol"]) {
+for (const author of [undefined, "Codex — GPT-6.2 Sol"]) {
   Deno.test(`signing PR f/g: simultaneous Codex and forced author refuse ${author ?? "no typed author"}`, () =>
     withSigningFixture(async (_options, env) => {
       const dir = await makeFixtureRepo();
       try {
-        env.FORCED_PR_AUTHOR = "agy — Gemini Flash (High)";
+        env.FORCED_PR_AUTHOR = "agy — Gemini Hydrogen (High)";
         const args = baseArgs();
         args.splice(0, 2, ...(author ? ["--author", author] : []));
         const result = await runScriptWithoutDryRun(dir, args, env);
@@ -129,16 +166,33 @@ Deno.test("--list-roster is read-only and needs no git repository", async () => 
     const result = await new Deno.Command("bash", {
       args: [SCRIPT_PATH, "--list-roster"],
       cwd: dir,
-      env: { PATH: `${dir}:${Deno.env.get("PATH")}` },
+      env: isolatedScriptEnv(dir, { PATH: `${dir}:${Deno.env.get("PATH")}` }),
       stdout: "piped",
       stderr: "piped",
     }).output();
     assertEquals(result.code, 0);
     assertEquals(new TextDecoder().decode(result.stderr), "");
     const entries = new TextDecoder().decode(result.stdout).trimEnd().split("\n");
-    for (const entry of ["Gemini Argon", "GPT-6 Luna", "GPT-6.1 Sol", "GPT-6 Astra"]) {
+    for (
+      const entry of [
+        "Gemini Carbon",
+        "Gemini Hydrogen",
+        "GPT-6.1 Terra",
+        "Claude Fable 5.2",
+        "GPT-6 Luna",
+        "GPT-6.2 Sol",
+        "GPT-6.3 Astra",
+      ]
+    ) {
       assertEquals(entries.includes(entry), true);
     }
+    // Gemini 4 Argon left the team (web-jam-tools#1952).
+    assertEquals(entries.includes("Gemini Argon"), false);
+    assertEquals(entries.includes("Gemini Flash"), false);
+    assertEquals(entries.includes("GPT-6.1 Sol"), false);
+    assertEquals(entries.includes("GPT-6 Astra"), false);
+    assertEquals(entries.includes("GPT-6.2 Astra"), false);
+    assertEquals(entries.includes("Claude Fable 5"), false);
     assertEquals(Array.from(Deno.readDirSync(dir)).map((entry) => entry.name), ["git"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -225,6 +279,23 @@ async function toFileFlags(args: string[]): Promise<string[]> {
   return out;
 }
 
+function isolatedScriptEnv(
+  cwd: string,
+  env: Record<string, string> = {},
+): Record<string, string> {
+  return {
+    CODEX_THREAD_ID: "",
+    CLAUDE_CODE_SESSION_ID: "",
+    WJT_SURFACE: "",
+    AGY_CONVERSATION_ID: "",
+    AGY_MODEL_NAME: "",
+    AGY_TRANSCRIPT_PATH: "",
+    AGY_HOOK_RECORD_PATH: `${cwd}/missing-hook-record.jsonl`,
+    FORCED_PR_AUTHOR: "",
+    ...env,
+  };
+}
+
 async function runScript(
   cwd: string,
   rawArgs: string[],
@@ -238,7 +309,7 @@ async function runScript(
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, ...args, "--dry-run"],
     cwd,
-    env: { CODEX_THREAD_ID: "", FORCED_PR_AUTHOR: "", ...env },
+    env: isolatedScriptEnv(cwd, env),
     clearEnv: false,
     stdout: "piped",
     stderr: "piped",
@@ -261,7 +332,7 @@ async function runScriptWithoutDryRun(
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, ...args],
     cwd,
-    env: { CODEX_THREAD_ID: "", FORCED_PR_AUTHOR: "", ...env },
+    env: isolatedScriptEnv(cwd, env),
     clearEnv: false,
     stdout: "piped",
     stderr: "piped",
@@ -301,7 +372,7 @@ Deno.test("replay #1212 defect 1: off-roster author is refused", async () => {
   const res = await runScript(repoDir, baseArgs({ author: OFF_ROSTER_AUTHOR }));
   assertEquals(res.code, 1);
   assertMatch(res.stderr, /does not name a model on the roster/);
-  assertMatch(res.stderr, /- Gemini Flash\n/); // valid list printed
+  assertMatch(res.stderr, /- Gemini Hydrogen\n/); // valid list printed
 });
 
 Deno.test("paraphrased test-evidence passes without requiring test-runner output format", async () => {
@@ -346,19 +417,19 @@ Deno.test("creates/dry-runs a PR cleanly with only --author, --summary, and --te
 Deno.test("roster match is by substring: agy's full model name passes", async () => {
   const res = await runScript(
     repoDir,
-    baseArgs({ author: "agy — Gemini Flash" }),
+    ["--check-author", "agy — Gemini Hydrogen"],
   );
   assertEquals(res.code, 0, res.stderr);
 });
 
-Deno.test("roster: an author signed `Gemini Flash (High)` still passes (web-jam-tools#1202)", async () => {
-  const res = await runScript(repoDir, baseArgs({ author: "agy — Gemini Flash (High)" }));
+Deno.test("roster: an author signed `Gemini Hydrogen (High)` still passes (web-jam-tools#1202)", async () => {
+  const res = await runScript(repoDir, ["--check-author", "agy — Gemini Hydrogen (High)"]);
   assertEquals(res.code, 0, res.stderr);
 });
 
 Deno.test("roster: the retired medium level is refused in any letter case (web-jam-tools#1202)", async () => {
   for (const author of ["agy — Gemini Flash (Medium)", "agy — gemini FLASH (medium)"]) {
-    const res = await runScript(repoDir, baseArgs({ author }));
+    const res = await runScript(repoDir, ["--check-author", author]);
     assertEquals(res.code, 1, author);
     assertMatch(res.stderr, /does not name a model on the roster/);
   }
@@ -382,24 +453,24 @@ Deno.test("roster: plain 'Claude Code — Sonnet 5' is refused now that Sonnet 5
 
 // --- FORCED_PR_AUTHOR override (handle-agy-tasks.sh mechanism) ---
 
-Deno.test("FORCED_PR_AUTHOR overrides a bad --author and wins", async () => {
-  const res = await runScript(
-    repoDir,
-    baseArgs({ author: OFF_ROSTER_AUTHOR }),
-    { FORCED_PR_AUTHOR: "agy — Gemini Flash (High)" },
-  );
-  assertEquals(res.code, 0, res.stderr);
-  assertMatch(res.stdout, /🤖 Work by agy — Gemini Flash \(High\)/);
-});
+Deno.test("verified agy record overrides both bad typed author and forced Flash", () =>
+  withAgySigningFixture(async (_options, env) => {
+    const res = await runScript(repoDir, baseArgs({ author: OFF_ROSTER_AUTHOR }), {
+      ...env,
+      FORCED_PR_AUTHOR: "agy — Gemini Flash",
+    });
+    assertEquals(res.code, 0, res.stderr);
+    assertEquals(res.stdout.includes("🤖 Work by agy — Gemini Carbon"), true);
+  }));
 
-Deno.test("FORCED_PR_AUTHOR is still roster-checked, not a bypass", async () => {
+Deno.test("FORCED_PR_AUTHOR without a trusted record cannot sign", async () => {
   const res = await runScript(
     repoDir,
     baseArgs({ author: VALID_AUTHOR }),
     { FORCED_PR_AUTHOR: OFF_ROSTER_AUTHOR },
   );
   assertEquals(res.code, 1);
-  assertMatch(res.stderr, /does not name a model on the roster/);
+  assertStringIncludes(res.stderr, "Cannot read");
 });
 
 // --- evidence check also applies to --test-evidence-file (web-jam-tools#145 path) ---
@@ -619,6 +690,8 @@ async function makeMockGh(
     issueTitle?: string;
     issueLabels?: string[];
     failLabelsFetch?: boolean;
+    blockingJson?: string;
+    blockingFailure?: string;
     parentInfo?: string;
     parentFailure?: string;
     failStatusMutation?: boolean;
@@ -652,7 +725,13 @@ LABELS_EOF
   done
 fi
 if [ "$1" = "api" ]; then
-  if [[ "\${2:-}" == *"/parent"* ]]; then
+  if [[ "\${2:-}" == *"/dependencies/blocking"* ]]; then
+    ${
+    options.blockingFailure
+      ? `echo "${options.blockingFailure}" >&2; exit 1`
+      : `cat <<'BLOCKING_EOF'\n${options.blockingJson ?? "[]"}\nBLOCKING_EOF\nexit 0`
+  }
+  elif [[ "\${2:-}" == *"/parent"* ]]; then
     ${
     options.parentInfo
       ? `echo -e "${options.parentInfo}"; exit 0`
@@ -1298,6 +1377,9 @@ async function makeMockGhWithArgCapture(
     labelFailure?: boolean;
     initialLabels?: string[];
     issueLabels?: string[];
+    blockingJson?: string;
+    blockingFailure?: string;
+    author?: string;
     parentInfo?: string;
     parentFailure?: string;
     failStatusMutation?: boolean;
@@ -1339,7 +1421,13 @@ if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
   done
 fi
 if [ "$1" = "api" ]; then
-  if [[ "\${2:-}" == *"/parent"* ]]; then
+  if [[ "\${2:-}" == *"/dependencies/blocking"* ]]; then
+    ${
+    options.blockingFailure
+      ? `echo "${options.blockingFailure}" >&2; exit 1`
+      : `cat <<'BLOCKING_EOF'\n${options.blockingJson ?? "[]"}\nBLOCKING_EOF\nexit 0`
+  }
+  elif [[ "\${2:-}" == *"/parent"* ]]; then
     ${
     options.parentInfo
       ? `echo -e "${options.parentInfo}"; exit 0`
@@ -1408,6 +1496,9 @@ async function withModelLabelFixture(
     labelFailure?: boolean;
     initialLabels?: string[];
     issueLabels?: string[];
+    blockingJson?: string;
+    blockingFailure?: string;
+    author?: string;
     parentInfo?: string;
     parentFailure?: string;
     failStatusMutation?: boolean;
@@ -1423,21 +1514,25 @@ async function withModelLabelFixture(
       '#!/usr/bin/env bash\nif [ "$1" = "push" ]; then exit 0; fi\nexec /usr/bin/git "$@"\n',
     );
     await Deno.chmod(`${dir}/git`, 0o755);
-    await test({
-      repo,
-      dir,
-      env: { PATH: `${dir}:${Deno.env.get("PATH")}` },
-      invocations: async () => {
-        try {
-          return (await Deno.readTextFile(argsLogPath))
-            .split("=== gh invocation ===\n").slice(1)
-            .map((call) => call.split("\n=== end ===")[0].split("\n"));
-        } catch (error) {
-          if (error instanceof Deno.errors.NotFound) return [];
-          throw error;
-        }
-      },
-    });
+    const invoke = (signingEnv: Record<string, string> = {}) =>
+      test({
+        repo,
+        dir,
+        env: { ...signingEnv, PATH: `${dir}:${Deno.env.get("PATH")}` },
+        invocations: async () => {
+          try {
+            return (await Deno.readTextFile(argsLogPath))
+              .split("=== gh invocation ===\n").slice(1)
+              .map((call) => call.split("\n=== end ===")[0].split("\n"));
+          } catch (error) {
+            if (error instanceof Deno.errors.NotFound) return [];
+            throw error;
+          }
+        },
+      });
+    const identity = AGY_IDENTITIES.find((entry) => entry.author === options.author);
+    if (identity) await withAgySigningFixture((_options, env) => invoke(env), identity);
+    else await invoke();
   } finally {
     await Deno.remove(repo, { recursive: true });
     await Deno.remove(dir, { recursive: true });
@@ -1447,12 +1542,16 @@ async function withModelLabelFixture(
 const MODEL_LABEL_CASES = [
   ["Claude Code — Claude Haiku 5.5", "Haiku"],
   ["Codex — GPT-6 Luna", "Luna"],
-  ["agy — Gemini Flash", "Flash"],
-  ["agy — Gemini Argon", "Argon"],
-  ["Codex — GPT-6.1 Sol", "Sol"],
-  ["Codex — GPT-6 Astra", "Astra"],
+  ["Codex — GPT-6.1 Terra", "Terra"],
+  ["Claude Code — Claude Fable 5.2", "Fable"],
+  ["agy — Gemini Hydrogen", "Hydrogen"],
+  ["agy — Gemini Neon", "Neon"],
+  ["agy — Gemini Carbon", "Carbon"],
+  ["Codex — GPT-6.2 Sol", "Sol"],
+  ["Codex — GPT-6.3 Astra", "Astra"],
   ["Claude Code — Claude Sonnet 5.5", "Sonnet"],
   ["Claude Code — Claude Opus", "Opus"],
+  ["agy — Claude Opus", "Opus"],
 ] as const;
 const LABEL_PR_URL = "https://github.com/WebJamApps/web-jam-tools/pull/9999";
 
@@ -1468,7 +1567,7 @@ for (const [author, label] of MODEL_LABEL_CASES) {
       assertEquals(calls[0].includes("--add-label"), false);
       assertEquals(calls[0].join("\n").includes(`🤖 Work by ${author}`), true);
       assertEquals(calls[1], ["pr", "edit", LABEL_PR_URL, "--add-label", label]);
-    }));
+    }, { author }));
 
   Deno.test(`model label: missing ${label} preserves the new PR and reports repository`, () =>
     withModelLabelFixture(async ({ repo, dir, env, invocations }) => {
@@ -1482,7 +1581,7 @@ for (const [author, label] of MODEL_LABEL_CASES) {
         ["pr", "create"],
         ["pr", "edit"],
       ]);
-    }, { labelFailure: true }));
+    }, { labelFailure: true, author }));
 
   Deno.test(`model label: dry run signed ${author} prints ${label} with no writes`, () =>
     withModelLabelFixture(async ({ repo, dir, env, invocations }) => {
@@ -1498,22 +1597,34 @@ for (const [author, label] of MODEL_LABEL_CASES) {
         false,
       );
       assertEquals(await Deno.readTextFile(`${dir}/labels`), "");
-    }));
+    }, { author }));
 }
 
-Deno.test("model label: Fable opens the draft before reporting no tier-order label", () =>
-  withModelLabelFixture(async ({ repo, dir, env, invocations }) => {
-    const result = await runScriptWithoutDryRun(
-      repo,
-      baseArgs({ author: "Claude Code — Claude Fable 5" }),
-      env,
+Deno.test("retired Flash record cannot create a new draft or touch GitHub", () =>
+  withAgySigningFixture(async (_options, signingEnv, recordPath) => {
+    const modelName = "gemini-3.8-flash-high";
+    await Deno.writeTextFile(
+      recordPath,
+      JSON.stringify({
+        conversationId: signingEnv.AGY_CONVERSATION_ID,
+        transcriptPath: signingEnv.AGY_TRANSCRIPT_PATH,
+        modelName,
+      }) + "\n",
     );
-    assertEquals(result.code, 1);
-    assertEquals((await Deno.stat(`${dir}/pr-open`)).isFile, true);
-    assertEquals(result.stderr.includes("Claude Fable 5"), true);
-    assertEquals(result.stderr.includes("no model label"), true);
-    assertEquals(result.stderr.includes("WebJamApps/web-jam-tools"), true);
-    assertEquals((await invocations()).map((call) => call.slice(0, 2)), [["pr", "create"]]);
+    await withModelLabelFixture(async ({ repo, env, invocations }) => {
+      const result = await runScriptWithoutDryRun(
+        repo,
+        baseArgs({ author: "agy — Gemini Flash" }),
+        {
+          ...env,
+          ...signingEnv,
+          AGY_MODEL_NAME: modelName,
+        },
+      );
+      assertEquals(result.code, 1);
+      assertMatch(result.stderr, /no author roster entry/);
+      assertEquals(await invocations(), []);
+    });
   }));
 
 for (const initialLabels of [["Flash"], []]) {
@@ -1521,7 +1632,7 @@ for (const initialLabels of [["Flash"], []]) {
     withModelLabelFixture(async ({ repo, dir, env, invocations }) => {
       const result = await runScriptWithoutDryRun(
         repo,
-        [...baseArgs({ author: "Codex — GPT-6.1 Sol" }), "--update"],
+        [...baseArgs({ author: "Codex — GPT-6.2 Sol" }), "--update"],
         env,
       );
       assertEquals(result.code, 0, result.stderr);
@@ -1533,23 +1644,38 @@ for (const initialLabels of [["Flash"], []]) {
     }, { initialLabels }));
 }
 
-Deno.test("model label: forced signing author controls footer and label", () =>
-  withModelLabelFixture(async ({ repo, env, invocations }) => {
-    const result = await runScriptWithoutDryRun(repo, baseArgs({ author: "Codex — GPT-6.1 Sol" }), {
-      ...env,
-      FORCED_PR_AUTHOR: "agy — Gemini Flash",
-    });
-    assertEquals(result.code, 0, result.stderr);
-    const calls = await invocations();
-    assertEquals(calls[0].join("\n").includes("🤖 Work by agy — Gemini Flash"), true);
-    assertEquals(calls[1], ["pr", "edit", LABEL_PR_URL, "--add-label", "Flash"]);
-  }));
+for (const identity of AGY_IDENTITIES) {
+  Deno.test(`model label: verified ${identity.conversationId} controls footer and label`, () =>
+    withModelLabelFixture(async ({ repo, env, invocations }) => {
+      const result = await runScriptWithoutDryRun(
+        repo,
+        baseArgs({ author: "agy — Gemini Flash" }),
+        {
+          ...env,
+          FORCED_PR_AUTHOR: "agy — Gemini Flash",
+        },
+      );
+      assertEquals(result.code, 0, result.stderr);
+      const calls = await invocations();
+      assertEquals(calls[0].join("\n").includes(`🤖 Work by ${identity.author}`), true);
+      const label = identity.conversationId === "alpha"
+        ? "Carbon"
+        : identity.conversationId === "beta"
+        ? "Sonnet"
+        : identity.conversationId === "delta"
+        ? "Neon"
+        : identity.conversationId === "epsilon"
+        ? "Opus"
+        : "Hydrogen";
+      assertEquals(calls[1], ["pr", "edit", LABEL_PR_URL, "--add-label", label]);
+    }, { author: identity.author }));
+}
 
 Deno.test("model label: Sol signature wins over the issue's Flash label", () =>
   withModelLabelFixture(async ({ repo, env, invocations }) => {
     const result = await runScriptWithoutDryRun(
       repo,
-      [...baseArgs({ author: "Codex — GPT-6.1 Sol" }), "--issue", "999"],
+      [...baseArgs({ author: "Codex — GPT-6.2 Sol" }), "--issue", "999"],
       env,
     );
     assertEquals(result.code, 0, result.stderr);
@@ -1561,13 +1687,13 @@ Deno.test("model label: Codex session resolves Sol instead of the typed Astra au
   withSigningFixture(async (_options, signingEnv, sessionPath) => {
     await Deno.writeTextFile(
       sessionPath,
-      '{"type":"turn_context","payload":{"model":"gpt-6.1-sol"}}\n',
+      '{"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}\n',
       { append: true },
     );
     await withModelLabelFixture(async ({ repo, env, invocations }) => {
       const result = await runScriptWithoutDryRun(
         repo,
-        baseArgs({ author: "Codex — GPT-6 Astra" }),
+        baseArgs({ author: "Codex — GPT-6.3 Astra" }),
         {
           ...env,
           ...signingEnv,
@@ -1575,7 +1701,7 @@ Deno.test("model label: Codex session resolves Sol instead of the typed Astra au
       );
       assertEquals(result.code, 0, result.stderr);
       const calls = await invocations();
-      assertEquals(calls[0].join("\n").includes("🤖 Work by Codex — GPT-6.1 Sol"), true);
+      assertEquals(calls[0].join("\n").includes("🤖 Work by Codex — GPT-6.2 Sol"), true);
       assertEquals(calls[1], ["pr", "edit", LABEL_PR_URL, "--add-label", "Sol"]);
     });
   }));
@@ -1730,9 +1856,10 @@ ${realGitPath} "$@"
 
 // --- --check-author probe tests (web-jam-tools#1200) ---
 
-Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.1 Sol exits 0", async () => {
+Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.2 Sol exits 0", async () => {
   const cmd = new Deno.Command("bash", {
-    args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6.1 Sol"],
+    args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6.2 Sol"],
+    env: isolatedScriptEnv("/tmp"),
     stdout: "piped",
     stderr: "piped",
   });
@@ -1744,6 +1871,7 @@ Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.1 Sol exits 0", as
 Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6 still exits non-zero", async () => {
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6"],
+    env: isolatedScriptEnv("/tmp"),
     stdout: "piped",
     stderr: "piped",
   });
@@ -1752,9 +1880,10 @@ Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6 still exits non-ze
   assertMatch(new TextDecoder().decode(stderr), /does not name a model on the roster/);
 });
 
-Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6 Astra exits 0", async () => {
+Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6.3 Astra exits 0", async () => {
   const cmd = new Deno.Command("bash", {
-    args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6 Astra"],
+    args: [SCRIPT_PATH, "--check-author", "Codex — GPT-6.3 Astra"],
+    env: isolatedScriptEnv("/tmp"),
     stdout: "piped",
     stderr: "piped",
   });
@@ -1763,6 +1892,40 @@ Deno.test("create-draft-pr.sh --check-author: Codex — GPT-6 Astra exits 0", as
   assertMatch(new TextDecoder().decode(stdout), /names a model on the roster/);
 });
 
+for (const author of ["Codex — GPT-6.1 Sol", "Codex — GPT-6 Astra", "Codex — GPT-6.2 Astra"]) {
+  Deno.test(`create-draft-pr.sh --check-author: retired ${author} exits non-zero (web-jam-tools#1868)`, async () => {
+    const { code, stderr } = await new Deno.Command("bash", {
+      args: [SCRIPT_PATH, "--check-author", author],
+      env: isolatedScriptEnv("/tmp"),
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(code, 1);
+    assertMatch(new TextDecoder().decode(stderr), /does not name a model on the roster/);
+  });
+}
+
+for (const model of ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra"]) {
+  Deno.test(`signing PR: a Codex session still on ${model} refuses and opens nothing (web-jam-tools#1868)`, () =>
+    withSigningFixture(async (_options, signingEnv, sessionPath) => {
+      await Deno.writeTextFile(
+        sessionPath,
+        `{"type":"turn_context","payload":{"model":"${model}"}}\n`,
+        { append: true },
+      );
+      await withModelLabelFixture(async ({ repo, env, invocations }) => {
+        const result = await runScriptWithoutDryRun(
+          repo,
+          baseArgs({ author: "Codex — GPT-6.2 Sol" }),
+          { ...env, ...signingEnv },
+        );
+        assertEquals(result.code, 1);
+        assertMatch(result.stderr, /no author roster entry/);
+        assertEquals(await invocations(), []);
+      });
+    }));
+}
+
 // --- web-jam-tools#1202: one Flash level, the medium level is refused ---
 
 for (
@@ -1770,23 +1933,41 @@ for (
     ["Antigravity — Gemini Flash (Medium)", 1],
     ["Antigravity — gemini flash (MEDIUM)", 1],
     ["Antigravity — Gemini Flash (Low)", 1],
-    ["Antigravity — Gemini Flash", 0],
-    ["Antigravity — Gemini Flash (High)", 0],
-    ["agy — Gemini Argon", 0],
-    ["agy — Gemini Argon (High)", 0],
+    ["Antigravity — Gemini Flash", 1],
+    ["Antigravity — Gemini Flash (High)", 1],
+    ["agy — Gemini Argon", 1],
+    ["agy — Gemini Argon (High)", 1],
     ["agy — Gemini Argon (Low)", 1],
     ["agy — Gemini Argon (Medium)", 1],
+    ["agy — Gemini Neon", 0],
+    ["agy — Gemini Neon (High)", 0],
+    ["agy — Gemini Neon (Low)", 1],
+    ["agy — Gemini Neon (Medium)", 1],
+    ["agy — Gemini Neon (XHigh)", 1],
+    ["agy — Gemini Hydrogen (XHigh)", 1],
+    ["agy — Gemini 4 Neon (High)", 1],
     ["agy — Gemini 4 Argon (High)", 1],
     ["agy — Gemini 4 Argon (Low)", 1],
     ["agy — Gemini 4 Argon (Medium)", 1],
+    ["agy — Gemini Carbon", 0],
+    ["agy — Gemini Carbon (High)", 0],
+    ["agy — Gemini Carbon (Low)", 1],
+    ["agy — Gemini Carbon (Medium)", 1],
+    ["agy — Gemini 4 Carbon (High)", 1],
     ["agy — Claude Sonnet 5.5", 0],
     ["agy — Claude Sonnet 5.5 (Low)", 1],
     ["agy — Claude Sonnet 5.5 (Medium)", 1],
+    ["agy — Claude Opus", 0],
+    ["agy — Claude Opus 5.5 (Low)", 1],
+    ["agy — Claude Opus 5.5 (Medium)", 1],
+    ["agy — Claude Opus (Low)", 1],
+    ["agy — Claude Opus (Medium)", 1],
   ] as const
 ) {
   Deno.test(`create-draft-pr.sh --check-author: ${author} exits ${code}`, async () => {
     const out = await new Deno.Command("bash", {
       args: [SCRIPT_PATH, "--check-author", author],
+      env: isolatedScriptEnv("/tmp"),
       stdout: "piped",
       stderr: "piped",
     }).output();
@@ -1922,7 +2103,7 @@ Deno.test("Workflow Status write: confirmed write and read-back proceeds to open
   await withModelLabelFixture(async ({ repo, env, invocations }) => {
     const res = await runScriptWithoutDryRun(
       repo,
-      [...baseArgs({ author: "agy — Gemini Flash" }), "--issue", "999"],
+      [...baseArgs({ author: "agy — Gemini Hydrogen" }), "--issue", "999"],
       env,
     );
     assertEquals(res.code, 0, res.stderr);
@@ -1932,14 +2113,14 @@ Deno.test("Workflow Status write: confirmed write and read-back proceeds to open
     const calls = await invocations();
     const hasGraphQL = calls.some((c) => c[0] === "api" && c[1] === "graphql");
     assertEquals(hasGraphQL, true);
-  });
+  }, { author: "agy — Gemini Hydrogen" });
 });
 
 Deno.test("Workflow Status write: mutation failure makes script refuse and fail closed", async () => {
   await withModelLabelFixture(async ({ repo, env, invocations }) => {
     const res = await runScriptWithoutDryRun(
       repo,
-      [...baseArgs({ author: "agy — Gemini Flash" }), "--issue", "999"],
+      [...baseArgs({ author: "agy — Gemini Hydrogen" }), "--issue", "999"],
       env,
     );
     assertEquals(res.code, 1);
@@ -1947,14 +2128,14 @@ Deno.test("Workflow Status write: mutation failure makes script refuse and fail 
     const calls = await invocations();
     const hasPrCreate = calls.some((c) => c[0] === "pr" && c[1] === "create");
     assertEquals(hasPrCreate, false);
-  }, { failStatusMutation: true });
+  }, { author: "agy — Gemini Hydrogen", failStatusMutation: true });
 });
 
 Deno.test("Workflow Status write: read-back mismatch makes script refuse and fail closed", async () => {
   await withModelLabelFixture(async ({ repo, env, invocations }) => {
     const res = await runScriptWithoutDryRun(
       repo,
-      [...baseArgs({ author: "agy — Gemini Flash" }), "--issue", "999"],
+      [...baseArgs({ author: "agy — Gemini Hydrogen" }), "--issue", "999"],
       env,
     );
     assertEquals(res.code, 1);
@@ -1962,14 +2143,14 @@ Deno.test("Workflow Status write: read-back mismatch makes script refuse and fai
     const calls = await invocations();
     const hasPrCreate = calls.some((c) => c[0] === "pr" && c[1] === "create");
     assertEquals(hasPrCreate, false);
-  }, { statusReadbackValue: "In progress" });
+  }, { author: "agy — Gemini Hydrogen", statusReadbackValue: "In progress" });
 });
 
 Deno.test("Workflow Status write: legacy base64 node ID succeeds and passes issueId to mutation", async () => {
   await withModelLabelFixture(async ({ repo, env, invocations }) => {
     const res = await runScriptWithoutDryRun(
       repo,
-      [...baseArgs({ author: "agy — Gemini Flash" }), "--issue", "999"],
+      [...baseArgs({ author: "agy — Gemini Hydrogen" }), "--issue", "999"],
       env,
     );
     assertEquals(res.code, 0, res.stderr);
@@ -1980,14 +2161,14 @@ Deno.test("Workflow Status write: legacy base64 node ID succeeds and passes issu
     const graphQLCall = calls.find((c) => c[0] === "api" && c[1] === "graphql");
     assertEquals(Boolean(graphQLCall), true);
     assertEquals(graphQLCall?.includes("issueId=MDU6SXNzdWU0NjU3NDY2NTU="), true);
-  }, { nodeId: "MDU6SXNzdWU0NjU3NDY2NTU=" });
+  }, { author: "agy — Gemini Hydrogen", nodeId: "MDU6SXNzdWU0NjU3NDY2NTU=" });
 });
 
 Deno.test("Workflow Status write: missing or null node ID causes script to fail closed", async () => {
   await withModelLabelFixture(async ({ repo, env, invocations }) => {
     const res = await runScriptWithoutDryRun(
       repo,
-      [...baseArgs({ author: "agy — Gemini Flash" }), "--issue", "999"],
+      [...baseArgs({ author: "agy — Gemini Hydrogen" }), "--issue", "999"],
       env,
     );
     assertEquals(res.code, 1);
@@ -1995,7 +2176,7 @@ Deno.test("Workflow Status write: missing or null node ID causes script to fail 
     const calls = await invocations();
     const hasPrCreate = calls.some((c) => c[0] === "pr" && c[1] === "create");
     assertEquals(hasPrCreate, false);
-  }, { nodeId: "null" });
+  }, { author: "agy — Gemini Hydrogen", nodeId: "null" });
 });
 
 Deno.test("issue line table: Row 4 - parent API failure (rate limit / 500) fails closed", async () => {
@@ -2239,5 +2420,302 @@ Deno.test("version check also refuses version/bump lines in --update mode, --tes
     assertMatch(screenshotsRes.stderr, /--screenshots mentions the repository's version/);
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+// --- Pair rule tests (web-jam-tools#1460) ---
+
+Deno.test("pair rule: refuses --part-of when issue blocks an open Josh issue (web-jam-tools#1460)", async () => {
+  await withModelLabelFixture(
+    async ({ repo, env, invocations }) => {
+      const res = await runScriptWithoutDryRun(
+        repo,
+        [...baseArgs({ author: "agy — Gemini Hydrogen" }), "--issue", "1320", "--part-of"],
+        env,
+      );
+      assertEquals(res.code, 1);
+      assertMatch(res.stderr, /refusing --part-of on #1320 because it blocks open 'Josh' issue/);
+      assertStringIncludes(
+        res.stderr,
+        'WebJamApps/web-jam-tools#1321 "Manual verification: install and test"',
+      );
+      const calls = await invocations();
+      assertEquals(calls.some((c) => c[0] === "pr" && c[1] === "create"), false);
+      assertEquals(calls.some((c) => c[0] === "api" && c[1] === "graphql"), false);
+    },
+    {
+      author: "agy — Gemini Hydrogen",
+      blockingJson: JSON.stringify([
+        {
+          number: 1321,
+          state: "open",
+          title: "Manual verification: install and test",
+          labels: [{ name: "Josh" }],
+          repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
+        },
+      ]),
+    },
+  );
+});
+
+Deno.test("pair rule: accepts Closes when issue blocks an open Josh issue (web-jam-tools#1460)", async () => {
+  const mockGhDir = await makeMockGh({
+    ownerRepo: "WebJamApps/web-jam-tools",
+    issueTitle: "scripts/install-hooks: link hook script",
+    blockingJson: JSON.stringify([
+      {
+        number: 1321,
+        state: "open",
+        title: "Manual verification: install and test",
+        labels: [{ name: "Josh" }],
+        repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
+      },
+    ]),
+  });
+  const env = { PATH: `${mockGhDir}:${Deno.env.get("PATH")}` };
+  const dir = await makeFixtureRepo();
+  try {
+    const res = await runScript(dir, [...baseArgs(), "--issue", "1320"], env);
+    assertEquals(res.code, 0, res.stderr);
+    assertMatch(res.stdout, /Closes #1320/);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+    await Deno.remove(mockGhDir, { recursive: true });
+  }
+});
+
+Deno.test("pair rule: accepts --part-of when issue blocks nothing (web-jam-tools#1460)", async () => {
+  const mockGhDir = await makeMockGh({
+    ownerRepo: "WebJamApps/web-jam-tools",
+    blockingJson: "[]",
+  });
+  const env = { PATH: `${mockGhDir}:${Deno.env.get("PATH")}` };
+  const dir = await makeFixtureRepo();
+  try {
+    const res = await runScript(dir, [...baseArgs(), "--issue", "1320", "--part-of"], env);
+    assertEquals(res.code, 0, res.stderr);
+    assertMatch(res.stdout, /Part of #1320/);
+    assertNotMatch(res.stdout, /Closes #1320/);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+    await Deno.remove(mockGhDir, { recursive: true });
+  }
+});
+
+Deno.test("pair rule: accepts --part-of when blocked issues are closed or lack the Josh label (web-jam-tools#1460)", async () => {
+  const mockGhDir = await makeMockGh({
+    ownerRepo: "WebJamApps/web-jam-tools",
+    blockingJson: JSON.stringify([
+      {
+        number: 1321,
+        state: "closed",
+        title: "Manual verification: already closed",
+        labels: [{ name: "Josh" }],
+      },
+      {
+        number: 1322,
+        state: "open",
+        title: "Follow-up agent coding task",
+        labels: [{ name: "Hydrogen" }],
+      },
+    ]),
+  });
+  const env = { PATH: `${mockGhDir}:${Deno.env.get("PATH")}` };
+  const dir = await makeFixtureRepo();
+  try {
+    const res = await runScript(dir, [...baseArgs(), "--issue", "1320", "--part-of"], env);
+    assertEquals(res.code, 0, res.stderr);
+    assertMatch(res.stdout, /Part of #1320/);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+    await Deno.remove(mockGhDir, { recursive: true });
+  }
+});
+
+Deno.test("pair rule: fails closed on --part-of when blocking lookup errors or returns malformed JSON (web-jam-tools#1460)", async () => {
+  for (
+    const opts of [
+      { blockingFailure: "gh: API rate limit exceeded (HTTP 403)" },
+      { blockingJson: '{"message":"bad gateway"}' },
+      { blockingJson: "" },
+      {
+        blockingJson: JSON.stringify([
+          {
+            number: 1322,
+            state: "open",
+            title: "Missing labels array on open issue",
+          },
+        ]),
+      },
+      {
+        blockingJson: JSON.stringify([
+          {
+            number: 1321,
+            state: "closed",
+            title: "Valid closed item",
+            labels: [{ name: "Josh" }],
+          },
+          {
+            number: 1323,
+            state: "open",
+            title: "Incomplete row inside valid page",
+            labels: null,
+          },
+        ]),
+      },
+      {
+        blockingJson: JSON.stringify([
+          {
+            number: 1324,
+            state: "unknown",
+            title: "Unrecognized state string",
+            labels: [],
+          },
+        ]),
+      },
+    ]
+  ) {
+    const mockGhDir = await makeMockGh({
+      ownerRepo: "WebJamApps/web-jam-tools",
+      ...opts,
+    });
+    const env = { PATH: `${mockGhDir}:${Deno.env.get("PATH")}` };
+    const dir = await makeFixtureRepo();
+    try {
+      const res = await runScript(dir, [...baseArgs(), "--issue", "1320", "--part-of"], env);
+      assertEquals(res.code, 1);
+      assertMatch(res.stderr, /#1320/);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+      await Deno.remove(mockGhDir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("pair rule: refuses --local-step and --no-close when issue blocks an open standalone Josh issue (web-jam-tools#1460)", async () => {
+  const blockingJson = JSON.stringify([
+    {
+      number: 1321,
+      state: "open",
+      title: "Manual verification: install and test",
+      labels: [{ name: "Josh" }],
+      repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
+    },
+  ]);
+
+  const cases: Array<[string, string[]]> = [
+    ["--local-step", ["Hydrogen"]],
+    ["--local-step", ["Josh", "Hydrogen"]],
+    ["--no-close", ["Hydrogen"]],
+  ];
+  for (const [flag, issueLabels] of cases) {
+    const mockGhDir = await makeMockGh({
+      ownerRepo: "WebJamApps/web-jam-tools",
+      issueLabels,
+      blockingJson,
+    });
+    const env = { PATH: `${mockGhDir}:${Deno.env.get("PATH")}` };
+    const dir = await makeFixtureRepo();
+    try {
+      const res = await runScript(dir, [...baseArgs(), "--issue", "1320", flag], env);
+      assertEquals(res.code, 1);
+      assertStringIncludes(res.stderr, `refusing ${flag} on #1320`);
+      assertStringIncludes(res.stderr, "WebJamApps/web-jam-tools#1321");
+      if (issueLabels.includes("Josh")) {
+        assertMatch(res.stderr, /correct the issue pairing/);
+      }
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+      await Deno.remove(mockGhDir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("pair rule: accepts --part-of, --local-step, and --no-close for every model label in skills/fix-labels/model-labels.json paired with Josh, and refuses if model-labels.json is unreadable (web-jam-tools#1460)", async () => {
+  const modelLabelsPath = new URL("../skills/fix-labels/model-labels.json", import.meta.url)
+    .pathname;
+  const { modelLabels } = JSON.parse(await Deno.readTextFile(modelLabelsPath)) as {
+    modelLabels: string[];
+  };
+
+  for (const modelLabel of modelLabels) {
+    const mixedBlockingJson = JSON.stringify([
+      {
+        number: 1764,
+        state: "open",
+        title: `local step for ${modelLabel}`,
+        labels: [{ name: modelLabel }, { name: "Josh" }],
+        repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
+      },
+    ]);
+
+    for (const flag of ["--part-of", "--local-step", "--no-close"] as const) {
+      const mockGhDir = await makeMockGh({
+        ownerRepo: "WebJamApps/web-jam-tools",
+        blockingJson: mixedBlockingJson,
+      });
+      const env = { PATH: `${mockGhDir}:${Deno.env.get("PATH")}` };
+      const dir = await makeFixtureRepo();
+      try {
+        const res = await runScript(dir, [...baseArgs(), "--issue", "1320", flag], env);
+        assertEquals(res.code, 0, `${modelLabel} ${flag}: ${res.stderr}`);
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+        await Deno.remove(mockGhDir, { recursive: true });
+      }
+    }
+  }
+
+  // Unreadable or malformed model-labels.json fails closed: copy scripts/create-draft-pr.sh
+  // into a temporary tree with missing or empty model-labels.json and run that copy directly.
+  const repoRoot = new URL("..", import.meta.url).pathname;
+  for (const mode of ["missing", "empty"] as const) {
+    const tempTree = await Deno.makeTempDir({ prefix: `create-draft-pr-labels-${mode}-` });
+    const mockGhDir = await makeMockGh({
+      ownerRepo: "WebJamApps/web-jam-tools",
+      blockingJson: "[]",
+    });
+    const dir = await makeFixtureRepo();
+    try {
+      await Deno.mkdir(`${tempTree}/scripts`, { recursive: true });
+      const scriptCopy = `${tempTree}/scripts/create-draft-pr.sh`;
+      await Deno.copyFile(SCRIPT_PATH, scriptCopy);
+      await Deno.chmod(scriptCopy, 0o755);
+      for await (const entry of Deno.readDir(`${repoRoot}/scripts`)) {
+        if (entry.name === "create-draft-pr.sh") continue;
+        await Deno.symlink(
+          `${repoRoot}/scripts/${entry.name}`,
+          `${tempTree}/scripts/${entry.name}`,
+        );
+      }
+      await Deno.symlink(`${repoRoot}/src`, `${tempTree}/src`);
+      await Deno.symlink(`${repoRoot}/hooks`, `${tempTree}/hooks`);
+      await Deno.symlink(`${repoRoot}/deno.json`, `${tempTree}/deno.json`);
+      if (mode === "empty") {
+        await Deno.mkdir(`${tempTree}/skills/fix-labels`, { recursive: true });
+        await Deno.writeTextFile(
+          `${tempTree}/skills/fix-labels/model-labels.json`,
+          '{"modelLabels": []}',
+        );
+      }
+
+      const result = await new Deno.Command("bash", {
+        args: [scriptCopy, ...baseArgs(), "--issue", "1320", "--part-of"],
+        cwd: dir,
+        env: isolatedScriptEnv(dir, {
+          PATH: `${mockGhDir}:${Deno.env.get("PATH")}`,
+        }),
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(result.code, 1);
+      const stderr = new TextDecoder().decode(result.stderr);
+      assertStringIncludes(stderr, tempTree);
+      assertStringIncludes(stderr, "skills/fix-labels/model-labels.json");
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+      await Deno.remove(mockGhDir, { recursive: true });
+      await Deno.remove(tempTree, { recursive: true });
+    }
   }
 });

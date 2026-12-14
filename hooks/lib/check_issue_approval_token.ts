@@ -8,26 +8,34 @@
  * `deno task create-issue` (and its other invocation forms) call.
  *
  * The approval token is written by the plan gate (web-jam-tools#497, not
- * this change) once Josh approves a filing plan. Its shape:
+ * this change) once Josh approves a filing plan. One token covers the whole
+ * plan, every repository in it (web-jam-tools#1858 "scripts/write_issue_approval_token:
+ * one approval token covers every repository of an approved plan"). Its shape:
  *
  *   {
  *     "session_id": "<the session that got approval>",
- *     "repo": "<owner>/<repo>",
- *     "titles": ["exact title 1", "exact title 2", ...],
+ *     "approvals": [
+ *       { "repo": "<owner>/<repo>", "titles": ["exact title 1", ...] },
+ *       { "repo": "<owner>/<other>", "titles": ["exact title 2", ...] }
+ *     ],
  *     "expires_at": "<ISO 8601 timestamp>"
  *   }
  *
+ * A token in the earlier shape — one top-level "repo" and its "titles" — is
+ * read as a list of one approval. A title approved in one repository is not
+ * approved in another: every check pairs the repository with the exact title.
+ *
  * Decision:
- *   - issue_write, method "create", title in the token, same session, same
- *     repo, not expired  -> ALLOW (proceed with no prompt).
+ *   - issue_write, method "create", title approved in that repository, same
+ *     session, not expired  -> ALLOW (proceed with no prompt).
  *   - issue_write, method "create", any of the above false               -> DENY.
  *   - issue_write, method other than "create" (update/edit)              -> PASS
  *     (out of scope: the approval token covers filing new issues, not
  *     editing existing ones).
- *   - sub_issue_write, method "add", same session, same repo, not expired
- *     -> ALLOW (sub_issue_write carries no title to check — it links an
- *     already-created issue, so the token's presence/scope is all there is
- *     to verify).
+ *   - sub_issue_write, method "add", same session, the parent's repository
+ *     one of the token's repositories, not expired -> ALLOW (sub_issue_write
+ *     carries no title to check — it links an already-created issue, so the
+ *     token's presence/scope is all there is to verify).
  *   - sub_issue_write, method other than "add" (remove/reprioritize)     -> PASS.
  *   - Bash `gh issue create` / `deno task create-issue` / `deno task
  *     issue:create` / `deno run .../create-issue.ts` / direct
@@ -80,6 +88,8 @@ import {
   findGhIssueCreateArgs,
   stripLeadingAssignments,
 } from "./check_model_label_on_issue_create.ts";
+import { resolveAntigravityTokenOwnerSync } from "./agy_session_reader.ts";
+import { resolveCodexTokenOwnerSync } from "./codex_session_reader.ts";
 import { splitOnOperators, splitShellTokens, stripHeredocs } from "./normalize_command.ts";
 
 // Dependency direction (web-jam-tools#788 review, Actionable Feedback A):
@@ -96,11 +106,66 @@ import { splitOnOperators, splitShellTokens, stripHeredocs } from "./normalize_c
 const ISSUE_WRITE_RE = /^mcp__.*__issue_write$/;
 const SUB_ISSUE_WRITE_RE = /^mcp__.*__sub_issue_write$/;
 
-export interface ApprovalToken {
-  session_id: string;
+/** One repository of an approved plan and the exact titles approved in it. */
+export interface RepoApproval {
   repo: string;
   titles: string[];
+}
+
+export interface ApprovalToken {
+  session_id: string;
+  approvals: RepoApproval[];
   expires_at: string;
+}
+
+/** The repositories a token covers, in the order they were approved. */
+export function tokenRepos(token: ApprovalToken): string[] {
+  return token.approvals.map((a) => a.repo);
+}
+
+/**
+ * Whether `title` is approved in `repoFull` by this token. The repository and the exact title are
+ * checked as a pair: a title approved in one repository is not approved in another. The refusal
+ * reasons name which of the two failed — no approval in that repository at all, the title approved
+ * only in some other repository, or the title not approved anywhere in the plan.
+ */
+export function checkTitleInRepo(
+  token: ApprovalToken,
+  repoFull: string,
+  title: string,
+): { ok: true } | { ok: false; reason: string } {
+  const here = token.approvals.filter((a) => a.repo === repoFull);
+  if (here.length === 0) {
+    return {
+      ok: false,
+      reason: `No approval in ${repoFull}: this session's approved plan covers ${
+        tokenRepos(token).join(", ")
+      }.`,
+    };
+  }
+  if (here.some((a) => a.titles.includes(title))) return { ok: true };
+  const elsewhere = token.approvals
+    .filter((a) => a.repo !== repoFull && a.titles.includes(title))
+    .map((a) => a.repo);
+  if (elsewhere.length > 0) {
+    return {
+      ok: false,
+      reason: `"${title}" is approved in ${elsewhere.join(", ")} only, not in ${repoFull}.`,
+    };
+  }
+  return {
+    ok: false,
+    reason: `"${title}" is not among the titles approved in this session's plan.`,
+  };
+}
+
+/** A non-empty `{repo, titles}` pair of strings, or null when either part is malformed. */
+function parseRepoApproval(value: unknown): RepoApproval | null {
+  if (typeof value !== "object" || value === null) return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.repo !== "string" || !v.repo) return null;
+  if (!Array.isArray(v.titles) || !v.titles.every((t) => typeof t === "string")) return null;
+  return { repo: v.repo, titles: v.titles as string[] };
 }
 
 /**
@@ -109,8 +174,10 @@ export interface ApprovalToken {
  * that need the override's single-file behavior read it themselves (see `defaultTokenPath()` and
  * `checkApprovalToken()` in src/create-issue/lib.ts).
  */
-export function defaultTokenDir(): string {
-  const home = Deno.env.get("HOME") || Deno.env.get("USERPROFILE") || "/home/joshua";
+export function defaultTokenDir(
+  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+): string {
+  const home = env("HOME") || env("USERPROFILE") || "/home/joshua";
   return `${home}/.claude/state/issue-approval-tokens`;
 }
 
@@ -119,10 +186,13 @@ export function defaultTokenDir(): string {
  * unless `ISSUE_APPROVAL_TOKEN_PATH` is set, which keeps its pre-existing meaning — a single fixed
  * file used for every session, ignoring `sessionId` entirely (existing tests depend on this).
  */
-export function defaultTokenPath(sessionId: string): string {
-  const override = Deno.env.get("ISSUE_APPROVAL_TOKEN_PATH");
+export function defaultTokenPath(
+  sessionId: string,
+  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+): string {
+  const override = env("ISSUE_APPROVAL_TOKEN_PATH");
   if (override) return override;
-  return `${defaultTokenDir()}/${sessionId}.json`;
+  return `${defaultTokenDir(env)}/${sessionId}.json`;
 }
 
 /**
@@ -153,15 +223,21 @@ export function loadToken(tokenPath: string): ApprovalToken | null {
   if (typeof data !== "object" || data === null) return null;
   const d = data as Record<string, unknown>;
   if (typeof d.session_id !== "string" || !d.session_id) return null;
-  if (typeof d.repo !== "string" || !d.repo) return null;
-  if (!Array.isArray(d.titles) || !d.titles.every((t) => typeof t === "string")) return null;
   if (typeof d.expires_at !== "string" || !d.expires_at) return null;
-  return {
-    session_id: d.session_id,
-    repo: d.repo,
-    titles: d.titles as string[],
-    expires_at: d.expires_at,
-  };
+
+  let approvals: RepoApproval[];
+  if ("approvals" in d) {
+    if (!Array.isArray(d.approvals) || d.approvals.length === 0) return null;
+    const parsed = d.approvals.map(parseRepoApproval);
+    if (parsed.some((a) => a === null)) return null;
+    approvals = parsed as RepoApproval[];
+  } else {
+    // The earlier shape, one repository and its titles, is read as a list of one approval.
+    const single = parseRepoApproval(d);
+    if (!single) return null;
+    approvals = [single];
+  }
+  return { session_id: d.session_id, approvals, expires_at: d.expires_at };
 }
 
 /** Fails closed: an unparseable expires_at counts as expired. */
@@ -242,16 +318,74 @@ function extractBashTitle(args: string[]): string | null {
  * path-unsafe session id), which is why this is the one place doing it: it only needs to happen when
  * a token is actually about to be checked, not for every hook invocation regardless of tool.
  */
+export interface HookTokenResolveOptions {
+  surface?: string;
+  transcriptPath?: unknown;
+  env?: (name: string) => string | undefined;
+  conversationId?: unknown;
+  hasConversationIdField?: boolean;
+  modelName?: unknown;
+}
+
+function isAntigravityHookPayload(
+  surface: string | undefined,
+  options?: HookTokenResolveOptions,
+): boolean {
+  if (surface === "agy") return true;
+  if (options?.hasConversationIdField || typeof options?.modelName === "string") return true;
+  return typeof options?.transcriptPath === "string" &&
+    options.transcriptPath.includes("/brain/");
+}
+
 function checkTokenValidity(
   repoFull: string,
   sessionId: string,
   tokenPath: string | null,
   nowMs: number,
+  options?: HookTokenResolveOptions,
 ): { token: ApprovalToken } | { deny: Decision } {
+  const env = options?.env ?? ((name: string) => Deno.env.get(name));
+  const surface = options?.surface ?? env("WJT_SURFACE");
+  let effectiveSessionId = sessionId;
+  if (surface === "codex") {
+    try {
+      effectiveSessionId = resolveCodexTokenOwnerSync({
+        threadId: sessionId,
+        rolloutPath: options?.transcriptPath,
+        requireRolloutPath: true,
+        env,
+      });
+    } catch (error) {
+      return {
+        deny: {
+          outcome: "deny",
+          reason: error instanceof Error ? error.message : String(error),
+        },
+      };
+    }
+  } else if (isAntigravityHookPayload(surface, options)) {
+    const agyConversationId = options?.conversationId !== undefined
+      ? options.conversationId
+      : (sessionId || env("AGY_CONVERSATION_ID"));
+    try {
+      effectiveSessionId = resolveAntigravityTokenOwnerSync({
+        conversationId: agyConversationId,
+        transcriptPath: options?.transcriptPath ?? "",
+        env,
+      });
+    } catch (error) {
+      return {
+        deny: {
+          outcome: "deny",
+          reason: error instanceof Error ? error.message : String(error),
+        },
+      };
+    }
+  }
   let resolvedPath: string;
   if (tokenPath !== null) {
     resolvedPath = tokenPath;
-  } else if (!sessionId) {
+  } else if (!effectiveSessionId) {
     return {
       deny: {
         outcome: "deny",
@@ -259,18 +393,18 @@ function checkTokenValidity(
           "No session id was provided with this call, so this session's own approval token file cannot be located.",
       },
     };
-  } else if (!isSafeSessionId(sessionId)) {
+  } else if (!isSafeSessionId(effectiveSessionId)) {
     return {
       deny: {
         outcome: "deny",
         reason:
           `Session id is not safe to use as a filename (contains "/", "\\", or ".."), so this session's own approval token file cannot be located: ${
-            JSON.stringify(sessionId)
+            JSON.stringify(effectiveSessionId)
           }`,
       },
     };
   } else {
-    resolvedPath = defaultTokenPath(sessionId);
+    resolvedPath = defaultTokenPath(effectiveSessionId, env);
   }
   const token = loadToken(resolvedPath);
   if (!token) {
@@ -282,7 +416,7 @@ function checkTokenValidity(
       },
     };
   }
-  if (token.session_id !== sessionId) {
+  if (token.session_id !== effectiveSessionId) {
     return {
       deny: {
         outcome: "deny",
@@ -297,11 +431,13 @@ function checkTokenValidity(
       deny: { outcome: "deny", reason: `Approval token expired at ${token.expires_at}.` },
     };
   }
-  if (repoFull && token.repo !== repoFull) {
+  if (repoFull && !tokenRepos(token).includes(repoFull)) {
     return {
       deny: {
         outcome: "deny",
-        reason: `Approval token is scoped to ${token.repo}, not ${repoFull}.`,
+        reason: `No approval in ${repoFull}: this session's approved plan covers ${
+          tokenRepos(token).join(", ")
+        }.`,
       },
     };
   }
@@ -375,12 +511,13 @@ function decideBash(
   sessionId: string,
   tokenPath: string | null,
   nowMs: number,
+  options?: HookTokenResolveOptions,
 ): Decision {
   const { segments, unterminated } = splitOnOperators(command);
   if (!unterminated) {
-    return scanBashSegments(segments, sessionId, tokenPath, nowMs);
+    return scanBashSegments(segments, sessionId, tokenPath, nowMs, options);
   }
-  return retryAmbiguousParseWithHeredocsStripped(command, sessionId, tokenPath, nowMs);
+  return retryAmbiguousParseWithHeredocsStripped(command, sessionId, tokenPath, nowMs, options);
 }
 
 /**
@@ -431,11 +568,12 @@ function retryAmbiguousParseWithHeredocsStripped(
   sessionId: string,
   tokenPath: string | null,
   nowMs: number,
+  options?: HookTokenResolveOptions,
 ): Decision {
   const stripped = stripHeredocs(command);
   const reparsed = splitOnOperators(stripped);
   if (!reparsed.unterminated) {
-    return scanBashSegments(reparsed.segments, sessionId, tokenPath, nowMs);
+    return scanBashSegments(reparsed.segments, sessionId, tokenPath, nowMs, options);
   }
 
   if (looksLikeIssueCreatingCommand(stripped)) {
@@ -471,6 +609,7 @@ function scanBashSegments(
   sessionId: string,
   tokenPath: string | null,
   nowMs: number,
+  options?: HookTokenResolveOptions,
 ): Decision {
   for (const segment of segments) {
     const scTokens = stripLeadingAssignments(splitShellTokens(segment));
@@ -523,14 +662,10 @@ function scanBashSegments(
       repoFull = "WebJamApps/web-jam-tools";
     }
 
-    const check = checkTokenValidity(repoFull, sessionId, tokenPath, nowMs);
+    const check = checkTokenValidity(repoFull, sessionId, tokenPath, nowMs, options);
     if ("deny" in check) return check.deny;
-    if (!check.token.titles.includes(title)) {
-      return {
-        outcome: "deny",
-        reason: `"${title}" is not among the titles Josh approved in this session's plan.`,
-      };
-    }
+    const titleCheck = checkTitleInRepo(check.token, repoFull, title);
+    if (!titleCheck.ok) return { outcome: "deny", reason: titleCheck.reason };
     // Approved — but never "allow" on Bash (Must Fix #2). Keep scanning the
     // rest of the composed command for a further, unapproved issue-creating
     // segment; otherwise this call resolves to PASS below.
@@ -545,11 +680,12 @@ export function decide(
   sessionId: string,
   tokenPath: string | null,
   nowMs: number,
+  options?: HookTokenResolveOptions,
 ): Decision {
   if (toolName === "Bash") {
     const command = typeof toolInput.command === "string" ? toolInput.command : "";
     if (!command.trim()) return { outcome: "pass" };
-    return decideBash(command, sessionId, tokenPath, nowMs);
+    return decideBash(command, sessionId, tokenPath, nowMs, options);
   }
 
   if (ISSUE_WRITE_RE.test(toolName)) {
@@ -564,14 +700,20 @@ export function decide(
         reason: "issue_write create call carries no title to check against the approved plan.",
       };
     }
-    const check = checkTokenValidity(repoFullName(toolInput), sessionId, tokenPath, nowMs);
-    if ("deny" in check) return check.deny;
-    if (!check.token.titles.includes(title)) {
+    const repoFull = repoFullName(toolInput);
+    // The repository and the exact title are checked as a pair, so a call naming no repository
+    // has nothing to pair the title with: fail closed rather than accept a title from any repo.
+    if (!repoFull) {
       return {
         outcome: "deny",
-        reason: `"${title}" is not among the titles Josh approved in this session's plan.`,
+        reason:
+          "issue_write create call names no owner/repo, so the approved plan's repository cannot be checked.",
       };
     }
+    const check = checkTokenValidity(repoFull, sessionId, tokenPath, nowMs, options);
+    if ("deny" in check) return check.deny;
+    const titleCheck = checkTitleInRepo(check.token, repoFull, title);
+    if (!titleCheck.ok) return { outcome: "deny", reason: titleCheck.reason };
     return { outcome: "allow", reason: `"${title}" was approved in this session's plan.` };
   }
 
@@ -580,7 +722,17 @@ export function decide(
     if (method !== "add") {
       return { outcome: "pass" };
     }
-    const check = checkTokenValidity(repoFullName(toolInput), sessionId, tokenPath, nowMs);
+    const repoFull = repoFullName(toolInput);
+    // A link passes only when the parent's repository is one of the token's repositories, so a
+    // call naming no repository has nothing to check: fail closed.
+    if (!repoFull) {
+      return {
+        outcome: "deny",
+        reason:
+          "sub_issue_write add call names no owner/repo, so the parent's repository cannot be checked against the approved plan.",
+      };
+    }
+    const check = checkTokenValidity(repoFull, sessionId, tokenPath, nowMs, options);
     if ("deny" in check) return check.deny;
     return {
       outcome: "allow",
@@ -617,11 +769,32 @@ export function approvingSessionId(sessionId: string, transcriptPath: unknown): 
   return match[1];
 }
 
+function payloadResolveOptions(
+  data: Record<string, unknown>,
+  env: (name: string) => string | undefined,
+): HookTokenResolveOptions {
+  return {
+    surface: env("WJT_SURFACE"),
+    transcriptPath: data.transcript_path !== undefined ? data.transcript_path : data.transcriptPath,
+    env,
+    conversationId: typeof data.conversationId === "string"
+      ? data.conversationId
+      : (typeof data.session_id === "string" ? data.session_id : undefined),
+    hasConversationIdField: Object.prototype.hasOwnProperty.call(data, "conversationId"),
+    modelName: data.modelName,
+  };
+}
+
 /** The approving session id for a PreToolUse payload: its own, or its parent's for a subagent call. */
-function payloadSessionId(data: Record<string, unknown>): string {
+function payloadSessionId(
+  data: Record<string, unknown>,
+  surface?: string,
+  options?: HookTokenResolveOptions,
+): string {
   const own = typeof data.session_id === "string"
     ? data.session_id
     : (typeof data.conversationId === "string" ? data.conversationId : "");
+  if (surface === "codex" || isAntigravityHookPayload(surface, options)) return own;
   return approvingSessionId(own, data.transcript_path);
 }
 
@@ -630,6 +803,7 @@ export function checkIssueApprovalToken(
   inputJson: string,
   tokenPath: string,
   nowMs: number,
+  options?: { env?: (name: string) => string | undefined },
 ): string {
   let data: Record<string, unknown>;
   try {
@@ -637,14 +811,16 @@ export function checkIssueApprovalToken(
   } catch {
     return "PASS";
   }
+  const env = options?.env ?? ((name: string) => Deno.env.get(name));
+  const resolveOpts = payloadResolveOptions(data, env);
   const toolName = typeof data.tool_name === "string" ? data.tool_name : "";
-  const sessionId = payloadSessionId(data);
+  const sessionId = payloadSessionId(data, resolveOpts.surface, resolveOpts);
   const toolInputRaw = data.tool_input;
   const toolInput = typeof toolInputRaw === "object" && toolInputRaw !== null
     ? (toolInputRaw as Record<string, unknown>)
     : {};
 
-  const result = decide(toolName, toolInput, sessionId, tokenPath, nowMs);
+  const result = decide(toolName, toolInput, sessionId, tokenPath, nowMs, resolveOpts);
   if (result.outcome === "pass") return "PASS";
   if (result.outcome === "allow") return `ALLOW:${result.reason ?? ""}`;
   return `DENY:${result.reason ?? ""}`;
@@ -659,10 +835,15 @@ export function checkIssueApprovalToken(
  * payload still PASSes exactly as before, and a tool this hook has no opinion on is never blocked on
  * session-id validity it doesn't need.
  */
-export function checkIssueApprovalTokenAuto(inputJson: string, nowMs: number): string {
-  const override = Deno.env.get("ISSUE_APPROVAL_TOKEN_PATH");
+export function checkIssueApprovalTokenAuto(
+  inputJson: string,
+  nowMs: number,
+  options?: { env?: (name: string) => string | undefined },
+): string {
+  const env = options?.env ?? ((name: string) => Deno.env.get(name));
+  const override = env("ISSUE_APPROVAL_TOKEN_PATH");
   if (override) {
-    return checkIssueApprovalToken(inputJson, override, nowMs);
+    return checkIssueApprovalToken(inputJson, override, nowMs, options);
   }
 
   let data: Record<string, unknown>;
@@ -671,14 +852,15 @@ export function checkIssueApprovalTokenAuto(inputJson: string, nowMs: number): s
   } catch {
     return "PASS";
   }
+  const resolveOpts = payloadResolveOptions(data, env);
   const toolName = typeof data.tool_name === "string" ? data.tool_name : "";
-  const sessionId = payloadSessionId(data);
+  const sessionId = payloadSessionId(data, resolveOpts.surface, resolveOpts);
   const toolInputRaw = data.tool_input;
   const toolInput = typeof toolInputRaw === "object" && toolInputRaw !== null
     ? (toolInputRaw as Record<string, unknown>)
     : {};
 
-  const result = decide(toolName, toolInput, sessionId, null, nowMs);
+  const result = decide(toolName, toolInput, sessionId, null, nowMs, resolveOpts);
   if (result.outcome === "pass") return "PASS";
   if (result.outcome === "allow") return `ALLOW:${result.reason ?? ""}`;
   return `DENY:${result.reason ?? ""}`;

@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 const INSTALL_SCRIPT = `${REPO_ROOT}scripts/install-hooks.sh`;
+const CHECK_SCRIPT = `${REPO_ROOT}scripts/check-hooks.sh`;
 const MERGE_SCRIPT = `${REPO_ROOT}scripts/merge-hooks-into-settings.ts`;
 
 interface RunResult {
@@ -203,7 +204,10 @@ Deno.test("merge-hooks-into-settings.ts with --forbid-lifecycle-hooks still merg
 // --- 2. install-hooks.sh source-level pin ---
 
 Deno.test("install-hooks.sh passes --forbid-lifecycle-hooks on both agy hooks.json invocations", async () => {
-  const src = await Deno.readTextFile(INSTALL_SCRIPT);
+  const src =
+    (await Promise.all([INSTALL_SCRIPT, CHECK_SCRIPT].map((file) => Deno.readTextFile(file)))).join(
+      "\n",
+    );
   const agyInvocations = src
     .split("\n")
     .filter((line) =>
@@ -222,7 +226,10 @@ Deno.test("install-hooks.sh passes --forbid-lifecycle-hooks on both agy hooks.js
 });
 
 Deno.test("install-hooks.sh passes --stop to agy hooks.json and never passes --session-end or SessionStart args", async () => {
-  const src = await Deno.readTextFile(INSTALL_SCRIPT);
+  const src =
+    (await Promise.all([INSTALL_SCRIPT, CHECK_SCRIPT].map((file) => Deno.readTextFile(file)))).join(
+      "\n",
+    );
   const agyInvocations = src
     .split("\n")
     .filter((line) =>
@@ -346,5 +353,86 @@ Deno.test("install-hooks.sh --check passes on a clean sandboxed agy installation
   } finally {
     await Deno.remove(hooksDir, { recursive: true });
     await Deno.remove(settingsDir, { recursive: true });
+  }
+});
+
+// --- 4. The prompt check's events stay on their own tool (web-jam-tools#1861) ---
+
+async function mergeInto(path: string, args: string[]): Promise<RunResult> {
+  return await run(Deno.execPath(), [
+    "run",
+    "--allow-read",
+    "--allow-write",
+    "--allow-env",
+    MERGE_SCRIPT,
+    path,
+    ...args,
+  ]);
+}
+
+Deno.test("merge-hooks-into-settings.ts writes agy's PreInvocation flat and flattens a nested one (web-jam-tools#1861)", async () => {
+  const dir = await Deno.makeTempDir();
+  const path = `${dir}/agy_hooks.json`;
+  const cmd = "$HOME/.claude/hooks/block-personal-numbers-prompt.sh --surface agy";
+  try {
+    const res = await mergeInto(path, ["--forbid-lifecycle-hooks", "--", "--pre-invocation", cmd]);
+    assertEquals(res.code, 0, res.stderr);
+    assertEquals(JSON.parse(await Deno.readTextFile(path)).hooks.PreInvocation, [
+      { type: "command", command: cmd },
+    ]);
+
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({
+        hooks: { PreInvocation: [{ hooks: [{ type: "command", command: cmd }] }] },
+      }),
+    );
+    const check = await mergeInto(path, [
+      "--check",
+      "--forbid-lifecycle-hooks",
+      "--",
+      "--pre-invocation",
+      cmd,
+    ]);
+    assertEquals(check.code, 1);
+    assert(check.stderr.includes("nested PreInvocation entry agy rejects"), check.stderr);
+    const fix = await mergeInto(path, ["--forbid-lifecycle-hooks", "--", "--pre-invocation", cmd]);
+    assertEquals(fix.code, 0, fix.stderr);
+    assertEquals(JSON.parse(await Deno.readTextFile(path)).hooks.PreInvocation, [
+      { type: "command", command: cmd },
+    ]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("merge-hooks-into-settings.ts refuses --user-prompt-submit on agy and --pre-invocation on Claude Code (web-jam-tools#1861)", async () => {
+  const dir = await Deno.makeTempDir();
+  const agyPath = `${dir}/agy_hooks.json`;
+  const claudePath = `${dir}/settings.json`;
+  const cmd = "$HOME/.claude/hooks/block-personal-numbers-prompt.sh";
+  try {
+    const agy = await mergeInto(agyPath, [
+      "--forbid-lifecycle-hooks",
+      "--",
+      "--user-prompt-submit",
+      cmd,
+    ]);
+    assertEquals(agy.code, 1);
+    assert(agy.stderr.includes("--user-prompt-submit is Claude Code only"), agy.stderr);
+    const claude = await mergeInto(claudePath, ["--", "--pre-invocation", `${cmd} --surface agy`]);
+    assertEquals(claude.code, 1);
+    assert(claude.stderr.includes("--pre-invocation is agy only"), claude.stderr);
+    for (const path of [agyPath, claudePath]) {
+      let exists = true;
+      try {
+        await Deno.stat(path);
+      } catch {
+        exists = false;
+      }
+      assertEquals(exists, false, `${path} must not be written`);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });

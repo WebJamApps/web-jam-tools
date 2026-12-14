@@ -9,6 +9,7 @@
 // leaked in two days in three shapes nobody had. This one ignores HOW the value
 // was printed and matches only that something credential-shaped appeared.
 import { assertEquals } from "@std/assert";
+import { urlQueryCases } from "./support/credential_url_cases.ts";
 import { variedFakeBody, variedFakeBodyUpper } from "./support/varied_fake_value.ts";
 
 const SCRIPT_PATH = new URL(
@@ -18,6 +19,7 @@ const SCRIPT_PATH = new URL(
 
 interface RunResult {
   code: number;
+  stdout: string;
   stderr: string;
 }
 
@@ -37,9 +39,19 @@ const FAKE = {
   anthropic: "sk-ant-" + variedFakeBody(24, 16),
 };
 
-async function runHookRaw(rawStdin: string): Promise<RunResult> {
+async function runHookRaw(
+  rawStdin: string,
+  args = [SCRIPT_PATH],
+  surface = "claude",
+): Promise<RunResult> {
   const cmd = new Deno.Command("bash", {
-    args: [SCRIPT_PATH],
+    args,
+    clearEnv: true,
+    env: {
+      PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin",
+      WJT_SURFACE: surface,
+      AGY_HOOK_RECORD_PATH: "off",
+    },
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -48,13 +60,141 @@ async function runHookRaw(rawStdin: string): Promise<RunResult> {
   const writer = child.stdin.getWriter();
   await writer.write(new TextEncoder().encode(rawStdin));
   await writer.close();
-  const { code, stderr } = await child.output();
-  return { code, stderr: new TextDecoder().decode(stderr) };
+  const { code, stdout, stderr } = await child.output();
+  const decoder = new TextDecoder();
+  return { code, stdout: decoder.decode(stdout), stderr: decoder.decode(stderr) };
 }
 
 function runHook(toolResponse: string): Promise<RunResult> {
   return runHookRaw(JSON.stringify({ tool_response: { stdout: toolResponse } }));
 }
+
+const largeOutput = "x".repeat(205_000);
+
+Deno.test("PostToolUse checks URL query placeholders and literals on all three surfaces", async (t) => {
+  const shim = new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname;
+  const transcriptPath = await Deno.makeTempFile({ suffix: ".jsonl" });
+  try {
+    for (const surface of ["claude", "agy", "codex"]) {
+      for (const [label, output, expected] of urlQueryCases) {
+        await t.step(surface + " " + label, async () => {
+          const tool = { command: "echo harmless" };
+          const stepIdx = 1;
+          const payload = surface === "agy"
+            ? {
+              toolCall: { name: "run_command", args: { CommandLine: tool.command } },
+              transcriptPath,
+              stepIdx,
+            }
+            : { tool_name: "Bash", tool_input: tool, tool_response: { stdout: output } };
+          if (surface === "agy") {
+            await Deno.writeTextFile(transcriptPath, JSON.stringify({ stepIdx, output }));
+          }
+          const args = surface === "agy"
+            ? [shim, "PostToolUse", btoa("Bash"), SCRIPT_PATH]
+            : [SCRIPT_PATH];
+          const result = await runHookRaw(JSON.stringify(payload), args, surface);
+          const blocked = expected !== null;
+          assertEquals(result.code, blocked && surface !== "agy" ? 2 : 0);
+          const diagnostic = surface === "agy"
+            ? JSON.parse(result.stdout).overwrite_result ?? ""
+            : result.stderr;
+          assertEquals(expected === null ? diagnostic === "" : diagnostic.includes(expected), true);
+          assertEquals((result.stdout + result.stderr).includes(output), false);
+        });
+      }
+    }
+  } finally {
+    await Deno.remove(transcriptPath);
+  }
+});
+
+Deno.test("clean stdout over 200 KB passes the output scanner", async () => {
+  const result = await runHook(largeOutput);
+  assertEquals(result.code, 0);
+  assertEquals(result.stderr, "");
+});
+
+Deno.test("a synthetic token at the end of large stdout is detected and not echoed", async () => {
+  const result = await runHook(`${largeOutput}\n${FAKE.github}`);
+  assertEquals(result.code, 2);
+  assertEquals(result.stderr.includes("GitHub token"), true);
+  assertEquals(result.stderr.includes(FAKE.github), false);
+});
+
+Deno.test("a synthetic key at the end of large stderr is detected and not echoed", async () => {
+  const input = { tool_response: { stderr: `${largeOutput}\n${FAKE.google}` } };
+  const result = await runHookRaw(JSON.stringify(input));
+  assertEquals(result.code, 2);
+  assertEquals(result.stderr.includes("Google/Gemini API key"), true);
+  assertEquals(result.stderr.includes(FAKE.google), false);
+});
+
+Deno.test("a clean raw fallback payload over 200 KB passes the output scanner", async () => {
+  const result = await runHookRaw(JSON.stringify({ raw: largeOutput }));
+  assertEquals(result.code, 0);
+  assertEquals(result.stderr, "");
+});
+
+Deno.test("both hooks scan large inputs through Claude Code, agy and Codex", async (t) => {
+  const shim = new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname;
+  const preHook = new URL("../hooks/block-secret-literals.sh", import.meta.url).pathname;
+  const transcriptPath = await Deno.makeTempFile({ suffix: ".jsonl" });
+  try {
+    for (const surface of ["claude", "agy", "codex"]) {
+      for (const event of ["PreToolUse", "PostToolUse"]) {
+        for (const blocked of [false, true]) {
+          await t.step(
+            `${surface} ${event} ${blocked ? "reports fixture" : "passes clean text"}`,
+            async () => {
+              const output = blocked ? `${largeOutput}\n${FAKE.github}` : largeOutput;
+              const pre = event === "PreToolUse";
+              const command = pre ? `echo ${output}` : "echo harmless";
+              const target = pre ? preHook : SCRIPT_PATH;
+              const stepIdx = 1;
+              const payload = surface === "agy"
+                ? {
+                  toolCall: { name: "run_command", args: { CommandLine: command } },
+                  ...(!pre ? { transcriptPath, stepIdx } : {}),
+                }
+                : {
+                  tool_name: "Bash",
+                  tool_input: { command },
+                  ...(!pre ? { tool_response: { stdout: output } } : {}),
+                };
+              if (surface === "agy" && !pre) {
+                await Deno.writeTextFile(transcriptPath, JSON.stringify({ stepIdx, output }));
+              }
+              const args = surface === "agy" ? [shim, event, btoa("Bash"), target] : [target];
+              const result = await runHookRaw(JSON.stringify(payload), args, surface);
+              assertEquals((result.stdout + result.stderr).includes(FAKE.github), false);
+              if (surface === "agy") {
+                assertEquals(result.code, 0);
+                const reply = JSON.parse(result.stdout);
+                if (pre) {
+                  assertEquals(reply.decision, blocked ? "deny" : "allow");
+                }
+                const message = pre ? reply.reason : reply.overwrite_result;
+                assertEquals(
+                  typeof message === "string" && message.includes("GitHub token"),
+                  blocked,
+                );
+                if (!blocked && !pre) assertEquals(reply, {});
+              } else {
+                assertEquals(result.code, blocked ? 2 : 0);
+                assertEquals(result.stdout, "");
+                assertEquals(result.stderr.includes("GitHub token"), blocked);
+                if (!blocked) assertEquals(result.stderr, "");
+              }
+            },
+          );
+        }
+      }
+    }
+  } finally {
+    await Deno.remove(transcriptPath);
+  }
+});
 
 // --- credential shapes are detected regardless of how they were printed ---
 
@@ -307,3 +447,81 @@ Deno.test("a realistic (non-degenerate, unmarked) high-entropy token in tool_res
     throw new Error(`expected a realistic token to still be caught, got: ${res.stderr}`);
   }
 });
+
+// Literal rows from "The output scanner's header pattern" in the secret-guards design.
+const shortHeaderFlag = "-H";
+const exampleHeaderValue = variedFakeBody(20, 41);
+const longHeaderFlag = "--header";
+const helpFlag = "-h";
+
+const headerCases = [
+  [
+    "authorization bearer",
+    "curl " + shortHeaderFlag + ' "Authorization: Bearer ' + exampleHeaderValue + '"',
+    true,
+  ],
+  [
+    "authorization token",
+    "curl " + shortHeaderFlag + ' "Authorization: token ' + exampleHeaderValue + '"',
+    true,
+  ],
+  [
+    "authorization basic",
+    "curl " + shortHeaderFlag + " 'Authorization: Basic " + exampleHeaderValue + "'",
+    true,
+  ],
+  ["API key", "curl " + longHeaderFlag + ' "X-Api-Key: ' + exampleHeaderValue + '"', true],
+  ["auth token", "curl " + shortHeaderFlag + ' "X-Auth-Token: ' + exampleHeaderValue + '"', true],
+  ["session cookie", "curl " + shortHeaderFlag + ' "Cookie: sid=' + exampleHeaderValue + '"', true],
+  [
+    "webhook secret",
+    "curl " + shortHeaderFlag + ' "X-Webhook-Secret: ' + exampleHeaderValue + '"',
+    true,
+  ],
+  [
+    "custom bearer header",
+    "curl " + shortHeaderFlag + ' "X-Custom-Header: Bearer ' + exampleHeaderValue + '"',
+    true,
+  ],
+  [
+    "help flag before another log line",
+    "token-guard exit=0 :: deno task create-issue " + helpFlag +
+    "\ntoken-guard exit=0 :: deno task create-issue",
+    false,
+  ],
+  ["help flag before tokens", "ls " + helpFlag + "\ntokens", false],
+  ["help flag beside a directory", "df " + helpFlag + " tokenized-backup-directory", false],
+  [
+    "GitHub Accept header",
+    "gh api " + shortHeaderFlag + ' "Accept: application/vnd.github.diff"',
+    false,
+  ],
+  [
+    "GitHub API version",
+    "gh api " + shortHeaderFlag + ' "X-GitHub-Api-Version: 2022-11-28"',
+    false,
+  ],
+  ["JSON content type", "curl " + shortHeaderFlag + ' "Content-Type: application/json"', false],
+  ["language preference", "curl " + shortHeaderFlag + ' "Accept-Language: en-US"', false],
+  [
+    "requested-with header",
+    "curl " + shortHeaderFlag + ' "X-Requested-With: XMLHttpRequest"',
+    false,
+  ],
+  ["user agent", "curl " + shortHeaderFlag + ' "User-Agent: WebJamBot-HealthCheck"', false],
+  ["request ID", "curl " + shortHeaderFlag + ' "X-Request-Id: req-2026-11-21-001"', false],
+  ["authorization variable", "curl " + shortHeaderFlag + ' "Authorization: Bearer $TOKEN"', false],
+  [
+    "token wrapped in its own quotes",
+    "curl " + shortHeaderFlag + " 'Authorization: Bearer \"" + exampleHeaderValue + "\"'",
+    false,
+  ],
+] as const;
+
+for (const [name, input, blocked] of headerCases) {
+  Deno.test(`header pattern: ${name}`, async () => {
+    const result = await runHook(input);
+    assertEquals(result.code, blocked ? 2 : 0);
+    assertEquals(result.stderr.includes("CREDENTIAL-SHAPED LITERAL DETECTED"), blocked);
+  });
+}

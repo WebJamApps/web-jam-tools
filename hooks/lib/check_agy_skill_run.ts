@@ -1,13 +1,13 @@
 /**
- * check_agy_skill_run.ts — logic for hooks/agy-skill-run-hook.sh (web-jam-tools#1319).
+ * check_agy_skill_run.ts — logic for hooks/agy-skill-run-hook.sh (web-jam-tools#1319, #1789).
  *
  * Implements the agy PreToolUse hook logic:
  * 1. Checks if the tool call is `run_command`. If not, allows without rewrite.
  * 2. Checks if the command contains the installed script path (`.claude/hooks/agy-skill-run.sh`).
- *    If so, denies the command (whether a skill run is open or not).
- * 3. Determines whether a skill run is open from the conversation record (`transcriptPath`),
- *    following helper agent links up to 3 steps up if needed.
- * 4. If a skill run is open, rewrites the command to invoke the installed script with the
+ *    If so, denies the command regardless of the conversation.
+ * 3. Determines whether Josh has typed a request in the conversation (`USER_INPUT` entry with
+ *    `source: "USER_EXPLICIT"`), following helper agent links up to 3 steps up when needed.
+ * 4. If Josh has typed a request, rewrites the command to invoke the installed script with the
  *    original command single-quoted (with internal single quotes escaped as `'\''`).
  * 5. Fails open (allows without rewrite) if the record cannot be read, parsed, or decided.
  */
@@ -221,10 +221,8 @@ export function readTranscript(
     }
 
     if (
-      parsed.type === "USER_INPUT" ||
-      parsed.source === "USER_EXPLICIT" ||
-      parsed.role === "user" ||
-      parsed.type === "user"
+      parsed.type === "USER_INPUT" &&
+      parsed.source === "USER_EXPLICIT"
     ) {
       let content = "";
       if (typeof parsed.content === "string") {
@@ -265,24 +263,16 @@ export function readTranscript(
 }
 
 /**
- * Processes user messages sequentially to determine if a skill run is open at the end.
+ * Returns true when Josh has typed at least one request in the starting conversation.
+ * A plain request, a slash command, a "yes", and a nudge all count, and the rule holds
+ * for the rest of the conversation (web-jam-tools#1789).
  */
 export function evaluateUserMessages(
   userMessages: string[],
-  pluginSkills: Set<string>,
-  userSkills: Set<string>,
+  _pluginSkills?: Set<string>,
+  _userSkills?: Set<string>,
 ): boolean {
-  let skillRunOpen = false;
-
-  for (const msg of userMessages) {
-    const evalResult = evaluateMessage(msg, pluginSkills, userSkills);
-    if (evalResult.isSlashCommand) {
-      skillRunOpen = evalResult.isInstalledSkill;
-    }
-    // Plain messages leave the state unchanged.
-  }
-
-  return skillRunOpen;
+  return userMessages.length > 0;
 }
 
 /**
@@ -339,8 +329,12 @@ export function isHelperCreationMessage(
   };
 
   const toolName = obj.sourceMetadata?.tool?.toolCall?.name;
-  if (toolName !== "invoke_subagent") {
-    return { valid: false, isCreationAttempt: false, reason: "toolCall is not invoke_subagent" };
+  if (toolName !== "invoke_subagent" && toolName !== "swarm") {
+    return {
+      valid: false,
+      isCreationAttempt: false,
+      reason: "toolCall is neither invoke_subagent nor swarm",
+    };
   }
 
   // Recipient must be a non-empty string. Missing or non-string recipients are refused.
@@ -399,7 +393,7 @@ export type ParentConversationResult =
 
 /**
  * Looks for the parent conversation in the messages directory.
- * Requires a verified helper-creation message (invoke_subagent) addressed to this helper.
+ * Requires a verified helper-creation message (`invoke_subagent` or `swarm`) addressed to this helper.
  * Returns:
  * - { outcome: "found", parentId } when exactly one authentic parent creation message exists
  * - { outcome: "rejected", reason } when helper creation evidence exists but was rejected (e.g. missing recipient,
@@ -534,19 +528,30 @@ export function resolveTranscriptPath(currentTranscriptPath: string, parentId: s
   return join(baseDir, parentId, basename(currentTranscriptPath));
 }
 
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function extractJsonBlocks(str: string): unknown[] {
   const results: unknown[] = [];
   let depth = 0;
   let start = -1;
+  let inString = false;
+  let escaped = false;
   for (let i = 0; i < str.length; i++) {
-    if (str[i] === "{") {
+    const ch = str[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      if (depth > 0) inString = true;
+    } else if (ch === "{") {
       if (depth === 0) start = i;
       depth++;
-    } else if (str[i] === "}") {
+    } else if (ch === "}") {
       if (depth > 0) {
         depth--;
         if (depth === 0 && start !== -1) {
@@ -565,7 +570,8 @@ function extractJsonBlocks(str: string): unknown[] {
 
 /**
  * Validates whether a parent transcript entry is an authentic helper-creation result
- * confirming the launch of childId, rather than an incidental prose mention or unrelated JSON/status response.
+ * confirming the launch of childId (either an `invoke_subagent` response or a `swarm` `add`
+ * tool response), rather than an incidental prose mention or unrelated JSON/status response.
  */
 export function isHelperCreationResult(
   entry: Record<string, unknown>,
@@ -591,26 +597,19 @@ export function isHelperCreationResult(
     return false;
   }
 
-  // Must match the recognized subagent creation header format (e.g. "Created the following subagents:" or "Created subagents:")
+  // Must match either:
+  // 1. invoke_subagent creation response ("Created [the following] subagents:" + JSON conversationId), or
+  // 2. swarm add tool response (JSON with status: "added" and conversation_id matching childId).
   const subagentHeaderRegex = /created\s+(the\s+following\s+)?subagents?:?/i;
-  if (!subagentHeaderRegex.test(content)) {
-    return false;
-  }
-
-  // Fast pre-check for conversationId declaration
-  const conversationIdRegex = new RegExp(
-    `["']?conversationId["']?\\s*:\\s*["']${escapeRegex(childId)}["']`,
-  );
-  if (!conversationIdRegex.test(content)) {
-    return false;
-  }
-
-  // Must parse a JSON object that declares conversationId matching childId
+  const hasSubagentHeader = subagentHeaderRegex.test(content);
   const blocks = extractJsonBlocks(content);
   for (const block of blocks) {
     if (block && typeof block === "object") {
       const record = block as Record<string, unknown>;
-      if (record.conversationId === childId) {
+      if (hasSubagentHeader && record.conversationId === childId) {
+        return true;
+      }
+      if (record.status === "added" && record.conversation_id === childId) {
         return true;
       }
     }
@@ -630,8 +629,8 @@ export type SkillRunCheckResult =
 export function isSkillRunOpen(
   transcriptPath: string | undefined,
   conversationId: string | undefined,
-  pluginSkills: Set<string>,
-  userSkills: Set<string>,
+  _pluginSkills?: Set<string>,
+  _userSkills?: Set<string>,
 ): SkillRunCheckResult {
   if (!transcriptPath || typeof transcriptPath !== "string") {
     return { outcome: "cannot_tell" };
@@ -700,7 +699,7 @@ export function isSkillRunOpen(
     }
 
     if (transcriptData.userMessages.length > 0) {
-      const isOpen = evaluateUserMessages(transcriptData.userMessages, pluginSkills, userSkills);
+      const isOpen = evaluateUserMessages(transcriptData.userMessages);
       return { outcome: isOpen ? "open" : "not_open" };
     }
 
@@ -724,8 +723,8 @@ export interface HookResult {
  */
 export function handlePreToolUse(
   payload: unknown,
-  pluginSkills?: Set<string>,
-  userSkills?: Set<string>,
+  _pluginSkills?: Set<string>,
+  _userSkills?: Set<string>,
 ): HookResult {
   try {
     const p = payload as {
@@ -752,16 +751,10 @@ export function handlePreToolUse(
       };
     }
 
-    if (!pluginSkills || !userSkills) {
-      const installed = getInstalledSkills();
-      pluginSkills = pluginSkills ?? installed.pluginSkills;
-      userSkills = userSkills ?? installed.userSkills;
-    }
-
     const transcriptPath = typeof p?.transcriptPath === "string" ? p.transcriptPath : undefined;
     const conversationId = typeof p?.conversationId === "string" ? p.conversationId : undefined;
     const modelName = typeof p?.modelName === "string" ? p.modelName : undefined;
-    const checkResult = isSkillRunOpen(transcriptPath, conversationId, pluginSkills, userSkills);
+    const checkResult = isSkillRunOpen(transcriptPath, conversationId);
 
     if (checkResult.outcome === "open") {
       return {

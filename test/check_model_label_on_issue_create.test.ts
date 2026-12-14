@@ -3,7 +3,6 @@ import { assertEquals } from "@std/assert";
 import {
   checkModelLabelOnIssueCreate,
   decide,
-  ESCALATION_LABELS,
   extractEscalationReason,
   extractRepoValue,
   loadModelLabels,
@@ -15,13 +14,6 @@ const MODEL_LABELS_PATH = new URL(
   "../skills/fix-labels/model-labels.json",
   import.meta.url,
 ).pathname;
-
-Deno.test("ESCALATION_LABELS contains Sonnet and Opus", () => {
-  assertEquals(ESCALATION_LABELS.has("Sonnet"), true);
-  assertEquals(ESCALATION_LABELS.has("Opus"), true);
-  assertEquals(ESCALATION_LABELS.has("Flash"), false);
-  assertEquals(ESCALATION_LABELS.has("Haiku"), false);
-});
 
 Deno.test("extractEscalationReason: parses space-separated flag", () => {
   assertEquals(
@@ -87,86 +79,120 @@ Deno.test("extractRepoValue: parses --repo, --repo=, -R, and -R= (web-jam-tools#
   assertEquals(extractRepoValue(["--title", "T"]), null);
 });
 
-Deno.test("decide: Sonnet and Opus require escalation justification", () => {
+Deno.test("decide: only Fable requires escalation justification", () => {
   const modelLabels = loadModelLabels(MODEL_LABELS_PATH);
 
-  // Sonnet without reason
-  const resSonnetNoReason = decide(["Sonnet"], modelLabels);
+  // Fable without reason
+  const resFableNoReason = decide(["Fable"], modelLabels);
   assertEquals(
-    resSonnetNoReason.startsWith(
-      "DENY:Creating an issue labeled 'Sonnet' requires an explicit escalation justification.",
+    resFableNoReason.startsWith(
+      "DENY:Creating an issue labeled 'Fable' requires an explicit escalation justification.",
     ),
     true,
   );
-  assertEquals(
-    resSonnetNoReason.includes("Flash is the default model tier"),
-    true,
-  );
+  assertEquals(resFableNoReason.includes("Flash"), false);
 
-  // Opus without reason
-  const resOpusNoReason = decide(["Opus"], modelLabels);
-  assertEquals(
-    resOpusNoReason.startsWith(
-      "DENY:Creating an issue labeled 'Opus' requires an explicit escalation justification.",
-    ),
-    true,
-  );
-  assertEquals(
-    resOpusNoReason.includes("Flash is the default model tier"),
-    true,
-  );
+  // Fable with reason
+  assertEquals(decide(["Fable"], modelLabels, "architectural design"), "PASS");
 
-  // Sonnet with reason
-  assertEquals(decide(["Sonnet"], modelLabels, "complex rewrite"), "PASS");
+  // Other model labels require no reason
+  for (
+    const label of [
+      "Terra",
+      "Sonnet",
+      "Sol",
+      "Hydrogen",
+      "Carbon",
+      "Haiku",
+      "Luna",
+      "Astra",
+      "Neon",
+      "Opus",
+    ]
+  ) {
+    assertEquals(decide([label], modelLabels), "PASS", label);
+  }
 
-  // Opus with reason
-  assertEquals(decide(["Opus"], modelLabels, "architectural design"), "PASS");
+  // Retired labels are no model label at all (web-jam-tools#1202, web-jam-tools#1551)
+  for (const retired of ["Terra Med", "Terra High"]) {
+    assertEquals(decide([retired], modelLabels).startsWith("DENY:no model label"), true, retired);
+  }
 
-  // Flash, Haiku require no reason
-  assertEquals(decide(["Flash"], modelLabels), "PASS");
-  assertEquals(decide(["Haiku"], modelLabels), "PASS");
-  assertEquals(decide(["Fable"], modelLabels), "PASS");
-
-  // The retired Flash labels are no model label at all (web-jam-tools#1202)
-  for (const retired of ["Flash Med", "Flash High"]) {
-    assertEquals(decide([retired], modelLabels).startsWith("DENY:no model label"), true);
+  // Retired Argon is refused alone and beside a known label (web-jam-tools#1952)
+  for (
+    const [name, labels] of [
+      ["Argon", ["Argon"]],
+      ["Argon", ["Sol", "Argon"]],
+      ["Argon", ["Argon", "Hydrogen"]],
+      ["Argon", ["Argon", "Fable"]],
+      ["Flash", ["Flash"]],
+      ["Flash", ["Sol", "Flash"]],
+      ["Flash", ["Flash", "Hydrogen"]],
+    ] as const
+  ) {
+    assertEquals(
+      decide([...labels], modelLabels, "x").startsWith(
+        `DENY:retired model label (${name}) is not a known model label`,
+      ),
+      true,
+      labels.join(" / "),
+    );
   }
 
   // Josh carve-out
   assertEquals(decide(["Josh"], modelLabels), "PASS");
 });
 
-Deno.test("decide: MCP mode formats denial message with tool input property instructions", () => {
+Deno.test("decide: MCP mode formats denial message with tool input property instructions and no Flash reference", () => {
   const modelLabels = loadModelLabels(MODEL_LABELS_PATH);
-  const res = decide(["Sonnet"], modelLabels, null, undefined, "mcp");
+  const res = decide(["Fable"], modelLabels, null, undefined, "mcp");
   assertEquals(res.includes("supply an 'escalation_reason' property"), true);
-});
-
-Deno.test("decide: Sol alone requires no escalation justification", () => {
-  assertEquals(decide(["Sol"], loadModelLabels(MODEL_LABELS_PATH)), "PASS");
+  assertEquals(res.includes("Flash"), false);
 });
 
 for (
   const labels of [
-    ["Sol", "Sonnet"],
-    ["Sonnet", "Sol"],
-    ["Josh", "Sol", "Sonnet"],
-    ["Sol", "Sonnet", "Sol", "bug"],
+    ["Terra", "Sonnet"],
+    ["Sonnet", "Terra"],
+    ["Hydrogen"],
+    ["Carbon"],
+    ["Sol", "Opus"],
+    ["Opus", "Sol"],
+    ["Josh", "Sol", "Opus"],
+    ["Terra", "Sonnet", "Terra", "bug"],
+  ]
+) {
+  Deno.test(`decide: ${labels.join(" / ")} passes with no reason`, () => {
+    assertEquals(decide(labels, loadModelLabels(MODEL_LABELS_PATH)), "PASS");
+  });
+}
+
+for (
+  const labels of [
+    ["Opus", "Fable"],
+    ["Fable", "Opus"],
+    ["Josh", "Opus", "Fable"],
+    [
+      "Fable",
+      "Sonnet",
+    ],
+    ["Fable", "Josh"],
+    ["Carbon", "Fable"],
   ]
 ) {
   Deno.test(`decide: ${labels.join(" / ")} passes with a reason`, () => {
-    assertEquals(decide(labels, loadModelLabels(MODEL_LABELS_PATH), "guard logic"), "PASS");
+    assertEquals(decide(labels, loadModelLabels(MODEL_LABELS_PATH), "open case list"), "PASS");
   });
 }
 
 for (const mode of ["cli", "mcp"] as const) {
-  Deno.test(`decide: Sol / Sonnet still requires a Sonnet reason in ${mode} mode`, () => {
+  Deno.test(`decide: Opus / Fable requires a reason in ${mode} mode`, () => {
     const modelLabels = loadModelLabels(MODEL_LABELS_PATH);
     for (const reason of [undefined, null, "", " \t\n"]) {
-      const result = decide(["Sol", "Sonnet"], modelLabels, reason, undefined, mode);
+      const result = decide(["Opus", "Fable"], modelLabels, reason, undefined, mode);
       assertEquals(
         result.startsWith(
-          "DENY:Creating an issue labeled 'Sonnet' requires an explicit escalation justification.",
+          "DENY:Creating an issue labeled 'Fable' requires an explicit escalation justification.",
         ),
         true,
         result,
@@ -176,17 +202,21 @@ for (const mode of ["cli", "mcp"] as const) {
         true,
         result,
       );
+      assertEquals(result.includes("Flash"), false, result);
     }
   });
 }
 
 for (
   const labels of [
-    ["Flash", "Sonnet"],
-    ["Sol", "Opus"],
-    ["Sol", "Astra"],
-    ["Sonnet", "Opus"],
-    ["Sol", "Sonnet", "Flash"],
+    ["Sol", "Sonnet"],
+    ["Sonnet", "Sol"],
+    ["Terra", "Hydrogen"],
+    ["Sol", "Hydrogen"],
+    ["Hydrogen", "Astra"],
+    ["Neon", "Carbon"],
+    ["Sol", "Carbon"],
+    ["Sol", "Sonnet", "Opus"],
   ]
 ) {
   Deno.test(`decide: ${labels.join(" / ")} is refused even with a reason`, () => {
@@ -196,37 +226,37 @@ for (
 }
 
 for (const withReason of [true, false]) {
-  Deno.test(`checkModelLabelOnIssueCreate: CLI Sol / Sonnet ${withReason ? "passes" : "needs a reason"}`, async () => {
+  Deno.test(`checkModelLabelOnIssueCreate: CLI Opus / Fable ${withReason ? "passes" : "needs a reason"}`, async () => {
     const payload = JSON.stringify({
       tool_name: "Bash",
       tool_input: {
         command:
-          'gh issue create --title T --body "Body.\n\n🤖 Authored by Claude Code — Opus" --type Task --label Sol,Sonnet' +
-          (withReason ? ' --escalation-reason "guard logic"' : ""),
+          'gh issue create --title T --body "Body.\n\n🤖 Authored by Claude Code — Opus" --type Task --label Opus,Fable' +
+          (withReason ? ' --escalation-reason "open case list"' : ""),
       },
     });
     const result = await checkModelLabelOnIssueCreate(payload, MODEL_LABELS_PATH);
     assertEquals(
-      withReason ? result : result.startsWith("DENY:Creating an issue labeled 'Sonnet'"),
+      withReason ? result : result.startsWith("DENY:Creating an issue labeled 'Fable'"),
       withReason ? "PASS" : true,
       result,
     );
   });
 
-  Deno.test(`checkModelLabelOnIssueCreate: MCP Sol / Sonnet ${withReason ? "passes" : "needs a reason"}`, async () => {
+  Deno.test(`checkModelLabelOnIssueCreate: MCP Opus / Fable ${withReason ? "passes" : "needs a reason"}`, async () => {
     const payload = JSON.stringify({
       tool_name: "mcp__github__issue_write",
       tool_input: {
         method: "create",
         type: "Task",
-        labels: ["Sol", "Sonnet"],
+        labels: ["Opus", "Fable"],
         body: SIGNED_BODY,
-        ...(withReason ? { escalation_reason: "guard logic" } : {}),
+        ...(withReason ? { escalation_reason: "open case list" } : {}),
       },
     });
     const result = await checkModelLabelOnIssueCreate(payload, MODEL_LABELS_PATH);
     assertEquals(
-      withReason ? result : result.startsWith("DENY:Creating an issue labeled 'Sonnet'"),
+      withReason ? result : result.startsWith("DENY:Creating an issue labeled 'Fable'"),
       withReason ? "PASS" : true,
       result,
     );
@@ -242,53 +272,99 @@ Deno.test("checkModelLabelOnIssueCreate: end-to-end payload evaluation", async (
     },
   });
   assertEquals(
-    (await checkModelLabelOnIssueCreate(cliSonnetNoReason, MODEL_LABELS_PATH)).startsWith(
-      "DENY:Creating an issue labeled 'Sonnet'",
-    ),
-    true,
-  );
-
-  const cliSonnetWithReason = JSON.stringify({
-    tool_name: "Bash",
-    tool_input: {
-      command:
-        'gh issue create --title "T" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label Sonnet --escalation-reason "complex refactor"',
-    },
-  });
-  assertEquals(
-    await checkModelLabelOnIssueCreate(cliSonnetWithReason, MODEL_LABELS_PATH),
+    await checkModelLabelOnIssueCreate(cliSonnetNoReason, MODEL_LABELS_PATH),
     "PASS",
   );
 
-  const mcpSonnetNoReason = JSON.stringify({
-    tool_name: "mcp__github__issue_write",
+  const cliOpusNoReason = JSON.stringify({
+    tool_name: "Bash",
     tool_input: {
-      method: "create",
-      type: "Task",
-      labels: ["Sonnet"],
+      command:
+        'gh issue create --title "T" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label Opus',
     },
   });
   assertEquals(
-    (await checkModelLabelOnIssueCreate(mcpSonnetNoReason, MODEL_LABELS_PATH)).startsWith(
-      "DENY:Creating an issue labeled 'Sonnet'",
-    ),
-    true,
+    await checkModelLabelOnIssueCreate(cliOpusNoReason, MODEL_LABELS_PATH),
+    "PASS",
   );
 
-  const mcpSonnetWithReason = JSON.stringify({
+  const cliOpusWithReason = JSON.stringify({
+    tool_name: "Bash",
+    tool_input: {
+      command:
+        'gh issue create --title "T" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label Opus --escalation-reason "open case list"',
+    },
+  });
+  assertEquals(
+    await checkModelLabelOnIssueCreate(cliOpusWithReason, MODEL_LABELS_PATH),
+    "PASS",
+  );
+
+  const mcpOpusNoReason = JSON.stringify({
     tool_name: "mcp__github__issue_write",
     tool_input: {
       method: "create",
       type: "Task",
-      labels: ["Sonnet"],
-      escalation_reason: "complex refactor",
+      labels: ["Opus"],
       body: SIGNED_BODY,
     },
   });
   assertEquals(
-    await checkModelLabelOnIssueCreate(mcpSonnetWithReason, MODEL_LABELS_PATH),
+    await checkModelLabelOnIssueCreate(mcpOpusNoReason, MODEL_LABELS_PATH),
     "PASS",
   );
+
+  const mcpOpusWithReason = JSON.stringify({
+    tool_name: "mcp__github__issue_write",
+    tool_input: {
+      method: "create",
+      type: "Task",
+      labels: ["Opus"],
+      escalation_reason: "open case list",
+      body: SIGNED_BODY,
+    },
+  });
+  assertEquals(
+    await checkModelLabelOnIssueCreate(mcpOpusWithReason, MODEL_LABELS_PATH),
+    "PASS",
+  );
+});
+
+Deno.test("checkModelLabelOnIssueCreate: fallback PASS note when model-labels.json cannot be read does not say 'exactly one'", async () => {
+  const missingLabelsPath = `/tmp/nonexistent_model_labels_${Date.now()}.json`;
+  const cliRes = await checkModelLabelOnIssueCreate(
+    JSON.stringify({
+      tool_name: "Bash",
+      tool_input: {
+        command: 'gh issue create --title "T" --body "B" --type Task --label Terra',
+      },
+    }),
+    missingLabelsPath,
+  );
+  assertEquals(
+    cliRes.includes("Verify the issue has a valid model-label set before creating it."),
+    true,
+    cliRes,
+  );
+  assertEquals(cliRes.includes("exactly one"), false, cliRes);
+
+  const mcpRes = await checkModelLabelOnIssueCreate(
+    JSON.stringify({
+      tool_name: "mcp__github__issue_write",
+      tool_input: {
+        method: "create",
+        type: "Task",
+        labels: ["Terra"],
+      },
+    }),
+    missingLabelsPath,
+  );
+  assertEquals(
+    mcpRes.includes("Verify the issue has a valid model-label set before creating it."),
+    true,
+    mcpRes,
+  );
+  assertEquals(mcpRes.includes("exactly one"), false, mcpRes);
 });
 
 Deno.test("loadModelLabels: error handling on bad json", () => {
@@ -344,7 +420,7 @@ Deno.test("checkModelLabelOnIssueCreate: CLI create with a similar OPEN issue is
     tool_name: "Bash",
     tool_input: {
       command:
-        'gh issue create --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Flash"',
+        'gh issue create --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Terra"',
     },
   });
   const res = await checkModelLabelOnIssueCreate(
@@ -361,7 +437,7 @@ Deno.test("checkModelLabelOnIssueCreate: CLI create using -R (gh's repo shorthan
     tool_name: "Bash",
     tool_input: {
       command:
-        'gh issue create -R WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Flash"',
+        'gh issue create -R WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Terra"',
     },
   });
   const res = await checkModelLabelOnIssueCreate(
@@ -378,7 +454,7 @@ Deno.test("checkModelLabelOnIssueCreate: raw gh issue create whose body file can
     tool_name: "Bash",
     tool_input: {
       command:
-        `gh issue create --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body-file ${missingPath} --type Task --label "Flash"`,
+        `gh issue create --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body-file ${missingPath} --type Task --label "Terra"`,
     },
   });
   let searched = false;
@@ -397,7 +473,7 @@ Deno.test("checkModelLabelOnIssueCreate: deno task create-issue whose body file 
     tool_name: "Bash",
     tool_input: {
       command:
-        `deno task create-issue --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body-file ${missingPath} --type Task --label "Flash"`,
+        `deno task create-issue --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body-file ${missingPath} --type Task --label "Terra"`,
     },
   });
   const denied = await checkModelLabelOnIssueCreate(
@@ -423,7 +499,7 @@ Deno.test("checkModelLabelOnIssueCreate: MCP create with a non-string body is re
       repo: "web-jam-tools",
       title: "skills/design-issue: support and validate structured Revision History tables",
       type: "Task",
-      labels: ["Flash"],
+      labels: ["Terra"],
       body: 12345,
     },
   });
@@ -440,7 +516,7 @@ Deno.test("checkModelLabelOnIssueCreate: CLI create with no similar OPEN issue p
     tool_name: "Bash",
     tool_input: {
       command:
-        'gh issue create --repo WebJamApps/web-jam-tools --title "docs: fix a broken link in the README" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Flash"',
+        'gh issue create --repo WebJamApps/web-jam-tools --title "docs: fix a broken link in the README" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Terra"',
     },
   });
   const res = await checkModelLabelOnIssueCreate(
@@ -456,7 +532,7 @@ Deno.test("checkModelLabelOnIssueCreate: CLI create is refused when the duplicat
     tool_name: "Bash",
     tool_input: {
       command:
-        'gh issue create --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Flash"',
+        'gh issue create --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Terra"',
     },
   });
   const res = await checkModelLabelOnIssueCreate(
@@ -473,7 +549,7 @@ Deno.test("checkModelLabelOnIssueCreate: CLI --dedup-override clears a duplicate
     tool_name: "Bash",
     tool_input: {
       command:
-        'gh issue create --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Flash" ' +
+        'gh issue create --repo WebJamApps/web-jam-tools --title "skills/design-issue: support and validate structured Revision History tables" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Terra" ' +
         '--dedup-override web-jam-tools#885 --dedup-override-reason "narrower scope, docs only"',
     },
   });
@@ -494,7 +570,7 @@ Deno.test("checkModelLabelOnIssueCreate: MCP create with a similar OPEN issue is
       repo: "web-jam-tools",
       title: "skills/design-issue: Revision History table support and validation",
       type: "Task",
-      labels: ["Flash"],
+      labels: ["Terra"],
     },
   });
   const res = await checkModelLabelOnIssueCreate(
@@ -514,7 +590,7 @@ Deno.test("checkModelLabelOnIssueCreate: MCP create with dedup_override_reason c
       repo: "web-jam-tools",
       title: "skills/design-issue: Revision History table support and validation",
       type: "Task",
-      labels: ["Flash"],
+      labels: ["Terra"],
       dedup_override: "web-jam-tools#885",
       dedup_override_reason: "different scope, already reviewed",
       body: SIGNED_BODY,
@@ -534,7 +610,7 @@ Deno.test("checkModelLabelOnIssueCreate: create with a generic short title skips
     tool_name: "Bash",
     tool_input: {
       command:
-        'gh issue create --repo WebJamApps/web-jam-tools --title "T" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Flash"',
+        'gh issue create --repo WebJamApps/web-jam-tools --title "T" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Terra"',
     },
   });
   const res = await checkModelLabelOnIssueCreate(payload, MODEL_LABELS_PATH, () => {
@@ -551,7 +627,7 @@ Deno.test("checkModelLabelOnIssueCreate: create with no --repo skips the dedup s
     tool_name: "Bash",
     tool_input: {
       command:
-        'gh issue create --title "A reasonably descriptive title here" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Flash"',
+        'gh issue create --title "A reasonably descriptive title here" --body "B\n\n🤖 Authored by Claude Code — Opus" --type Task --label "Terra"',
     },
   });
   const res = await checkModelLabelOnIssueCreate(payload, MODEL_LABELS_PATH, () => {

@@ -110,6 +110,7 @@ bash scripts/prove-push-guard.sh
 ```
 
 - Installed once globally via `core.hooksPath`; no per-repository copying or husky hooks needed.
+- Before any credential scan, every outgoing commit's tree is read (names and types only, never contents). A file named exactly `.env` at any depth, including an empty file or a symbolic link, refuses the whole push even when a later commit deletes or renames it. Look-alikes such as `.env.example` pass. History the hook cannot verify (missing objects, unreadable trees, malformed ref input, tags on non-commits, a shallow-clone boundary) refuses too. For a new ref, the only commits treated as already pushed are the old objects git reports for the existing refs the same push updates; remote-tracking refs and a separate `git ls-remote` never count, so a new ref pushed on its own has its full history inspected (web-jam-tools#2038).
 - When a credential literal is detected in commits being pushed, the push is refused with non-zero exit, naming the file, line, and rule ID while redacting the secret value.
 - Refusals print the way out: remove the secret or fingerprint it in the repository's `.gitleaksignore`.
 - After clean scanning, executes the repository's own `.git/hooks/pre-push` if present.

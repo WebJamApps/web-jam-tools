@@ -1,4 +1,5 @@
 import { join } from "@std/path";
+import { readCodexSession as readCodexSessionFromHookLib } from "../../hooks/lib/codex_session_reader.ts";
 
 export interface InvocationContext {
   conversationId?: string;
@@ -17,17 +18,55 @@ export function isCodexSession(options: RunningModelOptions = {}): boolean {
   return Boolean((options.env ?? ((name: string) => Deno.env.get(name)))("CODEX_THREAD_ID"));
 }
 
-/** Use the running Codex model for signatures; other surfaces keep their typed author. */
+/** Identity hints select the agy resolver; none of them grants permission to act. */
+export function isAgySession(options: RunningModelOptions = {}): boolean {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  return options.invocationContext !== undefined || env("WJT_SURFACE") === "agy" ||
+    Boolean(
+      env("AGY_CONVERSATION_ID") || env("AGY_MODEL_NAME") || env("AGY_TRANSCRIPT_PATH") ||
+        env("FORCED_PR_AUTHOR"),
+    );
+}
+
+/** Resolve recorded Codex/agy signatures; preserve Claude Code's existing author checks. */
 export async function resolveSigningAuthor(
   typedAuthor: string | undefined,
   options: RunningModelOptions = {},
 ): Promise<string | undefined> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
-  if (!isCodexSession({ env })) return typedAuthor;
-  if (env("FORCED_PR_AUTHOR")) {
+  const codex = isCodexSession({ env });
+  const claude = Boolean(env("CLAUDE_CODE_SESSION_ID"));
+  const agy = isAgySession({ ...options, env });
+  if (codex && env("FORCED_PR_AUTHOR")) {
     throw new Error("Refusing to sign: CODEX_THREAD_ID and FORCED_PR_AUTHOR are both set");
   }
-  return await codexRunningModel({ ...options, env });
+  if ([codex, claude, agy].filter(Boolean).length > 1) {
+    throw new Error("Refusing to sign: two tools claim the session");
+  }
+  if (codex) return await codexRunningModel({ ...options, env });
+  if (
+    agy || (!claude && /^agy\s*—/u.test(typedAuthor ?? ""))
+  ) {
+    // Reuse the conversation-bound resolver and its sole-roster mapping.
+    const { resolveRunningModel } = await import("../../scripts/running-model.ts");
+    return `agy — ${await resolveRunningModel({ ...options, env })}`;
+  }
+  return typedAuthor;
+}
+
+/** Setup accepts a typed Claude Code author; other tools must supply recorded identity. */
+export async function resolveSetupAuthor(
+  typedAuthor: string | undefined,
+  options: RunningModelOptions = {},
+): Promise<string | undefined> {
+  const author = await resolveSigningAuthor(typedAuthor, options);
+  if (
+    !isCodexSession(options) && !isAgySession(options) &&
+    !/^Claude Code\s*—\s*\S/u.test(author ?? "")
+  ) {
+    throw new Error("Setup requires recorded Codex/agy identity or a Claude Code --author");
+  }
+  return author;
 }
 
 /** Read the sole author roster through its side-effect-free shell probe. */
@@ -82,40 +121,10 @@ function lastTurnModel(text: string, path: string): string {
 }
 
 /** Locate and read this session, refusing any ambiguous or unreadable input. */
-export async function readCodexSession(
+export function readCodexSession(
   options: Pick<RunningModelOptions, "env"> = {},
 ): Promise<{ threadId: string; path: string; text: string }> {
-  const env = options.env ?? ((name: string) => Deno.env.get(name));
-  const id = env("CODEX_THREAD_ID");
-  if (!id) throw new Error("Not a Codex session: CODEX_THREAD_ID is unset or empty");
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
-    throw new Error(`CODEX_THREAD_ID is not a session id: ${id}`);
-  }
-  let codexHome = env("CODEX_HOME");
-  if (!codexHome) {
-    const userHome = env("HOME");
-    if (!userHome) throw new Error("Cannot locate Codex sessions: CODEX_HOME and HOME are unset");
-    codexHome = join(userHome, ".codex");
-  }
-  const directory = join(codexHome, "sessions");
-  let files: string[];
-  try {
-    files = await findSessionFiles(directory, `-${id}.jsonl`);
-  } catch (error) {
-    throw new Error(`Could not search for session ${id} under ${directory}: ${error}`);
-  }
-  if (files.length === 0) throw new Error(`No session file ends with ${id} under ${directory}`);
-  if (files.length !== 1) {
-    throw new Error(`Multiple session files end with ${id}: ${files.sort().join(", ")}`);
-  }
-  const path = files[0];
-  let text: string;
-  try {
-    text = await Deno.readTextFile(path);
-  } catch (error) {
-    throw new Error(`Could not read session file ${path}: ${error}`);
-  }
-  return { threadId: id, path, text };
+  return readCodexSessionFromHookLib(options);
 }
 
 /** Resolve this session's signature using the same session lookup as authorization readers. */

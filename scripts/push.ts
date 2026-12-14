@@ -11,6 +11,10 @@
  * uses the typed authorization. The comment is validated and signed before pushing,
  * then posted through the shared post-pr-comment command only after a successful push.
  * Outside that run, force-with-lease still requires affirmative terminal confirmation.
+ * The typed call's target is found anywhere in its arguments by the shared parser in
+ * `hooks/lib/fix_pr_target.ts`; a CircleCI build or job link is resolved to its open pull request
+ * through CircleCI's API (`--allow-net=circleci.com`, optional `CIRCLECI_TOKEN`). A link the command
+ * cannot resolve gives no fix run.
  *
  * Refuses protected branches (dev, main), plain --force / -f, --delete / -d,
  * colon refspecs (:branch), and fails closed if the branch cannot be determined
@@ -21,14 +25,19 @@ import {
   checkFixRun,
   type FixRun,
   githubRepository,
-  parseFixPrReference,
   type PullRequestRef,
   type PullRequestState,
   readTypedSkillCall,
+  resolveFixPrTarget,
+  type TargetResolverDeps,
 } from "../hooks/lib/fix_run.ts";
 import { resolve } from "@std/path";
 import { signedFixComment } from "../src/shared/fix_comment.ts";
-import type { RunningModelOptions } from "../src/shared/codex_running_model.ts";
+import {
+  isAgySession,
+  resolveSigningAuthor,
+  type RunningModelOptions,
+} from "../src/shared/codex_running_model.ts";
 import type { CodexSkillCall } from "../hooks/lib/codex_session_reader.ts";
 
 export type PushOutcome = "allowed" | "refused" | "refused-fail-closed";
@@ -38,6 +47,7 @@ export interface PushDecision {
   rule: string;
   reason: string;
   branch?: string;
+  targetBranch?: string;
   forceWithLease?: boolean;
   fixComment?: string;
   fixRun?: FixRun;
@@ -151,6 +161,49 @@ export function evaluatePush(
   if (fixRun.kind === "refused") {
     return { outcome: "refused", rule: "fix-run-mismatch", reason: fixRun.reason };
   }
+  if (fixRun.kind !== "active" && branch.startsWith("fix-pr/")) {
+    return {
+      outcome: "refused",
+      rule: "fix-pr-branch-outside-run",
+      reason:
+        `branch '${branch}' is a throwaway fix-pr branch and cannot be pushed outside a matching typed fix-pr run`,
+    };
+  }
+  if (fixRun.kind === "active") {
+    const targetBranch = fixRun.headRefName;
+    if (!targetBranch) {
+      return {
+        outcome: "refused",
+        rule: "fix-run-mismatch",
+        reason: "the active fix-pr run has no target branch",
+      };
+    }
+    if (targetBranch.startsWith("+") || targetBranch.startsWith("-")) {
+      return {
+        outcome: "refused",
+        rule: "unsafe-branch-name",
+        reason:
+          "target branch name starts with '+' or '-', which git could read as a force marker or an option",
+      };
+    }
+    if (targetBranch === "dev" || targetBranch === "main") {
+      return {
+        outcome: "refused",
+        rule: forceWithLease ? "protected-branch-force-with-lease" : "protected-branch",
+        reason: `cannot push protected target branch '${targetBranch}'`,
+      };
+    }
+    if (
+      branch !== targetBranch &&
+      branch !== `fix-pr/${fixRun.pullRequest.number}`
+    ) {
+      return {
+        outcome: "refused",
+        rule: "fix-run-mismatch",
+        reason: "current local branch does not match the active fix-pr pull request",
+      };
+    }
+  }
   if (fixRun.kind === "active" && !fixComment) {
     return {
       outcome: "refused",
@@ -165,11 +218,15 @@ export function evaluatePush(
       reason: "--fix-comment requires a typed fix-pr run for this open PR branch",
     };
   }
+  const targetBranch = fixRun.kind === "active" ? fixRun.headRefName : branch;
   return {
     outcome: "allowed",
     rule: forceWithLease ? "force-with-lease-push" : "plain-push",
-    reason: `pushing feature branch '${branch}'`,
+    reason: targetBranch === branch
+      ? `pushing feature branch '${branch}'`
+      : `pushing fix branch '${branch}' to '${targetBranch}'`,
     branch,
+    targetBranch,
     forceWithLease,
     fixComment,
     fixRun,
@@ -232,9 +289,14 @@ export interface FixRunDeps {
   readSkillCall?: () => Promise<CodexSkillCall | null>;
   runGit?: GitRunner;
   lookupPullRequest?: PullRequestLookup;
+  /** CircleCI and GitHub lookups that resolve a CircleCI build or job link to its pull request. */
+  targetResolver?: TargetResolverDeps;
 }
 
-/** Discovery failures are no approval; a verified call for a different branch is refused. */
+/**
+ * Discovery failures are no approval; a verified call for a different branch is refused. A CircleCI
+ * link the command cannot resolve to one open pull request gives no fix run.
+ */
 export async function resolveFixRun(
   branch: string | null,
   cwd?: string,
@@ -250,11 +312,11 @@ export async function resolveFixRun(
     );
     const repo = remote.code === 0 ? githubRepository(remote.stdout) : null;
     if (!repo) return { kind: "none" };
-    const ref = parseFixPrReference(call.arguments, repo);
-    const preliminary = checkFixRun(call, repo, branch, null);
-    if (preliminary.kind === "refused" || !ref) return preliminary;
-    const pr = await (deps.lookupPullRequest ?? lookupPullRequest)(ref);
-    return checkFixRun(call, repo, branch, pr);
+    const resolution = await resolveFixPrTarget(call.arguments, repo, deps.targetResolver);
+    const pr = resolution.kind === "resolved"
+      ? await (deps.lookupPullRequest ?? lookupPullRequest)(resolution.ref)
+      : null;
+    return checkFixRun(call, repo, branch, pr, resolution);
   } catch {
     return { kind: "none" };
   }
@@ -357,6 +419,15 @@ export async function runPush(
     return 1;
   }
 
+  // Verify agy identity even for a plain push; this does not establish a fix run
+  // or replace the independent force-push confirmation below.
+  try {
+    if (isAgySession(options?.signing)) await resolveSigningAuthor(undefined, options?.signing);
+  } catch (error) {
+    console.error(`Refused (signing): ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+
   const commentPath = decision.fixComment ? resolve(cwd ?? Deno.cwd(), decision.fixComment) : null;
   if (commentPath) {
     try {
@@ -377,8 +448,9 @@ export async function runPush(
   }
 
   // Explicit refspec: the branch name can never be read as an option or a force marker.
-  const refspec = `refs/heads/${decision.branch!}:refs/heads/${decision.branch!}`;
-  const gitArgs = ["push", "-u", "origin"];
+  const targetBranch = decision.targetBranch ?? decision.branch!;
+  const refspec = `refs/heads/${decision.branch!}:refs/heads/${targetBranch}`;
+  const gitArgs = targetBranch === decision.branch ? ["push", "-u", "origin"] : ["push", "origin"];
   if (decision.forceWithLease) {
     gitArgs.push("--force-with-lease");
   }

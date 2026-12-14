@@ -7,9 +7,13 @@
 // (`createIssueAndVerify`).
 
 import { parseArgs } from "@std/cli/parse-args";
-import { checkDesignBody } from "../shared/design_body.ts";
+import { checkDesignBody, designPathsInBody, isDesignDocFilename } from "../shared/design_body.ts";
 import { checkAuthorOnRoster, withFooter } from "../../hooks/lib/authored_by_footer.ts";
-import { isCodexSession, resolveSigningAuthor } from "../shared/codex_running_model.ts";
+import {
+  isAgySession,
+  isCodexSession,
+  resolveSigningAuthor,
+} from "../shared/codex_running_model.ts";
 import * as path from "@std/path";
 import {
   type ApprovalCheckResult,
@@ -29,7 +33,23 @@ import {
   readPlanModelLabels,
 } from "../shared/model_label_rule.ts";
 
-import { checkCriterionOrClosesCell, extractDesignHeadings } from "./lint_plan.ts";
+import {
+  extractBacktickCommands,
+  extractDesignHeadings,
+  indexPlanRowsByNumber,
+  parseStepsAfterMerge,
+  validateIssueBodyCriteria,
+} from "./lint_plan.ts";
+export { validateIssueBodyCriteria };
+import { parsePlanTable, PLAN_TABLE_HEADER } from "./plan_table.ts";
+import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
+import { checkIssueTestCommands } from "../shared/test_commands.ts";
+import {
+  checkJoshBodyRunbookHtmlPages,
+  parseRunbookBlockerView,
+  type RunbookBlocker,
+} from "../shared/runbook_html_page.ts";
+import { resolveStepAfterMergeLabelFlags } from "../../hooks/lib/check_model_label_on_issue_create.ts";
 
 export interface PlanIssueItem {
   id?: number | string;
@@ -47,6 +67,8 @@ export interface PlanIssueItem {
   labels?: string[] | string;
   milestone?: string | number;
   repo?: string;
+  designDoc?: string;
+  design_doc?: string;
   parent?: number | string | null;
   blocked_by?: Array<number | string | { repo?: string; number?: number; id?: number }>;
   blockedBy?: Array<number | string | { repo?: string; number?: number; id?: number }>;
@@ -62,6 +84,8 @@ export interface IssuePlanDoc {
   plan?: PlanIssueItem[];
   designDoc?: string;
   design_doc?: string;
+  planDoc?: string;
+  plan_doc?: string;
 }
 
 export interface FiledIssueInfo {
@@ -81,6 +105,7 @@ export interface FilePlanResult {
 
 export interface FilePlanOptions {
   planPath: string;
+  planDoc?: string;
   dryRun?: boolean;
   deps?: ExecDeps;
   approvalCheck?: (repoFull: string, title: string) => ApprovalCheckResult;
@@ -94,6 +119,7 @@ interface ParsedPlan {
   epic?: PlanIssueItem;
   children: PlanIssueItem[];
   designDoc?: string;
+  planDoc?: string;
 }
 
 export function parsePlanJson(jsonText: string): ParsedPlan {
@@ -130,6 +156,7 @@ export function parsePlanJson(jsonText: string): ParsedPlan {
     const epic = doc.epic;
     const childrenList = doc.children || doc.issues || doc.plan || [];
     const designDoc = doc.designDoc ?? doc.design_doc;
+    const planDoc = doc.planDoc ?? doc.plan_doc;
 
     if (!epic && childrenList.length === 0) {
       throw new Error("Plan contains no issues to file (missing epic and children/issues).");
@@ -141,6 +168,7 @@ export function parsePlanJson(jsonText: string): ParsedPlan {
       epic,
       children: childrenList,
       designDoc,
+      planDoc,
     };
   }
 
@@ -237,14 +265,9 @@ export async function linkIssueDependency(
 }
 
 async function prepareBodyFile(
-  item: PlanIssueItem,
+  bodyContent: string,
   tempFiles: string[],
 ): Promise<string> {
-  const explicitBodyFile = item.bodyFile || item.body_file || item.bodyPath;
-  if (explicitBodyFile) {
-    return path.resolve(expandHome(explicitBodyFile));
-  }
-  const bodyContent = item.body ?? `## What this builds\n\n${item.title}\n`;
   const tempPath = await Deno.makeTempFile({
     prefix: "design-plan-body-",
     suffix: ".md",
@@ -252,6 +275,201 @@ async function prepareBodyFile(
   tempFiles.push(tempPath);
   await Deno.writeTextFile(tempPath, bodyContent);
   return tempPath;
+}
+
+type PlanDependencyRef = number | string | { repo?: string; number?: number; id?: number };
+
+/** The issues a plan's `blocked_by` reference can name, indexed by each resolution namespace. */
+interface PlanDependencyIndex<T> {
+  byExplicitId: Map<string, T>;
+  byPosition: Map<number, T>;
+  byTitle: Map<string, T>;
+  byGitHubCitation: Map<string, T>;
+  epic?: T;
+}
+
+interface PlanDependencyTarget<T> {
+  target?: T;
+  externalRepoFull?: string;
+  externalNumber?: number;
+  externalDbId?: number;
+}
+
+// Resolves a `blocked_by` reference deterministically. Resolution precedence:
+// 1. Role aliases ("epic", "parent")
+// 2. Explicit position prefixes ("pos:1", "position:2", "step:1", "p:1")
+// 3. Explicit plan ID (`item.id`)
+// 4. 1-based child position index (e.g. 1, 2, "1", "#1")
+// 5. Issue title in plan (case-insensitive)
+// 6. GitHub citation created during this filing run (#501, repo#501)
+// 7. External GitHub issue citation (e.g. "web-jam-tools#747" or "#747")
+function resolvePlanDependency<T>(
+  depRef: PlanDependencyRef,
+  currentRepoFull: string,
+  index: PlanDependencyIndex<T>,
+): PlanDependencyTarget<T> {
+  const { byExplicitId, byPosition, byTitle, byGitHubCitation } = index;
+  const filedEpic = index.epic;
+  if (typeof depRef === "number") {
+    // Check explicit ID first
+    const strKey = String(depRef);
+    if (byExplicitId.has(strKey)) {
+      return { target: byExplicitId.get(strKey) };
+    }
+    // Check 1-based child position
+    if (byPosition.has(depRef)) {
+      return { target: byPosition.get(depRef) };
+    }
+    // External GitHub issue number in current repository
+    return {
+      externalRepoFull: currentRepoFull,
+      externalNumber: depRef,
+    };
+  }
+
+  if (typeof depRef === "string") {
+    const trimmed = depRef.trim();
+    const lower = trimmed.toLowerCase();
+    const stripped = lower.replace(/^#/, "");
+
+    // 1. Special role aliases
+    if (lower === "epic" || lower === "parent") {
+      if (!filedEpic) {
+        throw new Error(`Dependency references "${depRef}", but no Epic was defined or filed.`);
+      }
+      return { target: filedEpic };
+    }
+
+    // 2. Explicit position namespaces
+    const posMatch = trimmed.match(/^(?:#?pos(?:ition)?|step|p):?(\d+)$/i);
+    if (posMatch) {
+      const pos = parseInt(posMatch[1], 10);
+      if (byPosition.has(pos)) {
+        return { target: byPosition.get(pos) };
+      }
+    }
+
+    // 3. Explicit plan ID
+    if (byExplicitId.has(lower)) {
+      return { target: byExplicitId.get(lower) };
+    }
+    if (byExplicitId.has(stripped)) {
+      return { target: byExplicitId.get(stripped) };
+    }
+
+    // 4. Numeric string -> 1-based position index
+    const numOnlyMatch = trimmed.match(/^#?(\d+)$/);
+    if (numOnlyMatch) {
+      const numVal = parseInt(numOnlyMatch[1], 10);
+      if (byPosition.has(numVal)) {
+        return { target: byPosition.get(numVal) };
+      }
+    }
+
+    // 5. In-plan issue title
+    if (byTitle.has(lower)) {
+      return { target: byTitle.get(lower) };
+    }
+
+    // 6. In-session GitHub citation
+    if (byGitHubCitation.has(trimmed)) {
+      return { target: byGitHubCitation.get(trimmed) };
+    }
+    if (byGitHubCitation.has(lower)) {
+      return { target: byGitHubCitation.get(lower) };
+    }
+
+    // 7. External GitHub issue citation
+    const extMatch = trimmed.match(/^(?:([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)?)#)?(\d+)$/);
+    if (extMatch) {
+      const repoFull = extMatch[1] ? normalizeRepo(extMatch[1]).full : currentRepoFull;
+      const num = parseInt(extMatch[2], 10);
+      return {
+        externalRepoFull: repoFull,
+        externalNumber: num,
+      };
+    }
+  }
+
+  if (typeof depRef === "object" && depRef !== null) {
+    if (depRef.id) {
+      return { externalDbId: depRef.id };
+    }
+    return {
+      externalRepoFull: depRef.repo ? normalizeRepo(depRef.repo).full : currentRepoFull,
+      externalNumber: depRef.number,
+    };
+  }
+
+  throw new Error(`Unrecognized dependency reference format: ${JSON.stringify(depRef)}`);
+}
+
+/**
+ * Reads the `blocked_by` blockers of a plan item before anything is filed: an in-plan blocker is
+ * open by definition and carries its plan body; an external one is read with `gh issue view`.
+ * Rejects, naming the reference, when a reference resolves to nothing readable.
+ */
+async function loadPlanItemBlockers(
+  plan: ParsedPlan,
+  item: PlanIssueItem,
+  bodies: Map<PlanIssueItem, string>,
+  deps: ExecDeps,
+): Promise<RunbookBlocker[]> {
+  const index: PlanDependencyIndex<PlanIssueItem> = {
+    byExplicitId: new Map(),
+    byPosition: new Map(),
+    byTitle: new Map(),
+    byGitHubCitation: new Map(),
+    epic: plan.epic,
+  };
+  for (const planItem of plan.epic ? [plan.epic, ...plan.children] : plan.children) {
+    if (planItem.id !== undefined) {
+      const idKey = String(planItem.id).trim().toLowerCase();
+      index.byExplicitId.set(idKey, planItem);
+      index.byExplicitId.set(idKey.replace(/^#/, ""), planItem);
+    }
+    index.byTitle.set(planItem.title.trim().toLowerCase(), planItem);
+  }
+  plan.children.forEach((child, i) => index.byPosition.set(i + 1, child));
+
+  const itemRepoFull = normalizeRepo(item.repo || plan.defaultRepo).full;
+  const refs = item.blocked_by || item.blockedBy || item.dependencies || [];
+  return await Promise.all(refs.map(async (ref) => {
+    const label = JSON.stringify(ref);
+    let resolved: PlanDependencyTarget<PlanIssueItem>;
+    try {
+      resolved = resolvePlanDependency(ref, itemRepoFull, index);
+    } catch (err) {
+      throw new Error(
+        `blocker ${label} cannot be resolved: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (resolved.target) {
+      const target = resolved.target;
+      return { label, state: "OPEN", body: bodies.get(target) ?? defaultPlanBody(target) };
+    }
+    if (resolved.externalRepoFull && resolved.externalNumber !== undefined) {
+      const result = await deps.runCmd([
+        "gh",
+        "issue",
+        "view",
+        String(resolved.externalNumber),
+        "--repo",
+        resolved.externalRepoFull,
+        "--json",
+        "state,body",
+      ]);
+      return parseRunbookBlockerView(
+        `${resolved.externalRepoFull}#${resolved.externalNumber}`,
+        result,
+      );
+    }
+    throw new Error(`blocker ${label} cannot be resolved to a plan item or a GitHub issue`);
+  }));
+}
+
+function defaultPlanBody(item: PlanIssueItem): string {
+  return `## What this builds\n\n${item.title}\n`;
 }
 
 /** Resolve parents before filing, using the same epic-first, then child order as the filer. */
@@ -322,19 +540,9 @@ function resolvePlanParents(
   });
 }
 
-/**
- * Validates that an issue body has an "## Acceptance criteria" section,
- * and that every criterion in that section names a heading from designHeadings in double quotes
- * or carries a backtick-quoted command.
- * Case 11: A body with no `## Acceptance criteria` section -> refused before the first issue is filed, naming the item
- * Case 9: Body criterion `- [ ] builds "Nope" as written` -> refused before the first issue is filed, naming the item and the line
- * Case 10: Body criterion `- [ ] The pull request merges` -> refused the same way: neither a heading nor a command
- */
-export function validateIssueBodyCriteria(
-  title: string,
+export function extractAcceptanceCriteria(
   body: string,
-  designHeadings: ReadonlySet<string>,
-): void {
+): { inCriteria: boolean; criteria: Array<{ text: string; lineNum: number }> } {
   const lines = body.split(/\r?\n/);
   let inCriteria = false;
   let criteriaLevel = 2;
@@ -377,7 +585,7 @@ export function validateIssueBodyCriteria(
       }
     }
 
-    if (trimmed === "" || trimmed.startsWith("<!--")) {
+    if (trimmed === "" || trimmed.startsWith("<!--") || trimmed.startsWith("🤖 Authored by ")) {
       flushCurrent();
       continue;
     }
@@ -394,29 +602,8 @@ export function validateIssueBodyCriteria(
   }
 
   flushCurrent();
-
-  if (!inCriteria || criteria.length === 0) {
-    throw new Error(
-      `Refused to file plan — issue "${title}" body has no "## Acceptance criteria" section.`,
-    );
-  }
-
-  for (const { text, lineNum } of criteria) {
-    const check = checkCriterionOrClosesCell(text, designHeadings);
-    if (!check.valid) {
-      if (check.reason === "unknown-heading") {
-        throw new Error(
-          `Refused to file plan — issue "${title}" criterion line ${lineNum} ("${text}"): names heading "${check.unknownHeading}", which does not exist in the design document.`,
-        );
-      } else {
-        throw new Error(
-          `Refused to file plan — issue "${title}" criterion line ${lineNum} ("${text}"): neither a heading nor a command.`,
-        );
-      }
-    }
-  }
+  return { inCriteria, criteria };
 }
-
 export async function filePlan(
   options: FilePlanOptions,
 ): Promise<FilePlanResult> {
@@ -424,7 +611,8 @@ export async function filePlan(
   const deps = options.deps || defaultExecDeps;
   options = { ...options, author: await resolveSigningAuthor(options.author, deps.signing) };
   const approvalCheck = options.approvalCheck ||
-    ((repoFull, title) => checkApprovalToken(repoFull, title));
+    ((repoFull, title) =>
+      checkApprovalToken(repoFull, title, undefined, Date.now(), { env: deps.approvalEnv }));
 
   // Collect all items for pre-validation / dry-run
   const allItems: Array<{ item: PlanIssueItem; isEpic: boolean }> = [];
@@ -436,21 +624,31 @@ export async function filePlan(
   }
 
   // Validate every body, including epics and manual steps, before any issue is filed.
-  for (const { item } of allItems) {
-    const bodyPath = item.bodyFile || item.body_file || item.bodyPath;
-    let body = item.body ?? "";
-    if (bodyPath) {
-      try {
-        body = await deps.readFileText(path.resolve(expandHome(bodyPath)));
-      } catch (err) {
-        throw new Error(
-          `Refused to file plan — cannot read body file "${bodyPath}" for issue "${item.title}": ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      }
+  const bodies = new Map<PlanIssueItem, string>();
+  // One blocker lookup per plan item for this whole run: the runbook HTML page check before
+  // anything is filed and the same check while filing read the same result, so a lookup can never
+  // pass first and fail after an issue has been created.
+  const itemBlockers = new Map<PlanIssueItem, Promise<RunbookBlocker[]>>();
+  const blockersOf = (item: PlanIssueItem): Promise<RunbookBlocker[]> => {
+    let blockers = itemBlockers.get(item);
+    if (!blockers) {
+      blockers = loadPlanItemBlockers(plan, item, bodies, deps);
+      itemBlockers.set(item, blockers);
     }
-    await checkDesignBody(body);
+    return blockers;
+  };
+  for (const { item } of allItems) {
+    const body = await resolvePlanItemBody(item, deps);
+    const datedNames = findDatedRunbookNames(body ?? defaultPlanBody(item), "issue");
+    if (datedNames.length) {
+      throw new Error(
+        `Refused to file plan — ${datedRunbookMessage(`issue "${item.title}"`, datedNames)}`,
+      );
+    }
+    if (body !== undefined) {
+      await checkDesignBody(body);
+      bodies.set(item, body);
+    }
   }
 
   // Pre-validate titles, Gate 2 approval tokens, and ensure explicit IDs do not collide
@@ -547,47 +745,92 @@ export async function filePlan(
     throw new Error(`Refused to file plan — ${authorCheck.message}`);
   }
 
+  function normalizeDesignDocPath(rawPath: string): string {
+    const trimmed = rawPath.trim();
+    const expanded = trimmed.startsWith("$HOME/")
+      ? expandHome(`~/${trimmed.slice("$HOME/".length)}`)
+      : expandHome(trimmed);
+    return path.resolve(expanded);
+  }
+
+  function extractDesignDocPathsFromBody(body: string): string[] {
+    const found: string[] = [...designPathsInBody(body)];
+    const seen = new Set(found.map(normalizeDesignDocPath));
+    const absRegex = /(?:^|[\s`"'(<[])(\/[^\s`"'()<>[\]]+\.md)\b/g;
+    for (const m of body.matchAll(absRegex)) {
+      const candidate = m[1];
+      if (!isDesignDocFilename(candidate)) continue;
+      const normalized = normalizeDesignDocPath(candidate);
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        found.push(candidate);
+      }
+    }
+    return found;
+  }
+
   // Validate design document and issue body acceptance criteria (web-jam-tools#1442)
-  if (!plan.designDoc || plan.designDoc.trim() === "") {
+  const fallbackDesignDoc = (plan.designDoc ?? "").trim();
+  if (allItems.length === 0 && !fallbackDesignDoc) {
     throw new Error(
       'Refused to file plan — the design document is not named (missing "designDoc" field in plan).',
     );
   }
 
-  const rawDesignDoc = plan.designDoc.trim();
-  const resolvedDesignDoc = path.resolve(expandHome(rawDesignDoc));
-  let designDocContent: string;
-  try {
-    designDocContent = await deps.readFileText(resolvedDesignDoc);
-  } catch (err) {
-    throw new Error(
-      `Refused to file plan — design document at "${rawDesignDoc}" (${resolvedDesignDoc}) cannot be read: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
-
-  const designHeadings = extractDesignHeadings(designDocContent);
+  const designHeadingsByDoc = new Map<string, ReadonlySet<string>>();
 
   for (const { item, isEpic } of allItems) {
-    if (isEpic || item.type?.toLowerCase() === "epic") continue;
-    const labels = resolvedLabels.get(item) ?? [];
-    const tier = item.tier ?? item.model ?? item.modelTier;
-    if (labels.includes("Josh") || tier === "Josh") continue;
+    const rawItemDesignDoc = (item.designDoc ?? item.design_doc ?? fallbackDesignDoc).trim();
+    if (!rawItemDesignDoc) {
+      throw new Error(
+        `Refused to file plan — the design document is not named (missing "designDoc" field in plan) for issue "${item.title}".`,
+      );
+    }
 
-    const bodyPath = item.bodyFile || item.body_file || item.bodyPath;
-    let body: string | undefined = item.body;
-    if (bodyPath) {
+    const resolvedItemDesignDoc = normalizeDesignDocPath(rawItemDesignDoc);
+    let itemDesignHeadings = designHeadingsByDoc.get(resolvedItemDesignDoc);
+    if (!itemDesignHeadings) {
+      let designDocContent: string;
       try {
-        body = await deps.readFileText(path.resolve(expandHome(bodyPath)));
+        designDocContent = await deps.readFileText(resolvedItemDesignDoc);
       } catch (err) {
         throw new Error(
-          `Refused to file plan — cannot read body file "${bodyPath}" for issue "${item.title}": ${
+          `Refused to file plan — design document at "${rawItemDesignDoc}" (${resolvedItemDesignDoc}) cannot be read for issue "${item.title}": ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
       }
+      itemDesignHeadings = extractDesignHeadings(designDocContent);
+      designHeadingsByDoc.set(resolvedItemDesignDoc, itemDesignHeadings);
     }
+
+    const body = bodies.get(item);
+    for (const bodyDesignPath of extractDesignDocPathsFromBody(body ?? "")) {
+      if (normalizeDesignDocPath(bodyDesignPath) !== resolvedItemDesignDoc) {
+        throw new Error(
+          `Refused to file plan — issue "${item.title}" body names "${bodyDesignPath}", which differs from its designDoc "${rawItemDesignDoc}".`,
+        );
+      }
+    }
+
+    if (isEpic || item.type?.toLowerCase() === "epic") continue;
+    const labels = resolvedLabels.get(item) ?? [];
+    const tier = item.tier ?? item.model ?? item.modelTier;
+    const hasModelLabel = labels.some((l) => modelLabels.has(l));
+    const { hasJoshLabel } = resolveStepAfterMergeLabelFlags({
+      labels,
+      modelLabels,
+    });
+    if ((hasJoshLabel || tier?.trim().toLowerCase() === "josh") && body !== undefined) {
+      await checkJoshBodyRunbookHtmlPages(body, {
+        commandPrefix: "Refused to file plan",
+        issueTitle: item.title,
+        env: deps.approvalEnv,
+        statPath: deps.statPath,
+        loadBlockers: () => blockersOf(item),
+      });
+    }
+    if (!hasModelLabel && (labels.includes("Josh") || tier?.trim() === "Josh")) continue;
 
     if (body === undefined) {
       throw new Error(
@@ -595,17 +838,44 @@ export async function filePlan(
       );
     }
 
-    validateIssueBodyCriteria(item.title, body, designHeadings);
+    validateIssueBodyCriteria(item.title, body, itemDesignHeadings, {
+      labels,
+      modelLabels,
+      designDocLabel: rawItemDesignDoc,
+    });
+
+    // "Test commands an issue names" — refused before the first issue is filed.
+    const testCommandRefusal = await checkIssueTestCommands({
+      repo: normalizeRepo(item.repo || plan.defaultRepo).full,
+      title: item.title,
+      body,
+      runGh: (args) => deps.runCmd(["gh", ...args]),
+    });
+    if (testCommandRefusal) throw new Error(`Refused to file plan — ${testCommandRefusal}`);
+  }
+
+  // Validate "## Steps after the merge" commands against listed rows' acceptance criteria (web-jam-tools#1801)
+  const rawPlanDoc = options.planDoc ?? plan.planDoc;
+  if (rawPlanDoc !== undefined && rawPlanDoc.trim() !== "") {
+    const resolvedPlanDoc = path.resolve(expandHome(rawPlanDoc.trim()));
+    let planDocContent: string;
+    try {
+      planDocContent = await deps.readFileText(resolvedPlanDoc);
+    } catch (err) {
+      throw new Error(
+        `Refused to file plan — plan document at "${rawPlanDoc.trim()}" (${resolvedPlanDoc}) cannot be read: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+    validatePlanStepsAfterMergeBodies(planDocContent, allItems, bodies);
   }
 
   if (options.dryRun) {
     console.log(`[design:file-plan] Dry run verified: ${allItems.length} issue(s) approved.`);
-    if (isCodexSession(deps.signing)) {
+    if (isCodexSession(deps.signing) || isAgySession(deps.signing)) {
       for (const { item } of allItems) {
-        const bodyPath = item.bodyFile || item.body_file || item.bodyPath;
-        const body = bodyPath
-          ? await deps.readFileText(path.resolve(expandHome(bodyPath)))
-          : item.body ?? `## What this builds\n\n${item.title}\n`;
+        const body = bodies.get(item) ?? defaultPlanBody(item);
         console.log(withFooter(body, options.author!));
       }
     }
@@ -688,11 +958,18 @@ export async function filePlan(
       }
     }
 
+    // File the same bodies validated above, even if an input file has since changed.
+    const bodyFiles = new Map<PlanIssueItem, string>();
+    for (const { item } of allItems) {
+      const body = bodies.get(item) ?? defaultPlanBody(item);
+      bodyFiles.set(item, await prepareBodyFile(body, tempFiles));
+    }
+
     // 1. File the Epic first if present
     if (plan.epic) {
       const epicItem = plan.epic;
       const epicRepo = normalizeRepo(epicItem.repo || plan.defaultRepo);
-      const epicBodyFile = await prepareBodyFile(epicItem, tempFiles);
+      const epicBodyFile = bodyFiles.get(epicItem)!;
       const epicLabels = resolvedLabels.get(epicItem)!;
       const epicMilestone = epicItem.milestone !== undefined
         ? String(epicItem.milestone)
@@ -748,7 +1025,7 @@ export async function filePlan(
     for (let i = 0; i < plan.children.length; i++) {
       const childItem = plan.children[i];
       const childRepo = normalizeRepo(childItem.repo || plan.defaultRepo);
-      const childBodyFile = await prepareBodyFile(childItem, tempFiles);
+      const childBodyFile = bodyFiles.get(childItem)!;
       const childLabels = resolvedLabels.get(childItem)!;
       const childMilestone = childItem.milestone !== undefined
         ? String(childItem.milestone)
@@ -781,6 +1058,9 @@ export async function filePlan(
         priority: childItem.priority,
         parent: parentOption,
         author: options.author,
+        // Its native blocked_by links are made after every child is filed, so the runbook HTML
+        // page check reuses the blockers it read before anything was filed.
+        runbookBlockers: () => blockersOf(childItem),
       };
 
       console.log(
@@ -825,117 +1105,18 @@ export async function filePlan(
       );
     }
 
-    // Helper: resolves dependency references deterministically
-    // Resolution precedence:
-    // 1. Role aliases ("epic", "parent")
-    // 2. Explicit position prefixes ("pos:1", "position:2", "step:1", "p:1")
-    // 3. Explicit plan ID (`item.id`)
-    // 4. 1-based child position index (e.g. 1, 2, "1", "#1")
-    // 5. Issue title in plan (case-insensitive)
-    // 6. GitHub citation created during this filing run (#501, repo#501)
-    // 7. External GitHub issue citation (e.g. "web-jam-tools#747" or "#747")
+    // Resolves dependency references against the issues filed in this run.
     const resolveDependencyTarget = (
-      depRef: number | string | { repo?: string; number?: number; id?: number },
+      depRef: PlanDependencyRef,
       currentRepoFull: string,
-    ): {
-      target?: FiledIssueInfo;
-      externalRepoFull?: string;
-      externalNumber?: number;
-      externalDbId?: number;
-    } => {
-      if (typeof depRef === "number") {
-        // Check explicit ID first
-        const strKey = String(depRef);
-        if (byExplicitId.has(strKey)) {
-          return { target: byExplicitId.get(strKey) };
-        }
-        // Check 1-based child position
-        if (byPosition.has(depRef)) {
-          return { target: byPosition.get(depRef) };
-        }
-        // External GitHub issue number in current repository
-        return {
-          externalRepoFull: currentRepoFull,
-          externalNumber: depRef,
-        };
-      }
-
-      if (typeof depRef === "string") {
-        const trimmed = depRef.trim();
-        const lower = trimmed.toLowerCase();
-        const stripped = lower.replace(/^#/, "");
-
-        // 1. Special role aliases
-        if (lower === "epic" || lower === "parent") {
-          if (!filedEpic) {
-            throw new Error(`Dependency references "${depRef}", but no Epic was defined or filed.`);
-          }
-          return { target: filedEpic };
-        }
-
-        // 2. Explicit position namespaces
-        const posMatch = trimmed.match(/^(?:#?pos(?:ition)?|step|p):?(\d+)$/i);
-        if (posMatch) {
-          const pos = parseInt(posMatch[1], 10);
-          if (byPosition.has(pos)) {
-            return { target: byPosition.get(pos) };
-          }
-        }
-
-        // 3. Explicit plan ID
-        if (byExplicitId.has(lower)) {
-          return { target: byExplicitId.get(lower) };
-        }
-        if (byExplicitId.has(stripped)) {
-          return { target: byExplicitId.get(stripped) };
-        }
-
-        // 4. Numeric string -> 1-based position index
-        const numOnlyMatch = trimmed.match(/^#?(\d+)$/);
-        if (numOnlyMatch) {
-          const numVal = parseInt(numOnlyMatch[1], 10);
-          if (byPosition.has(numVal)) {
-            return { target: byPosition.get(numVal) };
-          }
-        }
-
-        // 5. In-plan issue title
-        if (byTitle.has(lower)) {
-          return { target: byTitle.get(lower) };
-        }
-
-        // 6. In-session GitHub citation
-        if (byGitHubCitation.has(trimmed)) {
-          return { target: byGitHubCitation.get(trimmed) };
-        }
-        if (byGitHubCitation.has(lower)) {
-          return { target: byGitHubCitation.get(lower) };
-        }
-
-        // 7. External GitHub issue citation
-        const extMatch = trimmed.match(/^(?:([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)?)#)?(\d+)$/);
-        if (extMatch) {
-          const repoFull = extMatch[1] ? normalizeRepo(extMatch[1]).full : currentRepoFull;
-          const num = parseInt(extMatch[2], 10);
-          return {
-            externalRepoFull: repoFull,
-            externalNumber: num,
-          };
-        }
-      }
-
-      if (typeof depRef === "object" && depRef !== null) {
-        if (depRef.id) {
-          return { externalDbId: depRef.id };
-        }
-        return {
-          externalRepoFull: depRef.repo ? normalizeRepo(depRef.repo).full : currentRepoFull,
-          externalNumber: depRef.number,
-        };
-      }
-
-      throw new Error(`Unrecognized dependency reference format: ${JSON.stringify(depRef)}`);
-    };
+    ): PlanDependencyTarget<FiledIssueInfo> =>
+      resolvePlanDependency(depRef, currentRepoFull, {
+        byExplicitId,
+        byPosition,
+        byTitle,
+        byGitHubCitation,
+        epic: filedEpic,
+      });
 
     // 3. Link native `blocked_by` dependencies
     let dependencyLinksCount = 0;
@@ -1008,10 +1189,125 @@ export async function filePlan(
   }
 }
 
+async function resolvePlanItemBody(
+  item: PlanIssueItem,
+  deps: ExecDeps,
+): Promise<string | undefined> {
+  const bodyPath = item.bodyFile || item.body_file || item.bodyPath;
+  if (bodyPath) {
+    try {
+      return await deps.readFileText(path.resolve(expandHome(bodyPath)));
+    } catch (err) {
+      throw new Error(
+        `Refused to file plan — cannot read body file "${bodyPath}" for issue "${item.title}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+  return item.body;
+}
+
+function validatePlanStepsAfterMergeBodies(
+  planDocContent: string,
+  allItems: Array<{ item: PlanIssueItem; isEpic: boolean }>,
+  bodies: ReadonlyMap<PlanIssueItem, string>,
+): void {
+  const parsedSteps = parseStepsAfterMerge(planDocContent);
+  if (!parsedSteps.foundSection) {
+    throw new Error(
+      'Refused to file plan — plan document is missing required "## Steps after the merge" section.',
+    );
+  }
+  if (parsedSteps.emptySection) {
+    throw new Error(
+      'Refused to file plan — plan document "## Steps after the merge" section is empty.',
+    );
+  }
+  if (parsedSteps.invalidLines.length > 0) {
+    throw new Error(
+      `Refused to file plan — invalid line in "## Steps after the merge": "${
+        parsedSteps.invalidLines[0].text
+      }".`,
+    );
+  }
+  if (parsedSteps.isNone) return;
+
+  const parsedTable = parsePlanTable(planDocContent);
+  const rowByNumber = parsedTable ? indexPlanRowsByNumber(parsedTable.rows) : undefined;
+  const colTitle = PLAN_TABLE_HEADER.indexOf("Proposed title");
+  const normalizeCmd = (cmd: string) => cmd.trim().replace(/\s+/g, " ");
+
+  for (const entry of parsedSteps.entries) {
+    if (entry.commands.length === 0) {
+      throw new Error(
+        `Refused to file plan — row ${entry.rowNumber} in "## Steps after the merge" has no command.`,
+      );
+    }
+
+    let matched: { item: PlanIssueItem; isEpic: boolean } | undefined;
+    if (rowByNumber && parsedTable) {
+      const tableRow = rowByNumber.get(entry.rowNumber);
+      if (!tableRow) {
+        throw new Error(
+          `Refused to file plan — "## Steps after the merge" names row ${entry.rowNumber}, which the plan table does not have.`,
+        );
+      }
+      const rowTitle = tableRow.cells[colTitle].replace(/[`*_]/g, "").trim();
+      matched = allItems.find(
+        (x) => x.item.title.trim().toLowerCase() === rowTitle.toLowerCase(),
+      );
+      if (
+        !matched &&
+        parsedTable.rows.length === allItems.length &&
+        entry.rowNumber >= 1 &&
+        entry.rowNumber <= allItems.length
+      ) {
+        matched = allItems[entry.rowNumber - 1];
+      }
+      if (!matched) {
+        throw new Error(
+          `Refused to file plan — row ${entry.rowNumber} ("${rowTitle}") in "## Steps after the merge" does not match any issue in the plan.`,
+        );
+      }
+    } else if (entry.rowNumber >= 1 && entry.rowNumber <= allItems.length) {
+      matched = allItems[entry.rowNumber - 1];
+    } else {
+      throw new Error(
+        `Refused to file plan — row ${entry.rowNumber} in "## Steps after the merge" does not match any issue in the plan.`,
+      );
+    }
+
+    const body = bodies.get(matched.item);
+    if (body === undefined) {
+      throw new Error(
+        `Refused to file plan — row ${entry.rowNumber} ("${matched.item.title}") body has no "## Acceptance criteria" section.`,
+      );
+    }
+    const { inCriteria, criteria } = extractAcceptanceCriteria(body);
+    if (!inCriteria || criteria.length === 0) {
+      throw new Error(
+        `Refused to file plan — row ${entry.rowNumber} ("${matched.item.title}") body has no "## Acceptance criteria" section.`,
+      );
+    }
+
+    const criterionCommands = new Set(
+      criteria.flatMap((c) => extractBacktickCommands(c.text)).map(normalizeCmd),
+    );
+    for (const cmd of entry.commands) {
+      if (!criterionCommands.has(normalizeCmd(cmd))) {
+        throw new Error(
+          `Refused to file plan — row ${entry.rowNumber} ("${matched.item.title}") is missing command \`${cmd}\` from "## Steps after the merge" inside an acceptance criterion.`,
+        );
+      }
+    }
+  }
+}
+
 export async function runFilePlanCli(args: string[]): Promise<number> {
   const flags = parseArgs(args, {
     boolean: ["dry-run", "help"],
-    string: ["plan", "author"],
+    string: ["plan", "plan-doc", "plan_doc", "author"],
     alias: {
       h: "help",
       d: "dry-run",
@@ -1046,6 +1342,7 @@ Arguments:
 
 Options:
   -p, --plan <path>       Explicit plan JSON file path
+  --plan-doc <path>       Optional Gate 2 plan markdown file path (to check Steps after the merge)
   --author <tool — model> (required outside Codex) e.g. "Claude Code — Opus"; roster-checked and written as
                           the "Authored by" footer of every issue filed
                           Codex looks up the running model instead of using this value
@@ -1065,6 +1362,7 @@ Options:
   try {
     await filePlan({
       planPath,
+      planDoc: flags["plan-doc"] || flags.plan_doc,
       dryRun: flags["dry-run"],
       author: flags.author,
     });

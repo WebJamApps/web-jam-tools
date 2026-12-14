@@ -21,7 +21,73 @@ import {
   hasReservedHost,
   isFlaggableMongoDbUri,
 } from "../hooks/lib/detect_credential_literal.ts";
+import { urlQueryCases } from "./support/credential_url_cases.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
+
+const shortHeaderFlag = "-H";
+const longHeaderFlag = "--header";
+const shortHeaderValue = variedFakeBody(4, 23);
+const bareHeaderValue = variedFakeBody(6, 26);
+const headerBoundaries = [
+  ["horizontal tabs", `${shortHeaderFlag}\t'X-Trace: dIgEsT\t${shortHeaderValue}'`, true],
+  ["minimum scheme value", `${shortHeaderFlag} "X-Trace: Secret ${shortHeaderValue}"`, true],
+  ["minimum bare value", `${longHeaderFlag} "Set-Cookie: ${bareHeaderValue}"`, true],
+  [
+    "bare credential value on a credential header",
+    `${shortHeaderFlag} "X-Signature: ${bareHeaderValue}"`,
+    true,
+  ],
+  ["underscore key compound", `${shortHeaderFlag} "x-access_key: ${bareHeaderValue}"`, true],
+  [
+    "key compound without a separator",
+    `${shortHeaderFlag} "X-ClientKey: ${bareHeaderValue}"`,
+    true,
+  ],
+  ["HTTP field name punctuation", `${shortHeaderFlag} "Trace.ID: Token ${shortHeaderValue}"`, true],
+  [
+    "three-character scheme value",
+    `${shortHeaderFlag} "Authorization: Digest ${shortHeaderValue.slice(1)}"`,
+    false,
+  ],
+  ["five-character bare value", `${shortHeaderFlag} "X-Token: ${bareHeaderValue.slice(1)}"`, false],
+  ["empty scheme value", `${shortHeaderFlag} "Authorization: Secret "`, false],
+  ["scheme before a variable", `${shortHeaderFlag} "Authorization: Digest $VALUE"`, false],
+  [
+    "scheme before a braced variable",
+    `${shortHeaderFlag} "Authorization: Digest \${VALUE}"`,
+    false,
+  ],
+  ["credential header boolean", `${shortHeaderFlag} "X-Auth: false"`, false],
+  ["boolean prefix in a longer value", `${shortHeaderFlag} "X-Auth: false-setting"`, true],
+  ["missing colon", `${shortHeaderFlag} "Authorization Digest ${shortHeaderValue}"`, false],
+  [
+    "uppercase long flag",
+    `${longHeaderFlag.toUpperCase()} "Authorization: Digest ${shortHeaderValue}"`,
+    false,
+  ],
+  [
+    "embedded long flag",
+    `custom${longHeaderFlag} "Authorization: Digest ${shortHeaderValue}"`,
+    false,
+  ],
+  ["newline after flag", `${shortHeaderFlag}\n"Authorization: Digest ${shortHeaderValue}"`, false],
+  [
+    "newline after header name",
+    `${shortHeaderFlag} "Authorization:\nDigest ${shortHeaderValue}"`,
+    false,
+  ],
+  [
+    "newline after scheme",
+    `${shortHeaderFlag} "Authorization: Digest\n${shortHeaderValue}"`,
+    false,
+  ],
+] as const;
+
+for (const [name, input, blocked] of headerBoundaries) {
+  Deno.test(`auth header boundary: ${name}`, () => {
+    assertEquals(findCredentialLiteral(input), blocked ? "Auth header flag" : null);
+  });
+}
 
 // Non-degenerate bodies (see test/support/varied_fake_value.ts for why
 // plain .repeat() is no longer safe to use here — the entropy heuristic
@@ -30,6 +96,63 @@ const FAKE = {
   github: "ghp_" + variedFakeBody(36, 0),
   githubOther: "ghp_" + variedFakeBody(36, 1),
 };
+
+for (const [name, input, expected] of urlQueryCases) {
+  Deno.test("URL query parameter: " + name, () => {
+    assertEquals(findCredentialLiteral(input), expected);
+  });
+}
+
+async function runDetector(args: string[], input?: string, legacyInput?: string) {
+  const detector = new URL("../hooks/lib/detect_credential_literal.ts", import.meta.url).pathname;
+  const child = new Deno.Command(Deno.execPath(), {
+    args: ["run", "--no-config", "--allow-env=CMD_FOR_PY", detector, ...args],
+    clearEnv: true,
+    env: legacyInput === undefined ? {} : { CMD_FOR_PY: legacyInput },
+    stdin: input === undefined ? "null" : "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  if (input !== undefined) {
+    const writer = child.stdin.getWriter();
+    await writer.write(new TextEncoder().encode(input));
+    await writer.close();
+  }
+  const { code, stdout, stderr } = await child.output();
+  return {
+    code,
+    stdout: new TextDecoder().decode(stdout),
+    stderr: new TextDecoder().decode(stderr),
+  };
+}
+
+Deno.test("detector CLI accepts more than 200 KB of clean text over stdin", async () => {
+  const result = await runDetector(["--stdin"], "x".repeat(205_000), FAKE.github);
+  assertEquals(result.code, 0);
+  assertEquals(result.stdout, "");
+  assertEquals(result.stderr, "");
+});
+
+Deno.test("detector CLI names a synthetic key at the end of large stdin", async () => {
+  const fixture = "sk-ant-" + variedFakeBody(24, 62);
+  const result = await runDetector(["--stdin"], `${"x".repeat(205_000)}\n${fixture}`);
+  assertEquals(result.code, 0);
+  assertEquals(result.stdout === "Anthropic API key\n", true);
+  assertEquals(result.stderr, "");
+});
+
+Deno.test("detector CLI retains environment and positional input without --stdin", async () => {
+  for (
+    const result of [
+      await runDetector(["ordinary text"], undefined, FAKE.github),
+      await runDetector([FAKE.github]),
+    ]
+  ) {
+    assertEquals(result.code, 0);
+    assertEquals(result.stdout === "GitHub token\n", true);
+    assertEquals(result.stderr, "");
+  }
+});
 
 Deno.test("an unmarked credential-shaped literal is reported", () => {
   const text = `const token = "${FAKE.github}";`;

@@ -5,6 +5,77 @@ import { type Deps, run } from "../scripts/post-pr-comment.ts";
 import { REVIEW_SUMMARY_HEADER } from "../scripts/gh-write/guard.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
+import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
+
+for (const identity of AGY_IDENTITIES) {
+  Deno.test(`agy comment signs Work, Fixed and Reviewed lines as ${identity.conversationId}`, () =>
+    withAgySigningFixture(async (signing) => {
+      const body =
+        "Notes\r\n🤖 Work by agy — Gemini Flash\r\n🤖 Fixed by agy — Gemini Flash\r\n🤖 Reviewed by agy — Gemini Flash\r\n";
+      const calls: string[][] = [];
+      assertEquals(
+        await run(
+          ARGS,
+          fakeDeps({
+            signing,
+            readFileText: () => Promise.resolve(body),
+            runCmd: (cmd) => {
+              calls.push(cmd);
+              return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+            },
+          }),
+        ),
+        0,
+      );
+      const post = calls.find((cmd) => cmd[0] === "gh")!;
+      const expected = body.replaceAll("agy — Gemini Flash", identity.author);
+      if (expected === body) {
+        assertEquals(post.slice(-2), ["--body-file", "/tmp/example-comment.md"]);
+      } else assertEquals(post[post.indexOf("--body") + 1], expected);
+    }, identity));
+}
+
+Deno.test("agy comment missing evidence refuses before GitHub or roster subprocess calls", () =>
+  withAgySigningFixture(async (signing, _env, recordPath) => {
+    await Deno.remove(recordPath);
+    const calls: string[][] = [];
+    assertEquals(
+      await run(
+        ARGS,
+        fakeDeps({
+          signing,
+          readFileText: () => Promise.resolve("Notes\n🤖 Fixed by agy — Gemini Flash"),
+          runCmd: (cmd) => {
+            calls.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+          },
+        }),
+      ),
+      1,
+    );
+    assertEquals(calls, []);
+  }));
+
+Deno.test("Codex repost preserves the helper signature already checked by the push path", () =>
+  withSigningFixture(async (signing) => {
+    const body = "Fixed formatting.\n🤖 Fixed by Codex — GPT-6.2 Sol\n";
+    const calls: string[][] = [];
+    assertEquals(
+      await run(
+        ARGS,
+        fakeDeps({
+          signing,
+          readFileText: () => Promise.resolve(body),
+          runCmd: (cmd) => {
+            calls.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+          },
+        }),
+      ),
+      0,
+    );
+    assertEquals(calls[0].slice(-2), ["--body-file", "/tmp/example-comment.md"]);
+  }));
 
 function fakeDeps(overrides: Partial<Deps> = {}): Deps {
   return {
@@ -29,7 +100,7 @@ for (
   const [name, body, expected] of [
     [
       "o: work footer",
-      "Notes\r\n\r\n🤖 Work by Codex — GPT-6.1 Sol\r\n",
+      "Notes\r\n\r\n🤖 Work by Codex — GPT-6.2 Sol\r\n",
       `Notes\r\n\r\n🤖 Work by ${LUNA_SIGNATURE}\r\n`,
     ],
     [
@@ -39,12 +110,12 @@ for (
     ],
     [
       "q: two work footers",
-      "🤖 Work by Codex — GPT-6.1 Sol\nDetails\n  🤖 Work by Codex — GPT-6\n",
+      "🤖 Work by Codex — GPT-6.2 Sol\nDetails\n  🤖 Work by Codex — GPT-6\n",
       `🤖 Work by ${LUNA_SIGNATURE}\nDetails\n  🤖 Work by ${LUNA_SIGNATURE}\n`,
     ],
     [
       "r: review summary",
-      `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by Codex — GPT-6.1 Sol\n`,
+      `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by Codex — GPT-6.2 Sol\n`,
       `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by ${LUNA_SIGNATURE}\n`,
     ],
   ] as const
@@ -101,7 +172,7 @@ Deno.test("signing comment s: unsigned text stays byte exact without consulting 
 });
 
 Deno.test("signing comment v: unset session preserves signature text and the file transport", async () => {
-  const body = "Notes\n\n🤖 Work by Codex — GPT-6.1 Sol\n";
+  const body = "Notes\n\n🤖 Work by Codex — GPT-6.2 Sol\n";
   const calls: string[][] = [];
   assertEquals(
     await run(
@@ -126,7 +197,7 @@ Deno.test("signing comment v: unset session preserves signature text and the fil
     "--body-file",
     "/tmp/example-comment.md",
   ]);
-  assertEquals(calls.find((cmd) => cmd[1] === "--check-author")![2], "Codex — GPT-6.1 Sol");
+  assertEquals(calls.find((cmd) => cmd[1] === "--check-author")![2], "Codex — GPT-6.2 Sol");
 });
 
 Deno.test("signing comment t: missing session prevents posting even with a roster name", () =>
@@ -319,7 +390,7 @@ Deno.test("post-pr-comment: exits 0 and posts for a body with Sol or Sonnet 5.5 
   const codeSol = await run(
     ARGS,
     fakeDeps({
-      readFileText: () => Promise.resolve("Done.\n\n🤖 Work by Codex — GPT-6.1 Sol (high)\n"),
+      readFileText: () => Promise.resolve("Done.\n\n🤖 Work by Codex — GPT-6.2 Sol (high)\n"),
       runCmd: (cmd) => {
         if (cmd.includes("--check-author")) {
           probeCheckedAuthor = cmd[cmd.length - 1];
@@ -333,7 +404,7 @@ Deno.test("post-pr-comment: exits 0 and posts for a body with Sol or Sonnet 5.5 
     }),
   );
   assertEquals(codeSol, 0);
-  assertEquals(probeCheckedAuthor, "Codex — GPT-6.1 Sol (high)");
+  assertEquals(probeCheckedAuthor, "Codex — GPT-6.2 Sol (high)");
   assertEquals(ghCommentPosted, true);
 
   // Test Sonnet 5.5
@@ -360,14 +431,14 @@ Deno.test("post-pr-comment: exits 0 and posts for a body with Sol or Sonnet 5.5 
   assertEquals(ghCommentPosted, true);
 });
 
-Deno.test("post-pr-comment: posts a body whose footer line is 🤖 Work by Codex — GPT-6 Astra (high)", async () => {
+Deno.test("post-pr-comment: posts a body whose footer line is 🤖 Work by Codex — GPT-6.3 Astra (high)", async () => {
   let probeCheckedAuthor = "";
   let ghCommentPosted = false;
 
   const code = await run(
     ARGS,
     fakeDeps({
-      readFileText: () => Promise.resolve("Done.\n\n🤖 Work by Codex — GPT-6 Astra (high)\n"),
+      readFileText: () => Promise.resolve("Done.\n\n🤖 Work by Codex — GPT-6.3 Astra (high)\n"),
       runCmd: (cmd) => {
         if (cmd.includes("--check-author")) {
           probeCheckedAuthor = cmd[cmd.length - 1];
@@ -381,7 +452,7 @@ Deno.test("post-pr-comment: posts a body whose footer line is 🤖 Work by Codex
     }),
   );
   assertEquals(code, 0);
-  assertEquals(probeCheckedAuthor, "Codex — GPT-6 Astra (high)");
+  assertEquals(probeCheckedAuthor, "Codex — GPT-6.3 Astra (high)");
   assertEquals(ghCommentPosted, true);
 });
 

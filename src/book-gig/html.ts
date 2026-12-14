@@ -4,11 +4,18 @@ import type {
   BatchDispatchResult,
   BookGigResult,
   CandidateVenue,
+  DraftReview,
   OutreachCampaignRecord,
   PitchEmail,
 } from "./types.ts";
-import { identifyCandidateBadge, normalizeEligibleBadge } from "./candidates.ts";
+import {
+  formatPitchedLabel,
+  identifyCandidateBadge,
+  isPitchableCandidate,
+  normalizeEligibleBadge,
+} from "./candidates.ts";
 import type { WeekendRunData } from "./gmail.ts";
+import { computeDraftFingerprint } from "./outreach_api.ts";
 
 function escapeHtml(str: string): string {
   return str
@@ -100,7 +107,11 @@ export function renderStatusBadge(status: string, replyKind?: string): string {
   if (replyKind === "bounce" || s === "bounced") {
     return `<span class="badge badge-bounced">bounced</span>`;
   }
-  if (s.includes("seasonal hold") || s.includes("hold:")) {
+  if (
+    s.includes("seasonal hold") || s.includes("hold:") ||
+    s.includes("don't contact until") || s.includes("calendar full through") ||
+    s.includes("booked through:") || s.includes("contact hold:")
+  ) {
     return `<span class="badge badge-seasonal-hold">${escapeHtml(status)}</span>`;
   }
   if (s.includes("gig spacing") || s.includes("spacing:")) {
@@ -281,6 +292,7 @@ function renderPendingReplyCard(r: OutreachCampaignRecord, idx: number): string 
 }
 
 export function renderDarkHtml(result: BookGigResult): string {
+  const shown = shownOnPage(result);
   const weekend = result.weekend;
   const weekendLabel = weekend
     ? escapeHtml(weekend.label || `${weekend.start} to ${weekend.end}`)
@@ -500,6 +512,8 @@ export function renderDarkHtml(result: BookGigResult): string {
       const pay = escapeHtml(formatPay(c.payAmount));
       const badgeInfo = identifyCandidateBadge(c);
       const badgeText = escapeHtml(normalizeEligibleBadge(c.statusBadge || badgeInfo.badge));
+      const pitchedLabel = isPitchableCandidate(c) ? formatPitchedLabel(c) : null;
+      const pitched = pitchedLabel ? `<br>${escapeHtml(pitchedLabel)}` : "";
       return `
         <tr data-venue-id="${escapeHtml(c._id)}">
           <td class="num-col">${idx + 1}</td>
@@ -509,13 +523,14 @@ export function renderDarkHtml(result: BookGigResult): string {
           <td>${phone}</td>
           <td>${email}</td>
           <td>${pay}</td>
-          <td><span class="badge ${badgeInfo.cssClass}">${badgeText}</span></td>
+          <td><span class="badge ${badgeInfo.cssClass}">${badgeText}</span>${pitched}</td>
         </tr>`;
     }).join("\n");
 
     candidatesSectionHtml = `
       <section class="section-block" id="candidates-table">
         <h2 class="section-title">📊 Eligible Candidates</h2>
+        <p class="section-note">Eligible list ID: <code>${shown.shownListId}</code></p>
         <div class="table-wrap">
           <table class="candidate-table">
             <thead>
@@ -546,6 +561,7 @@ export function renderDarkHtml(result: BookGigResult): string {
     pitchesSectionHtml = `
       <section class="section-block">
         <h2 class="section-title">✉️ Personalized Pitches</h2>
+        <p class="section-note">Email drafts ID: <code>${shown.shownDraftsId}</code></p>
         <div class="pitch-list">
           ${pitchCards}
         </div>
@@ -688,6 +704,11 @@ export function renderDarkHtml(result: BookGigResult): string {
 
     section.section-block {
       margin-bottom: 2.5rem;
+    }
+
+    p.section-note {
+      color: var(--text-secondary);
+      margin: 0 0 1rem;
     }
 
     h2.section-title {
@@ -1116,6 +1137,11 @@ ${
       weekend: result.weekend,
       location: result.location,
       reportUrl: result.reportUrl,
+      reportPublishId: result.reportPublishId,
+      draftReview: result.draftReview,
+      // What this page shows, kept beside the stored review: the eligible venues its table lists
+      // and the fingerprint of each email card. Gate 1 and Gate 2 approve only what was shown.
+      ...shown,
       batches: (result as unknown as { _runDataBatches?: WeekendRunData["batches"] })
         ._runDataBatches ?? (result.batchDispatch
           ? [{
@@ -1140,6 +1166,104 @@ ${SORTING_SCRIPT}
 </html>`;
 }
 
+/** A short ID for the eligible list a page shows: the same venues give the same ID. */
+export function eligibleListId(ids: string[]): string {
+  return computeDraftFingerprint(["eligible-list", ...[...ids].sort()].join("\n")).slice(0, 12);
+}
+
+/**
+ * A short ID for the email cards a page shows, bound to the batch and Gate 1 revision they were
+ * reviewed for and to the one publish that showed them (D-113): an ID shown for an earlier
+ * revision, or printed before the report was replaced, never approves a later page, even when
+ * the copy is identical.
+ */
+export function emailDraftsId(
+  drafts: { venueId: string; fingerprint: string }[],
+  run:
+    | { batchId?: string; venueApprovalRevision?: string; reportPublishId?: string }
+    | null
+    | undefined,
+): string {
+  const pairs = drafts.map((d) => `${d.venueId}:${d.fingerprint}`).sort();
+  return computeDraftFingerprint(
+    [
+      "email-drafts",
+      `batch:${run?.batchId ?? ""}`,
+      `revision:${run?.venueApprovalRevision ?? ""}`,
+      `publish:${run?.reportPublishId ?? ""}`,
+      ...pairs,
+    ].join("\n"),
+  ).slice(0, 12);
+}
+
+/**
+ * The eligible venue IDs in the page's candidate table and the fingerprints of its email cards,
+ * with the IDs printed on the page and by the command that published it. An approval names the ID
+ * Josh was shown and is refused once the weekend's report shows something else.
+ */
+export function shownOnPage(result: BookGigResult): {
+  shownEligibleIds: string[];
+  shownDrafts: { venueId: string; fingerprint: string }[];
+  shownListId: string;
+  shownDraftsId: string;
+} {
+  const shownEligibleIds = [
+    ...new Set((result.candidates || []).filter(isPitchableCandidate).map((c) => String(c._id))),
+  ];
+  const shownDrafts = (result.pitches || []).map((p) => ({
+    venueId: String(p.venueId),
+    fingerprint: computeDraftFingerprint({ subject: p.subject, body: p.htmlBody || p.body }),
+  }));
+  return {
+    shownEligibleIds,
+    shownDrafts,
+    shownListId: eligibleListId(shownEligibleIds),
+    shownDraftsId: emailDraftsId(shownDrafts, {
+      ...result.draftReview,
+      reportPublishId: result.reportPublishId,
+    }),
+  };
+}
+
+/**
+ * What a command prints after publishing: the report link, and the IDs Josh is shown, which the
+ * approvals name with --shown-list and --shown-drafts. Nothing when the report was not published.
+ */
+export function formatShownReport(
+  result: BookGigResult & { reportUrl?: string },
+  leading = "",
+): string[] {
+  const link = shownReportLink(result);
+  if (!link) return [];
+  const { shownListId, shownDraftsId } = shownOnPage(result);
+  const lines = [`${leading}🌐 Live web-jam.com Report URL: ${link}`];
+  if (result.candidates.some(isPitchableCandidate)) {
+    lines.push(
+      `🆔 Eligible list ID shown: ${shownListId} (record Gate 1 with --shown-list ${shownListId})`,
+    );
+  }
+  if (result.pitches.length) {
+    lines.push(
+      `🆔 Email drafts ID shown: ${shownDraftsId} (approve copy with --shown-drafts ${shownDraftsId})`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * The report link to give Josh. Each publish sends its own token as the report's publishToken,
+ * and the link carries it as `v`: the server serves the page only while it is still that
+ * publish, and answers a replaced one with a page saying so (D-113). No printed link has been
+ * requested before, so no cache holds a different copy under it.
+ */
+export function shownReportLink(result: BookGigResult): string | null {
+  if (!result.reportUrl || !result.reportPublishId) return null;
+  const { shownListId, shownDraftsId } = shownOnPage(result);
+  const sep = result.reportUrl.includes("?") ? "&" : "?";
+  return `${result.reportUrl}${sep}list=${shownListId}&drafts=${shownDraftsId}` +
+    `&v=${encodeURIComponent(result.reportPublishId)}`;
+}
+
 /**
  * Extract structured run data from an existing Dark Mode HTML artifact.
  * Reads the embedded JSON script tag if present, falling back to DOM regex parsing.
@@ -1150,6 +1274,10 @@ export function extractRunDataFromHtml(htmlContent: string): {
   batchDispatch?: BatchDispatchResult;
   reportUrl?: string;
   batches?: WeekendRunData["batches"];
+  draftReview?: DraftReview;
+  reportPublishId?: string;
+  shownEligibleIds?: string[];
+  shownDrafts?: { venueId: string; fingerprint: string }[];
 } | null {
   const scriptMatch = htmlContent.match(
     /<script\s+id=["']book-gig-run-data["']\s+type=["']application\/json["']>([\s\S]*?)<\/script>/i,
@@ -1163,6 +1291,16 @@ export function extractRunDataFromHtml(htmlContent: string): {
         batchDispatch: parsed.batchDispatch,
         reportUrl: parsed.reportUrl,
         batches: Array.isArray(parsed.batches) ? parsed.batches : undefined,
+        draftReview: parsed.draftReview && typeof parsed.draftReview === "object"
+          ? parsed.draftReview
+          : undefined,
+        reportPublishId: typeof parsed.reportPublishId === "string"
+          ? parsed.reportPublishId
+          : undefined,
+        shownEligibleIds: Array.isArray(parsed.shownEligibleIds)
+          ? parsed.shownEligibleIds.map(String)
+          : undefined,
+        shownDrafts: Array.isArray(parsed.shownDrafts) ? parsed.shownDrafts : undefined,
       };
     } catch {
       // Fall through to DOM parsing

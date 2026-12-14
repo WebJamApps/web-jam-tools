@@ -271,6 +271,21 @@ deno task circleci-settings
 
 See [docs/circleci-project-settings.md](circleci-project-settings.md) for full documentation.
 
+### `ci-failure-report.ts`
+
+The fix-pr skill's only way to read CI (web-jam-tools#1337). It finds the newest CircleCI build on a
+branch through the v1.1 `tree/<branch>` endpoint, uses it only when it built the given head commit,
+and prints each failed step with its exit code and the last 30 lines of its output. Raw logs and
+their signed `output_url` links never leave the script, and `src/ci-failure-report/report.ts`
+withholds every credential-like value first, multi-line private keys included. A missing build, a
+build for another commit or a failed lookup prints `CI unknown`. `CIRCLECI_TOKEN` is read from the
+environment when set; public projects need none. `--repo` accepts a bare `<Repo>` or
+`WebJamApps/<Repo>` and refuses any other value before calling CircleCI.
+
+```bash
+deno task ci-failure-report --repo <Repo|WebJamApps/Repo> --branch <branch> --head <commit>
+```
+
 ### `gitleaks.sh`
 
 Runs `gitleaks detect` with repository configuration and shared `.gitleaks.toml` rules
@@ -308,6 +323,18 @@ credential leaks before they can leave the machine (web-jam-tools#1404):
 
 ```bash
 bash scripts/prove-push-guard.sh
+```
+
+### `design:check-copies`
+
+Checks pushed lines in `skills/`, `docs/`, `AGENTS.md`, or `CLAUDE.md` (or named files via
+`--whole-file`) against design-document bodies under `DESIGN_DOCS_ROOT` (default
+`~/Dropbox/web-jam-llms`), refusing any run of 12 or more consecutive shared words. Called
+automatically by `git-hooks/pre-push` for every pushed ref range without `--whole-file`.
+
+```sh
+deno task design:check-copies
+deno task design:check-copies --whole-file skills/design-issue/SKILL.md
 ```
 
 ### `reaper-update.sh`
@@ -441,6 +468,12 @@ default `~/WebJamApps/web-jam-tools`) and then runs `install-hooks.sh`, passing 
 through (for example `--check`). It runs from any directory and refuses, exiting 1, unless the clone
 is on `dev`.
 
+After the hooks it runs `scripts/install-agy-config.sh`, so agy's `~/.gemini/config/mcp_config.json`
+is put back as a link to `agy/config/mcp_config.json` whenever it is missing or replaced. With
+`--check` only that flag reaches the agy installer, which then changes nothing. A failure there
+prints one `warning:` line and the script still exits with `install-hooks.sh`'s status, so `agents`
+starts the agents anyway.
+
 `install-hooks.sh` symlinks it into `~/.local/bin/update-scripts`, so after the first install you
 update by typing just `update-scripts` in any terminal. For the first install after this change
 merges, confirm the clone is on `dev`:
@@ -498,6 +531,34 @@ symlinks via `hooks/agy-hook-shim.sh`. That means a content-only change to an al
 script, skill body, or `hooks/lib/*.ts` module is live on both surfaces the moment `dev` is pulled;
 no install step is needed unless the change is structural (a new/renamed/deleted skill or hook, or a
 changed event/matcher registration).
+
+### The subagent cap (`cap-concurrent-subagents.sh`, `track-subagent-start.sh`, `track-subagent-stop.sh`)
+
+Claude Code only (web-jam-tools#708). At most two Anthropic-billed subagents run at once in a
+session. Design: "Subagents and the work queue" in
+`~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md` (revision 1.3.0).
+
+- **`cap-concurrent-subagents.sh`** is a `PreToolUse` hook on the `Agent` tool. A launch with a slot
+  free is admitted. A launch with two subagents running is refused and appended to the session's
+  queue. An explicit `fable` launch, and a fork or other launch that would inherit Fable from a
+  Fable session, is refused and never queued. An explicit or inherited Opus coding helper takes one
+  slot like any other helper.
+- **`track-subagent-start.sh` / `track-subagent-stop.sh`** are the `SubagentStart` / `SubagentStop`
+  hooks that keep the list of running subagents. An entry whose subagent transcript has been silent
+  for 30 minutes without a Stop event is dropped, so a helper that crashed never blocks a launch.
+- **State** is per session in `~/.claude/state/subagent-cap/` (`SUBAGENT_CAP_STATE_DIR` overrides
+  it): `<session_id>.running.json` and `<session_id>.queue.jsonl`, plus a short-lived
+  `<session_id>.lock/` directory while a hook rewrites them. The cap reserves a slot the moment a
+  launch is admitted, because several launches in one message all pass `PreToolUse` before any has
+  started; `SubagentStart` turns the reservation into a running entry, and a reservation nothing
+  claims expires after two minutes.
+- **A workflow guard.** When the checker cannot run, or cannot read the session id, the running
+  list or the session model, the launch is allowed with a note. To release it on purpose:
+  `deno task workflow-switch --guard cap-concurrent-subagents` (or `--guard track-subagent-start`,
+  `--guard track-subagent-stop`, or `--all`).
+- **Registration:** `scripts/install-hooks.sh` registers all three on Claude Code. agy and Codex
+  never receive them, because a helper they start is not an Anthropic-billed subagent. A new hook
+  is a structural change, so run `bash scripts/install-hooks.sh` once from the canonical clone.
 
 ### `permissions.defaultMode`
 

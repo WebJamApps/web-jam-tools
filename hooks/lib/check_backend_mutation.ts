@@ -687,6 +687,7 @@ function decideSegment(
     let allowed: DecisionResult | null = null;
     const sources = extractScriptPath(prog, stripped, findHeredocMarker(_rawSegment) !== null)
       .map(readScriptFile).filter((source): source is string => source !== null);
+    sources.push(...invocation.inlinePreloads);
     if (invocation.script?.kind === "inline") sources.push(invocation.script.code);
     for (const code of sources) {
       const dec = decideScriptContent(code, tokenPath, nowMs, inVenueMining, sessionId);

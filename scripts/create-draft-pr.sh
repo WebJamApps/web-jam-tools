@@ -2,7 +2,7 @@
 # create-draft-pr.sh — web-jam-tools#49
 #
 # The single source of truth for opening pull requests across the WebJamApps
-# workspace. Bash + `gh`, with Deno for Codex model lookup, so it is model- and
+# workspace. Bash + `gh`, with Deno for recorded model lookup, so it is model- and
 # tool-agnostic: Claude Code, agy, and Codex finish a coding task by calling this script instead
 # of `gh pr create` directly.
 #
@@ -27,7 +27,7 @@
 #       [--test-plan TEXT | --test-plan-file PATH] \
 #       [--test-evidence TEXT | --test-evidence-file PATH] [--screenshots TEXT]
 #
-#   --author        Required outside Codex. e.g. "Claude Code — Opus", "agy — Gemini Flash",
+#   --author        Required on Claude Code. e.g. "Claude Code — Opus", "agy — Gemini Flash",
 #                   "Claude Code — Sonnet 5.5". Lands in the footer so Josh can track per-model
 #                   quality. MUST name a model on the ROSTER list maintained near
 #                   the top of this script (web-jam-tools#190) — models routinely
@@ -35,10 +35,8 @@
 #                   Flash run self-reported "Gemini 1.5 Pro"), so the script
 #                   checks the value itself rather than trusting it. Matched as a
 #                   SUBSTRING (caller format is "<tool> — <model>"), not an exact
-#                   match. Outside Codex, FORCED_PR_AUTHOR overrides --author
-#                   entirely (see below) — headless/scripted callers that already
-#                   know the exact model should set it instead of trusting the
-#                   model to self-report correctly.
+#                   match. On agy, the verified calling conversation supplies the
+#                   author; typed names and FORCED_PR_AUTHOR never override it.
 #                   In Codex, the running session supplies the signature even if
 #                   --author is absent or wrong. Lookup failures and simultaneous
 #                   CODEX_THREAD_ID / FORCED_PR_AUTHOR refuse before any write.
@@ -128,17 +126,9 @@
 #                   plan/Test evidence swapped in — with the same guards — once
 #                   the work is actually done, without opening a second PR.
 #
-# FORCED_PR_AUTHOR (environment variable, not a flag): outside Codex, REPLACES
-# whatever --author was passed (or not passed) before any check runs. It still
-# has to be on the roster — this is an override of the SOURCE of the author
-# string, not a bypass of the roster check. handle-agy-tasks.sh sets this to
-# the exact "agy — <model>" string for the model it actually invoked, so a
-# headless or interactive agy run's PR footer can never depend on the model
-# correctly naming itself (web-jam-tools#190). Because the roster is
-# deliberately UNVERSIONED while the agy model chain's display names carry a
-# version token, handle-agy-tasks.sh strips that token before setting this —
-# an unstripped name can never clear the substring roster match, which left
-# agy no way to open a PR through this script at all (web-jam-tools#912).
+# FORCED_PR_AUTHOR (environment variable, not a flag): a launcher hint only.
+# agy signing requires the calling conversation's trusted model context and
+# matching hook record; neither this hint nor --author can replace that evidence.
 # A Codex session with FORCED_PR_AUTHOR set refuses because the two surfaces
 # disagree about the source of the signature (web-jam-tools#1252).
 #
@@ -165,8 +155,10 @@
 # (GitHub strips them silently — backtick them); current branch is dev/main;
 # working tree dirty; the repo has no `dev` branch; a resolved issue is
 # missing/closed; an issue is labeled 'Josh' without --part-of/--no-close
-# (web-jam-tools#848); --part-of is passed without a resolvable issue; or --update is
-# passed but the current branch has no existing open PR to update.
+# (web-jam-tools#848); --part-of, --local-step, or --no-close is passed for an
+# issue blocking a standalone open 'Josh' issue or its blocking lookup fails
+# (web-jam-tools#1460); --part-of is passed without a resolvable issue; or
+# --update is passed but the current branch has no existing open PR to update.
 
 set -euo pipefail
 
@@ -181,8 +173,9 @@ usage() {
 # format is "<tool> — <model>" (e.g. "Claude Code — Sonnet 5.5" — the tool name
 # already says "Claude", so the model half doesn't repeat it).
 ROSTER=(
-  "Gemini Flash"
-  "Gemini Argon"
+  "Gemini Hydrogen"
+  "Gemini Neon"
+  "Gemini Carbon"
   "Claude Sonnet 5.5"
   "Claude Haiku 5.5"
   # Unversioned on purpose (Josh, 2026-07-26): the roster exists to stop a
@@ -190,13 +183,16 @@ ROSTER=(
   # than this list gets updated — pinning a version only produced a stale
   # roster with no honest value to pass. Replaces "Claude Opus 4.8".
   "Claude Opus"
-  "Claude Fable 5"
+  "Claude Fable 5.2"
   # Codex CLI running GPT-6 Luna — trial lane for Haiku-tier work (Josh, 2026-09-30).
   "GPT-6 Luna"
-  # Codex CLI running GPT-6.1 Sol — default coding and review model on Plus (Josh, 2026-10-02).
-  "GPT-6.1 Sol"
-  # Codex CLI running GPT-6 Astra — reserved for REAPER recording (Josh, 2026-10-02).
-  "GPT-6 Astra"
+  "GPT-6.1 Terra"
+  # Codex CLI running GPT-6.2 Sol — hardest coding work, on the Opus rung. Replaced
+  # GPT-6.1 Sol when Josh moved the team to GPT-6.2 (web-jam-tools#1868).
+  "GPT-6.2 Sol"
+  # Codex CLI running GPT-6.3 Astra — architect with Neon: design-issue runs and default
+  # reviews; takes no audio. Replaced the 6.2 release (web-jam-tools#2119).
+  "GPT-6.3 Astra"
 )
 
 MATCHED_AUTHOR_MODEL=""
@@ -204,12 +200,12 @@ PR_MODEL_LABEL=""
 
 author_roster_check() {
   local author="$1" entry needle
-  # Unversioned/substring roster entries ("Gemini Flash", "Gemini Argon", "Claude Sonnet 5.5")
-  # would otherwise substring-match low or medium display names, so an author naming a low or
-  # medium effort level is refused before the match runs (web-jam-tools#1202, web-jam-tools#1465).
-  if printf '%s' "$author" | grep -qiE '\((low|medium)\)'; then
+  # Unversioned/substring roster entries ("Gemini Hydrogen", "Gemini Carbon", "Claude Sonnet 5.5")
+  # would otherwise substring-match low or medium display names, so an author naming a low, medium
+  # or xhigh effort level is refused before the match runs (web-jam-tools#1202, web-jam-tools#1465).
+  if printf '%s' "$author" | grep -qiE '\((low|medium|xhigh)\)'; then
     echo "ERROR: --author '$author' does not name a model on the roster (web-jam-tools#190)." >&2
-    echo "       Low and medium effort levels are refused; models run at high effort only." >&2
+    echo "       Low, medium and xhigh effort levels are refused; models run at high effort only." >&2
     echo "       Valid models:" >&2
     printf '         - %s\n' "${ROSTER[@]}" >&2
     exit 1
@@ -219,14 +215,16 @@ author_roster_check() {
     if printf '%s' "$author" | grep -qF "$needle"; then
       MATCHED_AUTHOR_MODEL="$entry"
       # Use the very roster entry that accepted the signing author, never the issue's label.
-      # Fable remains accepted by the roster but has no label in the tier-order design.
       case "$entry" in
         "Claude Haiku 5.5") PR_MODEL_LABEL="Haiku" ;;
         "GPT-6 Luna") PR_MODEL_LABEL="Luna" ;;
-        "Gemini Flash") PR_MODEL_LABEL="Flash" ;;
-        "Gemini Argon") PR_MODEL_LABEL="Argon" ;;
-        "GPT-6.1 Sol") PR_MODEL_LABEL="Sol" ;;
-        "GPT-6 Astra") PR_MODEL_LABEL="Astra" ;;
+        "Gemini Hydrogen") PR_MODEL_LABEL="Hydrogen" ;;
+        "GPT-6.1 Terra") PR_MODEL_LABEL="Terra" ;;
+        "Claude Fable 5.2") PR_MODEL_LABEL="Fable" ;;
+        "Gemini Neon") PR_MODEL_LABEL="Neon" ;;
+        "Gemini Carbon") PR_MODEL_LABEL="Carbon" ;;
+        "GPT-6.2 Sol") PR_MODEL_LABEL="Sol" ;;
+        "GPT-6.3 Astra") PR_MODEL_LABEL="Astra" ;;
         "Claude Sonnet 5.5") PR_MODEL_LABEL="Sonnet" ;;
         "Claude Opus") PR_MODEL_LABEL="Opus" ;;
         *) PR_MODEL_LABEL="" ;;
@@ -298,6 +296,13 @@ while [ $# -gt 0 ]; do
       # Read-only source for the running-model lookup; no git access or writes.
       printf '%s\n' "${ROSTER[@]}"
       exit 0 ;;
+    --author-label)
+      # Reuse the roster's authoritative author-to-label mapping for issue setup.
+      [ $# -ge 2 ] || { echo "ERROR: --author-label requires a value." >&2; exit 1; }
+      author_roster_check "$2"
+      [ -n "$PR_MODEL_LABEL" ] || exit 1
+      printf '%s\n' "$PR_MODEL_LABEL"
+      exit 0 ;;
     --closes)
       if [ $# -ge 2 ] && [[ "$2" != --* ]]; then
         ISSUE="$2"
@@ -330,16 +335,10 @@ while [ $# -gt 0 ]; do
 done
 
 # --- Resolve the signing author before roster checks or writes ---
-# Outside Codex, FORCED_PR_AUTHOR wins over --author. handle-agy-tasks.sh sets it to the exact
-# "agy — <model>" string for the model it actually invoked, so the PR footer
-# never depends on the model self-reporting correctly (still has to clear the
-# roster check below — this overrides the SOURCE of the value, not the check).
-if [ -n "${CODEX_THREAD_ID:-}" ]; then
-  SIGNING_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  AUTHOR=$(deno run --allow-env=CODEX_THREAD_ID,CODEX_HOME,HOME,FORCED_PR_AUTHOR --allow-read --allow-run=bash "$SIGNING_SCRIPT_DIR/whoami.ts" --signing-author "$AUTHOR") || exit 1
-elif [ -n "${FORCED_PR_AUTHOR:-}" ]; then
-  AUTHOR="$FORCED_PR_AUTHOR"
-fi
+# Codex and agy use their own recorded identity; Claude Code retains its author checks.
+# Read-only roster probes exit before this bridge, so resolving a model cannot recurse.
+SIGNING_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AUTHOR=$(deno run --allow-env=CODEX_THREAD_ID,CODEX_HOME,HOME,FORCED_PR_AUTHOR,CLAUDE_CODE_SESSION_ID,WJT_SURFACE,AGY_HOOK_RECORD_PATH,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH --allow-read --allow-run=bash "$SIGNING_SCRIPT_DIR/whoami.ts" --signing-author "$AUTHOR") || exit 1
 
 # --- required: author ---
 if [ -z "$AUTHOR" ]; then
@@ -513,6 +512,95 @@ else
     echo "ERROR: issue $FORMATTED_ISSUE carries the 'Josh' label (manual human task) and cannot be closed by an agent PR (web-jam-tools#848)." >&2
     echo "       Pass --part-of to link your work as a contribution without auto-closing the issue." >&2
     exit 1
+  fi
+
+  # --- refuse non-closing modes (--part-of / --local-step / --no-close) when the issue blocks a standalone open 'Josh' issue (web-jam-tools#1460) ---
+  # In a Josh verification pair (issue A -> standalone Josh issue B without a model label),
+  # A's PR must close A on merge rather than leaving A open while B waits on A.
+  if [ "$PART_OF" -eq 1 ] || [ "$LOCAL_STEP" -eq 1 ] || [ "$NO_CLOSE" -eq 1 ]; then
+    if [ "$PART_OF" -eq 1 ]; then
+      NON_CLOSE_FLAG="--part-of"
+    elif [ "$LOCAL_STEP" -eq 1 ]; then
+      NON_CLOSE_FLAG="--local-step"
+    else
+      NON_CLOSE_FLAG="--no-close"
+    fi
+    BLOCKING_REPO_ARG="${TARGET_OWNER_REPO:-$CURRENT_REPO}"
+    if [ -z "$BLOCKING_REPO_ARG" ]; then
+      echo "ERROR: could not determine repository for $FORMATTED_ISSUE while checking blocking dependencies (web-jam-tools#1460)." >&2
+      exit 1
+    fi
+    BLOCKING_ERR=$(mktemp)
+    if ! BLOCKING_JSON="$(gh api "repos/$BLOCKING_REPO_ARG/issues/$ISSUE_NUM/dependencies/blocking" --paginate 2>"$BLOCKING_ERR")"; then
+      BLOCKING_FETCH_ERR=$(cat "$BLOCKING_ERR")
+      rm -f "$BLOCKING_ERR"
+      echo "ERROR: could not check blocking dependencies for $FORMATTED_ISSUE (via gh): $BLOCKING_FETCH_ERR" >&2
+      exit 1
+    fi
+    rm -f "$BLOCKING_ERR"
+    MODEL_LABELS_FILE="$SIGNING_SCRIPT_DIR/../skills/fix-labels/model-labels.json"
+    MODEL_LABELS_JQ_FILTER='.modelLabels | if (type == "array" and length > 0 and all(.[]; type == "string" and length > 0)) then . else error("invalid modelLabels") end'
+    if [ ! -r "$MODEL_LABELS_FILE" ] || ! MODEL_LABELS_ARRAY="$(jq -cer "$MODEL_LABELS_JQ_FILTER" "$MODEL_LABELS_FILE" 2>/dev/null)"; then
+      echo "ERROR: could not read model labels from $MODEL_LABELS_FILE while checking $FORMATTED_ISSUE (fail closed, web-jam-tools#1460)." >&2
+      exit 1
+    fi
+    BLOCKING_JQ_FILTER='
+      if (length > 0 and all(.[]; type == "array")) then
+        add
+      else
+        error("unexpected blocking dependencies payload")
+      end
+      | if all(
+          .[];
+          type == "object"
+          and (.state | type) == "string"
+          and ((.state | ascii_downcase) == "open" or (.state | ascii_downcase) == "closed")
+          and (
+            ((.state | ascii_downcase) != "open")
+            or (
+              (.labels | type) == "array"
+              and all(.labels[]; (type == "object" and (.name | type) == "string") or type == "string")
+            )
+          )
+        ) then
+          .
+        else
+          error("unexpected blocking issue entry")
+        end
+      | map(
+          ((.labels // []) | map(if type == "object" then .name else . end)) as $labelNames
+          | select(
+              ((.state | ascii_downcase) == "open")
+              and ($labelNames | index("Josh") != null)
+              and (($labelNames | any(. as $name | ($modelLabels | index($name)) != null)) | not)
+            )
+        )
+      | map(
+          "- "
+          + (
+              if (.repository.full_name? // "") != "" then "\(.repository.full_name)#\(.number)"
+              elif ((.repository_url? // "") | test("/repos/[^/]+/[^/]+$")) then "\(.repository_url | sub("^.*/repos/"; ""))#\(.number)"
+              else "#\(.number)"
+              end
+            )
+          + " \"\(.title // "")\""
+        )
+      | join("\n")
+    '
+    if ! OPEN_JOSH_BLOCKED="$(printf %s "$BLOCKING_JSON" | jq -rs --argjson modelLabels "$MODEL_LABELS_ARRAY" "$BLOCKING_JQ_FILTER" 2>/dev/null)"; then
+      echo "ERROR: could not parse blocking dependencies for $FORMATTED_ISSUE (fail closed, web-jam-tools#1460)." >&2
+      exit 1
+    fi
+    if [ -n "$OPEN_JOSH_BLOCKED" ]; then
+      echo "ERROR: refusing $NON_CLOSE_FLAG on $FORMATTED_ISSUE because it blocks open 'Josh' issue(s) (web-jam-tools#1460):" >&2
+      printf '%s\n' "$OPEN_JOSH_BLOCKED" | sed 's/^/         /' >&2
+      if [ "$HAS_JOSH_LABEL" -eq 1 ]; then
+        echo "       Issue $FORMATTED_ISSUE also carries the 'Josh' label, so closing it on merge is blocked too — correct the issue pairing or remove the conflicting label or dependency link before opening the PR." >&2
+      else
+        echo "       A PR for $FORMATTED_ISSUE must close it on merge (omit $NON_CLOSE_FLAG) so it is not left open for Josh to close by hand." >&2
+      fi
+      exit 1
+    fi
   fi
 
   # --- query parent Epic if this issue is closing ---

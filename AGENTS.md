@@ -19,9 +19,9 @@ rules and do not reconstruct them from memory or from this file.
   at, tier order across model labels, how work hands off, and where Josh approves.
 - [docs/cross-ai-rules.md](docs/cross-ai-rules.md) — cross-AI operational rules (voice rules, file
   placement, protected files, canonical task queues, memory hygiene) that apply to every AI on the
-  team. Its **FE/BE COUPLING** section covers the backward-compat/expand-contract rule for shared
-  BE/FE contracts and the `FE-couples:`/`Coupling-override:` conventions — read it before shipping a
-  front-end half of coupled work.
+  team. The **FE/BE COUPLING** rules (backward-compat/expand-contract for shared BE/FE contracts,
+  the `FE-couples:`/`Coupling-override:` conventions) now live in `skills/draft-pr/SKILL.md` — read
+  them before shipping a front-end half of coupled work.
 - [docs/playwright-mcp.md](docs/playwright-mcp.md) — setup and operational guidelines for using
   Playwright MCP server (`@playwright/mcp`) to debug production websites.
 - [docs/agy-hooks.md](docs/agy-hooks.md) — the agy (Antigravity/Flash) PreToolUse/PostToolUse hook
@@ -37,6 +37,11 @@ rules and do not reconstruct them from memory or from this file.
 > **Moved to the Obsidian vault (2026-11-05):** Coding lessons (hooks, tests, CLIs, parsers, installers, venue mining) now live word for word in `~/Dropbox/web-jam-llms/rules-vault/web-jam-tools-AGENTS.md`. Read it before working in that area.
 
 ## Collaboration Rules
+
+- For invoked tasks and stale setup blocker wording, read
+  [docs/rules/work-issue.md](docs/rules/work-issue.md) before stopping for another confirmation.
+- For accounting and `rustledger` installer/test conventions, read
+  [docs/rules/accounting.md](docs/rules/accounting.md).
 
 1. **Rclone Mount:** Google Drive is mounted at `~/gdrive` via a systemd user service
    (`rclone-gdrive.service`).
@@ -102,6 +107,19 @@ rules and do not reconstruct them from memory or from this file.
     an agent command runner that attaches an open PTY/stdin. Always redirect stdin from `/dev/null`
     (`deno task test < /dev/null` or `deno test ... < /dev/null`) so `prompt()` immediately receives
     EOF instead of hanging the test run.
+28. **Read Target Worktree `AGENTS.md` Upon Entering `REPO_DIR`:** Sessions launched from
+    `/home/joshua` (such as agy) load `~/.agents/AGENTS.md`, which can be stale or truncated; read
+    the target worktree's `AGENTS.md` after setup rather than relying on the home-directory copy.
+29. **Delete `/tmp/agy-hook-invocations.jsonl` When Non-Conversation Entries Block Agy Signing:**
+    When `handle-agy-tasks.sh`, `deno task push`, `deno task post-pr-comment`,
+    `deno task post-pr-review`, or `deno task running-model` refuses because lines in
+    `/tmp/agy-hook-invocations.jsonl` lack a `conversationId` (`The agy hook record names no
+    running conversation in /tmp/agy-hook-invocations.jsonl`), delete `/tmp/agy-hook-invocations.jsonl`
+    yourself (`rm -f /tmp/agy-hook-invocations.jsonl`) in its own command before retrying — it is a
+    disposable `/tmp` runtime log that agy's next `PreToolUse` hook call recreates cleanly. Always
+    run `deno task test` / `deno task coverage:check` with `AGY_HOOK_RECORD_PATH=off` in agy
+    sessions to avoid appending synthetic hook-test entries to `/tmp/agy-hook-invocations.jsonl`.
+
 ## Opening pull requests (all WebJamApps repos)
 
 Open every PR through the `draft-pr` skill (`skills/draft-pr/SKILL.md`), never `gh pr create`
@@ -109,13 +127,10 @@ directly. It covers the script, its flags and PR body formatting.
 
 ### PR version-bump convention
 
-Every PR must bump the version once, on its first commit — `deno.json` in this repo (e.g.
-`"version": "1.26.x"`). CI's "Version bump check (PR branches only)" gate blocks PRs whose version
-is unchanged from the merge-base with `dev`. Always bump `deno.json` on the first commit of any new
-PR branch in `web-jam-tools` to prevent CircleCI gate failures. When updating or rebasing an open PR
-branch after other PRs have merged to `dev`, verify that `HEAD`'s version remains strictly greater
-than `origin/dev`'s current version (e.g. `git show origin/dev:deno.json`), and bump again on the
-fix commit if `origin/dev` has moved ahead. When invoking `create-draft-pr.sh`, pass multi-line or
+PRs in this repo do not bump `deno.json`'s `"version"`: leave it untouched on PR branches. Nothing
+at runtime reads it, and CI has no version-bump step here. The one-bump-per-PR rule applies to
+`package.json` in the active Node repositories, whose CI runs "Version bump check (PR branches
+only)". When invoking `create-draft-pr.sh`, pass multi-line or
 rich markdown values using `--summary-file`, `--test-plan-file`, and `--test-evidence-file` pointing
 to temporary files in /tmp/ (e.g. /tmp/pr-summary.md) — never create scratch files or scratch/
 directories inside the repo to prevent shell argument escaping or flattening issues.
@@ -198,4 +213,50 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   outreach commands (like `--send`), always provide explicit recipient filtering/exclusion options
   (`--venues`, `--skip`) so the user can selectively dispatch only approved candidates, ensuring
   code strictly supports the human-approval safety guarantees described in skill documentation.
+- **Non-Interactive Command Execution (Avoid Stdin Hangs)**: When running test suites or CLI tools
+  in background shells (`deno task test`, installers), close stdin (`< /dev/null`) or pass
+  non-interactive flags unless input is expected. Always set a short timer or check stalled
+  background tasks promptly with `manage_task` rather than hanging silently on a prompt.
+- **`gh api --jq` Nullable Scalar Output**: `gh api --jq '.field'` prints an empty line (`\n`),
+  not `"null"`, when a scalar field is JSON `null`. Wrap nullable fields in `{field}` or pipe
+  through `| tojson` so real `null` stays distinct from empty or truncated stdout, and make test
+  fakes emit the exact wire format `gh` prints.
+- **Isolate Session Env Vars Inside Tests Rather Than Documenting Workarounds:** Never document
+  a test-isolation bug as a standing `env -u` rule; clear ambient session variables
+  (`AGY_CONVERSATION_ID`, `AGY_MODEL_NAME`, `AGY_TRANSCRIPT_PATH`, `AGY_HOOK_RECORD_PATH`,
+  `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`) in both spawned test subprocesses and in-process
+  signing defaults (`signing: { env: () => undefined }`).
+- **Stub External CLIs on `PATH` in `--allow-run=<bin>` Subprocess Tests:** CircleCI's `cimg/node`
+  gate container does not install host CLIs like `gh`, causing `deno run --allow-run=gh` to emit
+  `Info Failed to resolve 'gh' for allow-run: cannot find binary path` to stderr and break clean
+  stderr assertions (`assertEquals(stderr, "")`). Subprocess tests using scoped `--allow-run=<bin>`
+  must prepend a temporary directory with an executable fail-closed stub `<bin>` to `PATH` when
+  mocking via environment variables.
+
+## Hook Guards & Verifier Discipline
+
+- **Command Working Directory Precedence on Codex**: Shell guards parsing PreToolUse payloads must
+  honor command-level working directory fields (`tool_input.cwd`, `tool_input.Cwd`,
+  `tool_input.workdir`) ahead of top-level session `cwd`. Three-surface Codex fixtures must keep
+  session `cwd` and `tool_input.workdir` distinct so precedence regressions are caught.
+- **Cross-Worktree Verification & Read-Failure Exit Codes**: Live hook `--check` runs from a linked
+  review worktree (without `--force`) must verify symlinks and machine-local paths against the
+  primary checkout (`git rev-parse --git-common-dir`) while comparing file contents with the
+  reviewed worktree. Helper mergers invoked in `--check` mode must return distinct exit codes for
+  read/parse errors (`2`) versus drift (`1`) so unreadable or malformed files are never classified
+  as drift.
+- **Runtime Dependency Discovery & Scoped `deno.json` Comparison**: Dependency verifiers scanning
+  shell scripts must resolve directory variables (`$SCRIPT_DIR/...`, `$HOOK_DIR/...`, and
+  `dirname`-derived vars) by evaluating the complete literal directory operand (preserving both
+  parent traversals like `$(dirname ...)/..` and child components like `"$REPO_DIR/scripts"`),
+  distinguishing plain `BASH_SOURCE[0]` (link directory) from canonicalized `readlink -f`/`realpath`
+  forms (canonical symlink target directory) for in-checkout symlinks, and giving recognized
+  directory assignments precedence over variable-name fallbacks; reuse `stripHeredocs` from
+  `hooks/lib/normalize_command.ts` so data heredocs are skipped while interpreter-executed heredocs
+  (`bash <<EOF`, `cat <<EOF | bash`, `source /dev/stdin <<EOF`, etc.) remain in scope for dependency
+  discovery; skip `echo`/`printf`/`console.*` prose when matching `deno task` calls; and compare
+  `deno.json` semantically (reachable task definitions plus execution-affecting keys such as
+  `imports` and `compilerOptions`) rather than byte-comparing the whole file—intercepting
+  `deno.json` inside the file-add helper so TypeScript `new URL("../../deno.json", ...)` references
+  cannot re-inject it into raw byte comparisons.
 

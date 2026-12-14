@@ -1,9 +1,11 @@
 // test/design_issue_file_plan.test.ts
 // Unit tests for `src/design-issue/file_plan.ts` and `deno task design:file-plan` (web-jam-tools#748).
 
+import { repoFileAnswer } from "./support/test_commands_fixture.ts";
 import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import * as path from "@std/path";
 import { DESIGN_BODY_CASES } from "./support/design_body_cases.ts";
+import { designPathsInBody } from "../src/shared/design_body.ts";
 
 for (const row of DESIGN_BODY_CASES) {
   Deno.test(`file-plan one design: ${row.name}`, async () => {
@@ -14,6 +16,8 @@ for (const row of DESIGN_BODY_CASES) {
       );
       // A later child must be rejected before the epic can be filed.
       fixture.children[1].body += `\n${row.body}`;
+      const [bodyDesignDoc] = designPathsInBody(row.body);
+      if (!row.refused && bodyDesignDoc) fixture.children[1].designDoc = bodyDesignDoc;
       const planPath = path.join(dir, "plan.json");
       await Deno.writeTextFile(planPath, JSON.stringify(fixture));
       const calls: string[][] = [];
@@ -23,8 +27,10 @@ for (const row of DESIGN_BODY_CASES) {
           dryRun: !row.refused,
           approvalCheck: APPROVE_ALL,
           deps: {
-            readFileText: (p) => Deno.readTextFile(p),
+            readFileText: (p) => Deno.readTextFile(p === bodyDesignDoc ? fixture.designDoc : p),
             runCmd: (cmd) => {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
               calls.push(cmd);
               throw new Error("Unexpected gh call");
             },
@@ -44,7 +50,17 @@ for (const row of DESIGN_BODY_CASES) {
   });
 }
 import { TEST_AUTHOR, withPassingProbe } from "./authored_by_test_helpers.ts";
+import { STEP_AFTER_MERGE_CASES } from "./support/step_after_merge_cases.ts";
+import {
+  OUTCOME_WORDING_CASES,
+  OUTCOME_WORDING_DESIGN_DOC,
+} from "./support/outcome_wording_cases.ts";
+import {
+  extractDesignHeadings,
+  findOutcomeWordingViolation,
+} from "../src/design-issue/lint_plan.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
+import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
 import {
   filePlan as realFilePlan,
   type FilePlanOptions,
@@ -66,38 +82,104 @@ import {
 
 const APPROVE_ALL: (repoFull: string, title: string) => ApprovalCheckResult = () => ({ ok: true });
 
-Deno.test("file-plan: unreadable body file refuses before filing, naming file and issue", async () => {
-  const dir = await Deno.makeTempDir();
-  try {
-    const fixture = JSON.parse(
-      await Deno.readTextFile("test/fixtures/design-issue/fixture-plan.json"),
-    );
-    fixture.children[0].bodyFile = "/nonexistent/missing-body.md";
-    const planPath = path.join(dir, "plan.json");
-    await Deno.writeTextFile(planPath, JSON.stringify(fixture));
-    const execute = () =>
-      realFilePlan({
-        planPath,
-        dryRun: true,
-        approvalCheck: APPROVE_ALL,
-        deps: {
-          readFileText: (p) => Deno.readTextFile(p),
-          runCmd: () => {
-            throw new Error("Unexpected gh call");
+for (const identity of AGY_IDENTITIES) {
+  Deno.test(`agy plan signs each body as ${identity.conversationId}`, () =>
+    withAgySigningFixture(async (signing) => {
+      const output: string[] = [];
+      const calls: string[][] = [];
+      const log = console.log;
+      console.log = (...values: unknown[]) => output.push(values.join("\n"));
+      try {
+        await realFilePlan({
+          planPath: "test/fixtures/design-issue/fixture-plan.json",
+          dryRun: true,
+          author: "agy — Gemini Flash",
+          approvalCheck: APPROVE_ALL,
+          deps: {
+            signing,
+            readFileText: (path) => Deno.readTextFile(path),
+            runCmd: (cmd) => {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
+              calls.push(cmd);
+              return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+            },
           },
-        },
-      });
-    const error = await assertRejects(
-      execute,
+        });
+      } finally {
+        console.log = log;
+      }
+      const bodies = output.filter((body) => body.startsWith("## What this builds"));
+      assertEquals(bodies.length, 3);
+      for (const body of bodies) {
+        assertEquals(body.trimEnd().endsWith(`🤖 Authored by ${identity.author}`), true);
+      }
+      assertEquals(calls.some((cmd) => cmd[0] === "gh"), false);
+    }, identity));
+}
+
+Deno.test("agy plan refuses missing record before any subprocess call", () =>
+  withAgySigningFixture(async (signing, _env, recordPath) => {
+    await Deno.remove(recordPath);
+    const calls: string[][] = [];
+    await assertRejects(
+      () =>
+        realFilePlan({
+          planPath: "test/fixtures/design-issue/fixture-plan.json",
+          author: "agy — Gemini Flash",
+          approvalCheck: APPROVE_ALL,
+          deps: {
+            signing,
+            readFileText: (path) => Deno.readTextFile(path),
+            runCmd: (cmd) => {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
+              calls.push(cmd);
+              return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+            },
+          },
+        }),
       Error,
-      "Refused to file plan — cannot read body file",
+      "Cannot read",
     );
-    assertStringIncludes(error.message, "/nonexistent/missing-body.md");
-    assertStringIncludes(error.message, fixture.children[0].title);
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
-});
+    assertEquals(calls, []);
+  }));
+Deno.test("file-plan: unreadable body file refuses before filing, naming file and issue", () =>
+  withSigningFixture(async (signing) => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const fixture = JSON.parse(
+        await Deno.readTextFile("test/fixtures/design-issue/fixture-plan.json"),
+      );
+      fixture.children[0].bodyFile = "/nonexistent/missing-body.md";
+      const planPath = path.join(dir, "plan.json");
+      await Deno.writeTextFile(planPath, JSON.stringify(fixture));
+      const execute = () =>
+        realFilePlan({
+          planPath,
+          dryRun: true,
+          approvalCheck: APPROVE_ALL,
+          deps: {
+            signing,
+            readFileText: (p) => Deno.readTextFile(p),
+            runCmd: (cmd) => {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
+              throw new Error("Unexpected gh call");
+            },
+          },
+        });
+      const error = await assertRejects(
+        execute,
+        Error,
+        "Refused to file plan — cannot read body file",
+      );
+      assertStringIncludes(error.message, "/nonexistent/missing-body.md");
+      assertStringIncludes(error.message, fixture.children[0].title);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }));
 
 Deno.test("signing plan m: every dry-run body has the looked-up Luna footer", () =>
   withSigningFixture(async (signing) => {
@@ -109,12 +191,14 @@ Deno.test("signing plan m: every dry-run body has the looked-up Luna footer", ()
       const result = await realFilePlan({
         planPath: "test/fixtures/design-issue/fixture-plan.json",
         dryRun: true,
-        author: "Codex — GPT-6.1 Sol",
+        author: "Codex — GPT-6.2 Sol",
         approvalCheck: APPROVE_ALL,
         deps: {
           signing,
           readFileText: (path) => Deno.readTextFile(path),
           runCmd: (cmd) => {
+            const fileAnswer = repoFileAnswer(cmd);
+            if (fileAnswer) return Promise.resolve(fileAnswer);
             calls.push(cmd);
             return Promise.resolve({ code: 0, stdout: "", stderr: "" });
           },
@@ -128,10 +212,21 @@ Deno.test("signing plan m: every dry-run body has the looked-up Luna footer", ()
     assertEquals(bodies.length, 3);
     for (const body of bodies) {
       assertEquals(body.trimEnd().endsWith(`🤖 Authored by ${LUNA_SIGNATURE}`), true);
-      assertEquals(body.includes("🤖 Authored by Codex — GPT-6.1 Sol"), false);
+      assertEquals(body.includes("🤖 Authored by Codex — GPT-6.2 Sol"), false);
     }
     assertEquals(calls.some((cmd) => cmd[0] === "gh"), false);
   }));
+
+// Tests that pass no deps of their own still never reach GitHub: the test-command check's file
+// reads (web-jam-tools#2001) are answered by `repoFileAnswer`, and every other command runs as
+// before.
+const defaultDepsWithRepoFiles: ExecDeps = {
+  ...defaultExecDeps,
+  runCmd(cmd) {
+    const fileAnswer = repoFileAnswer(cmd);
+    return fileAnswer ? Promise.resolve(fileAnswer) : defaultExecDeps.runCmd(cmd);
+  },
+};
 
 // Authored-by footer (web-jam-tools#1205): supply a valid author and a fake
 // roster probe so the tests below stay about their own behavior.
@@ -139,7 +234,7 @@ const filePlan = (options: FilePlanOptions) =>
   realFilePlan({
     author: TEST_AUTHOR,
     ...options,
-    deps: withPassingProbe(options.deps ?? defaultExecDeps),
+    deps: withPassingProbe(options.deps ?? defaultDepsWithRepoFiles),
   });
 
 Deno.test("parsePlanJson parses an object with epic and children", () => {
@@ -158,14 +253,14 @@ Deno.test("parsePlanJson parses an object with epic and children", () => {
         title: "Child 1",
         type: "Task",
         priority: "High",
-        tier: "Flash",
+        tier: "Terra",
       },
       {
         id: 2,
         title: "Child 2",
         type: "Task",
         priority: "Medium",
-        tier: "Flash",
+        tier: "Terra",
         blocked_by: [1],
       },
     ],
@@ -186,7 +281,7 @@ async function fileParentFixture(plan: IssuePlanDoc) {
   const planPath = await Deno.makeTempFile({ suffix: ".json" });
   const items = [...(plan.epic ? [plan.epic] : []), ...(plan.children ?? [])];
   for (const item of items) {
-    item.labels ??= ["Flash"];
+    item.labels ??= ["Terra"];
     if (
       item.type?.toLowerCase() !== "epic" && !item.labels.includes("Josh") && item.tier !== "Josh"
     ) {
@@ -201,6 +296,8 @@ async function fileParentFixture(plan: IssuePlanDoc) {
   const deps: ExecDeps = {
     readFileText: (p) => Deno.readTextFile(p),
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       const reply = (data: unknown) =>
         Promise.resolve({ code: 0, stdout: JSON.stringify(data), stderr: "" });
       if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") {
@@ -415,7 +512,7 @@ Deno.test('epics case 12: design:file-plan parent "WebJamApps/web-jam-tools#9999
         children: [
           {
             title: "Child with missing parent",
-            labels: ["Flash"],
+            labels: ["Terra"],
             parent: "WebJamApps/web-jam-tools#999999",
             body:
               "## What this builds\n\nChild with missing parent\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
@@ -432,6 +529,8 @@ Deno.test('epics case 12: design:file-plan parent "WebJamApps/web-jam-tools#9999
           deps: {
             readFileText: (p) => Deno.readTextFile(p),
             runCmd(cmd) {
+              const fileAnswer = repoFileAnswer(cmd);
+              if (fileAnswer) return Promise.resolve(fileAnswer);
               calls.push(cmd);
               const cmdStr = cmd.join(" ");
               if (cmdStr.includes("ValidateParent") || cmdStr.includes("GetParentIssue")) {
@@ -474,10 +573,10 @@ for (
             repo: "web-jam-tools",
             ...(["epic", "parent"].includes(parent)
               ? {}
-              : { epic: { title: "Fixture epic", tier: "Flash" } }),
-            children: [{ title: "Valid preceding child", tier: "Flash" }, {
+              : { epic: { title: "Fixture epic", tier: "Terra" } }),
+            children: [{ title: "Valid preceding child", tier: "Terra" }, {
               title: "Invalid parent child",
-              tier: "Flash",
+              tier: "Terra",
               parent,
             }],
           }),
@@ -491,6 +590,8 @@ for (
               deps: {
                 readFileText: (p) => Deno.readTextFile(p),
                 runCmd(cmd) {
+                  const fileAnswer = repoFileAnswer(cmd);
+                  if (fileAnswer) return Promise.resolve(fileAnswer);
                   calls.push(cmd);
                   return Promise.reject(
                     new Error("No gh call is allowed before parent validation"),
@@ -559,6 +660,8 @@ Deno.test("parsePlanFile parses fixture-plan.json from disk", async () => {
 Deno.test("getIssueDatabaseId extracts numeric id from gh api response", async () => {
   const mockDeps: ExecDeps = {
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2].includes("/issues/515")) {
         return Promise.resolve({
           code: 0,
@@ -579,6 +682,8 @@ Deno.test("linkIssueDependency calls gh api POST dependencies/blocked_by", async
   const executed: string[][] = [];
   const mockDeps: ExecDeps = {
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       executed.push(cmd);
       return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
     },
@@ -605,6 +710,8 @@ Deno.test("filePlan files epic first, then children attached to epic, then links
 
   const mockDeps: ExecDeps = {
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       executedCmds.push(cmd);
       const cmdStr = cmd.join(" ");
 
@@ -720,7 +827,7 @@ Deno.test("filePlan files epic first, then children attached to epic, then links
             code: 0,
             stdout: JSON.stringify({
               ...issue,
-              labels: num === 900 ? [{ name: "Opus" }] : [{ name: "Flash" }],
+              labels: num === 900 ? [{ name: "Opus" }] : [{ name: "Terra" }],
               type: { name: num === 900 ? "Epic" : "Task" },
               milestone: { title: "token-savings" },
               parent: num > 900 ? { number: 900 } : undefined,
@@ -790,6 +897,8 @@ Deno.test("filePlan refuses without --author before filing anything", async () =
   const deps: ExecDeps = {
     signing: { env: () => undefined },
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       executedCmds.push(cmd);
       return Promise.resolve(
         cmd[1] === "--check-author"
@@ -860,7 +969,7 @@ Deno.test("filePlan links external dependency citations (e.g. web-jam-tools#747)
         {
           title: "Dependent Issue",
           type: "Task",
-          tier: "Flash",
+          tier: "Terra",
           body:
             "## What this builds\n\nDependent Issue\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
           blocked_by: ["web-jam-tools#747"],
@@ -871,6 +980,8 @@ Deno.test("filePlan links external dependency citations (e.g. web-jam-tools#747)
 
   const mockDeps: ExecDeps = {
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       executedCmds.push(cmd);
       const cmdStr = cmd.join(" ");
 
@@ -910,7 +1021,7 @@ Deno.test("filePlan links external dependency citations (e.g. web-jam-tools#747)
             number: 850,
             title: "Dependent Issue",
             type: { name: "Task" },
-            labels: [{ name: "Flash" }],
+            labels: [{ name: "Terra" }],
           }),
           stderr: "",
         });
@@ -981,6 +1092,8 @@ Deno.test("filePlan files flat plan without epic and links dependencies", async 
   const titlesByNum: Record<number, string> = {};
   const mockDeps: ExecDeps = {
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       const cmdStr = cmd.join(" ");
       if (cmdStr.includes("gh issue create")) {
         const titleIdx = cmd.indexOf("--title");
@@ -1063,7 +1176,7 @@ Deno.test("filePlan throws when dependency linking fails", async () => {
           id: 1,
           title: "Task 1",
           type: "Task",
-          tier: "Flash",
+          tier: "Terra",
           body:
             "## What this builds\n\nTask 1\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
         },
@@ -1071,7 +1184,7 @@ Deno.test("filePlan throws when dependency linking fails", async () => {
           id: 2,
           title: "Task 2",
           type: "Task",
-          tier: "Flash",
+          tier: "Terra",
           blocked_by: [1],
           body:
             "## What this builds\n\nTask 2\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
@@ -1084,6 +1197,8 @@ Deno.test("filePlan throws when dependency linking fails", async () => {
   const titlesByNum600: Record<number, string> = {};
   const mockDeps: ExecDeps = {
     runCmd(cmd: string[]) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       const cmdStr = cmd.join(" ");
       if (cmdStr.includes("gh issue create")) {
         const titleIdx = cmd.indexOf("--title");
@@ -1120,7 +1235,7 @@ Deno.test("filePlan throws when dependency linking fails", async () => {
             number: num,
             title: titlesByNum600[num] || `Task ${num}`,
             type: { name: "Task" },
-            labels: [{ name: "Flash" }],
+            labels: [{ name: "Terra" }],
           }),
           stderr: "",
         });
@@ -1261,8 +1376,8 @@ Deno.test("filePlan: pre-validation rejects plan with duplicate titles (case-ins
     JSON.stringify({
       repo: "web-jam-tools",
       children: [
-        { title: "Add rate limiting", tier: "Flash" },
-        { title: "add RATE limiting", tier: "Flash" },
+        { title: "Add rate limiting", tier: "Terra" },
+        { title: "add RATE limiting", tier: "Terra" },
       ],
     }),
   );
@@ -1292,20 +1407,20 @@ Deno.test("filePlan: resolves position and explicit id dependencies accurately w
       children: [
         {
           title: "Child A (Position 1)",
-          tier: "Flash",
+          tier: "Terra",
           body:
             "## What this builds\n\nChild A\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
         },
         {
           id: "feat-b",
           title: "Child B (Position 2, explicit id feat-b)",
-          tier: "Flash",
+          tier: "Terra",
           body:
             "## What this builds\n\nChild B\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
         },
         {
           title: "Child C (Position 3)",
-          tier: "Flash",
+          tier: "Terra",
           blocked_by: [1, "feat-b"],
           body:
             "## What this builds\n\nChild C\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
@@ -1320,6 +1435,8 @@ Deno.test("filePlan: resolves position and explicit id dependencies accurately w
 
   const mockDeps: ExecDeps = {
     runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
       const cmdStr = cmd.join(" ");
       if (cmdStr.includes("gh api repos/WebJamApps/web-jam-tools/issues?state=open&")) {
         return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
@@ -1359,7 +1476,7 @@ Deno.test("filePlan: resolves position and explicit id dependencies accurately w
             number: num,
             title: titlesByNum700[num] || `Task ${num}`,
             type: { name: "Task" },
-            labels: [{ name: "Flash" }],
+            labels: [{ name: "Terra" }],
           }),
           stderr: "",
         });
@@ -1429,7 +1546,7 @@ Deno.test('Appendix D Case 7: Body criterion `- [ ] builds "The model-label rule
         children: [
           {
             title: "Task with valid heading criterion",
-            tier: "Flash",
+            tier: "Terra",
             body:
               '## What this builds\n\nSomething\n\n## Acceptance criteria\n\n- [ ] builds "The model-label rule" as written',
           },
@@ -1457,7 +1574,7 @@ Deno.test("Appendix D Case 8: Body criterion ``- [ ] `deno task test` passes`` p
         children: [
           {
             title: "Task with command criterion",
-            tier: "Flash",
+            tier: "Terra",
             body:
               "## What this builds\n\nSomething\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes",
           },
@@ -1485,7 +1602,7 @@ Deno.test('Appendix D Case 9: Body criterion `- [ ] builds "Nope" as written` is
         children: [
           {
             title: "Task with Nope heading",
-            tier: "Flash",
+            tier: "Terra",
             body:
               '## What this builds\n\nSomething\n\n## Acceptance criteria\n\n- [ ] builds "Nope" as written',
           },
@@ -1519,7 +1636,7 @@ Deno.test("Appendix D Case 10: Body criterion `- [ ] The pull request merges` is
         children: [
           {
             title: "Task with neither heading nor command",
-            tier: "Flash",
+            tier: "Terra",
             body:
               "## What this builds\n\nSomething\n\n## Acceptance criteria\n\n- [ ] The pull request merges",
           },
@@ -1552,7 +1669,7 @@ Deno.test("Appendix D Case 11: A body with no `## Acceptance criteria` section i
         children: [
           {
             title: "Task without criteria section",
-            tier: "Flash",
+            tier: "Terra",
             body: "## What this builds\n\nOnly description here.",
           },
         ],
@@ -1590,7 +1707,7 @@ Deno.test("Appendix D Case 12: The epic item's body with criterion `- [ ] Closes
         children: [
           {
             title: "Child task",
-            tier: "Flash",
+            tier: "Terra",
             body:
               "## What this builds\n\nChild\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes",
           },
@@ -1645,7 +1762,7 @@ Deno.test("Appendix D Case 14: A plan with no `designDoc` field is refused befor
         children: [
           {
             title: "Task with no designDoc in plan",
-            tier: "Flash",
+            tier: "Terra",
             body:
               "## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes",
           },
@@ -1676,7 +1793,7 @@ Deno.test("Appendix D Case 15: A plan whose `designDoc` cannot be read is refuse
         children: [
           {
             title: "Task with missing design doc file",
-            tier: "Flash",
+            tier: "Terra",
             body:
               "## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes",
           },
@@ -1717,7 +1834,7 @@ Deno.test("validateIssueBodyCriteria: nested subsections (e.g. ### Behavior) are
         children: [
           {
             title: "Task with grouped criteria in subsections",
-            tier: "Flash",
+            tier: "Terra",
             body:
               '## What this builds\n\nTask\n\n## Acceptance criteria\n\n### Commands\n\n- [ ] `deno task test` passes\n\n### Behavior\n\n- [ ] builds "The model-label rule" as written\n\n## Files changed\n\n- src/index.ts',
           },
@@ -1745,7 +1862,7 @@ Deno.test("validateIssueBodyCriteria: nested subsections (e.g. ### Behavior) are
         children: [
           {
             title: "Task with invalid criterion in subsection",
-            tier: "Flash",
+            tier: "Terra",
             body:
               '## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n\n### Behavior\n\n- [ ] builds "Nope" as written\n\n## Files changed\n\n- src/index.ts',
           },
@@ -1779,7 +1896,7 @@ Deno.test("validateIssueBodyCriteria: wrapped criteria across continuation lines
         children: [
           {
             title: "Task with wrapped criterion",
-            tier: "Flash",
+            tier: "Terra",
             body:
               '## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] builds "The model-label rule"\n  as written\n\n## Files changed\n\n- src/index.ts',
           },
@@ -1807,7 +1924,7 @@ Deno.test("validateIssueBodyCriteria: wrapped criteria across continuation lines
         children: [
           {
             title: "Task with wrapped invalid criterion",
-            tier: "Flash",
+            tier: "Terra",
             body:
               '## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] builds "Nope"\n  as written\n\n## Files changed\n\n- src/index.ts',
           },
@@ -1841,7 +1958,7 @@ Deno.test("validateIssueBodyCriteria: indented acceptance criteria heading (e.g.
         children: [
           {
             title: "Task with indented criteria heading",
-            tier: "Flash",
+            tier: "Terra",
             body:
               '## What this builds\n\nTask\n\n  ## Acceptance criteria\n\n- [ ] builds "The model-label rule" as written\n\n## Files changed\n\n- src/index.ts',
           },
@@ -1869,7 +1986,7 @@ Deno.test("validateIssueBodyCriteria: indented subsequent heading (e.g. '  ## Fi
         children: [
           {
             title: "Task with indented next section",
-            tier: "Flash",
+            tier: "Terra",
             body:
               '## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] builds "The model-label rule" as written\n\n  ## Files changed\n\n- src/index.ts\nUnrelated text that is neither a heading nor command',
           },
@@ -1878,6 +1995,1039 @@ Deno.test("validateIssueBodyCriteria: indented subsequent heading (e.g. '  ## Fi
     );
     const result = await filePlan({ planPath, dryRun: true, approvalCheck: APPROVE_ALL });
     assertEquals(result.children.length, 1);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+// --- Appendix D — "A step after the merge and its commands" (web-jam-tools#1724) ---
+
+const STEP_AFTER_MERGE_DESIGN_DOC = `
+# Step After Merge Design Fixture
+
+### Manual Steps & Runbooks
+
+Requirements text here.
+`;
+
+for (const c of STEP_AFTER_MERGE_CASES) {
+  Deno.test(`Appendix D step-after-merge (file-plan) ${c.name}`, async () => {
+    const tmpDir = await Deno.makeTempDir();
+    try {
+      const designPath = path.join(tmpDir, "design.md");
+      const planPath = path.join(tmpDir, "plan.json");
+      await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+      const body =
+        `## What this builds\n\nTask\n\n## Acceptance criteria\n\n- [ ] ${c.criterion}\n`;
+      const planPayload = c.isEpic
+        ? {
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          epic: {
+            title: "Epic container",
+            tier: "Opus",
+            escalationReason: "Container epic",
+            body,
+          },
+          children: [
+            {
+              title: "Child task",
+              tier: "Terra",
+              body:
+                "## What this builds\n\nChild\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
+            },
+          ],
+        }
+        : {
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          children: [
+            {
+              title: "Step after merge test task",
+              labels: c.labels,
+              body,
+            },
+          ],
+        };
+      await Deno.writeTextFile(planPath, JSON.stringify(planPayload));
+      const noGhDeps: ExecDeps = {
+        signing: { env: () => undefined },
+        readFileText: (p) => Deno.readTextFile(p),
+        runCmd: (cmd) => {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
+          throw new Error("Unexpected gh call");
+        },
+      };
+      if (c.expectedError) {
+        const error = await assertRejects(
+          () => filePlan({ planPath, dryRun: false, approvalCheck: APPROVE_ALL, deps: noGhDeps }),
+          Error,
+          "Refused to file plan",
+        );
+        assertStringIncludes(error.message, c.expectedError);
+        assertStringIncludes(error.message, c.criterion);
+      } else if (!c.isEpic && findOutcomeWordingViolation(c.criterion, { labels: c.labels })) {
+        // Under web-jam-tools#1775, design-filed criteria containing `"refused"` outside
+        // backticks are refused for outcome wording by filePlan; step-after-merge still passes.
+        const error = await assertRejects(
+          () => filePlan({ planPath, dryRun: false, approvalCheck: APPROVE_ALL, deps: noGhDeps }),
+          Error,
+          "contains outcome wording",
+        );
+        assertStringIncludes(error.message, c.criterion);
+        validateIssueBodyCriteria(
+          "Step after merge test task",
+          body,
+          extractDesignHeadings(STEP_AFTER_MERGE_DESIGN_DOC),
+          { labels: c.labels, checkOutcomeWording: false },
+        );
+      } else {
+        const result = await filePlan({
+          planPath,
+          dryRun: true,
+          approvalCheck: APPROVE_ALL,
+          deps: noGhDeps,
+        });
+        assertEquals(result.children.length, 1);
+      }
+    } finally {
+      await Deno.remove(tmpDir, { recursive: true });
+    }
+  });
+}
+
+Deno.test("Appendix D step-after-merge (file-plan) case 24: unreadable body file is refused naming the file", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const designPath = path.join(tmpDir, "design.md");
+    const planPath = path.join(tmpDir, "plan.json");
+    const missingBodyPath = path.join(tmpDir, "missing-body.md");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    await Deno.writeTextFile(
+      planPath,
+      JSON.stringify({
+        repo: "web-jam-tools",
+        designDoc: designPath,
+        children: [
+          {
+            title: "Task with missing body file",
+            labels: ["Terra"],
+            bodyFile: missingBodyPath,
+          },
+        ],
+      }),
+    );
+    const error = await assertRejects(
+      () => filePlan({ planPath, dryRun: false, approvalCheck: APPROVE_ALL }),
+      Error,
+      "cannot read body file",
+    );
+    assertStringIncludes(error.message, missingBodyPath);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+// --- Appendix D — "Outcome wording in a criterion" (web-jam-tools#1775) ---
+
+for (const c of OUTCOME_WORDING_CASES) {
+  Deno.test(`Appendix D "Outcome wording in a criterion" (file-plan) ${c.name}`, async () => {
+    const tmpDir = await Deno.makeTempDir();
+    try {
+      const designPath = c.unreadableDesign
+        ? path.join(tmpDir, "missing-design.md")
+        : path.join(tmpDir, "design.md");
+      const planPath = path.join(tmpDir, "plan.json");
+      if (!c.unreadableDesign) {
+        await Deno.writeTextFile(designPath, OUTCOME_WORDING_DESIGN_DOC);
+      }
+      const noGhDeps: ExecDeps = {
+        signing: { env: () => undefined },
+        readFileText: (p) => Deno.readTextFile(p),
+        runCmd: (cmd) => {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
+          throw new Error("Unexpected gh call");
+        },
+      };
+      if (c.namesDesign === false) {
+        // Without a named design (outcome check disabled), the body passes this check.
+        const body =
+          `## What this builds\n\nStandalone task\n\n## Acceptance criteria\n\n${c.criterion}\n`;
+        validateIssueBodyCriteria(
+          "Outcome wording standalone task",
+          body,
+          new Set(),
+          { labels: c.labels, checkHeadingAndCommand: false, checkOutcomeWording: false },
+        );
+        return;
+      }
+
+      const body = `## What this builds\n\nTask\n\n## Acceptance criteria\n\n${c.criterion}\n`;
+      const planPayload = c.isEpic
+        ? {
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          epic: {
+            title: "Outcome wording epic",
+            tier: "Opus",
+            escalationReason: "Container epic",
+            body,
+          },
+          children: [
+            {
+              title: "Child task",
+              tier: "Terra",
+              body:
+                "## What this builds\n\nChild\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
+            },
+          ],
+        }
+        : {
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          children: [
+            {
+              title: "Outcome wording task",
+              labels: c.labels,
+              body,
+            },
+          ],
+        };
+      await Deno.writeTextFile(planPath, JSON.stringify(planPayload));
+
+      if (c.unreadableDesign) {
+        const error = await assertRejects(
+          () => filePlan({ planPath, dryRun: false, approvalCheck: APPROVE_ALL, deps: noGhDeps }),
+          Error,
+          "cannot be read",
+        );
+        assertStringIncludes(error.message, designPath);
+      } else if (c.expectedOutcomeWord) {
+        const error = await assertRejects(
+          () => filePlan({ planPath, dryRun: false, approvalCheck: APPROVE_ALL, deps: noGhDeps }),
+          Error,
+          "Refused to file plan",
+        );
+        assertStringIncludes(error.message, 'issue "Outcome wording task"');
+        assertStringIncludes(error.message, c.criterion);
+        assertStringIncludes(error.message, c.expectedOutcomeWord);
+      } else {
+        const result = await filePlan({
+          planPath,
+          dryRun: true,
+          approvalCheck: APPROVE_ALL,
+          deps: noGhDeps,
+        });
+        assertEquals(result.children.length, 1);
+      }
+    } finally {
+      await Deno.remove(tmpDir, { recursive: true });
+    }
+  });
+}
+
+// --- Appendix D — "The plan's steps after the merge" (web-jam-tools#1801, Cases 8–9) ---
+
+const FIRST_PASSING_PLAN_MD = `# Gate 2 Plan
+
+## Phase 2
+
+| # | Proposed title | Epic / child of | Model tier | Priority | Repo | Design | Tests | Closes when |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Coordinate skill updates | Epic | Opus | High | web-jam-tools | design.md | Unit tests cover validator rules | all children close |
+| 2 | Update skill installers | row 1 | Hydrogen / Josh | High | web-jam-tools | design.md | Unit tests verify the installers | \`deno task install-skills\` and \`deno task install-codex\` pass |
+| 3 | Add unit tests for plan check | row 1 | Terra | High | web-jam-tools | design.md | Unit tests cover every case | \`deno task test\` passes |
+
+## Steps after the merge
+
+- row 2: \`deno task install-skills\` and \`deno task install-codex\`
+`;
+
+Deno.test("Appendix D plan steps after merge case 8: row 2 holding install-skills in a criterion and no install-codex -> design:file-plan refuses before filing, naming row 2 and deno task install-codex", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const designPath = path.join(tmpDir, "design.md");
+    const planDocPath = path.join(tmpDir, "plan.md");
+    const planPath = path.join(tmpDir, "plan.json");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    await Deno.writeTextFile(planDocPath, FIRST_PASSING_PLAN_MD);
+    await Deno.writeTextFile(
+      planPath,
+      JSON.stringify({
+        repo: "web-jam-tools",
+        designDoc: designPath,
+        planDoc: planDocPath,
+        epic: {
+          title: "Coordinate skill updates",
+          type: "Epic",
+          tier: "Opus",
+          escalationReason: "Container epic",
+          body:
+            "## What this builds\n\nEpic\n\n## Acceptance criteria\n\n- [ ] Closes when all children close\n",
+        },
+        children: [
+          {
+            title: "Update skill installers",
+            labels: ["Hydrogen", "Josh"],
+            body:
+              "## What this builds\n\nRun installers after merge.\n\n## Acceptance criteria\n\n- [ ] After the merge, `deno task install-skills` runs on the laptop.\n",
+          },
+          {
+            title: "Add unit tests for plan check",
+            tier: "Terra",
+            body:
+              "## What this builds\n\nTests\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
+          },
+        ],
+      }),
+    );
+
+    const calls: string[][] = [];
+    const noGhDeps: ExecDeps = {
+      readFileText: (p) => Deno.readTextFile(p),
+      runCmd: (cmd) => {
+        const fileAnswer = repoFileAnswer(cmd);
+        if (fileAnswer) return Promise.resolve(fileAnswer);
+        calls.push(cmd);
+        throw new Error("Unexpected gh call");
+      },
+    };
+    const error = await assertRejects(
+      () => filePlan({ planPath, dryRun: false, approvalCheck: APPROVE_ALL, deps: noGhDeps }),
+      Error,
+      "Refused to file plan",
+    );
+    assertStringIncludes(error.message, "row 2");
+    assertStringIncludes(error.message, "deno task install-codex");
+    assertEquals(calls, []);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("Appendix D plan steps after merge case 9: row 2 holding both commands in criteria -> design:file-plan files it", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const designPath = path.join(tmpDir, "design.md");
+    const planDocPath = path.join(tmpDir, "plan.md");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    await Deno.writeTextFile(planDocPath, FIRST_PASSING_PLAN_MD);
+
+    const { result } = await fileParentFixture({
+      repo: "web-jam-tools",
+      designDoc: designPath,
+      planDoc: planDocPath,
+      epic: {
+        title: "Coordinate skill updates",
+        type: "Epic",
+        labels: ["Opus"],
+        escalationReason: "Container epic",
+        body:
+          "## What this builds\n\nEpic\n\n## Acceptance criteria\n\n- [ ] Closes when all children close\n",
+      },
+      children: [
+        {
+          title: "Update skill installers",
+          labels: ["Hydrogen", "Josh"],
+          body:
+            "## What this builds\n\nRun installers after merge.\n\n## Acceptance criteria\n\n- [ ] After the merge, `deno task install-skills` and `deno task install-codex` run on the laptop.\n",
+        },
+        {
+          title: "Add unit tests for plan check",
+          labels: ["Terra"],
+          body:
+            "## What this builds\n\nTests\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
+        },
+      ],
+    });
+    assertEquals(result.totalIssuesFiled, 3);
+    assertEquals(result.epic?.title, "Coordinate skill updates");
+    assertEquals(result.children.length, 2);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+// --- Appendix D — "A plan built from several designs" ---
+
+Deno.test("Missing item designDoc without a plan fallback is refused, naming the item", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const docA = path.join(tmpDir, "a-design.md");
+    await Deno.writeTextFile(docA, "# Design A\n\n## Alpha Behavior\n");
+    const planPath = path.join(tmpDir, "plan.json");
+    await Deno.writeTextFile(
+      planPath,
+      JSON.stringify({
+        repo: "web-jam-tools",
+        children: [
+          {
+            title: "First item with designDoc",
+            parent: 1,
+            tier: "Terra",
+            designDoc: docA,
+            body:
+              `## What this builds\n\nSee ${docA}.\n\n## Acceptance criteria\n\n- [ ] Builds "Alpha Behavior"\n`,
+          },
+          {
+            title: "Second item missing designDoc",
+            parent: 1,
+            tier: "Terra",
+            body:
+              "## What this builds\n\nBeta\n\n## Acceptance criteria\n\n- [ ] `deno task test` passes\n",
+          },
+        ],
+      }),
+    );
+
+    const err = await assertRejects(
+      () =>
+        filePlan({
+          planPath,
+          dryRun: true,
+          author: TEST_AUTHOR,
+          approvalCheck: () => ({ ok: true }),
+        }),
+      Error,
+      "the design document is not named",
+    );
+    assertStringIncludes(err.message, "Second item missing designDoc");
+    assertStringIncludes(err.message, 'missing "designDoc" field in plan');
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+async function refusedBeforeFiling(plan: Record<string, unknown>): Promise<{
+  error: Error;
+  createCalls: number;
+}> {
+  const planPath = await Deno.makeTempFile({ suffix: ".json" });
+  let createCalls = 0;
+  const deps: ExecDeps = {
+    readFileText: (p) => Deno.readTextFile(p),
+    runCmd(cmd) {
+      const fileAnswer = repoFileAnswer(cmd);
+      if (fileAnswer) return Promise.resolve(fileAnswer);
+      if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") createCalls++;
+      return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+    },
+  };
+  try {
+    await Deno.writeTextFile(planPath, JSON.stringify(plan));
+    const error = await assertRejects(() =>
+      filePlan({ planPath, deps, approvalCheck: APPROVE_ALL })
+    );
+    return { error: error as Error, createCalls };
+  } finally {
+    await Deno.remove(planPath);
+  }
+}
+
+async function multiDesignFiles(): Promise<{ root: string; docA: string; docB: string }> {
+  const root = await Deno.makeTempDir();
+  await Deno.mkdir(path.join(root, "Ops"));
+  await Deno.mkdir(path.join(root, "Hooks"));
+  const docA = path.join(root, "Ops", "a-design.md");
+  const docB = path.join(root, "Hooks", "b-design.md");
+  await Deno.writeTextFile(docA, "# A\n\n### The command\n\n## Both surfaces\n");
+  await Deno.writeTextFile(docB, "# B\n\n### The private-folder guard\n\n## Both surfaces\n");
+  return { root, docA, docB };
+}
+
+const designBody = (design: string, criterion: string) =>
+  `## What this builds\n\nSee ${design}.\n\n## Acceptance criteria\n\n- [ ] ${criterion}\n`;
+
+Deno.test("Appendix D several designs, row 15: two items file against their respective designs", async () => {
+  const { root, docA, docB } = await multiDesignFiles();
+  try {
+    for (const key of ["designDoc", "design_doc"]) {
+      const { result } = await fileParentFixture({
+        repo: "web-jam-tools",
+        designDoc: docA,
+        children: [
+          {
+            title: "Add the command parser",
+            parent: 1,
+            designDoc: docA,
+            body: designBody(docA, 'builds "The command" as written'),
+          },
+          {
+            title: "Guard the private folder",
+            parent: 1,
+            [key]: docB,
+            body: designBody(docB, 'builds "The private-folder guard" as written'),
+          },
+        ],
+      });
+      assertEquals(result.totalIssuesFiled, 2, key);
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("Appendix D several designs, row 16: a heading from another design is refused before filing, naming the item, line and path", async () => {
+  const { root, docA, docB } = await multiDesignFiles();
+  try {
+    const { error, createCalls } = await refusedBeforeFiling({
+      repo: "web-jam-tools",
+      designDoc: docA,
+      children: [{
+        title: "Guard the private folder",
+        parent: 1,
+        tier: "Terra",
+        designDoc: docB,
+        body: designBody(docB, 'builds "The command" as written'),
+      }],
+    });
+    assertEquals(createCalls, 0);
+    assertStringIncludes(error.message, "Guard the private folder");
+    assertStringIncludes(error.message, "criterion line");
+    assertStringIncludes(error.message, "The command");
+    assertStringIncludes(error.message, docB);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("Appendix D several designs, row 17: an item with no designDoc inherits the plan design", async () => {
+  const { root, docA } = await multiDesignFiles();
+  try {
+    const { result } = await fileParentFixture({
+      repo: "web-jam-tools",
+      designDoc: docA,
+      epic: {
+        title: "Coordinate the shared work",
+        type: "Epic",
+        labels: ["Opus"],
+        escalationReason: "Container epic",
+        body:
+          `## What this builds\n\nEpic (${docA})\n\n## Acceptance criteria\n\n- [ ] All children close\n`,
+      },
+      children: [{
+        title: "Add the command parser",
+        labels: ["Terra"],
+        body: designBody(docA, 'builds "The command" as written'),
+      }],
+    });
+    assertEquals(result.totalIssuesFiled, 2);
+
+    // The same item read against the top-level design: a heading only b-design.md has is refused.
+    const { error, createCalls } = await refusedBeforeFiling({
+      repo: "web-jam-tools",
+      designDoc: docA,
+      children: [{
+        title: "Add the command parser",
+        parent: 1,
+        tier: "Terra",
+        body: designBody(docA, 'builds "The private-folder guard" as written'),
+      }],
+    });
+    assertEquals(createCalls, 0);
+    assertStringIncludes(error.message, "The private-folder guard");
+    assertStringIncludes(error.message, "a-design.md");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("Appendix D several designs, row 18: an explicit or inherited design mismatch is refused before filing", async () => {
+  const { root, docA, docB } = await multiDesignFiles();
+  try {
+    for (const assignment of [{ plan: docA, item: docB }, { plan: docB, item: undefined }]) {
+      const { error, createCalls } = await refusedBeforeFiling({
+        repo: "web-jam-tools",
+        designDoc: assignment.plan,
+        children: [{
+          title: "Guard the private folder",
+          parent: 1,
+          tier: "Terra",
+          designDoc: assignment.item,
+          body: designBody(docA, 'builds "The private-folder guard" as written'),
+        }],
+      });
+      assertEquals(createCalls, 0);
+      assertStringIncludes(error.message, "Guard the private folder");
+      assertStringIncludes(error.message, docA);
+      assertStringIncludes(error.message, docB);
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("Appendix D several designs, row 19: an unreadable item design is refused before filing, naming the path", async () => {
+  const { root, docA } = await multiDesignFiles();
+  const gone = path.join(root, "Hooks", "gone-design.md");
+  try {
+    const { error, createCalls } = await refusedBeforeFiling({
+      repo: "web-jam-tools",
+      designDoc: docA,
+      children: [{
+        title: "Guard the private folder",
+        parent: 1,
+        tier: "Terra",
+        designDoc: gone,
+        body: designBody(gone, "`deno task test` passes"),
+      }],
+    });
+    assertEquals(createCalls, 0);
+    assertStringIncludes(error.message, "cannot be read");
+    assertStringIncludes(error.message, "Guard the private folder");
+    assertStringIncludes(error.message, gone);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+// --- "Test commands an issue names" (web-jam-tools#2001) ---
+
+Deno.test("filePlan refuses a web-jam-back child that runs npx mocha before the first issue is filed (web-jam-tools#2001)", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const designPath = path.join(tmpDir, "design.md");
+    const planPath = path.join(tmpDir, "plan.json");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    await Deno.writeTextFile(
+      planPath,
+      JSON.stringify({
+        repo: "web-jam-back",
+        designDoc: designPath,
+        children: [
+          {
+            title: "lib/x: a change",
+            tier: "Terra",
+            body:
+              "## What this builds\n\nChanges lib/x.\n\n## How to test locally\n\n1. `npx mocha test/a.spec.ts` passes.\n\n## Acceptance criteria\n\n- [ ] `npm test` passes\n",
+          },
+        ],
+      }),
+    );
+    const calls: string[][] = [];
+    const deps: ExecDeps = {
+      readFileText: (p) => Deno.readTextFile(p),
+      runCmd: (cmd) => {
+        const fileAnswer = repoFileAnswer(cmd);
+        if (fileAnswer) return Promise.resolve(fileAnswer);
+        calls.push(cmd);
+        throw new Error("Unexpected gh call");
+      },
+    };
+    const error = await assertRejects(
+      () => filePlan({ planPath, dryRun: false, approvalCheck: APPROVE_ALL, deps }),
+      Error,
+      "Refused to file plan",
+    );
+    for (
+      const name of ['"lib/x: a change"', "`npx mocha`", "web-jam-back", "`package-lock.json`"]
+    ) {
+      assertStringIncludes(error.message, name);
+    }
+    assertEquals(calls, []);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+// --- "Manual Steps & Runbooks" Josh-body runbook HTML check (web-jam-tools#1565) ---
+
+Deno.test("filePlan enforces runbook HTML check for Josh-labeled items before the first issue is filed (web-jam-tools#1565)", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "file-plan-runbook-html-" });
+  try {
+    const designPath = path.join(tmpDir, "test-design.md");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+
+    const presentMd = path.join(tmpDir, "present-runbook.md");
+    const presentHtml = path.join(tmpDir, "present-runbook.html");
+    await Deno.writeTextFile(presentMd, "# Present\n");
+    await Deno.writeTextFile(presentHtml, '<html lang="en" data-theme="dark"></html>');
+
+    const missingMd = path.join(tmpDir, "missing-runbook.md");
+    await Deno.writeTextFile(missingMd, "# Missing\n");
+
+    const runPlan = async (
+      joshBody: string,
+      dryRun = true,
+      statPath?: ExecDeps["statPath"],
+    ) => {
+      const planPath = path.join(tmpDir, "plan.json");
+      await Deno.writeTextFile(
+        planPath,
+        JSON.stringify({
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          epic: {
+            title: "Coordinate manual verification",
+            type: "Epic",
+            tier: "Sol",
+            body:
+              `## What this builds\n\nEpic.\n\n## Design reference\n\n\`${designPath}\`\n\n## Acceptance criteria\n\n- [ ] Closes when all child sub-issues close.\n`,
+          },
+          children: [
+            {
+              title: "Author runbook",
+              tier: "Hydrogen",
+              body:
+                `## What this builds\n\nAuthors \`${missingMd}\`.\n\n## Design reference\n\n\`${designPath}\`\n\n## Files changed\n\n- docs/a.md\n\n## Acceptance criteria\n\n- [ ] Builds "Manual Steps & Runbooks"\n`,
+            },
+            {
+              title: "Manual verification: run the check",
+              tier: "Josh",
+              labels: ["Josh"],
+              body: joshBody,
+            },
+          ],
+        }),
+      );
+      const calls: string[][] = [];
+      const deps: ExecDeps = {
+        approvalEnv: (k) => k === "HOME" ? tmpDir : undefined,
+        readFileText: (p) => Deno.readTextFile(p),
+        statPath,
+        runCmd: (cmd) => {
+          calls.push(cmd);
+          throw new Error("Unexpected gh call before validation");
+        },
+      };
+      return {
+        calls,
+        run: () => filePlan({ planPath, dryRun, approvalCheck: APPROVE_ALL, deps }),
+      };
+    };
+
+    // 1. Page present -> passes
+    const presentCase = await runPlan(
+      `## What this builds\n\nFollow \`${presentMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    const presentRes = await presentCase.run();
+    assertEquals(presentRes.children.length, 2);
+    assertEquals(presentCase.calls, []);
+
+    // 2. Page missing -> refuses BEFORE the Epic or first child is filed (dryRun: false)
+    const missingCase = await runPlan(
+      `## What this builds\n\nFollow \`${missingMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+      false,
+    );
+    const missingErr = await assertRejects(missingCase.run, Error, "Refused to file plan");
+    assertStringIncludes(missingErr.message, missingMd);
+    assertStringIncludes(missingErr.message, "has no HTML page beside it");
+    assertEquals(missingCase.calls, []);
+
+    // 3. No runbook named -> passes
+    const noneCase = await runPlan(
+      "## What this builds\n\nManual walkthrough.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n",
+    );
+    assertEquals((await noneCase.run()).children.length, 2);
+
+    // 4. .md path inside a fence -> passes
+    const fencedCase = await runPlan(
+      `## What this builds\n\n\`\`\`\n${missingMd}\n\`\`\`\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+    );
+    assertEquals((await fencedCase.run()).children.length, 2);
+
+    // 5. Outcome 3 (cannot be told) -> refuses fail-closed before filing anything
+    const errCase = await runPlan(
+      `## What this builds\n\nFollow \`${presentMd}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+      false,
+      () => Promise.reject(new Deno.errors.PermissionDenied("EACCES")),
+    );
+    const errOut = await assertRejects(errCase.run, Error, "cannot verify HTML page");
+    assertStringIncludes(errOut.message, presentMd);
+    assertEquals(errCase.calls, []);
+
+    // 6. Anchored missing runbook path -> refuses before filing anything
+    const anchoredMissing = await runPlan(
+      `## What this builds\n\nFollow \`${missingMd}#step-3\`.\n`,
+      false,
+    );
+    const anchoredErr = await assertRejects(
+      anchoredMissing.run,
+      Error,
+      "has no HTML page beside it",
+    );
+    assertStringIncludes(anchoredErr.message, "missing-runbook.html");
+    assertEquals(anchoredMissing.calls, []);
+
+    // 7. Percent-decoded file:// path with .html present -> passes
+    const spacedDir = path.join(tmpDir, "My Ops");
+    await Deno.mkdir(spacedDir);
+    await Deno.writeTextFile(
+      path.join(spacedDir, "spaced-runbook.html"),
+      '<html lang="en" data-theme="dark"></html>',
+    );
+    const encodedUriCase = await runPlan(
+      `## What this builds\n\nFollow \`file://${tmpDir}/My%20Ops/spaced-runbook.md#step-1\`.\n`,
+    );
+    assertEquals((await encodedUriCase.run()).children.length, 2);
+
+    // 8. Bare runbook name with no full path -> refuses before filing anything
+    const bareCase = await runPlan(
+      "## Acceptance criteria\n\n- [ ] Josh has run every step in `Ops/x-runbook.md`\n",
+      false,
+    );
+    const bareErr = await assertRejects(bareCase.run, Error, "not a full path");
+    assertStringIncludes(bareErr.message, "Ops/x-runbook.md");
+    assertEquals(bareCase.calls, []);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+// --- "Paired Josh issues and the runbook HTML page check" (web-jam-tools#2095) ---
+
+Deno.test("filePlan reads in-plan and external blocked_by blockers for a missing runbook HTML page (web-jam-tools#2095)", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "file-plan-paired-josh-" });
+  try {
+    const designPath = path.join(tmpDir, "test-design.md");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    const LLC_MD =
+      "/home/joshua/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md";
+    const LINT_LLC = `\`deno task design:lint-runbook ${LLC_MD}\``;
+
+    const runPlan = async (
+      joshBlockedBy: unknown[],
+      joshRunbookPath: string,
+      view2093?: { code: number; stdout: string; stderr: string },
+    ) => {
+      const planPath = path.join(tmpDir, "plan.json");
+      await Deno.writeTextFile(
+        planPath,
+        JSON.stringify({
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          children: [
+            {
+              title: "Write the LLC income runbook",
+              tier: "Hydrogen",
+              body:
+                `## What this builds\n\nWrites the runbook and renders it with ${LINT_LLC}.\n\n## Design reference\n\n\`${designPath}\`\n\n## Files changed\n\n- docs/a.md\n\n## Acceptance criteria\n\n- [ ] Builds "Manual Steps & Runbooks"\n`,
+            },
+            {
+              title: "Manual step: run the LLC income runbook",
+              tier: "Josh",
+              labels: ["Josh"],
+              blocked_by: joshBlockedBy,
+              body:
+                `## What this builds\n\nRun \`${joshRunbookPath}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+            },
+          ],
+        }),
+      );
+      const views: string[][] = [];
+      const deps: ExecDeps = {
+        approvalEnv: (k) => k === "HOME" ? "/home/joshua" : undefined,
+        readFileText: (p) => Deno.readTextFile(p),
+        statPath: (p) => Promise.reject(new Deno.errors.NotFound(p)),
+        runCmd: (cmd) => {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
+          if (cmd[1] === "issue" && cmd[2] === "view") {
+            views.push(cmd);
+            return Promise.resolve(view2093 ?? { code: 1, stdout: "", stderr: "no stub" });
+          }
+          throw new Error(`Unexpected command before validation: ${cmd.join(" ")}`);
+        },
+      };
+      return {
+        views,
+        run: () => filePlan({ planPath, dryRun: true, approvalCheck: APPROVE_ALL, deps }),
+      };
+    };
+
+    // In-plan blocker 1 runs design:lint-runbook on the exact path -> pass, no gh call
+    const inPlan = await runPlan(
+      [1],
+      "~/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md",
+    );
+    assertEquals((await inPlan.run()).children.length, 2);
+    assertEquals(inPlan.views, []);
+
+    // External blocker object WebJamApps/web-jam-tools#2093, OPEN and rendering it -> pass
+    const external = await runPlan(
+      [{ repo: "WebJamApps/web-jam-tools", number: 2093 }],
+      LLC_MD,
+      { code: 0, stdout: JSON.stringify({ state: "OPEN", body: LINT_LLC }), stderr: "" },
+    );
+    assertEquals((await external.run()).children.length, 2);
+    assertEquals(external.views, [[
+      "gh",
+      "issue",
+      "view",
+      "2093",
+      "--repo",
+      "WebJamApps/web-jam-tools",
+      "--json",
+      "state,body",
+    ]]);
+
+    // External blocker CLOSED -> refused before filing
+    const closed = await runPlan(
+      [{ repo: "WebJamApps/web-jam-tools", number: 2093 }],
+      LLC_MD,
+      { code: 0, stdout: JSON.stringify({ state: "CLOSED", body: LINT_LLC }), stderr: "" },
+    );
+    await assertRejects(closed.run, Error, "no open blocked_by blocker");
+
+    // Unresolvable in-plan reference "nonexistent-id" -> refused (fail closed), naming it
+    const missingRef = await runPlan(["nonexistent-id"], LLC_MD);
+    const err = await assertRejects(missingRef.run, Error, "Refused to file plan");
+    assertStringIncludes(err.message, '"nonexistent-id"');
+    assertStringIncludes(err.message, "blocked_by blocker");
+    assertEquals(missingRef.views, []);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("filePlan live filing carries plan blockers into issue creation, files both issues and links the dependency (web-jam-tools#2095)", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "file-plan-paired-josh-live-" });
+  try {
+    const designPath = path.join(tmpDir, "test-design.md");
+    await Deno.writeTextFile(designPath, STEP_AFTER_MERGE_DESIGN_DOC);
+    const LLC_MD =
+      "/home/joshua/Dropbox/web-jam-llms/financial/llc-income-for-penalty-check-runbook.md";
+    const LINT_LLC = `\`deno task design:lint-runbook ${LLC_MD}\``;
+
+    type View = { code: number; stdout: string; stderr: string };
+    const OPEN_VIEW: View = {
+      code: 0,
+      stdout: JSON.stringify({ state: "OPEN", body: LINT_LLC }),
+      stderr: "",
+    };
+    // viewResults answers each successive `gh issue view` in turn; any read past its end fails.
+    const filePaired = async (joshBlockedBy: unknown[], viewResults: View[] = [OPEN_VIEW]) => {
+      const planPath = path.join(tmpDir, "plan.json");
+      await Deno.writeTextFile(
+        planPath,
+        JSON.stringify({
+          repo: "web-jam-tools",
+          designDoc: designPath,
+          children: [
+            {
+              title: "Write the LLC income runbook",
+              tier: "Hydrogen",
+              body:
+                `## What this builds\n\nWrites the runbook and renders it with ${LINT_LLC}.\n\n## Design reference\n\n\`${designPath}\`\n\n## Files changed\n\n- docs/a.md\n\n## Acceptance criteria\n\n- [ ] Builds "Manual Steps & Runbooks"\n`,
+            },
+            {
+              title: "Manual step: run the LLC income runbook",
+              tier: "Josh",
+              labels: ["Josh"],
+              blocked_by: joshBlockedBy,
+              body:
+                `## What this builds\n\nRun \`${LLC_MD}\`.\n\n## Acceptance criteria\n\n- [ ] Josh confirms he ran it\n`,
+            },
+          ],
+        }),
+      );
+
+      let nextNum = 901;
+      const filed: Record<number, { title: string; labels: string[] }> = {};
+      const views: string[][] = [];
+      const links: string[][] = [];
+      const deps: ExecDeps = {
+        approvalEnv: (k) => k === "HOME" ? "/home/joshua" : undefined,
+        readFileText: (p) => Deno.readTextFile(p),
+        statPath: (p) => Promise.reject(new Deno.errors.NotFound(p)),
+        runCmd(cmd: string[]) {
+          const fileAnswer = repoFileAnswer(cmd);
+          if (fileAnswer) return Promise.resolve(fileAnswer);
+          const cmdStr = cmd.join(" ");
+          if (cmd[1] === "issue" && cmd[2] === "view") {
+            views.push(cmd);
+            return Promise.resolve(
+              viewResults[views.length - 1] ?? { code: 1, stdout: "", stderr: "HTTP 502" },
+            );
+          }
+          if (cmdStr.includes("gh issue create")) {
+            const num = nextNum++;
+            const labels = cmd.flatMap((arg, i) => cmd[i - 1] === "--label" ? arg.split(",") : []);
+            filed[num] = { title: cmd[cmd.indexOf("--title") + 1], labels };
+            return Promise.resolve({
+              code: 0,
+              stdout: `https://github.com/WebJamApps/web-jam-tools/issues/${num}\n`,
+              stderr: "",
+            });
+          }
+          if (cmdStr.includes("graphql")) {
+            return Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    issue: { id: "N" },
+                    issueTypes: { nodes: [{ id: "T", name: "Task" }] },
+                  },
+                },
+              }),
+              stderr: "",
+            });
+          }
+          if (cmdStr.includes("dependencies/blocked_by")) {
+            if (cmd.includes("--method")) links.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+          }
+          if (cmd[1] === "api" && cmd[2].includes("/issues?state=open")) {
+            return Promise.resolve({ code: 0, stdout: "[]", stderr: "" });
+          }
+          if (cmd[0] === "gh" && cmd[1] === "api" && !cmd.includes("--method")) {
+            const num = parseInt(cmd[2].match(/\/issues\/(\d+)/)?.[1] ?? "0", 10);
+            return Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({
+                id: num * 100,
+                number: num,
+                title: filed[num]?.title ?? `Issue ${num}`,
+                type: { name: "Task" },
+                labels: (filed[num]?.labels ?? []).map((name) => ({ name })),
+              }),
+              stderr: "",
+            });
+          }
+          return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+        },
+      };
+      return {
+        run: () => filePlan({ planPath, approvalCheck: APPROVE_ALL, deps }),
+        filed,
+        views,
+        links,
+      };
+    };
+
+    // In-plan blocker: both issues filed, child 2 linked to child 1, no gh issue view needed
+    const inPlanRun = await filePaired([1]);
+    const inPlan = { ...inPlanRun, result: await inPlanRun.run() };
+    assertEquals(inPlan.result.children.map((c) => c.number), [901, 902]);
+    assertEquals(inPlan.filed[902].title, "Manual step: run the LLC income runbook");
+    assertEquals(inPlan.result.dependencyLinksCount, 1);
+    assertEquals(inPlan.links.length, 1);
+    assertStringIncludes(inPlan.links[0].join(" "), "issues/902/dependencies/blocked_by");
+    assertEquals(inPlan.links[0].includes("issue_id=90100"), true);
+    assertEquals(inPlan.views, []);
+
+    // External blocker: read once, before filing, and that result is reused when the Josh issue is
+    // created. A second read would fail here (viewResults holds one answer), so filing proves reuse.
+    const externalRun = await filePaired([{ repo: "WebJamApps/web-jam-tools", number: 2093 }]);
+    const external = { ...externalRun, result: await externalRun.run() };
+    assertEquals(external.result.children.map((c) => c.number), [901, 902]);
+    assertEquals(external.result.dependencyLinksCount, 1);
+    assertStringIncludes(external.links[0].join(" "), "issues/902/dependencies/blocked_by");
+    assertEquals(external.links[0].includes("issue_id=209300"), true);
+    assertEquals(external.views.length, 1);
+
+    // External lookup fails before filing -> refused, and no issue is created
+    const failing = await filePaired(
+      [{ repo: "WebJamApps/web-jam-tools", number: 2093 }],
+      [{ code: 1, stdout: "", stderr: "HTTP 502" }],
+    );
+    const failErr = await assertRejects(failing.run, Error, "Refused to file plan");
+    assertStringIncludes(failErr.message, "WebJamApps/web-jam-tools#2093");
+    assertEquals(Object.keys(failing.filed), []);
+    assertEquals(failing.links, []);
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }

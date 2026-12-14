@@ -1,6 +1,13 @@
 import { join } from "@std/path";
 
-export const EVENTS = ["SessionStart", "PreToolUse", "PostToolUse", "Stop"] as const;
+// UserPromptSubmit carries the prompt check (web-jam-tools#1861).
+export const EVENTS = [
+  "SessionStart",
+  "PreToolUse",
+  "PostToolUse",
+  "Stop",
+  "UserPromptSubmit",
+] as const;
 export type Event = typeof EVENTS[number];
 export interface Registration {
   matcher?: string;
@@ -43,12 +50,25 @@ function arrayEntries(source: string, name: string): string[] {
 
 const EXCLUDED_CODEX_HOOKS = new Set<string>([
   "business-deadline-reminder.sh", // Claude Code only per design (web-jam-tools#1690)
+  // The cap counts Anthropic-billed Claude Code subagents; a helper Codex starts is not one
+  // (web-jam-tools#708).
+  "cap-concurrent-subagents.sh",
 ]);
 
 export function readHookRegistrations(source: string, home: string): Record<Event, Registration[]> {
-  const arrays = ["SESSION_START_HOOKS", "PRE_TOOL_USE_HOOKS", "POST_TOOL_USE_HOOKS", "STOP_HOOKS"];
+  const arrays = [
+    "SESSION_START_HOOKS",
+    "PRE_TOOL_USE_HOOKS",
+    "POST_TOOL_USE_HOOKS",
+    "STOP_HOOKS",
+    "USER_PROMPT_SUBMIT_HOOKS",
+  ];
   return Object.fromEntries(EVENTS.map((event, index) => {
-    const registrations = arrayEntries(source, arrays[index])
+    const entries = arrayEntries(source, arrays[index]);
+    if (event === "PreToolUse") {
+      entries.push(...arrayEntries(source, "CODEX_ONLY_PRE_TOOL_USE_HOOKS"));
+    }
+    const registrations = entries
       .filter((entry) => {
         const paired = event === "PreToolUse" || event === "PostToolUse";
         const script = paired ? entry.split("::")[1] : entry;
@@ -61,7 +81,16 @@ export function readHookRegistrations(source: string, home: string): Record<Even
         if (parts.length !== (paired ? 2 : 1) || !script || !/^[a-zA-Z0-9_-]+\.sh$/.test(script)) {
           throw new Error(`invalid hook entry in ${arrays[index]}: ${entry}`);
         }
-        const matcher = paired ? parts[0] : event === "SessionStart" ? "startup|resume" : undefined;
+        const matcher = script === "haiku-only-gmail-gate.sh"
+          ? "mcp__codex_apps__gmail_.*"
+          // Codex reads files only through its shell tool (web-jam-tools#1860).
+          : script === "block-personal-numbers-read.sh"
+          ? "Bash"
+          : paired
+          ? parts[0]
+          : event === "SessionStart"
+          ? "startup|resume"
+          : undefined;
         if (paired && !matcher) throw new Error(`missing matcher in ${arrays[index]}`);
         return {
           ...(matcher === undefined ? {} : { matcher }),

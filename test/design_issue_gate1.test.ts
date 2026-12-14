@@ -3,7 +3,7 @@
 // Unit and integration tests for Gate 1 helper: render, headless screenshot layout verification,
 // and Chrome launch wiring.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertFalse, assertRejects, assertStringIncludes } from "@std/assert";
 import * as path from "@std/path";
 import {
   classifyTopicMatch,
@@ -36,10 +36,21 @@ import { runCandidatesCli } from "../src/design-issue/candidates.ts";
 import { runCli, runGate1Cli, runMatchDesignCli } from "../src/design-issue/cli.ts";
 import {
   approveGate1Record,
+  getGate1ApprovedCopyPath,
   getGate1RecordPath,
   getGate1Status,
   loadGate1Record,
+  openGate1Record,
+  recordSweepNote,
+  syncApprovedCopyOnMatch,
 } from "../src/design-issue/gate1_record.ts";
+import {
+  extractSearchableLines,
+  findChangedTermHits,
+  hasDecisionRowDated,
+  hasRevisionRowDated,
+} from "../src/design-issue/sweep_other_designs.ts";
+import { toLocalIsoDate } from "../src/design-issue/lint_doc.ts";
 
 // A minimal document that still satisfies design:lint-doc's required sections (web-jam-tools#815)
 // — used by tests below that are exercising gate1's render/screenshot/browser mechanics, not the
@@ -469,64 +480,609 @@ Deno.test("runGate1 fails loudly when browser launch fails", async () => {
   }
 });
 
-Deno.test("defaultOpenBrowserImpl starts google-chrome directly with the file URL and the display", async () => {
-  const tempDir = await Deno.makeTempDir({ prefix: "gate1-open-browser-" });
-  const htmlPath = path.join(tempDir, "test.html");
-  await Deno.writeTextFile(htmlPath, "<h1>Test</h1>");
+// --- "Chrome launch detached session" (web-jam-tools#1887) ---
+
+const DARK_MODE_HTML = `<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head><title>Test</title></head>
+<body><h1>Test</h1></body>
+</html>
+`;
+
+async function gate1RecordExists(docPath: string, stateDir: string): Promise<boolean> {
+  return await Deno.stat(getGate1RecordPath(docPath, stateDir))
+    .then(() => true)
+    .catch(() => false);
+}
+
+async function createExecutableStub(dir: string, name: string, body: string): Promise<string> {
+  const filePath = path.join(dir, name);
+  await Deno.writeTextFile(filePath, body);
+  await Deno.chmod(filePath, 0o755);
+  return filePath;
+}
+
+Deno.test('chrome launch case 1: lacks data-theme="dark" (or missing/empty) refuses before launching Chrome and does not open Gate 1 record', async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case1-" });
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
 
   try {
-    let capturedBin = "";
-    let capturedArgs: string[] = [];
-    let capturedEnv: Record<string, string> = {};
-    await defaultOpenBrowserImpl(htmlPath, ":99", (bin, args, env) => {
-      capturedBin = bin;
-      capturedArgs = args;
-      capturedEnv = env;
-    });
-    assertEquals(capturedBin, "google-chrome");
-    assertEquals(capturedArgs, [`file://${htmlPath}`]);
-    assertEquals(capturedEnv["DISPLAY"], ":99");
-    if (Deno.env.get("PATH")) {
-      assertEquals(capturedEnv["PATH"], Deno.env.get("PATH"));
-    }
+    let finderCalled = false;
+    let runSyncCalled = false;
+    let launchCalled = false;
+    const probeDeps = {
+      findExecutable: () => {
+        finderCalled = true;
+        return Promise.resolve("/stub/google-chrome");
+      },
+      isChromeRunning: () => Promise.resolve(false),
+      runSync: () => {
+        runSyncCalled = true;
+        return Promise.resolve({ success: true, code: 0, stdout: "", stderr: "" });
+      },
+      launch: () => {
+        launchCalled = true;
+      },
+    };
+
+    // Missing file
+    await assertRejects(
+      () => defaultOpenBrowserImpl(path.join(tempDir, "missing.html"), ":0", probeDeps),
+      Error,
+      "dark-mode HTML verification failed",
+    );
+
+    // Empty file
+    const emptyHtml = path.join(tempDir, "empty.html");
+    await Deno.writeTextFile(emptyHtml, "   \n");
+    await assertRejects(
+      () => defaultOpenBrowserImpl(emptyHtml, ":0", probeDeps),
+      Error,
+      "dark-mode HTML verification failed",
+    );
+
+    // Non-dark <html> even when body text mentions data-theme="dark"
+    const lightHtml = path.join(tempDir, "light.html");
+    await Deno.writeTextFile(
+      lightHtml,
+      '<html lang="en" data-theme="light"><body>data-theme="dark"</body></html>',
+    );
+    await assertRejects(
+      () => defaultOpenBrowserImpl(lightHtml, ":0", probeDeps),
+      Error,
+      "dark-mode HTML verification failed",
+    );
+
+    assertEquals(finderCalled, false);
+    assertEquals(runSyncCalled, false);
+    assertEquals(launchCalled, false);
+
+    // Through runGate1: Gate 1 record must NOT be opened
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          renderDesignDocImpl: () => ({
+            html: '<!DOCTYPE html><html lang="en"><body>Plain</body></html>',
+            changeCount: 0,
+          }),
+          openBrowserDeps: probeDeps,
+        }),
+      Error,
+      "dark-mode HTML verification failed",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+    assertEquals(finderCalled, false);
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
 });
 
-Deno.test("defaultOpenBrowserImpl rejects when the launcher cannot start Chrome (web-jam-tools#1455)", async () => {
-  await assertRejects(
-    () =>
-      defaultOpenBrowserImpl("/tmp/x.html", ":0", () => {
-        throw new Deno.errors.NotFound("google-chrome: No such file or directory");
-      }),
-    Error,
-    "google-chrome was not found on PATH",
-  );
-  await assertRejects(
-    () =>
-      defaultOpenBrowserImpl("/tmp/x.html", ":0", () => {
-        throw new Error("spawn denied");
-      }),
-    Error,
-    "Failed to launch Google Chrome: spawn denied",
-  );
+Deno.test('chrome launch case 2: dark HTML + google-chrome on PATH + warm handoff prints "Opening in existing browser session." opens Gate 1 record', async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case2-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    const stubChrome = await createExecutableStub(
+      binDir,
+      "google-chrome",
+      '#!/bin/sh\nprintf "Opening in existing browser session.\\n"\n',
+    );
+    const result = await runGate1({
+      docPath,
+      stateDir,
+      display: ":99",
+      screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+      openBrowserDeps: {
+        env: { PATH: binDir, DISPLAY: ":1" },
+        isChromeRunning: () => Promise.resolve(true),
+      },
+    });
+    assertEquals(result.opened, true);
+    assertEquals(await gate1RecordExists(docPath, stateDir), true);
+
+    // Also verify exact args, env, and 10s timeout passed to runSync
+    let capturedBin = "";
+    let capturedArgs: string[] = [];
+    let capturedEnv: Record<string, string> = {};
+    let capturedTimeout = 0;
+    const htmlPath = path.join(tempDir, "doc.html");
+    await defaultOpenBrowserImpl(htmlPath, ":99", {
+      env: { PATH: binDir, DISPLAY: ":1" },
+      isChromeRunning: () => Promise.resolve(true),
+      runSync: (bin, args, env, timeoutMs) => {
+        capturedBin = bin;
+        capturedArgs = args;
+        capturedEnv = env;
+        capturedTimeout = timeoutMs;
+        return Promise.resolve({
+          success: true,
+          code: 0,
+          stdout: "Opening in existing browser session.\n",
+          stderr: "",
+        });
+      },
+    });
+    assertEquals(capturedBin, stubChrome);
+    assertEquals(capturedArgs, [`file://${htmlPath}`]);
+    assertEquals(capturedEnv["DISPLAY"], ":99");
+    assertEquals(capturedTimeout, 10_000);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
 });
 
-Deno.test("defaultOpenBrowserImpl reports a missing Chrome through the real launcher (web-jam-tools#1455)", async () => {
-  const emptyBin = await Deno.makeTempDir({ prefix: "gate1-no-chrome-" });
-  const originalPath = Deno.env.get("PATH");
-  Deno.env.set("PATH", emptyBin);
+Deno.test("chrome launch case 3: warm handoff exits 0 with empty stdout refuses and does not open Gate 1 record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case3-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
   try {
+    await createExecutableStub(binDir, "google-chrome", "#!/bin/sh\nexit 0\n");
     await assertRejects(
-      () => defaultOpenBrowserImpl("/tmp/x.html", ":0"),
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+            isChromeRunning: () => Promise.resolve(true),
+          },
+        }),
+      Error,
+      "Chrome handoff could not be verified",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 4: warm handoff exits 1 or times out refuses and does not open Gate 1 record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case4-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    // Non-zero exit (1)
+    await createExecutableStub(
+      binDir,
+      "google-chrome",
+      '#!/bin/sh\necho "display connection refused" >&2\nexit 1\n',
+    );
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+            isChromeRunning: () => Promise.resolve(true),
+          },
+        }),
+      Error,
+      "Failed to launch Google Chrome: display connection refused",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+
+    // Timeout via real defaultRunSync
+    await createExecutableStub(
+      binDir,
+      "google-chrome",
+      "#!/bin/sh\n/bin/sleep 5\n",
+    );
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+            isChromeRunning: () => Promise.resolve(true),
+            warmHandoffTimeoutMs: 50,
+          },
+        }),
+      Error,
+      "Failed to launch Google Chrome: warm handoff timed out",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 5: cold start with setsid on PATH launches setsid --fork and confirms live chrome process", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case5-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    const stubChrome = await createExecutableStub(binDir, "google-chrome", "#!/bin/sh\nexit 0\n");
+    const stubSetsid = await createExecutableStub(binDir, "setsid", "#!/bin/sh\nexit 0\n");
+    let checks = 0;
+    let capturedBin = "";
+    let capturedArgs: string[] = [];
+    let capturedEnv: Record<string, string> = {};
+
+    const result = await runGate1({
+      docPath,
+      stateDir,
+      display: ":42",
+      screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+      openBrowserDeps: {
+        env: { PATH: binDir },
+        isChromeRunning: () => {
+          checks++;
+          return Promise.resolve(checks >= 2);
+        },
+        waitMs: () => Promise.resolve(),
+        launch: (bin, args, env) => {
+          capturedBin = bin;
+          capturedArgs = args;
+          capturedEnv = env;
+        },
+      },
+    });
+    const htmlPath = path.join(tempDir, "doc.html");
+    assertEquals(result.opened, true);
+    assertEquals(await gate1RecordExists(docPath, stateDir), true);
+    assertEquals(capturedBin, stubSetsid);
+    assertEquals(capturedArgs, ["--fork", stubChrome, `file://${htmlPath}`]);
+    assertEquals(capturedEnv["DISPLAY"], ":42");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 6: cold start without setsid falls back to direct detached launch and confirms live chrome", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case6-" });
+  const binDir = path.join(tempDir, "bin");
+  const htmlPath = path.join(tempDir, "test.html");
+  await Deno.mkdir(binDir);
+  await Deno.writeTextFile(htmlPath, DARK_MODE_HTML);
+
+  try {
+    const stubChrome = await createExecutableStub(binDir, "google-chrome", "#!/bin/sh\nexit 0\n");
+    let checks = 0;
+    let capturedBin = "";
+    let capturedArgs: string[] = [];
+    let capturedEnv: Record<string, string> = {};
+
+    await defaultOpenBrowserImpl(htmlPath, ":55", {
+      env: { PATH: binDir },
+      isChromeRunning: () => {
+        checks++;
+        return Promise.resolve(checks >= 2);
+      },
+      waitMs: () => Promise.resolve(),
+      launch: (bin, args, env) => {
+        capturedBin = bin;
+        capturedArgs = args;
+        capturedEnv = env;
+      },
+    });
+    assertEquals(capturedBin, stubChrome);
+    assertEquals(capturedArgs, [`file://${htmlPath}`]);
+    assertEquals(capturedEnv["DISPLAY"], ":55");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 7: cold start finds no running chrome process refuses and does not open Gate 1 record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case7-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    await createExecutableStub(binDir, "google-chrome", "#!/bin/sh\nexit 0\n");
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+            isChromeRunning: () => Promise.resolve(false),
+            waitMs: () => Promise.resolve(),
+            launch: () => {},
+          },
+        }),
+      Error,
+      "Chrome did not stay running after launch",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 8: empty PATH or non-executable google-chrome refuses without spawning setsid or opening Gate 1 record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case8-" });
+  const binDir = path.join(tempDir, "bin");
+  const stateDir = path.join(tempDir, "state");
+  const docPath = path.join(tempDir, "doc.md");
+  const setsidLog = path.join(tempDir, "setsid-called.log");
+  await Deno.mkdir(binDir);
+  await Deno.mkdir(stateDir);
+  await Deno.writeTextFile(docPath, MINIMAL_LINT_CLEAN_DOC);
+
+  try {
+    // Empty PATH
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: "" },
+          },
+        }),
       Error,
       "google-chrome was not found on PATH",
     );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+
+    // Non-executable google-chrome + executable setsid on PATH
+    const nonExecChrome = path.join(binDir, "google-chrome");
+    await Deno.writeTextFile(nonExecChrome, "#!/bin/sh\nexit 0\n");
+    await Deno.chmod(nonExecChrome, 0o644);
+    await createExecutableStub(
+      binDir,
+      "setsid",
+      `#!/usr/bin/env bash\necho "SPAWNED" >> "${setsidLog}"\n`,
+    );
+
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          stateDir,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 120 }),
+          openBrowserDeps: {
+            env: { PATH: binDir },
+          },
+        }),
+      Error,
+      "google-chrome was not found on PATH",
+    );
+    assertEquals(await gate1RecordExists(docPath, stateDir), false);
+    const setsidSpawned = await Deno.stat(setsidLog).then(() => true).catch(() => false);
+    assertEquals(setsidSpawned, false);
   } finally {
-    if (originalPath === undefined) Deno.env.delete("PATH");
-    else Deno.env.set("PATH", originalPath);
-    await Deno.remove(emptyBin, { recursive: true });
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch cases 9 & 10: custom injected launch throwing NotFound or spawn denied reports exact error", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-cases9-10-" });
+  const htmlPath = path.join(tempDir, "test.html");
+  await Deno.writeTextFile(htmlPath, DARK_MODE_HTML);
+
+  try {
+    // Case 9: Deno.errors.NotFound via OpenBrowserDeps
+    await assertRejects(
+      () =>
+        defaultOpenBrowserImpl(htmlPath, ":0", {
+          findExecutable: (b) =>
+            Promise.resolve(b === "google-chrome" ? "/stub/google-chrome" : null),
+          isChromeRunning: () => Promise.resolve(false),
+          launch: () => {
+            throw new Deno.errors.NotFound("google-chrome: No such file or directory");
+          },
+        }),
+      Error,
+      "google-chrome was not found on PATH",
+    );
+
+    // Case 10: Error("spawn denied") via OpenBrowserDeps
+    await assertRejects(
+      () =>
+        defaultOpenBrowserImpl(htmlPath, ":0", {
+          findExecutable: (b) =>
+            Promise.resolve(b === "google-chrome" ? "/stub/google-chrome" : null),
+          isChromeRunning: () => Promise.resolve(false),
+          launch: () => {
+            throw new Error("spawn denied");
+          },
+        }),
+      Error,
+      "Failed to launch Google Chrome: spawn denied",
+    );
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("chrome launch case 11: real launcher with stub google-chrome and real /usr/bin/setsid runs in detached session and survives process-group teardown", async () => {
+  const setsidStat = await Deno.stat("/usr/bin/setsid").catch(() => null);
+  if (!setsidStat?.isFile) {
+    throw new Error("Expected /usr/bin/setsid to exist for session-isolation test");
+  }
+
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-chrome-case11-" });
+  const binDir = path.join(tempDir, "bin");
+  const htmlPath = path.join(tempDir, "test.html");
+  const logPath = path.join(tempDir, "stub-chrome.log");
+  const runnerLogPath = path.join(tempDir, "runner.log");
+  const runnerScript = path.join(tempDir, "run-open.ts");
+  await Deno.mkdir(binDir);
+  await Deno.writeTextFile(htmlPath, DARK_MODE_HTML);
+
+  let stubPid: number | null = null;
+  try {
+    // Stub google-chrome records PID, PGID, SID, arg1, DISPLAY and sleeps so liveness & teardown can be observed.
+    await createExecutableStub(
+      binDir,
+      "google-chrome",
+      `#!/usr/bin/env bash
+set -euo pipefail
+ps_info="$(ps -o pid=,pgid=,sid= -p $$)"
+{
+  printf 'PS=%s\\n' "$ps_info"
+  printf 'ARG=%s\\n' "$1"
+  printf 'DISPLAY=%s\\n' "\${DISPLAY:-}"
+} > "${logPath}.tmp"
+mv "${logPath}.tmp" "${logPath}"
+sleep 15
+`,
+    );
+
+    const gate1ModuleUrl = new URL("../src/design-issue/gate1.ts", import.meta.url).href;
+    await Deno.writeTextFile(
+      runnerScript,
+      `import { defaultOpenBrowserImpl } from ${JSON.stringify(gate1ModuleUrl)};
+const runnerPs = new TextDecoder().decode(
+  (await new Deno.Command("ps", { args: ["-o", "pgid=,sid=", "-p", String(Deno.pid)], stdout: "piped" }).output()).stdout,
+).trim();
+await Deno.writeTextFile(${JSON.stringify(runnerLogPath)}, runnerPs);
+let calls = 0;
+await defaultOpenBrowserImpl(${JSON.stringify(htmlPath)}, ":77", {
+  env: {
+    PATH: ${JSON.stringify(`${binDir}:/usr/bin:/bin`)},
+    HOME: ${JSON.stringify(Deno.env.get("HOME") ?? tempDir)},
+  },
+  isChromeRunning: async () => {
+    calls++;
+    if (calls === 1) return false;
+    try {
+      const content = await Deno.readTextFile(${JSON.stringify(logPath)});
+      const m = content.match(/^PS=\\s*(\\d+)\\s+(\\d+)\\s+(\\d+)/m);
+      if (!m) return false;
+      Deno.kill(Number(m[1]), 0);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  waitMs: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 50))),
+});
+`,
+    );
+
+    const repoRoot = path.resolve(path.dirname(path.fromFileUrl(import.meta.url)), "..");
+    // Run the caller inside its own session/process-group via real /usr/bin/setsid --wait,
+    // mimicking agy's command runner tearing down its process group on exit.
+    const runnerOut = await new Deno.Command("/usr/bin/setsid", {
+      args: [
+        "--wait",
+        Deno.execPath(),
+        "run",
+        "--cached-only",
+        "--config",
+        path.join(repoRoot, "deno.json"),
+        "--allow-env",
+        "--allow-read",
+        "--allow-write",
+        "--allow-run",
+        runnerScript,
+      ],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(
+      runnerOut.success,
+      true,
+      `runner failed: ${new TextDecoder().decode(runnerOut.stderr)}`,
+    );
+
+    const runnerPsMatch = (await Deno.readTextFile(runnerLogPath)).match(/(\d+)\s+(\d+)/);
+    assertEquals(runnerPsMatch !== null, true);
+    const runnerPgid = Number(runnerPsMatch![1]);
+    const runnerSid = Number(runnerPsMatch![2]);
+
+    // Explicitly send SIGKILL to the runner's process group (if anything remains) to simulate teardown.
+    try {
+      Deno.kill(-runnerPgid, "SIGKILL");
+    } catch {
+      // expected once the runner exited
+    }
+
+    const logContent = await Deno.readTextFile(logPath);
+    const psMatch = logContent.match(/^PS=\s*(\d+)\s+(\d+)\s+(\d+)/m);
+    assertEquals(psMatch !== null, true, `missing PS line in ${logContent}`);
+    stubPid = Number(psMatch![1]);
+    const stubPgid = Number(psMatch![2]);
+    const stubSid = Number(psMatch![3]);
+
+    const parentPsOut = await new Deno.Command("ps", {
+      args: ["-o", "pgid=,sid=", "-p", String(Deno.pid)],
+      stdout: "piped",
+    }).output();
+    const parentMatch = new TextDecoder().decode(parentPsOut.stdout).trim().match(/(\d+)\s+(\d+)/);
+    assertEquals(parentMatch !== null, true);
+    const parentPgid = Number(parentMatch![1]);
+    const parentSid = Number(parentMatch![2]);
+
+    assertEquals(stubPgid !== parentPgid, true, "stub PGID must differ from parent Deno PGID");
+    assertEquals(stubSid !== parentSid, true, "stub SID must differ from parent Deno SID");
+    assertEquals(stubPgid !== runnerPgid, true, "stub PGID must differ from runner PGID");
+    assertEquals(stubSid !== runnerSid, true, "stub SID must differ from runner SID");
+    assertStringIncludes(logContent, `ARG=file://${htmlPath}`);
+    assertStringIncludes(logContent, "DISPLAY=:77");
+
+    // Verify stub is still alive after runner exited and survived process-group teardown
+    Deno.kill(stubPid, 0);
+  } finally {
+    if (stubPid !== null) {
+      try {
+        Deno.kill(stubPid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+    await Deno.remove(tempDir, { recursive: true });
   }
 });
 
@@ -956,7 +1512,7 @@ Deno.test("runMatchDesignCli CLI prints match and returns 0 or 1 appropriately",
   try {
     // Matching query returns 0
     const exitCode0 = await runMatchDesignCli(
-      ["design-issue", "--dropbox-dir", tempDir],
+      ["design-issue", "--dropbox-dir", tempDir, "--state-dir", path.join(tempDir, ".state")],
     );
     assertEquals(exitCode0, 0);
 
@@ -980,6 +1536,8 @@ Deno.test("runMatchDesignCli CLI prints match and returns 0 or 1 appropriately",
       "design-issue",
       "--dropbox-dir",
       tempDir,
+      "--state-dir",
+      path.join(tempDir, ".state"),
     ]);
     assertEquals(exitCodeRouted, 0);
   } finally {
@@ -1132,7 +1690,7 @@ Deno.test("web-jam-tools#942 outcome 1: a topic with an existing canonical docum
     // The CLI surfaces the decisions record alongside the path, and exits 0.
     const logs: string[] = [];
     const exitCode = await runMatchDesignCli(
-      ["book-gig", "--dropbox-dir", tempDir],
+      ["book-gig", "--dropbox-dir", tempDir, "--state-dir", path.join(tempDir, ".state")],
       { log: (msg) => logs.push(msg) },
     );
     assertEquals(exitCode, 0);
@@ -1978,6 +2536,8 @@ Deno.test("epics case 20: the test files that reach the browser launcher record 
       "test/create_issue.test.ts",
       "test/design_issue_lint_doc_proved_date.test.ts",
       "test/design_issue_lint_runbook.test.ts",
+      "test/health_tracker_report_test.ts",
+      "test/health_tracker_open_chrome_test.ts",
     ];
     const prevLiveChrome = Deno.env.get("WJT_LIVE_CHROME");
     Deno.env.set("WJT_LIVE_CHROME", "1");
@@ -2023,5 +2583,732 @@ Deno.test("epics case 20: the test files that reach the browser launcher record 
     assertEquals(launches, "", "a test launched google-chrome");
   } finally {
     await Deno.remove(standInDir, { recursive: true });
+  }
+});
+
+// --- "Checking the other designs" (web-jam-tools#1870) ---
+
+const SWEEP_FIXTURES_DIR = new URL(
+  "./fixtures/design-issue/other-designs-sweep",
+  import.meta.url,
+).pathname;
+
+async function copySweepFixture(name: string, destDir: string): Promise<string> {
+  const destPath = path.join(destDir, name);
+  const content = await Deno.readTextFile(path.join(SWEEP_FIXTURES_DIR, name));
+  await Deno.writeTextFile(destPath, content);
+  return destPath;
+}
+
+Deno.test("checking other designs: decision record row dated presenting day refuses Gate 1 without --changed", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-sweep-req-changed-" });
+  const docsDir = path.join(tempDir, "docs", "Token_Savings");
+  const stateDir = path.join(tempDir, "state");
+  await Deno.mkdir(docsDir, { recursive: true });
+
+  try {
+    const ownerPath = await copySweepFixture("owner-tier-order-design.md", docsDir);
+    const fixedNow = () => new Date(2026, 10, 21, 12, 0, 0);
+
+    assertEquals(hasDecisionRowDated(await Deno.readTextFile(ownerPath), "2026-11-21"), true);
+    assertEquals(hasDecisionRowDated(await Deno.readTextFile(ownerPath), "2026-11-20"), false);
+
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath: ownerPath,
+          noOpen: true,
+          dropboxDir: path.join(tempDir, "docs"),
+          stateDir,
+          nowImpl: fixedNow,
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+          verifyCitationsImpl: (_c, d) =>
+            Promise.resolve({ valid: true, violations: [], docPath: d }),
+        }),
+      Error,
+      'refusing Gate 1 without at least one --changed "<term>" argument',
+    );
+
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath: ownerPath,
+          noOpen: true,
+          dropboxDir: path.join(tempDir, "docs"),
+          stateDir,
+          nowImpl: fixedNow,
+          changedTerms: ["   "],
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+          verifyCitationsImpl: (_c, d) =>
+            Promise.resolve({ valid: true, violations: [], docPath: d }),
+        }),
+      Error,
+      "--changed requires a non-empty search term",
+    );
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("checking other designs: whole-word case-sensitive search excludes history and searches backticks, quotes, and case lists", () => {
+  const doc = `# Test
+## Revision History
+| Version | Date | Summary |
+|---|---|---|
+| 1.0.0 | 2026-10-01 | Hydrogen history |
+
+## Body
+Lowercase hydrogen and Hydrogen2 and myHydrogen must not match.
+Whole word Hydrogen and \`Hydrogen\` and "Hydrogen" and Hydrogen-labeled must match.
+
+> Verbatim quote mentioning Hydrogen must not match.
+
+## Load-bearing premises
+| Premise | Proof | Proved |
+|---|---|---|
+| Hydrogen premise | Checked | 2026-10-01 |
+
+## Appendix C — Decision Record
+| # | Decision | Outcome |
+|---|---|---|
+| 1 | Hydrogen choice | Shared |
+
+## Appendix D — Premises that turned out false
+| Premise | Reason |
+|---|---|
+| Hydrogen was slow | False |
+
+## Appendix E — Case Lists
+| Case | Outcome |
+|---|---|
+| \`Hydrogen\` | shared lane |
+`;
+  const searchable = extractSearchableLines(doc);
+  assertEquals(searchable.some((l) => l.text.includes("Hydrogen history")), false);
+  assertEquals(searchable.some((l) => l.text.includes("Verbatim quote")), false);
+  assertEquals(searchable.some((l) => l.text.includes("Hydrogen premise")), false);
+  assertEquals(searchable.some((l) => l.text.includes("Hydrogen choice")), false);
+  assertEquals(searchable.some((l) => l.text.includes("Hydrogen was slow")), false);
+
+  const hits = findChangedTermHits(doc, ["Hydrogen"]);
+  assertEquals(hits.terms, ["Hydrogen"]);
+  assertEquals(hits.lines, [9, 31]);
+});
+
+Deno.test("checking other designs: fixtures distinguish second normative table (unsettled) vs pointer (settled) and historical quotes vs local workflow (noted)", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-sweep-fixtures-" });
+  const docsRoot = path.join(tempDir, "docs");
+  const tokenDir = path.join(docsRoot, "Token_Savings");
+  const opsDir = path.join(docsRoot, "Operations");
+  const resumeDir = path.join(docsRoot, "resume-records");
+  const stateDir = path.join(tempDir, "state");
+  await Deno.mkdir(tokenDir, { recursive: true });
+  await Deno.mkdir(opsDir, { recursive: true });
+  await Deno.mkdir(resumeDir, { recursive: true });
+
+  const fixedNow = () => new Date(2026, 10, 21, 12, 0, 0);
+  const runBaseOpts = {
+    noOpen: true,
+    dropboxDir: docsRoot,
+    stateDir,
+    nowImpl: fixedNow,
+    changedTerms: ["Hydrogen"],
+    screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+    verifyCitationsImpl: (_c: string, d: string) =>
+      Promise.resolve({ valid: true, violations: [], docPath: d }),
+  };
+
+  try {
+    const ownerPath = await copySweepFixture("owner-tier-order-design.md", tokenDir);
+    // resume-records copy must be ignored even though it mentions Hydrogen.
+    await copySweepFixture("duplicate-normative-table-design.md", resumeDir);
+    const duplicatePath = await copySweepFixture("duplicate-normative-table-design.md", opsDir);
+    await copySweepFixture("historical-only-design.md", opsDir);
+
+    // 1. Unsettled: second normative table + prescriptive case list refuses Gate 1 with lines and terms.
+    const unsettledErr = await assertRejects(
+      () => runGate1({ ...runBaseOpts, docPath: ownerPath }),
+      Error,
+      "Refusing Gate 1",
+    );
+    assertStringIncludes(unsettledErr.message, duplicatePath);
+    assertStringIncludes(unsettledErr.message, "lines 13, 29");
+    assertStringIncludes(unsettledErr.message, '"Hydrogen"');
+    assertEquals(unsettledErr.message.includes("historical-only-design.md"), false);
+    assertEquals(unsettledErr.message.includes("resume-records"), false);
+
+    // 2. Replace duplicate normative table with pointer-to-owner fixture (revised today) + local workflow fixture.
+    await Deno.remove(duplicatePath);
+    const pointerPath = await copySweepFixture("pointer-to-owner-design.md", opsDir);
+    const workflowPath = await copySweepFixture("local-workflow-design.md", opsDir);
+    assertEquals(hasRevisionRowDated(await Deno.readTextFile(pointerPath), "2026-11-21"), true);
+
+    // Local workflow is unsettled until noted via design:sweep-note.
+    const workflowUnsettledErr = await assertRejects(
+      () => runGate1({ ...runBaseOpts, docPath: ownerPath }),
+      Error,
+      workflowPath,
+    );
+    assertEquals(workflowUnsettledErr.message.includes(pointerPath), false);
+
+    // Record sweep-note for local workflow.
+    await recordSweepNote(
+      ownerPath,
+      workflowPath,
+      "Local workflow consumes owner result without restating specification",
+      { stateDir, nowImpl: fixedNow },
+    );
+
+    // 3. Now Gate 1 succeeds, records both settled entries, and renders them into HTML.
+    const result = await runGate1({ ...runBaseOpts, docPath: ownerPath });
+    assertEquals(result.otherDesignSweep?.terms, ["Hydrogen"]);
+    assertEquals(result.otherDesignSweep?.entries.length, 2);
+
+    const pointerEntry = result.otherDesignSweep?.entries.find((e) => e.otherPath === pointerPath);
+    assertEquals(pointerEntry?.status, "revised");
+    assertEquals(pointerEntry?.revisionDate, "2026-11-21");
+
+    const workflowEntry = result.otherDesignSweep?.entries.find((e) =>
+      e.otherPath === workflowPath
+    );
+    assertEquals(workflowEntry?.status, "noted");
+    assertEquals(
+      workflowEntry?.reason,
+      "Local workflow consumes owner result without restating specification",
+    );
+
+    const record = await loadGate1Record(ownerPath, { stateDir });
+    assertEquals(record?.otherDesignSweep?.entries.length, 2);
+
+    const html = await Deno.readTextFile(result.htmlPath);
+    assertStringIncludes(html, "Other designs checked for changed rulings");
+    assertStringIncludes(html, pointerPath);
+    assertStringIncludes(html, "Revised on 2026-11-21");
+    assertStringIncludes(html, workflowPath);
+    assertStringIncludes(
+      html,
+      "Local workflow consumes owner result without restating specification",
+    );
+    assertEquals(html.includes("historical-only-design.md"), false);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("checking other designs: unreadable design blocks as unchecked until noted via design:sweep-note", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-sweep-unreadable-" });
+  const docsRoot = path.join(tempDir, "docs");
+  const tokenDir = path.join(docsRoot, "Token_Savings");
+  const stateDir = path.join(tempDir, "state");
+  await Deno.mkdir(tokenDir, { recursive: true });
+
+  const fixedNow = () => new Date(2026, 10, 21, 12, 0, 0);
+
+  try {
+    const ownerPath = await copySweepFixture("owner-tier-order-design.md", tokenDir);
+    const brokenSymlinkPath = path.join(tokenDir, "unreadable-archive-design.md");
+    await Deno.symlink(path.join(tempDir, "missing-target.md"), brokenSymlinkPath);
+
+    const uncheckedErr = await assertRejects(
+      () =>
+        runGate1({
+          docPath: ownerPath,
+          noOpen: true,
+          dropboxDir: docsRoot,
+          stateDir,
+          nowImpl: fixedNow,
+          changedTerms: ["Hydrogen"],
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+          verifyCitationsImpl: (_c, d) =>
+            Promise.resolve({ valid: true, violations: [], docPath: d }),
+        }),
+      Error,
+      "unchecked — cannot be read",
+    );
+    assertStringIncludes(uncheckedErr.message, brokenSymlinkPath);
+
+    await recordSweepNote(
+      ownerPath,
+      brokenSymlinkPath,
+      "Dangling archive symlink pending drive sync",
+      { stateDir, nowImpl: fixedNow },
+    );
+
+    const result = await runGate1({
+      docPath: ownerPath,
+      noOpen: true,
+      dropboxDir: docsRoot,
+      stateDir,
+      nowImpl: fixedNow,
+      changedTerms: ["Hydrogen"],
+      screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+      verifyCitationsImpl: (_c, d) => Promise.resolve({ valid: true, violations: [], docPath: d }),
+    });
+    assertEquals(result.otherDesignSweep?.entries, [
+      {
+        otherPath: brokenSymlinkPath,
+        lines: [],
+        terms: [],
+        status: "unreadable-noted",
+        reason: "Dangling archive symlink pending drive sync",
+      },
+    ]);
+
+    const html = await Deno.readTextFile(result.htmlPath);
+    assertStringIncludes(html, "Unchecked (unreadable, noted)");
+    assertStringIncludes(html, "Dangling archive symlink pending drive sync");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("checking other designs: CLI --changed and --dropbox-dir work and deno.json registers design:sweep-note with scoped permissions", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-sweep-cli-" });
+  const docsRoot = path.join(tempDir, "docs");
+  const tokenDir = path.join(docsRoot, "Token_Savings");
+  const stateDir = path.join(tempDir, "state");
+  await Deno.mkdir(tokenDir, { recursive: true });
+
+  const logs: string[] = [];
+  const errors: string[] = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...args: unknown[]) => logs.push(args.join(" "));
+  console.error = (...args: unknown[]) => errors.push(args.join(" "));
+
+  try {
+    const ownerPath = await copySweepFixture("owner-tier-order-design.md", tokenDir);
+    await copySweepFixture("historical-only-design.md", tokenDir);
+
+    const badExit = await runGate1Cli(
+      [ownerPath, "--changed", "", "--dropbox-dir", docsRoot, "--state-dir", stateDir, "--no-open"],
+      {
+        nowImpl: () => new Date(2026, 10, 21, 12, 0, 0),
+        screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+        // The fixture's citations are made up; never look them up on GitHub (CI has no gh).
+        verifyCitationsImpl: (_c, d) =>
+          Promise.resolve({ valid: true, violations: [], docPath: d }),
+      },
+    );
+    assertEquals(badExit, 1);
+    assertStringIncludes(errors.join("\n"), "--changed requires a non-empty search term");
+
+    const okExit = await runGate1Cli(
+      [
+        ownerPath,
+        "--changed",
+        "Hydrogen",
+        "--dropbox-dir",
+        docsRoot,
+        "--state-dir",
+        stateDir,
+        "--no-open",
+      ],
+      {
+        nowImpl: () => new Date(2026, 10, 21, 12, 0, 0),
+        screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+        // The fixture's citations are made up; never look them up on GitHub (CI has no gh).
+        verifyCitationsImpl: (_c, d) =>
+          Promise.resolve({ valid: true, violations: [], docPath: d }),
+      },
+    );
+    assertEquals(okExit, 0);
+    assertStringIncludes(logs.join("\n"), '[design:gate1] Checked other designs for "Hydrogen"');
+
+    const repoRoot = path.resolve(path.dirname(path.fromFileUrl(import.meta.url)), "..");
+    const denoConfig = JSON.parse(await Deno.readTextFile(path.join(repoRoot, "deno.json")));
+    const sweepTask: string | undefined = denoConfig.tasks?.["design:sweep-note"];
+    assertEquals(typeof sweepTask, "string");
+    assertEquals(sweepTask?.includes(" -A "), false);
+    assertEquals(sweepTask?.includes("--allow-env="), true);
+    assertEquals(sweepTask?.includes("--allow-read="), true);
+    assertEquals(sweepTask?.includes("--allow-write="), true);
+
+    const helpRun = await new Deno.Command(Deno.execPath(), {
+      args: ["task", "--config", path.join(repoRoot, "deno.json"), "design:sweep-note", "--help"],
+      cwd: repoRoot,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(helpRun.success, true, new TextDecoder().decode(helpRun.stderr));
+    assertStringIncludes(new TextDecoder().decode(helpRun.stdout), "deno task design:sweep-note");
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("skills/design-issue/SKILL.md covers single-owner and Checking the other designs instructions before Gate 1", async () => {
+  const repoRoot = path.resolve(path.dirname(path.fromFileUrl(import.meta.url)), "..");
+  const skillText = await Deno.readTextFile(path.join(repoRoot, "skills/design-issue/SKILL.md"));
+  assertStringIncludes(skillText, '"Checking the other designs"');
+  assertStringIncludes(skillText, '"One document owns each rule"');
+  assertStringIncludes(skillText, '--changed "<term>"');
+  assertStringIncludes(skillText, "pointer to the owning document and its section");
+  assertStringIncludes(
+    skillText,
+    'deno task design:sweep-note <doc.md> <other.md> --reason "<why>"',
+  );
+});
+
+Deno.test("runMatchDesignCli manages rolling approved baseline copy with --state-dir, prints status, and fails closed on corrupt record", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "match-design-copy-cli-" });
+  const dropboxDir = path.join(tempDir, "dropbox");
+  const themeDir = path.join(dropboxDir, "Token_Savings");
+  const stateDir = path.join(tempDir, "state");
+  await Deno.mkdir(themeDir, { recursive: true });
+  await Deno.mkdir(stateDir, { recursive: true });
+
+  try {
+    const docPath = path.join(themeDir, "sample-topic-design.md");
+    const approvedText = "# Sample Topic\n\nApproved body.\n";
+    await Deno.writeTextFile(docPath, approvedText);
+    const copyPath = getGate1ApprovedCopyPath(docPath, stateDir);
+
+    await openGate1Record(docPath, approvedText, { stateDir });
+    const approved = await approveGate1Record(docPath, "i approve", { stateDir });
+    assertEquals(await Deno.readTextFile(copyPath), approvedText);
+    const approvedDate = toLocalIsoDate(new Date(approved.record.approvedAt!));
+
+    // Backfill missing copy when document matches approvedFingerprint -> synced
+    await Deno.remove(copyPath);
+    const copyLogs: string[] = [];
+    const codeCopy = await runMatchDesignCli(
+      ["sample-topic", "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
+      { log: (m) => copyLogs.push(m), errorLog: () => {} },
+    );
+    assertEquals(codeCopy, 0);
+    assertEquals(await Deno.readTextFile(copyPath), approvedText);
+    assertStringIncludes(
+      copyLogs.join("\n"),
+      `[design:match-design] Approved baseline: synced ${copyPath}`,
+    );
+
+    // Replace stale copy when document still matches approvedFingerprint -> synced
+    await Deno.writeTextFile(copyPath, "# Stale copy\n");
+    const replaceLogs: string[] = [];
+    const codeReplace = await runMatchDesignCli(
+      [docPath, "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
+      { log: (m) => replaceLogs.push(m), errorLog: () => {} },
+    );
+    assertEquals(codeReplace, 0);
+    assertEquals(await Deno.readTextFile(copyPath), approvedText);
+    assertStringIncludes(
+      replaceLogs.join("\n"),
+      `[design:match-design] Approved baseline: synced ${copyPath}`,
+    );
+
+    // Modified document with existing copy -> kept existing
+    await Deno.writeTextFile(docPath, "# Sample Topic\n\nEdited body.\n");
+    const keptLogs: string[] = [];
+    const codeKept = await runMatchDesignCli(
+      [docPath, "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
+      { log: (m) => keptLogs.push(m), errorLog: () => {} },
+    );
+    assertEquals(codeKept, 0);
+    assertEquals(await Deno.readTextFile(copyPath), approvedText);
+    assertStringIncludes(
+      keptLogs.join("\n"),
+      `[design:match-design] Approved baseline: kept existing ${copyPath}`,
+    );
+
+    // Modified document without copy -> MISSING (and does not write wrong baseline)
+    await Deno.remove(copyPath);
+    const missingLogs: string[] = [];
+    const codeMissing = await runMatchDesignCli(
+      [docPath, "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
+      { log: (m) => missingLogs.push(m), errorLog: () => {} },
+    );
+    assertEquals(codeMissing, 0);
+    await assertRejects(() => Deno.stat(copyPath), Deno.errors.NotFound);
+    assertStringIncludes(
+      missingLogs.join("\n"),
+      `[design:match-design] Approved baseline: MISSING — document already differs from its ${approvedDate} approval and no .approved.md copy exists; yellow highlights will be unavailable at Gate 1 until re-approved.`,
+    );
+
+    // Corrupt Gate 1 record fails closed (exit 2)
+    await Deno.writeTextFile(getGate1RecordPath(docPath, stateDir), "{broken json");
+    const errors: string[] = [];
+    const codeFail = await runMatchDesignCli(
+      [docPath, "--dropbox-dir", dropboxDir, "--state-dir", stateDir],
+      { log: () => {}, errorLog: (m) => errors.push(m) },
+    );
+    assertEquals(codeFail, 2);
+    assertStringIncludes(errors.join("\n"), "could not tell");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("runGate1 hands approved baseline copy to renderer and preserves approval date across Gate 1 re-runs", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-approved-copy-render-" });
+  const docsRoot = path.join(tempDir, "dropbox");
+  const themeDir = path.join(docsRoot, "Token_Savings");
+  const stateDir = path.join(tempDir, "state");
+  await Deno.mkdir(themeDir, { recursive: true });
+  await Deno.mkdir(stateDir, { recursive: true });
+
+  try {
+    const docPath = path.join(themeDir, "sample-highlight-design.md");
+    const approvedDoc = `# Sample Highlight Design
+
+## Revision History
+
+| Version | Date | Epic / Issue | Why | Added / Modified Requirements |
+|---|---|---|---|---|
+| 1.0.0 | 2026-11-20 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Initial approved baseline. | — |
+
+## Requirements
+
+Original requirement text.
+
+## Both surfaces
+
+Identical on Claude Code, agy, and Codex.
+
+## Load-bearing premises
+
+| Premise | Proof | Proved |
+|---|---|---|
+| Base fact | Checked locally | ${TODAY} |
+`;
+
+    await Deno.writeTextFile(docPath, approvedDoc);
+    await openGate1Record(docPath, approvedDoc, { stateDir });
+    await approveGate1Record(docPath, "i approve", { stateDir });
+    await syncApprovedCopyOnMatch(docPath, undefined, { stateDir });
+
+    const revisedDoc = `# Sample Highlight Design
+
+## Revision History
+
+| Version | Date | Epic / Issue | Why | Added / Modified Requirements |
+|---|---|---|---|---|
+| 1.0.0 | 2026-11-20 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Initial approved baseline. | — |
+| 1.1.0 | 2026-11-21 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Clarified requirement wording. | Modified: [Requirements](#requirements) |
+
+## Requirements
+
+Updated requirement text.
+
+## Both surfaces
+
+Identical on Claude Code, agy, and Codex.
+
+## Load-bearing premises
+
+| Premise | Proof | Proved |
+|---|---|---|
+| Base fact | Checked locally | ${TODAY} |
+`;
+    await Deno.writeTextFile(docPath, revisedDoc);
+
+    // First Gate 1 presentation
+    const first = await runGate1({
+      docPath,
+      dropboxDir: docsRoot,
+      stateDir,
+      noOpen: true,
+      nowImpl: () => new Date(2026, 10, 21, 12, 0, 0),
+      screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+      verifyCitationsImpl: (_c, d) => Promise.resolve({ valid: true, violations: [], docPath: d }),
+    });
+    const firstHtml = await Deno.readTextFile(first.htmlPath);
+    assertStringIncludes(firstHtml, 'id="rev-banner"');
+    assertStringIncludes(firstHtml, "2 changes since you approved this on ");
+    assertStringIncludes(
+      firstHtml,
+      '<p class="rev-changed" data-rev-change="true">Updated requirement text.</p>',
+    );
+
+    // Second Gate 1 presentation before approval still keeps the approval date via premiseRowsStoredAt
+    const second = await runGate1({
+      docPath,
+      dropboxDir: docsRoot,
+      stateDir,
+      noOpen: true,
+      nowImpl: () => new Date(2026, 10, 21, 13, 0, 0),
+      screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+      verifyCitationsImpl: (_c, d) => Promise.resolve({ valid: true, violations: [], docPath: d }),
+    });
+    const secondHtml = await Deno.readTextFile(second.htmlPath);
+    assertStringIncludes(secondHtml, "2 changes since you approved this on ");
+
+    // Corrupt/unreadable approved copy path (e.g. directory) fails closed without opening the Gate 1 record
+    const recordBeforeRefusal = await loadGate1Record(docPath, { stateDir });
+    const copyPath = getGate1ApprovedCopyPath(docPath, stateDir);
+    await Deno.remove(copyPath);
+    await Deno.mkdir(copyPath);
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath,
+          dropboxDir: docsRoot,
+          stateDir,
+          noOpen: true,
+          nowImpl: () => new Date(2026, 10, 21, 13, 0, 0),
+          screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+          verifyCitationsImpl: (_c, d) =>
+            Promise.resolve({ valid: true, violations: [], docPath: d }),
+        }),
+      Error,
+      "Cannot read approved baseline copy",
+    );
+    const recordAfterRefusal = await loadGate1Record(docPath, { stateDir });
+    assertEquals(recordAfterRefusal?.presentedAt, recordBeforeRefusal?.presentedAt);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("rolling baseline & missing-baseline reporting: gate1-approve keeps/updates baseline across edits without match-design and gate1 prints count or missing warning + notice bar", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "gate1-rolling-baseline-" });
+  const docsRoot = path.join(tempDir, "dropbox");
+  const themeDir = path.join(docsRoot, "Token_Savings");
+  const stateDir = path.join(tempDir, "state");
+  await Deno.mkdir(themeDir, { recursive: true });
+  await Deno.mkdir(stateDir, { recursive: true });
+
+  const makeDoc = (revRows: string, bodyLine: string) =>
+    `# Rolling Baseline Design
+
+## Revision History
+
+| Version | Date | Epic / Issue | Why | Added / Modified Requirements |
+|---|---|---|---|---|
+${revRows}
+
+## Requirements
+
+${bodyLine}
+
+## Both surfaces
+
+Identical on Claude Code, agy, and Codex.
+
+## Load-bearing premises
+
+| Premise | Proof | Proved |
+|---|---|---|
+| Base fact | Checked locally | 2026-11-21 |
+`;
+
+  const runCliGate1 = async (docPath: string, now: Date) => {
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const code = await runGate1Cli(
+      [docPath, "--state-dir", stateDir, "--dropbox-dir", docsRoot, "--no-open"],
+      {
+        nowImpl: () => now,
+        screenshotImpl: () => Promise.resolve({ sizeBytes: 1234 }),
+        verifyCitationsImpl: (_c, d) =>
+          Promise.resolve({ valid: true, violations: [], docPath: d }),
+        log: (m) => logs.push(m),
+        errorLog: (m) => errors.push(m),
+      },
+    );
+    assertEquals(code, 0, `runGate1Cli failed: ${errors.join("\n")}`);
+    const html = await Deno.readTextFile(resolveHtmlPath(docPath));
+    return {
+      code,
+      stdout: logs.join("\n"),
+      stderr: errors.join("\n"),
+      html,
+      mainHtml: html.split("<main>")[1]?.split("</main>")[0] ?? "",
+    };
+  };
+
+  try {
+    // Row 7: Brand-new document with no prior approval -> no warning, no notice bar, no highlights
+    const brandNewDoc = path.join(themeDir, "brand-new-design.md");
+    const v1 = makeDoc(
+      `| 1.0.0 | 2026-11-20 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Initial baseline. | Added: [Requirements](#requirements) |`,
+      "Initial requirement text.",
+    );
+    await Deno.writeTextFile(brandNewDoc, v1);
+
+    const newRes = await runCliGate1(brandNewDoc, new Date(2026, 10, 21, 10, 0, 0));
+    assertEquals(newRes.code, 0);
+    assertFalse(newRes.stdout.includes("WARNING: no .approved.md baseline"));
+    assertFalse(newRes.stdout.includes("Revision highlights:"));
+    assertFalse(newRes.mainHtml.includes('id="rev-missing-baseline-banner"'));
+    assertFalse(newRes.mainHtml.includes('id="rev-banner"'));
+    assertFalse(newRes.mainHtml.includes("data-rev-change"));
+
+    // Row 1 & Row 2: Approve v1, edit directly to v2 without match-design, approve v2, edit to v3, present v3
+    await approveGate1Record(brandNewDoc, "i approve v1", { stateDir });
+    const copyPath = getGate1ApprovedCopyPath(brandNewDoc, stateDir);
+    assertEquals(await Deno.readTextFile(copyPath), v1);
+
+    const v2 = makeDoc(
+      `| 1.0.0 | 2026-11-20 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Initial baseline. | Added: [Requirements](#requirements) |
+| 1.1.0 | 2026-11-21 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Revised directly. | Modified: [Requirements](#requirements) |`,
+      "Second version requirement text.",
+    );
+    await Deno.writeTextFile(brandNewDoc, v2);
+
+    const presentV2 = await runCliGate1(brandNewDoc, new Date(2026, 10, 21, 11, 0, 0));
+    assertEquals(presentV2.code, 0);
+    assertEquals(await Deno.readTextFile(copyPath), v1);
+    const approvedV2 = await approveGate1Record(brandNewDoc, "i approve v2", { stateDir });
+    const v2Date = toLocalIsoDate(new Date(approvedV2.record.approvedAt!));
+    assertEquals(await Deno.readTextFile(copyPath), v2);
+
+    // Edit to v3 without calling match-design -> design:gate1 highlights only v2->v3 and prints count
+    const v3 = makeDoc(
+      `| 1.0.0 | 2026-11-20 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Initial baseline. | Added: [Requirements](#requirements) |
+| 1.1.0 | 2026-11-21 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Revised directly. | Modified: [Requirements](#requirements) |
+| 1.2.0 | 2026-11-21 | [sample issue](https://github.com/WebJamApps/web-jam-tools/issues/1) | Third revision. | Modified: [Requirements](#requirements) |`,
+      "Third version requirement text.",
+    );
+    await Deno.writeTextFile(brandNewDoc, v3);
+
+    const presentV3 = await runCliGate1(brandNewDoc, new Date(2026, 10, 21, 12, 0, 0));
+    assertEquals(presentV3.code, 0);
+    assertStringIncludes(
+      presentV3.html,
+      '<p class="rev-changed" data-rev-change="true">Third version requirement text.</p>',
+    );
+    assertStringIncludes(
+      presentV3.stdout,
+      `[design:gate1] Revision highlights: 2 changes highlighted in yellow against ${v2Date} baseline`,
+    );
+
+    // Row 6a: Missing .approved.md with record.approvedAt present -> prints warning + renders notice bar, Gate 1 opens
+    const missingApprovedDoc = path.join(themeDir, "missing-baseline-design.md");
+    await Deno.writeTextFile(missingApprovedDoc, v1);
+    await openGate1Record(missingApprovedDoc, v1, { stateDir });
+    const missingApproved = await approveGate1Record(missingApprovedDoc, "i approve", { stateDir });
+    const missingApprovedDate = toLocalIsoDate(new Date(missingApproved.record.approvedAt!));
+    await Deno.remove(getGate1ApprovedCopyPath(missingApprovedDoc, stateDir));
+    await Deno.writeTextFile(missingApprovedDoc, v2);
+
+    const missingRun1 = await runCliGate1(missingApprovedDoc, new Date(2026, 10, 21, 13, 0, 0));
+    assertEquals(missingRun1.code, 0);
+    assertStringIncludes(
+      missingRun1.stdout,
+      `[design:gate1] WARNING: no .approved.md baseline found for previously approved document (last approved ${missingApprovedDate}) — rendering without yellow highlights.`,
+    );
+    assertStringIncludes(missingRun1.html, 'id="rev-missing-baseline-banner"');
+    assertStringIncludes(
+      missingRun1.html,
+      `No approved baseline copy was found for the ${missingApprovedDate} approval — yellow revision highlights are unavailable for this presentation; approving Gate 1 will save a fresh baseline.`,
+    );
+    assertFalse(missingRun1.mainHtml.includes("data-rev-change"));
+    const reopenedRecord = await loadGate1Record(missingApprovedDoc, { stateDir });
+    assertEquals(reopenedRecord?.approvedAt, undefined);
+    assertEquals(reopenedRecord?.premiseRowsSource, "approval");
+
+    // Row 6b: Missing .approved.md when record.approvedAt was already cleared (premiseRowsSource === "approval")
+    const missingRun2 = await runCliGate1(missingApprovedDoc, new Date(2026, 10, 21, 14, 0, 0));
+    assertEquals(missingRun2.code, 0);
+    assertStringIncludes(
+      missingRun2.stdout,
+      `[design:gate1] WARNING: no .approved.md baseline found for previously approved document (last approved ${missingApprovedDate}) — rendering without yellow highlights.`,
+    );
+    assertStringIncludes(missingRun2.html, 'id="rev-missing-baseline-banner"');
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
   }
 });

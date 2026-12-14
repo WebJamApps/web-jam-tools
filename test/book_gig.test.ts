@@ -1,5 +1,7 @@
 // test/book_gig.test.ts — Unit tests for /book-gig skill and CLI
 
+import { previewDrafts } from "./fixtures/book_gig_preview.ts";
+import { approvedRunRoutes, approveRun } from "./fixtures/book_gig_approved_run.ts";
 import {
   assert,
   assertEquals,
@@ -2113,8 +2115,11 @@ function makeCliDispatchFetch(
 ): { fetchFn: typeof fetch; batchUrls: string[]; reportPosts: Record<string, unknown>[] } {
   const batchUrls: string[] = [];
   const reportPosts: Record<string, unknown>[] = [];
+  const routes = approvedRunRoutes(venues.map((v) => v._id), reportPosts);
   const fetchFn: typeof fetch = (url, init) => {
     const u = String(url);
+    const routed = routes(u, init);
+    if (routed) return routed;
     if (u.includes("/venue/candidates") || u.includes("/outreach/candidates")) {
       return Promise.resolve(jsonResponse(venues));
     }
@@ -2135,12 +2140,6 @@ function makeCliDispatchFetch(
     if (u.includes("/outreach/batch")) {
       batchUrls.push(u);
       return Promise.resolve(batchHandler(u, JSON.parse(String(init?.body || "{}"))));
-    }
-    if (u.includes("/outreach/report")) {
-      // GET of a prior report: none stored yet, so the run starts fresh.
-      if (init?.method !== "POST") return Promise.resolve(new Response("", { status: 404 }));
-      reportPosts.push(JSON.parse(String(init?.body || "{}")));
-      return Promise.resolve(jsonResponse({ success: true, url: "https://web-jam.com/report/1" }));
     }
     return Promise.resolve(new Response("{}", { status: 200 }));
   };
@@ -2169,6 +2168,8 @@ Deno.test("runBookGigCli --send: a refusal on a later send call publishes the pa
     if (sendCalls === 1) return sendReply(["v-1", "v-2"], 2);
     return jsonResponse({ message: "dispatch refused: approval records changed" }, 403);
   });
+  await approveRun(fetchFn);
+  reportPosts.length = 0;
 
   const err = await assertRejects(
     () =>
@@ -2196,6 +2197,8 @@ Deno.test("runBookGigCli --send: a pre-flight refusal makes no send call and pub
     venues,
     () => jsonResponse({ message: "dispatch refused: Gate 2 fingerprint mismatch" }, 403),
   );
+  await approveRun(fetchFn);
+  reportPosts.length = 0;
 
   const err = await assertRejects(
     () =>
@@ -2224,6 +2227,7 @@ Deno.test("runBookGigCli --send: success repeats send calls until remaining is 0
     sendCalls++;
     return sendCalls === 1 ? sendReply(["v-1", "v-2"], 1) : sendReply(["v-3"], 0);
   });
+  await approveRun(fetchFn);
 
   const result = await runBookGigCli(
     ["--send", "Oct 16-18 2026", "Salem, VA", "--confirm-drafts", "--no-open"],
@@ -2387,8 +2391,11 @@ Deno.test("runBookGigCli: executes in discovery, --send, and --replies modes wit
     },
   ];
 
-  const mockFetch: typeof fetch = (url, _init) => {
+  const routes = approvedRunRoutes(["v1"]);
+  const mockFetch: typeof fetch = (url, init) => {
     const u = String(url);
+    const routed = routes(u, init);
+    if (routed) return routed;
     if (u.includes("/outreach/candidates")) {
       return Promise.resolve(
         new Response(JSON.stringify(mockVenues), {
@@ -2504,7 +2511,8 @@ Deno.test("runBookGigCli: executes in discovery, --send, and --replies modes wit
   assertEquals(resultDiscovery.candidates.length, 1);
   assertEquals(resultDiscovery.pitches.length, 1);
 
-  // Batch send mode (--send)
+  // Batch send mode (--send), once Josh has read and approved the run's drafts
+  await approveRun(mockFetch);
   const resultSend = await runBookGigCli(
     ["--send", "Oct 16-18 2026", "Salem, VA", "--confirm-drafts"],
     mockFetch,
@@ -2672,8 +2680,13 @@ Deno.test("runBookGigCli: filters candidates in --send mode when --venues or --s
   ];
 
   let lastDispatchedIds: string[] = [];
+  const routes = approvedRunRoutes(mockVenues.map((v) => v._id));
   const mockFetch: typeof fetch = (url, init) => {
     const u = String(url);
+    const routed = routes(u, init);
+    if (routed) return routed;
+    const drafts = previewDrafts(String(url), mockVenues);
+    if (drafts) return drafts;
     if (u.includes("/outreach/candidates")) {
       return Promise.resolve(
         new Response(JSON.stringify(mockVenues), {
@@ -2713,116 +2726,33 @@ Deno.test("runBookGigCli: filters candidates in --send mode when --venues or --s
 
   const mockOpener = () => Promise.resolve(true);
 
-  // Test 1: Send all without --venues / --skip
+  // The send dispatches exactly the run approved at Gate 1, with the drafts approved at Gate 2.
+  await approveRun(mockFetch);
   const resAll = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts"],
+    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--no-open"],
     mockFetch,
     mockOpener,
   );
   assertEquals(resAll.batchDispatch?.sent, 3);
   assertEquals(lastDispatchedIds, ["v1", "v2", "v3"]);
 
-  // Test 2: Send with --venues (approved subset by ID)
-  const resSubsetId = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--venues", "v1,v3"],
-    mockFetch,
-    mockOpener,
-  );
-  assertEquals(resSubsetId.batchDispatch?.sent, 2);
-  assertEquals(lastDispatchedIds, ["v1", "v3"]);
-
-  // Test 3: Send with --venues (approved subset by Name)
-  const resSubsetName = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--venues", "Parkway Brewing"],
-    mockFetch,
-    mockOpener,
-  );
-  assertEquals(resSubsetName.batchDispatch?.sent, 1);
-  assertEquals(lastDispatchedIds, ["v2"]);
-
-  // Test 4: Send with --skip (exclude specific ID)
-  const resSkip = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--skip", "v2"],
-    mockFetch,
-    mockOpener,
-  );
-  assertEquals(resSkip.batchDispatch?.sent, 2);
-  assertEquals(lastDispatchedIds, ["v1", "v3"]);
-
-  // Test 5: Send with non-matching --venues
-  const resNone = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--venues", "non-existent-id"],
-    mockFetch,
-    mockOpener,
-  );
-  assertEquals(resNone.batchDispatch?.sent, 0);
-  assertEquals(resNone.batchDispatch?.requested, 0);
-
-  // Test 6: Send mode automatically filters out venues with isExcluded: true
-  const mockVenuesWithExcluded: CandidateVenue[] = [
-    {
-      _id: "v1",
-      name: "Olde Salem Brewing",
-      city: "Salem",
-      usState: "VA",
-      email: "booking@oldesalem.com",
-      isExcluded: false,
-    },
-    {
-      _id: "v-hold",
-      name: "Hold Brewery",
-      city: "Salem",
-      usState: "VA",
-      email: "hold@brewery.com",
-      isExcluded: true,
-      statusBadge: "Seasonal Hold: Jan 2027",
-    },
-  ];
-  const mockFetchWithExcluded: typeof fetch = (url, init) => {
-    const u = String(url);
-    if (u.includes("/outreach/candidates")) {
-      return Promise.resolve(
-        new Response(JSON.stringify(mockVenuesWithExcluded), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
-      );
-    }
-    if (u.endsWith("/outreach/batch/preflight")) {
-      const body = JSON.parse(String(init?.body || "{}"));
-      lastDispatchedIds = body.venueIds;
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({ dispatchId: "disp-mock", venueCount: body.venueIds.length }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
+  // Re-selecting venues at send time is refused: the run is changed only at Gate 1.
+  lastDispatchedIds = [];
+  for (
+    const selection of [["--venues", "v1,v3"], ["--venues", "Parkway Brewing"], ["--skip", "v2"]]
+  ) {
+    await assertRejects(
+      () =>
+        runBookGigCli(
+          ["--send", "Oct 16-18 2026", "--confirm-drafts", "--no-open", ...selection],
+          mockFetch,
+          mockOpener,
         ),
-      );
-    }
-    if (u.includes("/outreach/batch")) {
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({
-            sent: lastDispatchedIds.length,
-            skipped: [],
-            records: lastDispatchedIds.map((id: string) => ({
-              _id: `outreach_${id}`,
-              venueId: id,
-            })),
-            remaining: 0,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      );
-    }
-    return Promise.resolve(new Response("{}", { status: 200 }));
-  };
-  const resExcluded = await runBookGigCli(
-    ["--send", "Oct 16-18 2026", "--confirm-drafts"],
-    mockFetchWithExcluded,
-    mockOpener,
-  );
-  assertEquals(resExcluded.batchDispatch?.sent, 1);
-  assertEquals(lastDispatchedIds, ["v1"]);
+      Error,
+      "--record-gate1",
+    );
+  }
+  assertEquals(lastDispatchedIds, [], "a refused selection makes no preflight call");
 });
 
 Deno.test("openHtmlInBrowser: executes shell command with active display", async () => {
@@ -2884,6 +2814,8 @@ Deno.test("runBookGigCli: auto-opens HTML review artifact in Chrome unless --no-
 
   const mockFetch: typeof fetch = (url) => {
     const u = String(url);
+    const drafts = previewDrafts(String(url), mockVenues);
+    if (drafts) return drafts;
     if (u.includes("/outreach/candidates")) {
       return Promise.resolve(
         new Response(JSON.stringify(mockVenues), {
@@ -3510,7 +3442,7 @@ Deno.test("formatMonthYear & formatMonthDay: correctly formats dates for badges"
   assertEquals(formatMonthDay("2026-10-10"), "Oct 10");
 });
 
-Deno.test("identifyCandidateBadge: identifies Contact Hold for future resumeBooking and Booked Through (#879, #1196)", () => {
+Deno.test("identifyCandidateBadge: identifies Don't contact until for future resumeBooking and Calendar full through for bookedThrough (#879, #990, #1196)", () => {
   const refDate = new Date("2026-10-01T00:00:00.000Z");
 
   const venue: CandidateVenue = {
@@ -3520,7 +3452,7 @@ Deno.test("identifyCandidateBadge: identifies Contact Hold for future resumeBook
   };
 
   const badge = identifyCandidateBadge(venue, refDate);
-  assertEquals(badge.badge, "Contact Hold: Until Jan 2027");
+  assertEquals(badge.badge, "Don't contact until 1 Jan 2027 (resumeBooking)");
   assertEquals(badge.cssClass, "badge-seasonal-hold");
   assertEquals(badge.isExcluded, true);
 
@@ -3531,7 +3463,7 @@ Deno.test("identifyCandidateBadge: identifies Contact Hold for future resumeBook
     bookedThrough: "2027-02-15",
   };
   const badgeBt = identifyCandidateBadge(venueBt, refDate);
-  assertEquals(badgeBt.badge, "Booked Through: Feb 2027");
+  assertEquals(badgeBt.badge, "Calendar full through 15 Feb 2027 (bookedThrough)");
   assertEquals(badgeBt.cssClass, "badge-seasonal-hold");
   assertEquals(badgeBt.isExcluded, true);
 
@@ -3843,9 +3775,9 @@ Deno.test("filterAndRankCandidates: populates granular status badges and reasoni
   assertEquals(filtered.length, 7);
 
   const hold = filtered.find((v) => v._id === "v1")!;
-  assertEquals(hold.statusBadge, "Contact Hold: Until Jan 2027");
+  assertEquals(hold.statusBadge, "Don't contact until 1 Jan 2027 (resumeBooking)");
   assertEquals(hold.isExcluded, true);
-  assertEquals(hold.reason?.exclusionReason, "Contact Hold: Until Jan 2027");
+  assertEquals(hold.reason?.exclusionReason, "Don't contact until 1 Jan 2027 (resumeBooking)");
 
   const spacing = filtered.find((v) => v._id === "v2")!;
   assertEquals(spacing.statusBadge, "Gig Spacing: Nov 20 Show");
@@ -3954,14 +3886,14 @@ Deno.test("renderCandidateTable & renderDarkHtml: surfaces granular badges in te
   // 1. Terminal candidate table (uncolored check)
   const terminalPlain = renderCandidateTable(candidates, { color: false, referenceDate: refDate });
   assertStringIncludes(terminalPlain, "Spacing Status");
-  assertStringIncludes(terminalPlain, "Contact Hold: Until Jan 2027");
+  assertStringIncludes(terminalPlain, "Don't contact until 1 Jan 2027 (resumeBooking)");
   assertStringIncludes(terminalPlain, "Gig Spacing: Nov 20 Show");
   assertStringIncludes(terminalPlain, "Direct Chat Active");
   assertStringIncludes(terminalPlain, "Cooldown Active: Sent Sep 28");
 
   // 2. Terminal candidate table (colored check)
   const terminalColored = renderCandidateTable(candidates, { color: true, referenceDate: refDate });
-  assertStringIncludes(terminalColored, "Contact Hold: Until Jan 2027");
+  assertStringIncludes(terminalColored, "Don't contact until 1 Jan 2027 (resumeBooking)");
   assertStringIncludes(terminalColored, "\x1b[36m"); // Cyan
   assertStringIncludes(terminalColored, "Gig Spacing: Nov 20 Show");
   assertStringIncludes(terminalColored, "\x1b[31m"); // Red
@@ -3995,7 +3927,7 @@ Deno.test("renderCandidateTable & renderDarkHtml: surfaces granular badges in te
 
   // Status badges and CSS classes in HTML
   assertStringIncludes(html, "badge-seasonal-hold");
-  assertStringIncludes(html, "Contact Hold: Until Jan 2027");
+  assertStringIncludes(html, "Don&#039;t contact until 1 Jan 2027 (resumeBooking)");
   assertStringIncludes(html, "badge-gig-spacing");
   assertStringIncludes(html, "Gig Spacing: Nov 20 Show");
   assertStringIncludes(html, "badge-direct-chat");
@@ -4215,7 +4147,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   assert(seasonalHold !== undefined);
   assertEquals(seasonalHold.isExcluded, true);
   const seasonalBadge = identifyCandidateBadge(seasonalHold);
-  assertStringIncludes(seasonalBadge.badge, "Contact Hold: Until Jan 2027");
+  assertStringIncludes(seasonalBadge.badge, "Don't contact until 1 Jan 2027 (resumeBooking)");
   assertEquals(seasonalBadge.cssClass, "badge-seasonal-hold");
   assertEquals(seasonalBadge.isExcluded, true);
 
@@ -4259,7 +4191,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   const renderedTable = renderCandidateTable(candidates, { color: false });
   assertStringIncludes(renderedTable, "Returning · Last: Jun 15");
   assertStringIncludes(renderedTable, "no gigs yet");
-  assertStringIncludes(renderedTable, "Contact Hold: Until Jan 2027");
+  assertStringIncludes(renderedTable, "Don't contact until 1 Jan 2027 (resumeBooking)");
   assertStringIncludes(renderedTable, "Direct Chat Active");
   assertStringIncludes(renderedTable, "Gig Spacing: Nov 20 Show");
   assertStringIncludes(renderedTable, "Cooldown Active: Sent");
@@ -4835,7 +4767,7 @@ Deno.test("reconciliation & 7 exclusion reasons: accounts for every backend venu
   assertEquals(isPitchableCandidate(seasonalHold), false);
   assertEquals(seasonalHold.isExcluded, true);
   assertEquals(seasonalHold.exclusionReason, "seasonal-hold");
-  assertStringIncludes(seasonalHold.statusBadge!, "Contact Hold");
+  assertStringIncludes(seasonalHold.statusBadge!, "Don't contact until");
 
   const gigSpacing = candidates.find((c) => c._id === "v-gig-spacing")!;
   assertEquals(isPitchableCandidate(gigSpacing), false);
@@ -4902,7 +4834,7 @@ Deno.test("reconciliation & 7 exclusion reasons: accounts for every backend venu
   assertStringIncludes(excludedTable, "Out of State");
   assertStringIncludes(excludedTable, "Outside Target Area");
   assertStringIncludes(excludedTable, "No Booking Email");
-  assertStringIncludes(excludedTable, "Contact Hold: Until Apr 2027");
+  assertStringIncludes(excludedTable, "Don't contact until 1 Apr 2027 (resumeBooking)");
   assertStringIncludes(excludedTable, "Gig Spacing: Nov 15 Show");
   assertStringIncludes(excludedTable, "Direct Chat Active");
   assertStringIncludes(excludedTable, "Cooldown Active: Sent Oct 14");
@@ -5733,7 +5665,7 @@ Deno.test("formatExcludedAuditSummary: files a venue by its recorded exclusion r
       "  • Seasonal Holds (3):",
       "    - Badge Only Brewing (Feb 2027)",
       "    - Durty Bull Brewing Company (Jan 2027)",
-      "    - Old Send Hall (Jan 2027)",
+      "    - Old Send Hall (Don't contact until 15 Jan 2027 (resumeBooking))",
       "  • Outside Target Area (1):",
       "    - Far Away Tavern (Asheville, NC)",
     ].join("\n"),
@@ -6448,4 +6380,131 @@ Deno.test("renderDarkHtml: synthesizes batches in run data when result.batchDisp
   assertEquals(extracted.batches[0].requested, 2);
   assertEquals(extracted.batches[0].sent, 1);
   assertEquals(extracted.batches[0].skippedVenueIds, ["venue-2"]);
+});
+
+Deno.test("identifyCandidateBadge & formatExcludedAuditSummary: names resumeBooking vs bookedThrough and stored date (#990)", () => {
+  const refDate = new Date("2026-09-13T12:00:00.000Z");
+  const janWeekend = { start: "2027-01-08", end: "2027-01-10" };
+
+  // 1. Future resumeBooking compared against today (nowMs), even when bookedThrough is before target weekend
+  const martins: CandidateVenue = {
+    _id: "v-martins",
+    name: "Martin's Downtown Bar & Grill",
+    city: "Roanoke",
+    usState: "VA",
+    email: "booking@martins.com",
+    resumeBooking: "2027-01-01T00:00:00.000Z",
+    bookedThrough: "2026-12-31T23:59:59.999Z",
+  };
+  const martinsBadge = identifyCandidateBadge(martins, refDate, janWeekend);
+  assertEquals(martinsBadge.isExcluded, true);
+  assertEquals(martinsBadge.cssClass, "badge-seasonal-hold");
+  assertEquals(martinsBadge.badge, "Don't contact until 1 Jan 2027 (resumeBooking)");
+
+  // 2. bookedThrough on or after target weekend start compared against weekendStartMs
+  const fullCalendar: CandidateVenue = {
+    _id: "v-full",
+    name: "Blue Ridge Taproom",
+    city: "Roanoke",
+    usState: "VA",
+    email: "booking@blueridge.com",
+    bookedThrough: "2027-01-08T23:59:59.999Z",
+  };
+  const fullBadge = identifyCandidateBadge(fullCalendar, refDate, janWeekend);
+  assertEquals(fullBadge.isExcluded, true);
+  assertEquals(fullBadge.cssClass, "badge-seasonal-hold");
+  assertEquals(fullBadge.badge, "Calendar full through 8 Jan 2027 (bookedThrough)");
+
+  // 3. bookedThrough before target weekend start is NOT excluded (comparison unchanged)
+  const earlierCalendar: CandidateVenue = {
+    _id: "v-early",
+    name: "Olde Salem Brewing",
+    city: "Salem",
+    usState: "VA",
+    email: "booking@oldesalem.com",
+    bookedThrough: "2026-12-31T23:59:59.999Z",
+  };
+  const earlyBadge = identifyCandidateBadge(earlierCalendar, refDate, janWeekend);
+  assertEquals(earlyBadge.isExcluded, false);
+  assertEquals(earlyBadge.badge, "New");
+
+  // 4. Table & audit summary preserve full field-naming exclusion messages
+  const table = renderCandidateTable([martins, fullCalendar], {
+    color: false,
+    referenceDate: refDate,
+  });
+  assertStringIncludes(table, "Don't contact until 1 Jan 2027 (resumeBooking)");
+  assertStringIncludes(table, "Calendar full through 8 Jan 2027 (bookedThrough)");
+
+  const summary = formatExcludedAuditSummary(
+    [
+      { ...martins, isExcluded: true, statusBadge: martinsBadge.badge },
+      { ...fullCalendar, isExcluded: true, statusBadge: fullBadge.badge },
+    ],
+    refDate,
+  );
+  assertStringIncludes(
+    summary,
+    "- Martin's Downtown Bar & Grill (Don't contact until 1 Jan 2027 (resumeBooking))",
+  );
+  assertStringIncludes(
+    summary,
+    "- Blue Ridge Taproom (Calendar full through 8 Jan 2027 (bookedThrough))",
+  );
+});
+
+Deno.test("runBookGigCli: a venue with no backend draft refuses discovery until it is excluded", async () => {
+  const venues = cliVenues(3);
+  const { fetchFn } = makeCliDispatchFetch(venues, () => jsonResponse({}));
+  const withoutSecond: typeof fetch = async (url, init) => {
+    const response = await fetchFn(url, init);
+    if (!String(url).includes("/outreach/preview")) return response;
+    const drafts = await response.json() as { venueId: string }[];
+    return jsonResponse(drafts.filter((draft) => draft.venueId !== "v-2"));
+  };
+  const run = (extra: string[]) =>
+    runBookGigCli(
+      ["Oct 16-18 2026", "Salem, VA", "--no-open", ...extra],
+      withoutSecond,
+      () => Promise.resolve(true),
+    );
+
+  const err = await assertRejects(() => run([]));
+  assertStringIncludes((err as Error).message, "Venue 2 (v-2)");
+
+  const result = await run(["--exclude", "v-2"]);
+  assertEquals(result.pitches.map((pitch) => pitch.venueId), ["v-1", "v-3"]);
+});
+
+Deno.test("runBookGigCli --send: sends the approved drafts without drafting again, so a preview gap at send time changes nothing", async () => {
+  const venues = cliVenues(3);
+  const batchBodies: Record<string, unknown>[] = [];
+  let previewsAtSend = 0;
+  let sending = false;
+  const { fetchFn } = makeCliDispatchFetch(venues, (u, body) => {
+    batchBodies.push(body);
+    if (u.endsWith("/outreach/batch/preflight")) {
+      return jsonResponse({ dispatchId: "disp-sel", venueCount: 3 });
+    }
+    return sendReply(["v-1", "v-2", "v-3"], 0);
+  });
+  const withoutSecond: typeof fetch = async (url, init) => {
+    const response = await fetchFn(url, init);
+    if (!String(url).includes("/outreach/preview") || !sending) return response;
+    previewsAtSend++;
+    const drafts = await response.json() as { venueId: string }[];
+    return jsonResponse(drafts.filter((draft) => draft.venueId !== "v-2"));
+  };
+  await approveRun(withoutSecond);
+  sending = true;
+
+  const result = await runBookGigCli(
+    ["--send", "Oct 16-18 2026", "--confirm-drafts", "--no-open"],
+    withoutSecond,
+    () => Promise.resolve(true),
+  );
+  assertEquals(previewsAtSend, 0);
+  assertEquals(result.pitches.map((pitch) => pitch.venueId), ["v-1", "v-2", "v-3"]);
+  assertEquals(result.batchDispatch?.sent, 3);
+  assertEquals(batchBodies[0].venueIds, ["v-1", "v-2", "v-3"]);
 });

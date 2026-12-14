@@ -638,6 +638,16 @@ Deno.test("check_backend_mutation: inline script evaluation with backend POST is
     },
   });
   assert(checkBackendMutation(pyEval, NO_TOKEN).startsWith("DENY:"));
+
+  // A Deno data: preload is inline code that runs before the script (review of web-jam-tools#2082).
+  const dataPreload = JSON.stringify({
+    tool_name: "Bash",
+    tool_input: {
+      command:
+        `deno run --preload 'data:,fetch("https://webjamsalem.herokuapp.com/venue", {method: "POST"})' npm:jscpd /tmp/x`,
+    },
+  });
+  assert(checkBackendMutation(dataPreload, NO_TOKEN).startsWith("DENY:"));
 });
 
 Deno.test("check_backend_mutation: commands resolved through wrappers are DENIED", () => {

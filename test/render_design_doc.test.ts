@@ -6,13 +6,16 @@
 // 3. Section navigation collapse and restore controls (AC5)
 // 4. Revision table retained without a version/date subtitle
 
-import { assert, assertEquals, assertFalse, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertFalse, assertMatch, assertStringIncludes } from "@std/assert";
 import * as path from "@std/path";
 import {
+  computeNextChangeIndex,
+  computePagerRowModel,
   computeTablePagination,
   parseInlineMarkdown,
   renderDesignDoc,
   renderDesignDocFile,
+  renderDesignDocWithMeta,
   sanitizeSvg,
   slugify,
 } from "../scripts/render_design_doc.ts";
@@ -249,9 +252,12 @@ function makeRowsTable(rowCount: number): string {
   return `# Pagination Test\n\n## Big Table\n\n${header}${rows}\n`;
 }
 
-function renderedRows(markdown: string): string[][][] {
+function renderedRows(
+  markdown: string,
+  options?: Parameters<typeof renderDesignDoc>[2],
+): string[][][] {
   return Array.from(
-    renderDesignDoc(markdown).matchAll(/<tbody>([\s\S]*?)<\/tbody>/g),
+    renderDesignDoc(markdown, undefined, options).matchAll(/<tbody>([\s\S]*?)<\/tbody>/g),
     (body) =>
       Array.from(
         body[1].matchAll(/<tr>([\s\S]*?)<\/tr>/g),
@@ -288,11 +294,10 @@ for (
     "## Both surfaces",
   ]
 ) {
-  Deno.test(`History ordering: ${heading} keeps file order`, () => {
-    assertEquals(
-      renderedRows(`${heading}\n\n| Entry |\n|---|\n| First |\n| Second |`),
-      [[["First"], ["Second"]]],
-    );
+  Deno.test(`Table ordering: ${heading} shows bottom row first on design pages and file order on plan pages`, () => {
+    const md = `${heading}\n\n| Entry |\n|---|\n| First |\n| Second |`;
+    assertEquals(renderedRows(md), [[["Second"], ["First"]]]);
+    assertEquals(renderedRows(md, { isPlanPage: true }), [[["First"], ["Second"]]]);
   });
 }
 
@@ -335,14 +340,13 @@ Deno.test("Premises with equal Proved dates show bottom row first and empty date
   );
 });
 
-Deno.test("History ordering ends at the next heading and ignores headings in fenced examples", () => {
-  assertEquals(
-    renderedRows(`## Decisions
+Deno.test("Premises sorting ends at the next heading and ignores headings in fenced examples", () => {
+  const md = `## Load-bearing premises
 
-| Entry |
-|---|
-| Old |
-| New |
+| Premise | Proved |
+|---|---|
+| Old | 2026-10-01 |
+| New | 2026-10-10 |
 
 ### Other table
 
@@ -352,20 +356,37 @@ Deno.test("History ordering ends at the next heading and ignores headings in fen
 | Second |
 
 \`\`\`md
-## Revision History
+## Load-bearing premises
 \`\`\`
 
-| Entry |
-|---|
-| One |
-| Two |`),
-    [[["New"], ["Old"]], [["First"], ["Second"]], [["One"], ["Two"]]],
+| Premise | Proved |
+|---|---|
+| First | 2026-10-01 |
+| Second | 2026-10-10 |`;
+  // Every design-doc table reverses when it is not a Load-bearing premises table with Proved;
+  // under `### Other table`, the 2-column Proved table at the end is NOT under Load-bearing
+  // premises (the fenced heading is ignored), so only bottom-row-first reversal applies (here
+  // also yielding Second then First), while plan pages keep file order everywhere.
+  assertEquals(
+    renderedRows(md),
+    [
+      [["New", "2026-10-10"], ["Old", "2026-10-01"]],
+      [["Second"], ["First"]],
+      [["Second", "2026-10-10"], ["First", "2026-10-01"]],
+    ],
+  );
+  assertEquals(
+    renderedRows(md, { isPlanPage: true }),
+    [
+      [["Old", "2026-10-01"], ["New", "2026-10-10"]],
+      [["First"], ["Second"]],
+      [["First", "2026-10-01"], ["Second", "2026-10-10"]],
+    ],
   );
 });
 
-Deno.test("Premises tables without Proved keep file order; formatted dates sort normally", () => {
-  assertEquals(
-    renderedRows(`## Load-bearing premises
+Deno.test("Premises tables without Proved show bottom row first on design pages; formatted dates sort normally", () => {
+  const md = `## Load-bearing premises
 
 | Entry |
 |---|
@@ -378,10 +399,23 @@ Deno.test("Premises tables without Proved keep file order; formatted dates sort 
 |---|---|
 | Old | \`2026-10-01\` |
 | Empty | |
-| New | **2026-10-12** |`),
+| New | **2026-10-12** |`;
+  assertEquals(
+    renderedRows(md),
+    [
+      [["Second"], ["First"]],
+      [["New", "<strong>2026-10-12</strong>"], ["Old", "<code>2026-10-01</code>"], ["Empty", ""]],
+    ],
+  );
+  assertEquals(
+    renderedRows(md, { isPlanPage: true }),
     [
       [["First"], ["Second"]],
-      [["New", "<strong>2026-10-12</strong>"], ["Old", "<code>2026-10-01</code>"], ["Empty", ""]],
+      [
+        ["Old", "<code>2026-10-01</code>"],
+        ["Empty", ""],
+        ["New", "<strong>2026-10-12</strong>"],
+      ],
     ],
   );
 });
@@ -845,16 +879,16 @@ Second instance
   const html = renderDesignDoc(md);
   const mainContent = html.split("<main>")[1]?.split("</main>")[0] ?? "";
 
-  // Slug deduplication: duplicate-1
+  // Slug deduplication: duplicate-2
   assertStringIncludes(html, 'href="#duplicate"');
-  assertStringIncludes(html, 'href="#duplicate-1"');
-  assertStringIncludes(mainContent, '<h2 id="duplicate-1">Duplicate</h2>');
+  assertStringIncludes(html, 'href="#duplicate-2"');
+  assertStringIncludes(mainContent, '<h2 id="duplicate-2">Duplicate</h2>');
 
   // Horizontal rule
   assertStringIncludes(mainContent, "<hr>");
 
   // Heading level 4
-  assertStringIncludes(mainContent, "<h4>Level 4 Heading</h4>");
+  assertStringIncludes(mainContent, '<h4 id="level-4-heading">Level 4 Heading</h4>');
 
   // Blockquote
   assertStringIncludes(
@@ -1010,3 +1044,807 @@ Deno.test("Rendered Chrome check at 1600 x 1000 finds no near-white pixel", asyn
     await Deno.remove(tempDir, { recursive: true });
   }
 });
+
+Deno.test("Plan page: only the Gate 2 table starts on all, and the revision history keeps file order", () => {
+  const planHeader =
+    "| # | Proposed title | Epic / child of | Model tier | Priority | Repo | Design | Tests | Closes when |";
+  const planRows = Array.from(
+    { length: 11 },
+    (_, i) =>
+      `| ${i + 1} | Plan row ${
+        i + 1
+      } | row 1 | Terra | High | web-jam-tools | design.md | Tests | \`deno task test\` passes |`,
+  );
+  const otherRows = Array.from({ length: 12 }, (_, i) => `| Item ${i + 1} | ${i + 1} |`);
+  const md = [
+    "# Plan",
+    "",
+    "## Revision History",
+    "",
+    "| Version | Date | Notes |",
+    "|---|---|---|",
+    "| 1.0 | 2026-11-01 | First revision |",
+    "| 2.0 | 2026-11-02 | Second revision |",
+    "",
+    "## Phase 2 — The Issue Plan",
+    "",
+    planHeader,
+    "|---|---|---|---|---|---|---|---|---|",
+    ...planRows,
+    "",
+    "## Other",
+    "",
+    "| Name | Count |",
+    "|---|---|",
+    ...otherRows,
+  ].join("\n");
+  const html = renderDesignDoc(md, "Plan", { isPlanPage: true });
+  assertStringIncludes(html, "First revision");
+  assertStringIncludes(html, "Second revision");
+  assertEquals(html.indexOf("First revision") < html.indexOf("Second revision"), true);
+  assertEquals(html.match(/data-default-size="all"/g)?.length, 1);
+  assertEquals(html.match(/<div class="table-wrapper">/g)?.length, 2);
+  assertEquals(html.match(/plan-table-total">Total rows/g)?.length, 1);
+
+  const regularHtml = renderDesignDoc(md);
+  assertEquals(regularHtml.includes('class="plan-table-total"'), false);
+  assertEquals(regularHtml.includes('data-default-size="all"'), false);
+  assertEquals(
+    regularHtml.indexOf("Second revision") < regularHtml.indexOf("First revision"),
+    true,
+  );
+  assertEquals(regularHtml.indexOf("Item 12") < regularHtml.indexOf("Item 1</td>"), true);
+});
+
+Deno.test("Gate 1 page renders otherDesignSweep table with revised, noted, and unreadable-noted entries", () => {
+  const md = `# Owner Design
+
+## Revision History
+
+| Version | Date | Summary |
+|---|---|---|
+| 1.0.0 | 2026-11-21 | Initial |
+
+## Body
+
+Rule content.
+`;
+  const html = renderDesignDoc(md, "Owner", {
+    otherDesignSweep: {
+      terms: ["Hydrogen", "2.28.0"],
+      checkedAt: "2026-11-21T12:00:00Z",
+      presentingDay: "2026-11-21",
+      entries: [
+        {
+          otherPath: "/tmp/docs/pointer-design.md",
+          lines: [14],
+          terms: ["Hydrogen"],
+          status: "revised",
+          revisionDate: "2026-11-21",
+        },
+        {
+          otherPath: "/tmp/docs/workflow-design.md",
+          lines: [9, 22],
+          terms: ["Hydrogen", "2.28.0"],
+          status: "noted",
+          reason: "Uses owner result in local workflow <script> & nothing restated",
+        },
+        {
+          otherPath: "/tmp/docs/locked-design.md",
+          lines: [],
+          terms: [],
+          status: "unreadable-noted",
+          reason: "Permission denied on archive mount",
+        },
+      ],
+    },
+  });
+
+  assertStringIncludes(html, 'href="#other-designs-checked-for-changed-rulings"');
+  assertStringIncludes(
+    html,
+    '<h2 id="other-designs-checked-for-changed-rulings">Other designs checked for changed rulings</h2>',
+  );
+  assertStringIncludes(html, "<code>Hydrogen</code>, <code>2.28.0</code>");
+  assertStringIncludes(html, "<td><code>/tmp/docs/pointer-design.md</code></td>");
+  assertStringIncludes(html, "<td>Revised</td>");
+  assertStringIncludes(html, "<td>Revised on 2026-11-21</td>");
+  assertStringIncludes(html, "<td>9, 22</td>");
+  assertStringIncludes(html, "<td>Noted</td>");
+  assertStringIncludes(
+    html,
+    "<td>Uses owner result in local workflow &lt;script&gt; &amp; nothing restated</td>",
+  );
+  assertStringIncludes(html, "<td>Unchecked (unreadable, noted)</td>");
+  assertStringIncludes(html, "<td>Permission denied on archive mount</td>");
+});
+
+Deno.test("Gate 1 page renders otherDesignSweep with zero hits and omits it on plan pages", () => {
+  const md = "# Owner\n\n## Section\nBody.\n";
+  const html = renderDesignDoc(md, "Owner", {
+    otherDesignSweep: {
+      terms: ["Hydrogen"],
+      checkedAt: "2026-11-21T12:00:00Z",
+      presentingDay: "2026-11-21",
+      entries: [],
+    },
+  });
+  assertStringIncludes(html, "Other designs checked for changed rulings");
+  assertStringIncludes(html, "No hits found in other design documents.");
+
+  const planHtml = renderDesignDoc(md, "Owner", {
+    isPlanPage: true,
+    otherDesignSweep: {
+      terms: ["Hydrogen"],
+      checkedAt: "2026-11-21T12:00:00Z",
+      presentingDay: "2026-11-21",
+      entries: [],
+    },
+  });
+  assertFalse(planHtml.includes("other-design-sweep"));
+});
+
+Deno.test("renderDesignDoc assigns deterministic id anchors on h2, h3, and h4 with -2, -3 deduplication across heading levels", () => {
+  const md = `# Anchors Test
+
+### History tables point at the body
+First instance.
+
+#### Sub check
+Sub details.
+
+### History tables point at the body
+Second instance.
+
+## Shared Name
+H2 first.
+
+### Shared Name
+H3 second.
+
+#### Shared Name
+H4 third.
+`;
+  const html = renderDesignDoc(md);
+  const mainContent = html.split("<main>")[1]?.split("</main>")[0] ?? "";
+
+  assertStringIncludes(
+    mainContent,
+    '<h3 id="history-tables-point-at-the-body">History tables point at the body</h3>',
+  );
+  assertStringIncludes(mainContent, '<h4 id="sub-check">Sub check</h4>');
+  assertStringIncludes(
+    mainContent,
+    '<h3 id="history-tables-point-at-the-body-2">History tables point at the body</h3>',
+  );
+  assertStringIncludes(mainContent, '<h2 id="shared-name">Shared Name</h2>');
+  assertStringIncludes(mainContent, '<h3 id="shared-name-2">Shared Name</h3>');
+  assertStringIncludes(mainContent, '<h4 id="shared-name-3">Shared Name</h4>');
+  assertStringIncludes(html, 'href="#shared-name"');
+});
+
+Deno.test("renderDesignDoc assigns id anchors on appendix ### details in document order and auto-opens hash targets", () => {
+  const md = `# Appendix Anchors Test
+
+## Overview
+Body content.
+
+### Duplicate Cases
+Body subsection.
+
+## Appendix D — Case Lists
+
+### Model-label cases
+Cases list.
+
+### Duplicate Cases
+Appendix subsection.
+`;
+  const html = renderDesignDoc(md);
+  const mainContent = html.split("<main>")[1]?.split("</main>")[0] ?? "";
+
+  assertStringIncludes(mainContent, '<h3 id="duplicate-cases">Duplicate Cases</h3>');
+  assertStringIncludes(
+    mainContent,
+    '<details id="model-label-cases">\n  <summary>Model-label cases</summary>',
+  );
+  assertStringIncludes(
+    mainContent,
+    '<details id="duplicate-cases-2">\n  <summary>Duplicate Cases</summary>',
+  );
+  assertStringIncludes(html, "openDetailsForHash");
+  assertStringIncludes(html, 'window.addEventListener("hashchange", openDetailsForHash)');
+});
+
+Deno.test("Revision table is placed first directly under the title on design pages even when written lower down", () => {
+  const md = `# My Design Doc
+
+Intro paragraph that sat above sections.
+
+## Overview
+
+\`\`\`md
+## Revision History
+\`\`\`
+
+Overview body.
+
+## Revision History
+
+| Version | Date | Summary |
+|---|---|---|
+| 1.0.0 | 2026-10-01 | Initial |
+| 1.1.0 | 2026-10-20 | Latest |
+
+## Appendix A
+
+Appendix body.
+`;
+  const html = renderDesignDoc(md);
+  const mainContent = html.split("<main>")[1]?.split("</main>")[0] ?? "";
+  const h1Pos = mainContent.indexOf("<h1>My Design Doc</h1>");
+  const revPos = mainContent.indexOf('<h2 id="revision-history">Revision History</h2>');
+  const overviewPos = mainContent.indexOf('<h2 id="overview">Overview</h2>');
+  const appendixPos = mainContent.indexOf('<h2 id="appendix-a">Appendix A</h2>');
+
+  assert(h1Pos >= 0 && revPos > h1Pos, "Revision History follows H1");
+  assert(revPos < overviewPos && overviewPos < appendixPos, "Revision History precedes Overview");
+  // The text directly between <h1>...</h1> and <h2 id="revision-history"> has no other section.
+  assertFalse(mainContent.slice(h1Pos, revPos).includes("<h2"));
+
+  // TOC lists Revision History first, matching body order.
+  const tocSection = html.split('<nav class="toc">')[1]?.split("</nav>")[0] ?? "";
+  assert(
+    tocSection.indexOf('href="#revision-history"') < tocSection.indexOf('href="#overview"'),
+  );
+
+  // Latest revision row is shown first.
+  assert(mainContent.indexOf("1.1.0") < mainContent.indexOf("1.0.0"));
+
+  // Fenced example remained in Overview's code block rather than being hoisted.
+  assertStringIncludes(
+    mainContent.slice(overviewPos, appendixPos),
+    '<pre><code class="language-md">## Revision History</code></pre>',
+  );
+
+  // Also works with fallbackTitle when markdown has no H1.
+  const noH1Html = renderDesignDoc(
+    `## Overview
+
+Text.
+
+## Revision History
+
+| Version | Date |
+|---|---|
+| 1.0.0 | 2026-10-01 |
+`,
+    "Fallback Doc Title",
+  );
+  const noH1Main = noH1Html.split("<main>")[1]?.split("</main>")[0] ?? "";
+  assert(
+    noH1Main.indexOf("<h1>Fallback Doc Title</h1>") <
+      noH1Main.indexOf('<h2 id="revision-history">Revision History</h2>'),
+  );
+  assert(
+    noH1Main.indexOf('<h2 id="revision-history">Revision History</h2>') <
+      noH1Main.indexOf('<h2 id="overview">Overview</h2>'),
+  );
+});
+
+Deno.test("Images on the rendered page: renders local images beside doc and leaves remote, outside, non-image, and raw HTML as text", () => {
+  const rootDir = Deno.makeTempDirSync({ prefix: "render-doc-images-" });
+  const docDir = path.join(rootDir, "design");
+  const subImgDir = path.join(docDir, "img");
+  const otherDir = path.join(rootDir, "other");
+  const outDir = path.join(rootDir, "output");
+  Deno.mkdirSync(subImgDir, { recursive: true });
+  Deno.mkdirSync(otherDir, { recursive: true });
+  Deno.mkdirSync(outDir, { recursive: true });
+
+  try {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46]);
+    const svgContent = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>';
+    Deno.writeFileSync(path.join(docDir, "gigs-gig-page-phone.png"), pngBytes);
+    Deno.writeTextFileSync(path.join(subImgDir, "diagram.svg"), svgContent);
+    Deno.writeFileSync(path.join(docDir, "photo.jpg"), jpgBytes);
+    Deno.writeFileSync(path.join(docDir, "pic.webp"), webpBytes);
+    Deno.writeFileSync(path.join(otherDir, "a.png"), pngBytes);
+    Deno.writeTextFileSync(path.join(docDir, "a.js"), "console.log(1);");
+    Deno.symlinkSync(path.join(otherDir, "a.png"), path.join(docDir, "escaped-link.png"));
+
+    const md = `# Images Test
+
+## Mockups
+
+![phone](gigs-gig-page-phone.png)
+
+![diagram](img/diagram.svg)
+
+![photo](photo.jpg)
+
+![pic](pic.webp)
+
+#### Heading image ![head-phone](gigs-gig-page-phone.png)
+
+![remote](https://example.com/a.png)
+
+![outside](../other/a.png)
+
+![encoded](%2e%2e/other/a.png)
+
+![missing](nope.png)
+
+![symlink](escaped-link.png)
+
+![script](a.js)
+
+<img src="gigs-gig-page-phone.png" onerror="alert(1)">
+
+![a "quoted" alt](gigs-gig-page-phone.png)
+`;
+    const mdPath = path.join(docDir, "doc.md");
+    const htmlPath = path.join(outDir, "doc.html");
+    Deno.writeTextFileSync(mdPath, md);
+    renderDesignDocFile(mdPath, htmlPath);
+    const html = Deno.readTextFileSync(htmlPath);
+    const main = html.split("<main>")[1]?.split("</main>")[0] ?? "";
+
+    // Sized to the page via stylesheet
+    assertStringIncludes(html, "img, svg {\n      max-width: 100%;\n    }");
+    assertStringIncludes(html, "img {\n      height: auto;\n    }");
+
+    // Valid local images render as <img> with embedded data URIs from files beside the doc
+    assertMatch(main, /<img src="data:image\/png;base64,[^"]+" alt="phone">/);
+    assertMatch(main, /<img src="data:image\/svg\+xml;base64,[^"]+" alt="diagram">/);
+    assertMatch(main, /<img src="data:image\/jpeg;base64,[^"]+" alt="photo">/);
+    assertMatch(main, /<img src="data:image\/webp;base64,[^"]+" alt="pic">/);
+    assertMatch(
+      main,
+      /<h4 id="heading-image-head-phonegigs-gig-page-phonepng">Heading image <img src="data:image\/png;base64,[^"]+" alt="head-phone"><\/h4>/,
+    );
+
+    // Quoted alt attribute is HTML-escaped
+    assertMatch(
+      main,
+      /<img src="data:image\/png;base64,[^"]+" alt="a &quot;quoted&quot; alt">/,
+    );
+
+    // Remote, outside-folder (literal and percent-encoded), missing, escaping symlink, and non-image
+    // paths render as literal text (no <img> or <a>)
+    assertStringIncludes(main, "![remote](https://example.com/a.png)");
+    assertStringIncludes(main, "![outside](../other/a.png)");
+    assertStringIncludes(main, "![encoded](%2e%2e/other/a.png)");
+    assertStringIncludes(main, "![missing](nope.png)");
+    assertStringIncludes(main, "![symlink](escaped-link.png)");
+    assertStringIncludes(main, "![script](a.js)");
+    assertFalse(main.includes('src="%2e%2e/other/a.png"'));
+    assertFalse(main.includes('src="nope.png"'));
+    assertFalse(main.includes('https://example.com/a.png">'));
+    assertFalse(main.includes('<a href="https://example.com/a.png"'));
+    assertFalse(main.includes('<a href="../other/a.png"'));
+    assertFalse(main.includes('<a href="%2e%2e/other/a.png"'));
+    assertFalse(main.includes('<a href="nope.png"'));
+    assertFalse(main.includes('<a href="a.js"'));
+
+    // Without docDir, even a relative image filename is never emitted as a live <img>
+    assertEquals(
+      parseInlineMarkdown("![phone](gigs-gig-page-phone.png)"),
+      "![phone](gigs-gig-page-phone.png)",
+    );
+
+    // Raw <img> HTML stays escaped
+    assertStringIncludes(
+      main,
+      "&lt;img src=&quot;gigs-gig-page-phone.png&quot; onerror=&quot;alert(1)&quot;&gt;",
+    );
+    assertFalse(main.includes('onerror="alert(1)"'));
+  } finally {
+    Deno.removeSync(rootDir, { recursive: true });
+  }
+});
+
+Deno.test("Revision highlights: highlights changed heading, paragraph, list item, table row, deletion markers, and top banner", () => {
+  const approvedMd = `# Design Doc
+
+## Revision History
+
+| Version | Date | Why |
+|---|---|---|
+| 1.0.0 | 2026-10-01 | Initial version |
+
+## Overview
+
+Unchanged intro paragraph.
+
+Paragraph that will change.
+
+Paragraph that will be deleted.
+
+- Keep bullet
+- Edit bullet
+
+## Details
+
+| Item | State |
+|---|---|
+| Row A | unchanged |
+| Row B | deleted |
+`;
+
+  const revisedMd = `# Design Doc
+
+## Revision History
+
+| Version | Date | Why |
+|---|---|---|
+| 1.0.0 | 2026-10-01 | Initial version |
+| 1.1.0 | 2026-11-26 | Updated overview |
+
+## Overview Revised
+
+Unchanged intro paragraph.
+
+Paragraph that changed in revision.
+
+- Keep bullet
+- Edited bullet
+- Added bullet
+
+## Details
+
+| Item | State |
+|---|---|
+| Row A | unchanged |
+| Row C | added |
+`;
+
+  const html = renderDesignDoc(revisedMd, "Design Doc", {
+    approvedMarkdown: approvedMd,
+    approvedAt: "2026-10-01T12:00:00.000Z",
+  });
+  const main = html.split("<main>")[1]?.split("</main>")[0] ?? "";
+
+  // Subtle dark-mode styling and transparent table containers
+  assertStringIncludes(html, "rgba(250, 204, 21, 0.085)");
+  assertStringIncludes(html, "border-left: 2px solid rgba(250, 204, 21, 0.75);");
+  assertStringIncludes(html, "box-shadow: inset 2px 0 0 rgba(250, 204, 21, 0.75);");
+  assertStringIncludes(html, "background-color: transparent;");
+  assertStringIncludes(html, "body.highlights-hidden");
+
+  // Changed heading, paragraph, list items, table rows, and deletion marker
+  assertStringIncludes(
+    main,
+    '<h2 id="overview-revised" class="rev-changed" data-rev-change="true">Overview Revised</h2>',
+  );
+  assertStringIncludes(main, "<p>Unchanged intro paragraph.</p>");
+  assertStringIncludes(
+    main,
+    '<p class="rev-changed" data-rev-change="true">Paragraph that changed in revision.</p>',
+  );
+  assertStringIncludes(
+    main,
+    '<div class="rev-removed" data-rev-change="true"><span class="rev-removed-badge">removed here</span></div>',
+  );
+  assertStringIncludes(main, "  <li>Keep bullet</li>");
+  assertStringIncludes(
+    main,
+    '  <li class="rev-changed" data-rev-change="true">Edited bullet</li>',
+  );
+  assertStringIncludes(
+    main,
+    '  <li class="rev-changed" data-rev-change="true">Added bullet</li>',
+  );
+
+  // Revision History: only the new row (1.1.0) is highlighted; old row (1.0.0) stays plain
+  assertStringIncludes(
+    main,
+    '<tr class="rev-changed" data-rev-change="true">\n  <td>1.1.0</td>',
+  );
+  assertStringIncludes(main, "<tr>\n  <td>1.0.0</td>");
+
+  // Details table: Row C is highlighted; Row A stays plain
+  assertStringIncludes(main, "<tr>\n  <td>Row A</td>");
+  assertStringIncludes(
+    main,
+    '<tr class="rev-changed" data-rev-change="true">\n  <td>Row C</td>',
+  );
+
+  // Top banner reports exact change count + date + Next change & Hide highlights buttons
+  // Changes: 1.1.0 row (1) + Overview Revised (2) + changed paragraph (3) + removed paragraph (4) + Edited bullet (5) + Added bullet (6) + Row C (7) = 7
+  assertStringIncludes(main, "7 changes since you approved this on 2026-10-01");
+  assertStringIncludes(main, 'id="rev-next-btn">Next change</button>');
+  assertStringIncludes(main, 'id="rev-toggle-btn" aria-pressed="false">Hide highlights</button>');
+});
+
+Deno.test("Revision highlights: deletion markers inside lists and tables and singular/zero banner states", () => {
+  const approvedListAndTable = `# Test
+
+## Items
+
+- First
+- Removed item
+- Last
+
+| Col |
+|---|
+| Keep |
+| Drop |
+`;
+  const revisedListAndTable = `# Test
+
+## Items
+
+- First
+- Last
+
+| Col |
+|---|
+| Keep |
+`;
+  const html = renderDesignDoc(revisedListAndTable, "Test", {
+    approvedMarkdown: approvedListAndTable,
+    approvedAt: "2026-11-20",
+  });
+  const main = html.split("<main>")[1]?.split("</main>")[0] ?? "";
+  assertStringIncludes(
+    main,
+    '<li class="rev-removed-item" data-rev-change="true"><span class="rev-removed-badge">removed here</span></li>',
+  );
+  assertStringIncludes(
+    main,
+    '<tr class="rev-removed-row" data-rev-change="true">\n  <td colspan="1"><span class="rev-removed-badge">removed here</span></td>\n</tr>',
+  );
+  assertStringIncludes(main, "2 changes since you approved this on 2026-11-20");
+
+  // Single change uses singular "1 change"
+  const singleHtml = renderDesignDoc("# Test\n\nNew text.\n", "Test", {
+    approvedMarkdown: "# Test\n\nOld text.\n",
+    approvedAt: "2026-11-20",
+  });
+  assertStringIncludes(singleHtml, "1 change since you approved this on 2026-11-20");
+
+  // Identical approved copy shows 0 changes with Next change button disabled
+  const zeroHtml = renderDesignDoc("# Test\n\nSame text.\n", "Test", {
+    approvedMarkdown: "# Test\n\nSame text.\n",
+    approvedAt: "2026-11-20",
+  });
+  assertStringIncludes(zeroHtml, "0 changes since you approved this on 2026-11-20");
+  assertStringIncludes(zeroHtml, 'id="rev-next-btn" disabled>Next change</button>');
+});
+
+Deno.test("Revision highlights: omitted approved copy and Gate 2 plan pages never render highlights or banner", () => {
+  const md = `# Plan Page
+
+## Section
+
+Updated paragraph.
+`;
+  const withoutCopy = renderDesignDoc(md);
+  const withoutMain = withoutCopy.split("<main>")[1]?.split("</main>")[0] ?? "";
+  assertFalse(withoutMain.includes('id="rev-banner"'));
+  assertFalse(withoutMain.includes('id="rev-missing-baseline-banner"'));
+  assertFalse(withoutMain.includes("rev-changed"));
+  assertFalse(withoutMain.includes("data-rev-change"));
+  assertFalse(withoutMain.includes("since you approved this"));
+  assertFalse(withoutMain.includes("No approved baseline copy was found"));
+
+  const planPageWithCopy = renderDesignDoc(md, "Plan Page", {
+    isPlanPage: true,
+    approvedMarkdown: "# Plan Page\n\n## Section\n\nOld paragraph.\n",
+    approvedAt: "2026-11-20",
+    missingApprovedBaseline: true,
+  });
+  const planMain = planPageWithCopy.split("<main>")[1]?.split("</main>")[0] ?? "";
+  assertFalse(planMain.includes('id="rev-banner"'));
+  assertFalse(planMain.includes('id="rev-missing-baseline-banner"'));
+  assertFalse(planMain.includes("rev-changed"));
+  assertFalse(planMain.includes("data-rev-change"));
+  assertFalse(planMain.includes("since you approved this"));
+  assertFalse(planMain.includes("No approved baseline copy was found"));
+});
+
+Deno.test("Revision highlights: missingApprovedBaseline renders notice bar only for Gate 1 design docs without approvedMarkdown", () => {
+  const md = `# Sample Design
+
+## Section
+
+Revised content.
+`;
+  const missingResult = renderDesignDocWithMeta(md, "Sample Design", {
+    missingApprovedBaseline: true,
+    approvedAt: "2026-11-20",
+  });
+  assertEquals(missingResult.changeCount, 0);
+  const missingMain = missingResult.html.split("<main>")[1]?.split("</main>")[0] ?? "";
+  assertStringIncludes(missingMain, 'id="rev-missing-baseline-banner"');
+  assertStringIncludes(
+    missingMain,
+    "No approved baseline copy was found for the 2026-11-20 approval — yellow revision highlights are unavailable for this presentation; approving Gate 1 will save a fresh baseline.",
+  );
+  assertFalse(missingMain.includes('id="rev-banner"'));
+  assertFalse(missingMain.includes("data-rev-change"));
+
+  const comparedResult = renderDesignDocWithMeta(md, "Sample Design", {
+    approvedMarkdown: "# Sample Design\n\n## Section\n\nOriginal content.\n",
+    approvedAt: "2026-11-20",
+    missingApprovedBaseline: true,
+  });
+  assertEquals(comparedResult.changeCount, 1);
+  assertStringIncludes(comparedResult.html, 'id="rev-banner"');
+  assertFalse(comparedResult.html.includes('id="rev-missing-baseline-banner"'));
+});
+
+Deno.test("Revision highlights: computeNextChangeIndex advances and wraps cleanly in exported and embedded script", () => {
+  assertEquals(computeNextChangeIndex(-1, 3), 0);
+  assertEquals(computeNextChangeIndex(0, 3), 1);
+  assertEquals(computeNextChangeIndex(1, 3), 2);
+  assertEquals(computeNextChangeIndex(2, 3), 0);
+  assertEquals(computeNextChangeIndex(0, 0), -1);
+
+  const html = renderDesignDoc("# Doc\n\nAfter.\n", "Doc", {
+    approvedMarkdown: "# Doc\n\nBefore.\n",
+    approvedAt: "2026-11-20",
+  });
+  const embedded = html.match(/var computeNext = ([\s\S]*?);\s*var changes =/);
+  assert(embedded, "Generated HTML must include computeNext helper");
+  const computeEmbedded = new Function(
+    `return (${embedded[1]});`,
+  )() as typeof computeNextChangeIndex;
+  for (const [idx, total] of [[-1, 4], [0, 4], [3, 4], [0, 0]] as const) {
+    assertEquals(computeEmbedded(idx, total), computeNextChangeIndex(idx, total));
+  }
+});
+
+Deno.test("Revision highlights: a deleted block replaced by a block of another kind still gets a removed marker", () => {
+  const removedMarker =
+    '<div class="rev-removed" data-rev-change="true"><span class="rev-removed-badge">removed here</span></div>';
+  const count = (html: string) => html.split(removedMarker).length - 1;
+  const render = (approvedMarkdown: string, revised: string) =>
+    renderDesignDoc(revised, "Test", { approvedMarkdown, approvedAt: "2026-11-20" });
+
+  // Approved list replaced by a paragraph: marker, then the highlighted paragraph.
+  const listToParagraph = render(
+    "# Test\n\n## Items\n\n- old a\n- old b\n",
+    "# Test\n\n## Items\n\nBrand new paragraph.\n",
+  );
+  const listMain = listToParagraph.split("<main>")[1]?.split("</main>")[0] ?? "";
+  assertEquals(count(listMain), 1);
+  assertStringIncludes(
+    listMain,
+    '<p class="rev-changed" data-rev-change="true">Brand new paragraph.</p>',
+  );
+  assertStringIncludes(listMain, "2 changes since you approved this on 2026-11-20");
+  assert(
+    listMain.indexOf(removedMarker) <
+      listMain.indexOf('<p class="rev-changed" data-rev-change="true">Brand new paragraph.</p>'),
+    "marker stands where the deleted list was, before its replacement",
+  );
+
+  // Paragraph replaced by a table, and a code block replaced by a paragraph, behave the same.
+  const paragraphToTable = render(
+    "# Test\n\n## Items\n\nOld paragraph text.\n",
+    "# Test\n\n## Items\n\n| A |\n|---|\n| 1 |\n",
+  );
+  assertEquals(count(paragraphToTable.split("<main>")[1] ?? ""), 1);
+  const codeToParagraph = render(
+    "# Test\n\n## Items\n\n```\nold code\n```\n",
+    "# Test\n\n## Items\n\nReplacement paragraph.\n",
+  );
+  assertEquals(count(codeToParagraph.split("<main>")[1] ?? ""), 1);
+
+  // Two paragraphs replaced by one still renders exactly one marker (unchanged behaviour).
+  const twoToOne = render(
+    "# Test\n\n## Items\n\nFirst old paragraph.\n\nSecond old paragraph.\n",
+    "# Test\n\n## Items\n\nOne new paragraph.\n",
+  );
+  assertEquals(count(twoToOne.split("<main>")[1] ?? ""), 1);
+});
+
+Deno.test("computePagerRowModel: marker rows are never counted and follow their anchor data row", () => {
+  assertEquals(computePagerRowModel([]), { dataRowIndexes: [], markers: [] });
+  assertEquals(computePagerRowModel([false, false]), { dataRowIndexes: [0, 1], markers: [] });
+  assertEquals(computePagerRowModel([false, true, false, true, true]), {
+    dataRowIndexes: [0, 2],
+    markers: [
+      { rowIndex: 1, anchor: 1 },
+      { rowIndex: 3, anchor: 1 },
+      { rowIndex: 4, anchor: 1 },
+    ],
+  });
+  // A leading marker stays with the first data row; only markers means nothing to page.
+  assertEquals(computePagerRowModel([true, false]), {
+    dataRowIndexes: [1],
+    markers: [{ rowIndex: 0, anchor: 0 }],
+  });
+  assertEquals(computePagerRowModel([true]), {
+    dataRowIndexes: [],
+    markers: [{ rowIndex: 0, anchor: 0 }],
+  });
+});
+
+Deno.test("Revision highlights: removed-here table rows stay out of the pager's row count", () => {
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => `| Row ${i + 1} |`).join("\n");
+  const approved = `# Test\n\n## Rows\n\n| Col |\n|---|\n${rows(11)}\n`;
+  const revised = `# Test\n\n## Rows\n\n| Col |\n|---|\n${rows(10)}\n`;
+  const html = renderDesignDoc(revised, "Test", {
+    approvedMarkdown: approved,
+    approvedAt: "2026-11-20",
+  });
+  const tbody = html.split("<tbody>")[1]?.split("</tbody>")[0] ?? "";
+
+  // The marker is a real <tr>, so the table holds 11 <tr>s but only 10 data rows.
+  assertEquals(tbody.split("<tr").length - 1, 11);
+  assertEquals(tbody.split('class="rev-removed-row"').length - 1, 1);
+
+  // The page script derives its row list from the model, so the marker is not a counted row.
+  const embedded = html.match(/var computeRowModel = ([\s\S]*?);\s*var computePagination =/);
+  assert(embedded, "Generated HTML must include the computeRowModel helper");
+  const computeEmbedded = new Function(
+    `return (${embedded[1]});`,
+  )() as typeof computePagerRowModel;
+  // Flags come from the rendered rows. Tables render newest first, so the deleted 11th row's
+  // marker is the first <tr> and stays with the first data row.
+  const flags = tbody.split("<tr").slice(1).map((tr) => tr.startsWith(' class="rev-removed-row"'));
+  assertEquals(computeEmbedded(flags), computePagerRowModel(flags));
+  assertEquals(computePagerRowModel(flags).dataRowIndexes.length, 10);
+  assertEquals(computePagerRowModel(flags).markers, [{ rowIndex: 0, anchor: 0 }]);
+  assertFalse(
+    html.includes('var rows = Array.prototype.slice.call(tbody.querySelectorAll("tr"));'),
+  );
+});
+
+const revisionUpgradeCases = [
+  { name: "em dash", tail: "—", oldChanged: false, addRow: false, other: false },
+  { name: "empty cell", tail: "", oldChanged: false, addRow: false, other: false },
+  { name: "new revision", tail: "—", oldChanged: false, addRow: true, other: false },
+  { name: "edited historical text", tail: "—", oldChanged: true, addRow: false, other: false },
+  {
+    name: "added requirements",
+    tail: "Added: [Sec](#sec)",
+    oldChanged: true,
+    addRow: false,
+    other: false,
+  },
+  { name: "non-revision table", tail: "—", oldChanged: true, addRow: false, other: true },
+];
+
+for (const testCase of revisionUpgradeCases) {
+  Deno.test(`Revision table upgrade: ${testCase.name}`, () => {
+    const heading = testCase.other ? "Other Table" : "Revision History";
+    const oldHeaders = testCase.other
+      ? "| A | B | C | D |"
+      : "| Version | Date | Epic / Issue | Summary |";
+    const newHeaders = testCase.other
+      ? "| A | B | C | D | E |"
+      : "| Version | Date | Epic / Issue | Why | Added / Modified Requirements |";
+    const original = testCase.other
+      ? "| 1 | 2 | 3 | 4 |"
+      : "| 1.0.0 | 2026-11-13 | [issue](url) | Initial text. |";
+    const prefix = testCase.other
+      ? "1 | 2 | 3 | 4"
+      : `1.0.0 | 2026-11-13 | [issue](url) | ${
+        testCase.name === "edited historical text" ? "Edited text." : "Initial text."
+      }`;
+    const approved = `# Design\n\n## ${heading}\n\n${oldHeaders}\n|---|---|---|---|\n${original}\n`;
+    const added = testCase.addRow
+      ? "\n| 1.1.0 | 2026-12-01 | [issue](url) | Reason. | Added: [Sec](#sec) |"
+      : "";
+    const revised =
+      `# Design\n\n## ${heading}\n\n${newHeaders}\n|---|---|---|---|---|\n| ${prefix} | ${testCase.tail} |${added}\n`;
+    const html = renderDesignDoc(revised, "Design", { approvedMarkdown: approved });
+    const value = testCase.other ? "1" : "1.0.0";
+    const changed = `<tr class="rev-changed" data-rev-change="true">\n  <td>${value}</td>`;
+    const unchanged = `<tr>\n  <td>${value}</td>`;
+    assertStringIncludes(html, testCase.oldChanged ? changed : unchanged);
+    assertFalse(html.includes(testCase.oldChanged ? unchanged : changed));
+    if (testCase.addRow) {
+      assertStringIncludes(
+        html,
+        '<tr class="rev-changed" data-rev-change="true">\n  <td>1.1.0</td>',
+      );
+    }
+  });
+}

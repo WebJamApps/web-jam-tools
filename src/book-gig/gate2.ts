@@ -288,6 +288,8 @@ export class Gate2ReviewSession {
     notes?: string;
     explicitApproval: boolean;
     batchId?: string;
+    /** The Gate 1 revision these drafts were reviewed against. */
+    venueApprovalRevision: string;
   }): Promise<Gate2ApprovalRecord> {
     if (!options.explicitApproval) {
       throw new Error(
@@ -311,6 +313,7 @@ export class Gate2ReviewSession {
         batchId,
         weekend: this.weekend,
         draftFingerprints,
+        venueApprovalRevision: options.venueApprovalRevision,
         approver,
         notes: options.notes ||
           `Gate 2 draft copy approval (${draftFingerprints.length} email draft(s) approved)`,

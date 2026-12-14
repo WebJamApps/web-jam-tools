@@ -10,15 +10,12 @@ import {
   extractDirectCommandHookScripts,
   getGitTrackedModes,
 } from "../hooks/lib/direct_hook_commands.ts";
+import { readLocalInstallerContent } from "../hooks/lib/check_hook_install_drift.ts";
 
-const INSTALL_HOOKS_PATH = new URL(
-  "../scripts/install-hooks.sh",
-  import.meta.url,
-).pathname;
 const REPO_DIR = new URL("../", import.meta.url).pathname;
 
 Deno.test("extractDirectCommandHookScripts extracts Claude and agy direct commands from install-hooks.sh", () => {
-  const installerContent = Deno.readTextFileSync(INSTALL_HOOKS_PATH);
+  const installerContent = readLocalInstallerContent(REPO_DIR);
   const direct = extractDirectCommandHookScripts(installerContent);
 
   // Must include Claude Code SessionStart hooks
@@ -35,7 +32,12 @@ Deno.test("extractDirectCommandHookScripts extracts Claude and agy direct comman
   assert(direct.has("require-issue-citation-titles.sh"));
   assert(direct.has("require-clear-communication.sh"));
 
+  // Must include Claude Code SubagentStart and SubagentStop hooks (web-jam-tools#708)
+  assert(direct.has("track-subagent-start.sh"));
+  assert(direct.has("track-subagent-stop.sh"));
+
   // Must include Claude Code PreToolUse and PostToolUse hooks
+  assert(direct.has("cap-concurrent-subagents.sh"));
   assert(direct.has("semver-push-reminder.sh"));
   assert(direct.has("block-secret-dumps.sh"));
   assert(direct.has("block-secret-literals.sh"));
@@ -56,12 +58,26 @@ Deno.test("extractDirectCommandHookScripts extracts Claude and agy direct comman
   assert(direct.has("block-production-media-change.sh"));
   assert(direct.has("scan-output-for-secrets.sh"));
 
+  // Must include the prompt hook (Claude Code UserPromptSubmit, agy PreInvocation)
+  assert(direct.has("block-personal-numbers-prompt.sh"));
+
   // Must include agy direct command wrapper
   assert(direct.has("agy-hook-shim.sh"));
 
   // Deliberately must NOT include bash-invoked targets or non-direct scripts
   assert(!direct.has("agy-model-guard.sh"));
   assert(!direct.has("block-agy-gmail-send-delete.sh"));
+});
+
+Deno.test("extractDirectCommandHookScripts reads each prompt hook array on its own", () => {
+  assertEquals(
+    [...extractDirectCommandHookScripts("USER_PROMPT_SUBMIT_HOOKS=(claude.sh)\n")],
+    ["claude.sh"],
+  );
+  assertEquals(
+    [...extractDirectCommandHookScripts("AGY_ONLY_PRE_INVOCATION_HOOKS=(agy.sh)\n")],
+    ["agy.sh"],
+  );
 });
 
 Deno.test("getGitTrackedModes reads tracked modes from git index", async () => {
@@ -74,6 +90,17 @@ Deno.test("getGitTrackedModes reads tracked modes from git index", async () => {
   assertExists(modes.get("opus-delegation-gate.sh"));
   assertExists(modes.get("prune-permission-allows-on-session-end.sh"));
   assertExists(modes.get("run_hook.sh"));
+
+  // The subagent cap hooks are direct commands too (web-jam-tools#708)
+  for (
+    const name of [
+      "cap-concurrent-subagents.sh",
+      "track-subagent-start.sh",
+      "track-subagent-stop.sh",
+    ]
+  ) {
+    assertEquals(modes.get(name), "100755", `${name} must be tracked executable`);
+  }
 
   // Direct commands are tracked as 100755
   assertEquals(modes.get("prune-permission-allows-on-session-end.sh"), "100755");

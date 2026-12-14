@@ -13,7 +13,7 @@
 #   - secret: fail on any finding
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TRIVY_IMAGE="aquasec/trivy:latest"
 
 # trivy_fs <host-path> <trivy fs flags...>

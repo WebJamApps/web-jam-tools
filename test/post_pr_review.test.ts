@@ -5,6 +5,56 @@ import { type Deps, run } from "../scripts/post-pr-review.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { REVIEW_SUMMARY_HEADER } from "../scripts/gh-write/guard.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
+import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
+
+for (const identity of AGY_IDENTITIES) {
+  Deno.test(`agy closing review signs as ${identity.conversationId}, preserving earlier quoted signatures`, () =>
+    withAgySigningFixture(async (signing) => {
+      const body =
+        `${REVIEW_SUMMARY_HEADER}\r\nEarlier:\r\n🤖 Reviewed by agy — Gemini Flash\r\nNotes\r\n🤖 Reviewed by agy — Gemini Flash\r\n`;
+      const calls: string[][] = [];
+      assertEquals(
+        await run(
+          ARGS,
+          fakeDeps({
+            signing,
+            readFileText: () => Promise.resolve(body),
+            runCmd: (cmd) => {
+              calls.push(cmd);
+              return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+            },
+          }),
+        ),
+        0,
+      );
+      const post = calls.find((cmd) => cmd[2] === "review")!;
+      const expected = body.slice(0, body.lastIndexOf("🤖 Reviewed")) +
+        `🤖 Reviewed by ${identity.author}\r\n`;
+      if (expected === body) {
+        assertEquals(post.slice(-2), ["--body-file", "/tmp/example-review.md"]);
+      } else assertEquals(post[post.indexOf("--body") + 1], expected);
+    }, identity));
+}
+
+Deno.test("agy review refuses missing identity before any GitHub call", () =>
+  withAgySigningFixture(async (signing, _env, recordPath) => {
+    await Deno.remove(recordPath);
+    const calls: string[][] = [];
+    assertEquals(
+      await run(
+        ARGS,
+        fakeDeps({
+          signing,
+          runCmd: (cmd) => {
+            calls.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+          },
+        }),
+      ),
+      1,
+    );
+    assertEquals(calls, []);
+  }));
 
 const REVIEWER_LINE = "🤖 Reviewed by Claude Code — Claude Sonnet 5.5";
 
@@ -31,9 +81,9 @@ const ARGS = [
 Deno.test("signing review u: only the closing reviewer line becomes Luna before posting", () =>
   withSigningFixture(async (signing) => {
     const body =
-      `${REVIEW_SUMMARY_HEADER}\r\n**Approved**\r\n🤖 Reviewed by Claude Code — Opus\r\nNotes\r\n\r\n🤖 Reviewed by Codex — GPT-6.1 Sol\r\n\r\n`;
+      `${REVIEW_SUMMARY_HEADER}\r\n**Approved**\r\n🤖 Reviewed by Claude Code — Opus\r\nNotes\r\n\r\n🤖 Reviewed by Codex — GPT-6.2 Sol\r\n\r\n`;
     const expected = body.replace(
-      "🤖 Reviewed by Codex — GPT-6.1 Sol",
+      "🤖 Reviewed by Codex — GPT-6.2 Sol",
       `🤖 Reviewed by ${LUNA_SIGNATURE}`,
     );
     const calls: string[][] = [];
@@ -84,7 +134,7 @@ Deno.test("signing review v: unset session preserves the original review file", 
       fakeDeps({
         readFileText: () =>
           Promise.resolve(
-            `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by Codex — GPT-6.1 Sol\n`,
+            `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by Codex — GPT-6.2 Sol\n`,
           ),
         signing: {
           env: () => undefined,

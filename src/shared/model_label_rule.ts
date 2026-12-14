@@ -5,8 +5,32 @@ export const DEFAULT_MODEL_LABELS_PATH = new URL(
   import.meta.url,
 );
 
+/** The shared lane has one label, Hydrogen. */
+export const SHARED_MODEL_LABELS = ["Hydrogen"] as const;
+
+/** Labels of models that left the team. A set holding one is refused, even beside a known label. */
+export const RETIRED_MODEL_LABELS = ["Argon", "Flash"] as const;
+
+/** The retired labels a set holds, in the order given. */
+export function retiredModelLabels(labels: readonly string[]): string[] {
+  return [
+    ...new Set(
+      labels.filter((label) => (RETIRED_MODEL_LABELS as readonly string[]).includes(label)),
+    ),
+  ];
+}
+
 /** Either label permits either model on the everyday coding lane. */
-export const EVERYDAY_MODEL_LABELS = ["Flash", "Terra"] as const;
+export const EVERYDAY_MODEL_LABELS = ["Terra", "Sonnet"] as const;
+
+/** Either label permits either model on the top lane. */
+export const TOP_MODEL_LABELS = ["Sol", "Opus"] as const;
+
+const CODING_LANES: readonly (readonly string[])[] = [
+  SHARED_MODEL_LABELS,
+  EVERYDAY_MODEL_LABELS,
+  TOP_MODEL_LABELS,
+];
 
 export function loadModelLabels(file: string | URL = DEFAULT_MODEL_LABELS_PATH): Set<string> {
   try {
@@ -32,20 +56,31 @@ export function modelLabelViolation(
   escalationReason?: string | null,
   checkEscalationReason = true,
 ): string | undefined {
+  const retired = retiredModelLabels(labels);
+  if (retired.length > 0) {
+    return `retired model label (${retired.join(", ")}) is not a known model label`;
+  }
   const matched = [...new Set(labels.filter((label) => modelLabels.has(label)))].sort();
   if (matched.length === 0) {
     return labels.includes("Josh") ? undefined : "no model label";
   }
-  if (
-    matched.length > 1 &&
-    !(matched.length === 2 && matched.includes("Sol") && matched.includes("Sonnet"))
-  ) {
-    return `a second model label outside the allowed pair (${matched.join(", ")})`;
+  const hasFable = matched.includes("Fable");
+  const inSingleLane = matched.length === 1 ||
+    CODING_LANES.some((lane) => matched.every((label) => lane.includes(label)));
+  if (!hasFable && !inSingleLane) {
+    return `forbidden model-label combination (${matched.join(", ")})`;
   }
-  const escalated = matched.find((label) => label === "Sonnet" || label === "Opus");
-  if (checkEscalationReason && escalated && !escalationReason?.trim()) {
-    return `${escalated} needs an escalation reason`;
+  if (checkEscalationReason && hasFable && !escalationReason?.trim()) {
+    return "Fable needs an escalation reason";
   }
+}
+
+/** Check eligibility after the issue’s label set has passed the label rule. */
+export function canWorkModelLabels(label: string, matched: readonly string[]): boolean {
+  return matched.includes(label) ||
+    CODING_LANES.some((lane) =>
+      lane.includes(label) && matched.some((value) => lane.includes(value))
+    );
 }
 
 /** Read a Markdown Model tier cell. Names remain case sensitive, just like GitHub labels. */

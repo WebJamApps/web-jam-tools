@@ -5,6 +5,7 @@ import type {
   BatchDispatchSkipped,
   BookGigResult,
   CandidateVenue,
+  DraftReview,
   PitchEmail,
   TargetLocation,
 } from "./types.ts";
@@ -25,6 +26,8 @@ export interface WeekendRunData {
   batchDispatch?: BatchDispatchResult;
   reportUrl?: string;
   location?: TargetLocation;
+  /** The latest Gate 2 review the weekend's report displayed. */
+  draftReview?: DraftReview;
   batches?: Array<{
     candidateIds: string[];
     requested: number;
@@ -333,6 +336,8 @@ export function mergeWeekendRuns(
       isSparse: mergedCandidates.length < 3,
     },
     reportUrl: current.reportUrl || existing.reportUrl,
+    // A run's reviewed drafts stay with the report until a newer review replaces them.
+    draftReview: current.draftReview ?? existing.draftReview,
     ...({
       _runDataBatches: mergedBatches,
       _runDataCandidates: runDataCandidates,

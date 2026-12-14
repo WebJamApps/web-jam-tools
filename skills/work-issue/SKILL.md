@@ -35,25 +35,45 @@ written**, and they run for a named issue and an auto-picked one alike:
 
 ## Model Label Check & Approval
 
-Allowed model-label combinations follow
-`~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`, "How the order is used".
-For a paired issue, run on whichever of its two lanes Josh dispatches it to. Matching either label
-satisfies the model-label check: retain both labels and do not ask for a label override.
+The lane sets and working-model tracking follow
+`~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`,
+"How the order is used" and "Issue labels follow the working model".
 
-When `work-issue` begins an issue (`<Repo>#<num>`):
-1. **Read the GitHub issue's model labels**: Read the model labels under the tier-order design cited above.
-2. **Determine Agent Delegation vs Execution**:
-   - Under **Claude Code** (e.g., Opus/Sonnet interactive session): If the issue is labeled `Haiku` or `Sonnet`, delegate execution to a subagent matching the labeled tier per delegation rules.
-   - Under **Antigravity** (e.g., Flash interactive session): If the issue is labeled `Flash`, execute it in the session or hand it to a subagent at the same level.
-   - Under **Codex**: Execute directly when the running model's tier matches the issue's `Luna`, `Sol`, or `Astra` label. If it differs, follow the approval rule below before overruling the label.
-   - If the active session tier matches either of the issue's model labels, execute the task directly in the current session.
-3. **Prompt for approval before overruling**: If the active session tier matches none of the issue's model labels and the session intends to overrule the labels rather than delegating down, prompt Josh for explicit approval in chat before executing:
-   ```bash
-   gh issue edit <num> --repo WebJamApps/<Repo> --add-label <NewTier> --remove-label <OldTier>
-   ```
-4. **Ensure author alignment**: Ensure the final `--author` passed to `create-draft-pr.sh` strictly matches the executing model tier (e.g., `--author "Antigravity — Gemini Flash"` for Flash subagents or `--author "Claude Code — Haiku 5.5"` for Haiku on Claude Code). On Codex, read `payload.model` from the latest `turn_context` entry in this session's rollout JSONL under `~/.codex/sessions/`; identify this session by the `session_meta` ID, rather than selecting another session's newest file or the default model in `config.toml`. Find that model's accepted display spelling in `ROSTER` in `scripts/create-draft-pr.sh`, then validate it with `~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --check-author "Codex — <roster spelling>"` before passing the same value in `--author`. Do not pass the raw API slug as the display name or substitute another model if the roster probe refuses it.
+1. Read the issue’s known model labels and determine the actual executing model. Use "How the
+   order is used" in the tier-order design above for the eligible coding lanes and Josh’s choice
+   of Fable. Multiple labels within a lane add no restriction and require no override question
+   or model switch. Unknown labels grant no eligibility.
+2. Execute directly in an eligible current session. Claude Code may delegate to an eligible
+   labeled tier; an eligible Codex session works directly. Sonnet work selected within agy stays
+   in agy: use the second-process mechanism in the design, never an Anthropic-billed Claude Code
+   helper. Keep every surface’s existing approval and helper-ancestry checks.
+3. Setup records the actual working model before creating or resuming a branch. Run
+   `~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only <Repo>#<num>` on agy or
+   Codex, or
+   `~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only --author "Claude Code — <model>" <Repo>#<num>`
+   on Claude Code (flags work before or after `<Repo>#<num>`). Codex and agy resolve their recorded session/conversation
+   identity and omit `--author`; typed authors and launcher display names never override those
+   records. Setup replaces
+   model labels with that author’s single label through `deno task edit-issue`, preserves all
+   non-model labels, and reads the result back. An unreadable or failed edit stops before branch
+   creation and names the issue. Do not retain the earlier model labels after work starts.
+   When the issue carries model labels from more than one lane, setup follows "Claiming an
+   existing mixed-lane issue" in the tier-order design: if the executing model's own label is
+   there, setup claims the issue with no question to Josh; if not, it refuses like any other
+   lane mismatch below.
+
+   Outside the executing model’s eligible lane, ask Josh before overruling the issue labels.
+   After his explicit approval, use `deno task edit-issue --repo WebJamApps/<Repo> --issue <num>`
+   with `--remove-label` for each old model label and `--add-label` for the approved model,
+   preserving all other labels, then rerun setup. Never use raw `gh issue edit`.
+4. **Ensure author alignment**: Ensure the final `--author` passed to `create-draft-pr.sh` strictly matches the executing model tier (e.g., `--author "agy — Gemini Hydrogen"` for Hydrogen sessions or `--author "Claude Code — Haiku 5.5"` for Haiku on Claude Code). On Codex, read `payload.model` from the latest `turn_context` entry in this session's rollout JSONL under `~/.codex/sessions/`; identify this session by the `session_meta` ID, rather than selecting another session's newest file or the default model in `config.toml`. Find that model's accepted display spelling in `ROSTER` in `scripts/create-draft-pr.sh`, then validate it with `~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --check-author "Codex — <roster spelling>"` before passing the same value in `--author`. Do not pass the raw API slug as the display name or substitute another model if the roster probe refuses it.
 
 ## Startability test
+
+For routine recovery from stale issue-body blocker wording and authorization supplied by the first
+invocation, follow [docs/rules/work-issue.md](../../docs/rules/work-issue.md). This applies before setup
+and when setup refuses that wording; the separate stale `Blocked` label and design-conflict checks
+below retain their explicit approval gates.
 
 An issue `<Repo>#<num>` is **startable** when it passes all four checks below:
 
@@ -273,20 +293,58 @@ When an issue's deliverables are strictly external documents (such as manual ver
 2. **Do NOT bump `deno.json` or `package.json`.**
 3. **Do NOT call `create-draft-pr.sh` or open a PR.** Creating a git PR whose only change is an artificial version bump produces a hollow PR and causes merge/rebase confusion.
 4. **Execution steps for external-only deliverables:**
-   - Author and edit the external document directly at its target path (e.g. `~/Dropbox/web-jam-llms/Token_Savings/design-issue-manual-steps-<YYYY-MM-DD>.md`).
+   - Before starting, leave only the working model's label on the issue. This path skips
+     `handle-agy-tasks.sh --setup-only`, which otherwise does it, so do it here in one
+     `deno task edit-issue --repo WebJamApps/<Repo> --issue <num>` call: `--remove-label <label>` for
+     every model label other than the working model's, and `--add-label <label>` for the working
+     model's own label when the issue does not already carry it. Keep all non-model labels. When
+     Sonnet works an issue labeled `Sonnet` and `Terra`, remove `Terra`, so Josh can see who did the
+     work and ask Terra to review it. When Sol works an issue labeled only `Opus`, which permits both,
+     remove `Opus` and add `Sol`, so the issue never ends with no model label. Read the labels back
+     with `gh issue view <num> --repo WebJamApps/<Repo> --json labels --jq '[.labels[].name]'` and
+     stop if the working model's label is missing or another model label remains. "Model Label Check
+     & Approval" above still decides whether this model may work the issue.
+   - Before starting, set the issue's Workflow Status to `In progress` (command below).
+   - Author and edit the external document directly at its target path (e.g. `~/Dropbox/web-jam-llms/Token_Savings/design-issue-runbook.md`).
    - Execute all required format or content validators against the document (e.g. `deno task design:lint-runbook <path>` or `deno task design:lint-doc <path>`).
-   - Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure.
+   - **Record the work on the issue.** No PR will show it, so work reported only in chat is invisible on GitHub:
+     - Check off each acceptance criterion you verified, using `deno task edit-issue --repo WebJamApps/<Repo> --issue <num> --body-file <path> --author "<tool — model>"` (a numbered criterion becomes `- [x]`). Leave an unverified one unchecked.
+     - Post a comment with `deno task post-issue-comment --repo WebJamApps/<Repo> --issue <num> --body-file <path>` giving the deliverable path, what it covers, the checks run and their results, and what is not verified or not done.
+     - Set Workflow Status to `In review`.
+   - If the work stops before it is finished, post a comment saying where it stopped and why.
+   - Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure. Never close the issue.
+
+   To set Workflow Status, use option `IFSSO_kgDOBSWASg` for `In progress` or `IFSSO_kgDOBSWASw` for `In review`:
+
+   ```bash
+   gh api graphql \
+     -F issueId="$(gh api repos/WebJamApps/<Repo>/issues/<num> --jq .node_id)" \
+     -F optionId=<option-id> \
+     -f query='mutation($issueId: ID!, $optionId: ID!) { updateIssueFieldValue(input: {issueId: $issueId, issueField: {fieldId: "IFSS_kgDOAvCHiQ", singleSelectOptionId: $optionId}}) { clientMutationId } }'
+   ```
+
+   Read it back (the new value can take a few seconds to appear):
+
+   ```bash
+   gh api repos/WebJamApps/<Repo>/issues/<num> \
+     --jq '.issue_field_values[] | select(.issue_field_name == "Workflow Status") | .single_select_option.name'
+   ```
 5. **Mixed deliverables:** If an issue modifies *both* external files (e.g. Dropbox docs) *and* tracked repository files (e.g. code, tests, configs), it continues to follow the standard git worktree branch, test, and PR creation workflow.
 
 ## Steps
 
 1. **Check for external-only deliverable**: If the issue's deliverables are strictly external to the repository (e.g., Dropbox markdown runbooks or documents with zero repository files modified), follow the instructions in **External / Dropbox-only deliverables (Skip Git branch & PR setup)** above and do NOT run `handle-agy-tasks.sh --setup-only` or create a PR.
 
-   Otherwise, for repository code or mixed deliverables, run this shell command (with the target issue the user named) and read its stdout:
+   Otherwise, for repository code or mixed deliverables, run this shell command (with the target issue the user named) and read its stdout (flags work before or after `<Repo>#<num>`):
 
-   ```
-   ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only CollegeLutheran#123
-   ```
+   - **Claude Code** (pass `--author "Claude Code — <model>"`, matching `scripts/create-draft-pr.sh`):
+     ```
+     ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only --author "Claude Code — <model>" CollegeLutheran#123
+     ```
+   - **agy / Codex** (omit `--author`; setup resolves the recorded conversation or session identity):
+     ```
+     ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --setup-only CollegeLutheran#123
+     ```
 
 2. The script prints a block like:
 
@@ -301,50 +359,18 @@ When an issue's deliverables are strictly external documents (such as manual ver
    ```
 
    The branch is **already created and checked out in the isolated `/tmp` worktree** off fresh `dev`.
-   The main clone (`MAIN_CLONE`) remains untouched. If the script exits non-zero (dirty tree, missing repo,
-   bad/missing issue argument), stop and report its error to the user — do not improvise.
+   The main clone (`MAIN_CLONE`) remains untouched. For a refusal caused only by verified stale
+   issue-body blocker wording, follow the recovery in `docs/rules/work-issue.md` and retry setup.
+   For other non-zero exits (dirty tree, missing repo, bad/missing issue argument), stop and report
+   its error to the user — do not improvise.
 
-3. **Perform Model Label Check & Model Selection:** Before implementing:
-   - Perform the **Model Label Check**:
-     1. Read the issue's model labels under the tier-order design cited above.
-     2. Compare the issue's model labels against the active executing session tier.
-     3. If the active session tier matches none of the issue's model labels and the session intends to overrule the labels, prompt Josh for explicit approval in chat before executing `gh issue edit <num> --repo WebJamApps/<Repo> --add-label <NewTier> --remove-label <OldTier>`.
-     4. Ensure the final `--author` passed to `create-draft-pr.sh` strictly matches the executing model tier.
-   - **Codex**: Keep the matching running model and execute in this session. Do not invoke the agy `/model` switch or use the Claude/Gemini fallback ladder below. A tier mismatch uses the Model Label Check & Approval rule above.
-   - **Claude Code**: Follow the delegation/execution choice in Model Label Check & Approval above.
-   - **Antigravity only**: Classify the task to determine the most cost-effective model that can succeed. Switch to it by outputting the slash command exactly like `/model "Model Name"` on a new line and wait for the switch to complete. The model chain, classification rules, quota pools, and rate-limit fallback below apply only to Antigravity.
-
-   **Antigravity Model Chain (Most to least capable):**
-   1. `Claude Opus 4.6 (Thinking)`
-   2. `Gemini 3.8 Flash (High)`
-   3. `Claude Sonnet 4.6 (Thinking)`
-   4. `Gemini 3.1 Pro (High)`
-
-   `Gemini 3.8 Flash (High)` sits above `Claude Sonnet 4.6 (Thinking)` on this agy fallback ladder.
-   That is a different, older model from the current Claude Sonnet 5.5, which Josh ruled on
-   2026-10-01 ranks above Gemini 3.8 Flash (High); this ladder is unchanged by that ruling.
-   (Dated history, superseded for Sonnet 5.5: on 2026-09-05 DeepSWE v1.1 scored Flash 73.7%
-   against Sonnet 5's 54%.) Flash also bills a separate Google budget rather than the
-   constrained Anthropic one. Opus keeps the top slot because abstract, multi-step unguided agent
-   work (Terminal-Bench 4.0) is what open-ended design and review are. Model names here are the exact
-   in-session picker `displayName` values and carry their version token — never version-scrub them.
-
-   There are only **two independent quota pools** (verified — web-jam-tools#79):
-   `{Claude Opus/Sonnet}` and `{Gemini Pro/Flash}`. `GPT-OSS 120B` shares Claude's
-   pool, so it is **not** a usable fallback (it's dead whenever Claude is) and is
-   excluded from the chain. Failover only ever crosses Claude ↔ Gemini.
-
-   **Antigravity Classification Rules (in priority order):**
-   * **Explicit Override**: If the user passed an explicit model name when invoking `/work-issue`, use it and skip classification.
-   * **Task-Line Tag**: If the TASK PROMPT contains an explicit tag (e.g., `[media]`, `[junior]`, `[simple]`) or a model name, this tag wins.
-   * **Hard Media Override**: If the task involves audio/video files (`.mp3`, `.wav`, `.m4a`, `.mp4`, `.mov`, `.webm`, etc.), it **MUST** go to `Gemini 3.1 Pro (High)`. Claude cannot ingest these. (*Note: `.svg` is NOT media, it is XML/markup, so it rides the difficulty ladder.*)
-   * **Difficulty Routing**:
-     * *Trivial / Junior-dev*: (rename, one-liner, simple mechanical edit) → Luna or Haiku, via a handoff since Luna and Haiku are outside agy's picker; simple image/PDF reads → `Gemini 3.1 Pro (High)` (the media override still applies).
-     * *Ordinary Coding*: → `Gemini 3.8 Flash (High)`. This is the tier that moved: ordinary contained coding used to route to `Claude Sonnet 4.6 (Thinking)`, and Flash is now the default lane because it bills to Google rather than the constrained Anthropic budget. Route to Sonnet only when the task needs a Claude-side capability Flash lacks, and say which one.
-     * *Complex / Multi-file / Real Judgment*: (including complex SVG/diagram tasks) → `Claude Opus 4.6 (Thinking)`.
-   * **Tie-breaker**: If classification is genuinely ambiguous, default to `Claude Opus 4.6 (Thinking)`.
-
-   **Antigravity Rate-limit Fallback**: If the switch to your chosen model fails (e.g., rate limit), fall back to the next-capable available model in the chain. Because Claude and Gemini are the only two pools, this effectively means: if a Claude model is walled, cross to Gemini (and vice versa).
+3. **Apply Model Label Check & Approval above.** Setup has already checked lane eligibility and
+   recorded the actual working model; keep that verified model and author for implementation and
+   the draft PR. Use the playbook’s routing table and supported models when delegation is needed.
+   Explicit model choices and task-line tags still apply, and media work requires a model capable
+   of ingesting its files. An eligible session needs no switch. On agy, a selected helper uses one
+   model; a failed helper stops and reports rather than retrying on a different model. Codex
+   executes directly and does not invoke the agy model switch or fallback chain.
 
 4. Work **entirely inside `REPO_DIR`** (the isolated `/tmp` worktree): cd there first; every file edit,
    command, and commit happens in that directory. Never work in `MAIN_CLONE`, and do not run

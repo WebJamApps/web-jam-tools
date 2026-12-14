@@ -49,55 +49,36 @@ Deno.test("agy -i 'prompt' with no --model is allowed", async () => {
   assertEquals(res.code, 0, res.stderr);
 });
 
-// --- allowed: Flash models at 3.7 floor or newer ---
-
-Deno.test("agy --model gemini-3.8-flash-medium is blocked (the medium level is retired, web-jam-tools#1202)", async () => {
-  const res = await runHook("agy --model gemini-3.8-flash-medium");
-  assertEquals(res.code, 2);
-  assertBlocked(res.stderr);
-});
-
-Deno.test("agy --model gemini-3.8-flash-high is allowed", async () => {
-  const res = await runHook("agy --model gemini-3.8-flash-high");
-  assertEquals(res.code, 0, res.stderr);
-});
-
-Deno.test("agy --model=gemini-3.8-flash-high (single-token form) is allowed", async () => {
-  const res = await runHook("agy --model=gemini-3.8-flash-high -i hi");
-  assertEquals(res.code, 0, res.stderr);
-});
-
-Deno.test("agy --model gemini-3.8-flash-high --dangerously-skip-permissions -p 'x' is allowed", async () => {
-  const res = await runHook(
-    `agy --model gemini-3.8-flash-high --dangerously-skip-permissions -p "reply with: ok"`,
-  );
-  assertEquals(res.code, 0, res.stderr);
-});
-
-Deno.test("agy --model gemini-3.8-flash-tiered is allowed", async () => {
-  const res = await runHook("agy --model gemini-3.8-flash-tiered");
-  assertEquals(res.code, 0, res.stderr);
-});
-
-Deno.test("agy --model=gemini-3.8-flash-tiered (single-token form) is allowed", async () => {
-  const res = await runHook("agy --model=gemini-3.8-flash-tiered -i hi");
-  assertEquals(res.code, 0, res.stderr);
-});
-
-Deno.test("Flash 3.7 models are allowed (>= 3.7 floor)", async () => {
-  const res37 = await runHook("agy --model gemini-3.7-flash-high"); // 3.7 floor
-  assertEquals(res37.code, 0, res37.stderr);
-
-  const res37Tiered = await runHook("agy --model gemini-3.7-flash-tiered"); // 3.7 floor
-  assertEquals(res37Tiered.code, 0, res37Tiered.stderr);
-});
-
-Deno.test("future Flash 4.0 models (>= 3.7 floor) are allowed at high effort, not medium", async () => {
-  const res40 = await runHook("agy --model gemini-4.0-flash-high");
-  assertEquals(res40.code, 0, res40.stderr);
-  const res40Med = await runHook("agy --model gemini-4.0-flash-medium");
-  assertEquals(res40Med.code, 2);
-});
+for (
+  const slug of [
+    "gemini-3.7-flash-high",
+    "gemini-3.7-flash-tiered",
+    "gemini-3.8-flash-high",
+    "gemini-3.8-flash-tiered",
+    "gemini-4.0-flash-high",
+    "gemini-4.0-flash-tiered",
+    "gemini-3.8-flash-medium",
+  ]
+) {
+  Deno.test("shell guard refuses retired Flash slug " + slug, async () => {
+    const res = await runHook("agy --model=" + slug);
+    assertEquals(res.code, 2, res.stderr);
+    assertBlocked(res.stderr);
+  });
+}
+for (
+  const command of [
+    "agy --model gemini-4-hydrogen-high",
+    "agy --model=gemini-4-hydrogen-high -i hi",
+    'agy --model "Gemini 4 Hydrogen (High)"',
+    "AGY_MODELS=gemini-4-hydrogen-high agy",
+  ]
+) {
+  Deno.test("shell guard allows " + command, async () => {
+    const res = await runHook(command);
+    assertEquals(res.code, 0, res.stderr);
+  });
+}
 
 // --- blocked: models below the 3.7 floor and non-Flash slugs ---
 
@@ -184,10 +165,11 @@ Deno.test("block message names permitted slugs", async () => {
   assertEquals(res.code, 2);
   for (
     const slug of [
-      "gemini-3.8-flash-high",
-      "gemini-3.8-flash-tiered",
-      "gemini-4-argon-high",
+      "gemini-4-hydrogen-high",
+      "gemini-4-neon-high",
+      "gemini-4-carbon-high",
       "claude-sonnet-5-5-high",
+      "claude-opus-5-5-high",
     ]
   ) {
     if (!res.stderr.includes(slug)) {
@@ -195,17 +177,23 @@ Deno.test("block message names permitted slugs", async () => {
     }
   }
   assertEquals(res.stderr.includes("flash-medium"), false, res.stderr);
+  assertEquals(res.stderr.includes("argon"), false, res.stderr);
 });
 
-// --- Gemini 4 Argon at high, and agy behind another command (tier-order design 1.5.0) ---
+// --- Carbon and Opus at high, Argon retired, and agy behind another command
+// (tier-order design 1.17.0, "The agy model guard") ---
 
-Deno.test("Argon at high is allowed, by slug and by display name", async () => {
+Deno.test("Carbon and Opus at high are allowed, by slug and by display name", async () => {
   for (
     const cmd of [
-      `agy --model gemini-4-argon-high -p="x"`,
-      `agy --model "Gemini 4 Argon (High)" -p="x"`,
-      `AGY_MODELS='Gemini 4 Argon (High)' agy -p="x"`,
-      `AGY_MODELS='Gemini 4 Argon (High)' handle-agy-tasks.sh --headless "JaMmusic#1"`,
+      `agy --model gemini-4-carbon-high -p="x"`,
+      `agy --model "Gemini 4 Carbon (High)" -p="x"`,
+      `AGY_MODELS='Gemini 4 Carbon (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
+      `timeout 180 agy --model=gemini-4-carbon-high -p="x"`,
+      `agy --model claude-opus-5-5-high -p="x"`,
+      `agy --model "Claude Opus 5.5 (High)" -p="x"`,
+      `AGY_MODELS='Claude Opus 5.5 (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
+      `timeout 180 agy --model=claude-opus-5-5-high -p="x"`,
     ]
   ) {
     const res = await runHook(cmd);
@@ -213,13 +201,25 @@ Deno.test("Argon at high is allowed, by slug and by display name", async () => {
   }
 });
 
-Deno.test("Argon at medium or low, and a Claude model, are blocked", async () => {
+Deno.test("Argon in every form, Carbon or Opus below high, and Orchestrator (Carbon) are blocked", async () => {
   for (
     const cmd of [
+      `agy --model gemini-4-argon-high -p="x"`,
+      `agy --model "Gemini 4 Argon (High)" -p="x"`,
+      `AGY_MODELS='Gemini 4 Argon (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
       `agy --model gemini-4-argon-medium -p="x"`,
       `agy --model gemini-4-argon-low -p="x"`,
       `agy --model "Gemini 4 Argon (Medium)" -p="x"`,
-      `agy --model "Claude Opus 5.5 (High)" -p="x"`,
+      `agy --model gemini-pro-orchestrator-argon -p="x"`,
+      `agy --model "Orchestrator (Argon)" -p="x"`,
+      `agy --model gemini-4-carbon-low -p="x"`,
+      `agy --model gemini-4-carbon-medium -p="x"`,
+      `agy --model "Gemini 4 Carbon (Medium)" -p="x"`,
+      `agy --model gemini-pro-orchestrator -p="x"`,
+      `agy --model "Orchestrator (Carbon)" -p="x"`,
+      `agy --model claude-opus-5-5-low -p="x"`,
+      `agy --model claude-opus-5-5-medium -p="x"`,
+      `agy --model "Claude Opus 5.5 (Medium)" -p="x"`,
     ]
   ) {
     const res = await runHook(cmd);
@@ -231,7 +231,7 @@ Deno.test("Argon at medium or low, and a Claude model, are blocked", async () =>
 Deno.test("agy behind a wrapper or a shell payload is checked, whatever the wrapper", async () => {
   for (
     const cmd of [
-      `timeout 180 agy --model "Claude Opus 5.5 (High)" -p="x"`,
+      `timeout 180 agy --model "Claude Opus 5.5 (Medium)" -p="x"`,
       `cd /tmp && timeout 180 agy --model gemini-4-argon-low -p="x"`,
       `nice agy --model gemini-3.8-flash-medium -p="x"`,
       `nohup agy --model "Claude Sonnet 5.5 (Medium)" -p="x"`,
@@ -252,8 +252,36 @@ Deno.test("agy behind a wrapper or a shell payload is checked, whatever the wrap
 });
 
 Deno.test("agy behind a wrapper with an allowed model is allowed", async () => {
-  const res = await runHook(`timeout 180 agy --model gemini-4-argon-high -p="x"`);
+  const res = await runHook(`timeout 180 agy --model gemini-4-carbon-high -p="x"`);
   assertEquals(res.code, 0, res.stderr);
+});
+
+Deno.test("Neon at high is allowed behind a wrapper, by slug and by display name", async () => {
+  for (
+    const cmd of [
+      `timeout 180 agy --model=gemini-4-neon-high -p="x"`,
+      `agy --model "Gemini 4 Neon (High)" -p="x"`,
+    ]
+  ) {
+    const res = await runHook(cmd);
+    assertEquals(res.code, 0, `${cmd}: ${res.stderr}`);
+  }
+});
+
+Deno.test("Neon at any other effort, and the orchestrator Neon names, are blocked", async () => {
+  for (
+    const cmd of [
+      `agy --model gemini-4-neon-low -p="x"`,
+      `agy --model gemini-4-neon-medium -p="x"`,
+      `agy --model gemini-4-neon-xhigh -p="x"`,
+      `agy --model gemini-pro-orchestrator-neon -p="x"`,
+      `agy --model "Orchestrator (Neon)" -p="x"`,
+    ]
+  ) {
+    const res = await runHook(cmd);
+    assertEquals(res.code, 2, cmd);
+    assertBlocked(res.stderr);
+  }
 });
 
 Deno.test("a command that runs agy but cannot be parsed is refused (fails closed)", async () => {
@@ -296,9 +324,9 @@ Deno.test("AGY_MODELS with one good and one bad slug (pipe-separated) is blocked
 
 // --- allowed: AGY_MODELS= env prefix naming only permitted slugs ---
 
-Deno.test("AGY_MODELS=gemini-3.8-flash-high agy is allowed", async () => {
+Deno.test("AGY_MODELS=gemini-3.8-flash-high agy is blocked", async () => {
   const res = await runHook("AGY_MODELS=gemini-3.8-flash-high agy");
-  assertEquals(res.code, 0, res.stderr);
+  assertEquals(res.code, 2, res.stderr);
 });
 
 Deno.test("AGY_MODELS naming the retired medium slug is blocked, alone or beside high (web-jam-tools#1202)", async () => {
@@ -314,7 +342,7 @@ Deno.test("AGY_MODELS naming the retired medium slug is blocked, alone or beside
   }
 });
 
-// --- out of scope: wrapper scripts that merely mention/invoke agy internally ---
+// --- known launcher model chains and unrelated commands ---
 
 Deno.test(
   "handle-agy-tasks.sh invocation is untouched (not a literal agy command)",
@@ -325,12 +353,13 @@ Deno.test(
 );
 
 Deno.test(
-  "AGY_MODELS prefix on a non-agy command (the wrapper script) is untouched — only a literal agy invocation is in scope",
+  "AGY_MODELS prefix on the known launcher is checked before it starts agy",
   async () => {
     const res = await runHook(
       "AGY_MODELS='claude-opus-4-6-thinking' ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --headless Repo#123",
     );
-    assertEquals(res.code, 0, res.stderr);
+    assertEquals(res.code, 2, res.stderr);
+    assertBlocked(res.stderr);
   },
 );
 

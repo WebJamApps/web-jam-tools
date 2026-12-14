@@ -4,10 +4,14 @@
 
 import {
   type ApprovalToken,
+  checkTitleInRepo,
   defaultTokenDir,
   isExpired,
   loadToken,
+  type RepoApproval,
 } from "../../hooks/lib/check_issue_approval_token.ts";
+import { resolveAntigravityTokenOwnerSync } from "../../hooks/lib/agy_session_reader.ts";
+import { resolveCodexTokenOwnerSync } from "../../hooks/lib/codex_session_reader.ts";
 import {
   checkDuplicateTitle,
   type CommandRunner as DedupCommandRunner,
@@ -18,12 +22,28 @@ import {
   stripFooter,
   withFooter,
 } from "../../hooks/lib/authored_by_footer.ts";
-import { findIssueCreateBodyViolation } from "../../hooks/lib/check_model_label_on_issue_create.ts";
+import {
+  findIssueCreateBodyViolation,
+  resolveStepAfterMergeLabelFlags,
+} from "../../hooks/lib/check_model_label_on_issue_create.ts";
 import { resolveSigningAuthor, type RunningModelOptions } from "../shared/codex_running_model.ts";
 import { loadModelLabels, modelLabelViolation } from "../shared/model_label_rule.ts";
-import { checkDesignBody } from "../shared/design_body.ts";
+import { checkDesignBody, designPathsInBody } from "../shared/design_body.ts";
+import { extractDesignHeadings, validateIssueBodyCriteria } from "../design-issue/lint_plan.ts";
+import { checkIssueCitations } from "../../scripts/gh-write/guard.ts";
+import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
+import { checkIssueTestCommands } from "../shared/test_commands.ts";
+import {
+  checkJoshBodyRunbookHtmlPages,
+  parseRunbookBlockerView,
+  type RunbookBlocker,
+  type RunbookStatResult,
+} from "../shared/runbook_html_page.ts";
 
 export interface CreateIssueOptions {
+  /** Supplies the blockers the runbook HTML page check reads in place of `blockedBy`, for a caller
+   * that links them only after filing (`design:file-plan`). Not a command-line option. */
+  runbookBlockers?: () => Promise<RunbookBlocker[]>;
   repo?: string;
   title: string;
   bodyFile: string;
@@ -76,11 +96,15 @@ export interface IssueData {
 
 export interface ExecDeps {
   signing?: RunningModelOptions;
+  /** Optional env lookup for approval-token checks (tests only; defaults to `Deno.env.get`). */
+  approvalEnv?: (name: string) => string | undefined;
   runCmd: (
     cmd: string[],
     stdin?: string,
   ) => Promise<{ code: number; stdout: string; stderr: string }>;
   readFileText: (path: string) => Promise<string>;
+  /** Optional stat override for runbook HTML existence/readability checks (tests only). */
+  statPath?: (path: string) => Promise<RunbookStatResult>;
   /** Overrides the roster probe script path (tests only). */
   probeScriptPath?: string;
 }
@@ -91,6 +115,24 @@ export const PRIORITY_MAP: Record<string, { id: number; node_id: string; name: s
   medium: { id: 6835642, node_id: "IFSSO_kgDOAGhNug", name: "Medium" },
   low: { id: 6835643, node_id: "IFSSO_kgDOAGhNuw", name: "Low" },
 };
+
+export const VALID_ISSUE_TYPES = ["Task", "Bug", "Feature", "Epic"] as const;
+export type IssueTypeName = (typeof VALID_ISSUE_TYPES)[number];
+
+const NEW_ISSUE_NODE_ID_RE = /^I_[A-Za-z0-9_-]+$/;
+const LEGACY_ISSUE_NODE_ID_RE =
+  /^MDU6(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
+
+/** Validate next-gen (`I_...`) or structurally valid Base64 legacy (`MDU6...`) issue node IDs. */
+export function isValidIssueNodeId(nodeId: string): boolean {
+  if (NEW_ISSUE_NODE_ID_RE.test(nodeId)) return true;
+  if (!LEGACY_ISSUE_NODE_ID_RE.test(nodeId)) return false;
+  try {
+    return atob(nodeId).length > 3;
+  } catch {
+    return false;
+  }
+}
 
 export const PRIORITY_FIELD_ID = 3909188;
 export const PRIORITY_FIELD_NODE_ID = "IFSS_kgDOADumRA";
@@ -107,6 +149,53 @@ export function priorityMutation(issueNodeId: string, optionNodeId: string): str
           }
         }) {
           clientMutationId
+        }
+      }
+    `;
+}
+
+/** Shared native issue-type mutation used by creation and guarded edits. */
+export function issueTypeMutation(issueNodeId: string, issueTypeId: string): string {
+  return `
+      mutation SetIssueType {
+        updateIssue(input: {
+          id: ${JSON.stringify(issueNodeId)},
+          issueTypeId: ${JSON.stringify(issueTypeId)}
+        }) {
+          clientMutationId
+        }
+      }
+    `;
+}
+
+/** Shared native sub-issue linking mutation used by creation and guarded edits. */
+export function addSubIssueMutation(
+  parentNodeId: string,
+  childNodeId: string,
+  replaceParent = false,
+): string {
+  const replaceField = replaceParent ? ", replaceParent: true" : "";
+  return `
+      mutation AddSubIssue {
+        addSubIssue(input: { issueId: ${JSON.stringify(parentNodeId)}, subIssueId: ${
+    JSON.stringify(childNodeId)
+  }${replaceField} }) {
+          issue { id }
+          subIssue { id }
+        }
+      }
+    `;
+}
+
+/** Shared native sub-issue detachment mutation used by guarded edits. */
+export function removeSubIssueMutation(parentNodeId: string, childNodeId: string): string {
+  return `
+      mutation RemoveSubIssue {
+        removeSubIssue(input: { issueId: ${JSON.stringify(parentNodeId)}, subIssueId: ${
+    JSON.stringify(childNodeId)
+  } }) {
+          issue { id }
+          subIssue { id }
         }
       }
     `;
@@ -231,12 +320,67 @@ export function checkApprovalToken(
   title: string,
   tokenPath?: string,
   nowMs: number = Date.now(),
+  options?: { env?: (name: string) => string | undefined },
 ): ApprovalCheckResult {
-  const override = tokenPath || Deno.env.get("ISSUE_APPROVAL_TOKEN_PATH");
+  if (tokenPath) {
+    return checkApprovalTokenSingleFile(repoFull, title, tokenPath, nowMs);
+  }
+  const env = options?.env ?? ((name: string) => Deno.env.get(name));
+  const override = env("ISSUE_APPROVAL_TOKEN_PATH");
+  const codexThreadId = env("CODEX_THREAD_ID");
+  const isAgy = env("WJT_SURFACE") === "agy" ||
+    Boolean(env("AGY_CONVERSATION_ID") || env("AGY_TRANSCRIPT_PATH") || env("AGY_MODEL_NAME"));
+  if (codexThreadId && isAgy) {
+    return {
+      ok: false,
+      reason: "Refusing: both CODEX_THREAD_ID and Antigravity session env vars are set.",
+    };
+  }
+  if (codexThreadId) {
+    let codexOwnerId: string;
+    try {
+      codexOwnerId = resolveCodexTokenOwnerSync({
+        threadId: codexThreadId,
+        env,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+    const codexTokenPath = override || `${defaultTokenDir(env)}/${codexOwnerId}.json`;
+    return checkApprovalTokenSingleFileForSession(
+      repoFull,
+      title,
+      codexTokenPath,
+      codexOwnerId,
+      nowMs,
+    );
+  }
+  if (isAgy) {
+    let agyOwnerId: string;
+    try {
+      agyOwnerId = resolveAntigravityTokenOwnerSync({ env });
+    } catch (error) {
+      return {
+        ok: false,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+    const agyTokenPath = override || `${defaultTokenDir(env)}/${agyOwnerId}.json`;
+    return checkApprovalTokenSingleFileForSession(
+      repoFull,
+      title,
+      agyTokenPath,
+      agyOwnerId,
+      nowMs,
+    );
+  }
   if (override) {
     return checkApprovalTokenSingleFile(repoFull, title, override, nowMs);
   }
-  return checkApprovalTokenDirectory(repoFull, title, defaultTokenDir(), nowMs);
+  return checkApprovalTokenDirectory(repoFull, title, defaultTokenDir(env), nowMs);
 }
 
 function checkApprovalTokenSingleFile(
@@ -256,11 +400,42 @@ function checkApprovalTokenSingleFile(
   return checkLoadedToken(token, repoFull, title, nowMs);
 }
 
+function checkApprovalTokenSingleFileForSession(
+  repoFull: string,
+  title: string,
+  tokenPath: string,
+  expectedSessionId: string,
+  nowMs: number,
+): ApprovalCheckResult {
+  const token = loadToken(tokenPath);
+  if (!token) {
+    return {
+      ok: false,
+      reason:
+        `No approval token found at ${tokenPath}. Get Josh's explicit approval for this plan first (via /design-issue's plan gate), or ask him directly.`,
+    };
+  }
+  if (token.session_id !== expectedSessionId) {
+    return {
+      ok: false,
+      reason: isExpired(token, nowMs)
+        ? `Approval token belongs to a different session and does not apply here. It is also already expired (expires_at: ${token.expires_at}).`
+        : "Approval token belongs to a different session and does not apply here.",
+    };
+  }
+  return checkLoadedToken(token, repoFull, title, nowMs);
+}
+
 /**
  * Scans every `*.json` file directly in `dir` (no recursion) for one that is unexpired and names
  * `repoFull` + `title`. A single malformed or unrelated file is skipped, not treated as a refusal —
  * only "no matching file at all" or "every matching file expired" refuses. A missing or unlistable
  * directory fails closed (web-jam-tools#1158 acceptance criteria).
+ *
+ * When no live file matches, the refusal keeps the same distinct reasons as `checkTitleInRepo`,
+ * judged over the approvals of every unexpired file: no live approval in `repoFull` at all (naming
+ * the repositories the live tokens do cover), the title approved only in another repository, or the
+ * title not approved anywhere. An expired match still wins over all of these.
  */
 function checkApprovalTokenDirectory(
   repoFull: string,
@@ -280,23 +455,52 @@ function checkApprovalTokenDirectory(
   }
 
   let sawExpiredMatch = false;
+  const liveApprovals: RepoApproval[] = [];
   for (const entry of entries) {
     if (!entry.isFile || !entry.name.endsWith(".json")) continue;
     const token = loadToken(`${dir}/${entry.name}`);
     if (!token) continue; // unreadable or malformed — skip, don't refuse the whole check on it
-    if (token.repo !== repoFull || !token.titles.includes(title)) continue;
-    if (!isExpired(token, nowMs)) {
-      return { ok: true };
-    }
+    const expired = isExpired(token, nowMs);
+    if (!expired) liveApprovals.push(...token.approvals);
+    // web-jam-tools#1858 "scripts/write_issue_approval_token: one approval token covers every
+    // repository of an approved plan": the token matches only when this repository is paired with
+    // this exact title in one of its approvals.
+    if (!checkTitleInRepo(token, repoFull, title).ok) continue;
+    if (!expired) return { ok: true };
     sawExpiredMatch = true;
   }
 
-  return {
-    ok: false,
-    reason: sawExpiredMatch
-      ? `Every approval token in ${dir} matching ${repoFull} / "${title}" has expired.`
-      : `"${title}" is not among the titles approved by any live token in ${dir}.`,
-  };
+  if (sawExpiredMatch) {
+    return {
+      ok: false,
+      reason: `Every approval token in ${dir} matching ${repoFull} / "${title}" has expired.`,
+    };
+  }
+  const notApproved = `"${title}" is not among the titles approved by any live token in ${dir}.`;
+  if (liveApprovals.length === 0) return { ok: false, reason: notApproved };
+  if (!liveApprovals.some((a) => a.repo === repoFull)) {
+    const covered = [...new Set(liveApprovals.map((a) => a.repo))];
+    return {
+      ok: false,
+      reason: `No approval in ${repoFull}: the live approval tokens in ${dir} cover ${
+        covered.join(", ")
+      }.`,
+    };
+  }
+  const elsewhere = [
+    ...new Set(
+      liveApprovals.filter((a) => a.repo !== repoFull && a.titles.includes(title)).map((a) =>
+        a.repo
+      ),
+    ),
+  ];
+  if (elsewhere.length > 0) {
+    return {
+      ok: false,
+      reason: `"${title}" is approved in ${elsewhere.join(", ")} only, not in ${repoFull}.`,
+    };
+  }
+  return { ok: false, reason: notApproved };
 }
 
 function checkLoadedToken(
@@ -308,15 +512,8 @@ function checkLoadedToken(
   if (isExpired(token, nowMs)) {
     return { ok: false, reason: `Approval token expired at ${token.expires_at}.` };
   }
-  if (token.repo !== repoFull) {
-    return { ok: false, reason: `Approval token is scoped to ${token.repo}, not ${repoFull}.` };
-  }
-  if (!token.titles.includes(title)) {
-    return {
-      ok: false,
-      reason: `"${title}" is not among the titles approved in this plan's approval token.`,
-    };
-  }
+  const titleCheck = checkTitleInRepo(token, repoFull, title);
+  if (!titleCheck.ok) return { ok: false, reason: titleCheck.reason };
   return { ok: true };
 }
 
@@ -382,6 +579,14 @@ export function parseIssueRef(
 
   throw new Error(
     `Invalid issue reference format: "${str}". Expected 123, #123, repo#123, or owner/repo#123`,
+  );
+}
+
+/** The `--blocked-by` issues requested for a new issue, resolved against its repository. */
+function parseRequestedBlockers(options: CreateIssueOptions): ParsedIssueRef[] {
+  const repoInfo = normalizeRepo(options.repo);
+  return (options.blockedBy || []).map((b) =>
+    parseIssueRef(b, { owner: repoInfo.owner, name: repoInfo.name })
   );
 }
 
@@ -589,7 +794,7 @@ export async function createIssueAndVerify(
   options: CreateIssueOptions,
   deps: ExecDeps = defaultExecDeps,
   approvalCheck: (repoFull: string, title: string) => ApprovalCheckResult = (repoFull, title) =>
-    checkApprovalToken(repoFull, title),
+    checkApprovalToken(repoFull, title, undefined, Date.now(), { env: deps.approvalEnv }),
 ): Promise<string> {
   if (!options.title) {
     throw new Error("Missing required argument --title");
@@ -597,9 +802,10 @@ export async function createIssueAndVerify(
   if (!options.bodyFile) {
     throw new Error("Missing required argument --body-file");
   }
+  const modelLabels = loadModelLabels();
   const labelViolation = modelLabelViolation(
     options.labels ?? [],
-    loadModelLabels(),
+    modelLabels,
     options.escalationReason,
   );
   if (labelViolation) throw new Error(`Refused to file issue — ${labelViolation}`);
@@ -610,23 +816,104 @@ export async function createIssueAndVerify(
   // task checks the file it actually reads, before any GitHub call. Same
   // exemptions as the hook: an Epic skips them, `Needs Design` skips the
   // deferred-verification check.
-  const fileBody = await deps.readFileText(options.bodyFile);
+  let fileBody: string;
+  try {
+    fileBody = await deps.readFileText(options.bodyFile);
+  } catch (err) {
+    throw new Error(
+      `Refused to file issue — cannot read body file "${options.bodyFile}": ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+  const datedNames = findDatedRunbookNames(fileBody, "issue");
+  if (datedNames.length) {
+    throw new Error(
+      `Refused to file issue — ${datedRunbookMessage(`issue "${options.title}"`, datedNames)}`,
+    );
+  }
+  const citations = checkIssueCitations(fileBody);
+  if (!citations.ok) throw new Error(citations.error);
   await checkDesignBody(fileBody);
   const lowerLabels = (options.labels || []).map((l) => l.trim().toLowerCase());
   const isEpic = options.type?.trim().toLowerCase() === "epic" || lowerLabels.includes("epic");
   if (!isEpic) {
-    const violation = findIssueCreateBodyViolation(fileBody, lowerLabels.includes("needs design"));
+    const violation = findIssueCreateBodyViolation(
+      fileBody,
+      lowerLabels.includes("needs design"),
+      { labels: options.labels ?? [], modelLabels },
+    );
     if (violation) {
       throw new Error(`Refused to file issue — ${violation}`);
+    }
+    const { hasModelLabel, hasJoshLabel } = resolveStepAfterMergeLabelFlags({
+      labels: options.labels ?? [],
+      modelLabels,
+    });
+    if (hasJoshLabel) {
+      const blockerRefs = parseRequestedBlockers(options);
+      await checkJoshBodyRunbookHtmlPages(fileBody, {
+        commandPrefix: "Refused to file issue",
+        issueTitle: options.title,
+        env: deps.approvalEnv,
+        statPath: deps.statPath,
+        loadBlockers: options.runbookBlockers ?? (() =>
+          Promise.all(blockerRefs.map(async (ref) => {
+            const label = `${ref.owner}/${ref.repo}#${ref.number}`;
+            const result = await deps.runCmd([
+              "gh",
+              "issue",
+              "view",
+              String(ref.number),
+              "--repo",
+              `${ref.owner}/${ref.repo}`,
+              "--json",
+              "state,body",
+            ]);
+            return parseRunbookBlockerView(label, result);
+          }))),
+      });
+    }
+    const isJoshOnly = !hasModelLabel && hasJoshLabel;
+    if (!isJoshOnly) {
+      const designPaths = designPathsInBody(fileBody);
+      if (designPaths.length === 1) {
+        const designPath = designPaths[0];
+        let designDocContent: string;
+        try {
+          designDocContent = await deps.readFileText(designPath);
+        } catch (err) {
+          throw new Error(
+            `Refused to file issue — design document at "${designPath}" cannot be read: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        }
+        const designHeadings = extractDesignHeadings(designDocContent);
+        validateIssueBodyCriteria(options.title, fileBody, designHeadings, {
+          labels: options.labels ?? [],
+          modelLabels,
+          checkOutcomeWording: true,
+          requireAcceptanceCriteriaSection: false,
+          commandPrefix: "Refused to file issue",
+        });
+      }
+      // "Test commands an issue names": every test command the body names is one its
+      // repository provides on dev, or one the issue itself adds.
+      const refusal = await checkIssueTestCommands({
+        repo: normalizeRepo(options.repo).full,
+        title: options.title,
+        body: fileBody,
+        runGh: (args) => deps.runCmd(["gh", ...args]),
+      });
+      if (refusal) throw new Error(`Refused to file issue — ${refusal}`);
     }
   }
 
   const repoInfo = normalizeRepo(options.repo);
 
   // Parse requested blockers (if any)
-  const parsedBlockers = (options.blockedBy || []).map((b) =>
-    parseIssueRef(b, { owner: repoInfo.owner, name: repoInfo.name })
-  );
+  const parsedBlockers = parseRequestedBlockers(options);
 
   // Parse requested parent if any
   let parentRef: ParsedIssueRef | undefined;
@@ -828,16 +1115,7 @@ export async function createIssueAndVerify(
       throw new Error(`Could not resolve child issue node ID for #${childNumber}`);
     }
 
-    const typeMutation = `
-      mutation SetIssueType {
-        updateIssue(input: {
-          id: "${childNodeId}",
-          issueTypeId: "${matchedType.id}"
-        }) {
-          clientMutationId
-        }
-      }
-    `;
+    const typeMutation = issueTypeMutation(childNodeId, matchedType.id);
 
     const tmRes = await deps.runCmd(["gh", "api", "graphql", "-f", `query=${typeMutation}`]);
     if (tmRes.code !== 0) {
@@ -921,21 +1199,14 @@ export async function createIssueAndVerify(
       );
     }
 
-    const addSubIssueMutation = `
-      mutation AddSubIssue {
-        addSubIssue(input: { issueId: "${resolvedParentId}", subIssueId: "${childId}" }) {
-          issue { id }
-          subIssue { id }
-        }
-      }
-    `;
+    const subIssueQuery = addSubIssueMutation(resolvedParentId, childId);
 
     const mutRes = await deps.runCmd([
       "gh",
       "api",
       "graphql",
       "-f",
-      `query=${addSubIssueMutation}`,
+      `query=${subIssueQuery}`,
     ]);
     if (mutRes.code !== 0) {
       let errMsg = (mutRes.stderr || mutRes.stdout).trim();

@@ -99,9 +99,10 @@ skill.
   Each lane MUST run in its own worktree (`scripts/new-agent-worktree.sh`) on its own branch off
   `dev` — never in the shared `~/WebJamApps/<repo>` checkout, which has a single HEAD and would
   branch-switch under a running agent. The MAX 2 CONCURRENT WORKSTREAMS PER TERMINAL cap below
-  still applies. Parallel lanes off the same base will each bump `deno.json`/`package.json` to the
+  still applies. In a Node repo, parallel lanes off the same base will each bump `package.json` to the
   same version; that is an expected merge conflict, resolved by rebasing the second PR onto `dev`
-  and re-bumping — it is **not** a reason to refuse or queue a dispatch. State which lanes are live
+  and re-bumping — it is **not** a reason to refuse or queue a dispatch. web-jam-tools has no
+  per-PR `deno.json` bump, so its lanes do not collide on the version. State which lanes are live
   in a repo; never serialize silently.
 - **MAX 2 CONCURRENT WORKSTREAMS PER TERMINAL**: Two live background jobs (e.g. a subagent + a
   headless agy dispatch) is the cap. When a THIRD thread (new discussion, dispatch, or background
@@ -131,7 +132,7 @@ skill.
   Incorrect: `Closes web-jam-tools#784 "some title"`
 
 - **NO AGENT CONNECTS A NEW ACCOUNT, CREDENTIAL, OR MCP SERVER WITHOUT AUTHORIZATION:** No agent
-  adds a connector, account, credential, or MCP server to any Claude or Flash surface without Josh's
+  adds a connector, account, credential, or MCP server to any Claude or agy surface without Josh's
   explicit authorization naming it. Discovering that something _could_ be connected is never
   permission to connect it. This applies to new OAuth grants, new MCP servers, new API tokens, and
   widening the scope of an existing connection. - **NO GUARD IS EVER LOOSENED TO REDUCE JOSH'S FRICTION:** When Josh is frustrated at being asked,
@@ -173,10 +174,6 @@ skill.
   to its head branch. It never authorizes deleting that branch, and the deletion patterns stay in
   `permissions.deny` with no prompt and no exception.
 
-- **MULTI-REPO ISSUES STAY OPEN UNTIL ALL REPOS ARE COMPLETE:** When an issue explicitly covers
-  multiple repositories (e.g. "all 8 active github repos"), no single PR in one repository may pass
-  `--closes` or claim the issue is completed. PRs in individual repos must use `--part-of` so the
-  tracking issue remains OPEN until the final repository's PR is merged.
 - **POST-MERGE MANUAL STEPS BECOME THEIR OWN `Josh` ISSUE:** Replaced by the canonical design
   document `/home/joshua/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md`
   (revision 2.14.0) in the sections "Manual Steps & Runbooks" and "How a pull request names its issue".
@@ -198,7 +195,7 @@ skill.
   naming that step. An agent writes the issue body to a file (or shows it in chat) and waits; the
   `gh issue create` call (or MCP `issue_write` create) follows only the words "file it" (or
   equivalent). A dispatch (starting work on an issue by spawning a subagent or handing it to
-  agy/Flash) follows only an explicit instruction to dispatch. Once Josh has said go on a piece of
+  agy) follows only an explicit instruction to dispatch. Once Josh has said go on a piece of
   work, the session doing it may hand parts of that same work to a helper at the same level or
   cheaper without a new go — that carries out an approved step, it does not open a new gate. A single "go" is ambiguous across gates and must never be read as
   covering more than one — the expensive, hard-to-reverse half (issue noise, spawned tokens) is
@@ -217,9 +214,10 @@ skill.
   context, not only design runs, every decision or question put to Josh carries: (1) the facts it
   turns on, checked first, with no "not verified" left that a cheap check can settle; (2) every
   option, with what it costs, what work it creates and what it risks; (3) the agent's
-  recommendation, last, with its reason. A re-ask counts too: a decision raised again after a block,
-  an interruption or any turn in between is laid out in full again, never as "see above". When
-  several decisions are open, show a short index and then lay out each one in full, one at a time.
+  recommendation, last, with its reason. For re-asking a pending decision, see
+  `~/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md`, "Pointing back at a pending
+  decision". When several decisions are open, show a short index and then lay out each one in full,
+  one at a time.
 - **MAINTAINABILITY AND NON-DUPLICATION ARE FIRST-ORDER DESIGN CRITERIA — NOT AFTERTHOUGHTS.**
   Every design decision is judged on who has to keep the result in step and what happens when they
   don't. A design that is correct on the day it ships and rots quietly afterwards has failed. Five
@@ -248,54 +246,6 @@ skill.
      be skipped, and where it still cannot be made airtight, **state the gap plainly rather than
      letting the guard be mistaken for complete coverage. An inert guard believed to be live is
      worse than a known gap.**
-
-- **A PR FOR A HOOK ISSUE NEVER CLOSES THE ISSUE.** Replaced by the canonical design document
-  `/home/joshua/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md`
-  (revision 2.14.0) in the sections "Manual Steps & Runbooks" and "How a pull request names its issue".
-  Hooks, skills and scripts are links into the canonical clone and close on merge once dev is pulled,
-  unless an installer write or laptop step is required, in which case the PR passes `--local-step`
-  (`Part of #N (local step after merge)`).
-
-## FE/BE COUPLING (web-jam-tools#240 "dispatching to sub-agents  -  part two improvements")
-
-### Backward-compat / expand-contract rule
-
-A back-end change to a shared contract (a required field, a validation rule, a request/response
-shape that a front-end consumes) MUST be additive/non-breaking until the front-end ships — enforce
-the breaking part in a LATER change.
-
-Right order for the venue example:
-
-1. BE accepts venues without an address (unchanged/additive).
-2. FE is updated to collect/require the address.
-3. THEN BE enforces the address as required.
-
-Enforcing the new required field before the FE sends it is exactly what broke prod — never skip
-straight to step 3.
-
-### Coupling record convention
-
-When work has coupled BE + FE halves, cross-reference them with a `FE-couples: <repo>#NNN` line in
-the issue/PR bodies — bidirectional, each half names the other (the FE issue/PR gets a matching
-pointer back to the BE one).
-
-### Coupling-override convention
-
-A coupled BE PR that is genuinely safe to ship alone (backward-compatible per the expand-contract
-rule above, or behind a flag) carries a `Coupling-override: <reason>` line in the PR body to pass
-the merge gate. Example:
-
-```
-Coupling-override: additive only — address stays optional until JaMmusic#NNN ships
-```
-
-### Merge gate (summary)
-
-A coupled BE change must reach `main` via a `dev→main` PR; a required status check verifies the FE
-half is merged to the FE repo's `main` (≈ deployed, given auto-deploy fan-out) OR a valid
-`Coupling-override:` line is present. Direct CLI pushes to `main` stay fine for UNcoupled changes.
-The enforcement Action itself lives in the web-jam-back repo (a separate build, out of scope here) —
-this section is the canonical rule text and conventions that Action enforces.
 
 ## MEMORY HYGIENE (standing rules for any AI on the team)
 

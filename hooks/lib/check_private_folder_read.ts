@@ -18,13 +18,15 @@
 import * as path from "jsr:@std/path@^1.0.0";
 import {
   ASSIGN_RE,
-  findHeredocMarker,
+  fileUrlPath,
   MAX_WRAPPER_ITERATIONS,
-  MAX_WRAPPER_RECURSION_DEPTH,
+  type Quote,
   readInterpreterHeredocs,
   readInterpreterScript,
+  resolveShellScriptOwnFolders,
   resolveThroughWrappers,
   resolveWrapperLayer,
+  scanHeredocLine,
   splitOnOperators,
   splitShellTokens,
   stripHeredocs,
@@ -166,6 +168,82 @@ export function checkCommandForPrivateFolder(command: string, folders: string[])
 const ALLOWED_FOLDERS = new Set(["joshandmariamusic", "web-jam-llms", "mark_henrickson"]);
 const INTERPRETERS = new Set(["python", "python3", "node", "deno", "bash", "sh"]);
 const MAX_SCRIPT_BYTES = 1_000_000;
+const MAX_SCRIPT_DEPTH = 6;
+const MAX_SHELL_DEPTH = 12;
+const CMD_VALUE = "__WJT_CMD_VAL__";
+const COULD_NOT_READ_REFUSAL = "cannot resolve command paths or inspect script — refusing";
+const SHELL_KEYWORDS = new Set(["while", "until", "if", "elif", "then", "do", "else", "!"]);
+
+interface DepthState {
+  scriptDepth: number;
+  shellDepth: number;
+}
+
+function protectSingleQuotedMetachars(text: string): string {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      // In double quotes, bash preserves '\' unless escaping '"', '\', '$', '`', or newline.
+      out += `\\${'"\\$`\n'.includes(next) ? "" : "\\"}${next}`;
+      i++;
+      continue;
+    }
+    if (quote !== "'" && ch === "\\" && i + 1 < text.length) {
+      out += text.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (!quote) {
+      if (ch === "'" || ch === '"') quote = ch;
+      out += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = "";
+      out += ch;
+      continue;
+    }
+    if (ch === "'") {
+      quote = "";
+      out += ch;
+    } else if (ch === "$") out += "__WJT_SQ_DOLLAR__";
+    else if (ch === "`") out += "__WJT_SQ_BACKTICK__";
+    else if (ch === "*") out += "__WJT_SQ_STAR__";
+    else if (ch === "?") out += "__WJT_SQ_QMARK__";
+    else if (ch === "[") out += "__WJT_SQ_LBRACK__";
+    else if (ch === "]") out += "__WJT_SQ_RBRACK__";
+    else out += ch;
+  }
+  return out;
+}
+
+// Each literal shell character and the placeholder that keeps it from being expanded or globbed.
+const QUOTED_LITERALS: [placeholder: string, literal: string][] = [
+  ["__WJT_SQ_DOLLAR__", "$"],
+  ["__WJT_SQ_BACKTICK__", "`"],
+  ["__WJT_SQ_STAR__", "*"],
+  ["__WJT_SQ_QMARK__", "?"],
+  ["__WJT_SQ_LBRACK__", "["],
+  ["__WJT_SQ_RBRACK__", "]"],
+];
+
+function unprotectSingleQuotedMetachars(text: string): string {
+  return QUOTED_LITERALS.reduce(
+    (out, [placeholder, literal]) => out.replaceAll(placeholder, literal),
+    text,
+  );
+}
+
+// A name read from disk is literal text, so it carries the same placeholders as quoted text.
+function protectLiteral(text: string): string {
+  return QUOTED_LITERALS.reduce(
+    (out, [placeholder, literal]) => out.replaceAll(literal, placeholder),
+    text,
+  );
+}
 
 interface InspectionContext {
   cwd: string;
@@ -174,6 +252,13 @@ interface InspectionContext {
   variables: Map<string, string>;
   scripts: Set<string>;
   scriptText?: boolean;
+  allowProcReadlink?: boolean;
+}
+
+class UnresolvedPathError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
 }
 
 export function unreadableScriptMessage(filename: string): string {
@@ -186,48 +271,363 @@ class UnreadableScript extends Error {
   }
 }
 
-function withoutWebAddresses(text: string): string {
+// Shell text keeps its file:// addresses (`files` false): decoding one there could turn %20 or %3B
+// into a space or an operator and move the shell's argument boundaries, so the shell checks
+// resolve each address only after splitting the command into arguments (localFileAddresses).
+function withoutWebAddresses(text: string, files = true): string {
   // Command substitutions, backtick substitutions, and unspaced shell operators
   // (; | &) execute locally even when embedded in or directly adjacent to a URL.
   // Leave them visible to the command/path checks.
-  return text.replace(/https?:\/\/(?:(?!\$\()[^\s"'`<>;&|])+/g, "").replaceAll("file://", "");
+  const local = text.replace(/https?:\/\/(?:(?!\$\()[^\s"'`<>;&|])+/g, "");
+  return files ? localFileAddresses(local) : local;
 }
+
+function localFileAddresses(text: string): string {
+  return text.replace(FILE_ADDRESS, localFileAddress);
+}
+
+// Characters the path checks would expand or glob, as the placeholders single quotes give them, so
+// one that percent-decoding produces stays literal.
+const DECODED_LITERAL: Record<string, string> = {
+  "24": "__WJT_SQ_DOLLAR__",
+  "60": "__WJT_SQ_BACKTICK__",
+  "2A": "__WJT_SQ_STAR__",
+  "3F": "__WJT_SQ_QMARK__",
+  "5B": "__WJT_SQ_LBRACK__",
+  "5D": "__WJT_SQ_RBRACK__",
+};
+
+// The path Deno and curl open for one file:// address. A single-quoted `?` is still a placeholder
+// in shell arguments, so it is read as the `?` that starts the query. A character the address
+// carries percent-encoded is a literal one in the filename, never a shell expansion.
+function localFileAddress(address: string): string {
+  const url = address.replaceAll("__WJT_SQ_QMARK__", "?").replace(
+    /%(24|60|2A|3F|5B|5D)/gi,
+    (_, hex: string) => DECODED_LITERAL[hex.toUpperCase()],
+  );
+  return fileUrlPath(url) ?? address.slice("file://".length);
+}
+
+// One shell argument's file:// addresses as local paths. An argument that is an address, or an
+// option or assignment whose value after its first `=` is one (`--preload=file://…`), is read
+// whole, so a quoted space cannot cut it short.
+function localFileArgument(token: string): string {
+  const name = /^(?:[^=]*=)?(?=file:\/\/)/.exec(token)?.[0];
+  return name === undefined
+    ? localFileAddresses(token)
+    : name + localFileAddress(token.slice(name.length));
+}
+
+// A file:// address, up to shell syntax: its path (which may hold $VAR), then any query or
+// fragment. It is read as the path Deno and curl open, so a query such as `?/../x` cannot point
+// the checks at a different file than the one that runs.
+const FILE_ADDRESS = /file:\/\/[^\s"'`<>;&|?#()]*(?:[?#][^\s"'`<>;&|()$]*)?/g;
 
 function namedSocket(text: string): boolean {
   return /\.dropbox\/(?:command_socket|iface_socket)(?=$|[\s"'`),;\/])/m.test(text);
 }
 
+function lookupPathVariable(name: string, context: InspectionContext): string | undefined {
+  if (name === "HOME") return context.home;
+  if (context.variables.has(name)) return context.variables.get(name);
+  return Deno.env.get(name) || undefined;
+}
+
+function globToPatternSource(glob: string): string {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*") out += "[\\s\\S]*";
+    else if (ch === "?") out += "[\\s\\S]";
+    else if (ch === "[") {
+      const close = glob.indexOf("]", i + 1);
+      if (close > i + 1) {
+        let cls = glob.slice(i + 1, close);
+        if (cls.startsWith("!")) cls = "^" + cls.slice(1);
+        out += `[${cls}]`;
+        i = close;
+        continue;
+      }
+      out += "\\[";
+    } else {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return out;
+}
+
+function stripAffixGlob(
+  val: string,
+  op: "%" | "%%" | "#" | "##",
+  pat: string,
+): string {
+  const regex = new RegExp(`^${globToPatternSource(pat)}$`);
+  if (op === "%") {
+    for (let i = val.length; i >= 0; i--) {
+      if (regex.test(val.slice(i))) return val.slice(0, i);
+    }
+    return val;
+  }
+  if (op === "%%") {
+    for (let i = 0; i <= val.length; i++) {
+      if (regex.test(val.slice(i))) return val.slice(0, i);
+    }
+    return val;
+  }
+  if (op === "#") {
+    for (let i = 0; i <= val.length; i++) {
+      if (regex.test(val.slice(0, i))) return val.slice(i);
+    }
+    return val;
+  }
+  for (let i = val.length; i >= 0; i--) {
+    if (regex.test(val.slice(0, i))) return val.slice(i);
+  }
+  return val;
+}
+
+function sliceBashSubstring(val: string, offsetRaw: string, lenRaw?: string): string | null {
+  const offTrim = offsetRaw.trim();
+  const offset = Number(offTrim);
+  if (!offTrim || !Number.isInteger(offset)) return null;
+  const start = offset < 0 ? Math.max(val.length + offset, 0) : offset;
+  if (lenRaw === undefined) return val.slice(start);
+  const lenTrim = lenRaw.trim();
+  const len = Number(lenTrim);
+  if (!lenTrim || !Number.isInteger(len)) return null;
+  if (len >= 0) return val.slice(start, start + len);
+  const end = Math.max(val.length + len, 0);
+  return start <= end ? val.slice(start, end) : "";
+}
+
+function findClosingBrace(text: string, openBraceIdx: number): number {
+  let depth = 1;
+  for (let i = openBraceIdx + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function resolveBracedExpression(
+  inner: string,
+  context: InspectionContext,
+  seen: Set<string>,
+  strict: boolean,
+): string | null {
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) {
+    if (seen.has(inner)) throw new Error("cyclic path variable");
+    const replacement = lookupPathVariable(inner, context);
+    if (replacement === undefined) {
+      if (strict) throw new UnresolvedPathError("unresolved path variable");
+      return null;
+    }
+    return expandVariablesText(replacement, context, new Set(seen).add(inner), strict);
+  }
+
+  const defMatch = /^([A-Za-z_][A-Za-z0-9_]*)(:-|-)(.*)$/s.exec(inner);
+  if (defMatch) {
+    const [, name, op, defVal] = defMatch;
+    if (seen.has(name)) throw new Error("cyclic path variable");
+    const raw = lookupPathVariable(name, context);
+    const nextSeen = new Set(seen).add(name);
+    if (raw === undefined) {
+      return expandVariablesText(defVal, context, nextSeen, strict);
+    }
+    const resolved = expandVariablesText(raw, context, nextSeen, strict);
+    if (op === ":-" && resolved === "") {
+      return expandVariablesText(defVal, context, nextSeen, strict);
+    }
+    return resolved;
+  }
+
+  const affixMatch = /^([A-Za-z_][A-Za-z0-9_]*)(%%|%|##|#)(.*)$/s.exec(inner);
+  if (affixMatch) {
+    const [, name, op, rawPat] = affixMatch;
+    if (seen.has(name)) throw new Error("cyclic path variable");
+    const raw = lookupPathVariable(name, context);
+    if (raw === undefined) {
+      if (strict) throw new UnresolvedPathError("unresolved path variable");
+      return null;
+    }
+    const nextSeen = new Set(seen).add(name);
+    const resolvedVal = expandVariablesText(raw, context, nextSeen, strict);
+    const resolvedPat = expandVariablesText(rawPat, context, nextSeen, strict);
+    if (resolvedVal === null || resolvedPat === null) return null;
+    return stripAffixGlob(resolvedVal, op as "%" | "%%" | "#" | "##", resolvedPat);
+  }
+
+  const sliceMatch = /^([A-Za-z_][A-Za-z0-9_]*):(?![-+?=])([^:]*)(?::(.*))?$/s.exec(inner);
+  if (sliceMatch) {
+    const [, name, offRaw, lenRaw] = sliceMatch;
+    if (seen.has(name)) throw new Error("cyclic path variable");
+    const raw = lookupPathVariable(name, context);
+    if (raw === undefined) {
+      if (strict) throw new UnresolvedPathError("unresolved path variable");
+      return null;
+    }
+    const resolvedVal = expandVariablesText(raw, context, new Set(seen).add(name), strict);
+    if (resolvedVal === null) return null;
+    const sliced = sliceBashSubstring(resolvedVal, offRaw, lenRaw);
+    if (sliced === null) {
+      if (strict) throw new UnresolvedPathError("unresolved path variable");
+      return null;
+    }
+    return sliced;
+  }
+
+  if (strict) throw new UnresolvedPathError("unresolved path variable");
+  return null;
+}
+
+function expandVariablesText(
+  text: string,
+  context: InspectionContext,
+  seen: Set<string>,
+  strict: boolean,
+): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== "$") {
+      out += text[i];
+      continue;
+    }
+    if (text[i + 1] === "{") {
+      const close = findClosingBrace(text, i + 1);
+      if (close < 0) {
+        if (strict) throw new UnresolvedPathError("unresolved path variable");
+        out += text.slice(i);
+        break;
+      }
+      const inner = text.slice(i + 2, close);
+      const replaced = resolveBracedExpression(inner, context, seen, strict);
+      if (replaced === null) {
+        out += text.slice(i, close + 1);
+      } else {
+        out += replaced;
+      }
+      i = close;
+      continue;
+    }
+    const bareMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(i + 1));
+    if (bareMatch) {
+      const name = bareMatch[0];
+      if (seen.has(name)) throw new Error("cyclic path variable");
+      const replacement = lookupPathVariable(name, context);
+      if (replacement === undefined) {
+        if (strict) throw new UnresolvedPathError("unresolved path variable");
+        out += `$${name}`;
+      } else {
+        out += expandVariablesText(replacement, context, new Set(seen).add(name), strict);
+      }
+      i += name.length;
+      continue;
+    }
+    out += text[i];
+  }
+  return out;
+}
+
+/** Resolve variables and tilde without prepending cwd yet, preserving CMD_VALUE semantics. */
+function expandRawPath(value: string, context: InspectionContext): string {
+  const tildeReplaced = value.replace(/^~(?=\/|$)/, context.home);
+  const expanded = expandVariablesText(tildeReplaced, context, new Set(), true);
+  if (expanded.includes("$") || expanded.includes("`")) {
+    throw new UnresolvedPathError("unresolved path");
+  }
+  return expanded;
+}
+
+type ProcKind = "metadata" | "bare-cwd" | "bare-exe" | "traversal";
+
+function classifyProcPath(procPath: string): ProcKind {
+  const parts: string[] = [];
+  for (const part of procPath.slice("/proc".length).split("/")) {
+    if (!part || part === ".") continue;
+    const curBody = parts[1] === "task" && parts.length >= 4 ? parts.slice(3) : parts.slice(1);
+    if (
+      curBody.length >= 1 &&
+      ["cwd", "root", "exe", "fd", "fdinfo", "map_files"].includes(curBody[0])
+    ) {
+      return "traversal";
+    }
+    if (part === "..") {
+      if (parts.length === 0) return "traversal";
+      parts.pop();
+      continue;
+    }
+    parts.push(part);
+    const body = parts[1] === "task" && parts.length >= 4 ? parts.slice(3) : parts.slice(1);
+    if (body.length === 0) continue;
+    if (["root", "fd", "fdinfo", "map_files"].includes(body[0])) {
+      return "traversal";
+    }
+    if (body.length > 1 && (body[0] === "cwd" || body[0] === "exe")) {
+      return "traversal";
+    }
+  }
+  if (parts.length === 0) return "traversal";
+  const body = parts[1] === "task" && parts.length >= 4 ? parts.slice(3) : parts.slice(1);
+  if (body.length === 1 && body[0] === "cwd") return "bare-cwd";
+  if (body.length === 1 && body[0] === "exe") return "bare-exe";
+  return "metadata";
+}
+
+function hasProcTraversalInText(rawPath: string): boolean {
+  const normalized = rawPath.replaceAll("//", "/");
+  if (normalized === "/proc" || normalized === "/proc/") return true;
+  if (!normalized.startsWith("/proc/")) return false;
+  return classifyProcPath(normalized) === "traversal";
+}
+
 /** Resolve existing ancestors too, so a new file cannot conceal a symlink traversal. */
 function expandedPath(value: string, context: InspectionContext): string {
-  const resolveVariables = (text: string, seen = new Set<string>()): string =>
-    text.replace(
-      /\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g,
-      (_, name: string) => {
-        if (seen.has(name)) throw new Error("cyclic path variable");
-        const replacement = name === "HOME"
-          ? context.home
-          : context.variables.has(name)
-          ? context.variables.get(name)
-          : Deno.env.get(name) || undefined;
-        if (replacement === undefined) throw new Error("unresolved path variable");
-        return resolveVariables(replacement, new Set(seen).add(name));
-      },
-    );
-  const expanded = resolveVariables(value.replace(/^~(?=\/|$)/, context.home));
-  if (expanded.includes("$") || expanded.includes("`")) throw new Error("unresolved path");
+  const expanded = expandRawPath(value, context);
   // Keep '..' until realPath has followed symlinks: normalizing it first can
   // hide an escape through an allowed-folder symlink followed by '/..'.
   return path.isAbsolute(expanded) ? expanded : `${context.cwd}${path.SEPARATOR}${expanded}`;
 }
 
 function resolvedPath(value: string, context: InspectionContext): string {
-  const expanded = expandedPath(value, context);
+  // Single-quoted and percent-decoded characters stay placeholders through expansion and every
+  // wildcard check, so they are never read as shell syntax; the file on disk has the characters
+  // themselves, so they are restored only here, where the path meets the filesystem.
+  const expanded = unprotectSingleQuotedMetachars(expandedPath(value, context));
   const root = path.parse(expanded).root;
   if (!root) throw new Error("unresolved path root");
   let current = root;
+  const rawParts = expanded.slice(root.length).split(path.SEPARATOR);
+  // Find the index of the last meaningful component so bare /proc/<id>/cwd or exe
+  // is known to have no trailing subpath.
+  let lastPartIdx = -1;
+  for (let i = rawParts.length - 1; i >= 0; i--) {
+    if (rawParts[i] && rawParts[i] !== ".") {
+      lastPartIdx = i;
+      break;
+    }
+  }
+  const evaluateProcCandidate = (procTarget: string, isFinal: boolean): string | null => {
+    const kind = classifyProcPath(procTarget);
+    if (kind === "metadata") return procTarget;
+    if (
+      (kind === "bare-cwd" || kind === "bare-exe") &&
+      isFinal &&
+      (context.allowProcReadlink || context.scriptText)
+    ) {
+      return procTarget;
+    }
+    throw new Error("cannot resolve a /proc path");
+  };
+
   // Deno normalizes '..' in a realPath argument before reaching the OS. Resolve
   // one component at a time so a symlink is followed before its subsequent '..'.
-  for (const part of expanded.slice(root.length).split(path.SEPARATOR)) {
+  for (let idx = 0; idx < rawParts.length; idx++) {
+    const part = rawParts[idx];
     if (!part || part === ".") continue;
     if (part === "..") {
       current = path.dirname(current);
@@ -235,7 +635,11 @@ function resolvedPath(value: string, context: InspectionContext): string {
     }
     const candidate = path.join(current, part);
     if (candidate === "/proc" || candidate.startsWith("/proc/")) {
-      throw new Error("cannot resolve a /proc path");
+      const restParts = rawParts.slice(idx + 1).filter((p) => p && p !== ".");
+      const fullProcPath = candidate === "/proc"
+        ? (restParts.length > 0 ? `/proc/${restParts.join("/")}` : "/proc")
+        : (restParts.length > 0 ? `${candidate}/${restParts.join("/")}` : candidate);
+      return evaluateProcCandidate(fullProcPath, true)!;
     }
     try {
       current = Deno.realPathSync(candidate);
@@ -255,41 +659,128 @@ function resolvedPath(value: string, context: InspectionContext): string {
       current = candidate;
     }
     if (current === "/proc" || current.startsWith("/proc/")) {
-      throw new Error("cannot resolve a /proc path");
+      const restParts = rawParts.slice(idx + 1).filter((p) => p && p !== ".");
+      const fullProcPath = restParts.length > 0 ? `${current}/${restParts.join("/")}` : current;
+      return evaluateProcCandidate(fullProcPath, idx === lastPartIdx)!;
     }
   }
   return current;
 }
 
-function privatePath(value: string, context: InspectionContext, allowRoot = false): string | null {
-  // Unknown values inside script text are not paths we can establish. Explicit
-  // Dropbox prefixes are checked separately before any such value is skipped.
-  if (context.scriptText) {
-    try {
-      expandedPath(value, context);
-    } catch {
-      return null;
-    }
+function isRelativeInside(base: string, target: string): string | null {
+  const relative = path.relative(base, target);
+  if (
+    relative === ".." || relative.startsWith(`..${path.SEPARATOR}`) || path.isAbsolute(relative)
+  ) {
+    return null;
   }
-  const targets = [expandedPath(value, context), resolvedPath(value, context)];
+  return relative;
+}
+
+function hasSafeLiteralPrefixBeforeUnresolved(value: string, context: InspectionContext): boolean {
+  const tildeReplaced = value.replace(/^~(?=\/|$)/, context.home);
+  const partial = expandVariablesText(tildeReplaced, context, new Set(), false);
+  const dollarIdx = partial.indexOf("$");
+  const tickIdx = partial.indexOf("`");
+  const idx = dollarIdx >= 0 && tickIdx >= 0
+    ? Math.min(dollarIdx, tickIdx)
+    : Math.max(dollarIdx, tickIdx);
+  if (idx <= 0) return false;
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(partial)) return false;
+
+  const literalPrefix = partial.slice(0, idx);
+  const lastSlash = literalPrefix.lastIndexOf("/");
+  if (lastSlash < 0) return false;
+  const dirPrefix = literalPrefix.slice(0, lastSlash + 1);
+  if (dirPrefix.includes(CMD_VALUE)) return false;
+
+  let expandedDir: string;
+  let resolvedDir: string;
+  try {
+    expandedDir = expandedPath(dirPrefix, context);
+    resolvedDir = resolvedPath(dirPrefix, context);
+  } catch {
+    return false;
+  }
+
   const roots = [path.join(context.home, "Dropbox"), "/home/joshua/Dropbox"].flatMap((root) => [
     root,
     resolvedPath(root, context),
   ]);
+  const homes = [context.home, "/home/joshua"].flatMap((home) => [
+    home,
+    resolvedPath(home, context),
+  ]);
+
+  for (const target of [expandedDir, resolvedDir]) {
+    if (target === "/" || homes.includes(target)) return false;
+    for (const root of roots) {
+      if (isRelativeInside(root, target) !== null) return false;
+    }
+  }
+  return true;
+}
+
+function privatePath(value: string, context: InspectionContext, allowRoot = false): string | null {
+  // Unknown values inside script text are not paths we can establish. Explicit
+  // Dropbox prefixes and /proc traversal subpaths stay refused before skipping.
+  let rawExpanded: string;
+  try {
+    rawExpanded = expandRawPath(value, context);
+  } catch (err) {
+    if (context.scriptText) {
+      if (hasProcTraversalInText(value)) {
+        throw new Error("cannot resolve a /proc path");
+      }
+      return null;
+    }
+    if (
+      err instanceof UnresolvedPathError && hasSafeLiteralPrefixBeforeUnresolved(value, context)
+    ) {
+      return null;
+    }
+    throw err;
+  }
+  const hasCmdValue = rawExpanded.includes(CMD_VALUE);
+  const roots = [path.join(context.home, "Dropbox"), "/home/joshua/Dropbox"].flatMap((root) => [
+    root,
+    resolvedPath(root, context),
+  ]);
+  const homes = [context.home, "/home/joshua"].flatMap((home) => [
+    home,
+    resolvedPath(home, context),
+  ]);
+  // A bare/relative command-produced value (e.g. `cat "$x"`) that was not prefixed by
+  // home or Dropbox is skipped unless cwd itself sits at Dropbox root.
+  if (
+    hasCmdValue && !path.isAbsolute(rawExpanded) && !rawExpanded.startsWith("..") &&
+    !/^Dropbox(?:\/|$)/.test(rawExpanded)
+  ) {
+    const cwdInDropboxRoot = roots.some((root) => isRelativeInside(root, context.cwd) === "");
+    if (!cwdInDropboxRoot) return null;
+  }
+  const targets = [expandedPath(value, context), resolvedPath(value, context)];
   for (const target of targets) {
     for (const root of roots) {
-      const relative = path.relative(root, target);
-      if (
-        relative === ".." || relative.startsWith(`..${path.SEPARATOR}`) || path.isAbsolute(relative)
-      ) {
-        continue;
-      }
+      const relative = isRelativeInside(root, target);
+      if (relative === null) continue;
       if (!relative) {
         if (!allowRoot) return "Dropbox root";
         continue;
       }
       const folder = relative.split(path.SEPARATOR)[0];
+      if (folder.includes(CMD_VALUE)) {
+        throw new Error("cannot resolve Dropbox folder from command output");
+      }
       if (!ALLOWED_FOLDERS.has(folder)) return folder;
+    }
+    if (hasCmdValue) {
+      for (const home of homes) {
+        const relative = isRelativeInside(home, target);
+        if (relative && relative.split(path.SEPARATOR)[0].includes(CMD_VALUE)) {
+          throw new Error("cannot resolve home subfolder from command output");
+        }
+      }
     }
   }
   return null;
@@ -338,12 +829,13 @@ function sweepCommand(argv: string[], context: InspectionContext): boolean {
 function inspectScript(
   source: string,
   context: InspectionContext,
-  depth: number,
+  depths: DepthState,
   shell = false,
 ): string | null {
-  if (depth > MAX_WRAPPER_RECURSION_DEPTH) throw new Error("script nesting limit");
+  if (depths.scriptDepth > MAX_SCRIPT_DEPTH) throw new Error("script nesting limit");
+  if (depths.shellDepth > MAX_SHELL_DEPTH) throw new Error("script/wrapper nesting limit");
   context = { ...context, scriptText: true };
-  const text = withoutWebAddresses(source.replace(/^\s*(?:#|\/\/).*$/gm, ""));
+  const text = withoutWebAddresses(source.replace(/^\s*(?:#|\/\/).*$/gm, ""), !shell);
   if (namedSocket(text)) return "Dropbox desktop socket";
   const named = checkCommandForPrivateFolder(text, context.folders);
   if (named) return named;
@@ -369,11 +861,11 @@ function inspectScript(
         ? call[3]
         : words.map((word) => `'${word.replaceAll("'", "'\\''")}'`).join(" "),
       context,
-      depth + 1,
+      { scriptDepth: depths.scriptDepth, shellDepth: depths.shellDepth + 1 },
     );
     if (denied) return denied;
   }
-  return shell ? inspectShell(text, context, depth + 1) : null;
+  return shell ? inspectShell(text, context, depths) : null;
 }
 
 function scriptArgument(argv: string[]): string[] {
@@ -497,12 +989,15 @@ function pathOperands(argv: string[], context: InspectionContext): string[] {
 
 function inspectFile(
   filename: string,
+  invokedPath: string,
   context: InspectionContext,
-  depth: number,
+  depths: DepthState,
   shell: boolean,
   ownPath: boolean,
 ): string | null {
   if (context.scripts.has(filename)) throw new Error("recursive script reference");
+  const nextScriptDepth = depths.scriptDepth + 1;
+  if (nextScriptDepth > MAX_SCRIPT_DEPTH) throw new Error("script nesting limit");
   let source: string;
   try {
     const file = Deno.openSync(filename, { read: true });
@@ -525,39 +1020,286 @@ function inspectFile(
     throw new UnreadableScript(filename);
   }
   return inspectScript(
-    source,
+    shell ? resolveShellScriptOwnFolders(source, invokedPath) : source,
     { ...context, scripts: new Set(context.scripts).add(filename) },
-    depth + 1,
+    { scriptDepth: nextScriptDepth, shellDepth: depths.shellDepth },
     shell,
   );
+}
+
+function globSegmentToRegExp(segment: string): RegExp {
+  let pattern = "^";
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    // A quoted or percent-decoded character matches only itself.
+    const quoted = QUOTED_LITERALS.find(([placeholder]) => segment.startsWith(placeholder, i));
+    if (quoted) {
+      pattern += quoted[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      i += quoted[0].length - 1;
+      continue;
+    }
+    if (ch === "*") pattern += ".*";
+    else if (ch === "?") pattern += ".";
+    else if (ch === "[") {
+      const close = segment.indexOf("]", i + 1);
+      if (close > i + 1) {
+        let cls = segment.slice(i + 1, close);
+        if (cls.startsWith("!")) cls = "^" + cls.slice(1);
+        pattern += `[${cls}]`;
+        i = close;
+        continue;
+      }
+      pattern += "\\[";
+    } else {
+      pattern += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(pattern + "$");
+}
+
+function isDirEntry(dir: string, entry: Deno.DirEntry): boolean {
+  if (entry.isDirectory) return true;
+  if (!entry.isSymlink) return false;
+  try {
+    return Deno.statSync(path.join(dir, entry.name)).isDirectory;
+  } catch {
+    return false;
+  }
+}
+
+function expandWildcardWord(rawWord: string, context: InspectionContext): string[] {
+  const expanded = expandRawPath(rawWord, context);
+  if (expanded.includes(CMD_VALUE) || !/[*?[]/.test(expanded)) return [expanded];
+  // Check wildcard paths directly under Dropbox before reading any directory on disk.
+  if (privatePath(expanded, context) !== null) return [expanded];
+
+  const isAbs = path.isAbsolute(expanded);
+  const trailingSlash = expanded.endsWith("/");
+  const trimmed = expanded.replace(/\/+$/, "");
+  const segments = (isAbs ? trimmed.slice(1) : trimmed).split("/").filter(Boolean);
+  let prefixes = [isAbs ? "/" : ""];
+
+  for (let idx = 0; idx < segments.length; idx++) {
+    const seg = segments[idx];
+    const isLast = idx === segments.length - 1;
+    const next: string[] = [];
+    if (!/[*?[]/.test(seg)) {
+      for (const prefix of prefixes) {
+        next.push(prefix === "/" ? `/${seg}` : prefix ? `${prefix}/${seg}` : seg);
+      }
+      prefixes = next;
+      continue;
+    }
+    const regex = globSegmentToRegExp(seg);
+    const includeHidden = seg.startsWith(".");
+    for (const prefix of prefixes) {
+      // The directory on disk has the quoted characters themselves, not their placeholders.
+      const fsDir = unprotectSingleQuotedMetachars(
+        prefix ? (isAbs ? prefix : path.join(context.cwd, prefix)) : (isAbs ? "/" : context.cwd),
+      );
+      let entries: Deno.DirEntry[];
+      try {
+        entries = [...Deno.readDirSync(fsDir)];
+      } catch {
+        throw new Error("cannot read wildcard loop directory");
+      }
+      for (const entry of entries) {
+        if (!includeHidden && entry.name.startsWith(".")) continue;
+        if (!regex.test(entry.name)) continue;
+        if ((!isLast || trailingSlash) && !isDirEntry(fsDir, entry)) continue;
+        const name = protectLiteral(entry.name);
+        next.push(prefix === "/" ? `/${name}` : prefix ? `${prefix}/${name}` : name);
+      }
+    }
+    prefixes = next;
+  }
+
+  if (prefixes.length === 0) return [rawWord];
+  return prefixes.map((p) => (trailingSlash && !p.endsWith("/") ? `${p}/` : p)).sort();
+}
+
+interface BalancedLoopMatch {
+  index: number;
+  length: number;
+  varName: string;
+  wordList: string;
+  body: string;
+}
+
+function findFirstBalancedForLoop(text: string): BalancedLoopMatch | null {
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\" && quote !== "'") {
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && startsShellComment(text, i)) {
+      const end = text.indexOf("\n", i);
+      if (end < 0) return null;
+      i = end;
+      continue;
+    }
+    if (i > 0 && !/[\s;|&({]/.test(text[i - 1])) continue;
+    const header = /^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+/.exec(text.slice(i));
+    if (!header) continue;
+
+    const listStart = i + header[0].length;
+    let headerQuote = "";
+    let j = listStart;
+    let listEnd = -1;
+    let bodyStart = -1;
+    for (; j < text.length; j++) {
+      const c = text[j];
+      if (c === "\\" && headerQuote !== "'") {
+        j++;
+        continue;
+      }
+      if (headerQuote) {
+        if (c === headerQuote) headerQuote = "";
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        headerQuote = c;
+        continue;
+      }
+      if (c === "#" && startsShellComment(text, j)) break;
+      if (c === ";" || c === "\n") {
+        const afterSep = /^([ \t]*)do(?=$|[\s;|&)#])/.exec(text.slice(j + 1));
+        if (afterSep) {
+          listEnd = j;
+          bodyStart = j + 1 + afterSep[0].length;
+          break;
+        }
+        if (c === "\n") continue;
+        break;
+      }
+    }
+    if (listEnd < 0 || bodyStart < 0) continue;
+
+    let loopDepth = 1;
+    let bodyQuote = "";
+    let k = bodyStart;
+    for (; k < text.length; k++) {
+      const c = text[k];
+      if (c === "\\" && bodyQuote !== "'") {
+        k++;
+        continue;
+      }
+      if (bodyQuote) {
+        if (c === bodyQuote) bodyQuote = "";
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        bodyQuote = c;
+        continue;
+      }
+      if (c === "#" && startsShellComment(text, k)) {
+        const end = text.indexOf("\n", k);
+        if (end < 0) break;
+        k = end;
+        continue;
+      }
+      if (c === ";" || c === "\n" || c === "&") {
+        const kwMatch = /^[ \t]*(do|done)(?=$|[\s;|&)#])/.exec(text.slice(k + 1));
+        if (kwMatch) {
+          if (kwMatch[1] === "do") {
+            loopDepth++;
+            k += kwMatch[0].length;
+            continue;
+          }
+          loopDepth--;
+          const doneEnd = k + 1 + kwMatch[0].length;
+          if (loopDepth === 0) {
+            return {
+              index: i,
+              length: doneEnd - i,
+              varName: header[1],
+              wordList: text.slice(listStart, listEnd),
+              body: text.slice(bodyStart, k),
+            };
+          }
+          k = doneEnd - 1;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function inspectLiteralLoop(
   text: string,
   context: InspectionContext,
-  depth: number,
+  depths: DepthState,
 ): { found: boolean; denied: string | null } {
-  const loop =
-    /\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+)[;\n]\s*do\b([\s\S]*?)[;\n]\s*done\b/.exec(
-      text,
-    );
+  const loop = findFirstBalancedForLoop(text);
   if (!loop) return { found: false, denied: null };
-  const prefix = inspectShell(text.slice(0, loop.index), context, depth);
+  const prefix = inspectShell(text.slice(0, loop.index), context, depths);
   if (prefix) return { found: true, denied: prefix };
-  if (/[$`*?[\]]/.test(loop[2])) {
-    if (!context.scriptText) throw new Error("cannot resolve loop words");
-    const denied = inspectShell(loop[3], context, depth + 1);
+
+  const wordSubs = shellSubstitutions(loop.wordList);
+  for (const subCmd of wordSubs.commands) {
+    const denied = inspectShell(subCmd, { ...context }, {
+      scriptDepth: depths.scriptDepth,
+      shellDepth: depths.shellDepth + 1,
+    });
     if (denied) return { found: true, denied };
-  } else {
-    for (const word of splitShellTokens(loop[2])) {
-      const variables = new Map(context.variables).set(loop[1], word);
-      const denied = inspectShell(loop[3], { ...context, variables }, depth + 1);
-      if (denied) return { found: true, denied };
+  }
+  const normalizedList = protectSingleQuotedMetachars(wordSubs.text)
+    .replaceAll(/\$\?__WJT_SUBSTITUTION_\d+__/g, CMD_VALUE)
+    .replaceAll(/__WJT_SUBSTITUTION_\d+__/g, "");
+
+  const words: string[] = [];
+  for (const token of splitShellTokens(normalizedList)) {
+    let candidate = token;
+    if (token.includes("$")) {
+      try {
+        candidate = expandRawPath(token, context);
+      } catch (err) {
+        if (!context.scriptText) throw err;
+        // Visible Dropbox prefixes in the raw loop header stay enforced by checkCommandForPrivateFolder/privatePath.
+        if (token.includes("Dropbox")) {
+          const denied = privatePath(token, context);
+          if (denied) return { found: true, denied };
+        }
+        candidate = CMD_VALUE;
+      }
     }
+    const splitWords = !token.startsWith('"') && !token.startsWith("'") && /\s/.test(candidate)
+      ? candidate.trim().split(/\s+/).filter(Boolean)
+      : [candidate];
+    for (const word of splitWords) {
+      if (/[*?[]/.test(word)) {
+        if (context.scriptText && privatePath(word, context) === null) {
+          words.push(CMD_VALUE);
+        } else {
+          words.push(...expandWildcardWord(word, context));
+        }
+      } else {
+        words.push(unprotectSingleQuotedMetachars(word));
+      }
+    }
+  }
+
+  for (const word of words) {
+    const variables = new Map(context.variables).set(loop.varName, word);
+    const denied = inspectShell(loop.body, { ...context, variables }, {
+      scriptDepth: depths.scriptDepth,
+      shellDepth: depths.shellDepth + 1,
+    });
+    if (denied) return { found: true, denied };
   }
   return {
     found: true,
-    denied: inspectShell(text.slice(loop.index + loop[0].length), context, depth),
+    denied: inspectShell(text.slice(loop.index + loop.length), context, depths),
   };
 }
 
@@ -730,6 +1472,15 @@ function shellSyntax(text: string): { text: string; patterns: string[]; redirect
       continue;
     }
     if (quote) {
+      if (quote === '"' && text.startsWith("$((", i)) {
+        const end = closingParenthesis(text, i + 1);
+        const raw = text.slice(i, end + 1);
+        patterns.push(raw);
+        result += "0" +
+          [...raw.matchAll(/__WJT_SUBSTITUTION_\d+__/g)].map((match) => match[0]).join("");
+        i = end;
+        continue;
+      }
       result += ch;
       if (ch === quote) quote = "";
       continue;
@@ -775,7 +1526,49 @@ function shellSyntax(text: string): { text: string; patterns: string[]; redirect
     if (text.startsWith("$((", i) || text.startsWith("((", i)) {
       const start = ch === "$" ? i + 1 : i;
       const end = closingParenthesis(text, start);
-      result += keepPattern(text.slice(i, end + 1), ch === "$" ? "0" : " ");
+      const raw = text.slice(i, end + 1);
+      if (ch === "$") {
+        patterns.push(raw);
+        result += "0" +
+          [...raw.matchAll(/__WJT_SUBSTITUTION_\d+__/g)].map((match) => match[0]).join("");
+      } else {
+        result += keepPattern(raw, " ");
+      }
+      i = end;
+      continue;
+    }
+    if (ch === "(" && /(?:^|[\s;|&])(?:[A-Za-z_][A-Za-z0-9_]*)\+?=$/.test(result)) {
+      const end = closingParenthesis(text, i);
+      const inner = text.slice(i + 1, end);
+      let flat = "";
+      let arrQuote = "";
+      for (let j = 0; j < inner.length; j++) {
+        const c = inner[j];
+        if (c === "\\" && arrQuote !== "'") {
+          flat += inner.slice(j, j + 2);
+          j++;
+          continue;
+        }
+        if (arrQuote) {
+          flat += c;
+          if (c === arrQuote) arrQuote = "";
+          continue;
+        }
+        if (c === "'" || c === '"') {
+          arrQuote = c;
+          flat += c;
+          continue;
+        }
+        if (c === "#" && startsShellComment(inner, j)) {
+          const nl = inner.indexOf("\n", j);
+          if (nl < 0) break;
+          flat += " ";
+          j = nl;
+          continue;
+        }
+        flat += c === "\n" ? " " : c;
+      }
+      result += `__WJT_ARRAY__ ${flat} `;
       i = end;
       continue;
     }
@@ -815,28 +1608,53 @@ function shellSyntax(text: string): { text: string; patterns: string[]; redirect
   return { text: result, patterns, redirects };
 }
 
+function parseReadVars(argv: string[]): string[] | null {
+  if (argv[0] !== "read") return null;
+  const vars: string[] = [];
+  let options = true;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (options && arg === "--") {
+      options = false;
+      continue;
+    }
+    if (options && arg.startsWith("-") && arg.length > 1) {
+      if (arg === "-a" && i + 1 < argv.length) {
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(argv[++i])) vars.push(argv[i]);
+      } else if (/^-[rse]*[nNtpdui]$/.test(arg)) {
+        i++;
+      }
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(arg)) vars.push(arg);
+  }
+  return vars.length > 0 ? vars : ["REPLY"];
+}
+
 function inspectShell(
   command: string,
   context: InspectionContext,
-  depth: number,
+  depths: DepthState,
 ): string | null {
-  if (depth > MAX_WRAPPER_RECURSION_DEPTH) throw new Error("script/wrapper nesting limit");
+  if (depths.shellDepth > MAX_SHELL_DEPTH) throw new Error("script/wrapper nesting limit");
   if (namedSocket(command)) return "Dropbox desktop socket";
-  const text = withoutWebAddresses(stripHeredocs(command.replace(/\\\r?\n/g, ""))).replace(
-    /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g,
-    (_, name) => `$${name}`,
-  );
-  const loop = inspectLiteralLoop(text, context, depth);
-  if (loop.found) return loop.denied;
-  // Data bodies have already been stripped. Retained bodies execute as scripts.
-  const lines = text.split("\n");
+  const cleaned = command.replace(/\\\r?\n/g, "");
+  const stripped = stripHeredocs(cleaned);
+  // Data bodies have already been stripped. Separate executable heredocs BEFORE
+  // inspectLiteralLoop so heredoc contents never match outer shell loop patterns,
+  // and pass quote state across lines so '<<EOF' inside multi-line quotes never opens one.
+  const lines = stripped.split("\n");
   const shellLines: string[] = [];
+  const heredocInspections: Array<{ body: string; shell: boolean }> = [];
+  let quote: Quote = null;
   for (let index = 0; index < lines.length; index++) {
     shellLines.push(lines[index]);
-    const marker = findHeredocMarker(lines[index]);
+    const scanned = scanHeredocLine(lines[index], quote);
+    quote = scanned.quote;
+    const marker = scanned.marker;
     if (!marker) continue;
     const header = lines[index];
-    const shell = !/(?:^|[\s/])(python3?|node|deno)(?=\s|$)/.test(lines[index]);
+    const shell = !/(?:^|[\s/])(python3?|node|deno)(?=\s|$)/.test(header);
     const body: string[] = [];
     while (++index < lines.length) {
       const line = marker[1] ? lines[index].replace(/^\t+/, "") : lines[index];
@@ -846,12 +1664,27 @@ function inspectShell(
     if (index >= lines.length) throw new Error("unterminated heredoc");
     shellLines.push(lines[index]);
     const consumesHeredoc = shell || readInterpreterHeredocs(header).length > 0;
-    const denied = consumesHeredoc
-      ? inspectScript(body.join("\n"), { ...context }, depth + 1, shell)
-      : null;
+    if (consumesHeredoc) {
+      heredocInspections.push({ body: body.join("\n"), shell });
+    }
+  }
+  for (const heredoc of heredocInspections) {
+    const denied = inspectScript(
+      heredoc.body,
+      { ...context },
+      { scriptDepth: depths.scriptDepth, shellDepth: depths.shellDepth + 1 },
+      heredoc.shell,
+    );
     if (denied) return denied;
   }
-  const substitutions = shellSubstitutions(shellLines.join("\n"));
+
+  const text = withoutWebAddresses(shellLines.join("\n"), false).replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)\}(?![A-Za-z0-9_])/g,
+    (_, name) => `$${name}`,
+  );
+  const loop = inspectLiteralLoop(text, context, depths);
+  if (loop.found) return loop.denied;
+  const substitutions = shellSubstitutions(text);
   const syntax = shellSyntax(substitutions.text);
   for (const pattern of syntax.patterns) {
     const named = checkCommandForPrivateFolder(pattern, context.folders);
@@ -865,13 +1698,20 @@ function inspectShell(
   if (parsed.unterminated) throw new Error("unparseable shell command");
   const cwdDenied = privatePath(context.cwd, context, true);
   if (cwdDenied) return cwdDenied;
+  const replaceSubstitutions = (token: string) =>
+    token.replaceAll(/\$\?__WJT_SUBSTITUTION_\d+__/g, CMD_VALUE).replaceAll(
+      /__WJT_SUBSTITUTION_\d+__/g,
+      "",
+    );
   for (const segment of parsed.segments) {
     const parentContext = context;
     context = { ...parentContext, variables: new Map(parentContext.variables) };
     const named = checkCommandForPrivateFolder(segment, context.folders);
     if (named) return named;
-    const rawTokens = splitShellTokens(segment);
-    const tokens = rawTokens.map((token) => token.replaceAll(/__WJT_SUBSTITUTION_\d+__/g, ""))
+    const rawTokens = splitShellTokens(protectSingleQuotedMetachars(segment));
+    // Each argument's file:// addresses become the paths Deno and curl open, once the shell's
+    // argument boundaries are fixed.
+    const tokens = rawTokens.map(replaceSubstitutions).map(localFileArgument)
       .filter((token) => token && !/^__WJT_REDIRECT_\d+__$/.test(token));
     let assignments = 0;
     while (assignments < tokens.length && ASSIGN_RE.test(tokens[assignments])) {
@@ -890,55 +1730,96 @@ function inspectShell(
       ...(segment + " " + redirected.join(" ")).matchAll(/__WJT_SUBSTITUTION_(\d+)__/g),
     ];
     for (const index of new Set(expansions.map((match) => Number(match[1])))) {
-      const denied = inspectShell(substitutions.commands[index], { ...context }, depth + 1);
+      const denied = inspectShell(substitutions.commands[index], { ...context }, {
+        scriptDepth: depths.scriptDepth,
+        shellDepth: depths.shellDepth + 1,
+      });
       if (denied) return denied;
     }
     for (const token of rawTokens) {
       const redirect = /^__WJT_REDIRECT_(\d+)__$/.exec(token);
       if (!redirect) continue;
-      const target = syntax.redirects[Number(redirect[1])].replaceAll(
-        /__WJT_SUBSTITUTION_\d+__/g,
-        "",
+      const target = replaceSubstitutions(
+        protectSingleQuotedMetachars(syntax.redirects[Number(redirect[1])]),
       );
       const denied = privatePath(target, context);
       if (denied) return denied;
     }
-    const patternCommand = ["grep", "sed"].includes(path.basename(tokens[assignments] ?? ""));
+    let cmdStart = assignments;
+    while (cmdStart < tokens.length && SHELL_KEYWORDS.has(tokens[cmdStart])) cmdStart++;
+    const cmdName = path.basename(tokens[cmdStart] ?? "");
+    const resolvedTokenCmd = resolveThroughWrappers(tokens.slice(cmdStart));
+    const effectiveCmdName = resolvedTokenCmd.kind === "argv" && resolvedTokenCmd.argv[0]
+      ? path.basename(resolvedTokenCmd.argv[0])
+      : cmdName;
+    const patternCommand = ["grep", "sed"].includes(cmdName);
+    const tokenContext = effectiveCmdName === "readlink"
+      ? { ...context, allowProcReadlink: true }
+      : context;
     for (
-      const token of patternCommand ? pathOperands(tokens.slice(assignments), context) : tokens
+      const token of patternCommand ? pathOperands(tokens.slice(cmdStart), context) : tokens
     ) {
       for (const candidate of literalPaths(token)) {
-        const denied = privatePath(candidate, context);
+        const denied = privatePath(candidate, tokenContext);
         if (denied) return denied;
       }
     }
-    if (assignments === tokens.length) {
+    const isArrayAssignment = (() => {
+      let idx = 0;
+      if (["local", "declare", "typeset", "readonly", "export"].includes(tokens[idx] ?? "")) {
+        idx++;
+        while (idx < tokens.length && tokens[idx].startsWith("-")) idx++;
+      }
+      return /^([A-Za-z_][A-Za-z0-9_]*)\+?=__WJT_ARRAY__$/.test(tokens[idx] ?? "");
+    })();
+    if (assignments === tokens.length || isArrayAssignment) {
       parentContext.variables = context.variables;
       context = parentContext;
       continue;
     }
     const invocation = tokens.slice();
-    while (invocation.length && (ASSIGN_RE.test(invocation[0]) || invocation[0] === "exec")) {
+    while (
+      invocation.length &&
+      (ASSIGN_RE.test(invocation[0]) || invocation[0] === "exec" ||
+        SHELL_KEYWORDS.has(invocation[0]))
+    ) {
       invocation.shift();
     }
     if (!context.scriptText) checkUnresolvedShellCommand(invocation);
     const resolved = resolveThroughWrappers(invocation);
     if (resolved.kind === "cap-exceeded") throw new Error("wrapper nesting limit");
     if (resolved.kind === "nested") {
-      const denied = inspectShell(resolved.command, { ...context }, depth + 1);
+      const denied = inspectShell(
+        unprotectSingleQuotedMetachars(resolved.command),
+        { ...context },
+        { scriptDepth: depths.scriptDepth, shellDepth: depths.shellDepth + 1 },
+      );
       if (denied) return denied;
       context = parentContext;
       continue;
     }
     const argv = resolved.argv.slice();
-    while (argv.length && (ASSIGN_RE.test(argv[0]) || argv[0] === "exec")) argv.shift();
+    while (
+      argv.length &&
+      (ASSIGN_RE.test(argv[0]) || argv[0] === "exec" || SHELL_KEYWORDS.has(argv[0]))
+    ) argv.shift();
+    const readVars = parseReadVars(argv);
+    if (readVars !== null) {
+      for (const variable of readVars) parentContext.variables.set(variable, CMD_VALUE);
+      context = parentContext;
+      continue;
+    }
     const name = argv[0] === "." ? "." : path.basename(argv[0] ?? "");
     if (name === "dropbox") return "Dropbox desktop command";
     if (sweepCommand(argv, context)) return "whole-home sweep";
     if (name === "bash" || name === "sh") {
       const inline = argv.findIndex((arg) => /^-[a-z]*c[a-z]*$/.test(arg));
       if (inline >= 0 && argv[inline + 1]) {
-        const denied = inspectShell(argv[inline + 1], { ...context }, depth + 1);
+        const denied = inspectShell(
+          unprotectSingleQuotedMetachars(argv[inline + 1]),
+          { ...context },
+          { scriptDepth: depths.scriptDepth, shellDepth: depths.shellDepth + 1 },
+        );
         if (denied) return denied;
         context = parentContext;
         continue;
@@ -970,8 +1851,14 @@ function inspectShell(
       ) {
         throw new Error("cannot resolve cd target");
       }
+      const cdDenied = privatePath(destination, context, true);
+      if (cdDenied) return cdDenied;
       try {
-        parentContext.cwd = resolvedPath(destination, context);
+        const rawDest = expandRawPath(destination, context);
+        parentContext.cwd =
+          rawDest.includes(CMD_VALUE) && !path.isAbsolute(rawDest) && !rawDest.startsWith("..")
+            ? `/${CMD_VALUE}`
+            : resolvedPath(destination, context);
       } catch (error) {
         if (context.scriptText) continue;
         throw error;
@@ -995,35 +1882,180 @@ function inspectShell(
     }
     const ownPath = !INTERPRETERS.has(name) && (argv[0] ?? "").includes("/") &&
       (!context.scriptText || !/[()"'`;&|]/.test(argv[0]));
-    const files = ownPath ? [argv[0]] : scriptArgument(argv);
+    const sourced = context.scriptText && (name === "source" || name === ".");
+    const sourcePath = argv[1] === "--" ? argv[2] : argv[1];
+    const files = sourced && sourcePath ? [sourcePath] : ownPath ? [argv[0]] : scriptArgument(argv);
     for (const file of files) {
       if (path.basename(file) === "dropbox") return "Dropbox desktop command";
       const privateScript = privatePath(file, context);
       if (privateScript) return privateScript;
       let filename: string;
+      let invokedPath: string;
       try {
+        invokedPath = expandedPath(file, context);
         filename = resolvedPath(file, context);
       } catch (error) {
-        if (context.scriptText) continue;
+        if (context.scriptText && !sourced) continue;
         throw error;
       }
+      if (invokedPath.includes(CMD_VALUE)) throw new Error("cannot resolve script path");
       const denied = inspectFile(
         filename,
+        invokedPath,
         context,
-        depth,
-        ownPath || name === "bash" || name === "sh",
+        depths,
+        ownPath || sourced || name === "bash" || name === "sh",
         ownPath,
       );
       if (denied) return denied;
     }
-    const scriptCall = readInterpreterScript(argv);
-    if (scriptCall?.script?.kind === "inline") {
-      const denied = inspectScript(scriptCall.script.code, { ...context }, depth + 1);
+    const scriptCall = readInterpreterScript(argv.map(unprotectSingleQuotedMetachars));
+    // Inline code: the script given as code, and any code preloaded before it.
+    const inlineCode = [
+      ...(scriptCall?.inlinePreloads ?? []),
+      ...(scriptCall?.script?.kind === "inline" ? [scriptCall.script.code] : []),
+    ];
+    for (const code of inlineCode) {
+      const denied = inspectScript(code, { ...context }, {
+        scriptDepth: depths.scriptDepth,
+        shellDepth: depths.shellDepth + 1,
+      });
       if (denied) return denied;
     }
     context = parentContext;
   }
   return null;
+}
+
+/** Every argument, at any depth, whose whole string value is a path (dropbox-guards-design.md). */
+export function collectWholeStringPaths(val: unknown, out: string[]): void {
+  if (typeof val === "string") {
+    if (
+      !/[\r\n]/.test(val) &&
+      (val.startsWith("/") ||
+        val.startsWith("~/") ||
+        val === "~" ||
+        val.startsWith("$HOME/") ||
+        val === "$HOME" ||
+        val.startsWith("${HOME}/") ||
+        val === "${HOME}")
+    ) {
+      out.push(val);
+    }
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectWholeStringPaths(item, out);
+    return;
+  }
+  if (val !== null && typeof val === "object") {
+    for (const v of Object.values(val as Record<string, unknown>)) {
+      collectWholeStringPaths(v, out);
+    }
+  }
+}
+
+/**
+ * Every whole-string path in an untranslated agy call's arguments. The shim supports two forms of
+ * a structured `Arguments` value (`buildToolInput` in agy_hook_shim.ts): an object, which the
+ * collector already descends into, and JSON text, which is decoded here so its paths are inspected
+ * too. The arguments themselves are never changed. That contract belongs to the MCP envelope
+ * alone: it applies only when `sourceTool` (the payload's `agy_tool_name`) is `call_mcp_tool`, or
+ * when no source tool name was carried. Any other tool's `Arguments` is an ordinary argument,
+ * already inspected as a whole-string path. For the MCP envelope, a present `Arguments` must be a
+ * JSON object in either encoding; anything else (bad JSON text, or a list, null or scalar, native or
+ * encoded) throws, so each guard refuses what it cannot read. An absent `Arguments` is allowed.
+ */
+export function collectUntranslatedArgumentPaths(
+  toolInput: Record<string, unknown>,
+  sourceTool?: unknown,
+): string[] {
+  const paths: string[] = [];
+  collectWholeStringPaths(toolInput, paths);
+  const raw = toolInput.Arguments;
+  const mcpEnvelope = typeof sourceTool !== "string" || sourceTool === "call_mcp_tool";
+  if (!mcpEnvelope || raw === undefined) return paths;
+  // Decode the text form once, then hold both encodings to one shape: the shim recognises only
+  // a set of named values, so a native list, null or scalar is as unreadable as bad JSON text.
+  let structured: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      structured = JSON.parse(raw);
+    } catch {
+      throw new Error("the structured Arguments value is not valid JSON");
+    }
+  }
+  if (structured === null || typeof structured !== "object" || Array.isArray(structured)) {
+    throw new Error("the structured Arguments value is not a JSON object");
+  }
+  // The object form was already collected with the rest of the arguments.
+  if (typeof raw === "string") collectWholeStringPaths(structured, paths);
+  return paths;
+}
+
+/**
+ * An agy tool the shim does not translate reaches this guard as `AgyUntranslated` with its
+ * arguments unchanged (dropbox-guards-design.md, "agy tools the shim does not translate").
+ * Returns what it protects, or `null` to allow. Each whole-string path argument is resolved as a
+ * shell path is; a path under `~/Dropbox` outside the allowed folders, bare `~/Dropbox`, or the
+ * home folder itself refuses, and arguments or a path that cannot be read refuse.
+ */
+export function checkUntranslatedAgyCall(
+  toolInput: unknown,
+  cwd: string,
+  home: string,
+  sourceTool?: unknown,
+): string | null {
+  if (toolInput === null || typeof toolInput !== "object" || Array.isArray(toolInput)) {
+    return `${COULD_NOT_READ_REFUSAL} (untranslated agy tool call arguments cannot be read)`;
+  }
+  let paths: string[];
+  try {
+    paths = collectUntranslatedArgumentPaths(toolInput as Record<string, unknown>, sourceTool);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return `${COULD_NOT_READ_REFUSAL} (${msg})`;
+  }
+  const context: InspectionContext = {
+    cwd,
+    home,
+    folders: [],
+    variables: new Map(),
+    scripts: new Set(),
+  };
+  const homes = new Set<string>();
+  for (const candidate of [home, "/home/joshua"]) {
+    homes.add(path.resolve(candidate));
+    try {
+      homes.add(Deno.realPathSync(candidate));
+    } catch {
+      // A home folder that does not exist on this machine has no real path to add.
+    }
+  }
+  for (const value of paths) {
+    try {
+      const folder = privatePath(value, context);
+      if (folder) return folder;
+      for (const target of [expandedPath(value, context), resolvedPath(value, context)]) {
+        if (homes.has(path.resolve(target))) return "the home folder";
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return `${COULD_NOT_READ_REFUSAL} (${msg})`;
+    }
+  }
+  return null;
+}
+
+function writeCouldNotReadRefusal(detail: string): never {
+  console.error(
+    `BLOCKED (private-folder read guard): could not read the command (${detail}); nothing protected was found.`,
+  );
+  console.error(
+    "You may restate the same action in a form this guard can read. The restated command must be checked by this same guard.",
+  );
+  console.error("Do not change what the command does. Report this gap at the end of the turn.");
+  Deno.exit(2);
 }
 
 export function checkPrivateFolderCommand(
@@ -1036,11 +2068,12 @@ export function checkPrivateFolderCommand(
     return inspectShell(
       command,
       { cwd, home, folders, variables: new Map(), scripts: new Set() },
-      0,
+      { scriptDepth: 0, shellDepth: 0 },
     );
   } catch (error) {
     if (error instanceof UnreadableScript) return error.message;
-    return "cannot resolve command paths or inspect script — refusing";
+    const msg = error instanceof Error ? error.message : String(error);
+    return `${COULD_NOT_READ_REFUSAL} (${msg})`;
   }
 }
 
@@ -1071,6 +2104,7 @@ export async function main(): Promise<void> {
   let toolName = "";
   let cwd = Deno.cwd();
   let invalidInput = false;
+  let untranslated: Record<string, unknown> | undefined;
 
   if (!command && Deno.args.length > 0) {
     command = Deno.args.join(" ");
@@ -1080,7 +2114,9 @@ export async function main(): Promise<void> {
   if (rawInput.trim()) {
     try {
       const data = JSON.parse(rawInput);
-      if (typeof data === "object" && data !== null) {
+      if (typeof data === "object" && data !== null && data.tool_name === "AgyUntranslated") {
+        untranslated = data;
+      } else if (typeof data === "object" && data !== null) {
         if (typeof data.tool_name === "string") {
           toolName = data.tool_name;
         }
@@ -1109,16 +2145,27 @@ export async function main(): Promise<void> {
     }
   }
 
+  if (untranslated) {
+    const callCwd = typeof untranslated.cwd === "string" && path.isAbsolute(untranslated.cwd)
+      ? untranslated.cwd
+      : Deno.cwd();
+    const found = checkUntranslatedAgyCall(
+      untranslated.tool_input,
+      callCwd,
+      Deno.env.get("HOME") || "/home/joshua",
+      untranslated.agy_tool_name,
+    );
+    if (found) refuseMatch(found);
+    Deno.exit(0);
+  }
+
   // If tool name is explicitly provided and is not Bash, allow (exit 0)
   if (toolName && toolName !== "Bash" && toolName !== "bash") {
     Deno.exit(0);
   }
 
   if (invalidInput) {
-    console.error(
-      "BLOCKED (private-folder read guard): cannot establish command or working directory.",
-    );
-    Deno.exit(2);
+    writeCouldNotReadRefusal("cannot establish command or working directory");
   }
 
   // If no command text was passed, allow (exit 0)
@@ -1140,22 +2187,27 @@ export async function main(): Promise<void> {
   }
 
   const matchedFolder = checkPrivateFolderCommand(command, folderResult.folders, cwd);
-  if (matchedFolder) {
-    if (matchedFolder.startsWith("Cannot read the script ")) {
-      console.error(`BLOCKED (private-folder read guard): ${matchedFolder}`);
-      Deno.exit(2);
-    }
-    console.error(
-      `BLOCKED (private-folder read guard): protected Dropbox location or operation '${matchedFolder}'.`,
-    );
-    console.error(
-      "Private Dropbox folders are protected from shell inspection across Claude Code, agy, and Codex.",
-    );
-    console.error("(rule: web-jam-tools#1141 — shared private-folder read guard)");
-    Deno.exit(2);
-  }
+  if (matchedFolder) refuseMatch(matchedFolder);
 
   Deno.exit(0);
+}
+
+function refuseMatch(matchedFolder: string): never {
+  if (matchedFolder.startsWith("Cannot read the script ")) {
+    console.error(`BLOCKED (private-folder read guard): ${matchedFolder}`);
+    Deno.exit(2);
+  }
+  if (matchedFolder.startsWith(COULD_NOT_READ_REFUSAL)) {
+    writeCouldNotReadRefusal(matchedFolder);
+  }
+  console.error(
+    `BLOCKED (private-folder read guard): protected Dropbox location or operation '${matchedFolder}'.`,
+  );
+  console.error(
+    "Private Dropbox folders are protected from shell inspection across Claude Code, agy, and Codex.",
+  );
+  console.error("(rule: web-jam-tools#1141 — shared private-folder read guard)");
+  Deno.exit(2);
 }
 
 if (import.meta.main) {

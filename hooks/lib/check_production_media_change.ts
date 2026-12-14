@@ -10,16 +10,23 @@
  */
 
 import * as path from "node:path";
-import { buildFolderPattern, unreadableScriptMessage } from "./check_private_folder_read.ts";
+import {
+  buildFolderPattern,
+  collectUntranslatedArgumentPaths,
+  unreadableScriptMessage,
+} from "./check_private_folder_read.ts";
 import {
   ASSIGN_RE,
   findHeredocMarker,
   MAX_WRAPPER_RECURSION_DEPTH,
+  quotedSubstitutionsIn,
   readInterpreterHeredocs,
   readInterpreterScript,
+  resolveShellScriptOwnFolders,
   resolveThroughWrappers,
-  splitOnOperators,
+  restoreQuotedSubstitutions,
   splitShellTokens,
+  splitWithQuotedSubstitutions,
 } from "./normalize_command.ts";
 import { redirectTargets, withoutRedirections } from "./bash_write_targets.ts";
 
@@ -127,6 +134,17 @@ const RSYNC_VALUE_FLAGS = new Set([
 ]);
 
 const SHELL_INTERPRETERS = new Set(["bash", "sh", "zsh", "ksh", "dash"]);
+const SHELL_CONTROL_WORDS = new Set([
+  "while",
+  "until",
+  "if",
+  "elif",
+  "then",
+  "do",
+  "else",
+  "!",
+  "exec",
+]);
 const FILE_WRITE_TOOLS = new Set([
   "Edit",
   "Write",
@@ -199,17 +217,22 @@ function expandVariables(
   if (s === "/home/joshua" || s.startsWith("/home/joshua/")) {
     s = s === "/home/joshua" ? home : `${home}${s.slice("/home/joshua".length)}`;
   }
-  for (const [k, v] of vars.entries()) {
-    s = s.replaceAll(`\${${k}}`, v).replaceAll(`$${k}`, v);
-  }
-  return s;
+  // A name runs to its last letter: `$SELF_DIR` is never `$SELF` followed by `_DIR`.
+  return s.replace(
+    /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (text, braced, bare) => vars.get(braced ?? bare) ?? text,
+  );
 }
 
-export function resolveTargetPath(
+/**
+ * The absolute path as written, before `path.resolve` collapses `..` against the text. The
+ * real-destination check needs it uncollapsed so a symlink is followed before a later `..`.
+ */
+function joinedTargetPath(
   raw: string,
   cwd: string,
   home: string,
-  vars: Map<string, string> = new Map(),
+  vars: Map<string, string>,
 ): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -219,8 +242,17 @@ export function resolveTargetPath(
   const expanded = expandVariables(trimmed, home, vars);
   if (!expanded || /[$`]/.test(expanded)) return null;
 
-  const joined = expanded.startsWith("/") ? expanded : `${cwd.replace(/\/+$/, "")}/${expanded}`;
-  return path.resolve(joined);
+  return expanded.startsWith("/") ? expanded : `${cwd.replace(/\/+$/, "")}/${expanded}`;
+}
+
+export function resolveTargetPath(
+  raw: string,
+  cwd: string,
+  home: string,
+  vars: Map<string, string> = new Map(),
+): string | null {
+  const joined = joinedTargetPath(raw, cwd, home, vars);
+  return joined === null ? null : path.resolve(joined);
 }
 
 export function fileExistsUnderTarget(resolved: string, targetRoot: string): boolean {
@@ -478,6 +510,7 @@ function checkScriptContents(
   home: string,
   targetRoot: string,
   depth: number,
+  file?: { filename: string; variables: Map<string, string> },
 ): CheckDecision {
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) {
     return {
@@ -491,13 +524,16 @@ function checkScriptContents(
   const mentionsTarget = JOSHANDMARIAMUSIC_FOLDER_RE.test(scriptText) ||
     /joshandmariamusic/i.test(scriptText);
 
-  if (!cwdInTarget && !mentionsTarget) {
+  const shell = SHELL_INTERPRETERS.has(interpreter);
+  if (!cwdInTarget && !mentionsTarget && !(shell && file)) {
     return { allowed: true };
   }
 
-  if (SHELL_INTERPRETERS.has(interpreter)) {
-    const shellCheck = checkShellCommand(scriptText, cwd, home, depth + 1);
+  if (shell) {
+    const source = file ? resolveShellScriptOwnFolders(scriptText, file.filename) : scriptText;
+    const shellCheck = checkShellCommand(source, cwd, home, depth + 1, file?.variables);
     if (!shellCheck.allowed) {
+      if (shellCheck.reason.startsWith("Cannot read the script ")) return shellCheck;
       return {
         allowed: false,
         check: 4,
@@ -563,6 +599,7 @@ function findScriptArgument(
   if (invocation) {
     return [
       ...invocation.preloads.map((path) => ({ kind: "file" as const, path })),
+      ...invocation.inlinePreloads.map((code) => ({ kind: "inline" as const, code })),
       ...(invocation.script && invocation.script.kind !== "heredoc" ? [invocation.script] : []),
     ];
   }
@@ -595,6 +632,8 @@ export function checkShellCommand(
   cwd: string,
   home: string,
   depth = 0,
+  inheritedVariables?: Map<string, string>,
+  inScriptFile = inheritedVariables !== undefined,
 ): CheckDecision {
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) {
     return {
@@ -620,9 +659,9 @@ export function checkShellCommand(
     };
   }
 
-  let splitResult: { segments: string[]; unterminated: boolean };
+  let splitResult: ReturnType<typeof splitWithQuotedSubstitutions>;
   try {
-    splitResult = splitOnOperators(command);
+    splitResult = splitWithQuotedSubstitutions(command);
   } catch (err) {
     return {
       allowed: false,
@@ -642,7 +681,7 @@ export function checkShellCommand(
   const targetRoot = getTargetRoot(home);
 
   // Check 4: inspect heredoc bodies
-  for (const h of extractHeredocs(command)) {
+  for (const h of extractHeredocs(splitResult.text)) {
     const words = splitShellTokens(h.line.replace(/[|;&()]/g, " ")).map((w) =>
       w.split("/").pop() ?? w
     );
@@ -661,11 +700,34 @@ export function checkShellCommand(
   let currentCwd = cwd;
   let previousCwd = cwd;
   const dirStack: string[] = [];
-  const vars = new Map<string, string>();
+  const vars = new Map(inheritedVariables);
+  const { substitutions } = splitResult;
+  const asWritten = (word: string) => restoreQuotedSubstitutions(word, substitutions);
+  // The commands inside a double-quoted `$(...)` run in a subshell: they start from the folder and
+  // variables in effect where their output stands, and change neither for what follows.
+  const checked = new Set<number>();
+  const checkSubstitutions = (text: string, variables: Map<string, string>): CheckDecision => {
+    for (const index of quotedSubstitutionsIn(text)) {
+      const inner = substitutions[index];
+      if (checked.has(index) || !inner?.trim()) continue;
+      checked.add(index);
+      const decision = checkShellCommand(
+        inner,
+        currentCwd,
+        home,
+        depth + 1,
+        variables,
+        inScriptFile,
+      );
+      if (!decision.allowed) return decision;
+    }
+    return { allowed: true };
+  };
 
   for (const segment of splitResult.segments) {
+    const varsBefore = new Map(vars);
     // Check redirections on this segment (Check 1 & Check 6)
-    for (const redirWord of redirectTargets(segment)) {
+    for (const redirWord of redirectTargets(segment).map(asWritten)) {
       const resolved = resolveTargetPath(redirWord, currentCwd, home, vars);
       if (resolved && isUnderTargetRoot(resolved, targetRoot)) {
         const base = path.basename(resolved);
@@ -689,19 +751,30 @@ export function checkShellCommand(
       }
     }
 
-    const tokens = withoutRedirections(splitShellTokens(segment));
-    if (tokens.length === 0) continue;
+    const words = withoutRedirections(splitShellTokens(segment));
+    const tokens = words.map(asWritten);
 
     // Collect leading variable assignments
     let assignIdx = 0;
-    while (assignIdx < tokens.length && ASSIGN_RE.test(tokens[assignIdx])) {
+    while (assignIdx < tokens.length) {
       const tok = tokens[assignIdx];
+      if (inScriptFile && SHELL_CONTROL_WORDS.has(tok)) {
+        assignIdx++;
+        continue;
+      }
+      if (!ASSIGN_RE.test(tok)) break;
+      // Bash assigns from left to right, so a later value already sees an earlier one.
+      const assigned = checkSubstitutions(words[assignIdx], vars);
+      if (!assigned.allowed) return assigned;
       const eq = tok.indexOf("=");
       const varName = tok.slice(0, eq);
       const varVal = expandVariables(tok.slice(eq + 1), home, vars);
       vars.set(varName, varVal);
       assignIdx++;
     }
+    // Bash expands a command's own words before its assignments take effect.
+    const expanded = checkSubstitutions(segment, varsBefore);
+    if (!expanded.allowed) return expanded;
     if (assignIdx >= tokens.length) continue;
 
     const resolution = resolveThroughWrappers(tokens.slice(assignIdx));
@@ -819,7 +892,15 @@ export function checkShellCommand(
     }
 
     // Check 4: script file or inline code given to python3, python, deno run, node, bash or sh
-    for (const scriptTarget of findScriptArgument(cmdName, args)) {
+    const sourced = inScriptFile && (cmdName === "source" || cmdName === ".");
+    const sourcePath = args[0] === "--" ? args[1] : args[0];
+    const directShell = cmdToken.includes("/") && cmdToken.endsWith(".sh");
+    const scriptTargets = sourced && sourcePath
+      ? [{ kind: "file" as const, path: sourcePath }]
+      : directShell
+      ? [{ kind: "file" as const, path: cmdToken }]
+      : findScriptArgument(cmdName, args);
+    for (const scriptTarget of scriptTargets) {
       if (scriptTarget.kind === "inline") {
         const inlineDecision = checkScriptContents(
           scriptTarget.code,
@@ -851,11 +932,12 @@ export function checkShellCommand(
         }
         const fileDecision = checkScriptContents(
           scriptText,
-          cmdName,
+          sourced || directShell ? "bash" : cmdName,
           currentCwd,
           home,
           targetRoot,
           depth + 1,
+          { filename: resolvedScript, variables: sourced ? vars : new Map() },
         );
         if (!fileDecision.allowed) return fileDecision;
       }
@@ -943,7 +1025,8 @@ export function checkShellCommand(
     }
   }
 
-  return { allowed: true };
+  // Inspect any command whose place in the text the splitter dropped.
+  return checkSubstitutions(splitResult.text, vars);
 }
 
 interface PatchOperation {
@@ -1127,37 +1210,59 @@ export function checkFileToolWrite(
   return { allowed: true };
 }
 
-function collectWholeStringPaths(val: unknown, out: string[]): void {
-  if (typeof val === "string") {
-    if (
-      !/[\r\n]/.test(val) &&
-      (val.startsWith("/") ||
-        val.startsWith("~/") ||
-        val === "~" ||
-        val.startsWith("$HOME/") ||
-        val === "$HOME" ||
-        val.startsWith("${HOME}/") ||
-        val === "${HOME}")
-    ) {
-      out.push(val);
+/**
+ * The real filesystem destination of an absolute path, resolved one component at a time as the
+ * operating system does: each existing component's symlinks are followed before a later `..` is
+ * applied, so `link/../file` lands beside the link's target, not beside the link. This mirrors
+ * `resolvedPath` in check_private_folder_read.ts. Components that do not exist yet are appended
+ * as written. Throws on a dangling symlink, a symlink loop or a permission error, so the caller
+ * refuses rather than guess.
+ */
+export function realDestination(absolutePath: string): string {
+  const root = path.parse(absolutePath).root;
+  if (!root) throw new Error("unresolved path root");
+  let current = root;
+  for (const part of absolutePath.slice(root.length).split(path.sep)) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      current = path.dirname(current);
+      continue;
     }
-    return;
-  }
-  if (Array.isArray(val)) {
-    for (const item of val) collectWholeStringPaths(item, out);
-    return;
-  }
-  if (val !== null && typeof val === "object") {
-    for (const v of Object.values(val as Record<string, unknown>)) {
-      collectWholeStringPaths(v, out);
+    const candidate = path.join(current, part);
+    try {
+      current = Deno.realPathSync(candidate);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      let dangling = true;
+      try {
+        // An existing symlink whose target is missing is indeterminate, not a new output path.
+        Deno.lstatSync(candidate);
+      } catch (statError) {
+        if (!(statError instanceof Deno.errors.NotFound)) throw statError;
+        dangling = false;
+      }
+      if (dangling) throw new Error("unresolved symbolic link");
+      current = candidate;
     }
   }
+  return current;
+}
+
+function unresolvableDestination(rawPath: string, error: unknown): CheckDecision {
+  return {
+    allowed: false,
+    check: 6,
+    reason: `the real destination of '${rawPath}' cannot be resolved (${
+      error instanceof Error ? error.name : String(error)
+    })`,
+  };
 }
 
 export function checkAgyUntranslated(
   toolInput: unknown,
   cwd: string,
   home: string,
+  sourceTool?: unknown,
 ): CheckDecision {
   if (toolInput === null || typeof toolInput !== "object" || Array.isArray(toolInput)) {
     return {
@@ -1167,21 +1272,51 @@ export function checkAgyUntranslated(
     };
   }
 
-  const paths: string[] = [];
-  collectWholeStringPaths(toolInput, paths);
+  let paths: string[];
+  try {
+    paths = collectUntranslatedArgumentPaths(toolInput as Record<string, unknown>, sourceTool);
+  } catch (error) {
+    return {
+      allowed: false,
+      check: 6,
+      reason: `untranslated agy tool call arguments cannot be read (${
+        error instanceof Error ? error.message : String(error)
+      })`,
+    };
+  }
   const targetRoot = getTargetRoot(home);
+  let roots: string[];
+  try {
+    roots = [...new Set([targetRoot, realDestination(targetRoot)])];
+  } catch (error) {
+    return unresolvableDestination(targetRoot, error);
+  }
 
   for (const rawPath of paths) {
-    const resolved = resolveTargetPath(rawPath, cwd, home);
-    if (!resolved || !isUnderTargetRoot(resolved, targetRoot)) continue;
-    const base = path.basename(resolved);
+    const joined = joinedTargetPath(rawPath, cwd, home, new Map());
+    if (!joined) continue;
+    const resolved = path.resolve(joined);
+    // Judge the real filesystem destination as well as the path as written, so a path that
+    // reaches a protected file through a symlink is caught. The destination is resolved from
+    // the uncollapsed path, so a symlink is followed before any `..` after it.
+    let destinations: string[];
+    try {
+      destinations = [...new Set([resolved, realDestination(joined)])];
+    } catch (error) {
+      return unresolvableDestination(rawPath, error);
+    }
     const glob = hasWildcard(rawPath);
-    if (isMediaFileName(base) && (glob || fileExistsUnderTarget(resolved, targetRoot))) {
-      return {
-        allowed: false,
-        check: 5,
-        reason: `untranslated agy tool names existing production media file '${rawPath}'`,
-      };
+    for (const destination of destinations) {
+      const root = roots.find((candidate) => isUnderTargetRoot(destination, candidate));
+      if (!root) continue;
+      const base = path.basename(destination);
+      if (isMediaFileName(base) && (glob || fileExistsUnderTarget(destination, root))) {
+        return {
+          allowed: false,
+          check: 5,
+          reason: `untranslated agy tool names existing production media file '${rawPath}'`,
+        };
+      }
     }
   }
 
@@ -1248,15 +1383,32 @@ export function evaluatePayload(
     ? (toolInputRaw as Record<string, unknown>)
     : null;
 
-  const payloadCwd = typeof record.cwd === "string" && record.cwd.trim()
-    ? record.cwd.trim()
-    : typeof toolInput?.cwd === "string" && toolInput.cwd.trim()
-    ? toolInput.cwd.trim()
-    : typeof toolInput?.Cwd === "string" && toolInput.Cwd.trim()
-    ? toolInput.Cwd.trim()
+  const sessionCwd = typeof record.cwd === "string" && record.cwd.trim()
+    ? resolveTargetPath(record.cwd.trim(), fallbackCwd, home) ?? fallbackCwd
     : fallbackCwd;
 
-  const resolvedCwd = resolveTargetPath(payloadCwd, fallbackCwd, home) ?? fallbackCwd;
+  const commandCwdRaw = toolInput?.cwd ?? toolInput?.Cwd ?? toolInput?.workdir;
+  const requestedCwd = commandCwdRaw ?? record.cwd;
+  let resolvedCwd = fallbackCwd;
+  if (requestedCwd !== undefined) {
+    if (typeof requestedCwd !== "string" || !requestedCwd.trim()) {
+      return {
+        allowed: false,
+        check: 6,
+        reason: "working directory in hook payload is invalid",
+      };
+    }
+    const baseCwd = commandCwdRaw !== undefined ? sessionCwd : fallbackCwd;
+    const resolved = resolveTargetPath(requestedCwd.trim(), baseCwd, home);
+    if (!resolved) {
+      return {
+        allowed: false,
+        check: 6,
+        reason: `cannot resolve working directory '${requestedCwd}'`,
+      };
+    }
+    resolvedCwd = resolved;
+  }
 
   if (toolName === "Bash" || toolName === "bash" || toolName === "run_command") {
     if (!toolInput) {
@@ -1299,7 +1451,7 @@ export function evaluatePayload(
     return { allowed: true };
   }
 
-  return checkAgyUntranslated(toolInputRaw, resolvedCwd, home);
+  return checkAgyUntranslated(toolInputRaw, resolvedCwd, home, record.agy_tool_name);
 }
 
 async function readStdin(): Promise<string> {

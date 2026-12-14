@@ -181,12 +181,49 @@ const TOOL_NAME_MAP: Record<string, string> = {
 };
 
 export function mapAgyToolName(name: string, args?: Record<string, unknown>): string {
+  // Own-property checks only: an inherited name such as `toString` is not a
+  // translation, so such a tool stays untranslated and reaches both guards.
   if (name === "call_mcp_tool" && args && typeof args.ToolName === "string") {
-    if (args.ToolName in TOOL_NAME_MAP) {
+    if (Object.hasOwn(TOOL_NAME_MAP, args.ToolName)) {
       return TOOL_NAME_MAP[args.ToolName];
     }
   }
-  return TOOL_NAME_MAP[name] ?? name;
+  return Object.hasOwn(TOOL_NAME_MAP, name) ? TOOL_NAME_MAP[name] : name;
+}
+
+/**
+ * The name an agy tool the shim does not translate reaches a guard under, when
+ * that guard's matcher names `AgyUntranslated` rather than the tool's own name
+ * (dropbox-guards-design.md, "agy tools the shim does not translate"). A guard
+ * whose matcher already names the tool's own agy name (the Gmail fence, the
+ * personal-numbers read guard on `view_file|read_file`) keeps receiving that
+ * name, so those registrations are unaffected.
+ */
+export const AGY_UNTRANSLATED = "AgyUntranslated";
+
+/** True when the shim has no Claude Code name for this agy tool call. */
+export function isUntranslatedAgyTool(name: unknown, args?: Record<string, unknown>): boolean {
+  if (typeof name !== "string") return true;
+  return mapAgyToolName(name, args) === name;
+}
+
+/**
+ * The tool name a call reaches the target hook under, or `undefined` when the
+ * matcher does not select it. The translated (or own) name wins; an
+ * untranslated tool falls back to `AgyUntranslated`.
+ */
+export function selectToolName(
+  matcher: string,
+  rawName: unknown,
+  args?: Record<string, unknown>,
+): string | undefined {
+  const name = typeof rawName === "string" ? rawName : "";
+  const toolName = mapAgyToolName(name, args);
+  if (typeof rawName === "string" && matcherMatches(matcher, toolName)) return toolName;
+  if (isUntranslatedAgyTool(rawName, args) && matcherMatches(matcher, AGY_UNTRANSLATED)) {
+    return AGY_UNTRANSLATED;
+  }
+  return undefined;
 }
 
 /**
@@ -249,13 +286,13 @@ export function buildToolInput(args: Record<string, unknown>): Record<string, un
 }
 
 /**
- * Best-effort recovery of a PostToolUse step's tool OUTPUT from agy's
- * transcript file (agy's own PostToolUse payload carries no output field at
- * all — finding 8). The transcript's exact schema is UNVERIFIED (agy is
- * closed-source); this tries a line-delimited-JSON scan for an entry
- * correlated by `stepIdx` first, and falls back to the whole file's text so
- * a detector never goes blind just because the structured guess was wrong
- * — over-inclusion only risks an extra false positive on unrelated older
+ * Fallback recovery of a PostToolUse step's tool OUTPUT from agy's transcript
+ * file, used only when the step's live `output.txt` cannot be read (see
+ * `resolvePostToolStdout`). agy writes the current step to the transcript only
+ * after PostToolUse completes, so this scans the line-delimited JSON for
+ * entries whose `step_index` (agy's live key) or `stepIdx` (legacy key) equals
+ * the step, and falls back to the whole file's text so a detector never goes
+ * blind — over-inclusion only risks an extra false positive on unrelated older
  * transcript content, never a missed real leak.
  */
 export function recoverPostToolOutput(
@@ -271,11 +308,9 @@ export function recoverPostToolOutput(
     } catch {
       continue;
     }
-    if (
-      stepIdx !== undefined && obj && typeof obj === "object" &&
-      (obj as Record<string, unknown>).stepIdx === stepIdx
-    ) {
-      const rec = obj as Record<string, unknown>;
+    if (stepIdx === undefined || !obj || typeof obj !== "object") continue;
+    const rec = obj as Record<string, unknown>;
+    if (rec.step_index === stepIdx || rec.stepIdx === stepIdx) {
       const out = rec.output ?? rec.result ?? rec.toolResult ?? rec.stdout ?? rec.content;
       if (typeof out === "string") {
         candidates.push(out);
@@ -286,6 +321,58 @@ export function recoverPostToolOutput(
   }
   if (candidates.length > 0) return candidates.join("\n");
   return transcriptText;
+}
+
+/**
+ * The path of agy's live, untruncated stdout+stderr for one step,
+ * `<artifactDirectoryPath>/.system_generated/steps/<stepIdx>/output.txt`, or
+ * undefined when `artifactDirectoryPath` is not a non-empty absolute path or
+ * `stepIdx` is not a non-negative integer.
+ */
+export function stepOutputPath(
+  artifactDirectoryPath: unknown,
+  stepIdx: unknown,
+): string | undefined {
+  if (typeof artifactDirectoryPath !== "string" || !isAbsolutePath(artifactDirectoryPath)) {
+    return undefined;
+  }
+  if (typeof stepIdx !== "number" || !Number.isInteger(stepIdx) || stepIdx < 0) {
+    return undefined;
+  }
+  const dir = artifactDirectoryPath.replace(/[\\/]+$/, "");
+  return `${dir}/.system_generated/steps/${stepIdx}/output.txt`;
+}
+
+export type ReadTextFile = (path: string) => Promise<string>;
+
+/**
+ * Resolves `tool_response.stdout` for an agy PostToolUse call, in the order
+ * the hooks design's "agy's PostToolUse output recovery" sets: the step's
+ * live `output.txt` first (used exactly, even when empty, without reading
+ * `transcriptPath`); otherwise the `transcriptPath` entries for the step; and
+ * otherwise the whole transcript.
+ */
+export async function resolvePostToolStdout(
+  payload: AgyPayload,
+  readTextFile: ReadTextFile = Deno.readTextFile,
+): Promise<string> {
+  const stepPath = stepOutputPath(payload.artifactDirectoryPath, payload.stepIdx);
+  if (stepPath !== undefined) {
+    try {
+      return await readTextFile(stepPath);
+    } catch {
+      // Unreadable or absent: fall back to the transcript below.
+    }
+  }
+  let transcriptText = "";
+  if (payload.transcriptPath) {
+    try {
+      transcriptText = await readTextFile(payload.transcriptPath);
+    } catch {
+      transcriptText = "";
+    }
+  }
+  return recoverPostToolOutput(transcriptText, payload.stepIdx);
 }
 
 export interface NormalizedPayload {
@@ -303,6 +390,10 @@ export interface NormalizedPayload {
   session_id?: string;
   artifactDirectoryPath?: string;
   workspacePaths?: string[];
+  // An untranslated tool's own agy name, carried beside its unchanged
+  // arguments so a guard applies the MCP `Arguments` contract only to
+  // `call_mcp_tool`.
+  agy_tool_name?: string;
 }
 
 /**
@@ -359,10 +450,13 @@ export function normalize(
   payload: AgyPayload,
   event: "PreToolUse" | "PostToolUse",
   transcriptText?: string,
+  selectedName?: string,
+  postToolStdout?: string,
 ): { toolName: string; normalized: NormalizedPayload } {
   const rawName = payload.toolCall?.name ?? "";
   const args = payload.toolCall?.args ?? {};
-  const toolName = mapAgyToolName(rawName, args);
+  const untranslated = selectedName === AGY_UNTRANSLATED;
+  const toolName = untranslated ? AGY_UNTRANSLATED : mapAgyToolName(rawName, args);
   const toolInput = buildToolInput(args);
   const resolvedCwd = resolveCwd(payload, toolInput);
   if (resolvedCwd && toolInput.cwd === undefined) {
@@ -370,7 +464,10 @@ export function normalize(
   }
   const normalized: NormalizedPayload = {
     tool_name: toolName,
-    tool_input: toolInput,
+    // An untranslated tool's arguments pass unchanged: no copied Claude Code
+    // fields and no injected cwd, since the guards read every whole-string
+    // path argument and an injected cwd would read as one.
+    tool_input: untranslated ? payload.toolCall?.args as Record<string, unknown> : toolInput,
     cwd: resolvedCwd,
     transcript_path: payload.transcriptPath,
     modelName: payload.modelName,
@@ -380,9 +477,10 @@ export function normalize(
     artifactDirectoryPath: payload.artifactDirectoryPath,
     workspacePaths: payload.workspacePaths,
   };
+  if (untranslated) normalized.agy_tool_name = rawName;
   if (event === "PostToolUse") {
     normalized.tool_response = {
-      stdout: recoverPostToolOutput(transcriptText ?? "", payload.stepIdx),
+      stdout: postToolStdout ?? recoverPostToolOutput(transcriptText ?? "", payload.stepIdx),
     };
   }
   return { toolName, normalized };
@@ -418,6 +516,9 @@ export function translateVerdict(exitCode: number, stdout: string, stderr: strin
               : undefined;
             return reason !== undefined ? { decision: d, reason } : { decision: d };
           }
+        }
+        if (typeof hso?.additionalContext === "string" && hso.additionalContext) {
+          return { decision: "allow", reason: hso.additionalContext };
         }
       } catch {
         // Not JSON (e.g. a reminder hook's plain stdout) — not a veto.
@@ -564,8 +665,8 @@ export async function runShim(
   if (gmailFence && (typeof rawName !== "string" || !rawName)) {
     return { decision: "deny", reason: "Gmail safety fence could not identify the tool." };
   }
-  const toolName = mapAgyToolName(rawName, rawArgs);
-  if (!matcherMatches(matcher, toolName)) {
+  const toolName = selectToolName(matcher, rawName, rawArgs);
+  if (toolName === undefined) {
     return { decision: "allow" };
   }
   if (gmailFence) {
@@ -583,16 +684,9 @@ export async function runShim(
     }
   }
 
-  let transcriptText = "";
-  if (event === "PostToolUse" && payload.transcriptPath) {
-    try {
-      transcriptText = await Deno.readTextFile(payload.transcriptPath);
-    } catch {
-      transcriptText = "";
-    }
-  }
+  const postToolStdout = event === "PostToolUse" ? await resolvePostToolStdout(payload) : undefined;
 
-  const { normalized } = normalize(payload, event, transcriptText);
+  const { normalized } = normalize(payload, event, undefined, toolName, postToolStdout);
 
   return await invokeTargetHook(targetHookPath, normalized);
 }

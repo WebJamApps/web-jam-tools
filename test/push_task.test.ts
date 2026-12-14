@@ -18,6 +18,31 @@
  */
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
+
+for (const identity of AGY_IDENTITIES) {
+  Deno.test(`agy ${identity.conversationId}: recorded identity allows plain pushes but grants no force approval`, () =>
+    withAgySigningFixture(async (signing, _env, recordPath) => {
+      let pushes = 0;
+      const options = {
+        signing,
+        branch: "feature-fixture",
+        readSkillCall: () => Promise.resolve(null),
+        spawnPush: () => {
+          pushes++;
+          return Promise.resolve(0);
+        },
+        confirmForce: () => false,
+      };
+      assertEquals(await pushWithContext([], undefined, options), 0);
+      assertEquals(pushes, 1);
+      assertEquals(await pushWithContext(["--force-with-lease"], undefined, options), 1);
+      assertEquals(pushes, 1);
+      await Deno.remove(recordPath);
+      assertEquals(await pushWithContext([], undefined, options), 1);
+      assertEquals(pushes, 1);
+    }, identity));
+}
 import {
   confirmForcePush,
   evaluatePush,
@@ -30,16 +55,56 @@ import {
   githubRepository,
   latestTypedSkillCall,
   parseFixPrReference,
+  type PullRequestRef,
   type PullRequestState,
+  readTypedSkillCall,
 } from "../hooks/lib/fix_run.ts";
 import { resolveFixRun } from "../scripts/push.ts";
 
 // Existing policy tests have no user invocation and never inspect this workstation's sessions.
 const runPush: typeof pushWithContext = (args, cwd, options) =>
-  pushWithContext(args, cwd, { readSkillCall: () => Promise.resolve(null), ...options });
+  pushWithContext(args, cwd, {
+    readSkillCall: () => Promise.resolve(null),
+    signing: { env: () => undefined },
+    ...options,
+  });
+
+const CLEARED_SESSION_ENV: Record<string, string> = {
+  CODEX_THREAD_ID: "",
+  CLAUDE_CODE_SESSION_ID: "",
+  WJT_SURFACE: "codex",
+  WJT_UNATTENDED: "",
+  AGY_CONVERSATION_ID: "",
+  AGY_MODEL_NAME: "",
+  AGY_TRANSCRIPT_PATH: "",
+  AGY_HOOK_RECORD_PATH: "",
+};
 
 const SCRIPT_PATH = new URL("../scripts/push.ts", import.meta.url).pathname;
 const SHARED_CONFIG_PATH = new URL("../deno.json", import.meta.url).pathname;
+
+Deno.test("a forced agy name with no invocation context cannot push", () =>
+  withAgySigningFixture(async (signing, env) => {
+    delete env.AGY_CONVERSATION_ID;
+    delete env.AGY_MODEL_NAME;
+    delete env.AGY_TRANSCRIPT_PATH;
+    delete env.WJT_SURFACE;
+    env.FORCED_PR_AUTHOR = "agy — Gemini Hydrogen";
+    let pushes = 0;
+    assertEquals(
+      await pushWithContext([], undefined, {
+        signing,
+        branch: "feature-fixture",
+        readSkillCall: () => Promise.resolve(null),
+        spawnPush: () => {
+          pushes++;
+          return Promise.resolve(0);
+        },
+      }),
+      1,
+    );
+    assertEquals(pushes, 0);
+  }));
 
 const fixBody = (author: string) => `Fixed formatting.\n\n🤖 Fixed by ${author}\n`;
 
@@ -59,7 +124,7 @@ for (const surface of ["claude", "agy", "codex"] as const) {
       ? "Codex — GPT-6 Luna"
       : surface === "claude"
       ? "Claude Code — Claude Opus"
-      : "agy — Gemini Flash";
+      : "agy — Gemini Hydrogen";
     try {
       await fixture.writeSession([fixCall.text]);
       const args = ["--fix-comment", comment];
@@ -93,7 +158,7 @@ for (const surface of ["claude", "agy", "codex"] as const) {
         ? "gpt-6-luna"
         : surface === "claude"
         ? "claude-opus-5-5"
-        : "gemini-3.8-flash-high";
+        : "gemini-4-hydrogen-high";
       for (const model of ["missing-model", "gpt-6-sol"]) {
         const damaged = model === "missing-model"
           ? recordedText.replace(`"${slug}"`, "null")
@@ -165,19 +230,19 @@ for (const surface of ["claude", "codex"] as const) {
     const fixture = await createFixFixture(surface);
     const comment = `${fixture.repoDir}/c.md`;
     const childId = "12345678-1234-5678-abcd-123456789abd";
-    const parentAuthor = surface === "claude" ? "Claude Code — Claude Opus" : "Codex — GPT-6.1 Sol";
+    const parentAuthor = surface === "claude" ? "Claude Code — Claude Opus" : "Codex — GPT-6.2 Sol";
     const helperAuthor = surface === "claude"
       ? "Claude Code — Claude Haiku 5.5"
       : "Codex — GPT-6 Luna";
     const outsider = surface === "claude"
       ? "Claude Code — Claude Sonnet 5.5"
-      : "Codex — GPT-6 Astra";
+      : "Codex — GPT-6.3 Astra";
     try {
       await fixture.writeSession([fixCall.text]);
       if (surface === "codex") {
         await Deno.writeTextFile(
           fixture.sessionPath,
-          (await Deno.readTextFile(fixture.sessionPath)).replace("gpt-6-luna", "gpt-6.1-sol"),
+          (await Deno.readTextFile(fixture.sessionPath)).replace("gpt-6-luna", "gpt-6.2-sol"),
         );
       }
       const helperPath = surface === "claude"
@@ -333,7 +398,8 @@ async function createFixtureRepo(): Promise<FixtureEnv> {
   const fixtureDenoConfig = JSON.stringify(
     {
       tasks: {
-        push: `deno run --allow-run=git "${SCRIPT_PATH}"`,
+        push:
+          `deno run --allow-env=WJT_SURFACE,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,FORCED_PR_AUTHOR --allow-run=git "${SCRIPT_PATH}"`,
       },
     },
     null,
@@ -390,10 +456,7 @@ async function runDenoTaskPush(
     ],
     cwd,
     env: {
-      CODEX_THREAD_ID: "",
-      CLAUDE_CODE_SESSION_ID: "",
-      WJT_SURFACE: "codex",
-      WJT_UNATTENDED: "",
+      ...CLEARED_SESSION_ENV,
       ...fixtureEnv,
     },
     stdin: "null",
@@ -610,12 +673,19 @@ for (const form of ["canonical", "repo-dir", "shared-config", "short-config", "d
           "--force-with-lease",
         ];
       } else if (form === "direct-script") {
-        args = ["run", "--allow-run=git", SCRIPT_PATH, "--force-with-lease"];
+        args = [
+          "run",
+          "--allow-env=WJT_SURFACE,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,FORCED_PR_AUTHOR",
+          "--allow-run=git",
+          SCRIPT_PATH,
+          "--force-with-lease",
+        ];
       }
       // A piped affirmative answer must not substitute for terminal confirmation.
       const child = new Deno.Command(Deno.execPath(), {
         args,
         cwd: env.repoDir,
+        env: CLEARED_SESSION_ENV,
         stdin: "piped",
         stdout: "piped",
         stderr: "piped",
@@ -976,7 +1046,11 @@ const fixCall = {
   arguments: "web-jam-tools#1318",
   text: "/fix-pr web-jam-tools#1318",
 };
-const activeFix = { kind: "active" as const, pullRequest: { repo: targetRepo, number: 1318 } };
+const activeFix = {
+  kind: "active" as const,
+  pullRequest: { repo: targetRepo, number: 1318 },
+  headRefName: "probe-branch",
+};
 
 Deno.test("fix run resolves supported PR names and GitHub push remotes", () => {
   for (
@@ -1099,8 +1173,7 @@ Deno.test("active fix requires a comment and preserves every forbidden push form
 Deno.test("fix run binds state, number, branch and repository including fork refusal", () => {
   for (
     const changes of [
-      { state: "CLOSED" },
-      { state: "MERGED" },
+      { state: "UNKNOWN" },
       { number: 1322 },
       { headRefName: "another-branch" },
       { isCrossRepository: true },
@@ -1159,6 +1232,189 @@ Deno.test("resolution failure never grants a fix run or falls back to another ty
   assertEquals(spawned, true);
 });
 
+Deno.test("resolveFixRun looks up the named repository before enforcing an open run's scope", async () => {
+  const checkoutRepo = "WebJamApps/JaMmusic";
+  for (const [state, kind] of [["OPEN", "refused"], ["MERGED", "none"], ["CLOSED", "none"]]) {
+    const lookups: PullRequestRef[] = [];
+    const result = await resolveFixRun("probe-branch", undefined, {
+      readSkillCall: () => Promise.resolve(fixCall),
+      runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${checkoutRepo}.git` }),
+      lookupPullRequest: (ref) => {
+        lookups.push(ref);
+        return Promise.resolve({ ...targetPr, state });
+      },
+    });
+    assertEquals(lookups, [{ repo: targetRepo, number: targetPr.number }]);
+    assertEquals(result.kind, kind, state);
+  }
+});
+
+// --- CircleCI build and job links in a typed fix-pr call (web-jam-tools#1920) ---
+
+const CIRCLE_WF = "b42fe7f4-6da1-4ef9-9375-ec142b60a3af";
+const CIRCLE_JOB = "110ce2eb-8f67-4d16-98d7-cbde1e29a323";
+
+function circleDeps(
+  args: string,
+  build: Record<string, unknown> | "fail",
+  fetched: string[] = [],
+) {
+  return {
+    readSkillCall: () =>
+      Promise.resolve({ name: "fix-pr", arguments: args, text: "/fix-pr " + args }),
+    runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${targetRepo}.git` }),
+    lookupPullRequest: (ref: PullRequestRef) =>
+      Promise.resolve(ref.number === 1318 ? targetPr : null),
+    targetResolver: {
+      circleToken: null,
+      fetch: ((input: string | URL | Request) => {
+        const url = String(input);
+        fetched.push(url);
+        if (build === "fail") return Promise.reject(new TypeError("network down"));
+        if (url.includes("/api/v2/")) {
+          return Promise.resolve(Response.json({
+            items: [{ id: CIRCLE_JOB, job_number: 2856, project_slug: `gh/${targetRepo}` }],
+          }));
+        }
+        return Promise.resolve(Response.json(build));
+      }) as typeof fetch,
+      runGh: (ghArgs: string[]) =>
+        Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify(ghArgs[1] === "view" ? targetPr : [targetPr]),
+        }),
+    },
+  };
+}
+
+const build2856 = {
+  username: "WebJamApps",
+  reponame: "web-jam-tools",
+  branch: "probe-branch",
+  pull_requests: [{ url: `https://github.com/${targetRepo}/pull/1318` }],
+  workflows: { workflow_id: CIRCLE_WF, job_id: CIRCLE_JOB },
+};
+
+Deno.test("push: a typed CircleCI build or job link resolves to its open pull request's fix run", async () => {
+  for (
+    const link of [
+      `for https://circleci.com/gh/${targetRepo}/2856, wait for CI`,
+      `https://app.circleci.com/workflow/${CIRCLE_WF}/job/${CIRCLE_JOB}`,
+      `https://app.circleci.com/pipelines/gh/${targetRepo}/2779/details?workflowId=${CIRCLE_WF}&job=${CIRCLE_JOB}&buildNumber=2856`,
+    ]
+  ) {
+    const fetched: string[] = [];
+    const run = await resolveFixRun("fix-pr/1318", undefined, circleDeps(link, build2856, fetched));
+    assertEquals(run, {
+      kind: "active",
+      pullRequest: { repo: targetRepo, number: 1318 },
+      headRefName: "probe-branch",
+    }, link);
+    assertEquals(fetched.every((url) => url.startsWith("https://circleci.com/api/")), true);
+  }
+
+  let refspec = "";
+  const code = await runPush(["--force-with-lease", "--fix-comment", "c.md"], undefined, {
+    branch: "fix-pr/1318",
+    ...circleDeps(`https://circleci.com/gh/${targetRepo}/2856`, build2856),
+    prepareComment: () => Promise.resolve(),
+    postComment: () => Promise.resolve(0),
+    confirmForce: () => {
+      throw new Error("an active fix run never asks");
+    },
+    spawnPush: (args) => {
+      refspec = args.at(-1)!;
+      return Promise.resolve(0);
+    },
+  });
+  assertEquals(code, 0);
+  assertEquals(refspec, "refs/heads/fix-pr/1318:refs/heads/probe-branch");
+});
+
+Deno.test("push: a dev build link is refused and an unresolvable link grants no fix run", async () => {
+  const link = `https://circleci.com/gh/${targetRepo}/2853`;
+  const dev = await resolveFixRun(
+    "probe-branch",
+    undefined,
+    circleDeps(link, { ...build2856, branch: "dev", pull_requests: [] }),
+  );
+  assertEquals(dev.kind, "refused");
+  for (const build of ["fail" as const, { ...build2856, pull_requests: [], branch: "gone" }]) {
+    const deps = circleDeps(link, build);
+    deps.targetResolver.runGh = () => Promise.resolve({ code: 0, stdout: "[]" });
+    assertEquals(await resolveFixRun("probe-branch", undefined, deps), { kind: "none" });
+    // With no fix run, the fix comment and the throwaway branch are both refused.
+    const pushes: string[][] = [];
+    const spawnPush = (args: string[]) => {
+      pushes.push(args);
+      return Promise.resolve(0);
+    };
+    assertEquals(
+      await runPush(["--fix-comment", "c.md"], undefined, {
+        branch: "probe-branch",
+        ...deps,
+        spawnPush,
+      }),
+      1,
+    );
+    assertEquals(await runPush([], undefined, { branch: "fix-pr/1318", ...deps, spawnPush }), 1);
+    assertEquals(pushes, []);
+  }
+  // Two targets in one call refuse before any lookup.
+  const fetched: string[] = [];
+  const both = await resolveFixRun(
+    "probe-branch",
+    undefined,
+    circleDeps(`web-jam-tools#1318 ${link}`, build2856, fetched),
+  );
+  assertEquals(both, {
+    kind: "refused",
+    reason: "the typed fix-pr call names more than one pull request",
+  });
+  assertEquals(fetched, []);
+});
+
+Deno.test("deno.json grants push and fix-pr:resolve-target CircleCI's host and token only", async () => {
+  const tasks = JSON.parse(await Deno.readTextFile(SHARED_CONFIG_PATH)).tasks;
+  assertStringIncludes(tasks.push, "--allow-net=circleci.com ");
+  assertStringIncludes(tasks.push, ",CIRCLECI_TOKEN ");
+  // Read-only: CircleCI's host, gh and git, the session variables, and the four session stores only.
+  assertEquals(
+    tasks["fix-pr:resolve-target"],
+    "bash -c 'exec deno run --allow-net=circleci.com --allow-run=gh,git " +
+      "--allow-env=CIRCLECI_TOKEN,CODEX_THREAD_ID,CODEX_HOME,HOME,USERPROFILE,CLAUDE_CODE_SESSION_ID," +
+      "AGY_HOOK_RECORD_PATH,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,WJT_SURFACE,WJT_UNATTENDED " +
+      '--allow-read="$HOME/.claude/projects","${CODEX_HOME:-$HOME/.codex}/sessions",' +
+      '"$HOME/.gemini/antigravity-cli/brain","${AGY_HOOK_RECORD_PATH:-/tmp/agy-hook-invocations.jsonl}" ' +
+      'scripts/resolve-fix-pr-target.ts "$@"\' fix-pr-resolve-target',
+  );
+  for (const broad of ["--allow-write", "--allow-all", " -A ", "--allow-read ", "--allow-env "]) {
+    assertEquals(tasks["fix-pr:resolve-target"].includes(broad), false, broad);
+  }
+});
+
+async function runResolveTarget(
+  args: string[],
+  fixtureEnv: Record<string, string>,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const output = await new Deno.Command(Deno.execPath(), {
+    args: ["task", "-q", "--config", SHARED_CONFIG_PATH, "fix-pr:resolve-target", ...args],
+    env: {
+      ...CLEARED_SESSION_ENV,
+      WJT_SURFACE: "",
+      ...fixtureEnv,
+    },
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  return {
+    code: output.code,
+    stdout: new TextDecoder().decode(output.stdout),
+    stderr: new TextDecoder().decode(output.stderr),
+  };
+}
+
 const fixtureThread = "12345678-1234-5678-abcd-123456789abc";
 type Surface = "claude" | "agy" | "codex";
 
@@ -1171,7 +1427,7 @@ async function createFixFixture(surface: Surface) {
     ? `${codexHome}/sessions/rollout-${fixtureThread}.jsonl`
     : surface === "claude"
     ? `${userHome}/.claude/projects/probe/${fixtureThread}.jsonl`
-    : `${userHome}/.gemini/brain/${fixtureThread}/.system_generated/logs/transcript_full.jsonl`;
+    : `${userHome}/.gemini/antigravity-cli/brain/${fixtureThread}/.system_generated/logs/transcript_full.jsonl`;
   await Deno.mkdir(sessionPath.slice(0, sessionPath.lastIndexOf("/")), { recursive: true });
   await Deno.mkdir(toolsDir);
   const realGit = (Deno.env.get("PATH") ?? "").split(":").map((dir) => `${dir}/git`).find(
@@ -1213,7 +1469,7 @@ async function createFixFixture(surface: Surface) {
     CLAUDE_CODE_SESSION_ID: surface === "claude" ? fixtureThread : "",
     AGY_HOOK_RECORD_PATH: recordPath,
     AGY_CONVERSATION_ID: surface === "agy" ? fixtureThread : "",
-    AGY_MODEL_NAME: surface === "agy" ? "gemini-3.8-flash-high" : "",
+    AGY_MODEL_NAME: surface === "agy" ? "gemini-4-hydrogen-high" : "",
     AGY_TRANSCRIPT_PATH: surface === "agy" ? sessionPath : "",
     WJT_SURFACE: surface,
     PATH: `${toolsDir}:${Deno.env.get("PATH") ?? ""}`,
@@ -1278,10 +1534,10 @@ async function createFixFixture(surface: Surface) {
         JSON.stringify({
           conversationId: fixtureThread,
           transcriptPath: sessionPath,
-          modelName: "gemini-3.8-flash-high",
+          modelName: "gemini-4-hydrogen-high",
         }) + "\n",
       );
-      const parent = `${userHome}/.gemini/brain/parent/.system_generated/subagents`;
+      const parent = `${userHome}/.gemini/antigravity-cli/brain/parent/.system_generated/subagents`;
       await Deno.mkdir(parent, { recursive: true });
       const childFile = `${parent}/${fixtureThread}.json`;
       if (helper) await Deno.writeTextFile(childFile, "{}");
@@ -1347,18 +1603,19 @@ for (const surface of ["claude", "agy", "codex"] as const) {
           rule: "force-with-lease-confirmation",
         },
         { texts: [fixCall.text], args: forceArgs, damaged: true, rule: "fix-comment-outside-run" },
-        {
-          texts: [fixCall.text],
-          args: forceArgs,
-          pr: { ...targetPr, state: "CLOSED" },
-          rule: "fix-run-mismatch",
-        },
-        {
-          texts: [fixCall.text],
-          args: forceArgs,
-          pr: { ...targetPr, state: "MERGED" },
-          rule: "fix-run-mismatch",
-        },
+        ...["CLOSED", "MERGED"].flatMap((state) =>
+          [targetRepo, "WebJamApps/JaMmusic"].flatMap((repo) => {
+            const endedRun = {
+              texts: [`/fix-pr https://github.com/${repo}/pull/${targetPr.number}`],
+              pr: { ...targetPr, state, headRepository: { nameWithOwner: repo } },
+            };
+            return [
+              { ...endedRun, args: [], ok: true },
+              { ...endedRun, args: forceArgs, rule: "fix-comment-outside-run" },
+              { ...endedRun, args: ["--force-with-lease"], rule: "force-with-lease-confirmation" },
+            ];
+          })
+        ),
         {
           texts: [fixCall.text],
           args: forceArgs,
@@ -1435,3 +1692,404 @@ for (const surface of ["claude", "agy", "codex"] as const) {
     }
   });
 }
+
+for (const surface of ["claude", "agy", "codex"] as const) {
+  Deno.test(`${surface}: real fix-pr:resolve-target --from-session verifies the typed call read-only`, async () => {
+    const fixture = await createFixFixture(surface);
+    try {
+      const args = ["--from-session", "--repo-dir", fixture.repoDir];
+      const resolved = { repo: targetRepo, number: 1318, branch: "probe-branch", build: null };
+      const cases: {
+        texts: string[];
+        ok?: boolean;
+        reason?: string;
+        helper?: boolean;
+        damaged?: boolean;
+        pr?: PullRequestState;
+        ghExit?: string;
+        unattended?: string;
+      }[] = [
+        { texts: [fixCall.text], ok: true },
+        { texts: ["/fix-pr 1318, bump version"], ok: true },
+        { texts: [fixCall.text, "also bump the version"], ok: true },
+        { texts: [fixCall.text, "/pr-review"], reason: "'pr-review', not fix-pr" },
+        { texts: ["/fix-pr JaMmusic#1318"], reason: "not this checkout's" },
+        {
+          texts: ["/fix-pr web-jam-tools#1318 and web-jam-tools#1322"],
+          reason: "more than one pull request",
+        },
+        { texts: [fixCall.text], helper: true, reason: "helper's turn" },
+        { texts: [fixCall.text], damaged: true, reason: "unreadable" },
+        { texts: [fixCall.text], pr: { ...targetPr, state: "MERGED" }, reason: "is MERGED" },
+        { texts: [fixCall.text], pr: { ...targetPr, isCrossRepository: true }, reason: "fork" },
+        { texts: [fixCall.text], pr: { ...targetPr, headRefName: "dev" }, reason: "protected" },
+        { texts: [fixCall.text], ghExit: "1", reason: "GitHub could not be read" },
+        { texts: [fixCall.text], unattended: "1", reason: "unattended" },
+      ];
+      for (const item of cases) {
+        await fixture.writeSession(item.texts, item.helper ?? false, item.damaged ?? false);
+        const result = await runResolveTarget(args, {
+          ...fixture.shellEnv,
+          PUSH_TEST_PR: JSON.stringify(item.pr ?? targetPr),
+          PUSH_TEST_GH_EXIT: item.ghExit ?? "0",
+          WJT_UNATTENDED: item.unattended ?? "",
+        });
+        const label = `${surface} ${JSON.stringify(item)}: ${result.stderr}`;
+        if (item.ok) {
+          assertEquals(result.code, 0, label);
+          assertEquals(JSON.parse(result.stdout), resolved, label);
+        } else {
+          assertEquals(result.code, 1, label);
+          assertEquals(result.stdout, "", label);
+          assertStringIncludes(result.stderr, `Refused: `, label);
+          assertStringIncludes(result.stderr, item.reason ?? "", label);
+        }
+      }
+      // Without --repo-dir the task reads no checkout, although `deno task --config` runs it with
+      // web-jam-tools as its working directory: a target in another repository resolves there,
+      // and a bare number is refused for want of a checkout instead of landing on web-jam-tools.
+      const otherRepo = "WebJamApps/JaMmusic";
+      await fixture.writeSession([`/fix-pr ${otherRepo}#1318`]);
+      const elsewhere = await runResolveTarget(["--from-session"], {
+        ...fixture.shellEnv,
+        PUSH_TEST_PR: JSON.stringify({ ...targetPr, headRepository: { nameWithOwner: otherRepo } }),
+        PUSH_TEST_GH_EXIT: "0",
+      });
+      assertEquals(elsewhere.code, 0, `${surface}: ${elsewhere.stderr}`);
+      assertEquals(JSON.parse(elsewhere.stdout), { ...resolved, repo: otherRepo });
+      await fixture.writeSession(["/fix-pr 1318"]);
+      const bare = await runResolveTarget(["--from-session"], {
+        ...fixture.shellEnv,
+        PUSH_TEST_PR: JSON.stringify(targetPr),
+        PUSH_TEST_GH_EXIT: "0",
+      });
+      assertEquals(bare.code, 1, `${surface}: ${bare.stdout}`);
+      assertStringIncludes(bare.stderr, "a bare pull request number needs a checkout");
+
+      // Unable to determine: no session named in the environment refuses (fail closed).
+      await fixture.writeSession([fixCall.text]);
+      const unnamed = await runResolveTarget(args, {
+        ...fixture.shellEnv,
+        CODEX_THREAD_ID: "",
+        CLAUDE_CODE_SESSION_ID: "",
+        AGY_CONVERSATION_ID: "",
+        AGY_TRANSCRIPT_PATH: "",
+      });
+      assertEquals(unnamed.code, 1);
+      assertStringIncludes(unnamed.stderr, "no session is named");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+}
+
+Deno.test("agy: fix-pr:resolve-target cannot read a transcript outside its scoped session stores", async () => {
+  const fixture = await createFixFixture("agy");
+  try {
+    await fixture.writeSession([fixCall.text]);
+    // The same transcript and subagent layout, under a brain directory outside the scoped reads.
+    const outsideBrain = `${fixture.tempDir}/outside/brain`;
+    const transcript = `${outsideBrain}/${fixture.sessionPath.split("/brain/")[1]}`;
+    await Deno.mkdir(transcript.slice(0, transcript.lastIndexOf("/")), { recursive: true });
+    await Deno.mkdir(`${outsideBrain}/parent/.system_generated/subagents`, { recursive: true });
+    await Deno.copyFile(fixture.sessionPath, transcript);
+    const record = JSON.parse((await Deno.readTextFile(fixture.recordPath)).trim());
+    await Deno.writeTextFile(
+      fixture.recordPath,
+      JSON.stringify({ ...record, transcriptPath: transcript }) + "\n",
+    );
+    const env = { ...fixture.shellEnv, AGY_TRANSCRIPT_PATH: transcript };
+    // With unrestricted reads the call is there to find; the task's scoped reads cannot reach it.
+    const call = await readTypedSkillCall((name) => (env as Record<string, string>)[name]);
+    assertEquals(call?.name, "fix-pr");
+    const result = await runResolveTarget(["--from-session", "--repo-dir", fixture.repoDir], env);
+    assertEquals(result.code, 1, result.stderr);
+    assertStringIncludes(result.stderr, "Refused: no typed skill call could be read");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("web-jam-tools#1916: closed 13-row case list for fix-pr/<number> throwaway branch and outside-run refusal", async () => {
+  const pr1907Call = {
+    name: "fix-pr",
+    arguments: "web-jam-tools#1907",
+    text: "/fix-pr web-jam-tools#1907",
+  };
+  const pr1908Call = {
+    name: "fix-pr",
+    arguments: "web-jam-tools#1908",
+    text: "/fix-pr web-jam-tools#1908",
+  };
+  const pr1907: PullRequestState = {
+    number: 1907,
+    state: "OPEN",
+    headRefName: "agy/1894-fix",
+    headRepository: { nameWithOwner: targetRepo },
+    isCrossRepository: false,
+  };
+  const pr1908: PullRequestState = {
+    number: 1908,
+    state: "OPEN",
+    headRefName: "agy/1895-other",
+    headRepository: { nameWithOwner: targetRepo },
+    isCrossRepository: false,
+  };
+  const baseDeps = (
+    call: typeof pr1907Call | null,
+    pr: PullRequestState | null,
+  ) => ({
+    readSkillCall: () => Promise.resolve(call),
+    runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${targetRepo}.git` }),
+    lookupPullRequest: () => Promise.resolve(pr),
+    prepareComment: () => Promise.resolve(),
+    postComment: () => Promise.resolve(0),
+    confirmForce: () => {
+      throw new Error("must not prompt");
+    },
+  });
+
+  // Row 1: fix-pr/1907 + active PR 1907 + --fix-comment + --force-with-lease -> pushes cross-branch refspec
+  let seenArgs: string[] = [];
+  assertEquals(
+    await runPush(["--fix-comment", "/tmp/c.md", "--force-with-lease"], undefined, {
+      ...baseDeps(pr1907Call, pr1907),
+      branch: "fix-pr/1907",
+      spawnPush: (args) => {
+        seenArgs = args;
+        return Promise.resolve(0);
+      },
+    }),
+    0,
+  );
+  assertEquals(seenArgs, [
+    "push",
+    "origin",
+    "--force-with-lease",
+    "refs/heads/fix-pr/1907:refs/heads/agy/1894-fix",
+  ]);
+
+  // Row 2: fix-pr/1907 + active PR 1907 + --fix-comment -> pushes cross-branch refspec without force-with-lease
+  seenArgs = [];
+  assertEquals(
+    await runPush(["--fix-comment", "/tmp/c.md"], undefined, {
+      ...baseDeps(pr1907Call, pr1907),
+      branch: "fix-pr/1907",
+      spawnPush: (args) => {
+        seenArgs = args;
+        return Promise.resolve(0);
+      },
+    }),
+    0,
+  );
+  assertEquals(seenArgs, [
+    "push",
+    "origin",
+    "refs/heads/fix-pr/1907:refs/heads/agy/1894-fix",
+  ]);
+
+  // Row 3: agy/1894-fix + active PR 1907 + --fix-comment + --force-with-lease -> pushes same-branch refspec
+  seenArgs = [];
+  assertEquals(
+    await runPush(["--fix-comment", "/tmp/c.md", "--force-with-lease"], undefined, {
+      ...baseDeps(pr1907Call, pr1907),
+      branch: "agy/1894-fix",
+      spawnPush: (args) => {
+        seenArgs = args;
+        return Promise.resolve(0);
+      },
+    }),
+    0,
+  );
+  assertEquals(seenArgs, [
+    "push",
+    "-u",
+    "origin",
+    "--force-with-lease",
+    "refs/heads/agy/1894-fix:refs/heads/agy/1894-fix",
+  ]);
+
+  // Row 4: fix-pr/1907 + active PR 1907 + (none) -> Refused (missing-fix-comment)
+  const fixRun1907 = checkFixRun(pr1907Call, targetRepo, "fix-pr/1907", pr1907);
+  assertEquals(fixRun1907, {
+    kind: "active",
+    pullRequest: { repo: targetRepo, number: 1907 },
+    headRefName: "agy/1894-fix",
+  });
+  assertEquals(evaluatePush([], "fix-pr/1907", fixRun1907).rule, "missing-fix-comment");
+
+  // Row 5: fix-pr/1907 + active PR 1908 -> Refused (fix-run-mismatch)
+  const fixRun1908Mismatch = checkFixRun(pr1908Call, targetRepo, "fix-pr/1907", pr1908);
+  assertEquals(fixRun1908Mismatch.kind, "refused");
+  assertEquals(
+    evaluatePush(["--fix-comment", "/tmp/c.md"], "fix-pr/1907", fixRun1908Mismatch).rule,
+    "fix-run-mismatch",
+  );
+
+  // Row 6: fix-pr/1907 + active PR 1907 whose headRefName is dev or main -> Refused
+  for (const protectedHead of ["dev", "main"]) {
+    const protectedFix = checkFixRun(pr1907Call, targetRepo, "fix-pr/1907", {
+      ...pr1907,
+      headRefName: protectedHead,
+    });
+    assertEquals(protectedFix.kind, "refused");
+    assertEquals(
+      evaluatePush(["--fix-comment", "/tmp/c.md"], "fix-pr/1907", protectedFix).rule,
+      "fix-run-mismatch",
+    );
+    const directProtected = evaluatePush(["--fix-comment", "/tmp/c.md"], "fix-pr/1907", {
+      kind: "active",
+      pullRequest: { repo: targetRepo, number: 1907 },
+      headRefName: protectedHead,
+    });
+    assertEquals(directProtected.outcome, "refused");
+    assertEquals(directProtected.rule, "protected-branch");
+  }
+
+  // Synthetic active run with an empty target branch must not build an empty refspec destination
+  const emptyTarget = evaluatePush(["--fix-comment", "/tmp/c.md"], "fix-pr/1907", {
+    kind: "active",
+    pullRequest: { repo: targetRepo, number: 1907 },
+    headRefName: "",
+  });
+  assertEquals(emptyTarget.outcome, "refused");
+  assertEquals(emptyTarget.rule, "fix-run-mismatch");
+
+  // Row 7: an open cross-repository PR cannot activate the throwaway branch.
+  const forkedFix = checkFixRun(pr1907Call, targetRepo, "fix-pr/1907", {
+    ...pr1907,
+    isCrossRepository: true,
+  });
+  assertEquals(forkedFix.kind, "refused");
+  assertEquals(
+    evaluatePush(["--fix-comment", "/tmp/c.md"], "fix-pr/1907", forkedFix).rule,
+    "fix-run-mismatch",
+  );
+
+  // Row 8: fix-pr/1907 + no active fix run (plain, unreadable session/PR, or other skill) -> Refused (fix-pr-branch-outside-run)
+  assertEquals(evaluatePush([], "fix-pr/1907", { kind: "none" }).rule, "fix-pr-branch-outside-run");
+  assertEquals(
+    await resolveFixRun("fix-pr/1907", undefined, {
+      readSkillCall: () => Promise.resolve(pr1907Call),
+      runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${targetRepo}.git` }),
+      lookupPullRequest: () => Promise.resolve(null),
+    }),
+    { kind: "none" },
+  );
+  assertEquals(
+    await resolveFixRun("fix-pr/1907", undefined, {
+      readSkillCall: () =>
+        Promise.resolve({ name: "pr-review", arguments: "1907", text: "/pr-review 1907" }),
+      runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${targetRepo}.git` }),
+      lookupPullRequest: () => Promise.resolve(pr1907),
+    }),
+    { kind: "none" },
+  );
+
+  // Row 9: fix-pr/1907 + no active fix run + --fix-comment /tmp/c.md -> Refused (fix-pr-branch-outside-run or fix-comment-outside-run)
+  const row9Rule =
+    evaluatePush(["--fix-comment", "/tmp/c.md"], "fix-pr/1907", { kind: "none" }).rule;
+  assertEquals(
+    row9Rule === "fix-pr-branch-outside-run" || row9Rule === "fix-comment-outside-run",
+    true,
+  );
+
+  // Row 10: fix-pr/arbitrary + no active fix run -> Refused (fix-pr-branch-outside-run)
+  assertEquals(
+    evaluatePush([], "fix-pr/arbitrary", { kind: "none" }).rule,
+    "fix-pr-branch-outside-run",
+  );
+
+  // Row 11: detached HEAD + active fix run -> Refused (cannot-determine-branch)
+  const row11 = evaluatePush(["--fix-comment", "/tmp/c.md"], null, { kind: "none" });
+  assertEquals(row11.outcome, "refused-fail-closed");
+  assertEquals(row11.rule, "cannot-determine-branch");
+
+  // Row 12: feat/other + active fix run for open PR 1907 -> Refused (fix-run-mismatch)
+  const row12Fix = checkFixRun(pr1907Call, targetRepo, "feat/other", pr1907);
+  assertEquals(row12Fix.kind, "refused");
+  assertEquals(
+    evaluatePush(["--fix-comment", "/tmp/c.md"], "feat/other", row12Fix).rule,
+    "fix-run-mismatch",
+  );
+
+  // Row 13: feat/other + no active fix run + (none) -> Allowed; pushes refs/heads/feat/other:refs/heads/feat/other
+  seenArgs = [];
+  assertEquals(
+    await runPush([], undefined, {
+      branch: "feat/other",
+      readSkillCall: () => Promise.resolve(null),
+      spawnPush: (args) => {
+        seenArgs = args;
+        return Promise.resolve(0);
+      },
+    }),
+    0,
+  );
+  assertEquals(seenArgs, ["push", "-u", "origin", "refs/heads/feat/other:refs/heads/feat/other"]);
+});
+
+Deno.test("web-jam-tools#1916: end-to-end throwaway fix-pr/<number> worktree pushes to pr.headRefName and leaves sibling worktree untouched", async () => {
+  const fixture = await createFixFixture("claude");
+  const wtDir = `${fixture.tempDir}/fix-pr-1318`;
+  try {
+    // Push original probe-branch and simulate a local pre-rebase commit on probe-branch
+    await fixture.git(["push", "-q", "-u", "origin", "probe-branch"]);
+    const remoteBefore = await fixture.git(["ls-remote", "origin", "refs/heads/probe-branch"]);
+    await Deno.writeTextFile(`${fixture.repoDir}/file.txt`, "local stale commit\n");
+    await fixture.git(["commit", "-qam", "local stale commit"]);
+    const siblingHeadBefore = await fixture.git(["rev-parse", "HEAD"]);
+
+    // Create /tmp/fix-pr-1318 on throwaway branch fix-pr/1318 off origin/probe-branch and rebase/amend it
+    await fixture.git([
+      "worktree",
+      "add",
+      "-B",
+      "fix-pr/1318",
+      wtDir,
+      "origin/probe-branch",
+    ]);
+    await Deno.writeTextFile(`${wtDir}/file.txt`, "rebased throwaway fix\n");
+    const runWtGit = async (args: string[]) => {
+      const out = await new Deno.Command("git", {
+        args,
+        cwd: wtDir,
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      if (out.code !== 0) throw new Error(new TextDecoder().decode(out.stderr));
+      return new TextDecoder().decode(out.stdout).trim();
+    };
+    await runWtGit(["commit", "--amend", "-am", "rebased throwaway fix"]);
+    const throwawayHead = await runWtGit(["rev-parse", "HEAD"]);
+
+    // Outside a fix run, pushing fix-pr/1318 must fail closed cleanly with fix-pr-branch-outside-run
+    await fixture.writeSession(["/pr-review web-jam-tools#1318"]);
+    const refusedOutside = await runDenoTaskPush([], wtDir, true, fixture.shellEnv);
+    assertEquals(refusedOutside.code, 1);
+    assertStringIncludes(refusedOutside.stderr, "Refused (fix-pr-branch-outside-run)");
+    assertEquals(
+      await fixture.git(["ls-remote", "origin", "refs/heads/probe-branch"]),
+      remoteBefore,
+    );
+
+    // Inside active fix-pr run, deno task push pushes fix-pr/1318 -> refs/heads/probe-branch with --force-with-lease
+    await fixture.writeSession([fixCall.text]);
+    await Deno.writeTextFile(`${wtDir}/c.md`, "Fixed.\n\n🤖 Fixed by Claude Code — Claude Opus\n");
+    const allowed = await runDenoTaskPush(
+      ["--force-with-lease", "--fix-comment", "c.md"],
+      wtDir,
+      true,
+      fixture.shellEnv,
+    );
+    assertEquals(allowed.code, 0, allowed.stderr);
+    const remoteAfter = await fixture.git(["ls-remote", "origin", "refs/heads/probe-branch"]);
+    assertEquals(remoteAfter.split(/\s+/)[0], throwawayHead);
+    // Remote must NOT gain a stray fix-pr/1318 branch
+    assertEquals(await fixture.git(["ls-remote", "origin", "refs/heads/fix-pr/1318"]), "");
+    // Sibling worktree holding probe-branch must stay untouched
+    assertEquals(await fixture.git(["rev-parse", "HEAD"]), siblingHeadBefore);
+  } finally {
+    await fixture.cleanup();
+  }
+});

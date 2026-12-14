@@ -66,8 +66,13 @@ if (import.meta.main) {
   try {
     existing = await Deno.readTextFile(targetPath);
     exists = true;
-  } catch {
-    exists = false;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      exists = false;
+    } else {
+      console.error(`error: cannot read ${targetPath}: ${error}`);
+      Deno.exit(checkMode ? 2 : 1);
+    }
   }
 
   const { updated, changed } = mergePointerContent(existing);
