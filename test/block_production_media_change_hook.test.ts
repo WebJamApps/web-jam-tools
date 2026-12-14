@@ -1310,6 +1310,31 @@ Deno.test("quoted substitutions: output stays an unknown argument, never a comma
   }
 });
 
+Deno.test("quoted substitutions: nothing around a command hides it from the checker", async () => {
+  const home = await createFixtureHome();
+  try {
+    const decide = (command: string) => checkShellCommand(command, home, home);
+    const change = `rm "${home}/Dropbox/joshandmariamusic/audio/take1.wav"`;
+    for (
+      const hidden of [
+        (inner: string) => `x="$(case "$v" in a) echo in esac ;; b) ${inner} ;; esac)"`,
+        (inner: string) => `x="$(case "$v" in a) echo foo/in esac ;; b) ${inner} ;; esac)"`,
+        (inner: string) => `x="$(case "$v" in a|esac) echo a ;; b) ${inner} ;; esac)"`,
+        (inner: string) => `echo "\${v:-'"'}" "$(${inner})" "\${w:-'"'}"`,
+        (inner: string) => `echo "\${v:-"$(${inner})"}"`,
+        (inner: string) => `echo "\${v:-'"'}"; ${inner}; echo "\${w:-'"'}"`,
+        (inner: string) => `echo "\`echo '"'\`" "$(${inner})" "\`echo '"'\`"`,
+        (inner: string) => `echo \${v:- #"$(${inner})"}`,
+      ]
+    ) {
+      assertRefused(decide(hidden(change)), "names production media", hidden(change));
+      assertEquals(decide(hidden("echo ok")), { allowed: true }, hidden("echo ok"));
+    }
+  } finally {
+    await cleanupFixtureHome(home);
+  }
+});
+
 Deno.test("quoted substitutions: each command is inspected once, within the nesting limit", async () => {
   await withRunnerFixture(async ({ home, hooks, setRunner, runnerPath }) => {
     await setRunner("echo ok\n");

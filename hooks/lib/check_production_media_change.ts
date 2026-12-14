@@ -1025,7 +1025,8 @@ export function checkShellCommand(
     }
   }
 
-  return { allowed: true };
+  // Inspect any command whose place in the text the splitter dropped.
+  return checkSubstitutions(splitResult.text, vars);
 }
 
 interface PatchOperation {

@@ -528,6 +528,25 @@ const bodies: Record<string, string> = {
   "a quoted heredoc": `cat <<'EOF'\nit's :) and "half\nEOF\n`,
   "a tabbed heredoc with a dashed delimiter": `cat <<-"END-IT"\n\tit's :)\n\tEND-IT\n`,
   "two heredocs on one line": "cat <<A - 3<<B\n)\nA\n)\nB\n",
+  // Where `case`, `in` and `esac` are reserved words, and where they are ordinary ones.
+  "in and esac as arguments in a case": `case "$v" in a) echo in esac ;; b) bash "$evil" ;; esac`,
+  "a word ending in /in": `case "$v" in a) echo foo/in esac ;; b) bash "$evil" ;; esac`,
+  "esac as a later pattern": "case $v in a|esac) echo a ;; b) echo b ;; esac",
+  "esac as a pattern in parentheses": "case $v in (esac) echo a ;; b) echo b ;; esac",
+  "reserved words as a case subject":
+    "case in in in) echo a ;; b) case esac in c) echo ;; esac esac",
+  "esac as a file name": "case $v in a) echo a >&esac ;; b) echo b &>esac ;; esac",
+  "every clause ending": "case $v in a) echo a ;& b) echo b ;;& c) echo c\nesac",
+  "a case after time and coproc":
+    "time -p case x in a) echo ;; esac; coproc C case x in a) echo ;; esac",
+  "a case as a function body":
+    "function f case x in a) echo ;; esac; g() case x in a) echo ;; esac",
+  "a case after for": "for case do case x in a) echo ;; esac done",
+  "a case after a continued line": "true && \\\ncase x in a) echo ;; esac",
+  "esac straight after a closed block": "case x in a) if [[ b ]] then (c) fi esac",
+  "reserved words in a test": "[[ a == b || case == in ]]; echo a",
+  "reserved words in an array": "a=(case x in y); echo a",
+  "a shift in an arithmetic command": "((x = (1 + 2) << 3))\necho a\n",
 };
 
 for (const [name, body] of Object.entries(bodies)) {
@@ -543,6 +562,48 @@ for (const [name, body] of Object.entries(bodies)) {
     assertEquals(read.unterminated, false);
   });
 }
+
+// A quoted string ends where Bash ends it, whatever the expansions inside it hold, so the
+// substitutions and the command after it are all still seen.
+const quotedStrings: Array<[string, string[]]> = [
+  [`"\${v:-'"'}" "$(id)" "\${w:-'"'}"`, ["id"]],
+  [`"\${v:-"a ) b"}" "$(id)"`, ["id"]],
+  [`"\${v:-"$(id)"}" "\${v:-$(id -u)}"`, ["id", "id -u"]],
+  // Bash runs the command here: the apostrophes are ordinary text inside the double quotes.
+  [`"\${v:-'$(id)'}"`, ["id"]],
+  [`"\${v:-$'\\'"'}" "\${v:-\${w:-'"'}}" "$(id)"`, ["id"]],
+  [`"\`echo '"'\`" "$(id)" "\`echo '"'\`"`, ["id"]],
+  [`"$(( \${v:-'"'} + $(id) ))" "$(id -u)"`, ["id", "id -u"]],
+  [`\${v:- #"$(id)"} "$(id -u)"`, ["id", "id -u"]],
+  ['"$$(" "\\$(" "$(id)"', ["id"]],
+];
+
+for (const [strings, seen] of quotedStrings) {
+  Deno.test(`a double-quoted string ends where Bash ends it: ${strings}`, async () => {
+    const command = `echo ${strings}\necho after`;
+    assertEquals(await bashParses(command), true, command);
+    const read = splitWithQuotedSubstitutions(command);
+    assertEquals(read.substitutions, seen);
+    assertEquals(read.segments.at(-1), "echo after");
+    assertEquals(read.unterminated, false);
+  });
+}
+
+Deno.test("escaping quotes inside an expansion leaves the argument's value as written", () => {
+  const { segments } = splitWithQuotedSubstitutions(`echo "\${v:-"a b"}" "\${w:-'"'}" "\\"q"`);
+  assertEquals(splitShellTokens(segments[0]), [
+    "echo",
+    '${v:-"a b"}',
+    `\${w:-'"'}`,
+    '"q',
+  ]);
+});
+
+Deno.test("deeply nested groups that only look like arithmetic are read without stalling", () => {
+  // Reading each level twice would take 2^60 steps.
+  const body = "$((echo ".repeat(60) + "a" + ") )".repeat(60);
+  assertEquals(splitWithQuotedSubstitutions(`x="${body}"`).substitutions, [body.slice(2, -1)]);
+});
 
 Deno.test("only text Bash runs is read as a quoted substitution", () => {
   const taken = (command: string) => splitWithQuotedSubstitutions(command).substitutions;
