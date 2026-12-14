@@ -27,18 +27,32 @@ const textDecoder = new TextDecoder();
 
 const PATH_LEAK_RE = /(?:^|[\s"'(=])(?:~\/|\/home\/|\/Users\/|\/tmp\/|[A-Za-z]:\\)/;
 
-export const ALLOWED_PUBLIC_TAG_KEYS = new Set([
-  "title",
-  "subtitle",
-  "artist",
-  "album_artist",
-  "album",
-  "composer",
-  "track",
-  "date",
-  "isrc",
-  "encoder",
-]);
+export const ALLOWED_PUBLIC_TAG_KEYS_BY_FORMAT: Record<AudioFormat, ReadonlySet<string>> = {
+  mp3: new Set([
+    "title",
+    "tit3",
+    "artist",
+    "album_artist",
+    "album",
+    "composer",
+    "track",
+    "date",
+    "tsrc",
+    "encoder",
+  ]),
+  flac: new Set([
+    "title",
+    "subtitle",
+    "artist",
+    "album_artist",
+    "album",
+    "composer",
+    "track",
+    "date",
+    "isrc",
+    "encoder",
+  ]),
+};
 
 async function execLiteralCommand(
   cmd: "ffmpeg" | "ffprobe",
@@ -178,6 +192,7 @@ export interface FfprobeFormat {
 
 export interface FfprobeReport {
   streams?: FfprobeStream[];
+  chapters?: unknown[];
   format?: FfprobeFormat;
 }
 
@@ -192,6 +207,7 @@ export async function probeMedia(
     "json",
     "-show_format",
     "-show_streams",
+    "-show_chapters",
     filePath,
   ]);
   if (res.code !== 0) {
@@ -226,7 +242,7 @@ function parseStreamBitDepth(stream: FfprobeStream): number {
   return 0;
 }
 
-/** Decodes raw audio samples from a media file using FFmpeg. */
+/** Decodes raw audio samples from a media file using FFmpeg, failing on decode errors. */
 export async function decodePcmBytes(
   mediaPath: string,
   bitDepth: number,
@@ -236,6 +252,7 @@ export async function decodePcmBytes(
   const res = await runner.runFfmpeg([
     "-v",
     "error",
+    "-xerror",
     "-i",
     mediaPath,
     "-vn",
@@ -247,9 +264,11 @@ export async function decodePcmBytes(
     codecName,
     "-",
   ]);
-  if (res.code !== 0) {
-    const err = textDecoder.decode(res.stderr).trim();
-    throw new Error(`FFmpeg PCM decode failed for ${mediaPath}: ${err || `exit ${res.code}`}`);
+  const stderrText = textDecoder.decode(res.stderr).trim();
+  if (res.code !== 0 || stderrText.length > 0) {
+    throw new Error(
+      `FFmpeg PCM decode failed for ${mediaPath}: ${stderrText || `exit ${res.code}`}`,
+    );
   }
   if (res.stdout.length === 0) {
     throw new Error(`FFmpeg decoded 0 PCM bytes from ${mediaPath}`);
@@ -331,8 +350,10 @@ export async function validateMasterWav(
     throw new Error(`Master WAV '${wavPath}' must be stereo (2 channels, got ${stream.channels})`);
   }
   const sampleRate = Number(stream.sample_rate ?? 0);
-  if (!Number.isInteger(sampleRate) || sampleRate < 44100) {
-    throw new Error(`Master WAV '${wavPath}' has unsupported sample rate (${stream.sample_rate})`);
+  if (!Number.isInteger(sampleRate) || sampleRate < 44100 || sampleRate > 48000) {
+    throw new Error(
+      `Master WAV '${wavPath}' has unsupported sample rate (${stream.sample_rate}); expected 44100–48000 Hz stereo master for MP3/FLAC export`,
+    );
   }
   const bitDepth = parseStreamBitDepth(stream);
   pcmFormatForBitDepth(bitDepth);
@@ -405,17 +426,17 @@ export async function validateCoverImage(
   };
 }
 
-function metadataArgsFor(tags: PublicTrackTags): string[] {
+function metadataArgsFor(tags: PublicTrackTags, format: AudioFormat): string[] {
   const entries: Array<[string, string | undefined]> = [
     ["title", tags.title],
-    ["subtitle", tags.subtitle],
+    [format === "mp3" ? "TIT3" : "subtitle", tags.subtitle],
     ["artist", tags.artist],
     ["album_artist", tags.album_artist],
     ["album", tags.album],
     ["composer", tags.composer],
     ["track", tags.track],
     ["date", tags.date],
-    ["isrc", tags.isrc],
+    [format === "mp3" ? "TSRC" : "isrc", tags.isrc],
   ];
   const args: string[] = [];
   for (const [key, value] of entries) {
@@ -439,7 +460,7 @@ export async function exportTrackFormat(params: {
   runner?: MediaRunner;
 }): Promise<void> {
   const { master, cover, tags, format, outputPath, runner = defaultMediaRunner } = params;
-  const metaArgs = metadataArgsFor(tags);
+  const metaArgs = metadataArgsFor(tags, format);
   const args = format === "flac"
     ? [
       "-y",
@@ -454,6 +475,8 @@ export async function exportTrackFormat(params: {
       "-map",
       "1:v:0",
       "-map_metadata",
+      "-1",
+      "-map_chapters",
       "-1",
       "-c:a",
       "flac",
@@ -481,6 +504,8 @@ export async function exportTrackFormat(params: {
       "-map",
       "1:v:0",
       "-map_metadata",
+      "-1",
+      "-map_chapters",
       "-1",
       "-c:a",
       "libmp3lame",
@@ -556,6 +581,11 @@ export async function verifyExportedTrack(params: {
   const fileSha256 = await sha256Bytes(bytes);
 
   const probe = await probeMedia(filePath, runner);
+  if (Array.isArray(probe.chapters) && probe.chapters.length > 0) {
+    throw new Error(
+      `Exported file '${filePath}' must not contain chapters (found ${probe.chapters.length})`,
+    );
+  }
   const streams = probe.streams ?? [];
   const audioStream = streams.find((s) => s.codec_type === "audio");
   if (!audioStream) {
@@ -615,8 +645,14 @@ export async function verifyExportedTrack(params: {
       );
     }
     const decodedMp3Pcm = await decodePcmBytes(filePath, master.bitDepth, runner);
-    if (decodedMp3Pcm.length === 0) {
-      throw new Error(`MP3 '${filePath}' failed to decode stereo PCM`);
+    const bytesPerSecond = master.sampleRate * 2 * (master.bitDepth / 8);
+    const decodedDurationSeconds = decodedMp3Pcm.length / bytesPerSecond;
+    if (Math.abs(decodedDurationSeconds - master.durationSeconds) > maxDurationDelta) {
+      throw new Error(
+        `Decoded MP3 audio duration ${decodedDurationSeconds.toFixed(3)}s deviates from master ${
+          master.durationSeconds.toFixed(3)
+        }s in '${filePath}'`,
+      );
     }
   }
 
@@ -641,9 +677,10 @@ export async function verifyExportedTrack(params: {
   }
 
   // Verify public tags round-tripped cleanly with zero unexpected private keys
+  const allowedTags = ALLOWED_PUBLIC_TAG_KEYS_BY_FORMAT[format];
   const actualTags = normalizeTagMap(probe.format?.tags);
   for (const [key, value] of actualTags.entries()) {
-    if (!ALLOWED_PUBLIC_TAG_KEYS.has(key)) {
+    if (!allowedTags.has(key)) {
       throw new Error(`Unexpected non-allowlisted tag '${key}' found in '${filePath}'`);
     }
     if (PATH_LEAK_RE.test(value)) {
@@ -651,16 +688,16 @@ export async function verifyExportedTrack(params: {
     }
   }
 
-  const expectedEntries: Array<[keyof PublicTrackTags, string | undefined]> = [
+  const expectedEntries: Array<[string, string | undefined]> = [
     ["title", expectedTags.title],
-    ["subtitle", expectedTags.subtitle],
+    [format === "mp3" ? "tit3" : "subtitle", expectedTags.subtitle],
     ["artist", expectedTags.artist],
     ["album_artist", expectedTags.album_artist],
     ["album", expectedTags.album],
     ["composer", expectedTags.composer],
     ["track", expectedTags.track],
     ["date", expectedTags.date],
-    ["isrc", expectedTags.isrc],
+    [format === "mp3" ? "tsrc" : "isrc", expectedTags.isrc],
   ];
   for (const [key, expectedVal] of expectedEntries) {
     const actualVal = actualTags.get(key);

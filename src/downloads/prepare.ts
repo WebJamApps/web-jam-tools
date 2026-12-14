@@ -348,48 +348,83 @@ async function readJsonIfExists<T>(filePath: string): Promise<T | null> {
   }
 }
 
-async function atomicWriteJson(targetPath: string, data: unknown): Promise<void> {
-  const tmpPath = `${targetPath}.tmp-${crypto.randomUUID()}`;
-  await Deno.writeTextFile(tmpPath, JSON.stringify(data, null, 2) + "\n");
-  await Deno.rename(tmpPath, targetPath);
+export interface PromoteFsOps {
+  exists: (targetPath: string) => Promise<boolean>;
+  mkdir: (dirPath: string) => Promise<void>;
+  rename: (oldPath: string, newPath: string) => Promise<void>;
+  remove: (targetPath: string) => Promise<void>;
 }
 
-async function promoteStagingDirectory(
-  versionDir: string,
-  stageDownloadsDir: string,
-  targetDownloadsDir: string,
-): Promise<void> {
-  let backupDir: string | null = null;
-  try {
+const defaultPromoteFsOps: PromoteFsOps = {
+  exists: async (targetPath: string) => {
     try {
-      const stat = await Deno.stat(targetDownloadsDir);
-      if (stat.isDirectory) {
-        backupDir = path.join(versionDir, `.downloads-backup-${crypto.randomUUID()}`);
-        await Deno.rename(targetDownloadsDir, backupDir);
-      }
+      await Deno.lstat(targetPath);
+      return true;
     } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) {
-        throw error;
-      }
-    }
-
-    try {
-      await Deno.rename(stageDownloadsDir, targetDownloadsDir);
-    } catch (error) {
-      if (backupDir) {
-        await Deno.rename(backupDir, targetDownloadsDir).catch(() => {});
+      if (error instanceof Deno.errors.NotFound) {
+        return false;
       }
       throw error;
     }
+  },
+  mkdir: async (dirPath: string) => {
+    await Deno.mkdir(dirPath, { recursive: true });
+  },
+  rename: (oldPath: string, newPath: string) => Deno.rename(oldPath, newPath),
+  remove: (targetPath: string) => Deno.remove(targetPath, { recursive: true }),
+};
 
-    if (backupDir) {
-      await Deno.remove(backupDir, { recursive: true }).catch(() => {});
+async function promotePreparedBundle(
+  versionDir: string,
+  items: ReadonlyArray<{ stage: string; live: string; backupName: string }>,
+  fsOps: PromoteFsOps = defaultPromoteFsOps,
+): Promise<void> {
+  const backupDir = path.join(versionDir, `.backup-${crypto.randomUUID()}`);
+  const backedUp: Array<{ backup: string; live: string }> = [];
+  const promoted: string[] = [];
+
+  try {
+    await fsOps.mkdir(backupDir);
+    for (const item of items) {
+      if (await fsOps.exists(item.live)) {
+        const backupPath = path.join(backupDir, item.backupName);
+        await fsOps.rename(item.live, backupPath);
+        backedUp.push({ backup: backupPath, live: item.live });
+      }
     }
+
+    for (const item of items) {
+      await fsOps.rename(item.stage, item.live);
+      promoted.push(item.live);
+    }
+
+    await fsOps.remove(backupDir).catch(() => {});
   } catch (error) {
+    for (const livePath of promoted) {
+      await fsOps.remove(livePath).catch(() => {});
+    }
+    const rollbackErrors: string[] = [];
+    for (const entry of backedUp.reverse()) {
+      try {
+        await fsOps.rename(entry.backup, entry.live);
+      } catch (restoreErr) {
+        rollbackErrors.push(
+          `${entry.live}: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+        );
+      }
+    }
+    if (rollbackErrors.length === 0) {
+      await fsOps.remove(backupDir).catch(() => {});
+    }
+    const rollbackNote = rollbackErrors.length > 0
+      ? `; rollback preserved backup at '${backupDir}' after restore errors: ${
+        rollbackErrors.join("; ")
+      }`
+      : "";
     throw new Error(
-      `Failed promoting verified downloads directory '${targetDownloadsDir}': ${
+      `Failed promoting verified release bundle in '${versionDir}': ${
         error instanceof Error ? error.message : String(error)
-      }`,
+      }${rollbackNote}`,
     );
   }
 }
@@ -398,6 +433,7 @@ export interface PrepareReleaseOptions {
   releasesDir?: string;
   force?: boolean;
   runner?: MediaRunner;
+  promoteFsOps?: PromoteFsOps;
 }
 
 export interface PrepareReleaseResult {
@@ -755,10 +791,21 @@ export async function prepareReleaseDownloads(
       manifest,
     };
 
-    // Promote only after ALL tracks + BOTH archives pass validation
-    await promoteStagingDirectory(versionDir, stageDownloads, downloadsDir);
-    await atomicWriteJson(manifestPath, manifest);
-    await atomicWriteJson(statePath, nextState);
+    const stageManifestPath = path.join(stageParent, "release-manifest.json");
+    const stageStatePath = path.join(stageParent, "preparation-state.json");
+    await Deno.writeTextFile(stageManifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    await Deno.writeTextFile(stageStatePath, JSON.stringify(nextState, null, 2) + "\n");
+
+    // Promote only after ALL tracks, BOTH archives, AND both staged JSON files exist
+    await promotePreparedBundle(
+      versionDir,
+      [
+        { stage: stageDownloads, live: downloadsDir, backupName: "downloads" },
+        { stage: stageManifestPath, live: manifestPath, backupName: "release-manifest.json" },
+        { stage: stageStatePath, live: statePath, backupName: "preparation-state.json" },
+      ],
+      options.promoteFsOps,
+    );
 
     return {
       versionDir,

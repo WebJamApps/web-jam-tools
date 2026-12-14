@@ -19,11 +19,13 @@ import {
   buildPublicTrackTags,
   decodePcmBytes,
   defaultMediaRunner,
+  exportTrackFormat,
   extractEmbeddedCoverBytes,
   type FfprobeReport,
   type MediaRunner,
   normalizeSha256,
   pcmFormatForBitDepth,
+  probeMedia,
   sha256Bytes,
   sha256File,
   validateCoverImage,
@@ -443,13 +445,20 @@ Deno.test("single release (24-bit/48kHz stereo): strips WAV notes, preserves FLA
     const flacPcm = await decodePcmBytes(flacPath, 24);
     assertEquals(await sha256Bytes(flacPcm), await sha256Bytes(masterPcm));
 
-    // Confirm MP3 bitrate 320 kbps & embedded cover exact bytes
+    // Confirm MP3 bitrate 320 kbps, standard TIT3/TSRC frames, 0 chapters, and exact cover bytes
     assertEquals(track.mp3.bitrateBps, 320000);
     assertEquals(track.mp3.sampleRate, 48000);
     assertEquals(track.mp3.channels, 2);
     const mp3Path = path.join(res.downloadsDir, track.mp3.filename);
     assertEquals(await sha256Bytes(await extractEmbeddedCoverBytes(mp3Path)), coverSha);
     assertEquals(await sha256Bytes(await extractEmbeddedCoverBytes(flacPath)), coverSha);
+
+    const mp3Probe = await probeMedia(mp3Path);
+    assertEquals(mp3Probe.chapters?.length ?? 0, 0);
+    assertEquals(mp3Probe.format?.tags?.TIT3, "Studio");
+    assertEquals(mp3Probe.format?.tags?.TSRC, "USWJM2600010");
+    assertEquals(mp3Probe.format?.tags?.subtitle, undefined);
+    assertEquals(mp3Probe.format?.tags?.isrc, undefined);
 
     // Confirm private master WAV, state, and extra archives are NOT in downloads/
     const stagedFiles: string[] = [];
@@ -1373,6 +1382,298 @@ Deno.test("media verification unit guards reject bitrate mismatch, PCM mismatch,
       () => readZipArchive(badLocalSigZip),
       Error,
       "invalid local header signature",
+    );
+
+    // 10. Truncated and damaged MP3s fail verification (Must Fix 1)
+    const longWavPath = path.join(tempRoot, "long-master.wav");
+    await runFfmpegRaw([
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=48000:duration=2",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=554:sample_rate=48000:duration=2",
+      "-filter_complex",
+      "[0:a][1:a]amerge=inputs=2[a]",
+      "-map",
+      "[a]",
+      "-c:a",
+      "pcm_s24le",
+      longWavPath,
+    ]);
+    const twoSecWavSha = await sha256File(longWavPath);
+    const twoSecMaster = await validateMasterWav(longWavPath, twoSecWavSha);
+    const twoSecTags = buildPublicTrackTags(
+      {
+        releaseTitle: "Integrity",
+        artist: "Josh & Maria Sherman",
+        albumArtist: "Josh & Maria Sherman",
+      },
+      {
+        trackNumber: 1,
+        title: "Integrity",
+        version: "Studio",
+        writers: ["Josh Sherman"],
+        isrc: "USWJM2600099",
+      },
+      1,
+    );
+    const goodMp3 = path.join(tempRoot, "integrity-good.mp3");
+    await exportTrackFormat({
+      master: twoSecMaster,
+      cover,
+      tags: twoSecTags,
+      format: "mp3",
+      outputPath: goodMp3,
+    });
+    const rawMp3 = await Deno.readFile(goodMp3);
+
+    const truncatedMp3 = path.join(tempRoot, "integrity-truncated.mp3");
+    await Deno.writeFile(truncatedMp3, rawMp3.slice(0, Math.floor(rawMp3.length / 2)));
+    await assertRejects(
+      () =>
+        verifyExportedTrack({
+          filePath: truncatedMp3,
+          format: "mp3",
+          master: twoSecMaster,
+          cover,
+          expectedTags: twoSecTags,
+        }),
+      Error,
+      "deviates from master",
+    );
+
+    const damagedMp3 = path.join(tempRoot, "integrity-damaged.mp3");
+    const damagedBytes = rawMp3.slice();
+    const damageStart = Math.floor(damagedBytes.length / 3);
+    damagedBytes.fill(0, damageStart, damageStart + 8192);
+    await Deno.writeFile(damagedMp3, damagedBytes);
+    await assertRejects(
+      () =>
+        verifyExportedTrack({
+          filePath: damagedMp3,
+          format: "mp3",
+          master: twoSecMaster,
+          cover,
+          expectedTags: twoSecTags,
+        }),
+      Error,
+      "FFmpeg PCM decode failed",
+    );
+
+    // 11. Custom TXXX subtitle/isrc on MP3 is rejected (Must Fix 2)
+    await assertRejects(
+      () =>
+        verifyExportedTrack({
+          filePath: fakeFile,
+          format: "mp3",
+          master,
+          cover,
+          expectedTags: twoSecTags,
+          runner: makeMockRunner(
+            {
+              streams: [
+                {
+                  codec_type: "audio",
+                  codec_name: "mp3",
+                  channels: 2,
+                  sample_rate: "48000",
+                  bit_rate: "320000",
+                  duration: "0.25",
+                },
+                { codec_type: "video", width: 200, height: 200, disposition: { attached_pic: 1 } },
+              ],
+              chapters: [],
+              format: {
+                bit_rate: "320000",
+                duration: "0.25",
+                tags: {
+                  title: "Integrity",
+                  subtitle: "Studio",
+                  artist: "Josh & Maria Sherman",
+                  album_artist: "Josh & Maria Sherman",
+                  album: "Integrity",
+                  composer: "Josh Sherman",
+                  track: "01/01",
+                  isrc: "USWJM2600099",
+                },
+              },
+            },
+            validMasterPcm,
+            realCoverBytes,
+          ),
+        }),
+      Error,
+      "non-allowlisted tag 'subtitle'",
+    );
+
+    // 12. Master WAV session chapters are stripped on export & rejected if present (Must Fix 4)
+    const ffmetaPath = path.join(tempRoot, "chapters.ffmeta");
+    await Deno.writeTextFile(
+      ffmetaPath,
+      ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=100\nEND=200\ntitle=Private Take Note\n",
+    );
+    const chapterWavPath = path.join(tempRoot, "with-chapter.wav");
+    const mp3WithChapter = path.join(tempRoot, "leaked-chapter.mp3");
+    await runFfmpegRaw([
+      "-i",
+      wavPath,
+      "-i",
+      ffmetaPath,
+      "-i",
+      coverPath,
+      "-map",
+      "0:a:0",
+      "-map",
+      "2:v:0",
+      "-map_chapters",
+      "1",
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      "320k",
+      "-minrate",
+      "320k",
+      "-maxrate",
+      "320k",
+      "-id3v2_version",
+      "3",
+      "-c:v",
+      "copy",
+      "-disposition:v:0",
+      "attached_pic",
+      "-metadata",
+      `title=${tags.title}`,
+      "-metadata",
+      `artist=${tags.artist}`,
+      "-metadata",
+      `album_artist=${tags.album_artist}`,
+      "-metadata",
+      `album=${tags.album}`,
+      "-metadata",
+      `composer=${tags.composer}`,
+      "-metadata",
+      `track=${tags.track}`,
+      mp3WithChapter,
+    ]);
+    const chapterProbe = await probeMedia(mp3WithChapter);
+    assertEquals(chapterProbe.chapters?.length, 1);
+    await assertRejects(
+      () =>
+        verifyExportedTrack({
+          filePath: mp3WithChapter,
+          format: "mp3",
+          master,
+          cover,
+          expectedTags: tags,
+        }),
+      Error,
+      "must not contain chapters",
+    );
+    await runFfmpegRaw([
+      "-i",
+      wavPath,
+      "-i",
+      ffmetaPath,
+      "-map_chapters",
+      "1",
+      "-c:a",
+      "copy",
+      chapterWavPath,
+    ]);
+    const chapterWavSha = await sha256File(chapterWavPath);
+    const chapterMaster = await validateMasterWav(chapterWavPath, chapterWavSha);
+    const strippedMp3 = path.join(tempRoot, "stripped-chapter.mp3");
+    await exportTrackFormat({
+      master: chapterMaster,
+      cover,
+      tags,
+      format: "mp3",
+      outputPath: strippedMp3,
+    });
+    assertEquals((await probeMedia(strippedMp3)).chapters?.length ?? 0, 0);
+
+    // 13. Transactional bundle promotion rollback on manifest rename failure keeps downloads + JSON intact (Must Fix 3)
+    const txReleasesDir = path.join(tempRoot, "tx-releases");
+    const txSpec: ReleaseSpec = {
+      releaseId: "tx-single",
+      version: "v1",
+      releaseTitle: "TX Single",
+      releaseType: "single",
+      artist: "Josh & Maria Sherman",
+      albumArtist: "Josh & Maria Sherman",
+      coverPath,
+      coverSha256: coverSha,
+      tracks: [
+        {
+          trackNumber: 1,
+          recordingId: "rec-tx-1",
+          title: "TX Song",
+          writers: ["Josh Sherman"],
+          masterWavPath: wavPath,
+          approvedWavSha256: wavSha,
+          bothMusiciansApproved: true,
+        },
+      ],
+    };
+    const txFirst = await prepareReleaseDownloads(txSpec, { releasesDir: txReleasesDir });
+    const liveMp3Path = path.join(txFirst.downloadsDir, txFirst.manifest.tracks[0].mp3.filename);
+    const oldMp3Sha = await sha256File(liveMp3Path);
+    const oldManifestText = await Deno.readTextFile(txFirst.manifestPath);
+    const oldStateText = await Deno.readTextFile(txFirst.statePath);
+
+    const txSpecChanged: ReleaseSpec = {
+      ...txSpec,
+      tracks: [{ ...txSpec.tracks[0], writers: ["Josh Sherman", "Maria Sherman"] }],
+    };
+    await assertRejects(
+      () =>
+        prepareReleaseDownloads(txSpecChanged, {
+          releasesDir: txReleasesDir,
+          promoteFsOps: {
+            exists: async (p) => {
+              try {
+                await Deno.lstat(p);
+                return true;
+              } catch (e) {
+                if (e instanceof Deno.errors.NotFound) return false;
+                throw e;
+              }
+            },
+            mkdir: (d) => Deno.mkdir(d, { recursive: true }),
+            rename: async (oldP, newP) => {
+              if (
+                newP === txFirst.manifestPath &&
+                !path.basename(path.dirname(oldP)).startsWith(".backup-")
+              ) {
+                throw new Error("Simulated manifest write failure");
+              }
+              await Deno.rename(oldP, newP);
+            },
+            remove: (p) => Deno.remove(p, { recursive: true }),
+          },
+        }),
+      Error,
+      "Simulated manifest write failure",
+    );
+    assertEquals(await sha256File(liveMp3Path), oldMp3Sha);
+    assertEquals(await Deno.readTextFile(txFirst.manifestPath), oldManifestText);
+    assertEquals(await Deno.readTextFile(txFirst.statePath), oldStateText);
+
+    // 14. Master WAV above 48 kHz is refused up front with plain message (Suggestion)
+    const wav96Path = path.join(tempRoot, "master-96k.wav");
+    const wav96Sha = await createSyntheticStereoWav(wav96Path, {
+      sampleRate: 96000,
+      bitDepth: 24,
+      freqL: 440,
+      freqR: 440,
+    });
+    await assertRejects(
+      () => validateMasterWav(wav96Path, wav96Sha),
+      Error,
+      "expected 44100–48000 Hz",
     );
   } finally {
     await Deno.remove(tempRoot, { recursive: true });
