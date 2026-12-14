@@ -117,6 +117,13 @@ export interface MusicianCorrection {
   correctedBy?: string;
 }
 
+export interface RecordingChordCue {
+  measure: number;
+  beat: number;
+  chord: string;
+  lyric?: string;
+}
+
 export interface RecordingSource {
   id: string;
   label?: string;
@@ -126,6 +133,7 @@ export interface RecordingSource {
   tempoBpm?: number;
   timeSignature?: TimeSignatureSpec;
   notes: MelodyNoteEvent[];
+  chords?: RecordingChordCue[];
   origin?: "musician" | "ai-experiment";
 }
 
@@ -177,6 +185,7 @@ export interface ReconcileOptions {
   requestedOutput?: RequestedArrangementOutput;
   staffScope?: StaffScoreScope;
   requestedParts?: string[];
+  selectedRecordingId?: string;
   totalMeasures?: number;
   minConfidence?: number;
   minDurationBeats?: number;

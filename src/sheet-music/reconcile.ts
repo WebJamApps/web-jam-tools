@@ -7,7 +7,7 @@
  */
 
 import { parseArgs } from "@std/cli/parse-args";
-import { reconcileArrangementSources } from "./sources.ts";
+import { findConflictingOutputPath, reconcileArrangementSources } from "./sources.ts";
 import type {
   ArrangementSourcesInput,
   ReconcileOptions,
@@ -27,6 +27,7 @@ export interface ReconcileCliOptions {
   requestedOutput?: RequestedArrangementOutput;
   staffScope?: StaffScoreScope;
   requestedParts?: string[];
+  selectedRecordingId?: string;
   totalMeasures?: number;
   help: boolean;
 }
@@ -55,6 +56,7 @@ export function parseReconcileArgs(args: string[]): ReconcileCliOptions {
       "output-mode",
       "staff-scope",
       "parts",
+      "recording-id",
       "total-measures",
     ],
     boolean: [
@@ -117,6 +119,7 @@ export function parseReconcileArgs(args: string[]): ReconcileCliOptions {
     requestedOutput: requestedOutputRaw as RequestedArrangementOutput | undefined,
     staffScope: staffScopeRaw as StaffScoreScope | undefined,
     requestedParts,
+    selectedRecordingId: flags["recording-id"],
     totalMeasures,
     help: Boolean(flags.help),
   };
@@ -135,6 +138,7 @@ Options:
       --output-mode <mode>       lead-sheet | staff-score | both (default: staff-score)
       --staff-scope <scope>      melody | harmony | melody-and-harmony | piano-and-voices
       --parts <p1,p2,...>        Comma-separated requested part names
+      --recording-id <id>        Choose one recording when multiple takes exist
       --total-measures <n>       Expected total measure count
       --release                  Enforce release rules ("Making the music")
       --probe-audio              Run ffprobe on audio file inputs
@@ -184,11 +188,22 @@ export async function runCli(args: string[]): Promise<number> {
     return 1;
   }
 
+  if (opts.outputPath) {
+    const conflict = await findConflictingOutputPath(opts.outputPath, input, opts.inputPath);
+    if (conflict) {
+      console.error(
+        `[sheet-music:reconcile] Refusing --output "${opts.outputPath}": resolves to source/input file "${conflict}".`,
+      );
+      return 1;
+    }
+  }
+
   const reconcileOpts: ReconcileOptions = {
     releaseMode: opts.releaseMode,
     requestedOutput: opts.requestedOutput,
     staffScope: opts.staffScope,
     requestedParts: opts.requestedParts,
+    selectedRecordingId: opts.selectedRecordingId,
     totalMeasures: opts.totalMeasures,
     workspaceBaseDir: opts.workspaceBaseDir,
     keepWorkspace: opts.keepWorkspace,

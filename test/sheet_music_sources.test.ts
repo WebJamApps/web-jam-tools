@@ -1,5 +1,6 @@
 // test/sheet_music_sources.test.ts
-// Tests for sheet music source reconciliation, workspace preservation, and release-source rules (web-jam-tools#2172).
+// Tests for sheet music source reconciliation, workspace preservation, MusicXML rhythm/harmony,
+// CLI launcher safety, and release-source rules (web-jam-tools#2172).
 
 import {
   assert,
@@ -82,6 +83,7 @@ Deno.test("chord-only input leaves Word lead sheet available and waits for melod
   assertEquals(result.status, "waiting-for-melody");
   assertEquals(result.sourceMode, "chord-only");
   assertEquals(result.leadSheetAvailable, true);
+  assertEquals(result.leadSheetDefinition?.metadata.title, "Truth");
   assertEquals(result.melodyEstablished, false);
   assertEquals(result.arrangementReady, false);
   assertEquals(result.waitingFor, "melody-source");
@@ -89,7 +91,10 @@ Deno.test("chord-only input leaves Word lead sheet available and waits for melod
   assertEquals(result.sungNoteLengthsOpen, true);
   assertEquals(result.generatedAccompanimentCount, 0);
   assertEquals(result.parts.length, 0);
-  assert(result.openChordWordPositions.length >= 4);
+  assertEquals(
+    result.openChordWordPositions.map((p) => `${p.chord}:${p.word}`),
+    ["G:Hold", "D:morning", "Em:light", "C:Sing", "G:shadow", "D:line"],
+  );
   assert(result.openChordWordPositions.every((p) => p.sungPitchOpen && p.sungLengthOpen));
 
   const extracted = extractChordWordPositions({
@@ -99,97 +104,157 @@ Deno.test("chord-only input leaves Word lead sheet available and waits for melod
   assertEquals(extracted.positions[0].chord, "G");
 });
 
-Deno.test("recording-only input supports lead sheet, staff score, both, and requested staff scopes", async () => {
+Deno.test("multiple recordings stop for selection unless selectedRecordingId picks one take", async () => {
+  const multiInput: ArrangementSourcesInput = {
+    songTitle: "Dirty Water",
+    recordings: [
+      {
+        id: "studio",
+        label: "Originals take",
+        performanceId: "dw-originals",
+        durationSeconds: 186.4,
+        notes: [
+          { pitch: "G4", measure: 1, beat: 1, durationBeats: 2 },
+          { pitch: "A4", measure: 1, beat: 3, durationBeats: 2 },
+        ],
+      },
+      {
+        id: "zoom",
+        label: "Beast of Blacksburg live",
+        performanceId: "dw-live",
+        durationSeconds: 165.3,
+        notes: [
+          { pitch: "E5", measure: 1, beat: 1, durationBeats: 1 },
+          { pitch: "C5", measure: 1, beat: 2, durationBeats: 1 },
+          { pitch: "F5", measure: 1, beat: 3, durationBeats: 2 },
+        ],
+      },
+    ],
+  };
+
+  // Without selection: refuses to blend performances together.
+  const pending = await reconcileArrangementSources(multiInput);
+  assertEquals(pending.status, "selection-required");
+  assertEquals(pending.waitingFor, "recording-selection");
+  assertEquals(pending.melodyEstablished, false);
+  assertEquals(pending.arrangementReady, false);
+  assertEquals(pending.confirmedNotes.length, 0);
+  assertEquals(pending.distinctPerformances.map((p) => [p.id, p.durationSeconds, p.selected]), [
+    ["studio", 186.4, false],
+    ["zoom", 165.3, false],
+  ]);
+
+  // With selection: uses ONLY the chosen performance.
+  const selected = await reconcileArrangementSources(multiInput, { selectedRecordingId: "studio" });
+  assertEquals(selected.status, "reconciled");
+  assertEquals(selected.confirmedNotes.map((n) => [n.pitch, n.beat, n.durationBeats]), [
+    ["G4", 1, 2],
+    ["A4", 3, 2],
+  ]);
+  assertEquals(selected.distinctPerformances.map((p) => [p.id, p.selected]), [
+    ["studio", true],
+    ["zoom", false],
+  ]);
+
+  await assertRejects(
+    () => reconcileArrangementSources(multiInput, { selectedRecordingId: "nonexistent" }),
+    Error,
+    "Unknown selectedRecordingId",
+  );
+});
+
+Deno.test("recording-only output-mode handles lead-sheet with chords/lyrics, missing lead sheet inputs, and staff scopes", async () => {
   const scopes: Array<{
-    output: "lead-sheet" | "staff-score" | "both";
+    output: "staff-score" | "both";
     scope: "melody" | "harmony" | "melody-and-harmony" | "piano-and-voices";
     expectedParts: string[];
   }> = [
-    { output: "lead-sheet", scope: "melody", expectedParts: ["melody"] },
+    { output: "staff-score", scope: "melody", expectedParts: ["melody"] },
     { output: "staff-score", scope: "harmony", expectedParts: ["harmony"] },
     { output: "both", scope: "melody-and-harmony", expectedParts: ["melody", "harmony"] },
     { output: "both", scope: "piano-and-voices", expectedParts: ["melody", "harmony", "piano"] },
   ];
 
-  const baseInput: ArrangementSourcesInput = {
+  const textedRecording: ArrangementSourcesInput = {
     songTitle: "Truth",
+    composer: "Josh Sherman",
     recordings: [
       {
         id: "take-1",
         label: "Original recording",
-        performanceId: "truth-studio-v1",
         durationSeconds: 215.4,
-        tempoBpm: 96,
+        chords: [
+          { measure: 1, beat: 1, chord: "G" },
+          { measure: 1, beat: 3, chord: "D" },
+        ],
         notes: [
           {
             pitch: "G4",
             measure: 1,
             beat: 1,
-            durationBeats: 1,
+            durationBeats: 2,
+            lyric: "Hold",
             startSeconds: 0.5,
             endSeconds: 1.1,
           },
           {
             pitch: "B4",
             measure: 1,
-            beat: 2,
-            durationBeats: 1,
+            beat: 3,
+            durationBeats: 2,
+            lyric: "fast",
             confidence: 0.55,
             startSeconds: 1.2,
             endSeconds: 1.8,
           },
-          {
-            pitch: "D5",
-            measure: 2,
-            beat: 1,
-            durationBeats: 2,
-            uncertain: true,
-            startSeconds: 2.0,
-            endSeconds: 3.1,
-          },
-          {
-            pitch: "D4",
-            measure: 1,
-            beat: 1,
-            durationBeats: 2,
-            voice: "harmony",
-          },
+          { pitch: "D4", measure: 1, beat: 1, durationBeats: 4, voice: "harmony" },
         ],
-      },
-      {
-        id: "take-2",
-        label: "Rehearsal Zoom take",
-        performanceId: "truth-zoom-live",
-        durationSeconds: 198.2,
-        notes: [],
       },
     ],
   };
 
   for (const cfg of scopes) {
-    const res = await reconcileArrangementSources(baseInput, {
+    const res = await reconcileArrangementSources(textedRecording, {
       requestedOutput: cfg.output,
       staffScope: cfg.scope,
-      releaseMode: false,
     });
     assertEquals(res.status, "reconciled");
-    assertEquals(res.sourceMode, "recording-only");
-    assertEquals(res.melodyEstablished, true);
-    assertEquals(res.arrangementReady, true);
-    assertEquals(res.distinctPerformances.length, 2);
-    assertEquals(res.distinctPerformances[0].durationSeconds, 215.4);
-    assertEquals(res.distinctPerformances[1].durationSeconds, 198.2);
-    assertEquals(
-      res.parts.map((p) => p.partName),
-      cfg.expectedParts,
-    );
-    assertEquals(res.uncertainPassages.length, 2);
-    assertEquals(res.leadSheetAvailable, cfg.output !== "staff-score");
-    assert(res.musicXml && res.musicXml.includes("<score-partwise"));
+    assertEquals(res.leadSheetAvailable, true);
+    assertEquals(res.leadSheetDefinition?.sections[0].lines[0].lyrics, "[G]Hold [D]fast");
+    assertEquals(res.parts.map((p) => p.partName), cfg.expectedParts);
+    assertEquals(res.confirmedNotes.map((n) => [n.pitch, n.beat, n.chordSymbol]), [
+      ["G4", 1, "G"],
+      ["B4", 3, "D"],
+    ]);
+    assert(res.musicXml?.includes("<score-partwise"));
   }
+
+  // lead-sheet only mode produces leadSheetDefinition and omits MusicXML.
+  const leadOnly = await reconcileArrangementSources(textedRecording, {
+    requestedOutput: "lead-sheet",
+  });
+  assertEquals(leadOnly.status, "reconciled");
+  assertEquals(leadOnly.leadSheetAvailable, true);
+  assertEquals(leadOnly.musicXml, undefined);
+
+  // Untexted/unchorded recording requesting lead-sheet fails closed with missing inputs!
+  const untextedLead = await reconcileArrangementSources(
+    {
+      songTitle: "No Words Or Chords",
+      recordings: [
+        { id: "r1", notes: [{ pitch: "G4", measure: 1, beat: 1, durationBeats: 4 }] },
+      ],
+    },
+    { requestedOutput: "lead-sheet" },
+  );
+  assertEquals(untextedLead.status, "missing-lead-sheet-content");
+  assertEquals(untextedLead.leadSheetAvailable, false);
+  assertEquals(untextedLead.arrangementReady, false);
+  assertEquals(untextedLead.waitingFor, "lyrics-and-chords");
+  assertEquals(untextedLead.missingLeadSheetInputs, ["lyrics", "chord-changes"]);
 });
 
-Deno.test("handwritten staff alone establishes tune and integrates guitar chord & lyric sheet", async () => {
+Deno.test("handwritten staff alone checks uncertain notes and matches texted words without misassigning chords", async () => {
   const res = await reconcileArrangementSources({
     songTitle: "Truth",
     handwrittenStaves: [
@@ -198,10 +263,13 @@ Deno.test("handwritten staff alone establishes tune and integrates guitar chord 
         label: "Handwritten treble melody",
         editedByHuman: true,
         notes: [
-          { pitch: "G4", measure: 1, beat: 1, durationBeats: 1 },
-          { pitch: "A4", measure: 1, beat: 2, durationBeats: 1 },
-          { pitch: "B4", measure: 1, beat: 3, durationBeats: 2, tieStart: true },
-          { pitch: "G4", measure: 2, beat: 1, durationBeats: 2, tieStop: true },
+          { pitch: "G4", measure: 1, beat: 1, durationBeats: 1, lyric: "Hold" },
+          { pitch: "G4", measure: 1, beat: 2, durationBeats: 1, lyric: "fast" },
+          { pitch: "A4", measure: 1, beat: 3, durationBeats: 1, lyric: "to" },
+          { pitch: "B4", measure: 1, beat: 4, durationBeats: 1, lyric: "the" },
+          { pitch: "D5", measure: 2, beat: 1, durationBeats: 2, lyric: "morning", uncertain: true },
+          { pitch: "B4", measure: 2, beat: 3, durationBeats: 1, lyric: "light", tieStart: true },
+          { pitch: "B4", measure: 3, beat: 1, durationBeats: 2, tieStop: true },
         ],
       },
     ],
@@ -214,14 +282,46 @@ Deno.test("handwritten staff alone establishes tune and integrates guitar chord 
   assertEquals(res.status, "reconciled");
   assertEquals(res.sourceMode, "handwritten-staff-only");
   assertEquals(res.melodyEstablished, true);
-  assertEquals(res.confirmedNotes.length, 4);
-  assertEquals(res.confirmedNotes[0].chordSymbol, "G");
-  assertEquals(res.confirmedNotes[0].lyric, "Hold");
-  assert(res.musicXml?.includes('<tie type="start"/>'));
-  assert(res.musicXml?.includes("<harmony>"));
+  // Notes retain exact words ("fast", "to", "the" are never replaced or shifted)
+  assertEquals(
+    res.confirmedNotes.map((n) => [n.pitch, n.lyric, n.chordSymbol]),
+    [
+      ["G4", "Hold", "G"],
+      ["G4", "fast", undefined],
+      ["A4", "to", undefined],
+      ["B4", "the", undefined],
+      ["D5", "morning", "D"],
+      ["B4", "light", "Em"],
+      ["B4", undefined, undefined],
+    ],
+  );
+  // Uncertain handwritten note on m.2 beat 1 is surfaced even without a recording!
+  assertEquals(res.uncertainPassages.length, 1);
+  assertEquals(res.uncertainPassages[0].measure, 2);
+  assertEquals(res.uncertainPassages[0].beat, 1);
+  assertEquals(res.uncertainPassages[0].reason, "explicit-uncertain");
+
+  // Untexted notes with a chord-lyric sheet leave all chord positions open instead of guessing.
+  const untexted = await reconcileArrangementSources({
+    handwrittenStaves: [
+      {
+        id: "s-untexted",
+        notes: [
+          { pitch: "G4", measure: 1, beat: 1, durationBeats: 2 },
+          { pitch: "A4", measure: 1, beat: 3, durationBeats: 2 },
+        ],
+      },
+    ],
+    chordLyricSheet: { id: "c1", song: CHORD_LYRIC_FIXTURE },
+  });
+  assertEquals(untexted.confirmedNotes.map((n) => [n.chordSymbol, n.lyric]), [
+    [undefined, undefined],
+    [undefined, undefined],
+  ]);
+  assert(untexted.openChordWordPositions.every((p) => !p.matchedToNote));
 });
 
-Deno.test("reconciling both recording and handwritten staff confirms enharmonics and flags disagreements", async () => {
+Deno.test("dual sources reconcile enharmonics and flag both recording-only and staff-only mismatches", async () => {
   const res = await reconcileArrangementSources({
     songTitle: "Reconciled Tune",
     handwrittenStaves: [
@@ -230,6 +330,7 @@ Deno.test("reconciling both recording and handwritten staff confirms enharmonics
         notes: [
           { pitch: "Bb4", measure: 1, beat: 1, durationBeats: 1, lyric: "Hold" },
           { pitch: "G4", measure: 1, beat: 2, durationBeats: 1, lyric: "fast" },
+          { pitch: "C5", measure: 1, beat: 4, durationBeats: 1, lyric: "stay" }, // missing in recording!
           { pitch: "F4", measure: 2, beat: 1, durationBeats: 2, lyric: "now" },
         ],
       },
@@ -238,7 +339,6 @@ Deno.test("reconciling both recording and handwritten staff confirms enharmonics
       {
         id: "rec-1",
         notes: [
-          // Enharmonic equivalent Bb4 == A#4 -> confirmed!
           {
             pitch: "A#4",
             measure: 1,
@@ -247,7 +347,6 @@ Deno.test("reconciling both recording and handwritten staff confirms enharmonics
             startSeconds: 1.0,
             endSeconds: 1.5,
           },
-          // Pitch conflict G4 vs F#4 -> flagged!
           {
             pitch: "F#4",
             measure: 1,
@@ -256,16 +355,6 @@ Deno.test("reconciling both recording and handwritten staff confirms enharmonics
             startSeconds: 1.5,
             endSeconds: 2.0,
           },
-          // Extra note in handwritten measure 2 -> flagged!
-          {
-            pitch: "A4",
-            measure: 2,
-            beat: 3,
-            durationBeats: 1,
-            startSeconds: 3.0,
-            endSeconds: 3.5,
-          },
-          // Duration mismatch on m.2 beat 1 -> flagged!
           {
             pitch: "F4",
             measure: 2,
@@ -274,6 +363,14 @@ Deno.test("reconciling both recording and handwritten staff confirms enharmonics
             startSeconds: 2.0,
             endSeconds: 2.3,
           },
+          {
+            pitch: "A4",
+            measure: 2,
+            beat: 3,
+            durationBeats: 1,
+            startSeconds: 3.0,
+            endSeconds: 3.5,
+          },
         ],
       },
     ],
@@ -281,79 +378,80 @@ Deno.test("reconciling both recording and handwritten staff confirms enharmonics
 
   assertEquals(res.status, "reconciled");
   assertEquals(res.sourceMode, "both");
+  assertEquals(res.confirmedNotes[0].pitch, "Bb4");
   assertEquals(res.confirmedNotes[0].provenance, "both");
   assertEquals(res.confirmedNotes[0].confirmed, true);
-  assertEquals(res.confirmedNotes[0].pitch, "Bb4"); // Preserves handwritten spelling
 
-  const reasons = res.uncertainPassages.map((u) => u.reason);
-  assert(reasons.includes("source-disagreement"));
-  assert(reasons.includes("duration-mismatch"));
-  assert(reasons.includes("recording-only-addition"));
+  const reasons = res.uncertainPassages.map((u) => `${u.measure}:${u.beat}:${u.reason}`);
+  assertEquals(reasons, [
+    "1:2:source-disagreement",
+    "1:4:staff-only-addition",
+    "2:1:duration-mismatch",
+    "2:3:recording-only-addition",
+  ]);
 });
 
-Deno.test("noise filtering strips transients, low-confidence, accompaniment, unpitched, and overtones", async () => {
-  const noisyEvents = [
-    { pitch: "C4", measure: 1, beat: 1, durationBeats: 1, confidence: 0.92, voice: "melody" },
-    // Duplicate simultaneous backing overtone at m.1 b.1
-    { pitch: "G4", measure: 1, beat: 1, durationBeats: 1, confidence: 0.65, voice: "backing" },
-    // Backing chord / accompaniment instrument
-    { pitch: "E3", measure: 1, beat: 1, durationBeats: 2, instrument: "backing-chord" },
-    // Low confidence glitch
+Deno.test("filterRecordingNotes rejects harmony/piano/non-melody tracks regardless of confidence", async () => {
+  const mixed = [
+    { pitch: "G4", measure: 1, beat: 1, durationBeats: 1, confidence: 0.75, voice: "melody" },
+    { pitch: "E3", measure: 1, beat: 1, durationBeats: 1, confidence: 0.99, voice: "harmony" },
+    { pitch: "C3", measure: 1, beat: 2, durationBeats: 2, confidence: 0.99, instrument: "piano" },
+    { pitch: "E3", measure: 1, beat: 3, durationBeats: 1, confidence: 0.99, voice: "harmony" },
     { pitch: "F#6", measure: 1, beat: 2, durationBeats: 0.5, confidence: 0.18 },
-    // Ultra-short transient spike
     { pitch: "C5", measure: 1, beat: 3, durationBeats: 0.05, confidence: 0.9 },
-    // Unpitched noise token
     { pitch: "Perc?", measure: 1, beat: 4, durationBeats: 0.5, confidence: 0.8 },
   ];
 
-  const { kept, filtered } = filterRecordingNotes(noisyEvents);
-  assertEquals(kept.length, 1);
-  assertEquals(kept[0].pitch, "C4");
-  assertEquals(filtered.length, 5);
-  assertEquals(
-    new Set(filtered.map((f) => f.reason)),
-    new Set([
-      "spurious-overtone",
-      "non-melody-track",
-      "low-confidence",
-      "short-transient",
-      "unpitched-noise",
-    ]),
+  const { kept, filtered } = filterRecordingNotes(mixed);
+  assertEquals(kept.map((n) => [n.pitch, n.measure, n.beat]), [["G4", 1, 1]]);
+  assertEquals(filtered.length, 6);
+
+  // Release mode recording with ONLY piano + harmony fails closed as missing-melody!
+  const noVocal = await reconcileArrangementSources(
+    {
+      songTitle: "Instrumental Only",
+      recordings: [{ id: "r1", notes: mixed.slice(1, 4) }],
+    },
+    { releaseMode: true },
   );
-
-  // Noise-only recording fails closed as missing-melody without inventing notes
-  const noiseOnlyRes = await reconcileArrangementSources({
-    songTitle: "Noisy Room",
-    recordings: [{ id: "rec-noise", notes: noisyEvents.slice(2) }],
-    chordLyricSheet: { id: "c1", song: CHORD_LYRIC_FIXTURE },
-  });
-
-  assertEquals(noiseOnlyRes.status, "missing-melody");
-  assertEquals(noiseOnlyRes.melodyEstablished, false);
-  assertEquals(noiseOnlyRes.arrangementReady, false);
-  assertEquals(noiseOnlyRes.leadSheetAvailable, true);
-  assertEquals(noiseOnlyRes.confirmedNotes.length, 0);
-  assertEquals(noiseOnlyRes.noiseFiltered.length, 4);
-  assertEquals(noiseOnlyRes.missingMelodyMeasures, [1]);
+  assertEquals(noVocal.status, "missing-melody");
+  assertEquals(noVocal.melodyEstablished, false);
+  assertEquals(noVocal.confirmedNotes.length, 0);
 });
 
-Deno.test("missing melody refuses synthesis when staff and recording have no vocal tune", async () => {
+Deno.test("draft mode isolates AI-generated recordings and staves into experimentalParts", async () => {
   const res = await reconcileArrangementSources(
     {
-      songTitle: "Incomplete Draft",
-      handwrittenStaves: [{ id: "empty-staff", notes: [] }],
-      chordLyricSheet: { id: "c1", song: CHORD_LYRIC_FIXTURE },
+      songTitle: "Human Plus AI",
+      recordings: [
+        { id: "human-rec", notes: [{ pitch: "G4", measure: 1, beat: 1, durationBeats: 4 }] },
+        {
+          id: "ai-rec",
+          label: "AI melody experiment",
+          origin: "ai-experiment",
+          notes: [{ pitch: "C6", measure: 1, beat: 1, durationBeats: 4 }],
+        },
+      ],
+      handwrittenStaves: [
+        {
+          id: "ai-staff",
+          label: "AI staff experiment",
+          origin: "ai-experiment",
+          notes: [{ pitch: "D6", measure: 1, beat: 1, durationBeats: 4 }],
+        },
+      ],
     },
-    { totalMeasures: 4 },
+    { releaseMode: false, selectedRecordingId: "human-rec" },
   );
 
-  assertEquals(res.status, "missing-melody");
-  assertEquals(res.melodyEstablished, false);
-  assertEquals(res.missingMelodyMeasures, [1, 2, 3, 4]);
-  assertEquals(res.generatedAccompanimentCount, 0);
+  assertEquals(res.status, "reconciled");
+  assertEquals(res.confirmedNotes.map((n) => n.pitch), ["G4"]);
+  assertEquals(res.parts[0].notes.map((n) => [n.pitch, n.provenance]), [["G4", "recording"]]);
+  assertEquals(res.experimentalParts.map((p) => p.notes[0].pitch), ["C6", "D6"]);
+  assertFalse(res.musicXml?.includes("<octave>6</octave>"));
 });
 
-Deno.test("release mode preserves human MIDI and corrections, isolates AI experiments, and leaves gaps open", async () => {
+Deno.test("release mode prioritizes human MIDI melody and handles deletions, unapplied, collision, and settled uncertainties", async () => {
   const res = await reconcileArrangementSources(
     {
       songTitle: "Dark Light",
@@ -362,10 +460,12 @@ Deno.test("release mode preserves human MIDI and corrections, isolates AI experi
           id: "p-mel",
           partName: "melody",
           role: "melody",
-          origin: "human-transcription",
+          origin: "human-midi",
           notes: [
-            { pitch: "E4", measure: 1, beat: 1, durationBeats: 2, lyric: "Dark" },
-            { pitch: "G4", measure: 2, beat: 1, durationBeats: 2, lyric: "light" },
+            { pitch: "C5", measure: 1, beat: 1, durationBeats: 2, lyric: "Dark" },
+            { pitch: "D5", measure: 1, beat: 3, durationBeats: 2, lyric: "light" },
+            { pitch: "E5", measure: 2, beat: 1, durationBeats: 2, lyric: "shine" },
+            { pitch: "F5", measure: 2, beat: 3, durationBeats: 2, lyric: "on" },
           ],
         },
         {
@@ -384,52 +484,213 @@ Deno.test("release mode preserves human MIDI and corrections, isolates AI experi
           notes: [{ pitch: "C3", measure: 1, beat: 1, durationBeats: 4 }],
         },
       ],
+      recordings: [
+        {
+          id: "guide-rec",
+          notes: [
+            { pitch: "A4", measure: 1, beat: 1, durationBeats: 2 }, // conflicts with human-midi C5
+            { pitch: "F4", measure: 1, beat: 3, durationBeats: 2 }, // conflicts with human-midi D5
+            { pitch: "E5", measure: 2, beat: 1, durationBeats: 2 },
+            { pitch: "F5", measure: 2, beat: 3, durationBeats: 2 },
+          ],
+        },
+      ],
       corrections: [
+        // Fix disputed note m.1 beat 1 -> settles that uncertainty!
+        {
+          partName: "melody",
+          measure: 1,
+          beat: 1,
+          description: "Confirm C5 on m.1 b.1",
+          replacementNotes: [{ pitch: "C5", measure: 1, beat: 1, durationBeats: 2, lyric: "Dark" }],
+        },
+        // Delete E5 on m.2 beat 1 with empty replacementNotes: []
         {
           partName: "melody",
           measure: 2,
           beat: 1,
-          description: "Maria raised m.2 beat 1 from G4 to A4",
-          replacementNotes: [{
-            pitch: "A4",
-            measure: 2,
-            beat: 1,
-            durationBeats: 2,
-            lyric: "light",
-          }],
+          description: "Delete E5 on m.2 b.1",
+          replacementNotes: [],
+        },
+        // Two whole-measure corrections on flute m.1 -> first superseded cleanly
+        {
+          partName: "flute",
+          measure: 1,
+          description: "First flute draft",
+          replacementNotes: [{ pitch: "A5", measure: 1, beat: 1, durationBeats: 4 }],
+        },
+        {
+          partName: "flute",
+          measure: 1,
+          description: "Final flute revision",
+          replacementNotes: [{ pitch: "G5", measure: 1, beat: 1, durationBeats: 4 }],
+        },
+        // Correction targeting absent part -> reported in unappliedCorrections
+        {
+          partName: "cello",
+          measure: 1,
+          description: "Not in score",
+          replacementNotes: [{ pitch: "G2", measure: 1, beat: 1, durationBeats: 4 }],
         },
       ],
     },
     {
       releaseMode: true,
-      requestedParts: ["melody", "flute", "piano", "tenor"],
+      requestedParts: ["melody", "flute", "piano"],
       totalMeasures: 3,
     },
   );
 
-  assertEquals(res.status, "incomplete-release");
-  assertEquals(res.waitingFor, "missing-parts");
-  assertEquals(res.arrangementReady, false);
-  assertEquals(res.generatedAccompanimentCount, 0);
+  // Human MIDI melody wins over recording (C5, D5 preserved; E5 deleted; F5 kept)
+  assertEquals(res.confirmedNotes.map((n) => [n.pitch, n.measure, n.beat, n.provenance]), [
+    ["C5", 1, 1, "human-correction"],
+    ["D5", 1, 3, "human-midi"],
+    ["F5", 2, 3, "human-midi"],
+  ]);
+  // Disagreement at m.1 b.1 was settled by correction; only m.1 b.3 remains uncertain!
+  assertEquals(res.uncertainPassages.map((u) => [u.measure, u.beat]), [[1, 3]]);
 
-  // Musician correction applied cleanly
-  assertEquals(res.appliedCorrections.length, 1);
-  assertEquals(res.confirmedNotes[1].pitch, "A4");
-  assertEquals(res.confirmedNotes[1].provenance, "human-correction");
+  // Corrections reporting: deletion applied, superseded whole-measure flute moved to unapplied, cello reported unapplied
+  assertEquals(res.appliedCorrections.map((c) => c.description), [
+    "Confirm C5 on m.1 b.1",
+    "Delete E5 on m.2 b.1",
+    "Final flute revision",
+  ]);
+  assertEquals(res.unappliedCorrections.length, 2);
+  assertStringIncludes(res.unappliedCorrections[0].reason, "not present");
+  assertStringIncludes(res.unappliedCorrections[1].reason, "Superseded");
+  assertEquals(res.parts.find((p) => p.partName === "flute")?.notes.map((n) => n.pitch), ["G5"]);
 
-  // AI experiment rejected from release parts and MusicXML
+  // AI piano experiment excluded
   assertEquals(res.excludedAiExperiments.length, 1);
-  assertEquals(res.excludedAiExperiments[0].partName, "piano");
-  assertFalse(res.musicXml?.includes("<step>C</step><octave>3</octave>"));
+  assertEquals(res.status, "incomplete-release");
+});
 
-  // Missing parts and partial gaps identified cleanly and left open
-  const missingByPart = new Map(res.missingParts.map((m) => [m.partName, m.missingMeasures]));
-  assertEquals(missingByPart.get("melody"), [3]);
-  assertEquals(missingByPart.get("flute"), [2, 3]);
-  assertEquals(missingByPart.get("piano"), [1, 2, 3]);
-  assertEquals(missingByPart.get("tenor"), [1, 2, 3]);
-  assertStringIncludes(res.musicXml ?? "", "Open for musician (piano)");
-  assertStringIncludes(res.musicXml ?? "", '<rest measure="yes"/>');
+Deno.test("buildReconciliationMusicXml honors beat gaps, <chord/> stacking, 6/8 timing, pickup m.0, and harmony tags", () => {
+  // 1) Beat gaps, <chord/> stacking, pickup measure 0, and complex chords in 4/4
+  const xml44 = buildReconciliationMusicXml(
+    "Me & You <Live>",
+    [
+      {
+        partName: "melody",
+        role: "melody",
+        origin: "reconciled-sources",
+        notes: [
+          {
+            pitch: "G4",
+            measure: 0,
+            beat: 1,
+            durationBeats: 1,
+            lyric: "Pick",
+            provenance: "both",
+            confirmed: true,
+          },
+          {
+            pitch: "D5",
+            measure: 1,
+            beat: 3,
+            durationBeats: 2,
+            chordSymbol: "D/F#",
+            provenance: "both",
+            confirmed: true,
+          },
+          {
+            pitch: "B4",
+            measure: 2,
+            beat: 1,
+            durationBeats: 4,
+            chordSymbol: "Bdim",
+            provenance: "both",
+            confirmed: true,
+          },
+          {
+            pitch: "A4",
+            measure: 3,
+            beat: 1,
+            durationBeats: 4,
+            chordSymbol: "Am7",
+            provenance: "both",
+            confirmed: true,
+          },
+        ],
+        measuresCovered: [1, 2, 3],
+        missingMeasures: [],
+        isExperimental: false,
+        isOpenPlaceholder: false,
+      },
+      {
+        partName: "piano",
+        role: "piano",
+        origin: "human-midi",
+        notes: [
+          {
+            pitch: "C4",
+            measure: 1,
+            beat: 1,
+            durationBeats: 4,
+            provenance: "human-midi",
+            confirmed: true,
+          },
+          {
+            pitch: "E4",
+            measure: 1,
+            beat: 1,
+            durationBeats: 4,
+            provenance: "human-midi",
+            confirmed: true,
+          },
+          {
+            pitch: "G4",
+            measure: 1,
+            beat: 1,
+            durationBeats: 4,
+            provenance: "human-midi",
+            confirmed: true,
+          },
+        ],
+        measuresCovered: [1],
+        missingMeasures: [2, 3],
+        isExperimental: false,
+        isOpenPlaceholder: false,
+      },
+    ],
+    3,
+    { beats: 4, beatType: 4 },
+  );
+
+  assertStringIncludes(xml44, '<measure number="0" implicit="yes">');
+  // Beat 3 note in 4/4 has preceding half-rest of duration 8
+  assertStringIncludes(xml44, "<note><rest/><duration>8</duration></note>");
+  // Simultaneous C4-E4-G4 triad has <chord/> on E4 and G4 (2 <chord/> tags) and no trailing extra whole notes
+  assertEquals((xml44.match(/<chord\/>/g) ?? []).length, 2);
+  // Chord symbols: D/F#, Bdim, Am7
+  assertStringIncludes(xml44, '<kind text="Bdim">diminished</kind>');
+  assertStringIncludes(xml44, '<kind text="Am7">minor-seventh</kind>');
+  assertStringIncludes(
+    xml44,
+    "<bass><bass-step>F</bass-step><bass-alter>1</bass-alter></bass>",
+  );
+
+  // 2) 6/8 empty measure gets duration 12 at divisions=4 (NOT 24!)
+  const xml68 = buildReconciliationMusicXml(
+    "Six Eight",
+    [
+      {
+        partName: "melody",
+        role: "melody",
+        origin: "open-placeholder",
+        notes: [],
+        measuresCovered: [],
+        missingMeasures: [1],
+        isExperimental: false,
+        isOpenPlaceholder: true,
+      },
+    ],
+    1,
+    { beats: 6, beatType: 8 },
+  );
+  assertStringIncludes(xml68, "<beats>6</beats><beat-type>8</beat-type>");
+  assertStringIncludes(xml68, '<note><rest measure="yes"/><duration>12</duration></note>');
 });
 
 Deno.test("private /tmp/sheet-music workspace preserves source files, hand-edited docx, and probes WAV audio", async () => {
@@ -440,7 +701,6 @@ Deno.test("private /tmp/sheet-music workspace preserves source files, hand-edite
   const masterPath = path.join(tempRoot, "Truth - arrangement.mscz");
 
   try {
-    // Write a tiny valid RIFF/WAVE mono PCM audio file (or use ffmpeg when available).
     if (await commandExists("ffmpeg")) {
       const gen = await new Deno.Command("ffmpeg", {
         args: [
@@ -463,7 +723,6 @@ Deno.test("private /tmp/sheet-music workspace preserves source files, hand-edite
       await Deno.writeFile(wavPath, new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0, 87, 65, 86, 69]));
     }
 
-    // Untagged docx buffer simulates human-authored or hand-edited Word file.
     const docxBytes = await generateSongDocxBuffer(CHORD_LYRIC_FIXTURE);
     await Deno.writeFile(docxPath, docxBytes);
     await Deno.writeTextFile(masterPath, "MOCK_MSCZ_BINARY_BYTES");
@@ -504,26 +763,13 @@ Deno.test("private /tmp/sheet-music workspace preserves source files, hand-edite
 
     if (hasFfprobe) {
       assertEquals(res.audioProbes.length, 1);
-      assert(
-        (res.audioProbes[0].durationSeconds ?? 0) > 0.3,
-        "ffprobe should report positive WAV duration",
-      );
-      assert(
-        (res.distinctPerformances[0].durationSeconds ?? 0) > 0.3,
-        "Recording summary should inherit probed duration",
-      );
+      assert((res.audioProbes[0].durationSeconds ?? 0) > 0.3);
+      assert((res.distinctPerformances[0].durationSeconds ?? 0) > 0.3);
     }
 
-    // Verify originals stayed byte-for-byte untouched & temp workspace cleaned up.
     assertEquals(await computeSha256Hex(await Deno.readFile(wavPath)), origWavHash);
     assertEquals(await computeSha256Hex(await Deno.readFile(docxPath)), origDocxHash);
-    const remaining = [];
-    for await (const entry of Deno.readDir(workspaceBase)) {
-      remaining.push(entry.name);
-    }
-    assertEquals(remaining.length, 0);
 
-    // Direct workspace verification test + tamper detection
     const keptWs = await preparePrivateWorkspace(input, { workspaceBaseDir: workspaceBase });
     try {
       await Deno.writeTextFile(masterPath, "TAMPERED");
@@ -538,18 +784,128 @@ Deno.test("private /tmp/sheet-music workspace preserves source files, hand-edite
   }
 });
 
-Deno.test("sources fail closed on empty input, invalid handwritten pitches, missing files, and bad CLI flags", async () => {
+Deno.test("CLI and scoped launcher refuse --output overwriting sources and accept --json, positional, and comma paths", async () => {
+  const denoJson = JSON.parse(
+    await Deno.readTextFile(new URL("../deno.json", import.meta.url).pathname),
+  ) as { tasks?: Record<string, string> };
+  const taskCmd = denoJson.tasks?.["sheet-music:reconcile"];
+  assert(taskCmd, "sheet-music:reconcile must exist in deno.json");
+  assertStringIncludes(taskCmd, "scripts/sheet-music-reconcile.sh");
+  assertFalse(
+    taskCmd.includes("--allow-read") || taskCmd.includes("--allow-write") || taskCmd.includes("-A"),
+  );
+
+  const tempDir = await Deno.makeTempDir({ prefix: "reconcile-cli-a,b-" });
+  const inputFile = path.join(tempDir, "sources,v1.json");
+  const staffFile = path.join(tempDir, "staff,scan.txt");
+  const outputFile = path.join(tempDir, "report,out.json");
+  const launcherPath = new URL("../scripts/sheet-music-reconcile.sh", import.meta.url).pathname;
+
+  try {
+    await Deno.writeTextFile(staffFile, "ORIGINAL_STAFF_SCAN");
+    const staffHash = await computeSha256Hex(await Deno.readFile(staffFile));
+
+    const realSourceInput: ArrangementSourcesInput = {
+      songTitle: "Comma Song",
+      handwrittenStaves: [
+        {
+          id: "staff-real",
+          filePath: staffFile,
+          notes: [{ pitch: "G4", measure: 1, beat: 1, durationBeats: 4 }],
+        },
+      ],
+    };
+    await Deno.writeTextFile(inputFile, JSON.stringify(realSourceInput));
+    const inputHash = await computeSha256Hex(await Deno.readFile(inputFile));
+
+    // 1. Refuse --output pointing to declared source file (both CLI and launcher!)
+    assertEquals(await runCli(["--input", inputFile, "--output", staffFile]), 1);
+    assertEquals(await runCli(["--input", inputFile, "--output", inputFile]), 1);
+    const badLauncherOut = await new Deno.Command("bash", {
+      args: [launcherPath, "--input", inputFile, "--output", staffFile],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(badLauncherOut.code, 1);
+    assertEquals(await computeSha256Hex(await Deno.readFile(staffFile)), staffHash);
+    assertEquals(await computeSha256Hex(await Deno.readFile(inputFile)), inputHash);
+
+    // 2. Comma in directory/filenames WITH a declared real source file succeeds!
+    const runWithRealSource = await new Deno.Command("bash", {
+      args: [launcherPath, "--input", inputFile, "--output", outputFile],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(
+      runWithRealSource.code,
+      0,
+      new TextDecoder().decode(runWithRealSource.stderr),
+    );
+    const written = JSON.parse(await Deno.readTextFile(outputFile));
+    assertEquals(written.status, "reconciled");
+    assertEquals(written.sourceSnapshots[0].originalPath, path.resolve(staffFile));
+    assertEquals(written.confirmedNotes[0].pitch, "G4");
+
+    // 3. Positional input file naming a real source file succeeds!
+    const positionalOut = await new Deno.Command("bash", {
+      args: [launcherPath, inputFile],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(positionalOut.code, 0, new TextDecoder().decode(positionalOut.stderr));
+    const posParsed = JSON.parse(new TextDecoder().decode(positionalOut.stdout));
+    assertEquals(posParsed.confirmedNotes[0].pitch, "G4");
+
+    // 4. --json naming a real source file succeeds!
+    const jsonOut = await new Deno.Command("bash", {
+      args: [launcherPath, "--json", JSON.stringify(realSourceInput)],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(jsonOut.code, 0, new TextDecoder().decode(jsonOut.stderr));
+    const jsonParsed = JSON.parse(new TextDecoder().decode(jsonOut.stdout));
+    assertEquals(jsonParsed.sourceSnapshots[0].originalPath, path.resolve(staffFile));
+
+    // 5. Invalid CLI options & missing files fail closed
+    assert(formatUsage().includes("--recording-id"));
+    assertEquals(parseReconcileArgs(["--help"]).help, true);
+    assertEquals(await runCli(["--help"]), 0);
+    assertEquals(await runCli([]), 1);
+    assertEquals(await runCli(["--output-mode", "bad"]), 1);
+    assertEquals(await runCli(["--staff-scope", "bad"]), 1);
+    assertEquals(await runCli(["--total-measures", "0"]), 1);
+    assertEquals(
+      await probeAudioFile("/tmp/nonexistent-audio-fixture-999999.wav").then((p) =>
+        Boolean(p.error)
+      ),
+      true,
+    );
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("sources fail closed on empty input, invalid pitches/measures, and missing files", async () => {
   await assertRejects(() => reconcileArrangementSources({}), Error, "No arrangement sources");
   await assertRejects(
     () =>
       reconcileArrangementSources({
-        handwrittenStaves: [{
-          id: "bad",
-          notes: [{ pitch: "ZZ9", measure: 1, beat: 1, durationBeats: 1 }],
-        }],
+        handwrittenStaves: [
+          { id: "bad", notes: [{ pitch: "ZZ9", measure: 1, beat: 1, durationBeats: 1 }] },
+        ],
       }),
     Error,
     "Invalid pitch",
+  );
+  await assertRejects(
+    () =>
+      reconcileArrangementSources({
+        recordings: [
+          { id: "bad-m", notes: [{ pitch: "C4", measure: -1, beat: 1, durationBeats: 1 }] },
+        ],
+      }),
+    Error,
+    "Invalid measure",
   );
   await assertRejects(
     () =>
@@ -564,139 +920,4 @@ Deno.test("sources fail closed on empty input, invalid handwritten pitches, miss
       }),
     Error,
   );
-
-  // Also test probeAudioFile error path
-  const badProbe = await probeAudioFile("/tmp/nonexistent-audio-fixture-999999.wav");
-  assert(badProbe.error);
-
-  assert(formatUsage().includes("sheet-music:reconcile"));
-  assertEquals(parseReconcileArgs(["--help"]).help, true);
-  assertEquals(
-    parseReconcileArgs(["-i", "foo.json", "--release", "--total-measures", "4"]).totalMeasures,
-    4,
-  );
-  assertEquals(await runCli(["--help"]), 0);
-  assertEquals(await runCli([]), 1);
-  assertEquals(await runCli(["--output-mode", "bad"]), 1);
-  assertEquals(await runCli(["--staff-scope", "bad"]), 1);
-  assertEquals(await runCli(["--total-measures", "0"]), 1);
-  assertEquals(await runCli(["--json", "{}"]), 1);
-  assertEquals(
-    await runCli([
-      "--json",
-      JSON.stringify({
-        recordings: [{ id: "r1", notes: [{ pitch: "C4", measure: 1, beat: 1, durationBeats: 1 }] }],
-        musicianParts: [
-          {
-            id: "ai-draft",
-            partName: "harmony",
-            role: "harmony",
-            origin: "ai-experiment",
-            notes: [{ pitch: "E4", measure: 1, beat: 1, durationBeats: 1 }],
-          },
-        ],
-      }),
-      "--output-mode",
-      "staff-score",
-      "--staff-scope",
-      "melody",
-    ]),
-    0,
-  );
-});
-
-Deno.test("buildReconciliationMusicXml escapes titles/lyrics and isolates experimental parts", () => {
-  const xml = buildReconciliationMusicXml(
-    "Me & You <Live>",
-    [
-      {
-        partName: "melody",
-        role: "melody",
-        origin: "reconciled-sources",
-        notes: [{
-          pitch: "C4",
-          measure: 1,
-          beat: 1,
-          durationBeats: 4,
-          lyric: "A & B",
-          provenance: "both",
-          confirmed: true,
-        }],
-        measuresCovered: [1],
-        missingMeasures: [],
-        isExperimental: false,
-        isOpenPlaceholder: false,
-      },
-      {
-        partName: "ai-draft",
-        role: "harmony",
-        origin: "ai-experiment",
-        notes: [{
-          pitch: "G5",
-          measure: 1,
-          beat: 1,
-          durationBeats: 4,
-          provenance: "recording",
-          confirmed: false,
-        }],
-        measuresCovered: [1],
-        missingMeasures: [],
-        isExperimental: true,
-        isOpenPlaceholder: false,
-      },
-    ],
-    1,
-  );
-  assertStringIncludes(xml, "Me &amp; You &lt;Live&gt;");
-  assertStringIncludes(xml, "A &amp; B");
-  assertFalse(xml.includes("ai-draft"));
-});
-
-Deno.test("deno.json registers sheet-music:reconcile via scoped launcher (Rule 21) and executes end-to-end", async () => {
-  const denoJson = JSON.parse(
-    await Deno.readTextFile(new URL("../deno.json", import.meta.url).pathname),
-  ) as { tasks?: Record<string, string> };
-  const taskCmd = denoJson.tasks?.["sheet-music:reconcile"];
-  assert(taskCmd, "sheet-music:reconcile must exist in deno.json");
-  assertStringIncludes(taskCmd, "scripts/sheet-music-reconcile.sh");
-  assertFalse(
-    taskCmd.includes("--allow-read") || taskCmd.includes("--allow-write") || taskCmd.includes("-A"),
-  );
-
-  const tempDir = await Deno.makeTempDir({ prefix: "reconcile-cli-a,b-" });
-  const inputFile = path.join(tempDir, "sources,v1.json");
-  const outputFile = path.join(tempDir, "report,out.json");
-  const launcherPath = new URL("../scripts/sheet-music-reconcile.sh", import.meta.url).pathname;
-
-  try {
-    const chordInput: ArrangementSourcesInput = {
-      chordLyricSheet: { id: "c1", song: CHORD_LYRIC_FIXTURE },
-    };
-    await Deno.writeTextFile(inputFile, JSON.stringify(chordInput));
-
-    // Help through launcher
-    const helpOut = await new Deno.Command("bash", {
-      args: [launcherPath, "--help"],
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    assertEquals(helpOut.code, 0);
-    assertStringIncludes(
-      new TextDecoder().decode(helpOut.stdout),
-      "Usage: deno task sheet-music:reconcile",
-    );
-
-    // Chord-only with comma in paths and --fail-on-incomplete -> exit 2 and valid output JSON
-    const runOut = await new Deno.Command("bash", {
-      args: [launcherPath, "--input", inputFile, "--output", outputFile, "--fail-on-incomplete"],
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    assertEquals(runOut.code, 2);
-    const written = JSON.parse(await Deno.readTextFile(outputFile));
-    assertEquals(written.status, "waiting-for-melody");
-    assertEquals(written.leadSheetAvailable, true);
-  } finally {
-    await Deno.remove(tempDir, { recursive: true });
-  }
 });

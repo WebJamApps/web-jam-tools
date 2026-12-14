@@ -17,6 +17,8 @@ import type {
   MusicianPartSource,
   PartOrigin,
   ReconcileOptions,
+  RecordingChordCue,
+  RecordingSource,
   RequestedArrangementOutput,
   SongDefinition,
   SourceKind,
@@ -34,19 +36,16 @@ const NOTE_SEMITONES: Readonly<Record<string, number>> = {
   B: 11,
 };
 
-const NON_MELODY_INSTRUMENTS = new Set([
-  "accompaniment",
-  "backing-chord",
-  "chord",
-  "drums",
-  "percussion",
-]);
+const MELODY_VOICES = new Set(["", "melody", "lead", "vocal", "vocals", "voice", "sung"]);
+const MELODY_INSTRUMENTS = new Set(["", "melody", "lead", "vocal", "vocals", "voice"]);
 
 export type ReconciliationStatus =
   | "reconciled"
   | "waiting-for-melody"
   | "missing-melody"
-  | "incomplete-release";
+  | "incomplete-release"
+  | "selection-required"
+  | "missing-lead-sheet-content";
 
 export type SourceMode =
   | "recording-only"
@@ -114,6 +113,7 @@ export interface UncertainPassage {
   reason:
     | "source-disagreement"
     | "recording-only-addition"
+    | "staff-only-addition"
     | "low-confidence-note"
     | "explicit-uncertain"
     | "duration-mismatch";
@@ -129,6 +129,7 @@ export interface OpenChordWordPosition {
   lineIndex: number;
   chord: string;
   word: string;
+  matchedToNote?: boolean;
   sungPitchOpen: true;
   sungLengthOpen: true;
 }
@@ -158,6 +159,15 @@ export interface PerformanceSummary {
   audioPath?: string;
   durationSeconds?: number;
   tempoBpm?: number;
+  selected?: boolean;
+}
+
+export interface UnappliedCorrection {
+  partName: string;
+  measure: number;
+  beat?: number;
+  description?: string;
+  reason: string;
 }
 
 export interface ReconciliationResult {
@@ -169,7 +179,13 @@ export interface ReconciliationResult {
   melodyEstablished: boolean;
   arrangementReady: boolean;
   leadSheetAvailable: boolean;
-  waitingFor?: "melody-source" | "missing-parts";
+  leadSheetDefinition?: SongDefinition;
+  missingLeadSheetInputs?: string[];
+  waitingFor?:
+    | "melody-source"
+    | "missing-parts"
+    | "recording-selection"
+    | "lyrics-and-chords";
   sungNotePitchesOpen: boolean;
   sungNoteLengthsOpen: boolean;
   openChordWordPositions: OpenChordWordPosition[];
@@ -183,6 +199,7 @@ export interface ReconciliationResult {
   missingParts: PartMeasureGap[];
   missingMelodyMeasures: number[];
   appliedCorrections: { partName: string; measure: number; description?: string }[];
+  unappliedCorrections: UnappliedCorrection[];
   generatedAccompanimentCount: number;
   sourceSnapshots: SourceFileSnapshot[];
   audioProbes: AudioProbeInfo[];
@@ -303,14 +320,17 @@ export async function probeAudioFile(filePath: string): Promise<AudioProbeInfo> 
   }
 }
 
-interface DeclaredPathEntry {
+export interface DeclaredPathEntry {
   kind: SourceKind;
   label: string;
   filePath: string;
   editedByHuman?: boolean;
 }
 
-function collectDeclaredSourcePaths(input: ArrangementSourcesInput): DeclaredPathEntry[] {
+/**
+ * Collects every declared filesystem path referenced inside an ArrangementSourcesInput.
+ */
+export function collectDeclaredSourcePaths(input: ArrangementSourcesInput): DeclaredPathEntry[] {
   const entries: DeclaredPathEntry[] = [];
   for (const rec of input.recordings ?? []) {
     if (rec.audioPath) {
@@ -358,6 +378,36 @@ function collectDeclaredSourcePaths(input: ArrangementSourcesInput): DeclaredPat
     });
   }
   return entries;
+}
+
+async function canonicalPath(filePath: string): Promise<string> {
+  const resolved = path.resolve(filePath);
+  try {
+    return await Deno.realPath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Returns the conflicting protected path if `outputPath` resolves to the CLI input file
+ * or any declared source/master file; returns `null` when safe to write.
+ */
+export async function findConflictingOutputPath(
+  outputPath: string,
+  input: ArrangementSourcesInput,
+  cliInputPath?: string,
+): Promise<string | null> {
+  const outResolved = await canonicalPath(outputPath);
+  const candidates = collectDeclaredSourcePaths(input).map((e) => e.filePath);
+  if (cliInputPath) candidates.push(cliInputPath);
+
+  for (const protectedPath of candidates) {
+    if (await canonicalPath(protectedPath) === outResolved) {
+      return protectedPath;
+    }
+  }
+  return null;
 }
 
 /**
@@ -486,7 +536,7 @@ export async function cleanupPrivateWorkspace(workspace: PrivateWorkspace): Prom
 
 /**
  * Filters raw detected recording events to separate likely sung melody notes
- * from transient noise, backing-chord accompaniment, low-confidence hits, and overtones.
+ * from transient noise, accompaniment/harmony voices, low-confidence hits, and overtones.
  */
 export function filterRecordingNotes(
   notes: MelodyNoteEvent[],
@@ -498,9 +548,9 @@ export function filterRecordingNotes(
   const filtered: NoiseFilteredEvent[] = [];
 
   for (const event of notes) {
-    const voiceLower = (event.voice ?? "").toLowerCase();
-    const instLower = (event.instrument ?? "").toLowerCase();
-    if (voiceLower === "noise" || NON_MELODY_INSTRUMENTS.has(instLower)) {
+    const voiceLower = (event.voice ?? "").trim().toLowerCase();
+    const instLower = (event.instrument ?? "").trim().toLowerCase();
+    if (!MELODY_VOICES.has(voiceLower) || !MELODY_INSTRUMENTS.has(instLower)) {
       filtered.push({ event, reason: "non-melody-track" });
       continue;
     }
@@ -519,7 +569,7 @@ export function filterRecordingNotes(
     preliminary.push(event);
   }
 
-  // Group by (measure, quantized beat) to eliminate spurious overtone/backing duplicates
+  // Group by (measure, quantized beat) to eliminate spurious overtone/backing duplicates.
   const slotGroups = new Map<string, MelodyNoteEvent[]>();
   for (const event of preliminary) {
     const slotKey = `${event.measure}:${Math.round(event.beat * 8) / 8}`;
@@ -534,12 +584,11 @@ export function filterRecordingNotes(
       kept.push(group[0]);
       continue;
     }
-    // Keep highest-confidence event (break ties by explicit melody voice, then higher vocal pitch)
     const sorted = [...group].sort((a, b) => {
       const confDiff = (b.confidence ?? 0.8) - (a.confidence ?? 0.8);
       if (Math.abs(confDiff) > 0.001) return confDiff;
-      const aMelody = (a.voice ?? "").toLowerCase() === "melody" ? 1 : 0;
-      const bMelody = (b.voice ?? "").toLowerCase() === "melody" ? 1 : 0;
+      const aMelody = MELODY_VOICES.has((a.voice ?? "").trim().toLowerCase()) && a.voice ? 1 : 0;
+      const bMelody = MELODY_VOICES.has((b.voice ?? "").trim().toLowerCase()) && b.voice ? 1 : 0;
       if (aMelody !== bMelody) return bMelody - aMelody;
       return (getEventMidi(b) ?? 0) - (getEventMidi(a) ?? 0);
     });
@@ -567,7 +616,6 @@ export function extractChordWordPositions(
   for (const section of song.sections) {
     for (let lineIdx = 0; lineIdx < section.lines.length; lineIdx++) {
       const line = section.lines[lineIdx];
-      // Reuse builder.ts validation and layout logic so syntax errors fail closed consistently.
       const rendered = parseAndLayoutLine(line, { mode, capo: song.metadata.capo });
       for (const r of rendered) {
         const chordRow = (r.guitarChords || r.chords || "").trimEnd();
@@ -606,26 +654,59 @@ function findWordNearColumn(lyrics: string, col: number): string {
   return col >= lyrics.length ? "<line-end>" : "<gap>";
 }
 
-function reconcileHandwrittenAndRecording(
-  handwrittenNotes: MelodyNoteEvent[],
+function collectUncertainFromNotes(
+  notes: MelodyNoteEvent[],
+  candidateField: "handwrittenCandidate" | "recordingCandidate",
+): UncertainPassage[] {
+  const uncertain: UncertainPassage[] = [];
+  for (const note of notes) {
+    if (note.uncertain) {
+      uncertain.push({
+        measure: note.measure,
+        beat: note.beat,
+        reason: "explicit-uncertain",
+        detail:
+          `Marked uncertain on pitch ${note.pitch} at measure ${note.measure}, beat ${note.beat}`,
+        startSeconds: note.startSeconds,
+        endSeconds: note.endSeconds,
+        [candidateField]: note,
+      });
+    } else if (typeof note.confidence === "number" && note.confidence < 0.7) {
+      uncertain.push({
+        measure: note.measure,
+        beat: note.beat,
+        reason: "low-confidence-note",
+        detail: `Low pitch confidence (${note.confidence.toFixed(2)}) for ${note.pitch}`,
+        startSeconds: note.startSeconds,
+        endSeconds: note.endSeconds,
+        [candidateField]: note,
+      });
+    }
+  }
+  return uncertain;
+}
+
+function reconcilePrimaryAndRecording(
+  primaryNotes: MelodyNoteEvent[],
   recordingNotes: MelodyNoteEvent[],
   maxBeatDelta: number,
+  primaryProvenance: ReconciledNote["provenance"],
+  primaryLabel: string,
 ): { notes: ReconciledNote[]; uncertain: UncertainPassage[] } {
-  const sortedHand = [...handwrittenNotes].sort((a, b) => a.measure - b.measure || a.beat - b.beat);
+  const sortedPrimary = [...primaryNotes].sort((a, b) => a.measure - b.measure || a.beat - b.beat);
   const sortedRec = [...recordingNotes].sort((a, b) => a.measure - b.measure || a.beat - b.beat);
   const usedRecIndices = new Set<number>();
-  const handwrittenMeasures = new Set(sortedHand.map((n) => n.measure));
   const notes: ReconciledNote[] = [];
   const uncertain: UncertainPassage[] = [];
 
-  for (const hNote of sortedHand) {
+  for (const pNote of sortedPrimary) {
     let bestIdx = -1;
     let bestDelta = Infinity;
     for (let idx = 0; idx < sortedRec.length; idx++) {
       if (usedRecIndices.has(idx)) continue;
       const rNote = sortedRec[idx];
-      if (rNote.measure !== hNote.measure) continue;
-      const delta = Math.abs(rNote.beat - hNote.beat);
+      if (rNote.measure !== pNote.measure) continue;
+      const delta = Math.abs(rNote.beat - pNote.beat);
       if (delta <= maxBeatDelta && delta < bestDelta) {
         bestDelta = delta;
         bestIdx = idx;
@@ -634,25 +715,36 @@ function reconcileHandwrittenAndRecording(
 
     if (bestIdx === -1) {
       notes.push({
-        ...hNote,
-        provenance: "handwritten-staff",
-        confirmed: false,
+        ...pNote,
+        uncertain: true,
+        provenance: primaryProvenance,
+        confirmed: primaryProvenance !== "handwritten-staff",
+      });
+      uncertain.push({
+        measure: pNote.measure,
+        beat: pNote.beat,
+        reason: pNote.uncertain ? "explicit-uncertain" : "staff-only-addition",
+        detail:
+          `${primaryLabel} note ${pNote.pitch} at m.${pNote.measure} beat ${pNote.beat} has no matching note in the recording`,
+        startSeconds: pNote.startSeconds,
+        endSeconds: pNote.endSeconds,
+        handwrittenCandidate: pNote,
       });
       continue;
     }
 
     usedRecIndices.add(bestIdx);
     const rNote = sortedRec[bestIdx];
-    const pitchMatch = arePitchesEnharmonicEqual(hNote, rNote);
-    const durationDelta = Math.abs(hNote.durationBeats - rNote.durationBeats);
+    const pitchMatch = arePitchesEnharmonicEqual(pNote, rNote);
+    const durationDelta = Math.abs(pNote.durationBeats - rNote.durationBeats);
 
-    if (pitchMatch && durationDelta <= 0.5 && !hNote.uncertain && !rNote.uncertain) {
+    if (pitchMatch && durationDelta <= 0.5 && !pNote.uncertain && !rNote.uncertain) {
       notes.push({
-        ...hNote,
-        lyric: hNote.lyric ?? rNote.lyric,
-        startSeconds: hNote.startSeconds ?? rNote.startSeconds,
-        endSeconds: hNote.endSeconds ?? rNote.endSeconds,
-        provenance: "both",
+        ...pNote,
+        lyric: pNote.lyric ?? rNote.lyric,
+        startSeconds: pNote.startSeconds ?? rNote.startSeconds,
+        endSeconds: pNote.endSeconds ?? rNote.endSeconds,
+        provenance: primaryProvenance === "handwritten-staff" ? "both" : primaryProvenance,
         confirmed: true,
       });
       continue;
@@ -665,25 +757,25 @@ function reconcileHandwrittenAndRecording(
       : "explicit-uncertain";
 
     notes.push({
-      ...hNote,
-      lyric: hNote.lyric ?? rNote.lyric,
-      startSeconds: hNote.startSeconds ?? rNote.startSeconds,
-      endSeconds: hNote.endSeconds ?? rNote.endSeconds,
+      ...pNote,
+      lyric: pNote.lyric ?? rNote.lyric,
+      startSeconds: pNote.startSeconds ?? rNote.startSeconds,
+      endSeconds: pNote.endSeconds ?? rNote.endSeconds,
       uncertain: true,
-      provenance: "handwritten-staff",
-      confirmed: false,
+      provenance: primaryProvenance,
+      confirmed: primaryProvenance !== "handwritten-staff",
     });
 
     uncertain.push({
-      measure: hNote.measure,
-      beat: hNote.beat,
+      measure: pNote.measure,
+      beat: pNote.beat,
       reason,
       detail: !pitchMatch
-        ? `Handwritten staff has ${hNote.pitch} while recording detected ${rNote.pitch}`
-        : `Handwritten staff duration (${hNote.durationBeats}) differs from recording (${rNote.durationBeats})`,
-      startSeconds: rNote.startSeconds ?? hNote.startSeconds,
-      endSeconds: rNote.endSeconds ?? hNote.endSeconds,
-      handwrittenCandidate: hNote,
+        ? `${primaryLabel} has ${pNote.pitch} while recording detected ${rNote.pitch}`
+        : `${primaryLabel} duration (${pNote.durationBeats}) differs from recording (${rNote.durationBeats})`,
+      startSeconds: rNote.startSeconds ?? pNote.startSeconds,
+      endSeconds: rNote.endSeconds ?? pNote.endSeconds,
+      handwrittenCandidate: pNote,
       recordingCandidate: rNote,
     });
   }
@@ -691,68 +783,34 @@ function reconcileHandwrittenAndRecording(
   for (let idx = 0; idx < sortedRec.length; idx++) {
     if (usedRecIndices.has(idx)) continue;
     const rNote = sortedRec[idx];
-    const recNote: ReconciledNote = {
-      ...rNote,
-      provenance: "recording",
-      confirmed: false,
-    };
-    notes.push(recNote);
-
-    if (
-      handwrittenMeasures.has(rNote.measure) ||
-      rNote.uncertain ||
-      (typeof rNote.confidence === "number" && rNote.confidence < 0.7)
-    ) {
-      uncertain.push({
-        measure: rNote.measure,
-        beat: rNote.beat,
-        reason: rNote.uncertain
-          ? "explicit-uncertain"
-          : handwrittenMeasures.has(rNote.measure)
-          ? "recording-only-addition"
-          : "low-confidence-note",
-        detail: handwrittenMeasures.has(rNote.measure)
-          ? `Recording contains extra note ${rNote.pitch} absent from handwritten staff in measure ${rNote.measure}`
-          : `Recording note ${rNote.pitch} in measure ${rNote.measure} needs musical verification`,
-        startSeconds: rNote.startSeconds,
-        endSeconds: rNote.endSeconds,
-        recordingCandidate: rNote,
+    // Preserve supplied human-part melody exclusively without appending stray recording notes
+    // when a musician supplied an authoritative melody part, while still flagging additions!
+    if (primaryProvenance === "handwritten-staff") {
+      notes.push({
+        ...rNote,
+        provenance: "recording",
+        confirmed: false,
       });
     }
+    uncertain.push({
+      measure: rNote.measure,
+      beat: rNote.beat,
+      reason: rNote.uncertain
+        ? "explicit-uncertain"
+        : typeof rNote.confidence === "number" && rNote.confidence < 0.7
+        ? "low-confidence-note"
+        : "recording-only-addition",
+      detail:
+        `Recording contains note ${rNote.pitch} absent from ${primaryLabel} at m.${rNote.measure} beat ${rNote.beat}`,
+      startSeconds: rNote.startSeconds,
+      endSeconds: rNote.endSeconds,
+      recordingCandidate: rNote,
+    });
   }
 
   notes.sort((a, b) => a.measure - b.measure || a.beat - b.beat);
   uncertain.sort((a, b) => a.measure - b.measure || a.beat - b.beat);
   return { notes, uncertain };
-}
-
-function collectRecordingUncertainPassages(notes: MelodyNoteEvent[]): UncertainPassage[] {
-  const uncertain: UncertainPassage[] = [];
-  for (const note of notes) {
-    if (note.uncertain) {
-      uncertain.push({
-        measure: note.measure,
-        beat: note.beat,
-        reason: "explicit-uncertain",
-        detail:
-          `Marked uncertain on pitch ${note.pitch} at measure ${note.measure}, beat ${note.beat}`,
-        startSeconds: note.startSeconds,
-        endSeconds: note.endSeconds,
-        recordingCandidate: note,
-      });
-    } else if (typeof note.confidence === "number" && note.confidence < 0.7) {
-      uncertain.push({
-        measure: note.measure,
-        beat: note.beat,
-        reason: "low-confidence-note",
-        detail: `Low pitch confidence (${note.confidence.toFixed(2)}) for ${note.pitch}`,
-        startSeconds: note.startSeconds,
-        endSeconds: note.endSeconds,
-        recordingCandidate: note,
-      });
-    }
-  }
-  return uncertain;
 }
 
 function resolveRequestedPartNames(
@@ -774,22 +832,116 @@ function resolveRequestedPartNames(
   }
 }
 
-function attachChordWordsToMelody(
+function normalizeWord(word: string): string {
+  return word.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, "");
+}
+
+/**
+ * Attaches chord symbols ONLY when timing (`RecordingChordCue`) or deterministic lyric word
+ * matching on an already-texted note establishes the alignment. Leaves unmatched chord-sheet
+ * positions explicitly open without misassigning words or dropping syllables.
+ */
+function alignTimedChordsAndMatchingWords(
   notes: ReconciledNote[],
+  timedChords: RecordingChordCue[],
   chordPositions: OpenChordWordPosition[],
-): ReconciledNote[] {
-  if (chordPositions.length === 0 || notes.length === 0) {
-    return notes;
-  }
-  return notes.map((note, idx) => {
-    const pos = chordPositions[idx];
-    if (!pos) return note;
-    return {
-      ...note,
-      chordSymbol: pos.chord,
-      lyric: note.lyric ?? (pos.word.startsWith("<") ? undefined : pos.word),
-    };
+): { notes: ReconciledNote[]; positions: OpenChordWordPosition[] } {
+  const updatedPositions = chordPositions.map((p) => ({ ...p }));
+  let wordCursor = 0;
+
+  const updatedNotes = notes.map((note) => {
+    const timed = timedChords.find(
+      (c) => c.measure === note.measure && Math.abs(c.beat - note.beat) <= 0.25,
+    );
+    if (timed) {
+      return {
+        ...note,
+        chordSymbol: timed.chord,
+        lyric: note.lyric ?? timed.lyric,
+      };
+    }
+
+    if (note.lyric && updatedPositions.length > 0) {
+      const targetWord = normalizeWord(note.lyric);
+      if (targetWord.length > 0) {
+        for (let idx = wordCursor; idx < updatedPositions.length; idx++) {
+          const posWord = normalizeWord(updatedPositions[idx].word);
+          if (posWord.length > 0 && posWord === targetWord) {
+            updatedPositions[idx].matchedToNote = true;
+            wordCursor = idx + 1;
+            return {
+              ...note,
+              chordSymbol: updatedPositions[idx].chord,
+            };
+          }
+        }
+      }
+    }
+
+    return note;
   });
+
+  return { notes: updatedNotes, positions: updatedPositions };
+}
+
+function buildLeadSheetFromRecording(
+  title: string,
+  composer: string | undefined,
+  notes: ReconciledNote[],
+  chords: RecordingChordCue[],
+): SongDefinition | undefined {
+  const timeline: Array<{ measure: number; beat: number; chord?: string; lyric?: string }> = [];
+  for (const note of notes) {
+    const cue = chords.find(
+      (c) => c.measure === note.measure && Math.abs(c.beat - note.beat) <= 0.25,
+    );
+    const chord = cue?.chord;
+    const lyric = note.lyric ?? cue?.lyric;
+    if (chord || lyric) {
+      timeline.push({ measure: note.measure, beat: note.beat, chord, lyric });
+    }
+  }
+  for (const cue of chords) {
+    const already = timeline.some(
+      (t) => t.measure === cue.measure && Math.abs(t.beat - cue.beat) <= 0.25,
+    );
+    if (!already && (cue.chord || cue.lyric)) {
+      timeline.push({
+        measure: cue.measure,
+        beat: cue.beat,
+        chord: cue.chord,
+        lyric: cue.lyric,
+      });
+    }
+  }
+  if (timeline.length === 0) return undefined;
+  const hasAnyWord = timeline.some((t) => Boolean(t.lyric && t.lyric.trim()));
+  const hasAnyChord = timeline.some((t) => Boolean(t.chord && t.chord.trim()));
+  if (!hasAnyWord || !hasAnyChord) return undefined;
+
+  timeline.sort((a, b) => a.measure - b.measure || a.beat - b.beat);
+  const byMeasure = new Map<number, typeof timeline>();
+  for (const item of timeline) {
+    const list = byMeasure.get(item.measure) ?? [];
+    list.push(item);
+    byMeasure.set(item.measure, list);
+  }
+  const tokens: string[] = [];
+  for (const [, items] of [...byMeasure.entries()].sort((a, b) => a[0] - b[0])) {
+    const parts = items.map((item) => {
+      const marker = item.chord ? `[${item.chord}]` : "";
+      const word = item.lyric ? item.lyric.trim() : "";
+      return `${marker}${word}`;
+    }).filter((s) => s.length > 0);
+    if (parts.length > 0) tokens.push(parts.join(" "));
+  }
+  if (tokens.length === 0) return undefined;
+
+  const song: SongDefinition = {
+    metadata: { title, composer, mode: "single-tier" },
+    sections: [{ title: "SONG", lines: [{ lyrics: tokens.join(" ") }] }],
+  };
+  return validateSongDefinition(song);
 }
 
 function normalizeOriginToProvenance(origin: PartOrigin): ReconciledNote["provenance"] {
@@ -813,36 +965,74 @@ function applyCorrectionsToNotes(
 ): {
   notes: ReconciledNote[];
   applied: { partName: string; measure: number; description?: string }[];
+  unapplied: UnappliedCorrection[];
+  settled: Array<{ measure: number; beat?: number }>;
 } {
   const partCorrections = corrections.filter(
     (c) => c.partName.toLowerCase() === partName.toLowerCase(),
   );
   if (partCorrections.length === 0) {
-    return { notes: baseNotes, applied: [] };
+    return { notes: baseNotes, applied: [], unapplied: [], settled: [] };
   }
 
   let updated = [...baseNotes];
   const applied: { partName: string; measure: number; description?: string }[] = [];
+  const unapplied: UnappliedCorrection[] = [];
+  const settled: Array<{ measure: number; beat?: number }> = [];
+  const wholeMeasureAppliedIdx = new Map<number, number>();
 
   for (const corr of partCorrections) {
-    if (corr.replacementNotes && corr.replacementNotes.length > 0) {
-      updated = updated.filter(
-        (n) =>
-          !(n.measure === corr.measure &&
-            (corr.beat === undefined || Math.abs(n.beat - corr.beat) < 0.01)),
-      );
-      for (const rep of corr.replacementNotes) {
-        updated.push({
-          ...rep,
-          provenance: "human-correction",
-          confirmed: true,
-        });
-      }
-      applied.push({ partName, measure: corr.measure, description: corr.description });
+    if (!Array.isArray(corr.replacementNotes)) {
+      unapplied.push({
+        partName,
+        measure: corr.measure,
+        beat: corr.beat,
+        description: corr.description,
+        reason: "Correction omitted replacementNotes array",
+      });
+      continue;
     }
+
+    if (corr.beat === undefined && wholeMeasureAppliedIdx.has(corr.measure)) {
+      const prevAppliedIdx = wholeMeasureAppliedIdx.get(corr.measure)!;
+      const superseded = applied[prevAppliedIdx];
+      unapplied.push({
+        partName,
+        measure: superseded.measure,
+        description: superseded.description,
+        reason: `Superseded by later whole-measure correction on ${partName} m.${corr.measure}`,
+      });
+      applied.splice(prevAppliedIdx, 1);
+      // Adjust tracked indices after splice.
+      for (const [m, idx] of wholeMeasureAppliedIdx.entries()) {
+        if (idx > prevAppliedIdx) wholeMeasureAppliedIdx.set(m, idx - 1);
+      }
+    }
+
+    updated = updated.filter(
+      (n) =>
+        !(n.measure === corr.measure &&
+          (corr.beat === undefined || Math.abs(n.beat - corr.beat) < 0.01)),
+    );
+    for (const rep of corr.replacementNotes) {
+      updated.push({
+        ...rep,
+        provenance: "human-correction",
+        confirmed: true,
+      });
+    }
+    const desc = corr.description ??
+      (corr.replacementNotes.length === 0 ? `Deleted note(s) at m.${corr.measure}` : undefined);
+    const insertedIdx = applied.length;
+    applied.push({ partName, measure: corr.measure, description: desc });
+    if (corr.beat === undefined) {
+      wholeMeasureAppliedIdx.set(corr.measure, insertedIdx);
+    }
+    settled.push({ measure: corr.measure, beat: corr.beat });
   }
+
   updated.sort((a, b) => a.measure - b.measure || a.beat - b.beat);
-  return { notes: updated, applied };
+  return { notes: updated, applied, unapplied, settled };
 }
 
 const XML_ENTITIES: Readonly<Record<string, string>> = {
@@ -857,27 +1047,98 @@ function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => XML_ENTITIES[ch]);
 }
 
+function classifyChordKind(qualityRaw: string): string {
+  const q = qualityRaw.trim();
+  const qLower = q.toLowerCase();
+  if (q === "ø" || qLower === "m7b5" || qLower.startsWith("ø")) return "half-diminished";
+  if (q === "°7" || qLower === "dim7") return "diminished-seventh";
+  if (q === "°" || qLower.startsWith("dim")) return "diminished";
+  if (qLower.startsWith("aug") || q.startsWith("+")) return "augmented";
+  if (qLower === "mmaj7" || qLower === "minmaj7") return "major-minor";
+  if (q.startsWith("M9") || qLower.startsWith("maj9")) return "major-ninth";
+  if (q.startsWith("M7") || qLower.startsWith("maj7") || q.startsWith("Δ")) return "major-seventh";
+  if (qLower.startsWith("m9") || qLower.startsWith("min9")) return "minor-ninth";
+  if (qLower.startsWith("m7") || qLower.startsWith("min7")) return "minor-seventh";
+  if (qLower.startsWith("m6") || qLower.startsWith("min6")) return "minor-sixth";
+  if (qLower.startsWith("m") || qLower.startsWith("min")) return "minor";
+  if (qLower.startsWith("sus2")) return "suspended-second";
+  if (qLower.startsWith("sus")) return "suspended-fourth";
+  if (qLower.startsWith("13")) return "dominant-13th";
+  if (qLower.startsWith("11")) return "dominant-11th";
+  if (qLower.startsWith("9")) return "dominant-ninth";
+  if (qLower.startsWith("7")) return "dominant";
+  if (qLower.startsWith("6")) return "major-sixth";
+  if (qLower === "5") return "power";
+  return "major";
+}
+
 function renderHarmonyTag(chordSymbol: string): string {
-  const match = chordSymbol.trim().match(/^([A-G])(#|b)?(.*)$/);
+  const match = chordSymbol.trim().match(/^([A-G])(#|b)?([^/]*)(?:\/([A-G])(#|b)?)?$/);
   if (!match) return "";
   const rootStep = match[1];
-  const alter = match[2] === "#" ? 1 : match[2] === "b" ? -1 : 0;
-  const kindText = match[3] || "";
-  const kind = kindText.startsWith("m") && !kindText.startsWith("maj") ? "minor" : "major";
-  return [
+  const rootAlter = match[2] === "#" ? 1 : match[2] === "b" ? -1 : 0;
+  const qualityRaw = match[3] ?? "";
+  const bassStep = match[4];
+  const bassAlter = match[5] === "#" ? 1 : match[5] === "b" ? -1 : 0;
+  const kind = classifyChordKind(qualityRaw);
+
+  const lines = [
     "      <harmony>",
     `        <root><root-step>${rootStep}</root-step>${
-      alter !== 0 ? `<root-alter>${alter}</root-alter>` : ""
+      rootAlter !== 0 ? `<root-alter>${rootAlter}</root-alter>` : ""
     }</root>`,
     `        <kind text="${escapeXml(chordSymbol)}">${kind}</kind>`,
-    "      </harmony>",
-  ].join("\n");
+  ];
+  if (bassStep) {
+    lines.push(
+      `        <bass><bass-step>${bassStep}</bass-step>${
+        bassAlter !== 0 ? `<bass-alter>${bassAlter}</bass-alter>` : ""
+      }</bass>`,
+    );
+  }
+  lines.push("      </harmony>");
+  return lines.join("\n");
+}
+
+function renderNoteXml(
+  note: ReconciledNote,
+  dur: number,
+  isChordTone: boolean,
+): string[] {
+  const lines: string[] = [];
+  if (note.chordSymbol) {
+    const harmony = renderHarmonyTag(note.chordSymbol);
+    if (harmony) lines.push(harmony);
+  }
+  const xmlPitch = toMusicXmlPitch(note.pitch, note.midi);
+  lines.push("      <note>");
+  if (isChordTone) {
+    lines.push("        <chord/>");
+  }
+  lines.push(
+    `        <pitch><step>${xmlPitch.step}</step>${
+      xmlPitch.alter !== 0 ? `<alter>${xmlPitch.alter}</alter>` : ""
+    }<octave>${xmlPitch.octave}</octave></pitch>`,
+  );
+  lines.push(`        <duration>${dur}</duration>`);
+  if (note.tieStart) {
+    lines.push('        <tie type="start"/>');
+  }
+  if (note.tieStop) {
+    lines.push('        <tie type="stop"/>');
+  }
+  if (note.lyric) {
+    lines.push(`        <lyric number="1"><text>${escapeXml(note.lyric)}</text></lyric>`);
+  }
+  lines.push("      </note>");
+  return lines;
 }
 
 /**
  * Generates an interchange MusicXML 4.0 document for the established score parts,
- * inserting explicit open rest measures where release parts have missing measures
- * instead of inventing accompaniment.
+ * honoring measure 0 pickups, beat placement, rest gaps, simultaneous `<chord/>` stacking,
+ * time signature beat units (including 6/8), extended chord symbols/slash bass, and
+ * explicit open rest measures where release parts have missing measures.
  */
 export function buildReconciliationMusicXml(
   songTitle: string,
@@ -886,8 +1147,11 @@ export function buildReconciliationMusicXml(
   timeSignature: TimeSignatureSpec = { beats: 4, beatType: 4 },
 ): string {
   const divisions = 4;
-  const measureDuration = timeSignature.beats * divisions;
+  const beatDivs = (divisions * 4) / timeSignature.beatType;
+  const measureDuration = Math.max(1, Math.round(timeSignature.beats * beatDivs));
   const safeParts = parts.filter((p) => !p.isExperimental);
+  const hasPickup = safeParts.some((p) => p.notes.some((n) => n.measure === 0));
+  const startMeasure = hasPickup ? 0 : 1;
 
   const partListXml = safeParts
     .map(
@@ -901,14 +1165,18 @@ export function buildReconciliationMusicXml(
   const partBodies = safeParts
     .map((part, idx) => {
       const measuresXml: string[] = [];
-      for (let m = 1; m <= totalMeasures; m++) {
-        const lines: string[] = [`    <measure number="${m}">`];
-        if (m === 1) {
+      for (let m = startMeasure; m <= totalMeasures; m++) {
+        const implicitAttr = m === 0 ? ' implicit="yes"' : "";
+        const lines: string[] = [`    <measure number="${m}"${implicitAttr}>`];
+        if (m === startMeasure) {
           lines.push(
             `      <attributes><divisions>${divisions}</divisions><time><beats>${timeSignature.beats}</beats><beat-type>${timeSignature.beatType}</beat-type></time></attributes>`,
           );
         }
-        const mNotes = part.notes.filter((n) => n.measure === m);
+        const mNotes = part.notes
+          .filter((n) => n.measure === m)
+          .sort((a, b) => a.beat - b.beat || (getEventMidi(a) ?? 0) - (getEventMidi(b) ?? 0));
+
         if (mNotes.length === 0) {
           if (part.missingMeasures.includes(m) || part.isOpenPlaceholder) {
             lines.push(
@@ -921,31 +1189,29 @@ export function buildReconciliationMusicXml(
             `      <note><rest measure="yes"/><duration>${measureDuration}</duration></note>`,
           );
         } else {
+          let cursorDivs = 0;
+          let lastNoteStartDivs = -1;
           for (const note of mNotes) {
-            if (note.chordSymbol) {
-              lines.push(renderHarmonyTag(note.chordSymbol));
+            const startDivs = Math.max(0, Math.round((note.beat - 1) * beatDivs));
+            const dur = Math.max(1, Math.round(note.durationBeats * beatDivs));
+            const isChordTone = startDivs === lastNoteStartDivs;
+            if (!isChordTone) {
+              if (startDivs > cursorDivs) {
+                lines.push(
+                  `      <note><rest/><duration>${startDivs - cursorDivs}</duration></note>`,
+                );
+              }
+              lastNoteStartDivs = startDivs;
+              cursorDivs = startDivs + dur;
+            } else {
+              cursorDivs = Math.max(cursorDivs, startDivs + dur);
             }
-            const xmlPitch = toMusicXmlPitch(note.pitch, note.midi);
-            const dur = Math.max(1, Math.round(note.durationBeats * divisions));
-            lines.push("      <note>");
+            lines.push(...renderNoteXml(note, dur, isChordTone));
+          }
+          if (m >= 1 && cursorDivs < measureDuration) {
             lines.push(
-              `        <pitch><step>${xmlPitch.step}</step>${
-                xmlPitch.alter !== 0 ? `<alter>${xmlPitch.alter}</alter>` : ""
-              }<octave>${xmlPitch.octave}</octave></pitch>`,
+              `      <note><rest/><duration>${measureDuration - cursorDivs}</duration></note>`,
             );
-            lines.push(`        <duration>${dur}</duration>`);
-            if (note.tieStart) {
-              lines.push('        <tie type="start"/>');
-            }
-            if (note.tieStop) {
-              lines.push('        <tie type="stop"/>');
-            }
-            if (note.lyric) {
-              lines.push(
-                `        <lyric number="1"><text>${escapeXml(note.lyric)}</text></lyric>`,
-              );
-            }
-            lines.push("      </note>");
           }
         }
         lines.push("    </measure>");
@@ -996,6 +1262,131 @@ function findMissingMeasures(covered: Set<number>, totalMeasures: number): numbe
   return missing;
 }
 
+function validateNoteMeasures(notes: MelodyNoteEvent[], label: string): void {
+  for (const note of notes) {
+    if (!Number.isInteger(note.measure) || note.measure < 0) {
+      throw new Error(`Invalid measure ${note.measure} on ${label}`);
+    }
+  }
+}
+
+function partitionExperiments(
+  recordings: RecordingSource[],
+  handwrittenStaves: NonNullable<ArrangementSourcesInput["handwrittenStaves"]>,
+  musicianParts: MusicianPartSource[],
+  releaseMode: boolean,
+): {
+  eligibleRecordings: RecordingSource[];
+  eligibleStaves: NonNullable<ArrangementSourcesInput["handwrittenStaves"]>;
+  humanPartSources: MusicianPartSource[];
+  experimentalParts: OutputPartPlan[];
+  excludedAiExperiments: { id: string; partName: string; reason: string }[];
+} {
+  const excludedAiExperiments: { id: string; partName: string; reason: string }[] = [];
+  const experimentalParts: OutputPartPlan[] = [];
+  const humanPartSources: MusicianPartSource[] = [];
+
+  for (const part of musicianParts) {
+    if (part.origin === "ai-experiment") {
+      if (releaseMode) {
+        excludedAiExperiments.push({
+          id: part.id,
+          partName: part.partName,
+          reason: "AI experiment excluded from release sources per 'Making the music'",
+        });
+      } else {
+        const covered = [...new Set(part.notes.map((n) => n.measure))].sort((a, b) => a - b);
+        experimentalParts.push({
+          partName: part.partName,
+          role: part.role,
+          origin: "ai-experiment",
+          notes: part.notes.map((n) => ({
+            ...n,
+            provenance: "recording",
+            confirmed: false,
+          })),
+          measuresCovered: covered,
+          missingMeasures: [],
+          isExperimental: true,
+          isOpenPlaceholder: false,
+        });
+      }
+    } else {
+      humanPartSources.push(part);
+    }
+  }
+
+  const eligibleRecordings: RecordingSource[] = [];
+  for (const r of recordings) {
+    if (r.origin === "ai-experiment") {
+      if (releaseMode) {
+        excludedAiExperiments.push({
+          id: r.id,
+          partName: "melody",
+          reason: "AI experiment recording excluded from release sources",
+        });
+      } else {
+        const covered = [...new Set(r.notes.map((n) => n.measure))].sort((a, b) => a - b);
+        experimentalParts.push({
+          partName: r.label ?? r.id,
+          role: "melody",
+          origin: "ai-experiment",
+          notes: r.notes.map((n) => ({
+            ...n,
+            provenance: "recording",
+            confirmed: false,
+          })),
+          measuresCovered: covered,
+          missingMeasures: [],
+          isExperimental: true,
+          isOpenPlaceholder: false,
+        });
+      }
+    } else {
+      eligibleRecordings.push(r);
+    }
+  }
+
+  const eligibleStaves: NonNullable<ArrangementSourcesInput["handwrittenStaves"]> = [];
+  for (const s of handwrittenStaves) {
+    if (s.origin === "ai-experiment") {
+      if (releaseMode) {
+        excludedAiExperiments.push({
+          id: s.id,
+          partName: "melody",
+          reason: "AI experiment staff excluded from release sources",
+        });
+      } else {
+        const covered = [...new Set(s.notes.map((n) => n.measure))].sort((a, b) => a - b);
+        experimentalParts.push({
+          partName: s.label ?? s.id,
+          role: "melody",
+          origin: "ai-experiment",
+          notes: s.notes.map((n) => ({
+            ...n,
+            provenance: "recording",
+            confirmed: false,
+          })),
+          measuresCovered: covered,
+          missingMeasures: [],
+          isExperimental: true,
+          isOpenPlaceholder: false,
+        });
+      }
+    } else {
+      eligibleStaves.push(s);
+    }
+  }
+
+  return {
+    eligibleRecordings,
+    eligibleStaves,
+    humanPartSources,
+    experimentalParts,
+    excludedAiExperiments,
+  };
+}
+
 /**
  * Reconciles recordings, handwritten melody staves, guitar chord/lyric sheets,
  * and human musician parts according to "Sources for an arrangement" and "Making the music".
@@ -1035,7 +1426,7 @@ export async function reconcileArrangementSources(
   });
 
   try {
-    // 1. Inspect chord & lyric sheet first so syntax errors fail closed and chord-only can be checked.
+    // 1. Inspect chord & lyric sheet first so syntax errors fail closed.
     let openChordWordPositions: OpenChordWordPosition[] = [];
     let validatedSong: SongDefinition | undefined;
     if (chordSheet) {
@@ -1052,6 +1443,79 @@ export async function reconcileArrangementSources(
       }
     }
 
+    const {
+      eligibleRecordings,
+      eligibleStaves,
+      humanPartSources,
+      experimentalParts,
+      excludedAiExperiments,
+    } = partitionExperiments(recordings, handwrittenStaves, musicianParts, releaseMode);
+
+    // 2. Enforce distinct performance selection when multiple eligible recordings exist.
+    let activeRecordings: RecordingSource[] = eligibleRecordings;
+    if (eligibleRecordings.length > 1) {
+      if (options.selectedRecordingId) {
+        const match = eligibleRecordings.find(
+          (r) =>
+            r.id === options.selectedRecordingId || r.performanceId === options.selectedRecordingId,
+        );
+        if (!match) {
+          throw new Error(
+            `Unknown selectedRecordingId "${options.selectedRecordingId}": available IDs: ${
+              eligibleRecordings.map((r) => r.id).join(", ")
+            }`,
+          );
+        }
+        activeRecordings = [match];
+      } else {
+        const distinctPerformances: PerformanceSummary[] = recordings.map((rec) => {
+          const probed = rec.audioPath ? probeByPath.get(path.resolve(rec.audioPath)) : undefined;
+          return {
+            id: rec.id,
+            label: rec.label,
+            performanceId: rec.performanceId,
+            audioPath: rec.audioPath,
+            durationSeconds: rec.durationSeconds ?? probed?.durationSeconds,
+            tempoBpm: rec.tempoBpm,
+            selected: false,
+          };
+        });
+        const preservation = await verifySourcePreservation(workspace.snapshots);
+        return {
+          status: "selection-required",
+          sourceMode: "recording-only",
+          requestedOutput,
+          staffScope,
+          releaseMode,
+          melodyEstablished: false,
+          arrangementReady: false,
+          leadSheetAvailable: Boolean(validatedSong),
+          leadSheetDefinition: validatedSong,
+          waitingFor: "recording-selection",
+          sungNotePitchesOpen: true,
+          sungNoteLengthsOpen: true,
+          openChordWordPositions,
+          distinctPerformances,
+          confirmedNotes: [],
+          uncertainPassages: [],
+          noiseFiltered: [],
+          parts: [],
+          experimentalParts,
+          excludedAiExperiments,
+          missingParts: [],
+          missingMelodyMeasures: [],
+          appliedCorrections: [],
+          unappliedCorrections: [],
+          generatedAccompanimentCount: 0,
+          sourceSnapshots: preservation.snapshots,
+          audioProbes: workspace.audioProbes,
+          sourcesPreserved: preservation.ok,
+          workspaceDir: options.keepWorkspace ? workspace.rootDir : undefined,
+        };
+      }
+    }
+
+    const activeIds = new Set(activeRecordings.map((r) => r.id));
     const distinctPerformances: PerformanceSummary[] = recordings.map((rec) => {
       const probed = rec.audioPath ? probeByPath.get(path.resolve(rec.audioPath)) : undefined;
       return {
@@ -1061,72 +1525,14 @@ export async function reconcileArrangementSources(
         audioPath: rec.audioPath,
         durationSeconds: rec.durationSeconds ?? probed?.durationSeconds,
         tempoBpm: rec.tempoBpm,
+        selected: activeIds.has(rec.id),
       };
-    });
-
-    // 2. Partition human musician parts vs private AI experiments ("Making the music").
-    const excludedAiExperiments: { id: string; partName: string; reason: string }[] = [];
-    const experimentalParts: OutputPartPlan[] = [];
-    const humanPartSources: MusicianPartSource[] = [];
-
-    for (const part of musicianParts) {
-      if (part.origin === "ai-experiment") {
-        if (releaseMode) {
-          excludedAiExperiments.push({
-            id: part.id,
-            partName: part.partName,
-            reason: "AI experiment excluded from release sources per 'Making the music'",
-          });
-        } else {
-          const covered = [...new Set(part.notes.map((n) => n.measure))].sort((a, b) => a - b);
-          experimentalParts.push({
-            partName: part.partName,
-            role: part.role,
-            origin: "ai-experiment",
-            notes: part.notes.map((n) => ({
-              ...n,
-              provenance: "recording",
-              confirmed: false,
-            })),
-            measuresCovered: covered,
-            missingMeasures: [],
-            isExperimental: true,
-            isOpenPlaceholder: false,
-          });
-        }
-      } else {
-        humanPartSources.push(part);
-      }
-    }
-
-    // Also isolate AI-origin recordings/staves in release mode.
-    const eligibleRecordings = recordings.filter((r) => {
-      if (releaseMode && r.origin === "ai-experiment") {
-        excludedAiExperiments.push({
-          id: r.id,
-          partName: "melody",
-          reason: "AI experiment recording excluded from release sources",
-        });
-        return false;
-      }
-      return true;
-    });
-    const eligibleStaves = handwrittenStaves.filter((s) => {
-      if (releaseMode && s.origin === "ai-experiment") {
-        excludedAiExperiments.push({
-          id: s.id,
-          partName: "melody",
-          reason: "AI experiment staff excluded from release sources",
-        });
-        return false;
-      }
-      return true;
     });
 
     // 3. Chord-lyric-only input case: Word lead sheet available; arrangement waits for melody source.
     if (
       chordSheet &&
-      eligibleRecordings.length === 0 &&
+      activeRecordings.length === 0 &&
       eligibleStaves.length === 0 &&
       humanPartSources.length === 0
     ) {
@@ -1140,6 +1546,7 @@ export async function reconcileArrangementSources(
         melodyEstablished: false,
         arrangementReady: false,
         leadSheetAvailable: true,
+        leadSheetDefinition: validatedSong,
         waitingFor: "melody-source",
         sungNotePitchesOpen: true,
         sungNoteLengthsOpen: true,
@@ -1154,6 +1561,7 @@ export async function reconcileArrangementSources(
         missingParts: [],
         missingMelodyMeasures: [],
         appliedCorrections: [],
+        unappliedCorrections: [],
         generatedAccompanimentCount: 0,
         sourceSnapshots: preservation.snapshots,
         audioProbes: workspace.audioProbes,
@@ -1162,14 +1570,16 @@ export async function reconcileArrangementSources(
       };
     }
 
-    // 4. Filter recording notes for noise and validate handwritten staff pitches.
-    const rawRecNotes = eligibleRecordings.flatMap((r) => r.notes);
+    // 4. Filter active recording notes and validate handwritten staff / human part pitches.
+    const rawRecNotes = activeRecordings.flatMap((r) => r.notes);
+    validateNoteMeasures(rawRecNotes, "recording");
     const { kept: cleanRecNotes, filtered: noiseFiltered } = filterRecordingNotes(rawRecNotes, {
       minConfidence: options.minConfidence,
       minDurationBeats: options.minDurationBeats,
     });
 
     const rawHandNotes = eligibleStaves.flatMap((s) => s.notes);
+    validateNoteMeasures(rawHandNotes, "handwritten staff");
     for (const hNote of rawHandNotes) {
       if (getEventMidi(hNote) === null) {
         throw new Error(
@@ -1178,10 +1588,12 @@ export async function reconcileArrangementSources(
       }
     }
 
-    // Check if there is a human-supplied "melody" part inside musicianParts.
     const humanMelodyPart = humanPartSources.find(
       (p) => p.role.toLowerCase() === "melody" || p.partName.toLowerCase() === "melody",
     );
+    if (humanMelodyPart) {
+      validateNoteMeasures(humanMelodyPart.notes, humanMelodyPart.partName);
+    }
 
     const hasRecordingMelody = cleanRecNotes.length > 0;
     const hasHandwrittenMelody = rawHandNotes.length > 0;
@@ -1198,9 +1610,9 @@ export async function reconcileArrangementSources(
       const missingMelodyMeasures = Array.from({ length: totalMeasures }, (_, i) => i + 1);
       return {
         status: "missing-melody",
-        sourceMode: eligibleRecordings.length > 0 && eligibleStaves.length > 0
+        sourceMode: activeRecordings.length > 0 && eligibleStaves.length > 0
           ? "both"
-          : eligibleRecordings.length > 0
+          : activeRecordings.length > 0
           ? "recording-only"
           : eligibleStaves.length > 0
           ? "handwritten-staff-only"
@@ -1212,7 +1624,8 @@ export async function reconcileArrangementSources(
         releaseMode,
         melodyEstablished: false,
         arrangementReady: false,
-        leadSheetAvailable: Boolean(chordSheet),
+        leadSheetAvailable: Boolean(validatedSong),
+        leadSheetDefinition: validatedSong,
         waitingFor: "melody-source",
         sungNotePitchesOpen: true,
         sungNoteLengthsOpen: true,
@@ -1234,6 +1647,7 @@ export async function reconcileArrangementSources(
         ],
         missingMelodyMeasures,
         appliedCorrections: [],
+        unappliedCorrections: [],
         generatedAccompanimentCount: 0,
         sourceSnapshots: preservation.snapshots,
         audioProbes: workspace.audioProbes,
@@ -1242,14 +1656,53 @@ export async function reconcileArrangementSources(
       };
     }
 
-    // 6. Reconcile melody sources (either source alone, or both).
+    // 6. Reconcile melody sources while honoring musician-supplied MIDI/transcriptions first.
     let sourceMode: SourceMode = "none";
     let reconciledMelody: ReconciledNote[] = [];
     let uncertainPassages: UncertainPassage[] = [];
 
-    if (hasHandwrittenMelody && hasRecordingMelody) {
+    if (hasHumanPartMelody && humanMelodyPart) {
+      sourceMode = "musician-parts";
+      const humanOrigin = normalizeOriginToProvenance(humanMelodyPart.origin);
+      const sortedHuman = [...humanMelodyPart.notes].sort(
+        (a, b) => a.measure - b.measure || a.beat - b.beat,
+      );
+      if (hasRecordingMelody) {
+        const merged = reconcilePrimaryAndRecording(
+          sortedHuman,
+          cleanRecNotes,
+          maxBeatDelta,
+          humanOrigin,
+          humanMelodyPart.partName,
+        );
+        reconciledMelody = merged.notes;
+        uncertainPassages.push(...merged.uncertain);
+      } else {
+        reconciledMelody = sortedHuman.map((n) => ({
+          ...n,
+          provenance: humanOrigin,
+          confirmed: true,
+        }));
+      }
+      if (hasHandwrittenMelody) {
+        const staffDiff = reconcilePrimaryAndRecording(
+          reconciledMelody,
+          rawHandNotes,
+          maxBeatDelta,
+          humanOrigin,
+          humanMelodyPart.partName,
+        );
+        uncertainPassages.push(...staffDiff.uncertain);
+      }
+    } else if (hasHandwrittenMelody && hasRecordingMelody) {
       sourceMode = "both";
-      const merged = reconcileHandwrittenAndRecording(rawHandNotes, cleanRecNotes, maxBeatDelta);
+      const merged = reconcilePrimaryAndRecording(
+        rawHandNotes,
+        cleanRecNotes,
+        maxBeatDelta,
+        "handwritten-staff",
+        "Handwritten staff",
+      );
       reconciledMelody = merged.notes;
       uncertainPassages = merged.uncertain;
     } else if (hasHandwrittenMelody) {
@@ -1259,8 +1712,9 @@ export async function reconcileArrangementSources(
         .map((n) => ({
           ...n,
           provenance: "handwritten-staff" as const,
-          confirmed: false,
+          confirmed: !n.uncertain,
         }));
+      uncertainPassages = collectUncertainFromNotes(rawHandNotes, "handwrittenCandidate");
     } else if (hasRecordingMelody) {
       sourceMode = "recording-only";
       reconciledMelody = cleanRecNotes.map((n) => ({
@@ -1268,42 +1722,65 @@ export async function reconcileArrangementSources(
         provenance: "recording" as const,
         confirmed: false,
       }));
-      uncertainPassages = collectRecordingUncertainPassages(cleanRecNotes);
-    } else if (humanMelodyPart) {
-      sourceMode = "musician-parts";
-      reconciledMelody = [...humanMelodyPart.notes]
-        .sort((a, b) => a.measure - b.measure || a.beat - b.beat)
-        .map((n) => ({
-          ...n,
-          provenance: normalizeOriginToProvenance(humanMelodyPart.origin),
-          confirmed: true,
-        }));
+      uncertainPassages = collectUncertainFromNotes(cleanRecNotes, "recordingCandidate");
     }
 
-    // Attach chord changes & lyrics from guitar chord/lyric sheet alongside melody sources.
-    reconciledMelody = attachChordWordsToMelody(reconciledMelody, openChordWordPositions);
-
-    // Apply musician corrections targeting melody.
-    const appliedCorrections: { partName: string; measure: number; description?: string }[] = [];
-    const melodyCorrectionsResult = applyCorrectionsToNotes(
-      "melody",
+    // Align ONLY explicitly timed recording chord cues or word-matched texted syllables.
+    const timedChords = activeRecordings.flatMap((r) => r.chords ?? []);
+    const aligned = alignTimedChordsAndMatchingWords(
       reconciledMelody,
-      allCorrections,
+      timedChords,
+      openChordWordPositions,
     );
-    reconciledMelody = melodyCorrectionsResult.notes;
-    appliedCorrections.push(...melodyCorrectionsResult.applied);
+    reconciledMelody = aligned.notes;
+    openChordWordPositions = aligned.positions;
+
+    // Apply musician corrections targeting melody and settle resolved uncertainties.
+    const appliedCorrections: { partName: string; measure: number; description?: string }[] = [];
+    const unappliedCorrections: UnappliedCorrection[] = [];
+    const requestedPartNames = resolveRequestedPartNames(staffScope, options.requestedParts);
+    const requestedPartSet = new Set(requestedPartNames.map((p) => p.toLowerCase()));
+
+    for (const corr of allCorrections) {
+      if (!requestedPartSet.has(corr.partName.toLowerCase())) {
+        unappliedCorrections.push({
+          partName: corr.partName,
+          measure: corr.measure,
+          beat: corr.beat,
+          description: corr.description,
+          reason: `Target part "${corr.partName}" is not present in requested score parts`,
+        });
+      }
+    }
+
+    if (requestedPartSet.has("melody")) {
+      const melodyCorr = applyCorrectionsToNotes("melody", reconciledMelody, allCorrections);
+      reconciledMelody = melodyCorr.notes;
+      appliedCorrections.push(...melodyCorr.applied);
+      unappliedCorrections.push(...melodyCorr.unapplied);
+      if (melodyCorr.settled.length > 0) {
+        uncertainPassages = uncertainPassages.filter((u) =>
+          !melodyCorr.settled.some(
+            (s) =>
+              s.measure === u.measure &&
+              (s.beat === undefined || Math.abs(s.beat - u.beat) <= maxBeatDelta),
+          )
+        );
+      }
+    }
 
     const totalMeasures = resolveTotalMeasures(
       options.totalMeasures,
-      [reconciledMelody],
+      [reconciledMelody, ...humanPartSources.map((p) => p.notes)],
       humanPartSources,
     );
 
-    const melodyMeasuresCovered = new Set(reconciledMelody.map((n) => n.measure));
+    const melodyMeasuresCovered = new Set(
+      reconciledMelody.map((n) => n.measure).filter((m) => m >= 1),
+    );
     const missingMelodyMeasures = findMissingMeasures(melodyMeasuresCovered, totalMeasures);
 
     // 7. Assemble requested score parts cleanly without inventing accompaniment in release mode.
-    const requestedPartNames = resolveRequestedPartNames(staffScope, options.requestedParts);
     const parts: OutputPartPlan[] = [];
     const missingParts: PartMeasureGap[] = [];
 
@@ -1347,10 +1824,11 @@ export async function reconcileArrangementSources(
         const corrected = applyCorrectionsToNotes(partName, partNotes, allCorrections);
         partNotes = corrected.notes;
         appliedCorrections.push(...corrected.applied);
+        unappliedCorrections.push(...corrected.unapplied);
 
         const coveredSet = new Set([
-          ...partNotes.map((n) => n.measure),
-          ...(matchingHumanPart.measuresCovered ?? []),
+          ...partNotes.map((n) => n.measure).filter((m) => m >= 1),
+          ...(matchingHumanPart.measuresCovered ?? []).filter((m) => m >= 1),
         ]);
         const missing = findMissingMeasures(coveredSet, totalMeasures);
         if (missing.length > 0) {
@@ -1378,10 +1856,6 @@ export async function reconcileArrangementSources(
         continue;
       }
 
-      // Missing non-melody part (harmony, piano, flute, etc.).
-      // In release mode ("Making the music") we NEVER invent accompaniment — always leave open.
-      // Even in recording-only draft mode, if requested from recording alone, we identify it cleanly
-      // or check for non-melody recording parts without fabricating release accompaniment.
       const recPartNotes = !releaseMode
         ? rawRecNotes
           .filter((n) => (n.voice ?? n.instrument ?? "").toLowerCase() === normalized)
@@ -1391,7 +1865,7 @@ export async function reconcileArrangementSources(
             confirmed: false,
           }))
         : [];
-      const coveredSet = new Set(recPartNotes.map((n) => n.measure));
+      const coveredSet = new Set(recPartNotes.map((n) => n.measure).filter((m) => m >= 1));
       const missing = findMissingMeasures(coveredSet, totalMeasures);
       if (missing.length > 0) {
         missingParts.push({
@@ -1416,13 +1890,29 @@ export async function reconcileArrangementSources(
     }
 
     const songTitle = input.songTitle ?? validatedSong?.metadata.title ??
-      recordings[0]?.label ?? handwrittenStaves[0]?.label ?? "Untitled Arrangement";
-    const timeSig = eligibleStaves[0]?.timeSignature ?? eligibleRecordings[0]?.timeSignature ??
+      activeRecordings[0]?.label ?? eligibleStaves[0]?.label ?? "Untitled Arrangement";
+    const composer = input.composer ?? validatedSong?.metadata.composer;
+    const timeSig = eligibleStaves[0]?.timeSignature ?? activeRecordings[0]?.timeSignature ??
       { beats: 4, beatType: 4 };
 
+    // Build lead-sheet definition when supplied or derivable from recording chord+lyric content.
+    const leadSheetDefinition = validatedSong ??
+      buildLeadSheetFromRecording(songTitle, composer, reconciledMelody, timedChords);
+    const leadSheetAvailable = Boolean(leadSheetDefinition);
+
+    const missingLeadSheetInputs: string[] = [];
+    if (!leadSheetAvailable && (requestedOutput === "lead-sheet" || requestedOutput === "both")) {
+      const hasLyrics = reconciledMelody.some((n) => Boolean(n.lyric?.trim())) ||
+        timedChords.some((c) => Boolean(c.lyric?.trim()));
+      const hasChords = timedChords.length > 0 || openChordWordPositions.length > 0;
+      if (!hasLyrics) missingLeadSheetInputs.push("lyrics");
+      if (!hasChords) missingLeadSheetInputs.push("chord-changes");
+    }
+
+    const wantsStaffXml = requestedOutput !== "lead-sheet";
     let musicXml: string | undefined;
     let candidateMusicXmlPath: string | undefined;
-    if (options.emitMusicXml !== false) {
+    if (wantsStaffXml && options.emitMusicXml !== false) {
       musicXml = buildReconciliationMusicXml(songTitle, parts, totalMeasures, timeSig);
       candidateMusicXmlPath = path.join(workspace.rootDir, "candidate.musicxml");
       await Deno.writeTextFile(candidateMusicXmlPath, musicXml);
@@ -1435,8 +1925,12 @@ export async function reconcileArrangementSources(
     }
 
     const hasMissingReleaseParts = releaseMode && missingParts.length > 0;
+    const missingLeadSheetForRequest = !leadSheetAvailable &&
+      (requestedOutput === "lead-sheet" || requestedOutput === "both");
     const status: ReconciliationStatus = hasMissingReleaseParts
       ? "incomplete-release"
+      : missingLeadSheetForRequest
+      ? "missing-lead-sheet-content"
       : "reconciled";
 
     return {
@@ -1446,10 +1940,17 @@ export async function reconcileArrangementSources(
       staffScope,
       releaseMode,
       melodyEstablished: true,
-      arrangementReady: !hasMissingReleaseParts,
-      leadSheetAvailable: Boolean(chordSheet) || requestedOutput === "lead-sheet" ||
-        requestedOutput === "both",
-      waitingFor: hasMissingReleaseParts ? "missing-parts" : undefined,
+      arrangementReady: !hasMissingReleaseParts && !missingLeadSheetForRequest,
+      leadSheetAvailable,
+      leadSheetDefinition,
+      missingLeadSheetInputs: missingLeadSheetInputs.length > 0
+        ? missingLeadSheetInputs
+        : undefined,
+      waitingFor: hasMissingReleaseParts
+        ? "missing-parts"
+        : missingLeadSheetForRequest
+        ? "lyrics-and-chords"
+        : undefined,
       sungNotePitchesOpen: false,
       sungNoteLengthsOpen: false,
       openChordWordPositions,
@@ -1463,6 +1964,7 @@ export async function reconcileArrangementSources(
       missingParts,
       missingMelodyMeasures,
       appliedCorrections,
+      unappliedCorrections,
       generatedAccompanimentCount: 0,
       sourceSnapshots: preservation.snapshots,
       audioProbes: workspace.audioProbes,

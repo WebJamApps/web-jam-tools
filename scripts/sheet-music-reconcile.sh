@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # scripts/sheet-music-reconcile.sh — scoped launcher for source reconciliation (web-jam-tools#2172)
 #
-# Resolves explicit CLI file targets, allocates a private workspace under /tmp/sheet-music-<run>,
-# and runs src/sheet-music/reconcile.ts with least-privilege permissions (Rule 21).
+# Resolves explicit CLI file targets (including --input, positional inputs, and --json inputs,
+# preserving commas in paths via JSON permission configs), prevents --output from colliding with
+# declared sources, allocates a private workspace under /tmp/sheet-music-<run>, and runs
+# src/sheet-music/reconcile.ts with least-privilege permissions (Rule 21).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,6 +29,7 @@ is_help=false
 probe_audio=false
 keep_workspace=false
 input_path=""
+json_string=""
 output_path=""
 workspace_base=""
 passthrough_args=()
@@ -63,6 +66,21 @@ while [[ $# -gt 0 ]]; do
       passthrough_args+=("$1")
       shift
       ;;
+    -j|--json)
+      if [[ $# -gt 1 ]]; then
+        json_string="$2"
+        passthrough_args+=("$1" "$2")
+        shift 2
+      else
+        passthrough_args+=("$1")
+        shift
+      fi
+      ;;
+    --json=*|-j=*)
+      json_string="${1#*=}"
+      passthrough_args+=("$1")
+      shift
+      ;;
     -o|--output)
       if [[ $# -gt 1 ]]; then
         output_path="$2"
@@ -93,7 +111,34 @@ while [[ $# -gt 0 ]]; do
       passthrough_args+=("$1")
       shift
       ;;
+    --output-mode|--staff-scope|--parts|--recording-id|--total-measures)
+      if [[ $# -gt 1 ]]; then
+        passthrough_args+=("$1" "$2")
+        shift 2
+      else
+        passthrough_args+=("$1")
+        shift
+      fi
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        if [ -z "$input_path" ] && [[ "$1" != -* ]]; then
+          input_path="$1"
+        fi
+        passthrough_args+=("$1")
+        shift
+      done
+      break
+      ;;
+    -*)
+      passthrough_args+=("$1")
+      shift
+      ;;
     *)
+      if [ -z "$input_path" ]; then
+        input_path="$1"
+      fi
       passthrough_args+=("$1")
       shift
       ;;
@@ -108,9 +153,13 @@ if [ "$is_help" = false ] && [ -z "$workspace_base" ]; then
 fi
 
 permission_config=""
+reader_permission_config=""
 cleanup() {
   if [ -n "$permission_config" ]; then
     rm -f "$permission_config"
+  fi
+  if [ -n "$reader_permission_config" ]; then
+    rm -f "$reader_permission_config"
   fi
   if [ "$created_workspace" = true ] && [ "$keep_workspace" = false ] && [ -n "$workspace_base" ] && [ -d "$workspace_base" ]; then
     rm -rf "$workspace_base"
@@ -118,11 +167,35 @@ cleanup() {
 }
 trap cleanup EXIT
 
+extract_declared_paths_from_json() {
+  "$DENO_BIN" run --no-config - "$1" <<'JS'
+const data = JSON.parse(Deno.args[0]);
+const paths = new Set();
+for (const r of data.recordings ?? []) if (r?.audioPath) paths.add(r.audioPath);
+for (const s of data.handwrittenStaves ?? []) if (s?.filePath) paths.add(s.filePath);
+if (data.chordLyricSheet?.filePath) paths.add(data.chordLyricSheet.filePath);
+for (const p of data.musicianParts ?? []) if (p?.filePath) paths.add(p.filePath);
+if (data.existingMasterPath) paths.add(data.existingMasterPath);
+for (const p of paths) console.log(p);
+JS
+}
+
 extra_source_paths=()
-if [ "$is_help" = false ] && [ -n "$input_path" ] && [ -r "$input_path" ]; then
-  while IFS= read -r line; do
-    [ -n "$line" ] && extra_source_paths+=("$line")
-  done < <("$DENO_BIN" run --no-config --allow-read="$input_path" - "$input_path" <<'JS'
+if [ "$is_help" = false ]; then
+  if [ -n "$json_string" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] && extra_source_paths+=("$line")
+    done < <(extract_declared_paths_from_json "$json_string")
+  elif [ -n "$input_path" ] && [ -r "$input_path" ]; then
+    reader_permission_config="$(mktemp -t reconcile-reader-perms-XXXXXX.json)"
+    "$DENO_BIN" run --no-config - "$input_path" > "$reader_permission_config" <<'JS'
+import { resolve } from "node:path";
+const p = resolve(Deno.args[0]);
+console.log(JSON.stringify({ permissions: { reader: { read: [p] } } }));
+JS
+    while IFS= read -r line; do
+      [ -n "$line" ] && extra_source_paths+=("$line")
+    done < <("$DENO_BIN" run --config "$reader_permission_config" --no-lock -P=reader - "$input_path" <<'JS'
 const data = JSON.parse(await Deno.readTextFile(Deno.args[0]));
 const paths = new Set();
 for (const r of data.recordings ?? []) if (r?.audioPath) paths.add(r.audioPath);
@@ -133,6 +206,23 @@ if (data.existingMasterPath) paths.add(data.existingMasterPath);
 for (const p of paths) console.log(p);
 JS
 )
+  fi
+fi
+
+# Fail closed before granting any write permission if --output targets the input or any declared source.
+if [ "$is_help" = false ] && [ -n "$output_path" ]; then
+  "$DENO_BIN" run --no-config - "$output_path" "${input_path:-}" "${extra_source_paths[@]:-}" <<'JS'
+import { resolve } from "node:path";
+const [outArg, ...protectedArgs] = Deno.args;
+const outResolved = resolve(outArg);
+for (const p of protectedArgs) {
+  if (!p) continue;
+  if (resolve(p) === outResolved) {
+    console.error(`[sheet-music:reconcile] Refusing --output "${outArg}": matches protected source/input path "${p}".`);
+    Deno.exit(1);
+  }
+}
+JS
 fi
 
 perm_args=("$MODULE_READ_DIR" "$CONFIG_FILE")
