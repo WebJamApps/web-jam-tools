@@ -67,3 +67,122 @@ export interface ParseLineOptions {
   /** Spell transposed bass chords with sharps (true) or flats (false); unset keeps the default. */
   preferSharps?: boolean;
 }
+
+export type SourceKind =
+  | "recording"
+  | "handwritten-staff"
+  | "chord-lyric-sheet"
+  | "musician-part"
+  | "score-master";
+
+export type RequestedArrangementOutput = "lead-sheet" | "staff-score" | "both";
+
+export type StaffScoreScope = "melody" | "harmony" | "melody-and-harmony" | "piano-and-voices";
+
+export type PartOrigin =
+  | "human-transcription"
+  | "human-midi"
+  | "human-correction"
+  | "recording-draft"
+  | "ai-experiment";
+
+export interface TimeSignatureSpec {
+  beats: number;
+  beatType: number;
+}
+
+export interface MelodyNoteEvent {
+  pitch: string;
+  midi?: number;
+  measure: number;
+  beat: number;
+  durationBeats: number;
+  startSeconds?: number;
+  endSeconds?: number;
+  lyric?: string;
+  tieStart?: boolean;
+  tieStop?: boolean;
+  confidence?: number;
+  uncertain?: boolean;
+  voice?: string;
+  instrument?: string;
+}
+
+export interface MusicianCorrection {
+  partName: string;
+  measure: number;
+  beat?: number;
+  description?: string;
+  replacementNotes?: MelodyNoteEvent[];
+  correctedBy?: string;
+}
+
+export interface RecordingSource {
+  id: string;
+  label?: string;
+  audioPath?: string;
+  performanceId?: string;
+  durationSeconds?: number;
+  tempoBpm?: number;
+  timeSignature?: TimeSignatureSpec;
+  notes: MelodyNoteEvent[];
+  origin?: "musician" | "ai-experiment";
+}
+
+export interface HandwrittenStaffSource {
+  id: string;
+  label?: string;
+  filePath?: string;
+  tempoBpm?: number;
+  timeSignature?: TimeSignatureSpec;
+  notes: MelodyNoteEvent[];
+  corrections?: MusicianCorrection[];
+  editedByHuman?: boolean;
+  origin?: "musician" | "ai-experiment";
+}
+
+export interface ChordLyricSource {
+  id: string;
+  label?: string;
+  filePath?: string;
+  song: SongDefinition;
+  editedByHuman?: boolean;
+}
+
+export interface MusicianPartSource {
+  id: string;
+  partName: string;
+  role: string;
+  origin: PartOrigin;
+  notes: MelodyNoteEvent[];
+  measuresCovered?: number[];
+  totalMeasures?: number;
+  filePath?: string;
+  editedByHuman?: boolean;
+}
+
+export interface ArrangementSourcesInput {
+  songTitle?: string;
+  composer?: string;
+  recordings?: RecordingSource[];
+  handwrittenStaves?: HandwrittenStaffSource[];
+  chordLyricSheet?: ChordLyricSource;
+  musicianParts?: MusicianPartSource[];
+  corrections?: MusicianCorrection[];
+  existingMasterPath?: string;
+}
+
+export interface ReconcileOptions {
+  releaseMode?: boolean;
+  requestedOutput?: RequestedArrangementOutput;
+  staffScope?: StaffScoreScope;
+  requestedParts?: string[];
+  totalMeasures?: number;
+  minConfidence?: number;
+  minDurationBeats?: number;
+  maxBeatDelta?: number;
+  workspaceBaseDir?: string;
+  keepWorkspace?: boolean;
+  probeAudio?: boolean;
+  emitMusicXml?: boolean;
+}
