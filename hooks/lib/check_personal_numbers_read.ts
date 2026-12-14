@@ -650,14 +650,42 @@ function resolveWords(words: string[], cwd: string | null): string[] {
   return out;
 }
 
+/**
+ * Only infer stdin for a direct rg filter with one literal pattern and familiar
+ * display/matching options. Keep the directory fallback for ambiguous shell
+ * expansions, wrappers, redirects, --files and modes like -f - that use stdin
+ * for something other than the text being searched.
+ */
+function isPipedRgFilter(tokens: string[]): boolean {
+  if (tokens[0] !== "rg" || tokens.length < 2) return false;
+  const pattern = tokens[tokens.length - 1];
+  if (pattern.startsWith("-") || /[<>$`*?\[{}]/.test(pattern)) return false;
+  for (let i = 1; i < tokens.length - 1; i++) {
+    const flag = tokens[i];
+    if (/^-[inwFxSvoc]+$/.test(flag) || /^-[ABC]\d+$/.test(flag)) continue;
+    if (/^-[ABC]$/.test(flag) && i + 2 < tokens.length && /^\d+$/.test(tokens[i + 1])) {
+      i++;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 /** Every literal path a reader command reads, and whether it follows links in folders. */
-function readerTargets(argv: string[], cwd: string | null): { targets: string[]; follow: boolean } {
+function readerTargets(
+  argv: string[],
+  cwd: string | null,
+  stdinFilter: boolean,
+): { targets: string[]; follow: boolean } {
   const args = readerArgs(argv);
   const inputs = resolveWords(args.inputs, cwd);
   const targets = [...inputs, ...resolveWords(args.alsoReads, cwd)];
   // `grep -r` and `rg` given no input search the folder they run in. An input
   // that does not exist is not counted, so a misread operand can only widen the check.
-  if (args.recursive && cwd !== null && !inputs.some((t) => exists(t))) targets.push(cwd);
+  if (args.recursive && !stdinFilter && cwd !== null && !inputs.some((t) => exists(t))) {
+    targets.push(cwd);
+  }
   return { targets, follow: args.follow };
 }
 
@@ -713,7 +741,8 @@ export function checkShellCommand(
     const argv = resolution.argv.slice(resolution.argv.findIndex((w) => !ASSIGN_RE.test(w)));
     if (argv.length && ASSIGN_RE.test(argv[0])) continue; // assignments only
     if (!argv.length || !READER_COMMANDS.has(path.basename(argv[0]))) continue;
-    const { targets, follow } = readerTargets(argv, part.cwd);
+    const stdinFilter = part.pipedIn === true && isPipedRgFilter(tokens);
+    const { targets, follow } = readerTargets(argv, part.cwd, stdinFilter);
     for (const target of targets) {
       const verdict = checkPath(target, sweep, follow);
       if (verdict.kind !== "allow") return verdict;

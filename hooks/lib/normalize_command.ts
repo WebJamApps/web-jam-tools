@@ -1065,6 +1065,8 @@ export function splitOnOperators(text: string): { segments: string[]; unterminat
 export interface CommandPart {
   text: string;
   cwd: string | null;
+  /** The immediately preceding shell operator was a pipeline. */
+  pipedIn?: boolean;
   script?: boolean;
   invocation?: InterpreterInvocation;
 }
@@ -1422,7 +1424,7 @@ export function commandPartsInFolders(
         controlStack.at(-1)!.inCondition = false;
       }
 
-      parts.push({ text, cwd: state.cwd });
+      parts.push({ text, cwd: state.cwd, ...(leadingOp === "|" ? { pipedIn: true } : {}) });
       if (findHeredocMarker(text)) heredocCwd = state.cwd;
 
       const cmdTokens = [...rawTokens];
