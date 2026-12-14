@@ -1170,3 +1170,276 @@ Deno.test("issue setup: a helper named on the continued line is inspected", asyn
     await cleanupFixtureHome(tmpHome);
   }
 });
+
+const QUOTED_RUNNER = '"$HOOK_DIR/lib/run_hook.sh"';
+// "Commands inside quoted assignments" in command-reader-design.md: the rows that run the runner.
+const RUNNING_FRAGMENTS = [
+  `result=$(${QUOTED_RUNNER})`,
+  `result="$(${QUOTED_RUNNER})"`,
+  `if ! msg="$(${QUOTED_RUNNER})"; then echo failed; fi`,
+  `msg="$(printf x | ${QUOTED_RUNNER} | cat)"`,
+  `msg="$(MSG_FOR_PY="$msg" ${QUOTED_RUNNER} 2>/dev/null || true)"`,
+  `out="$(printf %s "$(${QUOTED_RUNNER})")"; echo done`,
+];
+// The hooks whose runner calls the checker missed although their folder was known.
+const QUOTED_CALLERS = [
+  "opus-delegation-gate.sh",
+  "require-clear-communication.sh",
+  "require-issue-citation-titles.sh",
+];
+
+/** A synthetic home with one existing audio file and a replaceable stand-in for `run_hook.sh`. */
+async function withRunnerFixture(
+  body: (fixture: {
+    home: string;
+    hooks: string;
+    setRunner: (contents: string | null) => Promise<void>;
+    writesMedia: string;
+    runnerPath: string;
+  }) => Promise<void>,
+): Promise<void> {
+  const home = await createFixtureHome();
+  try {
+    const hooks = path.join(home, "hook's copies");
+    const runnerPath = path.join(hooks, "lib", "run_hook.sh");
+    await Deno.mkdir(path.dirname(runnerPath), { recursive: true });
+    await body({
+      home,
+      hooks,
+      runnerPath,
+      writesMedia: "echo test > ~/Dropbox/joshandmariamusic/audio/take1.wav\n",
+      setRunner: async (contents) => {
+        if (contents !== null) await Deno.writeTextFile(runnerPath, contents);
+        else await Deno.remove(runnerPath).catch(() => {});
+      },
+    });
+  } finally {
+    await cleanupFixtureHome(home);
+  }
+}
+
+const assignFolder = (folder: string) => `HOOK_DIR='${folder.replaceAll("'", "'\\''")}'`;
+
+function assertRefused(
+  decision: ReturnType<typeof checkShellCommand>,
+  reason: string,
+  label: string,
+): void {
+  assertEquals(decision.allowed, false, label);
+  if (!decision.allowed) assertStringIncludes(decision.reason, reason, label);
+}
+
+Deno.test("quoted assignments: the runner inside each design fragment is inspected", async () => {
+  await withRunnerFixture(async ({ home, hooks, setRunner, writesMedia, runnerPath }) => {
+    const decide = (fragment: string) =>
+      checkShellCommand(`${assignFolder(hooks)}\n${fragment}`, home, home);
+    await setRunner("echo ok\n");
+    for (const fragment of RUNNING_FRAGMENTS) {
+      assertEquals(decide(fragment), { allowed: true }, fragment);
+    }
+    await setRunner(writesMedia);
+    for (const fragment of RUNNING_FRAGMENTS) {
+      assertRefused(decide(fragment), "existing production media", fragment);
+    }
+    await setRunner(null);
+    for (const fragment of RUNNING_FRAGMENTS) {
+      assertRefused(decide(fragment), `Cannot read the script ${runnerPath} yet`, fragment);
+    }
+    // Nothing runs in these, so a missing runner does not matter.
+    for (const fragment of [`msg='$(${QUOTED_RUNNER})'`, 'msg="\\$(echo data)"']) {
+      assertEquals(decide(fragment), { allowed: true }, fragment);
+    }
+    assertRefused(decide('msg="$(echo x"'), "unterminated command substitution", "unclosed");
+  });
+});
+
+Deno.test("quoted substitutions use the folder and variables in effect, and change neither after", async () => {
+  await withRunnerFixture(async ({ home, hooks, setRunner, writesMedia }) => {
+    const other = path.join(home, "other");
+    await Deno.mkdir(other);
+    await Deno.writeTextFile(path.join(other, "safe.sh"), "echo ok\n");
+    await setRunner(writesMedia);
+    const decide = (command: string) => checkShellCommand(command, home, home);
+    const folder = assignFolder(hooks);
+    for (
+      const command of [
+        `${folder}\ncd "$HOOK_DIR/lib"; x="$(bash run_hook.sh)"`,
+        `${folder}\nx="$(cd "$HOOK_DIR/lib" && bash run_hook.sh)"`,
+        `${folder} x="$(bash "$HOOK_DIR/lib/run_hook.sh")"`,
+        `echo "$(cat <<'EOF'\nit's :)\nEOF\n)" "$(bash '${
+          hooks.replaceAll("'", "'\\''")
+        }/lib/run_hook.sh')"`,
+      ]
+    ) assertRefused(decide(command), "existing production media", command);
+    for (
+      const command of [
+        // The folder and the variable changed inside the subshell are not the caller's.
+        `cd ${other}; ${folder}; x="$(cd "$HOOK_DIR/lib" && pwd)"; bash safe.sh`,
+        `D=${other}; x="$(D='${home}/missing'; echo "$D")"; bash "$D/safe.sh"`,
+        // A command's words are expanded before the assignments in front of it.
+        `D=${other}; D=/missing echo "$(bash "$D/safe.sh")"`,
+        // `$D_2` is its own variable, not `$D` followed by `_2`.
+        `D=/missing; D_2=${other}; x="$(bash "$D_2/safe.sh")"`,
+      ]
+    ) assertEquals(decide(command), { allowed: true }, command);
+  });
+});
+
+Deno.test("quoted substitutions: output stays an unknown argument, never a command", async () => {
+  const home = await createFixtureHome();
+  try {
+    const decide = (command: string) => checkShellCommand(command, home, home);
+    assertEquals(decide(`"$(echo rm)" ~/Dropbox/web-jam-llms/old.png`), { allowed: true });
+    assertRefused(
+      decide(`rm "$(echo ~/Dropbox/joshandmariamusic)/audio/take1.wav"`),
+      "cannot resolve path '$(echo ~/Dropbox/joshandmariamusic)/audio/take1.wav'",
+      "argument",
+    );
+    assertRefused(
+      decide(`echo x > "$(echo ~/Dropbox/joshandmariamusic)/audio/take1.wav"`),
+      "cannot resolve redirection target path '$(echo ~/Dropbox/joshandmariamusic)/audio/take1.wav'",
+      "redirection",
+    );
+    assertRefused(
+      decide(`x="$(rm ~/Dropbox/joshandmariamusic/audio/take1.wav)"`),
+      "names production media",
+      "inner command",
+    );
+  } finally {
+    await cleanupFixtureHome(home);
+  }
+});
+
+Deno.test("quoted substitutions: nothing around a command hides it from the checker", async () => {
+  const home = await createFixtureHome();
+  try {
+    const decide = (command: string) => checkShellCommand(command, home, home);
+    const change = `rm "${home}/Dropbox/joshandmariamusic/audio/take1.wav"`;
+    for (
+      const hidden of [
+        (inner: string) => `x="$(case "$v" in a) echo in esac ;; b) ${inner} ;; esac)"`,
+        (inner: string) => `x="$(case "$v" in a) echo foo/in esac ;; b) ${inner} ;; esac)"`,
+        (inner: string) => `x="$(case "$v" in a|esac) echo a ;; b) ${inner} ;; esac)"`,
+        (inner: string) => `echo "\${v:-'"'}" "$(${inner})" "\${w:-'"'}"`,
+        (inner: string) => `echo "\${v:-"$(${inner})"}"`,
+        (inner: string) => `echo "\${v:-'"'}"; ${inner}; echo "\${w:-'"'}"`,
+        (inner: string) => `echo "\`echo '"'\`" "$(${inner})" "\`echo '"'\`"`,
+        (inner: string) => `echo \${v:- #"$(${inner})"}`,
+      ]
+    ) {
+      assertRefused(decide(hidden(change)), "names production media", hidden(change));
+      assertEquals(decide(hidden("echo ok")), { allowed: true }, hidden("echo ok"));
+    }
+  } finally {
+    await cleanupFixtureHome(home);
+  }
+});
+
+Deno.test("quoted substitutions: each command is inspected once, within the nesting limit", async () => {
+  await withRunnerFixture(async ({ home, hooks, setRunner, runnerPath }) => {
+    await setRunner("echo ok\n");
+    const read = Deno.readTextFileSync;
+    let reads = 0;
+    Deno.readTextFileSync = (file) => {
+      if (String(file) === runnerPath) reads++;
+      return read(file);
+    };
+    try {
+      for (const fragment of RUNNING_FRAGMENTS) {
+        reads = 0;
+        checkShellCommand(`${assignFolder(hooks)}\n${fragment}`, home, home);
+        assertEquals(reads, 1, fragment);
+      }
+    } finally {
+      Deno.readTextFileSync = read;
+    }
+    const nested = (levels: number) => {
+      let command = "echo ok";
+      for (let i = 0; i < levels; i++) command = `echo "$(${command})"`;
+      return checkShellCommand(command, home, home);
+    };
+    assertEquals(nested(6), { allowed: true });
+    assertRefused(nested(7), "command nesting depth exceeded", "seven levels");
+  });
+});
+
+Deno.test("quoted assignments: the three affected hooks are inspected on all three tools", async () => {
+  await withRunnerFixture(async ({ home, hooks, setRunner, writesMedia, runnerPath }) => {
+    const copyWithFolder = async (name: string, folder: string) => {
+      const source = await Deno.readTextFile(path.join(REPO_ROOT, "hooks", name));
+      const known = source.replace(/^HOOK_DIR=.*$/m, () => assignFolder(folder));
+      assert(known !== source, `${name} no longer sets HOOK_DIR on one line`);
+      await Deno.writeTextFile(path.join(hooks, name), known);
+    };
+    for (const name of QUOTED_CALLERS) {
+      // The repository's real runner is readable, harmless and within the nesting limit.
+      await copyWithFolder(name, path.join(REPO_ROOT, "hooks"));
+      assertEquals(checkShellCommand(`bash ${name}`, hooks, home), { allowed: true }, name);
+      await copyWithFolder(name, hooks);
+    }
+    const literal = "literal.sh";
+    await Deno.writeTextFile(
+      path.join(hooks, literal),
+      `${assignFolder(hooks)}\nmsg='$(${QUOTED_RUNNER})'\nnote="\\$(${
+        QUOTED_RUNNER.replaceAll('"', "")
+      })"\n`,
+    );
+    const malformed = "malformed.sh";
+    await Deno.writeTextFile(path.join(hooks, malformed), 'msg="$(echo x"\n');
+
+    const everyTool = async (name: string, reason: string) => {
+      const command = `bash ${name}`;
+      const payloads = {
+        claude: { tool_name: "Bash", cwd: hooks, tool_input: { command } },
+        codex: { tool_name: "Bash", cwd: home, tool_input: { command, workdir: hooks } },
+        agy: { toolCall: { name: "run_command", args: { CommandLine: command, Cwd: hooks } } },
+      };
+      for (const [surface, payload] of Object.entries(payloads)) {
+        const label = `${surface}: ${command} -> ${reason || "allow"}`;
+        const agy = surface === "agy";
+        const child = new Deno.Command("bash", {
+          args: agy
+            ? [
+              path.join(REPO_ROOT, "hooks/agy-hook-shim.sh"),
+              "PreToolUse",
+              btoa("Bash"),
+              HOOK_SCRIPT,
+            ]
+            : [HOOK_SCRIPT],
+          env: {
+            HOME: home,
+            DENO_DIR: Deno.env.get("DENO_DIR") ??
+              path.join(Deno.env.get("HOME") ?? home, ".cache/deno"),
+            AGY_HOOK_RECORD_PATH: "off",
+            WJT_HOOK_SWITCH_DIR: path.join(home, "no-switches"),
+            WJT_HOOK_LOG_DIR: path.join(home, "hook-logs"),
+            WJT_SURFACE: surface,
+          },
+          stdin: "piped",
+          stdout: "piped",
+          stderr: "piped",
+        }).spawn();
+        const writer = child.stdin.getWriter();
+        await writer.write(new TextEncoder().encode(JSON.stringify(payload)));
+        await writer.close();
+        const out = await child.output();
+        const stdout = new TextDecoder().decode(out.stdout);
+        const stderr = new TextDecoder().decode(out.stderr);
+        assertEquals(out.code, agy || !reason ? 0 : 2, `${label}\n${stderr}`);
+        if (agy) assertEquals(JSON.parse(stdout).decision, reason ? "deny" : "allow", label);
+        if (reason) assertStringIncludes(agy ? JSON.parse(stdout).reason : stderr, reason, label);
+      }
+    };
+
+    await setRunner("echo ok\n");
+    for (const name of QUOTED_CALLERS) await everyTool(name, "");
+    await setRunner(writesMedia);
+    for (const name of QUOTED_CALLERS) await everyTool(name, "existing production media");
+    await setRunner(null);
+    for (const name of QUOTED_CALLERS) {
+      await everyTool(name, `Cannot read the script ${runnerPath} yet`);
+    }
+    await everyTool(literal, "");
+    await everyTool(malformed, "unterminated command substitution");
+  });
+});

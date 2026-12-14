@@ -19,12 +19,14 @@ import {
   ASSIGN_RE,
   findHeredocMarker,
   MAX_WRAPPER_RECURSION_DEPTH,
+  quotedSubstitutionsIn,
   readInterpreterHeredocs,
   readInterpreterScript,
   resolveShellScriptOwnFolders,
   resolveThroughWrappers,
-  splitOnOperators,
+  restoreQuotedSubstitutions,
   splitShellTokens,
+  splitWithQuotedSubstitutions,
 } from "./normalize_command.ts";
 import { redirectTargets, withoutRedirections } from "./bash_write_targets.ts";
 
@@ -215,10 +217,11 @@ function expandVariables(
   if (s === "/home/joshua" || s.startsWith("/home/joshua/")) {
     s = s === "/home/joshua" ? home : `${home}${s.slice("/home/joshua".length)}`;
   }
-  for (const [k, v] of vars.entries()) {
-    s = s.replaceAll(`\${${k}}`, v).replaceAll(`$${k}`, v);
-  }
-  return s;
+  // A name runs to its last letter: `$SELF_DIR` is never `$SELF` followed by `_DIR`.
+  return s.replace(
+    /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (text, braced, bare) => vars.get(braced ?? bare) ?? text,
+  );
 }
 
 /**
@@ -630,6 +633,7 @@ export function checkShellCommand(
   home: string,
   depth = 0,
   inheritedVariables?: Map<string, string>,
+  inScriptFile = inheritedVariables !== undefined,
 ): CheckDecision {
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) {
     return {
@@ -655,9 +659,9 @@ export function checkShellCommand(
     };
   }
 
-  let splitResult: { segments: string[]; unterminated: boolean };
+  let splitResult: ReturnType<typeof splitWithQuotedSubstitutions>;
   try {
-    splitResult = splitOnOperators(command);
+    splitResult = splitWithQuotedSubstitutions(command);
   } catch (err) {
     return {
       allowed: false,
@@ -677,7 +681,7 @@ export function checkShellCommand(
   const targetRoot = getTargetRoot(home);
 
   // Check 4: inspect heredoc bodies
-  for (const h of extractHeredocs(command)) {
+  for (const h of extractHeredocs(splitResult.text)) {
     const words = splitShellTokens(h.line.replace(/[|;&()]/g, " ")).map((w) =>
       w.split("/").pop() ?? w
     );
@@ -697,10 +701,33 @@ export function checkShellCommand(
   let previousCwd = cwd;
   const dirStack: string[] = [];
   const vars = new Map(inheritedVariables);
+  const { substitutions } = splitResult;
+  const asWritten = (word: string) => restoreQuotedSubstitutions(word, substitutions);
+  // The commands inside a double-quoted `$(...)` run in a subshell: they start from the folder and
+  // variables in effect where their output stands, and change neither for what follows.
+  const checked = new Set<number>();
+  const checkSubstitutions = (text: string, variables: Map<string, string>): CheckDecision => {
+    for (const index of quotedSubstitutionsIn(text)) {
+      const inner = substitutions[index];
+      if (checked.has(index) || !inner?.trim()) continue;
+      checked.add(index);
+      const decision = checkShellCommand(
+        inner,
+        currentCwd,
+        home,
+        depth + 1,
+        variables,
+        inScriptFile,
+      );
+      if (!decision.allowed) return decision;
+    }
+    return { allowed: true };
+  };
 
   for (const segment of splitResult.segments) {
+    const varsBefore = new Map(vars);
     // Check redirections on this segment (Check 1 & Check 6)
-    for (const redirWord of redirectTargets(segment)) {
+    for (const redirWord of redirectTargets(segment).map(asWritten)) {
       const resolved = resolveTargetPath(redirWord, currentCwd, home, vars);
       if (resolved && isUnderTargetRoot(resolved, targetRoot)) {
         const base = path.basename(resolved);
@@ -724,24 +751,30 @@ export function checkShellCommand(
       }
     }
 
-    const tokens = withoutRedirections(splitShellTokens(segment));
-    if (tokens.length === 0) continue;
+    const words = withoutRedirections(splitShellTokens(segment));
+    const tokens = words.map(asWritten);
 
     // Collect leading variable assignments
     let assignIdx = 0;
     while (assignIdx < tokens.length) {
       const tok = tokens[assignIdx];
-      if (inheritedVariables && SHELL_CONTROL_WORDS.has(tok)) {
+      if (inScriptFile && SHELL_CONTROL_WORDS.has(tok)) {
         assignIdx++;
         continue;
       }
       if (!ASSIGN_RE.test(tok)) break;
+      // Bash assigns from left to right, so a later value already sees an earlier one.
+      const assigned = checkSubstitutions(words[assignIdx], vars);
+      if (!assigned.allowed) return assigned;
       const eq = tok.indexOf("=");
       const varName = tok.slice(0, eq);
       const varVal = expandVariables(tok.slice(eq + 1), home, vars);
       vars.set(varName, varVal);
       assignIdx++;
     }
+    // Bash expands a command's own words before its assignments take effect.
+    const expanded = checkSubstitutions(segment, varsBefore);
+    if (!expanded.allowed) return expanded;
     if (assignIdx >= tokens.length) continue;
 
     const resolution = resolveThroughWrappers(tokens.slice(assignIdx));
@@ -859,7 +892,7 @@ export function checkShellCommand(
     }
 
     // Check 4: script file or inline code given to python3, python, deno run, node, bash or sh
-    const sourced = inheritedVariables && (cmdName === "source" || cmdName === ".");
+    const sourced = inScriptFile && (cmdName === "source" || cmdName === ".");
     const sourcePath = args[0] === "--" ? args[1] : args[0];
     const directShell = cmdToken.includes("/") && cmdToken.endsWith(".sh");
     const scriptTargets = sourced && sourcePath
@@ -992,7 +1025,8 @@ export function checkShellCommand(
     }
   }
 
-  return { allowed: true };
+  // Inspect any command whose place in the text the splitter dropped.
+  return checkSubstitutions(splitResult.text, vars);
 }
 
 interface PatchOperation {
