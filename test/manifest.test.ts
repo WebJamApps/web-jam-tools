@@ -29,6 +29,8 @@ const EXPECTED_SKILL_DIRS = [
   "accounting",
   "backlog-groom",
   "book-gig",
+  // web-jam-tools#1271: sourced public organization reports for the three research uses.
+  "business-research",
   "delegate",
   "design-issue",
   "draft-pr",
