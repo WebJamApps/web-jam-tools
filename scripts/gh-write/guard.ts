@@ -226,7 +226,10 @@ export async function checkedComment(
   // A body carrying the review header is a Step 4 follow-up review; any other
   // comment (e.g. a "Fixed by" note) is posted exactly as before.
   const isReview = body.includes(REVIEW_SUMMARY_HEADER);
-  const form = runFormGuards(body, { requireReviewerLine: isReview });
+  const form = runFormGuards(body, {
+    requireReviewerLine: isReview,
+    ...(isReview ? { reviewForm: "follow-up" as const } : {}),
+  });
   if (!form.ok) throw new Error(form.error);
   // --- Author roster check for Work-by footers and a follow-up review's reviewer line ---
   const signers = extractFooterEntries(body);
@@ -273,11 +276,212 @@ export function extractFooterAuthors(body: string): string[] {
   return extractFooterEntries(body).map((entry) => entry.author);
 }
 
+/**
+ * The colored-icon review form ("Review post form" in the design above,
+ * web-jam-tools#2153). It checks structure only — headings, the verdict line,
+ * icons and section order — never whether a finding is right.
+ */
+export type ReviewFormMode = "review" | "follow-up";
+
+const APPROVED = "**✅ Approved**";
+const CHANGES_REQUESTED = "**🛑 Changes Requested**";
+const MUST_FIX_RED = "### 🛑 Must Fix Items";
+const MUST_FIX_NONE = "### Must Fix Items";
+const CHANGES_SINCE = "### Changes Since Last Review";
+const CHECKLIST = "### Checklist Verification";
+const SUGGESTIONS_ICON = "### 🟡 Suggestions";
+const SUGGESTIONS_NONE = "### Suggestions";
+const NITS_ICON = "### 🔵 Nits";
+const NITS_NONE = "### Nits";
+const CHECKLIST_ROW = /^- \*\*[^*]+\*\*: (?:✅|🛑|🟡)(?:\s|$)/u;
+
+interface FormSection {
+  heading: string;
+  lines: string[];
+}
+
+interface ParsedForm {
+  verdict: string;
+  firstAfterVerdict: string;
+  sections: FormSection[];
+}
+
+/**
+ * Splits the body into lines, blanking fenced code blocks so their headings and
+ * lines are never read as form, and dropping the closing reviewer line.
+ */
+function formLines(body: string): string[] {
+  const raw = body.trimEnd().split(/\r?\n/);
+  let fenced = false;
+  return raw.slice(0, -1).map((line) => {
+    if (/^\s*```/.test(line)) {
+      fenced = !fenced;
+      return "";
+    }
+    return fenced ? "" : line;
+  });
+}
+
+function parseReviewForm(body: string): ParsedForm | string {
+  const lines = formLines(body);
+  const start = lines.findIndex((line) => line.trim() === REVIEW_SUMMARY_HEADER);
+  if (start < 0) return `missing a standalone "${REVIEW_SUMMARY_HEADER}" heading`;
+  const rest = lines.slice(start + 1).map((line) => line.trimEnd()).filter((line) => line.trim());
+  const verdict = rest[0]?.trim() ?? "";
+  if (verdict !== APPROVED && verdict !== CHANGES_REQUESTED) {
+    return `the line after "${REVIEW_SUMMARY_HEADER}" must be exactly "${APPROVED}" or ` +
+      `"${CHANGES_REQUESTED}" (found "${verdict}")`;
+  }
+  const sections: FormSection[] = [];
+  for (const line of rest.slice(1)) {
+    if (/^#{1,3}\s/.test(line)) sections.push({ heading: line.trim(), lines: [] });
+    else sections.at(-1)?.lines.push(line);
+  }
+  return { verdict, firstAfterVerdict: rest[1]?.trim() ?? "", sections };
+}
+
+const findSection = (form: ParsedForm, heading: string) =>
+  form.sections.findIndex((section) => section.heading === heading);
+
+/** A finding section must exist and carry at least one top-level icon bullet. */
+function needBullet(form: ParsedForm, heading: string, bullet: string): string | undefined {
+  const index = findSection(form, heading);
+  if (index < 0) return `missing "${heading}"`;
+  return form.sections[index].lines.some((line) => line.startsWith(bullet))
+    ? undefined
+    : `"${heading}" needs at least one "${bullet}" bullet line`;
+}
+
+/** A plain section with nothing to report must say "✅ None". */
+function needNone(form: ParsedForm, heading: string): string | undefined {
+  const index = findSection(form, heading);
+  if (index < 0) return `missing "${heading}" with "✅ None"`;
+  return form.sections[index].lines.some((line) => line.includes("✅ None"))
+    ? undefined
+    : `"${heading}" must contain "✅ None"`;
+}
+
+/** The icon heading needs a bullet; the plain heading says "✅ None". */
+function needBulletOrNone(
+  form: ParsedForm,
+  iconHeading: string,
+  bullet: string,
+  noneHeading: string,
+): string | undefined {
+  if (findSection(form, iconHeading) >= 0) return needBullet(form, iconHeading, bullet);
+  return findSection(form, noneHeading) >= 0
+    ? needNone(form, noneHeading)
+    : `missing "${iconHeading}" or "${noneHeading}"`;
+}
+
+function checkMustFix(form: ParsedForm): string | undefined {
+  if (form.verdict === CHANGES_REQUESTED) {
+    if (form.firstAfterVerdict !== MUST_FIX_RED) {
+      return `"${MUST_FIX_RED}" must come right after "${CHANGES_REQUESTED}" with nothing between`;
+    }
+    return needBullet(form, MUST_FIX_RED, "- 🛑 ");
+  }
+  if (findSection(form, MUST_FIX_RED) >= 0) {
+    return `"${MUST_FIX_RED}" is not allowed with "${APPROVED}"`;
+  }
+  return needNone(form, MUST_FIX_NONE);
+}
+
+function checkSectionOrder(form: ParsedForm): string | undefined {
+  const changes = findSection(form, CHANGES_SINCE);
+  const mustFix = Math.max(findSection(form, MUST_FIX_RED), findSection(form, MUST_FIX_NONE));
+  return changes >= 0 && changes < mustFix
+    ? `"${CHANGES_SINCE}" must come after the Must Fix section`
+    : undefined;
+}
+
+function checkChecklist(form: ParsedForm): string | undefined {
+  const index = findSection(form, CHECKLIST);
+  if (index < 0) return `missing "${CHECKLIST}"`;
+  const bad = form.sections[index].lines.find((line) =>
+    line.startsWith("- ") && !CHECKLIST_ROW.test(line)
+  );
+  return bad === undefined
+    ? undefined
+    : `checklist row "${bad}" needs ✅, 🛑 or 🟡 right after its bold label and colon`;
+}
+
+function checkNitsLast(form: ParsedForm): string | undefined {
+  const missing = needBulletOrNone(form, NITS_ICON, "- 🔵 ", NITS_NONE);
+  if (missing) return missing;
+  const last = form.sections.at(-1)?.heading;
+  return last === NITS_ICON || last === NITS_NONE
+    ? undefined
+    : "the Nits section must be the last section before the reviewer line";
+}
+
+function reviewFormProblem(form: ParsedForm): string | undefined {
+  const checks = [
+    checkMustFix,
+    checkSectionOrder,
+    checkChecklist,
+    (f: ParsedForm) => needBulletOrNone(f, SUGGESTIONS_ICON, "- 🟡 ", SUGGESTIONS_NONE),
+    checkNitsLast,
+  ];
+  for (const check of checks) {
+    const problem = check(form);
+    if (problem) return problem;
+  }
+  return undefined;
+}
+
+function followUpFormProblem(form: ParsedForm): string | undefined {
+  const forbidden = [CHECKLIST, NITS_ICON, NITS_NONE].find((h) => findSection(form, h) >= 0);
+  if (forbidden) return `a CircleCI follow-up must not carry "${forbidden}"`;
+  if (form.verdict === CHANGES_REQUESTED) return needBullet(form, MUST_FIX_RED, "- 🛑 ");
+  if (findSection(form, MUST_FIX_RED) >= 0) {
+    return `"${MUST_FIX_RED}" is not allowed with "${APPROVED}"`;
+  }
+  return needBullet(form, SUGGESTIONS_ICON, "- 🟡 ");
+}
+
+/**
+ * Refuses a review body that breaks the colored-icon form: "review" for
+ * post-pr-review, "follow-up" for a post-pr-comment body carrying the header.
+ */
+export function checkReviewForm(body: string, mode: ReviewFormMode): GuardResult {
+  const reviewer = checkReviewerLine(body);
+  if (!reviewer.ok) return reviewer;
+  const form = parseReviewForm(body);
+  const problem = typeof form === "string"
+    ? form
+    : mode === "review"
+    ? reviewFormProblem(form)
+    : followUpFormProblem(form);
+  return problem ? { ok: false, error: `refusing to post: review form: ${problem}` } : { ok: true };
+}
+
 export interface FormGuardOptions {
   /** Only true for the review verb — the header check binds it alone. */
   requireReviewHeader?: boolean;
   /** True for the review verb and for a comment carrying the review header. */
   requireReviewerLine?: boolean;
+  /** The colored-icon form to enforce: "review" or a Step 4 "follow-up". */
+  reviewForm?: ReviewFormMode;
+}
+
+/**
+ * Reads a body file for a posting command. An unreadable file is a refusal
+ * with a clear message, raised before anything reaches `gh`.
+ */
+export async function readBodyFile(
+  deps: { readFileText: (path: string) => Promise<string> },
+  path: string,
+): Promise<string> {
+  try {
+    return await deps.readFileText(path);
+  } catch (error) {
+    throw new Error(
+      `refusing to post: cannot read body file ${path}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
 }
 
 /** Runs the guards that bind every verb, then any verb-specific ones. */
@@ -299,6 +503,11 @@ export function runFormGuards(body: string, opts: FormGuardOptions = {}): GuardR
   if (opts.requireReviewerLine) {
     const hasReviewer = checkReviewerLine(body);
     if (!hasReviewer.ok) return hasReviewer;
+  }
+
+  if (opts.reviewForm) {
+    const form = checkReviewForm(body, opts.reviewForm);
+    if (!form.ok) return form;
   }
 
   return { ok: true };
