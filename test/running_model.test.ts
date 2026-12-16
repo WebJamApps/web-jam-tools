@@ -3,6 +3,15 @@ import { join } from "@std/path";
 import { claudeRecordedAuthor, runRunningModel } from "../scripts/running-model.ts";
 import { readAuthorRoster, type RunningModelOptions } from "../src/shared/codex_running_model.ts";
 import { runShim } from "../hooks/lib/agy_hook_shim.ts";
+import { checkSessionModel } from "../hooks/lib/check_agy_session_model.ts";
+import {
+  AGY_ACCEPTED_INPUTS,
+  AGY_NEGATIVE_CONTROLS,
+  AGY_REJECTED_INPUTS,
+  AGY_ROSTER_ENTRY_BY_LABEL,
+  NEON_XHIGH,
+  withAgySigningFixture,
+} from "./support/agy_signing_fixture.ts";
 
 const CODEX_ID = "01a10611-a947-7b00-87b3-414e9e2085eb";
 const CLAUDE_ID = "xyz";
@@ -306,22 +315,6 @@ for (
     ["text", "not an object"],
     [{ conversationId: "agy-conversation" }, "no recorded model"],
     [{ ...CARBON_RECORD, modelName: "gemini-9-pro" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "gemini-4-carbon-low" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "gemini-4-carbon-medium" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "Gemini 4 Carbon (Low)" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "Gemini 4 Carbon (Medium)" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "gemini-4-neon-low" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "gemini-4-neon-medium" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "gemini-4-neon-xhigh" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "Gemini 4 Neon (Low)" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "claude-sonnet-5-5-low" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "claude-sonnet-5-5-medium" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "Claude Sonnet 5.5 (Low)" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "Claude Sonnet 5.5 (Medium)" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "claude-opus-5-5-low" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "claude-opus-5-5-medium" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "Claude Opus 5.5 (Low)" }, "no author roster entry"],
-    [{ ...CARBON_RECORD, modelName: "Claude Opus 5.5 (Medium)" }, "no author roster entry"],
     [{ ...CARBON_RECORD, modelName: "Totally Fake Model" }, "no author roster entry"],
     // Gemini 4 Argon left the team (web-jam-tools#1952): any Argon record refuses.
     [{ ...CARBON_RECORD, modelName: "gemini-4-argon-high" }, "no author roster entry"],
@@ -629,6 +622,18 @@ Deno.test("running-model refuses ambiguous roster match for Gemini Carbon", () =
     await refuses(fixture, "Two author roster entries stand for gemini-4-carbon-high");
   }));
 
+Deno.test("running-model skips a roster entry named like an inherited property", () =>
+  withFixture(async (fixture) => {
+    await fixture.agy({
+      conversationId: "alpha",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath: "/tmp/alpha.jsonl",
+    });
+    fixture.options.readRoster = () =>
+      Promise.resolve(["constructor", "toString", "__proto__", "Gemini Carbon"]);
+    await succeeds(fixture, "Gemini Carbon");
+  }));
+
 Deno.test("running-model refuses unreadable record file", () =>
   withFixture(async (fixture) => {
     fixture.env.AGY_CONVERSATION_ID = "alpha";
@@ -680,7 +685,8 @@ for (const source of ["environment", "invocationContext"] as const) {
     const [modelName, reason] of [
       [undefined, "missing model"],
       ["   ", "missing model"],
-      ["Totally Fake Model", "no author roster entry"],
+      ["Totally Fake Model", "Contradictory context: modelName"],
+      ["gemini-4-carbon-low", "Contradictory context: modelName"],
       ["claude-sonnet-5-5-high", "Contradictory context: modelName"],
     ] as const
   ) {
@@ -969,8 +975,9 @@ Deno.test("running-model resolves agy Claude Opus across interleaved conversatio
     fixture.env.AGY_TRANSCRIPT_PATH = opus.transcriptPath;
     await succeeds(fixture, "Claude Opus");
 
+    // A different effort of the same model is a different observation, not this call's evidence.
     fixture.env.AGY_MODEL_NAME = "Claude Opus 5.5 (Low)";
-    await refuses(fixture, "no author roster entry");
+    await refuses(fixture, "Contradictory context: modelName");
 
     fixture.env.AGY_MODEL_NAME = "gemini-4-hydrogen-high";
     await refuses(fixture, "Contradictory context: modelName");
@@ -978,4 +985,92 @@ Deno.test("running-model resolves agy Claude Opus across interleaved conversatio
     fixture.env.AGY_MODEL_NAME = opus.modelName;
     fixture.env.AGY_TRANSCRIPT_PATH = "/tmp/other.jsonl";
     await refuses(fixture, "Contradictory context");
+  }));
+
+// web-jam-tools#1878: the tier-order design's "The agy model guard" and "Signing from agy’s
+// model record". Every effort signs as its model; the effort never reaches the signature.
+for (const [modelName, label] of AGY_ACCEPTED_INPUTS) {
+  Deno.test(`running-model signs agy's verified ${modelName} as its ${label} roster entry`, () =>
+    withFixture(async (fixture) => {
+      await fixture.agy({ ...CARBON_RECORD, modelName });
+      await succeeds(fixture, AGY_ROSTER_ENTRY_BY_LABEL[label]);
+    }));
+}
+
+for (const modelName of AGY_REJECTED_INPUTS) {
+  Deno.test(`running-model refuses agy's verified ${JSON.stringify(modelName)}`, () =>
+    withFixture(async (fixture) => {
+      await fixture.agy({ ...CARBON_RECORD, modelName });
+      await refuses(fixture, modelName.trim() ? "no author roster entry" : "missing model");
+    }));
+}
+
+Deno.test("running-model signs Neon XHigh when a newer complete call replaces a High observation", () =>
+  withFixture(async (fixture) => {
+    const high = { ...CARBON_RECORD, modelName: "gemini-4-neon-high" };
+    const xhigh = { ...CARBON_RECORD, modelName: "gemini-4-neon-xhigh" };
+    await fixture.agy(xhigh);
+    await Deno.writeTextFile(
+      fixture.env.AGY_HOOK_RECORD_PATH,
+      `${JSON.stringify(high)}\n${JSON.stringify(xhigh)}\n`,
+    );
+    await succeeds(fixture, "Gemini Neon");
+    // The reverse order leaves High as this conversation's newest observation.
+    await Deno.writeTextFile(
+      fixture.env.AGY_HOOK_RECORD_PATH,
+      `${JSON.stringify(xhigh)}\n${JSON.stringify(high)}\n`,
+    );
+    await refuses(fixture, "Contradictory context: modelName");
+  }));
+
+Deno.test("running-model never lets a typed effort stand in for the recorded one", () =>
+  withFixture(async (fixture) => {
+    await fixture.agy({ ...CARBON_RECORD, modelName: "gemini-4-neon-high" });
+    for (const typed of ["gemini-4-neon-xhigh", "Gemini 4 Neon (High)", "Gemini Neon"]) {
+      fixture.env.AGY_MODEL_NAME = typed;
+      await refuses(fixture, "Contradictory context: modelName");
+    }
+  }));
+
+for (const control of AGY_NEGATIVE_CONTROLS) {
+  Deno.test(`running-model refuses Neon XHigh with ${control.name}`, () =>
+    withAgySigningFixture(async (options, env, recordPath) => {
+      assertEquals(await invoke(options), { code: 0, stdout: ["Gemini Neon"], stderr: [] });
+      await control.apply(env, recordPath, options);
+      const result = await invoke(options);
+      assertEquals([result.code, result.stdout], [1, []]);
+      assertStringIncludes(result.stderr.join("\n"), control.reason);
+    }, NEON_XHIGH));
+}
+
+Deno.test("releasing the session guard cannot make an unknown model sign", () =>
+  withFixture(async (fixture) => {
+    const released = () => ({ released: true, reason: "released for this test" });
+    for (const modelName of ["gemini-4-argon-xhigh", "Totally Fake Model"]) {
+      assertEquals(checkSessionModel(modelName, released).allowed, true);
+      await fixture.agy({ ...CARBON_RECORD, modelName });
+      const switchPath = join(fixture.home, "workflow-switch.json");
+      await Deno.writeTextFile(
+        switchPath,
+        JSON.stringify({
+          guard: "agy-model-guard",
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+        }),
+      );
+      const result = await new Deno.Command(Deno.execPath(), {
+        args: ["task", "running-model"],
+        cwd: new URL("..", import.meta.url).pathname,
+        clearEnv: true,
+        env: {
+          ...fixture.env,
+          WORKFLOW_SWITCH_PATH: switchPath,
+          WORKFLOW_SWITCH_LOG_PATH: join(fixture.home, "workflow-switch.log"),
+          PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin",
+        },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals([result.code, new TextDecoder().decode(result.stdout)], [1, ""]);
+      assertStringIncludes(new TextDecoder().decode(result.stderr), "no author roster entry");
+    }
   }));

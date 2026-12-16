@@ -9,6 +9,7 @@ import {
   parseTranscriptJsonl,
   selectSessionModel,
 } from "../hooks/lib/select_transcript_entry.ts";
+import { agyModelLabel } from "../hooks/lib/check_agy_model.ts";
 
 function uniqueRosterModel(model: string, matches: string[]): string {
   if (matches.length === 0) throw new Error(`Model ${model} has no author roster entry`);
@@ -81,8 +82,14 @@ const AGY_ROSTER_ALIASES: Record<string, readonly string[]> = {
   "Claude Opus": ["Claude Opus", "claude-opus-5-5-high", "Claude Opus 5.5 (High)"],
 };
 
+/** An exact alias, or any effort of the approved model whose label keys the same roster entry. */
 function matchesAgyModel(model: string, entry: string): boolean {
-  return AGY_ROSTER_ALIASES[entry]?.includes(model) ?? false;
+  // Own keys only: a roster entry like "toString" must not resolve to an inherited function.
+  const aliases = Object.hasOwn(AGY_ROSTER_ALIASES, entry) ? AGY_ROSTER_ALIASES[entry] : undefined;
+  if (!aliases) return false;
+  if (aliases.includes(model)) return true;
+  const label = agyModelLabel(model);
+  return label !== undefined && aliases.some((alias) => agyModelLabel(alias) === label);
 }
 
 function safeEnv(env: (name: string) => string | undefined, name: string): string | undefined {
@@ -142,7 +149,6 @@ function agyRecordedAuthor(
   if (typeof transcriptPath !== "string" || !transcriptPath.trim()) {
     throw new Error("Invocation context has missing transcriptPath");
   }
-  uniqueRosterModel(modelName, roster.filter((entry) => matchesAgyModel(modelName, entry)));
   // A row missing the second identity key cannot be safely attributed to either collision.
   if (
     conversation.some((record) =>
@@ -155,15 +161,11 @@ function agyRecordedAuthor(
   if (!latest) {
     throw new Error("Contradictory context: no hook record matches the calling transcriptPath");
   }
-  const recordedModel = latest.modelName as string;
-  const author = uniqueRosterModel(
-    recordedModel,
-    roster.filter((entry) => matchesAgyModel(recordedModel, entry)),
-  );
+  // The raw model, effort included, must match before the lookup: two efforts of one model conflict.
   if (latest.modelName !== modelName) {
     throw new Error("Contradictory context: modelName does not match the recorded model");
   }
-  return author;
+  return uniqueRosterModel(modelName, roster.filter((entry) => matchesAgyModel(modelName, entry)));
 }
 
 /** Resolve the current surface's recorded model, never falling back from an identified session. */

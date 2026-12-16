@@ -18,7 +18,12 @@
  */
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
+import {
+  AGY_IDENTITIES,
+  AGY_NEGATIVE_CONTROLS,
+  NEON_XHIGH,
+  withAgySigningFixture,
+} from "./support/agy_signing_fixture.ts";
 
 for (const identity of AGY_IDENTITIES) {
   Deno.test(`agy ${identity.conversationId}: recorded identity allows plain pushes but grants no force approval`, () =>
@@ -60,6 +65,7 @@ import {
   readTypedSkillCall,
 } from "../hooks/lib/fix_run.ts";
 import { resolveFixRun } from "../scripts/push.ts";
+import type { RunningModelOptions } from "../src/shared/codex_running_model.ts";
 
 // Existing policy tests have no user invocation and never inspect this workstation's sessions.
 const runPush: typeof pushWithContext = (args, cwd, options) =>
@@ -168,9 +174,14 @@ for (const surface of ["claude", "agy", "codex"] as const) {
         const result = await runDenoTaskPush(args, fixture.repoDir, true, fixture.shellEnv);
         assertEquals(result.code, 1, result.stderr);
         assertEquals(await fixture.git(["ls-remote", "origin"]), before);
+        // agy compares the call's raw model with the record before any roster lookup.
         assertStringIncludes(
           result.stderr,
-          model === "missing-model" ? recordedFile : "roster entry",
+          model === "missing-model"
+            ? recordedFile
+            : surface === "agy"
+            ? "Contradictory context: modelName"
+            : "roster entry",
         );
       }
       await Deno.writeTextFile(recordedFile, recordedText);
@@ -2093,3 +2104,62 @@ Deno.test("web-jam-tools#1916: end-to-end throwaway fix-pr/<number> worktree pus
     await fixture.cleanup();
   }
 });
+
+// web-jam-tools#1878, "Signing from agy’s model record": a verified Neon XHigh fix push signs its
+// comment as Gemini Neon; every negative control stops before the push and before the comment.
+async function neonFixPush(
+  signing: RunningModelOptions,
+  comment: string,
+): Promise<{ code: number; pushes: number; posts: number }> {
+  let pushes = 0;
+  let posts = 0;
+  const code = await runPush(["--fix-comment", comment], undefined, {
+    signing,
+    branch: "probe-branch",
+    readSkillCall: () => Promise.resolve(fixCall),
+    runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${targetRepo}.git` }),
+    lookupPullRequest: () => Promise.resolve(targetPr),
+    spawnPush: () => {
+      pushes++;
+      return Promise.resolve(0);
+    },
+    postComment: () => {
+      posts++;
+      return Promise.resolve(0);
+    },
+  });
+  return { code, pushes, posts };
+}
+
+Deno.test("agy Neon XHigh fix push signs its comment as Gemini Neon", () =>
+  withAgySigningFixture(async (signing, env) => {
+    const comment = `${env.HOME}/fix.md`;
+    await Deno.writeTextFile(comment, fixBody("agy — Gemini Flash"));
+    assertEquals(await neonFixPush(signing, comment), { code: 0, pushes: 1, posts: 1 });
+    assertEquals(await Deno.readTextFile(comment), fixBody("agy — Gemini Neon"));
+  }, NEON_XHIGH));
+
+for (const control of AGY_NEGATIVE_CONTROLS) {
+  Deno.test(`agy Neon XHigh plain and fix pushes refuse with ${control.name}`, () =>
+    withAgySigningFixture(async (signing, env, recordPath) => {
+      await control.apply(env, recordPath, signing);
+      let pushes = 0;
+      assertEquals(
+        await pushWithContext([], undefined, {
+          signing,
+          branch: "feature-fixture",
+          readSkillCall: () => Promise.resolve(null),
+          spawnPush: () => {
+            pushes++;
+            return Promise.resolve(0);
+          },
+        }),
+        1,
+      );
+      assertEquals(pushes, 0);
+      const comment = `${env.HOME}/fix.md`;
+      await Deno.writeTextFile(comment, fixBody("agy — Gemini Flash"));
+      assertEquals(await neonFixPush(signing, comment), { code: 1, pushes: 0, posts: 0 });
+      assertEquals(await Deno.readTextFile(comment), fixBody("agy — Gemini Flash"));
+    }, NEON_XHIGH));
+}

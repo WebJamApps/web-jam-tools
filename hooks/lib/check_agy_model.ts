@@ -15,41 +15,72 @@ export interface AgyModelSpec {
   displayName: string;
 }
 
-const HYDROGEN_MODEL: AgyModelSpec = {
-  slug: "gemini-4-hydrogen-high",
-  displayName: "Gemini 4 Hydrogen (High)",
-};
-const NEON_MODEL: AgyModelSpec = {
-  slug: "gemini-4-neon-high",
-  displayName: "Gemini 4 Neon (High)",
-};
-const CARBON_MODEL: AgyModelSpec = {
-  slug: "gemini-4-carbon-high",
-  displayName: "Gemini 4 Carbon (High)",
-};
-const SONNET_MODEL: AgyModelSpec = {
-  slug: "claude-sonnet-5-5-high",
-  displayName: "Claude Sonnet 5.5 (High)",
-};
-const OPUS_MODEL: AgyModelSpec = {
-  slug: "claude-opus-5-5-high",
-  displayName: "Claude Opus 5.5 (High)",
-};
+/** One approved agy model: its exact slug and display stems and the model label it signs with. */
+export interface AgyModelFamily {
+  slugStem: string;
+  displayStem: string;
+  label: string;
+}
 
-/** Every model agy may run: Hydrogen, Neon, Carbon, Sonnet and Opus at high. Argon is retired. */
-export const ALLOWED_AGY_MODELS: readonly AgyModelSpec[] = [
-  HYDROGEN_MODEL,
-  NEON_MODEL,
-  CARBON_MODEL,
-  SONNET_MODEL,
-  OPUS_MODEL,
+/**
+ * The shared table of approved agy models (tier-order design, "The agy model guard"). Its label is
+ * the key into the author roster. Argon is retired. Every list below is derived from this one.
+ */
+export const AGY_MODEL_FAMILIES: readonly AgyModelFamily[] = [
+  { slugStem: "gemini-4-hydrogen", displayStem: "Gemini 4 Hydrogen", label: "Hydrogen" },
+  { slugStem: "gemini-4-neon", displayStem: "Gemini 4 Neon", label: "Neon" },
+  { slugStem: "gemini-4-carbon", displayStem: "Gemini 4 Carbon", label: "Carbon" },
+  { slugStem: "claude-sonnet-5-5", displayStem: "Claude Sonnet 5.5", label: "Sonnet" },
+  { slugStem: "claude-opus-5-5", displayStem: "Claude Opus 5.5", label: "Opus" },
 ];
+
+/** The agy CLI's effort vocabulary: the slug suffix and the display suffix of each level. */
+export const AGY_EFFORTS: readonly (readonly [slug: string, display: string])[] = [
+  ["none", "None"],
+  ["low", "Low"],
+  ["medium", "Medium"],
+  ["high", "High"],
+  ["xhigh", "XHigh"],
+  ["max", "Max"],
+];
+
+function atEffort(
+  family: AgyModelFamily,
+  [slug, display]: readonly [string, string],
+): AgyModelSpec {
+  return { slug: `${family.slugStem}-${slug}`, displayName: `${family.displayStem} (${display})` };
+}
+
+const HIGH = AGY_EFFORTS.find(([slug]) => slug === "high")!;
+
+/** Every model agy may run: Hydrogen, Neon, Carbon, Sonnet and Opus at high. */
+export const ALLOWED_AGY_MODELS: readonly AgyModelSpec[] = AGY_MODEL_FAMILIES.map((family) =>
+  atEffort(family, HIGH)
+);
 
 /**
  * The models agy dispatches on when nothing names one: Hydrogen only. Selecting Neon, Carbon, Sonnet
  * or Opus through AGY_MODELS or --model never adds any of them to the default retry chain.
  */
-export const DEFAULT_AGY_MODELS: readonly AgyModelSpec[] = [HYDROGEN_MODEL];
+export const DEFAULT_AGY_MODELS: readonly AgyModelSpec[] = ALLOWED_AGY_MODELS.filter((model) =>
+  model.slug === "gemini-4-hydrogen-high"
+);
+
+/**
+ * The model label for an exact agy slug or display name: a whole stem from the shared table
+ * followed by exactly one effort suffix. A prefix, another version, an orchestrator, a different
+ * case or trailing text names no model. Recognising an effort claims nothing about whether agy
+ * offers it, and this lookup grants no permission to run.
+ */
+export function agyModelLabel(value: string): string | undefined {
+  for (const family of AGY_MODEL_FAMILIES) {
+    for (const effort of AGY_EFFORTS) {
+      const spec = atEffort(family, effort);
+      if (value === spec.slug || value === spec.displayName) return family.label;
+    }
+  }
+  return undefined;
+}
 
 /**
  * Runtime sessions use exactly the listed slugs; no version or helper variants are inferred.
@@ -219,6 +250,16 @@ if (import.meta.main) {
     console.log(DEFAULT_AGY_MODELS.map((m) => m.displayName).join("|"));
   } else if (arg === "--allowed-slugs") {
     console.log(ALLOWED_SESSION_SLUGS.join(" or "));
+  } else if (arg === "--label") {
+    // Read-only lookup for shell callers: prints the model label, or refuses with exit 1.
+    const label = Deno.args.length === 2 ? agyModelLabel(Deno.args[1]) : undefined;
+    if (label === undefined) {
+      console.error(
+        `No approved agy model is named ${JSON.stringify(Deno.args.slice(1).join(" "))}`,
+      );
+      Deno.exit(1);
+    }
+    console.log(label);
   } else {
     const cmd = Deno.env.get("CMD_FOR_PY") || arg;
     console.log(checkAgyModel(cmd));

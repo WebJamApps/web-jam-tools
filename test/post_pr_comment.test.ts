@@ -5,7 +5,12 @@ import { type Deps, run } from "../scripts/post-pr-comment.ts";
 import { REVIEW_SUMMARY_HEADER } from "../scripts/gh-write/guard.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
-import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
+import {
+  AGY_IDENTITIES,
+  AGY_NEGATIVE_CONTROLS,
+  NEON_XHIGH,
+  withAgySigningFixture,
+} from "./support/agy_signing_fixture.ts";
 
 for (const identity of AGY_IDENTITIES) {
   Deno.test(`agy comment signs Work, Fixed and Reviewed lines as ${identity.conversationId}`, () =>
@@ -706,3 +711,28 @@ Deno.test("post-pr-comment: bare 🤖 Work by footer line is refused as not on r
   assertEquals(probeCheckedAuthor, "");
   assertEquals(ghCalled, false);
 });
+
+// web-jam-tools#1878, "Signing from agy’s model record": each negative control stops the Neon XHigh
+// comment before any GitHub call.
+for (const control of AGY_NEGATIVE_CONTROLS) {
+  Deno.test(`agy Neon XHigh comment refuses with ${control.name} before any GitHub call`, () =>
+    withAgySigningFixture(async (signing, env, recordPath) => {
+      await control.apply(env, recordPath, signing);
+      const calls: string[][] = [];
+      assertEquals(
+        await run(
+          ARGS,
+          fakeDeps({
+            signing,
+            readFileText: () => Promise.resolve("Notes\n🤖 Fixed by agy — Gemini Flash\n"),
+            runCmd: (cmd) => {
+              calls.push(cmd);
+              return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+            },
+          }),
+        ),
+        1,
+      );
+      assertEquals(calls, []);
+    }, NEON_XHIGH));
+}

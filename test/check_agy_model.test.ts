@@ -1,13 +1,21 @@
 // Exact agy model allowlist and command regression cases.
 import { assert, assertEquals } from "@std/assert";
 import {
+  AGY_MODEL_FAMILIES,
+  agyModelLabel,
   ALLOWED_AGY_MODELS,
   ALLOWED_SESSION_SLUGS,
   checkAgyModel,
   DEFAULT_AGY_MODELS,
   deriveSessionSlugs,
+  isAllowedAgyModel,
   isAllowedModelSlug,
 } from "../hooks/lib/check_agy_model.ts";
+import {
+  AGY_ACCEPTED_INPUTS,
+  AGY_REJECTED_INPUTS,
+  AGY_ROSTER_ENTRY_BY_LABEL,
+} from "./support/agy_signing_fixture.ts";
 
 const SCRIPT_PATH = new URL("../hooks/lib/check_agy_model.ts", import.meta.url).pathname;
 
@@ -268,4 +276,85 @@ Deno.test("checkAgyModel: a command that mentions agy and cannot be parsed fails
 
 Deno.test("checkAgyModel: an unparseable command that never mentions agy is not this guard's business", () => {
   assertEquals(checkAgyModel(`echo "it's unterminated`), "OK");
+});
+
+// --- web-jam-tools#1878: the model label lookup (tier-order design, "The agy model guard") ---
+
+const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+
+async function labelCli(...args: string[]) {
+  const result = await new Deno.Command("deno", {
+    args: ["run", "--no-config", SCRIPT_PATH, "--label", ...args],
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  return { code: result.code, stdout: decode(result.stdout).trim(), stderr: decode(result.stderr) };
+}
+
+Deno.test("the shared table holds the five approved models, in the guard's order", () => {
+  assertEquals(AGY_MODEL_FAMILIES.map(({ label }) => label), [
+    "Hydrogen",
+    "Neon",
+    "Carbon",
+    "Sonnet",
+    "Opus",
+  ]);
+  assertEquals(
+    ALLOWED_AGY_MODELS.map(({ slug }) => agyModelLabel(slug)),
+    AGY_MODEL_FAMILIES.map(({ label }) => label),
+  );
+});
+
+for (const [input, label] of AGY_ACCEPTED_INPUTS) {
+  Deno.test(`agyModelLabel names ${label} for ${input}`, () => {
+    assertEquals(agyModelLabel(input), label);
+  });
+}
+
+for (const input of AGY_REJECTED_INPUTS) {
+  Deno.test(`agyModelLabel names no model for ${JSON.stringify(input)}`, () => {
+    assertEquals(agyModelLabel(input), undefined);
+  });
+}
+
+Deno.test("agyModelLabel keys exactly the roster aliases' own spellings and nothing else", () => {
+  for (const alias of ["Gemini Neon", "Gemini Hydrogen", "Claude Opus", "Neon", "neon"]) {
+    assertEquals(agyModelLabel(alias), undefined, alias);
+  }
+});
+
+Deno.test("recognising an effort grants no permission to run it", () => {
+  assertEquals(agyModelLabel("gemini-4-neon-xhigh"), "Neon");
+  assertEquals(isAllowedAgyModel("gemini-4-neon-xhigh"), false);
+  assertEquals(isAllowedAgyModel("Gemini 4 Neon (XHigh)"), false);
+  assertEquals(checkAgyModel("agy --model gemini-4-neon-xhigh -p x") === "OK", false);
+});
+
+Deno.test("model CLI --label prints the label of an exact slug or display name", async () => {
+  for (const input of ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", "claude-opus-5-5-low"]) {
+    const result = await labelCli(input);
+    assertEquals(result.code, 0, result.stderr);
+    assertEquals(result.stdout, agyModelLabel(input));
+  }
+});
+
+Deno.test("model CLI --label refuses an unknown, missing or extra value", async () => {
+  for (const args of [["gemini-4-argon-high"], ["gemini-4-neon-xhigh-extra"], [], ["a", "b"]]) {
+    const result = await labelCli(...args);
+    assertEquals([result.code, result.stdout], [1, ""], args.join(" "));
+    assert(result.stderr.includes("No approved agy model"), result.stderr);
+  }
+});
+
+Deno.test("every lookup label signs with the roster entry whose PR label it is", async () => {
+  const script = new URL("../scripts/create-draft-pr.sh", import.meta.url).pathname;
+  for (const [label, entry] of Object.entries(AGY_ROSTER_ENTRY_BY_LABEL)) {
+    const result = await new Deno.Command("bash", {
+      args: [script, "--author-label", `agy — ${entry}`],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(result.code, 0, decode(result.stderr));
+    assertEquals(decode(result.stdout).trim(), label);
+  }
 });
