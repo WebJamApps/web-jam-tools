@@ -10,13 +10,15 @@
 # This is the runtime counterpart to hooks/block-agy-non-flash-model.sh,
 # which only sees a literal `agy --model ...` Bash invocation FROM Claude
 # Code and cannot see what model an already-running agy session switched to.
-# Both share the same exact allowed slugs via hooks/lib/check_agy_model.ts so
-# they can't drift apart.
+# Both read the shared table of approved models in hooks/lib/check_agy_model.ts.
 #
-# Hydrogen, Neon, Carbon, Sonnet and Opus at high pass this session guard. It does not grant Gmail actions or
-# provide the Gmail skill's cost confirmation; those belong to the separate Gmail fences and
-# model-choice workflow in the hooks design, "Gmail model choice and connections".
+# Which models pass, and why any effort the operator picks keeps every tool
+# available, is set in the tier-order design, "The agy model guard" and
+# "Choosing reasoning effort". This guard does not grant Gmail actions or
+# provide the Gmail skill's cost confirmation; those belong to the separate
+# Gmail fences and model-choice workflow in the hooks design, "Gmail model
+# choice and connections".
 set -euo pipefail
 
 HOOK_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
-exec "$HOOK_DIR/lib/run_hook.sh" --group workflow --name agy-model-guard --allow-with-note "agy-model guard: could not determine modelName; proceeding. Verify the agy session uses an allowed high model before continuing." deno run --no-config --allow-read --allow-env --allow-write "$HOOK_DIR/lib/check_agy_session_model.ts"
+exec "$HOOK_DIR/lib/run_hook.sh" --group workflow --name agy-model-guard --allow-with-note "agy-model guard: could not determine modelName; proceeding. Verify the agy session uses an approved agy model before continuing." deno run --no-config --allow-read --allow-env --allow-write "$HOOK_DIR/lib/check_agy_session_model.ts"
