@@ -1,7 +1,12 @@
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { createIssueAndVerify, type ExecDeps } from "../src/create-issue/lib.ts";
 import { withSigningFixture } from "./support/codex_signing_fixture.ts";
-import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
+import {
+  AGY_IDENTITIES,
+  AGY_NEGATIVE_CONTROLS,
+  NEON_XHIGH,
+  withAgySigningFixture,
+} from "./support/agy_signing_fixture.ts";
 
 const script = new URL("../scripts/handle-agy-tasks.sh", import.meta.url).pathname;
 let sequence = 0;
@@ -534,5 +539,29 @@ for (
     }
     assertEquals(result.ghCalled, false);
     assertEquals(result.branches, "");
+  });
+}
+
+// web-jam-tools#1878, "Signing from agy’s model record": Neon XHigh claims a Neon issue as Neon, and
+// each negative control stops setup before any label edit or branch.
+Deno.test("agy Neon XHigh setup records Neon from its recorded conversation", async () => {
+  await withAgySigningFixture(async (_options, env) => {
+    const result = await setupFixture(["Neon", "Josh"], env);
+    assertEquals(result.code, 0, result.stderr);
+    assertEquals(result.labels.sort(), ["Josh", "Neon"]);
+    assertStringIncludes(result.branches, "agy/1468-");
+  }, NEON_XHIGH);
+});
+
+for (const control of AGY_NEGATIVE_CONTROLS.filter(({ inProcessOnly }) => !inProcessOnly)) {
+  Deno.test(`agy Neon XHigh setup refuses with ${control.name} before any write`, async () => {
+    await withAgySigningFixture(async (options, env, recordPath) => {
+      await control.apply(env, recordPath, options);
+      const result = await setupFixture(["Sonnet", "Josh"], env);
+      assertEquals(result.code, 1, result.stdout);
+      assertStringIncludes(result.stderr, control.reason);
+      assertEquals(result.labels, ["Sonnet", "Josh"]);
+      assertEquals(result.branches, "");
+    }, NEON_XHIGH);
   });
 }

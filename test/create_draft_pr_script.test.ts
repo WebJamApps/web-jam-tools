@@ -12,7 +12,12 @@
 
 import { assertEquals, assertMatch, assertNotMatch, assertStringIncludes } from "@std/assert";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
-import { AGY_IDENTITIES, withAgySigningFixture } from "./support/agy_signing_fixture.ts";
+import {
+  AGY_IDENTITIES,
+  AGY_NEGATIVE_CONTROLS,
+  NEON_XHIGH,
+  withAgySigningFixture,
+} from "./support/agy_signing_fixture.ts";
 
 const SCRIPT_PATH = new URL("../scripts/create-draft-pr.sh", import.meta.url).pathname;
 
@@ -1380,6 +1385,7 @@ async function makeMockGhWithArgCapture(
     blockingJson?: string;
     blockingFailure?: string;
     author?: string;
+    identity?: typeof AGY_IDENTITIES[number];
     parentInfo?: string;
     parentFailure?: string;
     failStatusMutation?: boolean;
@@ -1499,6 +1505,7 @@ async function withModelLabelFixture(
     blockingJson?: string;
     blockingFailure?: string;
     author?: string;
+    identity?: typeof AGY_IDENTITIES[number];
     parentInfo?: string;
     parentFailure?: string;
     failStatusMutation?: boolean;
@@ -1530,7 +1537,8 @@ async function withModelLabelFixture(
           }
         },
       });
-    const identity = AGY_IDENTITIES.find((entry) => entry.author === options.author);
+    const identity = options.identity ??
+      AGY_IDENTITIES.find((entry) => entry.author === options.author);
     if (identity) await withAgySigningFixture((_options, env) => invoke(env), identity);
     else await invoke();
   } finally {
@@ -1658,17 +1666,8 @@ for (const identity of AGY_IDENTITIES) {
       assertEquals(result.code, 0, result.stderr);
       const calls = await invocations();
       assertEquals(calls[0].join("\n").includes(`🤖 Work by ${identity.author}`), true);
-      const label = identity.conversationId === "alpha"
-        ? "Carbon"
-        : identity.conversationId === "beta"
-        ? "Sonnet"
-        : identity.conversationId === "delta"
-        ? "Neon"
-        : identity.conversationId === "epsilon"
-        ? "Opus"
-        : "Hydrogen";
-      assertEquals(calls[1], ["pr", "edit", LABEL_PR_URL, "--add-label", label]);
-    }, { author: identity.author }));
+      assertEquals(calls[1], ["pr", "edit", LABEL_PR_URL, "--add-label", identity.label]);
+    }, { identity }));
 }
 
 Deno.test("model label: Sol signature wins over the issue's Flash label", () =>
@@ -2719,3 +2718,31 @@ Deno.test("pair rule: accepts --part-of, --local-step, and --no-close for every 
     }
   }
 });
+
+// web-jam-tools#1878, "Signing from agy’s model record": each negative control stops Neon XHigh's
+// draft before the push and before any GitHub write.
+for (const control of AGY_NEGATIVE_CONTROLS.filter(({ inProcessOnly }) => !inProcessOnly)) {
+  Deno.test(`agy Neon XHigh draft refuses with ${control.name} before any write`, () =>
+    withAgySigningFixture(async (options, signingEnv, recordPath) => {
+      await control.apply(signingEnv, recordPath, options);
+      await withModelLabelFixture(async ({ repo, dir, env, invocations }) => {
+        // Record any push attempt instead of discarding it.
+        await Deno.writeTextFile(
+          `${dir}/git`,
+          `#!/usr/bin/env bash\nif [ "$1" = "push" ]; then echo push >> "${dir}/pushes"; exit 0; fi\nexec /usr/bin/git "$@"\n`,
+        );
+        const result = await runScriptWithoutDryRun(
+          repo,
+          baseArgs({ author: "agy — Gemini Neon" }),
+          { ...env, ...signingEnv },
+        );
+        assertEquals(result.code, 1, result.stdout);
+        assertStringIncludes(result.stderr, control.reason);
+        assertEquals(await invocations(), []);
+        assertEquals(
+          Array.from(Deno.readDirSync(dir)).some(({ name }) => name === "pushes"),
+          false,
+        );
+      });
+    }, NEON_XHIGH));
+}
