@@ -189,10 +189,19 @@ export async function runCli(args: string[]): Promise<number> {
   }
 
   if (opts.outputPath) {
-    const conflict = await findConflictingOutputPath(opts.outputPath, input, opts.inputPath);
-    if (conflict) {
+    try {
+      const conflict = await findConflictingOutputPath(opts.outputPath, input, opts.inputPath);
+      if (conflict) {
+        console.error(
+          `[sheet-music:reconcile] Refusing --output "${opts.outputPath}": resolves to source/input file "${conflict}".`,
+        );
+        return 1;
+      }
+    } catch (err) {
       console.error(
-        `[sheet-music:reconcile] Refusing --output "${opts.outputPath}": resolves to source/input file "${conflict}".`,
+        `[sheet-music:reconcile] Refusing --output "${opts.outputPath}": unable to verify path safely: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
       );
       return 1;
     }

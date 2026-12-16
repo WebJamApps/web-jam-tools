@@ -659,8 +659,9 @@ Deno.test("buildReconciliationMusicXml honors beat gaps, <chord/> stacking, 6/8 
   );
 
   assertStringIncludes(xml44, '<measure number="0" implicit="yes">');
-  // Beat 3 note in 4/4 has preceding half-rest of duration 8
-  assertStringIncludes(xml44, "<note><rest/><duration>8</duration></note>");
+  assertStringIncludes(xml44, "<divisions>24</divisions>");
+  // Beat 3 note in 4/4 has preceding half-rest of duration 48 (2 * 24)
+  assertStringIncludes(xml44, "<note><rest/><duration>48</duration><voice>1</voice></note>");
   // Simultaneous C4-E4-G4 triad has <chord/> on E4 and G4 (2 <chord/> tags) and no trailing extra whole notes
   assertEquals((xml44.match(/<chord\/>/g) ?? []).length, 2);
   // Chord symbols: D/F#, Bdim, Am7
@@ -671,7 +672,7 @@ Deno.test("buildReconciliationMusicXml honors beat gaps, <chord/> stacking, 6/8 
     "<bass><bass-step>F</bass-step><bass-alter>1</bass-alter></bass>",
   );
 
-  // 2) 6/8 empty measure gets duration 12 at divisions=4 (NOT 24!)
+  // 2) 6/8 empty measure gets duration 72 at divisions=24 (6 * 12 = 72)
   const xml68 = buildReconciliationMusicXml(
     "Six Eight",
     [
@@ -690,7 +691,7 @@ Deno.test("buildReconciliationMusicXml honors beat gaps, <chord/> stacking, 6/8 
     { beats: 6, beatType: 8 },
   );
   assertStringIncludes(xml68, "<beats>6</beats><beat-type>8</beat-type>");
-  assertStringIncludes(xml68, '<note><rest measure="yes"/><duration>12</duration></note>');
+  assertStringIncludes(xml68, '<note><rest measure="yes"/><duration>72</duration></note>');
 });
 
 Deno.test("private /tmp/sheet-music workspace preserves source files, hand-edited docx, and probes WAV audio", async () => {
@@ -919,5 +920,552 @@ Deno.test("sources fail closed on empty input, invalid pitches/measures, and mis
         ],
       }),
     Error,
+  );
+});
+
+Deno.test("launcher and CLI refuse --output through symlinks and unreadable paths", async () => {
+  const tempRoot = await Deno.makeTempDir({ prefix: "reconcile-symlink-test-" });
+  const realDir = path.join(tempRoot, "real");
+  const linkedDir = path.join(tempRoot, "linked");
+  const staffFile = path.join(realDir, "staff.png");
+  const linkToStaff = path.join(tempRoot, "alias-staff.json");
+  const linkedOutputToStaff = path.join(linkedDir, "staff.png");
+  const inputFile = path.join(realDir, "sources.json");
+  const lockedDir = path.join(tempRoot, "locked");
+  const launcherPath = new URL("../scripts/sheet-music-reconcile.sh", import.meta.url).pathname;
+
+  try {
+    await Deno.mkdir(realDir);
+    await Deno.mkdir(lockedDir);
+    await Deno.writeTextFile(staffFile, "PNG_SOURCE_BYTES");
+    await Deno.symlink(realDir, linkedDir);
+    await Deno.symlink(staffFile, linkToStaff);
+    const input: ArrangementSourcesInput = {
+      songTitle: "Symlink Guard",
+      handwrittenStaves: [
+        {
+          id: "staff-1",
+          filePath: staffFile,
+          notes: [{ pitch: "G4", measure: 1, beat: 1, durationBeats: 4 }],
+        },
+      ],
+    };
+    await Deno.writeTextFile(inputFile, JSON.stringify(input));
+
+    for (const dangerousOut of [linkedOutputToStaff, linkToStaff]) {
+      assertEquals(await runCli(["--input", inputFile, "--output", dangerousOut]), 1);
+      const res = await new Deno.Command("bash", {
+        args: [launcherPath, "--input", inputFile, "--output", dangerousOut],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(res.code, 1);
+      assertStringIncludes(new TextDecoder().decode(res.stderr), "Refusing --output");
+      assertEquals(await Deno.readTextFile(staffFile), "PNG_SOURCE_BYTES");
+    }
+
+    // Unreadable directory cannot be checked and must fail closed in launcher.
+    await Deno.chmod(lockedDir, 0o000);
+    const lockedRes = await new Deno.Command("bash", {
+      args: [launcherPath, "--input", inputFile, "--output", path.join(lockedDir, "out.json")],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(lockedRes.code, 1);
+  } finally {
+    await Deno.chmod(lockedDir, 0o755).catch(() => undefined);
+    await Deno.remove(tempRoot, { recursive: true });
+  }
+});
+
+Deno.test("MusicXML exports exact measure lengths for overlapping voices, triplets, barline ties, pickups, major/6-9 chords, and trailing harmony", async () => {
+  // 1. Overlapping piano voices (<backup>), triplets, barline ties, and 1-beat pickup alignment
+  const res = await reconcileArrangementSources(
+    {
+      songTitle: "Timing Test",
+      musicianParts: [
+        {
+          id: "mel",
+          partName: "melody",
+          role: "melody",
+          origin: "human-midi",
+          notes: [
+            // 1-beat pickup in m.0
+            { pitch: "G4", measure: 0, beat: 1, durationBeats: 1, lyric: "Oh" },
+            // 3 eighth-note triplets on beat 1 + note held across m.1->m.2 barline (beat 3 dur 4)
+            { pitch: "C5", measure: 1, beat: 1, durationBeats: 1 / 3 },
+            { pitch: "D5", measure: 1, beat: 1 + 1 / 3, durationBeats: 1 / 3 },
+            { pitch: "E5", measure: 1, beat: 1 + 2 / 3, durationBeats: 1 / 3 },
+            { pitch: "F5", measure: 1, beat: 3, durationBeats: 4, lyric: "hold" },
+            { pitch: "G5", measure: 2, beat: 3, durationBeats: 2 },
+          ],
+        },
+        {
+          id: "pno",
+          partName: "piano",
+          role: "piano",
+          origin: "human-midi",
+          measuresCovered: [1, 2],
+          notes: [
+            // Silent in m.0! Whole C3 under 4 moving quarter notes in m.1:
+            { pitch: "C3", measure: 1, beat: 1, durationBeats: 4 },
+            { pitch: "E4", measure: 1, beat: 1, durationBeats: 1 },
+            { pitch: "F4", measure: 1, beat: 2, durationBeats: 1 },
+            { pitch: "G4", measure: 1, beat: 3, durationBeats: 1 },
+            { pitch: "A4", measure: 1, beat: 4, durationBeats: 1 },
+            { pitch: "C4", measure: 2, beat: 1, durationBeats: 4 },
+          ],
+        },
+      ],
+    },
+    { releaseMode: true, staffScope: "piano-and-voices", requestedParts: ["melody", "piano"] },
+  );
+
+  assertEquals(res.arrangementReady, true);
+  assert(res.musicXml);
+  const xml = res.musicXml;
+  // Divisions=24 represents triplets with <duration>8</duration> and NO intervening 16th rest
+  assertStringIncludes(xml, "<divisions>24</divisions>");
+  assertEquals((xml.match(/<duration>8<\/duration>/g) ?? []).length >= 3, true);
+  // Note held over barline from m.1 beat 3 (dur 4) splits and ties into m.2
+  assertStringIncludes(xml, '<tie type="start"/>');
+  assertStringIncludes(xml, '<tie type="stop"/>');
+  assertEquals((xml.match(/<text>hold<\/text>/g) ?? []).length, 1);
+  // Silent piano gets 1-beat rest (24) in pickup m.0 instead of full 4-beat (96) measure rest
+  const pianoBody = xml.split('<part id="P2">')[1];
+  const pianoM0 = pianoBody.split('<measure number="0" implicit="yes">')[1].split("</measure>")[0];
+  assertStringIncludes(pianoM0, "<note><rest/><duration>24</duration><voice>1</voice></note>");
+  assertFalse(pianoM0.includes("<duration>96</duration>"));
+  // Overlapping piano m.1 uses <backup><duration>96</duration></backup>
+  const pianoM1 = pianoBody.split('<measure number="1">')[1].split("</measure>")[0];
+  assertStringIncludes(pianoM1, "<backup><duration>96</duration></backup>");
+  assertStringIncludes(pianoM1, "<voice>2</voice>");
+
+  // 2. Staff whole note beside a recording that hears two half notes does NOT append overlapping recording half note
+  const overlapRec = await reconcileArrangementSources({
+    songTitle: "Staff Overlap",
+    handwrittenStaves: [
+      { id: "s1", notes: [{ pitch: "C4", measure: 1, beat: 1, durationBeats: 4, lyric: "Whole" }] },
+    ],
+    recordings: [
+      {
+        id: "r1",
+        notes: [
+          { pitch: "C4", measure: 1, beat: 1, durationBeats: 2 },
+          { pitch: "D4", measure: 1, beat: 3, durationBeats: 2 },
+        ],
+      },
+    ],
+  });
+  assertEquals(overlapRec.confirmedNotes.length, 1);
+  assertEquals(
+    overlapRec.uncertainPassages.some((u) => u.reason === "recording-only-addition"),
+    true,
+  );
+
+  // 3. Major chords & 6/9 slash chords export accurately (never minor!)
+  const chordXml = buildReconciliationMusicXml(
+    "Chords",
+    [
+      {
+        partName: "melody",
+        role: "melody",
+        origin: "reconciled-sources",
+        notes: [
+          {
+            pitch: "C4",
+            measure: 1,
+            beat: 1,
+            durationBeats: 1,
+            chordSymbol: "Cmaj",
+            provenance: "both",
+            confirmed: true,
+          },
+          {
+            pitch: "D4",
+            measure: 1,
+            beat: 2,
+            durationBeats: 1,
+            chordSymbol: "CM",
+            provenance: "both",
+            confirmed: true,
+          },
+          {
+            pitch: "E4",
+            measure: 1,
+            beat: 3,
+            durationBeats: 1,
+            chordSymbol: "Cmaj6",
+            provenance: "both",
+            confirmed: true,
+          },
+          {
+            pitch: "F4",
+            measure: 1,
+            beat: 4,
+            durationBeats: 1,
+            chordSymbol: "C6/9",
+            provenance: "both",
+            confirmed: true,
+          },
+          {
+            pitch: "G4",
+            measure: 2,
+            beat: 1,
+            durationBeats: 2,
+            chordSymbol: "C6/9/G",
+            provenance: "both",
+            confirmed: true,
+          },
+          {
+            pitch: "A4",
+            measure: 2,
+            beat: 3,
+            durationBeats: 2,
+            chordSymbol: "Cm",
+            provenance: "both",
+            confirmed: true,
+          },
+        ],
+        measuresCovered: [1, 2],
+        missingMeasures: [],
+        isExperimental: false,
+        isOpenPlaceholder: false,
+      },
+    ],
+    2,
+  );
+  assertStringIncludes(chordXml, '<kind text="Cmaj">major</kind>');
+  assertStringIncludes(chordXml, '<kind text="CM">major</kind>');
+  assertStringIncludes(chordXml, '<kind text="Cmaj6">major-sixth</kind>');
+  assertStringIncludes(chordXml, '<kind text="C6/9">major-sixth</kind>');
+  assertStringIncludes(chordXml, '<kind text="C6/9/G">major-sixth</kind>');
+  assertStringIncludes(chordXml, "<bass><bass-step>G</bass-step></bass>");
+  assertStringIncludes(chordXml, '<kind text="Cm">minor</kind>');
+
+  // 4. Recorded harmony continuing into measure 2 expands score totalMeasures & flags missing melody
+  const harmonyPast = await reconcileArrangementSources(
+    {
+      songTitle: "Harmony Tail",
+      recordings: [
+        {
+          id: "rec-tail",
+          notes: [
+            { pitch: "G4", measure: 1, beat: 1, durationBeats: 4 },
+            { pitch: "B3", measure: 1, beat: 1, durationBeats: 4, voice: "harmony" },
+            { pitch: "C4", measure: 2, beat: 1, durationBeats: 4, voice: "harmony" },
+          ],
+        },
+      ],
+    },
+    { staffScope: "melody-and-harmony", releaseMode: false },
+  );
+  assertEquals(harmonyPast.missingMelodyMeasures, [2]);
+  assertEquals(harmonyPast.parts.find((p) => p.partName === "harmony")?.measuresCovered, [1, 2]);
+  assertEquals(harmonyPast.parts.find((p) => p.partName === "melody")?.missingMeasures, [2]);
+  assertStringIncludes(harmonyPast.musicXml ?? "", '<measure number="2">');
+});
+
+Deno.test("aligns repeated lyric words against full lyrics, writes off-note chord cues once, and handles lead-sheet-only recordings", async () => {
+  // 1a. Repeated words: "[G]Sing, oh sing, oh [D]sing" puts D on the THIRD "sing", not the second!
+  const repeatedSameLine = await reconcileArrangementSources({
+    songTitle: "Sing Repeated",
+    handwrittenStaves: [
+      {
+        id: "s1",
+        notes: [
+          { pitch: "G4", measure: 1, beat: 1, durationBeats: 1, lyric: "Sing" },
+          { pitch: "A4", measure: 1, beat: 2, durationBeats: 1, lyric: "oh" },
+          { pitch: "B4", measure: 1, beat: 3, durationBeats: 1, lyric: "sing" },
+          { pitch: "A4", measure: 1, beat: 4, durationBeats: 1, lyric: "oh" },
+          { pitch: "D5", measure: 2, beat: 1, durationBeats: 4, lyric: "sing" },
+        ],
+      },
+    ],
+    chordLyricSheet: {
+      id: "cl1",
+      song: {
+        metadata: { title: "Sing Repeated", mode: "single-tier" },
+        sections: [{ title: "V1", lines: [{ lyrics: "[G]Sing, oh sing, oh [D]sing" }] }],
+      },
+    },
+  });
+  assertEquals(repeatedSameLine.confirmedNotes.map((n) => [n.lyric, n.chordSymbol]), [
+    ["Sing", "G"],
+    ["oh", undefined],
+    ["sing", undefined],
+    ["oh", undefined],
+    ["sing", "D"],
+  ]);
+
+  // 1b. Repeated words across two lines: "[G]Hold the light till [D]morning" + "[C]Sing the [G]light"
+  const twoLines = await reconcileArrangementSources({
+    songTitle: "Two Lines",
+    handwrittenStaves: [
+      {
+        id: "s2",
+        notes: [
+          { pitch: "G4", measure: 1, beat: 1, durationBeats: 1, lyric: "Hold" },
+          { pitch: "G4", measure: 1, beat: 2, durationBeats: 1, lyric: "the" },
+          { pitch: "A4", measure: 1, beat: 3, durationBeats: 1, lyric: "light" },
+          { pitch: "A4", measure: 1, beat: 4, durationBeats: 1, lyric: "till" },
+          { pitch: "D5", measure: 2, beat: 1, durationBeats: 1, lyric: "morning" },
+          { pitch: "C5", measure: 2, beat: 2, durationBeats: 1, lyric: "Sing" },
+          { pitch: "B4", measure: 2, beat: 3, durationBeats: 1, lyric: "the" },
+          { pitch: "G4", measure: 2, beat: 4, durationBeats: 1, lyric: "light" },
+        ],
+      },
+    ],
+    chordLyricSheet: {
+      id: "cl2",
+      song: {
+        metadata: { title: "Two Lines", mode: "single-tier" },
+        sections: [{
+          title: "V1",
+          lines: [
+            { lyrics: "[G]Hold the light till [D]morning" },
+            { lyrics: "[C]Sing the [G]light" },
+          ],
+        }],
+      },
+    },
+  });
+  assertEquals(twoLines.confirmedNotes.map((n) => [n.lyric, n.chordSymbol]), [
+    ["Hold", "G"],
+    ["the", undefined],
+    ["light", undefined],
+    ["till", undefined],
+    ["morning", "D"],
+    ["Sing", "C"],
+    ["the", undefined],
+    ["light", "G"],
+  ]);
+
+  // 1c. Ambiguous match when repeated words match multiple positions leaves those chord positions open
+  const unclear = await reconcileArrangementSources({
+    songTitle: "Unclear",
+    handwrittenStaves: [
+      {
+        id: "s3",
+        notes: [
+          { pitch: "E4", measure: 1, beat: 1, durationBeats: 1, lyric: "Hold" },
+          { pitch: "G4", measure: 1, beat: 2, durationBeats: 1, lyric: "shine" },
+          { pitch: "A4", measure: 1, beat: 3, durationBeats: 1, lyric: "oh" },
+          { pitch: "B4", measure: 1, beat: 4, durationBeats: 1, lyric: "sing" },
+        ],
+      },
+    ],
+    chordLyricSheet: {
+      id: "cl3",
+      song: {
+        metadata: { title: "Unclear", mode: "single-tier" },
+        sections: [{ title: "V1", lines: [{ lyrics: "[G]Hold, [C]shine, oh sing, oh [D]sing" }] }],
+      },
+    },
+  });
+  assertEquals(unclear.confirmedNotes.map((n) => [n.lyric, n.chordSymbol]), [
+    ["Hold", "G"],
+    ["shine", "C"],
+    ["oh", undefined],
+    ["sing", undefined],
+  ]);
+
+  // 2. Chord cues under held whole note, on rests, and on 16th notes without duplicating
+  const cuesRes = await reconcileArrangementSources({
+    songTitle: "Chord Cues",
+    recordings: [
+      {
+        id: "rec-cue",
+        notes: [
+          // m.1: held whole note with chord change D on beat 3
+          { pitch: "G4", measure: 1, beat: 1, durationBeats: 4 },
+          // m.2: four 16th notes at beat 1 (G chord written ONCE), rest on beat 3 (D chord written there)
+          { pitch: "G4", measure: 2, beat: 1, durationBeats: 0.25 },
+          { pitch: "A4", measure: 2, beat: 1.25, durationBeats: 0.25 },
+          { pitch: "B4", measure: 2, beat: 1.5, durationBeats: 0.25 },
+          { pitch: "C5", measure: 2, beat: 1.75, durationBeats: 0.25 },
+          { pitch: "G4", measure: 2, beat: 4, durationBeats: 1 },
+        ],
+        chords: [
+          { measure: 1, beat: 1, chord: "G" },
+          { measure: 1, beat: 3, chord: "D" },
+          { measure: 2, beat: 1, chord: "G" },
+          { measure: 2, beat: 3, chord: "D" },
+        ],
+      },
+    ],
+  });
+  assertEquals(cuesRes.chordCues?.length, 4);
+  const xmlCues = cuesRes.musicXml ?? "";
+  const m1Xml = xmlCues.split('<measure number="1">')[1].split("</measure>")[0];
+  const m2Xml = xmlCues.split('<measure number="2">')[1].split("</measure>")[0];
+  assertEquals((m1Xml.match(/<kind text="D">/g) ?? []).length, 1);
+  assertStringIncludes(m1Xml, "<backup><duration>48</duration></backup>");
+  assertEquals((m2Xml.match(/<kind text="G">/g) ?? []).length, 1);
+  assertEquals((m2Xml.match(/<kind text="D">/g) ?? []).length, 1);
+
+  // 3. Recording with words + chords and no usable melody notes STILL succeeds in lead-sheet mode
+  const recLeadOnly = await reconcileArrangementSources(
+    {
+      songTitle: "Chords Only Rec",
+      recordings: [
+        {
+          id: "rec-no-mel",
+          chords: [
+            { measure: 1, beat: 1, chord: "G", lyric: "Hold" },
+            { measure: 1, beat: 3, chord: "D", lyric: "fast" },
+          ],
+          notes: [{ pitch: "C3", measure: 1, beat: 1, durationBeats: 4, instrument: "piano" }],
+        },
+      ],
+    },
+    { requestedOutput: "lead-sheet" },
+  );
+  assertEquals(recLeadOnly.status, "reconciled");
+  assertEquals(recLeadOnly.arrangementReady, true);
+  assertEquals(recLeadOnly.leadSheetAvailable, true);
+  assertEquals(recLeadOnly.melodyEstablished, false);
+  assertEquals(recLeadOnly.leadSheetDefinition?.sections[0].lines[0].lyrics, "[G]Hold [D]fast");
+});
+
+Deno.test("tracks superseded/unmatched corrections, merges staff lyrics without phantom recording blame, keeps unreviewed staff notes unconfirmed, and checks single-recording IDs", async () => {
+  // 1. Corrections: 3 whole-measure revisions, whole-measure superseding single-beat, duplicate beat, and no-match deletion
+  const corrRes = await reconcileArrangementSources({
+    songTitle: "Corrections Edge Cases",
+    musicianParts: [
+      {
+        id: "mel",
+        partName: "melody",
+        role: "melody",
+        origin: "human-midi",
+        notes: [
+          { pitch: "C5", measure: 1, beat: 1, durationBeats: 4 },
+          { pitch: "D5", measure: 2, beat: 2, durationBeats: 1 },
+        ],
+      },
+    ],
+    corrections: [
+      {
+        partName: "melody",
+        measure: 1,
+        description: "WM 1",
+        replacementNotes: [{ pitch: "D5", measure: 1, beat: 1, durationBeats: 4 }],
+      },
+      {
+        partName: "melody",
+        measure: 1,
+        description: "WM 2",
+        replacementNotes: [{ pitch: "E5", measure: 1, beat: 1, durationBeats: 4 }],
+      },
+      {
+        partName: "melody",
+        measure: 1,
+        description: "WM 3",
+        replacementNotes: [{ pitch: "F5", measure: 1, beat: 1, durationBeats: 4 }],
+      },
+      {
+        partName: "melody",
+        measure: 2,
+        beat: 2,
+        description: "Beat A",
+        replacementNotes: [{ pitch: "A4", measure: 2, beat: 2, durationBeats: 1 }],
+      },
+      {
+        partName: "melody",
+        measure: 2,
+        beat: 2,
+        description: "Beat B",
+        replacementNotes: [{ pitch: "B4", measure: 2, beat: 2, durationBeats: 1 }],
+      },
+      {
+        partName: "melody",
+        measure: 2,
+        description: "Whole m2",
+        replacementNotes: [{ pitch: "C5", measure: 2, beat: 1, durationBeats: 4 }],
+      },
+      {
+        partName: "melody",
+        measure: 9,
+        beat: 1,
+        description: "Ghost delete",
+        replacementNotes: [],
+      },
+    ],
+  });
+  assertEquals(corrRes.appliedCorrections.map((c) => c.description), ["WM 3", "Whole m2"]);
+  assertEquals(
+    corrRes.unappliedCorrections.map((c) => c.description).sort(),
+    ["Beat A", "Beat B", "Ghost delete", "WM 1", "WM 2"],
+  );
+
+  // 2. Musician MIDI melody + handwritten staff with lyrics & disagreement (no recording)
+  const midiWithStaff = await reconcileArrangementSources({
+    songTitle: "MIDI Plus Staff",
+    musicianParts: [
+      {
+        id: "p-mel",
+        partName: "melody",
+        role: "melody",
+        origin: "human-midi",
+        notes: [
+          { pitch: "C5", measure: 1, beat: 1, durationBeats: 2 },
+          { pitch: "D5", measure: 1, beat: 3, durationBeats: 2 },
+        ],
+      },
+    ],
+    handwrittenStaves: [
+      {
+        id: "staff-lyrics",
+        notes: [
+          { pitch: "C5", measure: 1, beat: 1, durationBeats: 2, lyric: "Dark" },
+          { pitch: "E5", measure: 1, beat: 3, durationBeats: 2, lyric: "light" },
+          { pitch: "G5", measure: 2, beat: 1, durationBeats: 2, lyric: "extra" },
+        ],
+      },
+    ],
+  });
+  assertEquals(midiWithStaff.confirmedNotes.map((n) => [n.pitch, n.lyric]), [
+    ["C5", "Dark"],
+    ["D5", "light"],
+  ]);
+  for (const u of midiWithStaff.uncertainPassages) {
+    assertFalse(u.detail.toLowerCase().includes("recording"));
+    assertEquals(u.recordingCandidate, undefined);
+  }
+  assertEquals(
+    midiWithStaff.uncertainPassages.some((u) => u.reason === "staff-only-addition"),
+    true,
+  );
+
+  // 3. Unreviewed handwritten-staff-only notes (incl. low-confidence 0.40) remain confirmed: false
+  const unreviewedStaff = await reconcileArrangementSources({
+    songTitle: "Unreviewed Staff",
+    handwrittenStaves: [
+      {
+        id: "s-raw",
+        notes: [
+          { pitch: "G4", measure: 1, beat: 1, durationBeats: 2 },
+          { pitch: "A4", measure: 1, beat: 3, durationBeats: 2, confidence: 0.4 },
+        ],
+      },
+    ],
+  });
+  assertEquals(unreviewedStaff.confirmedNotes.every((n) => n.confirmed === false), true);
+  assertEquals(unreviewedStaff.uncertainPassages.length, 1);
+
+  // 4. Unknown --recording-id fails even when only one eligible recording exists
+  await assertRejects(
+    () =>
+      reconcileArrangementSources(
+        {
+          recordings: [{
+            id: "only-take",
+            notes: [{ pitch: "G4", measure: 1, beat: 1, durationBeats: 4 }],
+          }],
+        },
+        { selectedRecordingId: "typo" },
+      ),
+    Error,
+    "Unknown selectedRecordingId",
   );
 });
