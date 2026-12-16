@@ -84,7 +84,8 @@ const AGY_ROSTER_ALIASES: Record<string, readonly string[]> = {
 
 /** An exact alias, or any effort of the approved model whose label keys the same roster entry. */
 function matchesAgyModel(model: string, entry: string): boolean {
-  const aliases = AGY_ROSTER_ALIASES[entry];
+  // Own keys only: a roster entry like "toString" must not resolve to an inherited function.
+  const aliases = Object.hasOwn(AGY_ROSTER_ALIASES, entry) ? AGY_ROSTER_ALIASES[entry] : undefined;
   if (!aliases) return false;
   if (aliases.includes(model)) return true;
   const label = agyModelLabel(model);

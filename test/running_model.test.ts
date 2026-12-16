@@ -622,6 +622,18 @@ Deno.test("running-model refuses ambiguous roster match for Gemini Carbon", () =
     await refuses(fixture, "Two author roster entries stand for gemini-4-carbon-high");
   }));
 
+Deno.test("running-model skips a roster entry named like an inherited property", () =>
+  withFixture(async (fixture) => {
+    await fixture.agy({
+      conversationId: "alpha",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath: "/tmp/alpha.jsonl",
+    });
+    fixture.options.readRoster = () =>
+      Promise.resolve(["constructor", "toString", "__proto__", "Gemini Carbon"]);
+    await succeeds(fixture, "Gemini Carbon");
+  }));
+
 Deno.test("running-model refuses unreadable record file", () =>
   withFixture(async (fixture) => {
     fixture.env.AGY_CONVERSATION_ID = "alpha";
