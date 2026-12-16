@@ -4,11 +4,12 @@
 // tests driving REAL agy PreToolUse payloads (carrying `modelName`, per
 // finding 7) through hooks/agy-hook-shim.sh + hooks/agy-model-guard.sh,
 // asserting the shim's emitted verdict is agy's `decision:"deny"` form for
-// a disallowed model, and `decision:"allow"` for an allowed high model.
+// a disallowed model, and `decision:"allow"` for an approved model at any effort.
 
 import { assert, assertEquals } from "@std/assert";
 import { checkSessionModel } from "../hooks/lib/check_agy_session_model.ts";
 import { matcherMatches } from "../hooks/lib/agy_hook_shim.ts";
+import { AGY_ACCEPTED_INPUTS, AGY_REJECTED_INPUTS } from "./support/agy_signing_fixture.ts";
 
 const SHIM_PATH = new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname;
 const GUARD_PATH = new URL("../hooks/agy-model-guard.sh", import.meta.url).pathname;
@@ -40,7 +41,10 @@ async function runDirect(payload: unknown): Promise<Result> {
   };
 }
 
-async function runViaShim(payload: unknown): Promise<{ decision: string; reason?: string }> {
+async function runViaShim(
+  payload: unknown,
+  switchPath = "/dev/null",
+): Promise<{ decision: string; reason?: string }> {
   const matcherB64 = btoa(".*");
   const cmd = new Deno.Command("bash", {
     args: [SHIM_PATH, "PreToolUse", matcherB64, GUARD_PATH],
@@ -50,7 +54,7 @@ async function runViaShim(payload: unknown): Promise<{ decision: string; reason?
     env: {
       ...Deno.env.toObject(),
       AGY_HOOK_RECORD_PATH: "off",
-      WORKFLOW_SWITCH_PATH: "/dev/null",
+      WORKFLOW_SWITCH_PATH: switchPath,
     },
   });
   const child = cmd.spawn();
@@ -91,27 +95,18 @@ Deno.test("checkSessionModel: Argon is retired and denied in every form", () => 
   }
 });
 
-Deno.test("checkSessionModel: Carbon and Opus at high pass; lower efforts and Orchestrator are denied", () => {
-  assert(checkSessionModel("gemini-4-carbon-high").allowed);
-  assert(checkSessionModel("claude-opus-5-5-high").allowed);
-  for (
-    const slug of [
-      "gemini-4-carbon-low",
-      "gemini-4-carbon-medium",
-      "gemini-pro-orchestrator",
-      "claude-opus-5-5-low",
-      "claude-opus-5-5-medium",
-    ]
-  ) {
-    assert(!checkSessionModel(slug).allowed, slug);
+Deno.test("checkSessionModel: Carbon and Opus pass at every effort; Orchestrator is denied", () => {
+  for (const effort of ["low", "medium", "high", "xhigh"]) {
+    assert(checkSessionModel(`gemini-4-carbon-${effort}`).allowed, effort);
+    assert(checkSessionModel(`claude-opus-5-5-${effort}`).allowed, effort);
   }
+  assert(!checkSessionModel("gemini-pro-orchestrator").allowed);
 });
 
-Deno.test("checkSessionModel: Neon at high passes, Neon at low, medium or xhigh is denied", () => {
-  assert(checkSessionModel("gemini-4-neon-high").allowed);
-  assert(!checkSessionModel("gemini-4-neon-low").allowed);
-  assert(!checkSessionModel("gemini-4-neon-medium").allowed);
-  assert(!checkSessionModel("gemini-4-neon-xhigh").allowed);
+Deno.test("checkSessionModel: Neon passes at low, medium, high and xhigh", () => {
+  for (const effort of ["low", "medium", "high", "xhigh"]) {
+    assert(checkSessionModel(`gemini-4-neon-${effort}`).allowed, effort);
+  }
 });
 
 Deno.test("checkSessionModel: below-floor and non-Flash slugs are denied", () => {
@@ -135,13 +130,20 @@ Deno.test("agy-model-guard.sh denies a disallowed modelName with exit 2", async 
   assert(res.stderr.includes("BLOCKED (agy-model guard)"), res.stderr);
 });
 
-Deno.test("agy-model-guard.sh allows an allowed high modelName", async () => {
+Deno.test("agy-model-guard.sh allows an approved modelName", async () => {
   const res = await runDirect({ modelName: "gemini-4-hydrogen-high" });
   assertEquals(res.code, 0, res.stderr);
 });
 
-Deno.test("agy-model-guard.sh allows Carbon and Opus high and denies Argon in every form", async () => {
-  for (const modelName of ["gemini-4-carbon-high", "claude-opus-5-5-high"]) {
+Deno.test("agy-model-guard.sh allows Carbon and Opus at any effort and denies Argon in every form", async () => {
+  for (
+    const modelName of [
+      "gemini-4-carbon-high",
+      "claude-opus-5-5-high",
+      "gemini-4-carbon-medium",
+      "claude-opus-5-5-medium",
+    ]
+  ) {
     const ok = await runDirect({ modelName });
     assertEquals(ok.code, 0, `${modelName}: ${ok.stderr}`);
   }
@@ -151,8 +153,6 @@ Deno.test("agy-model-guard.sh allows Carbon and Opus high and denies Argon in ev
       "gemini-4-argon-medium",
       "gemini-4-argon-low",
       "gemini-pro-orchestrator-argon",
-      "gemini-4-carbon-medium",
-      "claude-opus-5-5-medium",
     ]
   ) {
     const res = await runDirect({ modelName });
@@ -161,13 +161,10 @@ Deno.test("agy-model-guard.sh allows Carbon and Opus high and denies Argon in ev
   }
 });
 
-Deno.test("agy-model-guard.sh allows gemini-4-neon-high and denies Neon at low, medium or xhigh", async () => {
-  const ok = await runDirect({ modelName: "gemini-4-neon-high" });
-  assertEquals(ok.code, 0, ok.stderr);
-  for (const modelName of ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-xhigh"]) {
-    const res = await runDirect({ modelName });
-    assertEquals(res.code, 2, modelName);
-    assert(res.stderr.includes("BLOCKED (agy-model guard)"), res.stderr);
+Deno.test("agy-model-guard.sh allows Neon at low, medium, high and xhigh", async () => {
+  for (const effort of ["low", "medium", "high", "xhigh"]) {
+    const res = await runDirect({ modelName: `gemini-4-neon-${effort}` });
+    assertEquals(res.code, 0, `${effort}: ${res.stderr}`);
   }
 });
 
@@ -183,7 +180,7 @@ Deno.test("agy-model-guard.sh allows with additionalContext when modelName is ab
   assertEquals(output.hookEventName, "PreToolUse");
   assertEquals(output.permissionDecision, undefined);
   assert(output.additionalContext.includes("could not determine modelName"));
-  assert(output.additionalContext.includes("allowed high model"));
+  assert(output.additionalContext.includes("approved agy model"));
 });
 
 // --- End-to-end via the shim, real agy payload shape ---
@@ -201,7 +198,7 @@ Deno.test(
 );
 
 Deno.test(
-  "agy-native model guard: an allowed high modelName driven through the shim yields decision:allow",
+  "agy-native model guard: an approved modelName driven through the shim yields decision:allow",
   async () => {
     const verdict = await runViaShim({
       toolCall: { name: "run_command", args: { CommandLine: "ls" } },
@@ -234,7 +231,7 @@ Deno.test(
 );
 
 // Gmail matcher coverage only: model choice/cost dialogue belongs to handle-gmails,
-// while this session guard permits Hydrogen, Neon, Carbon, Sonnet and Opus high.
+// while this session guard permits Hydrogen, Neon, Carbon, Sonnet and Opus at any effort.
 
 Deno.test(
   "haiku-only-gmail-gate.sh's matcher never matches agy's raw (unprefixed) Gmail tool names",
@@ -246,12 +243,12 @@ Deno.test(
   },
 );
 
-Deno.test("Sonnet high is allowed through the direct hook and agy shim; low/medium are denied", async () => {
+Deno.test("Sonnet at high, medium and low is allowed through the direct hook and agy shim", async () => {
   for (
     const [modelName, decision, code] of [
       ["claude-sonnet-5-5-high", "allow", 0],
-      ["claude-sonnet-5-5-medium", "deny", 2],
-      ["claude-sonnet-5-5-low", "deny", 2],
+      ["claude-sonnet-5-5-medium", "allow", 0],
+      ["claude-sonnet-5-5-low", "allow", 0],
     ] as const
   ) {
     assertEquals((await runDirect({ modelName })).code, code, modelName);
@@ -260,5 +257,93 @@ Deno.test("Sonnet high is allowed through the direct hook and agy shim; low/medi
       decision,
       modelName,
     );
+  }
+});
+
+// --- The operator changes effort (tier-order design, "The agy model guard" and "Choosing reasoning
+// effort"): every approved slug passes on a read and on a command, with no release and with an
+// expired one, and the next call after a switch needs nothing else. ---
+
+const ACCEPTED_SLUGS = AGY_ACCEPTED_INPUTS.map(([input]) => input).filter((input) =>
+  !input.includes(" ")
+);
+const READ_CALL = { name: "read_file", args: { Path: "/tmp/notes.md" } };
+const COMMAND_CALL = { name: "run_command", args: { CommandLine: "ls", Cwd: "/tmp" } };
+
+async function withExpiredRelease(run: (switchPath: string) => Promise<void>): Promise<void> {
+  const dir = await Deno.makeTempDir();
+  try {
+    const switchPath = `${dir}/switch.json`;
+    await Deno.writeTextFile(
+      switchPath,
+      JSON.stringify({
+        guard: "agy-model-guard",
+        expires_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      }),
+    );
+    await run(switchPath);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+for (
+  const [name, withRelease] of [
+    ["no release", (run: (switchPath: string) => Promise<void>) => run("/dev/null")],
+    ["an expired release", withExpiredRelease],
+  ] as const
+) {
+  Deno.test(`shim: every approved slug is allowed on read_file and run_command with ${name}`, async () => {
+    await withRelease(async (switchPath) => {
+      const verdicts = await Promise.all(
+        ACCEPTED_SLUGS.flatMap((modelName) =>
+          [READ_CALL, COMMAND_CALL].map(async (toolCall) => ({
+            modelName,
+            tool: toolCall.name,
+            verdict: await runViaShim({ toolCall, modelName }, switchPath),
+          }))
+        ),
+      );
+      for (const { modelName, tool, verdict } of verdicts) {
+        assertEquals(verdict.decision, "allow", `${modelName} on ${tool}: ${verdict.reason}`);
+      }
+    });
+  });
+
+  Deno.test(`shim: switching Neon High to XHigh works on the very next read and command with ${name}`, async () => {
+    await withRelease(async (switchPath) => {
+      for (const modelName of ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high"]) {
+        for (const toolCall of [READ_CALL, COMMAND_CALL]) {
+          const verdict = await runViaShim({ toolCall, modelName }, switchPath);
+          assertEquals(verdict.decision, "allow", `${modelName} on ${toolCall.name}`);
+        }
+      }
+    });
+  });
+
+  Deno.test(`shim: inputs naming no approved model are denied on read_file and run_command with ${name}`, async () => {
+    await withRelease(async (switchPath) => {
+      const verdicts = await Promise.all(
+        AGY_REJECTED_INPUTS.filter((input) => input !== "").flatMap((modelName) =>
+          [READ_CALL, COMMAND_CALL].map(async (toolCall) => ({
+            modelName,
+            tool: toolCall.name,
+            verdict: await runViaShim({ toolCall, modelName }, switchPath),
+          }))
+        ),
+      );
+      for (const { modelName, tool, verdict } of verdicts) {
+        assertEquals(verdict.decision, "deny", `${JSON.stringify(modelName)} on ${tool}`);
+        assert(verdict.reason?.includes("is not an approved agy model"), verdict.reason);
+      }
+    });
+  });
+}
+
+Deno.test("shim: a missing modelName still proceeds with a note on read_file and run_command", async () => {
+  for (const toolCall of [READ_CALL, COMMAND_CALL]) {
+    const verdict = await runViaShim({ toolCall });
+    assertEquals(verdict.decision, "allow", toolCall.name);
+    assert(verdict.reason?.includes("could not determine modelName"), verdict.reason);
   }
 });

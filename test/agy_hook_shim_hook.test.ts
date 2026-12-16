@@ -2299,3 +2299,37 @@ Deno.test("PostToolUse output case 10: shim falls back to a clean transcript ove
     assert(!res.stderr.includes("Argument list too long"), res.stderr);
   });
 });
+
+// Tier-order design, "Choosing reasoning effort": effort never changes action permissions. An
+// operator's XHigh session passes the model guard, while each unrelated guard still refuses its
+// own actions through the same unchanged shim.
+Deno.test("shim: an XHigh session passes the model guard while unrelated guards still refuse", async () => {
+  const modelName = "gemini-4-neon-xhigh";
+  const sendEmail = {
+    toolCall: { name: "send_email", args: { to: "someone@example.com", subject: "x", body: "x" } },
+    conversationId: "conv-1",
+    stepIdx: 1,
+    modelName,
+  };
+  const modelGuard = await runShim("PreToolUse", ".*", "agy-model-guard.sh", sendEmail, {
+    WORKFLOW_SWITCH_PATH: "/dev/null",
+  });
+  assertEquals(modelGuard.decision, "allow", modelGuard.stdout + modelGuard.stderr);
+
+  const gmailFence = await runShim(
+    "PreToolUse",
+    "send_email",
+    "block-agy-gmail-send-delete.sh",
+    sendEmail,
+  );
+  assertEquals(gmailFence.decision, "deny", gmailFence.stdout + gmailFence.stderr);
+
+  const launch = await runShim(
+    "PreToolUse",
+    "Bash",
+    "block-agy-non-flash-model.sh",
+    agyRunCommand('agy --model gemini-4-argon-high -p="x"', { modelName }),
+    { WORKFLOW_SWITCH_PATH: "/dev/null" },
+  );
+  assertEquals(launch.decision, "deny", launch.stdout + launch.stderr);
+});
