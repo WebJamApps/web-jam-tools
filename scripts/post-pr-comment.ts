@@ -8,6 +8,7 @@
 import { probeRoster } from "../hooks/lib/authored_by_footer.ts";
 import {
   extractFooterEntries,
+  readBodyFile,
   REVIEW_SUMMARY_HEADER,
   rewriteSigningLines,
   runFormGuards,
@@ -51,18 +52,21 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 1;
   }
 
-  const originalBody = await deps.readFileText(opts.bodyFile);
+  let originalBody: string;
   let body: string;
   try {
+    originalBody = await readBodyFile(deps, opts.bodyFile);
     body = await rewriteSigningLines(originalBody, deps.signing);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;
   }
+  // A body carrying the review header is a Step 4 follow-up review; any other
+  // comment (e.g. a "Fixed by" note) is posted exactly as before.
+  const isReview = body.includes(REVIEW_SUMMARY_HEADER);
   const formResult = runFormGuards(body, {
-    // A body carrying the review header is a Step 4 follow-up review; any other
-    // comment (e.g. a "Fixed by" note) is posted exactly as before.
-    requireReviewerLine: body.includes(REVIEW_SUMMARY_HEADER),
+    requireReviewerLine: isReview,
+    ...(isReview ? { reviewForm: "follow-up" as const } : {}),
   });
   if (!formResult.ok) {
     console.error(formResult.error);

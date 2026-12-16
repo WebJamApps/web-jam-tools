@@ -15,6 +15,7 @@
  */
 import {
   isAlreadyReviewedAtHeadSha,
+  readBodyFile,
   rewriteSigningLines,
   runFormGuards,
 } from "./gh-write/guard.ts";
@@ -79,15 +80,20 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 1;
   }
 
-  const originalBody = await deps.readFileText(opts.bodyFile);
+  let originalBody: string;
   let body: string;
   try {
+    originalBody = await readBodyFile(deps, opts.bodyFile);
     body = await rewriteSigningLines(originalBody, deps.signing, true);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;
   }
-  const formResult = runFormGuards(body, { requireReviewHeader: true, requireReviewerLine: true });
+  const formResult = runFormGuards(body, {
+    requireReviewHeader: true,
+    requireReviewerLine: true,
+    reviewForm: "review",
+  });
   if (!formResult.ok) {
     console.error(formResult.error);
     return 1;
