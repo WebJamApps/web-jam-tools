@@ -2,6 +2,22 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 
 const hook = new URL("../hooks/block-codex-gmail-write.sh", import.meta.url).pathname;
 
+/**
+ * Sends a payload to a hook's stdin. A hook that refuses before it reads stdin (a failed readlink,
+ * a runner that cannot start) can exit before this write lands, and the write then fails with
+ * BrokenPipe. That is the hook having already decided, not a test failure, so only that error is
+ * ignored and the exit code and stderr stay the assertions.
+ */
+async function sendPayload(child: Deno.ChildProcess, payload: string): Promise<void> {
+  const input = child.stdin.getWriter();
+  try {
+    await input.write(new TextEncoder().encode(payload));
+    await input.close();
+  } catch (error) {
+    if (!(error instanceof Deno.errors.BrokenPipe)) throw error;
+  }
+}
+
 async function invokeHook(payload: string, path?: string) {
   const child = new Deno.Command(hook, {
     // A test PATH must reach the hook exactly as given. CircleCI's BASH_ENV re-exports PATH with
@@ -15,9 +31,7 @@ async function invokeHook(payload: string, path?: string) {
     stdout: "piped",
     stderr: "piped",
   }).spawn();
-  const input = child.stdin.getWriter();
-  await input.write(new TextEncoder().encode(payload));
-  await input.close();
+  await sendPayload(child, payload);
   const { code, stdout, stderr } = await child.output();
   const decoder = new TextDecoder();
   return { code, stdout: decoder.decode(stdout), stderr: decoder.decode(stderr) };
@@ -228,9 +242,7 @@ Deno.test("Codex Gmail hook refuses with exit 2 when the shared runner cannot st
       stdout: "piped",
       stderr: "piped",
     }).spawn();
-    const input = child.stdin.getWriter();
-    await input.write(new TextEncoder().encode(preToolUse("list_labels", {})));
-    await input.close();
+    await sendPayload(child, preToolUse("list_labels", {}));
     const { code, stdout, stderr } = await child.output();
     assertEquals(code, 2);
     assertEquals(new TextDecoder().decode(stdout), "");
