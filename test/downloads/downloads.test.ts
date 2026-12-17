@@ -23,6 +23,7 @@ import {
   extractEmbeddedCoverBytes,
   type FfprobeReport,
   type MediaRunner,
+  mp3SampleRateFor,
   normalizeSha256,
   pcmFormatForBitDepth,
   probeMedia,
@@ -288,6 +289,103 @@ Deno.test("zip builder and reader roundtrip STORE and DEFLATE entries and reject
   await assertRejects(() => readZipArchive(badCrcZip), Error, "CRC-32 mismatch");
 });
 
+async function unzipTest(zipPath: string): Promise<{ code: number; output: string }> {
+  const res = await new Deno.Command("unzip", {
+    args: ["-t", zipPath],
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  const decoder = new TextDecoder();
+  return { code: res.code, output: decoder.decode(res.stdout) + decoder.decode(res.stderr) };
+}
+
+Deno.test("zip reader rejects local headers that disagree with the Central Directory, as a standard extractor does", async () => {
+  const enc = new TextEncoder();
+  const payload = enc.encode("track one bytes");
+  const name = "01 - Track One.mp3";
+  const nameLen = enc.encode(name).length;
+  const valid = buildZipArchive([
+    { name, data: payload },
+    { name: "cover.png", data: enc.encode("cover bytes") },
+  ]);
+  // The first entry's local header starts the archive: flags 6, method 8, CRC 14, sizes 18 and 22.
+  const tampered = (mutate: (view: DataView) => void): Uint8Array => {
+    const copy = valid.slice();
+    mutate(new DataView(copy.buffer));
+    return copy;
+  };
+
+  const tempDir = await Deno.makeTempDir({ prefix: "zip-local-header-" });
+  try {
+    const validPath = path.join(tempDir, "valid.zip");
+    await Deno.writeFile(validPath, valid);
+    assertEquals((await unzipTest(validPath)).code, 0, "the untampered archive must extract");
+    assertEquals((await readZipArchive(valid)).length, 2);
+
+    // Only the local method changes to DEFLATE: the Central Directory, names and CRCs still match.
+    const badMethod = tampered((v) => v.setUint16(8, 8, true));
+    const badMethodPath = path.join(tempDir, "bad-method.zip");
+    await Deno.writeFile(badMethodPath, badMethod);
+    const extracted = await unzipTest(badMethodPath);
+    assert(extracted.code !== 0, "unzip must refuse the archive whose local method was changed");
+    assertStringIncludes(extracted.output, "inflate");
+    await assertRejects(
+      () => readZipArchive(badMethod),
+      Error,
+      "local header compression method 8 mismatches Central Directory method 0",
+    );
+
+    await assertRejects(
+      () => readZipArchive(tampered((v) => v.setUint16(6, 0, true))),
+      Error,
+      "local header flags 0x0 mismatch Central Directory 0x800",
+    );
+    await assertRejects(
+      () => readZipArchive(tampered((v) => v.setUint32(14, crc32(payload) ^ 1, true))),
+      Error,
+      "local header checksum or sizes mismatch",
+    );
+    await assertRejects(
+      () => readZipArchive(tampered((v) => v.setUint32(18, payload.length + 1, true))),
+      Error,
+      "local header checksum or sizes mismatch",
+    );
+    await assertRejects(
+      () => readZipArchive(tampered((v) => v.setUint32(22, payload.length + 1, true))),
+      Error,
+      "local header checksum or sizes mismatch",
+    );
+
+    // A streamed entry sets the data-descriptor flag, leaves the local CRC and sizes zero and
+    // follows its data with a descriptor; both the standard extractor and this reader accept it.
+    const single = buildZipArchive([{ name, data: payload }]);
+    const dataEnd = 30 + nameLen + payload.length;
+    const streamed = new Uint8Array(single.length + 16);
+    streamed.set(single.subarray(0, dataEnd), 0);
+    streamed.set(single.subarray(dataEnd), dataEnd + 16);
+    const sv = new DataView(streamed.buffer);
+    sv.setUint16(6, 0x0808, true);
+    sv.setUint32(14, 0, true);
+    sv.setUint32(18, 0, true);
+    sv.setUint32(22, 0, true);
+    sv.setUint32(dataEnd, 0x08074b50, true);
+    sv.setUint32(dataEnd + 4, crc32(payload), true);
+    sv.setUint32(dataEnd + 8, payload.length, true);
+    sv.setUint32(dataEnd + 12, payload.length, true);
+    sv.setUint16(dataEnd + 16 + 8, 0x0808, true); // Central Directory flags
+    sv.setUint32(streamed.length - 22 + 16, dataEnd + 16, true); // Central Directory offset
+    const streamedPath = path.join(tempDir, "streamed.zip");
+    await Deno.writeFile(streamedPath, streamed);
+    assertEquals((await unzipTest(streamedPath)).code, 0, "the streamed archive must extract");
+    const streamedEntries = await readZipArchive(streamed);
+    assertEquals(streamedEntries.map((e) => e.name), [name]);
+    assertEquals(streamedEntries[0].data, payload);
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
 Deno.test("public metadata sanitization, filename formatting, and spec validation refuse leaks", () => {
   assertEquals(normalizeSha256("  " + "A".repeat(64) + " ", "sha"), "a".repeat(64));
   let threw = false;
@@ -521,6 +619,110 @@ Deno.test("single release (24-bit/48kHz stereo): strips WAV notes, preserves FLA
     await Deno.remove(tempRoot, { recursive: true });
   }
 });
+
+for (
+  const { sampleRate, bitDepth, mp3Rate } of [
+    { sampleRate: 96000, bitDepth: 24, mp3Rate: 48000 },
+    { sampleRate: 88200, bitDepth: 16, mp3Rate: 44100 },
+  ] as const
+) {
+  Deno.test(`approved ${sampleRate} Hz / ${bitDepth}-bit master: FLAC keeps the master rate, MP3 is encoded from the WAV at ${mp3Rate} Hz, and an MP3 short of the master is still rejected`, async () => {
+    const tempRoot = await Deno.makeTempDir({ prefix: "wjt-dl-hirate-" });
+    try {
+      const mastersDir = path.join(tempRoot, "masters");
+      const releasesDir = path.join(tempRoot, "releases");
+      await Deno.mkdir(mastersDir, { recursive: true });
+
+      const wavPath = path.join(mastersDir, "high-rate.wav");
+      const wavSha = await createSyntheticStereoWav(wavPath, {
+        sampleRate,
+        bitDepth,
+        freqL: 440,
+        freqR: 660,
+      });
+      const coverPath = path.join(mastersDir, "cover.png");
+      const coverSha = await createSyntheticCover(coverPath, "teal");
+      const spec: ReleaseSpec = {
+        releaseId: "high-rate",
+        version: "v1.0.0",
+        releaseTitle: "High Rate",
+        releaseType: "single",
+        artist: "Josh & Maria Sherman",
+        albumArtist: "Josh & Maria Sherman",
+        coverPath,
+        coverSha256: coverSha,
+        year: "2026",
+        tracks: [{
+          trackNumber: 1,
+          recordingId: "rec-high-rate-studio",
+          title: "High Rate",
+          version: "Studio",
+          writers: ["Josh Sherman"],
+          isrc: "USWJM2600020",
+          masterWavPath: wavPath,
+          approvedWavSha256: wavSha,
+          bothMusiciansApproved: true,
+        }],
+      };
+
+      const master = await validateMasterWav(wavPath, wavSha);
+      assertEquals(master.sampleRate, sampleRate);
+      assertEquals(master.bitDepth, bitDepth);
+
+      // Both exports are prepared and verified; the manifest records each file's own rate.
+      const res = await prepareReleaseDownloads(spec, { releasesDir });
+      const track = res.manifest.tracks[0];
+      assertEquals(track.flac.sampleRate, sampleRate);
+      assertEquals(track.flac.bitDepth, bitDepth);
+      assertEquals(track.mp3.sampleRate, mp3Rate);
+      assertEquals(track.mp3.bitrateBps, 320000);
+
+      // FLAC is lossless at the master's rate; MP3 decodes to the master's length at the MP3 rate.
+      const flacPath = path.join(res.downloadsDir, track.flac.filename);
+      assertEquals(
+        await sha256Bytes(await decodePcmBytes(flacPath, bitDepth)),
+        master.pcmSha256,
+      );
+      const mp3Path = path.join(res.downloadsDir, track.mp3.filename);
+      const mp3Pcm = await decodePcmBytes(mp3Path, bitDepth);
+      const mp3Frames = mp3Pcm.length / (master.channels * (bitDepth / 8));
+      assert(
+        Math.abs(mp3Frames - master.sampleFrames * mp3Rate / sampleRate) <= 1152,
+        `MP3 decoded to ${mp3Frames} samples for a ${master.sampleFrames}-sample master`,
+      );
+
+      // Verification scales the master's length to the MP3 rate: the intact export passes, and an
+      // export that is more than one MP3 frame short of that scaled length is rejected.
+      const cover = await validateCoverImage(coverPath, coverSha);
+      const verified = await verifyExportedTrack({
+        filePath: mp3Path,
+        format: "mp3",
+        master,
+        cover,
+        expectedTags: track.mp3.tags,
+      });
+      assertEquals(verified.sampleRate, mp3Rate);
+      const missingMp3Frames = 4 * 1152;
+      await assertRejects(
+        () =>
+          verifyExportedTrack({
+            filePath: mp3Path,
+            format: "mp3",
+            master: {
+              ...master,
+              sampleFrames: master.sampleFrames + missingMp3Frames * sampleRate / mp3Rate,
+            },
+            cover,
+            expectedTags: track.mp3.tags,
+          }),
+        Error,
+        "Decoded MP3 audio length",
+      );
+    } finally {
+      await Deno.remove(tempRoot, { recursive: true });
+    }
+  });
+}
 
 Deno.test("album downloads (16-bit/44.1kHz + duplicate song title versions): packages ordered MP3/FLAC ZIPs, reuses unchanged artifacts, and holds prior verified release on failure", async () => {
   const tempRoot = await Deno.makeTempDir({ prefix: "wjt-dl-album-" });
@@ -1719,18 +1921,26 @@ Deno.test("media verification unit guards reject bitrate mismatch, PCM mismatch,
     assertEquals(await Deno.readTextFile(txFirst.manifestPath), oldManifestText);
     assertEquals(await Deno.readTextFile(txFirst.statePath), oldStateText);
 
-    // 14. Master WAV above 48 kHz is refused up front with plain message (Suggestion)
-    const wav96Path = path.join(tempRoot, "master-96k.wav");
-    const wav96Sha = await createSyntheticStereoWav(wav96Path, {
-      sampleRate: 96000,
+    // 14. MP3 can carry only the 44.1 and 48 kHz families, so each master rate maps to the family
+    // rate that divides it; a rate in neither family is refused up front with a plain message.
+    assertEquals(
+      [44100, 48000, 88200, 96000, 176400, 192000].map(mp3SampleRateFor),
+      [44100, 48000, 44100, 48000, 44100, 48000],
+    );
+    for (const unsupported of [0, -48000, 22050, 32000, 50000, 47999.5, NaN]) {
+      assertEquals(mp3SampleRateFor(unsupported), undefined, `rate ${unsupported}`);
+    }
+    const wav50Path = path.join(tempRoot, "master-50k.wav");
+    const wav50Sha = await createSyntheticStereoWav(wav50Path, {
+      sampleRate: 50000,
       bitDepth: 24,
       freqL: 440,
       freqR: 440,
     });
     await assertRejects(
-      () => validateMasterWav(wav96Path, wav96Sha),
+      () => validateMasterWav(wav50Path, wav50Sha),
       Error,
-      "expected 44100–48000 Hz",
+      "unsupported sample rate (50000)",
     );
   } finally {
     await Deno.remove(tempRoot, { recursive: true });

@@ -28,6 +28,29 @@ const textDecoder = new TextDecoder();
 /** Samples per channel in one MPEG-1 Layer III frame: the most an MP3 export may differ from its master. */
 const MP3_FRAME_SAMPLES = 1152;
 
+/**
+ * Sample rate of the MP3 export for a master at `masterSampleRate`, or undefined when the master's
+ * rate belongs to neither the 44.1 kHz nor the 48 kHz family. FLAC keeps the master's rate; MP3 can
+ * carry only 44.1 or 48 kHz here, so a higher-rate master is encoded straight from the WAV at the
+ * family rate that divides it (96 and 192 kHz to 48 kHz, 88.2 and 176.4 kHz to 44.1 kHz).
+ */
+export function mp3SampleRateFor(masterSampleRate: number): number | undefined {
+  if (!Number.isInteger(masterSampleRate) || masterSampleRate <= 0) return undefined;
+  if (masterSampleRate % 48000 === 0) return 48000;
+  if (masterSampleRate % 44100 === 0) return 44100;
+  return undefined;
+}
+
+function requireMp3SampleRate(masterSampleRate: number): number {
+  const rate = mp3SampleRateFor(masterSampleRate);
+  if (rate === undefined) {
+    throw new Error(
+      `Master sample rate ${masterSampleRate} Hz has no MP3 export rate; expected a whole multiple of 44100 or 48000 Hz`,
+    );
+  }
+  return rate;
+}
+
 const PATH_LEAK_RE = /(?:^|[\s"'(=])(?:~\/|\/home\/|\/Users\/|\/tmp\/|[A-Za-z]:\\)/;
 
 export const ALLOWED_PUBLIC_TAG_KEYS_BY_FORMAT: Record<AudioFormat, ReadonlySet<string>> = {
@@ -353,9 +376,9 @@ export async function validateMasterWav(
     throw new Error(`Master WAV '${wavPath}' must be stereo (2 channels, got ${stream.channels})`);
   }
   const sampleRate = Number(stream.sample_rate ?? 0);
-  if (!Number.isInteger(sampleRate) || sampleRate < 44100 || sampleRate > 48000) {
+  if (mp3SampleRateFor(sampleRate) === undefined) {
     throw new Error(
-      `Master WAV '${wavPath}' has unsupported sample rate (${stream.sample_rate}); expected 44100–48000 Hz stereo master for MP3/FLAC export`,
+      `Master WAV '${wavPath}' has unsupported sample rate (${stream.sample_rate}); expected a stereo master at a whole multiple of 44100 or 48000 Hz (for example 44100, 48000, 88200, 96000 or 192000) for MP3/FLAC export`,
     );
   }
   const bitDepth = parseStreamBitDepth(stream);
@@ -521,7 +544,7 @@ export async function exportTrackFormat(params: {
       "-maxrate",
       "320k",
       "-ar",
-      String(master.sampleRate),
+      String(requireMp3SampleRate(master.sampleRate)),
       "-id3v2_version",
       "3",
       "-c:v",
@@ -602,9 +625,12 @@ export async function verifyExportedTrack(params: {
     );
   }
   const sampleRate = Number(audioStream.sample_rate ?? 0);
-  if (sampleRate !== master.sampleRate) {
+  const expectedSampleRate = format === "mp3"
+    ? requireMp3SampleRate(master.sampleRate)
+    : master.sampleRate;
+  if (sampleRate !== expectedSampleRate) {
     throw new Error(
-      `Exported file '${filePath}' sample rate mismatch (expected ${master.sampleRate}, got ${sampleRate})`,
+      `Exported file '${filePath}' sample rate mismatch (expected ${expectedSampleRate}, got ${sampleRate})`,
     );
   }
 
@@ -650,12 +676,14 @@ export async function verifyExportedTrack(params: {
       );
     }
     const decodedMp3Pcm = await decodePcmBytes(filePath, master.bitDepth, runner);
-    // FFmpeg decodes a complete export to the master's exact sample count, so any
-    // shortfall beyond one MP3 frame is audio missing from the end of the song.
+    // FFmpeg decodes a complete export to the master's sample count at the MP3's rate (the
+    // master's count scaled when the MP3 was resampled), so any shortfall beyond one MP3
+    // frame is audio missing from the end of the song.
     const decodedFrames = decodedMp3Pcm.length / (master.channels * (master.bitDepth / 8));
-    if (Math.abs(decodedFrames - master.sampleFrames) > MP3_FRAME_SAMPLES) {
+    const expectedFrames = master.sampleFrames * expectedSampleRate / master.sampleRate;
+    if (Math.abs(decodedFrames - expectedFrames) > MP3_FRAME_SAMPLES) {
       throw new Error(
-        `Decoded MP3 audio length ${decodedFrames} samples deviates from master ${master.sampleFrames} samples by more than one MP3 frame (${MP3_FRAME_SAMPLES} samples) in '${filePath}'`,
+        `Decoded MP3 audio length ${decodedFrames} samples deviates from master ${expectedFrames} samples (${master.sampleFrames} at ${master.sampleRate} Hz, scaled to ${expectedSampleRate} Hz) by more than one MP3 frame (${MP3_FRAME_SAMPLES} samples) in '${filePath}'`,
       );
     }
   }

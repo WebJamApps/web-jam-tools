@@ -20,6 +20,7 @@ const CRC32_TABLE = (() => {
 })();
 
 const UTF8_FLAG = 0x0800;
+const DATA_DESCRIPTOR_FLAG = 0x0008;
 const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
 const LOCAL_FILE_SIG = 0x04034b50;
@@ -266,6 +267,38 @@ export async function readZipArchive(bytes: Uint8Array): Promise<ZipReadEntry[]>
       throw new Error(`Corrupt ZIP archive: invalid local header signature for ${name}`);
     }
 
+    if (compressionMethod !== METHOD_STORE && compressionMethod !== METHOD_DEFLATE) {
+      throw new Error(`Unsupported ZIP compression method ${compressionMethod} for ${name}`);
+    }
+
+    // An extractor reads the local header, so it must agree with the Central Directory this
+    // reader trusts; otherwise an archive can verify here yet fail to extract for a listener.
+    const localFlags = view.getUint16(localOffset + 6, true);
+    if (localFlags !== flags) {
+      throw new Error(
+        `Corrupt ZIP archive: local header flags 0x${
+          localFlags.toString(16)
+        } mismatch Central Directory 0x${flags.toString(16)} for ${name}`,
+      );
+    }
+    const localMethod = view.getUint16(localOffset + 8, true);
+    if (localMethod !== compressionMethod) {
+      throw new Error(
+        `Corrupt ZIP archive: local header compression method ${localMethod} mismatches Central Directory method ${compressionMethod} for ${name}`,
+      );
+    }
+    // With a data descriptor the local CRC and sizes are legitimately zero; otherwise they must match.
+    if (
+      (flags & DATA_DESCRIPTOR_FLAG) === 0 &&
+      (view.getUint32(localOffset + 14, true) !== expectedCrc ||
+        view.getUint32(localOffset + 18, true) !== compSize ||
+        view.getUint32(localOffset + 22, true) !== uncompSize)
+    ) {
+      throw new Error(
+        `Corrupt ZIP archive: local header checksum or sizes mismatch Central Directory for ${name}`,
+      );
+    }
+
     const localNameLen = view.getUint16(localOffset + 26, true);
     const localExtraLen = view.getUint16(localOffset + 28, true);
     const localNameStart = localOffset + 30;
@@ -292,10 +325,8 @@ export async function readZipArchive(bytes: Uint8Array): Promise<ZipReadEntry[]>
         throw new Error(`Corrupt STORE ZIP entry ${name}: size mismatch`);
       }
       data = bytes.slice(dataStart, dataStart + compSize);
-    } else if (compressionMethod === METHOD_DEFLATE) {
-      data = await inflateRawStrict(compressed);
     } else {
-      throw new Error(`Unsupported ZIP compression method ${compressionMethod} for ${name}`);
+      data = await inflateRawStrict(compressed);
     }
 
     if (data.length !== uncompSize) {
