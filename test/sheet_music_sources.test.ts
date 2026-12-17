@@ -978,6 +978,150 @@ Deno.test("launcher and CLI refuse --output through symlinks and unreadable path
   }
 });
 
+/**
+ * Runs `run` with a stand-in `ffprobe` that edits (or removes) `target` once the run has
+ * fingerprinted its sources, which is how a source changes while the run is going.
+ */
+async function withSourceChangedMidRun(
+  target: string,
+  change: "edit" | "remove",
+  run: () => Promise<void>,
+): Promise<void> {
+  const binDir = await Deno.makeTempDir({ prefix: "reconcile-probe-bin-" });
+  const originalPathEnv = Deno.env.get("PATH") ?? "";
+  const touch = change === "edit" ? `echo "edited mid-run" >> "${target}"` : `rm -f "${target}"`;
+  try {
+    await Deno.writeTextFile(
+      path.join(binDir, "ffprobe"),
+      `#!/usr/bin/env bash
+${touch}
+echo '{"format":{"duration":"1.0"},"streams":[{"codec_name":"pcm_s16le","channels":1,"sample_rate":"44100"}]}'
+`,
+      { mode: 0o755 },
+    );
+    Deno.env.set("PATH", `${binDir}:${originalPathEnv}`);
+    await run();
+  } finally {
+    Deno.env.set("PATH", originalPathEnv);
+    await Deno.remove(binDir, { recursive: true });
+  }
+}
+
+Deno.test("every return path stops the run when a source changes or disappears while it runs", async (t) => {
+  const tempRoot = await Deno.makeTempDir({ prefix: "reconcile-preserve-test-" });
+  const takeOne = path.join(tempRoot, "take-1.wav");
+  const takeTwo = path.join(tempRoot, "take-2.wav");
+  const noMelodyRecording = {
+    id: "r1",
+    audioPath: takeOne,
+    chords: [
+      { measure: 1, beat: 1, chord: "G", lyric: "Hold" },
+      { measure: 1, beat: 3, chord: "D", lyric: "fast" },
+    ],
+    notes: [{ pitch: "C3", measure: 1, beat: 1, durationBeats: 4, instrument: "piano" }],
+  };
+  const cases: Array<{
+    name: string;
+    change: "edit" | "remove";
+    input: ArrangementSourcesInput;
+    options: NonNullable<Parameters<typeof reconcileArrangementSources>[1]>;
+  }> = [
+    {
+      name: "main path (control: it already stops)",
+      change: "edit",
+      input: {
+        recordings: [{
+          id: "r1",
+          audioPath: takeOne,
+          notes: [{ pitch: "C5", measure: 1, beat: 1, durationBeats: 4 }],
+        }],
+      },
+      options: {},
+    },
+    {
+      name: "selection required between two recordings",
+      change: "edit",
+      input: {
+        recordings: [
+          { id: "r1", audioPath: takeOne, notes: [] },
+          { id: "r2", audioPath: takeTwo, notes: [] },
+        ],
+      },
+      options: {},
+    },
+    {
+      name: "chord sheet only, waiting for a melody",
+      change: "edit",
+      input: {
+        chordLyricSheet: { id: "c1", song: CHORD_LYRIC_FIXTURE },
+        recordings: [{ id: "ai", audioPath: takeOne, origin: "ai-experiment", notes: [] }],
+      },
+      options: { releaseMode: true },
+    },
+    {
+      name: "lead sheet built without melody notes",
+      change: "edit",
+      input: { recordings: [noMelodyRecording] },
+      options: { requestedOutput: "lead-sheet" },
+    },
+    {
+      name: "lead sheet built without melody notes, source removed",
+      change: "remove",
+      input: { recordings: [noMelodyRecording] },
+      options: { requestedOutput: "lead-sheet" },
+    },
+    {
+      name: "missing melody",
+      change: "edit",
+      input: { recordings: [noMelodyRecording] },
+      options: {},
+    },
+  ];
+
+  try {
+    for (const c of cases) {
+      await t.step(c.name, async () => {
+        await Deno.writeTextFile(takeOne, "AUDIO_ONE");
+        await Deno.writeTextFile(takeTwo, "AUDIO_TWO");
+        await withSourceChangedMidRun(takeOne, c.change, async () => {
+          await assertRejects(
+            () =>
+              reconcileArrangementSources(c.input, {
+                ...c.options,
+                probeAudio: true,
+                workspaceBaseDir: tempRoot,
+              }),
+            Error,
+            "Source preservation check failed",
+          );
+        });
+      });
+    }
+
+    await t.step("the command exits 1 and writes no report", async () => {
+      const inputFile = path.join(tempRoot, "sources.json");
+      const reportPath = path.join(tempRoot, "report.json");
+      await Deno.writeTextFile(takeOne, "AUDIO_ONE");
+      await Deno.writeTextFile(inputFile, JSON.stringify({ recordings: [noMelodyRecording] }));
+      await withSourceChangedMidRun(takeOne, "edit", async () => {
+        const code = await runCli([
+          "--input",
+          inputFile,
+          "--output",
+          reportPath,
+          "--output-mode",
+          "lead-sheet",
+          "--probe-audio",
+        ]);
+        assertEquals(code, 1);
+      });
+      await assertRejects(() => Deno.stat(reportPath), Deno.errors.NotFound);
+    });
+  } finally {
+    await Deno.remove(tempRoot, { recursive: true });
+  }
+});
+
 Deno.test("launcher and CLI refuse --output that is a hard link to a source or to the input file", async () => {
   const tempRoot = await Deno.makeTempDir({ prefix: "reconcile-hardlink-test-" });
   const staffFile = path.join(tempRoot, "staff.png");

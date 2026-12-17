@@ -590,6 +590,20 @@ export async function verifySourcePreservation(
 }
 
 /**
+ * Verifies every source and stops the run when one changed or cannot be read. Every path that
+ * returns a result, early ones included, calls this, so none can report success over a lost source.
+ */
+async function requireSourcePreservation(
+  snapshots: SourceFileSnapshot[],
+): Promise<Awaited<ReturnType<typeof verifySourcePreservation>>> {
+  const preservation = await verifySourcePreservation(snapshots);
+  if (!preservation.ok) {
+    throw new Error(`Source preservation check failed: ${preservation.violations.join("; ")}`);
+  }
+  return preservation;
+}
+
+/**
  * Cleans up the private temporary conversion workspace directory.
  */
 export async function cleanupPrivateWorkspace(workspace: PrivateWorkspace): Promise<void> {
@@ -2044,7 +2058,7 @@ export async function reconcileArrangementSources(
           selected: false,
         };
       });
-      const preservation = await verifySourcePreservation(workspace.snapshots);
+      const preservation = await requireSourcePreservation(workspace.snapshots);
       return {
         status: "selection-required",
         sourceMode: "recording-only",
@@ -2099,7 +2113,7 @@ export async function reconcileArrangementSources(
       eligibleStaves.length === 0 &&
       humanPartSources.length === 0
     ) {
-      const preservation = await verifySourcePreservation(workspace.snapshots);
+      const preservation = await requireSourcePreservation(workspace.snapshots);
       return {
         status: "waiting-for-melody",
         sourceMode: "chord-only",
@@ -2182,7 +2196,7 @@ export async function reconcileArrangementSources(
       const derivedLeadSheet = validatedSong ??
         buildLeadSheetFromRecording(songTitle, composer, noMelodyRawNotes, timedChords);
       const leadSheetAvail = Boolean(derivedLeadSheet);
-      const preservation = await verifySourcePreservation(workspace.snapshots);
+      const preservation = await requireSourcePreservation(workspace.snapshots);
       const missingMelodySourceMode: SourceMode =
         activeRecordings.length > 0 && eligibleStaves.length > 0
           ? "both"
@@ -2574,10 +2588,7 @@ export async function reconcileArrangementSources(
       workspace.candidateMusicXmlPath = candidateMusicXmlPath;
     }
 
-    const preservation = await verifySourcePreservation(workspace.snapshots);
-    if (!preservation.ok) {
-      throw new Error(`Source preservation check failed: ${preservation.violations.join("; ")}`);
-    }
+    const preservation = await requireSourcePreservation(workspace.snapshots);
 
     const hasMissingReleaseParts = releaseMode && missingParts.length > 0;
     const missingLeadSheetForRequest = !leadSheetAvailable &&
