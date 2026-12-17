@@ -7,8 +7,12 @@ import type {
   DraftReview,
   OutreachCampaignRecord,
   PitchEmail,
+  ReviewedDraft,
+  TargetLocation,
+  TargetWeekend,
 } from "./types.ts";
 import {
+  CANONICAL_EXCLUSION_REASONS,
   formatPitchedLabel,
   identifyCandidateBadge,
   isPitchableCandidate,
@@ -25,6 +29,342 @@ function escapeHtml(str: string): string {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Public fields. Anyone with the link can read a weekend report, so its page and its run data are
+// built only from the fields named here, never from a whole venue record (design 5.0.0, "Privacy
+// in outreach reports"). web-jam-back's outreach-report-privacy.ts reads these pages and refuses
+// a field or label it does not list, so a new one is added in both places.
+
+const CANDIDATE_FIELDS = [
+  "_id",
+  "name",
+  "city",
+  "usState",
+  "address",
+  "distanceMiles",
+  "distanceKm",
+  "contactName",
+  "phone",
+  "email",
+  "payAmount",
+  "outreachEligible",
+  "isExcluded",
+  "gigInterval",
+  "resumeBooking",
+  "bookedThrough",
+  "conflictingGigDate",
+  "lastPitchDate",
+  "lastSentDate",
+  "sentAt",
+  "cooldownSentDate",
+  "cooldownRepliedDate",
+  "activeDirectChat",
+] as const satisfies readonly (keyof CandidateVenue)[];
+
+const REASON_FIELDS = [
+  "lastGigDate",
+  "gigIntervalMonths",
+  "nearestGigMonthsAway",
+  "resumeBookingExpired",
+  "resumeBooking",
+  "bookedThrough",
+  "conflictingGigDate",
+  "lastSentDate",
+  "sentAt",
+  "cooldownSentDate",
+  "cooldownRepliedDate",
+  "activeDirectChat",
+] as const satisfies readonly (keyof NonNullable<CandidateVenue["reason"]>)[];
+
+const GIG_FIELDS = ["_id", "date", "datetime"];
+
+const WEEKEND_FIELDS = [
+  "start",
+  "end",
+  "rawText",
+  "label",
+  "year",
+  "month",
+  "days",
+] as const satisfies readonly (keyof TargetWeekend)[];
+
+const LOCATION_FIELDS = [
+  "raw",
+  "city",
+  "state",
+  "zip",
+  "metroSlug",
+  "cities",
+  "includeSurrounding",
+  "surroundingCities",
+  "allLocations",
+] as const satisfies readonly (keyof TargetLocation)[];
+
+const PITCH_FIELDS = [
+  "venueName",
+  "to",
+  "secondaryTo",
+  "contactName",
+  "phone",
+  "subject",
+  "body",
+  "htmlBody",
+  "templateType",
+  "templateStage",
+  "customIntro",
+  "customBody",
+] as const satisfies readonly (keyof PitchEmail)[];
+
+/** An outreach record's own fields, as web-jam-back's outreach-schema.ts stores them. */
+const OUTREACH_RECORD_FIELDS = [
+  "_id",
+  "__v",
+  "created_at",
+  "updated_at",
+  "venueName",
+  "location",
+  "templateUsed",
+  "targetDates",
+  "bookingPeriod",
+  "sentAt",
+  "sentBy",
+  "status",
+  "outcomeAt",
+  "outcomeBy",
+  "bookedDate",
+  "messageId",
+  "gmailThreadId",
+  "repliedAt",
+  "replySnippet",
+  "replyKind",
+  "step",
+  "nextTouchDue",
+  "lastModifiedBy",
+];
+const FOLLOW_UP_FIELDS = ["sentAt", "type", "messageId", "eventId", "step"];
+/** `notes` here is the comment on a venue's reply, not the venue's Notes. */
+const SUGGESTION_FIELDS = [
+  "intent",
+  "confidence",
+  "action",
+  "notes",
+  "suggestedBookingStatus",
+  "reviewed",
+  "sentiment",
+  "proposedBookingStatus",
+  "proposedInterested",
+  "rationale",
+  "model",
+];
+
+const REVIEW_FIELDS = [
+  "batchId",
+  "venueApprovalRevision",
+  "targetWeekend",
+  "targetDates",
+  "bookingPeriod",
+] as const satisfies readonly (keyof DraftReview)[];
+const REVIEWED_DRAFT_FIELDS = [
+  "venueId",
+  "venueName",
+  "subject",
+  "htmlBody",
+  "templateStage",
+  "customIntro",
+  "customBody",
+  "fingerprint",
+] as const satisfies readonly (keyof ReviewedDraft)[];
+
+const EXCLUSION_REASONS: ReadonlySet<string> = new Set(CANONICAL_EXCLUSION_REASONS);
+
+// Every status label this command or web-jam-back has written, with each date read as `@`. A
+// label is made from dates and fixed words, so any other text in its place may be a note excerpt.
+// It is left out, and the page derives the label from the venue's public facts instead.
+const LABEL_DATE =
+  /\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z)?|(?:\d{1,2} )?\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b(?: \d{1,2}\b)?(?:,? \d{4})?/g;
+const STATUS_LABELS = [
+  /^(?:New|Sending|clear|no gigs yet|Eligible \(60\+ days\)|spacing off \(gigInterval=0\))$/i,
+  /^(?:Sending|clear) — nearest gig ~[\d.]+ mo away$/i,
+  /^Returning · Last: @$/i,
+  /^Don't contact until @(?: \(resumeBooking\))?$/i,
+  /^Calendar full through @(?: \(bookedThrough\))?$/i,
+  /^(?:Seasonal Hold(?:: @)?|Booked Through: @|Contact Hold: Until @)$/i,
+  /^Gig Spacing(?:: @)? Show$/i,
+  /^Cooldown Active(?:: (?:Sent|Replied) @)?$/i,
+  /^(?:Direct Chat Active|No Booking Email|Out of State|Outside Target Area)$/i,
+];
+
+function isStatusLabel(text: string): boolean {
+  const label = text.trim().replace(/^\[(.*)\]$/, "$1").replace(LABEL_DATE, "@");
+  return STATUS_LABELS.some((known) => known.test(label));
+}
+
+type Fields = Record<string, unknown>;
+
+const isRecord = (value: unknown): value is Fields =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Date);
+
+const isPlain = (value: unknown): boolean =>
+  value === null || typeof value !== "object" || value instanceof Date;
+
+/** The named fields that hold plain values: a record nested where a value belongs is left out. */
+function plainFields(source: unknown, names: readonly string[]): Fields {
+  const from = isRecord(source) ? source : {};
+  return Object.fromEntries(
+    names.map((name) => [name, from[name]] as const).filter(([, value]) =>
+      value !== undefined && (Array.isArray(value) ? value.every(isPlain) : isPlain(value))
+    ),
+  );
+}
+
+const withoutUndefined = (fields: Fields): Fields =>
+  Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+
+const publicList = <T>(value: unknown, publicItem: (item: Fields) => T): T[] =>
+  Array.isArray(value) ? value.filter(isRecord).map(publicItem) : [];
+
+/** The ID in a slot that holds an ID, or the whole venue record the ID stands for. */
+const publicId = (value: unknown): unknown => {
+  const id = isRecord(value) ? value._id ?? value.name : value;
+  return isPlain(id) ? id : undefined;
+};
+
+const publicIds = (value: unknown): string[] =>
+  (Array.isArray(value) ? value : []).map(publicId).filter((id) => id) as string[];
+
+const publicWeekend = (value: unknown): unknown =>
+  isRecord(value) ? plainFields(value, WEEKEND_FIELDS) : isPlain(value) ? value : undefined;
+
+/** The status labels among `names`: a label this command writes, or an exclusion reason's code. */
+function publicLabels(source: Fields, names: readonly string[]): Fields {
+  return Object.fromEntries(
+    names.map((name) => [name, source[name]] as const).filter(([, value]) =>
+      typeof value === "string" && (EXCLUSION_REASONS.has(value) || isStatusLabel(value))
+    ),
+  );
+}
+
+function publicCandidate(venue: Fields): CandidateVenue {
+  const gig = (value: unknown) => isRecord(value) ? plainFields(value, GIG_FIELDS) : undefined;
+  const reason = isRecord(venue.reason) ? venue.reason : undefined;
+  return withoutUndefined({
+    ...plainFields(venue, CANDIDATE_FIELDS),
+    // A record with no `_id` is known by its `venueId` when batches are combined.
+    venueId: publicId(venue.venueId),
+    ...publicLabels(venue, ["statusBadge", "exclusionReason"]),
+    lastGig: gig(venue.lastGig),
+    nextGig: gig(venue.nextGig),
+    targetWeekend: publicWeekend(venue.targetWeekend),
+    reason: reason && withoutUndefined({
+      ...plainFields(reason, REASON_FIELDS),
+      ...publicLabels(reason, ["spacingNote", "statusBadge", "exclusionReason"]),
+      targetWeekend: publicWeekend(reason.targetWeekend),
+    }),
+  }) as unknown as CandidateVenue;
+}
+
+const publicPitch = (pitch: Fields): PitchEmail =>
+  withoutUndefined({
+    venueId: publicId(pitch.venueId),
+    ...plainFields(pitch, PITCH_FIELDS),
+  }) as unknown as PitchEmail;
+
+/** A dispatch record's empty slot, which it stores as null, or nothing for any other value. */
+const emptySlot = (value: unknown): null | undefined => value === null ? null : undefined;
+
+const publicOutreachRecord = (record: Fields): Fields =>
+  withoutUndefined({
+    ...plainFields(record, OUTREACH_RECORD_FIELDS),
+    venueId: publicId(record.venueId),
+    venue: publicId(record.venue),
+    targetWeekend: publicWeekend(record.targetWeekend),
+    followUps: Array.isArray(record.followUps)
+      ? publicList(record.followUps, (touch) => plainFields(touch, FOLLOW_UP_FIELDS))
+      : emptySlot(record.followUps),
+    suggestion: isRecord(record.suggestion)
+      ? plainFields(record.suggestion, SUGGESTION_FIELDS)
+      : emptySlot(record.suggestion),
+  });
+
+function publicDispatch(dispatch: unknown): BatchDispatchResult | undefined {
+  if (!isRecord(dispatch)) return undefined;
+  return {
+    requested: Number(dispatch.requested) || 0,
+    sent: Number(dispatch.sent) || 0,
+    skipped: publicList(dispatch.skipped, (venue) =>
+      withoutUndefined({
+        venueId: publicId(venue.venueId),
+        ...plainFields(venue, ["venueName", "reason"]),
+      })) as unknown as BatchDispatchResult["skipped"],
+    records: publicList(dispatch.records, publicOutreachRecord),
+  };
+}
+
+const publicBatches = (batches: unknown): WeekendRunData["batches"] =>
+  Array.isArray(batches)
+    ? publicList(batches, (batch) => ({
+      candidateIds: publicIds(batch.candidateIds),
+      requested: Number(batch.requested) || 0,
+      sent: Number(batch.sent) || 0,
+      skippedVenueIds: publicIds(batch.skippedVenueIds),
+      ...plainFields(batch, ["timestamp"]),
+    }))
+    : undefined;
+
+/**
+ * A damaged review stays damaged, so copy approval still refuses it. A draft that is not a record
+ * is kept as null: without it, the drafts left could pass for the whole review. Drafts that are
+ * not a list are left out, and so is every field of a review that is itself a list.
+ */
+function publicReview(review: unknown): DraftReview | undefined {
+  if (typeof review !== "object" || review === null) return undefined;
+  const drafts = isRecord(review) ? review.drafts : undefined;
+  return withoutUndefined({
+    ...plainFields(review, REVIEW_FIELDS),
+    drafts: Array.isArray(drafts)
+      ? drafts.map((draft) => isRecord(draft) ? plainFields(draft, REVIEWED_DRAFT_FIELDS) : null)
+      : undefined,
+  }) as unknown as DraftReview;
+}
+
+/** What a weekend report is built from: the run, with the history kept for a later merge. */
+type ReportSource = BookGigResult & {
+  _runDataCandidates?: CandidateVenue[];
+  _runDataPitches?: PitchEmail[];
+  _runDataBatches?: WeekendRunData["batches"];
+};
+
+/** The run with public fields only, for displayed and historical venues alike. */
+function publicReport(run: ReportSource): ReportSource {
+  const replies = run.repliesTracking;
+  const campaigns = (records: unknown) =>
+    publicList(records, publicOutreachRecord) as unknown as OutreachCampaignRecord[];
+  return {
+    mode: run.mode,
+    weekend: publicWeekend(run.weekend) as TargetWeekend | undefined,
+    location: run.location &&
+      plainFields(run.location, LOCATION_FIELDS) as unknown as TargetLocation,
+    candidates: publicList(run.candidates, publicCandidate),
+    density: run.density,
+    pitches: publicList(run.pitches, publicPitch),
+    batchDispatch: publicDispatch(run.batchDispatch),
+    repliesTracking: replies && {
+      pendingReplies: campaigns(replies.pendingReplies),
+      campaigns: campaigns(replies.campaigns),
+    },
+    draftReview: publicReview(run.draftReview),
+    reportUrl: run.reportUrl,
+    reportPublishId: run.reportPublishId,
+    _runDataCandidates: run._runDataCandidates &&
+      publicList(run._runDataCandidates, publicCandidate),
+    _runDataPitches: run._runDataPitches && publicList(run._runDataPitches, publicPitch),
+    _runDataBatches: publicBatches(run._runDataBatches),
+  };
+}
+
+/** JSON for a script element, with `<` encoded so that no value can end the element. */
+const scriptJson = (value: unknown): string => JSON.stringify(value).replaceAll("<", "\\u003c");
 
 // Injected dark-mode style block prepended to each preview iframe's srcdoc so drafts
 // render deterministically with a dark background, light text, and styled links (D-71, #999).
@@ -291,7 +631,65 @@ function renderPendingReplyCard(r: OutreachCampaignRecord, idx: number): string 
   ].join("\n");
 }
 
-export function renderDarkHtml(result: BookGigResult): string {
+/** One table of candidate venues, or its "No venues found" row when there are none. */
+function renderCandidateTableHtml(candidates: CandidateVenue[]): string {
+  const rows = candidates.map((c: CandidateVenue, idx: number) => {
+    const loc = escapeHtml([c.city, c.usState].filter(Boolean).join(", ") || "—");
+    const contact = escapeHtml(c.contactName || "—");
+    const phone = c.phone
+      ? `<a href="tel:${escapeHtml(c.phone)}" class="email-link">${escapeHtml(c.phone)}</a>`
+      : "—";
+    const email = c.email
+      ? `<a href="mailto:${escapeHtml(c.email)}" class="email-link">${escapeHtml(c.email)}</a>`
+      : "—";
+    const pay = escapeHtml(formatPay(c.payAmount));
+    const badgeInfo = identifyCandidateBadge(c);
+    const badgeText = escapeHtml(normalizeEligibleBadge(c.statusBadge || badgeInfo.badge));
+    const pitchedLabel = isPitchableCandidate(c) ? formatPitchedLabel(c) : null;
+    const pitched = pitchedLabel ? `<br>${escapeHtml(pitchedLabel)}` : "";
+    return `
+        <tr data-venue-id="${escapeHtml(c._id)}">
+          <td class="num-col">${idx + 1}</td>
+          <td class="venue-name"><strong>${escapeHtml(c.name)}</strong></td>
+          <td>${loc}</td>
+          <td>${contact}</td>
+          <td>${phone}</td>
+          <td>${email}</td>
+          <td>${pay}</td>
+          <td><span class="badge ${badgeInfo.cssClass}">${badgeText}</span>${pitched}</td>
+        </tr>`;
+  }).join("\n");
+
+  return `<div class="table-wrap">
+          <table class="candidate-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Venue Name</th>
+                <th>Location</th>
+                <th>Contact Person</th>
+                <th>Phone</th>
+                <th>Booking Email</th>
+                <th>Pay</th>
+                <th>Spacing Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+    rows ||
+    '<tr><td colspan="8" style="text-align:center; color:var(--text-muted);">No venues found matching criteria</td></tr>'
+  }
+            </tbody>
+          </table>
+        </div>`;
+}
+
+/**
+ * The weekend report page. The published report and the local browser copy are both this string,
+ * and everything in it comes from `publicReport`.
+ */
+export function renderDarkHtml(run: BookGigResult): string {
+  const result = publicReport(run);
   const shown = shownOnPage(result);
   const weekend = result.weekend;
   const weekendLabel = weekend
@@ -497,61 +895,25 @@ export function renderDarkHtml(result: BookGigResult): string {
     `;
   }
 
-  // Candidate Venues Section
+  // Candidate Venues Sections: the eligible list Josh approves, then the venues held back.
   let candidatesSectionHtml = "";
   if (result.candidates.length > 0) {
-    const candidateRows = result.candidates.map((c: CandidateVenue, idx: number) => {
-      const loc = escapeHtml([c.city, c.usState].filter(Boolean).join(", ") || "—");
-      const contact = escapeHtml(c.contactName || "—");
-      const phone = c.phone
-        ? `<a href="tel:${escapeHtml(c.phone)}" class="email-link">${escapeHtml(c.phone)}</a>`
-        : "—";
-      const email = c.email
-        ? `<a href="mailto:${escapeHtml(c.email)}" class="email-link">${escapeHtml(c.email)}</a>`
-        : "—";
-      const pay = escapeHtml(formatPay(c.payAmount));
-      const badgeInfo = identifyCandidateBadge(c);
-      const badgeText = escapeHtml(normalizeEligibleBadge(c.statusBadge || badgeInfo.badge));
-      const pitchedLabel = isPitchableCandidate(c) ? formatPitchedLabel(c) : null;
-      const pitched = pitchedLabel ? `<br>${escapeHtml(pitchedLabel)}` : "";
-      return `
-        <tr data-venue-id="${escapeHtml(c._id)}">
-          <td class="num-col">${idx + 1}</td>
-          <td class="venue-name"><strong>${escapeHtml(c.name)}</strong></td>
-          <td>${loc}</td>
-          <td>${contact}</td>
-          <td>${phone}</td>
-          <td>${email}</td>
-          <td>${pay}</td>
-          <td><span class="badge ${badgeInfo.cssClass}">${badgeText}</span>${pitched}</td>
-        </tr>`;
-    }).join("\n");
-
+    const excluded = result.candidates.filter((c) => !isPitchableCandidate(c));
     candidatesSectionHtml = `
       <section class="section-block" id="candidates-table">
         <h2 class="section-title">📊 Eligible Candidates</h2>
         <p class="section-note">Eligible list ID: <code>${shown.shownListId}</code></p>
-        <div class="table-wrap">
-          <table class="candidate-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Venue Name</th>
-                <th>Location</th>
-                <th>Contact Person</th>
-                <th>Phone</th>
-                <th>Booking Email</th>
-                <th>Pay</th>
-                <th>Spacing Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${candidateRows}
-            </tbody>
-          </table>
-        </div>
+        ${renderCandidateTableHtml(result.candidates.filter(isPitchableCandidate))}
       </section>
     `;
+    if (excluded.length > 0) {
+      candidatesSectionHtml += `
+      <section class="section-block">
+        <h2 class="section-title">⛔ Excluded / On-Hold Venues</h2>
+        ${renderCandidateTableHtml(excluded)}
+      </section>
+    `;
+    }
   }
 
   // Pitches Section
@@ -571,16 +933,7 @@ export function renderDarkHtml(result: BookGigResult): string {
     pitchesSectionHtml = `
       <section class="section-block">
         <h2 class="section-title">📊 Eligible Candidates</h2>
-        <div class="table-wrap">
-          <table class="candidate-table">
-            <thead>
-              <tr><th>#</th><th>Venue Name</th><th>Location</th><th>Contact Person</th><th>Phone</th><th>Booking Email</th><th>Pay</th><th>Spacing Status</th></tr>
-            </thead>
-            <tbody>
-              <tr><td colspan="8" style="text-align:center; color:var(--text-muted);">No venues found matching criteria</td></tr>
-            </tbody>
-          </table>
-        </div>
+        ${renderCandidateTableHtml([])}
       </section>
       <section class="section-block">
         <h2 class="section-title">✉️ Personalized Pitches</h2>
@@ -1128,11 +1481,9 @@ export function renderDarkHtml(result: BookGigResult): string {
   </div>
   <script id="book-gig-run-data" type="application/json">
 ${
-    JSON.stringify({
-      candidates: (result as unknown as { _runDataCandidates?: CandidateVenue[] })
-        ._runDataCandidates ?? result.candidates,
-      pitches: (result as unknown as { _runDataPitches?: PitchEmail[] })
-        ._runDataPitches ?? result.pitches,
+    scriptJson({
+      candidates: result._runDataCandidates ?? result.candidates,
+      pitches: result._runDataPitches ?? result.pitches,
       batchDispatch: result.batchDispatch,
       weekend: result.weekend,
       location: result.location,
@@ -1142,19 +1493,18 @@ ${
       // What this page shows, kept beside the stored review: the eligible venues its table lists
       // and the fingerprint of each email card. Gate 1 and Gate 2 approve only what was shown.
       ...shown,
-      batches: (result as unknown as { _runDataBatches?: WeekendRunData["batches"] })
-        ._runDataBatches ?? (result.batchDispatch
-          ? [{
-            candidateIds: (result.candidates || []).map((c) =>
-              c._id || (c as unknown as { venueId?: string }).venueId || c.name
-            ),
-            requested: result.batchDispatch.requested,
-            sent: result.batchDispatch.sent,
-            skippedVenueIds: (result.batchDispatch.skipped || []).map((s) =>
-              s.venueId || s.venueName
-            ),
-          }]
-          : undefined),
+      batches: result._runDataBatches ?? (result.batchDispatch
+        ? [{
+          candidateIds: (result.candidates || []).map((c) =>
+            c._id || (c as unknown as { venueId?: string }).venueId || c.name
+          ),
+          requested: result.batchDispatch.requested,
+          sent: result.batchDispatch.sent,
+          skippedVenueIds: (result.batchDispatch.skipped || []).map((s) =>
+            s.venueId || s.venueName
+          ),
+        }]
+        : undefined),
     })
   }
   </script>
@@ -1265,7 +1615,29 @@ export function shownReportLink(result: BookGigResult): string | null {
 }
 
 /**
- * Extract structured run data from an existing Dark Mode HTML artifact.
+ * The run data embedded in a report page, or null when the page holds none that parses. A report
+ * stored before `<` was encoded can hold `</script>` inside a value, so the block ends at the
+ * first end tag that leaves complete JSON.
+ */
+function parseRunData(htmlContent: string): Fields | null {
+  const open = htmlContent.match(
+    /<script\s+id=["']book-gig-run-data["']\s+type=["']application\/json["']>/i,
+  );
+  if (!open) return null;
+  const block = htmlContent.slice(open.index! + open[0].length);
+  for (const end of block.matchAll(/<\/script>/gi)) {
+    try {
+      const parsed = JSON.parse(block.slice(0, end.index));
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      // This end tag is inside a value.
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract structured run data from an existing Dark Mode HTML artifact, with public fields only.
  * Reads the embedded JSON script tag if present, falling back to DOM regex parsing.
  */
 export function extractRunDataFromHtml(htmlContent: string): {
@@ -1279,32 +1651,23 @@ export function extractRunDataFromHtml(htmlContent: string): {
   shownEligibleIds?: string[];
   shownDrafts?: { venueId: string; fingerprint: string }[];
 } | null {
-  const scriptMatch = htmlContent.match(
-    /<script\s+id=["']book-gig-run-data["']\s+type=["']application\/json["']>([\s\S]*?)<\/script>/i,
-  );
-  if (scriptMatch) {
-    try {
-      const parsed = JSON.parse(scriptMatch[1]);
-      return {
-        candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
-        pitches: Array.isArray(parsed.pitches) ? parsed.pitches : [],
-        batchDispatch: parsed.batchDispatch,
-        reportUrl: parsed.reportUrl,
-        batches: Array.isArray(parsed.batches) ? parsed.batches : undefined,
-        draftReview: parsed.draftReview && typeof parsed.draftReview === "object"
-          ? parsed.draftReview
-          : undefined,
-        reportPublishId: typeof parsed.reportPublishId === "string"
-          ? parsed.reportPublishId
-          : undefined,
-        shownEligibleIds: Array.isArray(parsed.shownEligibleIds)
-          ? parsed.shownEligibleIds.map(String)
-          : undefined,
-        shownDrafts: Array.isArray(parsed.shownDrafts) ? parsed.shownDrafts : undefined,
-      };
-    } catch {
-      // Fall through to DOM parsing
-    }
+  const parsed = parseRunData(htmlContent);
+  if (parsed) {
+    return {
+      candidates: publicList(parsed.candidates, publicCandidate),
+      pitches: publicList(parsed.pitches, publicPitch),
+      batchDispatch: publicDispatch(parsed.batchDispatch),
+      reportUrl: typeof parsed.reportUrl === "string" ? parsed.reportUrl : undefined,
+      batches: publicBatches(parsed.batches),
+      draftReview: publicReview(parsed.draftReview),
+      reportPublishId: typeof parsed.reportPublishId === "string"
+        ? parsed.reportPublishId
+        : undefined,
+      shownEligibleIds: Array.isArray(parsed.shownEligibleIds)
+        ? parsed.shownEligibleIds.map(String)
+        : undefined,
+      shownDrafts: Array.isArray(parsed.shownDrafts) ? parsed.shownDrafts : undefined,
+    };
   }
 
   // Fallback: parse HTML tags

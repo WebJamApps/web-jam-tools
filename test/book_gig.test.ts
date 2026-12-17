@@ -3906,7 +3906,11 @@ Deno.test("renderCandidateTable & renderDarkHtml: surfaces granular badges in te
   const emptyTable = renderCandidateTable([]);
   assertEquals(emptyTable, "  (No eligible venues found matching criteria)");
 
-  // 3. HTML artifact
+  // 3. HTML artifact, from the candidates discovery has already annotated: the report never reads
+  // a venue's Notes itself (#2122).
+  const annotated = filterAndRankCandidates(candidates, { raw: "all", allLocations: true }, {
+    referenceDate: refDate,
+  });
   const result: BookGigResult = {
     mode: "preview",
     weekend: {
@@ -3918,7 +3922,7 @@ Deno.test("renderCandidateTable & renderDarkHtml: surfaces granular badges in te
       month: 10,
       days: [16, 17, 18],
     },
-    candidates,
+    candidates: annotated,
     density: { count: 4, isSparse: false },
     pitches: [],
   };
