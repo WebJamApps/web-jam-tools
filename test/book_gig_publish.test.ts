@@ -19,7 +19,11 @@ import {
   shownOnPage,
   shownReportLink,
 } from "../src/book-gig/html.ts";
-import { draftFingerprint } from "../src/book-gig/run_review.ts";
+import {
+  draftFingerprint,
+  readStoredDraftReview,
+  reviewShownOnPage,
+} from "../src/book-gig/run_review.ts";
 import type {
   BookGigResult,
   CandidateVenue,
@@ -854,13 +858,140 @@ Deno.test("renderDarkHtml: a reply comment is kept, and a campaign's venue notes
   assertEquals(html.includes("PRIVATE-"), false);
 });
 
-Deno.test("extractRunDataFromHtml: a stored review whose drafts are damaged is still refused (#2122)", () => {
+Deno.test("publishAndOpenReport: a dispatch record keeps its whole history (#2122)", async () => {
+  // Every field web-jam-back stores, with the latest editor not the sender.
+  const sent = {
+    _id: "outreach-new-1",
+    __v: 0,
+    created_at: "2026-07-20T14:00:01.000Z",
+    updated_at: "2026-07-20T14:00:01.000Z",
+    venueId: "new-1",
+    templateUsed: "cold",
+    targetDates: "Oct 16-18",
+    targetWeekend: { start: "2026-10-16T00:00:00.000Z", end: "2026-10-18T00:00:00.000Z" },
+    bookingPeriod: "October",
+    sentAt: "2026-07-20T14:00:00.000Z",
+    sentBy: "sending-agent",
+    lastModifiedBy: "later-editor",
+    status: "sent",
+    messageId: "<message-new-1@example.invalid>",
+    repliedAt: null,
+    replyKind: null,
+    suggestion: null,
+    followUps: [],
+    step: 1,
+    nextTouchDue: null,
+  };
+  const replied = {
+    ...sent,
+    _id: "outreach-new-2",
+    __v: 3,
+    venueId: "new-2",
+    status: "booked",
+    outcomeAt: "2026-07-29T14:00:00.000Z",
+    outcomeBy: "booking-editor",
+    bookedDate: "2026-10-17T00:00:00.000Z",
+    gmailThreadId: "thread-2",
+    repliedAt: "2026-07-28T14:00:00.000Z",
+    replySnippet: "We would love to host you!",
+    suggestion: {
+      sentiment: "positive",
+      proposedBookingStatus: "booked",
+      proposedInterested: true,
+      rationale: "They offered a date",
+      model: "reply-model",
+      reviewed: true,
+    },
+    followUps: [{ sentAt: "2026-07-25T14:00:00.000Z", type: "call", eventId: "event-2", step: 2 }],
+  };
+  const legacy = { ...sent, _id: "outreach-new-3", venueId: "new-3", followUps: null };
+  const records = [sent, replied, legacy];
+  const batchDispatch = {
+    requested: 3,
+    sent: 3,
+    skipped: [],
+    // As stored, but with private venue fields on the record and in its venue's place.
+    records: records.map((r) => ({ ...r, ...privateFields, venueId: privateVenue(r.venueId) })),
+  };
+  const run: BookGigResult = {
+    ...sampleResult,
+    candidates: records.map((r) => privateVenue(r.venueId)),
+    batchDispatch,
+  };
+  const discovery: BookGigResult = { ...run, mode: "preview", batchDispatch: undefined };
+  const oldReport = `<script id="book-gig-run-data" type="application/json">${
+    JSON.stringify({ candidates: run.candidates, pitches: [], batchDispatch }).replaceAll(
+      "</",
+      "<\\/",
+    )
+  }</script>`;
+
+  const freshSend = (await publishOver(null, { ...run, mode: "send" })).html;
+  for (
+    const [report, html] of Object.entries({
+      "a fresh send": freshSend,
+      "a discovery run over that send": (await publishOver(freshSend, discovery)).html,
+      "a discovery run over an older report": (await publishOver(oldReport, discovery)).html,
+    })
+  ) {
+    assertEquals(JSON.parse(runDataText(html)).batchDispatch.records, records, report);
+    assertEquals(html.includes("PRIVATE-"), false, report);
+  }
+});
+
+Deno.test("readStoredDraftReview: a damaged stored review is refused, also after a merge (#2122)", async () => {
+  const review = reviewOf(["v1"]);
+  const [draft] = review.drafts;
+  const { fingerprint: _, ...unsigned } = draft;
+  // A report showing the one valid draft's email card, so only the review itself can refuse it.
   const page = (draftReview: unknown) =>
     `<script id="book-gig-run-data" type="application/json">${
-      JSON.stringify({ candidates: [], pitches: [], draftReview })
+      JSON.stringify({
+        candidates: [{ _id: "v1", name: draft.venueName }],
+        pitches: [draftFor("v1")],
+        shownDrafts: [{ venueId: "v1", fingerprint: draft.fingerprint }],
+        draftReview,
+      }).replaceAll("</", "<\\/")
     }</script>`;
-  const review = reviewOf(["v1"]);
-  assertEquals(extractRunDataFromHtml(page(review))?.draftReview, review);
-  const damaged = extractRunDataFromHtml(page({ ...review, drafts: "gone" }))?.draftReview;
-  assertEquals(damaged?.drafts, undefined);
+  const read = (html: string) =>
+    readStoredDraftReview(
+      sampleWeekend,
+      { backendUrl: "https://mock-backend.web-jam.com" },
+      () => Promise.resolve(new Response(html, { status: 200 })),
+    );
+  const discovery: BookGigResult = { ...sampleResult, batchDispatch: undefined };
+
+  const intact = await read(page(review));
+  assert(intact.status === "found");
+  assertEquals(intact.review, review);
+  assertEquals(reviewShownOnPage(intact), true);
+  const merged = await read((await publishOver(page(review), discovery)).html);
+  assert(merged.status === "found");
+  assertEquals(merged.review, review);
+
+  const damaged: Record<string, unknown> = {
+    "an empty draft beside a valid one": { ...review, drafts: [draft, null] },
+    "text beside a valid draft": { ...review, drafts: [draft, "PRIVATE-A"] },
+    "a list beside a valid draft": { ...review, drafts: [draft, [draft]] },
+    "a venue record beside a valid draft": { ...review, drafts: [draft, privateVenue("v2")] },
+    "a draft with no fingerprint": { ...review, drafts: [draft, unsigned] },
+    "a venue record in a draft's ID": {
+      ...review,
+      drafts: [{ ...draft, venueId: privateVenue("v1") }],
+    },
+    "drafts that are not a list": { ...review, drafts: "gone" },
+    "a review that is a list": [review],
+  };
+  for (const [damage, draftReview] of Object.entries(damaged)) {
+    const stored = page(draftReview);
+    const { html } = await publishOver(stored, discovery);
+    assertEquals(html.includes("PRIVATE-"), false, damage);
+    for (const report of [stored, html]) {
+      assertEquals(
+        await read(report),
+        { status: "failed", error: "the stored review is incomplete" },
+        damage,
+      );
+    }
+  }
 });

@@ -119,6 +119,7 @@ const PITCH_FIELDS = [
 /** An outreach record's own fields, as web-jam-back's outreach-schema.ts stores them. */
 const OUTREACH_RECORD_FIELDS = [
   "_id",
+  "__v",
   "created_at",
   "updated_at",
   "venueName",
@@ -139,6 +140,7 @@ const OUTREACH_RECORD_FIELDS = [
   "replyKind",
   "step",
   "nextTouchDue",
+  "lastModifiedBy",
 ];
 const FOLLOW_UP_FIELDS = ["sentAt", "type", "messageId", "eventId", "step"];
 /** `notes` here is the comment on a venue's reply, not the venue's Notes. */
@@ -268,6 +270,9 @@ const publicPitch = (pitch: Fields): PitchEmail =>
     ...plainFields(pitch, PITCH_FIELDS),
   }) as unknown as PitchEmail;
 
+/** A dispatch record's empty slot, which it stores as null, or nothing for any other value. */
+const emptySlot = (value: unknown): null | undefined => value === null ? null : undefined;
+
 const publicOutreachRecord = (record: Fields): Fields =>
   withoutUndefined({
     ...plainFields(record, OUTREACH_RECORD_FIELDS),
@@ -276,10 +281,10 @@ const publicOutreachRecord = (record: Fields): Fields =>
     targetWeekend: publicWeekend(record.targetWeekend),
     followUps: Array.isArray(record.followUps)
       ? publicList(record.followUps, (touch) => plainFields(touch, FOLLOW_UP_FIELDS))
-      : undefined,
+      : emptySlot(record.followUps),
     suggestion: isRecord(record.suggestion)
       ? plainFields(record.suggestion, SUGGESTION_FIELDS)
-      : undefined,
+      : emptySlot(record.suggestion),
   });
 
 function publicDispatch(dispatch: unknown): BatchDispatchResult | undefined {
@@ -307,16 +312,21 @@ const publicBatches = (batches: unknown): WeekendRunData["batches"] =>
     }))
     : undefined;
 
-/** A review whose drafts are not a list stays without one, so reading it back still refuses it. */
-const publicReview = (review: unknown): DraftReview | undefined =>
-  isRecord(review)
-    ? withoutUndefined({
-      ...plainFields(review, REVIEW_FIELDS),
-      drafts: Array.isArray(review.drafts)
-        ? publicList(review.drafts, (draft) => plainFields(draft, REVIEWED_DRAFT_FIELDS))
-        : undefined,
-    }) as unknown as DraftReview
-    : undefined;
+/**
+ * A damaged review stays damaged, so copy approval still refuses it. A draft that is not a record
+ * is kept as null: without it, the drafts left could pass for the whole review. Drafts that are
+ * not a list are left out, and so is every field of a review that is itself a list.
+ */
+function publicReview(review: unknown): DraftReview | undefined {
+  if (typeof review !== "object" || review === null) return undefined;
+  const drafts = isRecord(review) ? review.drafts : undefined;
+  return withoutUndefined({
+    ...plainFields(review, REVIEW_FIELDS),
+    drafts: Array.isArray(drafts)
+      ? drafts.map((draft) => isRecord(draft) ? plainFields(draft, REVIEWED_DRAFT_FIELDS) : null)
+      : undefined,
+  }) as unknown as DraftReview;
+}
 
 /** What a weekend report is built from: the run, with the history kept for a later merge. */
 type ReportSource = BookGigResult & {
