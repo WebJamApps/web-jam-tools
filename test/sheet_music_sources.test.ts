@@ -978,6 +978,111 @@ Deno.test("launcher and CLI refuse --output through symlinks and unreadable path
   }
 });
 
+Deno.test("launcher and CLI refuse --output that is a hard link to a source or to the input file", async () => {
+  const tempRoot = await Deno.makeTempDir({ prefix: "reconcile-hardlink-test-" });
+  const staffFile = path.join(tempRoot, "staff.png");
+  const inputFile = path.join(tempRoot, "sources.json");
+  const hardLinkToStaff = path.join(tempRoot, "out-staff.json");
+  const hardLinkToInput = path.join(tempRoot, "out-input.json");
+  const launcherPath = new URL("../scripts/sheet-music-reconcile.sh", import.meta.url).pathname;
+
+  try {
+    await Deno.writeTextFile(staffFile, "PNG_SOURCE_BYTES");
+    const inputText = JSON.stringify({
+      songTitle: "Hard Link Guard",
+      handwrittenStaves: [
+        {
+          id: "staff-1",
+          filePath: staffFile,
+          notes: [{ pitch: "G4", measure: 1, beat: 1, durationBeats: 4 }],
+        },
+      ],
+    });
+    await Deno.writeTextFile(inputFile, inputText);
+    // A hard link is a second name for the same file: its resolved path differs from the source's.
+    await Deno.link(staffFile, hardLinkToStaff);
+    await Deno.link(inputFile, hardLinkToInput);
+
+    for (const dangerousOut of [hardLinkToStaff, hardLinkToInput]) {
+      assertEquals(await runCli(["--input", inputFile, "--output", dangerousOut]), 1);
+      const res = await new Deno.Command("bash", {
+        args: [launcherPath, "--input", inputFile, "--output", dangerousOut],
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(res.code, 1);
+      assertStringIncludes(new TextDecoder().decode(res.stderr), "Refusing --output");
+    }
+    assertEquals(await Deno.readTextFile(staffFile), "PNG_SOURCE_BYTES");
+    assertEquals(await Deno.readTextFile(inputFile), inputText);
+  } finally {
+    await Deno.remove(tempRoot, { recursive: true });
+  }
+});
+
+Deno.test("launcher gives read access to the output file, never to the folder it is in", async () => {
+  const tempRoot = await Deno.makeTempDir({ prefix: "reconcile-readgrant-test-" });
+  const homeDir = await Deno.realPath(await Deno.makeTempDir({ dir: tempRoot, prefix: "home-" }));
+  const privateNotes = path.join(homeDir, "private", "notes.txt");
+  const staffFile = path.join(tempRoot, "staff.png");
+  const inputFile = path.join(tempRoot, "sources.json");
+  const reportPath = path.join(homeDir, "report.json");
+  const capturedPerms = path.join(tempRoot, "captured-permissions.json");
+  const wrapper = path.join(tempRoot, "deno-wrapper.sh");
+  const launcherPath = new URL("../scripts/sheet-music-reconcile.sh", import.meta.url).pathname;
+
+  try {
+    await Deno.mkdir(path.dirname(privateNotes));
+    await Deno.writeTextFile(privateNotes, "NOT PART OF THIS RUN");
+    await Deno.writeTextFile(staffFile, "PNG_SOURCE_BYTES");
+    await Deno.writeTextFile(
+      inputFile,
+      JSON.stringify({
+        songTitle: "Read Grant",
+        handwrittenStaves: [
+          {
+            id: "staff-1",
+            filePath: staffFile,
+            notes: [{ pitch: "G4", measure: 1, beat: 1, durationBeats: 4 }],
+          },
+        ],
+      }),
+    );
+    // The launcher deletes its permission file on exit, so the wrapper keeps a copy of it.
+    await Deno.writeTextFile(
+      wrapper,
+      `#!/usr/bin/env bash
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--config" ] && grep -q '"launcher"' "$arg" 2>/dev/null; then cp "$arg" "${capturedPerms}"; fi
+  prev="$arg"
+done
+exec "${Deno.execPath()}" "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    // The report does not exist yet, so the run must still manage without reading its folder.
+    const res = await new Deno.Command("bash", {
+      args: [launcherPath, "--input", inputFile, "--output", reportPath],
+      env: { DENO_BIN: wrapper },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(res.code, 0, new TextDecoder().decode(res.stderr));
+    assertStringIncludes(await Deno.readTextFile(reportPath), "Read Grant");
+
+    const { permissions } = JSON.parse(await Deno.readTextFile(capturedPerms));
+    const reads: string[] = permissions.launcher.read;
+    assert(reads.includes(reportPath), "the output file itself stays readable");
+    // Deno read access to a folder covers everything inside it.
+    const covering = reads.filter((p) => privateNotes === p || privateNotes.startsWith(p + "/"));
+    assertEquals(covering, []);
+  } finally {
+    await Deno.remove(tempRoot, { recursive: true });
+  }
+});
+
 Deno.test("MusicXML exports exact measure lengths for overlapping voices, triplets, barline ties, pickups, major/6-9 chords, and trailing harmony", async () => {
   // 1. Overlapping piano voices (<backup>), triplets, barline ties, and 1-beat pickup alignment
   const res = await reconcileArrangementSources(
@@ -1326,6 +1431,47 @@ Deno.test("aligns repeated lyric words against full lyrics, writes off-note chor
   assertEquals(recLeadOnly.leadSheetAvailable, true);
   assertEquals(recLeadOnly.melodyEstablished, false);
   assertEquals(recLeadOnly.leadSheetDefinition?.sections[0].lines[0].lyrics, "[G]Hold [D]fast");
+});
+
+Deno.test("lead sheet built without melody notes leaves out the harmony singer's words", async () => {
+  const res = await reconcileArrangementSources(
+    {
+      songTitle: "Harmony Words",
+      recordings: [
+        {
+          id: "rec-harmony",
+          chords: [
+            { measure: 1, beat: 1, chord: "G", lyric: "Hold" },
+            { measure: 1, beat: 3, chord: "D", lyric: "fast" },
+          ],
+          notes: [
+            {
+              pitch: "E4",
+              measure: 1,
+              beat: 2,
+              durationBeats: 1,
+              voice: "harmony",
+              confidence: 0.9,
+              lyric: "ooh",
+            },
+            {
+              pitch: "C3",
+              measure: 1,
+              beat: 4,
+              durationBeats: 1,
+              instrument: "piano",
+              confidence: 0.9,
+              lyric: "la",
+            },
+          ],
+        },
+      ],
+    },
+    { requestedOutput: "lead-sheet" },
+  );
+  assertEquals(res.status, "reconciled");
+  assertEquals(res.melodyEstablished, false);
+  assertEquals(res.leadSheetDefinition?.sections[0].lines[0].lyrics, "[G]Hold [D]fast");
 });
 
 Deno.test("tracks superseded/unmatched corrections, merges staff lyrics without phantom recording blame, keeps unreviewed staff notes unconfirmed, and checks single-recording IDs", async () => {

@@ -293,6 +293,16 @@ fi
 # or any declared source, or if any path cannot be checked.
 if [ "$is_help" = false ] && [ -n "$output_path" ]; then
   canonical_output_path="$(canonicalize_path "$output_path")"
+  # A hard link is another name for the same file, so its resolved path differs from the source's;
+  # only the device and inode, which -ef compares, show that they are one file.
+  if [ -e "$output_path" ]; then
+    for p in "${canonical_protected_paths[@]:-}"; do
+      if [ -n "$p" ] && [ "$output_path" -ef "$p" ]; then
+        echo "[sheet-music:reconcile] Refusing --output \"$output_path\": is the same file as protected source/input path \"$p\"." >&2
+        exit 1
+      fi
+    done
+  fi
   "$DENO_BIN" run --no-config - "$output_path" "$canonical_output_path" "${canonical_protected_paths[@]:-}" <<'JS'
 const [outArg, outCanonical, ...protectedCanonical] = Deno.args;
 for (const p of protectedCanonical) {
@@ -318,7 +328,8 @@ if [ "$is_help" = false ]; then
     [ -n "$p" ] && perm_args+=("$p")
   done
   if [ -n "$output_path" ]; then
-    perm_args+=("$output_path" "$canonical_output_path" "$(dirname "$canonical_output_path")")
+    # The output file alone: Deno read access to a folder covers everything inside it.
+    perm_args+=("$output_path" "$canonical_output_path")
   fi
   if [ -n "$workspace_base" ]; then
     mkdir -p "$workspace_base"

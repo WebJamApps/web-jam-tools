@@ -431,21 +431,43 @@ async function canonicalPath(filePath: string, depth = 0): Promise<string> {
   }
 }
 
+/** What is at `filePath` (following symbolic links), or `null` when there is nothing there. */
+async function statIfPresent(filePath: string): Promise<Deno.FileInfo | null> {
+  try {
+    return await Deno.stat(filePath);
+  } catch (err) {
+    if (err instanceof Deno.errors.NotFound) return null;
+    throw err;
+  }
+}
+
 /**
- * Returns the conflicting protected path if `outputPath` resolves to the CLI input file
- * or any declared source/master file; returns `null` when safe to write.
+ * Returns the conflicting protected path if `outputPath` is the CLI input file or any declared
+ * source/master file, whether by resolved path or as a hard link to it (a second name with the
+ * same device and inode, which a resolved path does not reveal); returns `null` when safe to
+ * write. A path with no file yet creates a new file and cannot overwrite a source, so it is safe
+ * without reading the folder it is in.
  */
 export async function findConflictingOutputPath(
   outputPath: string,
   input: ArrangementSourcesInput,
   cliInputPath?: string,
 ): Promise<string | null> {
+  const outStat = await statIfPresent(outputPath);
+  if (!outStat) return null;
   const outResolved = await canonicalPath(outputPath);
   const candidates = collectDeclaredSourcePaths(input).map((e) => e.filePath);
   if (cliInputPath) candidates.push(cliInputPath);
 
   for (const protectedPath of candidates) {
     if (await canonicalPath(protectedPath) === outResolved) {
+      return protectedPath;
+    }
+    const protectedStat = await statIfPresent(protectedPath);
+    if (
+      protectedStat && outStat.ino !== null && protectedStat.dev === outStat.dev &&
+      protectedStat.ino === outStat.ino
+    ) {
       return protectedPath;
     }
   }
@@ -576,6 +598,12 @@ export async function cleanupPrivateWorkspace(workspace: PrivateWorkspace): Prom
   workspace.cleanedUp = true;
 }
 
+/** True for an event on the sung-melody track, false for a harmony, piano or other backing track. */
+function isMelodyTrackEvent(event: MelodyNoteEvent): boolean {
+  return MELODY_VOICES.has((event.voice ?? "").trim().toLowerCase()) &&
+    MELODY_INSTRUMENTS.has((event.instrument ?? "").trim().toLowerCase());
+}
+
 /**
  * Filters raw detected recording events to separate likely sung melody notes
  * from transient noise, accompaniment/harmony voices, low-confidence hits, and overtones.
@@ -590,9 +618,7 @@ export function filterRecordingNotes(
   const filtered: NoiseFilteredEvent[] = [];
 
   for (const event of notes) {
-    const voiceLower = (event.voice ?? "").trim().toLowerCase();
-    const instLower = (event.instrument ?? "").trim().toLowerCase();
-    if (!MELODY_VOICES.has(voiceLower) || !MELODY_INSTRUMENTS.has(instLower)) {
+    if (!isMelodyTrackEvent(event)) {
       filtered.push({ event, reason: "non-melody-track" });
       continue;
     }
@@ -2145,7 +2171,10 @@ export async function reconcileArrangementSources(
     // 5. Missing melody gate: still build any recording chord+lyric lead sheet, and succeed when
     //    `requestedOutput === "lead-sheet"` because a chord/lyric sheet needs no melody pitches.
     if (!hasRecordingMelody && !hasHandwrittenMelody && !hasHumanPartMelody) {
-      const noMelodyRawNotes: ReconciledNote[] = rawRecNotes.map((n) => ({
+      // Only sung-melody-track notes carry words into the lead sheet, as when there is a melody:
+      // a harmony or piano track's syllables are not the song's lyric.
+      const melodyTrackNotes = rawRecNotes.filter(isMelodyTrackEvent);
+      const noMelodyRawNotes: ReconciledNote[] = melodyTrackNotes.map((n) => ({
         ...n,
         provenance: "recording" as const,
         confirmed: false,
