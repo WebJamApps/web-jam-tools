@@ -92,6 +92,19 @@ Deno.test("evaluateExpiry: 1 day ahead produces warning naming date and runbook 
   assert(res.message.includes(RUNBOOK_PATH), `message must name runbook: ${res.message}`);
 });
 
+Deno.test("RUNBOOK_PATH names the token swap runbook under its <topic>-runbook.md filename", () => {
+  // `deno task design:lint-runbook` refuses a dated runbook filename, so the dated draft name the
+  // issue plan first used no longer exists; the warning must point at the file Josh actually has.
+  assertEquals(
+    RUNBOOK_PATH,
+    "~/Dropbox/web-jam-llms/Access_Controls/github-token-swap-runbook.md",
+  );
+  assertFalse(
+    /\d{4}-\d{2}-\d{2}/.test(RUNBOOK_PATH),
+    `runbook filename carries a date: ${RUNBOOK_PATH}`,
+  );
+});
+
 Deno.test("evaluateExpiry: no expiry header produces no warning", () => {
   const now = new Date("2026-10-24T12:00:00Z");
   const res = evaluateExpiry(null, now);
