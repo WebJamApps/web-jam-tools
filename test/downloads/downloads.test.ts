@@ -101,6 +101,51 @@ async function createSyntheticCover(outPath: string, color = "purple"): Promise<
   return await sha256File(outPath);
 }
 
+/**
+ * Copies a WAV and appends the session marker a recording program writes: a `cue `
+ * point plus an `adtl` `labl` label. FFmpeg's own WAV writer drops chapters, so this
+ * is the only way to give a master a chapter that export must strip.
+ */
+async function addCueMarkerChapter(
+  sourcePath: string,
+  outputPath: string,
+  label: string,
+  sampleOffset: number,
+): Promise<void> {
+  const encoder = new TextEncoder();
+  const source = await Deno.readFile(sourcePath);
+  const sourcePad = source.length % 2;
+
+  const cue = new Uint8Array(36);
+  const cueView = new DataView(cue.buffer);
+  cue.set(encoder.encode("cue "), 0);
+  cueView.setUint32(4, 28, true);
+  cueView.setUint32(8, 1, true); // one cue point
+  cueView.setUint32(12, 1, true); // cue point id
+  cue.set(encoder.encode("data"), 20);
+  cueView.setUint32(32, sampleOffset, true);
+
+  const text = encoder.encode(`${label}\0`);
+  const lablSize = 4 + text.length;
+  const lablPad = lablSize % 2;
+  const list = new Uint8Array(8 + 4 + 8 + lablSize + lablPad);
+  const listView = new DataView(list.buffer);
+  list.set(encoder.encode("LIST"), 0);
+  listView.setUint32(4, 4 + 8 + lablSize + lablPad, true);
+  list.set(encoder.encode("adtl"), 8);
+  list.set(encoder.encode("labl"), 12);
+  listView.setUint32(16, lablSize, true);
+  listView.setUint32(20, 1, true); // label for cue point id 1
+  list.set(text, 24);
+
+  const output = new Uint8Array(source.length + sourcePad + cue.length + list.length);
+  output.set(source, 0);
+  output.set(cue, source.length + sourcePad);
+  output.set(list, source.length + sourcePad + cue.length);
+  new DataView(output.buffer).setUint32(4, output.length - 8, true);
+  await Deno.writeFile(outputPath, output);
+}
+
 async function deflateRawBytes(raw: Uint8Array): Promise<Uint8Array> {
   const stream = new Response(raw as unknown as BodyInit).body!.pipeThrough(
     new CompressionStream("deflate-raw"),
@@ -1463,6 +1508,26 @@ Deno.test("media verification unit guards reject bitrate mismatch, PCM mismatch,
       "FFmpeg PCM decode failed",
     );
 
+    // A few KB cut off the end decodes without an FFmpeg error but loses the last of the song;
+    // the master's sample count is exact, so any shortfall past one MP3 frame is rejected.
+    assertEquals(twoSecMaster.sampleFrames, 2 * 48000);
+    for (const cutBytes of [2000, 5000]) {
+      const endCutMp3 = path.join(tempRoot, `integrity-end-cut-${cutBytes}.mp3`);
+      await Deno.writeFile(endCutMp3, rawMp3.slice(0, rawMp3.length - cutBytes));
+      await assertRejects(
+        () =>
+          verifyExportedTrack({
+            filePath: endCutMp3,
+            format: "mp3",
+            master: twoSecMaster,
+            cover,
+            expectedTags: twoSecTags,
+          }),
+        Error,
+        "Decoded MP3 audio length",
+      );
+    }
+
     // 11. Custom TXXX subtitle/isrc on MP3 is rejected (Must Fix 2)
     await assertRejects(
       () =>
@@ -1572,17 +1637,9 @@ Deno.test("media verification unit guards reject bitrate mismatch, PCM mismatch,
       Error,
       "must not contain chapters",
     );
-    await runFfmpegRaw([
-      "-i",
-      wavPath,
-      "-i",
-      ffmetaPath,
-      "-map_chapters",
-      "1",
-      "-c:a",
-      "copy",
-      chapterWavPath,
-    ]);
+    await addCueMarkerChapter(wavPath, chapterWavPath, "Private Take Note", 4800);
+    // The master really carries the session marker, so the export has a chapter to strip.
+    assertEquals((await probeMedia(chapterWavPath)).chapters?.length, 1);
     const chapterWavSha = await sha256File(chapterWavPath);
     const chapterMaster = await validateMasterWav(chapterWavPath, chapterWavSha);
     const strippedMp3 = path.join(tempRoot, "stripped-chapter.mp3");

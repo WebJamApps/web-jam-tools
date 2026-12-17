@@ -70,6 +70,8 @@ export interface MasterWavInfo {
   bitDepth: number;
   channels: number;
   durationSeconds: number;
+  /** Sample frames per channel the master decodes to; an MP3 export must decode to within one MP3 frame of this. */
+  sampleFrames: number;
   pcmSha256: string;
 }
 

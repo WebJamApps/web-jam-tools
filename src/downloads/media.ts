@@ -25,6 +25,9 @@ export interface MediaRunner {
 
 const textDecoder = new TextDecoder();
 
+/** Samples per channel in one MPEG-1 Layer III frame: the most an MP3 export may differ from its master. */
+const MP3_FRAME_SAMPLES = 1152;
+
 const PATH_LEAK_RE = /(?:^|[\s"'(=])(?:~\/|\/home\/|\/Users\/|\/tmp\/|[A-Za-z]:\\)/;
 
 export const ALLOWED_PUBLIC_TAG_KEYS_BY_FORMAT: Record<AudioFormat, ReadonlySet<string>> = {
@@ -365,6 +368,7 @@ export async function validateMasterWav(
 
   const pcmBytes = await decodePcmBytes(wavPath, bitDepth, runner);
   const pcmSha256 = await sha256Bytes(pcmBytes);
+  const sampleFrames = pcmBytes.length / (stream.channels * (bitDepth / 8));
 
   return {
     wavPath,
@@ -373,6 +377,7 @@ export async function validateMasterWav(
     bitDepth,
     channels: stream.channels,
     durationSeconds,
+    sampleFrames,
     pcmSha256,
   };
 }
@@ -645,13 +650,12 @@ export async function verifyExportedTrack(params: {
       );
     }
     const decodedMp3Pcm = await decodePcmBytes(filePath, master.bitDepth, runner);
-    const bytesPerSecond = master.sampleRate * 2 * (master.bitDepth / 8);
-    const decodedDurationSeconds = decodedMp3Pcm.length / bytesPerSecond;
-    if (Math.abs(decodedDurationSeconds - master.durationSeconds) > maxDurationDelta) {
+    // FFmpeg decodes a complete export to the master's exact sample count, so any
+    // shortfall beyond one MP3 frame is audio missing from the end of the song.
+    const decodedFrames = decodedMp3Pcm.length / (master.channels * (master.bitDepth / 8));
+    if (Math.abs(decodedFrames - master.sampleFrames) > MP3_FRAME_SAMPLES) {
       throw new Error(
-        `Decoded MP3 audio duration ${decodedDurationSeconds.toFixed(3)}s deviates from master ${
-          master.durationSeconds.toFixed(3)
-        }s in '${filePath}'`,
+        `Decoded MP3 audio length ${decodedFrames} samples deviates from master ${master.sampleFrames} samples by more than one MP3 frame (${MP3_FRAME_SAMPLES} samples) in '${filePath}'`,
       );
     }
   }
