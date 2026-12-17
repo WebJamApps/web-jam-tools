@@ -357,30 +357,82 @@ Deno.test("zip reader rejects local headers that disagree with the Central Direc
       "local header checksum or sizes mismatch",
     );
 
-    // A streamed entry sets the data-descriptor flag, leaves the local CRC and sizes zero and
-    // follows its data with a descriptor; both the standard extractor and this reader accept it.
+    // A streamed entry sets the data-descriptor flag in both headers, leaves the local CRC and
+    // sizes zero and follows its data with a descriptor of 32-bit words: an optional signature,
+    // the CRC-32, the compressed size and the uncompressed size.
     const single = buildZipArchive([{ name, data: payload }]);
     const dataEnd = 30 + nameLen + payload.length;
-    const streamed = new Uint8Array(single.length + 16);
-    streamed.set(single.subarray(0, dataEnd), 0);
-    streamed.set(single.subarray(dataEnd), dataEnd + 16);
-    const sv = new DataView(streamed.buffer);
-    sv.setUint16(6, 0x0808, true);
-    sv.setUint32(14, 0, true);
-    sv.setUint32(18, 0, true);
-    sv.setUint32(22, 0, true);
-    sv.setUint32(dataEnd, 0x08074b50, true);
-    sv.setUint32(dataEnd + 4, crc32(payload), true);
-    sv.setUint32(dataEnd + 8, payload.length, true);
-    sv.setUint32(dataEnd + 12, payload.length, true);
-    sv.setUint16(dataEnd + 16 + 8, 0x0808, true); // Central Directory flags
-    sv.setUint32(streamed.length - 22 + 16, dataEnd + 16, true); // Central Directory offset
-    const streamedPath = path.join(tempDir, "streamed.zip");
-    await Deno.writeFile(streamedPath, streamed);
-    assertEquals((await unzipTest(streamedPath)).code, 0, "the streamed archive must extract");
-    const streamedEntries = await readZipArchive(streamed);
-    assertEquals(streamedEntries.map((e) => e.name), [name]);
-    assertEquals(streamedEntries[0].data, payload);
+    const streamedWith = (descriptorWords: number[]): Uint8Array => {
+      const descriptorLen = descriptorWords.length * 4;
+      const out = new Uint8Array(single.length + descriptorLen);
+      out.set(single.subarray(0, dataEnd), 0);
+      out.set(single.subarray(dataEnd), dataEnd + descriptorLen);
+      const sv = new DataView(out.buffer);
+      sv.setUint16(6, 0x0808, true);
+      sv.setUint32(14, 0, true);
+      sv.setUint32(18, 0, true);
+      sv.setUint32(22, 0, true);
+      descriptorWords.forEach((word, i) => sv.setUint32(dataEnd + i * 4, word, true));
+      sv.setUint16(dataEnd + descriptorLen + 8, 0x0808, true); // Central Directory flags
+      sv.setUint32(out.length - 22 + 16, dataEnd + descriptorLen, true); // Central Directory offset
+      return out;
+    };
+    const sig = 0x08074b50;
+    const crc = crc32(payload);
+    const size = payload.length;
+
+    // The standard extractor and this reader both accept a descriptor with or without its signature.
+    for (
+      const [label, words] of [["signed", [sig, crc, size, size]], ["unsigned", [
+        crc,
+        size,
+        size,
+      ]]] as const
+    ) {
+      const bytes = streamedWith([...words]);
+      const streamedPath = path.join(tempDir, `streamed-${label}.zip`);
+      await Deno.writeFile(streamedPath, bytes);
+      assertEquals((await unzipTest(streamedPath)).code, 0, `the ${label} archive must extract`);
+      const streamedEntries = await readZipArchive(bytes);
+      assertEquals(streamedEntries.map((e) => e.name), [name]);
+      assertEquals(streamedEntries[0].data, payload);
+    }
+
+    // The flag promises a descriptor, so one that is missing or cut short leaves an archive an
+    // extractor refuses (it reports overlapped components); the reader must refuse it too.
+    for (
+      const [label, words] of [["missing", []], ["truncated", [sig, crc]]] as const
+    ) {
+      const bytes = streamedWith([...words]);
+      const brokenPath = path.join(tempDir, `streamed-${label}.zip`);
+      await Deno.writeFile(brokenPath, bytes);
+      assert(
+        (await unzipTest(brokenPath)).code !== 0,
+        `unzip must refuse the archive whose data descriptor is ${label}`,
+      );
+      await assertRejects(
+        () => readZipArchive(bytes),
+        Error,
+        `data descriptor is missing or disagrees with the Central Directory for ${name}`,
+      );
+    }
+
+    // A descriptor that is present but disagrees with the Central Directory is refused as well.
+    for (
+      const [label, words] of [
+        ["CRC", [sig, (crc ^ 1) >>> 0, size, size]],
+        ["compressed size", [sig, crc, size + 1, size]],
+        ["uncompressed size", [sig, crc, size, size + 1]],
+        ["unsigned CRC", [(crc ^ 1) >>> 0, size, size]],
+      ] as const
+    ) {
+      await assertRejects(
+        () => readZipArchive(streamedWith([...words])),
+        Error,
+        "data descriptor is missing or disagrees with the Central Directory",
+        `a descriptor with the wrong ${label}`,
+      );
+    }
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
@@ -624,6 +676,12 @@ for (
   const { sampleRate, bitDepth, mp3Rate } of [
     { sampleRate: 96000, bitDepth: 24, mp3Rate: 48000 },
     { sampleRate: 88200, bitDepth: 16, mp3Rate: 44100 },
+    // Rates outside the 44.1 and 48 kHz families: FLAC keeps the master rate and MP3 takes the
+    // lowest 320 kbps-capable rate that keeps the master's bandwidth, or 48 kHz above it.
+    { sampleRate: 22050, bitDepth: 16, mp3Rate: 32000 },
+    { sampleRate: 32000, bitDepth: 16, mp3Rate: 32000 },
+    { sampleRate: 46000, bitDepth: 24, mp3Rate: 48000 },
+    { sampleRate: 100000, bitDepth: 24, mp3Rate: 48000 },
   ] as const
 ) {
   Deno.test(`approved ${sampleRate} Hz / ${bitDepth}-bit master: FLAC keeps the master rate, MP3 is encoded from the WAV at ${mp3Rate} Hz, and an MP3 short of the master is still rejected`, async () => {
@@ -1511,14 +1569,14 @@ Deno.test("media verification unit guards reject bitrate mismatch, PCM mismatch,
               codec_type: "audio",
               codec_name: "pcm_s16le",
               channels: 2,
-              sample_rate: "22050",
+              sample_rate: "4000",
               bits_per_sample: 16,
               duration: "0.25",
             }],
           }),
         ),
       Error,
-      "unsupported sample rate",
+      "unsupported sample rate (4000)",
     );
     await assertRejects(
       () =>
@@ -1921,26 +1979,34 @@ Deno.test("media verification unit guards reject bitrate mismatch, PCM mismatch,
     assertEquals(await Deno.readTextFile(txFirst.manifestPath), oldManifestText);
     assertEquals(await Deno.readTextFile(txFirst.statePath), oldStateText);
 
-    // 14. MP3 can carry only the 44.1 and 48 kHz families, so each master rate maps to the family
-    // rate that divides it; a rate in neither family is refused up front with a plain message.
+    // 14. A 320 kbps MP3 needs MPEG-1 Layer III, so the MP3 rate is 32, 44.1 or 48 kHz: a master in
+    // the 44.1 or 48 kHz family goes to the family rate that divides it, any other rate to the
+    // lowest of the three that keeps its bandwidth (48 kHz above them). FLAC keeps the master rate.
     assertEquals(
-      [44100, 48000, 88200, 96000, 176400, 192000].map(mp3SampleRateFor),
-      [44100, 48000, 44100, 48000, 44100, 48000],
+      [44100, 48000, 88200, 96000, 176400, 192000, 384000].map(mp3SampleRateFor),
+      [44100, 48000, 44100, 48000, 44100, 48000, 48000],
     );
-    for (const unsupported of [0, -48000, 22050, 32000, 50000, 47999.5, NaN]) {
+    assertEquals(
+      [8000, 11025, 22050, 24000, 32000, 44099, 44101, 46000, 47999, 48001, 50000, 100000, 655350]
+        .map(mp3SampleRateFor),
+      [32000, 32000, 32000, 32000, 32000, 44100, 48000, 48000, 48000, 48000, 48000, 48000, 48000],
+    );
+    // Only a rate that is not a whole number, or lies outside MP3's lowest rate and FLAC's highest,
+    // is refused.
+    for (const unsupported of [0, -48000, 7999, 655351, 47999.5, NaN, Infinity]) {
       assertEquals(mp3SampleRateFor(unsupported), undefined, `rate ${unsupported}`);
     }
-    const wav50Path = path.join(tempRoot, "master-50k.wav");
-    const wav50Sha = await createSyntheticStereoWav(wav50Path, {
-      sampleRate: 50000,
+    const wav4kPath = path.join(tempRoot, "master-4k.wav");
+    const wav4kSha = await createSyntheticStereoWav(wav4kPath, {
+      sampleRate: 4000,
       bitDepth: 24,
       freqL: 440,
       freqR: 440,
     });
     await assertRejects(
-      () => validateMasterWav(wav50Path, wav50Sha),
+      () => validateMasterWav(wav4kPath, wav4kSha),
       Error,
-      "unsupported sample rate (50000)",
+      "unsupported sample rate (4000)",
     );
   } finally {
     await Deno.remove(tempRoot, { recursive: true });

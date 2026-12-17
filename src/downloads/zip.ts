@@ -24,6 +24,7 @@ const DATA_DESCRIPTOR_FLAG = 0x0008;
 const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
 const LOCAL_FILE_SIG = 0x04034b50;
+const DATA_DESCRIPTOR_SIG = 0x08074b50;
 const CENTRAL_DIR_SIG = 0x02014b50;
 const EOCD_SIG = 0x06054b50;
 const DEFAULT_DOS_TIME = 0x0000;
@@ -191,6 +192,29 @@ export function buildZipArchive(entries: readonly ZipWriteEntry[]): Uint8Array {
 }
 
 /**
+ * Whether the data descriptor an entry's flags promise sits at `offset`, inside the data region
+ * that ends at `limit`, and repeats the Central Directory's CRC-32 and sizes. A descriptor is the
+ * CRC-32, compressed size and uncompressed size (32-bit each), usually after a 4-byte signature.
+ */
+function hasMatchingDataDescriptor(
+  view: DataView,
+  offset: number,
+  limit: number,
+  crc: number,
+  compressedSize: number,
+  uncompressedSize: number,
+): boolean {
+  const matchesAt = (at: number): boolean =>
+    at + 12 <= limit &&
+    view.getUint32(at, true) === crc &&
+    view.getUint32(at + 4, true) === compressedSize &&
+    view.getUint32(at + 8, true) === uncompressedSize;
+  if (offset + 4 > limit) return false;
+  return (view.getUint32(offset, true) === DATA_DESCRIPTOR_SIG && matchesAt(offset + 4)) ||
+    matchesAt(offset);
+}
+
+/**
  * Strictly parses a ZIP archive in central-directory order, validating headers,
  * bounds, UTF-8 names, compression methods, and CRC-32 checksums on every entry.
  */
@@ -306,6 +330,23 @@ export async function readZipArchive(bytes: Uint8Array): Promise<ZipReadEntry[]>
     if (dataStart + compSize > cdOffset) {
       throw new Error(
         `Corrupt ZIP archive: compressed payload extends past data region for ${name}`,
+      );
+    }
+    // The flag promises a descriptor after the payload; an extractor reads past the payload for it,
+    // so an archive that lacks one cannot be extracted even though the checks above passed.
+    if (
+      (flags & DATA_DESCRIPTOR_FLAG) !== 0 &&
+      !hasMatchingDataDescriptor(
+        view,
+        dataStart + compSize,
+        cdOffset,
+        expectedCrc,
+        compSize,
+        uncompSize,
+      )
+    ) {
+      throw new Error(
+        `Corrupt ZIP archive: data descriptor is missing or disagrees with the Central Directory for ${name}`,
       );
     }
 

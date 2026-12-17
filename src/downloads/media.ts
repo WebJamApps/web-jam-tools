@@ -28,24 +28,38 @@ const textDecoder = new TextDecoder();
 /** Samples per channel in one MPEG-1 Layer III frame: the most an MP3 export may differ from its master. */
 const MP3_FRAME_SAMPLES = 1152;
 
+/** The lowest master rate accepted: the lowest rate any MP3 profile (MPEG-2.5) can carry. */
+const MIN_MASTER_SAMPLE_RATE = 8000;
+/** The highest master rate accepted: the highest rate the FLAC format can carry. */
+const MAX_MASTER_SAMPLE_RATE = 655350;
+/** Only MPEG-1 Layer III, at these rates, allows the 320 kbps the MP3 export requires. */
+const MP3_320K_SAMPLE_RATES = [32000, 44100, 48000] as const;
+
 /**
- * Sample rate of the MP3 export for a master at `masterSampleRate`, or undefined when the master's
- * rate belongs to neither the 44.1 kHz nor the 48 kHz family. FLAC keeps the master's rate; MP3 can
- * carry only 44.1 or 48 kHz here, so a higher-rate master is encoded straight from the WAV at the
- * family rate that divides it (96 and 192 kHz to 48 kHz, 88.2 and 176.4 kHz to 44.1 kHz).
+ * Sample rate of the MP3 export for a master at `masterSampleRate`, or undefined when that is not
+ * a whole-number rate FLAC and MP3 can both carry. FLAC keeps the master's rate. MP3 is encoded
+ * straight from the WAV at 32, 44.1 or 48 kHz, the only rates that allow 320 kbps: a master in
+ * the 44.1 kHz or 48 kHz family goes to the family rate that divides it (96 and 192 kHz to 48 kHz,
+ * 88.2 and 176.4 kHz to 44.1 kHz), and any other rate to the lowest of the three that keeps the
+ * master's whole bandwidth, or 48 kHz when the master is above them.
  */
 export function mp3SampleRateFor(masterSampleRate: number): number | undefined {
-  if (!Number.isInteger(masterSampleRate) || masterSampleRate <= 0) return undefined;
-  if (masterSampleRate % 48000 === 0) return 48000;
+  if (
+    !Number.isInteger(masterSampleRate) || masterSampleRate < MIN_MASTER_SAMPLE_RATE ||
+    masterSampleRate > MAX_MASTER_SAMPLE_RATE
+  ) {
+    return undefined;
+  }
   if (masterSampleRate % 44100 === 0) return 44100;
-  return undefined;
+  if (masterSampleRate % 48000 === 0) return 48000;
+  return MP3_320K_SAMPLE_RATES.find((rate) => rate >= masterSampleRate) ?? 48000;
 }
 
 function requireMp3SampleRate(masterSampleRate: number): number {
   const rate = mp3SampleRateFor(masterSampleRate);
   if (rate === undefined) {
     throw new Error(
-      `Master sample rate ${masterSampleRate} Hz has no MP3 export rate; expected a whole multiple of 44100 or 48000 Hz`,
+      `Master sample rate ${masterSampleRate} Hz has no MP3 export rate; expected a whole number from ${MIN_MASTER_SAMPLE_RATE} to ${MAX_MASTER_SAMPLE_RATE} Hz`,
     );
   }
   return rate;
@@ -378,7 +392,7 @@ export async function validateMasterWav(
   const sampleRate = Number(stream.sample_rate ?? 0);
   if (mp3SampleRateFor(sampleRate) === undefined) {
     throw new Error(
-      `Master WAV '${wavPath}' has unsupported sample rate (${stream.sample_rate}); expected a stereo master at a whole multiple of 44100 or 48000 Hz (for example 44100, 48000, 88200, 96000 or 192000) for MP3/FLAC export`,
+      `Master WAV '${wavPath}' has unsupported sample rate (${stream.sample_rate}); expected a whole number from ${MIN_MASTER_SAMPLE_RATE} to ${MAX_MASTER_SAMPLE_RATE} Hz for MP3/FLAC export`,
     );
   }
   const bitDepth = parseStreamBitDepth(stream);
