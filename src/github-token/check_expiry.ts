@@ -9,8 +9,7 @@
  *   ("The replacement token").
  */
 
-export const RUNBOOK_PATH =
-  "~/Dropbox/web-jam-llms/Access_Controls/github-token-swap-manual-steps-2026-10-24.md";
+export const RUNBOOK_PATH = "~/Dropbox/web-jam-llms/Access_Controls/github-token-swap-runbook.md";
 export const EXPIRY_HEADER_NAME = "github-authentication-token-expiration";
 export const WARNING_THRESHOLD_DAYS = 14;
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
