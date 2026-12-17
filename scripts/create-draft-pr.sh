@@ -792,7 +792,7 @@ fi
 # JaMmusic#1212: a long agy run's summary decayed into a numbered run-on
 # paragraph instead of bullets. Require at least one markdown bullet line
 # (`- ` or `* `, optionally indented for nesting).
-if ! printf '%s' "$SUMMARY" | grep -qE '^[[:space:]]*[-*][[:space:]]'; then
+if ! grep -qE '^[[:space:]]*[-*][[:space:]]' <<< "$SUMMARY"; then
   echo "ERROR: --summary has no markdown bullet lines (web-jam-tools#190)." >&2
   echo "       Write it as bullets (one change per line, starting with '- ' or '* ')," >&2
   echo "       not a run-on paragraph." >&2
@@ -843,7 +843,7 @@ raw_tag_check() {
   # shellcheck disable=SC2016 # sed pattern literals — no shell expansion wanted
   stripped="$(printf '%s' "$text" \
     | sed -E 's/```[^`]*```//g; s/`[^`]*`//g; s|<[A-Za-z][A-Za-z0-9+.-]*://[^<>]*>||g')"
-  if printf '%s' "$stripped" | grep -qE '<[A-Za-z][^<>]*>'; then
+  if grep -qE '<[A-Za-z][^<>]*>' <<< "$stripped"; then
     echo "ERROR: raw HTML-like tag(s) in --$field — GitHub strips them silently:" >&2
     printf '%s\n' "$stripped" | grep -oE '<[A-Za-z][^<>]*>' | sort -u | sed 's/^/         /' >&2
     echo "       Wrap them in backticks so they render literally (see the draft-pr skill)." >&2
@@ -945,7 +945,7 @@ fi
 # means the caller formatted the section themselves — pass through unchanged.
 # (Not applied to --test-plan: plans are legitimately prose + fenced commands,
 # and blanket-fencing would garble real markdown; see #150.)
-if [ -n "$TEST_EVIDENCE" ] && ! printf '%s' "$TEST_EVIDENCE" | grep -qF '```'; then
+if [ -n "$TEST_EVIDENCE" ] && ! grep -qF '```' <<< "$TEST_EVIDENCE"; then
   echo "NOTE: --test-evidence had no code fence — auto-wrapping it in one (web-jam-tools#150)."
   TEST_EVIDENCE="\`\`\`
 $TEST_EVIDENCE
