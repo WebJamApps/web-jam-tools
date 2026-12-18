@@ -111,6 +111,14 @@ export async function launchOpusFallback(
       handoffId: intent.handoffId,
       model: expected.model,
       effort: expected.effort,
+      taskName: await (await import("./native_handoff.ts")).nativeTaskName(
+        intent.handoffId,
+        assignment.repository,
+        assignment.number,
+        assignment.skill,
+        expected.model,
+        expected.effort,
+      ),
       prompt: `Director handoff: ${intent.handoffId}\n$work-issue ${
         assignment.repository.split("/")[1]
       }#${assignment.number}\n\nResume the approved assignment, preserving its existing history.`,

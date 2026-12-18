@@ -16,6 +16,7 @@ import {
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { worktreeFingerprint } from "./progress.ts";
+import { nativeTaskName } from "./native_handoff.ts";
 import {
   claimAssignment,
   claimContinuation,
@@ -136,7 +137,7 @@ export interface ClaudeDispatchOptions {
   >;
 }
 
-async function verifyUltracode(
+export async function verifyUltracode(
   key: string,
   source: ClaudeDispatchOptions["ultracodeEvidence"],
 ): Promise<void> {
@@ -249,7 +250,16 @@ export async function prepareCodexHandoff(
   request: HandoffRequest,
   prompt: string,
   options: { readiness: ReadinessSource; discover?: DiscoveryProducer; director?: DirectorOptions },
-): Promise<{ key: string; handoffId: string; model: string; effort?: string; prompt: string }> {
+): Promise<
+  {
+    key: string;
+    handoffId: string;
+    model: string;
+    effort?: string;
+    taskName: string;
+    prompt: string;
+  }
+> {
   const label = CODEX_LABELS[request.worker.model];
   if (
     request.repository.split("/")[0].toLowerCase() !== "webjamapps" ||
@@ -293,6 +303,14 @@ export async function prepareCodexHandoff(
     handoffId: claim.handoffId,
     model: request.worker.model,
     effort: request.worker.effort,
+    taskName: await nativeTaskName(
+      claim.handoffId,
+      request.repository,
+      request.number,
+      request.skill,
+      request.worker.model,
+      request.worker.effort,
+    ),
     prompt: `Director handoff: ${claim.handoffId}\n$work-issue ${
       request.repository.split("/")[1]
     }#${request.number}\n\n${prompt}`,
@@ -303,10 +321,11 @@ export async function prepareCodexHandoff(
 export function matchesNativeSpawn(
   parentRollout: string,
   childPath: string,
-  handoffId: string,
-  target: string,
-  skill: Assignment["skill"] = "work-issue",
+  taskName: string,
 ): boolean {
+  if (!/^director_[0-9a-f]{32}$/.test(taskName) || !childPath.endsWith(`/${taskName}`)) {
+    return false;
+  }
   const events = parentRollout.split("\n").filter((line) => line.trim()).map((line) =>
     JSON.parse(line)
   );
@@ -314,21 +333,16 @@ export function matchesNativeSpawn(
     entry.type === "response_item" && entry.payload?.type === "function_call" &&
     entry.payload?.namespace === "collaboration" && entry.payload?.name === "spawn_agent"
   );
-  const matching = calls.filter((entry) => {
-    const args = JSON.parse(entry.payload.arguments);
-    if (
-      typeof args.message !== "string" ||
-      !args.message.includes(`Director handoff: ${handoffId}\n$${skill} ${target}\n`)
-    ) return false;
-    const outputs = events.filter((event) =>
-      event.type === "response_item" && event.payload?.type === "function_call_output" &&
-      event.payload.call_id === entry.payload.call_id
-    );
-    if (outputs.length !== 1 || typeof outputs[0].payload.output !== "string") return false;
-    const result = JSON.parse(outputs[0].payload.output);
-    return result.task_name === childPath;
-  });
-  return matching.length === 1;
+  const matching = calls.filter((entry) =>
+    JSON.parse(entry.payload.arguments).task_name === taskName
+  );
+  if (matching.length !== 1) return false;
+  const outputs = events.filter((event) =>
+    event.type === "response_item" && event.payload?.type === "function_call_output" &&
+    event.payload.call_id === matching[0].payload.call_id
+  );
+  if (outputs.length !== 1 || typeof outputs[0].payload.output !== "string") return false;
+  return JSON.parse(outputs[0].payload.output).task_name === childPath;
 }
 
 async function claudeSessionIdle(session: string): Promise<boolean> {
@@ -487,6 +501,7 @@ export async function observeCodexHandoff(
     env: (name: string) => name === "CODEX_THREAD_ID" ? sessionId : parentEnv(name),
   };
   let reportedModel: string;
+  let observedEffort = "unknown";
   let boundToHandoff = false;
   try {
     const identity = await readCodexIdentity(workerOptions);
@@ -502,10 +517,17 @@ export async function observeCodexHandoff(
       ? assignment.pullRequest?.number
       : assignment.number;
     if (!targetNumber) throw new Error("The repair target is missing");
-    const target = `${assignment.repository.split("/")[1]}#${targetNumber}`;
+    const taskName = await nativeTaskName(
+      handoffId,
+      assignment.repository,
+      targetNumber,
+      assignment.skill,
+      assignment.worker.model,
+      assignment.worker.effort,
+    );
     if (
       typeof agentPath !== "string" ||
-      !matchesNativeSpawn(parentSession.text, agentPath, handoffId, target, assignment.skill)
+      !matchesNativeSpawn(parentSession.text, agentPath, taskName)
     ) {
       throw new Error("native spawn does not match the handoff and target");
     }
@@ -515,6 +537,7 @@ export async function observeCodexHandoff(
       line,
     ) => line.type === "turn_context");
     const effort = turns.at(-1)?.payload?.effort;
+    if (typeof effort === "string") observedEffort = effort;
     if (assignment.worker.effort && effort !== assignment.worker.effort) {
       throw new Error("worker effort cannot be verified");
     }
@@ -530,7 +553,9 @@ export async function observeCodexHandoff(
         transfer.id,
         key,
         handoffId,
-        boundToHandoff ? { sessionRef: sessionId } : {},
+        boundToHandoff
+          ? { sessionRef: sessionId, observedEffort, observedUltracode: "unknown" }
+          : {},
         undefined,
         options,
       );
@@ -538,7 +563,9 @@ export async function observeCodexHandoff(
         runId,
         key,
         handoffId,
-        boundToHandoff ? { sessionRef: sessionId } : {},
+        boundToHandoff
+          ? { sessionRef: sessionId, observedEffort, observedUltracode: "unknown" }
+          : {},
         options,
       );}
     throw new DirectorRefusal(
@@ -555,7 +582,7 @@ export async function observeCodexHandoff(
       transfer.id,
       key,
       handoffId,
-      { reportedModel, sessionRef: sessionId },
+      { reportedModel, sessionRef: sessionId, observedEffort, observedUltracode: "unknown" },
       undefined,
       options,
     );
@@ -563,7 +590,7 @@ export async function observeCodexHandoff(
       runId,
       key,
       handoffId,
-      { reportedModel, sessionRef: sessionId },
+      { reportedModel, sessionRef: sessionId, observedEffort, observedUltracode: "unknown" },
       options,
     );}
 }

@@ -138,6 +138,7 @@ export async function directorCommand(
       director: options.director,
       pickup,
       triage: options.triage,
+      ultracodeEvidence: options.ultracodeEvidence,
       discover: options.discover,
       readiness: options.readiness ?? githubReadiness(githubExistingWork(repoDir)),
     };

@@ -255,7 +255,7 @@ if [ "${1:-}" = "--director-transfer" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_transfer="$4" director_model="$5" director_prompt="$6"
-  if ! deno run --allow-env --allow-read --allow-run=bash,deno,git,gh,pgrep "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,git,gh,pgrep "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
     "$director_run" "$director_key" "$director_transfer" "$director_model"; then
     echo "ERROR: Director transfer evidence could not be verified." >&2
     exit 1
@@ -285,7 +285,7 @@ if [ "${1:-}" = "--director-resume" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_continuation="$4" director_session="$5" director_model="$6" director_prompt="$7"
-  if ! deno run --allow-env --allow-read --allow-run=bash,deno "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
     "$director_run" "$director_key" "$director_continuation" "$director_session" "$director_model"; then
     echo "ERROR: Director continuation evidence could not be verified." >&2
     exit 1

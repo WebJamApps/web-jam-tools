@@ -19,7 +19,13 @@ Deno.test("agy stream ties every event to one conversation with normal permissio
     JSON.stringify({ event: "result", result: { conversation_id: "s", status: "SUCCESS" } }),
   );
   assertEquals(stream.outcome(0), {
-    evidence: { exitCode: 0, sessionRef: "s", reportedModel: "gemini-4-hydrogen-high" },
+    evidence: {
+      exitCode: 0,
+      sessionRef: "s",
+      reportedModel: "gemini-4-hydrogen-high",
+      observedEffort: "high",
+      observedUltracode: "unknown",
+    },
     turn: "finished",
     worktree: "/tmp/agy-worktrees/x",
   });

@@ -15,8 +15,9 @@ import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 import { directorCommand } from "../scripts/director.ts";
 
-for (const interrupt of [false, true]) {
-  Deno.test(`stale correction launches reserved worker${interrupt ? " after interrupted readback" : ""}`, () =>
+for (const variant of ["normal", "interrupted", "ultracode"] as const) {
+  const interrupt = variant === "interrupted", ultracode = variant === "ultracode";
+  Deno.test(`stale correction launches reserved worker (${variant})`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
       const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
@@ -84,7 +85,7 @@ for (const interrupt of [false, true]) {
             tool: "claude-code",
             model: "claude-opus-5-5",
             effort: "high",
-            ultracode: false,
+            ultracode,
           },
         },
       };
@@ -96,6 +97,12 @@ for (const interrupt of [false, true]) {
         readiness,
         triage: { assess: () => Promise.resolve(current) },
         discover,
+        ultracodeEvidence: () =>
+          Promise.resolve({
+            selectedBy: "operator" as const,
+            independentChecks: false,
+            helperPlacesAvailable: true,
+          }),
       };
       current = { ...assessment, conflictingHumanChoice: true };
       await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
@@ -114,6 +121,14 @@ for (const interrupt of [false, true]) {
       await assertRejects(() => prepareStaleCorrection(run.runId, repo, 9999, options));
       assertEquals(edits, 0);
       current = assessment;
+      if (ultracode) {
+        await assertRejects(() =>
+          prepareStaleCorrection(run.runId, repo, 2355, {
+            ...options,
+            ultracodeEvidence: undefined,
+          })
+        );
+      }
       let correction: { id: string; key: string; handoffId: string };
       if (interrupt) {
         await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
@@ -132,10 +147,16 @@ for (const interrupt of [false, true]) {
       assertEquals(edits, 1);
       assertEquals(issue.labels.sort(), ["Opus", "Urgent"]);
       assertEquals(issue.assignees, ["josh"]);
-      const launchClaude = () => {
+      const launchClaude = (input: import("../src/director/claude.ts").ClaudeTurn) => {
+        assertEquals(input.ultracode, ultracode);
         launched++;
         return Promise.resolve({
-          evidence: { reportedModel: "claude-opus-5-5", sessionRef: "session" },
+          evidence: {
+            reportedModel: "claude-opus-5-5",
+            observedEffort: "high",
+            observedUltracode: "unknown" as const,
+            sessionRef: "session",
+          },
           turn: "finished" as const,
         });
       };

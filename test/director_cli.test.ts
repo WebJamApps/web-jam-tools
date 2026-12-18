@@ -48,7 +48,12 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
         assertEquals(input.effort, "xhigh");
         assertEquals(input.ultracode, false);
         return Promise.resolve({
-          evidence: { reportedModel: "claude-opus-5-5", sessionRef: "worker" },
+          evidence: {
+            reportedModel: "claude-opus-5-5",
+            sessionRef: "worker",
+            observedEffort: "xhigh",
+            observedUltracode: "unknown" as const,
+          },
           turn: "finished" as const,
         });
       },

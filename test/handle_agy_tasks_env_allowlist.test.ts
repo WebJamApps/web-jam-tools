@@ -63,14 +63,14 @@ Deno.test("every real invocation of $AGY is launched via env -i with the constru
   const script = await readScript();
   const callSites = nonCommentLines(script).filter((line) => line.includes('"$AGY"'));
 
-  // Three known call sites today: the model probe, the headless dispatch
-  // turn, and the interactive dispatch. If this count changes, a new call
+  // Six known sites: transfer, resume, probe, Director turn, headless and interactive.
+  // If this count changes, a new call
   // site was added or removed — update this test deliberately rather than
   // loosen the assertion, so a new call site can't silently skip the guard.
   assertEquals(
     callSites.length,
-    3,
-    `expected exactly 3 non-comment "$AGY" invocations, found ${callSites.length}:\n${
+    6,
+    `expected exactly 6 non-comment "$AGY" invocations, found ${callSites.length}:\n${
       callSites.join("\n")
     }`,
   );
@@ -93,7 +93,7 @@ Deno.test("agy_env_args is rebuilt immediately before each $AGY call site (env s
     .filter(({ line }) => !/^\s*#/.test(line) && line.includes('"$AGY"'))
     .map(({ i }) => i);
 
-  assertEquals(callSiteIdx.length, 3);
+  assertEquals(callSiteIdx.length, 6);
   for (const idx of callSiteIdx) {
     const preceding = lines.slice(Math.max(0, idx - 3), idx).join("\n");
     assertStringIncludes(

@@ -69,6 +69,8 @@ export interface Handoff {
     reason: string;
     exitCode?: number;
     reportedModel?: string;
+    observedEffort?: string | "unknown";
+    observedUltracode?: "on" | "off" | "unknown";
     turnStatus?: "finished" | "blocked" | "failed";
     /** Observed even when the worker's identity could not be verified. */
     sessionRef?: string;
@@ -100,6 +102,8 @@ export interface Assignment {
       attempted: boolean;
       observableChange?: boolean;
       obstacleReviewed?: boolean;
+      observedEffort?: string | "unknown";
+      observedUltracode?: "on" | "off" | "unknown";
     };
   };
   worktree?: string;
@@ -173,6 +177,8 @@ export interface TransferIntent {
   worktree: string;
   pullRequest?: number;
   branchHead: string;
+  localBranch: string;
+  baseCommit: string;
   worktreeDigest: string;
   findingsDigest: string;
   checksDigest: string;
@@ -368,6 +374,14 @@ function checkHandoff(value: Obj, where: string): void {
   text(value.outcome.reason, `${where}.outcome.reason`);
   optionalSessionRef(value.outcome.sessionRef, `${where}.outcome.sessionRef`);
   optionalText(value.outcome.reportedModel, `${where}.outcome.reportedModel`);
+  optionalText(value.outcome.observedEffort, `${where}.outcome.observedEffort`);
+  if (value.outcome.observedUltracode !== undefined) {
+    oneOf(
+      value.outcome.observedUltracode,
+      ["on", "off", "unknown"],
+      `${where}.outcome.observedUltracode`,
+    );
+  }
   if (value.outcome.turnStatus !== undefined) {
     oneOf(
       value.outcome.turnStatus,
@@ -414,6 +428,17 @@ function checkAssignment(value: Obj, where: string): void {
     if (value.continuation.outcome !== undefined) {
       if (!isObj(value.continuation.outcome)) {
         fail(`${where}.continuation.outcome`, "must be an object");
+      }
+      optionalText(
+        value.continuation.outcome.observedEffort,
+        `${where}.continuation.outcome.observedEffort`,
+      );
+      if (value.continuation.outcome.observedUltracode !== undefined) {
+        oneOf(
+          value.continuation.outcome.observedUltracode,
+          ["on", "off", "unknown"],
+          `${where}.continuation.outcome.observedUltracode`,
+        );
       }
       oneOf(
         value.continuation.outcome.status,
@@ -577,6 +602,8 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           "originalModel",
           "worktree",
           "branchHead",
+          "localBranch",
+          "baseCommit",
           "worktreeDigest",
           "findingsDigest",
           "checksDigest",
@@ -767,6 +794,8 @@ export function addHandoffIntent(
 /** What the worker's own structured output showed. The exit status alone decides nothing. */
 export interface HandoffEvidence {
   reportedModel?: string;
+  observedEffort?: string | "unknown";
+  observedUltracode?: "on" | "off" | "unknown";
   sessionRef?: string;
   exitCode?: number;
   /** Verified that the worker never started (for example the CLI could not be launched). */
@@ -779,6 +808,17 @@ function decideOutcome(
   evidence: HandoffEvidence,
 ): { status: HandoffOutcomeStatus; reason: string } {
   if (evidence.notStarted) return { status: "failed", reason: "The worker never started" };
+  if (
+    (evidence.observedEffort && evidence.observedEffort !== "unknown" &&
+      evidence.observedEffort !== worker.effort) ||
+    (evidence.observedUltracode && evidence.observedUltracode !== "unknown" &&
+      worker.ultracode !== (evidence.observedUltracode === "on"))
+  ) {
+    return {
+      status: "identity-mismatch",
+      reason: "The observed worker settings differ from the requested settings",
+    };
+  }
   if (evidence.reportedModel !== undefined && evidence.reportedModel !== worker.model) {
     return {
       status: "identity-mismatch",
@@ -793,6 +833,10 @@ function decideOutcome(
       reason: `The worker's result shows no ${missing}; verify before retrying`,
     };
   }
+  if (
+    worker.tool === "claude-code" &&
+    (!evidence.observedEffort || evidence.observedEffort === "unknown")
+  ) return { status: "uncertain", reason: "The applied effort could not be verified" };
   return { status: "dispatched", reason: "The worker reported the assigned model and its session" };
 }
 
@@ -837,6 +881,8 @@ export function recordHandoffOutcome(
   handoff.outcome = { ...decided, recordedAt: now };
   if (evidence.exitCode !== undefined) handoff.outcome.exitCode = evidence.exitCode;
   if (evidence.reportedModel) handoff.outcome.reportedModel = evidence.reportedModel;
+  handoff.outcome.observedEffort = evidence.observedEffort ?? "unknown";
+  handoff.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
   if (observedSession) handoff.outcome.sessionRef = observedSession;
   if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
   assignment.status = decided.status;
@@ -947,6 +993,11 @@ export function observeContinuation(
     (evidence.notStarted === true && !evidence.sessionRef && !evidence.reportedModel) ||
     (evidence.sessionRef === assignment.worker.sessionRef &&
       evidence.reportedModel === assignment.worker.model &&
+      (assignment.worker.tool !== "claude-code" || !!evidence.observedEffort) &&
+      evidence.observedEffort !== "unknown" &&
+      (!evidence.observedEffort || evidence.observedEffort === assignment.worker.effort) &&
+      (!evidence.observedUltracode || evidence.observedUltracode === "unknown" ||
+        (evidence.observedUltracode === "on") === assignment.worker.ultracode) &&
       (evidence.turnStatus === "finished" || evidence.turnStatus === "blocked" ||
         evidence.turnStatus === "failed"))
   );
@@ -958,6 +1009,8 @@ export function observeContinuation(
       ? "The saved worker session reported its identity after the turn"
       : "Continuation outcome needs verification",
   };
+  continuation.outcome.observedEffort = evidence.observedEffort ?? "unknown";
+  continuation.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
   if (verified && !evidence.notStarted && observableChange !== undefined) {
     continuation.outcome.observableChange = observableChange;
   }

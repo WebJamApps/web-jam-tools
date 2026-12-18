@@ -395,6 +395,8 @@ Deno.test("dispatch records the worker's session; an outcome is checked, not ass
     const { handoffId } = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
     const dispatched = await recordOutcome(epic.runId, KEY, handoffId, {
       reportedModel: "claude-opus-5-5",
+      observedEffort: "xhigh",
+      observedUltracode: "unknown" as const,
       sessionRef: "claude-session-7",
       exitCode: 0,
     }, fx.options(SESSION_A));
@@ -433,6 +435,8 @@ Deno.test("blank or conflicting session reports cannot erase saved observation",
         () =>
           recordOutcome(epic.runId, KEY, handoffId, {
             reportedModel: OPUS.worker.model,
+            observedEffort: "xhigh",
+            observedUltracode: "unknown" as const,
             sessionRef: blank,
           }, fx.options(SESSION_A)),
         "conflict",
@@ -442,6 +446,8 @@ Deno.test("blank or conflicting session reports cannot erase saved observation",
     }
     const missing = await recordOutcome(epic.runId, KEY, handoffId, {
       reportedModel: OPUS.worker.model,
+      observedEffort: "xhigh",
+      observedUltracode: "unknown" as const,
     }, fx.options(SESSION_A));
     assertEquals(activeAssignment(missing, KEY)?.handoffs[0].outcome?.sessionRef, "session-a");
     const held = await snapshot(fx.stateDir);
@@ -449,6 +455,8 @@ Deno.test("blank or conflicting session reports cannot erase saved observation",
       () =>
         recordOutcome(epic.runId, KEY, handoffId, {
           reportedModel: OPUS.worker.model,
+          observedEffort: "xhigh",
+          observedUltracode: "unknown" as const,
           sessionRef: "session-b",
         }, fx.options(SESSION_A)),
       "conflict",
@@ -457,6 +465,8 @@ Deno.test("blank or conflicting session reports cannot erase saved observation",
     assertEquals(await snapshot(fx.stateDir), held);
     const verified = await recordOutcome(epic.runId, KEY, handoffId, {
       reportedModel: OPUS.worker.model,
+      observedEffort: "xhigh",
+      observedUltracode: "unknown" as const,
       sessionRef: "session-a",
     }, fx.options(SESSION_A));
     assertEquals(activeAssignment(verified, KEY)?.worker.sessionRef, "session-a");
@@ -479,6 +489,8 @@ Deno.test("stale completion and generic edits cannot change current ownership", 
     const first = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
     await recordOutcome(epic.runId, KEY, first.handoffId, {
       reportedModel: OPUS.worker.model,
+      observedEffort: "xhigh",
+      observedUltracode: "unknown" as const,
       sessionRef: "first",
     }, fx.options(SESSION_A));
     await finishAssignment(
@@ -492,6 +504,8 @@ Deno.test("stale completion and generic edits cannot change current ownership", 
     const second = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
     await recordOutcome(epic.runId, KEY, second.handoffId, {
       reportedModel: OPUS.worker.model,
+      observedEffort: "xhigh",
+      observedUltracode: "unknown" as const,
       sessionRef: "second",
     }, fx.options(SESSION_A));
     await refused(
@@ -529,6 +543,8 @@ Deno.test("progress survives takeover and stays bound to the latest verified han
     const first = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
     await recordOutcome(epic.runId, KEY, first.handoffId, {
       reportedModel: OPUS.worker.model,
+      observedEffort: "xhigh",
+      observedUltracode: "unknown" as const,
       sessionRef: "first",
     }, fx.options(SESSION_A));
     await recordAssignmentProgress(epic.runId, KEY, first.handoffId, {

@@ -55,6 +55,57 @@ export async function verifyAgyTransfer(
   if (!head.success || new TextDecoder().decode(head.stdout).trim() !== intent.branchHead) {
     return false;
   }
+  const branch = await new Deno.Command("git", {
+    args: ["branch", "--show-current"],
+    cwd,
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!branch.success || new TextDecoder().decode(branch.stdout).trim() !== intent.localBranch) {
+    return false;
+  }
+  if (intent.pullRequest) {
+    const result = await new Deno.Command("gh", {
+      args: [
+        "pr",
+        "view",
+        String(intent.pullRequest),
+        "--repo",
+        current.repository,
+        "--json",
+        "number,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,isCrossRepository",
+      ],
+      cwd,
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!result.success || result.stdout.length > 1024 * 1024) return false;
+    const pr = JSON.parse(new TextDecoder().decode(result.stdout));
+    if (
+      pr.number !== intent.pullRequest || pr.state !== "OPEN" || pr.baseRefName !== "dev" ||
+      pr.baseRefOid !== intent.baseCommit || pr.isCrossRepository !== false ||
+      pr.headRepository?.nameWithOwner?.toLowerCase() !== current.repository.toLowerCase()
+    ) return false;
+    const metadata = {
+      number: pr.number,
+      state: pr.state,
+      head: pr.headRefName,
+      oid: pr.headRefOid,
+      base: pr.baseRefName,
+      baseOid: pr.baseRefOid,
+    };
+    if (await digest(JSON.stringify(metadata)) !== intent.pullRequestDigest) return false;
+  } else {
+    const base = await new Deno.Command("git", {
+      args: ["rev-parse", "refs/remotes/origin/dev"],
+      cwd,
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!base.success || new TextDecoder().decode(base.stdout).trim() !== intent.baseCommit) {
+      return false;
+    }
+  }
   if (current.skill === "work-issue") {
     const env = options.env ?? ((name: string) => Deno.env.get(name));
     const home = env("HOME");

@@ -1,5 +1,6 @@
 /** Structured Antigravity turns run only through the credential-scrubbing task wrapper. */
 import type { HandoffEvidence } from "./record.ts";
+import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 
 export interface AgyOutcome {
   evidence: HandoffEvidence;
@@ -80,7 +81,17 @@ export class AgyEvidence {
       return { evidence: partial, turn: this.denied ? "blocked" : "unknown" };
     }
     return {
-      evidence: { ...partial, reportedModel: this.model },
+      evidence: {
+        ...partial,
+        reportedModel: this.model,
+        observedEffort:
+          ALLOWED_AGY_MODELS.some((item) =>
+              item.slug === this.model || item.displayName === this.model
+            )
+            ? "high"
+            : "unknown",
+        observedUltracode: "unknown",
+      },
       worktree: this.cwd,
       turn: this.denied
         ? "blocked"

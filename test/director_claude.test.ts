@@ -160,3 +160,77 @@ Deno.test("only a rejected structured rate event records a limit and reset", () 
   assertEquals(limited.quota?.resetAt, new Date(1797700000 * 1000).toISOString());
   assertEquals(JSON.stringify(limited).includes("credits_required"), false);
 });
+
+Deno.test("applied Claude settings come from the main session and preserve unknown Ultracode", async () => {
+  const { observeClaudeSettings } = await import("../src/director/claude.ts");
+  const home = await Deno.makeTempDir({ prefix: "director-claude-settings-" });
+  try {
+    const dir = `${home}/.claude/projects/work`;
+    await Deno.mkdir(dir, { recursive: true });
+    const path = `${dir}/session.jsonl`;
+    const rows = [
+      { type: "user", sessionId: "session", message: { role: "user", content: "work" } },
+      {
+        type: "assistant",
+        sessionId: "session",
+        effort: "high",
+        perTurnEffort: "high",
+        message: { role: "assistant", model: "claude-opus-5-5" },
+      },
+    ];
+    await Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "high",
+      ultracode: "unknown",
+    });
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({
+        type: "attachment",
+        sessionId: "session",
+        attachment: { type: "ultra_effort_enter" },
+      }) + "\n",
+      { append: true },
+    );
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "high",
+      ultracode: "on",
+    });
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({
+        type: "user",
+        sessionId: "session",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tool", content: "done" }],
+        },
+      }) + "\n",
+      { append: true },
+    );
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "high",
+      ultracode: "on",
+    });
+    await Deno.writeTextFile(path, JSON.stringify(rows[0]) + "\n", { append: true });
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "unknown",
+      ultracode: "unknown",
+    });
+    await Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row)).join("\n") + "\n", {
+      append: true,
+    });
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "high",
+      ultracode: "unknown",
+    });
+    rows[1].perTurnEffort = "xhigh";
+    await Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "unknown",
+      ultracode: "unknown",
+    });
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});

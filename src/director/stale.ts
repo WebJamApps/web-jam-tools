@@ -7,6 +7,7 @@ import {
   requireMatchingLabels,
   verifyAgyWorktree,
   verifyRunCandidate,
+  verifyUltracode,
 } from "./dispatch.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { digest, normalized, type PickupSource, validateIssue } from "./routing.ts";
@@ -44,6 +45,7 @@ export interface StaleOptions {
   discover?: DiscoveryProducer;
   pickup: PickupSource;
   director?: DirectorOptions;
+  ultracodeEvidence?: import("./dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
 }
 const codex: Record<string, string> = {
   "gpt-6-luna": "Luna",
@@ -63,7 +65,7 @@ function workerLabel(request: HandoffRequest): string | undefined {
     return worker.ultracode === undefined ? codex[worker.model] : undefined;
   }
   if (worker.tool === "claude-code") {
-    return worker.ultracode === false ? claude[worker.model] : undefined;
+    return typeof worker.ultracode === "boolean" ? claude[worker.model] : undefined;
   }
   if (
     worker.tool === "agy" && worker.effort === "high" && worker.ultracode === undefined &&
@@ -76,6 +78,7 @@ async function assess(
   repo: string,
   number: number,
   options?: DirectorOptions,
+  ultracodeEvidence?: StaleOptions["ultracodeEvidence"],
 ): Promise<StaleAssessment> {
   const value = await source.assess(repo, number);
   const now = (options?.now?.() ?? new Date()).getTime();
@@ -97,6 +100,9 @@ async function assess(
     );
   }
   const worker = value.request.worker;
+  if (worker.tool === "claude-code" && worker.ultracode) {
+    await verifyUltracode(`${repo}#${number}`, ultracodeEvidence);
+  }
   if (worker.tool === "codex") {
     const env = options?.env ?? ((name: string) => Deno.env.get(name));
     const home = env("CODEX_HOME") || (env("HOME") ? `${env("HOME")}/.codex` : undefined);
@@ -126,7 +132,13 @@ export async function prepareStaleCorrection(
     throw new DirectorRefusal("conflict", "Unsupported repository owner");
   }
   const check = async () => {
-    const decision = await assess(options.triage, repo, number, options.director);
+    const decision = await assess(
+      options.triage,
+      repo,
+      number,
+      options.director,
+      options.ultracodeEvidence,
+    );
     const labels = await verifyRunCandidate(
       runId,
       repo,
@@ -235,6 +247,7 @@ export async function consumeStaleCorrection(
     assignment.repository,
     assignment.number,
     options.director,
+    options.ultracodeEvidence,
   );
   if (
     decision.oldLabel !== intent.oldLabel || decision.workerLabel !== intent.workerLabel ||
@@ -326,6 +339,14 @@ export async function launchStaleCorrection(
       handoffId: intent.handoffId,
       model: worker.model,
       effort: worker.effort,
+      taskName: await (await import("./native_handoff.ts")).nativeTaskName(
+        intent.handoffId,
+        request.repository,
+        request.number,
+        request.skill,
+        worker.model,
+        worker.effort,
+      ),
       prompt,
     };
   }
@@ -346,7 +367,7 @@ export async function launchStaleCorrection(
         prompt,
         model: worker.model,
         effort: worker.effort!,
-        ultracode: false,
+        ultracode: worker.ultracode!,
       });
     }
   } catch {
@@ -428,6 +449,7 @@ export async function reconcileStaleCorrection(
     assignment.repository,
     assignment.number,
     options.director,
+    options.ultracodeEvidence,
   );
   if (
     decision.oldLabel !== intent.oldLabel || decision.workerLabel !== intent.workerLabel ||

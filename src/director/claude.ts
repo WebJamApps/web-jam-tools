@@ -2,6 +2,7 @@
 import type { HandoffEvidence } from "./record.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
 import {
+  isUserTurnBoundary,
   parseTranscriptJsonl,
   selectSessionModel,
 } from "../../hooks/lib/select_transcript_entry.ts";
@@ -32,16 +33,38 @@ export async function verifyClaudeSettings(
   effort: string,
   home: string | undefined,
 ): Promise<boolean> {
+  return (await observeClaudeSettings(session, model, home)).effort === effort;
+}
+
+/** Report only transcript-observed settings; no marker proves Ultracode is off. */
+export async function observeClaudeSettings(
+  session: string,
+  model: string,
+  home: string | undefined,
+): Promise<{ effort: string | "unknown"; ultracode: "on" | "unknown" }> {
   const path = await claudeSessionRecord(session, home);
   const entries = parseTranscriptJsonl(await Deno.readTextFile(path), true);
-  const main = entries.filter((entry) =>
+  const lastUser = entries.findLastIndex(isUserTurnBoundary);
+  const main = (lastUser < 0 ? [] : entries.slice(lastUser + 1)).filter((entry) =>
     entry.type === "assistant" && entry.isSidechain !== true && entry.isApiErrorMessage !== true
   );
   const latest = main.at(-1);
-  return !!latest && latest.sessionId === session &&
+  const valid = !!latest && latest.sessionId === session &&
     main.every((entry) => entry.sessionId === undefined || entry.sessionId === session) &&
-    selectSessionModel(entries) === model && latest.effort === effort &&
-    latest.perTurnEffort === effort;
+    selectSessionModel(main) === model;
+  const effort =
+    valid && typeof latest.effort === "string" && latest.effort === latest.perTurnEffort
+      ? latest.effort
+      : "unknown";
+  const ultracode = valid && lastUser >= 0 &&
+      entries.slice(lastUser + 1).some((entry) =>
+        entry.type === "attachment" && entry.isSidechain !== true &&
+        (entry.attachment as { type?: unknown } | undefined)?.type === "ultra_effort_enter" &&
+        (entry.sessionId === undefined || entry.sessionId === session)
+      )
+    ? "on"
+    : "unknown";
+  return { effort, ultracode };
 }
 
 export function claudeArguments(turn: ClaudeTurn): string[] {
@@ -202,24 +225,34 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
     return { evidence: { notStarted: true }, turn: "failed" };
   }
   const result = await collectClaudeTurn(child, turn.sessionRef);
+  result.evidence.observedEffort = "unknown";
+  result.evidence.observedUltracode = "unknown";
   if (result.quota && !result.evidence.reportedModel) {
     return { evidence: result.evidence, turn: "blocked" };
   }
   if (result.evidence.sessionRef && result.evidence.reportedModel) {
     try {
-      if (
-        await verifyClaudeSettings(
-          result.evidence.sessionRef,
-          turn.model,
-          turn.effort,
-          Deno.env.get("HOME"),
-        )
-      ) return result;
+      const observed = await observeClaudeSettings(
+        result.evidence.sessionRef,
+        turn.model,
+        Deno.env.get("HOME"),
+      );
+      result.evidence.observedEffort = observed.effort;
+      result.evidence.observedUltracode = observed.ultracode;
+      if (observed.effort === turn.effort && !(observed.ultracode === "on" && !turn.ultracode)) {
+        return result;
+      }
+      return { ...result, turn: "unknown" };
     } catch {
       // Missing or malformed worker evidence is indeterminate.
     }
     return {
-      evidence: { exitCode: result.evidence.exitCode, sessionRef: result.evidence.sessionRef },
+      evidence: {
+        exitCode: result.evidence.exitCode,
+        sessionRef: result.evidence.sessionRef,
+        observedEffort: "unknown",
+        observedUltracode: "unknown",
+      },
       turn: result.turn === "blocked" ? "blocked" : "unknown",
     };
   }

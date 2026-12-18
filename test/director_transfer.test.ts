@@ -1,5 +1,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { dispatchClaude } from "../src/director/dispatch.ts";
+import {
+  dispatchClaude,
+  matchesNativeSpawn,
+  observeCodexHandoff,
+} from "../src/director/dispatch.ts";
+import { nativeTaskName } from "../src/director/native_handoff.ts";
 import {
   githubTransferSource,
   launchOpusTransfer,
@@ -14,7 +19,13 @@ import { recordAssignmentProgress, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  FIXTURE_ROSTER,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 const repo = "WebJamApps/web-jam-tools";
 const request: HandoffRequest = {
@@ -65,7 +76,7 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
     readIssue: () => Promise.reject(new Error("unused")),
     editLabels: () => Promise.reject(new Error("unused")),
   };
-  let head = "branch";
+  let head = "branch", branch = "branch", base = "d".repeat(40);
   let inline: unknown = [[]];
   const source = githubTransferSource(pickup, undefined, {
     fingerprint: () => Promise.resolve("b".repeat(64)),
@@ -74,7 +85,7 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
         args[0] === "remote"
           ? `https://github.com/${repo}.git`
           : args[0] === "branch"
-          ? "branch"
+          ? branch
           : args[0] === "rev-parse"
           ? "a".repeat(40)
           : args[0] === "api"
@@ -85,6 +96,7 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
             headRefName: head,
             headRefOid: "c".repeat(40),
             baseRefName: "dev",
+            baseRefOid: base,
             isCrossRepository: false,
             headRepository: { nameWithOwner: repo },
             reviews: [],
@@ -96,6 +108,23 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
   const snapshot = await source.snapshot(assignment);
   assertEquals(snapshot.branchHead, "a".repeat(40));
   assertEquals(snapshot.findingsDigest.length, 64);
+  const repair = { ...assignment, skill: "fix-pr" as const };
+  branch = "fix-pr/50";
+  head = "feature";
+  const repaired = await source.snapshot(repair);
+  assertEquals(repaired.localBranch, "fix-pr/50");
+  assertEquals(repaired.baseCommit, base);
+  base = "e".repeat(40);
+  assert((await source.snapshot(repair)).metadataDigest !== repaired.metadataDigest);
+  branch = "unrelated";
+  await assertRejects(() => source.snapshot(repair));
+  const noPr = { ...assignment, pullRequest: undefined };
+  branch = "agy/2355-task";
+  assertEquals((await source.snapshot(noPr)).localBranch, branch);
+  branch = "agy/9999-other";
+  await assertRejects(() => source.snapshot(noPr));
+  branch = "branch";
+  base = "d".repeat(40);
   head = "another-branch";
   await assertRejects(() => source.snapshot(assignment));
   head = "branch";
@@ -107,7 +136,9 @@ for (const interrupt of [false, true]) {
   Deno.test(`stopped Opus transfer preserves history${interrupt ? " after interrupted readback" : ""}`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
-      const director = fx.options(SESSION_A);
+      const director = fx.options(SESSION_A, {
+        readRoster: () => Promise.resolve([...FIXTURE_ROSTER, "GPT-6.1 Terra"]),
+      });
       const run = await startRun(EPIC_SCOPE, director);
       const prior = await dispatchClaude(run.runId, request, {
         cwd: fx.root,
@@ -124,6 +155,8 @@ for (const interrupt of [false, true]) {
           Promise.resolve({
             evidence: {
               reportedModel: request.worker.model,
+              observedEffort: "high",
+              observedUltracode: "unknown" as const,
               sessionRef: "opus-session",
               exitCode: 0,
             },
@@ -171,6 +204,8 @@ for (const interrupt of [false, true]) {
         worktree: fx.root,
         pullRequest: 50,
         branchHead: "a".repeat(40),
+        localBranch: "agy/2355-test",
+        baseCommit: "f".repeat(40),
         worktreeDigest: "b".repeat(64),
         findingsDigest: "c".repeat(64),
         checksDigest: "d".repeat(64),
@@ -266,7 +301,7 @@ for (const interrupt of [false, true]) {
       const native = await launchOpusTransfer(run.runId, terra.transferId, {
         ...settings,
         source: nextSource,
-      }) as { kind: string; effort: string; prompt: string };
+      }) as { kind: string; effort: string; prompt: string; taskName: string };
       assertEquals(native.kind, "native-handoff");
       assertEquals(native.effort, "xhigh");
       assert(native.prompt.includes(terra.handoffId));
@@ -274,6 +309,68 @@ for (const interrupt of [false, true]) {
       assert("record" in pending);
       assertEquals(pending.record.transferIntents?.at(-1)?.status, "launching");
       assertEquals(activeAssignment(pending.record, prior.key)?.worker.sessionRef, undefined);
+      const childPath = `/root/${native.taskName}`;
+      assertEquals(
+        native.taskName,
+        await nativeTaskName(terra.handoffId, repo, 2355, "work-issue", "gpt-6.1-terra", "xhigh"),
+      );
+      await fx.session(SESSION_B, {
+        model: "gpt-6.1-terra",
+        meta: {
+          source: {
+            subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },
+          },
+        },
+      });
+      const { readCodexIdentity } = await import("../src/shared/codex_running_model.ts");
+      const baseEnv = director.env!;
+      const identity = await readCodexIdentity({
+        ...director,
+        env: (name) => name === "CODEX_THREAD_ID" ? SESSION_B : baseEnv(name),
+      });
+      assertEquals(identity.model, "gpt-6.1-terra");
+      await Deno.writeTextFile(
+        fx.sessionPath(SESSION_B),
+        JSON.stringify({
+          type: "turn_context",
+          payload: { model: "gpt-6.1-terra", effort: "xhigh" },
+        }) + "\n",
+        { append: true },
+      );
+      const call = {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          namespace: "collaboration",
+          name: "spawn_agent",
+          call_id: "transfer-call",
+          arguments: JSON.stringify({ task_name: native.taskName, message: "[opaque]" }),
+        },
+      };
+      const result = {
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "transfer-call",
+          output: JSON.stringify({ task_name: childPath }),
+        },
+      };
+      assert(
+        matchesNativeSpawn(
+          [call, result].map((row) => JSON.stringify(row)).join("\n"),
+          childPath,
+          native.taskName,
+        ),
+      );
+      await Deno.writeTextFile(
+        fx.sessionPath(SESSION_A),
+        [call, result].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        { append: true },
+      );
+      await observeCodexHandoff(run.runId, prior.key, terra.handoffId, SESSION_B, director);
+      const complete = await readRun(run.runId, director);
+      assert("record" in complete);
+      assertEquals(complete.record.transferIntents?.at(-1)?.status, "completed");
       await assertRejects(() =>
         prepareOpusTransfer(run.runId, prior.key, {
           source,
@@ -285,3 +382,70 @@ for (const interrupt of [false, true]) {
       );
     }));
 }
+
+Deno.test("paused repair preserves its issue label and verified PR checkout", () =>
+  withDirectorFixture(async (fx) => {
+    const { claimAssignment, recordOutcome } = await import("../src/director/run.ts");
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    const repair = { ...request, skill: "fix-pr" as const };
+    const claim = await claimAssignment(run.runId, repair, director);
+    await recordOutcome(run.runId, claim.key, claim.handoffId, {
+      reportedModel: repair.worker.model,
+      sessionRef: "repair-opus",
+      observedEffort: "high",
+      observedUltracode: "unknown",
+      turnStatus: "blocked",
+    }, director);
+    await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
+      worktree: fx.root,
+      pullRequest: { number: 50 },
+    }, director);
+    let edits = 0;
+    const pickup: PickupSource = {
+      capacity: () => Promise.resolve(capacity()),
+      readIssue: () => Promise.reject(new Error("repair must not read issue")),
+      editLabels: () => {
+        edits++;
+        return Promise.resolve();
+      },
+    };
+    const snapshot: TransferSnapshot = {
+      repository: repo,
+      number: 2355,
+      workerSession: "repair-opus",
+      worktree: fx.root,
+      pullRequest: 50,
+      branchHead: "a".repeat(40),
+      localBranch: "fix-pr/50",
+      baseCommit: "f".repeat(40),
+      worktreeDigest: "b".repeat(64),
+      findingsDigest: "c".repeat(64),
+      checksDigest: "d".repeat(64),
+      metadataDigest: "e".repeat(64),
+      contributors: ["Opus"],
+      reviewer: "Astra",
+    };
+    const options = {
+      director,
+      pickup,
+      source: { snapshot: () => Promise.resolve(structuredClone(snapshot)) },
+      stopped: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
+    };
+    const transfer = await prepareOpusTransfer(run.runId, claim.key, options);
+    await launchOpusTransfer(run.runId, transfer.transferId, {
+      ...options,
+      launchAgy: (input) =>
+        Promise.resolve({
+          evidence: { reportedModel: input.model, sessionRef: "repair-neon" },
+          turn: "finished",
+          worktree: fx.root,
+        }),
+    });
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(edits, 0);
+    assertEquals(activeAssignment(saved.record, claim.key)?.pullRequest?.number, 50);
+    assertEquals(activeAssignment(saved.record, claim.key)?.worker.sessionRef, "repair-neon");
+  }));

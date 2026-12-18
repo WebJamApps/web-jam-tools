@@ -1,4 +1,5 @@
 import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
+import { nativeTaskName } from "../src/director/native_handoff.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
@@ -63,7 +64,12 @@ Deno.test("Ultracode requires current helper capacity and an authorized independ
       fableChosen: false,
       launch: () =>
         Promise.resolve({
-          evidence: { reportedModel: turn.model, sessionRef: "worker" },
+          evidence: {
+            reportedModel: turn.model,
+            observedEffort: turn.effort,
+            observedUltracode: "unknown" as const,
+            sessionRef: "worker",
+          },
           turn: "finished" as const,
         }),
     };
@@ -109,7 +115,13 @@ Deno.test("Claude handoff claims ownership before launch and records observed se
           "intended",
         );
         return {
-          evidence: { reportedModel: turn.model, sessionRef: "worker-1", exitCode: 0 },
+          evidence: {
+            reportedModel: turn.model,
+            observedEffort: turn.effort,
+            observedUltracode: "unknown" as const,
+            sessionRef: "worker-1",
+            exitCode: 0,
+          },
           turn: "finished",
         };
       },
@@ -128,7 +140,12 @@ Deno.test("unreadable readiness refuses launch; a blocked worker records a quest
     const launch = () => {
       launched = true;
       return Promise.resolve({
-        evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+        evidence: {
+          reportedModel: turn.model,
+          observedEffort: turn.effort,
+          observedUltracode: "unknown" as const,
+          sessionRef: "worker-1",
+        },
         turn: "blocked" as const,
       });
     };
@@ -184,7 +201,12 @@ Deno.test("Claude continuation reserves the exact session and refuses concurrent
       fableChosen: false,
       launch: () =>
         Promise.resolve({
-          evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+          evidence: {
+            reportedModel: turn.model,
+            observedEffort: turn.effort,
+            observedUltracode: "unknown" as const,
+            sessionRef: "worker-1",
+          },
           turn: "finished",
         }),
     });
@@ -212,7 +234,12 @@ Deno.test("Claude continuation reserves the exact session and refuses concurrent
           })
         );
         return {
-          evidence: { sessionRef: "worker-1", reportedModel: turn.model },
+          evidence: {
+            sessionRef: "worker-1",
+            reportedModel: turn.model,
+            observedEffort: turn.effort,
+            observedUltracode: "unknown",
+          },
           turn: "finished",
         };
       },
@@ -238,7 +265,12 @@ Deno.test("running or uncertain continuations do not start a second worker", () 
       fableChosen: false,
       launch: () =>
         Promise.resolve({
-          evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+          evidence: {
+            reportedModel: turn.model,
+            observedEffort: turn.effort,
+            observedUltracode: "unknown" as const,
+            sessionRef: "worker-1",
+          },
           turn: "finished",
         }),
     });
@@ -295,7 +327,12 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
       fableChosen: false,
       launch: () =>
         Promise.resolve({
-          evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+          evidence: {
+            reportedModel: turn.model,
+            observedEffort: turn.effort,
+            observedUltracode: "unknown" as const,
+            sessionRef: "worker-1",
+          },
           turn: "finished",
         }),
     });
@@ -310,7 +347,12 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
     const launch = () => {
       calls++;
       return Promise.resolve({
-        evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+        evidence: {
+          reportedModel: turn.model,
+          observedEffort: turn.effort,
+          observedUltracode: "unknown" as const,
+          sessionRef: "worker-1",
+        },
         turn: "finished" as const,
       });
     };
@@ -354,6 +396,10 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
     await Deno.writeTextFile(
       path,
       JSON.stringify({
+        type: "user",
+        sessionId: "worker-1",
+        message: { role: "user", content: "continue" },
+      }) + "\n" + JSON.stringify({
         type: "assistant",
         sessionId: "worker-1",
         effort: "xhigh",
@@ -374,11 +420,20 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
 Deno.test("native Codex dispatch verifies the child rollout model, effort and parent", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, director);
+    const handoff = await prepareCodexHandoff(
+      run.runId,
+      { ...request, worker: { tool: "codex", model: "gpt-6.2-sol", effort: "xhigh" } },
+      "Continue.",
+      { readiness: ready, discover: discoverFixture, director },
+    );
+    const childPath = `/root/${handoff.taskName}`;
     await fx.session(SESSION_B, {
       model: "gpt-6.2-sol",
       meta: {
         source: {
-          subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: "/root/worker" } },
+          subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },
         },
       },
     });
@@ -388,14 +443,6 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
         "\n",
       { append: true },
     );
-    const director = fx.options(SESSION_A);
-    const run = await startRun(EPIC_SCOPE, director);
-    const handoff = await prepareCodexHandoff(
-      run.runId,
-      { ...request, worker: { tool: "codex", model: "gpt-6.2-sol", effort: "xhigh" } },
-      "Continue.",
-      { readiness: ready, discover: discoverFixture, director },
-    );
     const call = {
       type: "response_item",
       payload: {
@@ -403,7 +450,7 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
         namespace: "collaboration",
         name: "spawn_agent",
         call_id: "call-1",
-        arguments: JSON.stringify({ task_name: "worker", message: handoff.prompt }),
+        arguments: JSON.stringify({ task_name: handoff.taskName, message: "[opaque]" }),
       },
     };
     const result = {
@@ -411,7 +458,7 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
       payload: {
         type: "function_call_output",
         call_id: "call-1",
-        output: JSON.stringify({ task_name: "/root/worker" }),
+        output: JSON.stringify({ task_name: childPath }),
       },
     };
     await Deno.writeTextFile(
@@ -428,14 +475,6 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
 Deno.test("unverified native effort preserves the session without claiming dispatch", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
-    await fx.session(SESSION_B, {
-      model: "gpt-6.2-sol",
-      meta: {
-        source: {
-          subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: "/root/worker" } },
-        },
-      },
-    });
     const director = fx.options(SESSION_A);
     const run = await startRun(EPIC_SCOPE, director);
     const handoff = await prepareCodexHandoff(
@@ -444,6 +483,15 @@ Deno.test("unverified native effort preserves the session without claiming dispa
       "Continue.",
       { readiness: ready, discover: discoverFixture, director },
     );
+    const childPath = `/root/${handoff.taskName}`;
+    await fx.session(SESSION_B, {
+      model: "gpt-6.2-sol",
+      meta: {
+        source: {
+          subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },
+        },
+      },
+    });
     const call = {
       type: "response_item",
       payload: {
@@ -451,7 +499,7 @@ Deno.test("unverified native effort preserves the session without claiming dispa
         namespace: "collaboration",
         name: "spawn_agent",
         call_id: "call-2",
-        arguments: JSON.stringify({ task_name: "worker", message: handoff.prompt }),
+        arguments: JSON.stringify({ task_name: handoff.taskName, message: "[opaque]" }),
       },
     };
     const result = {
@@ -459,7 +507,7 @@ Deno.test("unverified native effort preserves the session without claiming dispa
       payload: {
         type: "function_call_output",
         call_id: "call-2",
-        output: JSON.stringify({ task_name: "/root/worker" }),
+        output: JSON.stringify({ task_name: childPath }),
       },
     };
     await Deno.writeTextFile(
@@ -585,8 +633,24 @@ Deno.test("Antigravity continuation keeps the saved conversation and blocks dupl
     await assertRejects(() => resumeAgy(run.runId, initial.key, "again", common));
   }));
 
-Deno.test("two same-model native children cannot be transplanted across handoffs", () => {
-  const event = (callId: string, handoff: string, target: string, child: string) => [
+Deno.test("opaque native spawns bind the handoff, target, skill and worker without replay", async () => {
+  const a = await nativeTaskName(
+    "handoff-a",
+    "WebJamApps/web-jam-tools",
+    1,
+    "work-issue",
+    "gpt-6.1-terra",
+    "xhigh",
+  );
+  const b = await nativeTaskName(
+    "handoff-b",
+    "WebJamApps/web-jam-tools",
+    2,
+    "fix-pr",
+    "gpt-6.1-terra",
+    "xhigh",
+  );
+  const event = (callId: string, task: string) => [
     {
       type: "response_item",
       payload: {
@@ -595,7 +659,8 @@ Deno.test("two same-model native children cannot be transplanted across handoffs
         name: "spawn_agent",
         call_id: callId,
         arguments: JSON.stringify({
-          message: `Director handoff: ${handoff}\n$work-issue ${target}\nWork.`,
+          task_name: task,
+          message: "[opaque]",
         }),
       },
     },
@@ -604,17 +669,51 @@ Deno.test("two same-model native children cannot be transplanted across handoffs
       payload: {
         type: "function_call_output",
         call_id: callId,
-        output: JSON.stringify({ task_name: child }),
+        output: JSON.stringify({ task_name: `/root/${task}` }),
       },
     },
   ];
   const parent = [
-    ...event("a", "handoff-a", "web-jam-tools#1", "/root/a"),
-    ...event("b", "handoff-b", "web-jam-tools#2", "/root/b"),
+    ...event("a", a),
+    ...event("b", b),
   ].map((row) => JSON.stringify(row)).join("\n");
-  assertEquals(matchesNativeSpawn(parent, "/root/a", "handoff-a", "web-jam-tools#1"), true);
-  assertEquals(matchesNativeSpawn(parent, "/root/b", "handoff-a", "web-jam-tools#1"), false);
-  assertEquals(matchesNativeSpawn(parent, "/root/a", "handoff-b", "web-jam-tools#2"), false);
+  assertEquals(matchesNativeSpawn(parent, `/root/${a}`, a), true);
+  assertEquals(matchesNativeSpawn(parent, `/root/${b}`, a), false);
+  assertEquals(matchesNativeSpawn(parent, `/root/${a}`, b), false);
+  assertEquals(
+    matchesNativeSpawn(
+      parent + "\n" + event("c", a).map((row) => JSON.stringify(row)).join("\n"),
+      `/root/${a}`,
+      a,
+    ),
+    false,
+  );
+  assertEquals(
+    matchesNativeSpawn(parent + "\n" + JSON.stringify(event("incomplete", a)[0]), `/root/${a}`, a),
+    false,
+  );
+  assert(
+    a !==
+      await nativeTaskName(
+        "handoff-a",
+        "WebJamApps/web-jam-tools",
+        2,
+        "work-issue",
+        "gpt-6.1-terra",
+        "xhigh",
+      ),
+  );
+  assert(
+    a !==
+      await nativeTaskName(
+        "handoff-a",
+        "WebJamApps/web-jam-tools",
+        1,
+        "fix-pr",
+        "gpt-6.1-terra",
+        "xhigh",
+      ),
+  );
 });
 
 Deno.test("an unchanged continuation asks the same worker for its obstacle and waits for coordinator review", () =>
@@ -629,7 +728,12 @@ Deno.test("an unchanged continuation asks the same worker for its obstacle and w
       fableChosen: false,
       launch: () =>
         Promise.resolve({
-          evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+          evidence: {
+            reportedModel: turn.model,
+            observedEffort: turn.effort,
+            observedUltracode: "unknown" as const,
+            sessionRef: "worker-1",
+          },
           turn: "finished",
         }),
     });
@@ -648,7 +752,12 @@ Deno.test("an unchanged continuation asks the same worker for its obstacle and w
     };
     const ok = () =>
       Promise.resolve({
-        evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+        evidence: {
+          reportedModel: turn.model,
+          observedEffort: turn.effort,
+          observedUltracode: "unknown" as const,
+          sessionRef: "worker-1",
+        },
         turn: "finished" as const,
       });
     await resumeClaude(run.runId, first.key, "Continue implementing.", { ...common, launch: ok });
@@ -685,7 +794,13 @@ Deno.test("a verified usage limit is saved and holds continuation without asking
       fableChosen: false,
       launch: () =>
         Promise.resolve({
-          evidence: { reportedModel: turn.model, sessionRef: "worker-1", exitCode: 0 },
+          evidence: {
+            reportedModel: turn.model,
+            observedEffort: turn.effort,
+            observedUltracode: "unknown" as const,
+            sessionRef: "worker-1",
+            exitCode: 0,
+          },
           turn: "blocked",
           quota: { resetAt: "2026-12-19T00:00:00.000Z" },
         }),
@@ -695,4 +810,55 @@ Deno.test("a verified usage limit is saved and holds continuation without asking
     assertEquals(saved.record.usageLimits?.[0].resetAt, "2026-12-19T00:00:00.000Z");
     assertEquals(saved.record.pendingQuestions.length, 0);
     await assertRejects(() => resumeClaude(run.runId, result.key, "continue", { director }));
+  }));
+
+Deno.test("Claude continuation records observed settings and holds a disagreement", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    const first = await dispatchClaude(run.runId, request, turn, {
+      readiness: ready,
+      discover: discoverFixture,
+      director,
+      fableChosen: false,
+      launch: () =>
+        Promise.resolve({
+          evidence: {
+            reportedModel: turn.model,
+            sessionRef: "worker-settings",
+            observedEffort: turn.effort,
+            observedUltracode: "unknown",
+          },
+          turn: "finished",
+        }),
+    });
+    await recordAssignmentProgress(
+      run.runId,
+      first.key,
+      first.handoffId,
+      { worktree: fx.root },
+      director,
+    );
+    await resumeClaude(run.runId, first.key, "Continue", {
+      director,
+      verifySession: () => Promise.resolve(true),
+      isIdle: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("same"),
+      launch: () =>
+        Promise.resolve({
+          evidence: {
+            reportedModel: turn.model,
+            sessionRef: "worker-settings",
+            observedEffort: "high",
+            observedUltracode: "unknown",
+          },
+          turn: "finished",
+        }),
+    });
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    const outcome = activeAssignment(saved.record, first.key)?.continuation?.outcome;
+    assertEquals(outcome?.status, "uncertain");
+    assertEquals(outcome?.observedEffort, "high");
+    assertEquals(outcome?.observedUltracode, "unknown");
   }));

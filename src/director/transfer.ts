@@ -25,6 +25,8 @@ export interface TransferSnapshot {
   worktree: string;
   pullRequest?: number;
   branchHead: string;
+  localBranch: string;
+  baseCommit: string;
   worktreeDigest: string;
   findingsDigest: string;
   checksDigest: string;
@@ -84,6 +86,7 @@ export function githubTransferSource(
         throw new Error("Checkout or reviewer evidence is invalid");
       }
       let metadata: unknown = { pullRequest: null }, findings: unknown = [], checks: unknown = [];
+      let baseCommit = "";
       if (assignment.pullRequest) {
         const raw = await read("gh", [
           "pr",
@@ -92,13 +95,16 @@ export function githubTransferSource(
           "--repo",
           assignment.repository,
           "--json",
-          "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository,reviews,comments,statusCheckRollup",
+          "number,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,isCrossRepository,reviews,comments,statusCheckRollup",
         ]);
         const pr = JSON.parse(raw);
         if (
           pr.number !== assignment.pullRequest.number || pr.state !== "OPEN" ||
-          pr.headRefName !== branch ||
+          (pr.headRefName !== branch &&
+            !(assignment.skill === "fix-pr" &&
+              branch === `fix-pr/${assignment.pullRequest.number}`)) ||
           !/^[0-9a-f]{40,64}$/i.test(pr.headRefOid) || pr.baseRefName !== "dev" ||
+          !/^[0-9a-f]{40,64}$/i.test(pr.baseRefOid) ||
           pr.isCrossRepository !== false ||
           pr.headRepository?.nameWithOwner?.toLowerCase() !== expected ||
           !Array.isArray(pr.reviews) || !Array.isArray(pr.comments) ||
@@ -112,7 +118,9 @@ export function githubTransferSource(
           head: pr.headRefName,
           oid: pr.headRefOid,
           base: pr.baseRefName,
+          baseOid: pr.baseRefOid,
         };
+        baseCommit = pr.baseRefOid;
         const inline = JSON.parse(
           await read("gh", [
             "api",
@@ -127,6 +135,15 @@ export function githubTransferSource(
         ) throw new Error("Inline review findings are unreadable");
         findings = { reviews: pr.reviews, comments: pr.comments, inline };
         checks = pr.statusCheckRollup;
+      } else {
+        if (
+          assignment.skill !== "work-issue" ||
+          !new RegExp(`^(?:agy|gemini)/${assignment.number}-[A-Za-z0-9._-]+$`).test(branch)
+        ) throw new Error("The issue checkout branch does not match the assignment");
+        baseCommit = await read("git", ["rev-parse", "refs/remotes/origin/dev"]);
+        if (!/^[0-9a-f]{40,64}$/i.test(baseCommit)) {
+          throw new Error("The base commit is unreadable");
+        }
       }
       return {
         repository: assignment.repository,
@@ -135,6 +152,8 @@ export function githubTransferSource(
         worktree: cwd,
         ...(assignment.pullRequest ? { pullRequest: assignment.pullRequest.number } : {}),
         branchHead,
+        localBranch: branch,
+        baseCommit,
         worktreeDigest,
         findingsDigest: await digest(JSON.stringify(findings)),
         checksDigest: await digest(JSON.stringify(checks)),
@@ -152,7 +171,9 @@ function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean
     value.number === assignment.number && value.workerSession === assignment.worker.sessionRef &&
     value.worktree === assignment.worktree &&
     value.pullRequest === assignment.pullRequest?.number &&
-    /^[0-9a-f]{40,64}$/i.test(value.branchHead) && hash(value.worktreeDigest) &&
+    /^[0-9a-f]{40,64}$/i.test(value.branchHead) && typeof value.localBranch === "string" &&
+    !!value.localBranch.trim() && /^[0-9a-f]{40,64}$/i.test(value.baseCommit) &&
+    hash(value.worktreeDigest) &&
     hash(value.findingsDigest) &&
     hash(value.checksDigest) && hash(value.metadataDigest) && Array.isArray(value.contributors) &&
     value.contributors.every((item) => typeof item === "string") &&
@@ -251,6 +272,8 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     worktree: snapshot.worktree,
     ...(snapshot.pullRequest ? { pullRequest: snapshot.pullRequest } : {}),
     branchHead: snapshot.branchHead,
+    localBranch: snapshot.localBranch,
+    baseCommit: snapshot.baseCommit,
     worktreeDigest: snapshot.worktreeDigest,
     findingsDigest: snapshot.findingsDigest,
     checksDigest: snapshot.checksDigest,
@@ -363,6 +386,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   if (
     !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
     snapshot.worktreeDigest !== intent.worktreeDigest ||
+    snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
     snapshot.findingsDigest !== intent.findingsDigest ||
     snapshot.checksDigest !== intent.checksDigest || snapshot.reviewer !== intent.reviewer ||
     snapshot.metadataDigest !== intent.pullRequestDigest ||
@@ -410,6 +434,14 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
       handoffId: intent.nextHandoffId,
       model: expected.model,
       effort: expected.effort,
+      taskName: await (await import("./native_handoff.ts")).nativeTaskName(
+        intent.nextHandoffId,
+        current.repository,
+        target,
+        current.skill,
+        expected.model,
+        expected.effort,
+      ),
       prompt,
     };
   }
@@ -498,6 +530,7 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
   if (
     !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
     snapshot.worktreeDigest !== intent.worktreeDigest ||
+    snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
     snapshot.findingsDigest !== intent.findingsDigest ||
     snapshot.checksDigest !== intent.checksDigest ||
     snapshot.metadataDigest !== intent.pullRequestDigest ||
