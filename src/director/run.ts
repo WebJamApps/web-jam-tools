@@ -67,11 +67,45 @@ import {
   type StoreOptions,
   withFileLock,
 } from "./store.ts";
+import {
+  type DirectorInvocation,
+  invocationMatchesScope,
+  namesResume,
+  readDirectorInvocation,
+  sameInvocation,
+} from "./invocation.ts";
 
 export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   /** Require the target to have been recorded as outstanding in this run at claim time. */
   requireCandidate?: boolean;
   now?: () => Date;
+  /** Test-only evidence provider; the CLI always reads the live human session. */
+  readInvocation?: (
+    identity: CoordinatorIdentity,
+    options: CoordinatorCheckOptions,
+  ) => Promise<DirectorInvocation>;
+}
+
+async function invocation(
+  identity: CoordinatorIdentity,
+  options: DirectorOptions,
+): Promise<DirectorInvocation> {
+  try {
+    return await (options.readInvocation ?? readDirectorInvocation)(identity, options);
+  } catch (error) {
+    throw new DirectorRefusal(
+      "missing",
+      `The Director invocation cannot be verified: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+function invocationUsed(record: RunRecord, call: DirectorInvocation): boolean {
+  return [record.coordinator, ...record.previousCoordinators].some((coordinator) =>
+    coordinator.sessionId === call.sessionId && coordinator.invocation?.messageId === call.messageId
+  );
 }
 
 function nowIso(options: DirectorOptions): string {
@@ -118,7 +152,15 @@ async function readOwned(
   runId: string,
   identity: CoordinatorIdentity,
   options: DirectorOptions,
+  expected?: DirectorInvocation,
 ): Promise<RunRecord> {
+  const call = await invocation(identity, options);
+  if (expected && !sameInvocation(expected, call)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The Director invocation changed while waiting for the lock",
+    );
+  }
   const read = await readRun(runId, options);
   if ("missing" in read) {
     throw new DirectorRefusal("unreadable", `Run ${runId} has no saved record`);
@@ -132,6 +174,16 @@ async function readOwned(
     );
   }
   if (status === "complete") throw new DirectorRefusal("conflict", `Run ${runId} is complete`);
+  if (
+    coordinator.invocation?.messageId !== call.messageId ||
+    coordinator.invocation.timestamp !== call.timestamp ||
+    coordinator.invocation.digest !== call.digest
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The current Director invocation does not own this run; resume it first",
+    );
+  }
   return read.record;
 }
 
@@ -148,8 +200,21 @@ async function save(record: RunRecord, options: DirectorOptions): Promise<RunRec
 export function startRun(scope: RunScope, options: DirectorOptions = {}): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
+    if (/^resume(?:\s|$)/i.test(call.arguments.trim())) {
+      throw new DirectorRefusal("conflict", "A resume invocation cannot start a new run");
+    }
+    if (!invocationMatchesScope(call.arguments, scope)) {
+      throw new DirectorRefusal("conflict", "The requested Director scope contradicts this run");
+    }
     return await withFileLock(ownershipLockPath(options), async () => {
       await recheckIdentity(identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Director invocation changed while waiting for the lock",
+        );
+      }
       for (const run of await listRuns(options)) {
         if ("unreadable" in run) {
           throw new DirectorRefusal(
@@ -167,13 +232,23 @@ export function startRun(scope: RunScope, options: DirectorOptions = {}): Promis
             `Run ${run.runId} already coordinates ${describeScope(scope)}; resume it instead`,
           );
         }
+        if ("record" in run && invocationUsed(run.record, call)) {
+          throw new DirectorRefusal(
+            "conflict",
+            "This human Director invocation already belongs to another run",
+          );
+        }
       }
       const now = options.now?.() ?? new Date();
       const runId = newRunId(now);
       const record = newRunRecord({
         runId,
         scope,
-        coordinator: { sessionId: identity.sessionId, author: identity.author },
+        coordinator: {
+          sessionId: identity.sessionId,
+          author: identity.author,
+          invocation: { messageId: call.messageId, timestamp: call.timestamp, digest: call.digest },
+        },
         now: now.toISOString(),
       });
       await publishRecord(record, options);
@@ -207,51 +282,101 @@ export function resumeRun(
 ): Promise<ResumeResult> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
-    let target = runId;
-    if (target === undefined) {
-      const candidates = (await listRuns(options)).flatMap((run): ResumeCandidate[] => {
-        if ("unreadable" in run) return [{ runId: run.runId, unreadable: run.unreadable }];
-        if (!("record" in run) || run.record.status === "complete") return [];
-        const { scope, status, updatedAt } = run.record;
-        return [{
-          runId: run.runId,
-          repository: scope.repository,
-          goal: scope.goal,
-          status,
-          updatedAt,
-        }];
-      });
-      if (candidates.length === 0) return { kind: "none" };
-      if (candidates.length > 1 || candidates[0].unreadable) return { kind: "choose", candidates };
-      target = candidates[0].runId;
-    }
-    const resumeId = target;
-    const paths = runPaths(resumeId, options);
-    return await withFileLock(paths.lock, async (): Promise<ResumeResult> => {
+    const call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
       await recheckIdentity(identity, options);
-      const read = await readRun(resumeId, options);
-      if ("missing" in read) {
-        throw new DirectorRefusal("unreadable", `Run ${resumeId} has no saved record`);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Director invocation changed while waiting for the lock",
+        );
       }
-      if ("unreadable" in read) throw new DirectorRefusal("unreadable", read.unreadable);
-      const record = read.record;
-      if (record.status === "complete") {
-        throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
+      const runs = await listRuns(options);
+      let target = runId;
+      if (target === undefined) {
+        const candidates = runs.flatMap((run): ResumeCandidate[] => {
+          if ("unreadable" in run) return [{ runId: run.runId, unreadable: run.unreadable }];
+          if (!("record" in run) || run.record.status === "complete") return [];
+          const { scope, status, updatedAt } = run.record;
+          return [{
+            runId: run.runId,
+            repository: scope.repository,
+            goal: scope.goal,
+            status,
+            updatedAt,
+          }];
+        });
+        if (candidates.length === 0) return { kind: "none" };
+        if (candidates.length > 1 || candidates[0].unreadable) {
+          return { kind: "choose", candidates };
+        }
+        target = candidates[0].runId;
       }
-      if (record.coordinator.sessionId === identity.sessionId) {
-        if (record.status === "active") return { kind: "resumed", record };
-        return { kind: "resumed", record: await save({ ...record, status: "active" }, options) };
-      }
-      const next = takeOver(
-        record,
-        { sessionId: identity.sessionId, author: identity.author },
-        nowIso(options),
-      );
-      return {
-        kind: "resumed",
-        record: await save(next, options),
-        previousCoordinator: record.coordinator,
-      };
+      const resumeId = target;
+      const unique = runs.filter((run) =>
+            "record" in run && run.record.status !== "complete"
+          ).length === 1 && !runs.some((run) => "unreadable" in run);
+      const paths = runPaths(resumeId, options);
+      return await withFileLock(paths.lock, async (): Promise<ResumeResult> => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for the lock",
+          );
+        }
+        const read = await readRun(resumeId, options);
+        if ("missing" in read) {
+          throw new DirectorRefusal("unreadable", `Run ${resumeId} has no saved record`);
+        }
+        if ("unreadable" in read) throw new DirectorRefusal("unreadable", read.unreadable);
+        const record = read.record;
+        if (record.status === "complete") {
+          throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
+        }
+        const same = record.coordinator.sessionId === identity.sessionId &&
+          record.coordinator.invocation?.messageId === call.messageId &&
+          record.coordinator.invocation.timestamp === call.timestamp &&
+          record.coordinator.invocation.digest === call.digest;
+        if (same) {
+          if (record.status === "active") return { kind: "resumed", record };
+          return { kind: "resumed", record: await save({ ...record, status: "active" }, options) };
+        }
+        if (!namesResume(call, resumeId, unique)) {
+          throw new DirectorRefusal(
+            "conflict",
+            "A different invocation must explicitly resume this run",
+          );
+        }
+        if (
+          runs.some((run) =>
+            "record" in run && run.runId !== resumeId && invocationUsed(run.record, call)
+          )
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "This human Director invocation already belongs to another run",
+          );
+        }
+        const next = takeOver(
+          record,
+          {
+            sessionId: identity.sessionId,
+            author: identity.author,
+            invocation: {
+              messageId: call.messageId,
+              timestamp: call.timestamp,
+              digest: call.digest,
+            },
+          },
+          nowIso(options),
+        );
+        return {
+          kind: "resumed",
+          record: await save(next, options),
+          previousCoordinator: record.coordinator,
+        };
+      }, options);
     }, options);
   });
 }
@@ -276,9 +401,16 @@ function changeRun(
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
     return await withFileLock(runPaths(runId, options).lock, async () => {
       await recheckIdentity(identity, options);
-      const record = await readOwned(runId, identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Director invocation changed while waiting for the lock",
+        );
+      }
+      const record = await readOwned(runId, identity, options, call);
       const next = change(structuredClone(record));
       if (
         next.runId !== record.runId || next.schema !== record.schema ||
@@ -400,6 +532,7 @@ export function claimAssignment(
 ): Promise<{ record: RunRecord; key: string; handoffId: string }> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
     const key = assignmentKey(request.repository, request.number);
     return await withFileLock(ownershipLockPath(options), async () => {
       for (const run of await listRuns(options)) {
@@ -420,7 +553,13 @@ export function claimAssignment(
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
         await recheckIdentity(identity, options);
-        const record = await readOwned(runId, identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for the lock",
+          );
+        }
+        const record = await readOwned(runId, identity, options, call);
         const handoffId = crypto.randomUUID();
         if (options.requireCandidate) {
           const candidates = record.issues.filter((issue) =>

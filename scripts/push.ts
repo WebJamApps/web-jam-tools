@@ -39,6 +39,7 @@ import {
   type RunningModelOptions,
 } from "../src/shared/codex_running_model.ts";
 import type { CodexSkillCall } from "../hooks/lib/codex_session_reader.ts";
+import { type DirectorPushDeps, runDirectorRepairPush } from "../src/director/repair_execute.ts";
 
 export type PushOutcome = "allowed" | "refused" | "refused-fail-closed";
 
@@ -401,8 +402,12 @@ export async function runPush(
     signing?: RunningModelOptions;
     prepareComment?: (path: string, call: CodexSkillCall | null) => Promise<void>;
     postComment?: (pr: PullRequestRef, path: string) => Promise<number>;
+    director?: DirectorPushDeps;
   },
 ): Promise<number> {
+  if (args.includes("--director-run")) {
+    return await runDirectorRepairPush(args, cwd, options?.director);
+  }
   const branch = options?.branch !== undefined
     ? options.branch
     : await getCurrentBranch(cwd, options?.runGit);
@@ -516,6 +521,9 @@ if (import.meta.main) {
     );
     console.log(
       "Inside a typed fix-pr run, --fix-comment validates, signs, pushes, and posts the fix.",
+    );
+    console.log(
+      "Director repairs require --repo-dir, --director-run, --assignment, --handoff, --target, --expected-local, --expected-remote, --expected-base, --checks-file and --fix-comment.",
     );
     Deno.exit(0);
   }

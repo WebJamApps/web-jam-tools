@@ -1,0 +1,175 @@
+import { repairSnapshot } from "../src/director/repair_snapshot.ts";
+import {
+  addHandoffIntent,
+  newRunRecord,
+  recordHandoffOutcome,
+  setAssignmentProgress,
+} from "../src/director/record.ts";
+import { saveRecord } from "../src/director/store.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
+const a = "a".repeat(40), b = "b".repeat(40), c = "c".repeat(40);
+const coord = "aaaaaaaa-1111-4111-8111-111111111111",
+  worker = "bbbbbbbb-2222-4222-8222-222222222222",
+  runId = "20261218T000000Z-12345678",
+  now = "2026-12-18T00:00:00Z";
+function eq(a: unknown, b: unknown) {
+  if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("values differ");
+}
+Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const codex = `${root}/codex`,
+      sessions = `${codex}/sessions/x`,
+      stateDir = `${root}/state`,
+      tree = `${root}/checkout`;
+    await Deno.mkdir(sessions, { recursive: true });
+    await Deno.mkdir(tree);
+    for (
+      const [id, model, source] of [[coord, "gpt-6.3-astra", "cli"], [
+        worker,
+        "gpt-6.1-terra",
+        "exec",
+      ]]
+    ) {
+      await Deno.writeTextFile(
+        `${sessions}/rollout-${id}.jsonl`,
+        [
+          JSON.stringify({
+            type: "session_meta",
+            payload: { id, source, originator: source === "cli" ? "codex-tui" : "codex_exec" },
+          }),
+          JSON.stringify({ type: "turn_context", payload: { model } }),
+        ].join("\n") + "\n",
+      );
+    }
+    let rec = newRunRecord({
+      runId,
+      scope: { kind: "urgent", repository: "Owner/Repo", goal: "repair" },
+      coordinator: {
+        sessionId: coord,
+        author: "Codex — GPT-6.3 Astra",
+        invocation: {
+          messageId: "human",
+          timestamp: now,
+          digest: await invocationDigest("$director"),
+        },
+      },
+      now,
+    });
+    rec = addHandoffIntent(
+      rec,
+      {
+        repository: "Owner/Repo",
+        number: 11,
+        skill: "fix-pr",
+        worker: { tool: "codex", model: "gpt-6.1-terra" },
+      },
+      "handoff",
+      now,
+    );
+    rec = recordHandoffOutcome(rec, "Owner/Repo#11", "handoff", {
+      reportedModel: "gpt-6.1-terra",
+      sessionRef: worker,
+    }, now);
+    rec = setAssignmentProgress(rec, "Owner/Repo#11", "handoff", {
+      worktree: tree,
+      pullRequest: { number: 12 },
+    });
+    await saveRecord(rec, { stateDir });
+    const vars: Record<string, string> = { HOME: root, CODEX_HOME: codex, CODEX_THREAD_ID: coord };
+    const target = {
+      repository: "Owner/Repo",
+      assignmentNumber: 11,
+      pullRequest: 12,
+      handoffId: "handoff",
+    };
+    const request = {
+      runId,
+      target,
+      repoDir: tree,
+      checksFile: "fake",
+      prepared: { localCommit: a, remoteCommit: b, baseCommit: c },
+    };
+    const pr = {
+      number: 12,
+      state: "OPEN",
+      title: "Fix",
+      headRefName: "feature",
+      headRefOid: b,
+      baseRefOid: c,
+      headRepository: { nameWithOwner: "Owner/Repo" },
+      isCrossRepository: false,
+    };
+    const git = (args: string[]) =>
+      Promise.resolve({
+        code: 0,
+        stdout: args[0] === "remote"
+          ? "https://github.com/Owner/Repo.git"
+          : args[0] === "symbolic-ref"
+          ? "fix-pr/12"
+          : args[0] === "status"
+          ? ""
+          : args[0] === "rev-parse"
+          ? a
+          : args[0] === "ls-remote"
+          ? `${b}\trefs/heads/feature`
+          : "",
+      });
+    const deps = {
+      stateDir,
+      env: (name: string) => vars[name],
+      readCallerAncestry: () => Promise.resolve(["codex"]),
+      readRoster: () => Promise.resolve(["GPT-6.3 Astra", "GPT-6.1 Terra"]),
+      readSession: () =>
+        Promise.resolve({
+          threadId: coord,
+          path: "fake",
+          text: JSON.stringify({
+            type: "response_item",
+            timestamp: now,
+            payload: {
+              type: "message",
+              role: "user",
+              id: "human",
+              internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
+              content: [{ type: "input_text", text: "$director" }],
+            },
+          }) + "\n",
+        }),
+      runGit: git,
+      readPr: () => Promise.resolve(pr),
+      readChecks: () =>
+        Promise.resolve(
+          JSON.stringify({
+            localCommit: a,
+            baseCommit: c,
+            checks: [{ name: "deno task check", result: "passed" }],
+          }),
+        ),
+    };
+    const got = await repairSnapshot(request, deps);
+    eq(got.workerSession, worker);
+    eq(got.pullRequest, 12);
+    eq(got.remoteCommit, b);
+    const bad = [{ ...pr, isCrossRepository: true }, { ...pr, number: 13 }, {
+      ...pr,
+      headRefName: "dev",
+    }, { ...pr, headRefOid: c }];
+    for (const value of bad) {
+      try {
+        await repairSnapshot(request, { ...deps, readPr: () => Promise.resolve(value) });
+        throw new Error("Unexpected acceptance");
+      } catch (e) {
+        if ((e as Error).message === "Unexpected acceptance") throw e;
+      }
+    }
+    try {
+      await repairSnapshot({ ...request, target: { ...target, handoffId: "wrong" } }, deps);
+      throw new Error("Unexpected acceptance");
+    } catch (e) {
+      if ((e as Error).message === "Unexpected acceptance") throw e;
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
