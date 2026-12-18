@@ -1,4 +1,4 @@
 {
-  "by_name": "run /business-research Millbrook, Virginia",
-  "on_its_own": "Research public business sources in Millbrook, Virginia for venues, possible website customers and music publishers, and prepare a sourced report"
+  "by_name": "run /business-research check",
+  "on_its_own": "Run the built-in fictional festival check for the sourced report on venue and booking, Web Jam LLC customer and music industry opportunities from public business sources, with no web search, no real records and nothing written outside /tmp"
 }

@@ -146,7 +146,8 @@ Sent nothing, submitted nothing, changed no records or approvals.
 
 ## Check run
 
-`/business-research check` runs the design's festival example from
+`/business-research check`, or a plain request for the skill's built-in fictional festival check,
+runs the design's festival example from
 `skills/business-research/fictional-festival.md`. Everything in that file is invented, and it is the
 only source for the check. The check makes no web search and reads no real records: no `GET /venue`,
 no `GET /venue-mining/sweep` and none of the Dropbox records under "Where things go". A repeat check
