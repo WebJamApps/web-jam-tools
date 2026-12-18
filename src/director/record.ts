@@ -558,6 +558,12 @@ export function recordHandoffOutcome(
   if (evidence.notStarted && (evidence.sessionRef || handoff.outcome?.sessionRef)) {
     throw new RecordRuleError("A reported session contradicts a worker that never started");
   }
+  if (
+    evidence.sessionRef && handoff.outcome?.sessionRef &&
+    evidence.sessionRef !== handoff.outcome.sessionRef
+  ) {
+    throw new RecordRuleError("The reported session conflicts with the earlier observed session");
+  }
   const observedSession = evidence.sessionRef ?? handoff.outcome?.sessionRef;
   handoff.outcome = { ...decided, recordedAt: now };
   if (evidence.exitCode !== undefined) handoff.outcome.exitCode = evidence.exitCode;
@@ -566,6 +572,43 @@ export function recordHandoffOutcome(
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   if (decided.status === "failed") assignment.endedReason = decided.reason;
+  return next;
+}
+
+export interface AssignmentProgress {
+  worktree?: string;
+  pullRequest?: { number: number; review?: string; merge?: string };
+}
+
+/** Record progress only for the latest verified handoff; terminal work remains terminal. */
+export function setAssignmentProgress(
+  record: RunRecord,
+  key: string,
+  handoffId: string,
+  progress: AssignmentProgress,
+): RunRecord {
+  const next = copy(record);
+  const assignment = next.assignments.findLast((item) =>
+    item.key.toLowerCase() === key.toLowerCase()
+  );
+  if (!assignment || assignment.handoffs.at(-1)?.id !== handoffId) {
+    throw new RecordRuleError(`Handoff ${handoffId} is not the latest assignment for ${key}`);
+  }
+  if (assignment.status !== "dispatched" && assignment.status !== "completed") {
+    throw new RecordRuleError(
+      `${key} is ${assignment.status}; progress requires a verified handoff`,
+    );
+  }
+  if (progress.worktree !== undefined) assignment.worktree = progress.worktree;
+  if (progress.pullRequest !== undefined) {
+    const { number, review, merge } = progress.pullRequest;
+    if (assignment.pullRequest && assignment.pullRequest.number !== number) {
+      throw new RecordRuleError(`${key} already has a different pull request`);
+    }
+    assignment.pullRequest = { ...assignment.pullRequest, number };
+    if (review !== undefined) assignment.pullRequest.review = review;
+    if (merge !== undefined) assignment.pullRequest.merge = merge;
+  }
   return next;
 }
 

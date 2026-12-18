@@ -287,6 +287,28 @@ Deno.test("an uncertain handoff is verified before it is replaced; other outcome
   rule(() => endAssignment(verified, KEY, "handoff-1", "completed", ""), "needs a reason");
 });
 
+Deno.test("conflicting observed worker sessions refuse without losing the first session", () => {
+  const uncertain = recordHandoffOutcome(
+    intended(),
+    KEY,
+    "handoff-1",
+    { sessionRef: "session-a" },
+    NOW,
+  );
+  rule(() =>
+    recordHandoffOutcome(uncertain, KEY, "handoff-1", {
+      reportedModel: WORKERS.claude.model,
+      sessionRef: "session-b",
+    }, LATER), "conflicts with the earlier observed session");
+  assertEquals(activeAssignment(uncertain, KEY)?.handoffs[0].outcome?.sessionRef, "session-a");
+  const verified = recordHandoffOutcome(uncertain, KEY, "handoff-1", {
+    reportedModel: WORKERS.claude.model,
+    sessionRef: "session-a",
+  }, LATER);
+  assertEquals(activeAssignment(verified, KEY)?.worker.sessionRef, "session-a");
+  assertEquals(activeAssignment(verified, KEY)?.status, "dispatched");
+});
+
 Deno.test("a worker verified never to have started frees the assignment", () => {
   const record = recordHandoffOutcome(intended(), KEY, "handoff-1", { notStarted: true }, LATER);
   assertEquals(record.assignments[0].status, "failed");

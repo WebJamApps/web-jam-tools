@@ -25,6 +25,7 @@ import {
   answerQuestion,
   type ApprovalRef,
   assignmentKey,
+  type AssignmentProgress,
   consumeApproval,
   type CoordinatorRecord,
   endAssignment,
@@ -36,6 +37,7 @@ import {
   RecordRuleError,
   type RunRecord,
   type RunScope,
+  setAssignmentProgress,
   takeOver,
 } from "./record.ts";
 import {
@@ -397,6 +399,22 @@ export function recordOutcome(
   return changeRun(
     runId,
     (record) => recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options)),
+    true,
+    options,
+  );
+}
+
+/** Persist checkout and PR progress without changing ownership or reopening a handoff. */
+export function recordAssignmentProgress(
+  runId: string,
+  key: string,
+  handoffId: string,
+  progress: AssignmentProgress,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => setAssignmentProgress(record, key, handoffId, progress),
     true,
     options,
   );

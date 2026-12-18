@@ -132,8 +132,20 @@ export async function withFileLock<T>(
 
 /** Serialize `record`, refusing any credential-shaped value: the record keeps references only. */
 export function serializeRecord(record: RunRecord): string {
+  const pending: unknown[] = [record];
+  const seen = new WeakSet<object>();
+  let found: string | null = null;
+  while (pending.length > 0 && !found) {
+    const value = pending.pop();
+    if (typeof value === "string") {
+      found = findCredentialLiteral(value, { strict: true });
+    } else if (value && typeof value === "object" && !seen.has(value)) {
+      seen.add(value);
+      for (const [key, item] of Object.entries(value)) pending.push(key, item);
+    }
+  }
   const body = JSON.stringify(record, null, 2) + "\n";
-  const found = findCredentialLiteral(body, { strict: true });
+  found ??= findCredentialLiteral(body, { strict: true });
   if (found) {
     throw new RecordRuleError(
       `Refusing to save run ${record.runId}: it holds a credential-shaped value (${found}); keep references, not secrets`,

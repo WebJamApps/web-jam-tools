@@ -18,6 +18,7 @@ import {
   claimAssignment,
   finishAssignment,
   recordApproval,
+  recordAssignmentProgress,
   recordOutcome,
   recordQuestion,
   resumeRun,
@@ -465,6 +466,79 @@ Deno.test("stale completion and generic edits cannot change current ownership", 
     );
   }));
 
+Deno.test("progress survives takeover and stays bound to the latest verified handoff", () =>
+  withDirectorFixture(async (fx) => {
+    const epic = await started(fx);
+    const first = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
+    await recordOutcome(epic.runId, KEY, first.handoffId, {
+      reportedModel: OPUS.worker.model,
+      sessionRef: "first",
+    }, fx.options(SESSION_A));
+    await recordAssignmentProgress(epic.runId, KEY, first.handoffId, {
+      worktree: "/tmp/worktree",
+      pullRequest: { number: 2365 },
+    }, fx.options(SESSION_A));
+    await finishAssignment(
+      epic.runId,
+      KEY,
+      first.handoffId,
+      "completed",
+      "worker finished",
+      fx.options(SESSION_A),
+    );
+    await fx.session(SESSION_B);
+    await resumeRun(epic.runId, fx.options(SESSION_B));
+    await refused(
+      () =>
+        recordAssignmentProgress(
+          epic.runId,
+          KEY,
+          first.handoffId,
+          { worktree: "/tmp/stale" },
+          fx.options(SESSION_A),
+        ),
+      "conflict",
+      "coordinated by session",
+    );
+    const updated = await recordAssignmentProgress(epic.runId, KEY.toLowerCase(), first.handoffId, {
+      pullRequest: { number: 2365, review: "approved", merge: "merged" },
+    }, fx.options(SESSION_B));
+    assertEquals(updated.assignments[0].status, "completed");
+    assertEquals(updated.assignments[0].worktree, "/tmp/worktree");
+    assertEquals(updated.assignments[0].pullRequest, {
+      number: 2365,
+      review: "approved",
+      merge: "merged",
+    });
+    assertEquals((await recordOf(fx, epic.runId)).assignments[0], updated.assignments[0]);
+    const second = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_B));
+    await refused(
+      () =>
+        recordAssignmentProgress(
+          epic.runId,
+          KEY,
+          first.handoffId,
+          { worktree: "/tmp/stale" },
+          fx.options(SESSION_B),
+        ),
+      "conflict",
+      "not the latest assignment",
+    );
+    await refused(
+      () =>
+        recordAssignmentProgress(
+          epic.runId,
+          KEY,
+          second.handoffId,
+          { worktree: "/tmp/unverified" },
+          fx.options(SESSION_B),
+        ),
+      "conflict",
+      "requires a verified handoff",
+    );
+    assertEquals((await recordOf(fx, epic.runId)).assignments[0].status, "completed");
+  }));
+
 Deno.test("a change cannot activate an assignment or replace the coordinator", () =>
   withDirectorFixture(async (fx) => {
     const epic = await started(fx);
@@ -573,6 +647,45 @@ Deno.test("credentials are never saved in the record", () =>
           from: "worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),
+      "conflict",
+      "credential-shaped",
+    );
+    assertEquals(await snapshot(fx.stateDir), before);
+  }));
+
+Deno.test("quoted credential strings and nested keys are scanned before JSON escaping", () =>
+  withDirectorFixture(async (fx) => {
+    const epic = await started(fx);
+    const before = await snapshot(fx.stateDir);
+    const header = `curl -H "Authorization: Basic ${"Z".repeat(24)}"`;
+    await refused(
+      () =>
+        recordQuestion(epic.runId, {
+          id: "q",
+          text: header,
+          from: "worker",
+          askedAt: epic.createdAt,
+        }, fx.options(SESSION_A)),
+      "conflict",
+      "credential-shaped",
+    );
+    await refused(
+      () =>
+        updateRun(
+          epic.runId,
+          (r) => ({ ...r, extension: [{ nested: header }] }),
+          fx.options(SESSION_A),
+        ),
+      "conflict",
+      "credential-shaped",
+    );
+    await refused(
+      () =>
+        updateRun(
+          epic.runId,
+          (r) => ({ ...r, extension: { [header]: "x" } }),
+          fx.options(SESSION_A),
+        ),
       "conflict",
       "credential-shaped",
     );
