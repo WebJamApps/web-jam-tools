@@ -1,0 +1,101 @@
+/** Bind each run to the human Director invocation that created or explicitly resumed it. */
+import { readCodexSession } from "../shared/codex_running_model.ts";
+import { latestHumanSkillCall } from "./human_messages.ts";
+import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
+import type { RunScope } from "./record.ts";
+import { ACTIVE_REPOS } from "../../scripts/sweep_redundant_blocked_labels.ts";
+
+export interface DirectorInvocation {
+  sessionId: string;
+  messageId: string;
+  timestamp: string;
+  digest: string;
+  arguments: string;
+}
+
+export async function invocationDigest(text: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function readDirectorInvocation(
+  identity: CoordinatorIdentity,
+  options: CoordinatorCheckOptions = {},
+): Promise<DirectorInvocation> {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  if (env("WJT_UNATTENDED") === "1") {
+    throw new Error("An unattended session cannot authorize a Director run");
+  }
+  const session = await readCodexSession({ env });
+  const call = latestHumanSkillCall(session.text);
+  if (
+    session.threadId !== identity.sessionId || !call ||
+    call.name.split(":").at(-1) !== "director" || call.cancelled
+  ) {
+    throw new Error("The current human Director invocation is missing, changed or cancelled");
+  }
+  const digest = await invocationDigest(call.text);
+  return {
+    sessionId: session.threadId,
+    messageId: call.messageId,
+    timestamp: call.timestamp,
+    digest,
+    arguments: call.arguments,
+  };
+}
+
+export function sameInvocation(a: DirectorInvocation, b: DirectorInvocation): boolean {
+  return a.sessionId === b.sessionId && a.messageId === b.messageId &&
+    a.timestamp === b.timestamp && a.digest === b.digest;
+}
+
+/** Reject explicit contradictions without guessing what a free-text Epic description means. */
+export function invocationMatchesScope(args: string, scope: RunScope): boolean {
+  const text = args.trim().toLowerCase();
+  const leading = text.replace(
+    /^(?:(?:work on|work|run|start|coordinate)\s+)?(?:(?:the|an?|that)\s+)?/,
+    "",
+  );
+  const urgent = /^urgent(?:\s+issues?)?(?:\s|$)/.test(leading);
+  const epic = /^epic(?:\s|$)/.test(leading);
+  if ((urgent && scope.kind !== "urgent") || (epic && scope.kind !== "epic")) return false;
+  const expected = scope.repository.toLowerCase();
+  const short = expected.split("/")[1];
+  const refs = [
+    ...text.matchAll(/(?:^|\s)([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?#([1-9][0-9]*))(?=$|[\s,.;!?])/g),
+  ];
+  for (const ref of refs) {
+    const named = ref[1].slice(0, ref[1].lastIndexOf("#"));
+    if (named !== expected && named !== short) return false;
+    if (scope.kind === "epic" && Number(ref[2]) !== scope.epic) return false;
+  }
+  if (urgent) {
+    const tokens = text.match(/[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?/g) ?? [];
+    const known = tokens.filter((token) =>
+      ACTIVE_REPOS.some((repo) =>
+        token === repo.toLowerCase() || token === `webjamapps/${repo.toLowerCase()}`
+      )
+    );
+    if (known.some((repo) => repo !== expected && repo !== short)) return false;
+  } else if (epic) {
+    const named = /^epic\s+(?:in\s+)?([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?)/.exec(leading)?.[1];
+    if (
+      named && ACTIVE_REPOS.some((repo) =>
+        named === repo.toLowerCase() || named === `webjamapps/${repo.toLowerCase()}`
+      ) && named !== expected && named !== short
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** A new session/invocation must expressly resume the selected run; bare resume is unique-only. */
+export function namesResume(
+  invocation: DirectorInvocation,
+  runId: string,
+  unique: boolean,
+): boolean {
+  const match = /^resume(?:\s+([^\s]+))?\s*$/i.exec(invocation.arguments.trim());
+  return !!match && (match[1] ? match[1] === runId : unique);
+}

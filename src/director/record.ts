@@ -23,6 +23,8 @@ export interface CoordinatorRecord {
   since: string;
   /** Raised on every takeover, so a write from an earlier coordinator is told apart. */
   generation: number;
+  /** Exact human Director invocation that authorized this coordinator for this run. */
+  invocation?: { messageId: string; timestamp: string; digest: string };
   endedAt?: string;
 }
 
@@ -250,6 +252,17 @@ function checkCoordinator(value: unknown, where: string): void {
   text(value.author, `${where}.author`);
   text(value.since, `${where}.since`);
   positiveInt(value.generation, `${where}.generation`);
+  if (value.invocation !== undefined) {
+    if (!isObj(value.invocation)) fail(`${where}.invocation`, "must be an object");
+    text(value.invocation.messageId, `${where}.invocation.messageId`);
+    const stamp = text(value.invocation.timestamp, `${where}.invocation.timestamp`);
+    if (!Number.isFinite(Date.parse(stamp))) {
+      fail(`${where}.invocation.timestamp`, "must be a valid timestamp");
+    }
+    if (!/^[0-9a-f]{64}$/.test(text(value.invocation.digest, `${where}.invocation.digest`))) {
+      fail(`${where}.invocation.digest`, "must be a SHA-256 digest");
+    }
+  }
   optionalText(value.endedAt, `${where}.endedAt`);
 }
 
@@ -406,7 +419,7 @@ function copy(record: RunRecord): RunRecord {
 export function newRunRecord(input: {
   runId: string;
   scope: RunScope;
-  coordinator: { sessionId: string; author: string };
+  coordinator: { sessionId: string; author: string; invocation?: CoordinatorRecord["invocation"] };
   now: string;
 }): RunRecord {
   const record: RunRecord = {
@@ -435,7 +448,7 @@ export function newRunRecord(input: {
 /** Hand the run to a new coordinator session; the earlier one can no longer change it. */
 export function takeOver(
   record: RunRecord,
-  coordinator: { sessionId: string; author: string },
+  coordinator: { sessionId: string; author: string; invocation?: CoordinatorRecord["invocation"] },
   now: string,
 ): RunRecord {
   const next = copy(record);

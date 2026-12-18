@@ -1,0 +1,89 @@
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { claimAssignment, resumeRun, startRun, updateRun } from "../src/director/run.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  URGENT_SCOPE,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+import { invocationMatchesScope } from "../src/director/invocation.ts";
+
+Deno.test("clear scope contradictions refuse while descriptive Epic requests stay available", () => {
+  assertEquals(invocationMatchesScope("urgent issues web-jam-back", EPIC_SCOPE), false);
+  assertEquals(invocationMatchesScope("urgent issues web-jam-tools", URGENT_SCOPE), false);
+  assertEquals(invocationMatchesScope("urgent issues web-jam-back", URGENT_SCOPE), true);
+  assertEquals(
+    invocationMatchesScope("work on epic WebJamApps/web-jam-tools#2353", EPIC_SCOPE),
+    false,
+  );
+  assertEquals(
+    invocationMatchesScope("work on epic WebJamApps/web-jam-tools#2352", EPIC_SCOPE),
+    true,
+  );
+  assertEquals(
+    invocationMatchesScope(
+      "work on that epic for the design-issue skill i cannot remember the number",
+      EPIC_SCOPE,
+    ),
+    true,
+  );
+});
+
+Deno.test("a direct urgent request cannot create an unrelated Epic run", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+    await assertRejects(
+      () => startRun(EPIC_SCOPE, fx.options(SESSION_A)),
+      Error,
+      "contradicts this run",
+    );
+    await fx.invocation(
+      SESSION_A,
+      "work on that epic for the design-issue skill i cannot remember the number",
+    );
+    assertEquals((await startRun(EPIC_SCOPE, fx.options(SESSION_A))).scope, EPIC_SCOPE);
+  }));
+
+Deno.test("each human invocation owns one immutable run and a later call cannot reuse it", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const epic = await startRun(EPIC_SCOPE, fx.options(SESSION_A));
+    assert(epic.coordinator.invocation?.messageId);
+    await assertRejects(
+      () => startRun(URGENT_SCOPE, fx.options(SESSION_A)),
+      Error,
+      "already belongs to another run",
+    );
+    await fx.invocation(SESSION_A, "work on urgent issues");
+    const urgent = await startRun(URGENT_SCOPE, fx.options(SESSION_A));
+    assert(urgent.coordinator.invocation?.messageId !== epic.coordinator.invocation?.messageId);
+    await assertRejects(
+      () => updateRun(epic.runId, (record) => record, fx.options(SESSION_A)),
+      Error,
+      "does not own this run",
+    );
+    await assertRejects(
+      () => resumeRun(epic.runId, fx.options(SESSION_A)),
+      Error,
+      "explicitly resume",
+    );
+    await fx.invocation(SESSION_A, `resume ${epic.runId}`);
+    const resumed = await resumeRun(epic.runId, fx.options(SESSION_A));
+    assert(resumed.kind === "resumed");
+    assertEquals(resumed.record.coordinator.generation, 2);
+    await fx.human(SESSION_A, "Please stop this run");
+    await assertRejects(
+      () =>
+        claimAssignment(epic.runId, {
+          repository: EPIC_SCOPE.repository,
+          number: 123,
+          skill: "fix-pr",
+          worker: { tool: "codex", model: "gpt-6.1-terra" },
+        }, fx.options(SESSION_A)),
+      Error,
+      "cancelled",
+    );
+    await fx.invocation(SESSION_A, `resume ${epic.runId}`);
+    assertEquals((await resumeRun(epic.runId, fx.options(SESSION_A))).kind, "resumed");
+  }));

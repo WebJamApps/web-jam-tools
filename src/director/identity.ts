@@ -50,18 +50,27 @@ export function parseCallerStatus(status: string): { name: string; parent: numbe
 
 /** Read process names only, without command arguments or environment values. */
 async function callerAncestry(): Promise<string[]> {
-  const names: string[] = [];
-  const seen = new Set<number>();
-  let pid = Deno.ppid;
-  while (pid > 1) {
-    if (seen.has(pid) || names.length >= 64) throw new Error("Invalid process ancestry");
-    seen.add(pid);
-    const status = await Deno.readTextFile(`/proc/${pid}/status`);
-    const { name, parent } = parseCallerStatus(status);
-    names.push(name);
-    pid = parent;
-  }
-  return names;
+  // Deno prohibits reading procfs without --allow-all, even with --allow-read=/proc. This
+  // fixed script reads only Name/PPid using Bash builtins; it never reads args or environments.
+  const script = `pid=$PPID; skip=1; count=0
+while (( pid > 1 )); do
+  (( count += 1 )); (( count <= 65 )) || exit 1
+  name=; parent=
+  while IFS= read -r line; do
+    case "$line" in Name:*) name=\${line#Name:};; PPid:*) parent=\${line#PPid:};; esac
+  done < "/proc/$pid/status" || exit 1
+  [[ -n "$name" && "$parent" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || exit 1
+  if (( skip )); then skip=0; else printf 'Name:%s\\nPPid:%s\\n\\n' "$name" "$parent"; fi
+  pid=$((parent))
+done`;
+  const result = await new Deno.Command("/bin/bash", {
+    args: ["-c", script],
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!result.success) throw new Error("The calling ancestry cannot be read");
+  return new TextDecoder().decode(result.stdout).trim().split(/\n\s*\n/)
+    .filter(Boolean).map((status) => parseCallerStatus(status).name);
 }
 
 /** Normal shell/Deno task launch chains only. This detects accidental inherited context, not

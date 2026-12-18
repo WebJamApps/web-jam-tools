@@ -31,6 +31,8 @@ import {
   type SessionEnv,
   type TargetResolverDeps,
 } from "../hooks/lib/fix_run.ts";
+import { parseDirectorRepairArgs, repairTargetFromArgs } from "../src/director/repair_args.ts";
+import { verifyDirectorRepair } from "../src/director/repair_context.ts";
 
 export interface ResolvedFixPrTarget {
   repo: string;
@@ -53,6 +55,42 @@ export interface ResolveCliDeps extends TargetResolverDeps {
   readSkillCall?: () => Promise<CodexSkillCall | null>;
   /** The environment the session is found through; defaults to `Deno.env`. */
   env?: SessionEnv;
+  verifyDirector?: typeof verifyDirectorRepair;
+  checkoutBranch?: (repoDir: string) => Promise<string | null>;
+}
+
+async function currentBranch(repoDir: string): Promise<string | null> {
+  const result = await new Deno.Command("git", {
+    args: ["symbolic-ref", "--quiet", "--short", "HEAD"],
+    cwd: repoDir,
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  return result.code === 0 ? new TextDecoder().decode(result.stdout).trim() || null : null;
+}
+
+async function resolveFromDirector(
+  args: string[],
+  deps: ResolveCliDeps,
+): Promise<ResolveCliResult> {
+  try {
+    const selected = parseDirectorRepairArgs(args);
+    const target = repairTargetFromArgs(selected);
+    await (deps.verifyDirector ?? verifyDirectorRepair)(selected.runId, target, selected.repoDir);
+    const checkout = await (deps.checkoutRepo ?? originRepo)(selected.repoDir);
+    if (!checkout) return refuse("the repair checkout's GitHub origin cannot be read");
+    const resolved = await verifyTarget(selected.target, checkout, deps);
+    if (!resolved.ok) return resolved;
+    const branch = await (deps.checkoutBranch ?? currentBranch)(selected.repoDir);
+    if (branch !== resolved.target.branch && branch !== `fix-pr/${target.pullRequest}`) {
+      return refuse("the repair checkout branch does not match the pull request");
+    }
+    return resolved;
+  } catch (error) {
+    return refuse(
+      error instanceof Error ? error.message : "the Director repair cannot be verified",
+    );
+  }
 }
 
 async function originRepo(repoDir?: string): Promise<string | null> {
@@ -203,6 +241,7 @@ export async function resolveTargetCli(
   args: string[],
   deps: ResolveCliDeps = {},
 ): Promise<ResolveCliResult> {
+  if (args.includes("--director-run")) return resolveFromDirector(args, deps);
   if (args.includes("--from-session")) return resolveFromSession(args, deps);
   const flag = args.find((arg) => arg.startsWith("--"));
   if (flag) {
@@ -215,6 +254,9 @@ if (import.meta.main) {
   if (Deno.args.length === 1 && Deno.args[0] === "--help") {
     console.log("usage: deno task fix-pr:resolve-target <the /fix-pr call's arguments>");
     console.log("       deno task fix-pr:resolve-target --from-session [--repo-dir <path>]");
+    console.log(
+      "       deno task fix-pr:resolve-target --director-run <id> --assignment <repo#issue> --handoff <id> --target <repo#pr> --repo-dir <path>",
+    );
     console.log("Prints { repo, number, branch, build } as JSON, or exits 1 with the refusal.");
     Deno.exit(0);
   }
