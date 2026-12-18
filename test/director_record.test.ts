@@ -207,7 +207,7 @@ Deno.test("one active owner per assignment within a run", () => {
   );
   const other = addHandoffIntent(record, request(WORKERS.agy, 2354), "handoff-2", LATER);
   assertEquals(other.assignments.length, 2);
-  const released = endAssignment(record, KEY, "released", "Josh reassigned it");
+  const released = endAssignment(record, KEY, "handoff-1", "released", "Josh reassigned it");
   const again = addHandoffIntent(released, request(WORKERS.agy), "handoff-2", LATER);
   assertEquals(activeAssignment(again, KEY)!.worker, WORKERS.agy);
   assertEquals(again.assignments.length, 2);
@@ -260,14 +260,16 @@ Deno.test("denied outcome: a worker reporting another model holds the assignment
     "already recorded identity-mismatch",
   );
   rule(() => addHandoffIntent(record, request(), "handoff-2", LATER), "already identity-mismatch");
-  rule(() => endAssignment(record, KEY, "completed", "done"), "only verified");
-  assertFalse(activeAssignment(endAssignment(record, KEY, "failed", "Josh said so"), KEY));
+  rule(() => endAssignment(record, KEY, "handoff-1", "completed", "done"), "only verified");
+  assertFalse(
+    activeAssignment(endAssignment(record, KEY, "handoff-1", "failed", "Josh said so"), KEY),
+  );
 });
 
 Deno.test("an uncertain handoff is verified before it is replaced; other outcomes are final", () => {
   const uncertain = recordHandoffOutcome(intended(), KEY, "handoff-1", { exitCode: 0 }, LATER);
   rule(() => addHandoffIntent(uncertain, request(), "handoff-2", LATER), "verify that handoff");
-  rule(() => endAssignment(uncertain, KEY, "completed", "done"), "uncertain");
+  rule(() => endAssignment(uncertain, KEY, "handoff-1", "completed", "done"), "uncertain");
   const verified = recordHandoffOutcome(uncertain, KEY, "handoff-1", {
     reportedModel: "claude-opus-5-5",
     sessionRef: "claude-session-1",
@@ -278,11 +280,11 @@ Deno.test("an uncertain handoff is verified before it is replaced; other outcome
     "already recorded dispatched",
   );
   rule(() => recordHandoffOutcome(verified, KEY, "handoff-9", {}, LATER), "does not belong");
-  const done = endAssignment(verified, KEY, "completed", "Merged");
+  const done = endAssignment(verified, KEY, "handoff-1", "completed", "Merged");
   assertEquals(done.assignments[0].status, "completed");
   rule(() => recordHandoffOutcome(done, KEY, "handoff-1", {}, LATER), "no active assignment");
-  rule(() => endAssignment(done, KEY, "failed", "x"), "no active assignment");
-  rule(() => endAssignment(verified, KEY, "completed", ""), "needs a reason");
+  rule(() => endAssignment(done, KEY, "handoff-1", "failed", "x"), "no active assignment");
+  rule(() => endAssignment(verified, KEY, "handoff-1", "completed", ""), "needs a reason");
 });
 
 Deno.test("a worker verified never to have started frees the assignment", () => {

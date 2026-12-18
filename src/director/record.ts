@@ -299,7 +299,8 @@ function checkAssignment(value: Obj, where: string): void {
     if (
       !isObj(latest.outcome) || latest.outcome.status !== "dispatched" ||
       !isObj(value.worker) || !value.worker.sessionRef ||
-      latest.outcome.reportedModel !== value.worker.model
+      latest.outcome.reportedModel !== value.worker.model ||
+      latest.outcome.sessionRef !== value.worker.sessionRef
     ) {
       fail(where, "dispatched work requires verified handoff and session evidence");
     }
@@ -566,12 +567,16 @@ export function recordHandoffOutcome(
 export function endAssignment(
   record: RunRecord,
   key: string,
+  handoffId: string,
   status: "completed" | "failed" | "released",
   reason: string,
 ): RunRecord {
   const next = copy(record);
   const assignment = activeAssignment(next, key);
   if (!assignment) throw new RecordRuleError(`${key} has no active assignment in this run`);
+  if (assignment.handoffs.at(-1)?.id !== handoffId) {
+    throw new RecordRuleError(`Handoff ${handoffId} is not the current owner of ${key}`);
+  }
   if (status === "completed" && assignment.status !== "dispatched") {
     throw new RecordRuleError(
       `${key} is ${assignment.status}; only verified, dispatched work can complete`,

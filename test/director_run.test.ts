@@ -9,8 +9,6 @@ import { join } from "@std/path";
 import { DirectorRefusal, type RefusalKind } from "../src/director/identity.ts";
 import {
   activeAssignment,
-  addApprovalRef,
-  addPendingQuestion,
   approvalApplies,
   type HandoffRequest,
   type RunRecord,
@@ -19,7 +17,9 @@ import {
 import {
   claimAssignment,
   finishAssignment,
+  recordApproval,
   recordOutcome,
+  recordQuestion,
   resumeRun,
   startRun,
   updateRun,
@@ -309,6 +309,7 @@ Deno.test("one owner per assignment across runs", () =>
     await finishAssignment(
       epic.runId,
       KEY,
+      claim.handoffId,
       "released",
       "Josh moved it to the Urgent run",
       fx.options(SESSION_A),
@@ -372,12 +373,63 @@ Deno.test("dispatch records the worker's session; an outcome is checked, not ass
     const done = await finishAssignment(
       epic.runId,
       KEY,
+      handoffId,
       "completed",
       "PR merged",
       fx.options(SESSION_A),
     );
     assertEquals(done.assignments[0].status, "completed");
     assertEquals(await recordOf(fx, epic.runId), done);
+  }));
+
+Deno.test("stale completion and generic edits cannot change current ownership", () =>
+  withDirectorFixture(async (fx) => {
+    const epic = await started(fx);
+    const first = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
+    await recordOutcome(epic.runId, KEY, first.handoffId, {
+      reportedModel: OPUS.worker.model,
+      sessionRef: "first",
+    }, fx.options(SESSION_A));
+    await finishAssignment(
+      epic.runId,
+      KEY,
+      first.handoffId,
+      "completed",
+      "done",
+      fx.options(SESSION_A),
+    );
+    const second = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
+    await recordOutcome(epic.runId, KEY, second.handoffId, {
+      reportedModel: OPUS.worker.model,
+      sessionRef: "second",
+    }, fx.options(SESSION_A));
+    await refused(
+      () =>
+        finishAssignment(
+          epic.runId,
+          KEY,
+          first.handoffId,
+          "completed",
+          "stale",
+          fx.options(SESSION_A),
+        ),
+      "conflict",
+      "not the current owner",
+    );
+    await refused(
+      () => updateRun(epic.runId, (r) => ({ ...r, assignments: [] }), fx.options(SESSION_A)),
+      "conflict",
+      "Protected state",
+    );
+    await refused(
+      () => updateRun(epic.runId, (r) => ({ ...r, status: "complete" }), fx.options(SESSION_A)),
+      "conflict",
+      "active assignments",
+    );
+    assertEquals(
+      activeAssignment(await recordOf(fx, epic.runId), KEY)?.worker.sessionRef,
+      "second",
+    );
   }));
 
 Deno.test("a change cannot activate an assignment or replace the coordinator", () =>
@@ -399,7 +451,7 @@ Deno.test("a change cannot activate an assignment or replace the coordinator", (
           }],
         }), fx.options(SESSION_A)),
       "conflict",
-      "only through claimAssignment",
+      "Protected state",
     );
     await refused(
       () =>
@@ -417,8 +469,8 @@ Deno.test("a change cannot activate an assignment or replace the coordinator", (
           (r) => ({ ...r, scope: { ...r.scope, repository: "bad" } }),
           fx.options(SESSION_A),
         ),
-      "unreadable",
-      "invalid record",
+      "conflict",
+      "run scope",
     );
     assertEquals(await snapshot(fx.stateDir), before);
   }));
@@ -426,23 +478,20 @@ Deno.test("a change cannot activate an assignment or replace the coordinator", (
 Deno.test("a saved record keeps questions and approval references, and grants nothing on resume", () =>
   withDirectorFixture(async (fx) => {
     const epic = await started(fx);
-    await updateRun(epic.runId, (r) =>
-      addApprovalRef(
-        addPendingQuestion(r, {
-          id: "q-1",
-          text: "Opus reached its weekly limit. Hand the fix to Neon?",
-          from: "claude-code claude-session-7",
-          askedAt: r.createdAt,
-        }),
-        {
-          id: "a-1",
-          action: "answer-question",
-          target: "q-1",
-          scope: "session",
-          sessionId: SESSION_A,
-          recordedAt: r.createdAt,
-        },
-      ), fx.options(SESSION_A));
+    await recordQuestion(epic.runId, {
+      id: "q-1",
+      text: "Opus reached its weekly limit. Hand the fix to Neon?",
+      from: "claude-code claude-session-7",
+      askedAt: epic.createdAt,
+    }, fx.options(SESSION_A));
+    await recordApproval(epic.runId, {
+      id: "a-1",
+      action: "answer-question",
+      target: "q-1",
+      scope: "session",
+      sessionId: SESSION_A,
+      recordedAt: epic.createdAt,
+    }, fx.options(SESSION_A));
     await fx.session(SESSION_B);
     const resumed = await resumeRun(undefined, fx.options(SESSION_B));
     assert(resumed.kind === "resumed");
@@ -462,25 +511,23 @@ Deno.test("credentials are never saved in the record", () =>
     const token = ["ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("");
     await refused(
       () =>
-        updateRun(epic.runId, (r) =>
-          addPendingQuestion(r, {
-            id: "q-1",
-            text: `use ${token} to push`,
-            from: "codex worker",
-            askedAt: r.createdAt,
-          }), fx.options(SESSION_A)),
+        recordQuestion(epic.runId, {
+          id: "q-1",
+          text: `use ${token} to push`,
+          from: "codex worker",
+          askedAt: epic.createdAt,
+        }, fx.options(SESSION_A)),
       "conflict",
       "credential-shaped",
     );
     await refused(
       () =>
-        updateRun(epic.runId, (r) =>
-          addPendingQuestion(r, {
-            id: "q-2",
-            text: `webjam-fixture-ok ${token}`,
-            from: "worker",
-            askedAt: r.createdAt,
-          }), fx.options(SESSION_A)),
+        recordQuestion(epic.runId, {
+          id: "q-2",
+          text: `webjam-fixture-ok ${token}`,
+          from: "worker",
+          askedAt: epic.createdAt,
+        }, fx.options(SESSION_A)),
       "conflict",
       "credential-shaped",
     );
@@ -497,7 +544,7 @@ Deno.test("an interrupted save keeps the last complete record and the next save 
     assertEquals(await recordOf(fx, epic.runId), epic);
     const resumed = await resumeRun(undefined, fx.options(SESSION_A));
     assert(resumed.kind === "resumed" && resumed.record.runId === epic.runId);
-    await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
+    const { handoffId } = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
     await assertRejects(() => Deno.stat(paths.temp), Deno.errors.NotFound);
     assertEquals(await mode(paths.state), 0o600);
 
@@ -506,7 +553,8 @@ Deno.test("an interrupted save keeps the last complete record and the next save 
     await Deno.chmod(paths.dir, 0o500);
     try {
       await refused(
-        () => finishAssignment(epic.runId, KEY, "released", "test", fx.options(SESSION_A)),
+        () =>
+          finishAssignment(epic.runId, KEY, handoffId, "released", "test", fx.options(SESSION_A)),
         "unreadable",
         "Cannot save run",
       );

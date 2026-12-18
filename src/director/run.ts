@@ -19,13 +19,19 @@ import {
 import {
   ACTIVE_STATUSES,
   activeAssignment,
+  addApprovalRef,
   addHandoffIntent,
+  addPendingQuestion,
+  answerQuestion,
+  type ApprovalRef,
   assignmentKey,
+  consumeApproval,
   type CoordinatorRecord,
   endAssignment,
   type HandoffEvidence,
   type HandoffRequest,
   newRunRecord,
+  type PendingQuestion,
   recordHandoffOutcome,
   RecordRuleError,
   type RunRecord,
@@ -243,9 +249,10 @@ function activeKeys(record: RunRecord): Set<string> {
  * Change the run as its coordinator. `change` is pure. It cannot hand the run to another session
  * or make an assignment active: that is {@link resumeRun} and {@link claimAssignment}.
  */
-export function updateRun(
+function changeRun(
   runId: string,
   change: (record: RunRecord) => RunRecord,
+  protectedChange: boolean,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return refusing(async () => {
@@ -255,11 +262,29 @@ export function updateRun(
       const record = await readOwned(runId, identity, options);
       const next = change(structuredClone(record));
       if (
-        next.runId !== record.runId ||
+        next.runId !== record.runId || next.schema !== record.schema ||
+        next.createdAt !== record.createdAt || next.updatedAt !== record.updatedAt ||
         JSON.stringify(next.coordinator) !== JSON.stringify(record.coordinator) ||
         JSON.stringify(next.previousCoordinators) !== JSON.stringify(record.previousCoordinators)
       ) {
         throw new DirectorRefusal("conflict", "A change cannot alter the run's coordinators");
+      }
+      if (JSON.stringify(next.scope) !== JSON.stringify(record.scope)) {
+        throw new DirectorRefusal("conflict", "A change cannot alter the run scope");
+      }
+      if (
+        !protectedChange &&
+        ["assignments", "pendingQuestions", "approvals"].some((key) =>
+          JSON.stringify(next[key]) !== JSON.stringify(record[key])
+        )
+      ) {
+        throw new DirectorRefusal("conflict", "Protected state requires its dedicated transition");
+      }
+      if (
+        next.status === "complete" &&
+        next.assignments.some((item) => ACTIVE_STATUSES.includes(item.status))
+      ) {
+        throw new DirectorRefusal("conflict", "A run with active assignments cannot complete");
       }
       const before = activeKeys(record);
       const added = [...activeKeys(next)].filter((key) => !before.has(key));
@@ -272,6 +297,52 @@ export function updateRun(
       return await save(next, options);
     }, options);
   });
+}
+
+export function updateRun(
+  runId: string,
+  change: (record: RunRecord) => RunRecord,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, change, false, options);
+}
+
+export function recordQuestion(
+  runId: string,
+  question: Omit<PendingQuestion, "answer">,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => addPendingQuestion(record, question), true, options);
+}
+
+export function recordAnswer(
+  runId: string,
+  id: string,
+  answer: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => answerQuestion(record, id, answer, nowIso(options)),
+    true,
+    options,
+  );
+}
+
+export function recordApproval(
+  runId: string,
+  approval: ApprovalRef,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => addApprovalRef(record, approval), true, options);
+}
+
+export function useApproval(
+  runId: string,
+  id: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => consumeApproval(record, id, nowIso(options)), true, options);
 }
 
 /**
@@ -323,9 +394,10 @@ export function recordOutcome(
   evidence: HandoffEvidence,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return updateRun(
+  return changeRun(
     runId,
     (record) => recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options)),
+    true,
     options,
   );
 }
@@ -334,9 +406,15 @@ export function recordOutcome(
 export function finishAssignment(
   runId: string,
   key: string,
+  handoffId: string,
   status: "completed" | "failed" | "released",
   reason: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return updateRun(runId, (record) => endAssignment(record, key, status, reason), options);
+  return changeRun(
+    runId,
+    (record) => endAssignment(record, key, handoffId, status, reason),
+    true,
+    options,
+  );
 }
