@@ -1,0 +1,123 @@
+/** Claude Code's stream is evidence of the main session, not proof that its task is complete. */
+import type { HandoffEvidence } from "./record.ts";
+
+export interface ClaudeTurn {
+  cwd: string;
+  prompt: string;
+  model: string;
+  effort: string;
+  ultracode: boolean;
+  sessionRef?: string;
+}
+
+export function claudeArguments(turn: ClaudeTurn): string[] {
+  if (!turn.cwd.trim() || !turn.prompt.trim() || !turn.model.trim() || !turn.effort.trim()) {
+    throw new Error("Claude turn requires a working directory, prompt, model and effort");
+  }
+  if (turn.sessionRef !== undefined && !turn.sessionRef.trim()) {
+    throw new Error("Claude session must not be blank");
+  }
+  const args = [
+    "-p",
+    turn.prompt,
+    "--model",
+    turn.model,
+    "--effort",
+    turn.effort,
+    "--settings",
+    JSON.stringify({ ultracode: turn.ultracode }),
+    "--output-format",
+    "stream-json",
+    "--verbose",
+  ];
+  if (turn.sessionRef) args.push("--resume", turn.sessionRef);
+  return args;
+}
+
+/** Accumulate only identity fields; modelUsage includes helpers and is not main-model evidence. */
+export class ClaudeEvidence {
+  private session?: string;
+  private model?: string;
+  private mainModel?: string;
+  private invalid = false;
+
+  accept(line: string): void {
+    let value: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+      value = parsed as Record<string, unknown>;
+    } catch {
+      this.invalid = true;
+      return;
+    }
+    if (value.type === "system" && value.subtype === "init") {
+      if (
+        typeof value.session_id !== "string" || !value.session_id.trim() ||
+        typeof value.model !== "string" || !value.model.trim() || this.session || this.model
+      ) {
+        this.invalid = true;
+        return;
+      }
+      this.session = value.session_id;
+      this.model = value.model;
+    }
+    if (value.type === "assistant" && value.parent_tool_use_id == null) {
+      const message = value.message as Record<string, unknown> | undefined;
+      if (!message || typeof message.model !== "string" || !message.model.trim()) {
+        this.invalid = true;
+      } else if (this.mainModel && this.mainModel !== message.model) {
+        this.invalid = true;
+      } else {
+        this.mainModel = message.model;
+      }
+    }
+    if (value.type === "result" && value.session_id !== this.session) this.invalid = true;
+  }
+
+  evidence(exitCode: number, expectedSession?: string): HandoffEvidence {
+    if (
+      this.invalid || !this.session || !this.model || !this.mainModel ||
+      this.model !== this.mainModel || (expectedSession && expectedSession !== this.session)
+    ) {
+      return { exitCode };
+    }
+    return { exitCode, sessionRef: this.session, reportedModel: this.mainModel };
+  }
+}
+
+/** Launch without bypassing permissions or persisting the provider's raw stream. */
+export async function runClaudeTurn(turn: ClaudeTurn): Promise<HandoffEvidence> {
+  const args = claudeArguments(turn);
+  let child: Deno.ChildProcess;
+  try {
+    child = new Deno.Command("claude", {
+      args,
+      cwd: turn.cwd,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "inherit",
+    }).spawn();
+  } catch {
+    return { notStarted: true };
+  }
+  const observed = new ClaudeEvidence();
+  try {
+    let pending = "";
+    for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
+      pending += chunk;
+      let end: number;
+      while ((end = pending.indexOf("\n")) !== -1) {
+        observed.accept(pending.slice(0, end));
+        pending = pending.slice(end + 1);
+      }
+      if (pending.length > 1024 * 1024) throw new Error("Claude stream line too large");
+    }
+    if (pending.trim()) observed.accept(pending);
+  } catch {
+    const status = await child.status;
+    return { exitCode: status.code };
+  }
+  const status = await child.status;
+  return observed.evidence(status.code, turn.sessionRef);
+}
