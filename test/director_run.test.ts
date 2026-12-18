@@ -203,6 +203,7 @@ Deno.test("one coordinator per run: another session changes nothing until it res
     );
     assertEquals(await snapshot(fx.stateDir), before);
 
+    await fx.invocation(SESSION_B, "resume");
     const resumed = await resumeRun(undefined, fx.options(SESSION_B));
     assert(resumed.kind === "resumed");
     assertEquals(resumed.previousCoordinator?.sessionId, SESSION_A);
@@ -227,7 +228,9 @@ Deno.test("resume picks the one unfinished run, asks among several, and says whe
     assertEquals(same.record, epic);
     assertEquals(same.previousCoordinator, undefined);
 
+    await fx.invocation(SESSION_A, "work on urgent issues");
     const urgent = await startRun(URGENT_SCOPE, fx.options(SESSION_A));
+    await fx.invocation(SESSION_A, "resume");
     const choice = await resumeRun(undefined, fx.options(SESSION_A));
     assert(choice.kind === "choose");
     assertEquals(
@@ -238,7 +241,10 @@ Deno.test("resume picks the one unfinished run, asks among several, and says whe
       ].sort(),
     );
 
+    await fx.invocation(SESSION_A, `resume ${urgent.runId}`);
+    await resumeRun(urgent.runId, fx.options(SESSION_A));
     await updateRun(urgent.runId, (r) => ({ ...r, status: "complete" }), fx.options(SESSION_A));
+    await fx.invocation(SESSION_A, "resume");
     const one = await resumeRun(undefined, fx.options(SESSION_A));
     assert(one.kind === "resumed" && one.record.runId === epic.runId);
     await refused(() => resumeRun(urgent.runId, fx.options(SESSION_A)), "conflict", "is complete");
@@ -301,10 +307,15 @@ Deno.test("starting a second run for the same work is refused", () =>
       "conflict",
       epic.runId,
     );
+    await fx.invocation(SESSION_A, "work on another epic");
     await startRun({ ...EPIC_SCOPE, epic: 2153 }, fx.options(SESSION_A));
+    await fx.invocation(SESSION_A, "work on urgent issues");
     await startRun(URGENT_SCOPE, fx.options(SESSION_A));
     await refused(() => startRun(URGENT_SCOPE, fx.options(SESSION_A)), "conflict", "Urgent issues");
+    await fx.invocation(SESSION_A, `resume ${epic.runId}`);
+    await resumeRun(epic.runId, fx.options(SESSION_A));
     await updateRun(epic.runId, (r) => ({ ...r, status: "complete" }), fx.options(SESSION_A));
+    await fx.invocation(SESSION_A, "work on this epic again");
     await startRun(EPIC_SCOPE, fx.options(SESSION_A));
   }));
 
@@ -544,6 +555,7 @@ Deno.test("progress survives takeover and stays bound to the latest verified han
       fx.options(SESSION_A),
     );
     await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, `resume ${epic.runId}`);
     const resumed = await resumeRun(epic.runId, fx.options(SESSION_B));
     assert(resumed.kind === "resumed");
     assertEquals(resumed.record.assignments[0].worktree, "/tmp/worktree");
@@ -660,6 +672,7 @@ Deno.test("a saved record keeps questions and approval references, and grants no
       recordedAt: epic.createdAt,
     }, fx.options(SESSION_A));
     await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, `resume ${epic.runId}`);
     const resumed = await resumeRun(undefined, fx.options(SESSION_B));
     assert(resumed.kind === "resumed");
     assertEquals(resumed.record.pendingQuestions.map((q) => q.id), ["q-1"]);
@@ -822,6 +835,7 @@ Deno.test("an unreadable runs folder refuses rather than reporting no runs", () 
   withDirectorFixture(async (fx) => {
     await started(fx);
     const runs = join(fx.stateDir, "runs");
+    await fx.invocation(SESSION_A, "work on urgent issues");
     await Deno.chmod(runs, 0o000);
     try {
       await refused(
@@ -852,6 +866,7 @@ Deno.test("a change to a run with no saved record, or no writable folder, is ref
     await Deno.rename(`${paths.state}.moved`, paths.state);
 
     const runs = join(fx.stateDir, "runs");
+    await fx.invocation(SESSION_A, "work on urgent issues");
     await Deno.chmod(runs, 0o500);
     try {
       await refused(

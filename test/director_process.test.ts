@@ -130,6 +130,8 @@ Deno.test("two sessions resuming one run at once leave a single coordinator", ()
   withDirectorFixture(async (fx) => {
     const [epic] = await twoRuns(fx);
     await fx.session(SESSION_C);
+    await fx.invocation(SESSION_B, `resume ${epic.runId}`);
+    await fx.invocation(SESSION_C, `resume ${epic.runId}`);
     const results = await Promise.all([
       run(fx, { action: "resume", threadId: SESSION_B, runId: epic.runId }),
       run(fx, { action: "resume", threadId: SESSION_C, runId: epic.runId }),
