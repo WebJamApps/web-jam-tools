@@ -8,7 +8,7 @@ import {
   type TransferSnapshot,
   type TransferSource,
 } from "../src/director/transfer.ts";
-import type { IssueMetadata, PickupSource } from "../src/director/routing.ts";
+import type { CapacityReport, IssueMetadata, PickupSource } from "../src/director/routing.ts";
 import { activeAssignment, type Assignment, type HandoffRequest } from "../src/director/record.ts";
 import { recordAssignmentProgress, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
@@ -147,8 +147,9 @@ for (const interrupt of [false, true]) {
       };
       let failReadback = false;
       let edits = 0;
+      let currentCapacity: CapacityReport = capacity();
       const pickup: PickupSource = {
-        capacity: () => Promise.resolve(capacity()),
+        capacity: () => Promise.resolve(currentCapacity),
         readIssue: () => {
           if (failReadback) {
             failReadback = false;
@@ -159,7 +160,7 @@ for (const interrupt of [false, true]) {
         editLabels: (_repo, _number, remove, add) => {
           issue = { ...issue, labels: [...issue.labels.filter((label) => label !== remove), add] };
           edits++;
-          failReadback = interrupt;
+          failReadback = interrupt && edits === 1;
           return Promise.resolve();
         },
       };
@@ -241,6 +242,38 @@ for (const interrupt of [false, true]) {
       assertEquals(launched.record.transferIntents?.[0].status, "completed");
       assertEquals(activeAssignment(launched.record, prior.key)?.worker.sessionRef, "neon-session");
       assertEquals(activeAssignment(launched.record, prior.key)?.pullRequest?.number, 50);
+      currentCapacity = {
+        ...capacity(),
+        evidence: {
+          ...capacity().evidence,
+          neon: "exhausted" as const,
+          contributors: ["Opus", "Neon"],
+        },
+      };
+      const nextSnapshot = {
+        ...snapshot,
+        workerSession: "neon-session",
+        contributors: ["Opus", "Neon"],
+      };
+      const nextSource: TransferSource = {
+        snapshot: () => Promise.resolve(structuredClone(nextSnapshot)),
+      };
+      const terra = await prepareOpusTransfer(run.runId, prior.key, {
+        ...settings,
+        source: nextSource,
+      });
+      assertEquals(terra.model, "Terra");
+      const native = await launchOpusTransfer(run.runId, terra.transferId, {
+        ...settings,
+        source: nextSource,
+      }) as { kind: string; effort: string; prompt: string };
+      assertEquals(native.kind, "native-handoff");
+      assertEquals(native.effort, "xhigh");
+      assert(native.prompt.includes(terra.handoffId));
+      const pending = await readRun(run.runId, director);
+      assert("record" in pending);
+      assertEquals(pending.record.transferIntents?.at(-1)?.status, "launching");
+      assertEquals(activeAssignment(pending.record, prior.key)?.worker.sessionRef, undefined);
       await assertRejects(() =>
         prepareOpusTransfer(run.runId, prior.key, {
           source,
