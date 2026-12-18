@@ -89,7 +89,7 @@ export async function discover(
 ): Promise<DiscoverySnapshot> {
   const issues = new Map<string, DirectorIssue>();
   const selected = new Map<string, DirectorIssue>();
-  const explicitBlocked = new Set<string>();
+  const explicitEdges: DiscoverySnapshot["dependencies"] = [];
   const expanded = new Set<string>();
   const expandedEpics = new Set<string>();
   const dependencies: DiscoverySnapshot["dependencies"] = [];
@@ -150,7 +150,6 @@ export async function discover(
     const key = issueKey(issue.ref);
     const activeIndex = stack.indexOf(key);
     if (activeIndex !== -1) {
-      cycles.push([...stack.slice(activeIndex), key].map((item) => issues.get(item)!.ref));
       return;
     }
     if (visited.has(key)) return;
@@ -175,8 +174,9 @@ export async function discover(
       for (const ref of await source.blockers(issue.ref)) {
         const blocker = await read(ref);
         if (blocker.state !== "open") continue;
-        explicitBlocked.add(key);
-        dependencies.push({ issue: issue.ref, blockedBy: blocker.ref });
+        const edge = { issue: issue.ref, blockedBy: blocker.ref };
+        explicitEdges.push(edge);
+        dependencies.push(edge);
         await follow(blocker);
       }
     }
@@ -184,21 +184,47 @@ export async function discover(
     visited.add(key);
   }
   for (const issue of selected.values()) await follow(issue);
-  const blocked = new Set(dependencies.map((edge) => issueKey(edge.issue)));
-  // Propagate actual Epic blockers down the hierarchy, not synthetic child dependencies.
+  // Inherited native blockers gate descendants; child completion also gates its Epic.
+  // Include both kinds of wait in cycle detection, while keeping native edges separate.
+  const effective = new Map<string, Set<string>>();
+  function addWait(from: string, to: string): boolean {
+    let waits = effective.get(from);
+    if (!waits) effective.set(from, waits = new Set());
+    if (waits.has(to)) return false;
+    waits.add(to);
+    return true;
+  }
+  for (const edge of explicitEdges) addWait(issueKey(edge.issue), issueKey(edge.blockedBy));
   let changed = true;
   while (changed) {
     changed = false;
     for (const edge of children) {
-      if (
-        explicitBlocked.has(issueKey(edge.parent)) && !explicitBlocked.has(issueKey(edge.child))
-      ) {
-        explicitBlocked.add(issueKey(edge.child));
-        changed = true;
+      for (const blocker of effective.get(issueKey(edge.parent)) ?? []) {
+        if (addWait(issueKey(edge.child), blocker)) changed = true;
       }
     }
   }
-  for (const key of explicitBlocked) blocked.add(key);
+  const blocked = new Set(dependencies.map((edge) => issueKey(edge.issue)));
+  for (const key of effective.keys()) blocked.add(key);
+  for (const edge of children) {
+    const child = issues.get(issueKey(edge.child));
+    if (child?.state === "open") addWait(issueKey(edge.parent), issueKey(edge.child));
+  }
+  const cycleVisited = new Set<string>();
+  const cycleStack: string[] = [];
+  function findCycles(key: string): void {
+    const index = cycleStack.indexOf(key);
+    if (index !== -1) {
+      cycles.push([...cycleStack.slice(index), key].map((item) => issues.get(item)!.ref));
+      return;
+    }
+    if (cycleVisited.has(key)) return;
+    cycleStack.push(key);
+    for (const next of effective.get(key) ?? []) findCycles(next);
+    cycleStack.pop();
+    cycleVisited.add(key);
+  }
+  for (const key of effective.keys()) findCycles(key);
   const dependencyClear = [...issues.values()].filter((issue) =>
     issue.state === "open" && !issue.epic && !blocked.has(issueKey(issue.ref))
   );

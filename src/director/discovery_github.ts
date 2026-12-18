@@ -29,8 +29,15 @@ function priority(value: unknown): string | null {
   if (fields.length > 1) throw new Error("Duplicate native Priority fields");
   if (!fields.length) return null;
   const field = fields[0];
-  if (field.single_select_option == null && field.value == null) return null;
-  const name = object(field.single_select_option).name;
+  if (!Object.hasOwn(field, "single_select_option") || !Object.hasOwn(field, "value")) {
+    throw new Error("Incomplete native Priority");
+  }
+  if (field.single_select_option === null && field.value === null) return null;
+  const option = object(field.single_select_option);
+  if (!Number.isSafeInteger(field.value) || field.value !== option.id) {
+    throw new Error("Inconsistent native Priority");
+  }
+  const name = option.name;
   if (!isPriority(name)) throw new Error("Unreadable native Priority");
   return name;
 }

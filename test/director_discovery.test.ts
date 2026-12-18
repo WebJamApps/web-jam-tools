@@ -311,3 +311,60 @@ Deno.test("closed native blockers do not prevent readiness after merge", async (
   );
   await assertRejects(() => mismatch.blockers(a(1)), Error, "inconsistent");
 });
+
+Deno.test("cycles crossing Epic hierarchy are reported without hiding independent work", async () => {
+  const items = [issue(a(1), { epic: true }), issue(a(2)), issue(b(1)), issue(b(2))];
+  const hierarchy = { [issueKey(a(1))]: [a(2)] };
+  const source = fixture(items, hierarchy, {
+    [issueKey(a(1))]: [b(1), b(2)],
+    [issueKey(b(1))]: [a(2)],
+  });
+  const result = await discover(source, { kind: "epic", ref: a(1) }, yes, yes);
+  assertEquals(result.dependencyClear.map((i) => i.ref), [b(2)]);
+  assertEquals(
+    result.cycles.some((cycle) =>
+      cycle.some((ref) => issueKey(ref) === issueKey(a(2))) &&
+      cycle.some((ref) => issueKey(ref) === issueKey(b(1)))
+    ),
+    true,
+  );
+  const selfWait = fixture(items, hierarchy, { [issueKey(a(2))]: [a(1)] });
+  const loop = await discover(selfWait, { kind: "epic", ref: a(1) }, yes, yes);
+  assertEquals(
+    loop.cycles.some((cycle) =>
+      cycle.some((ref) => issueKey(ref) === issueKey(a(1))) &&
+      cycle.some((ref) => issueKey(ref) === issueKey(a(2)))
+    ),
+    true,
+  );
+  const normal = await discover(fixture(items, hierarchy), { kind: "epic", ref: a(1) }, yes, yes);
+  assertEquals(normal.cycles, []);
+  assertEquals(normal.dependencyClear.map((i) => i.ref), [a(2)]);
+});
+
+Deno.test("Priority requires complete and consistent selected option evidence", async () => {
+  const read = (field: Record<string, unknown>) => {
+    const value = {
+      ...raw(a(1)),
+      issue_field_values: [{ issue_field_name: "Priority", ...field }],
+    };
+    return githubDiscovery(() =>
+      Promise.resolve({ code: 0, stdout: JSON.stringify(value), stderr: "" })
+    ).issue(a(1));
+  };
+  await assertRejects(() => read({}), Error, "Invalid GitHub issue");
+  await assertRejects(
+    () => read({ value: 2, single_select_option: { id: 1, name: "Low" } }),
+    Error,
+    "Invalid GitHub issue",
+  );
+  assertEquals((await read({ value: null, single_select_option: null })).priority, null);
+  assertEquals(
+    (await read({ value: 1, single_select_option: { id: 1, name: "Low" } })).priority,
+    "Low",
+  );
+  assertEquals(
+    (await read({ value: 2, single_select_option: { id: 2, name: "Urgent" } })).priority,
+    "Urgent",
+  );
+});
