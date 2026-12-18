@@ -76,7 +76,7 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
     readIssue: () => Promise.reject(new Error("unused")),
     editLabels: () => Promise.reject(new Error("unused")),
   };
-  let head = "branch", branch = "branch", base = "d".repeat(40);
+  let head = "branch", branch = "branch", base = "d".repeat(40), remoteReadable = true;
   let inline: unknown = [[]];
   const source = githubTransferSource(pickup, undefined, {
     fingerprint: () => Promise.resolve("b".repeat(64)),
@@ -89,7 +89,7 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
           : args[0] === "rev-parse"
           ? "a".repeat(40)
           : args[0] === "ls-remote"
-          ? `${base}\trefs/heads/dev`
+          ? (remoteReadable ? `${base}\trefs/heads/dev` : "")
           : args[0] === "api"
           ? JSON.stringify(inline)
           : JSON.stringify({
@@ -98,7 +98,7 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
             headRefName: head,
             headRefOid: "c".repeat(40),
             baseRefName: "dev",
-            baseRefOid: base,
+            baseRefOid: "0".repeat(40),
             isCrossRepository: false,
             headRepository: { nameWithOwner: repo },
             reviews: [],
@@ -117,7 +117,12 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
   assertEquals(repaired.localBranch, "fix-pr/50");
   assertEquals(repaired.baseCommit, base);
   base = "e".repeat(40);
-  assert((await source.snapshot(repair)).metadataDigest !== repaired.metadataDigest);
+  const movedBase = await source.snapshot(repair);
+  assertEquals(movedBase.metadataDigest, repaired.metadataDigest);
+  assert(movedBase.baseCommit !== repaired.baseCommit);
+  remoteReadable = false;
+  await assertRejects(() => source.snapshot(repair));
+  remoteReadable = true;
   branch = "unrelated";
   await assertRejects(() => source.snapshot(repair));
   const noPr = { ...assignment, pullRequest: undefined };
@@ -233,6 +238,20 @@ for (const interrupt of [false, true]) {
         assert("record" in interrupted);
         const intent = interrupted.record.transferIntents![0];
         assertEquals(intent.status, "intended");
+        await assertRejects(() =>
+          reconcileOpusTransfer(run.runId, intent.id, {
+            ...settings,
+            source: {
+              snapshot: () => Promise.resolve({ ...snapshot, baseCommit: "9".repeat(40) }),
+            },
+          })
+        );
+        await assertRejects(() =>
+          reconcileOpusTransfer(run.runId, intent.id, {
+            ...settings,
+            source: { snapshot: () => Promise.reject(new Error("unreadable live base")) },
+          })
+        );
         await reconcileOpusTransfer(run.runId, intent.id, settings);
         assertEquals(edits, 1);
         prepared = {
@@ -250,6 +269,12 @@ for (const interrupt of [false, true]) {
       assertEquals(activeAssignment(saved.record, prior.key)?.pullRequest?.number, 50);
       assertEquals(saved.record.transferIntents?.[0].status, "verified");
       assertEquals(issue.labels.sort(), ["Neon", "Urgent"]);
+      await assertRejects(() =>
+        launchOpusTransfer(run.runId, prepared.transferId, {
+          ...settings,
+          source: { snapshot: () => Promise.resolve({ ...snapshot, baseCommit: "9".repeat(40) }) },
+        })
+      );
       await assertRejects(() =>
         launchOpusTransfer(run.runId, prepared.transferId, {
           source: {

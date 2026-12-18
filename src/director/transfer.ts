@@ -67,10 +67,11 @@ export function githubTransferSource(
         }
         return new TextDecoder().decode(result.stdout).trim();
       };
-      const [origin, branch, branchHead, worktreeDigest, route] = await Promise.all([
+      const [origin, branch, branchHead, remoteBase, worktreeDigest, route] = await Promise.all([
         read("git", ["remote", "get-url", "origin"]),
         read("git", ["branch", "--show-current"]),
         read("git", ["rev-parse", "HEAD"]),
+        read("git", ["ls-remote", "--exit-code", "origin", "refs/heads/dev"]),
         await (fixtures?.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint)(cwd),
         freshRoute(pickup, director),
       ]);
@@ -86,7 +87,9 @@ export function githubTransferSource(
         throw new Error("Checkout or reviewer evidence is invalid");
       }
       let metadata: unknown = { pullRequest: null }, findings: unknown = [], checks: unknown = [];
-      let baseCommit = "";
+      const baseMatch = /^([0-9a-f]{40,64})\s+refs\/heads\/dev$/i.exec(remoteBase);
+      if (!baseMatch) throw new Error("The live base commit is unreadable");
+      const baseCommit = baseMatch[1];
       if (assignment.pullRequest) {
         const raw = await read("gh", [
           "pr",
@@ -95,7 +98,7 @@ export function githubTransferSource(
           "--repo",
           assignment.repository,
           "--json",
-          "number,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,isCrossRepository,reviews,comments,statusCheckRollup",
+          "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository,reviews,comments,statusCheckRollup",
         ]);
         const pr = JSON.parse(raw);
         if (
@@ -104,7 +107,6 @@ export function githubTransferSource(
             !(assignment.skill === "fix-pr" &&
               branch === `fix-pr/${assignment.pullRequest.number}`)) ||
           !/^[0-9a-f]{40,64}$/i.test(pr.headRefOid) || pr.baseRefName !== "dev" ||
-          !/^[0-9a-f]{40,64}$/i.test(pr.baseRefOid) ||
           pr.isCrossRepository !== false ||
           pr.headRepository?.nameWithOwner?.toLowerCase() !== expected ||
           !Array.isArray(pr.reviews) || !Array.isArray(pr.comments) ||
@@ -118,9 +120,7 @@ export function githubTransferSource(
           head: pr.headRefName,
           oid: pr.headRefOid,
           base: pr.baseRefName,
-          baseOid: pr.baseRefOid,
         };
-        baseCommit = pr.baseRefOid;
         const inline = JSON.parse(
           await read("gh", [
             "api",
@@ -140,17 +140,6 @@ export function githubTransferSource(
           assignment.skill !== "work-issue" ||
           !new RegExp(`^(?:agy|gemini)/${assignment.number}-[A-Za-z0-9._-]+$`).test(branch)
         ) throw new Error("The issue checkout branch does not match the assignment");
-        const remoteBase = await read("git", [
-          "ls-remote",
-          "--exit-code",
-          "origin",
-          "refs/heads/dev",
-        ]);
-        const match = /^([0-9a-f]{40,64})\s+refs\/heads\/dev$/i.exec(remoteBase);
-        if (!match) {
-          throw new Error("The base commit is unreadable");
-        }
-        baseCommit = match[1];
       }
       return {
         repository: assignment.repository,

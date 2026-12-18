@@ -73,7 +73,7 @@ export async function verifyAgyTransfer(
         "--repo",
         current.repository,
         "--json",
-        "number,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,isCrossRepository",
+        "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository",
       ],
       cwd,
       stdout: "piped",
@@ -83,7 +83,7 @@ export async function verifyAgyTransfer(
     const pr = JSON.parse(new TextDecoder().decode(result.stdout));
     if (
       pr.number !== intent.pullRequest || pr.state !== "OPEN" || pr.baseRefName !== "dev" ||
-      pr.baseRefOid !== intent.baseCommit || pr.isCrossRepository !== false ||
+      pr.isCrossRepository !== false ||
       pr.headRepository?.nameWithOwner?.toLowerCase() !== current.repository.toLowerCase()
     ) return false;
     const metadata = {
@@ -92,23 +92,21 @@ export async function verifyAgyTransfer(
       head: pr.headRefName,
       oid: pr.headRefOid,
       base: pr.baseRefName,
-      baseOid: pr.baseRefOid,
     };
     if (await digest(JSON.stringify(metadata)) !== intent.pullRequestDigest) return false;
-  } else {
-    const base = await new Deno.Command("git", {
-      args: ["ls-remote", "--exit-code", "origin", "refs/heads/dev"],
-      cwd,
-      stdin: "null",
-      stdout: "piped",
-      stderr: "null",
-    }).output();
-    if (
-      !base.success ||
-      new TextDecoder().decode(base.stdout).trim() !== `${intent.baseCommit}\trefs/heads/dev`
-    ) {
-      return false;
-    }
+  }
+  const base = await new Deno.Command("git", {
+    args: ["ls-remote", "--exit-code", "origin", "refs/heads/dev"],
+    cwd,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (
+    !base.success ||
+    new TextDecoder().decode(base.stdout).trim() !== `${intent.baseCommit}\trefs/heads/dev`
+  ) {
+    return false;
   }
   if (current.skill === "work-issue") {
     const env = options.env ?? ((name: string) => Deno.env.get(name));
