@@ -10,6 +10,12 @@ export interface ClaudeTurn {
   sessionRef?: string;
 }
 
+export interface ClaudeOutcome {
+  evidence: HandoffEvidence;
+  /** The provider turn, not the skill or issue, has finished. */
+  turn: "finished" | "blocked" | "failed" | "unknown";
+}
+
 export function claudeArguments(turn: ClaudeTurn): string[] {
   if (!turn.cwd.trim() || !turn.prompt.trim() || !turn.model.trim() || !turn.effort.trim()) {
     throw new Error("Claude turn requires a working directory, prompt, model and effort");
@@ -40,6 +46,7 @@ export class ClaudeEvidence {
   private model?: string;
   private mainModel?: string;
   private invalid = false;
+  private turn: ClaudeOutcome["turn"] = "unknown";
 
   accept(line: string): void {
     let value: Record<string, unknown>;
@@ -72,7 +79,20 @@ export class ClaudeEvidence {
         this.mainModel = message.model;
       }
     }
-    if (value.type === "result" && value.session_id !== this.session) this.invalid = true;
+    if (value.type === "result") {
+      if (value.session_id !== this.session || this.turn !== "unknown") this.invalid = true;
+      const denied = Array.isArray(value.permission_denials) && value.permission_denials.length > 0;
+      if (
+        denied || value.stop_reason === "tool_deferred" ||
+        value.stop_reason === "tool_deferred_unavailable"
+      ) {
+        this.turn = "blocked";
+      } else if (value.subtype === "success" && value.is_error === false) {
+        this.turn = "finished";
+      } else {
+        this.turn = "failed";
+      }
+    }
   }
 
   evidence(exitCode: number, expectedSession?: string): HandoffEvidence {
@@ -84,10 +104,22 @@ export class ClaudeEvidence {
     }
     return { exitCode, sessionRef: this.session, reportedModel: this.mainModel };
   }
+
+  outcome(exitCode: number, expectedSession?: string): ClaudeOutcome {
+    const evidence = this.evidence(exitCode, expectedSession);
+    return {
+      evidence,
+      turn: this.invalid || !evidence.sessionRef
+        ? "unknown"
+        : exitCode !== 0 && this.turn === "finished"
+        ? "failed"
+        : this.turn,
+    };
+  }
 }
 
 /** Launch without bypassing permissions or persisting the provider's raw stream. */
-export async function runClaudeTurn(turn: ClaudeTurn): Promise<HandoffEvidence> {
+export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
   const args = claudeArguments(turn);
   let child: Deno.ChildProcess;
   try {
@@ -99,7 +131,7 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<HandoffEvidence> 
       stderr: "inherit",
     }).spawn();
   } catch {
-    return { notStarted: true };
+    return { evidence: { notStarted: true }, turn: "failed" };
   }
   const observed = new ClaudeEvidence();
   try {
@@ -116,8 +148,8 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<HandoffEvidence> 
     if (pending.trim()) observed.accept(pending);
   } catch {
     const status = await child.status;
-    return { exitCode: status.code };
+    return { evidence: { exitCode: status.code }, turn: "unknown" };
   }
   const status = await child.status;
-  return observed.evidence(status.code, turn.sessionRef);
+  return observed.outcome(status.code, turn.sessionRef);
 }

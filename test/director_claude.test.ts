@@ -63,3 +63,29 @@ Deno.test("missing or conflicting main identity cannot verify a launch", () => {
   );
   assertEquals(evidence.evidence(0), { exitCode: 0 });
 });
+
+Deno.test("deferred and denied tools cannot be mistaken for a completed turn", () => {
+  for (
+    const result of [
+      { stop_reason: "tool_deferred" },
+      { stop_reason: "tool_deferred_unavailable" },
+      { permission_denials: [{ tool_name: "write" }] },
+    ]
+  ) {
+    const evidence = new ClaudeEvidence();
+    evidence.accept(
+      JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "m" }),
+    );
+    evidence.accept(JSON.stringify({ type: "assistant", message: { model: "m" } }));
+    evidence.accept(
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: "s",
+        ...result,
+      }),
+    );
+    assertEquals(evidence.outcome(0).turn, "blocked");
+  }
+});
