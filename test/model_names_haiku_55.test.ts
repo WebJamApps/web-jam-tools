@@ -56,8 +56,8 @@ Deno.test("Haiku model names: new authors use the current roster and old PR foot
     assertEquals(result.code, expected);
   }
   const skill = await Deno.readTextFile("skills/pr-review/SKILL.md");
-  assertStringIncludes(skill, OLD_FOOTER_RULE);
-  assertStringIncludes(skill, "`Claude Haiku 5.5`");
+  assertStringIncludes(skill, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(skill, "PR author attribution");
 });
 
 Deno.test("Haiku model names: the shared launcher settings request high effort", async () => {
