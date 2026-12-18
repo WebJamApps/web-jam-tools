@@ -197,21 +197,22 @@ export function githubExistingWork(
     if (!pr.success) throw new Error("PR read failed");
     const prs: unknown = JSON.parse(new TextDecoder().decode(pr.stdout));
     if (!Array.isArray(prs) || prs.length >= 1000) throw new Error("PR evidence incomplete");
-    const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const shortRepo = escape(repo.split("/")[1]);
-    const pattern = new RegExp(
-      `\\b(?:closes|fixes|resolves|part of)\\s+(?:(?:${
-        escape(repo)
-      }|${shortRepo})?\\#)${number}(?!\\d)`,
-      "i",
-    );
-    const branch = new RegExp(`^(?:agy|gemini|claude|codex)/${number}(?:-|$)`, "i");
+    const issueLink =
+      /\b(?:closes|fixes|resolves|part of)\s+((?:[a-z0-9_.-]+\/)?[a-z0-9_.-]+)?#([0-9]+)(?![0-9])/gi;
+    const branch = /^(?:agy|gemini|claude|codex)\/([0-9]+)(?:-|$)/i;
+    const expectedRepos = new Set([repo.toLowerCase(), repo.split("/")[1].toLowerCase()]);
     for (const item of prs) {
       if (
         !item || typeof item !== "object" || typeof item.headRefName !== "string" ||
         (item.body !== null && typeof item.body !== "string")
       ) throw new Error("PR evidence malformed");
-      if (branch.test(item.headRefName) || pattern.test(item.body ?? "")) return true;
+      const branchNumber = branch.exec(item.headRefName)?.[1];
+      if (branchNumber === String(number)) return true;
+      for (const match of (item.body ?? "").matchAll(issueLink)) {
+        if (
+          match[2] === String(number) && (!match[1] || expectedRepos.has(match[1].toLowerCase()))
+        ) return true;
+      }
     }
     const patterns = ["agy", "gemini", "claude", "codex"].map((prefix) => `${prefix}/${number}-*`);
     const local = await run("git", [

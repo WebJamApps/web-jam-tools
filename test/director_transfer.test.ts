@@ -149,6 +149,12 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
   assert((await source.snapshot(noPr)).baseCommit !== oldBase);
   branch = "agy/9999-other";
   await assertRejects(() => source.snapshot(noPr));
+  branch = "agy/23550-other";
+  await assertRejects(() => source.snapshot(noPr));
+  branch = "agy/02355-other";
+  await assertRejects(() => source.snapshot(noPr));
+  branch = "agy/2355-";
+  await assertRejects(() => source.snapshot(noPr));
   branch = "branch";
   base = "d".repeat(40);
   head = "another-branch";

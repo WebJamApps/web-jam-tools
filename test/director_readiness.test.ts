@@ -154,6 +154,24 @@ Deno.test("existing work detects linked pull requests, branches and failed reads
     await reader([{ headRefName: "other", body: "Closes #10" }])(target.repo, target.number),
     true,
   );
+  for (
+    const body of ["Fixes web-jam-tools#10", "Resolves WebJamApps/web-jam-tools#10", "Part of #10"]
+  ) {
+    assertEquals(await reader([{ headRefName: "other", body }])(target.repo, target.number), true);
+  }
+  for (
+    const body of ["Closes #100", "Fixes Other/web-jam-tools#10", "Part of #010", "Closes other#10"]
+  ) {
+    assertEquals(await reader([{ headRefName: "other", body }])(target.repo, target.number), false);
+  }
+  assertEquals(
+    await reader([{ headRefName: "codex/10-task", body: "" }])(target.repo, target.number),
+    true,
+  );
+  assertEquals(
+    await reader([{ headRefName: "codex/100-task", body: "" }])(target.repo, target.number),
+    false,
+  );
   assertEquals(await reader([], "agy/10-task")(target.repo, target.number), true);
   assertEquals(await reader([], "", "ref")(target.repo, target.number), true);
   const bad = githubExistingWork(

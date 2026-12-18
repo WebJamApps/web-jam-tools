@@ -139,10 +139,10 @@ export function githubTransferSource(
         findings = { reviews: pr.reviews, comments: pr.comments, inline };
         checks = pr.statusCheckRollup;
       } else {
-        if (
-          assignment.skill !== "work-issue" ||
-          !new RegExp(`^(?:agy|gemini)/${assignment.number}-[A-Za-z0-9._-]+$`).test(branch)
-        ) throw new Error("The issue checkout branch does not match the assignment");
+        const issueBranch = /^(?:agy|gemini)\/([0-9]+)-[A-Za-z0-9._-]+$/.exec(branch);
+        if (assignment.skill !== "work-issue" || issueBranch?.[1] !== String(assignment.number)) {
+          throw new Error("The issue checkout branch does not match the assignment");
+        }
       }
       return {
         repository: assignment.repository,
