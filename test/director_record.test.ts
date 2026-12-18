@@ -85,6 +85,84 @@ Deno.test("assignment keys keep the repository with the number", () => {
   rule(() => assignmentKey("WebJamApps/JaMmusic", 0), "positive");
 });
 
+Deno.test("recovery rejects inconsistent evidence and compares assignment identities without case", () => {
+  const record = intended();
+  assert(activeAssignment(record, KEY.toLowerCase()));
+  rule(
+    () =>
+      addHandoffIntent(
+        record,
+        { ...request(), repository: "webjamapps/WEB-JAM-TOOLS" },
+        "other",
+        NOW,
+      ),
+    "already",
+  );
+  const uncertain = recordHandoffOutcome(record, KEY, "handoff-1", { sessionRef: "observed" }, NOW);
+  assertEquals(uncertain.assignments[0].handoffs[0].outcome?.sessionRef, "observed");
+  rule(
+    () =>
+      recordHandoffOutcome(
+        record,
+        KEY,
+        "handoff-1",
+        { notStarted: true, sessionRef: "observed" },
+        NOW,
+      ),
+    "contradicts",
+  );
+  assertThrows(
+    () => parseRunRecord({ ...record, status: "complete" }, RUN_ID),
+    Error,
+    "active assignments",
+  );
+  assertThrows(
+    () =>
+      parseRunRecord({
+        ...record,
+        assignments: [{ ...record.assignments[0], status: "dispatched" }],
+      }, RUN_ID),
+    Error,
+    "evidence",
+  );
+  assertThrows(
+    () =>
+      parseRunRecord({
+        ...record,
+        pendingQuestions: [{ id: "q", text: "q", from: "worker", askedAt: NOW, answer: {} }],
+      }, RUN_ID),
+    Error,
+    "answer.text",
+  );
+  const question = addPendingQuestion(
+    record,
+    {
+      id: "q",
+      text: "q",
+      from: "worker",
+      askedAt: NOW,
+      answer: { text: "forged", answeredAt: NOW },
+    } as never,
+  );
+  assertEquals(unansweredQuestions(question).length, 1);
+  const force = {
+    id: "f",
+    action: "force-push",
+    scope: "run",
+    target: "branch",
+    sessionId: SESSION_A,
+    recordedAt: NOW,
+  } as ApprovalRef;
+  rule(() => addApprovalRef(record, force), "must agree");
+  assertFalse(
+    approvalApplies({ ...record, approvals: [force] }, "f", {
+      action: "force-push",
+      target: "branch",
+      sessionId: SESSION_A,
+    }).applies,
+  );
+});
+
 Deno.test("an intended handoff is recorded before dispatch, for each tool", () => {
   for (const worker of Object.values(WORKERS)) {
     const record = intended(worker);

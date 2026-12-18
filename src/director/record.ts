@@ -68,6 +68,8 @@ export interface Handoff {
     reason: string;
     exitCode?: number;
     reportedModel?: string;
+    /** Observed even when the worker's identity could not be verified. */
+    sessionRef?: string;
   };
 }
 
@@ -172,7 +174,9 @@ export function isActive(assignment: Assignment): boolean {
 }
 
 export function activeAssignment(record: RunRecord, key: string): Assignment | undefined {
-  return record.assignments.find((assignment) => assignment.key === key && isActive(assignment));
+  return record.assignments.find((assignment) =>
+    assignment.key.toLowerCase() === key.toLowerCase() && isActive(assignment)
+  );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -249,6 +253,13 @@ function checkWorker(value: unknown, where: string): void {
   text(value.model, `${where}.model`);
   optionalText(value.effort, `${where}.effort`);
   optionalText(value.sessionRef, `${where}.sessionRef`);
+  if (value.tool === "claude-code" && (!value.effort || typeof value.ultracode !== "boolean")) {
+    fail(where, "Claude Code requires effort and ultracode settings");
+  }
+  if (value.tool === "agy" && !value.effort) fail(where, "Antigravity requires effort");
+  if (value.tool !== "claude-code" && value.ultracode !== undefined) {
+    fail(where, "only Claude Code supports Ultracode");
+  }
   if (value.ultracode !== undefined && typeof value.ultracode !== "boolean") {
     fail(`${where}.ultracode`, "must be true or false");
   }
@@ -262,6 +273,11 @@ function checkHandoff(value: Obj, where: string): void {
   oneOf(value.outcome.status, OUTCOMES, `${where}.outcome.status`);
   text(value.outcome.recordedAt, `${where}.outcome.recordedAt`);
   text(value.outcome.reason, `${where}.outcome.reason`);
+  optionalText(value.outcome.sessionRef, `${where}.outcome.sessionRef`);
+  optionalText(value.outcome.reportedModel, `${where}.outcome.reportedModel`);
+  if (value.outcome.exitCode !== undefined && !Number.isInteger(value.outcome.exitCode)) {
+    fail(`${where}.outcome.exitCode`, "must be an integer");
+  }
 }
 
 function checkAssignment(value: Obj, where: string): void {
@@ -269,13 +285,33 @@ function checkAssignment(value: Obj, where: string): void {
   if (!KEY_RE.test(key)) fail(`${where}.key`, "must be Owner/Repo#number");
   const repository = text(value.repository, `${where}.repository`);
   const number = positiveInt(value.number, `${where}.number`);
-  if (key !== `${repository}#${number}`) fail(`${where}.key`, "does not match repository#number");
+  if (key.toLowerCase() !== `${repository}#${number}`.toLowerCase()) {
+    fail(`${where}.key`, "does not match repository#number");
+  }
   oneOf(value.skill, SKILLS, `${where}.skill`);
   checkWorker(value.worker, `${where}.worker`);
   oneOf(value.status, ASSIGNMENT_STATUSES, `${where}.status`);
   const handoffs = objects(value.handoffs, `${where}.handoffs`);
   if (handoffs.length === 0) fail(`${where}.handoffs`, "must hold the intended handoff");
   handoffs.forEach((handoff, index) => checkHandoff(handoff, `${where}.handoffs[${index}]`));
+  const latest = handoffs[handoffs.length - 1];
+  if (value.status === "dispatched" || value.status === "completed") {
+    if (
+      !isObj(latest.outcome) || latest.outcome.status !== "dispatched" ||
+      !isObj(value.worker) || !value.worker.sessionRef ||
+      latest.outcome.reportedModel !== value.worker.model
+    ) {
+      fail(where, "dispatched work requires verified handoff and session evidence");
+    }
+  }
+  optionalText(value.worktree, `${where}.worktree`);
+  optionalText(value.endedReason, `${where}.endedReason`);
+  if (value.pullRequest !== undefined) {
+    if (!isObj(value.pullRequest)) fail(`${where}.pullRequest`, "must be an object");
+    positiveInt(value.pullRequest.number, `${where}.pullRequest.number`);
+    optionalText(value.pullRequest.review, `${where}.pullRequest.review`);
+    optionalText(value.pullRequest.merge, `${where}.pullRequest.merge`);
+  }
 }
 
 /** Validate a parsed record for `runId`, or throw naming the first field that is wrong. */
@@ -304,20 +340,31 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
   assignments.forEach((item, index) => {
     checkAssignment(item, `assignments[${index}]`);
     if (!ACTIVE_STATUSES.includes(item.status as AssignmentStatus)) return;
-    if (active.has(item.key as string)) {
+    const canonicalKey = (item.key as string).toLowerCase();
+    if (active.has(canonicalKey)) {
       fail(`assignments[${index}]`, `${item.key} has two active owners`);
     }
-    active.add(item.key as string);
+    active.add(canonicalKey);
   });
+  if (value.status === "complete" && active.size > 0) {
+    fail("status", "a complete run cannot own active assignments");
+  }
   objects(value.pendingQuestions, "pendingQuestions").forEach((item, index) => {
     text(item.id, `pendingQuestions[${index}].id`);
     text(item.text, `pendingQuestions[${index}].text`);
     text(item.from, `pendingQuestions[${index}].from`);
     text(item.askedAt, `pendingQuestions[${index}].askedAt`);
+    optionalText(item.assignment, `pendingQuestions[${index}].assignment`);
+    if (item.answer !== undefined) {
+      if (!isObj(item.answer)) fail(`pendingQuestions[${index}].answer`, "must be an object");
+      text(item.answer.text, `pendingQuestions[${index}].answer.text`);
+      text(item.answer.answeredAt, `pendingQuestions[${index}].answer.answeredAt`);
+    }
   });
   objects(value.decisions, "decisions").forEach((item, index) => {
     text(item.id, `decisions[${index}].id`);
     text(item.summary, `decisions[${index}].summary`);
+    text(item.decidedAt, `decisions[${index}].decidedAt`);
   });
   objects(value.approvals, "approvals").forEach((item, index) => {
     text(item.id, `approvals[${index}].id`);
@@ -325,6 +372,10 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     text(item.target, `approvals[${index}].target`);
     oneOf(item.scope, ["run", "session", "force-push"], `approvals[${index}].scope`);
     text(item.sessionId, `approvals[${index}].sessionId`);
+    text(item.recordedAt, `approvals[${index}].recordedAt`);
+    if ((item.action === "force-push") !== (item.scope === "force-push")) {
+      fail(`approvals[${index}]`, "force-push action and scope must agree");
+    }
     optionalText(item.consumedAt, `approvals[${index}].consumedAt`);
   });
   return value as RunRecord;
@@ -495,9 +546,13 @@ export function recordHandoffOutcome(
     );
   }
   const decided = decideOutcome(assignment.worker, evidence);
+  if (evidence.notStarted && evidence.sessionRef) {
+    throw new RecordRuleError("A reported session contradicts a worker that never started");
+  }
   handoff.outcome = { ...decided, recordedAt: now };
   if (evidence.exitCode !== undefined) handoff.outcome.exitCode = evidence.exitCode;
   if (evidence.reportedModel) handoff.outcome.reportedModel = evidence.reportedModel;
+  if (evidence.sessionRef) handoff.outcome.sessionRef = evidence.sessionRef;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   if (decided.status === "failed") assignment.endedReason = decided.reason;
@@ -536,7 +591,13 @@ export function addPendingQuestion(
     throw new RecordRuleError(`Question ${question.id} is already recorded`);
   }
   const next = copy(record);
-  next.pendingQuestions.push({ ...question });
+  next.pendingQuestions.push({
+    id: question.id,
+    text: question.text,
+    from: question.from,
+    assignment: question.assignment,
+    askedAt: question.askedAt,
+  });
   return next;
 }
 
@@ -560,6 +621,9 @@ export function unansweredQuestions(record: RunRecord): PendingQuestion[] {
 }
 
 export function addApprovalRef(record: RunRecord, approval: ApprovalRef): RunRecord {
+  if ((approval.action === "force-push") !== (approval.scope === "force-push")) {
+    throw new RecordRuleError("Force-push action and scope must agree");
+  }
   if (record.approvals.some((item) => item.id === approval.id)) {
     throw new RecordRuleError(`Approval ${approval.id} is already recorded`);
   }
@@ -591,7 +655,10 @@ export function approvalApplies(
 ): ApprovalCheck {
   const approval = record.approvals.find((item) => item.id === id);
   if (!approval) return { applies: false, reason: `No approval ${id} is recorded` };
-  if (approval.scope === "force-push") {
+  if (
+    request.action === "force-push" || approval.action === "force-push" ||
+    approval.scope === "force-push"
+  ) {
     return {
       applies: false,
       reason: "A force push is approved only at the guarded push prompt, never from the record",
