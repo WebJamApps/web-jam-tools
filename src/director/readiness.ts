@@ -1,6 +1,6 @@
 /** Read-only, fail-closed checks immediately before a work-issue handoff. */
 import { loadModelLabels } from "../shared/model_label_rule.ts";
-import { checkIssueEligibility, type Eligibility } from "./eligibility.ts";
+import { checkIssueEligibility } from "./eligibility.ts";
 
 export interface ReadinessSource {
   issue(repo: string, number: number): Promise<{
@@ -20,10 +20,24 @@ function validRepo(repo: string): boolean {
     repo.split("/").every((part) => part !== "." && part !== "..");
 }
 
+function hasPostMergeManualStep(body: string): boolean {
+  const section = /^## Acceptance criteria[ \t]*\r?$([\s\S]*?)(?=^##[ \t]+|(?![\s\S]))/im.exec(body)
+    ?.[1];
+  if (!section) return false;
+  const checks = [...section.matchAll(/^- \[[ xX]\] (.+)$/gm)];
+  const manual = checks.find((match) => /^after (?:the )?merge\b/i.test(match[1]));
+  if (
+    !manual ||
+    !checks.some((match) => match !== manual && !/^after (?:the )?merge\b/i.test(match[1]))
+  ) return false;
+  const rest = section.slice(manual.index! + manual[0].length).split(/^- \[[ xX]\] /m)[0];
+  return /^\s+1\.\s+\S/m.test(rest);
+}
+
 export async function checkReadiness(
   source: ReadinessSource,
   target: { repo: string; number: number; workerLabel: string; fableChosen: boolean },
-): Promise<Eligibility> {
+): Promise<{ eligible: true; labels: string[] } | { eligible: false; reason: string }> {
   if (
     !validRepo(target.repo) || !Number.isSafeInteger(target.number) ||
     target.number <= 0
@@ -49,7 +63,7 @@ export async function checkReadiness(
     if (issue.state !== "OPEN") return { eligible: false, reason: "Issue is not open" };
     if (
       issue.labels.includes("Blocked") ||
-      (issue.labels.includes("Josh") && !/after (?:the )?merge/i.test(issue.body))
+      (issue.labels.includes("Josh") && !hasPostMergeManualStep(issue.body))
     ) {
       return { eligible: false, reason: "Issue requires human attention" };
     }
@@ -59,12 +73,13 @@ export async function checkReadiness(
     if (existing) {
       return { eligible: false, reason: "Existing work must be reconciled before dispatch" };
     }
-    return checkIssueEligibility(
+    const eligibility = checkIssueEligibility(
       issue.labels,
       source.modelLabels(),
       target.workerLabel,
       target.fableChosen,
     );
+    return eligibility.eligible ? { eligible: true, labels: [...issue.labels] } : eligibility;
   } catch {
     return { eligible: false, reason: "Readiness evidence is missing or unreadable" };
   }
@@ -85,6 +100,10 @@ export function githubReadiness(
       const value = await json(["api", `repos/${repo}/issues/${number}`]);
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("issue");
       const data = value as Record<string, unknown>;
+      if (
+        data.number !== number || typeof data.repository_url !== "string" ||
+        data.repository_url.toLowerCase() !== `https://api.github.com/repos/${repo}`.toLowerCase()
+      ) throw new Error("issue target");
       if (
         typeof data.state !== "string" || !Array.isArray(data.labels) ||
         typeof data.body !== "string" ||

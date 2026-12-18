@@ -248,6 +248,35 @@ check_model_chain() {
   unset _m _candidate
 }
 
+# A transfer runs only after the saved owner, checkout, and reservation are rechecked.
+if [ "${1:-}" = "--director-transfer" ]; then
+  if [ "$#" -ne 6 ]; then
+    echo "ERROR: Invalid Director transfer arguments." >&2
+    exit 1
+  fi
+  director_run="$2" director_key="$3" director_transfer="$4" director_model="$5" director_prompt="$6"
+  if ! deno run --allow-env --allow-read --allow-run=bash,deno,git,gh,pgrep "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
+    "$director_run" "$director_key" "$director_transfer" "$director_model"; then
+    echo "ERROR: Director transfer evidence could not be verified." >&2
+    exit 1
+  fi
+  if pgrep -x agy >/dev/null 2>&1; then
+    echo "ERROR: An Antigravity process is already running; reconcile it before transfer." >&2
+    exit 1
+  else
+    pgrep_status=$?
+    if [ "$pgrep_status" -ne 1 ]; then
+      echo "ERROR: Antigravity process state could not be checked." >&2
+      exit 1
+    fi
+  fi
+  AGY_MODELS="$director_model"
+  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
+  agy_env_args
+  exec env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$director_model" \
+    --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt"
+fi
+
 # A resumed Director turn uses the saved worktree and conversation directly. The
 # guard verifies the coordinator, reservation, session evidence and current directory.
 if [ "${1:-}" = "--director-resume" ]; then

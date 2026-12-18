@@ -20,8 +20,13 @@ export function checkIssueEligibility(
     return { eligible: false, reason: `Unknown worker model label ${workerLabel}` };
   }
   const violation = modelLabelViolation(labels, modelLabels, null, false);
-  if (violation) return { eligible: false, reason: violation };
   const matched = labels.filter((label) => modelLabels.has(label));
+  if (
+    violation &&
+    !(violation.startsWith("forbidden model-label combination") && matched.includes(workerLabel))
+  ) {
+    return { eligible: false, reason: violation };
+  }
   if (!matched.length) return { eligible: false, reason: "Issue has no model assignment" };
   if (workerLabel === "Fable" && (!matched.includes("Fable") || !fableChosen)) {
     return { eligible: false, reason: "Fable requires its label and Josh's explicit choice" };

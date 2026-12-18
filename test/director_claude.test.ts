@@ -132,3 +132,31 @@ Deno.test("oversized output stops the process and retains the observed session o
   assertEquals(signal, "SIGKILL");
   assertEquals(result, { evidence: { exitCode: 137, sessionRef: "s" }, turn: "unknown" });
 });
+
+Deno.test("only a rejected structured rate event records a limit and reset", () => {
+  const build = (status: string) => {
+    const evidence = new ClaudeEvidence();
+    evidence.accept(
+      JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "m" }),
+    );
+    evidence.accept(
+      JSON.stringify({ type: "assistant", session_id: "s", message: { model: "m" } }),
+    );
+    evidence.accept(
+      JSON.stringify({
+        type: "rate_limit_event",
+        session_id: "s",
+        rate_limit_info: { status, resetsAt: 1797700000, errorCode: "credits_required" },
+      }),
+    );
+    evidence.accept(
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "s" }),
+    );
+    return evidence.outcome(0);
+  };
+  assertEquals(build("allowed_warning").turn, "finished");
+  const limited = build("rejected");
+  assertEquals(limited.turn, "blocked");
+  assertEquals(limited.quota?.resetAt, new Date(1797700000 * 1000).toISOString());
+  assertEquals(JSON.stringify(limited).includes("credits_required"), false);
+});

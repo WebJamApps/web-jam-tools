@@ -1,3 +1,4 @@
+import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
@@ -41,8 +42,11 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
     const options = {
       director,
       readiness,
-      launch: () => {
+      discover: discoverFixture,
+      launch: (input: { effort: string; ultracode: boolean }) => {
         calls++;
+        assertEquals(input.effort, "xhigh");
+        assertEquals(input.ultracode, false);
         return Promise.resolve({
           evidence: { reportedModel: "claude-opus-5-5", sessionRef: "worker" },
           turn: "finished" as const,

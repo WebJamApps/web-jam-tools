@@ -1,0 +1,88 @@
+/** Recheck a reserved transfer immediately before the scrubbed Antigravity launch. */
+import { verifyCoordinator } from "./identity.ts";
+import { activeAssignment } from "./record.ts";
+import type { DirectorOptions } from "./run.ts";
+import { readRun } from "./store.ts";
+import { verifyStoppedWorker } from "./dispatch.ts";
+import { worktreeFingerprint } from "./progress.ts";
+import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
+
+export async function verifyAgyTransfer(
+  runId: string,
+  key: string,
+  transferId: string,
+  model: string,
+  cwd: string,
+  options: DirectorOptions = {},
+): Promise<boolean> {
+  const coordinator = await verifyCoordinator(options);
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.coordinator.sessionId !== coordinator.sessionId
+  ) return false;
+  const intent = saved.record.transferIntents?.find((item) => item.id === transferId);
+  const current = activeAssignment(saved.record, key);
+  const previous = saved.record.assignments.find((item) =>
+    item.key.toLowerCase() === key.toLowerCase() &&
+    item.handoffs.at(-1)?.id === intent?.previousHandoffId
+  );
+  if (
+    !intent || intent.status !== "launching" ||
+    intent.assignment.toLowerCase() !== key.toLowerCase() || intent.workerLabel !== "Neon" ||
+    !current || current.status !== "intended" || current.worker.tool !== "agy" ||
+    current.worker.model !== model || model !== "gemini-4-neon-high" ||
+    current.handoffs.at(-1)?.id !== intent.nextHandoffId || !previous ||
+    previous.status !== "released" ||
+    previous.worker.sessionRef !== intent.previousSession || !current.worktree ||
+    current.worktree !== intent.worktree ||
+    current.pullRequest?.number !== intent.pullRequest ||
+    !Number.isFinite(Date.parse(intent.capacityValidUntil)) ||
+    Date.parse(intent.capacityValidUntil) <= Date.now() ||
+    saved.record.pendingQuestions.some((q) => !q.answer && (!q.assignment || q.assignment === key))
+  ) return false;
+  if (
+    await Deno.realPath(cwd) !== await Deno.realPath(intent.worktree) ||
+    await worktreeFingerprint(cwd) !== intent.worktreeDigest ||
+    !await verifyStoppedWorker(previous, options, true)
+  ) return false;
+  const head = await new Deno.Command("git", {
+    args: ["rev-parse", "HEAD"],
+    cwd,
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!head.success || new TextDecoder().decode(head.stdout).trim() !== intent.branchHead) {
+    return false;
+  }
+  if (current.skill === "work-issue") {
+    const env = options.env ?? ((name: string) => Deno.env.get(name));
+    const home = env("HOME");
+    if (!home) return false;
+    const pickup = githubPickup(
+      home,
+      () => Promise.reject(new Error("capacity is checked by the coordinator")),
+    );
+    const issue = await pickup.readIssue(current.repository, current.number);
+    validateIssue(issue, current.repository, current.number);
+    if (
+      issue.labels.filter((label) => label === "Neon").length !== 1 ||
+      await digest(normalized(issue, [
+          ...issue.labels.filter((label) => label !== "Neon"),
+          intent.previousLabel,
+        ])) !== intent.metadataDigest
+    ) return false;
+  }
+  return true;
+}
+
+if (import.meta.main) {
+  try {
+    if (
+      Deno.args.length !== 4 ||
+      !await verifyAgyTransfer(Deno.args[0], Deno.args[1], Deno.args[2], Deno.args[3], Deno.cwd())
+    ) Deno.exit(1);
+  } catch {
+    Deno.exit(1);
+  }
+}

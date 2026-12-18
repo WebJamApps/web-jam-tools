@@ -1,3 +1,4 @@
+import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { verifyAgyResume } from "../src/director/agy_resume_guard.ts";
@@ -32,6 +33,7 @@ Deno.test("agy resume guard binds coordinator, reservation, session, model and w
     };
     const result = await dispatchAgy(run.runId, request, {
       readiness,
+      discover: discoverWithLabels(["Hydrogen"]),
       director,
       verifyWorktree: () => Promise.resolve(true),
       launch: () =>

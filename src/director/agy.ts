@@ -5,6 +5,8 @@ export interface AgyOutcome {
   evidence: HandoffEvidence;
   turn: "finished" | "blocked" | "failed" | "unknown";
   worktree?: string;
+  followUp?: "ask-obstacle";
+  progressUnavailable?: boolean;
 }
 
 export class AgyEvidence {
@@ -193,6 +195,40 @@ export async function runAgyContinuation(input: {
     return { evidence: { notStarted: true }, turn: "failed" };
   }
   return await collectAgyTurn(child, input.session);
+}
+
+/** Launch a reserved transfer in the preserved checkout through the guarded wrapper. */
+export async function runAgyTransfer(input: {
+  home: string;
+  runId: string;
+  key: string;
+  transferId: string;
+  model: string;
+  cwd: string;
+  prompt: string;
+}): Promise<AgyOutcome> {
+  const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
+  let child: Deno.ChildProcess;
+  try {
+    child = new Deno.Command("bash", {
+      args: [
+        wrapper,
+        "--director-transfer",
+        input.runId,
+        input.key,
+        input.transferId,
+        input.model,
+        input.prompt,
+      ],
+      cwd: input.cwd,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+  } catch {
+    return { evidence: { notStarted: true }, turn: "failed" };
+  }
+  return await collectAgyTurn(child);
 }
 
 /** Corroborate a saved conversation with its per-conversation hook evidence. */

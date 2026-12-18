@@ -7,7 +7,15 @@ Deno.test("issue assignment permits the named model and its shared lane", () => 
   assertEquals(checkIssueEligibility(["Terra", "Urgent"], roster, "Terra", false).eligible, true);
   assertEquals(checkIssueEligibility(["Terra"], roster, "Sonnet", false).eligible, true);
   assertEquals(checkIssueEligibility(["Terra"], roster, "Sol", false).eligible, false);
-  assertEquals(checkIssueEligibility(["Terra", "Opus"], roster, "Terra", false).eligible, false);
+  assertEquals(checkIssueEligibility(["Terra", "Opus"], roster, "Terra", false).eligible, true);
+  assertEquals(
+    checkIssueEligibility(["Sonnet", "Hydrogen"], roster, "Terra", false).eligible,
+    false,
+  );
+  assertEquals(
+    checkIssueEligibility(["Sonnet", "Hydrogen"], roster, "Sonnet", false).eligible,
+    true,
+  );
 });
 
 Deno.test("missing evidence, retired labels and unnamed Fable do not authorize dispatch", () => {

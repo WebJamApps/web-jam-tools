@@ -64,7 +64,8 @@ Deno.test("agent work may precede a documented human post-merge step", async () 
   const issue = {
     state: "OPEN",
     labels: ["Hydrogen", "Josh"],
-    body: "After the merge, install the entry.",
+    body:
+      "## Acceptance criteria\n- [ ] Implement the entry.\n- [ ] After the merge, install it.\n  1. Run the installer.\n",
     totalBlockedBy: 1,
     openBlockedBy: 0,
   };
@@ -86,6 +87,13 @@ Deno.test("agent work may precede a documented human post-merge step", async () 
     (await checkReadiness(source, { ...target, repo: "WebJamApps/.." })).eligible,
     false,
   );
+  assertEquals(
+    (await checkReadiness({
+      ...source,
+      issue: () => Promise.resolve({ ...issue, body: "After the merge is mentioned here." }),
+    }, { ...target, workerLabel: "Hydrogen" })).eligible,
+    false,
+  );
 });
 
 Deno.test("GitHub page evidence distinguishes no pages from an empty page", async () => {
@@ -99,6 +107,8 @@ Deno.test("GitHub page evidence distinguishes no pages from an empty page", asyn
           stdout: encoder.encode(JSON.stringify(
             args.includes("--slurp") ? pages : {
               state: "open",
+              number: 10,
+              repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
               labels: [{ name: "Terra" }],
               body: "",
               issue_dependencies_summary: { total_blocked_by: 0, blocked_by: 0 },
@@ -109,6 +119,21 @@ Deno.test("GitHub page evidence distinguishes no pages from an empty page", asyn
   assertEquals((await checkReadiness(response([[]]), target)).eligible, true);
   assertEquals((await checkReadiness(response([]), target)).eligible, false);
   assertEquals((await checkReadiness(response([[{ state: "closed" }]]), target)).eligible, false);
+  const wrong = githubReadiness(() => Promise.resolve(false), (_cmd, args) =>
+    Promise.resolve({
+      success: true,
+      stdout: encoder.encode(JSON.stringify(
+        args.includes("--slurp") ? [[]] : {
+          state: "open",
+          number: 11,
+          repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
+          labels: [{ name: "Terra" }],
+          body: "",
+          issue_dependencies_summary: { total_blocked_by: 0, blocked_by: 0 },
+        },
+      )),
+    }));
+  assertEquals((await checkReadiness(wrong, target)).eligible, false);
 });
 
 Deno.test("existing work detects linked pull requests, branches and failed reads", async () => {

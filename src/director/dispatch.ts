@@ -6,8 +6,16 @@ import {
   verifyClaudeSettings,
 } from "./claude.ts";
 import { DirectorRefusal } from "./identity.ts";
-import { activeAssignment, type HandoffRequest, type PendingQuestion } from "./record.ts";
+import {
+  activeAssignment,
+  type Assignment,
+  type HandoffRequest,
+  type PendingQuestion,
+  type UsageLimit,
+} from "./record.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
+import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
+import { worktreeFingerprint } from "./progress.ts";
 import {
   claimAssignment,
   claimContinuation,
@@ -15,6 +23,7 @@ import {
   recordContinuation,
   recordOutcome,
   recordOutcomeAndQuestion,
+  recordTransferOutcome,
 } from "./run.ts";
 
 function blockedQuestion(
@@ -32,6 +41,75 @@ function blockedQuestion(
   };
 }
 
+function claudeLimit(
+  key: string,
+  model: string,
+  outcome: ClaudeOutcome,
+  options?: DirectorOptions,
+): UsageLimit | undefined {
+  if (!outcome.quota || outcome.evidence.reportedModel !== model || !outcome.evidence.sessionRef) {
+    return undefined;
+  }
+  return {
+    id: crypto.randomUUID(),
+    assignment: key,
+    tool: "claude-code",
+    model,
+    sessionRef: outcome.evidence.sessionRef,
+    recordedAt: (options?.now?.() ?? new Date()).toISOString(),
+    ...(outcome.quota.resetAt ? { resetAt: outcome.quota.resetAt } : {}),
+  };
+}
+
+/** Only a candidate already recorded for this run may be assigned. */
+export async function verifyRunCandidate(
+  runId: string,
+  repo: string,
+  number: number,
+  discover: DiscoveryProducer | undefined,
+  options: DirectorOptions = {},
+): Promise<string[]> {
+  const snapshot = await refreshDirectorDiscovery(runId, discover, options);
+  const { verifyCoordinator } = await import("./identity.ts");
+  const { readRun } = await import("./store.ts");
+  const coordinator = await verifyCoordinator(options);
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId ||
+    saved.record.status !== "active"
+  ) {
+    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  }
+  const target = `${repo}#${number}`.toLowerCase();
+  const matches = saved.record.issues.filter((issue) => issue.key.toLowerCase() === target);
+  const ready = saved.record.readyCandidates;
+  if (
+    matches.length !== 1 || matches[0].status !== "outstanding" || !Array.isArray(ready) ||
+    ready.some((item) => typeof item !== "string") ||
+    ready.filter((item) => item === target).length !== 1
+  ) {
+    throw new DirectorRefusal("conflict", "The issue is not an outstanding candidate in this run");
+  }
+  const candidate = snapshot.dependencyClear.filter((issue) =>
+    `${issue.ref.repo}#${issue.ref.number}`.toLowerCase() === target
+  );
+  if (candidate.length !== 1) {
+    throw new DirectorRefusal("unreadable", "Discovery candidate evidence is ambiguous");
+  }
+  return [...candidate[0].labels];
+}
+
+export function requireMatchingLabels(discovered: string[], live: string[]): void {
+  const left = [...discovered].sort();
+  const right = [...live].sort();
+  if (left.length !== right.length || left.some((label, index) => label !== right[index])) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Issue labels changed after discovery; refresh before dispatch",
+    );
+  }
+}
+
 // Exact model identifiers; an unknown version never silently inherits a known model's authority.
 const CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-haiku-5-5": "Haiku",
@@ -42,10 +120,37 @@ const CLAUDE_LABELS: Readonly<Record<string, string>> = {
 
 export interface ClaudeDispatchOptions {
   readiness: ReadinessSource;
+  discover?: DiscoveryProducer;
   director?: DirectorOptions;
   /** The recorded human choice is supplied by the coordinator, not by a worker. */
   fableChosen: boolean;
   launch?: (turn: ClaudeTurn) => Promise<ClaudeOutcome>;
+  ultracodeEvidence?: (
+    key: string,
+  ) => Promise<
+    {
+      selectedBy: "operator" | "automatic";
+      independentChecks: boolean;
+      helperPlacesAvailable: boolean;
+    }
+  >;
+}
+
+async function verifyUltracode(
+  key: string,
+  source: ClaudeDispatchOptions["ultracodeEvidence"],
+): Promise<void> {
+  const evidence = await source?.(key);
+  if (
+    !evidence || !evidence.helperPlacesAvailable ||
+    (evidence.selectedBy !== "operator" &&
+      (evidence.selectedBy !== "automatic" || !evidence.independentChecks))
+  ) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "Ultracode selection and available helper places need current evidence",
+    );
+  }
 }
 
 /** This entry point handles new work-issue assignments; fixes and reviews require their own checks. */
@@ -74,11 +179,25 @@ export async function dispatchClaude(
     fableChosen: options.fableChosen,
   };
   const preflight = async () => {
+    if (turn.ultracode) {
+      await verifyUltracode(`${request.repository}#${request.number}`, options.ultracodeEvidence);
+    }
+    const labels = await verifyRunCandidate(
+      runId,
+      request.repository,
+      request.number,
+      options.discover,
+      options.director,
+    );
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+    requireMatchingLabels(labels, decision.labels);
   };
   await preflight();
-  const claim = await claimAssignment(runId, request, options.director);
+  const claim = await claimAssignment(runId, request, {
+    ...options.director,
+    requireCandidate: true,
+  });
   try {
     await preflight();
   } catch (error) {
@@ -105,9 +224,10 @@ export async function dispatchClaude(
     claim.key,
     claim.handoffId,
     evidence,
-    outcome.turn === "blocked"
+    outcome.turn === "blocked" && (!outcome.quota || outcome.permissionBlocked)
       ? blockedQuestion(claim.key, outcome.evidence.sessionRef, options.director)
       : undefined,
+    claudeLimit(claim.key, request.worker.model, outcome, options.director),
     options.director,
   );
   return { key: claim.key, handoffId: claim.handoffId, outcome };
@@ -128,7 +248,7 @@ export async function prepareCodexHandoff(
   runId: string,
   request: HandoffRequest,
   prompt: string,
-  options: { readiness: ReadinessSource; director?: DirectorOptions },
+  options: { readiness: ReadinessSource; discover?: DiscoveryProducer; director?: DirectorOptions },
 ): Promise<{ key: string; handoffId: string; model: string; effort?: string; prompt: string }> {
   const label = CODEX_LABELS[request.worker.model];
   if (
@@ -146,11 +266,22 @@ export async function prepareCodexHandoff(
     fableChosen: false,
   };
   const preflight = async () => {
+    const labels = await verifyRunCandidate(
+      runId,
+      request.repository,
+      request.number,
+      options.discover,
+      options.director,
+    );
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+    requireMatchingLabels(labels, decision.labels);
   };
   await preflight();
-  const claim = await claimAssignment(runId, request, options.director);
+  const claim = await claimAssignment(runId, request, {
+    ...options.director,
+    requireCandidate: true,
+  });
   try {
     await preflight();
   } catch (error) {
@@ -162,8 +293,42 @@ export async function prepareCodexHandoff(
     handoffId: claim.handoffId,
     model: request.worker.model,
     effort: request.worker.effort,
-    prompt: `$work-issue ${request.repository.split("/")[1]}#${request.number}\n\n${prompt}`,
+    prompt: `Director handoff: ${claim.handoffId}\n$work-issue ${
+      request.repository.split("/")[1]
+    }#${request.number}\n\n${prompt}`,
   };
+}
+
+/** Match the native child path to the coordinator's own spawn call and its unique handoff. */
+export function matchesNativeSpawn(
+  parentRollout: string,
+  childPath: string,
+  handoffId: string,
+  target: string,
+  skill: Assignment["skill"] = "work-issue",
+): boolean {
+  const events = parentRollout.split("\n").filter((line) => line.trim()).map((line) =>
+    JSON.parse(line)
+  );
+  const calls = events.filter((entry) =>
+    entry.type === "response_item" && entry.payload?.type === "function_call" &&
+    entry.payload?.namespace === "collaboration" && entry.payload?.name === "spawn_agent"
+  );
+  const matching = calls.filter((entry) => {
+    const args = JSON.parse(entry.payload.arguments);
+    if (
+      typeof args.message !== "string" ||
+      !args.message.includes(`Director handoff: ${handoffId}\n$${skill} ${target}\n`)
+    ) return false;
+    const outputs = events.filter((event) =>
+      event.type === "response_item" && event.payload?.type === "function_call_output" &&
+      event.payload.call_id === entry.payload.call_id
+    );
+    if (outputs.length !== 1 || typeof outputs[0].payload.output !== "string") return false;
+    const result = JSON.parse(outputs[0].payload.output);
+    return result.task_name === childPath;
+  });
+  return matching.length === 1;
 }
 
 async function claudeSessionIdle(session: string): Promise<boolean> {
@@ -188,6 +353,8 @@ export async function resumeClaude(
     launch?: (turn: ClaudeTurn) => Promise<ClaudeOutcome>;
     isIdle?: (session: string) => Promise<boolean>;
     verifySession?: (session: string, model: string, effort: string) => Promise<boolean>;
+    fingerprint?: (path: string) => Promise<string>;
+    ultracodeEvidence?: ClaudeDispatchOptions["ultracodeEvidence"];
   } = {},
 ): Promise<ClaudeOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
@@ -195,6 +362,8 @@ export async function resumeClaude(
   const assignment = activeAssignment(claimed.record, key);
   const worker = assignment?.worker;
   let turn: ClaudeTurn;
+  let before: string;
+  const askObstacle = assignment?.continuation?.askObstacle === true;
   try {
     if (
       !assignment || worker?.tool !== "claude-code" || !worker.sessionRef || !worker.effort ||
@@ -208,6 +377,7 @@ export async function resumeClaude(
     if (!(await Deno.stat(assignment.worktree)).isDirectory) {
       throw new Error("Saved worktree is unavailable");
     }
+    if (worker.ultracode) await verifyUltracode(key, options.ultracodeEvidence);
     const verify = options.verifySession ??
       ((session: string, model: string, effort: string) =>
         verifyClaudeSettings(
@@ -225,9 +395,12 @@ export async function resumeClaude(
     if (!await (options.isIdle ?? claudeSessionIdle)(worker.sessionRef)) {
       throw new DirectorRefusal("conflict", "The saved Claude session is still running");
     }
+    before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
     turn = {
       cwd: assignment.worktree,
-      prompt,
+      prompt: askObstacle
+        ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
+        : prompt,
       model: worker.model,
       effort: worker.effort,
       ultracode: worker.ultracode,
@@ -240,6 +413,8 @@ export async function resumeClaude(
       claimed.continuationId,
       { notStarted: true },
       true,
+      undefined,
+      undefined,
       undefined,
       options.director,
     );
@@ -255,18 +430,28 @@ export async function resumeClaude(
     ...outcome.evidence,
     ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
   };
+  let observableChange: boolean | undefined;
+  try {
+    observableChange = before !== await (options.fingerprint ?? worktreeFingerprint)(turn.cwd);
+  } catch { /* progress remains unknown */ }
   await recordContinuation(
     runId,
     key,
     claimed.continuationId,
     evidence,
     outcome.turn !== "unknown",
-    outcome.turn === "blocked"
+    observableChange,
+    outcome.turn === "blocked" && (!outcome.quota || outcome.permissionBlocked)
       ? blockedQuestion(key, turn.sessionRef, options.director)
       : undefined,
+    claudeLimit(key, turn.model, outcome, options.director),
     options.director,
   );
-  return outcome;
+  return {
+    ...outcome,
+    ...(askObstacle ? { followUp: "ask-obstacle" as const } : {}),
+    ...(observableChange === undefined ? { progressUnavailable: true } : {}),
+  };
 }
 
 /** Verify a native Codex agent's own rollout before recording the launch as dispatched. */
@@ -291,7 +476,8 @@ export async function observeCodexHandoff(
   const assignment = activeAssignment(saved.record, key);
   if (
     !assignment || assignment.worker.tool !== "codex" ||
-    assignment.handoffs.at(-1)?.id !== handoffId || assignment.status !== "intended"
+    assignment.handoffs.at(-1)?.id !== handoffId ||
+    !["intended", "uncertain"].includes(assignment.status)
   ) {
     throw new DirectorRefusal("conflict", "The intended Codex handoff is not active");
   }
@@ -301,14 +487,29 @@ export async function observeCodexHandoff(
     env: (name: string) => name === "CODEX_THREAD_ID" ? sessionId : parentEnv(name),
   };
   let reportedModel: string;
+  let boundToHandoff = false;
   try {
     const identity = await readCodexIdentity(workerOptions);
     const source = identity.sessionMeta.source as {
-      subagent?: { thread_spawn?: { parent_thread_id?: unknown } };
+      subagent?: { thread_spawn?: { parent_thread_id?: unknown; agent_path?: unknown } };
     } | undefined;
     if (source?.subagent?.thread_spawn?.parent_thread_id !== coordinator.sessionId) {
       throw new Error("worker parent does not match");
     }
+    const agentPath = source.subagent.thread_spawn.agent_path;
+    const parentSession = await readCodexSession(options);
+    const targetNumber = assignment.skill === "fix-pr"
+      ? assignment.pullRequest?.number
+      : assignment.number;
+    if (!targetNumber) throw new Error("The repair target is missing");
+    const target = `${assignment.repository.split("/")[1]}#${targetNumber}`;
+    if (
+      typeof agentPath !== "string" ||
+      !matchesNativeSpawn(parentSession.text, agentPath, handoffId, target, assignment.skill)
+    ) {
+      throw new Error("native spawn does not match the handoff and target");
+    }
+    boundToHandoff = true;
     const session = await readCodexSession(workerOptions);
     const turns = session.text.split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((
       line,
@@ -320,13 +521,51 @@ export async function observeCodexHandoff(
     reportedModel = identity.model;
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;
-    await recordOutcome(runId, key, handoffId, { sessionRef: sessionId }, options);
+    const transfer = saved.record.transferIntents?.find((item) =>
+      item.nextHandoffId === handoffId && item.status === "launching"
+    );
+    if (transfer) {
+      await recordTransferOutcome(
+        runId,
+        transfer.id,
+        key,
+        handoffId,
+        boundToHandoff ? { sessionRef: sessionId } : {},
+        undefined,
+        options,
+      );
+    } else {await recordOutcome(
+        runId,
+        key,
+        handoffId,
+        boundToHandoff ? { sessionRef: sessionId } : {},
+        options,
+      );}
     throw new DirectorRefusal(
       "unreadable",
       "The native worker identity or effort could not be verified",
     );
   }
-  await recordOutcome(runId, key, handoffId, { reportedModel, sessionRef: sessionId }, options);
+  const transfer = saved.record.transferIntents?.find((item) =>
+    item.nextHandoffId === handoffId && item.status === "launching"
+  );
+  if (transfer) {
+    await recordTransferOutcome(
+      runId,
+      transfer.id,
+      key,
+      handoffId,
+      { reportedModel, sessionRef: sessionId },
+      undefined,
+      options,
+    );
+  } else {await recordOutcome(
+      runId,
+      key,
+      handoffId,
+      { reportedModel, sessionRef: sessionId },
+      options,
+    );}
 }
 
 /** Start an Antigravity work-issue turn through the existing scrubbed wrapper. */
@@ -335,6 +574,7 @@ export async function dispatchAgy(
   request: HandoffRequest,
   options: {
     readiness: ReadinessSource;
+    discover?: DiscoveryProducer;
     director?: DirectorOptions;
     launch?: (
       repo: string,
@@ -370,11 +610,22 @@ export async function dispatchAgy(
     fableChosen: false,
   };
   const preflight = async () => {
+    const labels = await verifyRunCandidate(
+      runId,
+      request.repository,
+      request.number,
+      options.discover,
+      options.director,
+    );
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+    requireMatchingLabels(labels, decision.labels);
   };
   await preflight();
-  const claim = await claimAssignment(runId, request, options.director);
+  const claim = await claimAssignment(runId, request, {
+    ...options.director,
+    requireCandidate: true,
+  });
   try {
     await preflight();
   } catch (error) {
@@ -418,6 +669,7 @@ export async function dispatchAgy(
     claim.handoffId,
     evidence,
     question,
+    undefined,
     options.director,
   );
   if (
@@ -436,7 +688,11 @@ export async function dispatchAgy(
   return { key: claim.key, handoffId: claim.handoffId, outcome };
 }
 
-async function verifyAgyWorktree(path: string, repo: string, number: number): Promise<boolean> {
+export async function verifyAgyWorktree(
+  path: string,
+  repo: string,
+  number: number,
+): Promise<boolean> {
   try {
     const actual = await Deno.realPath(path);
     if (!actual.startsWith("/tmp/agy-worktrees/")) return false;
@@ -476,6 +732,45 @@ async function noAgyProcess(): Promise<boolean> {
   throw new Error("Cannot check Antigravity process state");
 }
 
+/** Process absence is only a veto check; the saved finished turn and provider record are also required. */
+export async function verifyStoppedWorker(
+  assignment: Assignment,
+  options: DirectorOptions = {},
+  allowReleased = false,
+): Promise<boolean> {
+  if (
+    (assignment.status !== "dispatched" && !(allowReleased && assignment.status === "released")) ||
+    !assignment.worker.sessionRef || !assignment.worker.effort ||
+    (assignment.continuation && assignment.continuation.outcome?.status !== "observed")
+  ) return false;
+  const turn = assignment.continuation
+    ? assignment.continuation.outcome?.turnStatus
+    : assignment.handoffs.at(-1)?.outcome?.turnStatus;
+  if (turn !== "finished" && turn !== "blocked" && turn !== "failed") return false;
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  try {
+    if (assignment.worker.tool === "claude-code") {
+      return await verifyClaudeSettings(
+        assignment.worker.sessionRef,
+        assignment.worker.model,
+        assignment.worker.effort,
+        env("HOME"),
+      ) &&
+        await claudeSessionIdle(assignment.worker.sessionRef);
+    }
+    if (assignment.worker.tool === "agy") {
+      return await (await import("./agy.ts")).verifyAgySession(
+        assignment.worker.sessionRef,
+        assignment.worker.model,
+        env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
+      ) && await noAgyProcess();
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /** Resume one verified Antigravity conversation without changing its saved worktree. */
 export async function resumeAgy(
   runId: string,
@@ -486,6 +781,7 @@ export async function resumeAgy(
     isIdle?: () => Promise<boolean>;
     verifySession?: (session: string, model: string) => Promise<boolean>;
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
+    fingerprint?: (path: string) => Promise<string>;
     launch?: (
       input: Parameters<typeof import("./agy.ts").runAgyContinuation>[0],
     ) => Promise<import("./agy.ts").AgyOutcome>;
@@ -496,6 +792,8 @@ export async function resumeAgy(
   const assignment = activeAssignment(claim.record, key);
   const worker = assignment?.worker;
   let input: Parameters<typeof import("./agy.ts").runAgyContinuation>[0];
+  let before: string;
+  const askObstacle = assignment?.continuation?.askObstacle === true;
   try {
     if (
       !assignment || worker?.tool !== "agy" || !worker.sessionRef || worker.effort !== "high" ||
@@ -532,6 +830,7 @@ export async function resumeAgy(
     if (!await (options.isIdle ?? noAgyProcess)()) {
       throw new DirectorRefusal("conflict", "An Antigravity process is still running");
     }
+    before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
     const home = env("HOME");
     if (!home) throw new Error("HOME is unset");
     input = {
@@ -542,7 +841,9 @@ export async function resumeAgy(
       session: worker.sessionRef,
       model: worker.model,
       cwd: assignment.worktree,
-      prompt,
+      prompt: askObstacle
+        ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
+        : prompt,
     };
   } catch (error) {
     await recordContinuation(
@@ -551,6 +852,8 @@ export async function resumeAgy(
       claim.continuationId,
       { notStarted: true },
       true,
+      undefined,
+      undefined,
       undefined,
       options.director,
     );
@@ -588,14 +891,24 @@ export async function resumeAgy(
       askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
     }
     : undefined;
+  let observableChange: boolean | undefined;
+  try {
+    observableChange = before !== await (options.fingerprint ?? worktreeFingerprint)(input.cwd);
+  } catch { /* progress remains unknown */ }
   await recordContinuation(
     runId,
     key,
     claim.continuationId,
     evidence,
     outcome.turn !== "unknown",
+    observableChange,
     question,
+    undefined,
     options.director,
   );
-  return outcome;
+  return {
+    ...outcome,
+    ...(askObstacle ? { followUp: "ask-obstacle" as const } : {}),
+    ...(observableChange === undefined ? { progressUnavailable: true } : {}),
+  };
 }
