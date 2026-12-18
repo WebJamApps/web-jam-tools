@@ -187,13 +187,28 @@ Deno.test("indeterminate: damaged session records and a missing or doubled sessi
   withDirectorFixture(async (fx) => {
     const path = await fx.session(SESSION_A);
     const good = await Deno.readTextFile(path);
-    // A partial last line is a turn still being appended, not damage.
+    // A partial line could be a newer turn and cannot be ignored.
     await Deno.writeTextFile(path, good + '{"type":"turn_con');
-    assertEquals((await verifyCoordinator(fx.options(SESSION_A))).sessionId, SESSION_A);
+    await refusedAs(
+      () => verifyCoordinator(fx.options(SESSION_A)),
+      "missing",
+      "Cannot read complete session records",
+    );
     const [meta, turn] = good.trim().split("\n");
     for (
       const [content, message] of [
         [`${meta}\n{damaged\n${turn}\n`, "Cannot read complete session records"],
+        [`${meta}\n${turn}\n{damaged\n`, "Cannot read complete session records"],
+        [
+          `${JSON.stringify({ type: "session_meta", payload: HUMAN_META })}\n${turn}\n`,
+          "metadata id does not match",
+        ],
+        [
+          `${
+            JSON.stringify({ type: "session_meta", payload: { ...HUMAN_META, id: SESSION_B } })
+          }\n${turn}\n`,
+          "metadata id does not match",
+        ],
         [`${turn}\n`, "Expected one session_meta"],
         [`${meta}\n${meta}\n${turn}\n`, "Expected one session_meta"],
         [`{"type":"session_meta","payload":"text"}\n${turn}\n`, "Invalid session_meta"],

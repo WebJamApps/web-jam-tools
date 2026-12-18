@@ -36,9 +36,9 @@ import {
   listRuns,
   newRunId,
   ownershipLockPath,
+  publishRecord,
   readRun,
   runPaths,
-  runsDir,
   RunStoreError,
   saveRecord,
   type StoreOptions,
@@ -51,6 +51,19 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
 
 function nowIso(options: DirectorOptions): string {
   return (options.now?.() ?? new Date()).toISOString();
+}
+
+async function recheckIdentity(
+  expected: CoordinatorIdentity,
+  options: DirectorOptions,
+): Promise<void> {
+  const actual = await verifyCoordinator(options);
+  if (actual.sessionId !== expected.sessionId || actual.author !== expected.author) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The coordinator identity changed while waiting for a lock",
+    );
+  }
 }
 
 /** Report record-rule and storage failures as refusals; nothing was saved when one is thrown. */
@@ -111,6 +124,7 @@ export function startRun(scope: RunScope, options: DirectorOptions = {}): Promis
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
     return await withFileLock(ownershipLockPath(options), async () => {
+      await recheckIdentity(identity, options);
       for (const run of await listRuns(options)) {
         if ("unreadable" in run) {
           throw new DirectorRefusal(
@@ -137,15 +151,7 @@ export function startRun(scope: RunScope, options: DirectorOptions = {}): Promis
         coordinator: { sessionId: identity.sessionId, author: identity.author },
         now: now.toISOString(),
       });
-      const paths = runPaths(runId, options);
-      try {
-        await Deno.mkdir(runsDir(options), { recursive: true, mode: 0o700 });
-        // Not recursive: a folder already there means the id is taken, so nothing is reused.
-        await Deno.mkdir(paths.dir, { mode: 0o700 });
-      } catch (error) {
-        throw new RunStoreError(`Cannot create the folder for run ${runId}: ${error}`);
-      }
-      await withFileLock(paths.lock, () => saveRecord(record, options), options);
+      await publishRecord(record, options);
       return record;
     }, options);
   });
@@ -197,6 +203,7 @@ export function resumeRun(
     const resumeId = target;
     const paths = runPaths(resumeId, options);
     return await withFileLock(paths.lock, async (): Promise<ResumeResult> => {
+      await recheckIdentity(identity, options);
       const read = await readRun(resumeId, options);
       if ("missing" in read) {
         throw new DirectorRefusal("unreadable", `Run ${resumeId} has no saved record`);
@@ -244,6 +251,7 @@ export function updateRun(
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
     return await withFileLock(runPaths(runId, options).lock, async () => {
+      await recheckIdentity(identity, options);
       const record = await readOwned(runId, identity, options);
       const next = change(structuredClone(record));
       if (
@@ -297,6 +305,7 @@ export function claimAssignment(
         }
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
         const record = await readOwned(runId, identity, options);
         const handoffId = crypto.randomUUID();
         const next = addHandoffIntent(record, request, handoffId, nowIso(options));

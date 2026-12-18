@@ -317,7 +317,7 @@ Deno.test("one owner per assignment across runs", () =>
     assertEquals(moved.key, KEY);
   }));
 
-Deno.test("an unreadable record blocks claims, but a run whose first save never finished owns nothing", () =>
+Deno.test("an unreadable or missing published record blocks claims", () =>
   withDirectorFixture(async (fx) => {
     const epic = await started(fx);
     await fx.session(SESSION_B);
@@ -345,7 +345,11 @@ Deno.test("an unreadable record blocks claims, but a run whose first save never 
     );
     await Deno.remove(urgentPaths.state);
     await Deno.writeTextFile(urgentPaths.temp, good.slice(0, 40));
-    assertEquals((await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A))).key, KEY);
+    await refused(
+      () => claimAssignment(epic.runId, OPUS, fx.options(SESSION_A)),
+      "unreadable",
+      "has no state.json",
+    );
     const missing = await readRun(urgent.runId, { stateDir: fx.stateDir });
     assert("missing" in missing);
   }));
@@ -463,6 +467,18 @@ Deno.test("credentials are never saved in the record", () =>
             id: "q-1",
             text: `use ${token} to push`,
             from: "codex worker",
+            askedAt: r.createdAt,
+          }), fx.options(SESSION_A)),
+      "conflict",
+      "credential-shaped",
+    );
+    await refused(
+      () =>
+        updateRun(epic.runId, (r) =>
+          addPendingQuestion(r, {
+            id: "q-2",
+            text: `webjam-fixture-ok ${token}`,
+            from: "worker",
             askedAt: r.createdAt,
           }), fx.options(SESSION_A)),
       "conflict",

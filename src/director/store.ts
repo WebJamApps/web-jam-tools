@@ -9,7 +9,10 @@
  * credential-shaped value is refused, never written.
  */
 import { dirname, join } from "@std/path";
-import { findCredentialLiteral } from "../../hooks/lib/detect_credential_literal.ts";
+import {
+  findCredentialLiteral,
+  FIXTURE_PRAGMA,
+} from "../../hooks/lib/detect_credential_literal.ts";
 import { parseRunRecord, RecordRuleError, type RunRecord } from "./record.ts";
 
 const RUN_ID_RE = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$/;
@@ -98,7 +101,7 @@ export async function withFileLock<T>(
 ): Promise<T> {
   let file: Deno.FsFile;
   try {
-    await makePrivateDir(dirname(lockPath));
+    if (lockPath === ownershipLockPath(options)) await makePrivateDir(dirname(lockPath));
     file = await Deno.open(lockPath, { create: true, write: true, mode: 0o600 });
   } catch (error) {
     throw new RunStoreError(`Cannot open the lock ${lockPath}: ${describe(error)}`);
@@ -131,7 +134,7 @@ export async function withFileLock<T>(
 /** Serialize `record`, refusing any credential-shaped value: the record keeps references only. */
 export function serializeRecord(record: RunRecord): string {
   const body = JSON.stringify(record, null, 2) + "\n";
-  const found = findCredentialLiteral(body);
+  const found = findCredentialLiteral(body.replaceAll(FIXTURE_PRAGMA, ""));
   if (found) {
     throw new RecordRuleError(
       `Refusing to save run ${record.runId}: it holds a credential-shaped value (${found}); keep references, not secrets`,
@@ -150,8 +153,8 @@ async function writeAll(file: Deno.FsFile, bytes: Uint8Array): Promise<void> {
  * over `state.json`. Call while holding the run's lock. Until the rename, `state.json` is the
  * previous complete record, so an interruption at any point leaves it intact.
  */
-export async function saveRecord(record: RunRecord, options: StoreOptions = {}): Promise<void> {
-  const paths = runPaths(record.runId, options);
+async function saveRecordToDir(record: RunRecord, dir: string): Promise<void> {
+  const paths = { dir, temp: join(dir, "state.tmp"), state: join(dir, "state.json") };
   let body: string;
   try {
     body = serializeRecord(parseRunRecord(structuredClone(record), record.runId));
@@ -179,8 +182,43 @@ export async function saveRecord(record: RunRecord, options: StoreOptions = {}):
       file.close();
     }
     await Deno.rename(paths.temp, paths.state);
+    const dir = await Deno.open(paths.dir, { read: true });
+    try {
+      await dir.sync();
+    } finally {
+      dir.close();
+    }
   } catch (error) {
     throw new RunStoreError(`Cannot save run ${record.runId}: ${describe(error)}`);
+  }
+}
+
+export async function saveRecord(record: RunRecord, options: StoreOptions = {}): Promise<void> {
+  await saveRecordToDir(record, runPaths(record.runId, options).dir);
+}
+
+/** Publish only a complete, durable first record; staging directories are not visible as runs. */
+export async function publishRecord(record: RunRecord, options: StoreOptions = {}): Promise<void> {
+  const parent = runsDir(options);
+  try {
+    await makePrivateDir(parent);
+    const staging = await Deno.makeTempDir({ dir: parent, prefix: ".staging-" });
+    const lock = await Deno.open(join(staging, "run.lock"), {
+      createNew: true,
+      write: true,
+      mode: 0o600,
+    });
+    lock.close();
+    await saveRecordToDir(record, staging);
+    await Deno.rename(staging, runPaths(record.runId, options).dir);
+    const dir = await Deno.open(parent, { read: true });
+    try {
+      await dir.sync();
+    } finally {
+      dir.close();
+    }
+  } catch (error) {
+    throw new RunStoreError(`Cannot create the folder for run ${record.runId}: ${describe(error)}`);
   }
 }
 
@@ -223,5 +261,10 @@ export async function listRuns(options: StoreOptions = {}): Promise<RunRead[]> {
     throw new RunStoreError(`Cannot list Director runs in ${dir}: ${describe(error)}`);
   }
   ids.sort();
-  return await Promise.all(ids.map((id) => readRun(id, options)));
+  return await Promise.all(ids.map(async (id) => {
+    const read = await readRun(id, options);
+    return "missing" in read
+      ? { runId: id, unreadable: `Published run ${id} has no state.json` }
+      : read;
+  }));
 }

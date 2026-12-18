@@ -162,18 +162,16 @@ export interface CodexIdentity {
 }
 
 /**
- * The single `session_meta` payload. Only the last line may be unreadable, because the running
- * session can be part way through appending it; anything else damaged refuses.
+ * The single `session_meta` payload. An incomplete line may be a newer turn, so it also refuses.
  */
 function soleSessionMeta(text: string, path: string): Record<string, unknown> {
   const lines = text.split("\n").filter((line) => line.trim().length > 0);
   const metadata: Record<string, unknown>[] = [];
-  for (const [index, line] of lines.entries()) {
+  for (const line of lines) {
     let record: unknown;
     try {
       record = JSON.parse(line);
     } catch {
-      if (index === lines.length - 1) continue;
       throw new Error(`Cannot read complete session records from ${path}`);
     }
     if (isRecord(record) && record.type === "session_meta") {
@@ -190,6 +188,9 @@ export async function readCodexIdentity(options: RunningModelOptions = {}): Prom
   const { threadId, path, text } = await readCodexSession(options);
   const model = lastTurnModel(text, path);
   const sessionMeta = soleSessionMeta(text, path);
+  if (sessionMeta.id !== threadId) {
+    throw new Error(`Session metadata id does not match the current thread in ${path}`);
+  }
   const rosterName = await soleRosterEntry(model, options);
   return {
     threadId,
