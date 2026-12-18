@@ -12,6 +12,27 @@ Deno.test("clear scope contradictions refuse while descriptive Epic requests sta
   assertEquals(invocationMatchesScope("urgent issues web-jam-back", EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("urgent issues web-jam-tools", URGENT_SCOPE), false);
   assertEquals(invocationMatchesScope("urgent issues web-jam-back", URGENT_SCOPE), true);
+  assertEquals(invocationMatchesScope("epic #99", EPIC_SCOPE), false);
+  assertEquals(invocationMatchesScope("epic 99", EPIC_SCOPE), false);
+  assertEquals(invocationMatchesScope("epic #2352", EPIC_SCOPE), true);
+  assertEquals(
+    invocationMatchesScope("epic https://github.com/WebJamApps/web-jam-back/issues/99", EPIC_SCOPE),
+    false,
+  );
+  assertEquals(
+    invocationMatchesScope(
+      "epic https://github.com/WebJamApps/web-jam-tools/issues/99",
+      EPIC_SCOPE,
+    ),
+    false,
+  );
+  assertEquals(
+    invocationMatchesScope(
+      "epic https://github.com/WebJamApps/web-jam-tools/issues/2352",
+      EPIC_SCOPE,
+    ),
+    true,
+  );
   assertEquals(
     invocationMatchesScope("work on epic WebJamApps/web-jam-tools#2353", EPIC_SCOPE),
     false,
@@ -38,6 +59,14 @@ Deno.test("a direct urgent request cannot create an unrelated Epic run", () =>
       Error,
       "contradicts this run",
     );
+    for (const args of ["epic #99", "epic https://github.com/WebJamApps/web-jam-back/issues/99"]) {
+      await fx.invocation(SESSION_A, args);
+      await assertRejects(
+        () => startRun(EPIC_SCOPE, fx.options(SESSION_A)),
+        Error,
+        "contradicts this run",
+      );
+    }
     await fx.invocation(
       SESSION_A,
       "work on that epic for the design-issue skill i cannot remember the number",

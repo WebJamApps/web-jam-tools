@@ -61,6 +61,16 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   if ((urgent && scope.kind !== "urgent") || (epic && scope.kind !== "epic")) return false;
   const expected = scope.repository.toLowerCase();
   const short = expected.split("/")[1];
+  const urls = text.matchAll(
+    /https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/issues\/([1-9][0-9]*)(?=$|[\s/?#.,;!])/g,
+  );
+  for (const url of urls) {
+    if (url[1] !== expected || (scope.kind === "epic" && Number(url[2]) !== scope.epic)) {
+      return false;
+    }
+  }
+  const epicNumber = /^epic\s+#?([1-9][0-9]*)(?=$|[\s,.;!?])/.exec(leading)?.[1];
+  if (epicNumber && scope.kind === "epic" && Number(epicNumber) !== scope.epic) return false;
   const refs = [
     ...text.matchAll(/(?:^|\s)([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?#([1-9][0-9]*))(?=$|[\s,.;!?])/g),
   ];

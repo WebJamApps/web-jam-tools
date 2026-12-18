@@ -255,7 +255,7 @@ if (import.meta.main) {
     console.log("usage: deno task fix-pr:resolve-target <the /fix-pr call's arguments>");
     console.log("       deno task fix-pr:resolve-target --from-session [--repo-dir <path>]");
     console.log(
-      "       deno task fix-pr:resolve-target --director-run <id> --assignment <repo#issue> --handoff <id> --target <repo#pr> --repo-dir <path>",
+      "       deno task director:resolve-repair --director-run <id> --assignment <repo#issue> --handoff <id> --target <repo#pr> --repo-dir <path>",
     );
     console.log("Prints { repo, number, branch, build } as JSON, or exits 1 with the refusal.");
     Deno.exit(0);
