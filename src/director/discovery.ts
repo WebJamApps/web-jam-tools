@@ -52,3 +52,133 @@ export async function resolveEpic(
   if (candidates.length === 1) return { kind: "one", issue: candidates[0] };
   return { kind: candidates.length ? "ambiguous" : "none", candidates };
 }
+
+export type DiscoveryScope = { kind: "epic"; ref: IssueRef } | {
+  kind: "urgent";
+  repo: string;
+};
+
+export interface DiscoverySnapshot {
+  /** Issues selected by the scope, including nested Epic containers. */
+  selected: DirectorIssue[];
+  /** All selected issues and their open transitive prerequisites, deduplicated by repository and number. */
+  issues: DirectorIssue[];
+  children: Array<{ parent: IssueRef; child: IssueRef }>;
+  dependencies: Array<{ issue: IssueRef; blockedBy: IssueRef }>;
+  /** Dependency-clear candidates, which still require the individual work-issue checks. */
+  dependencyClear: DirectorIssue[];
+  cycles: IssueRef[][];
+  /** Closed selected issues whose actual work has not been verified complete. */
+  unverified: DirectorIssue[];
+  /** True only about the selected issue list; callers must also check pending work and merges. */
+  selectedComplete: boolean;
+}
+
+/**
+ * Refresh scope and blockers. Epic design checks and closed-work verification are explicit gates:
+ * a caller cannot infer either from GitHub's issue state. No result is returned on failed reads.
+ */
+export async function discover(
+  source: DiscoverySource,
+  scope: DiscoveryScope,
+  verifyEpic: (epic: DirectorIssue) => Promise<boolean>,
+  verifyClosed: (issue: DirectorIssue) => Promise<boolean>,
+): Promise<DiscoverySnapshot> {
+  const issues = new Map<string, DirectorIssue>();
+  const selected = new Map<string, DirectorIssue>();
+  const expanded = new Set<string>();
+  const dependencies: DiscoverySnapshot["dependencies"] = [];
+  const children: DiscoverySnapshot["children"] = [];
+  const visited = new Set<string>();
+  const stack: string[] = [];
+  const cycles: IssueRef[][] = [];
+  const unverified: DirectorIssue[] = [];
+
+  async function read(ref: IssueRef): Promise<DirectorIssue> {
+    const key = issueKey(ref);
+    let issue = issues.get(key);
+    if (!issue) {
+      issue = await source.issue(ref);
+      if (issueKey(issue.ref) !== key) throw new Error("GitHub returned a different issue");
+      issues.set(key, issue);
+    }
+    return issue;
+  }
+
+  const selectionStack = new Set<string>();
+  async function select(ref: IssueRef): Promise<void> {
+    const issue = await read(ref);
+    const key = issueKey(ref);
+    if (selectionStack.has(key)) throw new Error(`Cyclic Epic hierarchy: ${key}`);
+    if (selected.has(key)) return;
+    selectionStack.add(key);
+    selected.set(key, issue);
+    if (issue.epic) {
+      if (!await verifyEpic(issue)) throw new Error(`Epic requirements not verified: ${key}`);
+      for (const child of await source.children(ref)) {
+        children.push({ parent: issue.ref, child });
+        await select(child);
+      }
+    }
+    if (issue.state === "closed" && !await verifyClosed(issue)) unverified.push(issue);
+    selectionStack.delete(key);
+  }
+
+  if (scope.kind === "epic") {
+    const root = await read(scope.ref);
+    if (!root.epic) throw new Error("Selected issue is not an Epic");
+    await select(scope.ref);
+  } else {
+    const list = await source.openIssues(scope.repo);
+    for (const issue of list) {
+      if (issue.ref.repo.toLowerCase() !== scope.repo.toLowerCase() || issue.state !== "open") {
+        throw new Error("Invalid open issue list");
+      }
+      if (issue.priority === "Urgent") {
+        issues.set(issueKey(issue.ref), issue);
+        await select(issue.ref);
+      }
+    }
+  }
+
+  async function follow(issue: DirectorIssue): Promise<void> {
+    const key = issueKey(issue.ref);
+    const activeIndex = stack.indexOf(key);
+    if (activeIndex !== -1) {
+      cycles.push([...stack.slice(activeIndex), key].map((item) => issues.get(item)!.ref));
+      return;
+    }
+    if (visited.has(key)) return;
+    stack.push(key);
+    if (!expanded.has(key)) {
+      expanded.add(key);
+      for (const ref of await source.blockers(issue.ref)) {
+        const blocker = await read(ref);
+        if (blocker.state !== "open") continue;
+        dependencies.push({ issue: issue.ref, blockedBy: blocker.ref });
+        await follow(blocker);
+      }
+    }
+    stack.pop();
+    visited.add(key);
+  }
+  for (const issue of selected.values()) await follow(issue);
+  const blocked = new Set(dependencies.map((edge) => issueKey(edge.issue)));
+  const dependencyClear = [...issues.values()].filter((issue) =>
+    issue.state === "open" && !issue.epic && !blocked.has(issueKey(issue.ref))
+  );
+  return {
+    selected: [...selected.values()],
+    issues: [...issues.values()],
+    children,
+    dependencies,
+    dependencyClear,
+    cycles,
+    unverified,
+    selectedComplete:
+      [...selected.values()].every((issue) =>
+        (scope.kind === "epic" && issueKey(issue.ref) === issueKey(scope.ref)) ||
+        issue.state === "closed"
+      ) && unverified.length === 0 && dependencies.length === 0,
+  };
+}
