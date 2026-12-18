@@ -37,6 +37,51 @@ export interface CoordinatorIdentity {
 
 export interface CoordinatorCheckOptions extends RunningModelOptions {
   permitted?: readonly string[];
+  /** Supplies process names nearest first; used by isolated process fixtures. */
+  readCallerAncestry?: () => Promise<string[]>;
+}
+
+export function parseCallerStatus(status: string): { name: string; parent: number } {
+  const name = /^Name:[ \t]*(.+)$/m.exec(status)?.[1].trim();
+  const parent = /^PPid:[ \t]*(\d+)[ \t]*$/m.exec(status)?.[1];
+  if (!name || !parent) throw new Error("Incomplete process ancestry");
+  return { name, parent: Number(parent) };
+}
+
+/** Read process names only, without command arguments or environment values. */
+async function callerAncestry(): Promise<string[]> {
+  const names: string[] = [];
+  const seen = new Set<number>();
+  let pid = Deno.ppid;
+  while (pid > 1) {
+    if (seen.has(pid) || names.length >= 64) throw new Error("Invalid process ancestry");
+    seen.add(pid);
+    const status = await Deno.readTextFile(`/proc/${pid}/status`);
+    const { name, parent } = parseCallerStatus(status);
+    names.push(name);
+    pid = parent;
+  }
+  return names;
+}
+
+/** Normal shell/Deno task launch chains only. This detects accidental inherited context, not
+ * hostile code running as the same user, which can also alter the session evidence. */
+async function verifyCaller(options: CoordinatorCheckOptions): Promise<void> {
+  let names: string[];
+  try {
+    names = await (options.readCallerAncestry ?? callerAncestry)();
+  } catch {
+    throw new DirectorRefusal("missing", "The calling process ancestry cannot be read");
+  }
+  const codex = names.indexOf("codex");
+  const intermediaries = names.slice(0, codex);
+  if (
+    codex < 0 || names.slice(codex + 1).includes("codex") || intermediaries.length > 4 ||
+    intermediaries.some((name) => !["deno", "bash", "sh"].includes(name)) ||
+    intermediaries.some((name, i) => i > 0 && name === intermediaries[i - 1])
+  ) {
+    throw new DirectorRefusal("ineligible", "The caller is not a direct Codex invocation");
+  }
 }
 
 function classify(error: unknown): DirectorRefusal {
@@ -76,6 +121,7 @@ export async function verifyCoordinator(
       `Codex and ${otherTools.join(" and ")} both claim this session; a worker cannot coordinate`,
     );
   }
+  await verifyCaller(options);
   let identity;
   try {
     identity = await readCodexIdentity({ ...options, env });

@@ -37,6 +37,7 @@ import {
   ASTRA_AUTHOR,
   type DirectorFixture,
   EPIC_SCOPE,
+  FIXTURE_ROSTER,
   SESSION_A,
   SESSION_B,
   snapshot,
@@ -150,6 +151,38 @@ Deno.test("a coordinator whose model changes mid-run can no longer change it", (
     assertEquals(await snapshot(fx.stateDir), before);
     await fx.switchModel(SESSION_A, "gpt-6.3-astra");
     assertEquals((await claimAssignment(record.runId, OPUS, fx.options(SESSION_A))).key, KEY);
+  }));
+
+Deno.test("identity is checked again after waiting for the run lock", () =>
+  withDirectorFixture(async (fx) => {
+    const epic = await started(fx);
+    let release!: () => void;
+    let locked!: () => void;
+    const ready = new Promise<void>((resolve) => locked = resolve);
+    const gate = new Promise<void>((resolve) => release = resolve);
+    const holder = withFileLock(runPaths(epic.runId, fx.options(SESSION_A)).lock, async () => {
+      locked();
+      await gate;
+    }, fx.options(SESSION_A));
+    await ready;
+    let verified!: () => void;
+    const startedCheck = new Promise<void>((resolve) => verified = resolve);
+    const pending = claimAssignment(
+      epic.runId,
+      OPUS,
+      fx.options(SESSION_A, {
+        readRoster: () => {
+          verified();
+          return Promise.resolve([...FIXTURE_ROSTER]);
+        },
+      }),
+    );
+    await startedCheck;
+    await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+    release();
+    await holder;
+    await refused(() => pending, "ineligible", "may not coordinate");
+    assertEquals((await recordOf(fx, epic.runId)).assignments.length, 0);
   }));
 
 Deno.test("one coordinator per run: another session changes nothing until it resumes", () =>

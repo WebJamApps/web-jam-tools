@@ -30,6 +30,7 @@ const options = {
   stateDir: input.stateDir,
   env: (name: string) => env[name],
   readRoster: () => Promise.resolve([...FIXTURE_ROSTER]),
+  readCallerAncestry: () => Promise.resolve(["bash", "codex", "tmux"]),
   lockWaitMs: 20_000,
 };
 

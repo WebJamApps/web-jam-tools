@@ -87,6 +87,7 @@ export async function withDirectorFixture(
         stateDir,
         env: (name) => env[name],
         readRoster: () => Promise.resolve([...FIXTURE_ROSTER]),
+        readCallerAncestry: () => Promise.resolve(["bash", "codex", "tmux"]),
         lockWaitMs: 5_000,
         ...extra,
       };

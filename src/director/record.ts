@@ -295,6 +295,14 @@ function checkAssignment(value: Obj, where: string): void {
   if (handoffs.length === 0) fail(`${where}.handoffs`, "must hold the intended handoff");
   handoffs.forEach((handoff, index) => checkHandoff(handoff, `${where}.handoffs[${index}]`));
   const latest = handoffs[handoffs.length - 1];
+  if (value.status === "intended" && latest.outcome !== undefined) {
+    fail(where, "an intended handoff cannot already have an outcome");
+  }
+  if (value.status === "uncertain" || value.status === "identity-mismatch") {
+    if (!isObj(latest.outcome) || latest.outcome.status !== value.status) {
+      fail(where, "handoff outcome must match its active status");
+    }
+  }
   if (value.status === "dispatched" || value.status === "completed") {
     if (
       !isObj(latest.outcome) || latest.outcome.status !== "dispatched" ||
@@ -547,13 +555,14 @@ export function recordHandoffOutcome(
     );
   }
   const decided = decideOutcome(assignment.worker, evidence);
-  if (evidence.notStarted && evidence.sessionRef) {
+  if (evidence.notStarted && (evidence.sessionRef || handoff.outcome?.sessionRef)) {
     throw new RecordRuleError("A reported session contradicts a worker that never started");
   }
+  const observedSession = evidence.sessionRef ?? handoff.outcome?.sessionRef;
   handoff.outcome = { ...decided, recordedAt: now };
   if (evidence.exitCode !== undefined) handoff.outcome.exitCode = evidence.exitCode;
   if (evidence.reportedModel) handoff.outcome.reportedModel = evidence.reportedModel;
-  if (evidence.sessionRef) handoff.outcome.sessionRef = evidence.sessionRef;
+  if (observedSession) handoff.outcome.sessionRef = observedSession;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   if (decided.status === "failed") assignment.endedReason = decided.reason;

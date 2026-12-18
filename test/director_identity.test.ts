@@ -2,6 +2,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   DirectorRefusal,
+  parseCallerStatus,
   PERMITTED_COORDINATORS,
   type RefusalKind,
   verifyCoordinator,
@@ -231,6 +232,74 @@ Deno.test("readCodexIdentity reports the newest model, roster name and session_m
     assertEquals(identity.author, "Codex — GPT-6.2 Sol");
     assertEquals(identity.sessionMeta, { id: SESSION_A, ...HUMAN_META });
     assertEquals(identity.sessionPath, fx.sessionPath(SESSION_A));
+  }));
+
+Deno.test("a direct Codex caller is required even when its thread ID is inherited", () =>
+  withDirectorFixture(async (fx) => {
+    assertEquals(parseCallerStatus("Name:\ttmux: server\nPPid:\t4440\n"), {
+      name: "tmux: server",
+      parent: 4440,
+    });
+    await fx.session(SESSION_A);
+    for (const names of [["deno", "sh", "deno", "bash", "codex"], ["bash", "codex"]]) {
+      assertEquals(
+        (await verifyCoordinator(fx.options(SESSION_A, {
+          readCallerAncestry: () => Promise.resolve(names),
+        }))).sessionId,
+        SESSION_A,
+      );
+    }
+    for (
+      const names of [
+        ["bash", "agy", "bash", "codex"],
+        ["bash", "claude", "bash", "codex"],
+        ["bash", "worker", "codex"],
+        ["bash", "codex", "codex"],
+        ["bash", "init"],
+      ]
+    ) {
+      await refusedAs(
+        () =>
+          verifyCoordinator(fx.options(SESSION_A, {
+            readCallerAncestry: () => Promise.resolve(names),
+          })),
+        "ineligible",
+        "direct Codex",
+      );
+    }
+    await refusedAs(
+      () =>
+        verifyCoordinator(fx.options(SESSION_A, {
+          readCallerAncestry: () => Promise.reject(new Error("unavailable")),
+        })),
+      "missing",
+      "ancestry cannot be read",
+    );
+  }));
+
+Deno.test("an unmarked worker process cannot use a human session's inherited ID", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const moduleUrl = new URL("../src/director/identity.ts", import.meta.url).href;
+    const source = `import {verifyCoordinator} from ${JSON.stringify(moduleUrl)};
+      try { await verifyCoordinator({readRoster: () => Promise.resolve(${
+      JSON.stringify(FIXTURE_ROSTER)
+    })}); console.log("accepted"); }
+      catch (error) { console.log(error.kind); }`;
+    const worker =
+      `const {spawnSync}=require('node:child_process'); const r=spawnSync(process.argv[1], ['eval', process.argv[2]], {encoding:'utf8'}); process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status ?? 1);`;
+    const output = await new Deno.Command("node", {
+      args: ["-e", worker, Deno.execPath(), source],
+      clearEnv: true,
+      env: {
+        ...fx.env(SESSION_A),
+        DENO_DIR: Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`,
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(output.code, 0, new TextDecoder().decode(output.stderr));
+    assertEquals(new TextDecoder().decode(output.stdout).trim(), "ineligible");
   }));
 
 Deno.test("codexRunningModel still signs a session that records no session_meta", () =>
