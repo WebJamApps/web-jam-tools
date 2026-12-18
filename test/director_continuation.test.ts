@@ -1,5 +1,5 @@
 import { assertEquals } from "@std/assert";
-import { decideContinuation } from "../src/director/continuation.ts";
+import { type ContinuationObservation, decideContinuation } from "../src/director/continuation.ts";
 
 Deno.test("paused workers continue only when authorized and identified", () => {
   const paused = {
@@ -27,4 +27,16 @@ Deno.test("running, completed, blocked and unreadable evidence do not trigger a 
     "refuse",
   );
   assertEquals(decideContinuation({ state: "unknown", reason: "unreadable" }).action, "refuse");
+});
+
+Deno.test("malformed observations cannot authorize continuation", () => {
+  for (
+    const evidence of [
+      { state: "paused", authorizedWorkRemains: true },
+      { state: "paused", sessionRef: "s", authorizedWorkRemains: true },
+      { state: "unrecognized" },
+    ]
+  ) {
+    assertEquals(decideContinuation(evidence as ContinuationObservation).action, "refuse");
+  }
 });

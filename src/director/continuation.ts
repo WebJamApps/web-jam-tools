@@ -27,15 +27,23 @@ export function decideContinuation(observation: ContinuationObservation): Contin
     case "unknown":
       return { action: "refuse", reason: observation.reason || "Evidence is missing" };
     case "paused":
-      if (!observation.sessionRef.trim()) {
+      if (typeof observation.sessionRef !== "string" || !observation.sessionRef.trim()) {
         return { action: "refuse", reason: "Worker session is unknown" };
       }
-      if (!observation.authorizedWorkRemains) {
+      if (observation.authorizedWorkRemains !== true) {
         return { action: "refuse", reason: "Remaining work is not authorized" };
+      }
+      if (
+        typeof observation.previousPromptWithoutProgress !== "boolean" ||
+        typeof observation.madeProgress !== "boolean"
+      ) {
+        return { action: "refuse", reason: "Worker progress is unknown" };
       }
       if (observation.previousPromptWithoutProgress && !observation.madeProgress) {
         return { action: "ask-obstacle", reason: "Worker paused again without progress" };
       }
       return { action: "continue", sessionRef: observation.sessionRef };
+    default:
+      return { action: "refuse", reason: "Worker state is unknown" };
   }
 }
