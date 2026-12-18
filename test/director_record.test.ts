@@ -309,6 +309,58 @@ Deno.test("conflicting observed worker sessions refuse without losing the first 
   assertEquals(activeAssignment(verified, KEY)?.status, "dispatched");
 });
 
+Deno.test("blank session reports cannot replace or invent worker evidence", () => {
+  const initial = intended();
+  const first = recordHandoffOutcome(initial, KEY, "handoff-1", { sessionRef: "session-a" }, NOW);
+  for (const blank of ["", " ", "\t\n"]) {
+    rule(
+      () =>
+        recordHandoffOutcome(initial, KEY, "handoff-1", {
+          reportedModel: WORKERS.claude.model,
+          sessionRef: blank,
+        }, LATER),
+      "must not be blank",
+    );
+    rule(
+      () =>
+        recordHandoffOutcome(first, KEY, "handoff-1", {
+          reportedModel: WORKERS.claude.model,
+          sessionRef: blank,
+        }, LATER),
+      "must not be blank",
+    );
+    assertEquals(activeAssignment(first, KEY)?.handoffs[0].outcome?.sessionRef, "session-a");
+  }
+  const missing = recordHandoffOutcome(first, KEY, "handoff-1", {
+    reportedModel: WORKERS.claude.model,
+  }, LATER);
+  assertEquals(activeAssignment(missing, KEY)?.status, "uncertain");
+  assertEquals(activeAssignment(missing, KEY)?.handoffs[0].outcome?.sessionRef, "session-a");
+  rule(
+    () =>
+      recordHandoffOutcome(missing, KEY, "handoff-1", {
+        reportedModel: WORKERS.claude.model,
+        sessionRef: "session-b",
+      }, LATER),
+    "conflicts with the earlier observed session",
+  );
+  const confirmed = recordHandoffOutcome(missing, KEY, "handoff-1", {
+    reportedModel: WORKERS.claude.model,
+    sessionRef: "session-a",
+  }, LATER);
+  assertEquals(activeAssignment(confirmed, KEY)?.worker.sessionRef, "session-a");
+  assertEquals(activeAssignment(confirmed, KEY)?.status, "dispatched");
+  for (const blank of ["", " \t"]) {
+    const invalidOutcome = structuredClone(first);
+    invalidOutcome.assignments[0].handoffs[0].outcome!.sessionRef = blank;
+    assertThrows(() => parseRunRecord(invalidOutcome, RUN_ID), Error, "sessionRef");
+    const invalidWorker = structuredClone(confirmed);
+    invalidWorker.assignments[0].worker.sessionRef = blank;
+    invalidWorker.assignments[0].handoffs[0].outcome!.sessionRef = blank;
+    assertThrows(() => parseRunRecord(invalidWorker, RUN_ID), Error, "sessionRef");
+  }
+});
+
 Deno.test("a worker verified never to have started frees the assignment", () => {
   const record = recordHandoffOutcome(intended(), KEY, "handoff-1", { notStarted: true }, LATER);
   assertEquals(record.assignments[0].status, "failed");

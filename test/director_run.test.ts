@@ -416,6 +416,63 @@ Deno.test("dispatch records the worker's session; an outcome is checked, not ass
     assertEquals(await recordOf(fx, epic.runId), done);
   }));
 
+Deno.test("blank or conflicting session reports cannot erase saved observation", () =>
+  withDirectorFixture(async (fx) => {
+    const epic = await started(fx);
+    const { handoffId } = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
+    await recordOutcome(
+      epic.runId,
+      KEY,
+      handoffId,
+      { sessionRef: "session-a" },
+      fx.options(SESSION_A),
+    );
+    const before = await snapshot(fx.stateDir);
+    for (const blank of ["", " \t"]) {
+      await refused(
+        () =>
+          recordOutcome(epic.runId, KEY, handoffId, {
+            reportedModel: OPUS.worker.model,
+            sessionRef: blank,
+          }, fx.options(SESSION_A)),
+        "conflict",
+        "must not be blank",
+      );
+      assertEquals(await snapshot(fx.stateDir), before);
+    }
+    const missing = await recordOutcome(epic.runId, KEY, handoffId, {
+      reportedModel: OPUS.worker.model,
+    }, fx.options(SESSION_A));
+    assertEquals(activeAssignment(missing, KEY)?.handoffs[0].outcome?.sessionRef, "session-a");
+    const held = await snapshot(fx.stateDir);
+    await refused(
+      () =>
+        recordOutcome(epic.runId, KEY, handoffId, {
+          reportedModel: OPUS.worker.model,
+          sessionRef: "session-b",
+        }, fx.options(SESSION_A)),
+      "conflict",
+      "earlier observed session",
+    );
+    assertEquals(await snapshot(fx.stateDir), held);
+    const verified = await recordOutcome(epic.runId, KEY, handoffId, {
+      reportedModel: OPUS.worker.model,
+      sessionRef: "session-a",
+    }, fx.options(SESSION_A));
+    assertEquals(activeAssignment(verified, KEY)?.worker.sessionRef, "session-a");
+    assertEquals(await recordOf(fx, epic.runId), verified);
+    const paths = runPaths(epic.runId, fx.options(SESSION_A));
+    for (const field of ["worker", "outcome"] as const) {
+      const damaged = structuredClone(verified);
+      if (field === "worker") damaged.assignments[0].worker.sessionRef = " \t";
+      else damaged.assignments[0].handoffs[0].outcome!.sessionRef = " \t";
+      await Deno.writeTextFile(paths.state, JSON.stringify(damaged));
+      const read = await readRun(epic.runId, fx.options(SESSION_A));
+      assert("unreadable" in read);
+      assertStringIncludes(read.unreadable, "sessionRef");
+    }
+  }));
+
 Deno.test("stale completion and generic edits cannot change current ownership", () =>
   withDirectorFixture(async (fx) => {
     const epic = await started(fx);

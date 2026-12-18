@@ -202,6 +202,12 @@ function optionalText(value: unknown, where: string): void {
   if (value !== undefined) text(value, where);
 }
 
+function optionalSessionRef(value: unknown, where: string): void {
+  if (value !== undefined && text(value, where).trim().length === 0) {
+    fail(where, "must not be blank");
+  }
+}
+
 function positiveInt(value: unknown, where: string): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
     fail(where, "must be a positive integer");
@@ -252,7 +258,7 @@ function checkWorker(value: unknown, where: string): void {
   oneOf(value.tool, TOOLS, `${where}.tool`);
   text(value.model, `${where}.model`);
   optionalText(value.effort, `${where}.effort`);
-  optionalText(value.sessionRef, `${where}.sessionRef`);
+  optionalSessionRef(value.sessionRef, `${where}.sessionRef`);
   if (value.tool === "claude-code" && (!value.effort || typeof value.ultracode !== "boolean")) {
     fail(where, "Claude Code requires effort and ultracode settings");
   }
@@ -273,7 +279,7 @@ function checkHandoff(value: Obj, where: string): void {
   oneOf(value.outcome.status, OUTCOMES, `${where}.outcome.status`);
   text(value.outcome.recordedAt, `${where}.outcome.recordedAt`);
   text(value.outcome.reason, `${where}.outcome.reason`);
-  optionalText(value.outcome.sessionRef, `${where}.outcome.sessionRef`);
+  optionalSessionRef(value.outcome.sessionRef, `${where}.outcome.sessionRef`);
   optionalText(value.outcome.reportedModel, `${where}.outcome.reportedModel`);
   if (value.outcome.exitCode !== undefined && !Number.isInteger(value.outcome.exitCode)) {
     fail(`${where}.outcome.exitCode`, "must be an integer");
@@ -553,6 +559,12 @@ export function recordHandoffOutcome(
     throw new RecordRuleError(
       `Handoff ${handoffId} already recorded ${handoff.outcome.status}; it is not rewritten`,
     );
+  }
+  if (
+    evidence.sessionRef !== undefined &&
+    (typeof evidence.sessionRef !== "string" || evidence.sessionRef.trim().length === 0)
+  ) {
+    throw new RecordRuleError("A reported worker session must not be blank");
   }
   const decided = decideOutcome(assignment.worker, evidence);
   if (evidence.notStarted && (evidence.sessionRef || handoff.outcome?.sessionRef)) {
