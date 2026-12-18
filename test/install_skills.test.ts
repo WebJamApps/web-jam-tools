@@ -501,7 +501,7 @@ Deno.test("installSkills installs all skills, migrates legacy backups, and prune
   });
 
   assertEquals(result.success, true);
-  assertEquals(result.skillsCount, 16);
+  assertEquals(result.skillsCount, 17);
 
   // Check legacy backups were migrated OUT of claudeDest
   let legacyExistsInClaude = false;
@@ -551,6 +551,7 @@ Deno.test("installSkills installs all skills, migrates legacy backups, and prune
     "accounting",
     "backlog-groom",
     "book-gig",
+    "business-research",
     "delegate",
     "design-issue",
     "draft-pr",

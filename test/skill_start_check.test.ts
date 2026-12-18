@@ -300,6 +300,18 @@ Deno.test("loadStartCheckPrompts - loads valid file and fails on missing", async
   await assertRejects(() => loadStartCheckPrompts(SKILLS_DIR, "non-existent-skill"));
 });
 
+Deno.test("business-research start check runs the fictional festival check, not live research", async () => {
+  const prompts = await loadStartCheckPrompts(SKILLS_DIR, "business-research");
+  assertEquals(prompts.by_name, "run /business-research check");
+  assertStringIncludes(prompts.on_its_own, "fictional festival check");
+  assertStringIncludes(prompts.on_its_own, "no web search");
+  assertStringIncludes(prompts.on_its_own, "nothing written outside /tmp");
+  assert(
+    !/business[- ]research/i.test(prompts.on_its_own),
+    "on_its_own must not name the skill",
+  );
+});
+
 Deno.test("readSkillFirstHeading - reads first # heading line", async () => {
   const heading = await readSkillFirstHeading(SKILLS_DIR, "sheet-music");
   assertEquals(heading, "# sheet-music — Lead Sheet Transcription & Docx Reformatting");
@@ -307,11 +319,12 @@ Deno.test("readSkillFirstHeading - reads first # heading line", async () => {
   await assertRejects(() => readSkillFirstHeading(SKILLS_DIR, "non-existent-skill"));
 });
 
-Deno.test("All 15 skills under skills/ carry a start-check.json with both prompts", async () => {
+Deno.test("All 16 skills under skills/ carry a start-check.json with both prompts", async () => {
   const expectedSkills = [
     "accounting",
     "backlog-groom",
     "book-gig",
+    "business-research",
     "delegate",
     "design-issue",
     "draft-pr",
