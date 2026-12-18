@@ -47,6 +47,7 @@ export class ClaudeEvidence {
   private mainModel?: string;
   private invalid = false;
   private turn: ClaudeOutcome["turn"] = "unknown";
+  private resultSeen = false;
 
   accept(line: string): void {
     let value: Record<string, unknown>;
@@ -69,7 +70,12 @@ export class ClaudeEvidence {
       this.session = value.session_id;
       this.model = value.model;
     }
-    if (value.type === "assistant" && value.parent_tool_use_id == null) {
+    if (value.type === "assistant") {
+      if (!this.session || this.resultSeen) this.invalid = true;
+      if (value.parent_tool_use_id != null) return;
+      if (value.session_id !== undefined && value.session_id !== this.session) {
+        this.invalid = true;
+      }
       const message = value.message as Record<string, unknown> | undefined;
       if (!message || typeof message.model !== "string" || !message.model.trim()) {
         this.invalid = true;
@@ -80,7 +86,13 @@ export class ClaudeEvidence {
       }
     }
     if (value.type === "result") {
-      if (value.session_id !== this.session || this.turn !== "unknown") this.invalid = true;
+      if (!this.session || value.session_id !== this.session || this.resultSeen) {
+        this.invalid = true;
+      }
+      this.resultSeen = true;
+      if (value.permission_denials !== undefined && !Array.isArray(value.permission_denials)) {
+        this.invalid = true;
+      }
       const denied = Array.isArray(value.permission_denials) && value.permission_denials.length > 0;
       if (
         denied || value.stop_reason === "tool_deferred" ||
@@ -100,7 +112,7 @@ export class ClaudeEvidence {
       this.invalid || !this.session || !this.model || !this.mainModel ||
       this.model !== this.mainModel || (expectedSession && expectedSession !== this.session)
     ) {
-      return { exitCode };
+      return { exitCode, ...(this.session ? { sessionRef: this.session } : {}) };
     }
     return { exitCode, sessionRef: this.session, reportedModel: this.mainModel };
   }
@@ -109,12 +121,18 @@ export class ClaudeEvidence {
     const evidence = this.evidence(exitCode, expectedSession);
     return {
       evidence,
-      turn: this.invalid || !evidence.sessionRef
+      turn: this.turn === "blocked"
+        ? "blocked"
+        : this.invalid || !evidence.sessionRef || !evidence.reportedModel
         ? "unknown"
         : exitCode !== 0 && this.turn === "finished"
         ? "failed"
         : this.turn,
     };
+  }
+
+  partialEvidence(exitCode: number): HandoffEvidence {
+    return { exitCode, ...(this.session ? { sessionRef: this.session } : {}) };
   }
 }
 
@@ -128,11 +146,23 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
       cwd: turn.cwd,
       stdin: "null",
       stdout: "piped",
-      stderr: "inherit",
+      stderr: "null",
     }).spawn();
   } catch {
     return { evidence: { notStarted: true }, turn: "failed" };
   }
+  return await collectClaudeTurn(child, turn.sessionRef);
+}
+
+/** Consume a stream without storing its raw contents; an interrupted stream remains uncertain. */
+export async function collectClaudeTurn(
+  child: {
+    stdout: ReadableStream<Uint8Array>;
+    status: Promise<{ code: number }>;
+    kill(signal?: number | Deno.Signal): void;
+  },
+  expectedSession?: string,
+): Promise<ClaudeOutcome> {
   const observed = new ClaudeEvidence();
   try {
     let pending = "";
@@ -140,6 +170,7 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
       pending += chunk;
       let end: number;
       while ((end = pending.indexOf("\n")) !== -1) {
+        if (end > 1024 * 1024) throw new Error("Claude stream line too large");
         observed.accept(pending.slice(0, end));
         pending = pending.slice(end + 1);
       }
@@ -147,9 +178,14 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
     }
     if (pending.trim()) observed.accept(pending);
   } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // The process may already have exited.
+    }
     const status = await child.status;
-    return { evidence: { exitCode: status.code }, turn: "unknown" };
+    return { evidence: observed.partialEvidence(status.code), turn: "unknown" };
   }
   const status = await child.status;
-  return observed.outcome(status.code, turn.sessionRef);
+  return observed.outcome(status.code, expectedSession);
 }

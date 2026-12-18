@@ -26,12 +26,14 @@ import {
   type ApprovalRef,
   assignmentKey,
   type AssignmentProgress,
+  beginContinuation,
   consumeApproval,
   type CoordinatorRecord,
   endAssignment,
   type HandoffEvidence,
   type HandoffRequest,
   newRunRecord,
+  observeContinuation,
   type PendingQuestion,
   recordHandoffOutcome,
   RecordRuleError,
@@ -399,6 +401,69 @@ export function recordOutcome(
   return changeRun(
     runId,
     (record) => recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options)),
+    true,
+    options,
+  );
+}
+
+/** Record a blocked result and its question in one locked write. */
+export function recordOutcomeAndQuestion(
+  runId: string,
+  key: string,
+  handoffId: string,
+  evidence: HandoffEvidence,
+  question: Omit<PendingQuestion, "answer"> | undefined,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const next = recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options));
+      return question ? addPendingQuestion(next, question) : next;
+    },
+    true,
+    options,
+  );
+}
+
+/** Reserve one continuation under the same lock that protects all assignment changes. */
+export async function claimContinuation(
+  runId: string,
+  key: string,
+  options: DirectorOptions = {},
+): Promise<{ record: RunRecord; continuationId: string }> {
+  const continuationId = crypto.randomUUID();
+  const record = await changeRun(
+    runId,
+    (current) => beginContinuation(current, key, continuationId, nowIso(options)),
+    true,
+    options,
+  );
+  return { record, continuationId };
+}
+
+export function recordContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  evidence: HandoffEvidence,
+  ended: boolean,
+  question: Omit<PendingQuestion, "answer"> | undefined,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (current) => {
+      const next = observeContinuation(
+        current,
+        key,
+        continuationId,
+        evidence,
+        ended,
+        nowIso(options),
+      );
+      return question ? addPendingQuestion(next, question) : next;
+    },
     true,
     options,
   );

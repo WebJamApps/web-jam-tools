@@ -68,6 +68,7 @@ export interface Handoff {
     reason: string;
     exitCode?: number;
     reportedModel?: string;
+    turnStatus?: "finished" | "blocked" | "failed";
     /** Observed even when the worker's identity could not be verified. */
     sessionRef?: string;
   };
@@ -82,6 +83,17 @@ export interface Assignment {
   worker: WorkerRef;
   status: AssignmentStatus;
   handoffs: Handoff[];
+  continuation?: {
+    id: string;
+    intendedAt: string;
+    priorTurnStatus: "finished" | "blocked";
+    outcome?: {
+      status: "observed" | "uncertain";
+      recordedAt: string;
+      reason: string;
+      turnStatus?: "finished" | "blocked" | "failed";
+    };
+  };
   worktree?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
   endedReason?: string;
@@ -281,6 +293,13 @@ function checkHandoff(value: Obj, where: string): void {
   text(value.outcome.reason, `${where}.outcome.reason`);
   optionalSessionRef(value.outcome.sessionRef, `${where}.outcome.sessionRef`);
   optionalText(value.outcome.reportedModel, `${where}.outcome.reportedModel`);
+  if (value.outcome.turnStatus !== undefined) {
+    oneOf(
+      value.outcome.turnStatus,
+      ["finished", "blocked", "failed"],
+      `${where}.outcome.turnStatus`,
+    );
+  }
   if (value.outcome.exitCode !== undefined && !Number.isInteger(value.outcome.exitCode)) {
     fail(`${where}.outcome.exitCode`, "must be an integer");
   }
@@ -300,6 +319,35 @@ function checkAssignment(value: Obj, where: string): void {
   const handoffs = objects(value.handoffs, `${where}.handoffs`);
   if (handoffs.length === 0) fail(`${where}.handoffs`, "must hold the intended handoff");
   handoffs.forEach((handoff, index) => checkHandoff(handoff, `${where}.handoffs[${index}]`));
+  if (value.continuation !== undefined) {
+    if (!isObj(value.continuation)) fail(`${where}.continuation`, "must be an object");
+    text(value.continuation.id, `${where}.continuation.id`);
+    text(value.continuation.intendedAt, `${where}.continuation.intendedAt`);
+    oneOf(
+      value.continuation.priorTurnStatus,
+      ["finished", "blocked"],
+      `${where}.continuation.priorTurnStatus`,
+    );
+    if (value.continuation.outcome !== undefined) {
+      if (!isObj(value.continuation.outcome)) {
+        fail(`${where}.continuation.outcome`, "must be an object");
+      }
+      oneOf(
+        value.continuation.outcome.status,
+        ["observed", "uncertain"],
+        `${where}.continuation.outcome.status`,
+      );
+      text(value.continuation.outcome.recordedAt, `${where}.continuation.outcome.recordedAt`);
+      text(value.continuation.outcome.reason, `${where}.continuation.outcome.reason`);
+      if (value.continuation.outcome.turnStatus !== undefined) {
+        oneOf(
+          value.continuation.outcome.turnStatus,
+          ["finished", "blocked", "failed"],
+          `${where}.continuation.outcome.turnStatus`,
+        );
+      }
+    }
+  }
   const latest = handoffs[handoffs.length - 1];
   if (value.status === "intended" && latest.outcome !== undefined) {
     fail(where, "an intended handoff cannot already have an outcome");
@@ -515,6 +563,7 @@ export interface HandoffEvidence {
   exitCode?: number;
   /** Verified that the worker never started (for example the CLI could not be launched). */
   notStarted?: boolean;
+  turnStatus?: "finished" | "blocked" | "failed";
 }
 
 function decideOutcome(
@@ -581,6 +630,7 @@ export function recordHandoffOutcome(
   if (evidence.exitCode !== undefined) handoff.outcome.exitCode = evidence.exitCode;
   if (evidence.reportedModel) handoff.outcome.reportedModel = evidence.reportedModel;
   if (observedSession) handoff.outcome.sessionRef = observedSession;
+  if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   if (decided.status === "failed") assignment.endedReason = decided.reason;
@@ -590,6 +640,76 @@ export function recordHandoffOutcome(
 export interface AssignmentProgress {
   worktree?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
+}
+
+/** Record a continuation intent before resuming the already verified session. */
+export function beginContinuation(
+  record: RunRecord,
+  key: string,
+  id: string,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  if (!assignment || assignment.status !== "dispatched" || !assignment.worker.sessionRef) {
+    throw new RecordRuleError(`${key} has no verified active session`);
+  }
+  if (assignment.continuation && assignment.continuation.outcome?.status !== "observed") {
+    throw new RecordRuleError(`${key} already has an unresolved continuation`);
+  }
+  const prior = assignment.continuation?.outcome?.turnStatus ??
+    assignment.handoffs.at(-1)?.outcome?.turnStatus;
+  if (prior !== "finished" && prior !== "blocked") {
+    throw new RecordRuleError(`${key} has no verified finished or blocked prior turn`);
+  }
+  if (
+    next.pendingQuestions.some((question) =>
+      !question.answer && (!question.assignment || question.assignment === key)
+    )
+  ) {
+    throw new RecordRuleError(`${key} has a pending question`);
+  }
+  if (!id.trim()) throw new RecordRuleError("A continuation needs an id");
+  assignment.continuation = { id, intendedAt: now, priorTurnStatus: prior };
+  return next;
+}
+
+/** A missing or conflicting identity leaves the continuation held for reconciliation. */
+export function observeContinuation(
+  record: RunRecord,
+  key: string,
+  id: string,
+  evidence: HandoffEvidence,
+  ended: boolean,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  const continuation = assignment?.continuation;
+  if (
+    !assignment || !continuation || continuation.id !== id ||
+    continuation.outcome?.status === "observed"
+  ) {
+    throw new RecordRuleError(`${key} has no unresolved continuation ${id}`);
+  }
+  const verified = ended && (
+    (evidence.notStarted === true && !evidence.sessionRef && !evidence.reportedModel) ||
+    (evidence.sessionRef === assignment.worker.sessionRef &&
+      evidence.reportedModel === assignment.worker.model)
+  );
+  continuation.outcome = {
+    status: verified ? "observed" : "uncertain",
+    recordedAt: now,
+    reason: verified
+      ? "The saved worker session reported its identity after the turn"
+      : "Continuation outcome needs verification",
+  };
+  if (verified) {
+    continuation.outcome.turnStatus = evidence.notStarted
+      ? continuation.priorTurnStatus
+      : evidence.turnStatus;
+  }
+  return next;
 }
 
 /** Record progress only for the latest verified handoff; terminal work remains terminal. */
@@ -638,6 +758,11 @@ export function endAssignment(
   const next = copy(record);
   const assignment = activeAssignment(next, key);
   if (!assignment) throw new RecordRuleError(`${key} has no active assignment in this run`);
+  if (assignment.continuation && assignment.continuation.outcome?.status !== "observed") {
+    throw new RecordRuleError(
+      `${key} has an unresolved continuation; verify it before ending the assignment`,
+    );
+  }
   if (assignment.handoffs.at(-1)?.id !== handoffId) {
     throw new RecordRuleError(`Handoff ${handoffId} is not the current owner of ${key}`);
   }
