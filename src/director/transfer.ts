@@ -16,6 +16,7 @@ import {
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { digest, freshRoute, normalized, type PickupSource, validateIssue } from "./routing.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
+import { githubOriginMatches } from "./origin.ts";
 
 /** The separately owned repair verifier supplies fresh, read-only evidence of every artifact. */
 export interface TransferSnapshot {
@@ -67,25 +68,27 @@ export function githubTransferSource(
         }
         return new TextDecoder().decode(result.stdout).trim();
       };
-      const [origin, branch, branchHead, remoteBase, worktreeDigest, route] = await Promise.all([
+      const [origin, branch, branchHead, worktreeDigest, route] = await Promise.all([
         read("git", ["remote", "get-url", "origin"]),
         read("git", ["branch", "--show-current"]),
         read("git", ["rev-parse", "HEAD"]),
-        read("git", ["ls-remote", "--exit-code", "origin", "refs/heads/dev"]),
         await (fixtures?.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint)(cwd),
         freshRoute(pickup, director),
       ]);
       const expected = assignment.repository.toLowerCase();
-      const actual = origin.replace(/^https:\/\/github\.com\//i, "").replace(
-        /^git@github\.com:/i,
-        "",
-      ).replace(/\.git$/i, "").toLowerCase();
       if (
-        actual !== expected || !branch || !/^[0-9a-f]{40,64}$/i.test(branchHead) ||
+        !githubOriginMatches(origin, assignment.repository) || !branch ||
+        !/^[0-9a-f]{40,64}$/i.test(branchHead) ||
         route.route.kind !== "worker"
       ) {
         throw new Error("Checkout or reviewer evidence is invalid");
       }
+      const remoteBase = await read("git", [
+        "ls-remote",
+        "--exit-code",
+        "origin",
+        "refs/heads/dev",
+      ]);
       let metadata: unknown = { pullRequest: null }, findings: unknown = [], checks: unknown = [];
       const baseMatch = /^([0-9a-f]{40,64})\s+refs\/heads\/dev$/i.exec(remoteBase);
       if (!baseMatch) throw new Error("The live base commit is unreadable");

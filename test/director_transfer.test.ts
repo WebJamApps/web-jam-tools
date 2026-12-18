@@ -77,13 +77,15 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
     editLabels: () => Promise.reject(new Error("unused")),
   };
   let head = "branch", branch = "branch", base = "d".repeat(40), remoteReadable = true;
+  let origin = `https://github.com/${repo}.git`, remoteCalls = 0;
   let inline: unknown = [[]];
   const source = githubTransferSource(pickup, undefined, {
     fingerprint: () => Promise.resolve("b".repeat(64)),
-    read: (_command, args) =>
-      Promise.resolve(
+    read: (_command, args) => {
+      if (args[0] === "ls-remote") remoteCalls++;
+      return Promise.resolve(
         args[0] === "remote"
-          ? `https://github.com/${repo}.git`
+          ? origin
           : args[0] === "branch"
           ? branch
           : args[0] === "rev-parse"
@@ -105,9 +107,23 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
             comments: [],
             statusCheckRollup: [],
           }),
-      ),
+      );
+    },
   });
+  origin = "https://github.com/Other/other.git";
+  await assertRejects(() => source.snapshot(assignment));
+  assertEquals(remoteCalls, 0);
+  origin = repo;
+  await assertRejects(() => source.snapshot(assignment));
+  assertEquals(remoteCalls, 0);
+  origin = `ssh://github.com/${repo}`;
+  await assertRejects(() => source.snapshot(assignment));
+  assertEquals(remoteCalls, 0);
+  origin = `https://github.com/${repo}.git`;
   const snapshot = await source.snapshot(assignment);
+  origin = `git@github.com:${repo}.git`;
+  assertEquals((await source.snapshot(assignment)).branchHead, snapshot.branchHead);
+  origin = `https://github.com/${repo}.git`;
   assertEquals(snapshot.branchHead, "a".repeat(40));
   assertEquals(snapshot.findingsDigest.length, 64);
   const repair = { ...assignment, skill: "fix-pr" as const };

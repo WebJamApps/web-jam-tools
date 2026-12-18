@@ -6,6 +6,7 @@ import { readRun } from "./store.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
+import { githubOriginMatches } from "./origin.ts";
 
 export async function verifyAgyTransfer(
   runId: string,
@@ -62,6 +63,17 @@ export async function verifyAgyTransfer(
     stderr: "null",
   }).output();
   if (!branch.success || new TextDecoder().decode(branch.stdout).trim() !== intent.localBranch) {
+    return false;
+  }
+  const origin = await new Deno.Command("git", {
+    args: ["remote", "get-url", "origin"],
+    cwd,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!origin.success) return false;
+  if (!githubOriginMatches(new TextDecoder().decode(origin.stdout), current.repository)) {
     return false;
   }
   if (intent.pullRequest) {
