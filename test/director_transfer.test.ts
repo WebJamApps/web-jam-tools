@@ -88,6 +88,8 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
           ? branch
           : args[0] === "rev-parse"
           ? "a".repeat(40)
+          : args[0] === "ls-remote"
+          ? `${base}\trefs/heads/dev`
           : args[0] === "api"
           ? JSON.stringify(inline)
           : JSON.stringify({
@@ -121,6 +123,9 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
   const noPr = { ...assignment, pullRequest: undefined };
   branch = "agy/2355-task";
   assertEquals((await source.snapshot(noPr)).localBranch, branch);
+  const oldBase = (await source.snapshot(noPr)).baseCommit;
+  base = "9".repeat(40);
+  assert((await source.snapshot(noPr)).baseCommit !== oldBase);
   branch = "agy/9999-other";
   await assertRejects(() => source.snapshot(noPr));
   branch = "branch";

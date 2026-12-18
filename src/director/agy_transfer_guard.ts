@@ -97,12 +97,16 @@ export async function verifyAgyTransfer(
     if (await digest(JSON.stringify(metadata)) !== intent.pullRequestDigest) return false;
   } else {
     const base = await new Deno.Command("git", {
-      args: ["rev-parse", "refs/remotes/origin/dev"],
+      args: ["ls-remote", "--exit-code", "origin", "refs/heads/dev"],
       cwd,
+      stdin: "null",
       stdout: "piped",
       stderr: "null",
     }).output();
-    if (!base.success || new TextDecoder().decode(base.stdout).trim() !== intent.baseCommit) {
+    if (
+      !base.success ||
+      new TextDecoder().decode(base.stdout).trim() !== `${intent.baseCommit}\trefs/heads/dev`
+    ) {
       return false;
     }
   }

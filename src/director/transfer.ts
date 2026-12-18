@@ -140,10 +140,17 @@ export function githubTransferSource(
           assignment.skill !== "work-issue" ||
           !new RegExp(`^(?:agy|gemini)/${assignment.number}-[A-Za-z0-9._-]+$`).test(branch)
         ) throw new Error("The issue checkout branch does not match the assignment");
-        baseCommit = await read("git", ["rev-parse", "refs/remotes/origin/dev"]);
-        if (!/^[0-9a-f]{40,64}$/i.test(baseCommit)) {
+        const remoteBase = await read("git", [
+          "ls-remote",
+          "--exit-code",
+          "origin",
+          "refs/heads/dev",
+        ]);
+        const match = /^([0-9a-f]{40,64})\s+refs\/heads\/dev$/i.exec(remoteBase);
+        if (!match) {
           throw new Error("The base commit is unreadable");
         }
+        baseCommit = match[1];
       }
       return {
         repository: assignment.repository,
