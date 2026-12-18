@@ -1,0 +1,123 @@
+import { join } from "@std/path";
+import type { DirectorOptions } from "../../src/director/run.ts";
+import type { RunScope } from "../../src/director/record.ts";
+
+export const SESSION_A = "0a0a0a0a-1111-4aaa-8aaa-0a0a0a0a0a0a";
+export const SESSION_B = "0b0b0b0b-2222-4bbb-8bbb-0b0b0b0b0b0b";
+export const SESSION_C = "0c0c0c0c-3333-4ccc-8ccc-0c0c0c0c0c0c";
+
+export const ASTRA_MODEL = "gpt-6.3-astra";
+export const ASTRA_AUTHOR = "Codex — GPT-6.3 Astra";
+
+/** A fixed roster so in-process tests do not depend on the shell probe. */
+export const FIXTURE_ROSTER = ["Gemini Neon", "Claude Opus", "GPT-6.2 Sol", "GPT-6.3 Astra"];
+
+/** session_meta of a session Josh started in the Codex TUI. */
+export const HUMAN_META = { source: "cli", originator: "codex-tui" };
+
+export const EPIC_SCOPE = {
+  kind: "epic" as const,
+  repository: "WebJamApps/web-jam-tools",
+  epic: 2352,
+  goal: "Director Epic",
+} satisfies RunScope;
+
+export const URGENT_SCOPE = {
+  kind: "urgent" as const,
+  repository: "WebJamApps/web-jam-back",
+  goal: "Urgent issues in web-jam-back",
+} satisfies RunScope;
+
+export interface DirectorFixture {
+  root: string;
+  codexHome: string;
+  stateDir: string;
+  /** Write (or replace) a session's rollout with one session_meta and one turn_context. */
+  session(
+    id: string,
+    input?: { model?: string; meta?: Record<string, unknown> },
+  ): Promise<string>;
+  /** Append a newer turn, as a model switch inside the session would. */
+  switchModel(id: string, model: string): Promise<void>;
+  sessionPath(id: string): string;
+  env(id: string): Record<string, string>;
+  options(id: string, extra?: Partial<DirectorOptions>): DirectorOptions;
+}
+
+export async function withDirectorFixture(
+  test: (fixture: DirectorFixture) => Promise<void>,
+): Promise<void> {
+  const root = await Deno.makeTempDir({ prefix: "director-" });
+  const codexHome = join(root, "codex");
+  const stateDir = join(root, "state", "director");
+  const sessionDir = join(codexHome, "sessions", "2026", "12", "18");
+  await Deno.mkdir(sessionDir, { recursive: true });
+  const sessionPath = (id: string) => join(sessionDir, `rollout-2026-12-18T09-00-00-${id}.jsonl`);
+  const envs = new Map<string, Record<string, string>>();
+  const fixture: DirectorFixture = {
+    root,
+    codexHome,
+    stateDir,
+    sessionPath,
+    async session(id, input = {}) {
+      const meta = { id, ...(input.meta ?? HUMAN_META) };
+      const lines = [
+        JSON.stringify({ type: "session_meta", payload: meta }),
+        JSON.stringify({ type: "turn_context", payload: { model: input.model ?? ASTRA_MODEL } }),
+      ];
+      await Deno.writeTextFile(sessionPath(id), lines.join("\n") + "\n");
+      return sessionPath(id);
+    },
+    async switchModel(id, model) {
+      await Deno.writeTextFile(
+        sessionPath(id),
+        JSON.stringify({ type: "turn_context", payload: { model } }) + "\n",
+        { append: true },
+      );
+    },
+    env(id) {
+      if (!envs.has(id)) {
+        envs.set(id, { HOME: join(root, "home"), CODEX_HOME: codexHome, CODEX_THREAD_ID: id });
+      }
+      return envs.get(id)!;
+    },
+    options(id, extra = {}) {
+      const env = fixture.env(id);
+      return {
+        stateDir,
+        env: (name) => env[name],
+        readRoster: () => Promise.resolve([...FIXTURE_ROSTER]),
+        readCallerAncestry: () => Promise.resolve(["bash", "codex", "tmux"]),
+        lockWaitMs: 5_000,
+        ...extra,
+      };
+    },
+  };
+  try {
+    await test(fixture);
+  } finally {
+    await Deno.chmod(root, 0o700).catch(() => {});
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+/** Every file under `dir` with its bytes, so a refused action can be shown to change nothing. */
+export async function snapshot(dir: string): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  async function walk(path: string): Promise<void> {
+    let entries: Deno.DirEntry[];
+    try {
+      entries = await Array.fromAsync(Deno.readDir(path));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory) await walk(child);
+      else files[child] = await Deno.readTextFile(child);
+    }
+  }
+  await walk(dir);
+  return files;
+}

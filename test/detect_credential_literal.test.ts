@@ -25,6 +25,20 @@ import { urlQueryCases } from "./support/credential_url_cases.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 
 const shortHeaderFlag = "-H";
+
+Deno.test("strict runtime scanning never applies fixture or synthetic exemptions", () => {
+  const randomLike = ["ghp", "_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("");
+  const synthetic = ["ghp", "_", "A".repeat(36)].join("");
+  const inputs = [
+    `${FIXTURE_PRAGMA} ${randomLike}`,
+    synthetic,
+    "https://host.invalid/?token=placeholder",
+  ];
+  for (const input of inputs) {
+    assertEquals(findCredentialLiteral(input), null);
+    assertEquals(typeof findCredentialLiteral(input, { strict: true }), "string");
+  }
+});
 const longHeaderFlag = "--header";
 const shortHeaderValue = variedFakeBody(4, 23);
 const bareHeaderValue = variedFakeBody(6, 26);
