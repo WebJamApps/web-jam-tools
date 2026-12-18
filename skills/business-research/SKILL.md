@@ -15,10 +15,12 @@ the design disagree, stop and report it; do not pick a side.
 
 ## Invocation
 
-- `/business-research <starting point>` — for example `/business-research Lynchburg, VA`,
+- `/business-research <starting point>` (on Codex `$business-research <starting point>`) — for
+  example `/business-research Lynchburg, VA`,
   `/business-research churches near Salem that need a new website`,
   `/business-research Blue Ridge folk festivals`, or `/business-research <organization name>`.
-- `/business-research check` — the fictional festival check in "Check run" below.
+- `/business-research check` (on Codex `$business-research check`) — the fictional festival check
+  in "Check run" below.
 
 ## What the skill never does
 
@@ -62,10 +64,13 @@ the design disagree, stop and report it; do not pick a side.
    be searched.
 2. **Look for three kinds of opportunities.**
    1. **Venues, festivals and booking.** Read the existing venue records first (`GET /venue`,
-      matched by name, never by a remembered `_id`, as in `/venue-mining`'s dedupe step). Use the
-      publications in `skills/venue-mining/sources.yaml` for the metro when it is listed there. A
-      venue missing from the database is reported with the next step "add with
-      `/venue-mining venue <name>`"; this skill does not create venue records.
+      matched by name, never by a remembered `_id`, as in `/venue-mining`'s dedupe step). When the
+      metro is listed in `skills/venue-mining/sources.yaml`, take its slug from there and read its
+      publication read-only with `GET /venue-mining/sweep?metroSlug=<slug>`, using the API and
+      token `/venue-mining` uses. The newest sweep record comes first; its `publication.name` and
+      `publication.url` name the publication. A venue missing from the database is reported with
+      the next step "add with `/venue-mining venue <name>`"; this skill does not create venue
+      records.
    2. **Web Jam LLC customers.** Find businesses, churches and nonprofits with a stated need for
       software, websites or AI services (a published request for proposals, a job post for a web
       developer, a "new website coming soon" notice) or a possible one (an outdated or broken site,
@@ -143,7 +148,9 @@ Sent nothing, submitted nothing, changed no records or approvals.
 
 `/business-research check` runs the design's festival example from
 `skills/business-research/fictional-festival.md`. Everything in that file is invented, and it is the
-only source for the check: no web search. Write under
+only source for the check. The check makes no web search and reads no real records: no `GET /venue`,
+no `GET /venue-mining/sweep` and none of the Dropbox records under "Where things go". A repeat check
+run matches only against earlier check reports under `/tmp/business-research-check/`. Write under
 `/tmp/business-research-check/<review-id>/` instead of the research folder, so fictional
 organizations never mix with real records.
 
