@@ -487,7 +487,10 @@ Deno.test("progress survives takeover and stays bound to the latest verified han
       fx.options(SESSION_A),
     );
     await fx.session(SESSION_B);
-    await resumeRun(epic.runId, fx.options(SESSION_B));
+    const resumed = await resumeRun(epic.runId, fx.options(SESSION_B));
+    assert(resumed.kind === "resumed");
+    assertEquals(resumed.record.assignments[0].worktree, "/tmp/worktree");
+    assertEquals(resumed.record.assignments[0].pullRequest, { number: 2365 });
     await refused(
       () =>
         recordAssignmentProgress(
