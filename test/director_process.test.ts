@@ -161,33 +161,25 @@ Deno.test("two sessions resuming one run at once leave a single coordinator", ()
 Deno.test("a process killed part way through saving leaves the last complete record", () =>
   withDirectorFixture(async (fx) => {
     const [epic] = await twoRuns(fx);
-    const size = 40_000;
-    for (const settle of [0, 7, 23]) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = await recordOf(fx, epic.runId);
       const child = driver(fx, {
         action: "churn",
         threadId: SESSION_A,
         runId: epic.runId,
-        size,
+        size: 100,
       }).spawn();
-      let saves = 0;
-      const deadline = Date.now() + 15_000;
-      while (saves < 3 && Date.now() < deadline) {
-        const read = await readRun(epic.runId, { stateDir: fx.stateDir });
-        assert("record" in read, JSON.stringify(read).slice(0, 300));
-        const summary = read.record.decisions[0]?.summary;
-        if (summary) saves = Number(summary.split(":")[0]) + 1;
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-      assert(saves >= 3, "the churning process never saved");
-      await new Promise((resolve) => setTimeout(resolve, settle));
+      const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
+      const ready = await reader.read();
+      assertStringIncludes(ready.value ?? "", '"ready":true');
       child.kill("SIGKILL");
-      await child.status;
-      await child.stdout.cancel();
+      const status = await child.status;
+      assertEquals(status.signal, "SIGKILL");
+      await reader.cancel();
       await child.stderr.cancel();
-      const record = await recordOf(fx, epic.runId);
-      const summary = record.decisions[0].summary;
-      assert(/^[0-9]+:/.test(summary));
-      assertEquals(summary.length, summary.indexOf(":") + 1 + "word ".length * size);
+      assertEquals(await recordOf(fx, epic.runId), before);
+      const temp = await Deno.readTextFile(runPaths(epic.runId, { stateDir: fx.stateDir }).temp);
+      assertStringIncludes(temp, "pending:");
     }
     const next = await updateRun(
       epic.runId,
@@ -210,7 +202,8 @@ Deno.test("a process that dies holding the run lock does not block the next coor
     const first = await reader.read();
     assertStringIncludes(first.value ?? "", '"locked":true');
     child.kill("SIGKILL");
-    await child.status;
+    const status = await child.status;
+    assertEquals(status.signal, "SIGKILL");
     await reader.cancel();
     await child.stderr.cancel();
     const claimed = await claimAssignment(epic.runId, issue(2430), {

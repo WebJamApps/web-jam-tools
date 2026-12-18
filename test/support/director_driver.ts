@@ -45,20 +45,28 @@ try {
     const result = await resumeRun(input.runId, options);
     report({ ok: true, kind: result.kind });
   } else if (input.action === "churn") {
-    for (let i = 0;; i++) {
-      await updateRun(input.runId, (record) => ({
-        ...record,
-        decisions: [{
-          id: "churn",
-          summary: `${i}:${"word ".repeat(input.size ?? 1)}`,
-          decidedAt: record.updatedAt,
-        }],
-      }), options);
-    }
+    await updateRun(input.runId, (record) => ({
+      ...record,
+      decisions: [{
+        id: "churn",
+        summary: `pending:${"word ".repeat(input.size ?? 1)}`,
+        decidedAt: record.updatedAt,
+      }],
+    }), {
+      ...options,
+      beforeRename: async () => {
+        report({ ok: true, ready: true });
+        await new Promise<void>(() => {
+          setInterval(() => {}, 1000);
+        });
+      },
+    });
   } else {
     await withFileLock(runPaths(input.runId, options).lock, async () => {
       report({ ok: true, locked: true });
-      await new Promise(() => {});
+      await new Promise<void>(() => {
+        setInterval(() => {}, 1000);
+      });
     }, options);
   }
 } catch (error) {

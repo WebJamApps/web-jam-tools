@@ -25,6 +25,8 @@ export interface StoreOptions {
   env?: (name: string) => string | undefined;
   /** How long to wait for a lock another process holds. */
   lockWaitMs?: number;
+  /** Test synchronization point after the temporary file is flushed, before publication. */
+  beforeRename?: () => Promise<void>;
 }
 
 /** A record that cannot be read or written. Whatever depends on it is refused. */
@@ -153,7 +155,11 @@ async function writeAll(file: Deno.FsFile, bytes: Uint8Array): Promise<void> {
  * over `state.json`. Call while holding the run's lock. Until the rename, `state.json` is the
  * previous complete record, so an interruption at any point leaves it intact.
  */
-async function saveRecordToDir(record: RunRecord, dir: string): Promise<void> {
+async function saveRecordToDir(
+  record: RunRecord,
+  dir: string,
+  options: StoreOptions,
+): Promise<void> {
   const paths = { dir, temp: join(dir, "state.tmp"), state: join(dir, "state.json") };
   let body: string;
   try {
@@ -181,6 +187,7 @@ async function saveRecordToDir(record: RunRecord, dir: string): Promise<void> {
     } finally {
       file.close();
     }
+    await options.beforeRename?.();
     await Deno.rename(paths.temp, paths.state);
     const dir = await Deno.open(paths.dir, { read: true });
     try {
@@ -194,7 +201,7 @@ async function saveRecordToDir(record: RunRecord, dir: string): Promise<void> {
 }
 
 export async function saveRecord(record: RunRecord, options: StoreOptions = {}): Promise<void> {
-  await saveRecordToDir(record, runPaths(record.runId, options).dir);
+  await saveRecordToDir(record, runPaths(record.runId, options).dir, options);
 }
 
 /** Publish only a complete, durable first record; staging directories are not visible as runs. */
@@ -209,7 +216,7 @@ export async function publishRecord(record: RunRecord, options: StoreOptions = {
       mode: 0o600,
     });
     lock.close();
-    await saveRecordToDir(record, staging);
+    await saveRecordToDir(record, staging, options);
     await Deno.rename(staging, runPaths(record.runId, options).dir);
     const dir = await Deno.open(parent, { read: true });
     try {
