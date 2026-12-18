@@ -553,6 +553,18 @@ Deno.test("credentials are never saved in the record", () =>
       "conflict",
       "credential-shaped",
     );
+    const synthetic = ["ghp", "_", "A".repeat(36)].join("");
+    await refused(
+      () =>
+        recordQuestion(epic.runId, {
+          id: "q-3",
+          text: `example ${synthetic}`,
+          from: "worker",
+          askedAt: epic.createdAt,
+        }, fx.options(SESSION_A)),
+      "conflict",
+      "credential-shaped",
+    );
     await refused(
       () =>
         recordQuestion(epic.runId, {

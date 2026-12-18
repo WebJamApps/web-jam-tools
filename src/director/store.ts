@@ -9,10 +9,7 @@
  * credential-shaped value is refused, never written.
  */
 import { dirname, join } from "@std/path";
-import {
-  findCredentialLiteral,
-  FIXTURE_PRAGMA,
-} from "../../hooks/lib/detect_credential_literal.ts";
+import { findCredentialLiteral } from "../../hooks/lib/detect_credential_literal.ts";
 import { parseRunRecord, RecordRuleError, type RunRecord } from "./record.ts";
 
 const RUN_ID_RE = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$/;
@@ -136,7 +133,7 @@ export async function withFileLock<T>(
 /** Serialize `record`, refusing any credential-shaped value: the record keeps references only. */
 export function serializeRecord(record: RunRecord): string {
   const body = JSON.stringify(record, null, 2) + "\n";
-  const found = findCredentialLiteral(body.replaceAll(FIXTURE_PRAGMA, ""));
+  const found = findCredentialLiteral(body, { strict: true });
   if (found) {
     throw new RecordRuleError(
       `Refusing to save run ${record.runId}: it holds a credential-shaped value (${found}); keep references, not secrets`,

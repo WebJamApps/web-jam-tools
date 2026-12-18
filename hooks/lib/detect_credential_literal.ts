@@ -382,8 +382,13 @@ function isPragmaSuppressedForLine(lines: string[], lineIndex: number): boolean 
   return false;
 }
 
-export function findCredentialLiteral(text: string): string | null {
+/** Strict mode is for saved runtime data and ignores source-fixture and placeholder exemptions. */
+export function findCredentialLiteral(
+  text: string,
+  options: { strict?: boolean } = {},
+): string | null {
   const lines = text.split("\n");
+  const strict = options.strict === true;
 
   for (const [name, pattern] of SPECIFIC_PATTERNS) {
     if (name === "MongoDB connection string") {
@@ -392,11 +397,11 @@ export function findCredentialLiteral(text: string): string | null {
       while ((uriMatch = uriRe.exec(text)) !== null) {
         const userinfo = extractMongoUserinfo(uriMatch[0]);
         if (userinfo === null) continue;
-        if (hasReservedHost(uriMatch[0])) continue;
-        if (hasGenericStandinUserinfo(userinfo)) continue;
-        if (looksSynthetic(uriMatch[0])) continue;
+        if (!strict && hasReservedHost(uriMatch[0])) continue;
+        if (!strict && hasGenericStandinUserinfo(userinfo)) continue;
+        if (!strict && looksSynthetic(uriMatch[0])) continue;
         const lineIndex = lineIndexForOffset(text, uriMatch.index);
-        if (isPragmaSuppressedForLine(lines, lineIndex)) continue;
+        if (!strict && isPragmaSuppressedForLine(lines, lineIndex)) continue;
         return name;
       }
       continue;
@@ -409,11 +414,13 @@ export function findCredentialLiteral(text: string): string | null {
         globalPattern.lastIndex++;
         continue;
       }
-      if (isPlaceholderValue(match[0])) continue;
-      if (looksSynthetic(match[0])) continue;
-      if (name === "JWT token" && isCircleCiPresignedOutputUrlToken(text, match[0])) continue;
+      if (!strict && isPlaceholderValue(match[0])) continue;
+      if (!strict && looksSynthetic(match[0])) continue;
+      if (!strict && name === "JWT token" && isCircleCiPresignedOutputUrlToken(text, match[0])) {
+        continue;
+      }
       const lineIndex = lineIndexForOffset(text, match.index);
-      if (isPragmaSuppressedForLine(lines, lineIndex)) continue;
+      if (!strict && isPragmaSuppressedForLine(lines, lineIndex)) continue;
       return name;
     }
   }
@@ -424,17 +431,19 @@ export function findCredentialLiteral(text: string): string | null {
     const val = urlMatch[2] ?? urlMatch[3] ?? urlMatch[4] ?? "";
     const trimmed = val.trim();
     if (
-      val.startsWith("$") || URL_ANGLE_PLACEHOLDER_RE.test(trimmed) ||
-      isNonAnglePlaceholder(trimmed)
+      !strict && (val.startsWith("$") || URL_ANGLE_PLACEHOLDER_RE.test(trimmed) ||
+        isNonAnglePlaceholder(trimmed))
     ) {
       continue;
     }
-    if (val.length < 8 || hasPlaceholderWord(val) || hasDegenerateEntropy(val)) {
+    if (!strict && (val.length < 8 || hasPlaceholderWord(val) || hasDegenerateEntropy(val))) {
       continue;
     }
-    if (JWT_TOKEN_PATTERN.test(val) && isCircleCiPresignedOutputUrlToken(text, val)) continue;
+    if (!strict && JWT_TOKEN_PATTERN.test(val) && isCircleCiPresignedOutputUrlToken(text, val)) {
+      continue;
+    }
     const lineIndex = lineIndexForOffset(text, urlMatch.index);
-    if (isPragmaSuppressedForLine(lines, lineIndex)) continue;
+    if (!strict && isPragmaSuppressedForLine(lines, lineIndex)) continue;
     return "URL-embedded token/key/secret parameter with a literal value";
   }
 
@@ -443,12 +452,12 @@ export function findCredentialLiteral(text: string): string | null {
   while ((match = genericRe.exec(text)) !== null) {
     let val = (match[1] ?? match[2] ?? match[3] ?? "").trim();
     val = val.replace(/^\\+/, "").replace(/\\+$/, "").trim();
-    if (!val || val.startsWith("$") || isPlaceholderValue(val)) {
+    if (!strict && (!val || val.startsWith("$") || isPlaceholderValue(val))) {
       continue; // export FOO="" or FOO=$BAR or FOO="<key>" — empty, var ref, or placeholder
     }
-    if (looksSynthetic(val)) continue;
+    if (!strict && looksSynthetic(val)) continue;
     const lineIndex = lineIndexForOffset(text, match.index);
-    if (isPragmaSuppressedForLine(lines, lineIndex)) continue;
+    if (!strict && isPragmaSuppressedForLine(lines, lineIndex)) continue;
     return "generic KEY/TOKEN/SECRET/PASSWORD export with a literal value";
   }
 
