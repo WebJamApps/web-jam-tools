@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { dispatchClaude } from "../src/director/dispatch.ts";
 import {
+  githubTransferSource,
   launchOpusTransfer,
   prepareOpusTransfer,
   reconcileOpusTransfer,
@@ -8,7 +9,7 @@ import {
   type TransferSource,
 } from "../src/director/transfer.ts";
 import type { IssueMetadata, PickupSource } from "../src/director/routing.ts";
-import { activeAssignment, type HandoffRequest } from "../src/director/record.ts";
+import { activeAssignment, type Assignment, type HandoffRequest } from "../src/director/record.ts";
 import { recordAssignmentProgress, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
@@ -47,6 +48,59 @@ const capacity = () => ({
   sourceRef: "fixture-report",
   observedAt: new Date(Date.now() - 1000).toISOString(),
   validUntil: new Date(Date.now() + 60000).toISOString(),
+});
+
+Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks and refuses missing evidence", async () => {
+  const assignment = {
+    ...request,
+    key: `${repo}#2355`,
+    status: "dispatched",
+    handoffs: [],
+    worker: { ...request.worker, sessionRef: "session" },
+    worktree: "/tmp/checkout",
+    pullRequest: { number: 50 },
+  } as Assignment;
+  const pickup: PickupSource = {
+    capacity: () => Promise.resolve(capacity()),
+    readIssue: () => Promise.reject(new Error("unused")),
+    editLabels: () => Promise.reject(new Error("unused")),
+  };
+  let head = "branch";
+  let inline: unknown = [[]];
+  const source = githubTransferSource(pickup, undefined, {
+    fingerprint: () => Promise.resolve("b".repeat(64)),
+    read: (_command, args) =>
+      Promise.resolve(
+        args[0] === "remote"
+          ? `https://github.com/${repo}.git`
+          : args[0] === "branch"
+          ? "branch"
+          : args[0] === "rev-parse"
+          ? "a".repeat(40)
+          : args[0] === "api"
+          ? JSON.stringify(inline)
+          : JSON.stringify({
+            number: 50,
+            state: "OPEN",
+            headRefName: head,
+            headRefOid: "c".repeat(40),
+            baseRefName: "dev",
+            isCrossRepository: false,
+            headRepository: { nameWithOwner: repo },
+            reviews: [],
+            comments: [],
+            statusCheckRollup: [],
+          }),
+      ),
+  });
+  const snapshot = await source.snapshot(assignment);
+  assertEquals(snapshot.branchHead, "a".repeat(40));
+  assertEquals(snapshot.findingsDigest.length, 64);
+  head = "another-branch";
+  await assertRejects(() => source.snapshot(assignment));
+  head = "branch";
+  inline = [];
+  await assertRejects(() => source.snapshot(assignment));
 });
 
 for (const interrupt of [false, true]) {

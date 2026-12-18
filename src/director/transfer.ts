@@ -40,6 +40,10 @@ export interface TransferSource {
 export function githubTransferSource(
   pickup: PickupSource,
   director?: DirectorOptions,
+  fixtures?: {
+    read: (command: string, args: string[], cwd: string) => Promise<string>;
+    fingerprint: (cwd: string) => Promise<string>;
+  },
 ): TransferSource {
   return {
     async snapshot(assignment) {
@@ -48,6 +52,7 @@ export function githubTransferSource(
       }
       const cwd = assignment.worktree;
       const read = async (command: string, args: string[]) => {
+        if (fixtures) return await fixtures.read(command, args, cwd);
         const result = await new Deno.Command(command, {
           args,
           cwd,
@@ -64,7 +69,7 @@ export function githubTransferSource(
         read("git", ["remote", "get-url", "origin"]),
         read("git", ["branch", "--show-current"]),
         read("git", ["rev-parse", "HEAD"]),
-        (await import("./progress.ts")).worktreeFingerprint(cwd),
+        await (fixtures?.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint)(cwd),
         freshRoute(pickup, director),
       ]);
       const expected = assignment.repository.toLowerCase();
@@ -87,13 +92,15 @@ export function githubTransferSource(
           "--repo",
           assignment.repository,
           "--json",
-          "number,state,headRefName,headRefOid,baseRefName,reviews,comments,statusCheckRollup",
+          "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository,reviews,comments,statusCheckRollup",
         ]);
         const pr = JSON.parse(raw);
         if (
           pr.number !== assignment.pullRequest.number || pr.state !== "OPEN" ||
           pr.headRefName !== branch ||
           !/^[0-9a-f]{40,64}$/i.test(pr.headRefOid) || pr.baseRefName !== "dev" ||
+          pr.isCrossRepository !== false ||
+          pr.headRepository?.nameWithOwner?.toLowerCase() !== expected ||
           !Array.isArray(pr.reviews) || !Array.isArray(pr.comments) ||
           !Array.isArray(pr.statusCheckRollup)
         ) {
