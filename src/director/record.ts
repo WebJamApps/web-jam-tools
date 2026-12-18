@@ -186,6 +186,18 @@ export interface TransferIntent {
   recordedAt: string;
 }
 
+export interface StaleIntent {
+  id: string;
+  assignment: string;
+  handoffId: string;
+  oldLabel: string;
+  workerLabel: string;
+  reason: string;
+  evidenceRef: string;
+  metadataDigest: string;
+  status: "intended" | "verified" | "launching";
+}
+
 export interface RunRecord {
   schema: typeof RECORD_SCHEMA;
   runId: string;
@@ -204,6 +216,7 @@ export interface RunRecord {
   usageLimits?: UsageLimit[];
   routingIntents?: RoutingIntent[];
   transferIntents?: TransferIntent[];
+  staleIntents?: StaleIntent[];
   /** Fields owned by later steps (wait deadline, alerts, usage limits) are kept on rewrite. */
   [key: string]: unknown;
 }
@@ -582,6 +595,24 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       oneOf(item.status, ["intended", "verified", "launching", "completed"], `${where}.status`);
     });
   }
+  if (value.staleIntents !== undefined) {
+    objects(value.staleIntents, "staleIntents").forEach((item, index) => {
+      const where = `staleIntents[${index}]`;
+      for (
+        const field of [
+          "id",
+          "assignment",
+          "handoffId",
+          "oldLabel",
+          "workerLabel",
+          "reason",
+          "evidenceRef",
+          "metadataDigest",
+        ]
+      ) text(item[field], `${where}.${field}`);
+      oneOf(item.status, ["intended", "verified", "launching"], `${where}.status`);
+    });
+  }
   return value as RunRecord;
 }
 
@@ -590,6 +621,40 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
 
 function copy(record: RunRecord): RunRecord {
   return structuredClone(record);
+}
+
+export function transitionStale(
+  record: RunRecord,
+  intent: StaleIntent,
+  from?: "intended" | "verified",
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, intent.assignment);
+  if (
+    !assignment || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== intent.handoffId ||
+    next.pendingQuestions.some((question) =>
+      !question.answer && (!question.assignment || question.assignment === intent.assignment)
+    )
+  ) throw new RecordRuleError("Stale correction no longer owns its handoff");
+  next.staleIntents ??= [];
+  const current = next.staleIntents.find((item) => item.id === intent.id);
+  if (!from) {
+    if (
+      current || intent.status !== "intended" ||
+      next.staleIntents.some((item) => item.handoffId === intent.handoffId)
+    ) throw new RecordRuleError("Duplicate stale correction");
+    next.staleIntents.push({ ...intent });
+  } else {
+    if (
+      !current || current.status !== from ||
+      JSON.stringify({ ...current, status: intent.status }) !== JSON.stringify(intent) ||
+      !((from === "intended" && intent.status === "verified") ||
+        (from === "verified" && intent.status === "launching"))
+    ) throw new RecordRuleError("Stale correction changed before transition");
+    current.status = intent.status;
+  }
+  return next;
 }
 
 export function newRunRecord(input: {

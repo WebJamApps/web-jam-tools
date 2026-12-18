@@ -33,6 +33,12 @@ import {
   reconcileOpusTransfer,
   type TransferSource,
 } from "../src/director/transfer.ts";
+import {
+  launchStaleCorrection,
+  prepareStaleCorrection,
+  reconcileStaleCorrection,
+  type StaleSource,
+} from "../src/director/stale.ts";
 
 interface CommandOptions {
   director?: DirectorOptions;
@@ -48,6 +54,7 @@ interface CommandOptions {
   ultracodeEvidence?:
     import("../src/director/dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
   transferSource?: TransferSource;
+  triage?: StaleSource;
   transferStopped?: (
     assignment: import("../src/director/record.ts").Assignment,
   ) => Promise<boolean>;
@@ -110,6 +117,44 @@ export async function directorCommand(
   if (command === "observe-codex" && rest.length === 4) {
     await observeCodexHandoff(rest[0], rest[1], rest[2], rest[3], options.director);
     return { observed: true };
+  }
+  if (
+    (command === "prepare-stale" && rest.length === 4) ||
+    (command === "launch-stale" && rest.length === 4) ||
+    (command === "reconcile-stale" && rest.length === 3)
+  ) {
+    const [runId, subject, third, fourth] = rest;
+    const repoDir = command === "prepare-stale" ? fourth : third;
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(
+          home,
+          () => Promise.reject(new Error("capacity is not used by stale triage")),
+        )
+        : undefined);
+    if (!pickup || !options.triage) throw new Error("Verified triage evidence is required");
+    const settings = {
+      director: options.director,
+      pickup,
+      triage: options.triage,
+      discover: options.discover,
+      readiness: options.readiness ?? githubReadiness(githubExistingWork(repoDir)),
+    };
+    if (command === "reconcile-stale") {
+      await reconcileStaleCorrection(runId, subject, settings);
+      return { reconciled: true };
+    }
+    return command === "prepare-stale"
+      ? await prepareStaleCorrection(runId, subject, issueNumber(third), settings)
+      : await launchStaleCorrection(runId, subject, {
+        ...settings,
+        cwd: repoDir,
+        prompt: fourth,
+        launchAgy: options.launchAgy,
+        launchClaude: options.launch,
+        verifyWorktree: options.verifyAgyWorktree,
+      });
   }
   if (
     (command === "prepare-opus-transfer" || command === "launch-opus-transfer" ||

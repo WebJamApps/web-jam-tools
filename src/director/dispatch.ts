@@ -41,7 +41,7 @@ function blockedQuestion(
   };
 }
 
-function claudeLimit(
+export function claudeLimit(
   key: string,
   model: string,
   outcome: ClaudeOutcome,

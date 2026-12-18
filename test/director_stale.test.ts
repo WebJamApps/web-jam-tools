@@ -1,0 +1,165 @@
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  launchStaleCorrection,
+  prepareStaleCorrection,
+  reconcileStaleCorrection,
+  type StaleAssessment,
+} from "../src/director/stale.ts";
+import type { IssueMetadata, PickupSource } from "../src/director/routing.ts";
+import { activeAssignment } from "../src/director/record.ts";
+import { startRun } from "../src/director/run.ts";
+import { readRun } from "../src/director/store.ts";
+import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
+import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
+import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { directorCommand } from "../scripts/director.ts";
+
+for (const interrupt of [false, true]) {
+  Deno.test(`stale correction launches reserved worker${interrupt ? " after interrupted readback" : ""}`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+      const repo = "WebJamApps/web-jam-tools";
+      let issue: IssueMetadata = {
+        repository: repo,
+        number: 2355,
+        state: "OPEN",
+        title: "Guard",
+        body: "Guard",
+        author: "author",
+        labels: ["Terra", "Urgent"],
+        assignees: ["josh"],
+      };
+      let edits = 0, launched = 0, failReadback = false;
+      const pickup: PickupSource = {
+        capacity: () => Promise.reject(new Error("unused")),
+        readIssue: () => {
+          if (failReadback) {
+            failReadback = false;
+            return Promise.reject(new Error("unreadable"));
+          }
+          return Promise.resolve(structuredClone(issue));
+        },
+        editLabels: (_repo, _number, oldLabel, newLabel) => {
+          edits++;
+          failReadback = interrupt && edits === 1;
+          issue = {
+            ...issue,
+            labels: [...issue.labels.filter((label) => label !== oldLabel), newLabel],
+          };
+          return Promise.resolve();
+        },
+      };
+      let existing = false;
+      const readiness = {
+        issue: () =>
+          Promise.resolve({
+            state: "OPEN",
+            labels: issue.labels,
+            body: "",
+            totalBlockedBy: 0,
+            openBlockedBy: 0,
+          }),
+        blockers: () => Promise.resolve([]),
+        existingWork: () => Promise.resolve(existing),
+        modelLabels: loadModelLabels,
+      };
+      const assessment: StaleAssessment = {
+        oldLabel: "Terra",
+        workerLabel: "Opus",
+        reason: "The guard change requires complex multi-file judgment",
+        evidenceRef: "design-and-issue",
+        observedAt: new Date(Date.now() - 1000).toISOString(),
+        validUntil: new Date(Date.now() + 60000).toISOString(),
+        clearMismatch: true,
+        conflictingHumanChoice: false,
+        reviewerAvailable: true,
+        independentReviewer: true,
+        request: {
+          repository: repo,
+          number: 2355,
+          skill: "work-issue",
+          worker: {
+            tool: "claude-code",
+            model: "claude-opus-5-5",
+            effort: "high",
+            ultracode: false,
+          },
+        },
+      };
+      let current = assessment;
+      const discover: DiscoveryProducer = (scope) => discoverWithLabels(issue.labels)(scope);
+      const options = {
+        director,
+        pickup,
+        readiness,
+        triage: { assess: () => Promise.resolve(current) },
+        discover,
+      };
+      current = { ...assessment, conflictingHumanChoice: true };
+      await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+      current = { ...assessment, clearMismatch: false };
+      await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+      current = { ...assessment, reviewerAvailable: false };
+      await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+      current = { ...assessment, validUntil: new Date(Date.now() - 1).toISOString() };
+      await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+      current = { ...assessment, evidenceRef: "" };
+      await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+      current = assessment;
+      existing = true;
+      await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+      existing = false;
+      await assertRejects(() => prepareStaleCorrection(run.runId, repo, 9999, options));
+      assertEquals(edits, 0);
+      current = assessment;
+      let correction: { id: string; key: string; handoffId: string };
+      if (interrupt) {
+        await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+        const interrupted = await readRun(run.runId, director);
+        assert("record" in interrupted);
+        const intent = interrupted.record.staleIntents![0];
+        await reconcileStaleCorrection(run.runId, intent.id, options);
+        correction = { id: intent.id, key: intent.assignment, handoffId: intent.handoffId };
+      } else {correction = await directorCommand([
+          "prepare-stale",
+          run.runId,
+          repo,
+          "2355",
+          fx.root,
+        ], options) as typeof correction;}
+      assertEquals(edits, 1);
+      assertEquals(issue.labels.sort(), ["Opus", "Urgent"]);
+      assertEquals(issue.assignees, ["josh"]);
+      const launchClaude = () => {
+        launched++;
+        return Promise.resolve({
+          evidence: { reportedModel: "claude-opus-5-5", sessionRef: "session" },
+          turn: "finished" as const,
+        });
+      };
+      if (interrupt) {
+        await launchStaleCorrection(run.runId, correction.id, {
+          ...options,
+          cwd: fx.root,
+          prompt: "work",
+          launchClaude,
+        });
+      } else {await directorCommand(["launch-stale", run.runId, correction.id, fx.root, "work"], {
+          ...options,
+          launch: launchClaude,
+        });}
+      assertEquals(launched, 1);
+      const saved = await readRun(run.runId, director);
+      assert("record" in saved);
+      assertEquals(activeAssignment(saved.record, correction.key)?.worker.sessionRef, "session");
+      await assertRejects(() =>
+        launchStaleCorrection(run.runId, correction.id, {
+          ...options,
+          cwd: fx.root,
+          prompt: "duplicate",
+        })
+      );
+    }));
+}

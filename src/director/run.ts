@@ -48,8 +48,10 @@ import {
   type RunRecord,
   type RunScope,
   setAssignmentProgress,
+  type StaleIntent,
   takeOver,
   type TransferIntent,
+  transitionStale,
   type UsageLimit,
   verifyRoutingIntent,
 } from "./record.ts";
@@ -298,6 +300,7 @@ function changeRun(
           "usageLimits",
           "routingIntents",
           "transferIntents",
+          "staleIntents",
         ].some((
           key,
         ) => JSON.stringify(next[key]) !== JSON.stringify(record[key]))
@@ -587,6 +590,15 @@ export function recordRoutingIntent(
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return changeRun(runId, (record) => addRoutingIntent(record, intent), true, options);
+}
+
+export function recordStaleTransition(
+  runId: string,
+  intent: StaleIntent,
+  from?: "intended" | "verified",
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => transitionStale(record, intent, from), true, options);
 }
 
 export function recordRoutingReadback(
