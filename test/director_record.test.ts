@@ -1,0 +1,367 @@
+import { assert, assertEquals, assertFalse, assertThrows } from "@std/assert";
+import {
+  activeAssignment,
+  addApprovalRef,
+  addHandoffIntent,
+  addPendingQuestion,
+  answerQuestion,
+  approvalApplies,
+  type ApprovalRef,
+  assignmentKey,
+  consumeApproval,
+  endAssignment,
+  type HandoffRequest,
+  newRunRecord,
+  parseRunRecord,
+  recordHandoffOutcome,
+  RecordRuleError,
+  type RunRecord,
+  takeOver,
+  unansweredQuestions,
+  type WorkerRef,
+} from "../src/director/record.ts";
+import { ASTRA_AUTHOR, EPIC_SCOPE, SESSION_A, SESSION_B } from "./support/director_fixture.ts";
+
+const RUN_ID = "20261218T090000Z-0123abcd";
+const NOW = "2026-12-18T09:00:00.000Z";
+const LATER = "2026-12-18T09:05:00.000Z";
+const KEY = "WebJamApps/web-jam-tools#2353";
+
+const WORKERS: Record<string, WorkerRef> = {
+  codex: { tool: "codex", model: "gpt-6.1-terra" },
+  claude: { tool: "claude-code", model: "claude-opus-5-5", effort: "xhigh", ultracode: true },
+  agy: { tool: "agy", model: "gemini-hydrogen", effort: "high" },
+};
+
+function fresh(): RunRecord {
+  return newRunRecord({
+    runId: RUN_ID,
+    scope: EPIC_SCOPE,
+    coordinator: { sessionId: SESSION_A, author: ASTRA_AUTHOR },
+    now: NOW,
+  });
+}
+
+function request(worker: WorkerRef = WORKERS.claude, number = 2353): HandoffRequest {
+  return { repository: "WebJamApps/web-jam-tools", number, skill: "work-issue", worker };
+}
+
+function intended(worker: WorkerRef = WORKERS.claude): RunRecord {
+  return addHandoffIntent(fresh(), request(worker), "handoff-1", NOW);
+}
+
+function rule(fn: () => unknown, includes: string): void {
+  assertThrows(fn, RecordRuleError, includes);
+}
+
+Deno.test("a new run validates and starts with its coordinator at generation 1", () => {
+  const record = fresh();
+  assertEquals(record.status, "active");
+  assertEquals(record.coordinator, {
+    sessionId: SESSION_A,
+    author: ASTRA_AUTHOR,
+    since: NOW,
+    generation: 1,
+  });
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(record)), RUN_ID), record);
+  rule(
+    () =>
+      newRunRecord({
+        runId: RUN_ID,
+        scope: { ...EPIC_SCOPE, repository: "web-jam-tools" },
+        coordinator: { sessionId: SESSION_A, author: ASTRA_AUTHOR },
+        now: NOW,
+      }),
+    "scope.repository",
+  );
+});
+
+Deno.test("assignment keys keep the repository with the number", () => {
+  assertEquals(assignmentKey("WebJamApps/JaMmusic", 12), "WebJamApps/JaMmusic#12");
+  assertFalse(
+    assignmentKey("WebJamApps/JaMmusic", 12) === assignmentKey("WebJamApps/web-jam-back", 12),
+  );
+  rule(() => assignmentKey("JaMmusic", 12), "Owner/Repo");
+  rule(() => assignmentKey("WebJamApps/JaMmusic", 0), "positive");
+});
+
+Deno.test("an intended handoff is recorded before dispatch, for each tool", () => {
+  for (const worker of Object.values(WORKERS)) {
+    const record = intended(worker);
+    const assignment = activeAssignment(record, KEY)!;
+    assertEquals(assignment.status, "intended");
+    assertEquals(assignment.worker, worker);
+    assertEquals(assignment.handoffs, [{ id: "handoff-1", intendedAt: NOW }]);
+  }
+});
+
+Deno.test("each tool's worker needs the settings 'Both surfaces' names", () => {
+  const cases: Array<[WorkerRef, string]> = [
+    [{ tool: "codex", model: "" }, "named model"],
+    [{ tool: "claude-code", model: "claude-opus-5-5", ultracode: true }, "effort"],
+    [{ tool: "claude-code", model: "claude-opus-5-5", effort: "xhigh" }, "Ultracode"],
+    [{ tool: "agy", model: "gemini-hydrogen" }, "supported effort"],
+    [
+      { tool: "agy", model: "gemini-hydrogen", effort: "high", ultracode: true },
+      "Only a Claude Code",
+    ],
+    [{ ...WORKERS.codex, sessionRef: "planned" }, "worker's result"],
+    [{ tool: "cursor" as WorkerRef["tool"], model: "x" }, "Unknown worker tool"],
+  ];
+  for (const [worker, message] of cases) rule(() => intended(worker), message);
+  rule(
+    () =>
+      addHandoffIntent(
+        fresh(),
+        { ...request(), skill: "deploy" as HandoffRequest["skill"] },
+        "h",
+        NOW,
+      ),
+    "Unknown skill",
+  );
+});
+
+Deno.test("one active owner per assignment within a run", () => {
+  const record = intended();
+  rule(
+    () => addHandoffIntent(record, request(WORKERS.agy), "handoff-2", LATER),
+    "already intended",
+  );
+  const other = addHandoffIntent(record, request(WORKERS.agy, 2354), "handoff-2", LATER);
+  assertEquals(other.assignments.length, 2);
+  const released = endAssignment(record, KEY, "released", "Josh reassigned it");
+  const again = addHandoffIntent(released, request(WORKERS.agy), "handoff-2", LATER);
+  assertEquals(activeAssignment(again, KEY)!.worker, WORKERS.agy);
+  assertEquals(again.assignments.length, 2);
+});
+
+Deno.test("permitted outcome: the worker reports the assigned model and its session", () => {
+  const record = recordHandoffOutcome(intended(), KEY, "handoff-1", {
+    reportedModel: "claude-opus-5-5",
+    sessionRef: "claude-session-1",
+    exitCode: 0,
+  }, LATER);
+  const assignment = activeAssignment(record, KEY)!;
+  assertEquals(assignment.status, "dispatched");
+  assertEquals(assignment.worker.sessionRef, "claude-session-1");
+  assertEquals(assignment.handoffs[0].outcome?.status, "dispatched");
+  assertEquals(assignment.handoffs[0].outcome?.exitCode, 0);
+});
+
+Deno.test("indeterminate outcome: an exit status alone, or a result missing model or session", () => {
+  for (
+    const [evidence, missing] of [
+      [{ exitCode: 0 }, "model and session"],
+      [{ exitCode: 0, sessionRef: "s-1" }, "no model"],
+      [{ reportedModel: "claude-opus-5-5" }, "no session"],
+      [{}, "model and session"],
+    ] as const
+  ) {
+    const record = recordHandoffOutcome(intended(), KEY, "handoff-1", evidence, LATER);
+    const assignment = activeAssignment(record, KEY)!;
+    assertEquals(assignment.status, "uncertain");
+    assert(assignment.handoffs[0].outcome!.reason.includes(missing));
+    assertEquals(assignment.worker.sessionRef, undefined);
+  }
+});
+
+Deno.test("denied outcome: a worker reporting another model holds the assignment for Josh", () => {
+  const record = recordHandoffOutcome(intended(), KEY, "handoff-1", {
+    reportedModel: "claude-sonnet-5-5",
+    sessionRef: "claude-session-1",
+  }, LATER);
+  const assignment = activeAssignment(record, KEY)!;
+  assertEquals(assignment.status, "identity-mismatch");
+  assertEquals(assignment.worker.sessionRef, undefined);
+  rule(
+    () =>
+      recordHandoffOutcome(record, KEY, "handoff-1", {
+        reportedModel: "claude-opus-5-5",
+        sessionRef: "s",
+      }, LATER),
+    "already recorded identity-mismatch",
+  );
+  rule(() => addHandoffIntent(record, request(), "handoff-2", LATER), "already identity-mismatch");
+  rule(() => endAssignment(record, KEY, "completed", "done"), "only verified");
+  assertFalse(activeAssignment(endAssignment(record, KEY, "failed", "Josh said so"), KEY));
+});
+
+Deno.test("an uncertain handoff is verified before it is replaced; other outcomes are final", () => {
+  const uncertain = recordHandoffOutcome(intended(), KEY, "handoff-1", { exitCode: 0 }, LATER);
+  rule(() => addHandoffIntent(uncertain, request(), "handoff-2", LATER), "verify that handoff");
+  rule(() => endAssignment(uncertain, KEY, "completed", "done"), "uncertain");
+  const verified = recordHandoffOutcome(uncertain, KEY, "handoff-1", {
+    reportedModel: "claude-opus-5-5",
+    sessionRef: "claude-session-1",
+  }, LATER);
+  assertEquals(activeAssignment(verified, KEY)!.status, "dispatched");
+  rule(
+    () => recordHandoffOutcome(verified, KEY, "handoff-1", { exitCode: 1 }, LATER),
+    "already recorded dispatched",
+  );
+  rule(() => recordHandoffOutcome(verified, KEY, "handoff-9", {}, LATER), "does not belong");
+  const done = endAssignment(verified, KEY, "completed", "Merged");
+  assertEquals(done.assignments[0].status, "completed");
+  rule(() => recordHandoffOutcome(done, KEY, "handoff-1", {}, LATER), "no active assignment");
+  rule(() => endAssignment(done, KEY, "failed", "x"), "no active assignment");
+  rule(() => endAssignment(verified, KEY, "completed", ""), "needs a reason");
+});
+
+Deno.test("a worker verified never to have started frees the assignment", () => {
+  const record = recordHandoffOutcome(intended(), KEY, "handoff-1", { notStarted: true }, LATER);
+  assertEquals(record.assignments[0].status, "failed");
+  assertEquals(activeAssignment(record, KEY), undefined);
+  assertEquals(addHandoffIntent(record, request(), "handoff-2", LATER).assignments.length, 2);
+});
+
+Deno.test("pending questions are kept until answered", () => {
+  const asked = addPendingQuestion(fresh(), {
+    id: "q-1",
+    text: "Hand the fix to Neon?",
+    from: "claude-code claude-session-1",
+    assignment: KEY,
+    askedAt: NOW,
+  });
+  rule(
+    () => addPendingQuestion(asked, { id: "q-1", text: "again", from: "x", askedAt: NOW }),
+    "already recorded",
+  );
+  assertEquals(unansweredQuestions(asked).map((q) => q.id), ["q-1"]);
+  const answered = answerQuestion(asked, "q-1", "Yes", LATER);
+  assertEquals(unansweredQuestions(answered), []);
+  rule(() => answerQuestion(answered, "q-1", "No", LATER), "already answered");
+  rule(() => answerQuestion(asked, "q-9", "No", LATER), "No pending question");
+});
+
+Deno.test("a saved approval applies only while it still covers the same action", () => {
+  const base: Omit<ApprovalRef, "id" | "scope"> = {
+    action: "lift-queue-limit",
+    target: RUN_ID,
+    sessionId: SESSION_A,
+    recordedAt: NOW,
+  };
+  let record = fresh();
+  record = addApprovalRef(record, { ...base, id: "run-1", scope: "run" });
+  record = addApprovalRef(record, { ...base, id: "session-1", scope: "session" });
+  record = addApprovalRef(record, {
+    ...base,
+    id: "push-1",
+    scope: "force-push",
+    action: "force-push",
+    target: "WebJamApps/web-jam-tools PR 2400",
+  });
+  rule(() => addApprovalRef(record, { ...base, id: "run-1", scope: "run" }), "already recorded");
+  const same = { sessionId: SESSION_A, action: "lift-queue-limit", target: RUN_ID };
+  const resumed = { ...same, sessionId: SESSION_B };
+  assertEquals(approvalApplies(record, "run-1", resumed), { applies: true });
+  assertEquals(approvalApplies(record, "session-1", same), { applies: true });
+  const transferred = approvalApplies(record, "session-1", resumed);
+  assert(!transferred.applies && transferred.reason.includes("cannot transfer"));
+  const push = approvalApplies(record, "push-1", {
+    sessionId: SESSION_A,
+    action: "force-push",
+    target: "WebJamApps/web-jam-tools PR 2400",
+  });
+  assert(!push.applies && push.reason.includes("guarded push prompt"));
+  const changed = approvalApplies(record, "run-1", { ...same, target: "another-run" });
+  assert(!changed.applies && changed.reason.includes("not lift-queue-limit on another-run"));
+  const missing = approvalApplies(record, "nope", same);
+  assert(!missing.applies && missing.reason.includes("No approval"));
+  const used = consumeApproval(record, "run-1", LATER);
+  const consumed = approvalApplies(used, "run-1", same);
+  assert(!consumed.applies && consumed.reason.includes("was used"));
+  rule(() => consumeApproval(used, "run-1", LATER), "already used");
+  rule(() => consumeApproval(used, "nope", LATER), "No approval");
+});
+
+Deno.test("a takeover raises the generation and keeps the earlier coordinator", () => {
+  const paused = { ...fresh(), status: "paused" as const };
+  const next = takeOver(paused, { sessionId: SESSION_B, author: ASTRA_AUTHOR }, LATER);
+  assertEquals(next.coordinator, {
+    sessionId: SESSION_B,
+    author: ASTRA_AUTHOR,
+    since: LATER,
+    generation: 2,
+  });
+  assertEquals(next.previousCoordinators, [{ ...paused.coordinator, endedAt: LATER }]);
+  assertEquals(next.status, "active");
+  assertEquals(paused.coordinator.sessionId, SESSION_A);
+});
+
+Deno.test("an invalid record is unreadable, never partly trusted; later fields are kept", () => {
+  const good = JSON.parse(JSON.stringify(intended())) as Record<string, unknown>;
+  const withLater = { ...good, waitDeadline: LATER, alerts: [{ id: "a-1" }] };
+  assertEquals(parseRunRecord(withLater, RUN_ID).waitDeadline, LATER);
+  const assignment = (good.assignments as Record<string, unknown>[])[0];
+  const broken: Array<[(record: Record<string, unknown>) => void, string]> = [
+    [(r) => (r.schema = 2), "schema"],
+    [(r) => (r.runId = "20261218T090000Z-ffffffff"), "runId"],
+    [(r) => (r.status = "running"), "status"],
+    [(r) => delete r.coordinator, "coordinator"],
+    [(r) => (r.coordinator = { ...(r.coordinator as object), generation: 0 }), "generation"],
+    [(r) => (r.scope = { kind: "epic", repository: "WebJamApps/x", goal: "g" }), "scope.epic"],
+    [(r) => (r.assignments = [{ ...assignment, key: "WebJamApps/x#1" }]), "does not match"],
+    [(r) => (r.assignments = [{ ...assignment, handoffs: [] }]), "intended handoff"],
+    [(r) => (r.assignments = [{ ...assignment, status: "running" }]), "status"],
+    [(r) => (r.assignments = [assignment, { ...assignment }]), "two active owners"],
+    [(r) => (r.assignments = [{ ...assignment, worker: { tool: "codex" } }]), "worker.model"],
+    [
+      (r) => (r.assignments = [{ ...assignment, worker: { ...WORKERS.claude, ultracode: "yes" } }]),
+      "ultracode",
+    ],
+    [
+      (
+        r,
+      ) => (r.approvals = [{
+        id: "a",
+        action: "x",
+        target: "y",
+        scope: "forever",
+        sessionId: SESSION_A,
+      }]),
+      "scope",
+    ],
+    [(r) => (r.pendingQuestions = [{ id: "q" }]), "pendingQuestions[0].text"],
+    [(r) => (r.issues = [{ key: KEY, status: "open" }]), "issues[0].status"],
+    [(r) => (r.dependencies = "none"), "dependencies"],
+    [(r) => (r.decisions = [null]), "decisions[0]"],
+    [(r) => (r.previousCoordinators = [{}]), "previousCoordinators[0]"],
+    [(r) => (r.scope = "epic"), "scope: must be an object"],
+    [(r) => (r.assignments = [{ ...assignment, worker: "claude" }]), "worker: must be an object"],
+    [(r) => (r.assignments = [{ ...assignment, key: "web-jam-tools#2353" }]), "Owner/Repo#number"],
+    [
+      (
+        r,
+      ) => (r.assignments = [{
+        ...assignment,
+        handoffs: [{ id: "h", intendedAt: NOW, outcome: "done" }],
+      }]),
+      "outcome: must be an object",
+    ],
+    [
+      (
+        r,
+      ) => (r.assignments = [{
+        ...assignment,
+        handoffs: [{
+          id: "h",
+          intendedAt: NOW,
+          outcome: { status: "merged", recordedAt: NOW, reason: "r" },
+        }],
+      }]),
+      "outcome.status",
+    ],
+    [(r) => (r.dependencies = [{ issue: KEY }]), "dependencies[0].blockedBy"],
+  ];
+  for (const [damage, field] of broken) {
+    const copy = structuredClone(good);
+    damage(copy);
+    assertThrows(() => parseRunRecord(copy, RUN_ID), Error, field);
+  }
+  assertThrows(() => parseRunRecord([], RUN_ID), Error, "record");
+  const ended = { ...assignment, status: "released" };
+  assertEquals(
+    parseRunRecord({ ...good, assignments: [ended, assignment] }, RUN_ID).assignments.length,
+    2,
+  );
+});

@@ -1,0 +1,333 @@
+/**
+ * src/director/run.ts — one coordinator per run and one owner per assignment, across processes
+ * ("Both surfaces" and "Recovery after interruptions" in
+ * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ *
+ * Every operation first verifies the running Codex session as a permitted coordinator, then
+ * changes the record only under the run's lock. Only the session recorded as the run's
+ * coordinator may change it; `$director resume` is the one way another session takes a run over,
+ * and the earlier session's later changes are refused. An assignment becomes active only under the
+ * ownership lock shared by every run, after every other run's record has been read: if another
+ * run holds it, or a record cannot be read, the claim is refused.
+ */
+import {
+  type CoordinatorCheckOptions,
+  type CoordinatorIdentity,
+  DirectorRefusal,
+  verifyCoordinator,
+} from "./identity.ts";
+import {
+  ACTIVE_STATUSES,
+  activeAssignment,
+  addHandoffIntent,
+  assignmentKey,
+  type CoordinatorRecord,
+  endAssignment,
+  type HandoffEvidence,
+  type HandoffRequest,
+  newRunRecord,
+  recordHandoffOutcome,
+  RecordRuleError,
+  type RunRecord,
+  type RunScope,
+  takeOver,
+} from "./record.ts";
+import {
+  listRuns,
+  newRunId,
+  ownershipLockPath,
+  readRun,
+  runPaths,
+  runsDir,
+  RunStoreError,
+  saveRecord,
+  type StoreOptions,
+  withFileLock,
+} from "./store.ts";
+
+export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
+  now?: () => Date;
+}
+
+function nowIso(options: DirectorOptions): string {
+  return (options.now?.() ?? new Date()).toISOString();
+}
+
+/** Report record-rule and storage failures as refusals; nothing was saved when one is thrown. */
+async function refusing<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (error instanceof RecordRuleError) throw new DirectorRefusal("conflict", error.message);
+    if (error instanceof RunStoreError) throw new DirectorRefusal("unreadable", error.message);
+    throw error;
+  }
+}
+
+function describeScope(scope: RunScope): string {
+  return scope.kind === "epic"
+    ? `Epic ${scope.repository}#${scope.epic}`
+    : `Urgent issues in ${scope.repository}`;
+}
+
+function sameScope(a: RunScope, b: RunScope): boolean {
+  if (a.kind !== b.kind || a.repository.toLowerCase() !== b.repository.toLowerCase()) return false;
+  return a.kind === "urgent" || (b.kind === "epic" && a.epic === b.epic);
+}
+
+/** Read the run for a change by `identity`, refusing anything it may not change. */
+async function readOwned(
+  runId: string,
+  identity: CoordinatorIdentity,
+  options: DirectorOptions,
+): Promise<RunRecord> {
+  const read = await readRun(runId, options);
+  if ("missing" in read) {
+    throw new DirectorRefusal("unreadable", `Run ${runId} has no saved record`);
+  }
+  if ("unreadable" in read) throw new DirectorRefusal("unreadable", read.unreadable);
+  const { coordinator, status } = read.record;
+  if (coordinator.sessionId !== identity.sessionId) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Run ${runId} is coordinated by session ${coordinator.sessionId} (${coordinator.author}); another session takes it over only through $director resume`,
+    );
+  }
+  if (status === "complete") throw new DirectorRefusal("conflict", `Run ${runId} is complete`);
+  return read.record;
+}
+
+async function save(record: RunRecord, options: DirectorOptions): Promise<RunRecord> {
+  const next = { ...record, updatedAt: nowIso(options) };
+  await saveRecord(next, options);
+  return next;
+}
+
+/**
+ * Start a run for `scope`, coordinated by this session. Refuses when an unfinished run already
+ * covers the same scope, or when any run cannot be read to tell.
+ */
+export function startRun(scope: RunScope, options: DirectorOptions = {}): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      for (const run of await listRuns(options)) {
+        if ("unreadable" in run) {
+          throw new DirectorRefusal(
+            "unreadable",
+            `Run ${run.runId} cannot be read, so whether it already covers ${
+              describeScope(scope)
+            } is unknown: ${run.unreadable}`,
+          );
+        }
+        if (
+          "record" in run && run.record.status !== "complete" && sameScope(run.record.scope, scope)
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            `Run ${run.runId} already coordinates ${describeScope(scope)}; resume it instead`,
+          );
+        }
+      }
+      const now = options.now?.() ?? new Date();
+      const runId = newRunId(now);
+      const record = newRunRecord({
+        runId,
+        scope,
+        coordinator: { sessionId: identity.sessionId, author: identity.author },
+        now: now.toISOString(),
+      });
+      const paths = runPaths(runId, options);
+      try {
+        await Deno.mkdir(runsDir(options), { recursive: true, mode: 0o700 });
+        // Not recursive: a folder already there means the id is taken, so nothing is reused.
+        await Deno.mkdir(paths.dir, { mode: 0o700 });
+      } catch (error) {
+        throw new RunStoreError(`Cannot create the folder for run ${runId}: ${error}`);
+      }
+      await withFileLock(paths.lock, () => saveRecord(record, options), options);
+      return record;
+    }, options);
+  });
+}
+
+export interface ResumeCandidate {
+  runId: string;
+  repository?: string;
+  goal?: string;
+  status?: string;
+  updatedAt?: string;
+  unreadable?: string;
+}
+
+export type ResumeResult =
+  | { kind: "resumed"; record: RunRecord; previousCoordinator?: CoordinatorRecord }
+  | { kind: "choose"; candidates: ResumeCandidate[] }
+  | { kind: "none" };
+
+/**
+ * Resume a run in this session. With no run named, one unfinished run resumes; several, or any
+ * that cannot be read, are returned for Josh to choose between by repository and goal. A
+ * different session's run is taken over: the earlier coordinator can no longer change it.
+ */
+export function resumeRun(
+  runId: string | undefined,
+  options: DirectorOptions = {},
+): Promise<ResumeResult> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options);
+    let target = runId;
+    if (target === undefined) {
+      const candidates = (await listRuns(options)).flatMap((run): ResumeCandidate[] => {
+        if ("unreadable" in run) return [{ runId: run.runId, unreadable: run.unreadable }];
+        if (!("record" in run) || run.record.status === "complete") return [];
+        const { scope, status, updatedAt } = run.record;
+        return [{
+          runId: run.runId,
+          repository: scope.repository,
+          goal: scope.goal,
+          status,
+          updatedAt,
+        }];
+      });
+      if (candidates.length === 0) return { kind: "none" };
+      if (candidates.length > 1 || candidates[0].unreadable) return { kind: "choose", candidates };
+      target = candidates[0].runId;
+    }
+    const resumeId = target;
+    const paths = runPaths(resumeId, options);
+    return await withFileLock(paths.lock, async (): Promise<ResumeResult> => {
+      const read = await readRun(resumeId, options);
+      if ("missing" in read) {
+        throw new DirectorRefusal("unreadable", `Run ${resumeId} has no saved record`);
+      }
+      if ("unreadable" in read) throw new DirectorRefusal("unreadable", read.unreadable);
+      const record = read.record;
+      if (record.status === "complete") {
+        throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
+      }
+      if (record.coordinator.sessionId === identity.sessionId) {
+        if (record.status === "active") return { kind: "resumed", record };
+        return { kind: "resumed", record: await save({ ...record, status: "active" }, options) };
+      }
+      const next = takeOver(
+        record,
+        { sessionId: identity.sessionId, author: identity.author },
+        nowIso(options),
+      );
+      return {
+        kind: "resumed",
+        record: await save(next, options),
+        previousCoordinator: record.coordinator,
+      };
+    }, options);
+  });
+}
+
+function activeKeys(record: RunRecord): Set<string> {
+  return new Set(
+    record.assignments.filter((item) => ACTIVE_STATUSES.includes(item.status)).map((item) =>
+      item.key
+    ),
+  );
+}
+
+/**
+ * Change the run as its coordinator. `change` is pure. It cannot hand the run to another session
+ * or make an assignment active: that is {@link resumeRun} and {@link claimAssignment}.
+ */
+export function updateRun(
+  runId: string,
+  change: (record: RunRecord) => RunRecord,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options);
+    return await withFileLock(runPaths(runId, options).lock, async () => {
+      const record = await readOwned(runId, identity, options);
+      const next = change(structuredClone(record));
+      if (
+        next.runId !== record.runId ||
+        JSON.stringify(next.coordinator) !== JSON.stringify(record.coordinator) ||
+        JSON.stringify(next.previousCoordinators) !== JSON.stringify(record.previousCoordinators)
+      ) {
+        throw new DirectorRefusal("conflict", "A change cannot alter the run's coordinators");
+      }
+      const before = activeKeys(record);
+      const added = [...activeKeys(next)].filter((key) => !before.has(key));
+      if (added.length > 0) {
+        throw new DirectorRefusal(
+          "conflict",
+          `${added.join(", ")} can become active only through claimAssignment`,
+        );
+      }
+      return await save(next, options);
+    }, options);
+  });
+}
+
+/**
+ * Record the intended handoff for an assignment before dispatch, making this run its owner.
+ * Refuses when another run holds it, when any other run's record cannot be read, or when this run
+ * holds it already (including an earlier handoff whose outcome is uncertain).
+ */
+export function claimAssignment(
+  runId: string,
+  request: HandoffRequest,
+  options: DirectorOptions = {},
+): Promise<{ record: RunRecord; key: string; handoffId: string }> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options);
+    const key = assignmentKey(request.repository, request.number);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      for (const run of await listRuns(options)) {
+        if (run.runId === runId) continue;
+        if ("unreadable" in run) {
+          throw new DirectorRefusal(
+            "unreadable",
+            `Run ${run.runId} cannot be read, so whether it owns ${key} is unknown: ${run.unreadable}`,
+          );
+        }
+        const held = "record" in run ? activeAssignment(run.record, key) : undefined;
+        if (held) {
+          throw new DirectorRefusal(
+            "conflict",
+            `${key} is owned by run ${run.runId} (${held.worker.tool} ${held.worker.model}, ${held.status})`,
+          );
+        }
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        const record = await readOwned(runId, identity, options);
+        const handoffId = crypto.randomUUID();
+        const next = addHandoffIntent(record, request, handoffId, nowIso(options));
+        return { record: await save(next, options), key, handoffId };
+      }, options);
+    }, options);
+  });
+}
+
+/** Record what the worker's own result showed after dispatch; see `recordHandoffOutcome`. */
+export function recordOutcome(
+  runId: string,
+  key: string,
+  handoffId: string,
+  evidence: HandoffEvidence,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return updateRun(
+    runId,
+    (record) => recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options)),
+    options,
+  );
+}
+
+/** Complete, fail or release an assignment, freeing it for a new owner. */
+export function finishAssignment(
+  runId: string,
+  key: string,
+  status: "completed" | "failed" | "released",
+  reason: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return updateRun(runId, (record) => endAssignment(record, key, status, reason), options);
+}

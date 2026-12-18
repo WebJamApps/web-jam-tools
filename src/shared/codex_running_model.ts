@@ -127,10 +127,8 @@ export function readCodexSession(
   return readCodexSessionFromHookLib(options);
 }
 
-/** Resolve this session's signature using the same session lookup as authorization readers. */
-export async function codexRunningModel(options: RunningModelOptions = {}): Promise<string> {
-  const { path, text } = await readCodexSession(options);
-  const model = lastTurnModel(text, path);
+/** The single roster entry standing for `model`; none, two or an unreadable roster refuse. */
+async function soleRosterEntry(model: string, options: RunningModelOptions): Promise<string> {
   let roster: string[];
   try {
     roster = await (options.readRoster ?? readAuthorRoster)();
@@ -140,5 +138,65 @@ export async function codexRunningModel(options: RunningModelOptions = {}): Prom
   const entries = roster.filter((entry) => entry.toLowerCase().replaceAll(" ", "-") === model);
   if (entries.length === 0) throw new Error(`Model ${model} has no author roster entry`);
   if (entries.length > 1) throw new Error(`Two author roster entries stand for ${model}`);
-  return `Codex — ${entries[0]}`;
+  return entries[0];
+}
+
+/** Resolve this session's signature using the same session lookup as authorization readers. */
+export async function codexRunningModel(options: RunningModelOptions = {}): Promise<string> {
+  const { path, text } = await readCodexSession(options);
+  return `Codex — ${await soleRosterEntry(lastTurnModel(text, path), options)}`;
+}
+
+/** What one Codex session records about itself: its id, newest model and how it started. */
+export interface CodexIdentity {
+  threadId: string;
+  sessionPath: string;
+  /** The model the newest `turn_context` records. */
+  model: string;
+  /** The sole author roster entry standing for `model`. */
+  rosterName: string;
+  /** `Codex — <rosterName>`. */
+  author: string;
+  /** The payload of the session's single `session_meta` record. */
+  sessionMeta: Record<string, unknown>;
+}
+
+/**
+ * The single `session_meta` payload. Only the last line may be unreadable, because the running
+ * session can be part way through appending it; anything else damaged refuses.
+ */
+function soleSessionMeta(text: string, path: string): Record<string, unknown> {
+  const lines = text.split("\n").filter((line) => line.trim().length > 0);
+  const metadata: Record<string, unknown>[] = [];
+  for (const [index, line] of lines.entries()) {
+    let record: unknown;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      if (index === lines.length - 1) continue;
+      throw new Error(`Cannot read complete session records from ${path}`);
+    }
+    if (isRecord(record) && record.type === "session_meta") {
+      if (!isRecord(record.payload)) throw new Error(`Invalid session_meta in ${path}`);
+      metadata.push(record.payload);
+    }
+  }
+  if (metadata.length !== 1) throw new Error(`Expected one session_meta in ${path}`);
+  return metadata[0];
+}
+
+/** Read this Codex session's identity from its own rollout and the author roster. */
+export async function readCodexIdentity(options: RunningModelOptions = {}): Promise<CodexIdentity> {
+  const { threadId, path, text } = await readCodexSession(options);
+  const model = lastTurnModel(text, path);
+  const sessionMeta = soleSessionMeta(text, path);
+  const rosterName = await soleRosterEntry(model, options);
+  return {
+    threadId,
+    sessionPath: path,
+    model,
+    rosterName,
+    author: `Codex — ${rosterName}`,
+    sessionMeta,
+  };
 }

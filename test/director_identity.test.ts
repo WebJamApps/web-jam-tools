@@ -1,0 +1,228 @@
+import { assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import {
+  DirectorRefusal,
+  PERMITTED_COORDINATORS,
+  type RefusalKind,
+  verifyCoordinator,
+} from "../src/director/identity.ts";
+import {
+  codexRunningModel,
+  readAuthorRoster,
+  readCodexIdentity,
+} from "../src/shared/codex_running_model.ts";
+import {
+  ASTRA_AUTHOR,
+  FIXTURE_ROSTER,
+  HUMAN_META,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+
+async function refusedAs(
+  promise: () => Promise<unknown>,
+  kind: RefusalKind,
+  includes: string,
+): Promise<void> {
+  const error = await assertRejects(promise, DirectorRefusal, includes);
+  assertEquals((error as DirectorRefusal).kind, kind);
+}
+
+Deno.test("permitted: a human-started Astra session coordinates", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    assertEquals(await verifyCoordinator(fx.options(SESSION_A)), {
+      sessionId: SESSION_A,
+      author: ASTRA_AUTHOR,
+      rosterName: "GPT-6.3 Astra",
+    });
+    assertEquals(PERMITTED_COORDINATORS, ["GPT-6.3 Astra"]);
+  }));
+
+Deno.test("permitted: the real roster probe names Astra", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const identity = await verifyCoordinator({
+      ...fx.options(SESSION_A),
+      readRoster: readAuthorRoster,
+    });
+    assertEquals(identity.author, ASTRA_AUTHOR);
+  }));
+
+Deno.test("permitted: a later model joins by being added to the permitted coordinators", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A, { model: "gpt-6.2-sol" });
+    await refusedAs(() => verifyCoordinator(fx.options(SESSION_A)), "ineligible", "GPT-6.2 Sol");
+    const identity = await verifyCoordinator({
+      ...fx.options(SESSION_A),
+      permitted: [...PERMITTED_COORDINATORS, "GPT-6.2 Sol"],
+    });
+    assertEquals(identity.author, "Codex — GPT-6.2 Sol");
+  }));
+
+Deno.test("denied: a roster model that is not a permitted coordinator", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A, { model: "gpt-6.2-sol" });
+    await refusedAs(
+      () => verifyCoordinator(fx.options(SESSION_A)),
+      "ineligible",
+      "may not coordinate",
+    );
+  }));
+
+Deno.test("denied: a model the roster does not name", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A, { model: "gpt-7-nova" });
+    await refusedAs(
+      () => verifyCoordinator(fx.options(SESSION_A)),
+      "ineligible",
+      "not on the roster",
+    );
+  }));
+
+Deno.test("denied: a changed identity — the newest turn switched away from Astra", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await verifyCoordinator(fx.options(SESSION_A));
+    await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+    await refusedAs(() => verifyCoordinator(fx.options(SESSION_A)), "ineligible", "GPT-6.2 Sol");
+  }));
+
+for (
+  const [label, meta] of [
+    ["a codex exec worker", { source: "exec", originator: "codex_exec" }],
+    ["a helper started by another session", {
+      source: { subagent: { thread_spawn: { parent_thread_id: SESSION_B, depth: 1 } } },
+      originator: "codex-tui",
+    }],
+    ["a thread with a parent", { ...HUMAN_META, parent_thread_id: SESSION_B }],
+    ["a thread the system started", { ...HUMAN_META, thread_source: "subagent" }],
+  ] as const
+) {
+  Deno.test(`denied: ${label} cannot coordinate`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A, { meta });
+      await refusedAs(
+        () => verifyCoordinator(fx.options(SESSION_A)),
+        "ineligible",
+        "not started by Josh",
+      );
+    }));
+}
+
+Deno.test("indeterminate: no Codex session id", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    delete fx.env(SESSION_A).CODEX_THREAD_ID;
+    await refusedAs(() => verifyCoordinator(fx.options(SESSION_A)), "missing", "CODEX_THREAD_ID");
+  }));
+
+for (
+  const [name, value] of [["CLAUDECODE", "1"], ["CLAUDE_CODE_SESSION_ID", SESSION_B], [
+    "AGY_CONVERSATION_ID",
+    "conversation-1",
+  ]]
+) {
+  Deno.test(`indeterminate: ${name} beside an inherited Codex id is refused`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      fx.env(SESSION_A)[name] = value;
+      await refusedAs(
+        () => verifyCoordinator(fx.options(SESSION_A)),
+        "ambiguous",
+        "both claim this session",
+      );
+    }));
+}
+
+Deno.test("indeterminate: missing, unreadable and duplicated session files", () =>
+  withDirectorFixture(async (fx) => {
+    await refusedAs(
+      () => verifyCoordinator(fx.options(SESSION_A)),
+      "missing",
+      "No session file",
+    );
+    const path = await fx.session(SESSION_A);
+    await Deno.chmod(path, 0o000);
+    try {
+      await refusedAs(() => verifyCoordinator(fx.options(SESSION_A)), "missing", "Could not read");
+    } finally {
+      await Deno.chmod(path, 0o600);
+    }
+    const other = join(fx.codexHome, "sessions", "2026", "12", "17");
+    await Deno.mkdir(other, { recursive: true });
+    await Deno.copyFile(path, join(other, `rollout-2026-12-17T09-00-00-${SESSION_A}.jsonl`));
+    await refusedAs(
+      () => verifyCoordinator(fx.options(SESSION_A)),
+      "ambiguous",
+      "Multiple session files",
+    );
+  }));
+
+Deno.test("indeterminate: an unreadable or ambiguous roster", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await refusedAs(
+      () =>
+        verifyCoordinator({
+          ...fx.options(SESSION_A),
+          readRoster: () => Promise.reject(new Error("roster probe failed")),
+        }),
+      "missing",
+      "roster probe failed",
+    );
+    await refusedAs(
+      () =>
+        verifyCoordinator({
+          ...fx.options(SESSION_A),
+          readRoster: () => Promise.resolve([...FIXTURE_ROSTER, "GPT-6.3 Astra"]),
+        }),
+      "ambiguous",
+      "Two author roster entries",
+    );
+  }));
+
+Deno.test("indeterminate: damaged session records and a missing or doubled session_meta", () =>
+  withDirectorFixture(async (fx) => {
+    const path = await fx.session(SESSION_A);
+    const good = await Deno.readTextFile(path);
+    // A partial last line is a turn still being appended, not damage.
+    await Deno.writeTextFile(path, good + '{"type":"turn_con');
+    assertEquals((await verifyCoordinator(fx.options(SESSION_A))).sessionId, SESSION_A);
+    const [meta, turn] = good.trim().split("\n");
+    for (
+      const [content, message] of [
+        [`${meta}\n{damaged\n${turn}\n`, "Cannot read complete session records"],
+        [`${turn}\n`, "Expected one session_meta"],
+        [`${meta}\n${meta}\n${turn}\n`, "Expected one session_meta"],
+        [`{"type":"session_meta","payload":"text"}\n${turn}\n`, "Invalid session_meta"],
+        [`${meta}\n`, "No turn_context"],
+      ]
+    ) {
+      await Deno.writeTextFile(path, content);
+      await refusedAs(() => verifyCoordinator(fx.options(SESSION_A)), "missing", message);
+    }
+  }));
+
+Deno.test("readCodexIdentity reports the newest model, roster name and session_meta", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+    const identity = await readCodexIdentity(fx.options(SESSION_A));
+    assertEquals(identity.threadId, SESSION_A);
+    assertEquals(identity.model, "gpt-6.2-sol");
+    assertEquals(identity.rosterName, "GPT-6.2 Sol");
+    assertEquals(identity.author, "Codex — GPT-6.2 Sol");
+    assertEquals(identity.sessionMeta, { id: SESSION_A, ...HUMAN_META });
+    assertEquals(identity.sessionPath, fx.sessionPath(SESSION_A));
+  }));
+
+Deno.test("codexRunningModel still signs a session that records no session_meta", () =>
+  withDirectorFixture(async (fx) => {
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_A),
+      '{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}\n',
+    );
+    assertEquals(await codexRunningModel(fx.options(SESSION_A)), ASTRA_AUTHOR);
+  }));

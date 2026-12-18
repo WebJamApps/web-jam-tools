@@ -1,0 +1,618 @@
+/**
+ * src/director/record.ts — the private run record in "Recovery after interruptions" and the worker
+ * ownership in "Both surfaces" (`~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ *
+ * The record keeps the run's scope, issues, cross-repository dependencies, assignments with their
+ * worker and session references, worktrees and pull requests, pending questions, decisions and
+ * references to approvals. An intended handoff is recorded before dispatch and its outcome after.
+ * Everything here is pure: reading and writing the files is `store.ts`, ownership across runs is
+ * `run.ts`. A record that fails validation is unreadable, and an unreadable record decides nothing.
+ */
+
+export const RECORD_SCHEMA = 1;
+
+export type RunStatus = "active" | "paused" | "complete";
+export type RunScope =
+  | { kind: "epic"; repository: string; epic: number; goal: string }
+  | { kind: "urgent"; repository: string; goal: string };
+
+export interface CoordinatorRecord {
+  /** The Codex session id that coordinates the run. */
+  sessionId: string;
+  author: string;
+  since: string;
+  /** Raised on every takeover, so a write from an earlier coordinator is told apart. */
+  generation: number;
+  endedAt?: string;
+}
+
+export type WorkerTool = "codex" | "claude-code" | "agy";
+export type WorkerSkill = "work-issue" | "fix-pr" | "pr-review";
+
+export interface WorkerRef {
+  tool: WorkerTool;
+  /** The model the worker was started on. */
+  model: string;
+  effort?: string;
+  /** Claude Code only. */
+  ultracode?: boolean;
+  /** The worker's session (Codex, Claude Code) or conversation (Antigravity) id. */
+  sessionRef?: string;
+}
+
+export type AssignmentStatus =
+  | "intended"
+  | "dispatched"
+  | "uncertain"
+  | "identity-mismatch"
+  | "completed"
+  | "failed"
+  | "released";
+
+/** Statuses that hold the assignment: no second worker may start on it, in any run. */
+export const ACTIVE_STATUSES: readonly AssignmentStatus[] = [
+  "intended",
+  "dispatched",
+  "uncertain",
+  "identity-mismatch",
+];
+
+export type HandoffOutcomeStatus = "dispatched" | "uncertain" | "identity-mismatch" | "failed";
+
+export interface Handoff {
+  id: string;
+  intendedAt: string;
+  outcome?: {
+    status: HandoffOutcomeStatus;
+    recordedAt: string;
+    reason: string;
+    exitCode?: number;
+    reportedModel?: string;
+  };
+}
+
+export interface Assignment {
+  /** `Owner/Repo#number`, so identical numbers in different repositories stay distinct. */
+  key: string;
+  repository: string;
+  number: number;
+  skill: WorkerSkill;
+  worker: WorkerRef;
+  status: AssignmentStatus;
+  handoffs: Handoff[];
+  worktree?: string;
+  pullRequest?: { number: number; review?: string; merge?: string };
+  endedReason?: string;
+}
+
+export interface PendingQuestion {
+  id: string;
+  text: string;
+  /** Who asked: the coordinator or a worker, named by tool and session. */
+  from: string;
+  assignment?: string;
+  askedAt: string;
+  answer?: { text: string; answeredAt: string };
+}
+
+/**
+ * `run`: a decision Josh made for this run (such as the queue limit). `session`: authority given to
+ * one coordinator session; it never passes to another. `force-push`: a reference only — the
+ * guarded push prompt is the approval, so the record never supplies one.
+ */
+export type ApprovalScope = "run" | "session" | "force-push";
+
+export interface ApprovalRef {
+  id: string;
+  action: string;
+  target: string;
+  scope: ApprovalScope;
+  /** The coordinator session that received it. */
+  sessionId: string;
+  recordedAt: string;
+  consumedAt?: string;
+}
+
+export interface RunRecord {
+  schema: typeof RECORD_SCHEMA;
+  runId: string;
+  createdAt: string;
+  updatedAt: string;
+  status: RunStatus;
+  scope: RunScope;
+  coordinator: CoordinatorRecord;
+  previousCoordinators: CoordinatorRecord[];
+  issues: Array<{ key: string; status: "outstanding" | "completed" }>;
+  dependencies: Array<{ issue: string; blockedBy: string }>;
+  assignments: Assignment[];
+  pendingQuestions: PendingQuestion[];
+  decisions: Array<{ id: string; summary: string; decidedAt: string }>;
+  approvals: ApprovalRef[];
+  /** Fields owned by later steps (wait deadline, alerts, usage limits) are kept on rewrite. */
+  [key: string]: unknown;
+}
+
+/** A change the record's rules refuse. The record is left as it was. */
+export class RecordRuleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RecordRuleError";
+  }
+}
+
+const REPOSITORY_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const KEY_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/;
+const TOOLS: readonly WorkerTool[] = ["codex", "claude-code", "agy"];
+const SKILLS: readonly WorkerSkill[] = ["work-issue", "fix-pr", "pr-review"];
+const ASSIGNMENT_STATUSES: readonly AssignmentStatus[] = [
+  ...ACTIVE_STATUSES,
+  "completed",
+  "failed",
+  "released",
+];
+const OUTCOMES: readonly HandoffOutcomeStatus[] = [
+  "dispatched",
+  "uncertain",
+  "identity-mismatch",
+  "failed",
+];
+
+export function assignmentKey(repository: string, number: number): string {
+  if (!REPOSITORY_RE.test(repository)) {
+    throw new RecordRuleError(`Repository must be Owner/Repo: ${repository}`);
+  }
+  if (!Number.isInteger(number) || number < 1) {
+    throw new RecordRuleError(`Issue or pull request number must be positive: ${number}`);
+  }
+  return `${repository}#${number}`;
+}
+
+export function isActive(assignment: Assignment): boolean {
+  return ACTIVE_STATUSES.includes(assignment.status);
+}
+
+export function activeAssignment(record: RunRecord, key: string): Assignment | undefined {
+  return record.assignments.find((assignment) => assignment.key === key && isActive(assignment));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation. Every field the ownership and recovery rules read is required and checked; a record
+// that fails is unreadable, never partly trusted.
+
+type Obj = Record<string, unknown>;
+
+function isObj(value: unknown): value is Obj {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function fail(where: string, what: string): never {
+  throw new Error(`${where}: ${what}`);
+}
+
+function text(value: unknown, where: string): string {
+  if (typeof value !== "string" || value.length === 0) fail(where, "must be a non-empty string");
+  return value;
+}
+
+function optionalText(value: unknown, where: string): void {
+  if (value !== undefined) text(value, where);
+}
+
+function positiveInt(value: unknown, where: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    fail(where, "must be a positive integer");
+  }
+  return value;
+}
+
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], where: string): T {
+  if (typeof value !== "string" || !allowed.includes(value as T)) {
+    fail(where, `must be one of ${allowed.join(", ")}`);
+  }
+  return value as T;
+}
+
+function list(value: unknown, where: string): unknown[] {
+  if (!Array.isArray(value)) fail(where, "must be a list");
+  return value;
+}
+
+function objects(value: unknown, where: string): Obj[] {
+  return list(value, where).map((item, index) => {
+    if (!isObj(item)) fail(`${where}[${index}]`, "must be an object");
+    return item;
+  });
+}
+
+function checkScope(value: unknown): void {
+  if (!isObj(value)) fail("scope", "must be an object");
+  const kind = oneOf(value.kind, ["epic", "urgent"], "scope.kind");
+  if (!REPOSITORY_RE.test(text(value.repository, "scope.repository"))) {
+    fail("scope.repository", "must be Owner/Repo");
+  }
+  text(value.goal, "scope.goal");
+  if (kind === "epic") positiveInt(value.epic, "scope.epic");
+}
+
+function checkCoordinator(value: unknown, where: string): void {
+  if (!isObj(value)) fail(where, "must be an object");
+  text(value.sessionId, `${where}.sessionId`);
+  text(value.author, `${where}.author`);
+  text(value.since, `${where}.since`);
+  positiveInt(value.generation, `${where}.generation`);
+  optionalText(value.endedAt, `${where}.endedAt`);
+}
+
+function checkWorker(value: unknown, where: string): void {
+  if (!isObj(value)) fail(where, "must be an object");
+  oneOf(value.tool, TOOLS, `${where}.tool`);
+  text(value.model, `${where}.model`);
+  optionalText(value.effort, `${where}.effort`);
+  optionalText(value.sessionRef, `${where}.sessionRef`);
+  if (value.ultracode !== undefined && typeof value.ultracode !== "boolean") {
+    fail(`${where}.ultracode`, "must be true or false");
+  }
+}
+
+function checkHandoff(value: Obj, where: string): void {
+  text(value.id, `${where}.id`);
+  text(value.intendedAt, `${where}.intendedAt`);
+  if (value.outcome === undefined) return;
+  if (!isObj(value.outcome)) fail(`${where}.outcome`, "must be an object");
+  oneOf(value.outcome.status, OUTCOMES, `${where}.outcome.status`);
+  text(value.outcome.recordedAt, `${where}.outcome.recordedAt`);
+  text(value.outcome.reason, `${where}.outcome.reason`);
+}
+
+function checkAssignment(value: Obj, where: string): void {
+  const key = text(value.key, `${where}.key`);
+  if (!KEY_RE.test(key)) fail(`${where}.key`, "must be Owner/Repo#number");
+  const repository = text(value.repository, `${where}.repository`);
+  const number = positiveInt(value.number, `${where}.number`);
+  if (key !== `${repository}#${number}`) fail(`${where}.key`, "does not match repository#number");
+  oneOf(value.skill, SKILLS, `${where}.skill`);
+  checkWorker(value.worker, `${where}.worker`);
+  oneOf(value.status, ASSIGNMENT_STATUSES, `${where}.status`);
+  const handoffs = objects(value.handoffs, `${where}.handoffs`);
+  if (handoffs.length === 0) fail(`${where}.handoffs`, "must hold the intended handoff");
+  handoffs.forEach((handoff, index) => checkHandoff(handoff, `${where}.handoffs[${index}]`));
+}
+
+/** Validate a parsed record for `runId`, or throw naming the first field that is wrong. */
+export function parseRunRecord(value: unknown, runId: string): RunRecord {
+  if (!isObj(value)) fail("record", "must be an object");
+  if (value.schema !== RECORD_SCHEMA) fail("schema", `must be ${RECORD_SCHEMA}`);
+  if (value.runId !== runId) fail("runId", `must be ${runId}`);
+  text(value.createdAt, "createdAt");
+  text(value.updatedAt, "updatedAt");
+  oneOf(value.status, ["active", "paused", "complete"], "status");
+  checkScope(value.scope);
+  checkCoordinator(value.coordinator, "coordinator");
+  objects(value.previousCoordinators, "previousCoordinators").forEach((item, index) =>
+    checkCoordinator(item, `previousCoordinators[${index}]`)
+  );
+  objects(value.issues, "issues").forEach((item, index) => {
+    text(item.key, `issues[${index}].key`);
+    oneOf(item.status, ["outstanding", "completed"], `issues[${index}].status`);
+  });
+  objects(value.dependencies, "dependencies").forEach((item, index) => {
+    text(item.issue, `dependencies[${index}].issue`);
+    text(item.blockedBy, `dependencies[${index}].blockedBy`);
+  });
+  const assignments = objects(value.assignments, "assignments");
+  const active = new Set<string>();
+  assignments.forEach((item, index) => {
+    checkAssignment(item, `assignments[${index}]`);
+    if (!ACTIVE_STATUSES.includes(item.status as AssignmentStatus)) return;
+    if (active.has(item.key as string)) {
+      fail(`assignments[${index}]`, `${item.key} has two active owners`);
+    }
+    active.add(item.key as string);
+  });
+  objects(value.pendingQuestions, "pendingQuestions").forEach((item, index) => {
+    text(item.id, `pendingQuestions[${index}].id`);
+    text(item.text, `pendingQuestions[${index}].text`);
+    text(item.from, `pendingQuestions[${index}].from`);
+    text(item.askedAt, `pendingQuestions[${index}].askedAt`);
+  });
+  objects(value.decisions, "decisions").forEach((item, index) => {
+    text(item.id, `decisions[${index}].id`);
+    text(item.summary, `decisions[${index}].summary`);
+  });
+  objects(value.approvals, "approvals").forEach((item, index) => {
+    text(item.id, `approvals[${index}].id`);
+    text(item.action, `approvals[${index}].action`);
+    text(item.target, `approvals[${index}].target`);
+    oneOf(item.scope, ["run", "session", "force-push"], `approvals[${index}].scope`);
+    text(item.sessionId, `approvals[${index}].sessionId`);
+    optionalText(item.consumedAt, `approvals[${index}].consumedAt`);
+  });
+  return value as RunRecord;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure changes. Each returns a new record and leaves its input untouched.
+
+function copy(record: RunRecord): RunRecord {
+  return structuredClone(record);
+}
+
+export function newRunRecord(input: {
+  runId: string;
+  scope: RunScope;
+  coordinator: { sessionId: string; author: string };
+  now: string;
+}): RunRecord {
+  const record: RunRecord = {
+    schema: RECORD_SCHEMA,
+    runId: input.runId,
+    createdAt: input.now,
+    updatedAt: input.now,
+    status: "active",
+    scope: input.scope,
+    coordinator: { ...input.coordinator, since: input.now, generation: 1 },
+    previousCoordinators: [],
+    issues: [],
+    dependencies: [],
+    assignments: [],
+    pendingQuestions: [],
+    decisions: [],
+    approvals: [],
+  };
+  try {
+    return parseRunRecord(record, input.runId);
+  } catch (error) {
+    throw new RecordRuleError(`The run cannot start: ${(error as Error).message}`);
+  }
+}
+
+/** Hand the run to a new coordinator session; the earlier one can no longer change it. */
+export function takeOver(
+  record: RunRecord,
+  coordinator: { sessionId: string; author: string },
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  next.previousCoordinators.push({ ...record.coordinator, endedAt: now });
+  next.coordinator = {
+    ...coordinator,
+    since: now,
+    generation: record.coordinator.generation + 1,
+  };
+  if (next.status === "paused") next.status = "active";
+  return next;
+}
+
+export interface HandoffRequest {
+  repository: string;
+  number: number;
+  skill: WorkerSkill;
+  worker: WorkerRef;
+}
+
+function checkWorkerRequest(worker: WorkerRef): void {
+  if (!TOOLS.includes(worker.tool)) throw new RecordRuleError(`Unknown worker tool ${worker.tool}`);
+  if (!worker.model) throw new RecordRuleError("A worker must be started on a named model");
+  if (worker.tool === "claude-code") {
+    if (!worker.effort) throw new RecordRuleError("A Claude Code worker needs its effort setting");
+    if (typeof worker.ultracode !== "boolean") {
+      throw new RecordRuleError("A Claude Code worker needs its Ultracode setting");
+    }
+  }
+  if (worker.tool === "agy" && !worker.effort) {
+    throw new RecordRuleError("An Antigravity worker needs its supported effort setting");
+  }
+  if (worker.tool !== "claude-code" && worker.ultracode !== undefined) {
+    throw new RecordRuleError("Only a Claude Code worker takes an Ultracode setting");
+  }
+  if (worker.sessionRef !== undefined) {
+    throw new RecordRuleError("The session reference comes from the worker's result, not the plan");
+  }
+}
+
+/**
+ * Record the intended handoff before dispatch. Refuses while this run already holds the
+ * assignment, including an earlier handoff whose outcome is uncertain: it is verified first.
+ */
+export function addHandoffIntent(
+  record: RunRecord,
+  request: HandoffRequest,
+  handoffId: string,
+  now: string,
+): RunRecord {
+  const key = assignmentKey(request.repository, request.number);
+  if (!SKILLS.includes(request.skill)) throw new RecordRuleError(`Unknown skill ${request.skill}`);
+  checkWorkerRequest(request.worker);
+  const held = activeAssignment(record, key);
+  if (held) {
+    throw new RecordRuleError(
+      `${key} is already ${held.status} for ${held.worker.tool} ${held.worker.model} in this run; verify that handoff before starting another`,
+    );
+  }
+  const next = copy(record);
+  next.assignments.push({
+    key,
+    repository: request.repository,
+    number: request.number,
+    skill: request.skill,
+    worker: { ...request.worker },
+    status: "intended",
+    handoffs: [{ id: handoffId, intendedAt: now }],
+  });
+  return next;
+}
+
+/** What the worker's own structured output showed. The exit status alone decides nothing. */
+export interface HandoffEvidence {
+  reportedModel?: string;
+  sessionRef?: string;
+  exitCode?: number;
+  /** Verified that the worker never started (for example the CLI could not be launched). */
+  notStarted?: boolean;
+}
+
+function decideOutcome(
+  worker: WorkerRef,
+  evidence: HandoffEvidence,
+): { status: HandoffOutcomeStatus; reason: string } {
+  if (evidence.notStarted) return { status: "failed", reason: "The worker never started" };
+  if (evidence.reportedModel !== undefined && evidence.reportedModel !== worker.model) {
+    return {
+      status: "identity-mismatch",
+      reason: `The worker reported ${evidence.reportedModel}, not ${worker.model}`,
+    };
+  }
+  if (!evidence.reportedModel || !evidence.sessionRef) {
+    const missing = [!evidence.reportedModel && "model", !evidence.sessionRef && "session"]
+      .filter(Boolean).join(" and ");
+    return {
+      status: "uncertain",
+      reason: `The worker's result shows no ${missing}; verify before retrying`,
+    };
+  }
+  return { status: "dispatched", reason: "The worker reported the assigned model and its session" };
+}
+
+/**
+ * Record a handoff's outcome after dispatch. An uncertain outcome can be replaced once the work is
+ * verified; any other recorded outcome is final.
+ */
+export function recordHandoffOutcome(
+  record: RunRecord,
+  key: string,
+  handoffId: string,
+  evidence: HandoffEvidence,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  if (!assignment) throw new RecordRuleError(`${key} has no active assignment in this run`);
+  const handoff = assignment.handoffs.find((item) => item.id === handoffId);
+  if (!handoff) throw new RecordRuleError(`Handoff ${handoffId} does not belong to ${key}`);
+  if (handoff.outcome && handoff.outcome.status !== "uncertain") {
+    throw new RecordRuleError(
+      `Handoff ${handoffId} already recorded ${handoff.outcome.status}; it is not rewritten`,
+    );
+  }
+  const decided = decideOutcome(assignment.worker, evidence);
+  handoff.outcome = { ...decided, recordedAt: now };
+  if (evidence.exitCode !== undefined) handoff.outcome.exitCode = evidence.exitCode;
+  if (evidence.reportedModel) handoff.outcome.reportedModel = evidence.reportedModel;
+  assignment.status = decided.status;
+  if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
+  if (decided.status === "failed") assignment.endedReason = decided.reason;
+  return next;
+}
+
+/**
+ * End an assignment. Only dispatched work can complete; uncertain work is verified through
+ * {@link recordHandoffOutcome} first. Failing or releasing frees the assignment for a new owner.
+ */
+export function endAssignment(
+  record: RunRecord,
+  key: string,
+  status: "completed" | "failed" | "released",
+  reason: string,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  if (!assignment) throw new RecordRuleError(`${key} has no active assignment in this run`);
+  if (status === "completed" && assignment.status !== "dispatched") {
+    throw new RecordRuleError(
+      `${key} is ${assignment.status}; only verified, dispatched work can complete`,
+    );
+  }
+  if (!reason) throw new RecordRuleError("Ending an assignment needs a reason");
+  assignment.status = status;
+  assignment.endedReason = reason;
+  return next;
+}
+
+export function addPendingQuestion(
+  record: RunRecord,
+  question: Omit<PendingQuestion, "answer">,
+): RunRecord {
+  if (record.pendingQuestions.some((item) => item.id === question.id)) {
+    throw new RecordRuleError(`Question ${question.id} is already recorded`);
+  }
+  const next = copy(record);
+  next.pendingQuestions.push({ ...question });
+  return next;
+}
+
+/** Record Josh's answer as the coordinator received it. Nothing a worker sends is an answer. */
+export function answerQuestion(
+  record: RunRecord,
+  id: string,
+  answer: string,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const question = next.pendingQuestions.find((item) => item.id === id);
+  if (!question) throw new RecordRuleError(`No pending question ${id}`);
+  if (question.answer) throw new RecordRuleError(`Question ${id} is already answered`);
+  question.answer = { text: answer, answeredAt: now };
+  return next;
+}
+
+export function unansweredQuestions(record: RunRecord): PendingQuestion[] {
+  return record.pendingQuestions.filter((item) => !item.answer);
+}
+
+export function addApprovalRef(record: RunRecord, approval: ApprovalRef): RunRecord {
+  if (record.approvals.some((item) => item.id === approval.id)) {
+    throw new RecordRuleError(`Approval ${approval.id} is already recorded`);
+  }
+  const next = copy(record);
+  next.approvals.push({ ...approval });
+  return next;
+}
+
+export function consumeApproval(record: RunRecord, id: string, now: string): RunRecord {
+  const next = copy(record);
+  const approval = next.approvals.find((item) => item.id === id);
+  if (!approval) throw new RecordRuleError(`No approval ${id}`);
+  if (approval.consumedAt) throw new RecordRuleError(`Approval ${id} was already used`);
+  approval.consumedAt = now;
+  return next;
+}
+
+export type ApprovalCheck = { applies: true } | { applies: false; reason: string };
+
+/**
+ * Whether a recorded approval still covers `request`. A saved record never grants permission:
+ * a session-bound approval stays with its session, a used one stays used, and a force push is
+ * approved only at the guarded push prompt.
+ */
+export function approvalApplies(
+  record: RunRecord,
+  id: string,
+  request: { sessionId: string; action: string; target: string },
+): ApprovalCheck {
+  const approval = record.approvals.find((item) => item.id === id);
+  if (!approval) return { applies: false, reason: `No approval ${id} is recorded` };
+  if (approval.scope === "force-push") {
+    return {
+      applies: false,
+      reason: "A force push is approved only at the guarded push prompt, never from the record",
+    };
+  }
+  if (approval.consumedAt) {
+    return { applies: false, reason: `Approval ${id} was used at ${approval.consumedAt}` };
+  }
+  if (approval.action !== request.action || approval.target !== request.target) {
+    return {
+      applies: false,
+      reason:
+        `Approval ${id} covers ${approval.action} on ${approval.target}, not ${request.action} on ${request.target}`,
+    };
+  }
+  if (approval.scope === "session" && approval.sessionId !== request.sessionId) {
+    return {
+      applies: false,
+      reason:
+        `Approval ${id} belongs to session ${approval.sessionId}; a saved record cannot transfer it`,
+    };
+  }
+  return { applies: true };
+}
