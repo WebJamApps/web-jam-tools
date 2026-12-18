@@ -31,6 +31,9 @@ export function issueKey(ref: IssueRef): string {
   ) {
     throw new Error("Invalid issue reference");
   }
+  if (ref.repo.split("/").some((part) => part === "." || part === "..")) {
+    throw new Error("Invalid issue reference");
+  }
   return `${ref.repo.toLowerCase()}#${ref.number}`;
 }
 
@@ -86,7 +89,9 @@ export async function discover(
 ): Promise<DiscoverySnapshot> {
   const issues = new Map<string, DirectorIssue>();
   const selected = new Map<string, DirectorIssue>();
+  const explicitBlocked = new Set<string>();
   const expanded = new Set<string>();
+  const expandedEpics = new Set<string>();
   const dependencies: DiscoverySnapshot["dependencies"] = [];
   const children: DiscoverySnapshot["children"] = [];
   const visited = new Set<string>();
@@ -150,11 +155,27 @@ export async function discover(
     }
     if (visited.has(key)) return;
     stack.push(key);
+    if (issue.epic && !selected.has(key) && !expandedEpics.has(key)) {
+      expandedEpics.add(key);
+      if (!await verifyEpic(issue)) throw new Error(`Epic requirements not verified: ${key}`);
+      for (const childRef of await source.children(issue.ref)) {
+        const child = await read(childRef);
+        children.push({ parent: issue.ref, child: child.ref });
+        if (child.state === "open") {
+          dependencies.push({ issue: issue.ref, blockedBy: child.ref });
+          await follow(child);
+        } else {
+          if (!await verifyClosed(child)) unverified.push(child);
+          if (child.epic) await follow(child);
+        }
+      }
+    }
     if (!expanded.has(key)) {
       expanded.add(key);
       for (const ref of await source.blockers(issue.ref)) {
         const blocker = await read(ref);
         if (blocker.state !== "open") continue;
+        explicitBlocked.add(key);
         dependencies.push({ issue: issue.ref, blockedBy: blocker.ref });
         await follow(blocker);
       }
@@ -164,6 +185,20 @@ export async function discover(
   }
   for (const issue of selected.values()) await follow(issue);
   const blocked = new Set(dependencies.map((edge) => issueKey(edge.issue)));
+  // Propagate actual Epic blockers down the hierarchy, not synthetic child dependencies.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const edge of children) {
+      if (
+        explicitBlocked.has(issueKey(edge.parent)) && !explicitBlocked.has(issueKey(edge.child))
+      ) {
+        explicitBlocked.add(issueKey(edge.child));
+        changed = true;
+      }
+    }
+  }
+  for (const key of explicitBlocked) blocked.add(key);
   const dependencyClear = [...issues.values()].filter((issue) =>
     issue.state === "open" && !issue.epic && !blocked.has(issueKey(issue.ref))
   );

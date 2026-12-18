@@ -1,4 +1,4 @@
-import { object, readArray, runGh } from "../backlog-groom/github.ts";
+import { object, runGh } from "../backlog-groom/github.ts";
 import { isPriority } from "../backlog-groom/rank.ts";
 import type { CommandRunner } from "../shared/repos.ts";
 import { type DirectorIssue, type DiscoverySource, issueKey, type IssueRef } from "./discovery.ts";
@@ -23,7 +23,9 @@ function ref(value: Obj): IssueRef {
   return result;
 }
 function priority(value: unknown): string | null {
-  const fields = array(value).map(object).filter((field) => field.issue_field_name === "Priority");
+  const fields = array(value).map(object).filter((field) =>
+    string(field.issue_field_name) === "Priority"
+  );
   if (fields.length > 1) throw new Error("Duplicate native Priority fields");
   if (!fields.length) return null;
   const field = fields[0];
@@ -51,26 +53,82 @@ function path(ref: IssueRef): string {
   return `repos/${ref.repo}/issues/${ref.number}`;
 }
 
+async function pages(path: string, runner: CommandRunner): Promise<Obj[]> {
+  const result = await runner(["api", path, "--method", "GET", "--paginate", "--slurp"]);
+  if (result.code !== 0) throw new Error(`GitHub read failed for ${path}`);
+  try {
+    const resultPages = array(JSON.parse(result.stdout));
+    if (!resultPages.length) throw new Error("No pages");
+    return resultPages.flatMap((page) => array(page).map(object));
+  } catch {
+    throw new Error(`Invalid GitHub paginated evidence for ${path}`);
+  }
+}
+
+function summaryCount(issue: Obj, summary: string, key: string): number {
+  if (issue[summary] == null) throw new Error(`Missing ${summary}`);
+  const count = object(issue[summary])[key];
+  if (!Number.isSafeInteger(count) || (count as number) < 0) {
+    throw new Error(`Malformed ${summary}`);
+  }
+  return count as number;
+}
+
 /** GitHub CLI reads use the caller's existing authentication; errors never include response bodies. */
 export function githubDiscovery(runner: CommandRunner = runGh): DiscoverySource {
-  async function issue(refValue: IssueRef): Promise<DirectorIssue> {
+  async function rawIssue(refValue: IssueRef): Promise<Obj> {
     const result = await runner(["api", path(refValue), "--method", "GET"]);
     if (result.code !== 0) throw new Error(`GitHub issue read failed: ${issueKey(refValue)}`);
     try {
-      const parsed = parseIssue(object(JSON.parse(result.stdout)));
+      const raw = object(JSON.parse(result.stdout));
+      const parsed = parseIssue(raw);
       if (issueKey(parsed.ref) !== issueKey(refValue)) throw new Error("Wrong issue");
-      return parsed;
+      return raw;
     } catch {
       throw new Error(`Invalid GitHub issue evidence: ${issueKey(refValue)}`);
     }
   }
+  async function issue(refValue: IssueRef): Promise<DirectorIssue> {
+    return parseIssue(await rawIssue(refValue));
+  }
   async function links(refValue: IssueRef, suffix: string): Promise<IssueRef[]> {
-    return (await readArray(`${path(refValue)}/${suffix}?per_page=100`, runner)).map(ref);
+    const evidence = await rawIssue(refValue);
+    const summary = suffix === "sub_issues" ? "sub_issues_summary" : "issue_dependencies_summary";
+    const rows = await pages(`${path(refValue)}/${suffix}?per_page=100`, runner);
+    const links = rows.map(ref);
+    const unique = new Set(links.map(issueKey));
+    const total = summaryCount(
+      evidence,
+      summary,
+      suffix === "sub_issues" ? "total" : "total_blocked_by",
+    );
+    let consistent = total === links.length;
+    if (suffix !== "sub_issues") {
+      if (rows.some((row) => row.state !== "open" && row.state !== "closed")) {
+        throw new Error("Invalid GitHub dependency state");
+      }
+      consistent &&= summaryCount(evidence, summary, "blocked_by") ===
+        rows.filter((row) => row.state === "open").length;
+    }
+    if (unique.size !== links.length || !consistent) {
+      throw new Error(`Incomplete or inconsistent GitHub relationships for ${issueKey(refValue)}`);
+    }
+    return links;
   }
   async function openIssues(repo: string): Promise<DirectorIssue[]> {
     issueKey({ repo, number: 1 });
-    const list = await readArray(`repos/${repo}/issues?state=open&per_page=100`, runner);
-    return list.filter((item) => !item.pull_request).map(parseIssue);
+    const list = await pages(`repos/${repo}/issues?state=open&per_page=100`, runner);
+    const result = list.filter((item) => !item.pull_request).map(parseIssue);
+    if (
+      result.some((item) =>
+        item.ref.repo.toLowerCase() !== repo.toLowerCase() || item.state !== "open"
+      )
+    ) {
+      throw new Error("Invalid GitHub open issue list");
+    }
+    const keys = new Set(result.map((item) => issueKey(item.ref)));
+    if (keys.size !== result.length) throw new Error("Duplicate GitHub issues");
+    return result;
   }
   return {
     issue,
@@ -78,7 +136,7 @@ export function githubDiscovery(runner: CommandRunner = runGh): DiscoverySource 
     blockers: (value) => links(value, "dependencies/blocked_by"),
     openIssues,
     async openEpics() {
-      const repos = await readArray("orgs/WebJamApps/repos?type=all&per_page=100", runner);
+      const repos = await pages("orgs/WebJamApps/repos?type=all&per_page=100", runner);
       const epics: DirectorIssue[] = [];
       for (const repo of repos) {
         if (typeof repo.has_issues !== "boolean") {

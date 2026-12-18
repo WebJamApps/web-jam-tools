@@ -152,21 +152,25 @@ function raw(refValue: IssueRef): Record<string, unknown> {
     type: null,
     labels: [],
     issue_field_values: [],
+    sub_issues_summary: { total: 0 },
+    issue_dependencies_summary: { blocked_by: 0, total_blocked_by: 0 },
   };
 }
 Deno.test("GitHub adapter uses paginated native evidence and rejects failed or incomplete reads", async () => {
   const calls: string[][] = [];
   const runner: CommandRunner = (args) => {
     calls.push(args);
-    const body = args[1].includes("sub_issues") ? [[raw(a(2))], [raw(b(2))]] : raw(a(1));
+    const body = args[1].includes("sub_issues")
+      ? [[raw(a(2))], [raw(b(2))]]
+      : { ...raw(a(1)), sub_issues_summary: { total: 2 } };
     return Promise.resolve({ code: 0, stdout: JSON.stringify(body), stderr: "" });
   };
   const source = githubDiscovery(runner);
   assertEquals(await source.children(a(1)), [a(2), b(2)]);
-  assertEquals(calls[0].includes("--paginate"), true);
+  assertEquals(calls[1].includes("--paginate"), true);
   assertEquals((await source.issue(a(1))).ref, a(1));
   const failed = githubDiscovery(() => Promise.resolve({ code: 1, stdout: "", stderr: "private" }));
-  await assertRejects(() => failed.blockers(a(1)), Error, "GitHub read failed");
+  await assertRejects(() => failed.blockers(a(1)), Error, "GitHub issue read failed");
   const malformed = githubDiscovery(() =>
     Promise.resolve({
       code: 0,
@@ -175,4 +179,135 @@ Deno.test("GitHub adapter uses paginated native evidence and rejects failed or i
     })
   );
   await assertRejects(() => malformed.issue(a(1)), Error, "Invalid GitHub issue evidence");
+});
+
+Deno.test("Epic prerequisites expose only their children and parent blockers gate descendants", async () => {
+  const items = [
+    issue(a(1), { priority: "Urgent" }),
+    issue(b(1), { epic: true }),
+    issue(b(2)),
+    issue(b(3)),
+    issue(b(4)),
+  ];
+  const source = fixture(items, { [issueKey(b(1))]: [b(2), b(3)] }, {
+    [issueKey(a(1))]: [b(1)],
+    [issueKey(b(1))]: [b(4)],
+  });
+  const result = await discover(source, { kind: "urgent", repo: "WebJamApps/a" }, yes, yes);
+  assertEquals(result.dependencyClear.map((i) => i.ref), [b(4)]);
+  assertEquals(result.children.map((edge) => edge.child), [b(2), b(3)]);
+  const unblocked = fixture(items, { [issueKey(b(1))]: [b(2), b(3)] }, {
+    [issueKey(a(1))]: [b(1)],
+  });
+  const next = await discover(unblocked, { kind: "urgent", repo: "WebJamApps/a" }, yes, yes);
+  assertEquals(next.dependencyClear.map((i) => i.ref), [b(2), b(3)]);
+});
+
+Deno.test("native pagination and summary counts refuse truncated and conflicting evidence", async () => {
+  const base = raw(a(1));
+  const runner = (response: unknown, parent = base): CommandRunner => (args) =>
+    Promise.resolve({
+      code: 0,
+      stdout: JSON.stringify(args.includes("--slurp") ? response : parent),
+      stderr: "",
+    });
+  await assertRejects(() => githubDiscovery(runner([])).children(a(1)), Error, "paginated");
+  assertEquals(await githubDiscovery(runner([[]])).children(a(1)), []);
+  const missingChild = { ...base, sub_issues_summary: { total: 2 } };
+  await assertRejects(
+    () => githubDiscovery(runner([[raw(a(2))]], missingChild)).children(a(1)),
+    Error,
+    "Incomplete",
+  );
+  const hiddenBlocker = {
+    ...base,
+    issue_dependencies_summary: { blocked_by: 1, total_blocked_by: 1 },
+  };
+  await assertRejects(
+    () => githubDiscovery(runner([[]], hiddenBlocker)).blockers(a(1)),
+    Error,
+    "Incomplete",
+  );
+  await assertRejects(
+    () => githubDiscovery(runner([[raw(a(2))], [raw(a(2))]])).children(a(1)),
+    Error,
+    "inconsistent",
+  );
+  const missingFieldName = { ...base, issue_field_values: [{ value: 1 }] };
+  await assertRejects(
+    () => githubDiscovery(runner([[]], missingFieldName)).issue(a(1)),
+    Error,
+    "Invalid GitHub issue",
+  );
+  await assertRejects(
+    () => githubDiscovery(runner([[]])).issue({ repo: "../..", number: 1 }),
+    Error,
+    "Invalid issue reference",
+  );
+  const duplicate = githubDiscovery(runner([[raw(a(2))], [{ ...raw(a(2)), title: "different" }]]));
+  await assertRejects(() => duplicate.openIssues("WebJamApps/a"), Error, "Duplicate");
+});
+
+Deno.test("selected parent Epic blockers gate all nested descendants", async () => {
+  const items = [
+    issue(a(1), { epic: true }),
+    issue(a(2), { epic: true }),
+    issue(a(3)),
+    issue(b(4)),
+  ];
+  const source = fixture(items, { [issueKey(a(1))]: [a(2)], [issueKey(a(2))]: [a(3)] }, {
+    [issueKey(a(1))]: [b(4)],
+  });
+  const result = await discover(source, { kind: "epic", ref: a(1) }, yes, yes);
+  assertEquals(result.dependencyClear.map((item) => item.ref), [b(4)]);
+  const hierarchyLoop = fixture(items, { [issueKey(a(1))]: [a(2)], [issueKey(a(2))]: [a(1)] });
+  await assertRejects(
+    () => discover(hierarchyLoop, { kind: "epic", ref: a(1) }, yes, yes),
+    Error,
+    "Cyclic Epic hierarchy",
+  );
+});
+
+Deno.test("missing relationship counts cannot establish empty prerequisites", async () => {
+  const parent = { ...raw(a(1)), issue_dependencies_summary: null };
+  const source = githubDiscovery((args) =>
+    Promise.resolve({
+      code: 0,
+      stdout: JSON.stringify(args.includes("--slurp") ? [[]] : parent),
+      stderr: "",
+    })
+  );
+  await assertRejects(() => source.blockers(a(1)), Error, "Missing issue_dependencies_summary");
+});
+
+Deno.test("closed native blockers do not prevent readiness after merge", async () => {
+  const parent = {
+    ...raw(a(1)),
+    issue_dependencies_summary: { blocked_by: 0, total_blocked_by: 1 },
+  };
+  const closed = { ...raw(b(1)), state: "closed" };
+  const runner: CommandRunner = (args) => {
+    const value = args.includes("--slurp") ? [[closed]] : args[1].includes("/b/") ? closed : parent;
+    return Promise.resolve({ code: 0, stdout: JSON.stringify(value), stderr: "" });
+  };
+  const github = githubDiscovery(runner);
+  assertEquals(await github.blockers(a(1)), [b(1)]);
+  const source: DiscoverySource = {
+    ...github,
+    openIssues: () => Promise.resolve([issue(a(1), { priority: "Urgent" })]),
+  };
+  const result = await discover(source, { kind: "urgent", repo: "WebJamApps/a" }, yes, yes);
+  assertEquals(result.dependencyClear.map((item) => item.ref), [a(1)]);
+  const mismatch = githubDiscovery((args) =>
+    Promise.resolve({
+      code: 0,
+      stdout: JSON.stringify(
+        args.includes("--slurp")
+          ? [[closed]]
+          : { ...parent, issue_dependencies_summary: { blocked_by: 1, total_blocked_by: 1 } },
+      ),
+      stderr: "",
+    })
+  );
+  await assertRejects(() => mismatch.blockers(a(1)), Error, "inconsistent");
 });
