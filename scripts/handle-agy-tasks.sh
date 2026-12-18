@@ -248,6 +248,36 @@ check_model_chain() {
   unset _m _candidate
 }
 
+# A resumed Director turn uses the saved worktree and conversation directly. The
+# guard verifies the coordinator, reservation, session evidence and current directory.
+if [ "${1:-}" = "--director-resume" ]; then
+  if [ "$#" -ne 7 ]; then
+    echo "ERROR: Invalid Director continuation arguments." >&2
+    exit 1
+  fi
+  director_run="$2" director_key="$3" director_continuation="$4" director_session="$5" director_model="$6" director_prompt="$7"
+  if ! deno run --allow-env --allow-read --allow-run=bash,deno "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
+    "$director_run" "$director_key" "$director_continuation" "$director_session" "$director_model"; then
+    echo "ERROR: Director continuation evidence could not be verified." >&2
+    exit 1
+  fi
+  if pgrep -x agy >/dev/null 2>&1; then
+    echo "ERROR: An Antigravity process is already running; reconcile it before continuing." >&2
+    exit 1
+  else
+    pgrep_status=$?
+    if [ "$pgrep_status" -ne 1 ]; then
+      echo "ERROR: Antigravity process state could not be checked." >&2
+      exit 1
+    fi
+  fi
+  AGY_MODELS="$director_model"
+  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
+  agy_env_args
+  exec env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$director_model" --conversation "$director_session" \
+    --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt"
+fi
+
 # --- parse args ---
 # Interactive is the default. Flags (any order, before or after <Repo>#<num>):
 #   --headless / -H   run unattended (auto-approves tools)
@@ -263,6 +293,7 @@ check_model_chain() {
 #   --repo <Name>     override target repository directory (web-jam-tools#517)
 #   --author <Author> setup author for Claude Code runs (web-jam-tools#1468)
 HEADLESS=0
+DIRECTOR_TURN=0
 SETUP_ONLY=0
 DRY_RUN=0
 FORCE_LAND=0
@@ -274,6 +305,7 @@ USAGE_LINE="Usage: $(basename "$0") [--headless|-H] [--setup-only|--dry-run] [--
 while [ $# -gt 0 ]; do
   case "${1:-}" in
     --headless|-H) HEADLESS=1; shift ;;
+    --director-turn) DIRECTOR_TURN=1; NO_LAND=1; shift ;;
     --setup-only)  SETUP_ONLY=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     --land)        FORCE_LAND=1; shift ;;
@@ -330,6 +362,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$DIRECTOR_TURN" -eq 1 ]; then
+  if [ "$HEADLESS" -eq 1 ] || [ "$SETUP_ONLY" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || [ "$FORCE_LAND" -eq 1 ]; then
+    echo "ERROR: Director turns cannot be combined with headless, setup, dry-run or land." >&2
+    exit 1
+  fi
+  # Keep the provider's structured stdout separate from wrapper diagnostics.
+  exec 3>&1
+  exec 1>&2
+fi
+
 # --- resolve task text + target repo ---
 # GitHub issue form only: <Repo>#<num>. web-jam-tools#249 removed the
 # alternate queue-file form (no argument -> first line of agy-tasks.txt), so a
@@ -352,6 +394,18 @@ ISSUE_NUM="${BASH_REMATCH[2]}"
 if [ "$SETUP_ONLY" -eq 0 ]; then
   DEFAULT_MODELS=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --default-models 2>/dev/null || echo 'Gemini 4 Hydrogen (High)')
   IFS='|' read -r -a MODELS <<< "${AGY_MODELS:-$DEFAULT_MODELS}"
+  if [ "$DIRECTOR_TURN" -eq 1 ] && [ "${#MODELS[@]}" -ne 1 ]; then
+    echo "ERROR: Director requires exactly one selected agy model." >&2
+    exit 1
+  fi
+  if [ "$DIRECTOR_TURN" -eq 1 ]; then
+    allowed_slugs=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --allowed-slugs) || exit 1
+    allowed_slugs="${allowed_slugs// or / }"
+    if [[ " $allowed_slugs " != *" ${MODELS[0]} "* ]] || [[ "${MODELS[0]}" == claude-opus-* ]]; then
+      echo "ERROR: Director's agy model is unsupported by the existing launch guard." >&2
+      exit 1
+    fi
+  fi
   check_model_chain
 fi
 echo "Fetching issue $REPO#$ISSUE_NUM (title + body + comments) ..."
@@ -606,7 +660,7 @@ fi
 # in Josh's main clone directly, so the main clone stays free (on whatever
 # branch, even dirty) for the whole run. Prune stale worktree admin entries
 # left behind by previously-reaped /tmp worktrees first.
-git worktree prune
+if [ "$DIRECTOR_TURN" -eq 0 ]; then git worktree prune; fi
 
 mkdir -p /tmp/agy-worktrees
 worktree_path_for() {
@@ -650,9 +704,17 @@ worktree_path_for() {
 RESUME_MODE=0
 EXISTING_BRANCH=""
 PR_JQ_FILTER='.[] | select((.body // "") | test("(?i)(closes|part of)\\s+#'"$ISSUE_NUM"'([^0-9]|$)")) | .headRefName'
-PR_HEAD_BRANCH="$(gh pr list -R "WebJamApps/$TARGET_REPO" --state open --json headRefName,body \
-  --jq "$PR_JQ_FILTER" 2>/dev/null | head -1 || true)"
+if [ "$DIRECTOR_TURN" -eq 1 ]; then
+  PR_HEAD_BRANCH="$(gh pr list -R "WebJamApps/$TARGET_REPO" --state open --json headRefName,body --jq "$PR_JQ_FILTER" | head -1)" || exit 1
+else
+  PR_HEAD_BRANCH="$(gh pr list -R "WebJamApps/$TARGET_REPO" --state open --json headRefName,body \
+    --jq "$PR_JQ_FILTER" 2>/dev/null | head -1 || true)"
+fi
 if [ -n "$PR_HEAD_BRANCH" ]; then
+  if [ "$DIRECTOR_TURN" -eq 1 ]; then
+    echo "ERROR: Existing work must be reconciled before a new Director turn." >&2
+    exit 1
+  fi
   echo "Found existing open PR head branch $PR_HEAD_BRANCH for issue #$ISSUE_NUM (via gh pr list) — resuming instead of starting fresh."
   git fetch origin "$PR_HEAD_BRANCH"
   if ! git show-ref --verify --quiet "refs/heads/$PR_HEAD_BRANCH"; then
@@ -671,6 +733,11 @@ else
     RESUME_MODE=1
     echo "Found existing local branch $EXISTING_BRANCH for issue #$ISSUE_NUM (no open PR resolved via gh) — resuming instead of starting fresh."
   fi
+fi
+
+if [ "$DIRECTOR_TURN" -eq 1 ] && [ "$RESUME_MODE" -eq 1 ]; then
+  echo "ERROR: Existing work must be reconciled before a new Director turn." >&2
+  exit 1
 fi
 
 if [ "$RESUME_MODE" -eq 1 ]; then
@@ -902,18 +969,22 @@ fi
 echo "Selecting model (cheapest available)..."
 ACTIVE_MODEL=""
 REMAINING=()
-for i in "${!MODELS[@]}"; do
-  m="${MODELS[$i]}"
-  printf '  probing: %-32s ... ' "$m"
-  agy_env_args
-  if timeout 90 env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$m" -p "reply with: ok" >/dev/null 2>&1; then
-    echo "available"
-    ACTIVE_MODEL="$m"
-    REMAINING=("${MODELS[@]:$((i + 1))}")
-    break
-  fi
-  echo "unavailable — falling back"
-done
+if [ "$DIRECTOR_TURN" -eq 1 ]; then
+  ACTIVE_MODEL="${MODELS[0]}"
+else
+  for i in "${!MODELS[@]}"; do
+    m="${MODELS[$i]}"
+    printf '  probing: %-32s ... ' "$m"
+    agy_env_args
+    if timeout 90 env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$m" -p "reply with: ok" >/dev/null 2>&1; then
+      echo "available"
+      ACTIVE_MODEL="$m"
+      REMAINING=("${MODELS[@]:$((i + 1))}")
+      break
+    fi
+    echo "unavailable — falling back"
+  done
+fi
 if [ -z "$ACTIVE_MODEL" ]; then
   echo "ERROR: no model in the chain is available right now: ${MODELS[*]}" >&2
   exit 1
@@ -932,7 +1003,12 @@ echo "Using model: $ACTIVE_MODEL"
 PRE_AGY_HEAD="$(git rev-parse HEAD)"
 
 # --- run agy ---
-if [ "$HEADLESS" -eq 1 ]; then
+if [ "$DIRECTOR_TURN" -eq 1 ]; then
+  export FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
+  agy_env_args
+  PROMPT="/work-issue $REPO#$ISSUE_NUM"$'\n\n'"$PROMPT"
+  env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$ACTIVE_MODEL" --mode default --output-format stream-json --print-timeout 60m -p "$PROMPT" >&3
+elif [ "$HEADLESS" -eq 1 ]; then
   # Headless (opt-in): auto-approve tools. agy's one-shot `-p` mode can END ITS
   # TURN before a long multi-step task is actually done — it exits 0 with work
   # uncommitted, no tests run, no PR (bit us 3x on JaMmusic#1162). A zero exit is

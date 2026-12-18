@@ -1,5 +1,10 @@
 /** Claude Code's stream is evidence of the main session, not proof that its task is complete. */
 import type { HandoffEvidence } from "./record.ts";
+import { claudeSessionRecord } from "../../scripts/running-model.ts";
+import {
+  parseTranscriptJsonl,
+  selectSessionModel,
+} from "../../hooks/lib/select_transcript_entry.ts";
 
 export interface ClaudeTurn {
   cwd: string;
@@ -14,6 +19,25 @@ export interface ClaudeOutcome {
   evidence: HandoffEvidence;
   /** The provider turn, not the skill or issue, has finished. */
   turn: "finished" | "blocked" | "failed" | "unknown";
+}
+
+/** Verify the worker's own transcript, including the provider's applied effort. */
+export async function verifyClaudeSettings(
+  session: string,
+  model: string,
+  effort: string,
+  home: string | undefined,
+): Promise<boolean> {
+  const path = await claudeSessionRecord(session, home);
+  const entries = parseTranscriptJsonl(await Deno.readTextFile(path), true);
+  const main = entries.filter((entry) =>
+    entry.type === "assistant" && entry.isSidechain !== true && entry.isApiErrorMessage !== true
+  );
+  const latest = main.at(-1);
+  return !!latest && latest.sessionId === session &&
+    main.every((entry) => entry.sessionId === undefined || entry.sessionId === session) &&
+    selectSessionModel(entries) === model && latest.effort === effort &&
+    latest.perTurnEffort === effort;
 }
 
 export function claudeArguments(turn: ClaudeTurn): string[] {
@@ -151,7 +175,26 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
   } catch {
     return { evidence: { notStarted: true }, turn: "failed" };
   }
-  return await collectClaudeTurn(child, turn.sessionRef);
+  const result = await collectClaudeTurn(child, turn.sessionRef);
+  if (result.evidence.sessionRef && result.evidence.reportedModel) {
+    try {
+      if (
+        await verifyClaudeSettings(
+          result.evidence.sessionRef,
+          turn.model,
+          turn.effort,
+          Deno.env.get("HOME"),
+        )
+      ) return result;
+    } catch {
+      // Missing or malformed worker evidence is indeterminate.
+    }
+    return {
+      evidence: { exitCode: result.evidence.exitCode, sessionRef: result.evidence.sessionRef },
+      turn: result.turn === "blocked" ? "blocked" : "unknown",
+    };
+  }
+  return result;
 }
 
 /** Consume a stream without storing its raw contents; an interrupted stream remains uncertain. */

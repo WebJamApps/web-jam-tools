@@ -657,8 +657,9 @@ export function beginContinuation(
   if (assignment.continuation && assignment.continuation.outcome?.status !== "observed") {
     throw new RecordRuleError(`${key} already has an unresolved continuation`);
   }
-  const prior = assignment.continuation?.outcome?.turnStatus ??
-    assignment.handoffs.at(-1)?.outcome?.turnStatus;
+  const prior = assignment.continuation
+    ? assignment.continuation.outcome?.turnStatus
+    : assignment.handoffs.at(-1)?.outcome?.turnStatus;
   if (prior !== "finished" && prior !== "blocked") {
     throw new RecordRuleError(`${key} has no verified finished or blocked prior turn`);
   }
@@ -695,7 +696,9 @@ export function observeContinuation(
   const verified = ended && (
     (evidence.notStarted === true && !evidence.sessionRef && !evidence.reportedModel) ||
     (evidence.sessionRef === assignment.worker.sessionRef &&
-      evidence.reportedModel === assignment.worker.model)
+      evidence.reportedModel === assignment.worker.model &&
+      (evidence.turnStatus === "finished" || evidence.turnStatus === "blocked" ||
+        evidence.turnStatus === "failed"))
   );
   continuation.outcome = {
     status: verified ? "observed" : "uncertain",

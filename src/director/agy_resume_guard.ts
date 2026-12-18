@@ -1,0 +1,57 @@
+/** The shell wrapper may resume only an already reserved, owned Director continuation. */
+import { verifyCoordinator } from "./identity.ts";
+import { activeAssignment } from "./record.ts";
+import type { DirectorOptions } from "./run.ts";
+import { readRun } from "./store.ts";
+import { verifyAgySession } from "./agy.ts";
+
+export async function verifyAgyResume(
+  runId: string,
+  key: string,
+  continuationId: string,
+  session: string,
+  model: string,
+  cwd: string,
+  options: DirectorOptions = {},
+): Promise<boolean> {
+  const coordinator = await verifyCoordinator(options);
+  const saved = await readRun(runId, options);
+  if (!("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId) {
+    return false;
+  }
+  const assignment = activeAssignment(saved.record, key);
+  if (
+    !assignment || assignment.status !== "dispatched" || assignment.worker.tool !== "agy" ||
+    assignment.worker.sessionRef !== session || assignment.worker.model !== model ||
+    assignment.worker.effort !== "high" ||
+    !assignment.worktree || !assignment.continuation ||
+    assignment.continuation.id !== continuationId ||
+    assignment.continuation.outcome !== undefined ||
+    saved.record.pendingQuestions.some((q) => !q.answer && (!q.assignment || q.assignment === key))
+  ) return false;
+  if (await Deno.realPath(cwd) !== await Deno.realPath(assignment.worktree)) return false;
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  return await verifyAgySession(
+    session,
+    model,
+    env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
+  );
+}
+
+if (import.meta.main) {
+  try {
+    if (
+      Deno.args.length !== 5 ||
+      !await verifyAgyResume(
+        Deno.args[0],
+        Deno.args[1],
+        Deno.args[2],
+        Deno.args[3],
+        Deno.args[4],
+        Deno.cwd(),
+      )
+    ) Deno.exit(1);
+  } catch {
+    Deno.exit(1);
+  }
+}

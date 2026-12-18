@@ -1,10 +1,23 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { dispatchClaude, prepareCodexHandoff, resumeClaude } from "../src/director/dispatch.ts";
+import { join } from "@std/path";
+import {
+  dispatchAgy,
+  dispatchClaude,
+  observeCodexHandoff,
+  prepareCodexHandoff,
+  resumeAgy,
+  resumeClaude,
+} from "../src/director/dispatch.ts";
 import { activeAssignment, type HandoffRequest } from "../src/director/record.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
 import { recordAssignmentProgress, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 
 const request: HandoffRequest = {
@@ -216,4 +229,244 @@ Deno.test("running or uncertain continuations do not start a second worker", () 
       })
     );
     assertEquals(calls, 1);
+  }));
+
+Deno.test("continuation verifies a unique recorded session and exact model", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, director);
+    const first = await dispatchClaude(run.runId, request, turn, {
+      readiness: ready,
+      director,
+      fableChosen: false,
+      launch: () =>
+        Promise.resolve({
+          evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+          turn: "finished",
+        }),
+    });
+    await recordAssignmentProgress(
+      run.runId,
+      first.key,
+      first.handoffId,
+      { worktree: fx.root },
+      director,
+    );
+    let calls = 0;
+    const launch = () => {
+      calls++;
+      return Promise.resolve({
+        evidence: { reportedModel: turn.model, sessionRef: "worker-1" },
+        turn: "finished" as const,
+      });
+    };
+    await assertRejects(() =>
+      resumeClaude(run.runId, first.key, "continue", {
+        director,
+        isIdle: () => Promise.resolve(true),
+        launch,
+      })
+    );
+    const project = join(fx.root, "home", ".claude", "projects", "fixture");
+    await Deno.mkdir(project, { recursive: true });
+    const path = join(project, "worker-1.jsonl");
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({ type: "assistant", sessionId: "worker-1", message: { model: "wrong" } }) +
+        "\n",
+    );
+    await assertRejects(() =>
+      resumeClaude(run.runId, first.key, "continue", {
+        director,
+        isIdle: () => Promise.resolve(true),
+        launch,
+      })
+    );
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({ type: "assistant", sessionId: "worker-1", message: { model: turn.model } }) +
+        "\n",
+    );
+    await assertRejects(() =>
+      resumeClaude(run.runId, first.key, "continue", {
+        director,
+        isIdle: () => Promise.resolve(true),
+        launch,
+      })
+    );
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({
+        type: "assistant",
+        sessionId: "worker-1",
+        effort: "xhigh",
+        perTurnEffort: "xhigh",
+        message: { model: turn.model },
+      }) +
+        "\n",
+    );
+    await resumeClaude(run.runId, first.key, "continue", {
+      director,
+      isIdle: () => Promise.resolve(true),
+      launch,
+    });
+    assertEquals(calls, 1);
+  }));
+
+Deno.test("native Codex dispatch verifies the child rollout model, effort and parent", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.session(SESSION_B, {
+      model: "gpt-6.2-sol",
+      meta: { source: { subagent: { thread_spawn: { parent_thread_id: SESSION_A } } } },
+    });
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_B),
+      JSON.stringify({ type: "turn_context", payload: { model: "gpt-6.2-sol", effort: "xhigh" } }) +
+        "\n",
+      { append: true },
+    );
+    const director = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, director);
+    const handoff = await prepareCodexHandoff(
+      run.runId,
+      { ...request, worker: { tool: "codex", model: "gpt-6.2-sol", effort: "xhigh" } },
+      "Continue.",
+      { readiness: ready, director },
+    );
+    await observeCodexHandoff(run.runId, handoff.key, handoff.handoffId, SESSION_B, director);
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(activeAssignment(saved.record, handoff.key)?.worker.sessionRef, SESSION_B);
+  }));
+
+Deno.test("unverified native effort preserves the session without claiming dispatch", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.session(SESSION_B, {
+      model: "gpt-6.2-sol",
+      meta: { source: { subagent: { thread_spawn: { parent_thread_id: SESSION_A } } } },
+    });
+    const director = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, director);
+    const handoff = await prepareCodexHandoff(
+      run.runId,
+      { ...request, worker: { tool: "codex", model: "gpt-6.2-sol", effort: "xhigh" } },
+      "Continue.",
+      { readiness: ready, director },
+    );
+    await assertRejects(() =>
+      observeCodexHandoff(run.runId, handoff.key, handoff.handoffId, SESSION_B, director)
+    );
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    const assignment = activeAssignment(saved.record, handoff.key);
+    assertEquals(assignment?.status, "uncertain");
+    assertEquals(assignment?.handoffs[0].outcome?.sessionRef, SESSION_B);
+  }));
+
+Deno.test("Antigravity handoff uses the guarded model and preserves the verified worktree", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, director);
+    const agy = {
+      ...request,
+      worker: { tool: "agy" as const, model: "gemini-4-hydrogen-high", effort: "high" },
+    };
+    const readiness: ReadinessSource = {
+      ...ready,
+      issue: () =>
+        Promise.resolve({
+          state: "OPEN",
+          labels: ["Hydrogen"],
+          body: "",
+          totalBlockedBy: 0,
+          openBlockedBy: 0,
+        }),
+    };
+    let calls = 0;
+    const options = {
+      readiness,
+      director,
+      verifyWorktree: () => Promise.resolve(true),
+      launch: () => {
+        calls++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "gemini-4-hydrogen-high",
+            sessionRef: "conversation-1",
+            exitCode: 0,
+          },
+          turn: "finished" as const,
+          worktree: fx.root,
+        });
+      },
+    };
+    await assertRejects(() =>
+      dispatchAgy(run.runId, { ...agy, worker: { ...agy.worker, effort: "xhigh" } }, options)
+    );
+    assertEquals(calls, 0);
+    const result = await dispatchAgy(run.runId, agy, options);
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(activeAssignment(saved.record, result.key)?.worktree, fx.root);
+    assertEquals(calls, 1);
+  }));
+
+Deno.test("Antigravity continuation keeps the saved conversation and blocks duplicate starts", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, director);
+    const agy = {
+      ...request,
+      worker: { tool: "agy" as const, model: "gemini-4-hydrogen-high", effort: "high" },
+    };
+    const readiness: ReadinessSource = {
+      ...ready,
+      issue: () =>
+        Promise.resolve({
+          state: "OPEN",
+          labels: ["Hydrogen"],
+          body: "",
+          totalBlockedBy: 0,
+          openBlockedBy: 0,
+        }),
+    };
+    const initial = await dispatchAgy(run.runId, agy, {
+      readiness,
+      director,
+      verifyWorktree: () => Promise.resolve(true),
+      launch: () =>
+        Promise.resolve({
+          evidence: { reportedModel: agy.worker.model, sessionRef: "conversation-1", exitCode: 0 },
+          turn: "finished",
+          worktree: fx.root,
+        }),
+    });
+    const common = {
+      director,
+      verifySession: () => Promise.resolve(true),
+      verifyWorktree: () => Promise.resolve(true),
+      isIdle: () => Promise.resolve(true),
+    };
+    await resumeAgy(run.runId, initial.key, "Continue.", {
+      ...common,
+      launch: async (input) => {
+        assertEquals(input.session, "conversation-1");
+        assertEquals(input.cwd, fx.root);
+        await assertRejects(() => resumeAgy(run.runId, initial.key, "duplicate", common));
+        return {
+          evidence: { reportedModel: agy.worker.model, sessionRef: "conversation-1", exitCode: 0 },
+          turn: "blocked",
+          worktree: fx.root,
+        };
+      },
+    });
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.pendingQuestions.length, 1);
+    await assertRejects(() => resumeAgy(run.runId, initial.key, "again", common));
   }));

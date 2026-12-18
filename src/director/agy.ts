@@ -1,0 +1,226 @@
+/** Structured Antigravity turns run only through the credential-scrubbing task wrapper. */
+import type { HandoffEvidence } from "./record.ts";
+
+export interface AgyOutcome {
+  evidence: HandoffEvidence;
+  turn: "finished" | "blocked" | "failed" | "unknown";
+  worktree?: string;
+}
+
+export class AgyEvidence {
+  private session?: string;
+  private model?: string;
+  private cwd?: string;
+  private invalid = false;
+  private result?: string;
+  private denied = false;
+
+  accept(line: string): void {
+    let value: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+      value = parsed as Record<string, unknown>;
+    } catch {
+      this.invalid = true;
+      return;
+    }
+    if (value.event === "init") {
+      const init = value.init as Record<string, unknown> | undefined;
+      if (
+        this.session || this.result || typeof value.conversation_id !== "string" ||
+        !value.conversation_id.trim() ||
+        !init || typeof init.model !== "string" || !init.model.trim() ||
+        typeof init.cwd !== "string" ||
+        !init.cwd.startsWith("/") || init.permission_mode !== "request-review"
+      ) {
+        this.invalid = true;
+        return;
+      }
+      this.session = value.conversation_id;
+      this.model = init.model;
+      this.cwd = init.cwd;
+    } else if (value.event === "step_update") {
+      const step = value.step_update as Record<string, unknown> | undefined;
+      if (!this.session || this.result || !step || step.conversation_id !== this.session) {
+        this.invalid = true;
+      }
+    } else if (value.event === "result") {
+      const result = value.result as Record<string, unknown> | undefined;
+      if (
+        !this.session || this.result || !result || result.conversation_id !== this.session ||
+        typeof result.status !== "string"
+      ) {
+        this.invalid = true;
+        return;
+      }
+      this.result = result.status;
+    }
+  }
+
+  noteDiagnostic(text: string): void {
+    if (
+      /\bdenied\b|permission.{0,80}(?:review|approval)|(?:review|approval).{0,80}permission/i.test(
+        text,
+      )
+    ) this.denied = true;
+  }
+
+  outcome(exitCode: number, expectedSession?: string): AgyOutcome {
+    const partial: HandoffEvidence = {
+      exitCode,
+      ...(this.session ? { sessionRef: this.session } : {}),
+    };
+    if (
+      this.invalid || !this.session || !this.model || !this.result ||
+      (expectedSession && expectedSession !== this.session)
+    ) {
+      return { evidence: partial, turn: this.denied ? "blocked" : "unknown" };
+    }
+    return {
+      evidence: { ...partial, reportedModel: this.model },
+      worktree: this.cwd,
+      turn: this.denied
+        ? "blocked"
+        : exitCode === 0 && this.result === "SUCCESS"
+        ? "finished"
+        : "failed",
+    };
+  }
+}
+
+/** The wrapper handles setup and runs exactly one model with normal permission controls. */
+export async function runAgyTurn(
+  repo: string,
+  number: number,
+  model: string,
+  home: string,
+): Promise<AgyOutcome> {
+  const wrapper = `${home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
+  let child: Deno.ChildProcess;
+  try {
+    child = new Deno.Command("bash", {
+      args: [wrapper, "--director-turn", "--no-land", `${repo}#${number}`],
+      env: { AGY_MODELS: model },
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+  } catch {
+    return { evidence: { notStarted: true }, turn: "failed" };
+  }
+  return await collectAgyTurn(child);
+}
+
+async function collectAgyTurn(
+  child: Deno.ChildProcess,
+  expectedSession?: string,
+): Promise<AgyOutcome> {
+  const observed = new AgyEvidence();
+  try {
+    await Promise.all([
+      (async () => {
+        let pending = "";
+        for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
+          pending += chunk;
+          let end: number;
+          while ((end = pending.indexOf("\n")) !== -1) {
+            if (end > 1024 * 1024) throw new Error("oversized provider event");
+            observed.accept(pending.slice(0, end));
+            pending = pending.slice(end + 1);
+          }
+          if (pending.length > 1024 * 1024) throw new Error("oversized provider event");
+        }
+        if (pending.trim()) observed.accept(pending);
+      })(),
+      (async () => {
+        let tail = "";
+        for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
+          tail = (tail + chunk).slice(-2048);
+          observed.noteDiagnostic(tail);
+        }
+      })(),
+    ]);
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch { /* already exited */ }
+    const status = await child.status;
+    const outcome = observed.outcome(status.code, expectedSession);
+    return {
+      evidence: {
+        exitCode: status.code,
+        ...(outcome.evidence.sessionRef ? { sessionRef: outcome.evidence.sessionRef } : {}),
+      },
+      turn: "unknown",
+    };
+  }
+  const status = await child.status;
+  return observed.outcome(status.code, expectedSession);
+}
+
+/** Run a reserved continuation through the same wrapper, in the saved worktree. */
+export async function runAgyContinuation(input: {
+  home: string;
+  runId: string;
+  key: string;
+  continuationId: string;
+  session: string;
+  model: string;
+  cwd: string;
+  prompt: string;
+}): Promise<AgyOutcome> {
+  const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
+  let child: Deno.ChildProcess;
+  try {
+    child = new Deno.Command("bash", {
+      args: [
+        wrapper,
+        "--director-resume",
+        input.runId,
+        input.key,
+        input.continuationId,
+        input.session,
+        input.model,
+        input.prompt,
+      ],
+      cwd: input.cwd,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+  } catch {
+    return { evidence: { notStarted: true }, turn: "failed" };
+  }
+  return await collectAgyTurn(child, input.session);
+}
+
+/** Corroborate a saved conversation with its per-conversation hook evidence. */
+export async function verifyAgySession(
+  session: string,
+  model: string,
+  recordPath: string,
+): Promise<boolean> {
+  const { ALLOWED_AGY_MODELS } = await import("../../hooks/lib/check_agy_model.ts");
+  const allowed = ALLOWED_AGY_MODELS.find((entry) => entry.slug === model);
+  if (!allowed || model.startsWith("claude-opus-") || !session.trim()) return false;
+  const lines = (await Deno.readTextFile(recordPath)).split("\n").filter((line) => line.trim());
+  if (!lines.length) return false;
+  const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+  if (records.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry))) {
+    return false;
+  }
+  const matched = records.filter((entry) => entry.conversationId === session);
+  if (
+    !matched.length ||
+    matched.some((entry) =>
+      typeof entry.modelName !== "string" || typeof entry.transcriptPath !== "string" ||
+      !entry.transcriptPath.trim()
+    )
+  ) return false;
+  const paths = new Set(matched.map((entry) => entry.transcriptPath as string));
+  if (paths.size !== 1) return false;
+  const latest = matched.at(-1)!;
+  if (latest.modelName !== allowed.slug && latest.modelName !== allowed.displayName) return false;
+  return (await Deno.stat([...paths][0])).isFile;
+}
