@@ -14,6 +14,8 @@ export function githubQueueSource(
   options: DirectorOptions = {},
   pullRequests: PullRequestSource = githubPullRequests(),
   inspectWorker: NonNullable<RecoverySources["inspect"]> = localRecoverySource(options),
+  /** Internal handoff reads may inspect their own guarded PR claim; other owners still hold. */
+  allowOwnPrClaim = false,
 ): QueueSource {
   return {
     pullRequests,
@@ -44,7 +46,31 @@ export function githubQueueSource(
             .map((assignment) => ({ runId: item.runId, assignment }))
           : []
       );
-      const owned = owners.length > 0;
+      const ownClaim = allowOwnPrClaim && owners.length === 1 && owners[0].runId === runId &&
+        owners[0].assignment.targetKind === "pr" && !!owners[0].assignment.prAction &&
+        ["intended", "dispatched"].includes(owners[0].assignment.status);
+      const owned = owners.length > 0 && !ownClaim;
+      let stoppedCheckout: string | undefined;
+      const completedAuthors = allRuns.flatMap((item) =>
+        "record" in item
+          ? item.record.assignments.filter((assignment) =>
+            assignment.status === "completed" && assignment.skill === "work-issue" &&
+            assignment.repository.toLowerCase() === repository.toLowerCase() &&
+            assignment.pullRequest?.number === number && !!assignment.worktree &&
+            !!assignment.worktreeDigest &&
+            assignment.endedReason === "Verified worker pull request is ready for review"
+          )
+          : []
+      );
+      if (!owned && completedAuthors.length === 1) {
+        const former = completedAuthors[0];
+        try {
+          const observed = await inspectWorker(former);
+          if (observed.worker === "stopped" && observed.worktree === "unchanged") {
+            stoppedCheckout = await Deno.realPath(former.worktree!);
+          }
+        } catch { /* Unverifiable checkouts remain owned. */ }
+      }
       let resumeAuthor = false;
       if (
         pullRequest.draft && owners.length === 1 && owners[0].runId === runId &&
@@ -80,6 +106,8 @@ export function githubQueueSource(
           baseTip,
           saved.record,
           options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
+          undefined,
+          stoppedCheckout,
         )
         : {};
       if (baseTip) {

@@ -129,6 +129,7 @@ async function localOwnership(
   pr: PullRequest,
   headBranch: string,
   home: string,
+  stoppedCheckout?: string,
 ): Promise<boolean | null> {
   if (
     pr.draft || !pr.headRepository ||
@@ -148,11 +149,19 @@ async function localOwnership(
   ) return null;
   const listing = await run("git", ["worktree", "list", "--porcelain", "-z"], cwd);
   if (listing.code !== 0 || !listing.stdout.endsWith("\0")) return null;
-  const entries = listing.stdout.split("\0");
-  if (!entries.some((entry) => entry.startsWith("worktree "))) return null;
-  return entries.some((entry) =>
-    entry === `branch refs/heads/${headBranch}` || entry === `HEAD ${pr.head}`
+  const records = listing.stdout.split("\0\0").filter(Boolean).map((record) => record.split("\0"));
+  if (!records.length || records.some((record) => !record[0]?.startsWith("worktree "))) return null;
+  const matching = records.filter((record) =>
+    record.includes(`branch refs/heads/${headBranch}`) || record.includes(`HEAD ${pr.head}`)
   );
+  if (!matching.length) return false;
+  if (
+    stoppedCheckout && matching.length === 1 &&
+    matching[0].includes(`worktree ${stoppedCheckout}`) &&
+    matching[0].includes(`branch refs/heads/${headBranch}`) &&
+    matching[0].includes(`HEAD ${pr.head}`)
+  ) return false;
+  return true;
 }
 
 /** All positive facts are checked against the same independently reread head and base. */
@@ -162,6 +171,7 @@ export async function githubQueueFacts(
   record: RunRecord,
   home: string,
   run: QueueRead = runRead,
+  stoppedCheckout?: string,
 ): Promise<Partial<QueueItemEvidence>> {
   const details = await json(run, [
     "pr",
@@ -178,14 +188,16 @@ export async function githubQueueFacts(
   if (
     details.headRefOid !== pr.head || details.baseRefOid !== baseTip ||
     typeof details.headRefName !== "string" || !details.headRefName ||
-    /[\x00-\x20\x7f]/.test(details.headRefName) ||
+    [...details.headRefName].some((character) =>
+      character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127
+    ) ||
     headRepo !== pr.headRepository || !Array.isArray(details.reviews) ||
     !Array.isArray(details.comments) || details.reviews.length >= 100 ||
     details.comments.length >= 100
   ) {
     throw new Error("The pull request changed or its metadata is incomplete");
   }
-  const active = await localOwnership(run, pr, details.headRefName, home);
+  const active = await localOwnership(run, pr, details.headRefName, home, stoppedCheckout);
   if (active !== false) {
     return {
       activeAuthor: active,

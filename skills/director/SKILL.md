@@ -90,6 +90,13 @@ it does not by itself mark the issue complete. When the queue reports `resume-au
 same saved worker using `resume-agy` or `resume-claude` as appropriate; keep the worktree and
 pending approvals intact.
 
+When a stopped implementation worker reports a pull request, run
+`observe-issue-pr <run-id>
+<assignment-key> <pull-request-number>`. Director checks the saved worker
+identity and checkout against the signed, linked live PR twice. A draft remains owned by that
+worker; a ready PR releases the implementation assignment for independent review. A changed or
+unreadable checkout holds.
+
 Filtered issue URLs and narrower issue lists are not supported by this command. Tell Josh that the
 requested scope is unavailable; do not substitute the repository-wide Urgent list.
 

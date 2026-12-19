@@ -1412,6 +1412,70 @@ export function recordAssignmentProgress(
   );
 }
 
+/** Associate a freshly verified worker PR without racing another run's PR claim. */
+export function associateVerifiedIssuePr(
+  runId: string,
+  expected: RunRecord["assignments"][number],
+  handoffId: string,
+  number: number,
+  draft: boolean,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    if (
+      !Number.isSafeInteger(number) || number < 1 || expected.skill !== "work-issue" ||
+      expected.targetKind === "pr"
+    ) throw new DirectorRefusal("conflict", "Invalid worker PR evidence");
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      for (const entry of await listRuns(options)) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
+        }
+        if (
+          entry.record.assignments.some((item) =>
+            isActiveForPr(item, expected.repository, number) &&
+            !(entry.runId === runId && item.key.toLowerCase() === expected.key.toLowerCase())
+          )
+        ) throw new DirectorRefusal("conflict", "Another worker owns the pull request");
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal("conflict", "The coordinator changed");
+        }
+        const record = await readOwned(runId, identity, options, call);
+        requireRecovered(record, expected.key);
+        const current = activeAssignment(record, expected.key);
+        if (
+          !current || JSON.stringify(current) !== JSON.stringify(expected) ||
+          current.status !== "dispatched" ||
+          current.handoffs.at(-1)?.id !== handoffId || record.pendingQuestions.some((question) =>
+            !question.answer &&
+            (!question.assignment ||
+              question.assignment.toLowerCase() === expected.key.toLowerCase())
+          )
+        ) {
+          throw new DirectorRefusal("conflict", "The worker or pending questions changed");
+        }
+        let next = setAssignmentProgress(record, expected.key, handoffId, {
+          pullRequest: { number },
+        });
+        if (!draft) {
+          next = endAssignment(
+            next,
+            expected.key,
+            handoffId,
+            "completed",
+            "Verified worker pull request is ready for review",
+          );
+        }
+        return await save(next, options);
+      }, options);
+    }, options);
+  });
+}
+
 /** Complete, fail or release an assignment, freeing it for a new owner. */
 export function finishAssignment(
   runId: string,
@@ -1456,7 +1520,7 @@ export function finishVerifiedPrAssignment(
           "The PR worker or pending questions changed during verification",
         );
       }
-      let next = endAssignment(record, assignment.key, handoffId, status, reason);
+      const next = endAssignment(record, assignment.key, handoffId, status, reason);
       if (receipt) {
         const action = assignment.prAction;
         if (

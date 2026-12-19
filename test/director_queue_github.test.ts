@@ -28,6 +28,7 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
     statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
   };
   let checkedOut = false;
+  let checkedHead = "c".repeat(40);
   const run: QueueRead = (_command, args) => {
     if (args[0] === "remote") {
       return Promise.resolve({ code: 0, stdout: `https://github.com/${repo}.git\n` });
@@ -35,7 +36,7 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
     if (args[0] === "worktree") {
       return Promise.resolve({
         code: 0,
-        stdout: `worktree /tmp/repo\0HEAD ${"c".repeat(40)}\0branch refs/heads/${
+        stdout: `worktree /tmp/repo\0HEAD ${checkedHead}\0branch refs/heads/${
           checkedOut ? "feature" : "dev"
         }\0\0`,
       });
@@ -84,6 +85,15 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
   assertEquals(reviewQueue([await inspect()]).items[0].action, "review");
   checkedOut = true;
   assertEquals((await inspect()).activeAuthor, true);
+  assertEquals(
+    (await githubQueueFacts(pr, base, record, "/tmp/home", run, "/tmp/repo")).activeAuthor,
+    true,
+  );
+  checkedHead = head;
+  assertEquals(
+    (await githubQueueFacts(pr, base, record, "/tmp/home", run, "/tmp/repo")).activeAuthor,
+    false,
+  );
   checkedOut = false;
   details.baseRefOid = "f".repeat(40);
   await assertRejects(inspect);

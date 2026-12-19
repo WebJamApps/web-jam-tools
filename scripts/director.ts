@@ -66,6 +66,7 @@ import {
 import { isRunId, listRuns } from "../src/director/store.ts";
 import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
+import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import {
   withAgyClaudeCapacity,
   withCodexCapacity,
@@ -138,6 +139,7 @@ interface CommandOptions {
   planEvidence?: PlanEvidence;
   readPlanEvidence?: () => Promise<PlanEvidence>;
   planSource?: PlanSource;
+  issuePrSource?: IssuePrSource;
   queueSource?: QueueSource;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
@@ -495,6 +497,15 @@ export async function directorCommand(
     await observeCodexHandoff(rest[0], rest[1], rest[2], rest[3], options.director);
     return { observed: true };
   }
+  if (command === "observe-issue-pr" && rest.length === 3) {
+    return await observeIssuePr(
+      rest[0],
+      rest[1],
+      issueNumber(rest[2]),
+      options.director,
+      options.issuePrSource,
+    );
+  }
   if (
     (command === "prepare-stale" && rest.length === 4) ||
     (command === "launch-stale" && rest.length === 4) ||
@@ -843,6 +854,7 @@ export async function directorCommand(
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
+    "observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;
   throw new Error(usage);
