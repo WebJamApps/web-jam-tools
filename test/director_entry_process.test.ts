@@ -3,7 +3,7 @@ import { fromFileUrl, join } from "@std/path";
 import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/store.ts";
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
-import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 
 Deno.test("scoped installed command starts a local PR run with no provider", () =>
@@ -42,9 +42,124 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
     );
     const sessions = join(home, ".codex/sessions/2026/12/18");
     await Deno.mkdir(sessions, { recursive: true });
-    await Deno.copyFile(fx.sessionPath(SESSION_A), join(sessions, `rollout-${SESSION_A}.jsonl`));
+    const transcript = join(sessions, `rollout-${SESSION_A}.jsonl`);
+    await Deno.copyFile(fx.sessionPath(SESSION_A), transcript);
+    const reset = Math.floor(Date.now() / 1000) + 3600;
+    await Deno.writeTextFile(
+      transcript,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            namespace: "collaboration",
+            name: "list_agents",
+            status: "completed",
+            call_id: "list",
+            arguments: "{}",
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: new Date().toISOString(),
+          payload: {
+            type: "function_call_output",
+            call_id: "list",
+            output: JSON.stringify({
+              agents: [
+                { agent_name: "/root", agent_status: "running" },
+              ],
+            }),
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: new Date().toISOString(),
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              limit_id: "codex",
+              primary: { used_percent: 10, resets_at: reset },
+              secondary: { used_percent: 10, resets_at: reset },
+            },
+          },
+        },
+      ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+      { append: true },
+    );
+    await Deno.writeTextFile(
+      join(home, ".codex/models_cache.json"),
+      JSON.stringify({
+        models: [
+          { slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "high" }] },
+        ],
+      }),
+    );
+    const tierDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
+    await Deno.mkdir(tierDir, { recursive: true });
+    const labels = [...loadModelLabels()].filter((name) => name !== "Astra");
+    await Deno.writeTextFile(
+      join(tierDir, "model-tier-order-design-2026-10-02.md"),
+      `## The tier order\n\n**${labels.join(" → ")} → Astra**\n`,
+    );
     const bin = join(fx.root, "bin");
     await Deno.mkdir(bin);
+    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+    const pr = {
+      number: 7,
+      title: "Offline PR",
+      state: "open",
+      draft: false,
+      merged_at: null,
+      user: { login: "author" },
+      head: { sha: head, repo: { full_name: repo } },
+      base: { sha: base, ref: "dev", repo: { full_name: repo } },
+    };
+    const details = {
+      headRefOid: head,
+      headRefName: "feature",
+      headRepository: { nameWithOwner: repo },
+      baseRefOid: base,
+      mergeable: "MERGEABLE",
+      reviews: [],
+      comments: [],
+      statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+    };
+    const attribution = {
+      number: 7,
+      headRefOid: head,
+      baseRefOid: base,
+      body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
+      commits: [{ oid: head }],
+      comments: [],
+    };
+    const compare = {
+      base_commit: { sha: base },
+      merge_base_commit: { sha: base },
+      status: "ahead",
+    };
+    await Deno.writeTextFile(
+      join(bin, "gh"),
+      `#!/bin/sh\ncase "$*" in\n  *"pulls?state=open"*) printf '%s\\n' '${
+        JSON.stringify([[pr]])
+      }' ;;\n  *"pulls/7"*) printf '%s\\n' '${
+        JSON.stringify(pr)
+      }' ;;\n  *"commits/dev"*) printf '%s\\n' '${
+        JSON.stringify({ sha: base })
+      }' ;;\n  *"compare/"*) printf '%s\\n' '${
+        JSON.stringify(compare)
+      }' ;;\n  *"number,headRefOid,baseRefOid,body,commits,comments"*) printf '%s\\n' '${
+        JSON.stringify(attribution)
+      }' ;;\n  "pr view "*) printf '%s\\n' '${
+        JSON.stringify(details)
+      }' ;;\n  "api repos/${repo} --method GET") printf '%s\\n' '{"permissions":{"push":true}}' ;;\n  *) exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    await Deno.writeTextFile(
+      join(bin, "git"),
+      `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/${repo}.git' ;;\n  "worktree list --porcelain -z") printf 'worktree %s\\000HEAD ${base}\\000branch refs/heads/dev\\000\\000' "$PWD" ;;\n  "rev-parse HEAD") printf '%s\\n' '${base}' ;;\n  "status "*|"diff "*|"ls-files "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
+      { mode: 0o755 },
+    );
     for (const name of ["gdbus", "notify-send"]) {
       await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     }
@@ -92,220 +207,439 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
     const run = JSON.parse(result.stdout);
     assertEquals(run.scope.kind, "prs");
     const store = { stateDir: join(fx.env(SESSION_A).HOME, ".local/state/web-jam-tools/director") };
-    await withFileLock(runPaths(run.runId, store).lock, async () => {
-      const saved = await readRun(run.runId, store);
-      assert("record" in saved);
-      await saveRecord({ ...saved.record, status: "paused" }, store);
-    }, store);
-    // The watcher polls at most every 15 seconds and leaves when this fixture pauses the run.
-    await new Promise((resolve) => setTimeout(resolve, 16_000));
-  }));
-
-Deno.test("installed entry point plans and hands off an urgent issue using offline sources", () =>
-  withDirectorFixture(async (fx) => {
-    await fx.session(SESSION_A);
-    await fx.invocation(SESSION_A, "urgent issues web-jam-tools");
-    const actual = fromFileUrl(new URL("../", import.meta.url));
-    const home = fx.env(SESSION_A).HOME, root = join(home, "WebJamApps/web-jam-tools");
-    await Deno.mkdir(join(root, "skills/director"), { recursive: true });
-    for (const name of ["scripts", "src", "hooks", "codex"]) {
-      await Deno.symlink(join(actual, name), join(root, name));
-    }
-    await Deno.symlink(join(actual, "skills/fix-labels"), join(root, "skills/fix-labels"));
-    for (const name of ["deno.json", "deno.lock", "skills/director/SKILL.md"]) {
-      await Deno.copyFile(join(actual, name), join(root, name));
-    }
-    const hooksDir = join(home, ".claude/hooks");
-    await Deno.mkdir(hooksDir, { recursive: true });
-    for (
-      const groups of Object.values(
-        readHookRegistrations(
-          await Deno.readTextFile(join(actual, "scripts/install-hooks.sh")),
-          home,
-        ),
-      )
-    ) {
-      for (const group of groups) {
-        await Deno.writeTextFile(
-          join(hooksDir, group.hooks[0].command.split("/").at(-1)!.slice(0, -1)),
-          "#!/bin/sh\nexit 0\n",
-        );
-      }
-    }
-    assertEquals(installCodex({ home, repo: root }), 0);
-    assertEquals(installCodex({ home, repo: root, check: true }), 0);
-    const codexHome = join(home, ".codex"), sessions = join(codexHome, "sessions/2026/12/18");
-    await Deno.mkdir(sessions, { recursive: true });
-    const transcript = join(sessions, `rollout-${SESSION_A}.jsonl`);
-    await Deno.copyFile(fx.sessionPath(SESSION_A), transcript);
-    const now = new Date(), reset = Math.floor(now.getTime() / 1000) + 3600;
-    for (
-      const event of [
-        {
-          type: "response_item",
-          payload: {
-            type: "function_call",
-            namespace: "collaboration",
-            name: "list_agents",
-            status: "completed",
-            call_id: "list",
-            arguments: "{}",
-          },
-        },
-        {
-          type: "response_item",
-          timestamp: now.toISOString(),
-          payload: {
-            type: "function_call_output",
-            call_id: "list",
-            output: JSON.stringify({ agents: [{ agent_name: "/root", agent_status: "running" }] }),
-          },
-        },
-        {
-          type: "event_msg",
-          timestamp: now.toISOString(),
-          payload: {
-            type: "token_count",
-            rate_limits: {
-              limit_id: "codex",
-              primary: { used_percent: 10, resets_at: reset },
-              secondary: { used_percent: 10, resets_at: reset },
-            },
-          },
-        },
-      ]
-    ) await Deno.writeTextFile(transcript, JSON.stringify(event) + "\n", { append: true });
-    await Deno.writeTextFile(
-      join(codexHome, "models_cache.json"),
-      JSON.stringify({
-        models: [{ slug: "gpt-6.1-terra", supported_reasoning_levels: [{ effort: "high" }] }],
-      }),
-    );
-    const tier = join(
-      home,
-      "Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md",
-    );
-    await Deno.mkdir(join(home, "Dropbox/web-jam-llms/Token_Savings"), { recursive: true });
-    const labels = [...loadModelLabels()].filter((name) => name !== "Astra");
-    await Deno.writeTextFile(tier, `## The tier order\n\n**${labels.join(" → ")} → Astra**\n`);
-    const issue = {
-      repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
-      number: 17,
-      title: "Fixture issue",
-      body: "A fixture",
-      state: "open",
-      type: null,
-      labels: [{ name: "Terra" }],
-      issue_field_values: [{
-        issue_field_name: "Priority",
-        value: 1,
-        single_select_option: { id: 1, name: "Urgent" },
-      }],
-      issue_dependencies_summary: { total_blocked_by: 0, blocked_by: 0 },
-    };
-    const bin = join(fx.root, "bin");
-    await Deno.mkdir(bin);
-    await Deno.writeTextFile(
-      join(bin, "gh"),
-      `#!/bin/sh\ncase "$*" in\n  *"issues?state=open"*) printf '%s\\n' '${
-        JSON.stringify([[issue]])
-      }' ;;\n  *"dependencies/blocked_by"*) printf '%s\\n' '[[]]' ;;\n  *"issues/17"*) printf '%s\\n' '${
-        JSON.stringify(issue)
-      }' ;;\n  *"pulls?state=all"*) printf '%s\\n' '[[]]' ;;\n  "pr list "*) printf '%s\\n' '[]' ;;\n  *) exit 1 ;;\nesac\n`,
-      { mode: 0o755 },
-    );
-    await Deno.writeTextFile(
-      join(bin, "git"),
-      `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
-      { mode: 0o755 },
-    );
-    for (const name of ["gdbus", "notify-send"]) {
-      await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    }
-    await Deno.writeTextFile(join(bin, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    const fake = join(bin, "codex");
-    await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
-    const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
-    const env = {
-      ...fx.env(SESSION_A),
-      CODEX_HOME: codexHome,
-      PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
-      DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
-    };
-    const started = await new Deno.Command("setsid", {
-      args: ["-f", fake, "run", "-A", parent, root, "--server", fx.root],
-      cwd: root,
-      clearEnv: true,
-      env: { ...env, DIRECTOR_TEST_DETACHED: "1" },
-      stdin: "null",
-      stdout: "null",
-      stderr: "null",
-    }).output();
-    assertEquals(started.code, 0);
     let counter = 0;
-    async function execute(args: string[], input?: unknown) {
-      const number = counter++, resultPath = join(fx.root, `result-${number}.json`);
-      await Deno.writeTextFile(
-        join(fx.root, `request-${number}.json`),
-        JSON.stringify({
-          args,
-          ...(input ? { input: JSON.stringify(input) } : {}),
-        }),
-      );
-      let result: { code: number; stdout: string; stderr: string } | undefined;
-      for (let i = 0; i < 200 && !result; i++) {
+    const execute = async (args: string[], input?: unknown) => {
+      const path = join(fx.root, `pr-result-${counter++}.json`);
+      const inputPath = `${path}.input`;
+      if (input) await Deno.writeTextFile(inputPath, JSON.stringify(input));
+      const started = await new Deno.Command("setsid", {
+        args: ["-f", fake, "run", "-A", parent, root, path, ...args],
+        cwd: root,
+        clearEnv: true,
+        env: { ...env, ...(input ? { DIRECTOR_TEST_INPUT: inputPath } : {}) },
+        stdin: "null",
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      assertEquals(started.code, 0);
+      let response: { code: number; stdout: string; stderr: string } | undefined;
+      for (let i = 0; i < 150 && !response; i++) {
         try {
-          result = JSON.parse(await Deno.readTextFile(resultPath));
+          response = JSON.parse(await Deno.readTextFile(path));
         } catch {
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
       }
-      assert(result);
-      assertEquals(result.code, 0, `${args[0]}: ${result.stderr}`);
-      return JSON.parse(result.stdout);
-    }
-    const run = await execute(["start-urgent", "WebJamApps/web-jam-tools", "Urgent fixtures"]);
+      assert(response);
+      assertEquals(response.code, 0, `${args[0]}: ${response.stderr}`);
+      return JSON.parse(response.stdout);
+    };
     try {
-      const challenge = await execute(["challenge-plan", run.runId]);
-      await execute(["attest-plan", run.runId], {
-        digest: challenge.digest,
-        places: 2,
-        minimums: { codex: 0.1 },
-        choices: [{
-          key: "webjamapps/web-jam-tools#17",
-          worker: "gpt-6.1-terra",
-          tool: "codex",
-          effort: "high",
-          reviewer: "Astra",
-          minutes: 30,
-          uncertain: true,
-          fitsCapacity: true,
-        }],
+      await execute(["refresh-prs", run.runId]);
+      const queue = await execute(["queue", run.runId]);
+      assertEquals(queue.items[0].action, "review");
+      const authors = await execute(["challenge-pr-authors", run.runId, repo, "7"]);
+      await execute(["attest-pr-authors", run.runId, repo, "7"], {
+        digest: authors.digest,
+        contributors: [{ commit: head, source: "body", model: "Terra" }],
       });
-      const plan = await execute(["plan", run.runId]);
-      assertEquals(plan[0].status, "candidate");
-      const result = await execute([
-        "handoff-codex",
+      const handoff = await execute([
+        "prepare-pr",
         run.runId,
-        "WebJamApps/web-jam-tools",
-        "17",
-        root,
-        "gpt-6.1-terra",
+        repo,
+        "7",
+        "pr-review",
+        "codex",
+        "gpt-6.3-astra",
         "high",
-        "Work the fixture",
+        root,
+        "Review the offline fixture",
       ]);
-      assert(result);
+      assert(handoff.prompt.includes("$pr-review"));
+      const childPath = `/root/${handoff.taskName}`;
+      await Deno.writeTextFile(
+        transcript,
+        [
+          {
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              namespace: "collaboration",
+              name: "spawn_agent",
+              call_id: "pr-spawn",
+              arguments: JSON.stringify({ task_name: handoff.taskName }),
+            },
+          },
+          {
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: "pr-spawn",
+              output: JSON.stringify({ task_name: childPath }),
+            },
+          },
+        ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+        { append: true },
+      );
+      const child = join(sessions, `rollout-${SESSION_B}.jsonl`);
+      await Deno.writeTextFile(
+        child,
+        [
+          {
+            type: "session_meta",
+            payload: {
+              id: SESSION_B,
+              source: {
+                subagent: {
+                  thread_spawn: {
+                    parent_thread_id: SESSION_A,
+                    agent_path: childPath,
+                  },
+                },
+              },
+            },
+          },
+          { type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "high" } },
+          { type: "event_msg", payload: { type: "task_started", turn_id: "pr-turn" } },
+          { type: "event_msg", payload: { type: "task_complete", turn_id: "pr-turn" } },
+        ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+      );
+      await execute(["observe-codex", run.runId, handoff.key, handoff.handoffId, SESSION_B]);
       const resumed = await execute(["resume", run.runId]);
       assertEquals(resumed.kind, "reconciled");
-      assertEquals(resumed.record.recoveryHolds, ["webjamapps/web-jam-tools#17"]);
+      assertEquals(resumed.record.assignments[0].handoffs[0].outcome.turnStatus, "finished");
     } finally {
-      const store = { stateDir: join(home, ".local/state/web-jam-tools/director") };
       await withFileLock(runPaths(run.runId, store).lock, async () => {
         const saved = await readRun(run.runId, store);
         assert("record" in saved);
         await saveRecord({ ...saved.record, status: "paused" }, store);
       }, store);
       await new Promise((resolve) => setTimeout(resolve, 16_000));
-      await Deno.writeTextFile(join(fx.root, "stop"), "");
     }
   }));
+
+for (const scope of ["urgent", "epic"] as const) {
+  Deno.test(`installed entry point plans and hands off an ${scope} issue using offline sources`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      await fx.invocation(
+        SESSION_A,
+        scope === "urgent" ? "urgent issues web-jam-tools" : "epic web-jam-tools#2352",
+      );
+      const actual = fromFileUrl(new URL("../", import.meta.url));
+      const home = fx.env(SESSION_A).HOME, root = join(home, "WebJamApps/web-jam-tools");
+      await Deno.mkdir(join(root, "skills/director"), { recursive: true });
+      for (const name of ["scripts", "src", "hooks", "codex"]) {
+        await Deno.symlink(join(actual, name), join(root, name));
+      }
+      await Deno.symlink(join(actual, "skills/fix-labels"), join(root, "skills/fix-labels"));
+      for (const name of ["deno.json", "deno.lock", "skills/director/SKILL.md"]) {
+        await Deno.copyFile(join(actual, name), join(root, name));
+      }
+      const hooksDir = join(home, ".claude/hooks");
+      await Deno.mkdir(hooksDir, { recursive: true });
+      for (
+        const groups of Object.values(
+          readHookRegistrations(
+            await Deno.readTextFile(join(actual, "scripts/install-hooks.sh")),
+            home,
+          ),
+        )
+      ) {
+        for (const group of groups) {
+          await Deno.writeTextFile(
+            join(hooksDir, group.hooks[0].command.split("/").at(-1)!.slice(0, -1)),
+            "#!/bin/sh\nexit 0\n",
+          );
+        }
+      }
+      assertEquals(installCodex({ home, repo: root }), 0);
+      assertEquals(installCodex({ home, repo: root, check: true }), 0);
+      const codexHome = join(home, ".codex"), sessions = join(codexHome, "sessions/2026/12/18");
+      await Deno.mkdir(sessions, { recursive: true });
+      const transcript = join(sessions, `rollout-${SESSION_A}.jsonl`);
+      await Deno.copyFile(fx.sessionPath(SESSION_A), transcript);
+      const now = new Date(), reset = Math.floor(now.getTime() / 1000) + 3600;
+      for (
+        const event of [
+          {
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              namespace: "collaboration",
+              name: "list_agents",
+              status: "completed",
+              call_id: "list",
+              arguments: "{}",
+            },
+          },
+          {
+            type: "response_item",
+            timestamp: now.toISOString(),
+            payload: {
+              type: "function_call_output",
+              call_id: "list",
+              output: JSON.stringify({
+                agents: [{ agent_name: "/root", agent_status: "running" }],
+              }),
+            },
+          },
+          {
+            type: "event_msg",
+            timestamp: now.toISOString(),
+            payload: {
+              type: "token_count",
+              rate_limits: {
+                limit_id: "codex",
+                primary: { used_percent: 10, resets_at: reset },
+                secondary: { used_percent: 10, resets_at: reset },
+              },
+            },
+          },
+        ]
+      ) await Deno.writeTextFile(transcript, JSON.stringify(event) + "\n", { append: true });
+      await Deno.writeTextFile(
+        join(codexHome, "models_cache.json"),
+        JSON.stringify({
+          models: [{ slug: "gpt-6.1-terra", supported_reasoning_levels: [{ effort: "high" }] }],
+        }),
+      );
+      const tier = join(
+        home,
+        "Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md",
+      );
+      await Deno.mkdir(join(home, "Dropbox/web-jam-llms/Token_Savings"), { recursive: true });
+      const labels = [...loadModelLabels()].filter((name) => name !== "Astra");
+      await Deno.writeTextFile(tier, `## The tier order\n\n**${labels.join(" → ")} → Astra**\n`);
+      const design = join(home, "Dropbox/web-jam-llms/director-fixture.md");
+      await Deno.writeTextFile(design, "Offline Epic fixture");
+      const issue = {
+        repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
+        number: 17,
+        title: "Fixture issue",
+        body: "A fixture",
+        state: "open",
+        type: null,
+        labels: [{ name: "Terra" }],
+        issue_field_values: [{
+          issue_field_name: "Priority",
+          value: 1,
+          single_select_option: { id: 1, name: "Urgent" },
+        }],
+        issue_dependencies_summary: { total_blocked_by: 0, blocked_by: 0 },
+      };
+      const epic = {
+        ...issue,
+        number: 2352,
+        title: "Epic fixture",
+        body: `Design: ${design}`,
+        type: { name: "Epic" },
+        labels: [],
+        issue_field_values: [],
+        sub_issues_summary: { total: 1 },
+      };
+      const bin = join(fx.root, "bin");
+      await Deno.mkdir(bin);
+      await Deno.writeTextFile(
+        join(bin, "gh"),
+        `#!/bin/sh\ncase "$*" in\n  *"issues/2352/sub_issues"*) printf '%s\\n' '${
+          JSON.stringify([[issue]])
+        }' ;;\n  *"issues?state=open"*) printf '%s\\n' '${
+          JSON.stringify([[issue]])
+        }' ;;\n  *"dependencies/blocked_by"*) printf '%s\\n' '[[]]' ;;\n  *"issues/2352"*) printf '%s\\n' '${
+          JSON.stringify(epic)
+        }' ;;\n  *"issues/17"*) printf '%s\\n' '${
+          JSON.stringify(issue)
+        }' ;;\n  *"pulls?state=all"*) printf '%s\\n' '[[]]' ;;\n  "pr list "*) printf '%s\\n' '[]' ;;\n  *) exit 1 ;;\nesac\n`,
+        { mode: 0o755 },
+      );
+      await Deno.writeTextFile(
+        join(bin, "git"),
+        `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
+        { mode: 0o755 },
+      );
+      for (const name of ["gdbus", "notify-send"]) {
+        await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      }
+      await Deno.writeTextFile(join(bin, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      const fake = join(bin, "codex");
+      await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
+      const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
+      const env = {
+        ...fx.env(SESSION_A),
+        CODEX_HOME: codexHome,
+        PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+        DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+      };
+      const started = await new Deno.Command("setsid", {
+        args: ["-f", fake, "run", "-A", parent, root, "--server", fx.root],
+        cwd: root,
+        clearEnv: true,
+        env: { ...env, DIRECTOR_TEST_DETACHED: "1" },
+        stdin: "null",
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      assertEquals(started.code, 0);
+      let counter = 0;
+      async function execute(args: string[], input?: unknown) {
+        const number = counter++, resultPath = join(fx.root, `result-${number}.json`);
+        await Deno.writeTextFile(
+          join(fx.root, `request-${number}.json`),
+          JSON.stringify({
+            args,
+            ...(input ? { input: JSON.stringify(input) } : {}),
+          }),
+        );
+        let result: { code: number; stdout: string; stderr: string } | undefined;
+        for (let i = 0; i < 200 && !result; i++) {
+          try {
+            result = JSON.parse(await Deno.readTextFile(resultPath));
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        }
+        assert(result);
+        assertEquals(result.code, 0, `${args[0]}: ${result.stderr}`);
+        return JSON.parse(result.stdout);
+      }
+      const run = scope === "urgent"
+        ? await execute(["start-urgent", "WebJamApps/web-jam-tools", "Urgent fixtures"])
+        : await execute(["start-epic", "WebJamApps/web-jam-tools", "2352", "Epic fixture"]);
+      try {
+        if (scope === "epic") {
+          const args = [run.runId, "WebJamApps/web-jam-tools", "2352", design];
+          const epicChallenge = await execute(["challenge-epic", ...args]);
+          await execute(["attest-epic", ...args], { digest: epicChallenge.digest, agrees: true });
+        }
+        const challenge = await execute(["challenge-plan", run.runId]);
+        await execute(["attest-plan", run.runId], {
+          digest: challenge.digest,
+          places: 2,
+          minimums: { codex: 0.1 },
+          choices: [{
+            key: "webjamapps/web-jam-tools#17",
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        });
+        const plan = await execute(["plan", run.runId]);
+        assertEquals(plan[0].status, "candidate");
+        const result = await execute([
+          "handoff-codex",
+          run.runId,
+          "WebJamApps/web-jam-tools",
+          "17",
+          root,
+          "gpt-6.1-terra",
+          "high",
+          "Work the fixture",
+        ]);
+        assert(result);
+        const handoff = result.result as { key: string; handoffId: string; taskName: string };
+        const childPath = `/root/${handoff.taskName}`;
+        const spawn = [{
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            namespace: "collaboration",
+            name: "spawn_agent",
+            call_id: "offline-spawn",
+            arguments: JSON.stringify({ task_name: handoff.taskName }),
+          },
+        }, {
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "offline-spawn",
+            output: JSON.stringify({ task_name: childPath }),
+          },
+        }];
+        await Deno.writeTextFile(
+          transcript,
+          spawn.map((event) => JSON.stringify(event)).join("\n") + "\n",
+          { append: true },
+        );
+        const child = join(sessions, `rollout-${SESSION_B}.jsonl`);
+        await Deno.writeTextFile(
+          child,
+          [
+            {
+              type: "session_meta",
+              payload: {
+                id: SESSION_B,
+                source: {
+                  subagent: {
+                    thread_spawn: {
+                      parent_thread_id: SESSION_A,
+                      agent_path: childPath,
+                    },
+                  },
+                },
+              },
+            },
+            { type: "turn_context", payload: { model: "gpt-6.1-terra", effort: "high" } },
+          ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+        );
+        await execute(["observe-codex", run.runId, handoff.key, handoff.handoffId, SESSION_B]);
+        await Deno.writeTextFile(
+          child,
+          [
+            { type: "event_msg", payload: { type: "task_started", turn_id: "offline-turn" } },
+            { type: "event_msg", payload: { type: "task_complete", turn_id: "offline-turn" } },
+          ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+          { append: true },
+        );
+        await execute(["observe-codex", run.runId, handoff.key, handoff.handoffId, SESSION_B]);
+        await Deno.writeTextFile(
+          transcript,
+          [
+            {
+              type: "response_item",
+              payload: {
+                type: "function_call",
+                namespace: "collaboration",
+                name: "list_agents",
+                status: "completed",
+                call_id: "fresh-list",
+                arguments: "{}",
+              },
+            },
+            {
+              type: "response_item",
+              timestamp: new Date().toISOString(),
+              payload: {
+                type: "function_call_output",
+                call_id: "fresh-list",
+                output: JSON.stringify({
+                  agents: [
+                    { agent_name: "/root", agent_status: "running" },
+                    { agent_name: childPath, agent_status: { completed: "finished" } },
+                  ],
+                }),
+              },
+            },
+          ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+          { append: true },
+        );
+        const resumed = await execute(["resume", run.runId]);
+        assertEquals(resumed.kind, "reconciled");
+        assertEquals(resumed.record.recoveryHolds, []);
+        assertEquals(resumed.record.assignments[0].handoffs[0].outcome.turnStatus, "finished");
+      } finally {
+        const store = { stateDir: join(home, ".local/state/web-jam-tools/director") };
+        await withFileLock(runPaths(run.runId, store).lock, async () => {
+          const saved = await readRun(run.runId, store);
+          assert("record" in saved);
+          await saveRecord({ ...saved.record, status: "paused" }, store);
+        }, store);
+        await new Promise((resolve) => setTimeout(resolve, 16_000));
+        await Deno.writeTextFile(join(fx.root, "stop"), "");
+      }
+    }));
+}
