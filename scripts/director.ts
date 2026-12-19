@@ -22,6 +22,7 @@ import {
 } from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
+import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import {
   completeIssueRun,
   completePrRun,
@@ -588,6 +589,12 @@ export async function directorCommand(
   if (command === "discover" && rest.length === 1) {
     return await refreshDirectorDiscovery(rest[0], discovery, options.director);
   }
+  if (command === "approve-urgent-epic" && rest.length === 3) {
+    if (!discovery || !/^[1-9][0-9]*$/.test(rest[2])) {
+      throw new Error("Fresh Epic discovery is required");
+    }
+    return await approveUrgentEpic(rest[0], rest[1], Number(rest[2]), discovery, options.director);
+  }
   if (command === "agy-claude-usage" && rest.length === 0) return await readAgyClaudeUsage();
   if (command === "capture-coordinator-limit" && rest.length === 1) {
     return await captureCoordinatorLimit(rest[0], options.coordinatorLimit, {
@@ -645,6 +652,18 @@ export async function directorCommand(
           return JSON.stringify(decision.request.worker) === JSON.stringify(assignment.worker);
         }
         : undefined,
+      async (assignment) => {
+        const source = options.discoverySource ?? githubDiscovery();
+        const ref = { repo: assignment.repository, number: assignment.number };
+        const [issue, blockers] = await Promise.all([source.issue(ref), source.blockers(ref)]);
+        const states = await Promise.all(blockers.map((blocker) => source.issue(blocker)));
+        return {
+          issue,
+          clear: states.every((blocker, index) =>
+            issueKey(blocker.ref) === issueKey(blockers[index]) && blocker.state === "closed"
+          ),
+        };
+      },
     );
     return await reconcileHeldAssignment(rest[0], rest[1], {
       inspect: options.recoveryInspect ?? localRecoverySource(options.director),
@@ -1274,6 +1293,7 @@ export async function directorCommand(
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions>",
     "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
+    "approve-urgent-epic <run-id> <repo> <issue>",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
     "prepare-codex-continuation <run-id> <assignment> <instructions> | observe-codex-continuation <run-id> <assignment> <continuation-id>",

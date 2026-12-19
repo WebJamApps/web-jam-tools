@@ -301,7 +301,7 @@ export async function challengePlan(
 ) {
   const { identity, record } = await requireOwnedRun(runId, options);
   if (record.scope.kind === "prs") throw new Error("PR runs do not have an issue plan");
-  const scope = discoveryScopeFor(record.scope);
+  const scope = discoveryScopeFor(record.scope, record.approvals);
   const snapshot = await discover(scope);
   const relevant = snapshot.issues.filter((issue) =>
     issue.state === "open" && !issue.epic &&

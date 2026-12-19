@@ -35,7 +35,6 @@ export async function verifyNewWorkPolicy(
   const tracked = splitTrackedWork(run.record.scope, snapshot, active);
   const plan = planDiscovery(snapshot, {
     ...evidence,
-    places: Math.max(0, evidence.places - tracked.outside.length),
     active: [...new Set([...evidence.active, ...tracked.inside])],
   });
   const candidate = plan.find((item) => item.key === key);

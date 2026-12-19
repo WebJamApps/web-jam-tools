@@ -63,6 +63,8 @@ export type DiscoveryScope = { kind: "epic"; ref: IssueRef } | {
   repo: string;
   /** An exact label that narrows the starting issues; prerequisites ignore it. */
   label?: string;
+  /** Epic references explicitly approved for expansion in this run. */
+  expandedEpics?: string[];
 };
 
 export interface DiscoverySnapshot {
@@ -128,6 +130,15 @@ export async function discover(
     if (selected.has(key)) return;
     selectionStack.add(key);
     selected.set(key, issue);
+    if (
+      issue.epic && scope.kind === "urgent" && scope.label !== undefined &&
+      issue.ref.repo.toLowerCase() === scope.repo.toLowerCase() && issue.state === "open" &&
+      matchesSelection(issue, scope) && !scope.expandedEpics?.includes(key)
+    ) {
+      heldEpics.push(issue);
+      selectionStack.delete(key);
+      return;
+    }
     if (issue.epic) {
       if (!await verifyEpic(issue)) throw new Error(`Epic requirements not verified: ${key}`);
       for (const child of await source.children(ref)) {
@@ -151,11 +162,7 @@ export async function discover(
       }
       if (matchesSelection(issue, scope)) {
         issues.set(issueKey(issue.ref), issue);
-        if (issue.epic && scope.label !== undefined) {
-          // A label would otherwise pull in children that do not carry it.
-          selected.set(issueKey(issue.ref), issue);
-          heldEpics.push(issue);
-        } else await select(issue.ref);
+        await select(issue.ref);
       }
     }
   }

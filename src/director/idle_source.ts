@@ -36,7 +36,7 @@ export function liveIdleEvidence(source: QueueSource, discover?: DiscoveryProduc
         ) return "other-work";
       } else {
         if (!discover) return "unknown";
-        const scope = discoveryScopeFor(record.scope);
+        const scope = discoveryScopeFor(record.scope, record.approvals);
         const snapshot = await discover(scope);
         if (snapshot.cycles.length || snapshot.unverified.length) return "other-work";
         const readyKeys = new Set(

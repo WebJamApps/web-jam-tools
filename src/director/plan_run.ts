@@ -23,7 +23,6 @@ export async function replanRun(
   const tracked = splitTrackedWork(current.record.scope, snapshot, active);
   const plan = planDiscovery(snapshot, {
     ...evidence,
-    places: Math.max(0, evidence.places - tracked.outside.length),
     active: [...new Set([...evidence.active, ...tracked.inside])],
   });
   const ready = snapshot.dependencyClear.map((item) =>

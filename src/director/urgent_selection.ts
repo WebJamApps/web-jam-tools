@@ -7,7 +7,7 @@
  * repository. The label selects issues only; a separate human instruction such as "use only Terra"
  * restricts workers, and the two are read from different parts of the request.
  */
-import type { RunScope } from "./record.ts";
+import type { ApprovalRef, RunScope } from "./record.ts";
 import type { DiscoveryScope } from "./discovery.ts";
 
 export interface UrgentSelection {
@@ -67,6 +67,12 @@ function tokens(query: string): string[] {
 export function parseIssueListLink(
   link: string,
 ): { repository: string; selection: UrgentSelection } {
+  if (/%(?![0-9a-f]{2})/i.test(link)) refuse("The link has malformed percent encoding");
+  try {
+    decodeURIComponent(link.replaceAll("+", " "));
+  } catch {
+    refuse("The link has malformed encoding");
+  }
   let url: URL;
   try {
     url = new URL(link);
@@ -91,13 +97,16 @@ export function parseIssueListLink(
   }
   const query = url.searchParams.get("q") ?? "";
   if (!query.trim()) return refuse("The link has an empty query");
+  if ([...query].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) {
+    return refuse("The query contains control characters");
+  }
   const seen = new Map<string, string>();
   for (const term of tokens(query)) {
     const match = /^(-?[A-Za-z][A-Za-z0-9._]*):(.+)$/.exec(term);
-    if (!match) return refuse(`The query term ${JSON.stringify(term)} is unsupported`);
+    if (!match) return refuse("A query term is unsupported");
     const key = match[1].toLowerCase();
     if (!["is", "state", "field.priority", "label"].includes(key)) {
-      return refuse(`The query qualifier ${JSON.stringify(match[1])} is unsupported`);
+      return refuse("A query qualifier is unsupported");
     }
     if (seen.has(key)) return refuse(`The query repeats or contradicts ${key}`);
     let value = match[2];
@@ -112,11 +121,11 @@ export function parseIssueListLink(
         return refuse("The query must name at most one positive, exact label");
       }
     } else if (key === "is" && value.toLowerCase() !== "issue") {
-      return refuse(`The query term is:${value} is unsupported`);
+      return refuse("The is qualifier is unsupported");
     } else if (key === "state" && value.toLowerCase() !== "open") {
-      return refuse(`The query term state:${value} is unsupported`);
+      return refuse("The state qualifier is unsupported");
     } else if (key === "field.priority" && value.toLowerCase() !== "urgent") {
-      return refuse(`The query term field.priority:${value} is unsupported`);
+      return refuse("The priority qualifier is unsupported");
     }
     seen.set(key, value);
   }
@@ -167,10 +176,18 @@ const NAMES = new Map<string, string>(WORKER_LABELS.map((name) => [name.toLowerC
 
 function consume(list: string): string[] {
   const found: string[] = [];
-  for (const word of list.split(/[\s,/]+/).filter(Boolean)) {
+  const names = list.split(
+    /\b(?:to\s+(?:work|implement|handle)|for\s+(?:the\s+)?(?:work|implementation|issues|prerequisites))\b/,
+  )[0];
+  if (/^(?:and|or)\b|(?:\b(?:and|or)|[,/&])\s*$/.test(names.trim())) {
+    refuse("The worker restriction is incomplete");
+  }
+  for (const word of names.split(/[\s,/]+/).filter(Boolean)) {
     const name = NAMES.get(word);
     if (name) found.push(name);
-    else if (!GLUE.has(word)) break;
+    else if (!GLUE.has(word)) {
+      refuse("The worker restriction contains an unknown model or is ambiguous");
+    }
   }
   return found;
 }
@@ -185,7 +202,7 @@ export function parseWorkerRestriction(text: string): string[] | undefined {
   for (const raw of text.toLowerCase().split(/[.;!?\n]+/)) {
     const sentence = raw.trim();
     if (!/\bonly\b|\brestrict|\blimit/.test(sentence)) continue;
-    const named = [...NAMES.keys()].some((name) => new RegExp(`\\b${name}\\b`).test(sentence));
+    const named = (sentence.match(/[a-z0-9]+/g) ?? []).some((word) => NAMES.has(word));
     const phrase =
       /\b(?:use\s+only|only\s+use|restrict(?:ed)?\s+(?:\w+\s+){0,2}?to|limit(?:ed)?\s+(?:\w+\s+){0,2}?to)\s+(.*)$/
         .exec(sentence) ?? /^only\s+(.*)$/.exec(sentence);
@@ -199,7 +216,7 @@ export function parseWorkerRestriction(text: string): string[] | undefined {
       NEGATION.test(sentence.slice(0, trailing?.index ?? 0))
     ) {
       return refuse(
-        `The worker restriction ${JSON.stringify(sentence)} is ambiguous; name the exact models`,
+        "The worker restriction is ambiguous; name the exact models",
       );
     }
     const next = WORKER_LABELS.filter((name) => names.includes(name));
@@ -222,11 +239,15 @@ export function parseUrgentInvocation(args: string): UrgentInvocation {
     "",
   );
   const split = /^<?(\S+?)>?(?:\s+([\s\S]*))?$/.exec(rest);
-  const first = split?.[1].replace(/[.,;:!?)\]>]+$/, "");
-  if (!split || !first || first !== (links[0] ?? "").replace(/[.,;:!?)\]>]+$/, "")) {
+  const first = split?.[1];
+  if (!split || !first || first !== links[0]) {
     return refuse("Put the GitHub issue list link first, then any worker instructions");
   }
+  if (/[.,;:!?)\]]$/.test(first)) refuse("The link ends in ambiguous punctuation");
   const { repository, selection } = parseIssueListLink(first);
+  if (/\b[a-z][a-z0-9._-]*\s*:/i.test(split[2] ?? "")) {
+    refuse("A separate qualifier or link is ambiguous");
+  }
   const workerRestriction = parseWorkerRestriction(split[2] ?? "");
   return {
     kind: "selected",
@@ -261,7 +282,10 @@ export function matchesSelection(
 }
 
 /** The one place a saved run scope becomes the scope that discovery reads. */
-export function discoveryScopeFor(scope: Exclude<RunScope, { kind: "prs" }>): DiscoveryScope {
+export function discoveryScopeFor(
+  scope: Exclude<RunScope, { kind: "prs" }>,
+  approvals: readonly ApprovalRef[] = [],
+): DiscoveryScope {
   if (scope.kind === "epic") {
     return { kind: "epic", ref: { repo: scope.repository, number: scope.epic } };
   }
@@ -270,6 +294,13 @@ export function discoveryScopeFor(scope: Exclude<RunScope, { kind: "prs" }>): Di
     repo: scope.repository,
     ...(scope.kind === "urgent" && scope.selection?.label !== undefined
       ? { label: scope.selection.label }
+      : {}),
+    ...(scope.selection?.label !== undefined
+      ? {
+        expandedEpics: approvals.filter((item) =>
+          item.action === "expand-urgent-epic" && item.scope === "run" && !item.consumedAt
+        ).map((item) => item.target.toLowerCase()),
+      }
       : {}),
   };
 }

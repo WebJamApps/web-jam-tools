@@ -20,6 +20,19 @@ current human invocation and keeps a private run record; preserve its returned r
 
 - `$director urgent issues <repository>`: use `start-urgent <repo> <goal>`, then
   `discover <run-id>`.
+- For a filtered GitHub issues link, use `start-urgent <repo> <goal>` and `discover <run-id>`. The
+  command reads the original human invocation, validates the full query, and saves its exact
+  selection and any separate implementation-worker restriction. Show both at start and resume. Do
+  not substitute an unfiltered queue if a link or restriction cannot be interpreted. The label
+  chooses starting issues; prerequisites can have other labels. A worker restriction applies to
+  implementation of prerequisites as well, while independent reviews remain independent. Refresh the
+  selected queue after a merge, on resume, before assignment and before completion; keep following
+  already-started work through review even if its label changes. If discovery shows a held matching
+  Epic, ask Josh before expanding its other children; continue unrelated work. For approval, ask him
+  to say `expand epic <owner/repo>#<number> for run <run-id>`; show that instruction with the actual
+  Epic and run ID filled in so he can copy it. After that exact direct instruction, use
+  `approve-urgent-epic <run-id> <repo> <number>` and discover again. The approval covers only that
+  Epic in this run; its design still needs the usual assessment.
 - `$director prs <repository>`: use `start-prs <repo> <goal>`, then `refresh-prs <run-id>`.
 - For an Epic, identify the intended issue first. `find-epics` reads the open candidates; compare
   their descriptions and designs. Ask Josh to choose when the intended Epic is ambiguous. Use

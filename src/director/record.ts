@@ -11,7 +11,7 @@
 import { decideContinuation } from "./continuation.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
-import { type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
+import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
 
 export const RECORD_SCHEMA = 1;
 
@@ -442,6 +442,17 @@ function checkScope(value: unknown): void {
     text(value.selection.url, "scope.selection.url");
     text(value.selection.query, "scope.selection.query");
     if (value.selection.label !== undefined) text(value.selection.label, "scope.selection.label");
+    try {
+      const parsed = parseIssueListLink(value.selection.url as string);
+      if (
+        parsed.repository.toLowerCase() !== (value.repository as string).toLowerCase() ||
+        parsed.selection.url !== value.selection.url ||
+        parsed.selection.query !== value.selection.query ||
+        parsed.selection.label !== value.selection.label
+      ) throw new Error("inconsistent selection");
+    } catch {
+      fail("scope.selection", "does not match its repository and canonical query");
+    }
   }
   if (value.workerRestriction !== undefined) {
     if (value.selection === undefined) {

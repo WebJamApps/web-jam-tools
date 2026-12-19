@@ -31,7 +31,7 @@ export interface DiscoverySnapshot {
 }
 export type DiscoveryScope =
   | { kind: "epic"; ref: DiscoveryRef }
-  | { kind: "urgent"; repo: string; label?: string };
+  | { kind: "urgent"; repo: string; label?: string; expandedEpics?: string[] };
 /** The integrator supplies discovery(source, scope, verifyEpic, verifyClosed), freshly invoked. */
 export type DiscoveryProducer = (scope: DiscoveryScope) => Promise<DiscoverySnapshot>;
 
@@ -72,7 +72,7 @@ export async function refreshDirectorDiscovery(
   if (current.record.scope.kind === "prs") {
     throw new DirectorRefusal("unreadable", "Pull request runs require pull request discovery");
   }
-  const scope = discoveryScopeFor(current.record.scope);
+  const scope = discoveryScopeFor(current.record.scope, current.record.approvals);
   let snapshot: DiscoverySnapshot;
   try {
     snapshot = await producer(scope);
@@ -133,6 +133,19 @@ export async function refreshDirectorDiscovery(
           !matchesSelection(root, scope)
         ) {
           throw new Error("issue outside urgent scope");
+        }
+      }
+      if (scope.label !== undefined) {
+        for (const edge of snapshot.children) {
+          const parent = key(edge.parent);
+          const issue = issues.get(parent);
+          if (
+            selected.has(parent) && issue && issue.state === "open" &&
+            issue.ref.repo.toLowerCase() === scope.repo.toLowerCase() &&
+            matchesSelection(issue, scope) && !scope.expandedEpics?.includes(parent)
+          ) {
+            throw new Error("unapproved Epic expansion");
+          }
         }
       }
       const descendants = new Set(roots);
