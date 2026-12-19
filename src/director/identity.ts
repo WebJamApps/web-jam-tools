@@ -63,14 +63,21 @@ while (( pid > 1 )); do
   if (( skip )); then skip=0; else printf 'Name:%s\\nPPid:%s\\n\\n' "$name" "$parent"; fi
   pid=$((parent))
 done`;
-  const result = await new Deno.Command("/bin/bash", {
-    args: ["-c", script],
-    stdout: "piped",
-    stderr: "null",
-  }).output();
-  if (!result.success) throw new Error("The calling ancestry cannot be read");
-  return new TextDecoder().decode(result.stdout).trim().split(/\n\s*\n/)
-    .filter(Boolean).map((status) => parseCallerStatus(status).name);
+  // A process in the chain can exit while procfs is being traversed. Retry only a failed
+  // complete read; each successful attempt must still pass the full ancestry validation.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await new Deno.Command("/bin/bash", {
+      args: ["-c", script],
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (result.success) {
+      return new TextDecoder().decode(result.stdout).trim().split(/\n\s*\n/)
+        .filter(Boolean).map((status) => parseCallerStatus(status).name);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("The calling ancestry cannot be read");
 }
 
 /** Normal shell/Deno task launch chains only. This detects accidental inherited context, not

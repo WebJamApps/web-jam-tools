@@ -130,6 +130,7 @@ export interface ClaudeDispatchOptions {
   director?: DirectorOptions;
   /** The recorded human choice is supplied by the coordinator, not by a worker. */
   fableChosen: boolean;
+  capacity?: () => Promise<Capacity>;
   launch?: (turn: ClaudeTurn) => Promise<ClaudeOutcome>;
   ultracodeEvidence?: (
     key: string,
@@ -198,7 +199,10 @@ export async function dispatchClaude(
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
-    if (await operatorCapacity(runId, "claude-code", options.director) !== "none") {
+    const capacity = options.capacity
+      ? await options.capacity()
+      : await operatorCapacity(runId, "claude-code", options.director);
+    if (options.capacity ? capacity !== "available" : !["none", "available"].includes(capacity)) {
       throw new DirectorRefusal("conflict", "The Claude Code limit report needs reconciliation");
     }
     if (!options.beforeLaunch) {
@@ -390,6 +394,7 @@ export async function resumeClaude(
     verifySession?: (session: string, model: string, effort: string) => Promise<boolean>;
     fingerprint?: (path: string) => Promise<string>;
     ultracodeEvidence?: ClaudeDispatchOptions["ultracodeEvidence"];
+    capacity?: () => Promise<Capacity>;
   } = {},
 ): Promise<ClaudeOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
@@ -409,7 +414,10 @@ export async function resumeClaude(
         "A verified Claude session and saved worktree are required",
       );
     }
-    if (await operatorCapacity(runId, "claude-code", options.director) !== "none") {
+    const capacity = options.capacity
+      ? await options.capacity()
+      : await operatorCapacity(runId, "claude-code", options.director);
+    if (options.capacity ? capacity !== "available" : !["none", "available"].includes(capacity)) {
       throw new DirectorRefusal("conflict", "The Claude Code limit report needs reconciliation");
     }
     if (!(await Deno.stat(assignment.worktree)).isDirectory) {
@@ -661,6 +669,7 @@ export async function dispatchAgy(
     discover?: DiscoveryProducer;
     beforeLaunch: () => Promise<void>;
     agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
+    capacity?: (allowance: "agy-gemini" | "agy-claude-gpt") => Promise<Capacity>;
     fingerprint?: (path: string) => Promise<string>;
     director?: DirectorOptions;
     launch?: (
@@ -708,10 +717,15 @@ export async function dispatchAgy(
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
     const allowance = family.label === "Sonnet" ? "agy-claude-gpt" : "agy-gemini";
-    if (await operatorCapacity(runId, allowance, options.director) !== "none") {
+    const report = await operatorCapacity(runId, allowance, options.director);
+    if (
+      options.capacity
+        ? await options.capacity(allowance) !== "available"
+        : !["none", "available"].includes(report)
+    ) {
       throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
     }
-    if (family.label === "Sonnet") {
+    if (!options.capacity && family.label === "Sonnet") {
       const usage = await (options.agyClaudeUsage ?? (() =>
         readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
       if (usage.status !== "available") {
@@ -887,6 +901,7 @@ export async function resumeAgy(
   options: {
     director?: DirectorOptions;
     agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
+    capacity?: (allowance: "agy-gemini" | "agy-claude-gpt") => Promise<Capacity>;
     isIdle?: () => Promise<boolean>;
     verifySession?: (session: string, model: string) => Promise<boolean>;
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
@@ -914,10 +929,15 @@ export async function resumeAgy(
       );
     }
     const allowance = worker.model === "claude-sonnet-5-5-high" ? "agy-claude-gpt" : "agy-gemini";
-    if (await operatorCapacity(runId, allowance, options.director) !== "none") {
+    const report = await operatorCapacity(runId, allowance, options.director);
+    if (
+      options.capacity
+        ? await options.capacity(allowance) !== "available"
+        : !["none", "available"].includes(report)
+    ) {
       throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
     }
-    if (worker.model === "claude-sonnet-5-5-high") {
+    if (!options.capacity && worker.model === "claude-sonnet-5-5-high") {
       const usage = await (options.agyClaudeUsage ?? (() =>
         readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
       if (usage.status !== "available") {

@@ -67,7 +67,9 @@ export function githubClosedSource(run: CommandRunner = runGh): ClosedSource {
       const user = object(data.user);
       if (
         data.id !== id ||
-        data.issue_url !== `https://api.github.com/repos/${ref.repo}/issues/${ref.number}` ||
+        typeof data.issue_url !== "string" ||
+        data.issue_url.toLowerCase() !==
+          `https://api.github.com/repos/${ref.repo}/issues/${ref.number}`.toLowerCase() ||
         user.type !== "User" || data.author_association !== "OWNER" ||
         typeof user.login !== "string" || !user.login ||
         typeof data.body !== "string" || !data.body.trim() || typeof data.updated_at !== "string" ||

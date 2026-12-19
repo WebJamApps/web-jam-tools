@@ -7,6 +7,7 @@ import {
   type DirectorOptions,
   finishVerifiedPrAssignment,
   recordAgyPrStart,
+  recordClaudePrStart,
   recordOutcome,
   recordOutcomeAndQuestion,
   refreshPullRequestRun,
@@ -458,6 +459,19 @@ export async function launchPrHandoff(
         model: worker.model,
         effort: worker.effort!,
         ultracode: worker.ultracode!,
+        onStart: async (started) => {
+          if (started.model !== worker.model) {
+            throw new Error("The Claude worker start did not match its handoff");
+          }
+          await recordClaudePrStart(
+            runId,
+            key,
+            handoffId,
+            started.sessionRef,
+            worker.model,
+            options.director,
+          );
+        },
       });
     } catch {
       outcome = { evidence: {}, turn: "unknown" };

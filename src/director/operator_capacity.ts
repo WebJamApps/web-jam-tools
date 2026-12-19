@@ -17,6 +17,7 @@ interface Report {
   messageId: string;
   digest: string;
   observedAt: string;
+  status?: "exhausted" | "available";
 }
 
 function validReports(value: unknown): value is Report[] {
@@ -30,6 +31,7 @@ function validReports(value: unknown): value is Report[] {
       typeof item.messageId !== "string" || !item.messageId ||
       typeof item.digest !== "string" || !/^[a-f0-9]{64}$/.test(item.digest) ||
       typeof item.observedAt !== "string" || !Number.isFinite(Date.parse(item.observedAt)) ||
+      (item.status !== undefined && !["exhausted", "available"].includes(item.status)) ||
       seen.has(item.allowance)
     ) return false;
     seen.add(item.allowance);
@@ -142,6 +144,44 @@ export async function attestOperatorLimit(
   }, options);
 }
 
+/** A fresh direct human message may also report usable capacity for one named allowance. */
+export async function attestOperatorAvailability(
+  runId: string,
+  allowance: Allowance,
+  digest: string,
+  available: boolean,
+  options: DirectorOptions = {},
+): Promise<void> {
+  if (!available || !/^[a-f0-9]{64}$/.test(digest)) {
+    throw new DirectorRefusal("conflict", "A usable-capacity judgment is required");
+  }
+  const report = await challenge(runId, allowance, options);
+  if (report.digest !== digest) {
+    throw new DirectorRefusal("conflict", "The operator report changed");
+  }
+  if (await operatorCapacity(runId, allowance, options) === "exhausted") {
+    throw new DirectorRefusal("conflict", "A current exhaustion report must be reconciled first");
+  }
+  const { record } = await requireOwnedRun(runId, options);
+  const before = JSON.stringify(record.operatorLimits);
+  await updateRun(runId, (current) => {
+    if (JSON.stringify(current.operatorLimits) !== before) {
+      throw new DirectorRefusal("conflict", "The operator reports changed");
+    }
+    const reports = current.operatorLimits ?? [];
+    if (!validReports(reports)) {
+      throw new DirectorRefusal("unreadable", "The saved operator reports are unreadable");
+    }
+    return {
+      ...current,
+      operatorLimits: [...reports.filter((item: Report) => item.allowance !== allowance), {
+        ...report,
+        status: "available",
+      }],
+    };
+  }, options);
+}
+
 /** A report establishes exhaustion only; missing or expired reports establish no availability. */
 export async function operatorCapacity(
   runId: string,
@@ -179,7 +219,7 @@ export async function operatorCapacity(
     const digest = await invocationDigest(
       JSON.stringify({ runId, allowance, sessionId: identity.sessionId, message: messages[0] }),
     );
-    return digest === reports[0].digest ? "exhausted" : "unknown";
+    return digest === reports[0].digest ? reports[0].status ?? "exhausted" : "unknown";
   } catch {
     return "unknown";
   }

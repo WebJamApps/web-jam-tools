@@ -1,5 +1,9 @@
 import { assertEquals } from "@std/assert";
-import { parseCodexCapacity, readCodexCapacity } from "../src/director/codex_capacity.ts";
+import {
+  parseCodexBalances,
+  parseCodexCapacity,
+  readCodexCapacity,
+} from "../src/director/codex_capacity.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 Deno.test("Codex capacity requires recent, complete current allowance windows", async () => {
@@ -17,6 +21,11 @@ Deno.test("Codex capacity requires recent, complete current allowance windows", 
     },
   });
   assertEquals(parseCodexCapacity(JSON.stringify(event(42)), now), { status: "available" });
+  assertEquals(parseCodexBalances(JSON.stringify(event(42)), now), {
+    status: "unknown",
+    remaining: [],
+  });
+  assertEquals(parseCodexBalances(JSON.stringify(event(100)), now).status, "exhausted");
   assertEquals(parseCodexCapacity(JSON.stringify(event(100)), now), {
     status: "exhausted",
     resetAt: "2026-12-19T13:00:00.000Z",

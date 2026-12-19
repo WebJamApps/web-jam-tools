@@ -8,6 +8,9 @@ import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
+import { readCodexBalances } from "./codex_capacity.ts";
+import { type Allowance, operatorCapacity } from "./operator_capacity.ts";
+import { type Capacity, readAgyBalances } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { readNativeWorkers } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
@@ -25,11 +28,13 @@ interface Judgment {
   reviewer: string;
   minutes: number;
   uncertain: boolean;
+  fitsCapacity: boolean;
 }
 interface PlanJudgments {
   digest: string;
   places: number;
   choices: Judgment[];
+  minimums: Partial<Record<Allowance, number>>;
 }
 interface SavedJudgments extends PlanJudgments {
   sessionId: string;
@@ -38,6 +43,44 @@ export interface PlanSource {
   /** A positive clean result means no existing branch, open work or historical related PR. */
   inspect(issue: DirectorIssue): Promise<"clean" | "active" | "history">;
   nativeWorkers?(sessionId: string, options: DirectorOptions): Promise<string[]>;
+  capacities?(runId: string, options: DirectorOptions): Promise<PlanningCapacities>;
+}
+
+export type PlanningCapacities = Record<Allowance, { status: Capacity; remaining: number[] }>;
+
+async function planningCapacities(
+  runId: string,
+  options: DirectorOptions,
+): Promise<PlanningCapacities> {
+  const [codex, agy, reports] = await Promise.all([
+    readCodexBalances(options),
+    readAgyBalances(options.now?.(), options.env),
+    Promise.all(
+      (["codex", "claude-code", "agy-gemini", "agy-claude-gpt"] as const).map((name) =>
+        operatorCapacity(runId, name, options)
+      ),
+    ),
+  ]);
+  const merge = (provider: Capacity, report: Capacity | "none", remaining: number[]) => ({
+    status: provider === "exhausted" || report === "exhausted"
+      ? "exhausted" as const
+      : report === "unknown"
+      ? "unknown" as const
+      : provider === "available" || report === "available"
+      ? "available" as const
+      : "unknown" as const,
+    remaining,
+  });
+  const windows = (value: { weekly?: number; fiveHour?: number }) =>
+    value.weekly === undefined || value.fiveHour === undefined
+      ? []
+      : [value.weekly, value.fiveHour];
+  return {
+    codex: merge(codex.status, reports[0], codex.remaining),
+    "claude-code": merge("unknown", reports[1], []),
+    "agy-gemini": merge(agy.gemini.status, reports[2], windows(agy.gemini)),
+    "agy-claude-gpt": merge(agy.claude.status, reports[3], windows(agy.claude)),
+  };
 }
 
 const reference =
@@ -94,10 +137,10 @@ export function githubPlanSource(
           (entry.body !== null && typeof entry.body !== "string") ||
           !["open", "closed"].includes(String(entry.state))
         ) throw new Error("PR history is malformed");
-        if (
-          /^(?:agy|gemini|claude|codex)\//i.test(entry.headRefName) &&
-          new RegExp(`^[^/]+/${issue.ref.number}(?:-|$)`).test(entry.headRefName)
-        ) {
+        const branchIssue = /^(?:agy|gemini|claude|codex)\/([0-9]+)(?:-|$)/i.exec(
+          entry.headRefName,
+        )?.[1];
+        if (branchIssue === String(issue.ref.number)) {
           if (entry.state === "open") return "active";
           foundHistory = true;
         }
@@ -148,26 +191,45 @@ function modelLabel(choice: Judgment): string | undefined {
     : undefined;
 }
 
+function eligibleChoice(
+  issue: DirectorIssue,
+  choice: Judgment,
+  capacities: PlanningCapacities,
+): boolean {
+  const label = modelLabel(choice);
+  if (!label) return false;
+  if (checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible) return true;
+  const labels = issue.labels.filter((item) => loadModelLabels().has(item));
+  return labels.length === 1 && labels[0] === "Opus" && ["Neon", "Terra"].includes(label) &&
+    capacities["claude-code"].status === "exhausted" &&
+    (label !== "Terra" || capacities["agy-gemini"].status === "exhausted");
+}
+
 function validInput(input: unknown): input is PlanJudgments {
   if (!input || typeof input !== "object" || Array.isArray(input)) return false;
   const value = input as Record<string, unknown>;
   if (
-    Object.keys(value).sort().join(",") !== "choices,digest,places" ||
+    Object.keys(value).sort().join(",") !== "choices,digest,minimums,places" ||
     typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest) ||
     !Number.isSafeInteger(value.places) || (value.places as number) < 0 ||
-    (value.places as number) > 2 || !Array.isArray(value.choices) || value.choices.length > 1000
+    (value.places as number) > 2 || !Array.isArray(value.choices) || value.choices.length > 1000 ||
+    !value.minimums || typeof value.minimums !== "object" || Array.isArray(value.minimums) ||
+    Object.entries(value.minimums).some(([key, amount]) =>
+      !["codex", "claude-code", "agy-gemini", "agy-claude-gpt"].includes(key) ||
+      typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0 || amount > 1
+    )
   ) return false;
   return value.choices.every((raw: unknown) => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
     const choice = raw as Record<string, unknown>;
     return Object.keys(choice).sort().join(",") ===
-        "effort,key,minutes,reviewer,tool,uncertain,worker" &&
+        "effort,fitsCapacity,key,minutes,reviewer,tool,uncertain,worker" &&
       typeof choice.key === "string" && typeof choice.worker === "string" &&
       typeof choice.tool === "string" &&
       typeof choice.effort === "string" && typeof choice.reviewer === "string" &&
       typeof choice.minutes === "number" && Number.isFinite(choice.minutes) && choice.minutes > 0 &&
       choice.minutes <= 100000 &&
-      typeof choice.uncertain === "boolean";
+      typeof choice.uncertain === "boolean" && typeof choice.fitsCapacity === "boolean";
   });
 }
 
@@ -205,6 +267,18 @@ export async function challengePlan(
   const provenance = assessmentProvenance(record);
   const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
   const native = await (source.nativeWorkers ?? readNativeWorkers)(identity.sessionId, options);
+  const capacities = await (source.capacities ?? planningCapacities)(runId, options);
+  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+  if (
+    !capacities || names.some((name) =>
+      !capacities[name] ||
+      !["available", "exhausted", "unknown"].includes(capacities[name].status) ||
+      !Array.isArray(capacities[name].remaining) || capacities[name].remaining.some((amount) =>
+        typeof amount !== "number" || !Number.isFinite(amount) || amount < 0 || amount > 1
+      )
+    )
+  ) throw new Error("Allowance evidence is malformed");
+  const capacityStates = Object.fromEntries(names.map((name) => [name, capacities[name].status]));
   const nativeDigest = await invocationDigest(JSON.stringify(native));
   const digest = await invocationDigest(
     JSON.stringify({
@@ -214,6 +288,7 @@ export async function challengePlan(
       snapshot,
       work,
       nativeDigest,
+      capacityStates,
       arguments: call.arguments,
     }),
   );
@@ -225,6 +300,7 @@ export async function challengePlan(
     work,
     nativeWorkers: native.length,
     nativeDigest,
+    capacities,
     invocation: call.arguments,
     digest,
   };
@@ -250,7 +326,7 @@ export async function attestPlan(
     if (
       !issue || issue.state !== "open" || issue.epic || !label || !modelIdentity(choice.reviewer) ||
       !choice.effort ||
-      !checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible || seen.has(id)
+      !eligibleChoice(issue, choice, current.capacities) || seen.has(id)
     ) {
       throw new Error("A planning choice is outside the live issue or model lane");
     }
@@ -269,7 +345,13 @@ export async function readAssessedPlan(
   const { record } = await requireOwnedRun(runId, options);
   const saved = record.planJudgments as SavedJudgments | undefined;
   if (
-    !saved || !validInput({ digest: saved.digest, places: saved.places, choices: saved.choices }) ||
+    !saved ||
+    !validInput({
+      digest: saved.digest,
+      places: saved.places,
+      choices: saved.choices,
+      minimums: saved.minimums,
+    }) ||
     saved.sessionId !== record.coordinator.sessionId
   ) throw new Error("Current planning judgments are required");
   const current = await challengePlan(runId, discover, options, source);
@@ -330,11 +412,16 @@ export async function readAssessedPlan(
     contributors: Record<string, string[]> = {},
     reviewerSlots: Record<string, number> = {};
   const codex = new Set(Object.values(CODEX_LABELS).map((label) => label.toLowerCase()));
+  const fits = (allowance: Allowance) => {
+    const capacity = current.capacities[allowance], required = saved.minimums[allowance];
+    return capacity.status === "available" && (capacity.remaining.length === 0 ||
+      (typeof required === "number" && capacity.remaining.every((amount) => amount >= required)));
+  };
   for (const choice of saved.choices) {
     const issue = issues.get(choice.key), label = modelLabel(choice);
     if (
       !issue || !label || work.get(choice.key) !== "clean" ||
-      !checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible
+      !eligibleChoice(issue, choice, current.capacities)
     ) continue;
     const allowance = allowanceForWorker({
       model: choice.worker,
@@ -344,7 +431,6 @@ export async function readAssessedPlan(
     if (!allowance) continue;
     const reviewer = modelIdentity(choice.reviewer);
     const knownReviewer = !!reviewer && codex.has(reviewer);
-    const verifiedWorkerCapacity = allowance === "codex" || allowance === "agy-claude-gpt";
     contributors[choice.key] = [];
     reviewerSlots[choice.reviewer] = 1;
     (choices[choice.key] ??= []).push({
@@ -352,8 +438,8 @@ export async function readAssessedPlan(
       allowance,
       eligible: true,
       reviewerEligible: true,
-      workerAvailable: verifiedWorkerCapacity,
-      reviewerAvailable: knownReviewer,
+      workerAvailable: choice.fitsCapacity && fits(allowance),
+      reviewerAvailable: choice.fitsCapacity && knownReviewer && fits("codex"),
     });
   }
   return {

@@ -96,6 +96,54 @@ export function parseGeminiUsage(
   };
 }
 
+/** Positive balance in both current Gemini windows is evidence, not a work-size estimate. */
+export function parseAgyGeminiCapacity(
+  value: unknown,
+  now: Date,
+): { status: Capacity; resetAt?: string } {
+  if (
+    !value || typeof value !== "object" || Array.isArray(value) || !Number.isFinite(now.getTime())
+  ) return { status: "unknown" };
+  const response = value as {
+    status?: unknown;
+    command?: { name?: unknown; data?: { groups?: unknown } };
+  };
+  if (
+    response.status !== "SUCCESS" || response.command?.name !== "usage" ||
+    !Array.isArray(response.command.data?.groups)
+  ) return { status: "unknown" };
+  const groups = response.command.data.groups.filter((item: unknown) =>
+    item && typeof item === "object" && (item as { name?: unknown }).name === "Gemini Models"
+  );
+  if (groups.length !== 1 || !Array.isArray(groups[0].buckets)) return { status: "unknown" };
+  const buckets = groups[0].buckets as Array<Record<string, unknown>>;
+  const windows = ["weekly", "5h"].map((name) =>
+    buckets.filter((bucket) => bucket && bucket.window === name)
+  );
+  if (windows.some((items) => items.length !== 1)) return { status: "unknown" };
+  const values = windows.map((items) => items[0]);
+  for (const bucket of values) {
+    const fraction = bucket.remaining_fraction;
+    if (
+      (bucket.disabled !== undefined && bucket.disabled !== false) ||
+      typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1
+    ) return { status: "unknown" };
+    if (fraction === 1 && bucket.reset_time === null) continue;
+    if (
+      typeof bucket.reset_time !== "string" || !Number.isFinite(Date.parse(bucket.reset_time)) ||
+      Date.parse(bucket.reset_time) <= now.getTime()
+    ) return { status: "unknown" };
+  }
+  const empty = values.filter((bucket) => bucket.remaining_fraction === 0);
+  return empty.length
+    ? {
+      status: "exhausted",
+      resetAt: new Date(Math.max(...empty.map((bucket) => Date.parse(bucket.reset_time as string))))
+        .toISOString(),
+    }
+    : { status: "available" };
+}
+
 /** The two windows of the separate agy Claude/GPT group must both be usable. */
 export function parseAgyClaudeUsage(
   value: unknown,
@@ -226,4 +274,62 @@ export function readAgyClaudeUsage(
   env: (name: string) => string | undefined = (name) => Deno.env.get(name),
 ): Promise<{ status: Capacity; resetAt?: string }> {
   return readAgyUsage(parseAgyClaudeUsage, { status: "unknown" }, now, env);
+}
+
+export function readAgyGeminiCapacity(
+  now: Date = new Date(),
+  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+): Promise<{ status: Capacity; resetAt?: string }> {
+  return readAgyUsage(parseAgyGeminiCapacity, { status: "unknown" }, now, env);
+}
+
+export interface AgyBalanceSnapshot {
+  status: Capacity;
+  weekly?: number;
+  fiveHour?: number;
+}
+
+/** Expose only validated remaining fractions, never the raw provider response. */
+export function parseAgyBalances(
+  value: unknown,
+  now: Date,
+): { gemini: AgyBalanceSnapshot; claude: AgyBalanceSnapshot } {
+  const groups = (value as { command?: { data?: { groups?: unknown } } } | null)?.command?.data
+    ?.groups;
+  const snapshot = (name: string, status: Capacity): AgyBalanceSnapshot => {
+    if (status === "unknown" || !Array.isArray(groups)) return { status };
+    const matching = groups.filter((item: unknown) =>
+      item && typeof item === "object" && (item as { name?: unknown }).name === name
+    );
+    if (matching.length !== 1 || !Array.isArray(matching[0].buckets)) return { status: "unknown" };
+    const buckets = matching[0].buckets as Array<Record<string, unknown>>;
+    const read = (window: string) => {
+      const found = buckets.filter((bucket) => bucket && bucket.window === window);
+      return found.length === 1 && typeof found[0].remaining_fraction === "number" &&
+          Number.isFinite(found[0].remaining_fraction) && found[0].remaining_fraction >= 0 &&
+          found[0].remaining_fraction <= 1
+        ? found[0].remaining_fraction as number
+        : undefined;
+    };
+    const weekly = read("weekly"), fiveHour = read("5h");
+    return weekly === undefined || fiveHour === undefined
+      ? { status: "unknown" }
+      : { status, weekly, fiveHour };
+  };
+  return {
+    gemini: snapshot("Gemini Models", parseAgyGeminiCapacity(value, now).status),
+    claude: snapshot("Claude and GPT models", parseAgyClaudeUsage(value, now).status),
+  };
+}
+
+export function readAgyBalances(
+  now: Date = new Date(),
+  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+): Promise<{ gemini: AgyBalanceSnapshot; claude: AgyBalanceSnapshot }> {
+  return readAgyUsage(
+    parseAgyBalances,
+    { gemini: { status: "unknown" }, claude: { status: "unknown" } },
+    now,
+    env,
+  );
 }

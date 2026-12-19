@@ -71,3 +71,36 @@ export async function readCodexCapacity(
   if (session.threadId !== identity.sessionId) return { status: "unknown" };
   return parseCodexCapacity(session.text, options.now?.() ?? new Date());
 }
+
+/** Validated window balances for a coordinator's work-size judgment. */
+export function parseCodexBalances(
+  transcript: string,
+  now: Date,
+): { status: Capacity; remaining: number[] } {
+  const current = parseCodexCapacity(transcript, now);
+  if (current.status === "unknown") return { status: "unknown", remaining: [] };
+  let latest: Record<string, unknown> | undefined;
+  for (const line of transcript.split("\n")) {
+    if (!line.trim()) continue;
+    const row = JSON.parse(line) as { type?: unknown; payload?: Record<string, unknown> };
+    if (row.type === "event_msg" && row.payload?.type === "token_count") latest = row.payload;
+  }
+  const limits = latest?.rate_limits as Record<string, unknown>;
+  const remaining = [limits.primary, limits.secondary].filter((window) => window !== null).map((
+    window,
+  ) => 1 - (window as { used_percent: number }).used_percent / 100);
+  if (current.status === "available" && remaining.length !== 2) {
+    return { status: "unknown", remaining: [] };
+  }
+  return { status: current.status, remaining };
+}
+
+export async function readCodexBalances(
+  options: DirectorOptions = {},
+): Promise<{ status: Capacity; remaining: number[] }> {
+  const identity = await verifyCoordinator(options);
+  const session = await readCodexSession(options);
+  return session.threadId === identity.sessionId
+    ? parseCodexBalances(session.text, options.now?.() ?? new Date())
+    : { status: "unknown", remaining: [] };
+}

@@ -5,6 +5,42 @@ import { modelIdentity } from "./model_identity.ts";
 import { CODEX_LABELS } from "./dispatch.ts";
 import type { Allowance } from "./operator_capacity.ts";
 
+/** Recheck each selected allowance, including the independent Codex reviewer. */
+export async function withToolCapacity(
+  evidence: PlanEvidence,
+  read: (allowance: Allowance) => Promise<Capacity>,
+): Promise<PlanEvidence> {
+  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+  const needed = new Set(
+    Object.values(evidence.choices).flatMap((choices) => choices.map((choice) => choice.allowance)),
+  );
+  const codexNames = new Set(Object.values(CODEX_LABELS).map((name) => name.toLowerCase()));
+  if (
+    Object.values(evidence.choices).some((choices) =>
+      choices.some((choice) => codexNames.has(modelIdentity(choice.reviewer) ?? ""))
+    )
+  ) needed.add("codex");
+  const results = await Promise.all(
+    names.map((name) => needed.has(name) ? read(name) : Promise.resolve("unknown" as const)),
+  );
+  const status = new Map(names.map((name, index) => [name, results[index]]));
+  return {
+    ...evidence,
+    choices: Object.fromEntries(
+      Object.entries(evidence.choices).map(([key, choices]) => [
+        key,
+        choices.map((choice) => ({
+          ...choice,
+          workerAvailable: choice.workerAvailable && status.get(choice.allowance) === "available",
+          reviewerAvailable: choice.reviewerAvailable &&
+            (!codexNames.has(modelIdentity(choice.reviewer) ?? "") ||
+              status.get("codex") === "available"),
+        })),
+      ]),
+    ),
+  };
+}
+
 export async function withAgyClaudeCapacity(
   evidence: PlanEvidence,
   read: () => Promise<{ status: Capacity; resetAt?: string }> = readAgyClaudeUsage,

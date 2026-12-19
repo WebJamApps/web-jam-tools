@@ -7,6 +7,7 @@ import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
+import { observeClaudeSettings } from "./claude.ts";
 
 export interface ReviewPostCapture {
   runId: string;
@@ -27,6 +28,13 @@ async function workerIdentity(assignment: Assignment, options: DirectorOptions):
     assignment.handoffs.at(-1)?.started?.sessionRef;
   if (!sessionRef || env(variable) !== sessionRef) {
     throw new Error("The posting session is not the assigned reviewer");
+  }
+  if (assignment.worker.tool === "claude-code") {
+    const observed = await observeClaudeSettings(sessionRef, assignment.worker.model, env("HOME"));
+    if (
+      observed.effort !== assignment.worker.effort ||
+      (observed.ultracode === "on" && !assignment.worker.ultracode)
+    ) throw new Error("The Claude reviewer settings are unverified");
   }
   return await verifiedWorkerAuthor({ ...assignment.worker, sessionRef }, options);
 }
@@ -63,7 +71,7 @@ export async function captureReviewPost(
   ) throw new Error("The active run is unavailable");
   const matches = saved.record.assignments.filter((item) =>
     (item.status === "dispatched" ||
-      (item.status === "intended" && item.worker.tool === "agy" &&
+      (item.status === "intended" && ["agy", "claude-code"].includes(item.worker.tool) &&
         item.prAction?.launchConsumed === true &&
         item.handoffs.at(-1)?.started?.reportedModel === item.worker.model)) &&
     item.targetKind === "pr" && item.skill === "pr-review" &&

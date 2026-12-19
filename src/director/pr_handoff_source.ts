@@ -1,11 +1,10 @@
 /** Production evidence for a guarded, independent PR review handoff. */
 import { selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
-import { readCodexCapacity } from "./codex_capacity.ts";
 import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { readNativeWorkers } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
-import { operatorCapacity } from "./operator_capacity.ts";
+import { toolCapacity } from "./tool_capacity.ts";
 import {
   assessedPrContributors,
   assessedPrDetails,
@@ -14,7 +13,6 @@ import {
 import type { PrHandoffSource, PrSelection } from "./pr_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubPullRequests } from "./pull_requests.ts";
-import { readAgyClaudeUsage } from "./quota.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
@@ -61,12 +59,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   const command = dependencies.command ?? runCommand;
   const capacity = dependencies.capacity ?? (async (worker: WorkerRef) => {
     const allowance = allowanceForWorker(worker);
-    if (!allowance || await operatorCapacity(runId, allowance, options) !== "none") return false;
-    if (allowance === "codex") return (await readCodexCapacity(options)).status === "available";
-    if (allowance === "agy-claude-gpt") {
-      return (await readAgyClaudeUsage(options.now?.(), options.env)).status === "available";
-    }
-    return false;
+    return !!allowance && await toolCapacity(runId, allowance, options) === "available";
   });
   return {
     pullRequests: prs,
@@ -144,6 +137,10 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         supported = !!home && !!worker.effort &&
           (await (dependencies.effort ?? codexEfforts)(worker.model, home)).includes(worker.effort);
       } else if (worker.tool === "agy") supported = worker.effort === "high";
+      else if (worker.tool === "claude-code") {
+        supported = worker.ultracode === false && !!worker.effort &&
+          ["low", "medium", "high", "xhigh", "max"].includes(worker.effort);
+      }
       const available = await capacity(worker);
       const reviewerAvailable = skill === "pr-review" ||
         await capacity({ tool: "codex", model: "gpt-6.3-astra", effort: "high" });

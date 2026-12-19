@@ -54,6 +54,7 @@ example:
 {
   "digest": "<challenge digest>",
   "places": 2,
+  "minimums": { "codex": 0.1 },
   "choices": [
     {
       "key": "<owner/repo>#<number>",
@@ -62,7 +63,8 @@ example:
       "effort": "high",
       "reviewer": "Astra",
       "minutes": 30,
-      "uncertain": true
+      "uncertain": true,
+      "fitsCapacity": true
     }
   ]
 }
@@ -75,6 +77,11 @@ capacity; unknown capacity stays on hold. Reassess after the challenge changes o
 takes ownership. An issue with historical related work stays on hold until its contributors can be
 verified. During resume, if fresh planning judgments are required, use these same commands and then
 retry `resume <run-id>`.
+
+The challenge shows validated remaining fractions for the separate provider windows. Assess the
+whole plan through independent review; set `fitsCapacity` only when it fits, and put the estimated
+minimum remaining fraction for each measured allowance in `minimums`. The command holds a choice if
+any current window falls below its minimum. A positive balance alone does not prove the work fits.
 
 Use `plan <run-id>` to refresh the whole work plan, `queue <run-id>` for review decisions, and
 `complete-issues <run-id>` or `complete-prs <run-id>` only after the corresponding fresh final
@@ -132,6 +139,12 @@ specific allowance exhausted, send `{"digest":"<challenge digest>","exhausted":t
 and `agy-claude-gpt`, `reconcile-limit <run-id> <allowance>` clears a stale report only after a
 fresh provider reading proves capacity. If a different allowance cannot be verified, keep its
 affected work on hold.
+
+If Josh directly reports that a named allowance currently has usable capacity, use the same
+`challenge-limit` and send `{"digest":"<challenge digest>","available":true}` on stdin to
+`attest-availability` with the same arguments. A current exhaustion report or a verified exhausted
+provider window takes precedence. The report is session-bound and expires; it does not establish
+capacity after a reset.
 
 Show pending questions as they arise, continue unrelated work, and keep guarded confirmation and
 merge decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck

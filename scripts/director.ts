@@ -35,7 +35,8 @@ import {
   type RecoverySources,
   resumeAndReconcile,
 } from "../src/director/recovery.ts";
-import { readAgyClaudeUsage } from "../src/director/quota.ts";
+import { readAgyClaudeUsage, readAgyGeminiCapacity } from "../src/director/quota.ts";
+import { toolCapacity } from "../src/director/tool_capacity.ts";
 import {
   captureCoordinatorLimit,
   type CoordinatorLimitEvent,
@@ -54,6 +55,7 @@ import {
 } from "../src/director/plan_assessment.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
+import { liveIdleEvidence } from "../src/director/idle_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import {
@@ -63,7 +65,8 @@ import {
   closedVerified,
   githubClosedSource,
 } from "../src/director/closed_assessment.ts";
-import { isRunId, listRuns } from "../src/director/store.ts";
+import { isRunId, listRuns, readRun } from "../src/director/store.ts";
+import { routingCapacity } from "../src/director/routing_capacity.ts";
 import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
@@ -79,6 +82,7 @@ import {
   withAgyClaudeCapacity,
   withCodexCapacity,
   withOperatorLimits,
+  withToolCapacity,
 } from "../src/director/capacity_plan.ts";
 import { readCodexCapacity } from "../src/director/codex_capacity.ts";
 import {
@@ -89,6 +93,7 @@ import {
 import { readReviewRanks, withReviewerEligibility } from "../src/director/reviewer_eligibility.ts";
 import {
   type Allowance,
+  attestOperatorAvailability,
   attestOperatorLimit,
   challengeOperatorLimit,
   operatorCapacity,
@@ -172,6 +177,10 @@ interface CommandOptions {
   agyClaudeUsage?: () => Promise<
     { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
   >;
+  agyGeminiUsage?: () => Promise<
+    { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
+  >;
+  toolCapacity?: (allowance: Allowance) => Promise<import("../src/director/quota.ts").Capacity>;
   codexCapacity?: () => Promise<
     { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
   >;
@@ -251,6 +260,23 @@ export async function directorCommand(
       throw new Error("A structured exhaustion judgment is required on stdin");
     }
     await attestOperatorLimit(
+      runId,
+      rest[1] as Allowance,
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+    );
+    return { recorded: true };
+  }
+  if (command === "attest-availability" && rest.length === 2) {
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "available,digest" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { available?: unknown }).available !== true
+    ) throw new Error("A structured availability judgment is required on stdin");
+    await attestOperatorAvailability(
       runId,
       rest[1] as Allowance,
       (input as { digest: string }).digest,
@@ -372,22 +398,38 @@ export async function directorCommand(
     (isRunId(runId ?? "")
       ? githubQueueSource(runId, options.director, options.pullRequests)
       : undefined);
+  const liveCapacity = options.toolCapacity ??
+    ((allowance: Allowance) =>
+      toolCapacity(runId, allowance, options.director, {
+        provider: async (name) =>
+          name === "codex"
+            ? await (options.codexCapacity ?? (() => readCodexCapacity(options.director)))()
+            : name === "agy-claude-gpt"
+            ? await (options.agyClaudeUsage ??
+              (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))()
+            : name === "agy-gemini"
+            ? await (options.agyGeminiUsage ??
+              (() => readAgyGeminiCapacity(options.director?.now?.(), options.director?.env)))()
+            : { status: "unknown" as const },
+      }));
   const applyCapacity = async (evidence: PlanEvidence) =>
     withReviewerEligibility(
-      await withOperatorLimits(
-        await withCodexCapacity(
-          await withAgyClaudeCapacity(
-            evidence,
-            options.agyClaudeUsage ??
-              (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+      options.readPlanEvidence || options.planEvidence
+        ? await withOperatorLimits(
+          await withCodexCapacity(
+            await withAgyClaudeCapacity(
+              evidence,
+              options.agyClaudeUsage ??
+                (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+            ),
+            options.codexCapacity ?? (() => readCodexCapacity(options.director)),
           ),
-          options.codexCapacity ?? (() => readCodexCapacity(options.director)),
-        ),
-        (allowance) =>
-          isRunId(runId ?? "")
-            ? operatorCapacity(runId, allowance, options.director)
-            : Promise.resolve("unknown"),
-      ),
+          (allowance) =>
+            isRunId(runId ?? "")
+              ? operatorCapacity(runId, allowance, options.director)
+              : Promise.resolve("unknown"),
+        )
+        : await withToolCapacity(evidence, liveCapacity),
       await (options.reviewRanks ?? (() => readReviewRanks(options.director?.env)))(),
     );
   const discovery: DiscoveryProducer | undefined = options.discover ??
@@ -472,7 +514,15 @@ export async function directorCommand(
     }, options.director);
   }
   if (command === "prepare-wait" && rest.length === 1) {
-    return await prepareMonitorWait(rest[0], options.idleEvidence, options.director);
+    if (!options.idleEvidence) {
+      if (!queueSource) throw new Error("A current PR queue is required");
+      await refreshReviewQueue(rest[0], queueSource, undefined, options.director);
+    }
+    return await prepareMonitorWait(
+      rest[0],
+      options.idleEvidence ?? (queueSource ? liveIdleEvidence(queueSource, discovery) : undefined),
+      options.director,
+    );
   }
   if (command === "monitor" && rest.length === 1) {
     return await runLocalMonitor(rest[0], options.pullRequests ?? githubPullRequests(), {
@@ -516,12 +566,16 @@ export async function directorCommand(
     }), options.director);
   }
   if (command === "resume-claude" && rest.length === 3) {
-    return await resumeClaude(rest[0], rest[1], rest[2], options);
+    return await resumeClaude(rest[0], rest[1], rest[2], {
+      ...options,
+      capacity: () => liveCapacity("claude-code"),
+    });
   }
   if (command === "resume-agy" && rest.length === 3) {
     return await resumeAgy(rest[0], rest[1], rest[2], {
       director: options.director,
       agyClaudeUsage: options.agyClaudeUsage,
+      capacity: (allowance) => liveCapacity(allowance),
       isIdle: options.isAgyIdle,
       verifySession: options.verifyAgySession,
       verifyWorktree: options.verifyAgyWorktree,
@@ -774,8 +828,20 @@ export async function directorCommand(
     const repoDir = command === "prepare-opus-fallback" ? fourth : third;
     const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
     const home = env("HOME");
+    const derivedCapacity = async () => {
+      if (!readPlan) throw new Error("A current assessed plan is required");
+      let key = command === "prepare-opus-fallback" ? `${subject}#${issueNumber(third)}` : "";
+      if (!key) {
+        const saved = await readRun(runId, options.director);
+        if (!("record" in saved)) throw new Error("The run cannot be read");
+        const intent = saved.record.routingIntents?.find((item) => item.id === subject);
+        if (!intent) throw new Error("The fallback route is unavailable");
+        key = intent.assignment;
+      }
+      return await routingCapacity(runId, key, readPlan, liveCapacity, options.director);
+    };
     const pickup = options.pickup ??
-      (home && options.capacity ? githubPickup(home, options.capacity) : undefined);
+      (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);
     if (!pickup) throw new Error("A verified capacity and guarded pickup source is required");
     const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
     const settings = {
@@ -824,6 +890,7 @@ export async function directorCommand(
       }),
       director: options.director,
       agyClaudeUsage: options.agyClaudeUsage,
+      capacity: (allowance) => liveCapacity(allowance),
       launch: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
@@ -877,6 +944,7 @@ export async function directorCommand(
           director: options.director,
           launch: options.launch,
           ultracodeEvidence: options.ultracodeEvidence,
+          capacity: () => liveCapacity("claude-code"),
         },
       );
       return { selection, result };
@@ -913,13 +981,14 @@ export async function directorCommand(
     "challenge-human-closed <run-id> <issue-repo> <issue> <comment-id> [<comment-id> ...]",
     'attest-human-closed <same arguments> (stdin: {"digest":"...","complete":true})',
     "challenge-plan <run-id>",
-    'attest-plan <run-id> (stdin: {"digest":"...","places":2,"choices":[...]})',
+    'attest-plan <run-id> (stdin: {"digest":"...","places":2,"minimums":{...},"choices":[...]})',
     "challenge-pr-authors <run-id> <repo> <pr>",
     'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
     "challenge-small-fix <run-id> <repo> <pr>",
     'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
     "challenge-limit <run-id> <allowance>",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
+    'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
     "reconcile-limit <run-id> <codex|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
     "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
@@ -1007,6 +1076,7 @@ if (import.meta.main) {
       [
         "attest-epic",
         "attest-limit",
+        "attest-availability",
         "attest-closed",
         "attest-human-closed",
         "attest-plan",

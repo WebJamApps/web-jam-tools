@@ -1095,18 +1095,41 @@ export function recordAgyPrStart(
   model: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
+  return recordPrWorkerStart(runId, key, handoffId, sessionRef, model, "agy", options);
+}
+
+export function recordClaudePrStart(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionRef: string,
+  model: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return recordPrWorkerStart(runId, key, handoffId, sessionRef, model, "claude-code", options);
+}
+
+function recordPrWorkerStart(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionRef: string,
+  model: string,
+  tool: "agy" | "claude-code",
+  options: DirectorOptions,
+): Promise<RunRecord> {
   return changeRun(
     runId,
     (record) => {
       requireRecovered(record, key);
       const assignment = activeAssignment(record, key), handoff = assignment?.handoffs.at(-1);
       if (
-        !assignment || assignment.targetKind !== "pr" || assignment.worker.tool !== "agy" ||
+        !assignment || assignment.targetKind !== "pr" || assignment.worker.tool !== tool ||
         assignment.worker.model !== model ||
         assignment.status !== "intended" || assignment.prAction?.launchConsumed !== true ||
         !handoff || handoff.id !== handoffId ||
         handoff.outcome || handoff.started || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionRef)
-      ) throw new DirectorRefusal("conflict", "The agy PR start is not current");
+      ) throw new DirectorRefusal("conflict", "The PR worker start is not current");
       handoff.started = { sessionRef, reportedModel: model };
       return record;
     },
