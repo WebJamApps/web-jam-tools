@@ -11,13 +11,23 @@
 import { decideContinuation } from "./continuation.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
+import { type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
 
 export const RECORD_SCHEMA = 1;
 
 export type RunStatus = "active" | "paused" | "complete";
 export type RunScope =
   | { kind: "epic"; repository: string; epic: number; goal: string }
-  | { kind: "urgent" | "prs"; repository: string; goal: string };
+  | {
+    kind: "urgent";
+    repository: string;
+    goal: string;
+    /** The decoded filter of a GitHub issue list link; absent for the whole Urgent queue. */
+    selection?: UrgentSelection;
+    /** Model labels Josh separately restricted implementation to, including prerequisites. */
+    workerRestriction?: string[];
+  }
+  | { kind: "prs"; repository: string; goal: string };
 
 export interface CoordinatorRecord {
   /** The Codex session id that coordinates the run. */
@@ -421,6 +431,30 @@ function checkScope(value: unknown): void {
   }
   text(value.goal, "scope.goal");
   if (kind === "epic") positiveInt(value.epic, "scope.epic");
+  if (kind !== "urgent") {
+    for (const name of ["selection", "workerRestriction"]) {
+      if (value[name] !== undefined) fail(`scope.${name}`, "applies only to an Urgent run");
+    }
+    return;
+  }
+  if (value.selection !== undefined) {
+    if (!isObj(value.selection)) fail("scope.selection", "must be an object");
+    text(value.selection.url, "scope.selection.url");
+    text(value.selection.query, "scope.selection.query");
+    if (value.selection.label !== undefined) text(value.selection.label, "scope.selection.label");
+  }
+  if (value.workerRestriction !== undefined) {
+    if (value.selection === undefined) {
+      fail("scope.workerRestriction", "needs a saved Urgent selection");
+    }
+    const names = list(value.workerRestriction, "scope.workerRestriction");
+    if (
+      !names.length ||
+      names.some((name) =>
+        typeof name !== "string" || !(WORKER_LABELS as readonly string[]).includes(name)
+      )
+    ) fail("scope.workerRestriction", "must name known model labels");
+  }
 }
 
 function checkCoordinator(value: unknown, where: string): void {

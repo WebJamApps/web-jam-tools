@@ -2,6 +2,7 @@
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { readRun } from "./store.ts";
+import { discoveryScopeFor, matchesSelection } from "./urgent_selection.ts";
 
 export interface DiscoveryRef {
   repo: string;
@@ -25,8 +26,12 @@ export interface DiscoverySnapshot {
   cycles: DiscoveryRef[][];
   unverified: DiscoveryIssue[];
   selectedComplete: boolean;
+  /** Matching Epics of a filtered queue whose other children wait for Josh's decision. */
+  heldEpics?: DiscoveryIssue[];
 }
-export type DiscoveryScope = { kind: "epic"; ref: DiscoveryRef } | { kind: "urgent"; repo: string };
+export type DiscoveryScope =
+  | { kind: "epic"; ref: DiscoveryRef }
+  | { kind: "urgent"; repo: string; label?: string };
 /** The integrator supplies discovery(source, scope, verifyEpic, verifyClosed), freshly invoked. */
 export type DiscoveryProducer = (scope: DiscoveryScope) => Promise<DiscoverySnapshot>;
 
@@ -67,12 +72,7 @@ export async function refreshDirectorDiscovery(
   if (current.record.scope.kind === "prs") {
     throw new DirectorRefusal("unreadable", "Pull request runs require pull request discovery");
   }
-  const scope = current.record.scope.kind === "epic"
-    ? {
-      kind: "epic" as const,
-      ref: { repo: current.record.scope.repository, number: current.record.scope.epic },
-    }
-    : { kind: "urgent" as const, repo: current.record.scope.repository };
+  const scope = discoveryScopeFor(current.record.scope);
   let snapshot: DiscoverySnapshot;
   try {
     snapshot = await producer(scope);
@@ -130,7 +130,7 @@ export async function refreshDirectorDiscovery(
         const root = issues.get(id)!;
         if (
           root.ref.repo.toLowerCase() !== scope.repo.toLowerCase() || root.state !== "open" ||
-          root.priority !== "Urgent"
+          !matchesSelection(root, scope)
         ) {
           throw new Error("issue outside urgent scope");
         }
@@ -150,6 +150,14 @@ export async function refreshDirectorDiscovery(
       if ([...selected].some((id) => !descendants.has(id))) {
         throw new Error("orphan selected issue");
       }
+    }
+    for (const held of snapshot.heldEpics ?? []) {
+      const id = key(held.ref);
+      if (
+        scope.kind !== "urgent" || scope.label === undefined || !held.epic ||
+        !selected.has(id) || !sameIssue(held, issues.get(id)) ||
+        snapshot.children.some((edge) => key(edge.parent) === id)
+      ) throw new Error("invalid held Epic evidence");
     }
     if (scope.kind === "epic") {
       const descendants = new Set([key(scope.ref)]);
@@ -202,6 +210,14 @@ export async function refreshDirectorDiscovery(
     const open = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
     await updateRun(runId, (record) => {
       const old = new Map(record.issues.map((issue) => [issue.key.toLowerCase(), issue]));
+      if (scope.kind === "urgent" && scope.label !== undefined) {
+        // Unstarted work that no longer matches leaves the run unless a prerequisite still
+        // requires it; work already assigned stays tracked through review and completion.
+        const started = new Set(record.assignments.map((item) => item.key.toLowerCase()));
+        for (const id of [...old.keys()]) {
+          if (!issues.has(id) && !started.has(id)) old.delete(id);
+        }
+      }
       for (const issue of open) {
         old.set(key(issue.ref), {
           key: `${issue.ref.repo}#${issue.ref.number}`,

@@ -12,6 +12,7 @@ import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 import { listRuns } from "./store.ts";
+import { discoveryScopeFor } from "./urgent_selection.ts";
 
 export function liveRecoveryPlan(
   runId: string,
@@ -28,9 +29,7 @@ export function liveRecoveryPlan(
       JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
         JSON.stringify(queue.items)
     ) return false;
-    const scope = record.scope.kind === "epic"
-      ? { kind: "epic" as const, ref: { repo: record.scope.repository, number: record.scope.epic } }
-      : { kind: "urgent" as const, repo: record.scope.repository };
+    const scope = discoveryScopeFor(record.scope);
     const [snapshot, evidence, runs] = await Promise.all([
       discover(scope),
       plan(),

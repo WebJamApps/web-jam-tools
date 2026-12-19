@@ -16,6 +16,7 @@ import {
   DirectorRefusal,
   verifyCoordinator,
 } from "./identity.ts";
+import { restrictionAllows, sameSelection, workerRestriction } from "./urgent_selection.ts";
 import {
   ACTIVE_STATUSES,
   activeAssignment,
@@ -141,13 +142,16 @@ async function refusing<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 function describeScope(scope: RunScope): string {
-  return scope.kind === "epic"
-    ? `Epic ${scope.repository}#${scope.epic}`
-    : `${scope.kind === "prs" ? "Pull requests" : "Urgent issues"} in ${scope.repository}`;
+  if (scope.kind === "epic") return `Epic ${scope.repository}#${scope.epic}`;
+  if (scope.kind === "prs") return `Pull requests in ${scope.repository}`;
+  return `Urgent issues in ${scope.repository}${
+    scope.selection ? ` selected by ${scope.selection.query}` : ""
+  }`;
 }
 
 function sameScope(a: RunScope, b: RunScope): boolean {
   if (a.kind !== b.kind || a.repository.toLowerCase() !== b.repository.toLowerCase()) return false;
+  if (a.kind === "urgent" && b.kind === "urgent") return sameSelection(a.selection, b.selection);
   return a.kind !== "epic" || (b.kind === "epic" && a.epic === b.epic);
 }
 
@@ -270,6 +274,9 @@ export interface ResumeCandidate {
   runId: string;
   repository?: string;
   goal?: string;
+  /** The saved filter of a selected Urgent queue. */
+  selection?: string;
+  workerRestriction?: string[];
   status?: string;
   updatedAt?: string;
   unreadable?: string;
@@ -311,6 +318,12 @@ export function resumeRun(
             runId: run.runId,
             repository: scope.repository,
             goal: scope.goal,
+            ...(scope.kind === "urgent" && scope.selection
+              ? {
+                selection: scope.selection.query,
+                ...(scope.workerRestriction ? { workerRestriction: scope.workerRestriction } : {}),
+              }
+              : {}),
             status,
             updatedAt,
           }];
@@ -954,6 +967,18 @@ export function claimAssignment(
             "conflict",
             "Pull request assignments require PR identity and discovery",
           );
+        }
+        // Independent review stays outside this check; it only limits implementation workers.
+        if (request.skill === "work-issue" && workerRestriction(record.scope)) {
+          const { modelIdentity } = await import("./model_identity.ts");
+          if (!restrictionAllows(record.scope, modelIdentity(request.worker.model))) {
+            throw new DirectorRefusal(
+              "conflict",
+              `${key} cannot use ${request.worker.model}: Josh limited implementation to ${
+                workerRestriction(record.scope)!.join(", ")
+              }`,
+            );
+          }
         }
         const handoffId = crypto.randomUUID();
         if (options.requireCandidate) {

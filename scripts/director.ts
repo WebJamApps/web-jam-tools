@@ -21,6 +21,7 @@ import {
   issueKey,
 } from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
+import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import {
   completeIssueRun,
   completePrRun,
@@ -892,7 +893,13 @@ export async function directorCommand(
     }, options.director);
   }
   if (command === "start-urgent" && rest.length === 2) {
-    return await startRun({ kind: "urgent", repository: rest[0], goal: rest[1] }, options.director);
+    // A filtered link is read from the human's own invocation, never from this command's arguments.
+    const identity = await verifyCoordinator(options.director);
+    const call = await (options.director?.readInvocation ?? readDirectorInvocation)(
+      identity,
+      options.director ?? {},
+    );
+    return await startRun(urgentScopeFor(rest[0], rest[1], call.arguments), options.director);
   }
   if (command === "start-prs" && rest.length === 2) {
     return await startRun({ kind: "prs", repository: rest[0], goal: rest[1] }, options.director);

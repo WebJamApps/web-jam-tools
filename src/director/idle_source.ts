@@ -4,6 +4,7 @@ import { issueKey } from "./discovery.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { reviewQueue } from "./review_queue.ts";
 import { isActive, type RunRecord } from "./record.ts";
+import { discoveryScopeFor } from "./urgent_selection.ts";
 
 export function liveIdleEvidence(source: QueueSource, discover?: DiscoveryProducer) {
   return async (record: RunRecord): Promise<"only-merges" | "other-work" | "unknown"> => {
@@ -35,12 +36,7 @@ export function liveIdleEvidence(source: QueueSource, discover?: DiscoveryProduc
         ) return "other-work";
       } else {
         if (!discover) return "unknown";
-        const scope = record.scope.kind === "epic"
-          ? {
-            kind: "epic" as const,
-            ref: { repo: record.scope.repository, number: record.scope.epic },
-          }
-          : { kind: "urgent" as const, repo: record.scope.repository };
+        const scope = discoveryScopeFor(record.scope);
         const snapshot = await discover(scope);
         if (snapshot.cycles.length || snapshot.unverified.length) return "other-work";
         const readyKeys = new Set(
