@@ -47,6 +47,10 @@ async function fingerprint(
   if (!inside || inside.startsWith("..") || isAbsolute(inside)) {
     throw new DirectorRefusal("unreadable", "The design is outside the design root");
   }
+  const stat = await Deno.stat(actual);
+  if (!stat.isFile || stat.size > 8 * 1024 * 1024) {
+    throw new DirectorRefusal("unreadable", "The design is not a bounded regular file");
+  }
   const content = await Deno.readTextFile(actual);
   return await invocationDigest(JSON.stringify({ runId, sessionId, issue, design, content }));
 }

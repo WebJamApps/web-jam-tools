@@ -2,6 +2,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import { startRun } from "../src/director/run.ts";
+import { directorCommand } from "../scripts/director.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 Deno.test("Epic assessment is tied to the live issue, design and coordinator", () =>
@@ -23,11 +24,33 @@ Deno.test("Epic assessment is tied to the live issue, design and coordinator", (
       labels: [],
     };
     const read = () => Promise.resolve(issue);
-    const challenge = await challengeEpic(run.runId, issue.ref, design, options, read);
+    const source = {
+      issue: read,
+      children: () => Promise.resolve([]),
+      blockers: () => Promise.resolve([]),
+      openIssues: () => Promise.resolve([]),
+      openEpics: () => Promise.resolve([]),
+    };
+    const args = [run.runId, issue.ref.repo, String(issue.ref.number), design];
+    const challenge = await directorCommand(["challenge-epic", ...args], {
+      director: options,
+      discoverySource: source,
+    }) as Awaited<ReturnType<typeof challengeEpic>>;
+    await assertRejects(() =>
+      directorCommand(["attest-epic", ...args], {
+        director: options,
+        discoverySource: source,
+        assessmentInput: { digest: challenge.digest, agrees: true, extra: true },
+      })
+    );
     await assertRejects(() =>
       attestEpic(run.runId, issue.ref, design, challenge.digest, false, options, read)
     );
-    await attestEpic(run.runId, issue.ref, design, challenge.digest, true, options, read);
+    await directorCommand(["attest-epic", ...args], {
+      director: options,
+      discoverySource: source,
+      assessmentInput: { digest: challenge.digest, agrees: true },
+    });
     assertEquals(await epicAgrees(run.runId, issue, options), true);
     assertEquals(
       await epicAgrees(run.runId, { ...issue, body: issue.body + " changed" }, options),

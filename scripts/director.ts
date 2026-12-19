@@ -616,6 +616,8 @@ export async function directorCommand(
       "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
       "prepare-wait|monitor <run-id>",
       "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
+      "challenge-epic <run-id> <repo> <issue> <absolute-design-path>",
+      'attest-epic <run-id> <repo> <issue> <absolute-design-path> (stdin: {"digest":"...","agrees":true})',
       "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
       "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
       "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
