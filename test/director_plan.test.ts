@@ -16,6 +16,9 @@ const issue = (number: number): DirectorIssue => ({
 });
 const choice: PlanChoice = {
   worker: "Terra",
+  tool: "codex",
+  effort: "high",
+  allowance: "codex",
   reviewer: "Astra",
   eligible: true,
   reviewerEligible: true,
@@ -59,6 +62,7 @@ Deno.test("plan shares a prerequisite, limits reviewers and retains manual work"
   ]);
   assertEquals(initial.find((item) => item.key === key(5))?.sharedBy, 3);
   assertEquals(initial.find((item) => item.key === key(6))?.status, "manual");
+  assertEquals(initial.find((item) => item.key === key(6))?.manualPending, true);
   blockerOpen = false;
   const unblocked = await discoverRun();
   const limited = planDiscovery(unblocked, input);
@@ -102,6 +106,77 @@ Deno.test("a flexible task yields a scarce reviewer to an otherwise blocked task
   assertEquals(plan.filter((item) => item.status === "candidate").length, 2);
   assertEquals(plan.find((item) => item.key === key(2))?.choice?.reviewer, "Neon");
   assertEquals(plan.find((item) => item.key === key(3))?.choice?.reviewer, "Astra");
+});
+
+Deno.test("planning retains the selected Sonnet tool, allowance and effort", () => {
+  const task = issue(2);
+  const snapshot = {
+    selected: [task],
+    issues: [task],
+    children: [],
+    dependencies: [],
+    dependencyClear: [task],
+    cycles: [],
+    unverified: [],
+    selectedComplete: false,
+  };
+  const agy: PlanChoice = {
+    ...choice,
+    worker: "claude-sonnet-5-5-high",
+    tool: "agy",
+    effort: "high",
+    allowance: "agy-claude-gpt",
+  };
+  const claude: PlanChoice = {
+    ...choice,
+    worker: "claude-sonnet-5-5",
+    tool: "claude-code",
+    effort: "high",
+    allowance: "claude-code",
+  };
+  const input = {
+    places: 1,
+    active: [],
+    manual: [],
+    contributors: { [key(2)]: [] },
+    reviewerSlots: { Astra: 1 },
+    choices: { [key(2)]: [agy, { ...claude, workerAvailable: false }] },
+  };
+  assertEquals(planDiscovery(snapshot, input)[0].choice, agy);
+  input.choices[key(2)] = [{ ...agy, workerAvailable: false }, claude];
+  assertEquals(planDiscovery(snapshot, input)[0].choice, claude);
+  input.choices[key(2)] = [{ ...agy, allowance: "claude-code" }];
+  assertEquals(planDiscovery(snapshot, input)[0].status, "waiting");
+});
+
+Deno.test("a post-merge Josh step does not prevent its coding work from being planned", () => {
+  const task = {
+    ...issue(2),
+    labels: ["Josh", "Terra"],
+    body:
+      "## Acceptance criteria\n- [ ] Implement the change.\n- [ ] After merge, verify on the laptop.\n  1. Run the installer.\n",
+  };
+  const snapshot = {
+    selected: [task],
+    issues: [task],
+    children: [],
+    dependencies: [],
+    dependencyClear: [task],
+    cycles: [],
+    unverified: [],
+    selectedComplete: false,
+  };
+  const evidence = {
+    places: 1,
+    active: [],
+    manual: [],
+    contributors: { [key(2)]: [] },
+    reviewerSlots: { Astra: 1 },
+    choices: { [key(2)]: [choice] },
+  };
+  assertEquals(planDiscovery(snapshot, evidence)[0].status, "candidate");
+  assertEquals(planDiscovery(snapshot, evidence)[0].manualPending, true);
+  assertEquals(planDiscovery(snapshot, { ...evidence, manual: [key(2)] })[0].status, "manual");
 });
 
 Deno.test("model slugs and display labels do not create independent reviewers", () => {

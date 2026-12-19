@@ -1,0 +1,61 @@
+/** Construct an Opus fallback report from the current assessed plan and live allowances. */
+import { requireOwnedRun } from "./authority.ts";
+import { modelIdentity } from "./model_identity.ts";
+import type { PlanEvidence } from "./plan.ts";
+import type { Allowance } from "./operator_capacity.ts";
+import type { Capacity } from "./quota.ts";
+import type { CapacityReport } from "./routing.ts";
+import type { DirectorOptions } from "./run.ts";
+
+export async function routingCapacity(
+  runId: string,
+  key: string,
+  readPlan: () => Promise<PlanEvidence>,
+  capacity: (allowance: Allowance) => Promise<Capacity>,
+  options: DirectorOptions = {},
+): Promise<CapacityReport> {
+  const { record, identity } = await requireOwnedRun(runId, options);
+  const evidence = await readPlan();
+  const choices = evidence.choices[key.toLowerCase()] ?? [];
+  const contributors = evidence.contributors[key.toLowerCase()];
+  const [opus, gemini, codex] = await Promise.all([
+    capacity("claude-code"),
+    capacity("agy-gemini"),
+    capacity("codex"),
+  ]);
+  const has = (model: string) =>
+    choices.some((choice) => modelIdentity(choice.worker) === model.toLowerCase());
+  const usable = (model: string) =>
+    choices.some((choice) =>
+      modelIdentity(choice.worker) === model.toLowerCase() && choice.workerAvailable &&
+      choice.reviewerAvailable && choice.eligible && choice.reviewerEligible &&
+      modelIdentity(choice.reviewer) === "astra"
+    );
+  const allowedModels = ["Opus", ...["Neon", "Terra"].filter(has)];
+  const reviewer =
+    choices.some((choice) =>
+        modelIdentity(choice.reviewer) === "astra" && choice.reviewerAvailable &&
+        choice.reviewerEligible
+      )
+      ? { model: "Astra", capacity: "available" as const, eligible: true }
+      : undefined;
+  const now = options.now?.() ?? new Date();
+  const saved = record.planJudgments as { digest?: unknown } | undefined;
+  if (
+    !saved || typeof saved.digest !== "string" || !/^[a-f0-9]{64}$/.test(saved.digest) ||
+    !Number.isFinite(now.getTime())
+  ) throw new Error("Current plan evidence is unavailable");
+  return {
+    evidence: {
+      opus,
+      neon: gemini === "available" && !usable("Neon") ? "unknown" : gemini,
+      codex: codex === "available" && !usable("Terra") ? "unknown" : codex,
+      reviewer,
+      contributors,
+      allowedModels,
+    },
+    sourceRef: `plan:${identity.sessionId}:${saved.digest}`,
+    observedAt: now.toISOString(),
+    validUntil: new Date(now.getTime() + 60_000).toISOString(),
+  };
+}

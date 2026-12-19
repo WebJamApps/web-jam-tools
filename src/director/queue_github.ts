@@ -1,0 +1,333 @@
+/** Read current PR, local ownership, checks and branch facts without mutating either repository. */
+import { join } from "@std/path";
+import { selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
+import type { QueueItemEvidence } from "./review_queue.ts";
+import type { PullRequest } from "./pull_requests.ts";
+import type { RunRecord } from "./record.ts";
+
+export type QueueRead = (
+  command: string,
+  args: string[],
+  cwd?: string,
+) => Promise<{ code: number; stdout: string }>;
+
+const runRead: QueueRead = async (command, args, cwd) => {
+  const child = new Deno.Command(command, {
+    args,
+    cwd,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).spawn();
+  const timer = setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch { /* stopped */ }
+  }, 30_000);
+  try {
+    const decoder = new TextDecoder();
+    let stdout = "", size = 0;
+    for await (const chunk of child.stdout) {
+      size += chunk.byteLength;
+      if (size > 8 * 1024 * 1024) throw new Error("Queue evidence is too large");
+      stdout += decoder.decode(chunk, { stream: true });
+    }
+    stdout += decoder.decode();
+    return { code: (await child.status).code, stdout };
+  } catch (error) {
+    try {
+      child.kill("SIGKILL");
+    } catch { /* stopped */ }
+    await child.status;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+function object(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid queue evidence");
+  }
+  return value as Record<string, unknown>;
+}
+
+async function json(run: QueueRead, args: string[]): Promise<Record<string, unknown>> {
+  const result = await run("gh", args);
+  if (result.code !== 0) throw new Error("GitHub queue evidence is unavailable");
+  return object(JSON.parse(result.stdout));
+}
+
+function checks(value: unknown): "passed" | "failed" | "pending" | "unknown" {
+  if (!Array.isArray(value) || !value.length || value.length >= 100) return "unknown";
+  let pending = false;
+  for (const raw of value) {
+    const item = object(raw);
+    if (item.__typename === "CheckRun") {
+      if (item.status !== "COMPLETED") {
+        if (
+          !["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"].includes(
+            String(item.status),
+          )
+        ) return "unknown";
+        pending = true;
+        continue;
+      }
+      if (
+        ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STALE"].includes(
+          String(item.conclusion),
+        )
+      ) return "failed";
+      if (!["SUCCESS", "NEUTRAL", "SKIPPED"].includes(String(item.conclusion))) return "unknown";
+    } else if (item.__typename === "StatusContext") {
+      if (item.state === "PENDING" || item.state === "EXPECTED") {
+        pending = true;
+        continue;
+      }
+      if (item.state === "FAILURE" || item.state === "ERROR") return "failed";
+      if (item.state !== "SUCCESS") return "unknown";
+    } else return "unknown";
+  }
+  return pending ? "pending" : "passed";
+}
+
+function version(value: unknown): number[] | undefined {
+  if (typeof value !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)) {
+    return undefined;
+  }
+  const parts = value.split(".").map(Number);
+  return parts.every(Number.isSafeInteger) ? parts : undefined;
+}
+
+function versionState(base: unknown, head: unknown): "current" | "needs-bump" | "unknown" {
+  const a = version(object(base).version), b = version(object(head).version);
+  if (!a || !b) return "unknown";
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return b[i] > a[i] ? "current" : "needs-bump";
+  return "needs-bump";
+}
+
+async function packageVersion(run: QueueRead, repo: string, ref: string): Promise<unknown> {
+  const value = await json(run, [
+    "api",
+    `repos/${repo}/contents/package.json?ref=${encodeURIComponent(ref)}`,
+    "--method",
+    "GET",
+  ]);
+  if (value.encoding !== "base64" || typeof value.content !== "string") {
+    throw new Error("Package version is unavailable");
+  }
+  const bytes = Uint8Array.from(
+    atob(value.content.replace(/\s/g, "")),
+    (character) => character.charCodeAt(0),
+  );
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+/** A draft additionally requires the verified stopped author's checkout. */
+async function localOwnership(
+  run: QueueRead,
+  pr: PullRequest,
+  headBranch: string,
+  home: string,
+  stoppedCheckout?: string,
+  claimedCheckout?: string,
+  stoppedRepairCheckout?: string,
+): Promise<boolean | null> {
+  if (
+    (pr.draft && !stoppedCheckout && !stoppedRepairCheckout) || !pr.headRepository ||
+    pr.headRepository.toLowerCase() !== pr.repository.toLowerCase()
+  ) return null;
+  const cwd = join(home, "WebJamApps", pr.repository.split("/")[1]);
+  const origin = await run("git", ["remote", "get-url", "origin"], cwd);
+  const allowed = [
+    `https://github.com/${pr.repository}`,
+    `https://github.com/${pr.repository}.git`,
+    `git@github.com:${pr.repository}`,
+    `git@github.com:${pr.repository}.git`,
+  ];
+  if (
+    origin.code !== 0 ||
+    !allowed.some((url) => url.toLowerCase() === origin.stdout.trim().toLowerCase())
+  ) return null;
+  const listing = await run("git", ["worktree", "list", "--porcelain", "-z"], cwd);
+  if (listing.code !== 0 || !listing.stdout.endsWith("\0")) return null;
+  const records = listing.stdout.split("\0\0").filter(Boolean).map((record) => record.split("\0"));
+  if (!records.length || records.some((record) => !record[0]?.startsWith("worktree "))) return null;
+  const matching = records.filter((record) =>
+    record.includes(`branch refs/heads/${headBranch}`) || record.includes(`HEAD ${pr.head}`) ||
+    record.includes(`branch refs/heads/fix-pr/${pr.number}`)
+  );
+  if (!matching.length) return false;
+  const clean = async (path: string) => {
+    const status = await run(
+      "git",
+      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      path,
+    );
+    return status.code === 0 && status.stdout === "";
+  };
+  const exempt = await Promise.all(matching.map(async (record) => {
+    if (
+      claimedCheckout && record.includes(`worktree ${claimedCheckout}`) &&
+      record.includes(`branch refs/heads/fix-pr/${pr.number}`) && record.includes(`HEAD ${pr.head}`)
+    ) return true;
+    if (
+      stoppedCheckout && record.includes(`worktree ${stoppedCheckout}`) &&
+      record.includes(`branch refs/heads/${headBranch}`)
+    ) return await clean(stoppedCheckout);
+    if (
+      stoppedRepairCheckout && record.includes(`worktree ${stoppedRepairCheckout}`) &&
+      record.includes(`branch refs/heads/fix-pr/${pr.number}`)
+    ) return await clean(stoppedRepairCheckout);
+    return false;
+  }));
+  if (exempt.every(Boolean)) return false;
+  return true;
+}
+
+/** All positive facts are checked against the same independently reread head and base. */
+export async function githubQueueFacts(
+  pr: PullRequest,
+  baseTip: string,
+  record: RunRecord,
+  home: string,
+  run: QueueRead = runRead,
+  stoppedCheckout?: string,
+  claimedCheckout?: string,
+  stoppedRepairCheckout?: string,
+): Promise<Partial<QueueItemEvidence>> {
+  const details = await json(run, [
+    "pr",
+    "view",
+    String(pr.number),
+    "--repo",
+    pr.repository,
+    "--json",
+    "headRefOid,headRefName,headRepository,baseRefOid,mergeable,statusCheckRollup,reviews,comments",
+  ]);
+  const headRepo = details.headRepository === null
+    ? null
+    : object(details.headRepository).nameWithOwner;
+  if (
+    details.headRefOid !== pr.head || details.baseRefOid !== baseTip ||
+    typeof details.headRefName !== "string" || !details.headRefName ||
+    [...details.headRefName].some((character) =>
+      character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127
+    ) ||
+    headRepo !== pr.headRepository || !Array.isArray(details.reviews) ||
+    !Array.isArray(details.comments) || details.reviews.length >= 100 ||
+    details.comments.length >= 100
+  ) {
+    throw new Error("The pull request changed or its metadata is incomplete");
+  }
+  const active = await localOwnership(
+    run,
+    pr,
+    details.headRefName,
+    home,
+    stoppedCheckout,
+    claimedCheckout,
+    stoppedRepairCheckout,
+  );
+  if (active !== false) {
+    return {
+      activeAuthor: active,
+      repairInProgress: active,
+      repairAccess: "unknown",
+      ...(active === null ? { obstacle: "Local branch ownership could not be verified" } : {}),
+    };
+  }
+  const compare = await json(run, [
+    "api",
+    `repos/${pr.repository}/compare/${baseTip}...${pr.head}`,
+    "--method",
+    "GET",
+  ]);
+  const base = object(compare.base_commit).sha, mergeBase = object(compare.merge_base_commit).sha;
+  if (
+    base !== baseTip || typeof mergeBase !== "string" || !/^[0-9a-f]{40}$/i.test(mergeBase) ||
+    !["ahead", "identical", "behind", "diverged"].includes(String(compare.status))
+  ) throw new Error("Branch ancestry is unreadable");
+  if (
+    (compare.status === "ahead" && mergeBase !== baseTip) ||
+    (compare.status === "identical" && pr.head !== baseTip) ||
+    ((compare.status === "behind" || compare.status === "diverged") && mergeBase === baseTip)
+  ) {
+    throw new Error("Branch ancestry is inconsistent");
+  }
+  const branch = {
+    head: pr.head,
+    baseTip,
+    state: mergeBase === baseTip ? "current" as const : "behind" as const,
+  };
+  const nodeRepos = [
+    "collegelutheran",
+    "jammusic",
+    "timshermanmusic",
+    "web-jam-back",
+    "webjamsocketcluster",
+  ];
+  const short = pr.repository.split("/")[1].toLowerCase();
+  let versionResult: "current" | "needs-bump" | "not-applicable" | "unknown" = "unknown";
+  if (short === "web-jam-tools") versionResult = "not-applicable";
+  else if (nodeRepos.includes(short)) {
+    try {
+      versionResult = versionState(
+        await packageVersion(run, pr.repository, baseTip),
+        await packageVersion(run, pr.repository, pr.head),
+      );
+    } catch { /* Missing version evidence stays unknown. */ }
+  }
+  const access = await json(run, ["api", `repos/${pr.headRepository}`, "--method", "GET"]);
+  const permissions = access.permissions && typeof access.permissions === "object"
+    ? object(access.permissions)
+    : {};
+  const repairAccess = permissions.push === true
+    ? "allowed" as const
+    : permissions.push === false
+    ? "denied" as const
+    : "unknown" as const;
+  const findings = { reviews: details.reviews, comments: details.comments };
+  selectCurrentReviewFindings(findings);
+  const receipts = (record.reviewReceipts ?? []).filter((item) =>
+    item.repository.toLowerCase() === pr.repository.toLowerCase() && item.number === pr.number &&
+    item.head === pr.head && item.baseTip === baseTip
+  );
+  if (receipts.length > 1) throw new Error("Review evidence is ambiguous");
+  const receipt = receipts[0];
+  const mergeable = details.mergeable === "MERGEABLE"
+    ? "clean" as const
+    : details.mergeable === "CONFLICTING"
+    ? "conflicting" as const
+    : "unknown" as const;
+  const latest = await json(run, [
+    "pr",
+    "view",
+    String(pr.number),
+    "--repo",
+    pr.repository,
+    "--json",
+    "headRefOid,headRefName,headRepository,baseRefOid,mergeable,statusCheckRollup,reviews,comments",
+  ]);
+  if (JSON.stringify(latest) !== JSON.stringify(details)) {
+    throw new Error("Pull request evidence changed during inspection");
+  }
+  return {
+    activeAuthor: false,
+    repairInProgress: false,
+    repairAccess,
+    branch,
+    version: { head: pr.head, baseTip, state: versionResult },
+    review: {
+      findings,
+      head: pr.head,
+      baseTip,
+      reviewedHead: receipt?.head ?? "",
+      reviewedBaseTip: receipt?.baseTip ?? "",
+      reviewer: receipt?.reviewer ?? "",
+      independent: receipt ? true : null,
+      checks: checks(details.statusCheckRollup),
+      mergeable,
+    },
+  };
+}

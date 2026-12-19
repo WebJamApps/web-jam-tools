@@ -3,6 +3,7 @@ import { requireMatchingLabels, verifyAgyWorktree, verifyRunCandidate } from "./
 import { verifyCoordinator } from "./identity.ts";
 import { activeAssignment } from "./record.ts";
 import { readRun } from "./store.ts";
+import { worktreeFingerprint } from "./progress.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { chooseOpusRoute, type OpusCapacityEvidence } from "./quota.ts";
@@ -37,7 +38,11 @@ export async function launchOpusFallback(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
-    beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
+    beforeLaunch?: (
+      repository: string,
+      number: number,
+      worker: import("./record.ts").WorkerRef,
+    ) => Promise<void>;
     pickup: PickupSource;
     director?: DirectorOptions;
     launchAgy?: (
@@ -47,6 +52,7 @@ export async function launchOpusFallback(
       home: string,
     ) => Promise<import("./agy.ts").AgyOutcome>;
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
+    fingerprint?: (path: string) => Promise<string>;
   },
 ): Promise<unknown> {
   const identity = await verifyCoordinator(options.director);
@@ -108,7 +114,7 @@ export async function launchOpusFallback(
   if (!options.beforeLaunch) {
     throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
   }
-  await options.beforeLaunch(assignment.repository, assignment.number, assignment.worker.model);
+  await options.beforeLaunch(assignment.repository, assignment.number, assignment.worker);
   await claimRoutingLaunch(runId, routeId, options.director);
   if (intent.workerLabel === "Terra") {
     return {
@@ -178,8 +184,12 @@ export async function launchOpusFallback(
       assignment.number,
     )
   ) {
+    const digest = await (options.fingerprint ?? worktreeFingerprint)(outcome.worktree).catch(() =>
+      undefined
+    );
     await recordAssignmentProgress(runId, intent.assignment, intent.handoffId, {
       worktree: outcome.worktree,
+      ...(digest ? { worktreeDigest: digest } : {}),
     }, options.director);
     worktreeRecorded = true;
   }
@@ -249,7 +259,11 @@ export async function prepareOpusFallback(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
-    beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
+    beforeLaunch?: (
+      repository: string,
+      number: number,
+      worker: import("./record.ts").WorkerRef,
+    ) => Promise<void>;
     pickup: PickupSource;
     director?: DirectorOptions;
   },
@@ -297,7 +311,9 @@ export async function prepareOpusFallback(
     await options.beforeLaunch(
       repo,
       number,
-      route.model === "Neon" ? "gemini-4-neon-high" : "gpt-6.1-terra",
+      route.model === "Neon"
+        ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
+        : { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" },
     );
     return { issue, route: { ...route, model: route.model as "Neon" | "Terra" }, report };
   };

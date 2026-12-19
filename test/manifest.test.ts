@@ -33,6 +33,7 @@ const EXPECTED_SKILL_DIRS = [
   "business-research",
   "delegate",
   "design-issue",
+  "director",
   "draft-pr",
   "drive-cleanup",
   "file-issue",

@@ -14,6 +14,7 @@ export interface ClaudeTurn {
   effort: string;
   ultracode: boolean;
   sessionRef?: string;
+  onStart?: (event: { sessionRef: string; model: string }) => Promise<void>;
 }
 
 export interface ClaudeOutcome {
@@ -100,6 +101,12 @@ export class ClaudeEvidence {
   private turn: ClaudeOutcome["turn"] = "unknown";
   private resultSeen = false;
   private quota?: { resetAt?: string };
+
+  started(): { sessionRef: string; model: string } | undefined {
+    return !this.invalid && this.session && this.model && this.mainModel === this.model
+      ? { sessionRef: this.session, model: this.model }
+      : undefined;
+  }
 
   accept(line: string): void {
     let value: Record<string, unknown>;
@@ -224,7 +231,7 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
   } catch {
     return { evidence: { notStarted: true }, turn: "failed" };
   }
-  const result = await collectClaudeTurn(child, turn.sessionRef);
+  const result = await collectClaudeTurn(child, turn.sessionRef, turn.onStart);
   result.evidence.observedEffort = "unknown";
   result.evidence.observedUltracode = "unknown";
   if (result.quota && !result.evidence.reportedModel) {
@@ -267,8 +274,10 @@ export async function collectClaudeTurn(
     kill(signal?: number | Deno.Signal): void;
   },
   expectedSession?: string,
+  onStart?: (event: { sessionRef: string; model: string }) => Promise<void>,
 ): Promise<ClaudeOutcome> {
   const observed = new ClaudeEvidence();
+  let notified = false;
   try {
     let pending = "";
     const decoder = new TextDecoder();
@@ -278,6 +287,11 @@ export async function collectClaudeTurn(
       while ((end = pending.indexOf("\n")) !== -1) {
         if (end > 1024 * 1024) throw new Error("Claude stream line too large");
         observed.accept(pending.slice(0, end));
+        const started = observed.started();
+        if (!notified && started && onStart) {
+          await onStart(started);
+          notified = true;
+        }
         pending = pending.slice(end + 1);
       }
       if (pending.length > 1024 * 1024) throw new Error("Claude stream line too large");

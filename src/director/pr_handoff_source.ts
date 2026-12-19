@@ -1,0 +1,306 @@
+/** Production evidence for a guarded, independent PR review handoff. */
+import { selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
+import { codexEfforts } from "./effort.ts";
+import { modelIdentity } from "./model_identity.ts";
+import { readNativeWorkers } from "./native_capacity.ts";
+import { nativeTaskName } from "./native_handoff.ts";
+import { toolCapacity } from "./tool_capacity.ts";
+import {
+  assessedPrContributors,
+  assessedPrDetails,
+  type PrAttributionSource,
+} from "./pr_attribution.ts";
+import type { PrHandoffSource, PrSelection } from "./pr_handoff.ts";
+import { worktreeFingerprint } from "./progress.ts";
+import { githubPullRequests } from "./pull_requests.ts";
+import { githubQueueSource } from "./queue_source.ts";
+import { localRecoverySource } from "./recovery_source.ts";
+import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
+import type { DirectorOptions } from "./run.ts";
+import { requireOwnedRun } from "./authority.ts";
+import { invocationDigest } from "./invocation.ts";
+import { listRuns, readRun } from "./store.ts";
+import { allowanceForWorker, type Assignment, isActive, type WorkerRef } from "./record.ts";
+import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
+import { verifiedPrCheckout } from "./agy_pr_guard.ts";
+import { smallFixWorkers } from "./small_fix_assessment.ts";
+import { verifyRepairCheckout } from "./repair_checkout.ts";
+
+type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
+const runCommand: Command = async (name, args, cwd) => {
+  const result = await new Deno.Command(name, {
+    args,
+    cwd,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!result.success || result.stdout.length > 8 * 1024 * 1024) {
+    throw new Error("Review evidence is unavailable");
+  }
+  return new TextDecoder().decode(result.stdout).trim();
+};
+
+export function githubPrHandoffSource(runId: string, options: DirectorOptions = {}, dependencies: {
+  attribution?: PrAttributionSource;
+  command?: Command;
+  fingerprint?: typeof worktreeFingerprint;
+  queue?: ReturnType<typeof githubQueueSource>;
+  pullRequests?: ReturnType<typeof githubPullRequests>;
+  native?: typeof readNativeWorkers;
+  capacity?: (worker: WorkerRef) => Promise<boolean>;
+  ranks?: typeof readReviewRanks;
+  effort?: typeof codexEfforts;
+  stopped?: (assignment: Assignment) => Promise<boolean>;
+  workerAuthor?: PrHandoffSource["workerAuthor"];
+  verifyClaimCheckout?: typeof verifyRepairCheckout;
+} = {}): PrHandoffSource {
+  const prs = dependencies.pullRequests ?? githubPullRequests();
+  const recovery = localRecoverySource(options);
+  const queue = dependencies.queue ?? githubQueueSource(runId, options, prs, recovery, true);
+  const command = dependencies.command ?? runCommand;
+  const capacity = dependencies.capacity ?? (async (worker: WorkerRef) => {
+    const allowance = allowanceForWorker(worker);
+    return !!allowance && await toolCapacity(runId, allowance, options) === "available";
+  });
+  return {
+    pullRequests: prs,
+    inspect: queue.inspect,
+    async select(repository, number, worker, skill): Promise<PrSelection> {
+      const { identity } = await requireOwnedRun(runId, options);
+      const native = await (dependencies.native ?? readNativeWorkers)(identity.sessionId, options);
+      const runs = await listRuns(options);
+      if (runs.some((entry) => "unreadable" in entry)) {
+        throw new Error("Workstream ownership is unreadable");
+      }
+      let occupied = native.length;
+      for (const entry of runs) {
+        if (!("record" in entry)) continue;
+        for (const active of entry.record.assignments.filter(isActive)) {
+          if (
+            entry.runId === runId && active.targetKind === "pr" &&
+            active.repository.toLowerCase() === repository.toLowerCase() && active.number === number
+          ) continue;
+          const handoff = active.handoffs.at(-1);
+          const task = active.worker.tool === "codex" && handoff
+            ? await nativeTaskName(
+              handoff.id,
+              active.repository,
+              active.number,
+              active.skill,
+              active.worker.model,
+              active.worker.effort,
+              active.prAction?.promptDigest,
+            )
+            : undefined;
+          if (!task || !native.some((path) => path.split("/").at(-1) === task)) occupied++;
+        }
+      }
+      if (occupied >= 2) throw new Error("No workstream place is available");
+      const { contributors, implementer } = await assessedPrDetails(
+        runId,
+        { repo: repository, number },
+        options,
+        dependencies.attribution,
+      );
+      const item = await queue.inspect(repository, number);
+      const action = reviewQueue([item]).items[0].action;
+      if (
+        skill === "pr-review" && action !== "review" ||
+        skill === "fix-pr" && !["fix-small", "fix-implementer", "repair-base"].includes(action)
+      ) throw new Error("The current PR does not need this action");
+      const reviewer = skill === "pr-review" ? modelIdentity(worker.model) : "astra";
+      const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);
+      const smallWorkers = action === "fix-small" && item.review
+        ? await smallFixWorkers(runId, { repo: repository, number }, item.review, options)
+        : [];
+      const workerIdentity = modelIdentity(worker.model),
+        originalIdentity = implementer && modelIdentity(implementer);
+      const eligible = !!reviewer && contributors.length > 0 &&
+        reviewerEligible(
+          contributors[0],
+          reviewer,
+          skill === "fix-pr" ? [...contributors.slice(1), worker.model] : contributors.slice(1),
+          ranks,
+        ) &&
+        (action !== "fix-implementer" ||
+          (!!implementer && modelIdentity(implementer) === modelIdentity(worker.model))) &&
+        (action !== "fix-small" ||
+          (!!workerIdentity && !!originalIdentity && Number.isSafeInteger(ranks[workerIdentity]) &&
+            Number.isSafeInteger(ranks[originalIdentity]) &&
+            ranks[workerIdentity] < ranks[originalIdentity] &&
+            smallWorkers.some((candidate) => modelIdentity(candidate) === workerIdentity))) &&
+        (action !== "repair-base" ||
+          ["luna", "haiku", "hydrogen"].includes(modelIdentity(worker.model) ?? ""));
+      let supported = false;
+      if (worker.tool === "codex") {
+        const env = options.env ?? ((name: string) => Deno.env.get(name));
+        const home = env("CODEX_HOME") ?? (env("HOME") ? `${env("HOME")}/.codex` : "");
+        supported = !!home && !!worker.effort &&
+          (await (dependencies.effort ?? codexEfforts)(worker.model, home)).includes(worker.effort);
+      } else if (worker.tool === "agy") supported = worker.effort === "high";
+      else if (worker.tool === "claude-code") {
+        supported = worker.ultracode === false && !!worker.effort &&
+          ["low", "medium", "high", "xhigh", "max"].includes(worker.effort);
+      }
+      const available = await capacity(worker);
+      const reviewerAvailable = skill === "pr-review" ||
+        await capacity({ tool: "codex", model: "gpt-6.3-astra", effort: "high" });
+      return {
+        eligible: eligible && available && reviewerAvailable,
+        workerSettingsVerified: supported,
+        model: worker.model,
+        skill,
+        action: action as PrSelection["action"],
+        reviewer: reviewer ?? "",
+        contributors,
+        ...(implementer ? { implementer } : {}),
+        reason: "Current signed contributor assessment and independent reviewer",
+      };
+    },
+    async checkout(repository, worktree, expectedHead, skill) {
+      const origin = await command("git", ["remote", "get-url", "origin"], worktree);
+      const expected = [
+        `https://github.com/${repository}`,
+        `https://github.com/${repository}.git`,
+        `git@github.com:${repository}`,
+        `git@github.com:${repository}.git`,
+      ];
+      if (!expected.some((url) => url.toLowerCase() === origin.toLowerCase())) {
+        throw new Error("Review checkout has a different origin");
+      }
+      if (skill === "fix-pr") {
+        const saved = await readRun(runId, options);
+        if (!("record" in saved)) throw new Error("The run cannot be read");
+        const claims = (saved.record.repairCheckouts ?? []).filter((claim) =>
+          claim.repository.toLowerCase() === repository.toLowerCase() && claim.path === worktree &&
+          claim.head === expectedHead && ["created", "consumed"].includes(claim.status)
+        );
+        if (claims.length > 1) throw new Error("The repair checkout claim is ambiguous");
+        if (claims.length === 1) {
+          const claim = claims[0];
+          if (claim.head !== expectedHead || !claim.digest) {
+            throw new Error("The repair checkout claim changed");
+          }
+          const digest = await (dependencies.verifyClaimCheckout ?? verifyRepairCheckout)(
+            repository,
+            claim.number,
+            worktree,
+            expectedHead,
+            options,
+          );
+          if (digest !== claim.digest) throw new Error("The repair checkout changed");
+          return digest;
+        }
+      }
+      if (skill !== "pr-review" && !dependencies.fingerprint) {
+        return await verifiedPrCheckout(repository, worktree, expectedHead);
+      }
+      if (
+        skill !== "pr-review" &&
+        await command("git", ["rev-parse", "--verify", "HEAD^{commit}"], worktree) !== expectedHead
+      ) throw new Error("Repair checkout does not match the PR");
+      return await (dependencies.fingerprint ?? worktreeFingerprint)(worktree);
+    },
+    async stopped(assignment) {
+      if (dependencies.stopped) return await dependencies.stopped(assignment);
+      const { identity, record } = await requireOwnedRun(runId, options);
+      if (
+        assignment.worker.tool === "codex" && assignment.worker.sessionRef === identity.sessionId
+      ) {
+        return (record.reviewPosts ?? []).some((post) =>
+          post.handoffId === assignment.handoffs.at(-1)?.id && post.status === "posted" &&
+          post.sessionId === identity.sessionId
+        );
+      }
+      const observed = await recovery(assignment);
+      return observed.worker === "stopped" && observed.worktree === "unchanged";
+    },
+    ...(dependencies.workerAuthor ? { workerAuthor: dependencies.workerAuthor } : {}),
+    async reviewed(assignment: Assignment, item: QueueItemEvidence, author: string) {
+      const action = assignment.prAction, handoff = assignment.handoffs.at(-1);
+      if (
+        !action || !handoff || !item.review || item.pullRequest.head !== action.head ||
+        item.currentBaseTip !== action.baseTip ||
+        modelIdentity(assignment.worker.model) !== modelIdentity(action.reviewer)
+      ) throw new Error("The reviewed refs or reviewer changed");
+      const contributors = await assessedPrContributors(
+        runId,
+        { repo: assignment.repository, number: assignment.number },
+        options,
+        dependencies.attribution,
+      );
+      const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);
+      if (
+        !contributors.length ||
+        !reviewerEligible(contributors[0], assignment.worker.model, contributors.slice(1), ranks)
+      ) throw new Error("The reviewer is not independent");
+      const details: unknown = JSON.parse(
+        await command("gh", [
+          "pr",
+          "view",
+          String(assignment.number),
+          "--repo",
+          assignment.repository,
+          "--json",
+          "headRefOid,baseRefOid,reviews,comments",
+        ]),
+      );
+      if (!details || typeof details !== "object" || Array.isArray(details)) {
+        throw new Error("Review result is malformed");
+      }
+      const result = details as Record<string, unknown>;
+      if (
+        result.headRefOid !== action.head || result.baseRefOid !== action.baseTip ||
+        !Array.isArray(result.reviews) || result.reviews.length >= 100 ||
+        !Array.isArray(result.comments) || result.comments.length >= 100
+      ) throw new Error("Review result changed");
+      const findings = { reviews: result.reviews, comments: result.comments };
+      const selected = selectCurrentReviewFindings(findings),
+        review = selected.find((entry) => entry.source === "review");
+      const matches = result.reviews.filter((raw: unknown) => {
+        if (!raw || typeof raw !== "object") return false;
+        const row = raw as Record<string, unknown>,
+          commit = row.commit as Record<string, unknown> | undefined;
+        return row.body === review?.body && row.submittedAt === review?.timestamp &&
+          commit?.oid === action.head;
+      });
+      const reviewedAt = review ? Date.parse(review.timestamp) : NaN;
+      if (
+        !review || matches.length !== 1 || !Number.isFinite(reviewedAt) ||
+        reviewedAt < Date.parse(handoff.intendedAt) ||
+        reviewedAt > (options.now?.() ?? new Date()).getTime() + 30_000 ||
+        !review.body.trimEnd().endsWith(`🤖 Reviewed by ${author}`)
+      ) throw new Error("The assigned worker's review is unverified");
+      const saved = await readRun(runId, options);
+      const posts = "record" in saved
+        ? (saved.record.reviewPosts ?? []).filter((post) =>
+          post.handoffId === handoff.id &&
+          post.key.toLowerCase() === assignment.key.toLowerCase() &&
+          post.status === "posted" && post.sessionId === assignment.worker.sessionRef &&
+          post.reviewer === author &&
+          post.head === action.head && post.baseTip === action.baseTip
+        )
+        : [];
+      if (posts.length !== 1 || posts[0].bodyDigest !== await invocationDigest(review.body)) {
+        throw new Error("The guarded worker post is not verified");
+      }
+      const latest = await prs.read(assignment.repository, assignment.number);
+      const base = await prs.baseTip(assignment.repository, action.baseBranch);
+      if (
+        latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+        latest.number !== assignment.number || latest.head !== action.head ||
+        latest.state !== "open" || latest.baseBranch !== action.baseBranch ||
+        base !== action.baseTip
+      ) throw new Error("The reviewed refs changed");
+      return {
+        ...item.review,
+        findings,
+        reviewedHead: action.head,
+        reviewedBaseTip: action.baseTip,
+        reviewer: author,
+        independent: true,
+      };
+    },
+  };
+}

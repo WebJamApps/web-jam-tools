@@ -21,6 +21,18 @@ Deno.test("clear scope contradictions refuse while descriptive Epic requests sta
   assertEquals(invocationMatchesScope("urgent issues web-jam-back", EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("urgent issues web-jam-tools", URGENT_SCOPE), false);
   assertEquals(invocationMatchesScope("urgent issues web-jam-back", URGENT_SCOPE), true);
+  assertEquals(invocationMatchesScope("urgent issues web-jam-back label:bug", URGENT_SCOPE), false);
+  assertEquals(
+    invocationMatchesScope(
+      "urgent issues https://github.com/WebJamApps/web-jam-back/issues?q=is%3Aissue",
+      URGENT_SCOPE,
+    ),
+    false,
+  );
+  const filtered =
+    "https://github.com/WebJamApps/web-jam-back/issues?q=is%3Aissue+state%3Aopen+field.priority%3AUrgent+label%3ATerra";
+  assertEquals(invocationMatchesScope(filtered, URGENT_SCOPE), false);
+  assertEquals(invocationMatchesScope(filtered, EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("epic #99", EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("epic 99", EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("epic #2352", EPIC_SCOPE), true);
@@ -91,7 +103,7 @@ Deno.test("each human invocation owns one immutable run and a later call cannot 
     await assertRejects(
       () => startRun(URGENT_SCOPE, fx.options(SESSION_A)),
       Error,
-      "already belongs to another run",
+      "scope contradicts",
     );
     await fx.invocation(SESSION_A, "work on urgent issues");
     const urgent = await startRun(URGENT_SCOPE, fx.options(SESSION_A));

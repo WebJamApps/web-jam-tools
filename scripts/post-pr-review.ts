@@ -27,6 +27,8 @@ export interface Options {
   bodyFile?: string;
   dryRun: boolean;
   headSha?: string;
+  directorRun?: string;
+  directorHandoff?: string;
   /**
    * True when `--head-sha` was supplied on the command line at all, regardless
    * of its value. Distinguishes "flag omitted" (headSha undefined, a
@@ -46,6 +48,8 @@ export function parseArgs(args: string[]): Options {
     else if (arg === "--pr") opts.pr = Number(args[++i]);
     else if (arg === "--body-file") opts.bodyFile = args[++i];
     else if (arg === "--dry-run") opts.dryRun = true;
+    else if (arg === "--director-run") opts.directorRun = args[++i];
+    else if (arg === "--director-handoff") opts.directorHandoff = args[++i];
     else if (arg === "--head-sha") {
       opts.headShaFlagPresent = true;
       opts.headSha = args[++i];
@@ -59,10 +63,14 @@ export interface Deps {
   readFileText: (path: string) => Promise<string>;
   runCmd: RunCmd;
   sleep?: (ms: number) => Promise<void>;
+  directorPost?: {
+    capture: typeof import("../src/director/review_post.ts").captureReviewPost;
+    save: typeof import("../src/director/review_post.ts").saveReviewPost;
+  };
 }
 
 const USAGE =
-  "usage: post-pr-review --repo <owner/repo> --pr <n> --body-file <path> [--dry-run] [--head-sha <oid>]";
+  "usage: post-pr-review --repo <owner/repo> --pr <n> --body-file <path> [--dry-run] [--head-sha <oid>] [--director-run <id> --director-handoff <id>]";
 
 export async function run(args: string[], deps: Deps): Promise<number> {
   const opts = parseArgs(args);
@@ -75,6 +83,12 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       "refusing to post: --head-sha was supplied with an empty value — the skill always " +
         "passes this flag, so an empty value means the upstream SHA-capture command failed; " +
         "omit the flag entirely to opt out, or fix the caller to supply a real SHA",
+    );
+    return 1;
+  }
+  if (!!opts.directorRun !== !!opts.directorHandoff || (opts.directorRun && !opts.headSha)) {
+    console.error(
+      "refusing to post: a Director review requires its run, handoff and captured head SHA",
     );
     return 1;
   }
@@ -94,7 +108,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   }
 
   const already = await isAlreadyReviewedAtHeadSha(opts.repo, opts.pr, deps.runCmd, opts.headSha);
-  if (already.skip) {
+  if (already.skip && !opts.directorRun) {
     console.log(`skipping post: ${already.reason} — not double-posting`);
     return 0;
   }
@@ -111,18 +125,54 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     "--repo",
     opts.repo,
     "--comment",
-    ...(body === originalBody ? ["--body-file", opts.bodyFile] : ["--body", body]),
+    ...(body === originalBody && !opts.directorRun
+      ? ["--body-file", opts.bodyFile]
+      : ["--body", body]),
   ];
 
   if (opts.dryRun) {
-    console.log(`dry run: would post review comment via: ${ghArgs.join(" ")}`);
+    console.log(`dry run: would post review comment to ${opts.repo}#${opts.pr}`);
     return 0;
+  }
+
+  let captured: import("../src/director/review_post.ts").ReviewPostCapture | undefined;
+  let directorPost = deps.directorPost;
+  if (opts.directorRun && opts.directorHandoff) {
+    try {
+      if (!directorPost) {
+        const module = await import("../src/director/review_post.ts");
+        directorPost = { capture: module.captureReviewPost, save: module.saveReviewPost };
+      }
+      captured = await directorPost.capture(
+        opts.directorRun,
+        opts.directorHandoff,
+        opts.repo,
+        opts.pr,
+        opts.headSha,
+        body,
+      );
+    } catch (error) {
+      console.error(`refusing to post: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
   }
 
   const result = await runWithRetry(deps.runCmd, ghArgs, { sleep: deps.sleep });
   if (result.code !== 0) {
     console.error(`gh pr review failed after ${result.attempts} attempt(s): ${result.stderr}`);
     return 1;
+  }
+  if (captured && directorPost) {
+    try {
+      await directorPost.save(captured);
+    } catch (error) {
+      console.error(
+        `review was posted but its Director evidence could not be saved: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return 1;
+    }
   }
   console.log(`posted review comment to ${opts.repo}#${opts.pr}`);
   return 0;

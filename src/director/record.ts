@@ -67,6 +67,7 @@ export type HandoffOutcomeStatus = "dispatched" | "uncertain" | "identity-mismat
 export interface Handoff {
   id: string;
   intendedAt: string;
+  started?: { sessionRef: string; reportedModel: string };
   outcome?: {
     status: HandoffOutcomeStatus;
     recordedAt: string;
@@ -101,6 +102,14 @@ export interface Assignment {
     priorPrompted: boolean;
     priorObservableChange?: boolean;
     askObstacle: boolean;
+    native?: {
+      path: string;
+      coordinatorSessionId: string;
+      sessionId: string;
+      priorTurnId: string;
+      worktreeDigest: string;
+      promptDigest: string;
+    };
     outcome?: {
       status: "observed" | "uncertain";
       recordedAt: string;
@@ -114,7 +123,11 @@ export interface Assignment {
     };
   };
   worktree?: string;
-  pullRequest?: { number: number; review?: string; merge?: string };
+  /** Fingerprint observed after the latest verified worker turn. */
+  worktreeDigest?: string;
+  /** Verified worker turn that produced the saved fingerprint. */
+  worktreeObservedTurn?: string;
+  pullRequest?: { number: number; review?: string; merge?: string; verifiedHead?: string };
   prAction?: {
     head: string;
     baseBranch: string;
@@ -241,7 +254,42 @@ export interface RunRecord {
   routingIntents?: RoutingIntent[];
   transferIntents?: TransferIntent[];
   staleIntents?: StaleIntent[];
+  /** A run-owned claim made before creating a repair checkout. */
+  repairCheckouts?: Array<{
+    id: string;
+    repository: string;
+    number: number;
+    head: string;
+    baseBranch: string;
+    draft?: true;
+    baseTip: string;
+    path: string;
+    status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
+    digest?: string;
+  }>;
   pullRequests?: TrackedPullRequest[];
+  reviewReceipts?: Array<
+    {
+      repository: string;
+      number: number;
+      head: string;
+      baseTip: string;
+      reviewer: string;
+      approved?: boolean;
+    }
+  >;
+  reviewPosts?: Array<
+    {
+      key: string;
+      handoffId: string;
+      sessionId: string;
+      reviewer: string;
+      head: string;
+      baseTip: string;
+      bodyDigest: string;
+      status: "posting" | "posted";
+    }
+  >;
   recoveryPending?: string;
   recoveryHolds?: string[];
   coordinatorAlerts?: Array<
@@ -416,6 +464,12 @@ function checkWorker(value: unknown, where: string): void {
 function checkHandoff(value: Obj, where: string): void {
   text(value.id, `${where}.id`);
   text(value.intendedAt, `${where}.intendedAt`);
+  if (value.started !== undefined) {
+    if (!isObj(value.started)) fail(`${where}.started`, "must be an object");
+    text(value.started.sessionRef, `${where}.started.sessionRef`);
+    optionalSessionRef(value.started.sessionRef, `${where}.started.sessionRef`);
+    text(value.started.reportedModel, `${where}.started.reportedModel`);
+  }
   if (value.outcome === undefined) return;
   if (!isObj(value.outcome)) fail(`${where}.outcome`, "must be an object");
   oneOf(value.outcome.status, OUTCOMES, `${where}.outcome.status`);
@@ -486,6 +540,30 @@ function checkAssignment(value: Obj, where: string): void {
     ) {
       fail(`${where}.continuation`, "invalid prior progress evidence");
     }
+    if (value.continuation.native !== undefined) {
+      if (!isObj(value.continuation.native)) {
+        fail(`${where}.continuation.native`, "must be an object");
+      }
+      const native = value.continuation.native;
+      for (
+        const key of [
+          "path",
+          "coordinatorSessionId",
+          "sessionId",
+          "priorTurnId",
+          "worktreeDigest",
+          "promptDigest",
+        ]
+      ) text(native[key], `${where}.continuation.native.${key}`);
+      if (
+        typeof native.path !== "string" || !/^\/root\/director_[a-f0-9]{32}$/.test(native.path) ||
+        typeof native.worktreeDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(native.worktreeDigest) ||
+        typeof native.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.promptDigest)
+      ) {
+        fail(`${where}.continuation.native`, "invalid native evidence");
+      }
+    }
     if (value.continuation.outcome !== undefined) {
       if (!isObj(value.continuation.outcome)) {
         fail(`${where}.continuation.outcome`, "must be an object");
@@ -546,11 +624,34 @@ function checkAssignment(value: Obj, where: string): void {
     }
   }
   optionalText(value.worktree, `${where}.worktree`);
+  if (
+    value.worktreeDigest !== undefined &&
+    (!value.worktree ||
+      !/^[0-9a-f]{64}$/i.test(text(value.worktreeDigest, `${where}.worktreeDigest`)))
+  ) {
+    fail(where, "worktree digest requires a worktree and a valid fingerprint");
+  }
+  if (
+    value.worktreeObservedTurn !== undefined &&
+    (!value.worktreeDigest || !/^(?:handoff|continuation):[0-9a-f-]+$/i.test(
+      text(value.worktreeObservedTurn, `${where}.worktreeObservedTurn`),
+    ))
+  ) {
+    fail(where, "worktree turn requires a fingerprint and a valid turn identifier");
+  }
   optionalText(value.selectionReason, `${where}.selectionReason`);
   optionalText(value.endedReason, `${where}.endedReason`);
   if (value.pullRequest !== undefined) {
     if (!isObj(value.pullRequest)) fail(`${where}.pullRequest`, "must be an object");
     positiveInt(value.pullRequest.number, `${where}.pullRequest.number`);
+    if (
+      value.pullRequest.verifiedHead !== undefined &&
+      !/^[0-9a-f]{40}$/i.test(
+        text(value.pullRequest.verifiedHead, `${where}.pullRequest.verifiedHead`),
+      )
+    ) {
+      fail(where, "verified PR head must be a commit SHA");
+    }
     optionalText(value.pullRequest.review, `${where}.pullRequest.review`);
     optionalText(value.pullRequest.merge, `${where}.pullRequest.merge`);
   }
@@ -644,6 +745,76 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       value.pullRequests,
       text(value.scope.repository, "scope.repository"),
     );
+  }
+  if (value.repairCheckouts !== undefined) {
+    const ids = new Set<string>(), active = new Set<string>();
+    for (const claim of objects(value.repairCheckouts, "repairCheckouts")) {
+      const id = text(claim.id, "repairCheckouts.id");
+      const repository = text(claim.repository, "repairCheckouts.repository");
+      const number = positiveInt(claim.number, "repairCheckouts.number");
+      const key = assignmentKey(repository, number, "pr").toLowerCase();
+      const status = oneOf(claim.status, [
+        "reserved",
+        "fetching",
+        "creating",
+        "created",
+        "consumed",
+        "cancelled",
+      ], "repairCheckouts.status");
+      if (
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || ids.has(id) ||
+        !/^[0-9a-f]{40}$/i.test(text(claim.head, "repairCheckouts.head")) ||
+        !/^[0-9a-f]{40}$/i.test(text(claim.baseTip, "repairCheckouts.baseTip")) ||
+        !text(claim.baseBranch, "repairCheckouts.baseBranch") ||
+        claim.path !== `/tmp/fix-pr-${number}` ||
+        (claim.draft !== undefined && claim.draft !== true) ||
+        (!["consumed", "cancelled"].includes(status) && active.has(key)) ||
+        ((status === "created" || status === "consumed") &&
+          (typeof claim.digest !== "string" || !/^[0-9a-f]{64}$/i.test(claim.digest))) ||
+        (claim.digest !== undefined &&
+          (typeof claim.digest !== "string" || !/^[0-9a-f]{64}$/i.test(claim.digest)))
+      ) {
+        fail("repairCheckouts", "invalid or duplicate claim");
+      }
+      ids.add(id);
+      if (!["consumed", "cancelled"].includes(status)) active.add(key);
+    }
+  }
+  if (value.reviewReceipts !== undefined) {
+    const seen = new Set<string>();
+    for (const receipt of objects(value.reviewReceipts, "reviewReceipts")) {
+      const repository = text(receipt.repository, "reviewReceipts.repository");
+      const number = positiveInt(receipt.number, "reviewReceipts.number");
+      const key = `${repository.toLowerCase()}#${number}`;
+      if (
+        !Number.isSafeInteger(number) || !KEY_RE.test(key) || seen.has(key) ||
+        !/^[0-9a-f]{40}$/i.test(text(receipt.head, "reviewReceipts.head")) ||
+        !/^[0-9a-f]{40}$/i.test(text(receipt.baseTip, "reviewReceipts.baseTip"))
+      ) {
+        fail("reviewReceipts", "invalid or duplicate review receipt");
+      }
+      text(receipt.reviewer, "reviewReceipts.reviewer");
+      if (receipt.approved !== undefined && typeof receipt.approved !== "boolean") {
+        fail("reviewReceipts", "invalid approval state");
+      }
+      seen.add(key);
+    }
+  }
+  if (value.reviewPosts !== undefined) {
+    const seen = new Set<string>();
+    for (const post of objects(value.reviewPosts, "reviewPosts")) {
+      const handoff = text(post.handoffId, "reviewPosts.handoffId");
+      if (
+        seen.has(handoff) || !KEY_RE.test(text(post.key, "reviewPosts.key")) ||
+        !/^[0-9a-f]{40}$/i.test(text(post.head, "reviewPosts.head")) ||
+        !/^[0-9a-f]{40}$/i.test(text(post.baseTip, "reviewPosts.baseTip")) ||
+        !/^[0-9a-f]{64}$/i.test(text(post.bodyDigest, "reviewPosts.bodyDigest"))
+      ) fail("reviewPosts", "invalid or duplicate guarded post");
+      text(post.sessionId, "reviewPosts.sessionId");
+      text(post.reviewer, "reviewPosts.reviewer");
+      oneOf(post.status, ["posting", "posted"], "reviewPosts.status");
+      seen.add(handoff);
+    }
   }
   checkCoordinator(value.coordinator, "coordinator");
   objects(value.previousCoordinators, "previousCoordinators").forEach((item, index) =>
@@ -1027,6 +1198,13 @@ export function recordHandoffOutcome(
   if (!assignment) throw new RecordRuleError(`${key} has no active assignment in this run`);
   const handoff = assignment.handoffs.find((item) => item.id === handoffId);
   if (!handoff) throw new RecordRuleError(`Handoff ${handoffId} does not belong to ${key}`);
+  if (
+    handoff.started &&
+    (evidence.sessionRef !== handoff.started.sessionRef ||
+      evidence.reportedModel !== handoff.started.reportedModel)
+  ) {
+    throw new RecordRuleError("The final worker identity differs from its observed start");
+  }
   if (handoff.outcome && handoff.outcome.status !== "uncertain") {
     throw new RecordRuleError(
       `Handoff ${handoffId} already recorded ${handoff.outcome.status}; it is not rewritten`,
@@ -1064,6 +1242,7 @@ export function recordHandoffOutcome(
 
 export interface AssignmentProgress {
   worktree?: string;
+  worktreeDigest?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
 }
 
@@ -1215,6 +1394,22 @@ export function reviewObstacle(
 }
 
 /** Record progress only for the latest verified handoff; terminal work remains terminal. */
+export function verifiedWorktreeTurn(assignment: Assignment): string | undefined {
+  if (assignment.continuation) {
+    const outcome = assignment.continuation.outcome;
+    if (outcome?.status !== "observed") return undefined;
+    return outcome.attempted && outcome.turnStatus
+      ? `continuation:${assignment.continuation.id}`
+      : !outcome.attempted
+      ? assignment.worktreeObservedTurn
+      : undefined;
+  }
+  const handoff = assignment.handoffs.at(-1);
+  return handoff?.outcome?.status === "dispatched" && handoff.outcome.turnStatus
+    ? `handoff:${handoff.id}`
+    : undefined;
+}
+
 export function setAssignmentProgress(
   record: RunRecord,
   key: string,
@@ -1233,7 +1428,24 @@ export function setAssignmentProgress(
       `${key} is ${assignment.status}; progress requires a verified handoff`,
     );
   }
-  if (progress.worktree !== undefined) assignment.worktree = progress.worktree;
+  if (
+    progress.worktreeDigest !== undefined &&
+    (progress.worktree === undefined || !/^[0-9a-f]{64}$/i.test(progress.worktreeDigest))
+  ) {
+    throw new RecordRuleError("A worktree fingerprint needs its worktree");
+  }
+  if (progress.worktree !== undefined) {
+    assignment.worktree = progress.worktree;
+    if (progress.worktreeDigest) {
+      assignment.worktreeDigest = progress.worktreeDigest;
+      const turn = verifiedWorktreeTurn(assignment);
+      if (turn) assignment.worktreeObservedTurn = turn;
+      else delete assignment.worktreeObservedTurn;
+    } else {
+      delete assignment.worktreeDigest;
+      delete assignment.worktreeObservedTurn;
+    }
+  }
   if (progress.pullRequest !== undefined) {
     const { number, review, merge } = progress.pullRequest;
     if (assignment.pullRequest && assignment.pullRequest.number !== number) {
@@ -1376,8 +1588,9 @@ export function addTransferIntent(
     previous.worker.sessionRef !== intent.previousSession ||
     previous.worktree !== intent.worktree ||
     previous.pullRequest?.number !== intent.pullRequest || intent.status !== "intended" ||
-    assignmentKey(request.repository, request.number).toLowerCase() !==
+    assignmentKey(request.repository, request.number, request.targetKind).toLowerCase() !==
       intent.assignment.toLowerCase() ||
+    request.targetKind !== previous.targetKind ||
     request.skill !== previous.skill ||
     !record.assignments.some((item) =>
       item.key.toLowerCase() === intent.assignment.toLowerCase() &&
@@ -1385,6 +1598,19 @@ export function addTransferIntent(
     )
   ) {
     throw new RecordRuleError("Transfer does not match the verified current assignment");
+  }
+  if (previous.targetKind === "pr") {
+    const before = previous.prAction, after = request.prAction;
+    if (
+      !before || !after || request.pullRequest?.number !== previous.pullRequest?.number ||
+      after.head !== before.head || after.baseTip !== before.baseTip ||
+      after.baseBranch !== before.baseBranch ||
+      after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
+      after.action !== before.action || after.reviewer !== before.reviewer ||
+      after.launchConsumed !== undefined
+    ) {
+      throw new RecordRuleError("Transfer PR action does not match the verified repair");
+    }
   }
   if (
     intent.originalModel !== "claude-opus-5-5" ||

@@ -110,6 +110,9 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       choices: {
         [key]: [{
           worker: "claude-opus-5-5",
+          tool: "claude-code" as const,
+          effort: "xhigh",
+          allowance: "claude-code" as const,
           reviewer: "Astra",
           eligible: true,
           reviewerEligible: true,
@@ -122,6 +125,9 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
     };
     const options = {
       director,
+      codexCapacity: () => Promise.resolve({ status: "available" as const }),
+      toolCapacity: () => Promise.resolve("available" as const),
+      reviewRanks: () => Promise.resolve({ opus: 4, astra: 5 }),
       readiness,
       readPlanEvidence: () => Promise.resolve(planEvidence),
       queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
@@ -160,9 +166,58 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       planEvidence,
     }) as { status: string }[];
     assertEquals(plan[0].status, "candidate");
+    const otherEffort = {
+      ...planEvidence,
+      choices: { [key]: [{ ...planEvidence.choices[key][0], effort: "high" }] },
+    };
+    await assertRejects(() =>
+      directorCommand(args, {
+        ...options,
+        readPlanEvidence: () => Promise.resolve(otherEffort),
+      })
+    );
+    assertEquals(calls, 0);
     await directorCommand(args, options);
     const saved = await readRun(run.runId, director);
     assert("record" in saved);
     assertEquals(saved.record.assignments[0].worker.sessionRef, "worker");
     assertEquals(calls, 1);
+  }));
+
+Deno.test("default queue source completes an empty PR scope and holds an unverified owner", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fx.options(SESSION_A);
+    const run = await directorCommand(["start-prs", "WebJamApps/web-jam-tools", "PR queue"], {
+      director,
+    }) as { runId: string };
+    const pr = {
+      repository: "WebJamApps/web-jam-tools",
+      number: 11,
+      title: "Draft",
+      state: "open" as const,
+      draft: true,
+      owner: "author",
+      headRepository: null,
+      head: "b".repeat(40),
+      base: "c".repeat(40),
+      baseBranch: "dev",
+    };
+    let open = true;
+    const pullRequests = {
+      open: () => Promise.resolve(open ? [pr] : []),
+      read: () => Promise.resolve({ ...pr, state: "closed" as const }),
+      baseTip: () => Promise.resolve(pr.base),
+    };
+    const held = await directorCommand(["queue", run.runId], { director, pullRequests }) as {
+      items: Array<{ action: string }>;
+    };
+    assertEquals(held.items[0].action, "blocked");
+    open = false;
+    const complete = await directorCommand(["complete-prs", run.runId], {
+      director,
+      pullRequests,
+    }) as { status: string };
+    assertEquals(complete.status, "complete");
   }));

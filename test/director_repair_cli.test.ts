@@ -46,7 +46,7 @@ Deno.test("the production repair resolver permissions admit a verified checkout 
             role: "user",
             id: "human",
             internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
-            content: [{ type: "input_text", text: "$director" }],
+            content: [{ type: "input_text", text: "$director urgent issues Owner/Repo" }],
           },
         } as never);
       }
@@ -64,7 +64,7 @@ Deno.test("the production repair resolver permissions admit a verified checkout 
         invocation: {
           messageId: "human",
           timestamp: stamp,
-          digest: await invocationDigest("$director"),
+          digest: await invocationDigest("$director urgent issues Owner/Repo"),
         },
       },
       now: stamp,

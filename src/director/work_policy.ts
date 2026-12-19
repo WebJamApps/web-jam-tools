@@ -2,15 +2,21 @@
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { planDiscovery, type PlanEvidence } from "./plan.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
-import { isActive } from "./record.ts";
+import { allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
 import { type DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { DirectorRefusal } from "./identity.ts";
+import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_eligibility.ts";
 
 export async function verifyNewWorkPolicy(
   runId: string,
-  target: { repository: string; number: number; model: string },
-  source: { discover: DiscoveryProducer; plan: () => Promise<PlanEvidence>; queue: QueueSource },
+  target: { repository: string; number: number; worker: WorkerRef },
+  source: {
+    discover: DiscoveryProducer;
+    plan: () => Promise<PlanEvidence>;
+    queue: QueueSource;
+    reviewRanks?: () => Promise<ReviewRanks>;
+  },
   options: DirectorOptions = {},
 ): Promise<void> {
   const snapshot = await refreshDirectorDiscovery(runId, source.discover, options);
@@ -20,13 +26,38 @@ export async function verifyNewWorkPolicy(
   const active = run.record.assignments.filter((item) => isActive(item) && item.targetKind !== "pr")
     .filter((item) =>
       !(item.key.toLowerCase() === key && item.status === "intended" &&
-        item.worker.model === target.model)
+        item.worker.model === target.worker.model && item.worker.tool === target.worker.tool &&
+        item.worker.effort === target.worker.effort)
     )
     .map((item) => item.key.toLowerCase());
-  const plan = planDiscovery(snapshot, { ...await source.plan(), active });
+  const evidence = await source.plan();
+  const plan = planDiscovery(snapshot, {
+    ...evidence,
+    active: [...new Set([...evidence.active, ...active])],
+  });
   const candidate = plan.find((item) => item.key === key);
-  if (candidate?.status !== "candidate" || candidate.choice?.worker !== target.model) {
+  if (
+    candidate?.status !== "candidate" || candidate.choice?.worker !== target.worker.model ||
+    candidate.choice.tool !== target.worker.tool ||
+    candidate.choice.effort !== target.worker.effort ||
+    candidate.choice.allowance !== allowanceForWorker(target.worker)
+  ) {
     throw new DirectorRefusal("conflict", "The current plan does not select this worker and issue");
+  }
+  let eligible = false;
+  try {
+    const ranks = await (source.reviewRanks ?? (() => readReviewRanks(options.env)))();
+    eligible = reviewerEligible(
+      target.worker.model,
+      candidate.choice.reviewer,
+      evidence.contributors[key],
+      ranks,
+    );
+  } catch {
+    throw new DirectorRefusal("unreadable", "Reviewer eligibility cannot be verified");
+  }
+  if (!eligible) {
+    throw new DirectorRefusal("conflict", "The reviewer is not independent and eligible");
   }
   const queue = await refreshReviewQueue(runId, source.queue, undefined, options);
   if (!queue.mayAssignNewIssues) {

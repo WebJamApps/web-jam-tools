@@ -41,6 +41,7 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
     const head = "a".repeat(40), base = "b".repeat(40), key = "webjamapps/web-jam-tools#2355";
     const source = {
       discover: discoverFixture,
+      reviewRanks: () => Promise.resolve({ terra: 2, astra: 5 }),
       plan: () =>
         Promise.resolve({
           places: 2,
@@ -51,6 +52,9 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
           choices: {
             [key]: [{
               worker: "gpt-6.1-terra",
+              tool: "codex" as const,
+              effort: "high",
+              allowance: "codex" as const,
               reviewer: "Astra",
               eligible: true,
               reviewerEligible: true,
@@ -107,7 +111,11 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
       () =>
         verifyNewWorkPolicy(
           run.runId,
-          { repository: EPIC_SCOPE.repository, number: 2355, model: "gpt-6.1-terra" },
+          {
+            repository: EPIC_SCOPE.repository,
+            number: 2355,
+            worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          },
           source,
           options,
         ),

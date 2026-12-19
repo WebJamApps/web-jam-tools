@@ -1,4 +1,5 @@
 /** Laptop Director entry point. Codex handoffs are returned to the coordinator's native agent tool. */
+import { fromFileUrl } from "@std/path";
 import {
   dispatchAgy,
   dispatchClaude,
@@ -9,8 +10,16 @@ import {
 } from "../src/director/dispatch.ts";
 import { githubExistingWork, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
-import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
-import { type DirectorIssue, discover, type DiscoverySource } from "../src/director/discovery.ts";
+import {
+  type DiscoveryProducer,
+  refreshDirectorDiscovery,
+} from "../src/director/discovery_seam.ts";
+import {
+  type DirectorIssue,
+  discover,
+  type DiscoverySource,
+  issueKey,
+} from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
 import {
   completeIssueRun,
@@ -26,7 +35,8 @@ import {
   type RecoverySources,
   resumeAndReconcile,
 } from "../src/director/recovery.ts";
-import { readAgyClaudeUsage } from "../src/director/quota.ts";
+import { readAgyClaudeUsage, readAgyGeminiCapacity } from "../src/director/quota.ts";
+import { toolCapacity } from "../src/director/tool_capacity.ts";
 import {
   captureCoordinatorLimit,
   type CoordinatorLimitEvent,
@@ -37,8 +47,83 @@ import type { MonitorClock } from "../src/director/monitor.ts";
 import type { PullRequestSource } from "../src/director/pull_request_refresh.ts";
 import { replanRun } from "../src/director/plan_run.ts";
 import type { PlanEvidence } from "../src/director/plan.ts";
+import {
+  attestPlan,
+  challengePlan,
+  type PlanSource,
+  readAssessedPlan,
+  refreshRoutedPlan,
+} from "../src/director/plan_assessment.ts";
+import {
+  assessedStaleSource,
+  attestStale,
+  challengeStale,
+} from "../src/director/stale_assessment.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
+import { githubQueueSource } from "../src/director/queue_source.ts";
+import { liveIdleEvidence } from "../src/director/idle_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
+import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
+import {
+  attestClosed,
+  challengeClosed,
+  type ClosedSource,
+  closedVerified,
+  githubClosedSource,
+} from "../src/director/closed_assessment.ts";
+import { isRunId, listRuns, readRun } from "../src/director/store.ts";
+import { routingCapacity } from "../src/director/routing_capacity.ts";
+import {
+  assessedTransferCapacity,
+  attestTransfer,
+  challengeTransfer,
+} from "../src/director/transfer_capacity.ts";
+import { requireOwnedRun } from "../src/director/authority.ts";
+import { localRecoverySource } from "../src/director/recovery_source.ts";
+import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
+import {
+  prepareRepairCheckout,
+  reconcileRepairCheckout,
+  type RepairCheckoutDependencies,
+} from "../src/director/repair_checkout.ts";
+import { observePrWorktree, type PrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
+import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
+import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
+import {
+  observeNativeContinuation,
+  prepareNativeContinuation,
+} from "../src/director/native_continue.ts";
+import {
+  attestPrAttribution,
+  challengePrAttribution,
+  type PrAttributionSource,
+} from "../src/director/pr_attribution.ts";
+import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
+import { prepareDirectReview } from "../src/director/direct_review.ts";
+import { attestSmallFix, challengeSmallFix } from "../src/director/small_fix_assessment.ts";
+import {
+  withAgyClaudeCapacity,
+  withCodexCapacity,
+  withOperatorLimits,
+  withToolCapacity,
+} from "../src/director/capacity_plan.ts";
+import { readCodexCapacity } from "../src/director/codex_capacity.ts";
+import {
+  showLocalAlert,
+  verifyAlertChannel,
+  watchCoordinatorLimit,
+} from "../src/director/limit_watch.ts";
+import { readReviewRanks, withReviewerEligibility } from "../src/director/reviewer_eligibility.ts";
+import {
+  type Allowance,
+  attestOperatorAvailability,
+  attestOperatorLimit,
+  challengeOperatorLimit,
+  operatorCapacity,
+  reconcileOperatorLimit,
+} from "../src/director/operator_capacity.ts";
+import { verifyCoordinator } from "../src/director/identity.ts";
+import { readDirectorInvocation } from "../src/director/invocation.ts";
 import {
   finishPrHandoff,
   launchPrHandoff,
@@ -60,6 +145,7 @@ import {
   launchOpusTransfer,
   prepareOpusTransfer,
   reconcileOpusTransfer,
+  transferRecoveryEvidence,
   type TransferSource,
 } from "../src/director/transfer.ts";
 import {
@@ -70,6 +156,9 @@ import {
 } from "../src/director/stale.ts";
 
 interface CommandOptions {
+  assessmentInput?: unknown;
+  closedSource?: ClosedSource;
+  watchReady?: () => Promise<void>;
   director?: DirectorOptions;
   idleEvidence?: Parameters<typeof prepareMonitorWait>[1];
   monitorClock?: MonitorClock;
@@ -86,7 +175,13 @@ interface CommandOptions {
   pullRequests?: PullRequestSource;
   planEvidence?: PlanEvidence;
   readPlanEvidence?: () => Promise<PlanEvidence>;
+  planSource?: PlanSource;
+  issuePrSource?: IssuePrSource;
+  issueWorktreeSource?: IssueWorktreeSource;
+  prAttributionSource?: PrAttributionSource;
   queueSource?: QueueSource;
+  repairCheckoutDependencies?: RepairCheckoutDependencies;
+  prWorktreeSource?: PrWorktreeSource;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
   launchPrAgy?: typeof import("../src/director/agy.ts").runAgyPrAction;
@@ -106,6 +201,17 @@ interface CommandOptions {
   ) => Promise<boolean>;
   launchTransfer?: typeof import("../src/director/agy.ts").runAgyTransfer;
   launchAgy?: (repo: string, number: number, model: string, home: string) => Promise<AgyOutcome>;
+  agyClaudeUsage?: () => Promise<
+    { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
+  >;
+  agyGeminiUsage?: () => Promise<
+    { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
+  >;
+  toolCapacity?: (allowance: Allowance) => Promise<import("../src/director/quota.ts").Capacity>;
+  codexCapacity?: () => Promise<
+    { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
+  >;
+  reviewRanks?: () => Promise<import("../src/director/reviewer_eligibility.ts").ReviewRanks>;
   verifyAgyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
   isAgyIdle?: () => Promise<boolean>;
   verifyAgySession?: (session: string, model: string) => Promise<boolean>;
@@ -142,17 +248,345 @@ export async function directorCommand(
   args: string[],
   options: CommandOptions = {},
 ): Promise<unknown> {
+  const [command, ...rest] = args;
+  if (command === "watch-limit" && rest.length === 1) {
+    return await watchCoordinatorLimit(rest[0], { ...options.director, ready: options.watchReady });
+  }
+  if (command === "find-epics" && rest.length === 0) {
+    const identity = await verifyCoordinator(options.director);
+    await (options.director?.readInvocation ?? readDirectorInvocation)(
+      identity,
+      options.director ?? {},
+    );
+    return await (options.discoverySource ?? githubDiscovery()).openEpics();
+  }
+  let runId = rest[0];
+  if (command === "resume" && rest.length === 0) {
+    const identity = await verifyCoordinator(options.director);
+    await (options.director?.readInvocation ?? readDirectorInvocation)(
+      identity,
+      options.director ?? {},
+    );
+    const runs = await listRuns(options.director);
+    const candidates = runs.filter((item) => "record" in item && item.record.status !== "complete");
+    if (!runs.some((item) => "unreadable" in item) && candidates.length === 1) {
+      runId = candidates[0].runId;
+    }
+  }
+  if (command === "challenge-limit" && rest.length === 2) {
+    return await challengeOperatorLimit(runId, rest[1] as Allowance, options.director ?? {});
+  }
+  if (command === "attest-limit" && rest.length === 2) {
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "digest,exhausted" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { exhausted?: unknown }).exhausted !== true
+    ) {
+      throw new Error("A structured exhaustion judgment is required on stdin");
+    }
+    await attestOperatorLimit(
+      runId,
+      rest[1] as Allowance,
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+    );
+    return { recorded: true };
+  }
+  if (command === "attest-availability" && rest.length === 2) {
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "available,digest" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { available?: unknown }).available !== true
+    ) throw new Error("A structured availability judgment is required on stdin");
+    await attestOperatorAvailability(
+      runId,
+      rest[1] as Allowance,
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+    );
+    return { recorded: true };
+  }
+  if (command === "reconcile-limit" && rest.length === 2) {
+    await reconcileOperatorLimit(runId, rest[1] as Allowance, options.director);
+    return { reconciled: true };
+  }
+  if (
+    (command === "challenge-human-closed" || command === "attest-human-closed") && rest.length >= 4
+  ) {
+    const issue = { repo: rest[1], number: issueNumber(rest[2]) };
+    const comments = rest.slice(3).map(issueNumber);
+    if (command === "challenge-human-closed") {
+      return await challengeClosed(
+        runId,
+        issue,
+        [],
+        options.director,
+        options.closedSource,
+        comments,
+      );
+    }
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "complete,digest" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { complete?: unknown }).complete !== true
+    ) throw new Error("A structured completion judgment is required on stdin");
+    await attestClosed(
+      runId,
+      issue,
+      [],
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+      options.closedSource,
+      comments,
+    );
+    return { recorded: true };
+  }
+  if (
+    (command === "challenge-closed" || command === "attest-closed") && rest.length >= 5 &&
+    rest.length % 2 === 1
+  ) {
+    const issue = { repo: rest[1], number: issueNumber(rest[2]) };
+    const pulls = [];
+    for (let index = 3; index < rest.length; index += 2) {
+      pulls.push({ repo: rest[index], number: issueNumber(rest[index + 1]) });
+    }
+    if (command === "challenge-closed") {
+      return await challengeClosed(runId, issue, pulls, options.director, options.closedSource);
+    }
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "complete,digest" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { complete?: unknown }).complete !== true
+    ) {
+      throw new Error("A structured completion judgment is required on stdin");
+    }
+    await attestClosed(
+      runId,
+      issue,
+      pulls,
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+      options.closedSource,
+    );
+    return { recorded: true };
+  }
+  if (command === "challenge-epic" && rest.length === 4) {
+    return await challengeEpic(
+      runId,
+      { repo: rest[1], number: issueNumber(rest[2]) },
+      rest[3],
+      options.director,
+      options.discoverySource?.issue,
+    );
+  }
+  if (command === "attest-epic" && rest.length === 4) {
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "agrees,digest" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { agrees?: unknown }).agrees !== true
+    ) {
+      throw new Error("A structured design judgment is required on stdin");
+    }
+    await attestEpic(
+      runId,
+      { repo: rest[1], number: issueNumber(rest[2]) },
+      rest[3],
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+      options.discoverySource?.issue,
+    );
+    return { recorded: true };
+  }
+  const verifyEpic = options.verifyEpic ??
+    (isRunId(runId ?? "")
+      ? (issue: DirectorIssue) => epicAgrees(runId, issue, options.director)
+      : undefined);
+  const verifyClosed = options.verifyClosed ??
+    (isRunId(runId ?? "")
+      ? (issue: DirectorIssue) =>
+        closedVerified(runId, issue, options.director, options.closedSource)
+      : () => Promise.resolve(false));
+  const queueSource = options.queueSource ??
+    (isRunId(runId ?? "")
+      ? githubQueueSource(runId, options.director, options.pullRequests)
+      : undefined);
+  const liveCapacity = options.toolCapacity ??
+    ((allowance: Allowance) =>
+      toolCapacity(runId, allowance, options.director, {
+        provider: async (name) =>
+          name === "codex"
+            ? await (options.codexCapacity ?? (() => readCodexCapacity(options.director)))()
+            : name === "agy-claude-gpt"
+            ? await (options.agyClaudeUsage ??
+              (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))()
+            : name === "agy-gemini"
+            ? await (options.agyGeminiUsage ??
+              (() => readAgyGeminiCapacity(options.director?.now?.(), options.director?.env)))()
+            : { status: "unknown" as const },
+      }));
+  const applyCapacity = async (evidence: PlanEvidence) =>
+    withReviewerEligibility(
+      options.readPlanEvidence || options.planEvidence
+        ? await withOperatorLimits(
+          await withCodexCapacity(
+            await withAgyClaudeCapacity(
+              evidence,
+              options.agyClaudeUsage ??
+                (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+            ),
+            options.codexCapacity ?? (() => readCodexCapacity(options.director)),
+          ),
+          (allowance) =>
+            isRunId(runId ?? "")
+              ? operatorCapacity(runId, allowance, options.director)
+              : Promise.resolve("unknown"),
+        )
+        : await withToolCapacity(evidence, liveCapacity),
+      await (options.reviewRanks ?? (() => readReviewRanks(options.director?.env)))(),
+    );
   const discovery: DiscoveryProducer | undefined = options.discover ??
-    (options.verifyEpic && options.verifyClosed
+    (verifyEpic
       ? (scope) =>
         discover(
           options.discoverySource ?? githubDiscovery(),
           scope,
-          options.verifyEpic!,
-          options.verifyClosed!,
+          verifyEpic,
+          verifyClosed,
         )
       : undefined);
-  const [command, ...rest] = args;
+  if ((command === "challenge-plan" || command === "attest-plan") && rest.length === 1) {
+    if (!discovery) throw new Error("Planning requires fresh discovery");
+    if (command === "challenge-plan") {
+      return await challengePlan(runId, discovery, options.director, options.planSource);
+    }
+    await attestPlan(
+      runId,
+      options.assessmentInput,
+      discovery,
+      options.director,
+      options.planSource,
+    );
+    return { recorded: true };
+  }
+  if ((command === "challenge-stale" || command === "attest-stale") && rest.length === 3) {
+    if (!discovery) throw new Error("Triage requires fresh discovery");
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
+        : undefined);
+    if (!pickup) throw new Error("Issue metadata is unavailable");
+    if (command === "challenge-stale") {
+      return await challengeStale(
+        runId,
+        rest[1],
+        issueNumber(rest[2]),
+        pickup,
+        discovery,
+        options.director,
+        options.planSource,
+      );
+    }
+    await attestStale(
+      runId,
+      rest[1],
+      issueNumber(rest[2]),
+      options.assessmentInput,
+      pickup,
+      discovery,
+      options.director,
+      options.planSource,
+    );
+    return { recorded: true };
+  }
+  if ((command === "challenge-transfer" || command === "attest-transfer") && rest.length === 2) {
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(
+          home,
+          () => Promise.reject(new Error("transfer capacity is not used in its challenge")),
+        )
+        : undefined);
+    if (!pickup) throw new Error("Transfer evidence is unavailable");
+    const sources = {
+      snapshot: options.transferSource,
+      stopped: options.transferStopped,
+      capacities: options.planSource?.capacities
+        ? () => options.planSource!.capacities!(runId, options.director ?? {})
+        : undefined,
+      ranks: options.reviewRanks,
+      attribution: options.prAttributionSource,
+    };
+    if (command === "challenge-transfer") {
+      return await challengeTransfer(runId, rest[1], pickup, options.director, sources);
+    }
+    await attestTransfer(
+      runId,
+      rest[1],
+      options.assessmentInput,
+      pickup,
+      options.director,
+      sources,
+    );
+    return { recorded: true };
+  }
+  if (
+    (command === "challenge-pr-authors" || command === "attest-pr-authors") && rest.length === 3
+  ) {
+    const ref = { repo: rest[1], number: issueNumber(rest[2]) };
+    if (command === "challenge-pr-authors") {
+      return await challengePrAttribution(
+        runId,
+        ref,
+        options.director,
+        options.prAttributionSource,
+      );
+    }
+    await attestPrAttribution(
+      runId,
+      ref,
+      options.assessmentInput,
+      options.director,
+      options.prAttributionSource,
+    );
+    return { recorded: true };
+  }
+  if ((command === "challenge-small-fix" || command === "attest-small-fix") && rest.length === 3) {
+    if (!queueSource) throw new Error("A current PR queue is required");
+    const ref = { repo: rest[1], number: issueNumber(rest[2]) };
+    if (command === "challenge-small-fix") {
+      return await challengeSmallFix(runId, ref, queueSource, options.director);
+    }
+    await attestSmallFix(runId, ref, options.assessmentInput, queueSource, options.director);
+    return { recorded: true };
+  }
+  const readPlan = options.readPlanEvidence
+    ? async () => await applyCapacity(await options.readPlanEvidence!())
+    : discovery && isRunId(runId ?? "")
+    ? async () =>
+      await applyCapacity(
+        await readAssessedPlan(runId, discovery, options.director, options.planSource),
+      )
+    : undefined;
+  if (command === "discover" && rest.length === 1) {
+    return await refreshDirectorDiscovery(rest[0], discovery, options.director);
+  }
   if (command === "agy-claude-usage" && rest.length === 0) return await readAgyClaudeUsage();
   if (command === "capture-coordinator-limit" && rest.length === 1) {
     return await captureCoordinatorLimit(rest[0], options.coordinatorLimit, {
@@ -161,16 +595,89 @@ export async function directorCommand(
     });
   }
   if (command === "reconcile-held" && rest.length === 2) {
-    if (!options.recoveryInspect || !options.checkRecoveryPlan) {
+    if (!options.checkRecoveryPlan && (!discovery || !readPlan || !queueSource)) {
       throw new Error("Fresh worker and planning evidence are required");
     }
+    const queue = options.checkRecoveryPlan
+      ? undefined
+      : await refreshReviewQueue(rest[0], queueSource!, undefined, options.director);
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
+        : undefined);
+    let transferPickup: PickupSource | undefined;
+    const transferSources = {
+      snapshot: options.transferSource,
+      stopped: options.transferStopped,
+      capacities: options.planSource?.capacities
+        ? () => options.planSource!.capacities!(rest[0], options.director ?? {})
+        : undefined,
+      ranks: options.reviewRanks,
+      attribution: options.prAttributionSource,
+    };
+    transferPickup = options.pickup ?? (home
+      ? githubPickup(home, () => {
+        if (!transferPickup) throw new Error("Transfer evidence is unavailable");
+        return assessedTransferCapacity(
+          rest[0],
+          rest[1],
+          transferPickup,
+          options.director,
+          transferSources,
+        );
+      })
+      : undefined);
+    const issueCheck = options.checkRecoveryPlan ? undefined : liveRecoveryPlan(
+      rest[0],
+      discovery!,
+      readPlan!,
+      queue!,
+      liveCapacity,
+      options.director,
+      pickup
+        ? async (assignment) => {
+          const decision = await assessedStaleSource(rest[0], pickup, options.director).assess(
+            assignment.repository,
+            assignment.number,
+          );
+          return JSON.stringify(decision.request.worker) === JSON.stringify(assignment.worker);
+        }
+        : undefined,
+    );
     return await reconcileHeldAssignment(rest[0], rest[1], {
-      inspect: options.recoveryInspect,
-      checkPlan: options.checkRecoveryPlan,
+      inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+      checkPlan: options.checkRecoveryPlan ?? (async (record, key) => {
+        const transfer = record.transferIntents?.some((item) =>
+          item.assignment.toLowerCase() === key.toLowerCase() &&
+          ["intended", "verified"].includes(item.status)
+        );
+        if (!transfer) return await issueCheck!(record, key);
+        if (
+          !transferPickup || !queue || queue.uncertain !== 0 ||
+          JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
+            JSON.stringify(queue.items)
+        ) return false;
+        return await transferRecoveryEvidence(record, key, {
+          pickup: transferPickup,
+          source: options.transferSource ?? githubTransferSource(transferPickup, options.director),
+          stopped: options.transferStopped,
+          fingerprint: options.fingerprint,
+          director: options.director,
+        });
+      }),
     }, options.director);
   }
   if (command === "prepare-wait" && rest.length === 1) {
-    return await prepareMonitorWait(rest[0], options.idleEvidence, options.director);
+    if (!options.idleEvidence) {
+      if (!queueSource) throw new Error("A current PR queue is required");
+      await refreshReviewQueue(rest[0], queueSource, undefined, options.director);
+    }
+    return await prepareMonitorWait(
+      rest[0],
+      options.idleEvidence ?? (queueSource ? liveIdleEvidence(queueSource, discovery) : undefined),
+      options.director,
+    );
   }
   if (command === "monitor" && rest.length === 1) {
     return await runLocalMonitor(rest[0], options.pullRequests ?? githubPullRequests(), {
@@ -178,38 +685,70 @@ export async function directorCommand(
       clock: options.monitorClock,
     });
   }
-  function policy(runId: string, repository: string, number: number, model: string) {
-    if (!discovery || !options.readPlanEvidence || !options.queueSource) {
+  function policy(
+    runId: string,
+    repository: string,
+    number: number,
+    worker: import("../src/director/record.ts").WorkerRef,
+  ) {
+    if (!discovery || !readPlan || !queueSource) {
       throw new Error("Dispatch requires current planning and review queue evidence");
     }
     const source = {
       discover: discovery,
-      plan: options.readPlanEvidence,
-      queue: options.queueSource,
+      plan: readPlan,
+      queue: queueSource,
+      reviewRanks: options.reviewRanks,
     };
     return async () => {
       await replanRun(runId, source.discover, await source.plan(), options.director);
-      await verifyNewWorkPolicy(runId, { repository, number, model }, source, options.director);
+      await verifyNewWorkPolicy(runId, { repository, number, worker }, source, options.director);
     };
   }
   if (command === "resume" && rest.length <= 1) {
-    return await resumeAndReconcile(rest[0], {
-      discover: discovery,
-      plan: options.readPlanEvidence,
-      queue: options.queueSource,
-      inspect: options.recoveryInspect,
-    }, options.director);
+    return await resumeAndReconcile(rest[0], (id) => ({
+      discover: options.discover ?? ((scope) =>
+        discover(
+          options.discoverySource ?? githubDiscovery(),
+          scope,
+          options.verifyEpic ?? ((issue) => epicAgrees(id, issue, options.director)),
+          options.verifyClosed ??
+            ((issue) => closedVerified(id, issue, options.director, options.closedSource)),
+        )),
+      plan: readPlan,
+      queue: options.queueSource ?? githubQueueSource(id, options.director, options.pullRequests),
+      inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+    }), options.director);
   }
   if (command === "resume-claude" && rest.length === 3) {
-    return await resumeClaude(rest[0], rest[1], rest[2], options);
+    return await resumeClaude(rest[0], rest[1], rest[2], {
+      ...options,
+      verifyWorktree: options.verifyAgyWorktree,
+      capacity: () => liveCapacity("claude-code"),
+    });
   }
   if (command === "resume-agy" && rest.length === 3) {
     return await resumeAgy(rest[0], rest[1], rest[2], {
       director: options.director,
+      agyClaudeUsage: options.agyClaudeUsage,
+      capacity: (allowance) => liveCapacity(allowance),
       isIdle: options.isAgyIdle,
       verifySession: options.verifyAgySession,
       verifyWorktree: options.verifyAgyWorktree,
       launch: options.continueAgy,
+      fingerprint: options.fingerprint,
+    });
+  }
+  if (command === "prepare-codex-continuation" && rest.length === 3) {
+    return await prepareNativeContinuation(rest[0], rest[1], rest[2], options.director, {
+      verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
+      capacity: () => liveCapacity("codex"),
+    });
+  }
+  if (command === "observe-codex-continuation" && rest.length === 3) {
+    return await observeNativeContinuation(rest[0], rest[1], rest[2], options.director, {
+      verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
     });
   }
@@ -219,6 +758,23 @@ export async function directorCommand(
   if (command === "observe-codex" && rest.length === 4) {
     await observeCodexHandoff(rest[0], rest[1], rest[2], rest[3], options.director);
     return { observed: true };
+  }
+  if (command === "observe-issue-pr" && rest.length === 3) {
+    return await observeIssuePr(
+      rest[0],
+      rest[1],
+      issueNumber(rest[2]),
+      options.director,
+      options.issuePrSource,
+    );
+  }
+  if (command === "observe-issue-worktree" && rest.length === 2) {
+    return await observeIssueWorktree(
+      rest[0],
+      rest[1],
+      options.director,
+      options.issueWorktreeSource,
+    );
   }
   if (
     (command === "prepare-stale" && rest.length === 4) ||
@@ -235,15 +791,33 @@ export async function directorCommand(
           () => Promise.reject(new Error("capacity is not used by stale triage")),
         )
         : undefined);
-    if (!pickup || !options.triage) throw new Error("Verified triage evidence is required");
+    if (!pickup) throw new Error("Verified triage evidence is required");
+    if (
+      command === "launch-stale" && !options.triage && !options.planEvidence &&
+      !options.readPlanEvidence
+    ) {
+      if (!discovery) throw new Error("A current discovery source is required");
+      await refreshRoutedPlan(
+        runId,
+        subject,
+        pickup,
+        discovery,
+        options.director,
+        options.planSource,
+        "stale",
+      );
+    }
     const settings = {
       director: options.director,
       pickup,
-      triage: options.triage,
+      triage: options.triage ?? assessedStaleSource(runId, pickup, options.director),
       ultracodeEvidence: options.ultracodeEvidence,
       discover: discovery,
-      beforeLaunch: (repository: string, number: number, model: string) =>
-        policy(runId, repository, number, model)(),
+      beforeLaunch: (
+        repository: string,
+        number: number,
+        worker: import("../src/director/record.ts").WorkerRef,
+      ) => policy(runId, repository, number, worker)(),
       readiness: options.readiness ?? githubReadiness(githubExistingWork(repoDir)),
     };
     if (command === "reconcile-stale") {
@@ -259,6 +833,7 @@ export async function directorCommand(
         launchAgy: options.launchAgy,
         launchClaude: options.launch,
         verifyWorktree: options.verifyAgyWorktree,
+        fingerprint: options.fingerprint,
       });
   }
   if (
@@ -266,8 +841,29 @@ export async function directorCommand(
       command === "reconcile-opus-transfer") && rest.length === 2
   ) {
     const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
-    const pickup = options.pickup ??
-      (home && options.capacity ? githubPickup(home, options.capacity) : undefined);
+    let key = rest[1];
+    if (command !== "prepare-opus-transfer") {
+      const saved = await readRun(rest[0], options.director);
+      if (!("record" in saved)) throw new Error("The transfer is unavailable");
+      const intent = saved.record.transferIntents?.find((item) => item.id === rest[1]);
+      if (!intent) throw new Error("The transfer is unavailable");
+      key = intent.assignment;
+    }
+    let pickup: PickupSource | undefined;
+    const sources = {
+      snapshot: options.transferSource,
+      stopped: options.transferStopped,
+      capacities: options.planSource?.capacities
+        ? () => options.planSource!.capacities!(rest[0], options.director ?? {})
+        : undefined,
+      ranks: options.reviewRanks,
+      attribution: options.prAttributionSource,
+    };
+    const capacity = options.capacity ?? (() => {
+      if (!pickup) throw new Error("Transfer evidence is unavailable");
+      return assessedTransferCapacity(rest[0], key, pickup, options.director, sources);
+    });
+    pickup = options.pickup ?? (home ? githubPickup(home, capacity) : undefined);
     if (!pickup) throw new Error("Verified capacity evidence is required");
     const settings = {
       source: options.transferSource ?? githubTransferSource(pickup, options.director),
@@ -309,38 +905,72 @@ export async function directorCommand(
     );
   }
   if (command === "plan" && rest.length === 1) {
-    if (!discovery || !options.planEvidence) {
+    await requireOwnedRun(rest[0], options.director);
+    const evidence = readPlan
+      ? await readPlan()
+      : options.planEvidence && await applyCapacity(options.planEvidence);
+    if (!discovery || !evidence) {
       throw new Error("Planning requires verified discovery and capacity evidence");
     }
-    return await replanRun(rest[0], discovery, options.planEvidence, options.director);
+    return await replanRun(rest[0], discovery, evidence, options.director);
   }
   if (command === "queue" && rest.length === 1) {
-    if (!options.queueSource) throw new Error("Queue inspection requires verified evidence");
+    if (!queueSource) throw new Error("Queue inspection requires verified evidence");
     return await refreshReviewQueue(
       rest[0],
-      options.queueSource,
+      queueSource,
       options.queueLimit,
       options.director,
     );
   }
   if (command === "complete-prs" && rest.length === 1) {
-    if (!options.queueSource) throw new Error("Final verification requires verified PR evidence");
-    return await completePrRun(rest[0], options.queueSource, options.director);
+    if (!queueSource) throw new Error("Final verification requires verified PR evidence");
+    return await completePrRun(rest[0], queueSource, options.director);
   }
   if (command === "complete-issues" && rest.length === 1) {
-    if (!discovery || !options.queueSource || !options.verifyTrackedIssue) {
+    if (!discovery || !queueSource) {
       throw new Error("Final verification requires discovery, queue and tracked-issue evidence");
     }
+    const source = options.closedSource ?? githubClosedSource();
+    const verifyTrackedIssue = options.verifyTrackedIssue ?? (async (key: string) => {
+      const match = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/.exec(key);
+      if (!match) return false;
+      const issue = await source.issue({ repo: match[1], number: issueNumber(match[2]) });
+      return issueKey(issue.ref) === key.toLowerCase() && issue.state === "closed" &&
+        await closedVerified(rest[0], issue, options.director, source);
+    });
     return await completeIssueRun(
       rest[0],
       discovery,
-      options.queueSource,
-      options.verifyTrackedIssue,
+      queueSource,
+      verifyTrackedIssue,
+      options.director,
+    );
+  }
+  if (command === "prepare-direct-review" && rest.length === 5) {
+    const source = options.prHandoffSource ??
+      githubPrHandoffSource(runId, options.director, {
+        attribution: options.prAttributionSource,
+        pullRequests: options.pullRequests,
+      });
+    return await prepareDirectReview(
+      runId,
+      {
+        repository: rest[1],
+        number: issueNumber(rest[2]),
+        worktree: rest[3],
+        instructions: rest[4],
+      },
+      source,
       options.director,
     );
   }
   if (command === "prepare-pr" && (rest.length === 9 || rest.length === 10)) {
-    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
+    const prHandoffSource = options.prHandoffSource ??
+      githubPrHandoffSource(rest[0], options.director, {
+        attribution: options.prAttributionSource,
+        pullRequests: options.pullRequests,
+      });
     const [
       runId,
       repository,
@@ -372,25 +1002,71 @@ export async function directorCommand(
         worktree,
         instructions,
       },
-      options.prHandoffSource,
+      prHandoffSource,
       options.director,
     );
   }
+  if (command === "observe-pr-worktree" && rest.length === 2) {
+    return await observePrWorktree(runId, rest[1], options.director, options.prWorktreeSource);
+  }
+  if (command === "reconcile-repair-checkout" && rest.length === 2) {
+    const source = options.queueSource ??
+      githubQueueSource(
+        runId,
+        options.director,
+        options.pullRequests,
+        localRecoverySource(options.director),
+        true,
+      );
+    return await reconcileRepairCheckout(
+      runId,
+      rest[1],
+      source,
+      options.director,
+      options.repairCheckoutDependencies,
+    );
+  }
+  if (command === "prepare-repair-checkout" && rest.length === 3) {
+    const source = options.queueSource ??
+      githubQueueSource(
+        runId,
+        options.director,
+        options.pullRequests,
+        localRecoverySource(options.director),
+        true,
+      );
+    return await prepareRepairCheckout(
+      runId,
+      rest[1],
+      issueNumber(rest[2]),
+      source,
+      options.director,
+      options.repairCheckoutDependencies,
+    );
+  }
   if (command === "launch-pr" && rest.length === 4) {
-    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
-    return await launchPrHandoff(rest[0], rest[1], rest[2], rest[3], options.prHandoffSource, {
+    const prHandoffSource = options.prHandoffSource ??
+      githubPrHandoffSource(runId, options.director, {
+        attribution: options.prAttributionSource,
+        pullRequests: options.pullRequests,
+      });
+    return await launchPrHandoff(rest[0], rest[1], rest[2], rest[3], prHandoffSource, {
       director: options.director,
       launchClaude: options.launch,
       launchAgy: options.launchPrAgy,
     });
   }
   if (command === "finish-pr" && rest.length === 3) {
-    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
+    const prHandoffSource = options.prHandoffSource ??
+      githubPrHandoffSource(runId, options.director, {
+        attribution: options.prAttributionSource,
+        pullRequests: options.pullRequests,
+      });
     return await finishPrHandoff(
       rest[0],
       rest[1],
       rest[2],
-      options.prHandoffSource,
+      prHandoffSource,
       options.director,
     );
   }
@@ -403,17 +1079,45 @@ export async function directorCommand(
     const repoDir = command === "prepare-opus-fallback" ? fourth : third;
     const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
     const home = env("HOME");
+    const derivedCapacity = async () => {
+      if (!readPlan) throw new Error("A current assessed plan is required");
+      let key = command === "prepare-opus-fallback" ? `${subject}#${issueNumber(third)}` : "";
+      if (!key) {
+        const saved = await readRun(runId, options.director);
+        if (!("record" in saved)) throw new Error("The run cannot be read");
+        const intent = saved.record.routingIntents?.find((item) => item.id === subject);
+        if (!intent) throw new Error("The fallback route is unavailable");
+        key = intent.assignment;
+      }
+      return await routingCapacity(runId, key, readPlan, liveCapacity, options.director);
+    };
     const pickup = options.pickup ??
-      (home && options.capacity ? githubPickup(home, options.capacity) : undefined);
+      (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);
     if (!pickup) throw new Error("A verified capacity and guarded pickup source is required");
+    if (
+      command === "launch-opus-fallback" && !options.planEvidence && !options.readPlanEvidence
+    ) {
+      if (!discovery) throw new Error("A current discovery source is required");
+      await refreshRoutedPlan(
+        runId,
+        subject,
+        pickup,
+        discovery,
+        options.director,
+        options.planSource,
+      );
+    }
     const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
     const settings = {
       readiness,
       discover: discovery,
       pickup,
       director: options.director,
-      beforeLaunch: (repository: string, number: number, model: string) =>
-        policy(runId, repository, number, model)(),
+      beforeLaunch: (
+        repository: string,
+        number: number,
+        worker: import("../src/director/record.ts").WorkerRef,
+      ) => policy(runId, repository, number, worker)(),
     };
     if (command === "prepare-opus-fallback") {
       return await prepareOpusFallback(runId, subject, issueNumber(third), settings);
@@ -426,6 +1130,7 @@ export async function directorCommand(
       ...settings,
       launchAgy: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
     });
   }
   if (command === "dispatch-agy" && (rest.length === 5 || rest.length === 6)) {
@@ -442,10 +1147,17 @@ export async function directorCommand(
     }, {
       readiness,
       discover: discovery,
-      beforeLaunch: policy(runId, repository, issueNumber(numberText), model),
+      beforeLaunch: policy(runId, repository, issueNumber(numberText), {
+        tool: "agy",
+        model,
+        effort,
+      }),
       director: options.director,
+      agyClaudeUsage: options.agyClaudeUsage,
+      capacity: (allowance) => liveCapacity(allowance),
       launch: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
     });
     return { selection, result };
   }
@@ -486,11 +1198,17 @@ export async function directorCommand(
         {
           readiness,
           discover: discovery,
-          beforeLaunch: policy(runId, repository, number, model),
+          beforeLaunch: policy(runId, repository, number, {
+            tool: "claude-code",
+            model,
+            effort,
+            ultracode,
+          }),
           fableChosen: false,
           director: options.director,
           launch: options.launch,
           ultracodeEvidence: options.ultracodeEvidence,
+          capacity: () => liveCapacity("claude-code"),
         },
       );
       return { selection, result };
@@ -509,30 +1227,181 @@ export async function directorCommand(
         readiness,
         discover: discovery,
         director: options.director,
-        beforeLaunch: policy(runId, repository, number, model),
+        beforeLaunch: policy(runId, repository, number, { tool: "codex", model, effort }),
       },
     );
     return { selection, result };
   }
-  throw new Error(
-    [
-      "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
-      "prepare-wait|monitor <run-id>",
-      "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
-      "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
-      "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
-      "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
-      "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
-      "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
-      "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
-    ].join("\n"),
-  );
+  const usage = [
+    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
+    "prepare-wait|monitor <run-id>",
+    "watch-limit <run-id>",
+    "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
+    "find-epics | discover <run-id>",
+    "challenge-epic <run-id> <repo> <issue> <absolute-design-path>",
+    'attest-epic <run-id> <repo> <issue> <absolute-design-path> (stdin: {"digest":"...","agrees":true})',
+    "challenge-closed <run-id> <issue-repo> <issue> <pr-repo> <pr> [<pr-repo> <pr> ...]",
+    'attest-closed <same arguments> (stdin: {"digest":"...","complete":true})',
+    "challenge-human-closed <run-id> <issue-repo> <issue> <comment-id> [<comment-id> ...]",
+    'attest-human-closed <same arguments> (stdin: {"digest":"...","complete":true})',
+    "challenge-plan <run-id>",
+    'attest-plan <run-id> (stdin: {"digest":"...","places":2,"minimums":{...},"choices":[...]})',
+    "challenge-stale|attest-stale <run-id> <repo> <issue> (attest reads structured judgment on stdin)",
+    "challenge-transfer|attest-transfer <run-id> <assignment> (attest reads structured judgment on stdin)",
+    "prepare-stale <run-id> <repo> <issue> <repo-dir> | launch-stale <run-id> <correction-id> <repo-dir> <instructions> | reconcile-stale <run-id> <correction-id> <repo-dir>",
+    "prepare-opus-fallback <run-id> <repo> <issue> <repo-dir> | launch-opus-fallback|reconcile-opus-fallback <run-id> <route-id> <repo-dir>",
+    "prepare-opus-transfer <run-id> <assignment> | launch-opus-transfer|reconcile-opus-transfer <run-id> <transfer-id>",
+    "challenge-pr-authors <run-id> <repo> <pr>",
+    'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
+    "challenge-small-fix <run-id> <repo> <pr>",
+    'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
+    "challenge-limit <run-id> <allowance>",
+    'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
+    'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
+    "reconcile-limit <run-id> <codex|agy-claude-gpt>",
+    "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
+    "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
+    "prepare-repair-checkout <run-id> <repo> <pr>",
+    "reconcile-repair-checkout <run-id> <claim-id>",
+    "observe-pr-worktree <run-id> <assignment>",
+    "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions>",
+    "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
+    "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
+    "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
+    "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
+    "prepare-codex-continuation <run-id> <assignment> <instructions> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
+    "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
+  ].join("\n");
+  if ((command === "--help" || command === "help") && rest.length === 0) return usage;
+  throw new Error(usage);
+}
+
+async function startLimitWatcher(runId: string): Promise<void> {
+  const env: Record<string, string> = {};
+  for (
+    const name of [
+      "HOME",
+      "DENO_DIR",
+      "CODEX_HOME",
+      "PATH",
+      "USER",
+      "DISPLAY",
+      "WAYLAND_DISPLAY",
+      "XDG_RUNTIME_DIR",
+      "DBUS_SESSION_BUS_ADDRESS",
+    ]
+  ) {
+    const value = Deno.env.get(name);
+    if (value !== undefined) env[name] = value;
+  }
+  const child = new Deno.Command(Deno.execPath(), {
+    args: [
+      "task",
+      "--config",
+      fromFileUrl(new URL("../deno.json", import.meta.url)),
+      "director",
+      "watch-limit",
+      runId,
+    ],
+    clearEnv: true,
+    env,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).spawn();
+  const reader = child.stdout.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const readReady = async () => {
+      let output = "";
+      while (!output.includes("\n") && output.length < 32) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        output += new TextDecoder().decode(chunk.value);
+      }
+      return output;
+    };
+    const response = await Promise.race([
+      readReady(),
+      new Promise<string>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("The local limit watcher did not start")), 5000);
+      }),
+    ]);
+    if (response !== "READY\n") throw new Error("The local limit watcher could not start");
+    child.unref();
+  } catch (error) {
+    try {
+      child.kill("SIGTERM");
+    } catch { /* already stopped */ }
+    await child.status;
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    reader.releaseLock();
+  }
 }
 
 if (import.meta.main) {
+  let watchReadySent = false;
   try {
-    console.log(JSON.stringify(await directorCommand(Deno.args), null, 2));
+    let assessmentInput: unknown;
+    if (
+      [
+        "attest-epic",
+        "attest-limit",
+        "attest-availability",
+        "attest-closed",
+        "attest-human-closed",
+        "attest-plan",
+        "attest-stale",
+        "attest-transfer",
+        "attest-pr-authors",
+        "attest-small-fix",
+      ]
+        .includes(Deno.args[0])
+    ) {
+      const decoder = new TextDecoder();
+      let input = "", length = 0;
+      for await (const chunk of Deno.stdin.readable) {
+        length += chunk.byteLength;
+        if (length > 256 * 1024) throw new Error("Assessment input is too large");
+        input += decoder.decode(chunk, { stream: true });
+      }
+      assessmentInput = JSON.parse(input + decoder.decode());
+    }
+    const watchReady = Deno.args[0] === "watch-limit"
+      ? async () => {
+        await verifyAlertChannel();
+        await Deno.stdout.write(new TextEncoder().encode("READY\n"));
+        watchReadySent = true;
+        Deno.stdout.close();
+      }
+      : undefined;
+    const result = await directorCommand(Deno.args, { assessmentInput, watchReady });
+    if (
+      ["start-epic", "start-urgent", "start-prs"].includes(Deno.args[0]) &&
+      result && typeof result === "object" && "runId" in result && typeof result.runId === "string"
+    ) {
+      await startLimitWatcher(result.runId);
+    }
+    if (
+      Deno.args[0] === "resume" && result && typeof result === "object" &&
+      "kind" in result && result.kind === "reconciled" && "record" in result &&
+      result.record && typeof result.record === "object" && "runId" in result.record &&
+      typeof result.record.runId === "string"
+    ) {
+      await startLimitWatcher(result.record.runId);
+    }
+    if (Deno.args[0] === "watch-limit") Deno.exit(0);
+    console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
   } catch (error) {
+    if (Deno.args[0] === "watch-limit" && watchReadySent) {
+      try {
+        await showLocalAlert(
+          "Director limit watcher stopped; check the saved run before continuing.",
+        );
+      } catch { /* The terminal is unavailable; the saved run remains unchanged. */ }
+    }
     console.error(error instanceof Error ? error.message : "Director failed");
     Deno.exitCode = 1;
   }

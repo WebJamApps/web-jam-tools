@@ -19,7 +19,10 @@ export async function replanRun(
     isActive(item) && item.targetKind !== "pr"
   )
     .map((item) => item.key.toLowerCase()).sort();
-  const plan = planDiscovery(snapshot, { ...evidence, active });
+  const plan = planDiscovery(snapshot, {
+    ...evidence,
+    active: [...new Set([...evidence.active, ...active])],
+  });
   const ready = snapshot.dependencyClear.map((item) =>
     `${item.ref.repo}#${item.ref.number}`.toLowerCase()
   ).sort();

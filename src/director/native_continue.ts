@@ -1,0 +1,384 @@
+/** Prepare and independently observe one native follow-up to the same Codex worker. */
+import { readCodexIdentity, readCodexSession } from "../shared/codex_running_model.ts";
+import { requireOwnedRun } from "./authority.ts";
+import { codexTurnEvidence } from "./codex_turn.ts";
+import { matchesNativeSpawn, verifyAgyWorktree } from "./dispatch.ts";
+import { invocationDigest } from "./invocation.ts";
+import { nativeTaskName } from "./native_handoff.ts";
+import { parseNativeListing } from "./native_capacity.ts";
+import { worktreeFingerprint } from "./progress.ts";
+import { localRecoverySource } from "./recovery_source.ts";
+import { activeAssignment, type Assignment } from "./record.ts";
+import {
+  claimContinuation,
+  type DirectorOptions,
+  recordContinuation,
+  recordNativeContinuation,
+} from "./run.ts";
+import { toolCapacity } from "./tool_capacity.ts";
+
+type Dependencies = {
+  verifyWorktree?: typeof verifyAgyWorktree;
+  fingerprint?: typeof worktreeFingerprint;
+  capacity?: () => Promise<"available" | "exhausted" | "unknown">;
+};
+
+function parseEvidence(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Native session evidence is unreadable");
+  }
+}
+
+interface NativeEvent {
+  type?: string;
+  payload: {
+    type?: string;
+    namespace?: string;
+    name?: string;
+    arguments?: string;
+    call_id?: string;
+    status?: string;
+    effort?: string;
+    output?: string;
+    author?: string;
+    recipient?: string;
+    turn_id?: string;
+    content?: Array<{ type?: string; encrypted_content?: string }>;
+    internal_chat_message_metadata_passthrough?: { turn_id?: string };
+  };
+}
+
+function sessionEvents(text: string): NativeEvent[] {
+  return text.split("\n").filter(Boolean).map((line) => {
+    const event = parseEvidence(line);
+    if (
+      !event || typeof event !== "object" || Array.isArray(event) ||
+      !("payload" in event) || !event.payload || typeof event.payload !== "object" ||
+      Array.isArray(event.payload)
+    ) {
+      throw new Error("Native session evidence is unreadable");
+    }
+    return event as NativeEvent;
+  });
+}
+
+async function workerEvidence(
+  assignment: Assignment,
+  coordinator: string,
+  options: DirectorOptions,
+  allowFailed = false,
+) {
+  const sessionId = assignment.worker.sessionRef;
+  if (!sessionId || assignment.worker.tool !== "codex" || !assignment.worker.effort) {
+    throw new Error("The native worker is unverified");
+  }
+  const parentEnv = options.env ?? ((name: string) => Deno.env.get(name));
+  const workerOptions = {
+    ...options,
+    env: (name: string) => name === "CODEX_THREAD_ID" ? sessionId : parentEnv(name),
+  };
+  const [identity, worker, parent] = await Promise.all([
+    readCodexIdentity(workerOptions),
+    readCodexSession(workerOptions),
+    readCodexSession(options),
+  ]);
+  const source = identity.sessionMeta.source as {
+    subagent?: { thread_spawn?: { parent_thread_id?: unknown; agent_path?: unknown } };
+  } | undefined;
+  const spawn = source?.subagent?.thread_spawn;
+  const handoff = assignment.handoffs.at(-1);
+  const target = assignment.skill === "fix-pr" ? assignment.pullRequest?.number : assignment.number;
+  if (
+    !handoff || !target || parent.threadId !== coordinator ||
+    identity.model !== assignment.worker.model ||
+    spawn?.parent_thread_id !== coordinator || typeof spawn.agent_path !== "string"
+  ) throw new Error("The native worker parent or model changed");
+  const name = await nativeTaskName(
+    handoff.id,
+    assignment.repository,
+    target,
+    assignment.skill,
+    assignment.worker.model,
+    assignment.worker.effort,
+    assignment.prAction?.promptDigest,
+  );
+  let spawnMatches = false;
+  try {
+    spawnMatches = matchesNativeSpawn(parent.text, spawn.agent_path, name);
+  } catch { /* Unreadable evidence holds. */ }
+  if (!spawnMatches) {
+    throw new Error("The native spawn does not match this handoff");
+  }
+  const contexts = sessionEvents(worker.text).filter((row) => row.type === "turn_context");
+  const turn = codexTurnEvidence(worker.text);
+  if (
+    contexts.at(-1)?.payload?.effort !== assignment.worker.effort ||
+    contexts.at(-1)?.payload?.turn_id !== turn.turnId
+  ) {
+    throw new Error("The native worker effort or turn context changed");
+  }
+  const listing = parseNativeListing(coordinator, parent.text, options.now?.() ?? new Date());
+  const acceptable =
+    turn.status === "finished" && ["idle", "completed"].includes(listing[spawn.agent_path]) ||
+    allowFailed && turn.status === "failed" &&
+      ["idle", "failed"].includes(listing[spawn.agent_path]);
+  if (!acceptable || !turn.turnId) {
+    throw new Error("The native worker is not verified idle after a terminal turn");
+  }
+  return {
+    path: spawn.agent_path,
+    sessionId,
+    turnId: turn.turnId,
+    turnStatus: turn.status as "finished" | "failed",
+    parent: parent.text,
+    worker: worker.text,
+  };
+}
+
+/** Bind the new terminal turn to the prompt delivered in this worker's own session. */
+async function workerReceivedPrompt(
+  text: string,
+  path: string,
+  priorTurnId: string,
+  turnId: string,
+  turnStatus: "finished" | "failed",
+  promptDigest: string,
+): Promise<boolean> {
+  const events = sessionEvents(text);
+  const prior = events.findLastIndex((event) =>
+    event.type === "event_msg" &&
+    event.payload?.type === "task_complete" && event.payload.turn_id === priorTurnId
+  );
+  const started = events.findLastIndex((event) =>
+    event.type === "event_msg" &&
+    event.payload?.type === "task_started" && event.payload.turn_id === turnId
+  );
+  const ended = events.findLastIndex((event) =>
+    event.type === "event_msg" &&
+    event.payload?.type === (turnStatus === "finished" ? "task_complete" : "turn_aborted") &&
+    event.payload.turn_id === turnId
+  );
+  if (prior < 0 || started <= prior || ended <= started) return false;
+  const metadata = events.slice(started + 1, ended).filter((event) =>
+    event.type === "inter_agent_communication_metadata" &&
+    event.payload && Object.hasOwn(event.payload, "trigger_turn")
+  );
+  if (metadata.length !== 1) return false;
+  const messages = events.slice(started + 1, ended).filter((event) =>
+    event.type === "response_item" && event.payload?.type === "agent_message"
+  );
+  if (messages.length !== 1) return false;
+  const message = messages[0].payload, parts = message.content;
+  if (!Array.isArray(parts)) return false;
+  return message.author === "/root" && message.recipient === path &&
+    message.internal_chat_message_metadata_passthrough?.turn_id === turnId &&
+    parts.length === 2 && parts[0]?.type === "input_text" &&
+    parts[1]?.type === "encrypted_content" && typeof parts[1].encrypted_content === "string" &&
+    await invocationDigest(parts[1].encrypted_content) === promptDigest;
+}
+
+async function followupRecorded(
+  text: string,
+  path: string,
+  promptDigest: string,
+): Promise<boolean> {
+  const events = sessionEvents(text);
+  const calls = events.map((event, index) => ({ event, index })).filter(({ event }) =>
+    event.type === "response_item" && event.payload?.type === "function_call" &&
+    event.payload?.namespace === "collaboration" && event.payload?.name === "followup_task"
+  );
+  const targets: Array<{ event: typeof events[number]; index: number; digest: string }> = [];
+  for (const call of calls) {
+    if (typeof call.event.payload.arguments !== "string") {
+      throw new Error("Native session evidence is unreadable");
+    }
+    const input = parseEvidence(call.event.payload.arguments) as {
+      target?: unknown;
+      message?: unknown;
+    };
+    if (input.target === path && typeof input.message === "string") {
+      targets.push({ ...call, digest: await invocationDigest(input.message) });
+    }
+  }
+  const matched = targets.filter((call) => call.digest === promptDigest);
+  if (
+    matched.length !== 1 || targets.at(-1) !== matched[0] ||
+    matched[0].event.payload.status !== "completed"
+  ) return false;
+  const callId = matched[0].event.payload.call_id;
+  const outputs = events.slice(matched[0].index + 1).filter((event) =>
+    event.type === "response_item" &&
+    event.payload?.type === "function_call_output" && event.payload.call_id === callId
+  );
+  if (
+    typeof callId !== "string" || outputs.length !== 1 ||
+    typeof outputs[0].payload.output !== "string"
+  ) return false;
+  return outputs[0].payload.output === "";
+}
+
+export async function prepareNativeContinuation(
+  runId: string,
+  key: string,
+  instructions: string,
+  options: DirectorOptions = {},
+  dependencies: Dependencies = {},
+) {
+  if (!instructions.trim()) throw new Error("A continuation needs instructions");
+  const { identity, record } = await requireOwnedRun(runId, options);
+  const previous = activeAssignment(record, key);
+  if (
+    !previous || previous.skill !== "work-issue" || !previous.worktree ||
+    !previous.worktreeDigest ||
+    previous.status !== "dispatched"
+  ) throw new Error("A verified issue worker and checkout are required");
+  const claimed = await claimContinuation(runId, key, options);
+  const assignment = activeAssignment(claimed.record, key);
+  try {
+    if (
+      !assignment || !assignment.worktree || !assignment.worktreeDigest ||
+      await (dependencies.capacity ?? (() => toolCapacity(runId, "codex", options)))() !==
+        "available"
+    ) {
+      throw new Error("The native worker or Codex allowance is unavailable");
+    }
+    const evidence = await workerEvidence(assignment, identity.sessionId, options);
+    const observed = await localRecoverySource(options)(assignment);
+    if (
+      !dependencies.verifyWorktree &&
+      (observed.worker !== "stopped" || observed.worktree !== "unchanged")
+    ) {
+      throw new Error("The native worker or checkout is not verified stopped");
+    }
+    if (
+      !await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
+        assignment.worktree,
+        assignment.repository,
+        assignment.number,
+      )
+    ) {
+      throw new Error("The saved issue worktree cannot be verified");
+    }
+    const before = await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree);
+    if (before !== assignment.worktreeDigest) {
+      throw new Error("The saved worktree changed before continuation");
+    }
+    const again = await workerEvidence(assignment, identity.sessionId, options);
+    if (
+      again.path !== evidence.path || again.sessionId !== evidence.sessionId ||
+      again.turnId !== evidence.turnId ||
+      await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree) !== before
+    ) {
+      throw new Error("The native worker or checkout changed during preparation");
+    }
+    const prompt = `Director continuation: ${claimed.continuationId}\n\n${
+      assignment.continuation?.askObstacle
+        ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
+        : instructions
+    }`;
+    await recordNativeContinuation(runId, key, claimed.continuationId, {
+      path: evidence.path,
+      coordinatorSessionId: identity.sessionId,
+      sessionId: evidence.sessionId,
+      priorTurnId: evidence.turnId,
+      worktreeDigest: before,
+      promptDigest: await invocationDigest(prompt),
+    }, options);
+    return { key, continuationId: claimed.continuationId, target: evidence.path, prompt };
+  } catch (error) {
+    await recordContinuation(
+      runId,
+      key,
+      claimed.continuationId,
+      { notStarted: true },
+      true,
+      undefined,
+      undefined,
+      undefined,
+      options,
+    );
+    throw error;
+  }
+}
+
+export async function observeNativeContinuation(
+  runId: string,
+  key: string,
+  id: string,
+  options: DirectorOptions = {},
+  dependencies: Dependencies = {},
+) {
+  const { identity, record } = await requireOwnedRun(runId, options);
+  const assignment = activeAssignment(record, key),
+    continuation = assignment?.continuation,
+    native = continuation?.native;
+  if (
+    !assignment || !continuation || continuation.id !== id || continuation.outcome || !native ||
+    native.coordinatorSessionId !== identity.sessionId ||
+    assignment.worker.sessionRef !== native.sessionId || !assignment.worktree
+  ) {
+    throw new Error("The prepared native continuation is unavailable");
+  }
+  const observed = await workerEvidence(assignment, identity.sessionId, options, true);
+  if (
+    observed.path !== native.path || observed.turnId === native.priorTurnId ||
+    !await followupRecorded(observed.parent, native.path, native.promptDigest) ||
+    !await workerReceivedPrompt(
+      observed.worker,
+      native.path,
+      native.priorTurnId,
+      observed.turnId,
+      observed.turnStatus,
+      native.promptDigest,
+    )
+  ) {
+    throw new Error("The exact native follow-up and its new terminal turn are unverified");
+  }
+  if (
+    !await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
+      assignment.worktree,
+      assignment.repository,
+      assignment.number,
+    )
+  ) {
+    throw new Error("The saved issue worktree cannot be verified");
+  }
+  const after = await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree);
+  if (!/^[a-f0-9]{64}$/.test(after)) throw new Error("Worktree progress is unreadable");
+  const again = await workerEvidence(assignment, identity.sessionId, options, true);
+  if (
+    again.path !== observed.path || again.turnId !== observed.turnId ||
+    again.turnStatus !== observed.turnStatus ||
+    !await followupRecorded(again.parent, native.path, native.promptDigest) ||
+    !await workerReceivedPrompt(
+      again.worker,
+      native.path,
+      native.priorTurnId,
+      again.turnId,
+      again.turnStatus,
+      native.promptDigest,
+    ) ||
+    await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree) !== after
+  ) {
+    throw new Error("The native worker or checkout changed during observation");
+  }
+  return await recordContinuation(
+    runId,
+    key,
+    id,
+    {
+      reportedModel: assignment.worker.model,
+      sessionRef: native.sessionId,
+      observedEffort: assignment.worker.effort,
+      turnStatus: observed.turnStatus,
+    },
+    true,
+    after !== native.worktreeDigest,
+    undefined,
+    undefined,
+    options,
+    { path: assignment.worktree, digest: after },
+  );
+}

@@ -69,6 +69,12 @@ export class AgyEvidence {
     ) this.denied = true;
   }
 
+  started(): { sessionRef: string; model: string; cwd: string } | undefined {
+    return !this.invalid && this.session && this.model && this.cwd
+      ? { sessionRef: this.session, model: this.model, cwd: this.cwd }
+      : undefined;
+  }
+
   outcome(exitCode: number, expectedSession?: string): AgyOutcome {
     const partial: HandoffEvidence = {
       exitCode,
@@ -134,6 +140,7 @@ export async function runAgyPrAction(input: {
   model: string;
   cwd: string;
   prompt: string;
+  onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>;
 }): Promise<AgyOutcome> {
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
@@ -156,14 +163,16 @@ export async function runAgyPrAction(input: {
   } catch {
     return { evidence: { notStarted: true }, turn: "failed" };
   }
-  return await collectAgyTurn(child);
+  return await collectAgyTurn(child, undefined, input.onStart);
 }
 
 async function collectAgyTurn(
   child: Deno.ChildProcess,
   expectedSession?: string,
+  onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>,
 ): Promise<AgyOutcome> {
   const observed = new AgyEvidence();
+  let notified = false;
   try {
     await Promise.all([
       (async () => {
@@ -174,6 +183,11 @@ async function collectAgyTurn(
           while ((end = pending.indexOf("\n")) !== -1) {
             if (end > 1024 * 1024) throw new Error("oversized provider event");
             observed.accept(pending.slice(0, end));
+            const started = observed.started();
+            if (!notified && started && onStart) {
+              await onStart(started);
+              notified = true;
+            }
             pending = pending.slice(end + 1);
           }
           if (pending.length > 1024 * 1024) throw new Error("oversized provider event");

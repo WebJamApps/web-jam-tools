@@ -438,6 +438,9 @@ export async function pruneFromDest(
   return messages;
 }
 
+// Director is a Codex coordinator, not a Claude Code or agy worker skill.
+const CODEX_ONLY_SKILLS = new Set(["director"]);
+
 export async function installToDest(
   skillsSrc: string,
   targetDest: string,
@@ -450,7 +453,7 @@ export async function installToDest(
 
   const skillEntries: string[] = [];
   for await (const entry of Deno.readDir(skillsSrc)) {
-    if (entry.isDirectory) {
+    if (entry.isDirectory && !CODEX_ONLY_SKILLS.has(entry.name)) {
       skillEntries.push(entry.name);
     }
   }
@@ -626,7 +629,7 @@ export async function installSkills(
 
   let skillsCount = 0;
   for await (const entry of Deno.readDir(skillsSrc)) {
-    if (entry.isDirectory) skillsCount++;
+    if (entry.isDirectory && !CODEX_ONLY_SKILLS.has(entry.name)) skillsCount++;
   }
 
   return { success: true, messages, skillsCount };
@@ -691,7 +694,7 @@ export async function checkSkillsDest(
   const expectedSkills: string[] = [];
   try {
     for await (const entry of Deno.readDir(skillsSrc)) {
-      if (entry.isDirectory) {
+      if (entry.isDirectory && !CODEX_ONLY_SKILLS.has(entry.name)) {
         expectedSkills.push(entry.name);
       }
     }
@@ -805,6 +808,23 @@ export async function checkSkillsDest(
   // 5. Check for stale / legacy / dangling entries in targetDest
   for (const [entryName, info] of destEntries.entries()) {
     const full = join(targetDest, entryName);
+    if (CODEX_ONLY_SKILLS.has(entryName) && info.isSymlink) {
+      try {
+        const actual = await Deno.realPath(full);
+        const source = await Deno.realPath(join(skillsSrc, entryName));
+        if (actual === source) {
+          hasDrift = true;
+          messages.push(`drift: ${toolLabel}: Codex-only skill ${entryName} is linked at ${full}`);
+          continue;
+        }
+      } catch (err) {
+        if (!(err instanceof Deno.errors.NotFound)) {
+          hasError = true;
+          messages.push(`error: cannot inspect ${toolLabel} skill ${entryName}: ${err}`);
+          continue;
+        }
+      }
+    }
     if (entryName.includes(".bak-") || entryName.endsWith(".bak")) {
       hasDrift = true;
       messages.push(

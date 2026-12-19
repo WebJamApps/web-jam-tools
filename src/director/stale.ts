@@ -1,5 +1,6 @@
 /** Guarded correction of a clearly stale model assignment within an active Director run. */
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { worktreeFingerprint } from "./progress.ts";
 import { activeAssignment, type HandoffRequest, type StaleIntent } from "./record.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import {
@@ -44,7 +45,11 @@ export interface StaleOptions {
   triage: StaleSource;
   readiness: ReadinessSource;
   discover?: DiscoveryProducer;
-  beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
+  beforeLaunch?: (
+    repository: string,
+    number: number,
+    worker: import("./record.ts").WorkerRef,
+  ) => Promise<void>;
   pickup: PickupSource;
   director?: DirectorOptions;
   ultracodeEvidence?: import("./dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
@@ -167,7 +172,7 @@ export async function prepareStaleCorrection(
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
-    await options.beforeLaunch(repo, number, decision.request.worker.model);
+    await options.beforeLaunch(repo, number, decision.request.worker);
     return { decision, issue };
   };
   const first = await check();
@@ -303,6 +308,7 @@ export async function launchStaleCorrection(
     launchAgy?: typeof import("./agy.ts").runAgyTurn;
     launchClaude?: typeof import("./claude.ts").runClaudeTurn;
     verifyWorktree?: typeof verifyAgyWorktree;
+    fingerprint?: (path: string) => Promise<string>;
   },
 ): Promise<unknown> {
   if (!options.cwd.startsWith("/") || !options.prompt.trim()) {
@@ -337,7 +343,7 @@ export async function launchStaleCorrection(
   if (!options.beforeLaunch) {
     throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
   }
-  await options.beforeLaunch(assignment.repository, assignment.number, worker.model);
+  await options.beforeLaunch(assignment.repository, assignment.number, worker);
   const { intent, request } = await consumeStaleCorrection(runId, id, options);
   const target = `${request.repository.split("/")[1]}#${request.number}`;
   const prompt =
@@ -429,8 +435,12 @@ export async function launchStaleCorrection(
       request.number,
     )
   ) {
+    const digest = await (options.fingerprint ?? worktreeFingerprint)(outcome.worktree).catch(() =>
+      undefined
+    );
     await recordAssignmentProgress(runId, intent.assignment, intent.handoffId, {
       worktree: outcome.worktree,
+      ...(digest ? { worktreeDigest: digest } : {}),
     }, options.director);
   }
   return { kind: `${worker.tool}-turn`, outcome };

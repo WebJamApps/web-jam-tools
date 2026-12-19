@@ -14,6 +14,11 @@ Deno.test("agy stream ties every event to one conversation with normal permissio
       },
     }),
   );
+  assertEquals(stream.started(), {
+    sessionRef: "s",
+    model: "gemini-4-hydrogen-high",
+    cwd: "/tmp/agy-worktrees/x",
+  });
   stream.accept(JSON.stringify({ event: "step_update", step_update: { conversation_id: "s" } }));
   stream.accept(
     JSON.stringify({ event: "result", result: { conversation_id: "s", status: "SUCCESS" } }),
@@ -63,4 +68,5 @@ Deno.test("agy rejects mismatched conversations, missing result and automatic mo
     }),
   );
   assertEquals(automatic.outcome(0).turn, "unknown");
+  assertEquals(automatic.started(), undefined);
 });

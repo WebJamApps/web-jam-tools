@@ -1,0 +1,222 @@
+---
+name: director
+description: Coordinate an Epic, a repository's Urgent issues, or its open pull requests from an eligible Codex session.
+---
+
+# Director
+
+Requirements: `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`. Read the
+linked model tier design too. If a design cannot be read or the instructions conflict, stop and
+report the missing file or discrepancy.
+
+Coordinate the scope Josh requested, preserve work in progress and bring questions, approvals and
+ready pull requests to him locally. The Director entry is available only in Codex; Claude Code and
+agy are worker surfaces. The verified coordinator must be Astra, and workers do not start Director
+runs. Never merge, answer Josh's prompts, or manufacture approval evidence.
+
+Use `deno task --config ~/WebJamApps/web-jam-tools/deno.json director` followed by the command
+below. The repository argument is the full `WebJamApps/<repository>` name. The command checks the
+current human invocation and keeps a private run record; preserve its returned run ID.
+
+- `$director urgent issues <repository>`: use `start-urgent <repo> <goal>`, then
+  `discover <run-id>`.
+- `$director prs <repository>`: use `start-prs <repo> <goal>`, then `refresh-prs <run-id>`.
+- For an Epic, identify the intended issue first. `find-epics` reads the open candidates; compare
+  their descriptions and designs. Ask Josh to choose when the intended Epic is ambiguous. Use
+  `start-epic <repo> <number> <goal>` and assess each Epic and its design before discovery.
+- `$director resume [run-id]`: use `resume [run-id]`; if several runs match, show their repository
+  and goal and ask Josh which one. Reconcile existing work rather than starting a second worker.
+
+For an Epic design assessment, read the current issue and its linked local design. Run
+`challenge-epic <run-id> <repo> <issue> <absolute-design-path>`, verify that they agree, and pass
+`{"digest":"<challenge digest>","agrees":true}` on stdin to `attest-epic` with the same four
+arguments. If they disagree or cannot be read, stop and report the discrepancy. A changed issue,
+design or session invalidates the assessment. Repeat for nested Epics.
+
+For a closed child, inspect its acceptance criteria and supporting work. Use
+`challenge-closed
+<run-id> <issue-repo> <issue> <pr-repo> <pr> [...]` for merged PR evidence. For a
+human-only Josh task, use `challenge-human-closed <run-id> <issue-repo> <issue> <comment-id> [...]`
+with the IDs of the owner's comments that document the result. Review the returned fresh evidence
+and send `{"digest":"<challenge digest>","complete":true}` on stdin to the corresponding
+`attest-closed` or `attest-human-closed` command with the same arguments only when it establishes
+completion. Closure alone is not proof; changed supporting evidence requires a fresh assessment.
+
+Before planning, call the native `collaboration.list_agents` tool with an empty argument object. The
+command requires an unfiltered listing from the current coordinator session less than a minute old;
+refresh it before assessment, planning and dispatch when needed. If the tool or its listing is
+unavailable, keep new work on hold. Then run `challenge-plan <run-id>` and inspect its issue graph,
+existing-work results, and the current human invocation. Estimate each feasible assignment through
+approval using the linked tier design. Submit the judgments to `attest-plan <run-id>` on stdin, for
+example:
+
+```json
+{
+  "digest": "<challenge digest>",
+  "places": 2,
+  "minimums": { "codex": 0.1 },
+  "choices": [
+    {
+      "key": "<owner/repo>#<number>",
+      "worker": "gpt-6.1-terra",
+      "tool": "codex",
+      "effort": "high",
+      "reviewer": "Astra",
+      "minutes": 30,
+      "uncertain": true,
+      "fitsCapacity": true
+    }
+  ]
+}
+```
+
+`places` is the team limit before accounting for the listed activity, at most two. Include only
+choices within Josh's request, and set it to zero when any other activity is unknown. The command
+independently checks the live model lane, recorded ownership, review eligibility and known provider
+capacity; unknown capacity stays on hold. Reassess after the challenge changes or a new session
+takes ownership. An issue with historical related work stays on hold until its contributors can be
+verified. During resume, if fresh planning judgments are required, use these same commands and then
+retry `resume <run-id>`.
+
+For a held issue worker, first refresh and attest the remaining plan, then run
+`reconcile-held <run-id> <assignment-key>`. Director rereads the queue, current labels,
+dependencies, allowance and stopped worker and checkout before releasing the hold. An uncertain
+external outcome or changed evidence remains held for investigation.
+
+The challenge shows validated remaining fractions for the separate provider windows. Assess the
+whole plan through independent review; set `fitsCapacity` only when it fits, and put the estimated
+minimum remaining fraction for each measured allowance in `minimums`. The command holds a choice if
+any current window falls below its minimum. A positive balance alone does not prove the work fits.
+
+Use `plan <run-id>` to refresh the whole work plan, `queue <run-id>` for review decisions, and
+`complete-issues <run-id>` or `complete-prs <run-id>` only after the corresponding fresh final
+verification. Check current prerequisites, active work, model eligibility, separate allowances and
+an independent reviewer before each handoff. Use `dispatch-agy`, `dispatch-claude`, or
+`handoff-codex` with the exact tool, model and effort selected by the plan; use the returned handoff
+and observed worker identity to track progress. Use `prepare-pr`, `launch-pr`, and `finish-pr` for
+review and repair work. Invoke the command with `--help` for exact argument forms. A missing, stale
+or ambiguous evidence result is a hold, never permission to substitute an assumed value. For a
+native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after
+spawning it and again after its turn ends. The second observation records a verified terminal turn;
+it does not by itself mark the issue complete. When the queue reports `resume-author`, continue the
+same saved worker using `resume-agy` or `resume-claude` as appropriate; keep the worktree and
+pending approvals intact. For a Codex worker in this same coordinator session, first refresh the
+unfiltered `collaboration.list_agents({})` listing, then run
+`prepare-codex-continuation <run-id> <assignment-key> <instructions>`. Call
+`collaboration.followup_task` with exactly its returned `target` and `prompt`. After the worker's
+turn ends, refresh the unfiltered agent listing again and run
+`observe-codex-continuation <run-id> <assignment-key> <continuation-id>`. The command verifies the
+exact follow-up and new terminal turn before recording progress; an uncertain result stays held.
+
+When a stopped issue worker needs its checkout recorded or its post-turn fingerprint refreshed, run
+`observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
+worktree, verifies its repository, branch, worker identity and stopped state, and records its
+fingerprint. An ambiguous checkout or a different saved path stays on hold. Use this before resuming
+that worker, transferring its work or associating its PR. A changed saved fingerprint needs a new
+verified worker turn; an unchanged fingerprint can be observed again.
+
+When a stopped implementation worker reports a pull request, run
+`observe-issue-pr <run-id>
+<assignment-key> <pull-request-number>`. Director checks the saved worker
+identity and checkout against the signed, linked live PR twice. A verified finished worker releases
+the exact observed draft head for independent review; a blocked or uncertain draft stays with its
+worker. A changed or unreadable checkout holds. Director leaves the draft flag unchanged; Josh
+decides when to mark it ready and merge.
+
+Before a review, run `challenge-pr-authors <run-id> <repo> <pr>` and establish the named model
+responsible for every commit in the review range using the PR, signed fix comments and any other
+verified conversation evidence. Do not infer all contributors from the original PR footer. Send
+`{"digest":"<challenge digest>","contributors":[{"commit":"<full commit SHA>","source":"body","model":"Terra"}]}`
+on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment id>` as the source
+for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
+PR.
+
+For Astra to review directly in this session, use
+`prepare-direct-review <run-id> <repo> <pr>
+<repo-dir> <instructions>`. Perform the review against
+the returned captured head, then post it through `deno task post-pr-review` with the returned
+`--director-run`, `--director-handoff` and `--head-sha` arguments as well as the usual repo, PR and
+body file. Finish with `finish-pr <run-id>
+<assignment-key> <handoff-id>`. For a native worker, use
+`prepare-pr`, spawn the returned task, and observe its session before it posts. A failed or
+uncertain guarded post remains on hold; do not retry it without reconciling the saved state.
+
+For an unowned same-repository PR that needs repair, first run
+`prepare-repair-checkout <run-id> <repo> <pr>`. Director reserves the PR, checks its current refs
+and creates the returned isolated checkout without replacing an existing branch or directory. It can
+reuse the same clean checkout after a verified stopped repair. Use that exact path with `prepare-pr`
+for `fix-pr`. If checkout preparation was interrupted, run
+`reconcile-repair-checkout <run-id> <claim-id>`; an unverified checkout stays held. Once the
+assigned repair worker has stopped, run `observe-pr-worktree <run-id> <assignment-key>` before the
+existing guarded push and `finish-pr`. Director verifies the worker, checkout and current refs and
+records the new fingerprint; a changed or unreadable checkout stays held.
+
+When only Suggestions remain and they are small enough for a cheaper qualified worker, inspect
+`challenge-small-fix <run-id> <repo> <pr>`. If the findings support that judgment, send
+`{"digest":"<challenge digest>","small":true,"workers":["Luna"]}` on stdin to `attest-small-fix`
+with the same arguments, listing only workers qualified for those findings. A changed review
+invalidates the judgment. Must Fix items go to the implementing model.
+
+Filtered issue URLs and narrower issue lists are not supported by this command. Tell Josh that the
+requested scope is unavailable; do not substitute the repository-wide Urgent list.
+
+For a clearly stale model assignment, run `challenge-stale <run-id> <repo> <issue>`, inspect the
+issue, current request and scoped plan, and only if the mismatch is clear and no human choice
+conflicts, send
+`{"digest":"<challenge digest>","worker":"<model slug>","tool":"<tool>","effort":"<effort>","reviewer":"<reviewer>","reason":"<reason>","clearMismatch":true,"noConflictingChoice":true}`
+on stdin to `attest-stale` with the same arguments. Refresh `challenge-plan` and `attest-plan` with
+that exact worker and reviewer, then use `prepare-stale <run-id> <repo> <issue> <repo-dir>` and
+`launch-stale <run-id> <correction-id> <repo-dir> <instructions>`. Director rechecks the full
+metadata, plan, capacity, review eligibility and queue and carries the assessment only across its
+verified label change. If the guarded label update is interrupted, use
+`reconcile-stale <run-id> <correction-id> <repo-dir>`; do not repeat the edit yourself. In a new
+coordinator session, `resume <run-id>` first takes ownership and may ask for fresh planning
+judgments. Run `challenge-stale` and `attest-stale` again for the same issue, retaining the exact
+worker, reviewer and reason in the saved intent, then refresh and attest the plan. Retry `resume`,
+run `reconcile-held <run-id> <assignment-key>`, and finally run `reconcile-stale`. Director checks
+whether the first label edit landed before deciding whether another guarded edit is necessary.
+
+For the standing Opus fallback, use `prepare-opus-fallback <run-id> <repo> <issue> <repo-dir>`
+followed by `launch-opus-fallback <run-id> <route-id> <repo-dir>`. The selected fallback and its
+independent reviewer must fit the current assessed plan and separate allowances. If the guarded
+label update is interrupted, use `reconcile-opus-fallback <run-id> <route-id> <repo-dir>`.
+
+To transfer already-started Opus work after a verified allowance interruption, first run
+`observe-issue-worktree <run-id> <assignment-key>` (or `observe-pr-worktree` for a PR repair) after
+the worker stops, and establish the PR's current contributor identities when a PR exists. Run
+`challenge-transfer <run-id> <assignment-key>` and inspect the stopped worker, checkout,
+contributors, current allowance windows and request scope. Send the coordinator's assessment on
+stdin to `attest-transfer` with the same arguments, for example
+`{"digest":"<challenge digest>","neon":true,"terra":true,"fitsNeon":true,"fitsTerra":true,"fitsReview":true,"minimums":{"codex":0.1,"agy-gemini":0.1}}`.
+Set each model's permission and fit to true only when the request permits it and the remaining work
+fits its allowance; set `fitsReview` only if the independent review also fits. Then run
+`prepare-opus-transfer <run-id> <assignment-key>` and `launch-opus-transfer <run-id> <transfer-id>`.
+Unknown capacity, changed evidence, or an ineligible reviewer holds the transfer. Use
+`reconcile-opus-transfer <run-id> <transfer-id>` after an interrupted guarded label update; preserve
+the original checkout and worker history. After a new session resumes an interrupted transfer,
+re-establish current PR contributor judgments when applicable, then repeat `challenge-transfer` and
+`attest-transfer`. Run `reconcile-held <run-id> <assignment-key>` before `reconcile-opus-transfer`;
+the prior worker, checkout, refs, findings and current capacity must still match. An uncertain
+launched turn stays held.
+
+For a current direct human report that an allowance is exhausted, use
+`challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that
+specific allowance exhausted, send `{"digest":"<challenge digest>","exhausted":true}` on stdin to
+`attest-limit` with the same arguments. The accepted allowance names are `codex`, `claude-code`,
+`agy-gemini` and `agy-claude-gpt`. The report does not prove availability after a reset. For `codex`
+and `agy-claude-gpt`, `reconcile-limit <run-id> <allowance>` clears a stale report only after a
+fresh provider reading proves capacity. If a different allowance cannot be verified, keep its
+affected work on hold.
+
+If Josh directly reports that a named allowance currently has usable capacity, use the same
+`challenge-limit` and send `{"digest":"<challenge digest>","available":true}` on stdin to
+`attest-availability` with the same arguments. A current exhaustion report or a verified exhausted
+provider window takes precedence. The report is session-bound and expires; it does not establish
+capacity after a reset.
+
+Show pending questions as they arise, continue unrelated work, and keep guarded confirmation and
+merge decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
+the queue and plan after changes. Preserve the recorded worker, tool, allowance and effort on
+resume. Starting a run also starts a local observer of the coordinator's usage; if it cannot attach
+to the session and a local alert channel, the command reports failure and the saved run needs
+attention.

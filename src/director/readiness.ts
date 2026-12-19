@@ -20,7 +20,7 @@ function validRepo(repo: string): boolean {
     repo.split("/").every((part) => part !== "." && part !== "..");
 }
 
-function hasPostMergeManualStep(body: string): boolean {
+export function hasPostMergeManualStep(body: string): boolean {
   const section = /^## Acceptance criteria[ \t]*\r?$([\s\S]*?)(?=^##[ \t]+|(?![\s\S]))/im.exec(body)
     ?.[1];
   if (!section) return false;
@@ -170,18 +170,7 @@ export function githubExistingWork(
     if (!validRepo(repo) || !Number.isSafeInteger(number) || number <= 0) {
       throw new Error("Invalid target");
     }
-    const origin = await run("git", ["remote", "get-url", "origin"], repoDir);
-    if (!origin.success) throw new Error("Repository origin unreadable");
-    const url = new TextDecoder().decode(origin.stdout).trim();
-    const expected = [
-      `https://github.com/${repo}`,
-      `https://github.com/${repo}.git`,
-      `git@github.com:${repo}`,
-      `git@github.com:${repo}.git`,
-    ];
-    if (!expected.some((value) => value.toLowerCase() === url.toLowerCase())) {
-      throw new Error("Repository origin does not match the target");
-    }
+    await verifyOrigin(repoDir, repo, run);
     const pr = await run("gh", [
       "pr",
       "list",
@@ -214,16 +203,52 @@ export function githubExistingWork(
         ) return true;
       }
     }
-    const patterns = ["agy", "gemini", "claude", "codex"].map((prefix) => `${prefix}/${number}-*`);
-    const local = await run("git", [
-      "for-each-ref",
-      "--format=%(refname:short)",
-      ...patterns.map((name) => `refs/heads/${name}`),
-    ], repoDir);
-    if (!local.success) throw new Error("Local branch read failed");
-    if (new TextDecoder().decode(local.stdout).trim()) return true;
-    const remote = await run("git", ["ls-remote", "--heads", "origin", ...patterns], repoDir);
-    if (!remote.success) throw new Error("Remote branch read failed");
-    return !!new TextDecoder().decode(remote.stdout).trim();
+    return await branchExists(repoDir, number, run);
+  };
+}
+
+async function verifyOrigin(repoDir: string, repo: string, run: ReadCommand): Promise<void> {
+  const origin = await run("git", ["remote", "get-url", "origin"], repoDir);
+  if (!origin.success) throw new Error("Repository origin unreadable");
+  const url = new TextDecoder().decode(origin.stdout).trim();
+  const expected = [
+    `https://github.com/${repo}`,
+    `https://github.com/${repo}.git`,
+    `git@github.com:${repo}`,
+    `git@github.com:${repo}.git`,
+  ];
+  if (!expected.some((value) => value.toLowerCase() === url.toLowerCase())) {
+    throw new Error("Repository origin does not match the target");
+  }
+}
+
+async function branchExists(repoDir: string, number: number, run: ReadCommand): Promise<boolean> {
+  const patterns = ["agy", "gemini", "claude", "codex"].flatMap((prefix) => [
+    `${prefix}/${number}`,
+    `${prefix}/${number}-*`,
+  ]);
+  const local = await run("git", [
+    "for-each-ref",
+    "--format=%(refname:short)",
+    ...patterns.map((name) => `refs/heads/${name}`),
+  ], repoDir);
+  if (!local.success) throw new Error("Local branch read failed");
+  if (new TextDecoder().decode(local.stdout).trim()) return true;
+  const remote = await run("git", ["ls-remote", "--heads", "origin", ...patterns], repoDir);
+  if (!remote.success) throw new Error("Remote branch read failed");
+  return !!new TextDecoder().decode(remote.stdout).trim();
+}
+
+/** Branch-only check for callers that already read a complete repository PR list. */
+export function githubExistingBranches(
+  repoDir: string,
+  run: ReadCommand = runRead,
+): ReadinessSource["existingWork"] {
+  return async (repo, number) => {
+    if (!validRepo(repo) || !Number.isSafeInteger(number) || number <= 0) {
+      throw new Error("Invalid target");
+    }
+    await verifyOrigin(repoDir, repo, run);
+    return await branchExists(repoDir, number, run);
   };
 }

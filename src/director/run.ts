@@ -53,6 +53,7 @@ import {
   type TransferIntent,
   transitionStale,
   type UsageLimit,
+  verifiedWorktreeTurn,
   verifyRoutingIntent,
 } from "./record.ts";
 import {
@@ -458,7 +459,10 @@ function changeRun(
           "routingIntents",
           "transferIntents",
           "staleIntents",
+          "repairCheckouts",
           "pullRequests",
+          "reviewReceipts",
+          "reviewPosts",
           "reviewQueue",
           "monitorWait",
           "recoveryPending",
@@ -532,6 +536,9 @@ export async function completePrRun(
     saved.record.pullRequests.some((item) => item.pullRequest.state === "open") ||
     queue.uncertain > 0 || queue.items.some((item) => item.action !== "closed") ||
     saved.record.assignments.some((item) => ACTIVE_STATUSES.includes(item.status)) ||
+    saved.record.repairCheckouts?.some((item) =>
+      !["consumed", "cancelled"].includes(item.status)
+    ) ||
     saved.record.pendingQuestions.some((question) => !question.answer) ||
     saved.record.recoveryPending !== undefined || (saved.record.recoveryHolds?.length ?? 0) > 0
   ) {
@@ -540,6 +547,7 @@ export async function completePrRun(
   const snapshot = JSON.stringify({
     pullRequests: saved.record.pullRequests,
     assignments: saved.record.assignments,
+    repairCheckouts: saved.record.repairCheckouts,
     questions: saved.record.pendingQuestions,
     queue: saved.record.reviewQueue,
   });
@@ -550,6 +558,7 @@ export async function completePrRun(
         JSON.stringify({
           pullRequests: record.pullRequests,
           assignments: record.assignments,
+          repairCheckouts: record.repairCheckouts,
           questions: record.pendingQuestions,
           queue: record.reviewQueue,
         }) !== snapshot
@@ -589,6 +598,9 @@ export async function completeIssueRun(
     snapshot.cycles.length > 0 || snapshot.unverified.length > 0 || queue.uncertain > 0 ||
     queue.items.some((item) => item.action !== "closed") ||
     saved.record.assignments.some((item) => ACTIVE_STATUSES.includes(item.status)) ||
+    saved.record.repairCheckouts?.some((item) =>
+      !["consumed", "cancelled"].includes(item.status)
+    ) ||
     saved.record.pendingQuestions.some((question) => !question.answer) ||
     saved.record.recoveryPending !== undefined || (saved.record.recoveryHolds?.length ?? 0) > 0
   ) {
@@ -605,6 +617,7 @@ export async function completeIssueRun(
     issues: saved.record.issues,
     dependencies: saved.record.dependencies,
     assignments: saved.record.assignments,
+    repairCheckouts: saved.record.repairCheckouts,
     questions: saved.record.pendingQuestions,
     queue: saved.record.reviewQueue,
   });
@@ -616,6 +629,7 @@ export async function completeIssueRun(
           issues: record.issues,
           dependencies: record.dependencies,
           assignments: record.assignments,
+          repairCheckouts: record.repairCheckouts,
           questions: record.pendingQuestions,
           queue: record.reviewQueue,
         }) !== expected
@@ -716,6 +730,7 @@ export async function prepareMonitorWait(
     prior.recoveryPending !== undefined ||
     (prior.recoveryHolds?.length ?? 0) > 0 ||
     prior.assignments.some((item) => ACTIVE_STATUSES.includes(item.status)) ||
+    prior.repairCheckouts?.some((item) => !["consumed", "cancelled"].includes(item.status)) ||
     prior.pendingQuestions.some((item) => !item.answer) || !queue ||
     !Array.isArray(queue.items) || queue.uncertain !== 0 ||
     !queue.items.some((item) => item?.action === "ready") ||
@@ -767,6 +782,7 @@ export function recordQueueSnapshot(
     ready: number;
     uncertain: number;
     mayAssignNewIssues: boolean;
+    invalidReceipts?: string[];
     limit: number | null;
     refreshedAt: string;
   },
@@ -777,6 +793,8 @@ export function recordQueueSnapshot(
     (record) => {
       const current = JSON.stringify({
         pullRequests: record.pullRequests,
+        reviewReceipts: record.reviewReceipts,
+        repairCheckouts: record.repairCheckouts,
         assignments: record.assignments.map((item) => ({
           key: item.key,
           status: item.status,
@@ -800,7 +818,15 @@ export function recordQueueSnapshot(
       ) {
         throw new DirectorRefusal("conflict", "Queue limit or its approval changed during refresh");
       }
-      return { ...record, reviewQueue: snapshot };
+      const invalid = new Set(snapshot.invalidReceipts ?? []);
+      const receipts = record.reviewReceipts?.filter((item) =>
+        !invalid.has(`${item.repository.toLowerCase()}#${item.number}`)
+      );
+      return {
+        ...record,
+        reviewQueue: snapshot,
+        ...(receipts ? { reviewReceipts: receipts } : {}),
+      };
     },
     true,
     options,
@@ -825,7 +851,19 @@ export async function refreshPullRequestRun(
       if (JSON.stringify(record.pullRequests ?? []) !== JSON.stringify(previous)) {
         throw new DirectorRefusal("conflict", "Pull request state changed during refresh");
       }
-      return { ...record, pullRequests: tracked };
+      const retained = record.reviewReceipts?.filter((receipt) =>
+        receipt.repository.toLowerCase() !== record.scope.repository.toLowerCase() ||
+        tracked.some((item) =>
+          item.pullRequest.number === receipt.number &&
+          item.pullRequest.state === "open" && item.pullRequest.head === receipt.head &&
+          item.baseTip === receipt.baseTip
+        )
+      );
+      return {
+        ...record,
+        pullRequests: tracked,
+        ...(retained ? { reviewReceipts: retained } : {}),
+      };
     },
     true,
     options,
@@ -942,6 +980,114 @@ export function claimAssignment(
 }
 
 /** Reserve a PR review or repair under the same cross-run ownership lock as issue work. */
+type RepairCheckout = NonNullable<RunRecord["repairCheckouts"]>[number];
+
+/** Claim an exact PR before any worktree creation, under the same lock as PR handoffs. */
+export function reserveRepairCheckout(
+  runId: string,
+  claim: RepairCheckout,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    if (claim.status !== "reserved" || claim.digest !== undefined) {
+      throw new DirectorRefusal("conflict", "An unstarted checkout claim is required");
+    }
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      for (const entry of await listRuns(options)) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
+        }
+        if (
+          entry.record.assignments.some((item) =>
+            isActiveForPr(item, claim.repository, claim.number) ||
+            ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
+              item.worktree === claim.path
+          ) ||
+          entry.record.repairCheckouts?.some((item) =>
+            !["consumed", "cancelled"].includes(item.status) &&
+            (item.path === claim.path ||
+              item.repository.toLowerCase() === claim.repository.toLowerCase() &&
+                item.number === claim.number)
+          )
+        ) {
+          throw new DirectorRefusal("conflict", "The pull request already has active work");
+        }
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        const record = await readOwned(runId, identity, options, call);
+        const key = assignmentKey(claim.repository, claim.number, "pr");
+        requireRecovered(record, key);
+        if (
+          record.pendingQuestions.some((question) =>
+            !question.answer &&
+            (!question.assignment || question.assignment.toLowerCase() === key.toLowerCase())
+          )
+        ) {
+          throw new DirectorRefusal("conflict", "A pending decision blocks the repair");
+        }
+        if (record.scope.kind === "prs") {
+          const tracked = record.pullRequests?.find((item) =>
+            item.pullRequest.repository.toLowerCase() === claim.repository.toLowerCase() &&
+            item.pullRequest.number === claim.number
+          );
+          if (
+            !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
+            tracked.pullRequest.draft !== (claim.draft === true) ||
+            tracked.pullRequest.head !== claim.head ||
+            tracked.pullRequest.baseBranch !== claim.baseBranch || tracked.baseTip !== claim.baseTip
+          ) {
+            throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
+          }
+        } else if (
+          !record.assignments.some((item) =>
+            item.repository.toLowerCase() === claim.repository.toLowerCase() &&
+            item.pullRequest?.number === claim.number
+          )
+        ) {
+          throw new DirectorRefusal("conflict", "The pull request is outside the run");
+        }
+        return await save(
+          { ...record, repairCheckouts: [...record.repairCheckouts ?? [], claim] },
+          options,
+        );
+      }, options);
+    }, options);
+  });
+}
+
+/** Advance only the matching one-use checkout claim; interrupted creation stays reserved. */
+export function advanceRepairCheckout(
+  runId: string,
+  id: string,
+  from: RepairCheckout["status"],
+  to: "fetching" | "creating" | "created" | "cancelled",
+  digest: string | undefined,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const claim = record.repairCheckouts?.find((item) => item.id === id);
+      const allowed = from === "reserved" && ["fetching", "created", "cancelled"].includes(to) ||
+        from === "fetching" && ["creating", "cancelled"].includes(to) ||
+        from === "creating" && to === "created";
+      if (
+        !claim || claim.status !== from || !allowed ||
+        (to === "created" ? !digest || !/^[0-9a-f]{64}$/i.test(digest) : digest !== undefined)
+      ) {
+        throw new DirectorRefusal("conflict", "The repair checkout claim changed");
+      }
+      claim.status = to;
+      if (digest) claim.digest = digest;
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
 export function claimPullRequestAction(
   runId: string,
   request: HandoffRequest,
@@ -968,9 +1114,30 @@ export function claimPullRequestAction(
           throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
         }
         const held = run.record.assignments.find((item) =>
-          isActiveForPr(item, request.repository, request.number)
+          isActiveForPr(item, request.repository, request.number) ||
+          request.skill === "fix-pr" && ACTIVE_STATUSES.includes(item.status) &&
+            item.skill === "fix-pr" && item.worktree === request.prAction!.worktree
         );
         if (held) throw new DirectorRefusal("conflict", `${key} already has active work`);
+        const checkout = run.record.repairCheckouts?.find((item) =>
+          !["consumed", "cancelled"].includes(item.status) &&
+          (item.repository.toLowerCase() === request.repository.toLowerCase() &&
+              item.number === request.number ||
+            request.skill === "fix-pr" && item.path === request.prAction!.worktree)
+        );
+        if (
+          checkout &&
+          (run.runId !== runId || request.skill !== "fix-pr" ||
+            checkout.repository.toLowerCase() !== request.repository.toLowerCase() ||
+            checkout.number !== request.number || checkout.status !== "created" ||
+            checkout.path !== request.prAction!.worktree ||
+            checkout.digest !== request.prAction!.worktreeDigest ||
+            checkout.head !== request.prAction!.head ||
+            checkout.baseTip !== request.prAction!.baseTip ||
+            checkout.baseBranch !== request.prAction!.baseBranch)
+        ) {
+          throw new DirectorRefusal("conflict", `${key} has a different active checkout claim`);
+        }
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
         await recheckIdentity(identity, options);
@@ -1004,6 +1171,11 @@ export function claimPullRequestAction(
           throw new DirectorRefusal("conflict", "The PR is not tracked by this run");
         }
         const next = addHandoffIntent(record, request, handoffId, nowIso(options));
+        const checkout = next.repairCheckouts?.find((item) =>
+          item.repository.toLowerCase() === request.repository.toLowerCase() &&
+          item.number === request.number && item.status === "created"
+        );
+        if (checkout) checkout.status = "consumed";
         return { record: await save(next, options), key, handoffId };
       }, options);
     }, options);
@@ -1062,6 +1234,58 @@ export function consumePrLaunch(
   );
 }
 
+/** Save the identity emitted by the consumed agy launch before its worker may post a review. */
+export function recordAgyPrStart(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionRef: string,
+  model: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return recordPrWorkerStart(runId, key, handoffId, sessionRef, model, "agy", options);
+}
+
+export function recordClaudePrStart(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionRef: string,
+  model: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return recordPrWorkerStart(runId, key, handoffId, sessionRef, model, "claude-code", options);
+}
+
+function recordPrWorkerStart(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionRef: string,
+  model: string,
+  tool: "agy" | "claude-code",
+  options: DirectorOptions,
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key), handoff = assignment?.handoffs.at(-1);
+      if (
+        !assignment || assignment.targetKind !== "pr" || assignment.worker.tool !== tool ||
+        assignment.worker.model !== model ||
+        assignment.status !== "intended" || assignment.prAction?.launchConsumed !== true ||
+        !handoff || handoff.id !== handoffId ||
+        handoff.outcome || handoff.started || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionRef)
+      ) throw new DirectorRefusal("conflict", "The PR worker start is not current");
+      handoff.started = { sessionRef, reportedModel: model };
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
 /** Record what the worker's own result showed after dispatch; see `recordHandoffOutcome`. */
 export function recordOutcome(
   runId: string,
@@ -1073,6 +1297,39 @@ export function recordOutcome(
   return changeRun(
     runId,
     (record) => recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options)),
+    true,
+    options,
+  );
+}
+
+/** Record a later terminal event without replacing the verified handoff identity. */
+export function recordCodexTerminal(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionId: string,
+  turnStatus: "finished" | "failed",
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const assignment = activeAssignment(record, key);
+      const handoff = assignment?.handoffs.at(-1);
+      if (
+        !assignment || assignment.worker.tool !== "codex" || assignment.status !== "dispatched" ||
+        assignment.worker.sessionRef !== sessionId || handoff?.id !== handoffId ||
+        handoff.outcome?.status !== "dispatched" || handoff.outcome.sessionRef !== sessionId ||
+        handoff.outcome.turnStatus !== undefined
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Codex handoff changed or already has a terminal result",
+        );
+      }
+      handoff.outcome.turnStatus = turnStatus;
+      return record;
+    },
     true,
     options,
   );
@@ -1121,6 +1378,36 @@ export async function claimContinuation(
   return { record, continuationId };
 }
 
+/** Attach a single native follow-up to its already reserved continuation. */
+export function recordNativeContinuation(
+  runId: string,
+  key: string,
+  id: string,
+  evidence: NonNullable<NonNullable<RunRecord["assignments"][number]["continuation"]>["native"]>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
+      if (
+        !assignment || assignment.worker.tool !== "codex" || !continuation ||
+        continuation.id !== id || continuation.outcome || continuation.native ||
+        assignment.worker.sessionRef !== evidence.sessionId ||
+        assignment.worktreeDigest !== evidence.worktreeDigest ||
+        record.coordinator.sessionId !== evidence.coordinatorSessionId
+      ) {
+        throw new DirectorRefusal("conflict", "The native continuation changed before preparation");
+      }
+      continuation.native = evidence;
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
 export function recordContinuation(
   runId: string,
   key: string,
@@ -1131,6 +1418,7 @@ export function recordContinuation(
   question: Omit<PendingQuestion, "answer"> | undefined,
   limit: UsageLimit | undefined,
   options: DirectorOptions = {},
+  worktreeSnapshot?: { path: string; digest: string },
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -1144,7 +1432,22 @@ export function recordContinuation(
         observableChange,
         nowIso(options),
       );
-      const withQuestion = question ? addPendingQuestion(next, question) : next;
+      let verified = next;
+      const assignment = activeAssignment(next, key);
+      if (
+        assignment?.worktree && assignment.continuation?.outcome?.status === "observed" &&
+        assignment.continuation.outcome.attempted
+      ) {
+        const digest = worktreeSnapshot?.path === assignment.worktree &&
+            /^[0-9a-f]{64}$/i.test(worktreeSnapshot.digest)
+          ? worktreeSnapshot.digest
+          : undefined;
+        verified = setAssignmentProgress(next, key, assignment.handoffs.at(-1)!.id, {
+          worktree: assignment.worktree,
+          ...(digest ? { worktreeDigest: digest } : {}),
+        });
+      }
+      const withQuestion = question ? addPendingQuestion(verified, question) : verified;
       return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
     },
     true,
@@ -1340,6 +1643,169 @@ export function recordAssignmentProgress(
   );
 }
 
+/** Publish the post-turn fingerprint only for the exact still-owned PR worker. */
+export function recordVerifiedPrWorktree(
+  runId: string,
+  expected: RunRecord["assignments"][number],
+  digest: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const current = activeAssignment(record, expected.key);
+      if (
+        !current || JSON.stringify(current) !== JSON.stringify(expected) ||
+        current.status !== "dispatched" ||
+        current.skill !== "fix-pr" || !current.worktree || !current.handoffs.at(-1)?.id ||
+        !verifiedWorktreeTurn(current) ||
+        (current.worktreeDigest !== undefined && current.worktreeDigest !== digest &&
+          (!current.worktreeObservedTurn ||
+            current.worktreeObservedTurn === verifiedWorktreeTurn(current))) ||
+        !/^[0-9a-f]{64}$/i.test(digest)
+      ) {
+        throw new DirectorRefusal("conflict", "The PR worker changed during checkout inspection");
+      }
+      return setAssignmentProgress(record, current.key, current.handoffs.at(-1)!.id, {
+        worktree: current.worktree,
+        worktreeDigest: digest,
+      });
+    },
+    true,
+    options,
+  );
+}
+
+/** Save an independently located checkout only while the guarded issue owner is unchanged. */
+export function associateVerifiedIssueWorktree(
+  runId: string,
+  expected: RunRecord["assignments"][number],
+  checkout: { path: string; digest: string },
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    if (
+      expected.skill !== "work-issue" || expected.targetKind === "pr" ||
+      !checkout.path.startsWith("/tmp/agy-worktrees/") || !/^[0-9a-f]{64}$/.test(checkout.digest)
+    ) {
+      throw new DirectorRefusal("conflict", "Invalid worker checkout evidence");
+    }
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      for (const entry of await listRuns(options)) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "Issue ownership is unreadable");
+        }
+        if (
+          entry.runId !== runId &&
+          entry.record.assignments.some((item) =>
+            item.key.toLowerCase() === expected.key.toLowerCase() &&
+            ACTIVE_STATUSES.includes(item.status)
+          )
+        ) throw new DirectorRefusal("conflict", "Another run owns the issue");
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        const record = await readOwned(runId, identity, options, call);
+        const current = activeAssignment(record, expected.key);
+        if (
+          !current || JSON.stringify(current) !== JSON.stringify(expected) ||
+          current.status !== "dispatched" || !verifiedWorktreeTurn(current) ||
+          (current.worktree !== undefined && current.worktree !== checkout.path) ||
+          (current.worktreeDigest !== undefined && current.worktreeDigest !== checkout.digest &&
+            (!current.worktreeObservedTurn ||
+              current.worktreeObservedTurn === verifiedWorktreeTurn(current))) ||
+          !current.handoffs.at(-1)?.id
+        ) {
+          throw new DirectorRefusal("conflict", "The worker changed during checkout inspection");
+        }
+        return await save(
+          setAssignmentProgress(record, current.key, current.handoffs.at(-1)!.id, {
+            worktree: checkout.path,
+            worktreeDigest: checkout.digest,
+          }),
+          options,
+        );
+      }, options);
+    }, options);
+  });
+}
+
+/** Associate a freshly verified worker PR without racing another run's PR claim. */
+export function associateVerifiedIssuePr(
+  runId: string,
+  expected: RunRecord["assignments"][number],
+  handoffId: string,
+  number: number,
+  head: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    if (
+      !Number.isSafeInteger(number) || number < 1 || expected.skill !== "work-issue" ||
+      expected.targetKind === "pr" || !/^[0-9a-f]{40}$/i.test(head)
+    ) throw new DirectorRefusal("conflict", "Invalid worker PR evidence");
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      for (const entry of await listRuns(options)) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
+        }
+        if (
+          entry.record.assignments.some((item) =>
+            isActiveForPr(item, expected.repository, number) &&
+            !(entry.runId === runId && item.key.toLowerCase() === expected.key.toLowerCase())
+          ) || entry.record.repairCheckouts?.some((item) =>
+            item.repository.toLowerCase() === expected.repository.toLowerCase() &&
+            item.number === number &&
+            !["consumed", "cancelled"].includes(item.status)
+          )
+        ) throw new DirectorRefusal("conflict", "Another worker owns the pull request");
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal("conflict", "The coordinator changed");
+        }
+        const record = await readOwned(runId, identity, options, call);
+        requireRecovered(record, expected.key);
+        const current = activeAssignment(record, expected.key);
+        if (
+          !current || JSON.stringify(current) !== JSON.stringify(expected) ||
+          current.status !== "dispatched" ||
+          current.handoffs.at(-1)?.id !== handoffId || record.pendingQuestions.some((question) =>
+            !question.answer &&
+            (!question.assignment ||
+              question.assignment.toLowerCase() === expected.key.toLowerCase())
+          )
+        ) {
+          throw new DirectorRefusal("conflict", "The worker or pending questions changed");
+        }
+        let next = setAssignmentProgress(record, expected.key, handoffId, {
+          pullRequest: { number },
+        });
+        activeAssignment(next, expected.key)!.pullRequest!.verifiedHead = head;
+        const turn = current.continuation
+          ? current.continuation.outcome?.status === "observed" &&
+              current.continuation.outcome.attempted
+            ? current.continuation.outcome.turnStatus
+            : undefined
+          : current.handoffs.at(-1)?.outcome?.turnStatus;
+        if (turn === "finished") {
+          next = endAssignment(
+            next,
+            expected.key,
+            handoffId,
+            "completed",
+            "Verified worker pull request is ready for review",
+          );
+        }
+        return await save(next, options);
+      }, options);
+    }, options);
+  });
+}
+
 /** Complete, fail or release an assignment, freeing it for a new owner. */
 export function finishAssignment(
   runId: string,
@@ -1365,6 +1831,15 @@ export function finishVerifiedPrAssignment(
   status: "completed" | "failed",
   reason: string,
   options: DirectorOptions = {},
+  receipt?: {
+    repository: string;
+    number: number;
+    head: string;
+    baseTip: string;
+    reviewer: string;
+    approved?: boolean;
+  },
+  verifiedHead?: string,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -1383,7 +1858,70 @@ export function finishVerifiedPrAssignment(
           "The PR worker or pending questions changed during verification",
         );
       }
-      return endAssignment(record, assignment.key, handoffId, status, reason);
+      const next = endAssignment(record, assignment.key, handoffId, status, reason);
+      if (verifiedHead !== undefined) {
+        if (assignment.skill !== "fix-pr" || !/^[0-9a-f]{40}$/i.test(verifiedHead)) {
+          throw new DirectorRefusal("conflict", "The repaired head is invalid");
+        }
+        const finished = next.assignments.findLast((item) =>
+          item.key === assignment.key && item.handoffs.at(-1)?.id === handoffId
+        );
+        if (!finished?.pullRequest) {
+          throw new DirectorRefusal("conflict", "The repair target is unavailable");
+        }
+        finished.pullRequest.verifiedHead = verifiedHead;
+      }
+      if (receipt) {
+        const action = assignment.prAction;
+        if (
+          status !== "completed" || assignment.skill !== "pr-review" || !action ||
+          receipt.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+          receipt.number !== assignment.number || receipt.head !== action.head ||
+          receipt.baseTip !== action.baseTip || !receipt.reviewer.trim()
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The review receipt does not match the reviewed action",
+          );
+        }
+        next.reviewReceipts = [
+          ...(next.reviewReceipts ?? []).filter((item) =>
+            item.repository.toLowerCase() !== receipt.repository.toLowerCase() ||
+            item.number !== receipt.number
+          ),
+          receipt,
+        ];
+        if (next.scope.kind === "prs") {
+          const tracked = next.pullRequests?.filter((item) =>
+            item.pullRequest.number === receipt.number && item.pullRequest.state === "open" &&
+            item.pullRequest.head === receipt.head && item.baseTip === receipt.baseTip
+          ) ?? [];
+          if (tracked.length !== 1) {
+            throw new DirectorRefusal("conflict", "The tracked pull request changed during review");
+          }
+          next.pullRequests = next.pullRequests?.map((item) => {
+            if (
+              item.pullRequest.number !== receipt.number || item.pullRequest.state !== "open" ||
+              item.pullRequest.head !== receipt.head || item.baseTip !== receipt.baseTip
+            ) {
+              return item;
+            }
+            if (receipt.approved === false) {
+              const { approval: _approval, ...withoutApproval } = item;
+              return withoutApproval;
+            }
+            return {
+              ...item,
+              approval: {
+                head: receipt.head,
+                baseTip: receipt.baseTip,
+                reviewer: receipt.reviewer,
+              },
+            };
+          });
+        }
+      }
+      return next;
     },
     true,
     options,

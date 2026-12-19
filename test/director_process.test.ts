@@ -70,6 +70,7 @@ function issue(number: number): HandoffRequest {
 async function twoRuns(fx: DirectorFixture): Promise<[RunRecord, RunRecord]> {
   await fx.session(SESSION_A);
   await fx.session(SESSION_B);
+  await fx.invocation(SESSION_B, "urgent issues web-jam-back");
   return [
     await startRun(EPIC_SCOPE, fx.options(SESSION_A)),
     await startRun(URGENT_SCOPE, fx.options(SESSION_B)),

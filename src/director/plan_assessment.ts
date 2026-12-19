@@ -1,0 +1,625 @@
+/** Bind planning judgments to freshly inspected issue and existing-work evidence. */
+import { join } from "@std/path";
+import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
+import { loadModelLabels } from "../shared/model_label_rule.ts";
+import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
+import { type DirectorIssue, issueKey } from "./discovery.ts";
+import type { DiscoveryProducer } from "./discovery_seam.ts";
+import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
+import { checkIssueEligibility } from "./eligibility.ts";
+import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
+import { readCodexBalances } from "./codex_capacity.ts";
+import { type Allowance, operatorCapacity } from "./operator_capacity.ts";
+import { type Capacity, readAgyBalances } from "./quota.ts";
+import { modelIdentity } from "./model_identity.ts";
+import { readNativeWorkers } from "./native_capacity.ts";
+import { nativeTaskName } from "./native_handoff.ts";
+import type { PlanChoice, PlanEvidence } from "./plan.ts";
+import { githubExistingBranches, hasPostMergeManualStep } from "./readiness.ts";
+import { allowanceForWorker, isActive, type WorkerTool } from "./record.ts";
+import { type DirectorOptions, updateRun } from "./run.ts";
+import { listRuns } from "./store.ts";
+import { digest as issueDigest, normalized, type PickupSource, validateIssue } from "./routing.ts";
+
+export interface Judgment {
+  key: string;
+  worker: string;
+  tool: WorkerTool;
+  effort: string;
+  reviewer: string;
+  minutes: number;
+  uncertain: boolean;
+  fitsCapacity: boolean;
+}
+interface PlanJudgments {
+  digest: string;
+  places: number;
+  choices: Judgment[];
+  minimums: Partial<Record<Allowance, number>>;
+}
+interface SavedJudgments extends PlanJudgments {
+  sessionId: string;
+}
+export interface PlanSource {
+  /** A positive clean result means no existing branch, open work or historical related PR. */
+  inspect(issue: DirectorIssue): Promise<"clean" | "active" | "history">;
+  nativeWorkers?(sessionId: string, options: DirectorOptions): Promise<string[]>;
+  capacities?(runId: string, options: DirectorOptions): Promise<PlanningCapacities>;
+}
+
+export type PlanningCapacities = Record<Allowance, { status: Capacity; remaining: number[] }>;
+
+function canonicalSnapshot(snapshot: import("./discovery.ts").DiscoverySnapshot) {
+  const issues = (items: DirectorIssue[]) =>
+    items.map((item) => ({ ...item, labels: [...item.labels].sort() }));
+  return {
+    ...snapshot,
+    selected: issues(snapshot.selected),
+    issues: issues(snapshot.issues),
+    dependencyClear: issues(snapshot.dependencyClear),
+    unverified: issues(snapshot.unverified),
+  };
+}
+
+async function planDigest(value: {
+  runId: string;
+  provenance: unknown;
+  scope: unknown;
+  snapshot: import("./discovery.ts").DiscoverySnapshot;
+  work: unknown;
+  nativeDigest: string;
+  capacities: PlanningCapacities;
+  invocation: string;
+}) {
+  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+  return await invocationDigest(JSON.stringify({
+    runId: value.runId,
+    provenance: value.provenance,
+    scope: value.scope,
+    snapshot: canonicalSnapshot(value.snapshot),
+    work: value.work,
+    nativeDigest: value.nativeDigest,
+    capacityStates: Object.fromEntries(names.map((name) => [name, value.capacities[name].status])),
+    arguments: value.invocation,
+  }));
+}
+
+export async function planningCapacities(
+  runId: string,
+  options: DirectorOptions,
+): Promise<PlanningCapacities> {
+  const [codex, agy, reports] = await Promise.all([
+    readCodexBalances(options),
+    readAgyBalances(options.now?.(), options.env),
+    Promise.all(
+      (["codex", "claude-code", "agy-gemini", "agy-claude-gpt"] as const).map((name) =>
+        operatorCapacity(runId, name, options)
+      ),
+    ),
+  ]);
+  const merge = (provider: Capacity, report: Capacity | "none", remaining: number[]) => ({
+    status: provider === "exhausted" || report === "exhausted"
+      ? "exhausted" as const
+      : report === "unknown"
+      ? "unknown" as const
+      : provider === "available" || report === "available"
+      ? "available" as const
+      : "unknown" as const,
+    remaining,
+  });
+  const windows = (value: { weekly?: number; fiveHour?: number }) =>
+    value.weekly === undefined || value.fiveHour === undefined
+      ? []
+      : [value.weekly, value.fiveHour];
+  return {
+    codex: merge(codex.status, reports[0], codex.remaining),
+    "claude-code": merge("unknown", reports[1], []),
+    "agy-gemini": merge(agy.gemini.status, reports[2], windows(agy.gemini)),
+    "agy-claude-gpt": merge(agy.claude.status, reports[3], windows(agy.claude)),
+  };
+}
+
+const reference =
+  /\b(?:closes|fixes|resolves|part of)\s+((?:[a-z0-9_.-]+\/)?[a-z0-9_.-]+)?#([1-9][0-9]*)(?![0-9])/gi;
+
+/** Check historical PRs as well as existing branches: unknown prior contributors must hold. */
+export function githubPlanSource(
+  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+  history: (repo: string) => Promise<unknown> = readHistory,
+  existing: (directory: string, repo: string, number: number) => Promise<boolean> = (
+    directory,
+    repo,
+    number,
+  ) => githubExistingBranches(directory)(repo, number),
+): PlanSource {
+  // This source is made once per inspection, so all issues in a repository share one fresh read.
+  const histories = new Map<string, Promise<unknown[]>>();
+  function repositoryHistory(repo: string): Promise<unknown[]> {
+    const key = repo.toLowerCase();
+    let pending = histories.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const pages = await history(repo);
+        if (
+          !Array.isArray(pages) || !pages.length || pages.some((page) =>
+            !Array.isArray(page) || page.length > 100
+          ) ||
+          pages.slice(0, -1).some((page) => page.length !== 100)
+        ) throw new Error("PR history is incomplete");
+        return pages.flat();
+      })();
+      histories.set(key, pending);
+    }
+    return pending;
+  }
+  return {
+    async inspect(issue) {
+      const home = env("HOME");
+      if (!home || issue.ref.repo.split("/")[0].toLowerCase() !== "webjamapps") {
+        throw new Error("Repository is unavailable");
+      }
+      const repoDir = join(home, "WebJamApps", issue.ref.repo.split("/")[1]);
+      if (await existing(repoDir, issue.ref.repo, issue.ref.number)) return "active";
+      const entries = await repositoryHistory(issue.ref.repo);
+      const expected = issue.ref.repo.toLowerCase(), short = expected.split("/")[1];
+      let foundHistory = false;
+      for (const value of entries) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error("PR history is malformed");
+        }
+        const entry = value as Record<string, unknown>;
+        if (
+          typeof entry.headRefName !== "string" ||
+          (entry.body !== null && typeof entry.body !== "string") ||
+          !["open", "closed"].includes(String(entry.state))
+        ) throw new Error("PR history is malformed");
+        const branchIssue = /^(?:agy|gemini|claude|codex)\/([0-9]+)(?:-|$)/i.exec(
+          entry.headRefName,
+        )?.[1];
+        if (branchIssue === String(issue.ref.number)) {
+          if (entry.state === "open") return "active";
+          foundHistory = true;
+        }
+        for (const match of ((entry.body as string | null) ?? "").matchAll(reference)) {
+          if (
+            Number(match[2]) === issue.ref.number &&
+            (!match[1] || [expected, short].includes(match[1].toLowerCase()))
+          ) {
+            if (entry.state === "open") return "active";
+            foundHistory = true;
+          }
+        }
+      }
+      return foundHistory ? "history" : "clean";
+    },
+  };
+}
+
+async function readHistory(repo: string): Promise<unknown> {
+  const result = await new Deno.Command("gh", {
+    args: [
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${repo}/pulls?state=all&per_page=100`,
+      "--jq",
+      "map(map({body,state,headRefName:.head.ref}))",
+    ],
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!result.success || result.stdout.length > 64 * 1024 * 1024) {
+    throw new Error("PR history is unavailable");
+  }
+  return JSON.parse(new TextDecoder().decode(result.stdout));
+}
+
+export function modelLabel(choice: Judgment): string | undefined {
+  return choice.tool === "codex"
+    ? CODEX_LABELS[choice.worker]
+    : choice.tool === "claude-code"
+    ? CLAUDE_LABELS[choice.worker]
+    : choice.tool === "agy"
+    ? AGY_MODEL_FAMILIES.find((family) =>
+      `${family.slugStem}-high` === choice.worker && choice.effort === "high"
+    )?.label
+    : undefined;
+}
+
+function eligibleChoice(
+  issue: DirectorIssue,
+  choice: Judgment,
+  capacities: PlanningCapacities,
+  stale?: {
+    key: string;
+    oldLabel: string;
+    workerLabel: string;
+    worker: string;
+    tool: string;
+    effort: string;
+    reviewer: string;
+    planDigest: string;
+    sessionId: string;
+    validUntil: string;
+  },
+  planDigest?: string,
+  sessionId?: string,
+  now = new Date(),
+): boolean {
+  const label = modelLabel(choice);
+  if (!label) return false;
+  if (checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible) return true;
+  const labels = issue.labels.filter((item) => loadModelLabels().has(item));
+  if (
+    stale && stale.key === issueKey(issue.ref) && stale.planDigest === planDigest &&
+    stale.sessionId === sessionId && Date.parse(stale.validUntil) > now.getTime() &&
+    labels.length === 1 && labels[0] === stale.oldLabel && label === stale.workerLabel &&
+    choice.worker === stale.worker && choice.tool === stale.tool &&
+    choice.effort === stale.effort &&
+    choice.reviewer === stale.reviewer
+  ) return true;
+  return labels.length === 1 && labels[0] === "Opus" && ["Neon", "Terra"].includes(label) &&
+    capacities["claude-code"].status === "exhausted" &&
+    (label !== "Terra" || capacities["agy-gemini"].status === "exhausted");
+}
+
+function validInput(input: unknown): input is PlanJudgments {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+  const value = input as Record<string, unknown>;
+  if (
+    Object.keys(value).sort().join(",") !== "choices,digest,minimums,places" ||
+    typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest) ||
+    !Number.isSafeInteger(value.places) || (value.places as number) < 0 ||
+    (value.places as number) > 2 || !Array.isArray(value.choices) || value.choices.length > 1000 ||
+    !value.minimums || typeof value.minimums !== "object" || Array.isArray(value.minimums) ||
+    Object.entries(value.minimums).some(([key, amount]) =>
+      !["codex", "claude-code", "agy-gemini", "agy-claude-gpt"].includes(key) ||
+      typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0 || amount > 1
+    )
+  ) return false;
+  return value.choices.every((raw: unknown) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+    const choice = raw as Record<string, unknown>;
+    return Object.keys(choice).sort().join(",") ===
+        "effort,fitsCapacity,key,minutes,reviewer,tool,uncertain,worker" &&
+      typeof choice.key === "string" && typeof choice.worker === "string" &&
+      typeof choice.tool === "string" &&
+      typeof choice.effort === "string" && typeof choice.reviewer === "string" &&
+      typeof choice.minutes === "number" && Number.isFinite(choice.minutes) && choice.minutes > 0 &&
+      choice.minutes <= 100000 &&
+      typeof choice.uncertain === "boolean" && typeof choice.fitsCapacity === "boolean";
+  });
+}
+
+export async function challengePlan(
+  runId: string,
+  discover: DiscoveryProducer,
+  options: DirectorOptions = {},
+  source: PlanSource = githubPlanSource(options.env),
+) {
+  const { identity, record } = await requireOwnedRun(runId, options);
+  if (record.scope.kind === "prs") throw new Error("PR runs do not have an issue plan");
+  const scope = record.scope.kind === "epic"
+    ? { kind: "epic" as const, ref: { repo: record.scope.repository, number: record.scope.epic } }
+    : { kind: "urgent" as const, repo: record.scope.repository };
+  const snapshot = await discover(scope);
+  const relevant = snapshot.issues.filter((issue) =>
+    issue.state === "open" && !issue.epic &&
+    !(issue.labels.some((label) => label.toLowerCase() === "josh") &&
+      !hasPostMergeManualStep(issue.body))
+  );
+  const work: Array<{ key: string; state: "clean" | "active" | "history" }> = [];
+  for (let index = 0; index < relevant.length; index += 4) {
+    work.push(
+      ...await Promise.all(
+        relevant.slice(index, index + 4).map(async (issue) => ({
+          key: issueKey(issue.ref),
+          state: await source.inspect(issue),
+        })),
+      ),
+    );
+  }
+  if (work.some((item) => !["clean", "active", "history"].includes(item.state))) {
+    throw new Error("Work evidence is incomplete");
+  }
+  const provenance = assessmentProvenance(record);
+  const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
+  const native = await (source.nativeWorkers ?? readNativeWorkers)(identity.sessionId, options);
+  const capacities = await (source.capacities ?? planningCapacities)(runId, options);
+  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+  if (
+    !capacities || names.some((name) =>
+      !capacities[name] ||
+      !["available", "exhausted", "unknown"].includes(capacities[name].status) ||
+      !Array.isArray(capacities[name].remaining) || capacities[name].remaining.some((amount) =>
+        typeof amount !== "number" || !Number.isFinite(amount) || amount < 0 || amount > 1
+      )
+    )
+  ) throw new Error("Allowance evidence is malformed");
+  const nativeDigest = await invocationDigest(JSON.stringify(native));
+  const digest = await planDigest({
+    runId,
+    provenance,
+    scope,
+    snapshot,
+    work,
+    nativeDigest,
+    capacities,
+    invocation: call.arguments,
+  });
+  return {
+    runId,
+    provenance,
+    scope,
+    snapshot,
+    work,
+    nativeWorkers: native.length,
+    nativeDigest,
+    capacities,
+    invocation: call.arguments,
+    digest,
+  };
+}
+
+/** Carry a plan across only the exact verified standing Opus label correction. */
+export async function refreshRoutedPlan(
+  runId: string,
+  routeId: string,
+  pickup: PickupSource,
+  discover: DiscoveryProducer,
+  options: DirectorOptions = {},
+  source: PlanSource = githubPlanSource(options.env),
+  kind: "fallback" | "stale" = "fallback",
+): Promise<void> {
+  const { record } = await requireOwnedRun(runId, options);
+  const intent = kind === "fallback"
+    ? record.routingIntents?.find((item) => item.id === routeId)
+    : record.staleIntents?.find((item) => item.id === routeId);
+  const assignment = intent &&
+    record.assignments.find((item) =>
+      item.key === intent.assignment && item.status === "intended" &&
+      item.handoffs.at(-1)?.id === intent.handoffId
+    );
+  const saved = record.planJudgments as SavedJudgments | undefined;
+  if (
+    !intent || intent.status !== "verified" || !assignment || !saved ||
+    saved.sessionId !== record.coordinator.sessionId ||
+    !validInput({
+      digest: saved.digest,
+      places: saved.places,
+      choices: saved.choices,
+      minimums: saved.minimums,
+    })
+  ) throw new Error("The verified fallback plan is unavailable");
+  const originalLabel = "originalLabel" in intent ? intent.originalLabel : intent.oldLabel;
+  if (kind === "stale") {
+    const receipt = record.staleAssessment as {
+      evidenceRef?: string;
+      sessionId?: string;
+      validUntil?: string;
+    } | undefined;
+    if (
+      !("evidenceRef" in intent) || receipt?.evidenceRef !== intent.evidenceRef ||
+      receipt.sessionId !== record.coordinator.sessionId ||
+      !(Date.parse(receipt.validUntil ?? "") > (options.now?.() ?? new Date()).getTime())
+    ) {
+      throw new Error("The triage judgment is no longer current");
+    }
+  }
+  const issue = await pickup.readIssue(assignment.repository, assignment.number);
+  validateIssue(issue, assignment.repository, assignment.number);
+  const labels = issue.labels.filter((label) => loadModelLabels().has(label));
+  if (
+    labels.length !== 1 || labels[0] !== intent.workerLabel ||
+    await issueDigest(normalized(issue, [
+        ...issue.labels.filter((label) => label !== intent.workerLabel),
+        originalLabel,
+      ])) !== intent.metadataDigest
+  ) throw new Error("The corrected issue changed");
+  const current = await challengePlan(runId, discover, options, source);
+  if (saved.digest === current.digest) return;
+  const restore = (items: DirectorIssue[]) =>
+    items.map((item) => {
+      if (issueKey(item.ref) !== assignment.key.toLowerCase()) return item;
+      const modelLabels = item.labels.filter((label) => loadModelLabels().has(label));
+      if (modelLabels.length !== 1 || modelLabels[0] !== intent.workerLabel) {
+        throw new Error("The corrected issue changed in discovery");
+      }
+      return {
+        ...item,
+        labels: [
+          ...item.labels.filter((label) => label !== intent.workerLabel),
+          originalLabel,
+        ],
+      };
+    });
+  const snapshot = {
+    ...current.snapshot,
+    selected: restore(current.snapshot.selected),
+    issues: restore(current.snapshot.issues),
+    dependencyClear: restore(current.snapshot.dependencyClear),
+    unverified: restore(current.snapshot.unverified),
+  };
+  if (await planDigest({ ...current, snapshot }) !== saved.digest) {
+    throw new Error("Planning evidence changed beyond the verified fallback correction");
+  }
+  await updateRun(runId, (latest) => {
+    if (
+      JSON.stringify(latest.planJudgments) !== JSON.stringify(saved) ||
+      !(kind === "fallback" ? latest.routingIntents : latest.staleIntents)?.some((item) =>
+        JSON.stringify(item) === JSON.stringify(intent)
+      ) ||
+      kind === "stale" &&
+        JSON.stringify(latest.staleAssessment) !== JSON.stringify(record.staleAssessment) ||
+      !latest.assignments.some((item) => JSON.stringify(item) === JSON.stringify(assignment))
+    ) {
+      throw new Error("Fallback ownership changed during replanning");
+    }
+    return { ...latest, planJudgments: { ...saved, digest: current.digest } };
+  }, options);
+}
+
+export async function attestPlan(
+  runId: string,
+  input: unknown,
+  discover: DiscoveryProducer,
+  options: DirectorOptions = {},
+  source: PlanSource = githubPlanSource(options.env),
+): Promise<void> {
+  if (!validInput(input)) throw new Error("Planning judgments are malformed");
+  const current = await challengePlan(runId, discover, options, source);
+  if (input.digest !== current.digest) throw new Error("Planning evidence changed");
+  const { record } = await requireOwnedRun(runId, options);
+  const stale = record.staleAssessment as Parameters<typeof eligibleChoice>[3];
+  const issues = new Map(current.snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
+  const seen = new Set<string>();
+  for (const choice of input.choices) {
+    const issue = issues.get(choice.key);
+    const label = modelLabel(choice);
+    const id =
+      `${choice.key}\0${choice.tool}\0${choice.worker}\0${choice.effort}\0${choice.reviewer}`;
+    if (
+      !issue || issue.state !== "open" || issue.epic || !label || !modelIdentity(choice.reviewer) ||
+      !choice.effort ||
+      !eligibleChoice(
+        issue,
+        choice,
+        current.capacities,
+        stale,
+        current.digest,
+        record.coordinator.sessionId,
+        options.now?.() ?? new Date(),
+      ) || seen.has(id)
+    ) {
+      throw new Error("A planning choice is outside the live issue or model lane");
+    }
+    seen.add(id);
+  }
+  const saved: SavedJudgments = { ...input, sessionId: current.provenance.sessionId };
+  await updateRun(runId, (record) => ({ ...record, planJudgments: saved }), options);
+}
+
+export async function readAssessedPlan(
+  runId: string,
+  discover: DiscoveryProducer,
+  options: DirectorOptions = {},
+  source: PlanSource = githubPlanSource(options.env),
+): Promise<PlanEvidence> {
+  const { record } = await requireOwnedRun(runId, options);
+  const saved = record.planJudgments as SavedJudgments | undefined;
+  if (
+    !saved ||
+    !validInput({
+      digest: saved.digest,
+      places: saved.places,
+      choices: saved.choices,
+      minimums: saved.minimums,
+    }) ||
+    saved.sessionId !== record.coordinator.sessionId
+  ) throw new Error("Current planning judgments are required");
+  const current = await challengePlan(runId, discover, options, source);
+  if (saved.digest !== current.digest) {
+    throw new Error("Planning evidence changed; reassess the plan");
+  }
+  const issues = new Map(current.snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
+  const work = new Map(current.work.map((item) => [item.key, item.state]));
+  const runs = await listRuns(options);
+  if (runs.some((item) => "unreadable" in item)) throw new Error("A Director run is unreadable");
+  const elsewhere = runs.flatMap((item) =>
+    "record" in item && item.runId !== runId ? item.record.assignments.filter(isActive) : []
+  );
+  const active = elsewhere.filter((assignment) => assignment.targetKind !== "pr").map((
+    assignment,
+  ) => assignment.key.toLowerCase()).filter((key) => issues.has(key));
+  const allAssignments = runs.flatMap((item) =>
+    "record" in item
+      ? item.record.assignments.filter(isActive).map((assignment) => ({
+        runId: item.runId,
+        assignment,
+      }))
+      : []
+  );
+  const native = await (source.nativeWorkers ?? readNativeWorkers)(
+    record.coordinator.sessionId,
+    options,
+  );
+  if (await invocationDigest(JSON.stringify(native)) !== current.nativeDigest) {
+    throw new Error("Native worker evidence changed");
+  }
+  const represented = new Set<string>(), occupied = new Set<string>();
+  for (const item of allAssignments) {
+    const assignment = item.assignment;
+    const inPlan = assignment.targetKind !== "pr" && issues.has(assignment.key.toLowerCase());
+    let path: string | undefined;
+    if (assignment.worker.tool === "codex" && assignment.handoffs.at(-1)) {
+      const task = await nativeTaskName(
+        assignment.handoffs.at(-1)!.id,
+        assignment.repository,
+        assignment.number,
+        assignment.skill,
+        assignment.worker.model,
+        assignment.worker.effort,
+        assignment.prAction?.promptDigest,
+      );
+      const matching = native.filter((name) => name.split("/").at(-1) === task);
+      if (matching.length > 1) throw new Error("Native worker ownership is ambiguous");
+      path = matching[0];
+      if (path) represented.add(path);
+    }
+    if (!inPlan) occupied.add(path ?? `${item.runId}:${assignment.key}`);
+  }
+  for (const name of native) if (!represented.has(name)) occupied.add(name);
+  const outsidePlaces = occupied.size;
+  for (const [key, state] of work) if (state === "active") active.push(key);
+  const choices: Record<string, PlanChoice[]> = {},
+    contributors: Record<string, string[]> = {},
+    reviewerSlots: Record<string, number> = {};
+  const codex = new Set(Object.values(CODEX_LABELS).map((label) => label.toLowerCase()));
+  const fits = (allowance: Allowance) => {
+    const capacity = current.capacities[allowance], required = saved.minimums[allowance];
+    return capacity.status === "available" && (capacity.remaining.length === 0 ||
+      (typeof required === "number" && capacity.remaining.every((amount) => amount >= required)));
+  };
+  for (const choice of saved.choices) {
+    const issue = issues.get(choice.key), label = modelLabel(choice);
+    if (
+      !issue || !label || work.get(choice.key) !== "clean" ||
+      !eligibleChoice(
+        issue,
+        choice,
+        current.capacities,
+        record.staleAssessment as Parameters<typeof eligibleChoice>[3],
+        current.digest,
+        record.coordinator.sessionId,
+        options.now?.() ?? new Date(),
+      )
+    ) continue;
+    const allowance = allowanceForWorker({
+      model: choice.worker,
+      tool: choice.tool,
+      effort: choice.effort,
+    });
+    if (!allowance) continue;
+    const reviewer = modelIdentity(choice.reviewer);
+    const knownReviewer = !!reviewer && codex.has(reviewer);
+    contributors[choice.key] = [];
+    reviewerSlots[choice.reviewer] = 1;
+    (choices[choice.key] ??= []).push({
+      ...choice,
+      allowance,
+      eligible: true,
+      reviewerEligible: true,
+      workerAvailable: choice.fitsCapacity && fits(allowance),
+      reviewerAvailable: choice.fitsCapacity && knownReviewer && fits("codex"),
+    });
+  }
+  return {
+    places: Math.max(0, saved.places - outsidePlaces),
+    active: [...new Set(active)],
+    manual: [],
+    contributors,
+    choices,
+    reviewerSlots,
+  };
+}

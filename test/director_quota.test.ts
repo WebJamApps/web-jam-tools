@@ -2,7 +2,9 @@ import { assertEquals } from "@std/assert";
 import {
   chooseOpusRoute,
   type OpusCapacityEvidence,
+  parseAgyBalances,
   parseAgyClaudeUsage,
+  parseAgyGeminiCapacity,
   parseGeminiUsage,
   readAgyClaudeUsage,
 } from "../src/director/quota.ts";
@@ -147,11 +149,25 @@ Deno.test("Gemini quota parser requires complete fresh buckets and never treats 
     parseGeminiUsage(usage([bucket("weekly", 0.006), bucket("5h", 0.5)]), now).status,
     "unknown",
   );
+  assertEquals(
+    parseAgyGeminiCapacity(usage([bucket("weekly", 0.006), bucket("5h", 0.5)]), now).status,
+    "available",
+  );
+  assertEquals(parseAgyBalances(usage([bucket("weekly", 0.006), bucket("5h", 0.5)]), now).gemini, {
+    status: "available",
+    weekly: 0.006,
+    fiveHour: 0.5,
+  });
   assertEquals(parseGeminiUsage(usage([bucket("weekly", 0), bucket("5h", 0.5)]), now), {
     status: "exhausted",
     resetAt: "2026-12-19T00:00:00.000Z",
   });
+  assertEquals(
+    parseAgyGeminiCapacity(usage([bucket("weekly", 0), bucket("5h", 0.5)]), now).status,
+    "exhausted",
+  );
   assertEquals(parseGeminiUsage(usage([bucket("weekly", 0)]), now).status, "unknown");
+  assertEquals(parseAgyGeminiCapacity(usage([bucket("weekly", 0)]), now).status, "unknown");
   assertEquals(
     parseGeminiUsage(usage([bucket("weekly", 0), { ...bucket("5h", 0.5), disabled: true }]), now)
       .status,
