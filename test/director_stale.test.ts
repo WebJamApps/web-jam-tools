@@ -95,6 +95,7 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
       const options = {
         director,
         codexCapacity: () => Promise.resolve({ status: "available" as const }),
+        reviewRanks: () => Promise.resolve({ opus: 4, astra: 5 }),
         pickup,
         readiness,
         readPlanEvidence: () =>

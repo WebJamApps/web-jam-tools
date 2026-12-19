@@ -41,6 +41,7 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
     const head = "a".repeat(40), base = "b".repeat(40), key = "webjamapps/web-jam-tools#2355";
     const source = {
       discover: discoverFixture,
+      reviewRanks: () => Promise.resolve({ terra: 2, astra: 5 }),
       plan: () =>
         Promise.resolve({
           places: 2,

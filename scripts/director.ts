@@ -50,6 +50,7 @@ import {
   withOperatorLimits,
 } from "../src/director/capacity_plan.ts";
 import { readCodexCapacity } from "../src/director/codex_capacity.ts";
+import { readReviewRanks, withReviewerEligibility } from "../src/director/reviewer_eligibility.ts";
 import {
   type Allowance,
   attestOperatorLimit,
@@ -132,6 +133,7 @@ interface CommandOptions {
   codexCapacity?: () => Promise<
     { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
   >;
+  reviewRanks?: () => Promise<import("../src/director/reviewer_eligibility.ts").ReviewRanks>;
   verifyAgyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
   isAgyIdle?: () => Promise<boolean>;
   verifyAgySession?: (session: string, model: string) => Promise<boolean>;
@@ -236,19 +238,22 @@ export async function directorCommand(
       : undefined);
   const verifyClosed = options.verifyClosed ?? (() => Promise.resolve(false));
   const applyCapacity = async (evidence: PlanEvidence) =>
-    await withOperatorLimits(
-      await withCodexCapacity(
-        await withAgyClaudeCapacity(
-          evidence,
-          options.agyClaudeUsage ??
-            (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+    withReviewerEligibility(
+      await withOperatorLimits(
+        await withCodexCapacity(
+          await withAgyClaudeCapacity(
+            evidence,
+            options.agyClaudeUsage ??
+              (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+          ),
+          options.codexCapacity ?? (() => readCodexCapacity(options.director)),
         ),
-        options.codexCapacity ?? (() => readCodexCapacity(options.director)),
+        (allowance) =>
+          isRunId(runId ?? "")
+            ? operatorCapacity(runId, allowance, options.director)
+            : Promise.resolve("unknown"),
       ),
-      (allowance) =>
-        isRunId(runId ?? "")
-          ? operatorCapacity(runId, allowance, options.director)
-          : Promise.resolve("unknown"),
+      await (options.reviewRanks ?? (() => readReviewRanks(options.director?.env)))(),
     );
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
@@ -304,6 +309,7 @@ export async function directorCommand(
       discover: discovery,
       plan: readPlan,
       queue: options.queueSource,
+      reviewRanks: options.reviewRanks,
     };
     return async () => {
       await replanRun(runId, source.discover, await source.plan(), options.director);

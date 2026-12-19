@@ -6,11 +6,17 @@ import { allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
 import { type DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { DirectorRefusal } from "./identity.ts";
+import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_eligibility.ts";
 
 export async function verifyNewWorkPolicy(
   runId: string,
   target: { repository: string; number: number; worker: WorkerRef },
-  source: { discover: DiscoveryProducer; plan: () => Promise<PlanEvidence>; queue: QueueSource },
+  source: {
+    discover: DiscoveryProducer;
+    plan: () => Promise<PlanEvidence>;
+    queue: QueueSource;
+    reviewRanks?: () => Promise<ReviewRanks>;
+  },
   options: DirectorOptions = {},
 ): Promise<void> {
   const snapshot = await refreshDirectorDiscovery(runId, source.discover, options);
@@ -24,7 +30,8 @@ export async function verifyNewWorkPolicy(
         item.worker.effort === target.worker.effort)
     )
     .map((item) => item.key.toLowerCase());
-  const plan = planDiscovery(snapshot, { ...await source.plan(), active });
+  const evidence = await source.plan();
+  const plan = planDiscovery(snapshot, { ...evidence, active });
   const candidate = plan.find((item) => item.key === key);
   if (
     candidate?.status !== "candidate" || candidate.choice?.worker !== target.worker.model ||
@@ -33,6 +40,21 @@ export async function verifyNewWorkPolicy(
     candidate.choice.allowance !== allowanceForWorker(target.worker)
   ) {
     throw new DirectorRefusal("conflict", "The current plan does not select this worker and issue");
+  }
+  let eligible = false;
+  try {
+    const ranks = await (source.reviewRanks ?? (() => readReviewRanks(options.env)))();
+    eligible = reviewerEligible(
+      target.worker.model,
+      candidate.choice.reviewer,
+      evidence.contributors[key],
+      ranks,
+    );
+  } catch {
+    throw new DirectorRefusal("unreadable", "Reviewer eligibility cannot be verified");
+  }
+  if (!eligible) {
+    throw new DirectorRefusal("conflict", "The reviewer is not independent and eligible");
   }
   const queue = await refreshReviewQueue(runId, source.queue, undefined, options);
   if (!queue.mayAssignNewIssues) {
