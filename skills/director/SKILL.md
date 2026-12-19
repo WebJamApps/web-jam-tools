@@ -20,6 +20,19 @@ current human invocation and keeps a private run record; preserve its returned r
 
 - `$director urgent issues <repository>`: use `start-urgent <repo> <goal>`, then
   `discover <run-id>`.
+- For a filtered GitHub issues link, use `start-urgent <repo> <goal>` and `discover <run-id>`. The
+  command reads the original human invocation, validates the full query, and saves its exact
+  selection and any separate implementation-worker restriction. Show both at start and resume. Do
+  not substitute an unfiltered queue if a link or restriction cannot be interpreted. The label
+  chooses starting issues; prerequisites can have other labels. A worker restriction applies to
+  implementation of prerequisites as well, while independent reviews remain independent. Refresh the
+  selected queue after a merge, on resume, before assignment and before completion; keep following
+  already-started work through review even if its label changes. If discovery shows a held matching
+  Epic, ask Josh before expanding its other children; continue unrelated work. For approval, ask him
+  to say `expand epic <owner/repo>#<number> for run <run-id>`; show that instruction with the actual
+  Epic and run ID filled in so he can copy it. After that exact direct instruction, use
+  `approve-urgent-epic <run-id> <repo> <number>` and discover again. The approval covers only that
+  Epic in this run; its design still needs the usual assessment.
 - `$director prs <repository>`: use `start-prs <repo> <goal>`, then `refresh-prs <run-id>`.
 - For an Epic, identify the intended issue first. `find-epics` reads the open candidates; compare
   their descriptions and designs. Ask Josh to choose when the intended Epic is ambiguous. Use
@@ -156,9 +169,6 @@ When only Suggestions remain and they are small enough for a cheaper qualified w
 `{"digest":"<challenge digest>","small":true,"workers":["Luna"]}` on stdin to `attest-small-fix`
 with the same arguments, listing only workers qualified for those findings. A changed review
 invalidates the judgment. Must Fix items go to the implementing model.
-
-Filtered issue URLs and narrower issue lists are not supported by this command. Tell Josh that the
-requested scope is unavailable; do not substitute the repository-wide Urgent list.
 
 For a clearly stale model assignment, run `challenge-stale <run-id> <repo> <issue>`, inspect the
 issue, current request and scoped plan, and only if the mismatch is clear and no human choice

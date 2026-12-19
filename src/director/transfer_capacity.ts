@@ -10,6 +10,7 @@ import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_
 import { digest, normalized, type PickupSource, validateIssue } from "./routing.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { githubTransferSource, type TransferSource } from "./transfer.ts";
+import { restrictionAllows } from "./urgent_selection.ts";
 
 interface Receipt {
   digest: string;
@@ -255,7 +256,7 @@ export async function assessedTransferCapacity(
         "Opus",
         ...(receipt.neon ? ["Neon"] : []),
         ...(receipt.terra ? ["Terra"] : []),
-      ],
+      ].filter((model) => restrictionAllows(record.scope, model)),
     },
     sourceRef: `transfer:${record.coordinator.sessionId}:${receipt.digest}`,
     observedAt: now.toISOString(),

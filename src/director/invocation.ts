@@ -4,6 +4,7 @@ import { latestHumanSkillCall } from "./human_messages.ts";
 import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
 import type { RunScope } from "./record.ts";
 import { ACTIVE_REPOS } from "../../scripts/sweep_redundant_blocked_labels.ts";
+import { parseUrgentInvocation, sameRestriction, sameSelection } from "./urgent_selection.ts";
 
 export interface DirectorInvocation {
   sessionId: string;
@@ -51,6 +52,18 @@ export function sameInvocation(a: DirectorInvocation, b: DirectorInvocation): bo
 
 /** Reject explicit contradictions without guessing what a free-text Epic description means. */
 export function invocationMatchesScope(args: string, scope: RunScope): boolean {
+  if (scope.kind === "urgent" && scope.selection) {
+    // The saved filter and worker restriction must be exactly what the human typed.
+    try {
+      const parsed = parseUrgentInvocation(args);
+      return parsed.kind === "selected" &&
+        parsed.repository.toLowerCase() === scope.repository.toLowerCase() &&
+        sameSelection(parsed.selection, scope.selection) &&
+        sameRestriction(parsed.workerRestriction, scope.workerRestriction);
+    } catch {
+      return false;
+    }
+  }
   const text = args.trim().toLowerCase();
   const leading = text.replace(
     /^(?:(?:work on|work|run|start|coordinate)\s+)?(?:(?:the|an?|that)\s+)?/,

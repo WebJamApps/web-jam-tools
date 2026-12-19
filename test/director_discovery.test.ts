@@ -142,6 +142,41 @@ Deno.test("urgent refresh sees newly promoted work and removes closed work", asy
   );
 });
 
+Deno.test("filtered urgent discovery refreshes matches and follows different-label blockers", async () => {
+  const items = [
+    issue(a(1), { priority: "Urgent", labels: ["Terra"] }),
+    issue(a(2), { priority: "Urgent", labels: ["Neon"] }),
+    issue(a(3), { priority: "Low", labels: ["Terra"] }),
+    issue(b(1), { labels: ["Neon"] }),
+  ];
+  const source = fixture(items, {}, { [issueKey(a(1))]: [b(1)] });
+  const scope = { kind: "urgent" as const, repo: "WebJamApps/a", label: "Terra" };
+  const first = await discover(source, scope, yes, yes);
+  assertEquals(first.selected.map((i) => i.ref), [a(1)]);
+  assertEquals(first.dependencyClear.map((i) => i.ref), [b(1)]);
+  items[0].labels = ["Neon"];
+  items[2].priority = "Urgent";
+  const refreshed = await discover(source, scope, yes, yes);
+  assertEquals(refreshed.selected.map((i) => i.ref), [a(3)]);
+  assertEquals(refreshed.dependencyClear.map((i) => i.ref), [a(3)]);
+});
+
+Deno.test("matching filtered Epic stays held without expanding children", async () => {
+  const source = fixture([
+    issue(a(1), { epic: true, priority: "Urgent", labels: ["Terra"] }),
+    issue(a(2), { labels: ["Neon"] }),
+  ], { [issueKey(a(1))]: [a(2)] });
+  const result = await discover(
+    source,
+    { kind: "urgent", repo: "WebJamApps/a", label: "Terra" },
+    yes,
+    yes,
+  );
+  assertEquals(result.heldEpics?.map((i) => i.ref), [a(1)]);
+  assertEquals(result.children, []);
+  assertEquals(result.selectedComplete, false);
+});
+
 function raw(refValue: IssueRef): Record<string, unknown> {
   return {
     number: refValue.number,

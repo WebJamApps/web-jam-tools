@@ -1,4 +1,6 @@
 /** Read-only discovery of a Director scope. All evidence must be freshly read on each call. */
+import { matchesSelection } from "./urgent_selection.ts";
+
 export interface IssueRef {
   /** Full Owner/Repo name. */
   repo: string;
@@ -59,6 +61,10 @@ export async function resolveEpic(
 export type DiscoveryScope = { kind: "epic"; ref: IssueRef } | {
   kind: "urgent";
   repo: string;
+  /** An exact label that narrows the starting issues; prerequisites ignore it. */
+  label?: string;
+  /** Epic references explicitly approved for expansion in this run. */
+  expandedEpics?: string[];
 };
 
 export interface DiscoverySnapshot {
@@ -75,6 +81,11 @@ export interface DiscoverySnapshot {
   unverified: DirectorIssue[];
   /** True only about the selected issue list; callers must also check pending work and merges. */
   selectedComplete: boolean;
+  /**
+   * Matching Epics of a filtered Urgent queue whose other children stay out until Josh decides.
+   * They are selected but not expanded, and they keep the queue from completing.
+   */
+  heldEpics?: DirectorIssue[];
 }
 
 /**
@@ -98,6 +109,7 @@ export async function discover(
   const stack: string[] = [];
   const cycles: IssueRef[][] = [];
   const unverified: DirectorIssue[] = [];
+  const heldEpics: DirectorIssue[] = [];
 
   async function read(ref: IssueRef): Promise<DirectorIssue> {
     const key = issueKey(ref);
@@ -118,6 +130,15 @@ export async function discover(
     if (selected.has(key)) return;
     selectionStack.add(key);
     selected.set(key, issue);
+    if (
+      issue.epic && scope.kind === "urgent" && scope.label !== undefined &&
+      issue.ref.repo.toLowerCase() === scope.repo.toLowerCase() && issue.state === "open" &&
+      matchesSelection(issue, scope) && !scope.expandedEpics?.includes(key)
+    ) {
+      heldEpics.push(issue);
+      selectionStack.delete(key);
+      return;
+    }
     if (issue.epic) {
       if (!await verifyEpic(issue)) throw new Error(`Epic requirements not verified: ${key}`);
       for (const child of await source.children(ref)) {
@@ -139,7 +160,7 @@ export async function discover(
       if (issue.ref.repo.toLowerCase() !== scope.repo.toLowerCase() || issue.state !== "open") {
         throw new Error("Invalid open issue list");
       }
-      if (issue.priority === "Urgent") {
+      if (matchesSelection(issue, scope)) {
         issues.set(issueKey(issue.ref), issue);
         await select(issue.ref);
       }
@@ -240,6 +261,7 @@ export async function discover(
       [...selected.values()].every((issue) =>
         (scope.kind === "epic" && issueKey(issue.ref) === issueKey(scope.ref)) ||
         issue.state === "closed"
-      ) && unverified.length === 0 && dependencies.length === 0,
+      ) && unverified.length === 0 && dependencies.length === 0 && heldEpics.length === 0,
+    ...(heldEpics.length ? { heldEpics } : {}),
   };
 }

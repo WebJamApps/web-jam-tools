@@ -19,6 +19,7 @@ import { githubExistingBranches, hasPostMergeManualStep } from "./readiness.ts";
 import { allowanceForWorker, isActive, type WorkerTool } from "./record.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { listRuns } from "./store.ts";
+import { discoveryScopeFor, restrictionAllows, workerRestriction } from "./urgent_selection.ts";
 import { digest as issueDigest, normalized, type PickupSource, validateIssue } from "./routing.ts";
 
 export interface Judgment {
@@ -300,9 +301,7 @@ export async function challengePlan(
 ) {
   const { identity, record } = await requireOwnedRun(runId, options);
   if (record.scope.kind === "prs") throw new Error("PR runs do not have an issue plan");
-  const scope = record.scope.kind === "epic"
-    ? { kind: "epic" as const, ref: { repo: record.scope.repository, number: record.scope.epic } }
-    : { kind: "urgent" as const, repo: record.scope.repository };
+  const scope = discoveryScopeFor(record.scope, record.approvals);
   const snapshot = await discover(scope);
   const relevant = snapshot.issues.filter((issue) =>
     issue.state === "open" && !issue.epic &&
@@ -338,6 +337,7 @@ export async function challengePlan(
     )
   ) throw new Error("Allowance evidence is malformed");
   const nativeDigest = await invocationDigest(JSON.stringify(native));
+  const restriction = workerRestriction(record.scope);
   const digest = await planDigest({
     runId,
     provenance,
@@ -352,6 +352,7 @@ export async function challengePlan(
     runId,
     provenance,
     scope,
+    ...(restriction ? { workerRestriction: restriction } : {}),
     snapshot,
     work,
     nativeWorkers: native.length,
@@ -481,7 +482,7 @@ export async function attestPlan(
       `${choice.key}\0${choice.tool}\0${choice.worker}\0${choice.effort}\0${choice.reviewer}`;
     if (
       !issue || issue.state !== "open" || issue.epic || !label || !modelIdentity(choice.reviewer) ||
-      !choice.effort ||
+      !choice.effort || !restrictionAllows(record.scope, label) ||
       !eligibleChoice(
         issue,
         choice,
@@ -585,6 +586,7 @@ export async function readAssessedPlan(
     const issue = issues.get(choice.key), label = modelLabel(choice);
     if (
       !issue || !label || work.get(choice.key) !== "clean" ||
+      !restrictionAllows(record.scope, label) ||
       !eligibleChoice(
         issue,
         choice,

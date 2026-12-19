@@ -6,6 +6,7 @@ import { allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
 import { type DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { DirectorRefusal } from "./identity.ts";
+import { splitTrackedWork } from "./urgent_selection.ts";
 import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_eligibility.ts";
 
 export async function verifyNewWorkPolicy(
@@ -31,9 +32,10 @@ export async function verifyNewWorkPolicy(
     )
     .map((item) => item.key.toLowerCase());
   const evidence = await source.plan();
+  const tracked = splitTrackedWork(run.record.scope, snapshot, active);
   const plan = planDiscovery(snapshot, {
     ...evidence,
-    active: [...new Set([...evidence.active, ...active])],
+    active: [...new Set([...evidence.active, ...tracked.inside])],
   });
   const candidate = plan.find((item) => item.key === key);
   if (

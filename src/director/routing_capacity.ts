@@ -6,6 +6,7 @@ import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { CapacityReport } from "./routing.ts";
 import type { DirectorOptions } from "./run.ts";
+import { restrictionAllows } from "./urgent_selection.ts";
 
 export async function routingCapacity(
   runId: string,
@@ -31,7 +32,9 @@ export async function routingCapacity(
       choice.reviewerAvailable && choice.eligible && choice.reviewerEligible &&
       modelIdentity(choice.reviewer) === "astra"
     );
-  const allowedModels = ["Opus", ...["Neon", "Terra"].filter(has)];
+  const allowedModels = ["Opus", ...["Neon", "Terra"].filter(has)].filter((model) =>
+    restrictionAllows(record.scope, model)
+  );
   const reviewer =
     choices.some((choice) =>
         modelIdentity(choice.reviewer) === "astra" && choice.reviewerAvailable &&
