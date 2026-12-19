@@ -928,6 +928,10 @@ Deno.test("worker installers exclude the Codex Director while retaining other sk
       const result = await checkSkillsDest(src, dest, tool);
       assertEquals(result.status, "ok");
       assertEquals(result.items.map((item) => item.name), ["worker"]);
+      await Deno.symlink(join(src, "director"), join(dest, "director"));
+      const drift = await checkSkillsDest(src, dest, tool);
+      assertEquals(drift.status, "drifted");
+      assertStringIncludes(drift.messages.join("\n"), "Codex-only skill director");
     }
   } finally {
     await Deno.remove(tempDir, { recursive: true });

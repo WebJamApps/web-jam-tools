@@ -808,6 +808,23 @@ export async function checkSkillsDest(
   // 5. Check for stale / legacy / dangling entries in targetDest
   for (const [entryName, info] of destEntries.entries()) {
     const full = join(targetDest, entryName);
+    if (CODEX_ONLY_SKILLS.has(entryName) && info.isSymlink) {
+      try {
+        const actual = await Deno.realPath(full);
+        const source = await Deno.realPath(join(skillsSrc, entryName));
+        if (actual === source) {
+          hasDrift = true;
+          messages.push(`drift: ${toolLabel}: Codex-only skill ${entryName} is linked at ${full}`);
+          continue;
+        }
+      } catch (err) {
+        if (!(err instanceof Deno.errors.NotFound)) {
+          hasError = true;
+          messages.push(`error: cannot inspect ${toolLabel} skill ${entryName}: ${err}`);
+          continue;
+        }
+      }
+    }
     if (entryName.includes(".bak-") || entryName.endsWith(".bak")) {
       hasDrift = true;
       messages.push(
