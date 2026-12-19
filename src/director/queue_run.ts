@@ -162,6 +162,7 @@ export async function refreshReviewQueue(
   const fingerprint = JSON.stringify({
     pullRequests: saved.record.pullRequests,
     reviewReceipts: saved.record.reviewReceipts,
+    repairCheckouts: saved.record.repairCheckouts,
     assignments: saved.record.assignments.map((item) => ({
       key: item.key,
       status: item.status,

@@ -70,6 +70,12 @@ import { routingCapacity } from "../src/director/routing_capacity.ts";
 import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
+import {
+  prepareRepairCheckout,
+  reconcileRepairCheckout,
+  type RepairCheckoutDependencies,
+} from "../src/director/repair_checkout.ts";
+import { observePrWorktree, type PrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
@@ -162,6 +168,8 @@ interface CommandOptions {
   issueWorktreeSource?: IssueWorktreeSource;
   prAttributionSource?: PrAttributionSource;
   queueSource?: QueueSource;
+  repairCheckoutDependencies?: RepairCheckoutDependencies;
+  prWorktreeSource?: PrWorktreeSource;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
   launchPrAgy?: typeof import("../src/director/agy.ts").runAgyPrAction;
@@ -826,6 +834,44 @@ export async function directorCommand(
       options.director,
     );
   }
+  if (command === "observe-pr-worktree" && rest.length === 2) {
+    return await observePrWorktree(runId, rest[1], options.director, options.prWorktreeSource);
+  }
+  if (command === "reconcile-repair-checkout" && rest.length === 2) {
+    const source = options.queueSource ??
+      githubQueueSource(
+        runId,
+        options.director,
+        options.pullRequests,
+        localRecoverySource(options.director),
+        true,
+      );
+    return await reconcileRepairCheckout(
+      runId,
+      rest[1],
+      source,
+      options.director,
+      options.repairCheckoutDependencies,
+    );
+  }
+  if (command === "prepare-repair-checkout" && rest.length === 3) {
+    const source = options.queueSource ??
+      githubQueueSource(
+        runId,
+        options.director,
+        options.pullRequests,
+        localRecoverySource(options.director),
+        true,
+      );
+    return await prepareRepairCheckout(
+      runId,
+      rest[1],
+      issueNumber(rest[2]),
+      source,
+      options.director,
+      options.repairCheckoutDependencies,
+    );
+  }
   if (command === "launch-pr" && rest.length === 4) {
     const prHandoffSource = options.prHandoffSource ??
       githubPrHandoffSource(runId, options.director, {
@@ -1025,6 +1071,9 @@ export async function directorCommand(
     "reconcile-limit <run-id> <codex|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
     "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
+    "prepare-repair-checkout <run-id> <repo> <pr>",
+    "reconcile-repair-checkout <run-id> <claim-id>",
+    "observe-pr-worktree <run-id> <assignment>",
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions>",
     "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",

@@ -10,6 +10,7 @@ import { localRecoverySource } from "./recovery_source.ts";
 import type { RecoverySources } from "./recovery.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
 import { readCodexIdentity } from "../shared/codex_running_model.ts";
+import { verifyRepairCheckout } from "./repair_checkout.ts";
 
 export function githubQueueSource(
   runId: string,
@@ -18,6 +19,7 @@ export function githubQueueSource(
   inspectWorker: NonNullable<RecoverySources["inspect"]> = localRecoverySource(options),
   /** Internal handoff reads may inspect their own guarded PR claim; other owners still hold. */
   allowOwnPrClaim = false,
+  readFacts: typeof githubQueueFacts = githubQueueFacts,
 ): QueueSource {
   return {
     pullRequests,
@@ -51,7 +53,53 @@ export function githubQueueSource(
       const ownClaim = allowOwnPrClaim && owners.length === 1 && owners[0].runId === runId &&
         owners[0].assignment.targetKind === "pr" && !!owners[0].assignment.prAction &&
         ["intended", "dispatched"].includes(owners[0].assignment.status);
-      const owned = owners.length > 0 && !ownClaim;
+      const action = ownClaim ? owners[0].assignment.prAction : undefined;
+      const consumedCheckout = action &&
+        saved.record.repairCheckouts?.find((claim) =>
+          claim.status === "consumed" &&
+          claim.repository.toLowerCase() === repository.toLowerCase() &&
+          claim.number === number && claim.path === action.worktree &&
+          claim.digest === action.worktreeDigest &&
+          claim.head === action.head && claim.baseBranch === action.baseBranch &&
+          claim.baseTip === action.baseTip
+        );
+      const checkoutClaims = allRuns.flatMap((item) =>
+        "record" in item
+          ? (item.record.repairCheckouts ?? []).filter((claim) =>
+            claim.repository.toLowerCase() === repository.toLowerCase() &&
+            claim.number === number &&
+            !["consumed", "cancelled"].includes(claim.status)
+          ).map((claim) => ({ runId: item.runId, claim }))
+          : []
+      );
+      const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
+      const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
+        checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
+        checkout.claim.baseBranch === pullRequest.baseBranch;
+      const ownReservation = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
+        ["reserved", "fetching"].includes(checkout.claim.status) &&
+        checkout.claim.head === pullRequest.head &&
+        checkout.claim.baseBranch === pullRequest.baseBranch;
+      let ownCreating = false;
+      if (
+        allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
+        checkout.claim.status === "creating" && checkout.claim.head === pullRequest.head &&
+        checkout.claim.baseBranch === pullRequest.baseBranch
+      ) {
+        try {
+          ownCreating = /^[0-9a-f]{64}$/i.test(
+            await verifyRepairCheckout(
+              repository,
+              number,
+              checkout.claim.path,
+              checkout.claim.head,
+              options,
+            ),
+          );
+        } catch { /* Interrupted or foreign checkouts remain owned. */ }
+      }
+      const owned = owners.length > 0 && !ownClaim ||
+        checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating;
       let stoppedCheckout: string | undefined;
       const completedAuthors = allRuns.flatMap((item) =>
         "record" in item
@@ -72,6 +120,30 @@ export function githubQueueSource(
             stoppedCheckout = await Deno.realPath(former.worktree!);
           }
         } catch { /* Unverifiable checkouts remain owned. */ }
+      }
+      let stoppedRepairCheckout: string | undefined;
+      const completedRepairs = allRuns.flatMap((item) =>
+        "record" in item
+          ? item.record.assignments.filter((assignment) =>
+            assignment.status === "completed" && assignment.skill === "fix-pr" &&
+            assignment.repository.toLowerCase() === repository.toLowerCase() &&
+            assignment.pullRequest?.number === number && !!assignment.worktree &&
+            !!assignment.worktreeDigest &&
+            assignment.endedReason === "Verified PR action result"
+          )
+          : []
+      );
+      if (!owned && completedRepairs.length) {
+        const paths = new Set<string>();
+        for (const former of completedRepairs) {
+          try {
+            const observed = await inspectWorker(former);
+            if (observed.worker === "stopped" && observed.worktree === "unchanged") {
+              paths.add(await Deno.realPath(former.worktree!));
+            }
+          } catch { /* Unverifiable checkouts remain owned. */ }
+        }
+        if (paths.size === 1) stoppedRepairCheckout = [...paths][0];
       }
       let resumeAuthor = false;
       if (
@@ -115,15 +187,20 @@ export function githubQueueSource(
       const baseTip = pullRequest.state === "open"
         ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
         : undefined;
+      if ((ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip) {
+        throw new Error("The repair checkout base changed");
+      }
       const facts = !owned && pullRequest.state === "open" && !pullRequest.draft &&
           pullRequest.headRepository?.toLowerCase() === repository.toLowerCase() && baseTip
-        ? await githubQueueFacts(
+        ? await readFacts(
           pullRequest,
           baseTip,
           saved.record,
           options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
           undefined,
           stoppedCheckout,
+          ownCheckout || ownCreating ? checkout!.claim.path : consumedCheckout?.path,
+          stoppedRepairCheckout,
         )
         : {};
       if (facts.review && Array.isArray(saved.record.smallFixAssessments)) {

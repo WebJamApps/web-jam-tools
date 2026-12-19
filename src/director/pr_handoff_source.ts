@@ -24,6 +24,7 @@ import { allowanceForWorker, type Assignment, isActive, type WorkerRef } from ".
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
+import { verifyRepairCheckout } from "./repair_checkout.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
 const runCommand: Command = async (name, args, cwd) => {
@@ -52,6 +53,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   effort?: typeof codexEfforts;
   stopped?: (assignment: Assignment) => Promise<boolean>;
   workerAuthor?: PrHandoffSource["workerAuthor"];
+  verifyClaimCheckout?: typeof verifyRepairCheckout;
 } = {}): PrHandoffSource {
   const prs = dependencies.pullRequests ?? githubPullRequests();
   const recovery = localRecoverySource(options);
@@ -166,6 +168,30 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       ];
       if (!expected.some((url) => url.toLowerCase() === origin.toLowerCase())) {
         throw new Error("Review checkout has a different origin");
+      }
+      if (skill === "fix-pr") {
+        const saved = await readRun(runId, options);
+        if (!("record" in saved)) throw new Error("The run cannot be read");
+        const claims = (saved.record.repairCheckouts ?? []).filter((claim) =>
+          claim.repository.toLowerCase() === repository.toLowerCase() && claim.path === worktree &&
+          claim.head === expectedHead && ["created", "consumed"].includes(claim.status)
+        );
+        if (claims.length > 1) throw new Error("The repair checkout claim is ambiguous");
+        if (claims.length === 1) {
+          const claim = claims[0];
+          if (claim.head !== expectedHead || !claim.digest) {
+            throw new Error("The repair checkout claim changed");
+          }
+          const digest = await (dependencies.verifyClaimCheckout ?? verifyRepairCheckout)(
+            repository,
+            claim.number,
+            worktree,
+            expectedHead,
+            options,
+          );
+          if (digest !== claim.digest) throw new Error("The repair checkout changed");
+          return digest;
+        }
       }
       if (skill !== "pr-review" && !dependencies.fingerprint) {
         return await verifiedPrCheckout(repository, worktree, expectedHead);

@@ -139,6 +139,16 @@ body file. Finish with `finish-pr <run-id>
 `prepare-pr`, spawn the returned task, and observe its session before it posts. A failed or
 uncertain guarded post remains on hold; do not retry it without reconciling the saved state.
 
+For an unowned same-repository PR that needs repair, first run
+`prepare-repair-checkout <run-id> <repo> <pr>`. Director reserves the PR, checks its current refs
+and creates the returned isolated checkout without replacing an existing branch or directory. It can
+reuse the same clean checkout after a verified stopped repair. Use that exact path with `prepare-pr`
+for `fix-pr`. If checkout preparation was interrupted, run
+`reconcile-repair-checkout <run-id> <claim-id>`; an unverified checkout stays held. Once the
+assigned repair worker has stopped, run `observe-pr-worktree <run-id> <assignment-key>` before the
+existing guarded push and `finish-pr`. Director verifies the worker, checkout and current refs and
+records the new fingerprint; a changed or unreadable checkout stays held.
+
 When only Suggestions remain and they are small enough for a cheaper qualified worker, inspect
 `challenge-small-fix <run-id> <repo> <pr>`. If the findings support that judgment, send
 `{"digest":"<challenge digest>","small":true,"workers":["Luna"]}` on stdin to `attest-small-fix`

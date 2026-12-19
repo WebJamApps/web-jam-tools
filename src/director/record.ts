@@ -252,6 +252,18 @@ export interface RunRecord {
   routingIntents?: RoutingIntent[];
   transferIntents?: TransferIntent[];
   staleIntents?: StaleIntent[];
+  /** A run-owned claim made before creating a repair checkout. */
+  repairCheckouts?: Array<{
+    id: string;
+    repository: string;
+    number: number;
+    head: string;
+    baseBranch: string;
+    baseTip: string;
+    path: string;
+    status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
+    digest?: string;
+  }>;
   pullRequests?: TrackedPullRequest[];
   reviewReceipts?: Array<
     {
@@ -714,6 +726,39 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       value.pullRequests,
       text(value.scope.repository, "scope.repository"),
     );
+  }
+  if (value.repairCheckouts !== undefined) {
+    const ids = new Set<string>(), active = new Set<string>();
+    for (const claim of objects(value.repairCheckouts, "repairCheckouts")) {
+      const id = text(claim.id, "repairCheckouts.id");
+      const repository = text(claim.repository, "repairCheckouts.repository");
+      const number = positiveInt(claim.number, "repairCheckouts.number");
+      const key = assignmentKey(repository, number, "pr").toLowerCase();
+      const status = oneOf(claim.status, [
+        "reserved",
+        "fetching",
+        "creating",
+        "created",
+        "consumed",
+        "cancelled",
+      ], "repairCheckouts.status");
+      if (
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || ids.has(id) ||
+        !/^[0-9a-f]{40}$/i.test(text(claim.head, "repairCheckouts.head")) ||
+        !/^[0-9a-f]{40}$/i.test(text(claim.baseTip, "repairCheckouts.baseTip")) ||
+        !text(claim.baseBranch, "repairCheckouts.baseBranch") ||
+        claim.path !== `/tmp/fix-pr-${number}` ||
+        (!["consumed", "cancelled"].includes(status) && active.has(key)) ||
+        ((status === "created" || status === "consumed") &&
+          (typeof claim.digest !== "string" || !/^[0-9a-f]{64}$/i.test(claim.digest))) ||
+        (claim.digest !== undefined &&
+          (typeof claim.digest !== "string" || !/^[0-9a-f]{64}$/i.test(claim.digest)))
+      ) {
+        fail("repairCheckouts", "invalid or duplicate claim");
+      }
+      ids.add(id);
+      if (!["consumed", "cancelled"].includes(status)) active.add(key);
+    }
   }
   if (value.reviewReceipts !== undefined) {
     const seen = new Set<string>();

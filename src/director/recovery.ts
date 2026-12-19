@@ -173,6 +173,11 @@ export async function resumeAndReconcile(
   for (const intent of current.record.staleIntents ?? []) {
     if (unresolvedIntent(current.record, intent)) holds.add(intent.assignment);
   }
+  for (const claim of current.record.repairCheckouts ?? []) {
+    if (!["consumed", "cancelled"].includes(claim.status)) {
+      holds.add(`pr:${claim.repository.toLowerCase()}#${claim.number}`);
+    }
+  }
   const outstandingTransfers = transfers.map((intent) => intent.id);
   const saved = await finishRecovery(
     id,

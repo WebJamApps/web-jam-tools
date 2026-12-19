@@ -130,6 +130,8 @@ async function localOwnership(
   headBranch: string,
   home: string,
   stoppedCheckout?: string,
+  claimedCheckout?: string,
+  stoppedRepairCheckout?: string,
 ): Promise<boolean | null> {
   if (
     pr.draft || !pr.headRepository ||
@@ -152,15 +154,34 @@ async function localOwnership(
   const records = listing.stdout.split("\0\0").filter(Boolean).map((record) => record.split("\0"));
   if (!records.length || records.some((record) => !record[0]?.startsWith("worktree "))) return null;
   const matching = records.filter((record) =>
-    record.includes(`branch refs/heads/${headBranch}`) || record.includes(`HEAD ${pr.head}`)
+    record.includes(`branch refs/heads/${headBranch}`) || record.includes(`HEAD ${pr.head}`) ||
+    record.includes(`branch refs/heads/fix-pr/${pr.number}`)
   );
   if (!matching.length) return false;
-  if (
-    stoppedCheckout && matching.length === 1 &&
-    matching[0].includes(`worktree ${stoppedCheckout}`) &&
-    matching[0].includes(`branch refs/heads/${headBranch}`) &&
-    matching[0].includes(`HEAD ${pr.head}`)
-  ) return false;
+  const clean = async (path: string) => {
+    const status = await run(
+      "git",
+      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      path,
+    );
+    return status.code === 0 && status.stdout === "";
+  };
+  const exempt = await Promise.all(matching.map(async (record) => {
+    if (
+      claimedCheckout && record.includes(`worktree ${claimedCheckout}`) &&
+      record.includes(`branch refs/heads/fix-pr/${pr.number}`) && record.includes(`HEAD ${pr.head}`)
+    ) return true;
+    if (
+      stoppedCheckout && record.includes(`worktree ${stoppedCheckout}`) &&
+      record.includes(`branch refs/heads/${headBranch}`)
+    ) return await clean(stoppedCheckout);
+    if (
+      stoppedRepairCheckout && record.includes(`worktree ${stoppedRepairCheckout}`) &&
+      record.includes(`branch refs/heads/fix-pr/${pr.number}`)
+    ) return await clean(stoppedRepairCheckout);
+    return false;
+  }));
+  if (exempt.every(Boolean)) return false;
   return true;
 }
 
@@ -172,6 +193,8 @@ export async function githubQueueFacts(
   home: string,
   run: QueueRead = runRead,
   stoppedCheckout?: string,
+  claimedCheckout?: string,
+  stoppedRepairCheckout?: string,
 ): Promise<Partial<QueueItemEvidence>> {
   const details = await json(run, [
     "pr",
@@ -197,7 +220,15 @@ export async function githubQueueFacts(
   ) {
     throw new Error("The pull request changed or its metadata is incomplete");
   }
-  const active = await localOwnership(run, pr, details.headRefName, home, stoppedCheckout);
+  const active = await localOwnership(
+    run,
+    pr,
+    details.headRefName,
+    home,
+    stoppedCheckout,
+    claimedCheckout,
+    stoppedRepairCheckout,
+  );
   if (active !== false) {
     return {
       activeAuthor: active,

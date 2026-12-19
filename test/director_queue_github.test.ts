@@ -28,6 +28,8 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
     statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
   };
   let checkedOut = false;
+  let checkedBranch = "feature";
+  let dirty = true;
   let checkedHead = "c".repeat(40);
   const run: QueueRead = (_command, args) => {
     if (args[0] === "remote") {
@@ -37,10 +39,11 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
       return Promise.resolve({
         code: 0,
         stdout: `worktree /tmp/repo\0HEAD ${checkedHead}\0branch refs/heads/${
-          checkedOut ? "feature" : "dev"
+          checkedOut ? checkedBranch : "dev"
         }\0\0`,
       });
     }
+    if (args[0] === "status") return Promise.resolve({ code: 0, stdout: dirty ? "dirty" : "" });
     if (args[0] === "pr") return Promise.resolve({ code: 0, stdout: JSON.stringify(details) });
     if (args[1]?.includes("/compare/")) {
       return Promise.resolve({
@@ -90,8 +93,28 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
     true,
   );
   checkedHead = head;
+  dirty = false;
   assertEquals(
     (await githubQueueFacts(pr, base, record, "/tmp/home", run, "/tmp/repo")).activeAuthor,
+    false,
+  );
+  checkedBranch = "fix-pr/7";
+  assertEquals((await githubQueueFacts(pr, base, record, "/tmp/home", run)).activeAuthor, true);
+  assertEquals(
+    (await githubQueueFacts(pr, base, record, "/tmp/home", run, undefined, "/tmp/repo"))
+      .activeAuthor,
+    false,
+  );
+  assertEquals(
+    (await githubQueueFacts(pr, base, record, "/tmp/home", run, undefined, "/tmp/other"))
+      .activeAuthor,
+    true,
+  );
+  checkedHead = "c".repeat(40);
+  // A verified stopped repair checkout may remain on its earlier head after a later PR update.
+  assertEquals(
+    (await githubQueueFacts(pr, base, record, "/tmp/home", run, undefined, undefined, "/tmp/repo"))
+      .activeAuthor,
     false,
   );
   checkedOut = false;
