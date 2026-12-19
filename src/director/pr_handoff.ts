@@ -122,6 +122,13 @@ export async function finishPrHandoff(
   }
   const decision =
     reviewQueue([{ ...item, activeAuthor: false, repairInProgress: false }]).items[0];
+  let receipt: {
+    repository: string;
+    number: number;
+    head: string;
+    baseTip: string;
+    reviewer: string;
+  } | undefined;
   if (assignment.skill === "pr-review") {
     const posted = decideReview({ ...item.review, checks: "passed", mergeable: "clean" });
     if (
@@ -133,6 +140,40 @@ export async function finishPrHandoff(
         "conflict",
         "A current signed review by the assigned worker is required",
       );
+    }
+    if (
+      posted.kind === "ready" && item.review.checks === "passed" &&
+      item.review.mergeable === "clean"
+    ) {
+      if (!source.pullRequests) {
+        throw new DirectorRefusal("unreadable", "Fresh PR references are required");
+      }
+      let latest: Awaited<ReturnType<PullRequestSource["read"]>>;
+      let base: string;
+      try {
+        latest = await source.pullRequests.read(assignment.repository, assignment.number);
+        base = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
+      } catch {
+        throw new DirectorRefusal("unreadable", "The reviewed references cannot be reread");
+      }
+      if (
+        latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+        latest.number !== assignment.number || latest.state !== "open" ||
+        latest.head !== action.head || latest.baseBranch !== action.baseBranch ||
+        base !== action.baseTip
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The reviewed references changed before recording approval",
+        );
+      }
+      receipt = {
+        repository: assignment.repository,
+        number: assignment.number,
+        head: action.head,
+        baseTip: action.baseTip,
+        reviewer: author,
+      };
     }
   } else if (assignment.skill === "fix-pr") {
     if (item.pullRequest.head !== action.head && item.review.checks === "failed") {
@@ -177,6 +218,7 @@ export async function finishPrHandoff(
     "completed",
     "Verified PR action result",
     options,
+    receipt,
   );
   return { status: "completed" };
 }

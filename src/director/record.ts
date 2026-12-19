@@ -244,6 +244,9 @@ export interface RunRecord {
   transferIntents?: TransferIntent[];
   staleIntents?: StaleIntent[];
   pullRequests?: TrackedPullRequest[];
+  reviewReceipts?: Array<
+    { repository: string; number: number; head: string; baseTip: string; reviewer: string }
+  >;
   recoveryPending?: string;
   recoveryHolds?: string[];
   coordinatorAlerts?: Array<
@@ -653,6 +656,23 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       value.pullRequests,
       text(value.scope.repository, "scope.repository"),
     );
+  }
+  if (value.reviewReceipts !== undefined) {
+    const seen = new Set<string>();
+    for (const receipt of objects(value.reviewReceipts, "reviewReceipts")) {
+      const repository = text(receipt.repository, "reviewReceipts.repository");
+      const number = positiveInt(receipt.number, "reviewReceipts.number");
+      const key = `${repository.toLowerCase()}#${number}`;
+      if (
+        !KEY_RE.test(key) || seen.has(key) ||
+        !/^[0-9a-f]{40}$/i.test(text(receipt.head, "reviewReceipts.head")) ||
+        !/^[0-9a-f]{40}$/i.test(text(receipt.baseTip, "reviewReceipts.baseTip"))
+      ) {
+        fail("reviewReceipts", "invalid or duplicate review receipt");
+      }
+      text(receipt.reviewer, "reviewReceipts.reviewer");
+      seen.add(key);
+    }
   }
   checkCoordinator(value.coordinator, "coordinator");
   objects(value.previousCoordinators, "previousCoordinators").forEach((item, index) =>

@@ -459,6 +459,7 @@ function changeRun(
           "transferIntents",
           "staleIntents",
           "pullRequests",
+          "reviewReceipts",
           "reviewQueue",
           "monitorWait",
           "recoveryPending",
@@ -825,7 +826,19 @@ export async function refreshPullRequestRun(
       if (JSON.stringify(record.pullRequests ?? []) !== JSON.stringify(previous)) {
         throw new DirectorRefusal("conflict", "Pull request state changed during refresh");
       }
-      return { ...record, pullRequests: tracked };
+      const retained = record.reviewReceipts?.filter((receipt) =>
+        receipt.repository.toLowerCase() !== record.scope.repository.toLowerCase() ||
+        tracked.some((item) =>
+          item.pullRequest.number === receipt.number &&
+          item.pullRequest.state === "open" && item.pullRequest.head === receipt.head &&
+          item.baseTip === receipt.baseTip
+        )
+      );
+      return {
+        ...record,
+        pullRequests: tracked,
+        ...(retained ? { reviewReceipts: retained } : {}),
+      };
     },
     true,
     options,
@@ -1414,6 +1427,7 @@ export function finishVerifiedPrAssignment(
   status: "completed" | "failed",
   reason: string,
   options: DirectorOptions = {},
+  receipt?: { repository: string; number: number; head: string; baseTip: string; reviewer: string },
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -1432,7 +1446,51 @@ export function finishVerifiedPrAssignment(
           "The PR worker or pending questions changed during verification",
         );
       }
-      return endAssignment(record, assignment.key, handoffId, status, reason);
+      let next = endAssignment(record, assignment.key, handoffId, status, reason);
+      if (receipt) {
+        const action = assignment.prAction;
+        if (
+          status !== "completed" || assignment.skill !== "pr-review" || !action ||
+          receipt.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+          receipt.number !== assignment.number || receipt.head !== action.head ||
+          receipt.baseTip !== action.baseTip || !receipt.reviewer.trim()
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The review receipt does not match the reviewed action",
+          );
+        }
+        next.reviewReceipts = [
+          ...(next.reviewReceipts ?? []).filter((item) =>
+            item.repository.toLowerCase() !== receipt.repository.toLowerCase() ||
+            item.number !== receipt.number
+          ),
+          receipt,
+        ];
+        if (next.scope.kind === "prs") {
+          const tracked = next.pullRequests?.filter((item) =>
+            item.pullRequest.number === receipt.number && item.pullRequest.state === "open" &&
+            item.pullRequest.head === receipt.head && item.baseTip === receipt.baseTip
+          ) ?? [];
+          if (tracked.length !== 1) {
+            throw new DirectorRefusal("conflict", "The tracked pull request changed during review");
+          }
+          next.pullRequests = next.pullRequests?.map((item) =>
+            item.pullRequest.number === receipt.number && item.pullRequest.state === "open" &&
+              item.pullRequest.head === receipt.head && item.baseTip === receipt.baseTip
+              ? {
+                ...item,
+                approval: {
+                  head: receipt.head,
+                  baseTip: receipt.baseTip,
+                  reviewer: receipt.reviewer,
+                },
+              }
+              : item
+          );
+        }
+      }
+      return next;
     },
     true,
     options,
