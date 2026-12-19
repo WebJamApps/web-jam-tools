@@ -4,6 +4,7 @@ import { modelIdentity } from "./model_identity.ts";
 import { allowanceForWorker, type Assignment, type WorkerTool } from "./record.ts";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
+import { hasPostMergeManualStep } from "./readiness.ts";
 
 export interface PlanChoice {
   worker: string;
@@ -68,7 +69,10 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
   const active = new Set(evidence.active.map((key) => key.toLowerCase()));
   const manual = new Set(evidence.manual.map((key) => key.toLowerCase()));
   for (const [key, issue] of issues) {
-    if (issue.labels.some((label) => label.toLowerCase() === "josh")) manual.add(key);
+    if (
+      issue.labels.some((label) => label.toLowerCase() === "josh") &&
+      !hasPostMergeManualStep(issue.body)
+    ) manual.add(key);
   }
   const ready = new Set(snapshot.dependencyClear.map((issue) => issueKey(issue.ref)));
   if ([...active, ...manual, ...ready].some((key) => !issues.has(key))) {

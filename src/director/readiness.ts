@@ -20,7 +20,7 @@ function validRepo(repo: string): boolean {
     repo.split("/").every((part) => part !== "." && part !== "..");
 }
 
-function hasPostMergeManualStep(body: string): boolean {
+export function hasPostMergeManualStep(body: string): boolean {
   const section = /^## Acceptance criteria[ \t]*\r?$([\s\S]*?)(?=^##[ \t]+|(?![\s\S]))/im.exec(body)
     ?.[1];
   if (!section) return false;

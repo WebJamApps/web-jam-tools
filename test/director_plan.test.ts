@@ -148,6 +148,35 @@ Deno.test("planning retains the selected Sonnet tool, allowance and effort", () 
   assertEquals(planDiscovery(snapshot, input)[0].status, "waiting");
 });
 
+Deno.test("a post-merge Josh step does not prevent its coding work from being planned", () => {
+  const task = {
+    ...issue(2),
+    labels: ["Josh", "Terra"],
+    body:
+      "## Acceptance criteria\n- [ ] Implement the change.\n- [ ] After merge, verify on the laptop.\n  1. Run the installer.\n",
+  };
+  const snapshot = {
+    selected: [task],
+    issues: [task],
+    children: [],
+    dependencies: [],
+    dependencyClear: [task],
+    cycles: [],
+    unverified: [],
+    selectedComplete: false,
+  };
+  const evidence = {
+    places: 1,
+    active: [],
+    manual: [],
+    contributors: { [key(2)]: [] },
+    reviewerSlots: { Astra: 1 },
+    choices: { [key(2)]: [choice] },
+  };
+  assertEquals(planDiscovery(snapshot, evidence)[0].status, "candidate");
+  assertEquals(planDiscovery(snapshot, { ...evidence, manual: [key(2)] })[0].status, "manual");
+});
+
 Deno.test("model slugs and display labels do not create independent reviewers", () => {
   const task = issue(2);
   const snapshot = {
