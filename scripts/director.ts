@@ -1,4 +1,5 @@
 /** Laptop Director entry point. Codex handoffs are returned to the coordinator's native agent tool. */
+import { fromFileUrl } from "@std/path";
 import {
   dispatchAgy,
   dispatchClaude,
@@ -50,6 +51,7 @@ import {
   withOperatorLimits,
 } from "../src/director/capacity_plan.ts";
 import { readCodexCapacity } from "../src/director/codex_capacity.ts";
+import { watchCoordinatorLimit } from "../src/director/limit_watch.ts";
 import { readReviewRanks, withReviewerEligibility } from "../src/director/reviewer_eligibility.ts";
 import {
   type Allowance,
@@ -91,6 +93,7 @@ import {
 
 interface CommandOptions {
   assessmentInput?: unknown;
+  watchReady?: () => Promise<void>;
   director?: DirectorOptions;
   idleEvidence?: Parameters<typeof prepareMonitorWait>[1];
   monitorClock?: MonitorClock;
@@ -171,6 +174,9 @@ export async function directorCommand(
   options: CommandOptions = {},
 ): Promise<unknown> {
   const [command, ...rest] = args;
+  if (command === "watch-limit" && rest.length === 1) {
+    return await watchCoordinatorLimit(rest[0], { ...options.director, ready: options.watchReady });
+  }
   if (command === "find-epics" && rest.length === 0) {
     const identity = await verifyCoordinator(options.director);
     await (options.director?.readInvocation ?? readDirectorInvocation)(
@@ -676,6 +682,7 @@ export async function directorCommand(
   const usage = [
     "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
     "prepare-wait|monitor <run-id>",
+    "watch-limit <run-id>",
     "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
     "find-epics | discover <run-id>",
     "challenge-epic <run-id> <repo> <issue> <absolute-design-path>",
@@ -693,7 +700,54 @@ export async function directorCommand(
   throw new Error(usage);
 }
 
+async function startLimitWatcher(runId: string): Promise<void> {
+  const env: Record<string, string> = {};
+  for (const name of ["HOME", "CODEX_HOME", "PATH", "USER"]) {
+    const value = Deno.env.get(name);
+    if (value !== undefined) env[name] = value;
+  }
+  const child = new Deno.Command(Deno.execPath(), {
+    args: ["run", "-A", fromFileUrl(import.meta.url), "watch-limit", runId],
+    clearEnv: true,
+    env,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).spawn();
+  const reader = child.stdout.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const readReady = async () => {
+      let output = "";
+      while (!output.includes("\n") && output.length < 32) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        output += new TextDecoder().decode(chunk.value);
+      }
+      return output;
+    };
+    const response = await Promise.race([
+      readReady(),
+      new Promise<string>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("The local limit watcher did not start")), 5000);
+      }),
+    ]);
+    if (response !== "READY\n") throw new Error("The local limit watcher could not start");
+    child.unref();
+  } catch (error) {
+    try {
+      child.kill("SIGTERM");
+    } catch { /* already stopped */ }
+    await child.status;
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    reader.releaseLock();
+  }
+}
+
 if (import.meta.main) {
+  let watchReadySent = false;
   try {
     let assessmentInput: unknown;
     if (Deno.args[0] === "attest-epic" || Deno.args[0] === "attest-limit") {
@@ -706,9 +760,47 @@ if (import.meta.main) {
       }
       assessmentInput = JSON.parse(input + decoder.decode());
     }
-    const result = await directorCommand(Deno.args, { assessmentInput });
+    const watchReady = Deno.args[0] === "watch-limit"
+      ? async () => {
+        const tty = await Deno.open("/dev/tty", { write: true });
+        tty.close();
+        await Deno.stdout.write(new TextEncoder().encode("READY\n"));
+        watchReadySent = true;
+        Deno.stdout.close();
+      }
+      : undefined;
+    const result = await directorCommand(Deno.args, { assessmentInput, watchReady });
+    if (
+      ["start-epic", "start-urgent", "start-prs"].includes(Deno.args[0]) &&
+      result && typeof result === "object" && "runId" in result && typeof result.runId === "string"
+    ) {
+      await startLimitWatcher(result.runId);
+    }
+    if (
+      Deno.args[0] === "resume" && result && typeof result === "object" &&
+      "kind" in result && result.kind === "reconciled" && "record" in result &&
+      result.record && typeof result.record === "object" && "runId" in result.record &&
+      typeof result.record.runId === "string"
+    ) {
+      await startLimitWatcher(result.record.runId);
+    }
+    if (Deno.args[0] === "watch-limit") Deno.exit(0);
     console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
   } catch (error) {
+    if (Deno.args[0] === "watch-limit" && watchReadySent) {
+      try {
+        const tty = await Deno.open("/dev/tty", { write: true });
+        try {
+          await tty.write(
+            new TextEncoder().encode(
+              "\nDirector limit watcher stopped; check the saved run before continuing.\n",
+            ),
+          );
+        } finally {
+          tty.close();
+        }
+      } catch { /* The terminal is unavailable; the saved run remains unchanged. */ }
+    }
     console.error(error instanceof Error ? error.message : "Director failed");
     Deno.exitCode = 1;
   }
