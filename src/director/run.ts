@@ -53,6 +53,7 @@ import {
   type TransferIntent,
   transitionStale,
   type UsageLimit,
+  verifiedWorktreeTurn,
   verifyRoutingIntent,
 } from "./record.ts";
 import {
@@ -1656,6 +1657,10 @@ export function recordVerifiedPrWorktree(
         !current || JSON.stringify(current) !== JSON.stringify(expected) ||
         current.status !== "dispatched" ||
         current.skill !== "fix-pr" || !current.worktree || !current.handoffs.at(-1)?.id ||
+        !verifiedWorktreeTurn(current) ||
+        (current.worktreeDigest !== undefined && current.worktreeDigest !== digest &&
+          (!current.worktreeObservedTurn ||
+            current.worktreeObservedTurn === verifiedWorktreeTurn(current))) ||
         !/^[0-9a-f]{64}$/i.test(digest)
       ) {
         throw new DirectorRefusal("conflict", "The PR worker changed during checkout inspection");
@@ -1704,8 +1709,11 @@ export function associateVerifiedIssueWorktree(
         const current = activeAssignment(record, expected.key);
         if (
           !current || JSON.stringify(current) !== JSON.stringify(expected) ||
-          current.status !== "dispatched" ||
+          current.status !== "dispatched" || !verifiedWorktreeTurn(current) ||
           (current.worktree !== undefined && current.worktree !== checkout.path) ||
+          (current.worktreeDigest !== undefined && current.worktreeDigest !== checkout.digest &&
+            (!current.worktreeObservedTurn ||
+              current.worktreeObservedTurn === verifiedWorktreeTurn(current))) ||
           !current.handoffs.at(-1)?.id
         ) {
           throw new DirectorRefusal("conflict", "The worker changed during checkout inspection");

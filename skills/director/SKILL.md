@@ -112,7 +112,8 @@ When a stopped issue worker needs its checkout recorded or its post-turn fingerp
 `observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
 worktree, verifies its repository, branch, worker identity and stopped state, and records its
 fingerprint. An ambiguous checkout or a different saved path stays on hold. Use this before resuming
-that worker, transferring its work or associating its PR.
+that worker, transferring its work or associating its PR. A changed saved fingerprint needs a new
+verified worker turn; an unchanged fingerprint can be observed again.
 
 When a stopped implementation worker reports a pull request, run
 `observe-issue-pr <run-id>

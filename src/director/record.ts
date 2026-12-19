@@ -125,6 +125,8 @@ export interface Assignment {
   worktree?: string;
   /** Fingerprint observed after the latest verified worker turn. */
   worktreeDigest?: string;
+  /** Verified worker turn that produced the saved fingerprint. */
+  worktreeObservedTurn?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
   prAction?: {
     head: string;
@@ -627,6 +629,14 @@ function checkAssignment(value: Obj, where: string): void {
       !/^[0-9a-f]{64}$/i.test(text(value.worktreeDigest, `${where}.worktreeDigest`)))
   ) {
     fail(where, "worktree digest requires a worktree and a valid fingerprint");
+  }
+  if (
+    value.worktreeObservedTurn !== undefined &&
+    (!value.worktreeDigest || !/^(?:handoff|continuation):[0-9a-f-]+$/i.test(
+      text(value.worktreeObservedTurn, `${where}.worktreeObservedTurn`),
+    ))
+  ) {
+    fail(where, "worktree turn requires a fingerprint and a valid turn identifier");
   }
   optionalText(value.selectionReason, `${where}.selectionReason`);
   optionalText(value.endedReason, `${where}.endedReason`);
@@ -1374,6 +1384,22 @@ export function reviewObstacle(
 }
 
 /** Record progress only for the latest verified handoff; terminal work remains terminal. */
+export function verifiedWorktreeTurn(assignment: Assignment): string | undefined {
+  if (assignment.continuation) {
+    const outcome = assignment.continuation.outcome;
+    if (outcome?.status !== "observed") return undefined;
+    return outcome.attempted && outcome.turnStatus
+      ? `continuation:${assignment.continuation.id}`
+      : !outcome.attempted
+      ? assignment.worktreeObservedTurn
+      : undefined;
+  }
+  const handoff = assignment.handoffs.at(-1);
+  return handoff?.outcome?.status === "dispatched" && handoff.outcome.turnStatus
+    ? `handoff:${handoff.id}`
+    : undefined;
+}
+
 export function setAssignmentProgress(
   record: RunRecord,
   key: string,
@@ -1400,8 +1426,15 @@ export function setAssignmentProgress(
   }
   if (progress.worktree !== undefined) {
     assignment.worktree = progress.worktree;
-    if (progress.worktreeDigest) assignment.worktreeDigest = progress.worktreeDigest;
-    else delete assignment.worktreeDigest;
+    if (progress.worktreeDigest) {
+      assignment.worktreeDigest = progress.worktreeDigest;
+      const turn = verifiedWorktreeTurn(assignment);
+      if (turn) assignment.worktreeObservedTurn = turn;
+      else delete assignment.worktreeObservedTurn;
+    } else {
+      delete assignment.worktreeDigest;
+      delete assignment.worktreeObservedTurn;
+    }
   }
   if (progress.pullRequest !== undefined) {
     const { number, review, merge } = progress.pullRequest;

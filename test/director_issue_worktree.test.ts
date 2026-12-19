@@ -2,7 +2,13 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { localIssueWorktreeSource } from "../src/director/issue_worktree.ts";
 import type { Assignment } from "../src/director/record.ts";
-import { claimAssignment, recordOutcome, startRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  claimContinuation,
+  recordContinuation,
+  recordOutcome,
+  startRun,
+} from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -84,6 +90,30 @@ Deno.test("only a stable stopped guarded worker can associate its checkout", () 
       inspect: () =>
         Promise.resolve({ path: "/tmp/agy-worktrees/fixture", digest: "c".repeat(64) }),
     };
+    await directorCommand(args, { director, issueWorktreeSource: source });
+    await assertRejects(
+      () => directorCommand(args, { director, issueWorktreeSource: updated }),
+      Error,
+      "worker changed",
+    );
+    const continuation = await claimContinuation(run.runId, claim.key, director);
+    await recordContinuation(
+      run.runId,
+      claim.key,
+      continuation.continuationId,
+      {
+        reportedModel: "claude-opus-5-5",
+        observedEffort: "high",
+        observedUltracode: "unknown",
+        sessionRef: "worker",
+        turnStatus: "finished",
+      },
+      true,
+      true,
+      undefined,
+      undefined,
+      director,
+    );
     await directorCommand(args, { director, issueWorktreeSource: updated });
     const reread = await readRun(run.runId, director);
     if (!("record" in reread)) throw new Error("missing run");

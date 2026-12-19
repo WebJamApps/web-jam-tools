@@ -224,6 +224,133 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
     assertEquals(launches, 1);
   }));
 
+Deno.test("transfer requires freshly attributed PR contributors as well as the stopped worker", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    const prior = await dispatchClaude(run.runId, request, {
+      cwd: fx.root,
+      prompt: "work",
+      model: request.worker.model,
+      effort: "high",
+      ultracode: false,
+    }, {
+      readiness,
+      discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
+      director,
+      fableChosen: false,
+      launch: () =>
+        Promise.resolve({
+          evidence: {
+            reportedModel: request.worker.model,
+            observedEffort: "high",
+            observedUltracode: "unknown" as const,
+            sessionRef: "opus-session",
+            exitCode: 0,
+          },
+          turn: "blocked" as const,
+          quota: {},
+        }),
+    });
+    const hash = "b".repeat(64);
+    await recordAssignmentProgress(run.runId, prior.key, prior.handoffId, {
+      worktree: fx.root,
+      worktreeDigest: hash,
+      pullRequest: { number: 50 },
+    }, director);
+    const head = "a".repeat(40);
+    let body = "Work\n\n🤖 Work by Codex — GPT-6.1 Terra";
+    const attribution = {
+      read: () =>
+        Promise.resolve({
+          ref: { repo, number: 50 },
+          head,
+          baseTip: "c".repeat(40),
+          body,
+          commits: [head],
+          comments: [],
+        }),
+      label: () => Promise.resolve("Terra"),
+    };
+    const snapshot: TransferSource = {
+      snapshot: (assignment) =>
+        Promise.resolve({
+          repository: repo,
+          number: 2355,
+          workerSession: assignment.worker.sessionRef!,
+          worktree: fx.root,
+          pullRequest: 50,
+          branchHead: "a".repeat(40),
+          localBranch: "agy/2355-test",
+          baseCommit: "c".repeat(40),
+          worktreeDigest: hash,
+          findingsDigest: "d".repeat(64),
+          checksDigest: "e".repeat(64),
+          metadataDigest: "f".repeat(64),
+          contributors: ["opus", "terra"],
+          reviewer: "Astra",
+        }),
+    };
+    const pickup: PickupSource = {
+      capacity: () => Promise.reject(new Error("unused")),
+      readIssue: () =>
+        Promise.resolve({
+          repository: repo,
+          number: 2355,
+          state: "OPEN",
+          title: "Task",
+          body: "Spec",
+          author: "owner",
+          labels: ["Opus"],
+          assignees: [],
+        }),
+      editLabels: () => Promise.reject(new Error("unused")),
+    };
+    const options = {
+      director,
+      pickup,
+      transferSource: snapshot,
+      transferStopped: () => Promise.resolve(true),
+      prAttributionSource: attribution,
+      planSource: {
+        inspect: () => Promise.resolve("active" as const),
+        capacities: () =>
+          Promise.resolve({
+            codex: { status: "available" as const, remaining: [0.9, 0.9] },
+            "claude-code": { status: "exhausted" as const, remaining: [0, 0.9] },
+            "agy-gemini": { status: "available" as const, remaining: [0.9, 0.9] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          }),
+      },
+      reviewRanks: () => Promise.resolve({ opus: 1, terra: 2, neon: 2, astra: 3 }),
+    };
+    await assertRejects(() =>
+      directorCommand(["challenge-transfer", run.runId, prior.key], options)
+    );
+    const challenge = await directorCommand(
+      ["challenge-pr-authors", run.runId, repo, "50"],
+      options,
+    ) as { digest: string };
+    await directorCommand(["attest-pr-authors", run.runId, repo, "50"], {
+      ...options,
+      assessmentInput: {
+        digest: challenge.digest,
+        contributors: [{ commit: head, source: "body", model: "Terra" }],
+      },
+    });
+    const result = await directorCommand(["challenge-transfer", run.runId, prior.key], options) as {
+      contributors: string[];
+    };
+    assertEquals(result.contributors, ["opus", "terra"]);
+    body = "Changed\n\n🤖 Work by Codex — GPT-6.1 Terra";
+    await assertRejects(
+      () => directorCommand(["challenge-transfer", run.runId, prior.key], options),
+      Error,
+      "changed",
+    );
+  }));
+
 Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks and refuses missing evidence", async () => {
   const assignment = {
     ...request,
