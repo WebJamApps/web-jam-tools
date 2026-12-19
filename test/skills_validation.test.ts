@@ -192,9 +192,6 @@ Deno.test("every text span removed from a shortened skill description appears wo
     "memory-cleanup": [
       "Cross-agent memory hygiene audit. Scans every memory surface across all of Josh's agents (Claude Code per-project + shared memory, global and per-repo CLAUDE.md/AGENTS.md, cross-AI rules doc/task queues, bridge-log, hooks.json, and brain scratch files) for staleness, dangling [[links]], index↔file drift, and entries whose tracked issue/PR has closed. The read-only scan runs on a subagent (Haiku on Claude Code; inherit on agy); findings are reported as separate action/flag tables and the skill WAITS for Josh's explicit approval before executing any fix. Edits ONLY the files in the surfaces table — never code. Triggered when Josh types /memory-cleanup or says \"clean up memory\".",
     ],
-    "pr-review": [
-      "where automatic reviewer selection never goes below author tier (Sonnet reviews Flash/Haiku; Flash reviews Haiku; Opus reviews Sonnet/Flash on Josh's per-PR call). Josh's direct named invocation authorizes the current reviewer; self-review and posting guards remain in place. Triggered via `/pr-review <Repo>#<pr-num>` or `/pr-review` (auto-detects open candidate PRs). Audits PR diff against issue acceptance criteria, scope, single semver bump, package-lock engine alignment (--ignore-scripts), test evidence integrity, and AGENTS.md guardrails, posting structured feedback via `deno task post-pr-review` (the guarded route to `gh pr review --comment`).",
-    ],
     "venue-mining": [
       'Three seed modes — metro (seedless sweep), artist (harvest every venue an artist played), venue (verify/enrich one venue, incl. refreshing a DB record). Propose→Josh-approves→create via POST /venue (requires street address for every venue); auto-flip outreachEligible only on a viable booking/general email from a published source (venue site, Google Maps/Business listing, swept publication) — a probed/invented domain flips it only when the page identifies itself as that venue (D-49); NEVER pitches, NEVER scrapes Facebook. Metro registry lives in sources.yaml next to this file; sweep history, cooldowns, publications, coverage areas and exclude keywords live in the backend sweep-history API. Triggered by /venue-mining <metro|artist|venue> <name>, or Josh saying "mine venues", "venue sweep", "find venues in <metro>".',
     ],
@@ -203,7 +200,7 @@ Deno.test("every text span removed from a shortened skill description appears wo
     ],
   };
 
-  assertEquals(Object.keys(MOVED_DESCRIPTION_SPANS).length, 12);
+  assertEquals(Object.keys(MOVED_DESCRIPTION_SPANS).length, 11);
   for (const [skillName, spans] of Object.entries(MOVED_DESCRIPTION_SPANS)) {
     const text = await Deno.readTextFile(`${SKILLS_DIR}${skillName}/SKILL.md`);
     for (const span of spans) {
@@ -883,7 +880,7 @@ Deno.test("skills/pr-review/SKILL.md uses ### 🟡 Suggestions heading and not A
 
   assertStringIncludes(
     text,
-    "- **Suggestions** (`### 🟡 Suggestions`):",
+    "### 🟡 Suggestions",
   );
   assertStringIncludes(
     text,
@@ -895,22 +892,10 @@ Deno.test("skills/pr-review/SKILL.md uses ### 🟡 Suggestions heading and not A
   );
 });
 
-Deno.test("skills/pr-review/SKILL.md clarifies AGENTS.md scope exemption and Antigravity-specific /learn command (#867)", async () => {
-  const prReviewPath = `${SKILLS_DIR}pr-review/SKILL.md`;
-  const text = await Deno.readTextFile(prReviewPath);
-
-  assertStringIncludes(
-    text,
-    "**Exception — `AGENTS.md` and `docs/cross-ai-rules.md` updates are never a scope violation.**",
-  );
-  assertStringIncludes(
-    text,
-    "`/learn` is a Google Antigravity-native command",
-  );
-  assertStringIncludes(
-    text,
-    "never expect or flag a missing `/learn` invocation",
-  );
+Deno.test("pr-review scope exemption still reviews rules on their merits", async () => {
+  const text = await Deno.readTextFile(`${SKILLS_DIR}pr-review/SKILL.md`);
+  assertStringIncludes(text, "never flag them as out of scope");
+  assertStringIncludes(text, "never flag them as out of scope or require a `/learn` invocation");
 });
 
 Deno.test("skills/design-issue/SKILL.md contains absolute standing rule that skill never dispatches", async () => {
@@ -1513,48 +1498,10 @@ Deno.test("skills/work-issue/SKILL.md contains external-only deliverables workfl
 // Pinned here, in the one existing home for skill-rule pins, rather than in three
 // separate files (AGENTS.md: "Duplicate Pin-Test Locations for the Same Rule").
 
-Deno.test("skills/pr-review/SKILL.md pairing matrix ranks Sonnet above Flash", async () => {
+Deno.test("pr-review uses the tier design for reviewer selection", async () => {
   const text = await Deno.readTextFile("skills/pr-review/SKILL.md");
-
-  assertStringIncludes(
-    text,
-    "**Tier order (weakest to strongest): Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus.**",
-  );
-
-  // The matrix rows themselves, weakest reviewer first: Flash reviews
-  // strictly below it, Sonnet may review Flash, Opus may review both.
-  assertStringIncludes(text, "| Flash | Haiku |");
-  assertStringIncludes(text, "| Sonnet | Flash, Haiku |");
-  assertStringIncludes(text, "| Opus | Sonnet, Flash |");
-
-  const flashHighRow = text.indexOf("| Flash | Haiku |");
-  const sonnetRow = text.indexOf("| Sonnet | Flash, Haiku |");
-  const opusRow = text.indexOf("| Opus | Sonnet, Flash |");
-  assert(
-    flashHighRow !== -1 && sonnetRow !== -1 && opusRow !== -1 && flashHighRow < sonnetRow &&
-      sonnetRow < opusRow,
-    "matrix rows must run weakest reviewer first: Flash, Sonnet, Opus",
-  );
-
-  // The superseded rows must not survive anywhere in the file.
-  assertFalse(
-    text.includes("| Flash | Sonnet, Haiku |"),
-    "the superseded row granting Flash review of Sonnet work must be gone",
-  );
-  assertFalse(
-    text.includes("| Sonnet | Haiku |"),
-    "the superseded row denying Sonnet review of Flash work must be gone",
-  );
-});
-
-Deno.test("skills/pr-review/SKILL.md names Gemini Flash as the Flash author and reads a Gemini Flash (High) footer as Flash (web-jam-tools#1202)", async () => {
-  const text = await Deno.readTextFile("skills/pr-review/SKILL.md");
-  assertStringIncludes(text, "- `Gemini Flash` (e.g. `Antigravity — Gemini Flash`");
-  assertStringIncludes(
-    text,
-    "A pull request signed `Gemini Flash (High)` before the medium level was retired keeps its footer and is read as a Flash author.",
-  );
-  assertFalse(text.includes("Gemini Flash (Medium)"), "the medium author spelling must be gone");
+  assertStringIncludes(text, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(text.replace(/\s+/g, " "), "How the order is used");
 });
 
 Deno.test("work-issue uses lane eligibility and recorded working-model tracking", async () => {
@@ -1596,7 +1543,6 @@ const EXPECTED_TIER_ORDER = "Luna → Haiku → Flash → Sol = Astra = Sonnet �
 const TIER_ORDER_FILES = [
   "docs/ai-team-playbook.md",
   "skills/delegate/SKILL.md",
-  "skills/pr-review/SKILL.md",
 ];
 
 function assertTierOrder(text: string, file: string): void {
