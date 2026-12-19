@@ -1,0 +1,315 @@
+/** Laptop Director entry point. Codex handoffs are returned to the coordinator's native agent tool. */
+import {
+  dispatchAgy,
+  dispatchClaude,
+  observeCodexHandoff,
+  prepareCodexHandoff,
+  resumeAgy,
+  resumeClaude,
+} from "../src/director/dispatch.ts";
+import { githubExistingWork, githubReadiness } from "../src/director/readiness.ts";
+import type { ReadinessSource } from "../src/director/readiness.ts";
+import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
+import {
+  type DirectorOptions,
+  recordObstacleReview,
+  resumeRun,
+  startRun,
+} from "../src/director/run.ts";
+import type { ClaudeOutcome, ClaudeTurn } from "../src/director/claude.ts";
+import type { AgyOutcome } from "../src/director/agy.ts";
+import { chooseEffort, codexEfforts, type EffortContext } from "../src/director/effort.ts";
+import {
+  githubPickup,
+  launchOpusFallback,
+  type PickupSource,
+  prepareOpusFallback,
+  reconcileOpusFallback,
+} from "../src/director/routing.ts";
+import {
+  githubTransferSource,
+  launchOpusTransfer,
+  prepareOpusTransfer,
+  reconcileOpusTransfer,
+  type TransferSource,
+} from "../src/director/transfer.ts";
+import {
+  launchStaleCorrection,
+  prepareStaleCorrection,
+  reconcileStaleCorrection,
+  type StaleSource,
+} from "../src/director/stale.ts";
+
+interface CommandOptions {
+  director?: DirectorOptions;
+  readiness?: ReadinessSource;
+  discover?: DiscoveryProducer;
+  codexLevels?: (model: string) => Promise<string[]>;
+  pickup?: PickupSource;
+  capacity?: PickupSource["capacity"];
+  launch?: (turn: ClaudeTurn) => Promise<ClaudeOutcome>;
+  isIdle?: (session: string) => Promise<boolean>;
+  verifySession?: (session: string, model: string, effort: string) => Promise<boolean>;
+  fingerprint?: (path: string) => Promise<string>;
+  ultracodeEvidence?:
+    import("../src/director/dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
+  transferSource?: TransferSource;
+  triage?: StaleSource;
+  transferStopped?: (
+    assignment: import("../src/director/record.ts").Assignment,
+  ) => Promise<boolean>;
+  launchTransfer?: typeof import("../src/director/agy.ts").runAgyTransfer;
+  launchAgy?: (repo: string, number: number, model: string, home: string) => Promise<AgyOutcome>;
+  verifyAgyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
+  isAgyIdle?: () => Promise<boolean>;
+  verifyAgySession?: (session: string, model: string) => Promise<boolean>;
+  continueAgy?: (
+    input: Parameters<typeof import("../src/director/agy.ts").runAgyContinuation>[0],
+  ) => Promise<AgyOutcome>;
+}
+
+function issueNumber(value: string): number {
+  if (!/^[1-9][0-9]*$/.test(value)) throw new Error("Issue number must be positive");
+  const number = Number(value);
+  if (!Number.isSafeInteger(number)) throw new Error("Issue number is too large");
+  return number;
+}
+
+function selectEffort(token: string | undefined, supported: string[]) {
+  const contexts: Record<string, EffortContext> = {
+    "auto:ordinary": "ordinary",
+    "auto:sensitive": "sensitive",
+    "auto:repeated-defect": "repeated-defect",
+    "auto:new-finding": "new-finding",
+  };
+  const choice = chooseEffort({
+    context: token && contexts[token] ? contexts[token] : "ordinary",
+    supported,
+    supportedDefault: "high",
+    ...(token && !contexts[token] ? { explicit: token } : {}),
+  });
+  if ("error" in choice) throw new Error(choice.error);
+  return choice;
+}
+
+export async function directorCommand(
+  args: string[],
+  options: CommandOptions = {},
+): Promise<unknown> {
+  const [command, ...rest] = args;
+  if (command === "resume" && rest.length <= 1) return await resumeRun(rest[0], options.director);
+  if (command === "resume-claude" && rest.length === 3) {
+    return await resumeClaude(rest[0], rest[1], rest[2], options);
+  }
+  if (command === "resume-agy" && rest.length === 3) {
+    return await resumeAgy(rest[0], rest[1], rest[2], {
+      director: options.director,
+      isIdle: options.isAgyIdle,
+      verifySession: options.verifyAgySession,
+      verifyWorktree: options.verifyAgyWorktree,
+      launch: options.continueAgy,
+      fingerprint: options.fingerprint,
+    });
+  }
+  if (command === "review-obstacle" && rest.length === 3) {
+    return await recordObstacleReview(rest[0], rest[1], rest[2], options.director);
+  }
+  if (command === "observe-codex" && rest.length === 4) {
+    await observeCodexHandoff(rest[0], rest[1], rest[2], rest[3], options.director);
+    return { observed: true };
+  }
+  if (
+    (command === "prepare-stale" && rest.length === 4) ||
+    (command === "launch-stale" && rest.length === 4) ||
+    (command === "reconcile-stale" && rest.length === 3)
+  ) {
+    const [runId, subject, third, fourth] = rest;
+    const repoDir = command === "prepare-stale" ? fourth : third;
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(
+          home,
+          () => Promise.reject(new Error("capacity is not used by stale triage")),
+        )
+        : undefined);
+    if (!pickup || !options.triage) throw new Error("Verified triage evidence is required");
+    const settings = {
+      director: options.director,
+      pickup,
+      triage: options.triage,
+      ultracodeEvidence: options.ultracodeEvidence,
+      discover: options.discover,
+      readiness: options.readiness ?? githubReadiness(githubExistingWork(repoDir)),
+    };
+    if (command === "reconcile-stale") {
+      await reconcileStaleCorrection(runId, subject, settings);
+      return { reconciled: true };
+    }
+    return command === "prepare-stale"
+      ? await prepareStaleCorrection(runId, subject, issueNumber(third), settings)
+      : await launchStaleCorrection(runId, subject, {
+        ...settings,
+        cwd: repoDir,
+        prompt: fourth,
+        launchAgy: options.launchAgy,
+        launchClaude: options.launch,
+        verifyWorktree: options.verifyAgyWorktree,
+      });
+  }
+  if (
+    (command === "prepare-opus-transfer" || command === "launch-opus-transfer" ||
+      command === "reconcile-opus-transfer") && rest.length === 2
+  ) {
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home && options.capacity ? githubPickup(home, options.capacity) : undefined);
+    if (!pickup) throw new Error("Verified capacity evidence is required");
+    const settings = {
+      source: options.transferSource ?? githubTransferSource(pickup, options.director),
+      pickup,
+      director: options.director,
+      stopped: options.transferStopped,
+      fingerprint: options.fingerprint,
+    };
+    if (command === "reconcile-opus-transfer") {
+      await reconcileOpusTransfer(rest[0], rest[1], settings);
+      return { reconciled: true };
+    }
+    return command === "prepare-opus-transfer"
+      ? await prepareOpusTransfer(rest[0], rest[1], settings)
+      : await launchOpusTransfer(rest[0], rest[1], {
+        ...settings,
+        launchAgy: options.launchTransfer,
+      });
+  }
+  if (command === "start-epic" && rest.length === 3) {
+    return await startRun({
+      kind: "epic",
+      repository: rest[0],
+      epic: issueNumber(rest[1]),
+      goal: rest[2],
+    }, options.director);
+  }
+  if (command === "start-urgent" && rest.length === 2) {
+    return await startRun({ kind: "urgent", repository: rest[0], goal: rest[1] }, options.director);
+  }
+  if (
+    (command === "prepare-opus-fallback" && rest.length === 4) ||
+    ((command === "launch-opus-fallback" || command === "reconcile-opus-fallback") &&
+      rest.length === 3)
+  ) {
+    const [runId, subject, third, fourth] = rest;
+    const repoDir = command === "prepare-opus-fallback" ? fourth : third;
+    const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
+    const home = env("HOME");
+    const pickup = options.pickup ??
+      (home && options.capacity ? githubPickup(home, options.capacity) : undefined);
+    if (!pickup) throw new Error("A verified capacity and guarded pickup source is required");
+    const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
+    const settings = { readiness, discover: options.discover, pickup, director: options.director };
+    if (command === "prepare-opus-fallback") {
+      return await prepareOpusFallback(runId, subject, issueNumber(third), settings);
+    }
+    if (command === "reconcile-opus-fallback") {
+      await reconcileOpusFallback(runId, subject, settings);
+      return { reconciled: true };
+    }
+    return await launchOpusFallback(runId, subject, {
+      ...settings,
+      launchAgy: options.launchAgy,
+      verifyWorktree: options.verifyAgyWorktree,
+    });
+  }
+  if (command === "dispatch-agy" && (rest.length === 5 || rest.length === 6)) {
+    const [runId, repository, numberText, repoDir, model, selectedEffort] = rest;
+    const selection = selectEffort(selectedEffort, ["high"]);
+    const effort = selection.effort;
+    const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
+    const result = await dispatchAgy(runId, {
+      repository,
+      number: issueNumber(numberText),
+      skill: "work-issue",
+      worker: { tool: "agy", model, effort },
+      selectionReason: selection.reason,
+    }, {
+      readiness,
+      discover: options.discover,
+      director: options.director,
+      launch: options.launchAgy,
+      verifyWorktree: options.verifyAgyWorktree,
+    });
+    return { selection, result };
+  }
+  if (
+    (command === "dispatch-claude" || command === "handoff-codex") && rest.length >= 6 &&
+    rest.length <= 8
+  ) {
+    const [runId, repository, numberText, repoDir, model] = rest;
+    const effortToken = rest.length === 6 ? undefined : rest[5];
+    const prompt = rest.length === 6 ? rest[5] : rest[6];
+    if (rest.length === 8 && (command !== "dispatch-claude" || !["on", "off"].includes(rest[7]))) {
+      throw new Error("Ultracode must be on or off for Claude Code");
+    }
+    const ultracode = rest.length === 8 && rest[7] === "on";
+    const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
+    const home = env("CODEX_HOME") || (env("HOME") ? `${env("HOME")}/.codex` : undefined);
+    const levels = command === "dispatch-claude"
+      ? ["low", "medium", "high", "xhigh", "max"]
+      : await (options.codexLevels ?? ((value: string) =>
+        home
+          ? codexEfforts(value, home)
+          : Promise.reject(new Error("Codex model cache is unavailable"))))(model);
+    const selection = selectEffort(effortToken, levels);
+    const effort = selection.effort;
+    const number = issueNumber(numberText);
+    const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
+    if (command === "dispatch-claude") {
+      const result = await dispatchClaude(
+        runId,
+        {
+          repository,
+          number,
+          skill: "work-issue",
+          worker: { tool: "claude-code", model, effort, ultracode },
+          selectionReason: selection.reason,
+        },
+        { cwd: repoDir, prompt, model, effort, ultracode },
+        {
+          readiness,
+          discover: options.discover,
+          fableChosen: false,
+          director: options.director,
+          launch: options.launch,
+          ultracodeEvidence: options.ultracodeEvidence,
+        },
+      );
+      return { selection, result };
+    }
+    const result = await prepareCodexHandoff(
+      runId,
+      {
+        repository,
+        number,
+        skill: "work-issue",
+        worker: { tool: "codex", model, effort },
+        selectionReason: selection.reason,
+      },
+      prompt,
+      { readiness, discover: options.discover, director: options.director },
+    );
+    return { selection, result };
+  }
+  throw new Error(
+    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions> | start-epic <repo> <issue> <goal> | start-urgent <repo> <goal> | dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort] | dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off] | observe-codex <run-id> <assignment> <handoff-id> <session-id>",
+  );
+}
+
+if (import.meta.main) {
+  try {
+    console.log(JSON.stringify(await directorCommand(Deno.args), null, 2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : "Director failed");
+    Deno.exitCode = 1;
+  }
+}

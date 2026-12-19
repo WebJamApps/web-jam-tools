@@ -216,6 +216,8 @@ Deno.test("one active owner per assignment within a run", () => {
 Deno.test("permitted outcome: the worker reports the assigned model and its session", () => {
   const record = recordHandoffOutcome(intended(), KEY, "handoff-1", {
     reportedModel: "claude-opus-5-5",
+    observedEffort: "xhigh",
+    observedUltracode: "unknown" as const,
     sessionRef: "claude-session-1",
     exitCode: 0,
   }, LATER);
@@ -255,6 +257,8 @@ Deno.test("denied outcome: a worker reporting another model holds the assignment
     () =>
       recordHandoffOutcome(record, KEY, "handoff-1", {
         reportedModel: "claude-opus-5-5",
+        observedEffort: "xhigh",
+        observedUltracode: "unknown" as const,
         sessionRef: "s",
       }, LATER),
     "already recorded identity-mismatch",
@@ -272,6 +276,8 @@ Deno.test("an uncertain handoff is verified before it is replaced; other outcome
   rule(() => endAssignment(uncertain, KEY, "handoff-1", "completed", "done"), "uncertain");
   const verified = recordHandoffOutcome(uncertain, KEY, "handoff-1", {
     reportedModel: "claude-opus-5-5",
+    observedEffort: "xhigh",
+    observedUltracode: "unknown" as const,
     sessionRef: "claude-session-1",
   }, LATER);
   assertEquals(activeAssignment(verified, KEY)!.status, "dispatched");
@@ -298,11 +304,15 @@ Deno.test("conflicting observed worker sessions refuse without losing the first 
   rule(() =>
     recordHandoffOutcome(uncertain, KEY, "handoff-1", {
       reportedModel: WORKERS.claude.model,
+      observedEffort: "xhigh",
+      observedUltracode: "unknown" as const,
       sessionRef: "session-b",
     }, LATER), "conflicts with the earlier observed session");
   assertEquals(activeAssignment(uncertain, KEY)?.handoffs[0].outcome?.sessionRef, "session-a");
   const verified = recordHandoffOutcome(uncertain, KEY, "handoff-1", {
     reportedModel: WORKERS.claude.model,
+    observedEffort: "xhigh",
+    observedUltracode: "unknown" as const,
     sessionRef: "session-a",
   }, LATER);
   assertEquals(activeAssignment(verified, KEY)?.worker.sessionRef, "session-a");
@@ -317,6 +327,8 @@ Deno.test("blank session reports cannot replace or invent worker evidence", () =
       () =>
         recordHandoffOutcome(initial, KEY, "handoff-1", {
           reportedModel: WORKERS.claude.model,
+          observedEffort: "xhigh",
+          observedUltracode: "unknown" as const,
           sessionRef: blank,
         }, LATER),
       "must not be blank",
@@ -325,6 +337,8 @@ Deno.test("blank session reports cannot replace or invent worker evidence", () =
       () =>
         recordHandoffOutcome(first, KEY, "handoff-1", {
           reportedModel: WORKERS.claude.model,
+          observedEffort: "xhigh",
+          observedUltracode: "unknown" as const,
           sessionRef: blank,
         }, LATER),
       "must not be blank",
@@ -333,6 +347,8 @@ Deno.test("blank session reports cannot replace or invent worker evidence", () =
   }
   const missing = recordHandoffOutcome(first, KEY, "handoff-1", {
     reportedModel: WORKERS.claude.model,
+    observedEffort: "xhigh",
+    observedUltracode: "unknown" as const,
   }, LATER);
   assertEquals(activeAssignment(missing, KEY)?.status, "uncertain");
   assertEquals(activeAssignment(missing, KEY)?.handoffs[0].outcome?.sessionRef, "session-a");
@@ -340,12 +356,16 @@ Deno.test("blank session reports cannot replace or invent worker evidence", () =
     () =>
       recordHandoffOutcome(missing, KEY, "handoff-1", {
         reportedModel: WORKERS.claude.model,
+        observedEffort: "xhigh",
+        observedUltracode: "unknown" as const,
         sessionRef: "session-b",
       }, LATER),
     "conflicts with the earlier observed session",
   );
   const confirmed = recordHandoffOutcome(missing, KEY, "handoff-1", {
     reportedModel: WORKERS.claude.model,
+    observedEffort: "xhigh",
+    observedUltracode: "unknown" as const,
     sessionRef: "session-a",
   }, LATER);
   assertEquals(activeAssignment(confirmed, KEY)?.worker.sessionRef, "session-a");
@@ -518,4 +538,36 @@ Deno.test("an invalid record is unreadable, never partly trusted; later fields a
     parseRunRecord({ ...good, assignments: [ended, assignment] }, RUN_ID).assignments.length,
     2,
   );
+});
+
+Deno.test("observed settings are recorded separately and conflicts or missing effort do not verify a Claude handoff", () => {
+  const base = { reportedModel: "claude-opus-5-5", sessionRef: "settings-session" };
+  const missing = recordHandoffOutcome(intended(), KEY, "handoff-1", {
+    ...base,
+    observedEffort: "unknown",
+    observedUltracode: "unknown",
+  }, LATER);
+  assertEquals(activeAssignment(missing, KEY)?.status, "uncertain");
+  assertEquals(activeAssignment(missing, KEY)?.handoffs[0].outcome?.observedEffort, "unknown");
+  const wrong = recordHandoffOutcome(intended(), KEY, "handoff-1", {
+    ...base,
+    observedEffort: "high",
+    observedUltracode: "unknown",
+  }, LATER);
+  assertEquals(activeAssignment(wrong, KEY)?.status, "identity-mismatch");
+  const ok = recordHandoffOutcome(intended(), KEY, "handoff-1", {
+    ...base,
+    observedEffort: "xhigh",
+    observedUltracode: "unknown",
+  }, LATER);
+  assertEquals(activeAssignment(ok, KEY)?.status, "dispatched");
+  assertEquals(activeAssignment(ok, KEY)?.handoffs[0].outcome?.observedUltracode, "unknown");
+  const offWorker = { ...WORKERS.claude, ultracode: false };
+  const off = addHandoffIntent(fresh(), request(offWorker), "off", NOW);
+  const conflict = recordHandoffOutcome(off, KEY, "off", {
+    ...base,
+    observedEffort: "xhigh",
+    observedUltracode: "on",
+  }, LATER);
+  assertEquals(activeAssignment(conflict, KEY)?.status, "identity-mismatch");
 });

@@ -1,0 +1,62 @@
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { join } from "@std/path";
+
+const script = new URL("../scripts/handle-agy-tasks.sh", import.meta.url).pathname;
+const decoder = new TextDecoder();
+
+Deno.test("Director agy wrapper runs one scrubbed turn with normal permissions", async () => {
+  const root = await Deno.makeTempDir({ prefix: "director-agy-wrapper-" });
+  const name = `DirectorFixture${crypto.randomUUID().replaceAll("-", "")}`;
+  const repo = join(root, name);
+  const bin = join(root, "bin");
+  const worktree = `/tmp/agy-worktrees/${name}-agy-123-test-director`;
+  await Deno.mkdir(repo, { recursive: true });
+  await Deno.mkdir(bin);
+  const git = (args: string[]) =>
+    new Deno.Command("git", { args, cwd: repo, stdout: "null", stderr: "null" }).output();
+  try {
+    assert((await git(["init", "-b", "dev"])).success);
+    assert((await git(["config", "user.name", "Test"])).success);
+    assert((await git(["config", "user.email", "test@example.com"])).success);
+    await Deno.writeTextFile(join(repo, "README"), "fixture\n");
+    assert((await git(["add", "README"])).success);
+    assert((await git(["commit", "-m", "fixture"])).success);
+    assert((await git(["remote", "add", "origin", repo])).success);
+    const gh =
+      `#!/usr/bin/env bash\nif [ "$1" = issue ]; then printf '%s' '{"title":"Test director","body":"fixture","comments":[]}'; elif [ "$1" = api ]; then printf '[]'; elif [ "$1" = pr ]; then printf ''; else exit 1; fi\n`;
+    const agy =
+      `#!/usr/bin/env bash\nset -eu\n[ -z "\${DIRECTOR_FAKE_SECRET:-}" ] || exit 50\nprintf '%s\\n' "$@" > "$HOME/agy-args"\nprintf '%s\\n' '{"event":"init","conversation_id":"session","init":{"cwd":"/tmp/example","model":"gemini-4-hydrogen-high","permission_mode":"request-review"}}'\n`;
+    await Deno.writeTextFile(join(bin, "gh"), gh);
+    await Deno.writeTextFile(join(bin, "agy"), agy);
+    await Deno.chmod(join(bin, "gh"), 0o755);
+    await Deno.chmod(join(bin, "agy"), 0o755);
+    const result = await new Deno.Command("bash", {
+      args: [script, "--director-turn", "--no-land", `${name}#123`],
+      clearEnv: true,
+      env: {
+        HOME: root,
+        USER: "fixture",
+        PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+        AGY_WEBJAM_ROOT: root,
+        AGY_MODELS: "gemini-4-hydrogen-high",
+        DIRECTOR_FAKE_SECRET: "fixture-only",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.hooksPath",
+        GIT_CONFIG_VALUE_0: "/dev/null",
+      },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(result.code, 0, decoder.decode(result.stderr));
+    const stdout = decoder.decode(result.stdout).trim();
+    assertEquals(JSON.parse(stdout).event, "init");
+    const args = await Deno.readTextFile(join(root, "agy-args"));
+    assertStringIncludes(args, "--mode\ndefault\n");
+    assertStringIncludes(args, "--output-format\nstream-json\n");
+    assert(!args.includes("--dangerously-skip-permissions"));
+    assertStringIncludes(args, `/work-issue ${name}#123`);
+  } finally {
+    await git(["worktree", "remove", "--force", worktree]);
+    await Deno.remove(root, { recursive: true });
+  }
+});

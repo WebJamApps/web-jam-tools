@@ -8,6 +8,7 @@
  * Everything here is pure: reading and writing the files is `store.ts`, ownership across runs is
  * `run.ts`. A record that fails validation is unreadable, and an unreadable record decides nothing.
  */
+import { decideContinuation } from "./continuation.ts";
 
 export const RECORD_SCHEMA = 1;
 
@@ -70,6 +71,9 @@ export interface Handoff {
     reason: string;
     exitCode?: number;
     reportedModel?: string;
+    observedEffort?: string | "unknown";
+    observedUltracode?: "on" | "off" | "unknown";
+    turnStatus?: "finished" | "blocked" | "failed";
     /** Observed even when the worker's identity could not be verified. */
     sessionRef?: string;
   };
@@ -82,8 +86,28 @@ export interface Assignment {
   number: number;
   skill: WorkerSkill;
   worker: WorkerRef;
+  selectionReason?: string;
   status: AssignmentStatus;
   handoffs: Handoff[];
+  continuation?: {
+    id: string;
+    intendedAt: string;
+    priorTurnStatus: "finished" | "blocked";
+    priorPrompted: boolean;
+    priorObservableChange?: boolean;
+    askObstacle: boolean;
+    outcome?: {
+      status: "observed" | "uncertain";
+      recordedAt: string;
+      reason: string;
+      turnStatus?: "finished" | "blocked" | "failed";
+      attempted: boolean;
+      observableChange?: boolean;
+      obstacleReviewed?: boolean;
+      observedEffort?: string | "unknown";
+      observedUltracode?: "on" | "off" | "unknown";
+    };
+  };
   worktree?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
   endedReason?: string;
@@ -117,6 +141,71 @@ export interface ApprovalRef {
   consumedAt?: string;
 }
 
+export interface UsageLimit {
+  id: string;
+  assignment: string;
+  tool: WorkerTool;
+  model: string;
+  sessionRef: string;
+  recordedAt: string;
+  resetAt?: string;
+  resolvedAt?: string;
+}
+
+export interface RoutingIntent {
+  id: string;
+  assignment: string;
+  handoffId: string;
+  originalLabel: "Opus";
+  workerLabel: "Neon" | "Terra";
+  reviewer: string;
+  metadataDigest: string;
+  capacitySourceRef: string;
+  capacityObservedAt: string;
+  capacityValidUntil: string;
+  status: "intended" | "verified" | "launching";
+  recordedAt: string;
+}
+
+export interface TransferIntent {
+  id: string;
+  assignment: string;
+  previousHandoffId: string;
+  nextHandoffId: string;
+  previousSession: string;
+  originalModel: string;
+  previousLabel: "Opus" | "Neon";
+  workerLabel: "Neon" | "Terra";
+  worktree: string;
+  pullRequest?: number;
+  branchHead: string;
+  localBranch: string;
+  baseCommit: string;
+  worktreeDigest: string;
+  findingsDigest: string;
+  checksDigest: string;
+  pullRequestDigest: string;
+  reviewer: string;
+  metadataDigest: string;
+  capacitySourceRef: string;
+  capacityObservedAt: string;
+  capacityValidUntil: string;
+  status: "intended" | "verified" | "launching" | "completed";
+  recordedAt: string;
+}
+
+export interface StaleIntent {
+  id: string;
+  assignment: string;
+  handoffId: string;
+  oldLabel: string;
+  workerLabel: string;
+  reason: string;
+  evidenceRef: string;
+  metadataDigest: string;
+  status: "intended" | "verified" | "launching";
+}
+
 export interface RunRecord {
   schema: typeof RECORD_SCHEMA;
   runId: string;
@@ -132,6 +221,10 @@ export interface RunRecord {
   pendingQuestions: PendingQuestion[];
   decisions: Array<{ id: string; summary: string; decidedAt: string }>;
   approvals: ApprovalRef[];
+  usageLimits?: UsageLimit[];
+  routingIntents?: RoutingIntent[];
+  transferIntents?: TransferIntent[];
+  staleIntents?: StaleIntent[];
   /** Fields owned by later steps (wait deadline, alerts, usage limits) are kept on rewrite. */
   [key: string]: unknown;
 }
@@ -294,6 +387,21 @@ function checkHandoff(value: Obj, where: string): void {
   text(value.outcome.reason, `${where}.outcome.reason`);
   optionalSessionRef(value.outcome.sessionRef, `${where}.outcome.sessionRef`);
   optionalText(value.outcome.reportedModel, `${where}.outcome.reportedModel`);
+  optionalText(value.outcome.observedEffort, `${where}.outcome.observedEffort`);
+  if (value.outcome.observedUltracode !== undefined) {
+    oneOf(
+      value.outcome.observedUltracode,
+      ["on", "off", "unknown"],
+      `${where}.outcome.observedUltracode`,
+    );
+  }
+  if (value.outcome.turnStatus !== undefined) {
+    oneOf(
+      value.outcome.turnStatus,
+      ["finished", "blocked", "failed"],
+      `${where}.outcome.turnStatus`,
+    );
+  }
   if (value.outcome.exitCode !== undefined && !Number.isInteger(value.outcome.exitCode)) {
     fail(`${where}.outcome.exitCode`, "must be an integer");
   }
@@ -313,6 +421,63 @@ function checkAssignment(value: Obj, where: string): void {
   const handoffs = objects(value.handoffs, `${where}.handoffs`);
   if (handoffs.length === 0) fail(`${where}.handoffs`, "must hold the intended handoff");
   handoffs.forEach((handoff, index) => checkHandoff(handoff, `${where}.handoffs[${index}]`));
+  if (value.continuation !== undefined) {
+    if (!isObj(value.continuation)) fail(`${where}.continuation`, "must be an object");
+    text(value.continuation.id, `${where}.continuation.id`);
+    text(value.continuation.intendedAt, `${where}.continuation.intendedAt`);
+    oneOf(
+      value.continuation.priorTurnStatus,
+      ["finished", "blocked"],
+      `${where}.continuation.priorTurnStatus`,
+    );
+    if (
+      typeof value.continuation.priorPrompted !== "boolean" ||
+      typeof value.continuation.askObstacle !== "boolean" ||
+      (value.continuation.priorObservableChange !== undefined &&
+        typeof value.continuation.priorObservableChange !== "boolean")
+    ) {
+      fail(`${where}.continuation`, "invalid prior progress evidence");
+    }
+    if (value.continuation.outcome !== undefined) {
+      if (!isObj(value.continuation.outcome)) {
+        fail(`${where}.continuation.outcome`, "must be an object");
+      }
+      optionalText(
+        value.continuation.outcome.observedEffort,
+        `${where}.continuation.outcome.observedEffort`,
+      );
+      if (value.continuation.outcome.observedUltracode !== undefined) {
+        oneOf(
+          value.continuation.outcome.observedUltracode,
+          ["on", "off", "unknown"],
+          `${where}.continuation.outcome.observedUltracode`,
+        );
+      }
+      oneOf(
+        value.continuation.outcome.status,
+        ["observed", "uncertain"],
+        `${where}.continuation.outcome.status`,
+      );
+      text(value.continuation.outcome.recordedAt, `${where}.continuation.outcome.recordedAt`);
+      text(value.continuation.outcome.reason, `${where}.continuation.outcome.reason`);
+      if (value.continuation.outcome.turnStatus !== undefined) {
+        oneOf(
+          value.continuation.outcome.turnStatus,
+          ["finished", "blocked", "failed"],
+          `${where}.continuation.outcome.turnStatus`,
+        );
+      }
+      if (
+        typeof value.continuation.outcome.attempted !== "boolean" ||
+        (value.continuation.outcome.observableChange !== undefined &&
+          typeof value.continuation.outcome.observableChange !== "boolean") ||
+        (value.continuation.outcome.obstacleReviewed !== undefined &&
+          typeof value.continuation.outcome.obstacleReviewed !== "boolean")
+      ) {
+        fail(`${where}.continuation.outcome`, "invalid progress evidence");
+      }
+    }
+  }
   const latest = handoffs[handoffs.length - 1];
   if (value.status === "intended" && latest.outcome !== undefined) {
     fail(where, "an intended handoff cannot already have an outcome");
@@ -333,6 +498,7 @@ function checkAssignment(value: Obj, where: string): void {
     }
   }
   optionalText(value.worktree, `${where}.worktree`);
+  optionalText(value.selectionReason, `${where}.selectionReason`);
   optionalText(value.endedReason, `${where}.endedReason`);
   if (value.pullRequest !== undefined) {
     if (!isObj(value.pullRequest)) fail(`${where}.pullRequest`, "must be an object");
@@ -406,6 +572,87 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     }
     optionalText(item.consumedAt, `approvals[${index}].consumedAt`);
   });
+  if (value.usageLimits !== undefined) {
+    objects(value.usageLimits, "usageLimits").forEach((item, index) => {
+      const where = `usageLimits[${index}]`;
+      text(item.id, `${where}.id`);
+      text(item.assignment, `${where}.assignment`);
+      oneOf(item.tool, TOOLS, `${where}.tool`);
+      text(item.model, `${where}.model`);
+      text(item.sessionRef, `${where}.sessionRef`);
+      text(item.recordedAt, `${where}.recordedAt`);
+      optionalText(item.resetAt, `${where}.resetAt`);
+      optionalText(item.resolvedAt, `${where}.resolvedAt`);
+    });
+  }
+  if (value.routingIntents !== undefined) {
+    objects(value.routingIntents, "routingIntents").forEach((item, index) => {
+      const where = `routingIntents[${index}]`;
+      text(item.id, `${where}.id`);
+      text(item.assignment, `${where}.assignment`);
+      text(item.handoffId, `${where}.handoffId`);
+      oneOf(item.originalLabel, ["Opus"], `${where}.originalLabel`);
+      oneOf(item.workerLabel, ["Neon", "Terra"], `${where}.workerLabel`);
+      text(item.reviewer, `${where}.reviewer`);
+      text(item.metadataDigest, `${where}.metadataDigest`);
+      text(item.capacitySourceRef, `${where}.capacitySourceRef`);
+      text(item.capacityObservedAt, `${where}.capacityObservedAt`);
+      text(item.capacityValidUntil, `${where}.capacityValidUntil`);
+      oneOf(item.status, ["intended", "verified", "launching"], `${where}.status`);
+      text(item.recordedAt, `${where}.recordedAt`);
+    });
+  }
+  if (value.transferIntents !== undefined) {
+    objects(value.transferIntents, "transferIntents").forEach((item, index) => {
+      const where = `transferIntents[${index}]`;
+      for (
+        const field of [
+          "id",
+          "assignment",
+          "previousHandoffId",
+          "nextHandoffId",
+          "previousSession",
+          "originalModel",
+          "worktree",
+          "branchHead",
+          "localBranch",
+          "baseCommit",
+          "worktreeDigest",
+          "findingsDigest",
+          "checksDigest",
+          "pullRequestDigest",
+          "reviewer",
+          "metadataDigest",
+          "capacitySourceRef",
+          "recordedAt",
+        ]
+      ) text(item[field], `${where}.${field}`);
+      oneOf(item.previousLabel, ["Opus", "Neon"], `${where}.previousLabel`);
+      oneOf(item.workerLabel, ["Neon", "Terra"], `${where}.workerLabel`);
+      text(item.capacityObservedAt, `${where}.capacityObservedAt`);
+      text(item.capacityValidUntil, `${where}.capacityValidUntil`);
+      if (item.pullRequest !== undefined) positiveInt(item.pullRequest, `${where}.pullRequest`);
+      oneOf(item.status, ["intended", "verified", "launching", "completed"], `${where}.status`);
+    });
+  }
+  if (value.staleIntents !== undefined) {
+    objects(value.staleIntents, "staleIntents").forEach((item, index) => {
+      const where = `staleIntents[${index}]`;
+      for (
+        const field of [
+          "id",
+          "assignment",
+          "handoffId",
+          "oldLabel",
+          "workerLabel",
+          "reason",
+          "evidenceRef",
+          "metadataDigest",
+        ]
+      ) text(item[field], `${where}.${field}`);
+      oneOf(item.status, ["intended", "verified", "launching"], `${where}.status`);
+    });
+  }
   return value as RunRecord;
 }
 
@@ -414,6 +661,40 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
 
 function copy(record: RunRecord): RunRecord {
   return structuredClone(record);
+}
+
+export function transitionStale(
+  record: RunRecord,
+  intent: StaleIntent,
+  from?: "intended" | "verified",
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, intent.assignment);
+  if (
+    !assignment || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== intent.handoffId ||
+    next.pendingQuestions.some((question) =>
+      !question.answer && (!question.assignment || question.assignment === intent.assignment)
+    )
+  ) throw new RecordRuleError("Stale correction no longer owns its handoff");
+  next.staleIntents ??= [];
+  const current = next.staleIntents.find((item) => item.id === intent.id);
+  if (!from) {
+    if (
+      current || intent.status !== "intended" ||
+      next.staleIntents.some((item) => item.handoffId === intent.handoffId)
+    ) throw new RecordRuleError("Duplicate stale correction");
+    next.staleIntents.push({ ...intent });
+  } else {
+    if (
+      !current || current.status !== from ||
+      JSON.stringify({ ...current, status: intent.status }) !== JSON.stringify(intent) ||
+      !((from === "intended" && intent.status === "verified") ||
+        (from === "verified" && intent.status === "launching"))
+    ) throw new RecordRuleError("Stale correction changed before transition");
+    current.status = intent.status;
+  }
+  return next;
 }
 
 export function newRunRecord(input: {
@@ -467,6 +748,7 @@ export interface HandoffRequest {
   number: number;
   skill: WorkerSkill;
   worker: WorkerRef;
+  selectionReason?: string;
 }
 
 function checkWorkerRequest(worker: WorkerRef): void {
@@ -515,6 +797,7 @@ export function addHandoffIntent(
     number: request.number,
     skill: request.skill,
     worker: { ...request.worker },
+    ...(request.selectionReason ? { selectionReason: request.selectionReason } : {}),
     status: "intended",
     handoffs: [{ id: handoffId, intendedAt: now }],
   });
@@ -524,10 +807,13 @@ export function addHandoffIntent(
 /** What the worker's own structured output showed. The exit status alone decides nothing. */
 export interface HandoffEvidence {
   reportedModel?: string;
+  observedEffort?: string | "unknown";
+  observedUltracode?: "on" | "off" | "unknown";
   sessionRef?: string;
   exitCode?: number;
   /** Verified that the worker never started (for example the CLI could not be launched). */
   notStarted?: boolean;
+  turnStatus?: "finished" | "blocked" | "failed";
 }
 
 function decideOutcome(
@@ -535,6 +821,17 @@ function decideOutcome(
   evidence: HandoffEvidence,
 ): { status: HandoffOutcomeStatus; reason: string } {
   if (evidence.notStarted) return { status: "failed", reason: "The worker never started" };
+  if (
+    (evidence.observedEffort && evidence.observedEffort !== "unknown" &&
+      evidence.observedEffort !== worker.effort) ||
+    (evidence.observedUltracode && evidence.observedUltracode !== "unknown" &&
+      worker.ultracode !== (evidence.observedUltracode === "on"))
+  ) {
+    return {
+      status: "identity-mismatch",
+      reason: "The observed worker settings differ from the requested settings",
+    };
+  }
   if (evidence.reportedModel !== undefined && evidence.reportedModel !== worker.model) {
     return {
       status: "identity-mismatch",
@@ -549,6 +846,10 @@ function decideOutcome(
       reason: `The worker's result shows no ${missing}; verify before retrying`,
     };
   }
+  if (
+    worker.tool === "claude-code" &&
+    (!evidence.observedEffort || evidence.observedEffort === "unknown")
+  ) return { status: "uncertain", reason: "The applied effort could not be verified" };
   return { status: "dispatched", reason: "The worker reported the assigned model and its session" };
 }
 
@@ -593,7 +894,10 @@ export function recordHandoffOutcome(
   handoff.outcome = { ...decided, recordedAt: now };
   if (evidence.exitCode !== undefined) handoff.outcome.exitCode = evidence.exitCode;
   if (evidence.reportedModel) handoff.outcome.reportedModel = evidence.reportedModel;
+  handoff.outcome.observedEffort = evidence.observedEffort ?? "unknown";
+  handoff.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
   if (observedSession) handoff.outcome.sessionRef = observedSession;
+  if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   if (decided.status === "failed") assignment.endedReason = decided.reason;
@@ -603,6 +907,153 @@ export function recordHandoffOutcome(
 export interface AssignmentProgress {
   worktree?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
+}
+
+/** Record a continuation intent before resuming the already verified session. */
+export function beginContinuation(
+  record: RunRecord,
+  key: string,
+  id: string,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  if (!assignment || assignment.status !== "dispatched" || !assignment.worker.sessionRef) {
+    throw new RecordRuleError(`${key} has no verified active session`);
+  }
+  if (assignment.continuation && assignment.continuation.outcome?.status !== "observed") {
+    throw new RecordRuleError(`${key} already has an unresolved continuation`);
+  }
+  const previous = assignment.continuation;
+  if (previous?.askObstacle && previous.outcome?.attempted && !previous.outcome.obstacleReviewed) {
+    throw new RecordRuleError(`${key} requires review of the worker's obstacle response`);
+  }
+  const prior = assignment.continuation
+    ? assignment.continuation.outcome?.turnStatus
+    : assignment.handoffs.at(-1)?.outcome?.turnStatus;
+  if (prior !== "finished" && prior !== "blocked") {
+    throw new RecordRuleError(`${key} has no verified finished or blocked prior turn`);
+  }
+  if (
+    next.pendingQuestions.some((question) =>
+      !question.answer && (!question.assignment || question.assignment === key)
+    )
+  ) {
+    throw new RecordRuleError(`${key} has a pending question`);
+  }
+  if (
+    next.usageLimits?.some((limit) =>
+      limit.assignment.toLowerCase() === key.toLowerCase() && !limit.resolvedAt &&
+      limit.tool === assignment.worker.tool && limit.model === assignment.worker.model &&
+      limit.sessionRef === assignment.worker.sessionRef
+    )
+  ) {
+    throw new RecordRuleError(`${key} has an unresolved usage limit`);
+  }
+  if (!id.trim()) throw new RecordRuleError("A continuation needs an id");
+  const priorPrompted = previous?.outcome?.obstacleReviewed
+    ? false
+    : previous?.outcome?.attempted
+    ? true
+    : previous?.priorPrompted ?? false;
+  const priorObservableChange = previous?.outcome?.attempted
+    ? previous.outcome.observableChange
+    : previous?.priorObservableChange;
+  if (priorPrompted && priorObservableChange === undefined) {
+    throw new RecordRuleError(`${key} has unreadable progress evidence`);
+  }
+  const decision = decideContinuation({
+    state: "paused",
+    sessionRef: assignment.worker.sessionRef,
+    authorizedWorkRemains: true,
+    madeProgress: priorObservableChange ?? true,
+    previousPromptWithoutProgress: priorPrompted,
+  });
+  if (decision.action !== "continue" && decision.action !== "ask-obstacle") {
+    throw new RecordRuleError(`${key} cannot continue`);
+  }
+  assignment.continuation = {
+    id,
+    intendedAt: now,
+    priorTurnStatus: prior,
+    priorPrompted,
+    priorObservableChange,
+    askObstacle: decision.action === "ask-obstacle",
+  };
+  return next;
+}
+
+/** A missing or conflicting identity leaves the continuation held for reconciliation. */
+export function observeContinuation(
+  record: RunRecord,
+  key: string,
+  id: string,
+  evidence: HandoffEvidence,
+  ended: boolean,
+  observableChange: boolean | undefined,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  const continuation = assignment?.continuation;
+  if (
+    !assignment || !continuation || continuation.id !== id ||
+    continuation.outcome?.status === "observed"
+  ) {
+    throw new RecordRuleError(`${key} has no unresolved continuation ${id}`);
+  }
+  const verified = ended && (
+    (evidence.notStarted === true && !evidence.sessionRef && !evidence.reportedModel) ||
+    (evidence.sessionRef === assignment.worker.sessionRef &&
+      evidence.reportedModel === assignment.worker.model &&
+      (assignment.worker.tool !== "claude-code" || !!evidence.observedEffort) &&
+      evidence.observedEffort !== "unknown" &&
+      (!evidence.observedEffort || evidence.observedEffort === assignment.worker.effort) &&
+      (!evidence.observedUltracode || evidence.observedUltracode === "unknown" ||
+        (evidence.observedUltracode === "on") === assignment.worker.ultracode) &&
+      (evidence.turnStatus === "finished" || evidence.turnStatus === "blocked" ||
+        evidence.turnStatus === "failed"))
+  );
+  continuation.outcome = {
+    status: verified ? "observed" : "uncertain",
+    recordedAt: now,
+    attempted: !evidence.notStarted,
+    reason: verified
+      ? "The saved worker session reported its identity after the turn"
+      : "Continuation outcome needs verification",
+  };
+  continuation.outcome.observedEffort = evidence.observedEffort ?? "unknown";
+  continuation.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
+  if (verified && !evidence.notStarted && observableChange !== undefined) {
+    continuation.outcome.observableChange = observableChange;
+  }
+  if (verified) {
+    continuation.outcome.turnStatus = evidence.notStarted
+      ? continuation.priorTurnStatus
+      : evidence.turnStatus;
+  }
+  return next;
+}
+
+/** Record the coordinator's review of the same worker's obstacle response. */
+export function reviewObstacle(
+  record: RunRecord,
+  key: string,
+  summary: string,
+  id: string,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const continuation = activeAssignment(next, key)?.continuation;
+  if (
+    !continuation?.askObstacle || continuation.outcome?.status !== "observed" ||
+    !continuation.outcome.attempted || continuation.outcome.obstacleReviewed || !summary.trim()
+  ) {
+    throw new RecordRuleError(`${key} has no unreviewed obstacle response`);
+  }
+  continuation.outcome.obstacleReviewed = true;
+  next.decisions.push({ id, summary, decidedAt: now });
+  return next;
 }
 
 /** Record progress only for the latest verified handoff; terminal work remains terminal. */
@@ -651,6 +1102,11 @@ export function endAssignment(
   const next = copy(record);
   const assignment = activeAssignment(next, key);
   if (!assignment) throw new RecordRuleError(`${key} has no active assignment in this run`);
+  if (assignment.continuation && assignment.continuation.outcome?.status !== "observed") {
+    throw new RecordRuleError(
+      `${key} has an unresolved continuation; verify it before ending the assignment`,
+    );
+  }
   if (assignment.handoffs.at(-1)?.id !== handoffId) {
     throw new RecordRuleError(`Handoff ${handoffId} is not the current owner of ${key}`);
   }
@@ -680,6 +1136,181 @@ export function addPendingQuestion(
     assignment: question.assignment,
     askedAt: question.askedAt,
   });
+  return next;
+}
+
+/** Save a verified provider limit without carrying billing or extra-usage details. */
+export function addUsageLimit(record: RunRecord, limit: UsageLimit): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, limit.assignment);
+  if (
+    !assignment || assignment.worker.tool !== limit.tool ||
+    assignment.worker.model !== limit.model ||
+    assignment.worker.sessionRef !== limit.sessionRef
+  ) throw new RecordRuleError("Usage limit does not match a verified worker");
+  next.usageLimits ??= [];
+  if (
+    next.usageLimits.some((item) =>
+      item.assignment.toLowerCase() === limit.assignment.toLowerCase() && !item.resolvedAt &&
+      item.tool === limit.tool && item.model === limit.model && item.sessionRef === limit.sessionRef
+    )
+  ) return next;
+  next.usageLimits.push({ ...limit });
+  return next;
+}
+
+/** A routing intent binds one pending label edit to an existing owned handoff. */
+export function addRoutingIntent(record: RunRecord, intent: RoutingIntent): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, intent.assignment);
+  if (
+    !assignment || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== intent.handoffId || intent.status !== "intended"
+  ) {
+    throw new RecordRuleError("Routing intent does not match the owned handoff");
+  }
+  next.routingIntents ??= [];
+  if (
+    next.routingIntents.some((item) => item.id === intent.id || item.handoffId === intent.handoffId)
+  ) {
+    throw new RecordRuleError("Routing intent already exists");
+  }
+  next.routingIntents.push({ ...intent });
+  return next;
+}
+
+export function verifyRoutingIntent(record: RunRecord, id: string): RunRecord {
+  const next = copy(record);
+  const intent = next.routingIntents?.find((item) => item.id === id);
+  const assignment = intent && activeAssignment(next, intent.assignment);
+  if (
+    !intent || intent.status !== "intended" || !assignment || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== intent.handoffId
+  ) throw new RecordRuleError("Routing intent is no longer current");
+  intent.status = "verified";
+  return next;
+}
+
+/** Reserve the verified route once before returning a native handoff or starting a CLI. */
+export function launchRoutingIntent(record: RunRecord, id: string): RunRecord {
+  const next = copy(record);
+  const intent = next.routingIntents?.find((item) => item.id === id);
+  const assignment = intent && activeAssignment(next, intent.assignment);
+  if (
+    !intent || intent.status !== "verified" || !assignment || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== intent.handoffId
+  ) throw new RecordRuleError("Verified route is no longer available");
+  intent.status = "launching";
+  return next;
+}
+
+/** Move ownership atomically while keeping the previous assignment in run history. */
+export function addTransferIntent(
+  record: RunRecord,
+  request: HandoffRequest,
+  intent: TransferIntent,
+  now: string,
+): RunRecord {
+  const previous = activeAssignment(record, intent.assignment);
+  if (
+    !previous || previous.status !== "dispatched" ||
+    previous.handoffs.at(-1)?.id !== intent.previousHandoffId ||
+    previous.worker.sessionRef !== intent.previousSession ||
+    previous.worktree !== intent.worktree ||
+    previous.pullRequest?.number !== intent.pullRequest || intent.status !== "intended" ||
+    assignmentKey(request.repository, request.number).toLowerCase() !==
+      intent.assignment.toLowerCase() ||
+    request.skill !== previous.skill ||
+    !record.assignments.some((item) =>
+      item.key.toLowerCase() === intent.assignment.toLowerCase() &&
+      item.worker.model === intent.originalModel
+    )
+  ) {
+    throw new RecordRuleError("Transfer does not match the verified current assignment");
+  }
+  if (
+    intent.originalModel !== "claude-opus-5-5" ||
+    previous.worker.model === request.worker.model ||
+    !((request.worker.tool === "agy" && request.worker.model === "gemini-4-neon-high" &&
+      request.worker.effort === "high") ||
+      (request.worker.tool === "codex" && request.worker.model === "gpt-6.1-terra" &&
+        request.worker.effort === "xhigh")) ||
+    (previous.continuation?.askObstacle && !previous.continuation.outcome?.obstacleReviewed)
+  ) {
+    throw new RecordRuleError("Transfer is outside the approved Opus quota fallback");
+  }
+  if (
+    record.pendingQuestions.some((question) =>
+      !question.answer && (!question.assignment || question.assignment === intent.assignment)
+    )
+  ) {
+    throw new RecordRuleError("A pending question prevents transfer");
+  }
+  if (
+    record.transferIntents?.some((item) =>
+      item.assignment.toLowerCase() === intent.assignment.toLowerCase() &&
+      item.status !== "completed"
+    )
+  ) {
+    throw new RecordRuleError("An earlier transfer remains unresolved");
+  }
+  const lastTurn = previous.continuation
+    ? previous.continuation.outcome?.turnStatus
+    : previous.handoffs.at(-1)?.outcome?.turnStatus;
+  if (
+    !lastTurn || (previous.continuation && previous.continuation.outcome?.status !== "observed")
+  ) {
+    throw new RecordRuleError("The previous worker turn is unresolved");
+  }
+  const released = endAssignment(
+    record,
+    intent.assignment,
+    intent.previousHandoffId,
+    "released",
+    "Transferred after a verified usage interruption",
+  );
+  const next = addHandoffIntent(released, request, intent.nextHandoffId, now);
+  const current = activeAssignment(next, intent.assignment)!;
+  current.worktree = previous.worktree;
+  if (previous.pullRequest) current.pullRequest = { ...previous.pullRequest };
+  next.transferIntents ??= [];
+  if (next.transferIntents.some((item) => item.id === intent.id)) {
+    throw new RecordRuleError("Transfer id already exists");
+  }
+  next.transferIntents.push({ ...intent });
+  return next;
+}
+
+export function advanceTransfer(
+  record: RunRecord,
+  id: string,
+  from: "intended" | "verified" | "launching",
+  to: "verified" | "launching" | "completed",
+): RunRecord {
+  const next = copy(record);
+  const intent = next.transferIntents?.find((item) => item.id === id);
+  const assignment = intent && activeAssignment(next, intent.assignment);
+  if (
+    !intent || intent.status !== from || !assignment ||
+    assignment.handoffs.at(-1)?.id !== intent.nextHandoffId ||
+    (to === "completed" ? assignment.status !== "dispatched" : assignment.status !== "intended") ||
+    !((from === "intended" && to === "verified") || (from === "verified" && to === "launching") ||
+      (from === "launching" && to === "completed"))
+  ) {
+    throw new RecordRuleError("Transfer transition is not current");
+  }
+  intent.status = to;
+  return next;
+}
+
+/** A caller must check fresh capacity before invoking this transition. */
+export function resolveUsageLimit(record: RunRecord, id: string, now: string): RunRecord {
+  const next = copy(record);
+  const limit = next.usageLimits?.find((item) => item.id === id);
+  if (!limit || limit.resolvedAt) {
+    throw new RecordRuleError("Usage limit is missing or already resolved");
+  }
+  limit.resolvedAt = now;
   return next;
 }
 

@@ -22,23 +22,38 @@ import {
   addApprovalRef,
   addHandoffIntent,
   addPendingQuestion,
+  addRoutingIntent,
+  addTransferIntent,
+  addUsageLimit,
+  advanceTransfer,
   answerQuestion,
   type ApprovalRef,
   assignmentKey,
   type AssignmentProgress,
+  beginContinuation,
   consumeApproval,
   type CoordinatorRecord,
   endAssignment,
   type HandoffEvidence,
   type HandoffRequest,
+  launchRoutingIntent,
   newRunRecord,
+  observeContinuation,
   type PendingQuestion,
   recordHandoffOutcome,
   RecordRuleError,
+  resolveUsageLimit,
+  reviewObstacle,
+  type RoutingIntent,
   type RunRecord,
   type RunScope,
   setAssignmentProgress,
+  type StaleIntent,
   takeOver,
+  type TransferIntent,
+  transitionStale,
+  type UsageLimit,
+  verifyRoutingIntent,
 } from "./record.ts";
 import {
   listRuns,
@@ -61,6 +76,8 @@ import {
 } from "./invocation.ts";
 
 export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
+  /** Require the target to have been recorded as outstanding in this run at claim time. */
+  requireCandidate?: boolean;
   now?: () => Date;
   /** Test-only evidence provider; the CLI always reads the live human session. */
   readInvocation?: (
@@ -408,9 +425,17 @@ function changeRun(
       }
       if (
         !protectedChange &&
-        ["assignments", "pendingQuestions", "approvals"].some((key) =>
-          JSON.stringify(next[key]) !== JSON.stringify(record[key])
-        )
+        [
+          "assignments",
+          "pendingQuestions",
+          "approvals",
+          "usageLimits",
+          "routingIntents",
+          "transferIntents",
+          "staleIntents",
+        ].some((
+          key,
+        ) => JSON.stringify(next[key]) !== JSON.stringify(record[key]))
       ) {
         throw new DirectorRefusal("conflict", "Protected state requires its dedicated transition");
       }
@@ -421,6 +446,22 @@ function changeRun(
         throw new DirectorRefusal("conflict", "A run with active assignments cannot complete");
       }
       const before = activeKeys(record);
+      for (const key of before) {
+        const wasCandidate = record.issues.some((issue) =>
+          issue.key.toLowerCase() === key.toLowerCase() && issue.status === "outstanding"
+        );
+        if (
+          wasCandidate &&
+          !next.issues.some((issue) =>
+            issue.key.toLowerCase() === key.toLowerCase() && issue.status === "outstanding"
+          )
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            `${key} cannot leave the run while its assignment is active`,
+          );
+        }
+      }
       const added = [...activeKeys(next)].filter((key) => !before.has(key));
       if (added.length > 0) {
         throw new DirectorRefusal(
@@ -520,6 +561,22 @@ export function claimAssignment(
         }
         const record = await readOwned(runId, identity, options, call);
         const handoffId = crypto.randomUUID();
+        if (options.requireCandidate) {
+          const candidates = record.issues.filter((issue) =>
+            issue.key.toLowerCase() === key.toLowerCase()
+          );
+          const ready = record.readyCandidates;
+          if (
+            candidates.length !== 1 || candidates[0].status !== "outstanding" ||
+            !Array.isArray(ready) || ready.some((item) => typeof item !== "string") ||
+            ready.filter((item) => item === key.toLowerCase()).length !== 1
+          ) {
+            throw new DirectorRefusal(
+              "conflict",
+              `${key} is not an outstanding candidate in this run`,
+            );
+          }
+        }
         const next = addHandoffIntent(record, request, handoffId, nowIso(options));
         return { record: await save(next, options), key, handoffId };
       }, options);
@@ -538,6 +595,217 @@ export function recordOutcome(
   return changeRun(
     runId,
     (record) => recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options)),
+    true,
+    options,
+  );
+}
+
+/** Record a blocked result and its question in one locked write. */
+export function recordOutcomeAndQuestion(
+  runId: string,
+  key: string,
+  handoffId: string,
+  evidence: HandoffEvidence,
+  question: Omit<PendingQuestion, "answer"> | undefined,
+  limit: UsageLimit | undefined,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const next = recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options));
+      const withQuestion = question ? addPendingQuestion(next, question) : next;
+      return limit && activeAssignment(withQuestion, key)?.status === "dispatched"
+        ? addUsageLimit(withQuestion, limit)
+        : withQuestion;
+    },
+    true,
+    options,
+  );
+}
+
+/** Reserve one continuation under the same lock that protects all assignment changes. */
+export async function claimContinuation(
+  runId: string,
+  key: string,
+  options: DirectorOptions = {},
+): Promise<{ record: RunRecord; continuationId: string }> {
+  const continuationId = crypto.randomUUID();
+  const record = await changeRun(
+    runId,
+    (current) => beginContinuation(current, key, continuationId, nowIso(options)),
+    true,
+    options,
+  );
+  return { record, continuationId };
+}
+
+export function recordContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  evidence: HandoffEvidence,
+  ended: boolean,
+  observableChange: boolean | undefined,
+  question: Omit<PendingQuestion, "answer"> | undefined,
+  limit: UsageLimit | undefined,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (current) => {
+      const next = observeContinuation(
+        current,
+        key,
+        continuationId,
+        evidence,
+        ended,
+        observableChange,
+        nowIso(options),
+      );
+      const withQuestion = question ? addPendingQuestion(next, question) : next;
+      return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
+    },
+    true,
+    options,
+  );
+}
+
+export function recordObstacleReview(
+  runId: string,
+  key: string,
+  summary: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (current) => reviewObstacle(current, key, summary, crypto.randomUUID(), nowIso(options)),
+    true,
+    options,
+  );
+}
+
+/** Resume after a limit only when a fresh trusted capacity source reports availability. */
+export async function restoreUsageCapacity(
+  runId: string,
+  limitId: string,
+  capacity: ((limit: UsageLimit) => Promise<"available" | "exhausted" | "unknown">) | undefined,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  if (!capacity) throw new DirectorRefusal("unreadable", "Fresh capacity evidence is required");
+  const identity = await verifyCoordinator(options);
+  const record = await readOwned(runId, identity, options);
+  const limit = record.usageLimits?.find((item) => item.id === limitId && !item.resolvedAt);
+  if (!limit) throw new DirectorRefusal("conflict", "No active usage limit matches");
+  let status: string;
+  try {
+    status = await capacity({ ...limit });
+  } catch {
+    status = "unknown";
+  }
+  if (status !== "available") {
+    throw new DirectorRefusal("unreadable", "Capacity is unavailable or unknown");
+  }
+  return await changeRun(
+    runId,
+    (current) => {
+      const latest = current.usageLimits?.find((item) => item.id === limitId);
+      if (JSON.stringify(latest) !== JSON.stringify(limit)) {
+        throw new DirectorRefusal(
+          "conflict",
+          "Usage-limit evidence changed",
+        );
+      }
+      return resolveUsageLimit(current, limitId, nowIso(options));
+    },
+    true,
+    options,
+  );
+}
+
+export function recordRoutingIntent(
+  runId: string,
+  intent: RoutingIntent,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => addRoutingIntent(record, intent), true, options);
+}
+
+export function recordStaleTransition(
+  runId: string,
+  intent: StaleIntent,
+  from?: "intended" | "verified",
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => transitionStale(record, intent, from), true, options);
+}
+
+export function recordRoutingReadback(
+  runId: string,
+  id: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => verifyRoutingIntent(record, id), true, options);
+}
+
+export function claimRoutingLaunch(
+  runId: string,
+  id: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => launchRoutingIntent(record, id), true, options);
+}
+
+/** Atomically retain the previous worker and reserve its replacement. */
+export function recordTransferIntent(
+  runId: string,
+  request: HandoffRequest,
+  intent: TransferIntent,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => addTransferIntent(record, request, intent, nowIso(options)),
+    true,
+    options,
+  );
+}
+
+export function advanceTransferIntent(
+  runId: string,
+  id: string,
+  from: "intended" | "verified",
+  to: "verified" | "launching",
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(runId, (record) => advanceTransfer(record, id, from, to), true, options);
+}
+
+/** Verify the replacement identity and complete its transfer in the same locked write. */
+export function recordTransferOutcome(
+  runId: string,
+  id: string,
+  key: string,
+  handoffId: string,
+  evidence: HandoffEvidence,
+  question: Omit<PendingQuestion, "answer"> | undefined,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const next = recordHandoffOutcome(
+        record,
+        key,
+        handoffId,
+        evidence.notStarted ? {} : evidence,
+        nowIso(options),
+      );
+      const completed = activeAssignment(next, key)?.status === "dispatched"
+        ? advanceTransfer(next, id, "launching", "completed")
+        : next;
+      return question ? addPendingQuestion(completed, question) : completed;
+    },
     true,
     options,
   );

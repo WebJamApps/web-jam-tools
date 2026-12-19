@@ -1,0 +1,516 @@
+/** Guarded pickup for Josh's standing Opus quota fallback. */
+import { requireMatchingLabels, verifyAgyWorktree, verifyRunCandidate } from "./dispatch.ts";
+import { verifyCoordinator } from "./identity.ts";
+import { activeAssignment } from "./record.ts";
+import { readRun } from "./store.ts";
+import type { DiscoveryProducer } from "./discovery_seam.ts";
+import { DirectorRefusal } from "./identity.ts";
+import { chooseOpusRoute, type OpusCapacityEvidence } from "./quota.ts";
+import { checkReadiness, type ReadinessSource } from "./readiness.ts";
+import {
+  claimAssignment,
+  claimRoutingLaunch,
+  type DirectorOptions,
+  recordAssignmentProgress,
+  recordOutcome,
+  recordOutcomeAndQuestion,
+  recordRoutingIntent,
+  recordRoutingReadback,
+} from "./run.ts";
+
+export interface IssueMetadata {
+  number: number;
+  repository: string;
+  state: string;
+  title: string;
+  body: string;
+  author: string;
+  labels: string[];
+  assignees: string[];
+}
+
+/** Recheck a verified pickup and consume its owned handoff exactly once. */
+export async function launchOpusFallback(
+  runId: string,
+  routeId: string,
+  options: {
+    readiness: ReadinessSource;
+    discover?: DiscoveryProducer;
+    pickup: PickupSource;
+    director?: DirectorOptions;
+    launchAgy?: (
+      repo: string,
+      number: number,
+      model: string,
+      home: string,
+    ) => Promise<import("./agy.ts").AgyOutcome>;
+    verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
+  },
+): Promise<unknown> {
+  const identity = await verifyCoordinator(options.director);
+  const saved = await readRun(runId, options.director);
+  if (
+    !("record" in saved) || saved.record.coordinator.sessionId !== identity.sessionId ||
+    saved.record.status !== "active"
+  ) {
+    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  }
+  const intent = saved.record.routingIntents?.find((item) => item.id === routeId);
+  const assignment = intent && activeAssignment(saved.record, intent.assignment);
+  if (
+    !intent || intent.status !== "verified" || !assignment || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== intent.handoffId
+  ) throw new DirectorRefusal("conflict", "The verified pickup is no longer available");
+  const expected = intent.workerLabel === "Neon"
+    ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
+    : { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" };
+  if (
+    assignment.worker.tool !== expected.tool || assignment.worker.model !== expected.model ||
+    assignment.worker.effort !== expected.effort
+  ) {
+    throw new DirectorRefusal("conflict", "The reserved worker does not match the route");
+  }
+  const labels = await verifyRunCandidate(
+    runId,
+    assignment.repository,
+    assignment.number,
+    options.discover,
+    options.director,
+  );
+  const readiness = await checkReadiness(options.readiness, {
+    repo: assignment.repository,
+    number: assignment.number,
+    workerLabel: intent.workerLabel,
+    fableChosen: false,
+  });
+  if (!readiness.eligible) throw new DirectorRefusal("conflict", readiness.reason);
+  requireMatchingLabels(labels, readiness.labels);
+  const issue = await options.pickup.readIssue(assignment.repository, assignment.number);
+  validateIssue(issue, assignment.repository, assignment.number);
+  if (
+    issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
+    await digest(normalized(issue, [
+        ...issue.labels.filter((label) => label !== intent.workerLabel),
+        "Opus",
+      ])) !== intent.metadataDigest
+  ) {
+    throw new DirectorRefusal("unreadable", "The verified label or issue metadata changed");
+  }
+  const { route } = await freshRoute(options.pickup, options.director);
+  if (
+    route.kind !== "worker" || route.model !== intent.workerLabel ||
+    route.reviewer !== intent.reviewer
+  ) {
+    throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before launch");
+  }
+  await claimRoutingLaunch(runId, routeId, options.director);
+  if (intent.workerLabel === "Terra") {
+    return {
+      kind: "native-handoff",
+      key: intent.assignment,
+      handoffId: intent.handoffId,
+      model: expected.model,
+      effort: expected.effort,
+      taskName: await (await import("./native_handoff.ts")).nativeTaskName(
+        intent.handoffId,
+        assignment.repository,
+        assignment.number,
+        assignment.skill,
+        expected.model,
+        expected.effort,
+      ),
+      prompt: `Director handoff: ${intent.handoffId}\n$work-issue ${
+        assignment.repository.split("/")[1]
+      }#${assignment.number}\n\nResume the approved assignment, preserving its existing history.`,
+    };
+  }
+  let outcome: import("./agy.ts").AgyOutcome;
+  try {
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    if (!home) throw new Error("HOME is unset");
+    outcome = await (options.launchAgy ?? (await import("./agy.ts")).runAgyTurn)(
+      assignment.repository.split("/")[1],
+      assignment.number,
+      expected.model,
+      home,
+    );
+  } catch {
+    outcome = { evidence: {}, turn: "unknown" };
+  }
+  const evidence = {
+    ...outcome.evidence,
+    ...(outcome.evidence.reportedModel === "Gemini 4 Neon (High)"
+      ? { reportedModel: expected.model }
+      : {}),
+    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+  };
+  const question = outcome.turn === "blocked"
+    ? {
+      id: crypto.randomUUID(),
+      text:
+        `Antigravity reported a denied tool for ${intent.assignment}; inspect its saved conversation and use existing permission controls before resuming.`,
+      from: `agy ${evidence.sessionRef ?? "unknown session"}`,
+      assignment: intent.assignment,
+      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
+    }
+    : undefined;
+  const recorded = await recordOutcomeAndQuestion(
+    runId,
+    intent.assignment,
+    intent.handoffId,
+    evidence,
+    question,
+    undefined,
+    options.director,
+  );
+  let worktreeRecorded = false;
+  if (
+    outcome.worktree && activeAssignment(recorded, intent.assignment)?.status === "dispatched" &&
+    await (options.verifyWorktree ?? verifyAgyWorktree)(
+      outcome.worktree,
+      assignment.repository,
+      assignment.number,
+    )
+  ) {
+    await recordAssignmentProgress(runId, intent.assignment, intent.handoffId, {
+      worktree: outcome.worktree,
+    }, options.director);
+    worktreeRecorded = true;
+  }
+  return { kind: "agy-turn", outcome, worktreeRecorded };
+}
+export interface PickupSource {
+  readIssue(repo: string, number: number): Promise<IssueMetadata>;
+  capacity(): Promise<CapacityReport>;
+  /** Must use the guarded issue-edit task. */
+  editLabels(repo: string, number: number, remove: string, add: string): Promise<void>;
+}
+
+/** The source must verify the provider result or direct operator message before returning it. */
+export interface CapacityReport {
+  evidence: OpusCapacityEvidence;
+  sourceRef: string;
+  observedAt: string;
+  validUntil: string;
+}
+
+export async function freshRoute(source: PickupSource, options?: DirectorOptions) {
+  const report = await source.capacity();
+  const now = (options?.now?.() ?? new Date()).getTime();
+  const observed = Date.parse(report?.observedAt), expiry = Date.parse(report?.validUntil);
+  if (
+    !report || typeof report.sourceRef !== "string" || !report.sourceRef.trim() ||
+    !Number.isFinite(now) || !Number.isFinite(observed) || !Number.isFinite(expiry) ||
+    observed > now || expiry <= now || expiry <= observed
+  ) {
+    throw new DirectorRefusal("unreadable", "Capacity evidence is missing or stale");
+  }
+  return { route: chooseOpusRoute(report.evidence), report };
+}
+
+export function normalized(issue: IssueMetadata, labels = issue.labels): string {
+  return JSON.stringify({
+    number: issue.number,
+    repository: issue.repository.toLowerCase(),
+    state: issue.state,
+    title: issue.title,
+    body: issue.body,
+    author: issue.author,
+    labels: [...labels].sort(),
+    assignees: [...issue.assignees].sort(),
+  });
+}
+export async function digest(value: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+export function validateIssue(issue: IssueMetadata, repo: string, number: number): void {
+  if (
+    !issue || issue.number !== number || issue.repository?.toLowerCase() !== repo.toLowerCase() ||
+    issue.state !== "OPEN" ||
+    typeof issue.title !== "string" || typeof issue.body !== "string" ||
+    typeof issue.author !== "string" ||
+    !Array.isArray(issue.labels) || issue.labels.some((label) => typeof label !== "string") ||
+    !Array.isArray(issue.assignees) || issue.assignees.some((name) => typeof name !== "string")
+  ) throw new Error("Issue metadata is unreadable");
+}
+
+/** Reserve one new issue, change its model through the guarded editor, and verify complete readback. */
+export async function prepareOpusFallback(
+  runId: string,
+  repo: string,
+  number: number,
+  options: {
+    readiness: ReadinessSource;
+    discover?: DiscoveryProducer;
+    pickup: PickupSource;
+    director?: DirectorOptions;
+  },
+): Promise<
+  { key: string; handoffId: string; routeId: string; model: "Neon" | "Terra"; reviewer: string }
+> {
+  if (repo.split("/")[0].toLowerCase() !== "webjamapps") {
+    throw new DirectorRefusal("conflict", "Unsupported repository owner");
+  }
+  const check = async () => {
+    const labels = await verifyRunCandidate(
+      runId,
+      repo,
+      number,
+      options.discover,
+      options.director,
+    );
+    const readiness = await checkReadiness(options.readiness, {
+      repo,
+      number,
+      workerLabel: "Opus",
+      fableChosen: false,
+    });
+    if (!readiness.eligible) throw new DirectorRefusal("conflict", readiness.reason);
+    requireMatchingLabels(labels, readiness.labels);
+    const issue = await options.pickup.readIssue(repo, number);
+    validateIssue(issue, repo, number);
+    const models = options.readiness.modelLabels();
+    if (
+      issue.labels.filter((label) => models.has(label)).length !== 1 ||
+      !issue.labels.includes("Opus")
+    ) {
+      throw new DirectorRefusal("conflict", "The current model assignment is not solely Opus");
+    }
+    const { route, report } = await freshRoute(options.pickup, options.director);
+    if (route.kind !== "worker" || route.model === "Opus") {
+      throw new DirectorRefusal(
+        "conflict",
+        route.kind === "hold" ? route.reason : "Opus remains the selected worker",
+      );
+    }
+    return { issue, route: { ...route, model: route.model as "Neon" | "Terra" }, report };
+  };
+  const initial = await check();
+  const worker = initial.route.model === "Neon"
+    ? { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" }
+    : { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" };
+  const claim = await claimAssignment(runId, {
+    repository: repo,
+    number,
+    skill: "work-issue",
+    worker,
+    selectionReason:
+      `Opus quota fallback to ${initial.route.model}; independent reviewer ${initial.route.reviewer}`,
+  }, { ...options.director, requireCandidate: true });
+  const routeId = crypto.randomUUID();
+  let editAttempted = false;
+  try {
+    const current = await check();
+    if (
+      normalized(current.issue) !== normalized(initial.issue) ||
+      current.route.model !== initial.route.model ||
+      current.route.reviewer !== initial.route.reviewer
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Assignment, capacity or reviewer changed before pickup",
+      );
+    }
+    await recordRoutingIntent(runId, {
+      id: routeId,
+      assignment: claim.key,
+      handoffId: claim.handoffId,
+      originalLabel: "Opus",
+      workerLabel: initial.route.model,
+      reviewer: initial.route.reviewer,
+      metadataDigest: await digest(normalized(current.issue)),
+      capacitySourceRef: current.report.sourceRef,
+      capacityObservedAt: current.report.observedAt,
+      capacityValidUntil: current.report.validUntil,
+      status: "intended",
+      recordedAt: (options.director?.now?.() ?? new Date()).toISOString(),
+    }, options.director);
+    editAttempted = true;
+    await options.pickup.editLabels(repo, number, "Opus", initial.route.model);
+    const after = await options.pickup.readIssue(repo, number);
+    validateIssue(after, repo, number);
+    const labels = [
+      ...current.issue.labels.filter((label) => label !== "Opus"),
+      initial.route.model,
+    ];
+    if (normalized(after) !== normalized(current.issue, labels)) {
+      throw new DirectorRefusal(
+        "unreadable",
+        "The complete label and metadata readback did not match",
+      );
+    }
+    await recordRoutingReadback(runId, routeId, options.director);
+  } catch (error) {
+    if (!editAttempted) {
+      await recordOutcome(
+        runId,
+        claim.key,
+        claim.handoffId,
+        { notStarted: true },
+        options.director,
+      );
+    }
+    throw error;
+  }
+  return {
+    key: claim.key,
+    handoffId: claim.handoffId,
+    routeId,
+    model: initial.route.model,
+    reviewer: initial.route.reviewer,
+  };
+}
+
+/** Production GitHub reads and guarded label edit. The caller supplies independently verified capacity. */
+export function githubPickup(home: string, capacity: PickupSource["capacity"]): PickupSource {
+  return {
+    capacity,
+    async readIssue(repo, number) {
+      const result = await new Deno.Command("gh", {
+        args: ["api", `repos/${repo}/issues/${number}`],
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      if (!result.success) throw new Error("Issue read failed");
+      const value = JSON.parse(new TextDecoder().decode(result.stdout));
+      if (
+        value.number !== number || typeof value.repository_url !== "string" ||
+        value.repository_url.toLowerCase() !==
+          `https://api.github.com/repos/${repo}`.toLowerCase() ||
+        !Array.isArray(value.labels) || !Array.isArray(value.assignees) ||
+        typeof value.user?.login !== "string"
+      ) throw new Error("Issue response is invalid");
+      const labels = value.labels.map((item: unknown) => {
+        if (
+          !item || typeof item !== "object" || typeof (item as { name?: unknown }).name !== "string"
+        ) throw new Error("Invalid label");
+        return (item as { name: string }).name;
+      });
+      const assignees = value.assignees.map((item: unknown) => {
+        if (
+          !item || typeof item !== "object" ||
+          typeof (item as { login?: unknown }).login !== "string"
+        ) throw new Error("Invalid assignee");
+        return (item as { login: string }).login;
+      });
+      return {
+        number,
+        repository: repo,
+        state: String(value.state).toUpperCase(),
+        title: value.title,
+        body: value.body,
+        author: value.user.login,
+        labels,
+        assignees,
+      };
+    },
+    async editLabels(repo, number, remove, add) {
+      const result = await new Deno.Command("deno", {
+        args: [
+          "task",
+          "--config",
+          `${home}/WebJamApps/web-jam-tools/deno.json`,
+          "edit-issue",
+          "--repo",
+          repo,
+          "--issue",
+          String(number),
+          "--remove-label",
+          remove,
+          "--add-label",
+          add,
+        ],
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      if (!result.success) throw new Error("Guarded issue edit failed");
+    },
+  };
+}
+
+/** Reconcile an interrupted label write by reading the live issue before considering a retry. */
+export async function reconcileOpusFallback(
+  runId: string,
+  routeId: string,
+  options: {
+    readiness: ReadinessSource;
+    discover?: DiscoveryProducer;
+    pickup: PickupSource;
+    director?: DirectorOptions;
+  },
+): Promise<void> {
+  const identity = await verifyCoordinator(options.director);
+  const saved = await readRun(runId, options.director);
+  if (
+    !("record" in saved) || saved.record.coordinator.sessionId !== identity.sessionId ||
+    saved.record.status !== "active"
+  ) {
+    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  }
+  const intent = saved.record.routingIntents?.find((item) => item.id === routeId);
+  const assignment = intent && activeAssignment(saved.record, intent.assignment);
+  if (
+    !intent || !assignment || intent.status !== "intended" || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== intent.handoffId
+  ) throw new DirectorRefusal("conflict", "The pending pickup is no longer current");
+  const issue = await options.pickup.readIssue(assignment.repository, assignment.number);
+  validateIssue(issue, assignment.repository, assignment.number);
+  const reversed = [...issue.labels.filter((label) => label !== intent.workerLabel), "Opus"];
+  if (
+    issue.labels.filter((label) => label === intent.workerLabel).length === 1 &&
+    await digest(normalized(issue, reversed)) === intent.metadataDigest
+  ) {
+    await recordRoutingReadback(runId, routeId, options.director);
+    return;
+  }
+  if (await digest(normalized(issue)) !== intent.metadataDigest) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The label edit outcome or issue metadata is ambiguous",
+    );
+  }
+  const labels = await verifyRunCandidate(
+    runId,
+    assignment.repository,
+    assignment.number,
+    options.discover,
+    options.director,
+  );
+  const readiness = await checkReadiness(options.readiness, {
+    repo: assignment.repository,
+    number: assignment.number,
+    workerLabel: "Opus",
+    fableChosen: false,
+  });
+  if (!readiness.eligible) throw new DirectorRefusal("conflict", readiness.reason);
+  requireMatchingLabels(labels, readiness.labels);
+  const { route } = await freshRoute(options.pickup, options.director);
+  if (
+    route.kind !== "worker" || route.model !== intent.workerLabel ||
+    route.reviewer !== intent.reviewer
+  ) {
+    throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before retry");
+  }
+  await options.pickup.editLabels(
+    assignment.repository,
+    assignment.number,
+    "Opus",
+    intent.workerLabel,
+  );
+  const after = await options.pickup.readIssue(assignment.repository, assignment.number);
+  validateIssue(after, assignment.repository, assignment.number);
+  if (
+    after.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
+    await digest(normalized(after, [
+        ...after.labels.filter((label) => label !== intent.workerLabel),
+        "Opus",
+      ])) !== intent.metadataDigest
+  ) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The complete label and metadata readback did not match",
+    );
+  }
+  await recordRoutingReadback(runId, routeId, options.director);
+}

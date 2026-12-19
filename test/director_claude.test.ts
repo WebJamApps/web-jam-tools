@@ -1,0 +1,236 @@
+import { assertEquals, assertThrows } from "@std/assert";
+import { claudeArguments, ClaudeEvidence, collectClaudeTurn } from "../src/director/claude.ts";
+
+Deno.test("Claude launch and resume preserve independent effort and Ultracode", () => {
+  const args = claudeArguments({
+    cwd: "/tmp",
+    prompt: "continue",
+    model: "claude-opus-5-5",
+    effort: "high",
+    ultracode: true,
+    sessionRef: "session-1",
+  });
+  assertEquals(args.slice(-2), ["--resume", "session-1"]);
+  assertEquals(args[args.indexOf("--effort") + 1], "high");
+  assertEquals(args[args.indexOf("--settings") + 1], '{"ultracode":true}');
+  assertEquals(args.includes("--dangerously-skip-permissions"), false);
+  assertThrows(() =>
+    claudeArguments({
+      cwd: "/tmp",
+      prompt: "go",
+      model: "m",
+      effort: "high",
+      ultracode: true,
+      sessionRef: " ",
+    })
+  );
+});
+
+Deno.test("Claude session identity requires matching main-stream evidence", () => {
+  const evidence = new ClaudeEvidence();
+  evidence.accept(
+    JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "model" }),
+  );
+  evidence.accept(
+    JSON.stringify({
+      type: "assistant",
+      parent_tool_use_id: "helper",
+      message: { model: "other" },
+    }),
+  );
+  evidence.accept(
+    JSON.stringify({ type: "assistant", parent_tool_use_id: null, message: { model: "model" } }),
+  );
+  evidence.accept(JSON.stringify({ type: "result", session_id: "s", modelUsage: { other: {} } }));
+  assertEquals(evidence.evidence(0), { exitCode: 0, sessionRef: "s", reportedModel: "model" });
+  assertEquals(evidence.evidence(0, "different"), { exitCode: 0, sessionRef: "s" });
+  evidence.accept("not json");
+  assertEquals(evidence.evidence(0), { exitCode: 0, sessionRef: "s" });
+});
+
+Deno.test("missing or conflicting main identity cannot verify a launch", () => {
+  const evidence = new ClaudeEvidence();
+  evidence.accept(
+    JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "expected" }),
+  );
+  assertEquals(evidence.evidence(0), { exitCode: 0, sessionRef: "s" });
+  evidence.accept(
+    JSON.stringify({
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: { model: "different" },
+    }),
+  );
+  assertEquals(evidence.evidence(0), { exitCode: 0, sessionRef: "s" });
+});
+
+Deno.test("deferred and denied tools cannot be mistaken for a completed turn", () => {
+  for (
+    const result of [
+      { stop_reason: "tool_deferred" },
+      { stop_reason: "tool_deferred_unavailable" },
+      { permission_denials: [{ tool_name: "write" }] },
+    ]
+  ) {
+    const evidence = new ClaudeEvidence();
+    evidence.accept(
+      JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "m" }),
+    );
+    evidence.accept(JSON.stringify({ type: "assistant", message: { model: "m" } }));
+    evidence.accept(
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: "s",
+        ...result,
+      }),
+    );
+    assertEquals(evidence.outcome(0).turn, "blocked");
+  }
+});
+
+Deno.test("conflicting, malformed or out-of-order events preserve only observed session", () => {
+  const init = { type: "system", subtype: "init", session_id: "s", model: "m" };
+  const assistant = { type: "assistant", session_id: "s", message: { model: "m" } };
+  const result = { type: "result", session_id: "s", subtype: "success", is_error: false };
+  for (
+    const stream of [
+      [assistant, init, result],
+      [init, { ...assistant, session_id: "other" }, result],
+      [init, assistant, { ...result, session_id: "other" }],
+      [init, assistant, { ...result, permission_denials: "invalid" }],
+      [init, assistant, result, assistant],
+    ]
+  ) {
+    const evidence = new ClaudeEvidence();
+    for (const event of stream) evidence.accept(JSON.stringify(event));
+    assertEquals(evidence.outcome(0), {
+      evidence: { exitCode: 0, sessionRef: "s" },
+      turn: "unknown",
+    });
+  }
+});
+
+Deno.test("oversized output stops the process and retains the observed session only", async () => {
+  let signal: number | Deno.Signal | undefined;
+  const encoder = new TextEncoder();
+  const init = JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "m" });
+  const stdout = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(init + "\n" + "x".repeat(1024 * 1024 + 1)));
+      controller.close();
+    },
+  });
+  const result = await collectClaudeTurn({
+    stdout,
+    status: Promise.resolve({ success: false, code: 137, signal: "SIGKILL" }),
+    kill: (value) => {
+      signal = value;
+    },
+  });
+  assertEquals(signal, "SIGKILL");
+  assertEquals(result, { evidence: { exitCode: 137, sessionRef: "s" }, turn: "unknown" });
+});
+
+Deno.test("only a rejected structured rate event records a limit and reset", () => {
+  const build = (status: string) => {
+    const evidence = new ClaudeEvidence();
+    evidence.accept(
+      JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "m" }),
+    );
+    evidence.accept(
+      JSON.stringify({ type: "assistant", session_id: "s", message: { model: "m" } }),
+    );
+    evidence.accept(
+      JSON.stringify({
+        type: "rate_limit_event",
+        session_id: "s",
+        rate_limit_info: { status, resetsAt: 1797700000, errorCode: "credits_required" },
+      }),
+    );
+    evidence.accept(
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "s" }),
+    );
+    return evidence.outcome(0);
+  };
+  assertEquals(build("allowed_warning").turn, "finished");
+  const limited = build("rejected");
+  assertEquals(limited.turn, "blocked");
+  assertEquals(limited.quota?.resetAt, new Date(1797700000 * 1000).toISOString());
+  assertEquals(JSON.stringify(limited).includes("credits_required"), false);
+});
+
+Deno.test("applied Claude settings come from the main session and preserve unknown Ultracode", async () => {
+  const { observeClaudeSettings } = await import("../src/director/claude.ts");
+  const home = await Deno.makeTempDir({ prefix: "director-claude-settings-" });
+  try {
+    const dir = `${home}/.claude/projects/work`;
+    await Deno.mkdir(dir, { recursive: true });
+    const path = `${dir}/session.jsonl`;
+    const rows = [
+      { type: "user", sessionId: "session", message: { role: "user", content: "work" } },
+      {
+        type: "assistant",
+        sessionId: "session",
+        effort: "high",
+        perTurnEffort: "high",
+        message: { role: "assistant", model: "claude-opus-5-5" },
+      },
+    ];
+    await Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "high",
+      ultracode: "unknown",
+    });
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({
+        type: "attachment",
+        sessionId: "session",
+        attachment: { type: "ultra_effort_enter" },
+      }) + "\n",
+      { append: true },
+    );
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "high",
+      ultracode: "on",
+    });
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({
+        type: "user",
+        sessionId: "session",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tool", content: "done" }],
+        },
+      }) + "\n",
+      { append: true },
+    );
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "high",
+      ultracode: "on",
+    });
+    await Deno.writeTextFile(path, JSON.stringify(rows[0]) + "\n", { append: true });
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "unknown",
+      ultracode: "unknown",
+    });
+    await Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row)).join("\n") + "\n", {
+      append: true,
+    });
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "high",
+      ultracode: "unknown",
+    });
+    rows[1].perTurnEffort = "xhigh";
+    await Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    assertEquals(await observeClaudeSettings("session", "claude-opus-5-5", home), {
+      effort: "unknown",
+      ultracode: "unknown",
+    });
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});

@@ -1,0 +1,503 @@
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  dispatchClaude,
+  matchesNativeSpawn,
+  observeCodexHandoff,
+} from "../src/director/dispatch.ts";
+import { nativeTaskName } from "../src/director/native_handoff.ts";
+import {
+  githubTransferSource,
+  launchOpusTransfer,
+  prepareOpusTransfer,
+  reconcileOpusTransfer,
+  type TransferSnapshot,
+  type TransferSource,
+} from "../src/director/transfer.ts";
+import type { CapacityReport, IssueMetadata, PickupSource } from "../src/director/routing.ts";
+import { activeAssignment, type Assignment, type HandoffRequest } from "../src/director/record.ts";
+import { recordAssignmentProgress, startRun } from "../src/director/run.ts";
+import { readRun } from "../src/director/store.ts";
+import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { discoverFixture } from "./support/director_discovery_fixture.ts";
+import {
+  EPIC_SCOPE,
+  FIXTURE_ROSTER,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+
+const repo = "WebJamApps/web-jam-tools";
+const request: HandoffRequest = {
+  repository: repo,
+  number: 2355,
+  skill: "work-issue",
+  worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+};
+const readiness = {
+  issue: () =>
+    Promise.resolve({
+      state: "OPEN",
+      labels: ["Opus"],
+      body: "",
+      totalBlockedBy: 0,
+      openBlockedBy: 0,
+    }),
+  blockers: () => Promise.resolve([]),
+  existingWork: () => Promise.resolve(false),
+  modelLabels: loadModelLabels,
+};
+const capacity = () => ({
+  evidence: {
+    opus: "exhausted" as const,
+    neon: "available" as const,
+    codex: "available" as const,
+    reviewer: { model: "Astra", capacity: "available" as const, eligible: true },
+    contributors: ["Opus"],
+    allowedModels: ["Opus", "Neon", "Terra"],
+  },
+  sourceRef: "fixture-report",
+  observedAt: new Date(Date.now() - 1000).toISOString(),
+  validUntil: new Date(Date.now() + 60000).toISOString(),
+});
+
+Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks and refuses missing evidence", async () => {
+  const assignment = {
+    ...request,
+    key: `${repo}#2355`,
+    status: "dispatched",
+    handoffs: [],
+    worker: { ...request.worker, sessionRef: "session" },
+    worktree: "/tmp/checkout",
+    pullRequest: { number: 50 },
+  } as Assignment;
+  const pickup: PickupSource = {
+    capacity: () => Promise.resolve(capacity()),
+    readIssue: () => Promise.reject(new Error("unused")),
+    editLabels: () => Promise.reject(new Error("unused")),
+  };
+  let head = "branch", branch = "branch", base = "d".repeat(40), remoteReadable = true;
+  let origin = `https://github.com/${repo}.git`, remoteCalls = 0;
+  let inline: unknown = [[]];
+  const source = githubTransferSource(pickup, undefined, {
+    fingerprint: () => Promise.resolve("b".repeat(64)),
+    read: (_command, args) => {
+      if (args[0] === "ls-remote") remoteCalls++;
+      return Promise.resolve(
+        args[0] === "remote"
+          ? origin
+          : args[0] === "branch"
+          ? branch
+          : args[0] === "rev-parse"
+          ? "a".repeat(40)
+          : args[0] === "ls-remote"
+          ? (remoteReadable ? `${base}\trefs/heads/dev` : "")
+          : args[0] === "api"
+          ? JSON.stringify(inline)
+          : JSON.stringify({
+            number: 50,
+            state: "OPEN",
+            headRefName: head,
+            headRefOid: "c".repeat(40),
+            baseRefName: "dev",
+            baseRefOid: "0".repeat(40),
+            isCrossRepository: false,
+            headRepository: { nameWithOwner: repo },
+            reviews: [],
+            comments: [],
+            statusCheckRollup: [],
+          }),
+      );
+    },
+  });
+  origin = "https://github.com/Other/other.git";
+  await assertRejects(() => source.snapshot(assignment));
+  assertEquals(remoteCalls, 0);
+  origin = repo;
+  await assertRejects(() => source.snapshot(assignment));
+  assertEquals(remoteCalls, 0);
+  origin = `ssh://github.com/${repo}`;
+  await assertRejects(() => source.snapshot(assignment));
+  assertEquals(remoteCalls, 0);
+  origin = `https://github.com/${repo}.git`;
+  const snapshot = await source.snapshot(assignment);
+  origin = `git@github.com:${repo}.git`;
+  assertEquals((await source.snapshot(assignment)).branchHead, snapshot.branchHead);
+  origin = `https://github.com/${repo}.git`;
+  assertEquals(snapshot.branchHead, "a".repeat(40));
+  assertEquals(snapshot.findingsDigest.length, 64);
+  const repair = { ...assignment, skill: "fix-pr" as const };
+  branch = "fix-pr/50";
+  head = "feature";
+  const repaired = await source.snapshot(repair);
+  assertEquals(repaired.localBranch, "fix-pr/50");
+  assertEquals(repaired.baseCommit, base);
+  base = "e".repeat(40);
+  const movedBase = await source.snapshot(repair);
+  assertEquals(movedBase.metadataDigest, repaired.metadataDigest);
+  assert(movedBase.baseCommit !== repaired.baseCommit);
+  remoteReadable = false;
+  await assertRejects(() => source.snapshot(repair));
+  remoteReadable = true;
+  branch = "unrelated";
+  await assertRejects(() => source.snapshot(repair));
+  const noPr = { ...assignment, pullRequest: undefined };
+  branch = "agy/2355-task";
+  assertEquals((await source.snapshot(noPr)).localBranch, branch);
+  const oldBase = (await source.snapshot(noPr)).baseCommit;
+  base = "9".repeat(40);
+  assert((await source.snapshot(noPr)).baseCommit !== oldBase);
+  branch = "agy/9999-other";
+  await assertRejects(() => source.snapshot(noPr));
+  branch = "agy/23550-other";
+  await assertRejects(() => source.snapshot(noPr));
+  branch = "agy/02355-other";
+  await assertRejects(() => source.snapshot(noPr));
+  branch = "agy/2355-";
+  await assertRejects(() => source.snapshot(noPr));
+  branch = "branch";
+  base = "d".repeat(40);
+  head = "another-branch";
+  await assertRejects(() => source.snapshot(assignment));
+  head = "branch";
+  inline = [];
+  await assertRejects(() => source.snapshot(assignment));
+});
+
+for (const interrupt of [false, true]) {
+  Deno.test(`stopped Opus transfer preserves history${interrupt ? " after interrupted readback" : ""}`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const director = fx.options(SESSION_A, {
+        readRoster: () => Promise.resolve([...FIXTURE_ROSTER, "GPT-6.1 Terra"]),
+      });
+      const run = await startRun(EPIC_SCOPE, director);
+      const prior = await dispatchClaude(run.runId, request, {
+        cwd: fx.root,
+        prompt: "work",
+        model: request.worker.model,
+        effort: "high",
+        ultracode: false,
+      }, {
+        readiness,
+        discover: discoverFixture,
+        director,
+        fableChosen: false,
+        launch: () =>
+          Promise.resolve({
+            evidence: {
+              reportedModel: request.worker.model,
+              observedEffort: "high",
+              observedUltracode: "unknown" as const,
+              sessionRef: "opus-session",
+              exitCode: 0,
+            },
+            turn: "blocked",
+            quota: {},
+          }),
+      });
+      await recordAssignmentProgress(run.runId, prior.key, prior.handoffId, {
+        worktree: fx.root,
+        pullRequest: { number: 50, review: "findings", merge: "open" },
+      }, director);
+      let issue: IssueMetadata = {
+        repository: repo,
+        number: 2355,
+        state: "OPEN",
+        title: "Task",
+        body: "Spec",
+        author: "author",
+        labels: ["Opus", "Urgent"],
+        assignees: ["josh"],
+      };
+      let failReadback = false;
+      let edits = 0;
+      let currentCapacity: CapacityReport = capacity();
+      const pickup: PickupSource = {
+        capacity: () => Promise.resolve(currentCapacity),
+        readIssue: () => {
+          if (failReadback) {
+            failReadback = false;
+            return Promise.reject(new Error("unreadable"));
+          }
+          return Promise.resolve(structuredClone(issue));
+        },
+        editLabels: (_repo, _number, remove, add) => {
+          issue = { ...issue, labels: [...issue.labels.filter((label) => label !== remove), add] };
+          edits++;
+          failReadback = interrupt && edits === 1;
+          return Promise.resolve();
+        },
+      };
+      const snapshot: TransferSnapshot = {
+        repository: repo,
+        number: 2355,
+        workerSession: "opus-session",
+        worktree: fx.root,
+        pullRequest: 50,
+        branchHead: "a".repeat(40),
+        localBranch: "agy/2355-test",
+        baseCommit: "f".repeat(40),
+        worktreeDigest: "b".repeat(64),
+        findingsDigest: "c".repeat(64),
+        checksDigest: "d".repeat(64),
+        metadataDigest: "e".repeat(64),
+        contributors: ["Opus"],
+        reviewer: "Astra",
+      };
+      const source: TransferSource = { snapshot: () => Promise.resolve(structuredClone(snapshot)) };
+      const settings = {
+        source,
+        pickup,
+        director,
+        stopped: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
+      };
+      let prepared: { transferId: string; handoffId: string; model: "Neon" | "Terra" };
+      if (interrupt) {
+        await assertRejects(() => prepareOpusTransfer(run.runId, prior.key, settings));
+        const interrupted = await readRun(run.runId, director);
+        assert("record" in interrupted);
+        const intent = interrupted.record.transferIntents![0];
+        assertEquals(intent.status, "intended");
+        await assertRejects(() =>
+          reconcileOpusTransfer(run.runId, intent.id, {
+            ...settings,
+            source: {
+              snapshot: () => Promise.resolve({ ...snapshot, baseCommit: "9".repeat(40) }),
+            },
+          })
+        );
+        await assertRejects(() =>
+          reconcileOpusTransfer(run.runId, intent.id, {
+            ...settings,
+            source: { snapshot: () => Promise.reject(new Error("unreadable live base")) },
+          })
+        );
+        await reconcileOpusTransfer(run.runId, intent.id, settings);
+        assertEquals(edits, 1);
+        prepared = {
+          transferId: intent.id,
+          handoffId: intent.nextHandoffId,
+          model: intent.workerLabel,
+        };
+      } else prepared = await prepareOpusTransfer(run.runId, prior.key, settings);
+      assertEquals(prepared.model, "Neon");
+      const saved = await readRun(run.runId, director);
+      assert("record" in saved);
+      assertEquals(saved.record.assignments.map((item) => item.status), ["released", "intended"]);
+      assertEquals(saved.record.assignments[0].worker.sessionRef, "opus-session");
+      assertEquals(activeAssignment(saved.record, prior.key)?.worktree, fx.root);
+      assertEquals(activeAssignment(saved.record, prior.key)?.pullRequest?.number, 50);
+      assertEquals(saved.record.transferIntents?.[0].status, "verified");
+      assertEquals(issue.labels.sort(), ["Neon", "Urgent"]);
+      await assertRejects(() =>
+        launchOpusTransfer(run.runId, prepared.transferId, {
+          ...settings,
+          source: { snapshot: () => Promise.resolve({ ...snapshot, baseCommit: "9".repeat(40) }) },
+        })
+      );
+      await assertRejects(() =>
+        launchOpusTransfer(run.runId, prepared.transferId, {
+          source: {
+            snapshot: () => Promise.resolve({ ...snapshot, findingsDigest: "f".repeat(64) }),
+          },
+          pickup,
+          director,
+          stopped: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
+        })
+      );
+      await launchOpusTransfer(run.runId, prepared.transferId, {
+        source,
+        pickup,
+        director,
+        stopped: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
+        launchAgy: (input) => {
+          assertEquals(input.cwd, fx.root);
+          assert(input.prompt.includes(prepared.handoffId));
+          return Promise.resolve({
+            evidence: { reportedModel: input.model, sessionRef: "neon-session", exitCode: 0 },
+            turn: "finished",
+            worktree: fx.root,
+          });
+        },
+      });
+      const launched = await readRun(run.runId, director);
+      assert("record" in launched);
+      assertEquals(launched.record.transferIntents?.[0].status, "completed");
+      assertEquals(activeAssignment(launched.record, prior.key)?.worker.sessionRef, "neon-session");
+      assertEquals(activeAssignment(launched.record, prior.key)?.pullRequest?.number, 50);
+      currentCapacity = {
+        ...capacity(),
+        evidence: {
+          ...capacity().evidence,
+          neon: "exhausted" as const,
+          contributors: ["Opus", "Neon"],
+        },
+      };
+      const nextSnapshot = {
+        ...snapshot,
+        workerSession: "neon-session",
+        contributors: ["Opus", "Neon"],
+      };
+      const nextSource: TransferSource = {
+        snapshot: () => Promise.resolve(structuredClone(nextSnapshot)),
+      };
+      const terra = await prepareOpusTransfer(run.runId, prior.key, {
+        ...settings,
+        source: nextSource,
+      });
+      assertEquals(terra.model, "Terra");
+      const native = await launchOpusTransfer(run.runId, terra.transferId, {
+        ...settings,
+        source: nextSource,
+      }) as { kind: string; effort: string; prompt: string; taskName: string };
+      assertEquals(native.kind, "native-handoff");
+      assertEquals(native.effort, "xhigh");
+      assert(native.prompt.includes(terra.handoffId));
+      const pending = await readRun(run.runId, director);
+      assert("record" in pending);
+      assertEquals(pending.record.transferIntents?.at(-1)?.status, "launching");
+      assertEquals(activeAssignment(pending.record, prior.key)?.worker.sessionRef, undefined);
+      const childPath = `/root/${native.taskName}`;
+      assertEquals(
+        native.taskName,
+        await nativeTaskName(terra.handoffId, repo, 2355, "work-issue", "gpt-6.1-terra", "xhigh"),
+      );
+      await fx.session(SESSION_B, {
+        model: "gpt-6.1-terra",
+        meta: {
+          source: {
+            subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },
+          },
+        },
+      });
+      const { readCodexIdentity } = await import("../src/shared/codex_running_model.ts");
+      const baseEnv = director.env!;
+      const identity = await readCodexIdentity({
+        ...director,
+        env: (name) => name === "CODEX_THREAD_ID" ? SESSION_B : baseEnv(name),
+      });
+      assertEquals(identity.model, "gpt-6.1-terra");
+      await Deno.writeTextFile(
+        fx.sessionPath(SESSION_B),
+        JSON.stringify({
+          type: "turn_context",
+          payload: { model: "gpt-6.1-terra", effort: "xhigh" },
+        }) + "\n",
+        { append: true },
+      );
+      const call = {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          namespace: "collaboration",
+          name: "spawn_agent",
+          call_id: "transfer-call",
+          arguments: JSON.stringify({ task_name: native.taskName, message: "[opaque]" }),
+        },
+      };
+      const result = {
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "transfer-call",
+          output: JSON.stringify({ task_name: childPath }),
+        },
+      };
+      assert(
+        matchesNativeSpawn(
+          [call, result].map((row) => JSON.stringify(row)).join("\n"),
+          childPath,
+          native.taskName,
+        ),
+      );
+      await Deno.writeTextFile(
+        fx.sessionPath(SESSION_A),
+        [call, result].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        { append: true },
+      );
+      await observeCodexHandoff(run.runId, prior.key, terra.handoffId, SESSION_B, director);
+      const complete = await readRun(run.runId, director);
+      assert("record" in complete);
+      assertEquals(complete.record.transferIntents?.at(-1)?.status, "completed");
+      await assertRejects(() =>
+        prepareOpusTransfer(run.runId, prior.key, {
+          source,
+          pickup,
+          director,
+          stopped: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
+        })
+      );
+    }));
+}
+
+Deno.test("paused repair preserves its issue label and verified PR checkout", () =>
+  withDirectorFixture(async (fx) => {
+    const { claimAssignment, recordOutcome } = await import("../src/director/run.ts");
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    const repair = { ...request, skill: "fix-pr" as const };
+    const claim = await claimAssignment(run.runId, repair, director);
+    await recordOutcome(run.runId, claim.key, claim.handoffId, {
+      reportedModel: repair.worker.model,
+      sessionRef: "repair-opus",
+      observedEffort: "high",
+      observedUltracode: "unknown",
+      turnStatus: "blocked",
+    }, director);
+    await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
+      worktree: fx.root,
+      pullRequest: { number: 50 },
+    }, director);
+    let edits = 0;
+    const pickup: PickupSource = {
+      capacity: () => Promise.resolve(capacity()),
+      readIssue: () => Promise.reject(new Error("repair must not read issue")),
+      editLabels: () => {
+        edits++;
+        return Promise.resolve();
+      },
+    };
+    const snapshot: TransferSnapshot = {
+      repository: repo,
+      number: 2355,
+      workerSession: "repair-opus",
+      worktree: fx.root,
+      pullRequest: 50,
+      branchHead: "a".repeat(40),
+      localBranch: "fix-pr/50",
+      baseCommit: "f".repeat(40),
+      worktreeDigest: "b".repeat(64),
+      findingsDigest: "c".repeat(64),
+      checksDigest: "d".repeat(64),
+      metadataDigest: "e".repeat(64),
+      contributors: ["Opus"],
+      reviewer: "Astra",
+    };
+    const options = {
+      director,
+      pickup,
+      source: { snapshot: () => Promise.resolve(structuredClone(snapshot)) },
+      stopped: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
+    };
+    const transfer = await prepareOpusTransfer(run.runId, claim.key, options);
+    await launchOpusTransfer(run.runId, transfer.transferId, {
+      ...options,
+      launchAgy: (input) =>
+        Promise.resolve({
+          evidence: { reportedModel: input.model, sessionRef: "repair-neon" },
+          turn: "finished",
+          worktree: fx.root,
+        }),
+    });
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(edits, 0);
+    assertEquals(activeAssignment(saved.record, claim.key)?.pullRequest?.number, 50);
+    assertEquals(activeAssignment(saved.record, claim.key)?.worker.sessionRef, "repair-neon");
+  }));

@@ -1,0 +1,582 @@
+/** Safely transfer stopped Opus-chain work without losing its previous owner or checkout. */
+import {
+  activeAssignment,
+  type Assignment,
+  type HandoffRequest,
+  type TransferIntent,
+} from "./record.ts";
+import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { readRun } from "./store.ts";
+import {
+  advanceTransferIntent,
+  type DirectorOptions,
+  recordTransferIntent,
+  recordTransferOutcome,
+} from "./run.ts";
+import { verifyStoppedWorker } from "./dispatch.ts";
+import { digest, freshRoute, normalized, type PickupSource, validateIssue } from "./routing.ts";
+import { loadModelLabels } from "../shared/model_label_rule.ts";
+import { githubOriginMatches } from "./origin.ts";
+
+/** The separately owned repair verifier supplies fresh, read-only evidence of every artifact. */
+export interface TransferSnapshot {
+  repository: string;
+  number: number;
+  workerSession: string;
+  worktree: string;
+  pullRequest?: number;
+  branchHead: string;
+  localBranch: string;
+  baseCommit: string;
+  worktreeDigest: string;
+  findingsDigest: string;
+  checksDigest: string;
+  metadataDigest: string;
+  contributors: string[];
+  reviewer: string;
+}
+export interface TransferSource {
+  snapshot(assignment: Assignment): Promise<TransferSnapshot>;
+}
+
+/** Read the saved checkout and current PR without storing its review text or check output. */
+export function githubTransferSource(
+  pickup: PickupSource,
+  director?: DirectorOptions,
+  fixtures?: {
+    read: (command: string, args: string[], cwd: string) => Promise<string>;
+    fingerprint: (cwd: string) => Promise<string>;
+  },
+): TransferSource {
+  return {
+    async snapshot(assignment) {
+      if (!assignment.worktree || !assignment.worker.sessionRef) {
+        throw new Error("Saved checkout and session are required");
+      }
+      const cwd = assignment.worktree;
+      const read = async (command: string, args: string[]) => {
+        if (fixtures) return await fixtures.read(command, args, cwd);
+        const result = await new Deno.Command(command, {
+          args,
+          cwd,
+          stdin: "null",
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+        if (!result.success || result.stdout.length > 8 * 1024 * 1024) {
+          throw new Error("Transfer evidence could not be read");
+        }
+        return new TextDecoder().decode(result.stdout).trim();
+      };
+      const [origin, branch, branchHead, worktreeDigest, route] = await Promise.all([
+        read("git", ["remote", "get-url", "origin"]),
+        read("git", ["branch", "--show-current"]),
+        read("git", ["rev-parse", "HEAD"]),
+        await (fixtures?.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint)(cwd),
+        freshRoute(pickup, director),
+      ]);
+      const expected = assignment.repository.toLowerCase();
+      if (
+        !githubOriginMatches(origin, assignment.repository) || !branch ||
+        !/^[0-9a-f]{40,64}$/i.test(branchHead) ||
+        route.route.kind !== "worker"
+      ) {
+        throw new Error("Checkout or reviewer evidence is invalid");
+      }
+      const remoteBase = await read("git", [
+        "ls-remote",
+        "--exit-code",
+        "origin",
+        "refs/heads/dev",
+      ]);
+      let metadata: unknown = { pullRequest: null }, findings: unknown = [], checks: unknown = [];
+      const baseMatch = /^([0-9a-f]{40,64})\s+refs\/heads\/dev$/i.exec(remoteBase);
+      if (!baseMatch) throw new Error("The live base commit is unreadable");
+      const baseCommit = baseMatch[1];
+      if (assignment.pullRequest) {
+        const raw = await read("gh", [
+          "pr",
+          "view",
+          String(assignment.pullRequest.number),
+          "--repo",
+          assignment.repository,
+          "--json",
+          "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository,reviews,comments,statusCheckRollup",
+        ]);
+        const pr = JSON.parse(raw);
+        if (
+          pr.number !== assignment.pullRequest.number || pr.state !== "OPEN" ||
+          (pr.headRefName !== branch &&
+            !(assignment.skill === "fix-pr" &&
+              branch === `fix-pr/${assignment.pullRequest.number}`)) ||
+          !/^[0-9a-f]{40,64}$/i.test(pr.headRefOid) || pr.baseRefName !== "dev" ||
+          pr.isCrossRepository !== false ||
+          pr.headRepository?.nameWithOwner?.toLowerCase() !== expected ||
+          !Array.isArray(pr.reviews) || !Array.isArray(pr.comments) ||
+          !Array.isArray(pr.statusCheckRollup)
+        ) {
+          throw new Error("PR evidence is incomplete or belongs to another branch");
+        }
+        metadata = {
+          number: pr.number,
+          state: pr.state,
+          head: pr.headRefName,
+          oid: pr.headRefOid,
+          base: pr.baseRefName,
+        };
+        const inline = JSON.parse(
+          await read("gh", [
+            "api",
+            "--paginate",
+            "--slurp",
+            `repos/${assignment.repository}/pulls/${assignment.pullRequest.number}/comments`,
+          ]),
+        );
+        if (
+          !Array.isArray(inline) || !inline.length ||
+          inline.some((page: unknown) => !Array.isArray(page))
+        ) throw new Error("Inline review findings are unreadable");
+        findings = { reviews: pr.reviews, comments: pr.comments, inline };
+        checks = pr.statusCheckRollup;
+      } else {
+        const issueBranch = /^(?:agy|gemini)\/([0-9]+)-[A-Za-z0-9._-]+$/.exec(branch);
+        if (assignment.skill !== "work-issue" || issueBranch?.[1] !== String(assignment.number)) {
+          throw new Error("The issue checkout branch does not match the assignment");
+        }
+      }
+      return {
+        repository: assignment.repository,
+        number: assignment.number,
+        workerSession: assignment.worker.sessionRef,
+        worktree: cwd,
+        ...(assignment.pullRequest ? { pullRequest: assignment.pullRequest.number } : {}),
+        branchHead,
+        localBranch: branch,
+        baseCommit,
+        worktreeDigest,
+        findingsDigest: await digest(JSON.stringify(findings)),
+        checksDigest: await digest(JSON.stringify(checks)),
+        metadataDigest: await digest(JSON.stringify(metadata)),
+        contributors: [...route.report.evidence.contributors ?? []],
+        reviewer: route.route.reviewer,
+      };
+    },
+  };
+}
+
+function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean {
+  const hash = (text: string) => typeof text === "string" && /^[0-9a-f]{64}$/i.test(text);
+  return !!value && value.repository?.toLowerCase() === assignment.repository.toLowerCase() &&
+    value.number === assignment.number && value.workerSession === assignment.worker.sessionRef &&
+    value.worktree === assignment.worktree &&
+    value.pullRequest === assignment.pullRequest?.number &&
+    /^[0-9a-f]{40,64}$/i.test(value.branchHead) && typeof value.localBranch === "string" &&
+    !!value.localBranch.trim() && /^[0-9a-f]{40,64}$/i.test(value.baseCommit) &&
+    hash(value.worktreeDigest) &&
+    hash(value.findingsDigest) &&
+    hash(value.checksDigest) && hash(value.metadataDigest) && Array.isArray(value.contributors) &&
+    value.contributors.every((item) => typeof item === "string") &&
+    typeof value.reviewer === "string" && !!value.reviewer.trim();
+}
+
+/** Reserve the replacement and verify metadata after the guarded label update; never launch here. */
+export async function prepareOpusTransfer(runId: string, key: string, options: {
+  source: TransferSource;
+  pickup: PickupSource;
+  director?: DirectorOptions;
+  stopped?: (assignment: Assignment) => Promise<boolean>;
+  fingerprint?: (path: string) => Promise<string>;
+}): Promise<{ transferId: string; handoffId: string; model: "Neon" | "Terra" }> {
+  const coordinator = await verifyCoordinator(options.director);
+  const saved = await readRun(runId, options.director);
+  if (
+    !("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId ||
+    saved.record.status !== "active"
+  ) throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  const previous = activeAssignment(saved.record, key);
+  if (
+    !previous || previous.status !== "dispatched" || !previous.worker.sessionRef ||
+    !["work-issue", "fix-pr"].includes(previous.skill) ||
+    !previous.worktree ||
+    !saved.record.assignments.some((item) =>
+      item.key.toLowerCase() === key.toLowerCase() && item.worker.model === "claude-opus-5-5"
+    )
+  ) {
+    throw new DirectorRefusal("conflict", "No verified Opus-chain assignment is active");
+  }
+  const previousLabel = previous.worker.model === "claude-opus-5-5"
+    ? "Opus"
+    : previous.worker.model === "gemini-4-neon-high"
+    ? "Neon"
+    : undefined;
+  if (
+    !previousLabel ||
+    !await (options.stopped ?? ((assignment) => verifyStoppedWorker(assignment, options.director)))(
+      previous,
+    )
+  ) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The prior worker is running or cannot be verified stopped",
+    );
+  }
+  const snapshot = await options.source.snapshot(previous);
+  if (!validSnapshot(snapshot, previous)) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The branch, review or permission evidence is incomplete",
+    );
+  }
+  const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
+  if (await fingerprint(snapshot.worktree) !== snapshot.worktreeDigest) {
+    throw new DirectorRefusal("conflict", "The worktree changed during reconciliation");
+  }
+  const { route, report } = await freshRoute(options.pickup, options.director);
+  if (
+    route.kind !== "worker" || route.model === "Opus" || route.model === previousLabel ||
+    route.reviewer !== snapshot.reviewer ||
+    [...report.evidence.contributors ?? []].sort().join("\0") !==
+      [...snapshot.contributors].sort().join("\0")
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Capacity, contributors or independent reviewer are unavailable",
+    );
+  }
+  const label: "Neon" | "Terra" = route.model;
+  const worker = label === "Neon"
+    ? { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" }
+    : { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" };
+  let metadataDigest = snapshot.metadataDigest;
+  let issue: Awaited<ReturnType<PickupSource["readIssue"]>> | undefined;
+  if (previous.skill === "work-issue") {
+    issue = await options.pickup.readIssue(previous.repository, previous.number);
+    validateIssue(issue, previous.repository, previous.number);
+    const labels = issue.labels.filter((item) => loadModelLabels().has(item));
+    if (labels.length !== 1 || labels[0] !== previousLabel) {
+      throw new DirectorRefusal("conflict", "The current issue assignment changed");
+    }
+    metadataDigest = await digest(normalized(issue));
+  }
+  const handoffId = crypto.randomUUID(), transferId = crypto.randomUUID();
+  const intent: TransferIntent = {
+    id: transferId,
+    assignment: key,
+    previousHandoffId: previous.handoffs.at(-1)!.id,
+    nextHandoffId: handoffId,
+    previousSession: previous.worker.sessionRef,
+    originalModel: "claude-opus-5-5",
+    previousLabel,
+    workerLabel: label,
+    worktree: snapshot.worktree,
+    ...(snapshot.pullRequest ? { pullRequest: snapshot.pullRequest } : {}),
+    branchHead: snapshot.branchHead,
+    localBranch: snapshot.localBranch,
+    baseCommit: snapshot.baseCommit,
+    worktreeDigest: snapshot.worktreeDigest,
+    findingsDigest: snapshot.findingsDigest,
+    checksDigest: snapshot.checksDigest,
+    pullRequestDigest: snapshot.metadataDigest,
+    reviewer: snapshot.reviewer,
+    metadataDigest,
+    capacitySourceRef: report.sourceRef,
+    capacityObservedAt: report.observedAt,
+    capacityValidUntil: report.validUntil,
+    status: "intended",
+    recordedAt: (options.director?.now?.() ?? new Date()).toISOString(),
+  };
+  const request: HandoffRequest = {
+    repository: previous.repository,
+    number: previous.number,
+    skill: previous.skill,
+    worker,
+    selectionReason: `Opus quota transfer to ${label}; independent reviewer ${route.reviewer}`,
+  };
+  await recordTransferIntent(runId, request, intent, options.director);
+  const latest = await options.source.snapshot(previous);
+  if (
+    !validSnapshot(latest, previous) || JSON.stringify(latest) !== JSON.stringify(snapshot) ||
+    !await (options.stopped ??
+      ((assignment) => verifyStoppedWorker(assignment, options.director, true)))(previous) ||
+    await fingerprint(snapshot.worktree) !== snapshot.worktreeDigest
+  ) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The previous worker or branch changed during transfer",
+    );
+  }
+  const fresh = await freshRoute(options.pickup, options.director);
+  if (
+    fresh.route.kind !== "worker" || fresh.route.model !== label ||
+    fresh.route.reviewer !== route.reviewer
+  ) {
+    throw new DirectorRefusal("conflict", "Capacity or reviewer changed during transfer");
+  }
+  if (issue) {
+    const current = await options.pickup.readIssue(previous.repository, previous.number);
+    validateIssue(current, previous.repository, previous.number);
+    if (await digest(normalized(current)) !== metadataDigest) {
+      throw new DirectorRefusal("conflict", "Issue metadata changed during transfer");
+    }
+    await options.pickup.editLabels(previous.repository, previous.number, previousLabel, label);
+    const after = await options.pickup.readIssue(previous.repository, previous.number);
+    validateIssue(after, previous.repository, previous.number);
+    if (
+      after.labels.filter((item) => item === label).length !== 1 ||
+      await digest(normalized(after, [
+          ...after.labels.filter((item) => item !== label),
+          previousLabel,
+        ])) !== metadataDigest
+    ) {
+      throw new DirectorRefusal("unreadable", "The complete transfer label readback did not match");
+    }
+  }
+  await advanceTransferIntent(runId, transferId, "intended", "verified", options.director);
+  return { transferId, handoffId, model: label };
+}
+
+/** Reconcile the saved evidence again, then launch exactly the reserved replacement. */
+export async function launchOpusTransfer(runId: string, transferId: string, options: {
+  source: TransferSource;
+  pickup: PickupSource;
+  director?: DirectorOptions;
+  stopped?: (assignment: Assignment) => Promise<boolean>;
+  fingerprint?: (path: string) => Promise<string>;
+  launchAgy?: typeof import("./agy.ts").runAgyTransfer;
+}): Promise<unknown> {
+  const coordinator = await verifyCoordinator(options.director);
+  const saved = await readRun(runId, options.director);
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.coordinator.sessionId !== coordinator.sessionId
+  ) {
+    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  }
+  const intent = saved.record.transferIntents?.find((item) => item.id === transferId);
+  const current = intent && activeAssignment(saved.record, intent.assignment);
+  const previous = intent &&
+    saved.record.assignments.find((item) =>
+      item.key.toLowerCase() === intent.assignment.toLowerCase() &&
+      item.handoffs.at(-1)?.id === intent.previousHandoffId
+    );
+  if (
+    !intent || intent.status !== "verified" || !current || current.status !== "intended" ||
+    current.handoffs.at(-1)?.id !== intent.nextHandoffId || !previous ||
+    previous.status !== "released" ||
+    previous.worker.sessionRef !== intent.previousSession || current.worktree !== intent.worktree ||
+    current.pullRequest?.number !== intent.pullRequest ||
+    saved.record.pendingQuestions.some((q) =>
+      !q.answer && (!q.assignment || q.assignment === intent.assignment)
+    )
+  ) {
+    throw new DirectorRefusal("conflict", "The transfer is no longer available");
+  }
+  const expected = intent.workerLabel === "Neon"
+    ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
+    : { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" };
+  if (
+    current.worker.tool !== expected.tool || current.worker.model !== expected.model ||
+    current.worker.effort !== expected.effort
+  ) {
+    throw new DirectorRefusal("conflict", "The reserved transfer worker changed");
+  }
+  const snapshot = await options.source.snapshot(previous);
+  const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
+  if (
+    !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
+    snapshot.worktreeDigest !== intent.worktreeDigest ||
+    snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
+    snapshot.findingsDigest !== intent.findingsDigest ||
+    snapshot.checksDigest !== intent.checksDigest || snapshot.reviewer !== intent.reviewer ||
+    snapshot.metadataDigest !== intent.pullRequestDigest ||
+    await fingerprint(intent.worktree) !== intent.worktreeDigest ||
+    !await (options.stopped ??
+      ((assignment) => verifyStoppedWorker(assignment, options.director, true)))(previous)
+  ) {
+    throw new DirectorRefusal("unreadable", "The previous worker or reconciled evidence changed");
+  }
+  const { route, report } = await freshRoute(options.pickup, options.director);
+  if (
+    route.kind !== "worker" || route.model !== intent.workerLabel ||
+    route.reviewer !== intent.reviewer ||
+    [...report.evidence.contributors ?? []].sort().join("\0") !==
+      [...snapshot.contributors].sort().join("\0")
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Capacity or independent reviewer changed before transfer",
+    );
+  }
+  if (current.skill === "work-issue") {
+    const issue = await options.pickup.readIssue(current.repository, current.number);
+    validateIssue(issue, current.repository, current.number);
+    if (
+      issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
+      await digest(normalized(issue, [
+          ...issue.labels.filter((label) => label !== intent.workerLabel),
+          intent.previousLabel,
+        ])) !== intent.metadataDigest
+    ) {
+      throw new DirectorRefusal("conflict", "Issue metadata changed before transfer");
+    }
+  }
+  const target = current.skill === "fix-pr" ? current.pullRequest?.number : current.number;
+  if (!target) throw new DirectorRefusal("unreadable", "The repair target is missing");
+  const prompt = `Director handoff: ${intent.nextHandoffId}\n$${current.skill} ${
+    current.repository.split("/")[1]
+  }#${target}\n\nContinue in the existing worktree, preserving the branch and findings. Do not reuse session-bound approvals; use your own normal permission controls and report blocked actions.`;
+  await advanceTransferIntent(runId, transferId, "verified", "launching", options.director);
+  if (intent.workerLabel === "Terra") {
+    return {
+      kind: "native-handoff",
+      key: intent.assignment,
+      handoffId: intent.nextHandoffId,
+      model: expected.model,
+      effort: expected.effort,
+      taskName: await (await import("./native_handoff.ts")).nativeTaskName(
+        intent.nextHandoffId,
+        current.repository,
+        target,
+        current.skill,
+        expected.model,
+        expected.effort,
+      ),
+      prompt,
+    };
+  }
+  let outcome: import("./agy.ts").AgyOutcome;
+  try {
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    if (!home) throw new Error("HOME is unset");
+    outcome = await (options.launchAgy ?? (await import("./agy.ts")).runAgyTransfer)({
+      home,
+      runId,
+      key: intent.assignment,
+      transferId,
+      model: expected.model,
+      cwd: intent.worktree,
+      prompt,
+    });
+  } catch {
+    outcome = { evidence: {}, turn: "unknown" };
+  }
+  const allowed = (await import("../../hooks/lib/check_agy_model.ts")).ALLOWED_AGY_MODELS.find((
+    item,
+  ) => item.slug === expected.model);
+  const matches = outcome.evidence.reportedModel === expected.model ||
+    outcome.evidence.reportedModel === allowed?.displayName;
+  const evidence = {
+    ...outcome.evidence,
+    ...(matches ? { reportedModel: expected.model } : {}),
+    ...(outcome.turn !== "unknown" ? { turnStatus: outcome.turn } : {}),
+  };
+  if (outcome.worktree !== intent.worktree) delete evidence.reportedModel;
+  const question = outcome.turn === "blocked"
+    ? {
+      id: crypto.randomUUID(),
+      text:
+        `Antigravity reported a blocked action for ${intent.assignment}; inspect the saved session and existing permission controls.`,
+      from: `agy ${outcome.evidence.sessionRef ?? "unknown session"}`,
+      assignment: intent.assignment,
+      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
+    }
+    : undefined;
+  await recordTransferOutcome(
+    runId,
+    transferId,
+    intent.assignment,
+    intent.nextHandoffId,
+    evidence,
+    question,
+    options.director,
+  );
+  return outcome;
+}
+
+/** Recover an interrupted transfer by observing the guarded edit before retrying it. */
+export async function reconcileOpusTransfer(runId: string, transferId: string, options: {
+  source: TransferSource;
+  pickup: PickupSource;
+  director?: DirectorOptions;
+  stopped?: (assignment: Assignment) => Promise<boolean>;
+  fingerprint?: (path: string) => Promise<string>;
+}): Promise<void> {
+  const coordinator = await verifyCoordinator(options.director);
+  const saved = await readRun(runId, options.director);
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.coordinator.sessionId !== coordinator.sessionId
+  ) throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  const intent = saved.record.transferIntents?.find((item) => item.id === transferId);
+  const current = intent && activeAssignment(saved.record, intent.assignment);
+  const previous = intent &&
+    saved.record.assignments.find((item) =>
+      item.key.toLowerCase() === intent.assignment.toLowerCase() &&
+      item.handoffs.at(-1)?.id === intent.previousHandoffId
+    );
+  if (
+    !intent || intent.status !== "intended" || !current || current.status !== "intended" ||
+    current.handoffs.at(-1)?.id !== intent.nextHandoffId ||
+    !previous || previous.status !== "released" ||
+    previous.worker.sessionRef !== intent.previousSession || current.worktree !== intent.worktree ||
+    saved.record.pendingQuestions.some((q) =>
+      !q.answer && (!q.assignment || q.assignment === intent.assignment)
+    )
+  ) throw new DirectorRefusal("conflict", "The interrupted transfer cannot be reconciled");
+  const snapshot = await options.source.snapshot(previous);
+  const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
+  const { route, report } = await freshRoute(options.pickup, options.director);
+  if (
+    !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
+    snapshot.worktreeDigest !== intent.worktreeDigest ||
+    snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
+    snapshot.findingsDigest !== intent.findingsDigest ||
+    snapshot.checksDigest !== intent.checksDigest ||
+    snapshot.metadataDigest !== intent.pullRequestDigest ||
+    snapshot.reviewer !== intent.reviewer ||
+    await fingerprint(intent.worktree) !== intent.worktreeDigest ||
+    !await (options.stopped ??
+      ((assignment) => verifyStoppedWorker(assignment, options.director, true)))(previous) ||
+    route.kind !== "worker" || route.model !== intent.workerLabel ||
+    route.reviewer !== intent.reviewer ||
+    [...report.evidence.contributors ?? []].sort().join("\0") !==
+      [...snapshot.contributors].sort().join("\0")
+  ) {
+    throw new DirectorRefusal("unreadable", "Transfer evidence changed while interrupted");
+  }
+  if (current.skill === "work-issue") {
+    let issue = await options.pickup.readIssue(current.repository, current.number);
+    validateIssue(issue, current.repository, current.number);
+    const models = issue.labels.filter((label) => loadModelLabels().has(label));
+    if (
+      models.length !== 1 ||
+      ![intent.previousLabel, intent.workerLabel].includes(models[0] as "Opus" | "Neon" | "Terra")
+    ) throw new DirectorRefusal("conflict", "The model assignment changed while interrupted");
+    const original = models[0] === intent.previousLabel
+      ? issue.labels
+      : [...issue.labels.filter((label) => label !== intent.workerLabel), intent.previousLabel];
+    if (await digest(normalized(issue, original)) !== intent.metadataDigest) {
+      throw new DirectorRefusal("conflict", "Issue metadata changed while interrupted");
+    }
+    if (models[0] === intent.previousLabel) {
+      await options.pickup.editLabels(
+        current.repository,
+        current.number,
+        intent.previousLabel,
+        intent.workerLabel,
+      );
+      issue = await options.pickup.readIssue(current.repository, current.number);
+      validateIssue(issue, current.repository, current.number);
+      if (
+        issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
+        await digest(normalized(issue, [
+            ...issue.labels.filter((label) => label !== intent.workerLabel),
+            intent.previousLabel,
+          ])) !== intent.metadataDigest
+      ) {
+        throw new DirectorRefusal("unreadable", "The transfer label readback was ambiguous");
+      }
+    }
+  }
+  await advanceTransferIntent(runId, transferId, "intended", "verified", options.director);
+}
