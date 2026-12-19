@@ -673,24 +673,24 @@ export async function directorCommand(
     );
     return { selection, result };
   }
-  throw new Error(
-    [
-      "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
-      "prepare-wait|monitor <run-id>",
-      "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
-      "find-epics | discover <run-id>",
-      "challenge-epic <run-id> <repo> <issue> <absolute-design-path>",
-      'attest-epic <run-id> <repo> <issue> <absolute-design-path> (stdin: {"digest":"...","agrees":true})',
-      "challenge-limit <run-id> <allowance>",
-      'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
-      "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
-      "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
-      "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
-      "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
-      "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
-      "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
-    ].join("\n"),
-  );
+  const usage = [
+    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
+    "prepare-wait|monitor <run-id>",
+    "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
+    "find-epics | discover <run-id>",
+    "challenge-epic <run-id> <repo> <issue> <absolute-design-path>",
+    'attest-epic <run-id> <repo> <issue> <absolute-design-path> (stdin: {"digest":"...","agrees":true})',
+    "challenge-limit <run-id> <allowance>",
+    'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
+    "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
+    "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
+    "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
+    "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
+    "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
+    "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
+  ].join("\n");
+  if ((command === "--help" || command === "help") && rest.length === 0) return usage;
+  throw new Error(usage);
 }
 
 if (import.meta.main) {
@@ -706,7 +706,8 @@ if (import.meta.main) {
       }
       assessmentInput = JSON.parse(input + decoder.decode());
     }
-    console.log(JSON.stringify(await directorCommand(Deno.args, { assessmentInput }), null, 2));
+    const result = await directorCommand(Deno.args, { assessmentInput });
+    console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : "Director failed");
     Deno.exitCode = 1;

@@ -1,0 +1,52 @@
+---
+name: director
+description: Coordinate an Epic, a repository's Urgent issues, or its open pull requests from an eligible Codex session.
+---
+
+# Director
+
+Coordinate the scope Josh requested, preserve work in progress and bring questions, approvals and
+ready pull requests to him locally. Read
+`~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md` and the linked model tier
+design before starting. The Director entry is available only in Codex; Claude Code and agy are
+worker surfaces. The verified coordinator must be Astra, and workers do not start Director runs.
+Never merge, answer Josh's prompts, or manufacture approval evidence.
+
+Use `deno task --config ~/WebJamApps/web-jam-tools/deno.json director` followed by the command
+below. The repository argument is the full `WebJamApps/<repository>` name. The command checks the
+current human invocation and keeps a private run record; preserve its returned run ID.
+
+- `$director urgent issues <repository>`: use `start-urgent <repo> <goal>`, then
+  `discover <run-id>`.
+- `$director prs <repository>`: use `start-prs <repo> <goal>`, then `refresh-prs <run-id>`.
+- For an Epic, identify the intended issue first. `find-epics` reads the open candidates; compare
+  their descriptions and designs. Ask Josh to choose when the intended Epic is ambiguous. Use
+  `start-epic <repo> <number> <goal>` and assess each Epic and its design before discovery.
+- `$director resume [run-id]`: use `resume [run-id]`; if several runs match, show their repository
+  and goal and ask Josh which one. Reconcile existing work rather than starting a second worker.
+
+For an Epic design assessment, read the current issue and its linked local design. Run
+`challenge-epic <run-id> <repo> <issue> <absolute-design-path>`, verify that they agree, and pass
+`{"digest":"<challenge digest>","agrees":true}` on stdin to `attest-epic` with the same four
+arguments. If they disagree or cannot be read, stop and report the discrepancy. A changed issue,
+design or session invalidates the assessment. Repeat for nested Epics.
+
+Use `plan <run-id>` to refresh the whole work plan, `queue <run-id>` for review decisions, and
+`complete-issues <run-id>` or `complete-prs <run-id>` only after the corresponding fresh final
+verification. Check current prerequisites, active work, model eligibility, separate allowances and
+an independent reviewer before each handoff. Use `dispatch-agy`, `dispatch-claude`, or
+`handoff-codex` with the exact tool, model and effort selected by the plan; use the returned handoff
+and observed worker identity to track progress. Use `prepare-pr`, `launch-pr`, and `finish-pr` for
+review and repair work. Invoke the command with `--help` for exact argument forms. A missing, stale
+or ambiguous evidence result is a hold, never permission to substitute an assumed value.
+
+For a current direct human report that an allowance is exhausted, use
+`challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that
+specific allowance exhausted, send `{"digest":"<challenge digest>","exhausted":true}` on stdin to
+`attest-limit` with the same arguments. The accepted allowance names are `codex`, `claude-code`,
+`agy-gemini` and `agy-claude-gpt`. The report does not prove availability after a reset.
+
+Show pending questions as they arise, continue unrelated work, and keep guarded confirmation and
+merge decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
+the queue and plan after changes. Preserve the recorded worker, tool, allowance and effort on
+resume.

@@ -311,6 +311,7 @@ Deno.test("links every shared skill including Gmail; no agents folder; conflicte
         files[".codex/skills/handle-gmails"],
         `link:${join(repo, "skills/handle-gmails")}`,
       );
+      assertEquals(files[".codex/skills/director"], `link:${join(repo, "skills/director")}`);
       for (const entry of Deno.readDirSync(join(repo, "skills"))) {
         if (!entry.isDirectory) continue;
         const target = join(home, ".codex/skills", entry.name);
