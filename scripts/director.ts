@@ -72,6 +72,10 @@ import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
+  observeNativeContinuation,
+  prepareNativeContinuation,
+} from "../src/director/native_continue.ts";
+import {
   attestPrAttribution,
   challengePrAttribution,
   type PrAttributionSource,
@@ -586,6 +590,19 @@ export async function directorCommand(
       fingerprint: options.fingerprint,
     });
   }
+  if (command === "prepare-codex-continuation" && rest.length === 3) {
+    return await prepareNativeContinuation(rest[0], rest[1], rest[2], options.director, {
+      verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
+      capacity: () => liveCapacity("codex"),
+    });
+  }
+  if (command === "observe-codex-continuation" && rest.length === 3) {
+    return await observeNativeContinuation(rest[0], rest[1], rest[2], options.director, {
+      verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
+    });
+  }
   if (command === "review-obstacle" && rest.length === 3) {
     return await recordObstacleReview(rest[0], rest[1], rest[2], options.director);
   }
@@ -1008,6 +1025,7 @@ export async function directorCommand(
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
+    "prepare-codex-continuation <run-id> <assignment> <instructions> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;

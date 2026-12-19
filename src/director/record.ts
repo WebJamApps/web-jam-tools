@@ -102,6 +102,14 @@ export interface Assignment {
     priorPrompted: boolean;
     priorObservableChange?: boolean;
     askObstacle: boolean;
+    native?: {
+      path: string;
+      coordinatorSessionId: string;
+      sessionId: string;
+      priorTurnId: string;
+      worktreeDigest: string;
+      promptDigest: string;
+    };
     outcome?: {
       status: "observed" | "uncertain";
       recordedAt: string;
@@ -516,6 +524,30 @@ function checkAssignment(value: Obj, where: string): void {
         typeof value.continuation.priorObservableChange !== "boolean")
     ) {
       fail(`${where}.continuation`, "invalid prior progress evidence");
+    }
+    if (value.continuation.native !== undefined) {
+      if (!isObj(value.continuation.native)) {
+        fail(`${where}.continuation.native`, "must be an object");
+      }
+      const native = value.continuation.native;
+      for (
+        const key of [
+          "path",
+          "coordinatorSessionId",
+          "sessionId",
+          "priorTurnId",
+          "worktreeDigest",
+          "promptDigest",
+        ]
+      ) text(native[key], `${where}.continuation.native.${key}`);
+      if (
+        typeof native.path !== "string" || !/^\/root\/director_[a-f0-9]{32}$/.test(native.path) ||
+        typeof native.worktreeDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(native.worktreeDigest) ||
+        typeof native.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.promptDigest)
+      ) {
+        fail(`${where}.continuation.native`, "invalid native evidence");
+      }
     }
     if (value.continuation.outcome !== undefined) {
       if (!isObj(value.continuation.outcome)) {

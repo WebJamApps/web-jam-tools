@@ -95,7 +95,13 @@ native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <se
 spawning it and again after its turn ends. The second observation records a verified terminal turn;
 it does not by itself mark the issue complete. When the queue reports `resume-author`, continue the
 same saved worker using `resume-agy` or `resume-claude` as appropriate; keep the worktree and
-pending approvals intact.
+pending approvals intact. For a Codex worker in this same coordinator session, first refresh the
+unfiltered `collaboration.list_agents({})` listing, then run
+`prepare-codex-continuation <run-id> <assignment-key> <instructions>`. Call
+`collaboration.followup_task` with exactly its returned `target` and `prompt`. After the worker's
+turn ends, refresh the unfiltered agent listing again and run
+`observe-codex-continuation <run-id> <assignment-key> <continuation-id>`. The command verifies the
+exact follow-up and new terminal turn before recording progress; an uncertain result stays held.
 
 When a stopped issue worker has not yet had its checkout recorded, run
 `observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup

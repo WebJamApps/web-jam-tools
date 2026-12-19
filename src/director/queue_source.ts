@@ -9,6 +9,7 @@ import { githubQueueFacts } from "./queue_github.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import type { RecoverySources } from "./recovery.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
+import { readCodexIdentity } from "../shared/codex_running_model.ts";
 
 export function githubQueueSource(
   runId: string,
@@ -75,7 +76,7 @@ export function githubQueueSource(
       let resumeAuthor = false;
       if (
         pullRequest.draft && owners.length === 1 && owners[0].runId === runId &&
-        owners[0].assignment.skill === "work-issue" && owners[0].assignment.worker.tool !== "codex"
+        owners[0].assignment.skill === "work-issue"
       ) {
         const assignment = owners[0].assignment;
         const blocked = saved.record.pendingQuestions.some((question) =>
@@ -94,6 +95,20 @@ export function githubQueueSource(
           try {
             const evidence = await inspectWorker(assignment);
             resumeAuthor = evidence.worker === "stopped" && evidence.worktree === "unchanged";
+            if (resumeAuthor && assignment.worker.tool === "codex") {
+              const env = options.env ?? ((name: string) => Deno.env.get(name));
+              const session = await readCodexIdentity({
+                ...options,
+                env: (name) =>
+                  name === "CODEX_THREAD_ID" ? assignment.worker.sessionRef : env(name),
+              });
+              const source = session.sessionMeta.source as {
+                subagent?: { thread_spawn?: { parent_thread_id?: unknown } };
+              } | undefined;
+              resumeAuthor = session.model === assignment.worker.model &&
+                source?.subagent?.thread_spawn?.parent_thread_id ===
+                  saved.record.coordinator.sessionId;
+            }
           } catch { /* Unreadable worker evidence remains owned. */ }
         }
       }

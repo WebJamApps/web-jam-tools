@@ -1230,6 +1230,36 @@ export async function claimContinuation(
   return { record, continuationId };
 }
 
+/** Attach a single native follow-up to its already reserved continuation. */
+export function recordNativeContinuation(
+  runId: string,
+  key: string,
+  id: string,
+  evidence: NonNullable<NonNullable<RunRecord["assignments"][number]["continuation"]>["native"]>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
+      if (
+        !assignment || assignment.worker.tool !== "codex" || !continuation ||
+        continuation.id !== id || continuation.outcome || continuation.native ||
+        assignment.worker.sessionRef !== evidence.sessionId ||
+        assignment.worktreeDigest !== evidence.worktreeDigest ||
+        record.coordinator.sessionId !== evidence.coordinatorSessionId
+      ) {
+        throw new DirectorRefusal("conflict", "The native continuation changed before preparation");
+      }
+      continuation.native = evidence;
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
 export function recordContinuation(
   runId: string,
   key: string,

@@ -46,7 +46,8 @@ Deno.test("only a stable stopped guarded worker can associate its checkout", () 
       sessionRef: "worker",
       turnStatus: "finished",
     }, director);
-    let stopped = false, digest = "a".repeat(64), reads = 0;
+    let stopped = false, reads = 0;
+    const digest = "a".repeat(64);
     const source = {
       stopped: () => Promise.resolve(stopped),
       inspect: () => Promise.resolve({ path: "/tmp/agy-worktrees/fixture", digest }),
