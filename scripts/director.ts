@@ -39,6 +39,8 @@ import { replanRun } from "../src/director/plan_run.ts";
 import type { PlanEvidence } from "../src/director/plan.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
+import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
+import { isRunId } from "../src/director/store.ts";
 import {
   finishPrHandoff,
   launchPrHandoff,
@@ -70,6 +72,7 @@ import {
 } from "../src/director/stale.ts";
 
 interface CommandOptions {
+  assessmentInput?: unknown;
   director?: DirectorOptions;
   idleEvidence?: Parameters<typeof prepareMonitorWait>[1];
   monitorClock?: MonitorClock;
@@ -145,17 +148,53 @@ export async function directorCommand(
   args: string[],
   options: CommandOptions = {},
 ): Promise<unknown> {
+  const [command, ...rest] = args;
+  const runId = rest[0];
+  if (command === "challenge-epic" && rest.length === 4) {
+    return await challengeEpic(
+      runId,
+      { repo: rest[1], number: issueNumber(rest[2]) },
+      rest[3],
+      options.director,
+      options.discoverySource?.issue,
+    );
+  }
+  if (command === "attest-epic" && rest.length === 4) {
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "agrees,digest" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { agrees?: unknown }).agrees !== true
+    ) {
+      throw new Error("A structured design judgment is required on stdin");
+    }
+    await attestEpic(
+      runId,
+      { repo: rest[1], number: issueNumber(rest[2]) },
+      rest[3],
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+      options.discoverySource?.issue,
+    );
+    return { recorded: true };
+  }
+  const verifyEpic = options.verifyEpic ??
+    (isRunId(runId ?? "")
+      ? (issue: DirectorIssue) => epicAgrees(runId, issue, options.director)
+      : undefined);
+  const verifyClosed = options.verifyClosed ?? (() => Promise.resolve(false));
   const discovery: DiscoveryProducer | undefined = options.discover ??
-    (options.verifyEpic && options.verifyClosed
+    (verifyEpic
       ? (scope) =>
         discover(
           options.discoverySource ?? githubDiscovery(),
           scope,
-          options.verifyEpic!,
-          options.verifyClosed!,
+          verifyEpic,
+          verifyClosed,
         )
       : undefined);
-  const [command, ...rest] = args;
   if (command === "agy-claude-usage" && rest.length === 0) return await readAgyClaudeUsage();
   if (command === "capture-coordinator-limit" && rest.length === 1) {
     return await captureCoordinatorLimit(rest[0], options.coordinatorLimit, {
@@ -556,7 +595,18 @@ export async function directorCommand(
 
 if (import.meta.main) {
   try {
-    console.log(JSON.stringify(await directorCommand(Deno.args), null, 2));
+    let assessmentInput: unknown;
+    if (Deno.args[0] === "attest-epic") {
+      const decoder = new TextDecoder();
+      let input = "", length = 0;
+      for await (const chunk of Deno.stdin.readable) {
+        length += chunk.byteLength;
+        if (length > 4096) throw new Error("Assessment input is too large");
+        input += decoder.decode(chunk, { stream: true });
+      }
+      assessmentInput = JSON.parse(input + decoder.decode());
+    }
+    console.log(JSON.stringify(await directorCommand(Deno.args, { assessmentInput }), null, 2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : "Director failed");
     Deno.exitCode = 1;

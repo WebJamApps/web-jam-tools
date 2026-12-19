@@ -1,0 +1,43 @@
+import { assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
+import { startRun } from "../src/director/run.ts";
+import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("Epic assessment is tied to the live issue, design and coordinator", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, options);
+    const dir = join(fx.env(SESSION_A).HOME, "Dropbox", "web-jam-llms");
+    await Deno.mkdir(dir, { recursive: true });
+    const design = join(dir, "director-design.md");
+    await Deno.writeTextFile(design, "First revision");
+    const issue = {
+      ref: { repo: EPIC_SCOPE.repository, number: EPIC_SCOPE.epic },
+      title: "Director",
+      body: `Design: ${design}`,
+      state: "open" as const,
+      epic: true,
+      priority: null,
+      labels: [],
+    };
+    const read = () => Promise.resolve(issue);
+    const challenge = await challengeEpic(run.runId, issue.ref, design, options, read);
+    await assertRejects(() =>
+      attestEpic(run.runId, issue.ref, design, challenge.digest, false, options, read)
+    );
+    await attestEpic(run.runId, issue.ref, design, challenge.digest, true, options, read);
+    assertEquals(await epicAgrees(run.runId, issue, options), true);
+    assertEquals(
+      await epicAgrees(run.runId, { ...issue, body: issue.body + " changed" }, options),
+      false,
+    );
+    await Deno.writeTextFile(design, "Second revision");
+    assertEquals(await epicAgrees(run.runId, issue, options), false);
+    await assertRejects(() =>
+      attestEpic(run.runId, issue.ref, design, challenge.digest, true, options, read)
+    );
+    await fx.invocation(SESSION_A, "resume a different run");
+    await assertRejects(() => challengeEpic(run.runId, issue.ref, design, options, read));
+  }));
