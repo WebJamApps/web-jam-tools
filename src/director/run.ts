@@ -1078,6 +1078,39 @@ export function recordOutcome(
   );
 }
 
+/** Record a later terminal event without replacing the verified handoff identity. */
+export function recordCodexTerminal(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionId: string,
+  turnStatus: "finished" | "failed",
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const assignment = activeAssignment(record, key);
+      const handoff = assignment?.handoffs.at(-1);
+      if (
+        !assignment || assignment.worker.tool !== "codex" || assignment.status !== "dispatched" ||
+        assignment.worker.sessionRef !== sessionId || handoff?.id !== handoffId ||
+        handoff.outcome?.status !== "dispatched" || handoff.outcome.sessionRef !== sessionId ||
+        handoff.outcome.turnStatus !== undefined
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Codex handoff changed or already has a terminal result",
+        );
+      }
+      handoff.outcome.turnStatus = turnStatus;
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
 /** Record a blocked result and its question in one locked write. */
 export function recordOutcomeAndQuestion(
   runId: string,
@@ -1131,6 +1164,7 @@ export function recordContinuation(
   question: Omit<PendingQuestion, "answer"> | undefined,
   limit: UsageLimit | undefined,
   options: DirectorOptions = {},
+  worktreeSnapshot?: { path: string; digest: string },
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -1144,7 +1178,22 @@ export function recordContinuation(
         observableChange,
         nowIso(options),
       );
-      const withQuestion = question ? addPendingQuestion(next, question) : next;
+      let verified = next;
+      const assignment = activeAssignment(next, key);
+      if (
+        assignment?.worktree && assignment.continuation?.outcome?.status === "observed" &&
+        assignment.continuation.outcome.attempted
+      ) {
+        const digest = worktreeSnapshot?.path === assignment.worktree &&
+            /^[0-9a-f]{64}$/i.test(worktreeSnapshot.digest)
+          ? worktreeSnapshot.digest
+          : undefined;
+        verified = setAssignmentProgress(next, key, assignment.handoffs.at(-1)!.id, {
+          worktree: assignment.worktree,
+          ...(digest ? { worktreeDigest: digest } : {}),
+        });
+      }
+      const withQuestion = question ? addPendingQuestion(verified, question) : verified;
       return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
     },
     true,

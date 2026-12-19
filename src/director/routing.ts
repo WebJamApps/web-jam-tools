@@ -3,6 +3,7 @@ import { requireMatchingLabels, verifyAgyWorktree, verifyRunCandidate } from "./
 import { verifyCoordinator } from "./identity.ts";
 import { activeAssignment } from "./record.ts";
 import { readRun } from "./store.ts";
+import { worktreeFingerprint } from "./progress.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { chooseOpusRoute, type OpusCapacityEvidence } from "./quota.ts";
@@ -51,6 +52,7 @@ export async function launchOpusFallback(
       home: string,
     ) => Promise<import("./agy.ts").AgyOutcome>;
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
+    fingerprint?: (path: string) => Promise<string>;
   },
 ): Promise<unknown> {
   const identity = await verifyCoordinator(options.director);
@@ -182,8 +184,12 @@ export async function launchOpusFallback(
       assignment.number,
     )
   ) {
+    const digest = await (options.fingerprint ?? worktreeFingerprint)(outcome.worktree).catch(() =>
+      undefined
+    );
     await recordAssignmentProgress(runId, intent.assignment, intent.handoffId, {
       worktree: outcome.worktree,
+      ...(digest ? { worktreeDigest: digest } : {}),
     }, options.director);
     worktreeRecorded = true;
   }

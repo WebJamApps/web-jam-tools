@@ -169,7 +169,16 @@ Deno.test("unreconciled empty PR run cannot complete", () =>
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
     const options = fixture.options(SESSION_A);
     const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
-    await assertRejects(() => directorCommand(["resume", run.runId], { director: options }));
+    await assertRejects(() =>
+      directorCommand(["resume", run.runId], {
+        director: options,
+        pullRequests: {
+          open: () => Promise.reject(new Error("unavailable")),
+          read: () => Promise.reject(new Error("unexpected")),
+          baseTip: () => Promise.reject(new Error("unexpected")),
+        },
+      })
+    );
     await assertRejects(() =>
       completePrRun(run.runId, {
         pullRequests: {

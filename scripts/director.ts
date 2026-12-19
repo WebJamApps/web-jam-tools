@@ -45,7 +45,8 @@ import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
-import { isRunId, readRun } from "../src/director/store.ts";
+import { isRunId, listRuns, readRun } from "../src/director/store.ts";
+import { localRecoverySource } from "../src/director/recovery_source.ts";
 import {
   withAgyClaudeCapacity,
   withCodexCapacity,
@@ -191,7 +192,19 @@ export async function directorCommand(
     );
     return await (options.discoverySource ?? githubDiscovery()).openEpics();
   }
-  const runId = rest[0];
+  let runId = rest[0];
+  if (command === "resume" && rest.length === 0) {
+    const identity = await verifyCoordinator(options.director);
+    await (options.director?.readInvocation ?? readDirectorInvocation)(
+      identity,
+      options.director ?? {},
+    );
+    const runs = await listRuns(options.director);
+    const candidates = runs.filter((item) => "record" in item && item.record.status !== "complete");
+    if (!runs.some((item) => "unreadable" in item) && candidates.length === 1) {
+      runId = candidates[0].runId;
+    }
+  }
   if (command === "challenge-limit" && rest.length === 2) {
     return await challengeOperatorLimit(runId, rest[1] as Allowance, options.director ?? {});
   }
@@ -303,7 +316,7 @@ export async function directorCommand(
       throw new Error("Fresh worker and planning evidence are required");
     }
     return await reconcileHeldAssignment(rest[0], rest[1], {
-      inspect: options.recoveryInspect,
+      inspect: options.recoveryInspect ?? localRecoverySource(options.director),
       checkPlan: options.checkRecoveryPlan,
     }, options.director);
   }
@@ -407,6 +420,7 @@ export async function directorCommand(
         launchAgy: options.launchAgy,
         launchClaude: options.launch,
         verifyWorktree: options.verifyAgyWorktree,
+        fingerprint: options.fingerprint,
       });
   }
   if (
@@ -595,6 +609,7 @@ export async function directorCommand(
       ...settings,
       launchAgy: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
     });
   }
   if (command === "dispatch-agy" && (rest.length === 5 || rest.length === 6)) {
@@ -620,6 +635,7 @@ export async function directorCommand(
       agyClaudeUsage: options.agyClaudeUsage,
       launch: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
     });
     return { selection, result };
   }
@@ -720,6 +736,7 @@ async function startLimitWatcher(runId: string): Promise<void> {
   for (
     const name of [
       "HOME",
+      "DENO_DIR",
       "CODEX_HOME",
       "PATH",
       "USER",
@@ -733,7 +750,14 @@ async function startLimitWatcher(runId: string): Promise<void> {
     if (value !== undefined) env[name] = value;
   }
   const child = new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", fromFileUrl(import.meta.url), "watch-limit", runId],
+    args: [
+      "task",
+      "--config",
+      fromFileUrl(new URL("../deno.json", import.meta.url)),
+      "director",
+      "watch-limit",
+      runId,
+    ],
     clearEnv: true,
     env,
     stdin: "null",

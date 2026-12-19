@@ -5,12 +5,14 @@ description: Coordinate an Epic, a repository's Urgent issues, or its open pull 
 
 # Director
 
+Requirements: `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`. Read the
+linked model tier design too. If a design cannot be read or the instructions conflict, stop and
+report the missing file or discrepancy.
+
 Coordinate the scope Josh requested, preserve work in progress and bring questions, approvals and
-ready pull requests to him locally. Read
-`~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md` and the linked model tier
-design before starting. The Director entry is available only in Codex; Claude Code and agy are
-worker surfaces. The verified coordinator must be Astra, and workers do not start Director runs.
-Never merge, answer Josh's prompts, or manufacture approval evidence.
+ready pull requests to him locally. The Director entry is available only in Codex; Claude Code and
+agy are worker surfaces. The verified coordinator must be Astra, and workers do not start Director
+runs. Never merge, answer Josh's prompts, or manufacture approval evidence.
 
 Use `deno task --config ~/WebJamApps/web-jam-tools/deno.json director` followed by the command
 below. The repository argument is the full `WebJamApps/<repository>` name. The command checks the
@@ -38,7 +40,10 @@ an independent reviewer before each handoff. Use `dispatch-agy`, `dispatch-claud
 `handoff-codex` with the exact tool, model and effort selected by the plan; use the returned handoff
 and observed worker identity to track progress. Use `prepare-pr`, `launch-pr`, and `finish-pr` for
 review and repair work. Invoke the command with `--help` for exact argument forms. A missing, stale
-or ambiguous evidence result is a hold, never permission to substitute an assumed value.
+or ambiguous evidence result is a hold, never permission to substitute an assumed value. For a
+native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after
+spawning it and again after its turn ends. The second observation records a verified terminal turn;
+it does not by itself mark the issue complete.
 
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that

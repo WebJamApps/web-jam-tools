@@ -114,6 +114,8 @@ export interface Assignment {
     };
   };
   worktree?: string;
+  /** Fingerprint observed after the latest verified worker turn. */
+  worktreeDigest?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
   prAction?: {
     head: string;
@@ -546,6 +548,13 @@ function checkAssignment(value: Obj, where: string): void {
     }
   }
   optionalText(value.worktree, `${where}.worktree`);
+  if (
+    value.worktreeDigest !== undefined &&
+    (!value.worktree ||
+      !/^[0-9a-f]{64}$/i.test(text(value.worktreeDigest, `${where}.worktreeDigest`)))
+  ) {
+    fail(where, "worktree digest requires a worktree and a valid fingerprint");
+  }
   optionalText(value.selectionReason, `${where}.selectionReason`);
   optionalText(value.endedReason, `${where}.endedReason`);
   if (value.pullRequest !== undefined) {
@@ -1064,6 +1073,7 @@ export function recordHandoffOutcome(
 
 export interface AssignmentProgress {
   worktree?: string;
+  worktreeDigest?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
 }
 
@@ -1233,7 +1243,17 @@ export function setAssignmentProgress(
       `${key} is ${assignment.status}; progress requires a verified handoff`,
     );
   }
-  if (progress.worktree !== undefined) assignment.worktree = progress.worktree;
+  if (
+    progress.worktreeDigest !== undefined &&
+    (progress.worktree === undefined || !/^[0-9a-f]{64}$/i.test(progress.worktreeDigest))
+  ) {
+    throw new RecordRuleError("A worktree fingerprint needs its worktree");
+  }
+  if (progress.worktree !== undefined) {
+    assignment.worktree = progress.worktree;
+    if (progress.worktreeDigest) assignment.worktreeDigest = progress.worktreeDigest;
+    else delete assignment.worktreeDigest;
+  }
   if (progress.pullRequest !== undefined) {
     const { number, review, merge } = progress.pullRequest;
     if (assignment.pullRequest && assignment.pullRequest.number !== number) {

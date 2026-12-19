@@ -19,10 +19,12 @@ import { worktreeFingerprint } from "./progress.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
 import { operatorCapacity } from "./operator_capacity.ts";
+import { codexTurnStatus } from "./codex_turn.ts";
 import {
   claimAssignment,
   claimContinuation,
   type DirectorOptions,
+  recordCodexTerminal,
   recordContinuation,
   recordOutcome,
   recordOutcomeAndQuestion,
@@ -467,8 +469,10 @@ export async function resumeClaude(
     ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
   };
   let observableChange: boolean | undefined;
+  let after: string | undefined;
   try {
-    observableChange = before !== await (options.fingerprint ?? worktreeFingerprint)(turn.cwd);
+    after = await (options.fingerprint ?? worktreeFingerprint)(turn.cwd);
+    observableChange = before !== after;
   } catch { /* progress remains unknown */ }
   await recordContinuation(
     runId,
@@ -482,6 +486,7 @@ export async function resumeClaude(
       : undefined,
     claudeLimit(key, turn.model, outcome, options.director),
     options.director,
+    after ? { path: turn.cwd, digest: after } : undefined,
   );
   return {
     ...outcome,
@@ -513,7 +518,8 @@ export async function observeCodexHandoff(
   if (
     !assignment || assignment.worker.tool !== "codex" ||
     assignment.handoffs.at(-1)?.id !== handoffId ||
-    !["intended", "uncertain"].includes(assignment.status)
+    !["intended", "uncertain", "dispatched"].includes(assignment.status) ||
+    (assignment.status === "dispatched" && assignment.worker.sessionRef !== sessionId)
   ) {
     throw new DirectorRefusal("conflict", "The intended Codex handoff is not active");
   }
@@ -524,6 +530,7 @@ export async function observeCodexHandoff(
   };
   let reportedModel: string;
   let observedEffort = "unknown";
+  let turnStatus: "finished" | "failed" | "unknown" = "unknown";
   let boundToHandoff = false;
   try {
     const identity = await readCodexIdentity(workerOptions);
@@ -556,6 +563,7 @@ export async function observeCodexHandoff(
     }
     boundToHandoff = true;
     const session = await readCodexSession(workerOptions);
+    turnStatus = codexTurnStatus(session.text);
     const turns = session.text.split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((
       line,
     ) => line.type === "turn_context");
@@ -567,6 +575,12 @@ export async function observeCodexHandoff(
     reportedModel = identity.model;
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;
+    if (assignment.status === "dispatched") {
+      throw new DirectorRefusal(
+        "unreadable",
+        "The native worker identity or effort could not be verified",
+      );
+    }
     const transfer = saved.record.transferIntents?.find((item) =>
       item.nextHandoffId === handoffId && item.status === "launching"
     );
@@ -596,6 +610,14 @@ export async function observeCodexHandoff(
       "The native worker identity or effort could not be verified",
     );
   }
+  if (assignment.status === "dispatched") {
+    if (turnStatus === "unknown") {
+      throw new DirectorRefusal("unreadable", "The native worker turn is not terminal");
+    }
+    await recordCodexTerminal(runId, key, handoffId, sessionId, turnStatus, options);
+    return;
+  }
+  const terminal = turnStatus === "unknown" ? {} : { turnStatus };
   const transfer = saved.record.transferIntents?.find((item) =>
     item.nextHandoffId === handoffId && item.status === "launching"
   );
@@ -605,7 +627,13 @@ export async function observeCodexHandoff(
       transfer.id,
       key,
       handoffId,
-      { reportedModel, sessionRef: sessionId, observedEffort, observedUltracode: "unknown" },
+      {
+        reportedModel,
+        sessionRef: sessionId,
+        observedEffort,
+        observedUltracode: "unknown",
+        ...terminal,
+      },
       undefined,
       options,
     );
@@ -613,7 +641,13 @@ export async function observeCodexHandoff(
       runId,
       key,
       handoffId,
-      { reportedModel, sessionRef: sessionId, observedEffort, observedUltracode: "unknown" },
+      {
+        reportedModel,
+        sessionRef: sessionId,
+        observedEffort,
+        observedUltracode: "unknown",
+        ...terminal,
+      },
       options,
     );}
 }
@@ -627,6 +661,7 @@ export async function dispatchAgy(
     discover?: DiscoveryProducer;
     beforeLaunch: () => Promise<void>;
     agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
+    fingerprint?: (path: string) => Promise<string>;
     director?: DirectorOptions;
     launch?: (
       repo: string,
@@ -751,8 +786,11 @@ export async function dispatchAgy(
     )
   ) {
     const { recordAssignmentProgress } = await import("./run.ts");
+    const digest = await (options.fingerprint ?? worktreeFingerprint)(outcome.worktree)
+      .catch(() => undefined);
     await recordAssignmentProgress(runId, claim.key, claim.handoffId, {
       worktree: outcome.worktree,
+      ...(digest ? { worktreeDigest: digest } : {}),
     }, options.director);
   }
   return { key: claim.key, handoffId: claim.handoffId, outcome };
@@ -977,8 +1015,10 @@ export async function resumeAgy(
     }
     : undefined;
   let observableChange: boolean | undefined;
+  let after: string | undefined;
   try {
-    observableChange = before !== await (options.fingerprint ?? worktreeFingerprint)(input.cwd);
+    after = await (options.fingerprint ?? worktreeFingerprint)(input.cwd);
+    observableChange = before !== after;
   } catch { /* progress remains unknown */ }
   await recordContinuation(
     runId,
@@ -990,6 +1030,7 @@ export async function resumeAgy(
     question,
     undefined,
     options.director,
+    after ? { path: input.cwd, digest: after } : undefined,
   );
   return {
     ...outcome,

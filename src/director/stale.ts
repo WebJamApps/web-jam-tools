@@ -1,5 +1,6 @@
 /** Guarded correction of a clearly stale model assignment within an active Director run. */
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { worktreeFingerprint } from "./progress.ts";
 import { activeAssignment, type HandoffRequest, type StaleIntent } from "./record.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import {
@@ -307,6 +308,7 @@ export async function launchStaleCorrection(
     launchAgy?: typeof import("./agy.ts").runAgyTurn;
     launchClaude?: typeof import("./claude.ts").runClaudeTurn;
     verifyWorktree?: typeof verifyAgyWorktree;
+    fingerprint?: (path: string) => Promise<string>;
   },
 ): Promise<unknown> {
   if (!options.cwd.startsWith("/") || !options.prompt.trim()) {
@@ -433,8 +435,12 @@ export async function launchStaleCorrection(
       request.number,
     )
   ) {
+    const digest = await (options.fingerprint ?? worktreeFingerprint)(outcome.worktree).catch(() =>
+      undefined
+    );
     await recordAssignmentProgress(runId, intent.assignment, intent.handoffId, {
       worktree: outcome.worktree,
+      ...(digest ? { worktreeDigest: digest } : {}),
     }, options.director);
   }
   return { kind: `${worker.tool}-turn`, outcome };

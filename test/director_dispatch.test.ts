@@ -487,6 +487,35 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
     const saved = await readRun(run.runId, director);
     assert("record" in saved);
     assertEquals(activeAssignment(saved.record, handoff.key)?.worker.sessionRef, SESSION_B);
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_B),
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-1" },
+      }) + "\n",
+      { append: true },
+    );
+    await assertRejects(() =>
+      observeCodexHandoff(run.runId, handoff.key, handoff.handoffId, SESSION_B, director)
+    );
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_B),
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-1" },
+      }) + "\n",
+      { append: true },
+    );
+    await observeCodexHandoff(run.runId, handoff.key, handoff.handoffId, SESSION_B, director);
+    const terminal = await readRun(run.runId, director);
+    assert("record" in terminal);
+    assertEquals(
+      activeAssignment(terminal.record, handoff.key)?.handoffs[0].outcome?.turnStatus,
+      "finished",
+    );
+    await assertRejects(() =>
+      observeCodexHandoff(run.runId, handoff.key, handoff.handoffId, SESSION_B, director)
+    );
   }));
 
 Deno.test("unverified native effort preserves the session without claiming dispatch", () =>
@@ -574,6 +603,7 @@ Deno.test("Antigravity handoff uses the guarded model and preserves the verified
       beforeLaunch: () => Promise.resolve(),
       director,
       verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("d".repeat(64)),
       launch: () => {
         calls++;
         return Promise.resolve({
@@ -595,6 +625,7 @@ Deno.test("Antigravity handoff uses the guarded model and preserves the verified
     const saved = await readRun(run.runId, director);
     assert("record" in saved);
     assertEquals(activeAssignment(saved.record, result.key)?.worktree, fx.root);
+    assertEquals(activeAssignment(saved.record, result.key)?.worktreeDigest, "d".repeat(64));
     assertEquals(calls, 1);
   }));
 
