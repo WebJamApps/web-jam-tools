@@ -305,6 +305,7 @@ Deno.test("an unreadable run is offered for a decision, never resumed or ignored
       "unreadable",
       "not a complete",
     );
+    await fx.invocation(SESSION_A, "urgent issues web-jam-back");
     await refused(
       () => startRun(URGENT_SCOPE, fx.options(SESSION_A)),
       "unreadable",
@@ -362,6 +363,7 @@ Deno.test("one owner per assignment across runs", () =>
   withDirectorFixture(async (fx) => {
     const epic = await started(fx);
     await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "urgent issues web-jam-back");
     const urgent = await startRun(URGENT_SCOPE, fx.options(SESSION_B));
     const claim = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
     assertEquals(activeAssignment(await recordOf(fx, epic.runId), KEY)?.status, "intended");
@@ -406,6 +408,7 @@ Deno.test("an unreadable or missing published record blocks claims", () =>
   withDirectorFixture(async (fx) => {
     const epic = await started(fx);
     await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "urgent issues web-jam-back");
     const urgent = await startRun(URGENT_SCOPE, fx.options(SESSION_B));
     const urgentPaths = runPaths(urgent.runId, { stateDir: fx.stateDir });
     const good = await Deno.readTextFile(urgentPaths.state);

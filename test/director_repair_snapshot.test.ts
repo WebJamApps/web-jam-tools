@@ -51,7 +51,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
         invocation: {
           messageId: "human",
           timestamp: now,
-          digest: await invocationDigest("$director"),
+          digest: await invocationDigest("$director urgent issues Owner/Repo"),
         },
       },
       now,
@@ -133,7 +133,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
               role: "user",
               id: "human",
               internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
-              content: [{ type: "input_text", text: "$director" }],
+              content: [{ type: "input_text", text: "$director urgent issues Owner/Repo" }],
             },
           }) + "\n",
         }),

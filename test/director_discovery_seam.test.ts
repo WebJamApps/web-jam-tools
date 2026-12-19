@@ -102,6 +102,7 @@ Deno.test("missing, ambiguous, stale and outside-scope evidence cannot authorize
 Deno.test("urgent Epic admits lower-priority, closed and cross-repository descendants but not orphans", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-tools");
     const director = fx.options(SESSION_A);
     const run = await startRun({
       kind: "urgent",
