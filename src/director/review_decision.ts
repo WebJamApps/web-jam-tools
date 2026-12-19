@@ -56,14 +56,14 @@ export function decideReview(evidence: ReviewEvidence): ReviewDecision {
     return { kind: "blocked", reason: "Current findings are unreadable" };
   }
   if (!findings.length) return { kind: "review", reason: "No current signed review" };
+  if (evidence.head !== evidence.reviewedHead || evidence.baseTip !== evidence.reviewedBaseTip) {
+    return { kind: "review", reason: "The reviewed head or base has changed" };
+  }
   if (
     !evidence.reviewer || evidence.independent !== true ||
     findings.some((item) => signedReviewer(item.body) !== evidence.reviewer)
   ) {
     return { kind: "blocked", reason: "The reviewer signature or independence is unverified" };
-  }
-  if (evidence.head !== evidence.reviewedHead || evidence.baseTip !== evidence.reviewedBaseTip) {
-    return { kind: "review", reason: "The reviewed head or base has changed" };
   }
   if (
     evidence.checks === "unknown" || evidence.checks === "pending" ||
@@ -118,11 +118,19 @@ export function decideReview(evidence: ReviewEvidence): ReviewDecision {
       ) {
         return { kind: "blocked", reason: "Suggestions are unreadable" };
       }
+      const checklist = section(body, "### Checklist Verification");
+      const rows = checklist?.split("\n").filter((line) => line.startsWith("- ")) ?? [];
       if (
-        !section(body, "### Checklist Verification") ||
+        !rows.length || rows.some((line) => !/[✅🛑🟡🔵]/u.test(line)) ||
         (section(body, "### Nits") === undefined && section(body, "### 🔵 Nits") === undefined)
       ) {
         return { kind: "blocked", reason: "Review sections are incomplete" };
+      }
+      if (rows.some((line) => line.includes("🛑")) && !red) {
+        return { kind: "blocked", reason: "The checklist contradicts the Must Fix findings" };
+      }
+      if (rows.some((line) => line.includes("🟡")) && !yellow) {
+        return { kind: "blocked", reason: "The checklist contradicts the Suggestions" };
       }
     } else if (!red && !yellow) {
       return { kind: "blocked", reason: "Review follow-up findings are unreadable" };

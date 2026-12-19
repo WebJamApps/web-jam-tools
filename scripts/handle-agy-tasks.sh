@@ -248,6 +248,35 @@ check_model_chain() {
   unset _m _candidate
 }
 
+# A PR handoff is consumed once after its owner, target, checkout, prompt and refs are rechecked.
+if [ "${1:-}" = "--director-pr-action" ]; then
+  if [ "$#" -ne 6 ]; then
+    echo "ERROR: Invalid Director PR action arguments." >&2
+    exit 1
+  fi
+  director_run="$2" director_key="$3" director_handoff="$4" director_model="$5" director_prompt="$6"
+  if pgrep -x agy >/dev/null 2>&1; then
+    echo "ERROR: An Antigravity process is already running; reconcile it before launch." >&2
+    exit 1
+  else
+    pgrep_status=$?
+    if [ "$pgrep_status" -ne 1 ]; then
+      echo "ERROR: Antigravity process state could not be checked." >&2
+      exit 1
+    fi
+  fi
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
+    "$director_run" "$director_key" "$director_handoff" "$director_model" "$director_prompt"; then
+    echo "ERROR: Director PR handoff evidence could not be verified." >&2
+    exit 1
+  fi
+  AGY_MODELS="$director_model"
+  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
+  agy_env_args
+  exec env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$director_model" \
+    --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt"
+fi
+
 # A transfer runs only after the saved owner, checkout, and reservation are rechecked.
 if [ "${1:-}" = "--director-transfer" ]; then
   if [ "$#" -ne 6 ]; then

@@ -103,3 +103,26 @@ Deno.test("a flexible task yields a scarce reviewer to an otherwise blocked task
   assertEquals(plan.find((item) => item.key === key(2))?.choice?.reviewer, "Neon");
   assertEquals(plan.find((item) => item.key === key(3))?.choice?.reviewer, "Astra");
 });
+
+Deno.test("model slugs and display labels do not create independent reviewers", () => {
+  const task = issue(2);
+  const snapshot = {
+    selected: [task],
+    issues: [task],
+    children: [],
+    dependencies: [],
+    dependencyClear: [task],
+    cycles: [],
+    unverified: [],
+    selectedComplete: false,
+  };
+  const result = planDiscovery(snapshot, {
+    places: 1,
+    active: [],
+    manual: [],
+    contributors: { [key(2)]: [] },
+    reviewerSlots: { Astra: 1 },
+    choices: { [key(2)]: [{ ...choice, worker: "gpt-6.3-astra", reviewer: "Astra" }] },
+  });
+  assertEquals(result[0].status, "waiting");
+});

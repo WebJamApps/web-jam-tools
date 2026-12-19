@@ -43,6 +43,7 @@ export interface StaleOptions {
   triage: StaleSource;
   readiness: ReadinessSource;
   discover?: DiscoveryProducer;
+  beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
   pickup: PickupSource;
   director?: DirectorOptions;
   ultracodeEvidence?: import("./dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
@@ -162,6 +163,10 @@ export async function prepareStaleCorrection(
       models.length !== 1 || models[0] !== decision.oldLabel ||
       !options.readiness.modelLabels().has(decision.workerLabel)
     ) throw new DirectorRefusal("conflict", "The planned model assignment is no longer current");
+    if (!options.beforeLaunch) {
+      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+    }
+    await options.beforeLaunch(repo, number, decision.request.worker.model);
     return { decision, issue };
   };
   const first = await check();
@@ -328,6 +333,10 @@ export async function launchStaleCorrection(
   ) {
     throw new DirectorRefusal("conflict", "The requested Claude effort is unsupported");
   }
+  if (!options.beforeLaunch) {
+    throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+  }
+  await options.beforeLaunch(assignment.repository, assignment.number, worker.model);
   const { intent, request } = await consumeStaleCorrection(runId, id, options);
   const target = `${request.repository.split("/")[1]}#${request.number}`;
   const prompt =

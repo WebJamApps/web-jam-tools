@@ -399,6 +399,7 @@ function changeRun(
   change: (record: RunRecord) => RunRecord,
   protectedChange: boolean,
   options: DirectorOptions = {},
+  verifiedCompletion = false,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -447,8 +448,8 @@ function changeRun(
       ) {
         throw new DirectorRefusal("conflict", "A run with active assignments cannot complete");
       }
-      if (next.status === "complete" && next.scope.kind === "prs") {
-        throw new DirectorRefusal("conflict", "PR completion requires a fresh final verification");
+      if (next.status === "complete" && !verifiedCompletion) {
+        throw new DirectorRefusal("conflict", "Completion requires a fresh final verification");
       }
       const before = activeKeys(record);
       for (const key of before) {
@@ -477,6 +478,120 @@ function changeRun(
       return await save(next, options);
     }, options);
   });
+}
+
+/** Finish only after a fresh complete PR list and a known terminal outcome for every tracked item. */
+export async function completePrRun(
+  runId: string,
+  source: import("./queue_run.ts").QueueSource,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  const queue = await (await import("./queue_run.ts")).refreshReviewQueue(
+    runId,
+    source,
+    undefined,
+    options,
+  );
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.scope.kind !== "prs" || !saved.record.pullRequests ||
+    saved.record.pullRequests.some((item) => item.pullRequest.state === "open") ||
+    queue.uncertain > 0 || queue.items.some((item) => item.action !== "closed") ||
+    saved.record.assignments.some((item) => ACTIVE_STATUSES.includes(item.status)) ||
+    saved.record.pendingQuestions.some((question) => !question.answer)
+  ) {
+    throw new DirectorRefusal("conflict", "The PR run still has open, unknown or active work");
+  }
+  const snapshot = JSON.stringify({
+    pullRequests: saved.record.pullRequests,
+    assignments: saved.record.assignments,
+    questions: saved.record.pendingQuestions,
+    queue: saved.record.reviewQueue,
+  });
+  return await changeRun(
+    runId,
+    (record) => {
+      if (
+        JSON.stringify({
+          pullRequests: record.pullRequests,
+          assignments: record.assignments,
+          questions: record.pendingQuestions,
+          queue: record.reviewQueue,
+        }) !== snapshot
+      ) {
+        throw new DirectorRefusal("conflict", "The PR run changed during final verification");
+      }
+      return { ...record, status: "complete" };
+    },
+    true,
+    options,
+    true,
+  );
+}
+
+/** Final verification of an Epic or Urgent run never closes a GitHub issue. */
+export async function completeIssueRun(
+  runId: string,
+  discovery: import("./discovery_seam.ts").DiscoveryProducer,
+  queueSource: import("./queue_run.ts").QueueSource,
+  verifyTrackedIssue: (key: string) => Promise<boolean>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  const queue = await (await import("./queue_run.ts")).refreshReviewQueue(
+    runId,
+    queueSource,
+    undefined,
+    options,
+  );
+  const snapshot = await (await import("./discovery_seam.ts")).refreshDirectorDiscovery(
+    runId,
+    discovery,
+    options,
+  );
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.scope.kind === "prs" || !snapshot.selectedComplete ||
+    snapshot.cycles.length > 0 || snapshot.unverified.length > 0 || queue.uncertain > 0 ||
+    queue.items.some((item) => item.action !== "closed") ||
+    saved.record.assignments.some((item) => ACTIVE_STATUSES.includes(item.status)) ||
+    saved.record.pendingQuestions.some((question) => !question.answer)
+  ) {
+    throw new DirectorRefusal("conflict", "The issue run still has open, unknown or active work");
+  }
+  try {
+    for (const issue of saved.record.issues) {
+      if (!await verifyTrackedIssue(issue.key)) throw new Error("unverified");
+    }
+  } catch {
+    throw new DirectorRefusal("unreadable", "A tracked issue's completion cannot be verified");
+  }
+  const expected = JSON.stringify({
+    issues: saved.record.issues,
+    dependencies: saved.record.dependencies,
+    assignments: saved.record.assignments,
+    questions: saved.record.pendingQuestions,
+    queue: saved.record.reviewQueue,
+  });
+  return await changeRun(
+    runId,
+    (record) => {
+      if (
+        JSON.stringify({
+          issues: record.issues,
+          dependencies: record.dependencies,
+          assignments: record.assignments,
+          questions: record.pendingQuestions,
+          queue: record.reviewQueue,
+        }) !== expected
+      ) {
+        throw new DirectorRefusal("conflict", "The issue run changed during final verification");
+      }
+      return { ...record, status: "complete" };
+    },
+    true,
+    options,
+    true,
+  );
 }
 
 export function updateRun(
@@ -618,6 +733,125 @@ export function claimAssignment(
       }, options);
     }, options);
   });
+}
+
+/** Reserve a PR review or repair under the same cross-run ownership lock as issue work. */
+export function claimPullRequestAction(
+  runId: string,
+  request: HandoffRequest,
+  handoffId: string,
+  options: DirectorOptions = {},
+): Promise<{ record: RunRecord; key: string; handoffId: string }> {
+  return refusing(async () => {
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(handoffId)) {
+      throw new DirectorRefusal("conflict", "Invalid PR handoff identifier");
+    }
+    if (
+      request.targetKind !== "pr" || !request.pullRequest || !request.prAction ||
+      request.number !== request.pullRequest.number ||
+      !["fix-pr", "pr-review"].includes(request.skill)
+    ) {
+      throw new DirectorRefusal("conflict", "An exact PR action and target are required");
+    }
+    const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
+    const key = assignmentKey(request.repository, request.number, "pr");
+    return await withFileLock(ownershipLockPath(options), async () => {
+      for (const run of await listRuns(options)) {
+        if (!("record" in run)) {
+          throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
+        }
+        const held = run.record.assignments.find((item) =>
+          isActiveForPr(item, request.repository, request.number)
+        );
+        if (held) throw new DirectorRefusal("conflict", `${key} already has active work`);
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for ownership",
+          );
+        }
+        const record = await readOwned(runId, identity, options, call);
+        if (record.scope.kind === "prs") {
+          const tracked = record.pullRequests?.find((item) =>
+            item.pullRequest.repository.toLowerCase() === request.repository.toLowerCase() &&
+            item.pullRequest.number === request.number
+          );
+          if (
+            !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
+            tracked.pullRequest.head !== request.prAction!.head ||
+            tracked.pullRequest.baseBranch !== request.prAction!.baseBranch ||
+            tracked.baseTip !== request.prAction!.baseTip
+          ) {
+            throw new DirectorRefusal("conflict", "The PR has moved or is outside the run");
+          }
+        } else if (
+          !record.assignments.some((item) =>
+            item.repository.toLowerCase() === request.repository.toLowerCase() &&
+            item.pullRequest?.number === request.number
+          )
+        ) {
+          throw new DirectorRefusal("conflict", "The PR is not tracked by this run");
+        }
+        const next = addHandoffIntent(record, request, handoffId, nowIso(options));
+        return { record: await save(next, options), key, handoffId };
+      }, options);
+    }, options);
+  });
+}
+
+function isActiveForPr(
+  item: RunRecord["assignments"][number],
+  repository: string,
+  number: number,
+): boolean {
+  return ACTIVE_STATUSES.includes(item.status) &&
+    item.repository.toLowerCase() === repository.toLowerCase() &&
+    item.pullRequest?.number === number;
+}
+
+/** Atomically consume the exact prepared Antigravity PR handoff immediately before launch. */
+export function consumeAgyPrLaunch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  model: string,
+  expected: NonNullable<RunRecord["assignments"][number]["prAction"]>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return consumePrLaunch(runId, key, handoffId, "agy", model, expected, options);
+}
+
+export function consumePrLaunch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  tool: "agy" | "claude-code",
+  model: string,
+  expected: NonNullable<RunRecord["assignments"][number]["prAction"]>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const item = activeAssignment(record, key);
+      if (
+        !item || item.status !== "intended" || item.worker.tool !== tool ||
+        item.worker.model !== model || item.handoffs.at(-1)?.id !== handoffId ||
+        !item.prAction || item.prAction.launchConsumed ||
+        JSON.stringify(item.prAction) !== JSON.stringify(expected)
+      ) {
+        throw new DirectorRefusal("conflict", "The prepared PR launch is stale or consumed");
+      }
+      item.prAction.launchConsumed = true;
+      return record;
+    },
+    true,
+    options,
+  );
 }
 
 /** Record what the worker's own result showed after dispatch; see `recordHandoffOutcome`. */

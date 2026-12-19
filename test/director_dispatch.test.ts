@@ -60,6 +60,7 @@ Deno.test("Ultracode requires current helper capacity and an authorized independ
     const settings = {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch: () =>
@@ -104,6 +105,7 @@ Deno.test("Claude handoff claims ownership before launch and records observed se
     const result = await dispatchClaude(run.runId, request, turn, {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch: async (input) => {
@@ -152,6 +154,7 @@ Deno.test("unreadable readiness refuses launch; a blocked worker records a quest
     await assertRejects(() =>
       dispatchClaude(run.runId, request, turn, {
         readiness: { ...ready, issue: () => Promise.reject(new Error("unreadable")) },
+        beforeLaunch: () => Promise.resolve(),
         director,
         fableChosen: false,
         launch,
@@ -161,6 +164,7 @@ Deno.test("unreadable readiness refuses launch; a blocked worker records a quest
     await dispatchClaude(run.runId, request, turn, {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch,
@@ -180,7 +184,12 @@ Deno.test("native Codex handoff records intent but does not claim a worker launc
       run.runId,
       { ...request, worker },
       "Follow the skill.",
-      { readiness: ready, discover: discoverFixture, director },
+      {
+        readiness: ready,
+        discover: discoverFixture,
+        beforeLaunch: () => Promise.resolve(),
+        director,
+      },
     );
     assertEquals(handoff.effort, "xhigh");
     assert(handoff.prompt.includes("$work-issue web-jam-tools#2355"));
@@ -197,6 +206,7 @@ Deno.test("Claude continuation reserves the exact session and refuses concurrent
     const first = await dispatchClaude(run.runId, request, turn, {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch: () =>
@@ -261,6 +271,7 @@ Deno.test("running or uncertain continuations do not start a second worker", () 
     const first = await dispatchClaude(run.runId, request, turn, {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch: () =>
@@ -323,6 +334,7 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
     const first = await dispatchClaude(run.runId, request, turn, {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch: () =>
@@ -426,7 +438,12 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
       run.runId,
       { ...request, worker: { tool: "codex", model: "gpt-6.2-sol", effort: "xhigh" } },
       "Continue.",
-      { readiness: ready, discover: discoverFixture, director },
+      {
+        readiness: ready,
+        discover: discoverFixture,
+        beforeLaunch: () => Promise.resolve(),
+        director,
+      },
     );
     const childPath = `/root/${handoff.taskName}`;
     await fx.session(SESSION_B, {
@@ -481,7 +498,12 @@ Deno.test("unverified native effort preserves the session without claiming dispa
       run.runId,
       { ...request, worker: { tool: "codex", model: "gpt-6.2-sol", effort: "xhigh" } },
       "Continue.",
-      { readiness: ready, discover: discoverFixture, director },
+      {
+        readiness: ready,
+        discover: discoverFixture,
+        beforeLaunch: () => Promise.resolve(),
+        director,
+      },
     );
     const childPath = `/root/${handoff.taskName}`;
     await fx.session(SESSION_B, {
@@ -549,6 +571,7 @@ Deno.test("Antigravity handoff uses the guarded model and preserves the verified
     const options = {
       readiness,
       discover: discoverWithLabels(["Hydrogen"]),
+      beforeLaunch: () => Promise.resolve(),
       director,
       verifyWorktree: () => Promise.resolve(true),
       launch: () => {
@@ -598,6 +621,7 @@ Deno.test("Antigravity continuation keeps the saved conversation and blocks dupl
     const initial = await dispatchAgy(run.runId, agy, {
       readiness,
       discover: discoverWithLabels(["Hydrogen"]),
+      beforeLaunch: () => Promise.resolve(),
       director,
       verifyWorktree: () => Promise.resolve(true),
       launch: () =>
@@ -716,6 +740,41 @@ Deno.test("opaque native spawns bind the handoff, target, skill and worker witho
   );
 });
 
+Deno.test("opaque PR spawn is bound to the saved prompt digest", async () => {
+  const args = [
+    "handoff",
+    "WebJamApps/web-jam-tools",
+    7,
+    "pr-review",
+    "gpt-6.3-astra",
+    "high",
+  ] as const;
+  const task = await nativeTaskName(...args, "a".repeat(64));
+  const changed = await nativeTaskName(...args, "b".repeat(64));
+  const parent = [
+    {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        namespace: "collaboration",
+        name: "spawn_agent",
+        call_id: "call",
+        arguments: JSON.stringify({ task_name: task, message: "[opaque]" }),
+      },
+    },
+    {
+      type: "response_item",
+      payload: {
+        type: "function_call_output",
+        call_id: "call",
+        output: JSON.stringify({ task_name: `/root/${task}` }),
+      },
+    },
+  ].map((row) => JSON.stringify(row)).join("\n");
+  assertEquals(matchesNativeSpawn(parent, `/root/${task}`, task), true);
+  assertEquals(matchesNativeSpawn(parent, `/root/${task}`, changed), false);
+});
+
 Deno.test("an unchanged continuation asks the same worker for its obstacle and waits for coordinator review", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
@@ -724,6 +783,7 @@ Deno.test("an unchanged continuation asks the same worker for its obstacle and w
     const first = await dispatchClaude(run.runId, request, turn, {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch: () =>
@@ -790,6 +850,7 @@ Deno.test("a verified usage limit is saved and holds continuation without asking
     const result = await dispatchClaude(run.runId, request, turn, {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch: () =>
@@ -819,6 +880,7 @@ Deno.test("Claude continuation records observed settings and holds a disagreemen
     const first = await dispatchClaude(run.runId, request, turn, {
       readiness: ready,
       discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
       director,
       fableChosen: false,
       launch: () =>

@@ -1,5 +1,6 @@
 /** Advisory whole-run plan. Every launch still goes through its live dispatch checks. */
 import { type DiscoverySnapshot, issueKey } from "./discovery.ts";
+import { modelIdentity } from "./model_identity.ts";
 
 export interface PlanChoice {
   worker: string;
@@ -72,11 +73,15 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       !Array.isArray(contributors) || contributors.some((item) => typeof item !== "string") ||
       !Array.isArray(choices)
     ) continue;
+    const authors = contributors.map(modelIdentity);
+    if (authors.some((item) => item === undefined)) continue;
     const viable = choices.filter((choice) =>
       choice && typeof choice.worker === "string" && !!choice.worker.trim() &&
       typeof choice.reviewer === "string" && !!choice.reviewer.trim() &&
-      choice.worker.toLowerCase() !== choice.reviewer.toLowerCase() &&
-      !contributors.some((item) => item.toLowerCase() === choice.reviewer.toLowerCase()) &&
+      !!modelIdentity(choice.worker) && modelIdentity(choice.worker) !== "josh" &&
+      !!modelIdentity(choice.reviewer) &&
+      modelIdentity(choice.worker) !== modelIdentity(choice.reviewer) &&
+      !authors.includes(modelIdentity(choice.reviewer)) &&
       choice.eligible === true && choice.reviewerEligible === true &&
       choice.workerAvailable === true && choice.reviewerAvailable === true &&
       Number.isFinite(choice.minutes) && choice.minutes > 0 && typeof choice.uncertain === "boolean"

@@ -1,0 +1,281 @@
+import { assertEquals, assertRejects } from "@std/assert";
+import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
+import { completePrRun, startRun } from "../src/director/run.ts";
+import { observeCodexHandoff } from "../src/director/dispatch.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import type { WorkerRef } from "../src/director/record.ts";
+import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("review findings lead to repair, verification and independent repeat review", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fixture.options(SESSION_A);
+    const repo = "WebJamApps/web-jam-tools", original = "a".repeat(40), base = "b".repeat(40);
+    let head = original, reviewedHead = original, body = "", checks: "passed" | "failed" = "passed";
+    let merged = false, reviewerAuthor = "Claude Code — Sonnet 5.5";
+    const pr = () => ({
+      repository: repo,
+      number: 7,
+      title: "PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+    });
+    const worker = {
+      tool: "claude-code" as const,
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      ultracode: false,
+    };
+    const source = {
+      pullRequests: {
+        open: () => Promise.resolve(merged ? [] : [pr()]),
+        read: () => Promise.resolve(merged ? { ...pr(), state: "merged" as const } : pr()),
+        baseTip: () => Promise.resolve(base),
+      },
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: pr(),
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: {
+              reviews: body ? [{ body, submittedAt: "2026-12-18T09:00:00Z" }] : [],
+              comments: [],
+            },
+            head,
+            reviewedHead,
+            baseTip: base,
+            reviewedBaseTip: base,
+            reviewer: reviewerAuthor,
+            independent: true,
+            checks,
+            mergeable: "clean" as const,
+          },
+        }),
+      select: (
+        _repo: string,
+        _number: number,
+        selected: WorkerRef,
+        skill: "pr-review" | "fix-pr",
+      ) =>
+        Promise.resolve({
+          eligible: true,
+          workerSettingsVerified: true,
+          contributors: skill === "pr-review" && head === original
+            ? ["Terra"]
+            : ["Terra", "Sonnet"],
+          model: selected.model,
+          skill,
+          action: skill === "pr-review" ? "review" as const : "fix-implementer" as const,
+          implementer: "Sonnet",
+          reviewer: skill === "pr-review" && selected.model === worker.model ? "Sonnet" : "Astra",
+          reason: "Verified selection",
+        }),
+      checkout: () => Promise.resolve("c".repeat(64)),
+      stopped: () => Promise.resolve(true),
+      workerAuthor: (worker: WorkerRef) =>
+        Promise.resolve(
+          worker.tool === "codex" ? "Codex — GPT-6.3 Astra" : "Claude Code — Sonnet 5.5",
+        ),
+    };
+    const launch = () =>
+      Promise.resolve({
+        evidence: {
+          reportedModel: worker.model,
+          sessionRef: "worker",
+          observedEffort: "high",
+          observedUltracode: "unknown" as const,
+        },
+        turn: "finished" as const,
+      });
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    const target = {
+      repository: repo,
+      number: 7,
+      skill: "pr-review" as const,
+      worker,
+      worktree: "/tmp/fixture",
+      instructions: "Review independently.",
+    };
+    const review = await preparePrHandoff(run.runId, target, source, options);
+    await launchPrHandoff(run.runId, review.key, review.handoffId, review.prompt, source, {
+      director: options,
+      launchClaude: launch,
+    });
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, review.key, review.handoffId, source, options)
+    );
+    body =
+      "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Fix bug\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: 🛑 Failing.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Claude Code — Sonnet 5.5";
+    checks = "failed";
+    await finishPrHandoff(run.runId, review.key, review.handoffId, source, options);
+    const repair = await preparePrHandoff(
+      run.runId,
+      { ...target, skill: "fix-pr", instructions: "Fix the finding." },
+      source,
+      options,
+    );
+    await launchPrHandoff(run.runId, repair.key, repair.handoffId, repair.prompt, source, {
+      director: options,
+      launchClaude: launch,
+    });
+    head = "d".repeat(40);
+    checks = "passed";
+    await finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options);
+    const again = await preparePrHandoff(
+      run.runId,
+      { ...target, worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" } },
+      source,
+      options,
+    );
+    assertEquals(again.key, "pr:WebJamApps/web-jam-tools#7");
+    assertEquals(again.handoffId === review.handoffId, false);
+    const childPath = `/root/${again.taskName}`;
+    await fixture.session(SESSION_B, {
+      model: "gpt-6.3-astra",
+      meta: {
+        source: {
+          subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },
+        },
+      },
+    });
+    await Deno.writeTextFile(
+      fixture.sessionPath(SESSION_B),
+      JSON.stringify({
+        type: "turn_context",
+        payload: { model: "gpt-6.3-astra", effort: "high" },
+      }) + "\n",
+      { append: true },
+    );
+    const events = [
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          namespace: "collaboration",
+          name: "spawn_agent",
+          call_id: "review-call",
+          arguments: JSON.stringify({ task_name: again.taskName, message: "[opaque]" }),
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "review-call",
+          output: JSON.stringify({ task_name: childPath }),
+        },
+      },
+    ];
+    await Deno.writeTextFile(
+      fixture.sessionPath(SESSION_A),
+      events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+      { append: true },
+    );
+    await observeCodexHandoff(run.runId, again.key, again.handoffId, SESSION_B, options);
+    reviewerAuthor = "Codex — GPT-6.3 Astra";
+    reviewedHead = head;
+    body =
+      "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
+    await finishPrHandoff(run.runId, again.key, again.handoffId, source, options);
+    assertEquals((await refreshReviewQueue(run.runId, source, undefined, options)).ready, 1);
+    merged = true;
+    assertEquals((await completePrRun(run.runId, source, options)).status, "complete");
+  }));
+
+Deno.test("small Suggestions use a qualified cheap repair and preserve independent review", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fixture.options(SESSION_A);
+    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+    const pr = {
+      repository: repo,
+      number: 7,
+      title: "PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+    };
+    const body =
+      "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### 🟡 Suggestions\n- 🟡 Remove debug statement.\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
+    let contributors = ["Sonnet"], eligible = true, small = true;
+    const source = {
+      pullRequests: {
+        open: () => Promise.resolve([pr]),
+        read: () => Promise.resolve(pr),
+        baseTip: () => Promise.resolve(base),
+      },
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: pr,
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [{ body, submittedAt: "2026-12-18T09:00:00Z" }], comments: [] },
+            head,
+            reviewedHead: head,
+            baseTip: base,
+            reviewedBaseTip: base,
+            reviewer: "Codex — GPT-6.3 Astra",
+            independent: true,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+            onlySmallSuggestions: small,
+          },
+        }),
+      select: () =>
+        Promise.resolve({
+          eligible,
+          workerSettingsVerified: true,
+          contributors,
+          model: "gpt-6.1-terra",
+          skill: "fix-pr" as const,
+          action: "fix-small" as const,
+          reviewer: "Astra",
+          reason: "Least expensive qualified worker",
+        }),
+      checkout: () => Promise.resolve("c".repeat(64)),
+      stopped: () => Promise.resolve(true),
+    };
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    const target = {
+      repository: repo,
+      number: 7,
+      skill: "fix-pr" as const,
+      worker: { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" },
+      worktree: "/tmp/fixture",
+      instructions: "Resolve the small finding.",
+    };
+    eligible = false;
+    await assertRejects(() => preparePrHandoff(run.runId, target, source, options));
+    eligible = true;
+    small = false;
+    await assertRejects(() => preparePrHandoff(run.runId, target, source, options));
+    small = true;
+    contributors = ["Sonnet", "Astra"];
+    await assertRejects(() => preparePrHandoff(run.runId, target, source, options));
+    contributors = ["Sonnet"];
+    assertEquals(
+      (await preparePrHandoff(run.runId, target, source, options)).key,
+      "pr:WebJamApps/web-jam-tools#7",
+    );
+  }));

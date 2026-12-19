@@ -97,6 +97,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       headRefName: "feature",
       headRefOid: b,
       baseRefOid: c,
+      baseRefName: "dev",
       headRepository: { nameWithOwner: "Owner/Repo" },
       isCrossRepository: false,
     };
@@ -112,7 +113,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
           : args[0] === "rev-parse"
           ? a
           : args[0] === "ls-remote"
-          ? `${b}\trefs/heads/feature`
+          ? args.at(-1) === "refs/heads/dev" ? `${c}\trefs/heads/dev` : `${b}\trefs/heads/feature`
           : "",
       });
     const deps = {
@@ -151,6 +152,18 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     eq(got.workerSession, worker);
     eq(got.pullRequest, 12);
     eq(got.remoteCommit, b);
+    try {
+      await repairSnapshot(request, {
+        ...deps,
+        runGit: (args: string[]) =>
+          args[0] === "ls-remote" && args.at(-1) === "refs/heads/dev"
+            ? Promise.resolve({ code: 0, stdout: `${"d".repeat(40)}\trefs/heads/dev` })
+            : git(args),
+      });
+      throw new Error("Unexpected acceptance");
+    } catch (e) {
+      if ((e as Error).message === "Unexpected acceptance") throw e;
+    }
     const bad = [{ ...pr, isCrossRepository: true }, { ...pr, number: 13 }, {
       ...pr,
       headRefName: "dev",

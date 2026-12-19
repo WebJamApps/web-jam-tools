@@ -1,6 +1,7 @@
 /** A fresh review queue is advisory; dispatch and guarded push recheck their own evidence. */
 import type { PullRequest } from "./pull_requests.ts";
 import { decideReview, type ReviewDecision, type ReviewEvidence } from "./review_decision.ts";
+import { issueKey } from "./discovery.ts";
 
 export interface QueueItemEvidence {
   pullRequest: PullRequest;
@@ -10,11 +11,19 @@ export interface QueueItemEvidence {
   activeAuthor: boolean | null;
   repairInProgress: boolean | null;
   repairAccess: "allowed" | "denied" | "unknown";
+  /** Fresh ancestry and repository-specific version checks, each bound to both current refs. */
+  branch?: { head: string; baseTip: string; state: "current" | "behind" | "unknown" };
+  version?: {
+    head: string;
+    baseTip: string;
+    state: "current" | "needs-bump" | "not-applicable" | "unknown";
+  };
 }
 
 export interface QueueItemDecision {
   repository: string;
   number: number;
+  url: string;
   action: ReviewDecision["kind"] | "repair-base" | "active" | "closed";
   reason: string;
 }
@@ -22,6 +31,7 @@ export interface QueueItemDecision {
 export function reviewQueue(items: readonly QueueItemEvidence[], limit: number | null = 4): {
   items: QueueItemDecision[];
   ready: number;
+  uncertain: number;
   mayAssignNewIssues: boolean;
 } {
   if (!Array.isArray(items) || (limit !== null && (!Number.isSafeInteger(limit) || limit < 0))) {
@@ -36,10 +46,15 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
     if (!pr || !pr.repository || !Number.isSafeInteger(pr.number) || pr.number < 1) {
       throw new Error("Invalid queue target");
     }
+    issueKey({ repo: pr.repository, number: pr.number });
     const key = `${pr.repository.toLowerCase()}#${pr.number}`;
     if (seen.has(key)) throw new Error("Duplicate queue target");
     seen.add(key);
-    const target = { repository: pr.repository, number: pr.number };
+    const target = {
+      repository: pr.repository,
+      number: pr.number,
+      url: `https://github.com/${pr.repository}/pull/${pr.number}`,
+    };
     if (pr.state === "closed" || pr.state === "merged") {
       decisions.push({ ...target, action: "closed", reason: pr.state });
       continue;
@@ -52,7 +67,7 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       decisions.push({ ...target, action: "blocked", reason: "Ownership or state is unreadable" });
       continue;
     }
-    if (item.repairInProgress || (pr.draft && item.activeAuthor)) {
+    if (item.repairInProgress || item.activeAuthor) {
       decisions.push({ ...target, action: "active", reason: "Existing work remains underway" });
       continue;
     }
@@ -67,6 +82,36 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
           item.repairAccess !== "allowed"
           ? { ...target, action: "blocked", reason: "The source repository is unavailable" }
           : { ...target, action: "repair-base", reason: "The target branch has changed" },
+      );
+      continue;
+    }
+    const branch = item.branch, version = item.version;
+    if (
+      !branch || !version || branch.head !== pr.head || version.head !== pr.head ||
+      branch.baseTip !== item.currentBaseTip || version.baseTip !== item.currentBaseTip ||
+      !["current", "behind"].includes(branch.state) ||
+      !["current", "needs-bump", "not-applicable"].includes(version.state)
+    ) {
+      unknown++;
+      decisions.push({
+        ...target,
+        action: "blocked",
+        reason: "Branch ancestry or version evidence is unreadable",
+      });
+      continue;
+    }
+    if (branch.state === "behind" || version.state === "needs-bump") {
+      decisions.push(
+        typeof pr.headRepository !== "string" || !pr.headRepository.trim() ||
+          item.repairAccess !== "allowed"
+          ? { ...target, action: "blocked", reason: "Repair access is unavailable or unknown" }
+          : {
+            ...target,
+            action: "repair-base",
+            reason: branch.state === "behind"
+              ? "The branch is behind its target"
+              : "The repository requires a version bump",
+          },
       );
       continue;
     }
@@ -111,5 +156,10 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       decisions.push({ ...target, action: decision.kind, reason: decision.reason });
     }
   }
-  return { items: decisions, ready, mayAssignNewIssues: limit === null || ready + unknown < limit };
+  return {
+    items: decisions,
+    ready,
+    uncertain: unknown,
+    mayAssignNewIssues: limit === null || ready + unknown < limit,
+  };
 }

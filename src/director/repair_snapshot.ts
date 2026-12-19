@@ -36,7 +36,7 @@ async function pullRequest(repo: string, number: number): Promise<unknown> {
       "--repo",
       repo,
       "--json",
-      "number,state,title,headRefName,headRefOid,baseRefOid,headRepository,isCrossRepository",
+      "number,state,title,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,isCrossRepository",
     ],
     stdout: "piped",
     stderr: "piped",
@@ -94,9 +94,12 @@ export async function repairSnapshot(
     pr.headRepository.nameWithOwner.toLowerCase() !== repo.toLowerCase() ||
     typeof pr.headRefName !== "string" || !pr.headRefName || pr.headRefName === "dev" ||
     pr.headRefName === "main" || /^[+-]/.test(pr.headRefName) ||
-    typeof pr.title !== "string" || !pr.title.trim() || !oid(pr.headRefOid) || !oid(pr.baseRefOid)
+    typeof pr.title !== "string" || !pr.title.trim() || !oid(pr.headRefOid) ||
+    !oid(pr.baseRefOid) ||
+    typeof pr.baseRefName !== "string" || !pr.baseRefName || /^[+-]/.test(pr.baseRefName)
   ) throw new Error("The live pull request is missing, malformed, forked or protected");
   await call("check-ref-format", `refs/heads/${pr.headRefName}`);
+  await call("check-ref-format", `refs/heads/${pr.baseRefName}`);
   const localBranch = await call("symbolic-ref", "--quiet", "--short", "HEAD");
   if (localBranch !== pr.headRefName && localBranch !== `fix-pr/${request.target.pullRequest}`) {
     throw new Error("The local branch does not match the pull request");
@@ -105,7 +108,15 @@ export async function repairSnapshot(
   if (status) throw new Error("The repair worktree has uncommitted changes");
   const localCommit = await call("rev-parse", "--verify", "HEAD^{commit}");
   if (!oid(localCommit)) throw new Error("The local commit cannot be verified");
-  await call("merge-base", "--is-ancestor", pr.baseRefOid, localCommit);
+  const baseRef = `refs/heads/${pr.baseRefName}`;
+  const baseRemote = (await call("ls-remote", "--heads", "origin", baseRef)).split(/\s+/);
+  if (
+    baseRemote.length !== 2 || baseRemote[1] !== baseRef || !oid(baseRemote[0]) ||
+    baseRemote[0] !== request.prepared.baseCommit
+  ) {
+    throw new Error("The live target branch cannot be verified");
+  }
+  await call("merge-base", "--is-ancestor", baseRemote[0], localCommit);
   const ref = `refs/heads/${pr.headRefName}`;
   const remote = await call("ls-remote", "--heads", "origin", ref);
   const parts = remote.split(/\s+/);
@@ -141,7 +152,7 @@ export async function repairSnapshot(
     targetBranch: pr.headRefName,
     localCommit,
     remoteCommit: parts[0],
-    baseCommit: pr.baseRefOid,
+    baseCommit: baseRemote[0],
     historyRewritten: ancestry.code === 1,
     checkSummary,
   };

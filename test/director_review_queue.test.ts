@@ -20,6 +20,8 @@ function item(number: number): QueueItemEvidence {
     activeAuthor: false,
     repairInProgress: false,
     repairAccess: "allowed",
+    branch: { head, baseTip: base, state: "current" },
+    version: { head, baseTip: base, state: "not-applicable" },
     review: {
       head,
       reviewedHead: head,
@@ -95,4 +97,28 @@ Deno.test("approved idle drafts count toward the limit while an active author re
   assertEquals(queue.mayAssignNewIssues, false);
   drafts[0].activeAuthor = true;
   assertEquals(reviewQueue(drafts).items[0].action, "active");
+});
+
+Deno.test("equal base metadata does not hide a behind branch or required version bump", () => {
+  const behind = item(1);
+  behind.branch = { ...behind.branch!, state: "behind" };
+  const version = item(2);
+  version.version = { ...version.version!, state: "needs-bump" };
+  const unknown = item(3);
+  unknown.branch = { ...unknown.branch!, state: "unknown" };
+  const stale = item(4);
+  stale.version = { ...stale.version!, head: "d".repeat(40) };
+  const active = item(5);
+  active.activeAuthor = true;
+  active.branch = { ...active.branch!, state: "behind" };
+  assertEquals(
+    reviewQueue([behind, version, unknown, stale, active]).items.map((row) => row.action),
+    [
+      "repair-base",
+      "repair-base",
+      "blocked",
+      "blocked",
+      "active",
+    ],
+  );
 });

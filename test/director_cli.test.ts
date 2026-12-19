@@ -1,9 +1,27 @@
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { readRun } from "../src/director/store.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("CLI usage names planning, queue, PR handoff and final verification commands", async () => {
+  const error = await assertRejects(() => directorCommand([]));
+  assert(error instanceof Error);
+  for (
+    const command of [
+      "plan",
+      "queue",
+      "prepare-pr",
+      "launch-pr",
+      "finish-pr",
+      "complete-prs",
+      "complete-issues",
+    ]
+  ) {
+    assertStringIncludes(error.message, command);
+  }
+});
 
 Deno.test("CLI refresh persists a PR list and refuses completion without final verification", () =>
   withDirectorFixture(async (fx) => {
@@ -82,9 +100,31 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       ref: { repo: "WebJamApps/web-jam-tools", number: 2352 },
     });
     let designVerified = false;
+    const key = "webjamapps/web-jam-tools#2355";
+    const planEvidence = {
+      places: 2,
+      active: [],
+      manual: [],
+      contributors: { [key]: [] },
+      reviewerSlots: { Astra: 1 },
+      choices: {
+        [key]: [{
+          worker: "claude-opus-5-5",
+          reviewer: "Astra",
+          eligible: true,
+          reviewerEligible: true,
+          workerAvailable: true,
+          reviewerAvailable: true,
+          minutes: 30,
+          uncertain: true,
+        }],
+      },
+    };
     const options = {
       director,
       readiness,
+      readPlanEvidence: () => Promise.resolve(planEvidence),
+      queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
       discoverySource: {
         issue: (ref: { number: number }) =>
           Promise.resolve(snapshot.issues.find((item) => item.ref.number === ref.number)!),
@@ -115,28 +155,9 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
     await assertRejects(() => directorCommand(args, options));
     assertEquals(calls, 0);
     designVerified = true;
-    const key = "webjamapps/web-jam-tools#2355";
     const plan = await directorCommand(["plan", run.runId], {
       ...options,
-      planEvidence: {
-        places: 2,
-        active: [],
-        manual: [],
-        contributors: { [key]: [] },
-        reviewerSlots: { Astra: 1 },
-        choices: {
-          [key]: [{
-            worker: "Opus",
-            reviewer: "Astra",
-            eligible: true,
-            reviewerEligible: true,
-            workerAvailable: true,
-            reviewerAvailable: true,
-            minutes: 30,
-            uncertain: true,
-          }],
-        },
-      },
+      planEvidence,
     }) as { status: string }[];
     assertEquals(plan[0].status, "candidate");
     await directorCommand(args, options);

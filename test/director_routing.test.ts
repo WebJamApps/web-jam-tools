@@ -72,6 +72,7 @@ Deno.test("quota pickup records intent and verifies the whole label readback", (
     const result = await prepareOpusFallback(run.runId, repo, 2355, {
       readiness,
       discover: discoverWithLabels(["Opus", "Urgent"]),
+      beforeLaunch: () => Promise.resolve(),
       pickup,
       director,
     });
@@ -103,6 +104,7 @@ Deno.test("unknown capacity or changed metadata never launches or silently retri
       prepareOpusFallback(run.runId, repo, 2355, {
         readiness,
         discover: discoverWithLabels(["Opus", "Urgent"]),
+        beforeLaunch: () => Promise.resolve(),
         pickup,
         director,
       })
@@ -114,6 +116,7 @@ Deno.test("unknown capacity or changed metadata never launches or silently retri
       prepareOpusFallback(run.runId, repo, 2355, {
         readiness,
         discover: discoverWithLabels(["Opus", "Urgent"]),
+        beforeLaunch: () => Promise.resolve(),
         pickup,
         director,
       })
@@ -129,6 +132,7 @@ Deno.test("unknown capacity or changed metadata never launches or silently retri
       prepareOpusFallback(run.runId, repo, 2355, {
         readiness,
         discover: discoverWithLabels(["Opus", "Urgent"]),
+        beforeLaunch: () => Promise.resolve(),
         pickup,
         director,
       })
@@ -141,6 +145,7 @@ Deno.test("unknown capacity or changed metadata never launches or silently retri
       prepareOpusFallback(run.runId, repo, 2355, {
         readiness,
         discover: discoverWithLabels(["Opus", "Urgent"]),
+        beforeLaunch: () => Promise.resolve(),
         pickup,
         director,
       })
@@ -177,6 +182,7 @@ Deno.test("a verified Neon pickup reaches one simulated setup and launch without
     const prepared = await prepareOpusFallback(run.runId, repo, 2355, {
       readiness: dynamicReadiness,
       discover,
+      beforeLaunch: () => Promise.resolve(),
       pickup,
       director,
     });
@@ -186,6 +192,7 @@ Deno.test("a verified Neon pickup reaches one simulated setup and launch without
       const options = {
         readiness: dynamicReadiness,
         discover,
+        beforeLaunch: () => Promise.resolve(),
         pickup,
         director,
         verifyWorktree: () => Promise.resolve(true),
@@ -247,6 +254,7 @@ Deno.test("an interrupted label readback is reconciled without a second edit", (
       prepareOpusFallback(run.runId, repo, 2355, {
         readiness: dynamicReadiness,
         discover,
+        beforeLaunch: () => Promise.resolve(),
         pickup,
         director,
       })

@@ -1,0 +1,401 @@
+/** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
+import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
+import { decideReview } from "./review_decision.ts";
+import {
+  claimPullRequestAction,
+  consumePrLaunch,
+  type DirectorOptions,
+  finishAssignment,
+  recordOutcome,
+  recordOutcomeAndQuestion,
+  refreshPullRequestRun,
+} from "./run.ts";
+import { readRun } from "./store.ts";
+import { activeAssignment, type WorkerRef } from "./record.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
+import { DirectorRefusal } from "./identity.ts";
+import { nativeTaskName } from "./native_handoff.ts";
+import { invocationDigest } from "./invocation.ts";
+import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
+import { type AgyOutcome, runAgyPrAction } from "./agy.ts";
+import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check_agy_model.ts";
+import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
+import { modelIdentity } from "./model_identity.ts";
+import { issueKey } from "./discovery.ts";
+import { verifiedWorkerAuthor } from "./repair_worker.ts";
+
+export interface PrSelection {
+  /** Verified against named-model rules, contributors, capacity and the proposed repair. */
+  eligible: boolean;
+  workerSettingsVerified: boolean;
+  model: string;
+  skill: "fix-pr" | "pr-review";
+  action: "review" | "fix-small" | "fix-implementer" | "repair-base";
+  reviewer: string;
+  contributors: string[];
+  /** Named implementing model, required for Must Fix and substantial repairs. */
+  implementer?: string;
+  reason: string;
+}
+
+export interface PrHandoffSource {
+  pullRequests?: PullRequestSource;
+  inspect(repository: string, number: number): Promise<QueueItemEvidence>;
+  select(
+    repository: string,
+    number: number,
+    worker: WorkerRef,
+    skill: PrSelection["skill"],
+  ): Promise<PrSelection>;
+  /** Verify repository identity and worktree safety, returning a current SHA-256 fingerprint. */
+  checkout(repository: string, worktree: string, expectedHead: string): Promise<string>;
+  /** Independently verify that the recorded worker has stopped. */
+  stopped(assignment: import("./record.ts").Assignment): Promise<boolean>;
+  workerAuthor?: typeof verifiedWorkerAuthor;
+}
+
+function independentSelection(worker: WorkerRef, selection: PrSelection): boolean {
+  const label = modelIdentity(worker.model);
+  if (
+    !label || !selection.reviewer?.trim() || !Array.isArray(selection.contributors) ||
+    !modelIdentity(selection.reviewer) ||
+    selection.contributors.some((item) => typeof item !== "string" || !modelIdentity(item)) ||
+    selection.contributors.some((item) => modelIdentity(item) === modelIdentity(selection.reviewer))
+  ) return false;
+  const same = label === modelIdentity(selection.reviewer);
+  if (
+    selection.action === "fix-implementer" &&
+    (!selection.implementer || modelIdentity(selection.implementer) !== label)
+  ) return false;
+  return selection.skill === "pr-review" ? same : !same;
+}
+
+/** Finish a stopped turn only after its actual review or repair outcome can be read. */
+export async function finishPrHandoff(
+  runId: string,
+  key: string,
+  handoffId: string,
+  source: PrHandoffSource,
+  options: DirectorOptions = {},
+): Promise<void> {
+  const saved = await readRun(runId, options);
+  const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
+  const action = assignment?.prAction;
+  if (
+    !assignment || !action || assignment.status !== "dispatched" ||
+    assignment.handoffs.at(-1)?.id !== handoffId || !assignment.worker.sessionRef
+  ) {
+    throw new DirectorRefusal("conflict", "The verified PR worker is unavailable");
+  }
+  let item: QueueItemEvidence;
+  let stopped: boolean;
+  let author: string;
+  try {
+    stopped = await source.stopped(assignment);
+    author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
+    item = await source.inspect(assignment.repository, assignment.number);
+  } catch {
+    throw new DirectorRefusal("unreadable", "The worker or PR result cannot be verified");
+  }
+  if (
+    !stopped || item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+    item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
+    !item.currentBaseTip || !item.review || item.review.head !== item.pullRequest.head ||
+    item.review.baseTip !== item.currentBaseTip || item.review.checks === "unknown" ||
+    item.review.checks === "pending" || item.review.mergeable === "unknown"
+  ) {
+    throw new DirectorRefusal("conflict", "The worker or current PR checks are incomplete");
+  }
+  const decision =
+    reviewQueue([{ ...item, activeAuthor: false, repairInProgress: false }]).items[0];
+  if (assignment.skill === "pr-review") {
+    const posted = decideReview({ ...item.review, checks: "passed", mergeable: "clean" });
+    if (
+      item.pullRequest.head !== action.head || item.currentBaseTip !== action.baseTip ||
+      item.review.reviewer !== author ||
+      !["ready", "fix-small", "fix-implementer"].includes(posted.kind)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A current signed review by the assigned worker is required",
+      );
+    }
+  } else if (assignment.skill === "fix-pr") {
+    if (
+      item.review.checks !== "passed" || item.review.mergeable !== "clean" ||
+      item.pullRequest.head === action.head || decision.action !== "review"
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A changed, checked PR awaiting independent review is required",
+      );
+    }
+  } else throw new DirectorRefusal("conflict", "The assignment is not a PR action");
+  await finishAssignment(runId, key, handoffId, "completed", "Verified PR action result", options);
+}
+
+export async function preparePrHandoff(
+  runId: string,
+  target: {
+    repository: string;
+    number: number;
+    skill: PrSelection["skill"];
+    worker: WorkerRef;
+    worktree: string;
+    instructions: string;
+  },
+  source: PrHandoffSource,
+  options: DirectorOptions = {},
+): Promise<{ key: string; handoffId: string; taskName: string; prompt: string }> {
+  const run = await readRun(runId, options);
+  if (!("record" in run)) throw new DirectorRefusal("unreadable", "The run cannot be read");
+  if (run.record.scope.kind === "prs") {
+    if (!source.pullRequests) {
+      throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
+    }
+    await refreshPullRequestRun(runId, source.pullRequests, options);
+  }
+  if (!target.worktree.startsWith("/") || !target.instructions.trim() || target.worker.sessionRef) {
+    throw new DirectorRefusal(
+      "conflict",
+      "An unstarted worker, checkout and instructions are required",
+    );
+  }
+  issueKey({ repo: target.repository, number: target.number });
+  if (/[\r\n\0]/.test(target.worktree)) {
+    throw new DirectorRefusal("conflict", "Invalid worktree path");
+  }
+  const worker = target.worker;
+  if (
+    (worker.tool === "codex" && !CODEX_LABELS[worker.model]) ||
+    (worker.tool === "claude-code" && !CLAUDE_LABELS[worker.model]) ||
+    (worker.tool === "agy" &&
+      (!ALLOWED_SESSION_SLUGS.includes(worker.model) || worker.effort !== "high"))
+  ) {
+    throw new DirectorRefusal("conflict", "The worker model or effort is unsupported");
+  }
+  const prefix = target.worker.tool === "codex" ? "$" : "/";
+  const handoffId = crypto.randomUUID();
+  const key = `pr:${target.repository}#${target.number}`;
+  const handoff = target.skill === "fix-pr"
+    ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Prepare and check the repair and its signed fix comment in the assigned worktree. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
+    : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review and post it through the guarded review command. Do not mark ready or merge.`;
+  const prompt =
+    `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
+  const inspect = async () => {
+    const item = await source.inspect(target.repository, target.number);
+    if (
+      item.pullRequest.repository.toLowerCase() !== target.repository.toLowerCase() ||
+      item.pullRequest.number !== target.number || item.pullRequest.state !== "open"
+    ) {
+      throw new DirectorRefusal("conflict", "The pull request target changed");
+    }
+    const decision = reviewQueue([item]).items[0];
+    const selection = await source.select(
+      target.repository,
+      target.number,
+      target.worker,
+      target.skill,
+    );
+    if (
+      !selection || selection.eligible !== true || selection.workerSettingsVerified !== true ||
+      selection.model !== target.worker.model ||
+      selection.skill !== target.skill || selection.action !== decision.action ||
+      !independentSelection(target.worker, selection) ||
+      !selection.reviewer?.trim() || !selection.reason?.trim() ||
+      (target.skill === "pr-review" && decision.action !== "review") ||
+      (target.skill === "fix-pr" &&
+        !["fix-small", "fix-implementer", "repair-base"].includes(decision.action))
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The current finding, worker or independent reviewer is ineligible",
+      );
+    }
+    const digest = await source.checkout(target.repository, target.worktree, item.pullRequest.head);
+    if (!/^[0-9a-f]{64}$/i.test(digest) || !item.currentBaseTip) {
+      throw new DirectorRefusal("unreadable", "Checkout or base evidence is unreadable");
+    }
+    return { item, selection, digest };
+  };
+  let initial: Awaited<ReturnType<typeof inspect>>;
+  try {
+    initial = await inspect();
+  } catch (error) {
+    if (error instanceof DirectorRefusal) throw error;
+    throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
+  }
+  const action = {
+    head: initial.item.pullRequest.head,
+    baseBranch: initial.item.pullRequest.baseBranch,
+    baseTip: initial.item.currentBaseTip!,
+    worktree: target.worktree,
+    worktreeDigest: initial.digest,
+    action: initial.selection.action,
+    reviewer: initial.selection.reviewer,
+    promptDigest: await invocationDigest(prompt),
+  };
+  const claim = await claimPullRequestAction(
+    runId,
+    {
+      repository: target.repository,
+      number: target.number,
+      targetKind: "pr",
+      skill: target.skill,
+      worker: target.worker,
+      pullRequest: { number: target.number },
+      prAction: action,
+      selectionReason: initial.selection.reason,
+    },
+    handoffId,
+    options,
+  );
+  try {
+    const current = await inspect();
+    if (JSON.stringify(current) !== JSON.stringify(initial)) throw new Error("PR evidence changed");
+  } catch {
+    await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options);
+    throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
+  }
+  return {
+    key: claim.key,
+    handoffId: claim.handoffId,
+    taskName: await nativeTaskName(
+      claim.handoffId,
+      target.repository,
+      target.number,
+      target.skill,
+      target.worker.model,
+      target.worker.effort,
+      action.promptDigest,
+    ),
+    prompt,
+  };
+}
+
+/** Recheck the prepared action and use the existing provider adapter exactly once. */
+export async function launchPrHandoff(
+  runId: string,
+  key: string,
+  handoffId: string,
+  prompt: string,
+  source: PrHandoffSource,
+  options: {
+    director?: DirectorOptions;
+    launchClaude?: typeof runClaudeTurn;
+    launchAgy?: typeof runAgyPrAction;
+  } = {},
+): Promise<ClaudeOutcome | AgyOutcome> {
+  const saved = await readRun(runId, options.director);
+  const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
+  const action = assignment?.prAction;
+  if (
+    !assignment || !action || action.launchConsumed || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== handoffId || !assignment.pullRequest ||
+    !["fix-pr", "pr-review"].includes(assignment.skill) ||
+    await invocationDigest(prompt) !== action.promptDigest ||
+    !prompt.startsWith(`/${assignment.skill} ${assignment.repository}#${assignment.number}\n\n`)
+  ) {
+    throw new DirectorRefusal("conflict", "The prepared PR handoff is unavailable");
+  }
+  const skill = assignment.skill as PrSelection["skill"];
+  let item: QueueItemEvidence;
+  let selection: PrSelection;
+  let fingerprint: string;
+  try {
+    item = await source.inspect(assignment.repository, assignment.number);
+    selection = await source.select(
+      assignment.repository,
+      assignment.number,
+      assignment.worker,
+      skill,
+    );
+    fingerprint = await source.checkout(assignment.repository, action.worktree, action.head);
+  } catch {
+    throw new DirectorRefusal("unreadable", "Current PR handoff evidence is unreadable");
+  }
+  const decision = reviewQueue([item]).items[0];
+  if (
+    item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+    item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
+    item.pullRequest.head !== action.head || item.pullRequest.baseBranch !== action.baseBranch ||
+    item.currentBaseTip !== action.baseTip || fingerprint !== action.worktreeDigest ||
+    decision.action !== action.action || !selection || selection.eligible !== true ||
+    selection.workerSettingsVerified !== true ||
+    !independentSelection(assignment.worker, selection) ||
+    selection.model !== assignment.worker.model || selection.skill !== skill ||
+    selection.action !== action.action || selection.reviewer !== action.reviewer
+  ) {
+    throw new DirectorRefusal("conflict", "The PR, findings, checkout or worker selection changed");
+  }
+  const worker = assignment.worker;
+  if (worker.tool === "codex") {
+    throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
+  }
+  let outcome: ClaudeOutcome | AgyOutcome;
+  if (worker.tool === "claude-code") {
+    await consumePrLaunch(
+      runId,
+      key,
+      handoffId,
+      "claude-code",
+      worker.model,
+      action,
+      options.director,
+    );
+    try {
+      outcome = await (options.launchClaude ?? runClaudeTurn)({
+        cwd: action.worktree,
+        prompt,
+        model: worker.model,
+        effort: worker.effort!,
+        ultracode: worker.ultracode!,
+      });
+    } catch {
+      outcome = { evidence: {}, turn: "unknown" };
+    }
+  } else {
+    const home = (options.director?.env ?? ((name) => Deno.env.get(name)))("HOME");
+    if (!home) throw new DirectorRefusal("unreadable", "HOME is unavailable");
+    try {
+      outcome = await (options.launchAgy ?? runAgyPrAction)({
+        home,
+        runId,
+        key,
+        handoffId,
+        model: worker.model,
+        cwd: action.worktree,
+        prompt,
+      });
+    } catch {
+      outcome = { evidence: {}, turn: "unknown" };
+    }
+    const family = AGY_MODEL_FAMILIES.find((entry) => worker.model === `${entry.slugStem}-high`);
+    if (family && outcome.evidence.reportedModel === `${family.displayStem} (High)`) {
+      outcome.evidence.reportedModel = worker.model;
+    }
+  }
+  const evidence = {
+    ...outcome.evidence,
+    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+  };
+  const question = outcome.turn === "blocked"
+    ? {
+      id: crypto.randomUUID(),
+      text: `The ${skill} worker for ${key} needs attention.`,
+      from: `${worker.tool} ${evidence.sessionRef ?? "unknown session"}`,
+      assignment: key,
+      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
+    }
+    : undefined;
+  await recordOutcomeAndQuestion(
+    runId,
+    key,
+    handoffId,
+    evidence,
+    question,
+    undefined,
+    options.director,
+  );
+  return outcome;
+}
