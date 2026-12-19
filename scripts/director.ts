@@ -70,6 +70,7 @@ import { routingCapacity } from "../src/director/routing_capacity.ts";
 import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
+import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
   attestPrAttribution,
   challengePrAttribution,
@@ -153,6 +154,7 @@ interface CommandOptions {
   readPlanEvidence?: () => Promise<PlanEvidence>;
   planSource?: PlanSource;
   issuePrSource?: IssuePrSource;
+  issueWorktreeSource?: IssueWorktreeSource;
   prAttributionSource?: PrAttributionSource;
   queueSource?: QueueSource;
   queueLimit?: number | null;
@@ -568,6 +570,7 @@ export async function directorCommand(
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], {
       ...options,
+      verifyWorktree: options.verifyAgyWorktree,
       capacity: () => liveCapacity("claude-code"),
     });
   }
@@ -597,6 +600,14 @@ export async function directorCommand(
       issueNumber(rest[2]),
       options.director,
       options.issuePrSource,
+    );
+  }
+  if (command === "observe-issue-worktree" && rest.length === 2) {
+    return await observeIssueWorktree(
+      rest[0],
+      rest[1],
+      options.director,
+      options.issueWorktreeSource,
     );
   }
   if (
@@ -997,7 +1008,7 @@ export async function directorCommand(
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
-    "observe-issue-pr <run-id> <assignment> <pull-request>",
+    "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;
   throw new Error(usage);

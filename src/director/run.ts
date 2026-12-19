@@ -1465,6 +1465,56 @@ export function recordAssignmentProgress(
   );
 }
 
+/** Save an independently located checkout only while the guarded issue owner is unchanged. */
+export function associateVerifiedIssueWorktree(
+  runId: string,
+  expected: RunRecord["assignments"][number],
+  checkout: { path: string; digest: string },
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    if (
+      expected.skill !== "work-issue" || expected.targetKind === "pr" ||
+      !checkout.path.startsWith("/tmp/agy-worktrees/") || !/^[0-9a-f]{64}$/.test(checkout.digest)
+    ) {
+      throw new DirectorRefusal("conflict", "Invalid worker checkout evidence");
+    }
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      for (const entry of await listRuns(options)) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "Issue ownership is unreadable");
+        }
+        if (
+          entry.runId !== runId &&
+          entry.record.assignments.some((item) =>
+            item.key.toLowerCase() === expected.key.toLowerCase() &&
+            ACTIVE_STATUSES.includes(item.status)
+          )
+        ) throw new DirectorRefusal("conflict", "Another run owns the issue");
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        const record = await readOwned(runId, identity, options, call);
+        const current = activeAssignment(record, expected.key);
+        if (
+          !current || JSON.stringify(current) !== JSON.stringify(expected) ||
+          current.status !== "dispatched" || current.worktree || !current.handoffs.at(-1)?.id
+        ) {
+          throw new DirectorRefusal("conflict", "The worker changed during checkout inspection");
+        }
+        return await save(
+          setAssignmentProgress(record, current.key, current.handoffs.at(-1)!.id, {
+            worktree: checkout.path,
+            worktreeDigest: checkout.digest,
+          }),
+          options,
+        );
+      }, options);
+    }, options);
+  });
+}
+
 /** Associate a freshly verified worker PR without racing another run's PR claim. */
 export function associateVerifiedIssuePr(
   runId: string,

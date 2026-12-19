@@ -40,6 +40,7 @@ Deno.test("Sonnet on agy checks its own allowance on launch and continuation", (
       director,
       agyClaudeUsage: () => Promise.resolve({ status }),
       verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
       launch: () => {
         launches++;
         return Promise.resolve({
@@ -77,7 +78,7 @@ Deno.test("Sonnet on agy checks its own allowance on launch and continuation", (
       verifyWorktree: () => Promise.resolve(true),
       verifySession: () => Promise.resolve(true),
       isIdle: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve("same"),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
       launch: (input) => {
         assertEquals(input.model, request.worker.model);
         assertEquals(input.session, "conversation-1");

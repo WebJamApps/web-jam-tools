@@ -393,6 +393,7 @@ export async function resumeClaude(
     isIdle?: (session: string) => Promise<boolean>;
     verifySession?: (session: string, model: string, effort: string) => Promise<boolean>;
     fingerprint?: (path: string) => Promise<string>;
+    verifyWorktree?: typeof verifyAgyWorktree;
     ultracodeEvidence?: ClaudeDispatchOptions["ultracodeEvidence"];
     capacity?: () => Promise<Capacity>;
   } = {},
@@ -423,6 +424,16 @@ export async function resumeClaude(
     if (!(await Deno.stat(assignment.worktree)).isDirectory) {
       throw new Error("Saved worktree is unavailable");
     }
+    if (
+      assignment.skill === "work-issue" &&
+      !await (options.verifyWorktree ?? verifyAgyWorktree)(
+        assignment.worktree,
+        assignment.repository,
+        assignment.number,
+      )
+    ) {
+      throw new DirectorRefusal("unreadable", "The saved issue worktree cannot be verified");
+    }
     if (worker.ultracode) await verifyUltracode(key, options.ultracodeEvidence);
     const verify = options.verifySession ??
       ((session: string, model: string, effort: string) =>
@@ -442,6 +453,9 @@ export async function resumeClaude(
       throw new DirectorRefusal("conflict", "The saved Claude session is still running");
     }
     before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
+    if (!assignment.worktreeDigest || before !== assignment.worktreeDigest) {
+      throw new DirectorRefusal("conflict", "The saved worktree changed before continuation");
+    }
     turn = {
       cwd: assignment.worktree,
       prompt: askObstacle
@@ -974,6 +988,9 @@ export async function resumeAgy(
       throw new DirectorRefusal("conflict", "An Antigravity process is still running");
     }
     before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
+    if (!assignment.worktreeDigest || before !== assignment.worktreeDigest) {
+      throw new DirectorRefusal("conflict", "The saved worktree changed before continuation");
+    }
     const home = env("HOME");
     if (!home) throw new Error("HOME is unset");
     input = {

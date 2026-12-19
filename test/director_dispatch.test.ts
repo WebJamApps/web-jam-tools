@@ -224,14 +224,30 @@ Deno.test("Claude continuation reserves the exact session and refuses concurrent
       run.runId,
       first.key,
       first.handoffId,
-      { worktree: fx.root },
+      { worktree: fx.root, worktreeDigest: "a".repeat(64) },
       director,
+    );
+    await assertRejects(
+      () =>
+        resumeClaude(run.runId, first.key, "Continue", {
+          director,
+          verifySession: () => Promise.resolve(true),
+          isIdle: () => Promise.resolve(true),
+          verifyWorktree: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve("b".repeat(64)),
+          launch: () => {
+            throw new Error("must not launch");
+          },
+        }),
+      Error,
+      "worktree changed",
     );
     const resumed = await resumeClaude(run.runId, first.key, "Continue from the saved step.", {
       director,
       verifySession: () => Promise.resolve(true),
       isIdle: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve("same"),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
       launch: async (input) => {
         assertEquals(input.sessionRef, "worker-1");
         assertEquals(input.effort, "xhigh");
@@ -240,7 +256,8 @@ Deno.test("Claude continuation reserves the exact session and refuses concurrent
             director,
             verifySession: () => Promise.resolve(true),
             isIdle: () => Promise.resolve(true),
-            fingerprint: () => Promise.resolve("same"),
+            verifyWorktree: () => Promise.resolve(true),
+            fingerprint: () => Promise.resolve("a".repeat(64)),
           })
         );
         return {
@@ -289,7 +306,7 @@ Deno.test("running or uncertain continuations do not start a second worker", () 
       run.runId,
       first.key,
       first.handoffId,
-      { worktree: fx.root },
+      { worktree: fx.root, worktreeDigest: "a".repeat(64) },
       director,
     );
     let calls = 0;
@@ -302,7 +319,8 @@ Deno.test("running or uncertain continuations do not start a second worker", () 
         director,
         verifySession: () => Promise.resolve(true),
         isIdle: () => Promise.resolve(false),
-        fingerprint: () => Promise.resolve("same"),
+        verifyWorktree: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("a".repeat(64)),
         launch,
       })
     );
@@ -311,7 +329,8 @@ Deno.test("running or uncertain continuations do not start a second worker", () 
       director,
       verifySession: () => Promise.resolve(true),
       isIdle: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve("same"),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
       launch,
     });
     await assertRejects(() =>
@@ -319,7 +338,8 @@ Deno.test("running or uncertain continuations do not start a second worker", () 
         director,
         verifySession: () => Promise.resolve(true),
         isIdle: () => Promise.resolve(true),
-        fingerprint: () => Promise.resolve("same"),
+        verifyWorktree: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("a".repeat(64)),
         launch,
       })
     );
@@ -352,7 +372,7 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
       run.runId,
       first.key,
       first.handoffId,
-      { worktree: fx.root },
+      { worktree: fx.root, worktreeDigest: "a".repeat(64) },
       director,
     );
     let calls = 0;
@@ -372,7 +392,8 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
       resumeClaude(run.runId, first.key, "continue", {
         director,
         isIdle: () => Promise.resolve(true),
-        fingerprint: () => Promise.resolve("same"),
+        verifyWorktree: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("a".repeat(64)),
         launch,
       })
     );
@@ -388,7 +409,8 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
       resumeClaude(run.runId, first.key, "continue", {
         director,
         isIdle: () => Promise.resolve(true),
-        fingerprint: () => Promise.resolve("same"),
+        verifyWorktree: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("a".repeat(64)),
         launch,
       })
     );
@@ -401,7 +423,8 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
       resumeClaude(run.runId, first.key, "continue", {
         director,
         isIdle: () => Promise.resolve(true),
-        fingerprint: () => Promise.resolve("same"),
+        verifyWorktree: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("a".repeat(64)),
         launch,
       })
     );
@@ -423,7 +446,8 @@ Deno.test("continuation verifies a unique recorded session and exact model", () 
     await resumeClaude(run.runId, first.key, "continue", {
       director,
       isIdle: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve("same"),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
       launch,
     });
     assertEquals(calls, 1);
@@ -655,6 +679,7 @@ Deno.test("Antigravity continuation keeps the saved conversation and blocks dupl
       beforeLaunch: () => Promise.resolve(),
       director,
       verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
       launch: () =>
         Promise.resolve({
           evidence: { reportedModel: agy.worker.model, sessionRef: "conversation-1", exitCode: 0 },
@@ -665,10 +690,22 @@ Deno.test("Antigravity continuation keeps the saved conversation and blocks dupl
     const common = {
       director,
       verifySession: () => Promise.resolve(true),
-      verifyWorktree: () => Promise.resolve(true),
       isIdle: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve("same"),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
     };
+    await assertRejects(
+      () =>
+        resumeAgy(run.runId, initial.key, "Continue.", {
+          ...common,
+          fingerprint: () => Promise.resolve("b".repeat(64)),
+          launch: () => {
+            throw new Error("must not launch");
+          },
+        }),
+      Error,
+      "worktree changed",
+    );
     await resumeAgy(run.runId, initial.key, "Continue.", {
       ...common,
       launch: async (input) => {
@@ -832,14 +869,15 @@ Deno.test("an unchanged continuation asks the same worker for its obstacle and w
       run.runId,
       first.key,
       first.handoffId,
-      { worktree: fx.root },
+      { worktree: fx.root, worktreeDigest: "a".repeat(64) },
       director,
     );
     const common = {
       director,
       verifySession: () => Promise.resolve(true),
       isIdle: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve("unchanged"),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
     };
     const ok = () =>
       Promise.resolve({
@@ -929,14 +967,15 @@ Deno.test("Claude continuation records observed settings and holds a disagreemen
       run.runId,
       first.key,
       first.handoffId,
-      { worktree: fx.root },
+      { worktree: fx.root, worktreeDigest: "a".repeat(64) },
       director,
     );
     await resumeClaude(run.runId, first.key, "Continue", {
       director,
       verifySession: () => Promise.resolve(true),
       isIdle: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve("same"),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
       launch: () =>
         Promise.resolve({
           evidence: {

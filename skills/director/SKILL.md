@@ -97,6 +97,12 @@ it does not by itself mark the issue complete. When the queue reports `resume-au
 same saved worker using `resume-agy` or `resume-claude` as appropriate; keep the worktree and
 pending approvals intact.
 
+When a stopped issue worker has not yet had its checkout recorded, run
+`observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
+worktree, verifies its repository, branch, worker identity and stopped state, and records its
+fingerprint. An ambiguous or changed checkout stays on hold. Use this before resuming that worker or
+associating its PR.
+
 When a stopped implementation worker reports a pull request, run
 `observe-issue-pr <run-id>
 <assignment-key> <pull-request-number>`. Director checks the saved worker
