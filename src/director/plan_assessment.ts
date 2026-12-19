@@ -21,7 +21,7 @@ import { type DirectorOptions, updateRun } from "./run.ts";
 import { listRuns } from "./store.ts";
 import { digest as issueDigest, normalized, type PickupSource, validateIssue } from "./routing.ts";
 
-interface Judgment {
+export interface Judgment {
   key: string;
   worker: string;
   tool: WorkerTool;
@@ -215,7 +215,7 @@ async function readHistory(repo: string): Promise<unknown> {
   return JSON.parse(new TextDecoder().decode(result.stdout));
 }
 
-function modelLabel(choice: Judgment): string | undefined {
+export function modelLabel(choice: Judgment): string | undefined {
   return choice.tool === "codex"
     ? CODEX_LABELS[choice.worker]
     : choice.tool === "claude-code"
@@ -231,11 +231,34 @@ function eligibleChoice(
   issue: DirectorIssue,
   choice: Judgment,
   capacities: PlanningCapacities,
+  stale?: {
+    key: string;
+    oldLabel: string;
+    workerLabel: string;
+    worker: string;
+    tool: string;
+    effort: string;
+    reviewer: string;
+    planDigest: string;
+    sessionId: string;
+    validUntil: string;
+  },
+  planDigest?: string,
+  sessionId?: string,
+  now = new Date(),
 ): boolean {
   const label = modelLabel(choice);
   if (!label) return false;
   if (checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible) return true;
   const labels = issue.labels.filter((item) => loadModelLabels().has(item));
+  if (
+    stale && stale.key === issueKey(issue.ref) && stale.planDigest === planDigest &&
+    stale.sessionId === sessionId && Date.parse(stale.validUntil) > now.getTime() &&
+    labels.length === 1 && labels[0] === stale.oldLabel && label === stale.workerLabel &&
+    choice.worker === stale.worker && choice.tool === stale.tool &&
+    choice.effort === stale.effort &&
+    choice.reviewer === stale.reviewer
+  ) return true;
   return labels.length === 1 && labels[0] === "Opus" && ["Neon", "Terra"].includes(label) &&
     capacities["claude-code"].status === "exhausted" &&
     (label !== "Terra" || capacities["agy-gemini"].status === "exhausted");
@@ -347,9 +370,12 @@ export async function refreshRoutedPlan(
   discover: DiscoveryProducer,
   options: DirectorOptions = {},
   source: PlanSource = githubPlanSource(options.env),
+  kind: "fallback" | "stale" = "fallback",
 ): Promise<void> {
   const { record } = await requireOwnedRun(runId, options);
-  const intent = record.routingIntents?.find((item) => item.id === routeId);
+  const intent = kind === "fallback"
+    ? record.routingIntents?.find((item) => item.id === routeId)
+    : record.staleIntents?.find((item) => item.id === routeId);
   const assignment = intent &&
     record.assignments.find((item) =>
       item.key === intent.assignment && item.status === "intended" &&
@@ -366,6 +392,21 @@ export async function refreshRoutedPlan(
       minimums: saved.minimums,
     })
   ) throw new Error("The verified fallback plan is unavailable");
+  const originalLabel = "originalLabel" in intent ? intent.originalLabel : intent.oldLabel;
+  if (kind === "stale") {
+    const receipt = record.staleAssessment as {
+      evidenceRef?: string;
+      sessionId?: string;
+      validUntil?: string;
+    } | undefined;
+    if (
+      !("evidenceRef" in intent) || receipt?.evidenceRef !== intent.evidenceRef ||
+      receipt.sessionId !== record.coordinator.sessionId ||
+      !(Date.parse(receipt.validUntil ?? "") > (options.now?.() ?? new Date()).getTime())
+    ) {
+      throw new Error("The triage judgment is no longer current");
+    }
+  }
   const issue = await pickup.readIssue(assignment.repository, assignment.number);
   validateIssue(issue, assignment.repository, assignment.number);
   const labels = issue.labels.filter((label) => loadModelLabels().has(label));
@@ -373,7 +414,7 @@ export async function refreshRoutedPlan(
     labels.length !== 1 || labels[0] !== intent.workerLabel ||
     await issueDigest(normalized(issue, [
         ...issue.labels.filter((label) => label !== intent.workerLabel),
-        intent.originalLabel,
+        originalLabel,
       ])) !== intent.metadataDigest
   ) throw new Error("The corrected issue changed");
   const current = await challengePlan(runId, discover, options, source);
@@ -389,7 +430,7 @@ export async function refreshRoutedPlan(
         ...item,
         labels: [
           ...item.labels.filter((label) => label !== intent.workerLabel),
-          intent.originalLabel,
+          originalLabel,
         ],
       };
     });
@@ -406,7 +447,11 @@ export async function refreshRoutedPlan(
   await updateRun(runId, (latest) => {
     if (
       JSON.stringify(latest.planJudgments) !== JSON.stringify(saved) ||
-      !latest.routingIntents?.some((item) => JSON.stringify(item) === JSON.stringify(intent)) ||
+      !(kind === "fallback" ? latest.routingIntents : latest.staleIntents)?.some((item) =>
+        JSON.stringify(item) === JSON.stringify(intent)
+      ) ||
+      kind === "stale" &&
+        JSON.stringify(latest.staleAssessment) !== JSON.stringify(record.staleAssessment) ||
       !latest.assignments.some((item) => JSON.stringify(item) === JSON.stringify(assignment))
     ) {
       throw new Error("Fallback ownership changed during replanning");
@@ -425,6 +470,8 @@ export async function attestPlan(
   if (!validInput(input)) throw new Error("Planning judgments are malformed");
   const current = await challengePlan(runId, discover, options, source);
   if (input.digest !== current.digest) throw new Error("Planning evidence changed");
+  const { record } = await requireOwnedRun(runId, options);
+  const stale = record.staleAssessment as Parameters<typeof eligibleChoice>[3];
   const issues = new Map(current.snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
   const seen = new Set<string>();
   for (const choice of input.choices) {
@@ -435,7 +482,15 @@ export async function attestPlan(
     if (
       !issue || issue.state !== "open" || issue.epic || !label || !modelIdentity(choice.reviewer) ||
       !choice.effort ||
-      !eligibleChoice(issue, choice, current.capacities) || seen.has(id)
+      !eligibleChoice(
+        issue,
+        choice,
+        current.capacities,
+        stale,
+        current.digest,
+        record.coordinator.sessionId,
+        options.now?.() ?? new Date(),
+      ) || seen.has(id)
     ) {
       throw new Error("A planning choice is outside the live issue or model lane");
     }
@@ -530,7 +585,15 @@ export async function readAssessedPlan(
     const issue = issues.get(choice.key), label = modelLabel(choice);
     if (
       !issue || !label || work.get(choice.key) !== "clean" ||
-      !eligibleChoice(issue, choice, current.capacities)
+      !eligibleChoice(
+        issue,
+        choice,
+        current.capacities,
+        record.staleAssessment as Parameters<typeof eligibleChoice>[3],
+        current.digest,
+        record.coordinator.sessionId,
+        options.now?.() ?? new Date(),
+      )
     ) continue;
     const allowance = allowanceForWorker({
       model: choice.worker,

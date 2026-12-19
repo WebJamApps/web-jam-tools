@@ -54,6 +54,11 @@ import {
   readAssessedPlan,
   refreshRoutedPlan,
 } from "../src/director/plan_assessment.ts";
+import {
+  assessedStaleSource,
+  attestStale,
+  challengeStale,
+} from "../src/director/stale_assessment.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { liveIdleEvidence } from "../src/director/idle_source.ts";
@@ -472,6 +477,37 @@ export async function directorCommand(
     );
     return { recorded: true };
   }
+  if ((command === "challenge-stale" || command === "attest-stale") && rest.length === 3) {
+    if (!discovery) throw new Error("Triage requires fresh discovery");
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
+        : undefined);
+    if (!pickup) throw new Error("Issue metadata is unavailable");
+    if (command === "challenge-stale") {
+      return await challengeStale(
+        runId,
+        rest[1],
+        issueNumber(rest[2]),
+        pickup,
+        discovery,
+        options.director,
+        options.planSource,
+      );
+    }
+    await attestStale(
+      runId,
+      rest[1],
+      issueNumber(rest[2]),
+      options.assessmentInput,
+      pickup,
+      discovery,
+      options.director,
+      options.planSource,
+    );
+    return { recorded: true };
+  }
   if (
     (command === "challenge-pr-authors" || command === "attest-pr-authors") && rest.length === 3
   ) {
@@ -656,11 +692,26 @@ export async function directorCommand(
           () => Promise.reject(new Error("capacity is not used by stale triage")),
         )
         : undefined);
-    if (!pickup || !options.triage) throw new Error("Verified triage evidence is required");
+    if (!pickup) throw new Error("Verified triage evidence is required");
+    if (
+      command === "launch-stale" && !options.triage && !options.planEvidence &&
+      !options.readPlanEvidence
+    ) {
+      if (!discovery) throw new Error("A current discovery source is required");
+      await refreshRoutedPlan(
+        runId,
+        subject,
+        pickup,
+        discovery,
+        options.director,
+        options.planSource,
+        "stale",
+      );
+    }
     const settings = {
       director: options.director,
       pickup,
-      triage: options.triage,
+      triage: options.triage ?? assessedStaleSource(runId, pickup, options.director),
       ultracodeEvidence: options.ultracodeEvidence,
       discover: discovery,
       beforeLaunch: (
@@ -1075,6 +1126,9 @@ export async function directorCommand(
     'attest-human-closed <same arguments> (stdin: {"digest":"...","complete":true})',
     "challenge-plan <run-id>",
     'attest-plan <run-id> (stdin: {"digest":"...","places":2,"minimums":{...},"choices":[...]})',
+    "challenge-stale|attest-stale <run-id> <repo> <issue> (attest reads structured judgment on stdin)",
+    "prepare-stale <run-id> <repo> <issue> <repo-dir> | launch-stale <run-id> <correction-id> <repo-dir> <instructions> | reconcile-stale <run-id> <correction-id> <repo-dir>",
+    "prepare-opus-fallback <run-id> <repo> <issue> <repo-dir> | launch-opus-fallback|reconcile-opus-fallback <run-id> <route-id> <repo-dir>",
     "challenge-pr-authors <run-id> <repo> <pr>",
     'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
     "challenge-small-fix <run-id> <repo> <pr>",
@@ -1177,6 +1231,7 @@ if (import.meta.main) {
         "attest-closed",
         "attest-human-closed",
         "attest-plan",
+        "attest-stale",
         "attest-pr-authors",
         "attest-small-fix",
       ]

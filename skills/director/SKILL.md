@@ -158,6 +158,22 @@ invalidates the judgment. Must Fix items go to the implementing model.
 Filtered issue URLs and narrower issue lists are not supported by this command. Tell Josh that the
 requested scope is unavailable; do not substitute the repository-wide Urgent list.
 
+For a clearly stale model assignment, run `challenge-stale <run-id> <repo> <issue>`, inspect the
+issue, current request and scoped plan, and only if the mismatch is clear and no human choice
+conflicts, send
+`{"digest":"<challenge digest>","worker":"<model slug>","tool":"<tool>","effort":"<effort>","reviewer":"<reviewer>","reason":"<reason>","clearMismatch":true,"noConflictingChoice":true}`
+on stdin to `attest-stale` with the same arguments. Refresh `challenge-plan` and `attest-plan` with
+that exact worker and reviewer, then use `prepare-stale <run-id> <repo> <issue> <repo-dir>` and
+`launch-stale <run-id> <correction-id> <repo-dir> <instructions>`. Director rechecks the full
+metadata, plan, capacity, review eligibility and queue and carries the assessment only across its
+verified label change. If the guarded label update is interrupted, use
+`reconcile-stale <run-id> <correction-id> <repo-dir>`; do not repeat the edit yourself.
+
+For the standing Opus fallback, use `prepare-opus-fallback <run-id> <repo> <issue> <repo-dir>`
+followed by `launch-opus-fallback <run-id> <route-id> <repo-dir>`. The selected fallback and its
+independent reviewer must fit the current assessed plan and separate allowances. If the guarded
+label update is interrupted, use `reconcile-opus-fallback <run-id> <route-id> <repo-dir>`.
+
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that
 specific allowance exhausted, send `{"digest":"<challenge digest>","exhausted":true}` on stdin to
