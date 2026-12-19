@@ -15,7 +15,7 @@ export const RECORD_SCHEMA = 1;
 export type RunStatus = "active" | "paused" | "complete";
 export type RunScope =
   | { kind: "epic"; repository: string; epic: number; goal: string }
-  | { kind: "urgent"; repository: string; goal: string };
+  | { kind: "urgent" | "prs"; repository: string; goal: string };
 
 export interface CoordinatorRecord {
   /** The Codex session id that coordinates the run. */
@@ -331,7 +331,7 @@ function objects(value: unknown, where: string): Obj[] {
 
 function checkScope(value: unknown): void {
   if (!isObj(value)) fail("scope", "must be an object");
-  const kind = oneOf(value.kind, ["epic", "urgent"], "scope.kind");
+  const kind = oneOf(value.kind, ["epic", "urgent", "prs"], "scope.kind");
   if (!REPOSITORY_RE.test(text(value.repository, "scope.repository"))) {
     fail("scope.repository", "must be Owner/Repo");
   }

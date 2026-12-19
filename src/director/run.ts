@@ -139,12 +139,12 @@ async function refusing<T>(fn: () => Promise<T>): Promise<T> {
 function describeScope(scope: RunScope): string {
   return scope.kind === "epic"
     ? `Epic ${scope.repository}#${scope.epic}`
-    : `Urgent issues in ${scope.repository}`;
+    : `${scope.kind === "prs" ? "Pull requests" : "Urgent issues"} in ${scope.repository}`;
 }
 
 function sameScope(a: RunScope, b: RunScope): boolean {
   if (a.kind !== b.kind || a.repository.toLowerCase() !== b.repository.toLowerCase()) return false;
-  return a.kind === "urgent" || (b.kind === "epic" && a.epic === b.epic);
+  return a.kind !== "epic" || (b.kind === "epic" && a.epic === b.epic);
 }
 
 /** Read the run for a change by `identity`, refusing anything it may not change. */
@@ -560,6 +560,12 @@ export function claimAssignment(
           );
         }
         const record = await readOwned(runId, identity, options, call);
+        if (record.scope.kind === "prs") {
+          throw new DirectorRefusal(
+            "conflict",
+            "Pull request assignments require PR identity and discovery",
+          );
+        }
         const handoffId = crypto.randomUUID();
         if (options.requireCandidate) {
           const candidates = record.issues.filter((issue) =>

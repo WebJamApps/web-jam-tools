@@ -64,6 +64,9 @@ export async function refreshDirectorDiscovery(
   ) {
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
+  if (current.record.scope.kind === "prs") {
+    throw new DirectorRefusal("unreadable", "Pull request runs require pull request discovery");
+  }
   const scope = current.record.scope.kind === "epic"
     ? {
       kind: "epic" as const,

@@ -194,6 +194,9 @@ export async function directorCommand(
   if (command === "start-urgent" && rest.length === 2) {
     return await startRun({ kind: "urgent", repository: rest[0], goal: rest[1] }, options.director);
   }
+  if (command === "start-prs" && rest.length === 2) {
+    return await startRun({ kind: "prs", repository: rest[0], goal: rest[1] }, options.director);
+  }
   if (
     (command === "prepare-opus-fallback" && rest.length === 4) ||
     ((command === "launch-opus-fallback" || command === "reconcile-opus-fallback") &&
