@@ -42,6 +42,7 @@ import type { PullRequestSource } from "../src/director/pull_request_refresh.ts"
 import { replanRun } from "../src/director/plan_run.ts";
 import type { PlanEvidence } from "../src/director/plan.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
+import { githubQueueSource } from "../src/director/queue_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import { isRunId, readRun } from "../src/director/store.ts";
@@ -252,6 +253,10 @@ export async function directorCommand(
       ? (issue: DirectorIssue) => epicAgrees(runId, issue, options.director)
       : undefined);
   const verifyClosed = options.verifyClosed ?? (() => Promise.resolve(false));
+  const queueSource = options.queueSource ??
+    (isRunId(runId ?? "")
+      ? githubQueueSource(runId, options.director, options.pullRequests)
+      : undefined);
   const applyCapacity = async (evidence: PlanEvidence) =>
     withReviewerEligibility(
       await withOperatorLimits(
@@ -317,13 +322,13 @@ export async function directorCommand(
     number: number,
     worker: import("../src/director/record.ts").WorkerRef,
   ) {
-    if (!discovery || !readPlan || !options.queueSource) {
+    if (!discovery || !readPlan || !queueSource) {
       throw new Error("Dispatch requires current planning and review queue evidence");
     }
     const source = {
       discover: discovery,
       plan: readPlan,
-      queue: options.queueSource,
+      queue: queueSource,
       reviewRanks: options.reviewRanks,
     };
     return async () => {
@@ -335,7 +340,7 @@ export async function directorCommand(
     return await resumeAndReconcile(rest[0], {
       discover: discovery,
       plan: readPlan,
-      queue: options.queueSource,
+      queue: queueSource,
       inspect: options.recoveryInspect,
     }, options.director);
   }
@@ -476,26 +481,26 @@ export async function directorCommand(
     return await replanRun(rest[0], discovery, evidence, options.director);
   }
   if (command === "queue" && rest.length === 1) {
-    if (!options.queueSource) throw new Error("Queue inspection requires verified evidence");
+    if (!queueSource) throw new Error("Queue inspection requires verified evidence");
     return await refreshReviewQueue(
       rest[0],
-      options.queueSource,
+      queueSource,
       options.queueLimit,
       options.director,
     );
   }
   if (command === "complete-prs" && rest.length === 1) {
-    if (!options.queueSource) throw new Error("Final verification requires verified PR evidence");
-    return await completePrRun(rest[0], options.queueSource, options.director);
+    if (!queueSource) throw new Error("Final verification requires verified PR evidence");
+    return await completePrRun(rest[0], queueSource, options.director);
   }
   if (command === "complete-issues" && rest.length === 1) {
-    if (!discovery || !options.queueSource || !options.verifyTrackedIssue) {
+    if (!discovery || !queueSource || !options.verifyTrackedIssue) {
       throw new Error("Final verification requires discovery, queue and tracked-issue evidence");
     }
     return await completeIssueRun(
       rest[0],
       discovery,
-      options.queueSource,
+      queueSource,
       options.verifyTrackedIssue,
       options.director,
     );
