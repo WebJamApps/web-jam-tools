@@ -51,13 +51,18 @@ import {
   withOperatorLimits,
 } from "../src/director/capacity_plan.ts";
 import { readCodexCapacity } from "../src/director/codex_capacity.ts";
-import { watchCoordinatorLimit } from "../src/director/limit_watch.ts";
+import {
+  showLocalAlert,
+  verifyAlertChannel,
+  watchCoordinatorLimit,
+} from "../src/director/limit_watch.ts";
 import { readReviewRanks, withReviewerEligibility } from "../src/director/reviewer_eligibility.ts";
 import {
   type Allowance,
   attestOperatorLimit,
   challengeOperatorLimit,
   operatorCapacity,
+  reconcileOperatorLimit,
 } from "../src/director/operator_capacity.ts";
 import { verifyCoordinator } from "../src/director/identity.ts";
 import { readDirectorInvocation } from "../src/director/invocation.ts";
@@ -207,6 +212,10 @@ export async function directorCommand(
       options.director,
     );
     return { recorded: true };
+  }
+  if (command === "reconcile-limit" && rest.length === 2) {
+    await reconcileOperatorLimit(runId, rest[1] as Allowance, options.director);
+    return { reconciled: true };
   }
   if (command === "challenge-epic" && rest.length === 4) {
     return await challengeEpic(
@@ -689,6 +698,7 @@ export async function directorCommand(
     'attest-epic <run-id> <repo> <issue> <absolute-design-path> (stdin: {"digest":"...","agrees":true})',
     "challenge-limit <run-id> <allowance>",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
+    "reconcile-limit <run-id> <codex|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
     "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
     "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
@@ -702,7 +712,18 @@ export async function directorCommand(
 
 async function startLimitWatcher(runId: string): Promise<void> {
   const env: Record<string, string> = {};
-  for (const name of ["HOME", "CODEX_HOME", "PATH", "USER"]) {
+  for (
+    const name of [
+      "HOME",
+      "CODEX_HOME",
+      "PATH",
+      "USER",
+      "DISPLAY",
+      "WAYLAND_DISPLAY",
+      "XDG_RUNTIME_DIR",
+      "DBUS_SESSION_BUS_ADDRESS",
+    ]
+  ) {
     const value = Deno.env.get(name);
     if (value !== undefined) env[name] = value;
   }
@@ -762,8 +783,7 @@ if (import.meta.main) {
     }
     const watchReady = Deno.args[0] === "watch-limit"
       ? async () => {
-        const tty = await Deno.open("/dev/tty", { write: true });
-        tty.close();
+        await verifyAlertChannel();
         await Deno.stdout.write(new TextEncoder().encode("READY\n"));
         watchReadySent = true;
         Deno.stdout.close();
@@ -789,16 +809,9 @@ if (import.meta.main) {
   } catch (error) {
     if (Deno.args[0] === "watch-limit" && watchReadySent) {
       try {
-        const tty = await Deno.open("/dev/tty", { write: true });
-        try {
-          await tty.write(
-            new TextEncoder().encode(
-              "\nDirector limit watcher stopped; check the saved run before continuing.\n",
-            ),
-          );
-        } finally {
-          tty.close();
-        }
+        await showLocalAlert(
+          "Director limit watcher stopped; check the saved run before continuing.",
+        );
       } catch { /* The terminal is unavailable; the saved run remains unchanged. */ }
     }
     console.error(error instanceof Error ? error.message : "Director failed");

@@ -5,12 +5,61 @@ import { captureCoordinatorLimit, type CoordinatorLimitEvent } from "./coordinat
 import { invocationDigest } from "./invocation.ts";
 import { readRun, type StoreOptions } from "./store.ts";
 
-async function displayOnTerminal(runId: string): Promise<void> {
-  const tty = await Deno.open("/dev/tty", { write: true });
+async function notificationCommand(command: string, args: string[]): Promise<boolean> {
+  let child: Deno.ChildProcess;
   try {
-    const bytes = new TextEncoder().encode(
-      `\nDirector ${runId} paused: the coordinator reached a usage limit. Resume the saved run when capacity returns.\n`,
-    );
+    child = new Deno.Command(command, { args, stdin: "null", stdout: "null", stderr: "null" })
+      .spawn();
+  } catch {
+    return false;
+  }
+  const timer = setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch { /* stopped */ }
+  }, 3000);
+  try {
+    return (await child.status).success;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Probe the local channel without displaying a notification. */
+export async function verifyAlertChannel(): Promise<void> {
+  try {
+    const tty = await Deno.open("/dev/tty", { write: true });
+    tty.close();
+    return;
+  } catch { /* Codex tool calls need not have a controlling terminal. */ }
+  if (
+    await notificationCommand("gdbus", [
+      "call",
+      "--session",
+      "--dest",
+      "org.freedesktop.Notifications",
+      "--object-path",
+      "/org/freedesktop/Notifications",
+      "--method",
+      "org.freedesktop.Notifications.GetCapabilities",
+    ]) &&
+    await notificationCommand("notify-send", ["--version"])
+  ) return;
+  throw new Error("No local alert channel is available");
+}
+
+export async function showLocalAlert(message: string): Promise<void> {
+  let tty: Deno.FsFile;
+  try {
+    tty = await Deno.open("/dev/tty", { write: true });
+  } catch {
+    if (await notificationCommand("notify-send", ["--urgency=critical", "Director", message])) {
+      return;
+    }
+    throw new Error("The local alert could not be displayed");
+  }
+  try {
+    const bytes = new TextEncoder().encode(`\n${message}\n`);
     let offset = 0;
     while (offset < bytes.length) {
       const count = await tty.write(bytes.subarray(offset));
@@ -100,7 +149,11 @@ export async function watchCoordinatorLimit(
       try {
         await captureCoordinatorLimit(runId, () => Promise.resolve(pending[0]), {
           ...options,
-          display: options.display ?? (() => displayOnTerminal(runId)),
+          display: options.display ??
+            (() =>
+              showLocalAlert(
+                `Director ${runId} paused: the coordinator reached a usage limit. Resume the saved run when capacity returns.`,
+              )),
         });
         return "recorded";
       } catch {
@@ -116,7 +169,11 @@ export async function watchCoordinatorLimit(
       try {
         await captureCoordinatorLimit(runId, () => Promise.resolve(event), {
           ...options,
-          display: options.display ?? (() => displayOnTerminal(runId)),
+          display: options.display ??
+            (() =>
+              showLocalAlert(
+                `Director ${runId} paused: the coordinator reached a usage limit. Resume the saved run when capacity returns.`,
+              )),
         });
         return "recorded";
       } catch (error) {

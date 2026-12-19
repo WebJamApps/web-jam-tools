@@ -3,6 +3,7 @@ import {
   attestOperatorLimit,
   challengeOperatorLimit,
   operatorCapacity,
+  reconcileOperatorLimit,
 } from "../src/director/operator_capacity.ts";
 import { startRun } from "../src/director/run.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
@@ -27,4 +28,30 @@ Deno.test("operator exhaustion is bound to the current human message and expires
     assertEquals(await operatorCapacity(run.runId, "claude-code", later), "unknown");
     await fx.human(SESSION_A, "The situation changed.");
     assertEquals(await operatorCapacity(run.runId, "claude-code", options), "exhausted");
+    await fx.human(SESSION_A, "The agy Claude allowance is also exhausted.");
+    const agy = await challengeOperatorLimit(run.runId, "agy-claude-gpt", options);
+    await attestOperatorLimit(run.runId, "agy-claude-gpt", agy.digest, true, options);
+    await assertRejects(() =>
+      reconcileOperatorLimit(
+        run.runId,
+        "agy-claude-gpt",
+        options,
+        () => Promise.resolve({ status: "available" }),
+      )
+    );
+    await assertRejects(() =>
+      reconcileOperatorLimit(
+        run.runId,
+        "agy-claude-gpt",
+        later,
+        () => Promise.resolve({ status: "unknown" }),
+      )
+    );
+    await reconcileOperatorLimit(
+      run.runId,
+      "agy-claude-gpt",
+      later,
+      () => Promise.resolve({ status: "available" }),
+    );
+    assertEquals(await operatorCapacity(run.runId, "agy-claude-gpt", later), "none");
   }));

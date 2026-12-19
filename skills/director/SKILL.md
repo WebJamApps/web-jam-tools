@@ -44,9 +44,14 @@ For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that
 specific allowance exhausted, send `{"digest":"<challenge digest>","exhausted":true}` on stdin to
 `attest-limit` with the same arguments. The accepted allowance names are `codex`, `claude-code`,
-`agy-gemini` and `agy-claude-gpt`. The report does not prove availability after a reset.
+`agy-gemini` and `agy-claude-gpt`. The report does not prove availability after a reset. For `codex`
+and `agy-claude-gpt`, `reconcile-limit <run-id> <allowance>` clears a stale report only after a
+fresh provider reading proves capacity. If a different allowance cannot be verified, keep its
+affected work on hold.
 
 Show pending questions as they arise, continue unrelated work, and keep guarded confirmation and
 merge decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
 the queue and plan after changes. Preserve the recorded worker, tool, allowance and effort on
-resume.
+resume. Starting a run also starts a local observer of the coordinator's usage; if it cannot attach
+to the session and a local alert channel, the command reports failure and the saved run needs
+attention.

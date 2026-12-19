@@ -3,7 +3,8 @@ import { readCodexSession } from "../shared/codex_running_model.ts";
 import { humanMessages } from "./human_messages.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
-import type { Capacity } from "./quota.ts";
+import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
+import { readCodexCapacity } from "./codex_capacity.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { readRun } from "./store.ts";
 
@@ -17,8 +18,7 @@ interface Report {
   observedAt: string;
 }
 
-async function challenge(runId: string, allowance: Allowance, options: DirectorOptions) {
-  if (!allowances.includes(allowance)) throw new DirectorRefusal("conflict", "Unknown allowance");
+async function owner(runId: string, options: DirectorOptions) {
   const identity = await verifyCoordinator(options);
   const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
   const saved = await readRun(runId, options);
@@ -31,6 +31,12 @@ async function challenge(runId: string, allowance: Allowance, options: DirectorO
   ) {
     throw new DirectorRefusal("conflict", "The current invocation does not own the run");
   }
+  return { identity, record: saved.record };
+}
+
+async function challenge(runId: string, allowance: Allowance, options: DirectorOptions) {
+  if (!allowances.includes(allowance)) throw new DirectorRefusal("conflict", "Unknown allowance");
+  const { identity } = await owner(runId, options);
   const session = await readCodexSession(options);
   const latest = humanMessages(session.text).at(-1);
   const now = (options.now?.() ?? new Date()).getTime();
@@ -50,6 +56,59 @@ async function challenge(runId: string, allowance: Allowance, options: DirectorO
       JSON.stringify({ runId, allowance, sessionId: identity.sessionId, message: latest }),
     ),
   };
+}
+
+/** A current provider reading, not an elapsed timer, clears a saved operator limit. */
+export async function reconcileOperatorLimit(
+  runId: string,
+  allowance: Allowance,
+  options: DirectorOptions = {},
+  read?: () => Promise<{ status: Capacity }>,
+): Promise<void> {
+  if (allowance !== "codex" && allowance !== "agy-claude-gpt") {
+    throw new DirectorRefusal(
+      "unreadable",
+      "No verified availability reader exists for this allowance",
+    );
+  }
+  const { record } = await owner(runId, options);
+  if (!Array.isArray(record.operatorLimits)) {
+    throw new DirectorRefusal("unreadable", "No operator limit can be reconciled");
+  }
+  const matches = record.operatorLimits.filter((item: Report) => item?.allowance === allowance);
+  if (matches.length !== 1) {
+    throw new DirectorRefusal("unreadable", "The operator limit is missing or ambiguous");
+  }
+  const reportedAt = Date.parse(matches[0].observedAt);
+  const now = (options.now?.() ?? new Date()).getTime();
+  if (!Number.isFinite(reportedAt) || !Number.isFinite(now) || now - reportedAt < 5 * 60_000) {
+    throw new DirectorRefusal("conflict", "The operator report is still current or unreadable");
+  }
+  const fingerprint = JSON.stringify(matches[0]);
+  const capacity = await (read ??
+    (allowance === "codex"
+      ? () => readCodexCapacity(options)
+      : () => readAgyClaudeUsage(options.now?.(), options.env)))();
+  if (capacity.status !== "available") {
+    throw new DirectorRefusal("conflict", "Fresh provider capacity is unavailable or unknown");
+  }
+  await updateRun(runId, (current) => {
+    if (!Array.isArray(current.operatorLimits)) {
+      throw new DirectorRefusal("conflict", "The operator limit changed");
+    }
+    const currentMatches = current.operatorLimits.filter((item: Report) =>
+      item?.allowance === allowance
+    );
+    if (currentMatches.length !== 1 || JSON.stringify(currentMatches[0]) !== fingerprint) {
+      throw new DirectorRefusal("conflict", "The operator limit changed");
+    }
+    return {
+      ...current,
+      operatorLimits: current.operatorLimits.filter((item: Report) =>
+        item?.allowance !== allowance
+      ),
+    };
+  }, options);
 }
 
 export const challengeOperatorLimit = challenge;
