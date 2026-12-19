@@ -91,7 +91,10 @@ export async function reconcileHeldAssignment(
     ) {
       throw new Error("An external action outcome remains uncertain");
     }
-    const evidence = await sources.inspect(structuredClone(observed));
+    const evidence = prelaunch && !observed.worker.sessionRef && !observed.worktree &&
+        !observed.handoffs.at(-1)?.outcome
+      ? { worker: "stopped" as const, worktree: "none" as const }
+      : await sources.inspect(structuredClone(observed));
     if (
       !evidence || evidence.worker !== "stopped" ||
       evidence.worktree !== (observed.worktree ? "unchanged" : "none")

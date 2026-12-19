@@ -20,6 +20,7 @@ export function liveRecoveryPlan(
   queue: { items: unknown[]; uncertain: number },
   capacity: (allowance: Allowance) => Promise<Capacity>,
   options: DirectorOptions = {},
+  stale?: (assignment: NonNullable<ReturnType<typeof activeAssignment>>) => Promise<boolean>,
 ) {
   return async (record: RunRecord, key: string): Promise<boolean> => {
     if (
@@ -69,8 +70,15 @@ export function liveRecoveryPlan(
       ? CLAUDE_LABELS[assignment.worker.model]
       : agyModelLabel(assignment.worker.model);
     const allowance = allowanceForWorker(assignment.worker);
-    return !!label && !!allowance &&
-      checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible &&
+    const eligible = !!label &&
+      checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible;
+    const triaged = !eligible && assignment.status === "intended" && !!stale &&
+      (evidence.choices[key.toLowerCase()] ?? []).some((choice) =>
+        choice.worker === assignment.worker.model && choice.tool === assignment.worker.tool &&
+        choice.effort === assignment.worker.effort && choice.eligible && choice.reviewerEligible &&
+        choice.workerAvailable && choice.reviewerAvailable
+      ) && await stale(assignment);
+    return !!label && !!allowance && (eligible || triaged) &&
       await capacity(allowance) === "available";
   };
 }

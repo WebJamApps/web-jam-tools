@@ -46,22 +46,59 @@ export async function challengeStale(
   const selected = plan.snapshot.issues.filter((item) => issueKey(item.ref) === key);
   const work = plan.work.filter((item) => item.key === key);
   const labels = issue.labels.filter((label) => loadModelLabels().has(label));
+  const active = record.assignments.filter((item) =>
+    item.key.toLowerCase() === key && isActive(item)
+  );
+  const pending = record.staleIntents?.filter((item) =>
+    item.assignment.toLowerCase() === key &&
+    ["intended", "verified"].includes(item.status)
+  ) ?? [];
+  const previous = record.staleAssessment as Receipt | undefined;
+  const intent = pending.length === 1 ? pending[0] : undefined;
+  const recovery = intent && active.length === 1 && active[0].status === "intended" &&
+      !active[0].worker.sessionRef && !active[0].worktree && !active[0].handoffs.at(-1)?.outcome &&
+      active[0].handoffs.at(-1)?.id === intent.handoffId && previous?.key === key &&
+      previous.evidenceRef === intent.evidenceRef && previous.oldLabel === intent.oldLabel &&
+      previous.workerLabel === intent.workerLabel && previous.reason === intent.reason &&
+      active[0].worker.model === previous.worker && active[0].worker.tool === previous.tool &&
+      active[0].worker.effort === previous.effort
+    ? { intent, previous, assignment: active[0] }
+    : undefined;
+  const originalLabels = recovery && labels[0] === recovery.intent.workerLabel
+    ? [
+      ...issue.labels.filter((label) => label !== recovery.intent.workerLabel),
+      recovery.intent.oldLabel,
+    ]
+    : issue.labels;
+  const metadataDigest = await digest(normalized(issue, originalLabels));
   if (
     selected.length !== 1 || selected[0].state !== "open" || selected[0].epic ||
     !plan.snapshot.dependencyClear.some((item) => issueKey(item.ref) === key) ||
     work.length !== 1 || work[0].state !== "clean" || labels.length !== 1 ||
     labels[0] === "Fable" ||
-    record.assignments.some((item) => item.key.toLowerCase() === key && isActive(item)) ||
+    (active.length > 0 && !recovery) || pending.length > (recovery ? 1 : 0) ||
+    (recovery &&
+      (!labels.every((label) =>
+        [recovery.intent.oldLabel, recovery.intent.workerLabel].includes(label)
+      ) ||
+        metadataDigest !== recovery.intent.metadataDigest)) ||
     selected[0].title !== issue.title || selected[0].body !== issue.body ||
     JSON.stringify([...selected[0].labels].sort()) !== JSON.stringify([...issue.labels].sort())
   ) {
     throw new Error("A clean, scoped, dependency-clear issue with one model label is required");
   }
-  const metadataDigest = await digest(normalized(issue));
   const challenge = await invocationDigest(
-    JSON.stringify({ runId, key, plan: plan.digest, metadataDigest }),
+    JSON.stringify({ runId, key, plan: plan.digest, metadataDigest, recovery }),
   );
-  return { key, plan, issue, oldLabel: labels[0], metadataDigest, digest: challenge };
+  return {
+    key,
+    plan,
+    issue,
+    oldLabel: recovery?.intent.oldLabel ?? labels[0],
+    metadataDigest,
+    digest: challenge,
+    recovery,
+  };
 }
 
 export async function attestStale(
@@ -103,7 +140,13 @@ export async function attestStale(
   const workerLabel = modelLabel(worker);
   if (
     current.digest !== value.digest || !workerLabel || workerLabel === "Fable" ||
-    workerLabel === current.oldLabel
+    workerLabel === current.oldLabel || current.recovery &&
+      (workerLabel !== current.recovery.intent.workerLabel ||
+        worker.worker !== current.recovery.previous.worker ||
+        worker.tool !== current.recovery.previous.tool ||
+        worker.effort !== current.recovery.previous.effort ||
+        worker.reviewer !== current.recovery.previous.reviewer ||
+        value.reason !== current.recovery.intent.reason)
   ) throw new Error("Triage evidence or worker changed");
   const { record } = await requireOwnedRun(runId, options);
   const now = options.now?.() ?? new Date();
@@ -118,12 +161,25 @@ export async function attestStale(
     reason: value.reason,
     planDigest: current.plan.digest,
     metadataDigest: current.metadataDigest,
-    evidenceRef: `triage:${current.digest}`,
+    evidenceRef: current.recovery?.intent.evidenceRef ?? `triage:${current.digest}`,
     sessionId: record.coordinator.sessionId,
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 10 * 60_000).toISOString(),
   };
-  await updateRun(runId, (latest) => ({ ...latest, staleAssessment: receipt }), options);
+  await updateRun(runId, (latest) => {
+    if (
+      current.recovery && (
+        JSON.stringify(latest.staleAssessment) !== JSON.stringify(current.recovery.previous) ||
+        !latest.staleIntents?.some((item) =>
+          JSON.stringify(item) === JSON.stringify(current.recovery!.intent)
+        ) ||
+        !latest.assignments.some((item) =>
+          JSON.stringify(item) === JSON.stringify(current.recovery!.assignment)
+        )
+      )
+    ) throw new Error("Triage ownership changed");
+    return { ...latest, staleAssessment: receipt };
+  }, options);
 }
 
 /** Read only the session-bound receipt, with metadata rechecked before and after its guarded edit. */

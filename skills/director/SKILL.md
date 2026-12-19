@@ -167,7 +167,12 @@ that exact worker and reviewer, then use `prepare-stale <run-id> <repo> <issue> 
 `launch-stale <run-id> <correction-id> <repo-dir> <instructions>`. Director rechecks the full
 metadata, plan, capacity, review eligibility and queue and carries the assessment only across its
 verified label change. If the guarded label update is interrupted, use
-`reconcile-stale <run-id> <correction-id> <repo-dir>`; do not repeat the edit yourself.
+`reconcile-stale <run-id> <correction-id> <repo-dir>`; do not repeat the edit yourself. In a new
+coordinator session, `resume <run-id>` first takes ownership and may ask for fresh planning
+judgments. Run `challenge-stale` and `attest-stale` again for the same issue, retaining the exact
+worker, reviewer and reason in the saved intent, then refresh and attest the plan. Retry `resume`,
+run `reconcile-held <run-id> <assignment-key>`, and finally run `reconcile-stale`. Director checks
+whether the first label edit landed before deciding whether another guarded edit is necessary.
 
 For the standing Opus fallback, use `prepare-opus-fallback <run-id> <repo> <issue> <repo-dir>`
 followed by `launch-opus-fallback <run-id> <route-id> <repo-dir>`. The selected fallback and its

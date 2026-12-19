@@ -563,10 +563,31 @@ export async function directorCommand(
     const queue = options.checkRecoveryPlan
       ? undefined
       : await refreshReviewQueue(rest[0], queueSource!, undefined, options.director);
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
+        : undefined);
     return await reconcileHeldAssignment(rest[0], rest[1], {
       inspect: options.recoveryInspect ?? localRecoverySource(options.director),
       checkPlan: options.checkRecoveryPlan ??
-        liveRecoveryPlan(rest[0], discovery!, readPlan!, queue!, liveCapacity, options.director),
+        liveRecoveryPlan(
+          rest[0],
+          discovery!,
+          readPlan!,
+          queue!,
+          liveCapacity,
+          options.director,
+          pickup
+            ? async (assignment) => {
+              const decision = await assessedStaleSource(rest[0], pickup, options.director).assess(
+                assignment.repository,
+                assignment.number,
+              );
+              return JSON.stringify(decision.request.worker) === JSON.stringify(assignment.worker);
+            }
+            : undefined,
+        ),
     }, options.director);
   }
   if (command === "prepare-wait" && rest.length === 1) {
