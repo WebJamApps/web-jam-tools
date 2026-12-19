@@ -500,8 +500,13 @@ Deno.test("installSkills installs all skills, migrates legacy backups, and prune
     allowUnsafeForTesting: true,
   });
 
+  const expectedSkills: string[] = [];
+  for await (const entry of Deno.readDir(join(REPO_DIR, "skills"))) {
+    if (entry.isDirectory) expectedSkills.push(entry.name);
+  }
   assertEquals(result.success, true);
-  assertEquals(result.skillsCount, 17);
+  assertEquals(result.skillsCount, expectedSkills.length);
+  assertEquals(expectedSkills.includes("clc"), true);
 
   // Check legacy backups were migrated OUT of claudeDest
   let legacyExistsInClaude = false;
@@ -547,34 +552,18 @@ Deno.test("installSkills installs all skills, migrates legacy backups, and prune
   assertFalse(expiredExists, "Expired backup must be pruned");
 
   // Verify all skills are symlinked in both destinations
-  const expectedSkills = [
-    "accounting",
-    "backlog-groom",
-    "book-gig",
-    "business-research",
-    "delegate",
-    "design-issue",
-    "draft-pr",
-    "drive-cleanup",
-    "file-issue",
-    "fix-labels",
-    "handle-gmails",
-    "memory-cleanup",
-    "pr-review",
-    "venue-mining",
-    "work-issue",
-  ];
-
   for (const skill of expectedSkills) {
     const claudeLink = join(claudeDest, skill);
     const claudeStat = await Deno.lstat(claudeLink);
     assertEquals(claudeStat.isSymlink, true, `Claude skill ${skill} must be a symlink`);
+    assertEquals(await Deno.readLink(claudeLink), join(REPO_DIR, "skills", skill));
     const claudeSkillMd = await Deno.stat(join(claudeLink, "SKILL.md"));
     assertEquals(claudeSkillMd.isFile, true);
 
     const agyLink = join(agyDest, skill);
     const agyStat = await Deno.lstat(agyLink);
     assertEquals(agyStat.isSymlink, true, `agy skill ${skill} must be a symlink`);
+    assertEquals(await Deno.readLink(agyLink), join(REPO_DIR, "skills", skill));
     const agySkillMd = await Deno.stat(join(agyLink, "SKILL.md"));
     assertEquals(agySkillMd.isFile, true);
   }
