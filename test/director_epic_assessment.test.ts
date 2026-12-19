@@ -52,6 +52,11 @@ Deno.test("Epic assessment is tied to the live issue, design and coordinator", (
       assessmentInput: { digest: challenge.digest, agrees: true },
     });
     assertEquals(await epicAgrees(run.runId, issue, options), true);
+    const snapshot = await directorCommand(["discover", run.runId], {
+      director: options,
+      discoverySource: source,
+    }) as { selected: typeof issue[] };
+    assertEquals(snapshot.selected.map((item) => item.ref), [issue.ref]);
     assertEquals(
       await epicAgrees(run.runId, { ...issue, body: issue.body + " changed" }, options),
       false,

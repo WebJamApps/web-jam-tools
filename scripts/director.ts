@@ -9,7 +9,10 @@ import {
 } from "../src/director/dispatch.ts";
 import { githubExistingWork, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
-import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
+import {
+  type DiscoveryProducer,
+  refreshDirectorDiscovery,
+} from "../src/director/discovery_seam.ts";
 import { type DirectorIssue, discover, type DiscoverySource } from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
 import {
@@ -152,6 +155,14 @@ export async function directorCommand(
   options: CommandOptions = {},
 ): Promise<unknown> {
   const [command, ...rest] = args;
+  if (command === "find-epics" && rest.length === 0) {
+    const identity = await verifyCoordinator(options.director);
+    await (options.director?.readInvocation ?? readDirectorInvocation)(
+      identity,
+      options.director ?? {},
+    );
+    return await (options.discoverySource ?? githubDiscovery()).openEpics();
+  }
   const runId = rest[0];
   if (command === "challenge-epic" && rest.length === 4) {
     return await challengeEpic(
@@ -206,6 +217,9 @@ export async function directorCommand(
           verifyClosed,
         )
       : undefined);
+  if (command === "discover" && rest.length === 1) {
+    return await refreshDirectorDiscovery(rest[0], discovery, options.director);
+  }
   if (command === "agy-claude-usage" && rest.length === 0) return await readAgyClaudeUsage();
   if (command === "capture-coordinator-limit" && rest.length === 1) {
     return await captureCoordinatorLimit(rest[0], options.coordinatorLimit, {
@@ -616,6 +630,7 @@ export async function directorCommand(
       "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
       "prepare-wait|monitor <run-id>",
       "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
+      "find-epics | discover <run-id>",
       "challenge-epic <run-id> <repo> <issue> <absolute-design-path>",
       'attest-epic <run-id> <repo> <issue> <absolute-design-path> (stdin: {"digest":"...","agrees":true})',
       "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
