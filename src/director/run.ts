@@ -1034,7 +1034,8 @@ export function reserveRepairCheckout(
           );
           if (
             !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
-            tracked.pullRequest.draft || tracked.pullRequest.head !== claim.head ||
+            tracked.pullRequest.draft !== (claim.draft === true) ||
+            tracked.pullRequest.head !== claim.head ||
             tracked.pullRequest.baseBranch !== claim.baseBranch || tracked.baseTip !== claim.baseTip
           ) {
             throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
@@ -1737,12 +1738,13 @@ export function associateVerifiedIssuePr(
   handoffId: string,
   number: number,
   draft: boolean,
+  head: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return refusing(async () => {
     if (
       !Number.isSafeInteger(number) || number < 1 || expected.skill !== "work-issue" ||
-      expected.targetKind === "pr"
+      expected.targetKind === "pr" || !/^[0-9a-f]{40}$/i.test(head)
     ) throw new DirectorRefusal("conflict", "Invalid worker PR evidence");
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
@@ -1783,7 +1785,14 @@ export function associateVerifiedIssuePr(
         let next = setAssignmentProgress(record, expected.key, handoffId, {
           pullRequest: { number },
         });
-        if (!draft) {
+        activeAssignment(next, expected.key)!.pullRequest!.verifiedHead = head;
+        const turn = current.continuation
+          ? current.continuation.outcome?.status === "observed" &&
+              current.continuation.outcome.attempted
+            ? current.continuation.outcome.turnStatus
+            : undefined
+          : current.handoffs.at(-1)?.outcome?.turnStatus;
+        if (!draft || turn === "finished") {
           next = endAssignment(
             next,
             expected.key,
@@ -1831,6 +1840,7 @@ export function finishVerifiedPrAssignment(
     reviewer: string;
     approved?: boolean;
   },
+  verifiedHead?: string,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -1850,6 +1860,18 @@ export function finishVerifiedPrAssignment(
         );
       }
       const next = endAssignment(record, assignment.key, handoffId, status, reason);
+      if (verifiedHead !== undefined) {
+        if (assignment.skill !== "fix-pr" || !/^[0-9a-f]{40}$/i.test(verifiedHead)) {
+          throw new DirectorRefusal("conflict", "The repaired head is invalid");
+        }
+        const finished = next.assignments.findLast((item) =>
+          item.key === assignment.key && item.handoffs.at(-1)?.id === handoffId
+        );
+        if (!finished?.pullRequest) {
+          throw new DirectorRefusal("conflict", "The repair target is unavailable");
+        }
+        finished.pullRequest.verifiedHead = verifiedHead;
+      }
       if (receipt) {
         const action = assignment.prAction;
         if (

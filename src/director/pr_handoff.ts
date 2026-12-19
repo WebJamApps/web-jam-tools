@@ -191,6 +191,34 @@ export async function finishPrHandoff(
       };
     }
   } else if (assignment.skill === "fix-pr") {
+    if (!source.pullRequests || !assignment.worktree || !assignment.worktreeDigest) {
+      throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
+    }
+    const latest = await source.pullRequests.read(assignment.repository, assignment.number);
+    const latestBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
+    const checkout = await source.checkout(
+      assignment.repository,
+      assignment.worktree,
+      item.pullRequest.head,
+      "fix-pr",
+    );
+    const after = await source.pullRequests.read(assignment.repository, assignment.number);
+    const afterBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
+    const afterCheckout = await source.checkout(
+      assignment.repository,
+      assignment.worktree,
+      item.pullRequest.head,
+      "fix-pr",
+    );
+    if (
+      latest.state !== "open" || latest.head !== item.pullRequest.head ||
+      latest.baseBranch !== action.baseBranch || latestBase !== action.baseTip ||
+      JSON.stringify(after) !== JSON.stringify(latest) || afterBase !== latestBase ||
+      checkout !== assignment.worktreeDigest || afterCheckout !== checkout ||
+      !await source.stopped(assignment)
+    ) {
+      throw new DirectorRefusal("conflict", "The repaired head or checkout changed");
+    }
     if (item.pullRequest.head !== action.head && item.review.checks === "failed") {
       const branch = item.branch, version = item.version;
       if (
@@ -213,6 +241,8 @@ export async function finishPrHandoff(
         "failed",
         "Verified repair checks failed",
         options,
+        undefined,
+        item.pullRequest.head,
       );
       return { status: "failed" };
     }
@@ -234,6 +264,7 @@ export async function finishPrHandoff(
     "Verified PR action result",
     options,
     receipt,
+    assignment.skill === "fix-pr" ? item.pullRequest.head : undefined,
   );
   return { status: "completed" };
 }

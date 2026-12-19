@@ -123,7 +123,7 @@ async function packageVersion(run: QueueRead, repo: string, ref: string): Promis
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-/** A positive unowned result requires a non-draft same-repository branch absent from all local worktrees. */
+/** A draft additionally requires the verified stopped author's checkout. */
 async function localOwnership(
   run: QueueRead,
   pr: PullRequest,
@@ -134,7 +134,7 @@ async function localOwnership(
   stoppedRepairCheckout?: string,
 ): Promise<boolean | null> {
   if (
-    pr.draft || !pr.headRepository ||
+    (pr.draft && !stoppedCheckout && !stoppedRepairCheckout) || !pr.headRepository ||
     pr.headRepository.toLowerCase() !== pr.repository.toLowerCase()
   ) return null;
   const cwd = join(home, "WebJamApps", pr.repository.split("/")[1]);

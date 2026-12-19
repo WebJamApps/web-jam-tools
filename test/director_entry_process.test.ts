@@ -362,6 +362,7 @@ for (const scope of ["urgent", "epic"] as const) {
       const now = new Date(), reset = Math.floor(now.getTime() / 1000) + 3600;
       for (
         const event of [
+          { type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "high" } },
           {
             type: "response_item",
             payload: {
@@ -401,7 +402,10 @@ for (const scope of ["urgent", "epic"] as const) {
       await Deno.writeTextFile(
         join(codexHome, "models_cache.json"),
         JSON.stringify({
-          models: [{ slug: "gpt-6.1-terra", supported_reasoning_levels: [{ effort: "high" }] }],
+          models: ["gpt-6.1-terra", "gpt-6.3-astra"].map((slug) => ({
+            slug,
+            supported_reasoning_levels: [{ effort: "high" }],
+          })),
         }),
       );
       const tier = join(
@@ -438,11 +442,68 @@ for (const scope of ["urgent", "epic"] as const) {
         issue_field_values: [],
         sub_issues_summary: { total: 1 },
       };
+      const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+      const draft = {
+        number: 7,
+        title: "Draft fixture",
+        state: "open",
+        draft: true,
+        merged_at: null,
+        user: { login: "author" },
+        head: { sha: head, repo: { full_name: repo } },
+        base: { sha: base, ref: "dev", repo: { full_name: repo } },
+      };
+      const body = "Closes #17\n\n🤖 Work by Codex — GPT-6.1 Terra";
+      const issuePr = {
+        number: 7,
+        state: "OPEN",
+        isDraft: true,
+        headRefName: "agy/17-task",
+        headRefOid: head,
+        headRepository: { nameWithOwner: repo },
+        baseRefOid: base,
+        body,
+      };
+      const attribution = {
+        number: 7,
+        headRefOid: head,
+        baseRefOid: base,
+        body,
+        commits: [{ oid: head }],
+        comments: [],
+      };
+      const details = {
+        headRefOid: head,
+        headRefName: "agy/17-task",
+        headRepository: { nameWithOwner: repo },
+        baseRefOid: base,
+        mergeable: "MERGEABLE",
+        reviews: [],
+        comments: [],
+        statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+      };
+      const compare = {
+        base_commit: { sha: base },
+        merge_base_commit: { sha: base },
+        status: "ahead",
+      };
       const bin = join(fx.root, "bin");
       await Deno.mkdir(bin);
       await Deno.writeTextFile(
         join(bin, "gh"),
-        `#!/bin/sh\ncase "$*" in\n  *"issues/2352/sub_issues"*) printf '%s\\n' '${
+        `#!/bin/sh\ncase "$*" in\n  *"number,state,isDraft,headRefName,headRefOid,headRepository,baseRefOid,body"*) printf '%s\\n' '${
+          JSON.stringify(issuePr)
+        }' ;;\n  *"number,headRefOid,baseRefOid,body,commits,comments"*) printf '%s\\n' '${
+          JSON.stringify(attribution)
+        }' ;;\n  "pr review "*) exit 0 ;;\n  "pr view "*) if [ -f '${fx.root}/review-state.json' ]; then cat '${fx.root}/review-state.json'; else printf '%s\\n' '${
+          JSON.stringify(details)
+        }'; fi ;;\n  *"pulls/7"*) printf '%s\\n' '${
+          JSON.stringify(draft)
+        }' ;;\n  *"commits/dev"*) printf '%s\\n' '${
+          JSON.stringify({ sha: base })
+        }' ;;\n  *"compare/"*) printf '%s\\n' '${
+          JSON.stringify(compare)
+        }' ;;\n  "api repos/${repo} --method GET") printf '%s\\n' '{"permissions":{"push":true}}' ;;\n  *"issues/2352/sub_issues"*) printf '%s\\n' '${
           JSON.stringify([[issue]])
         }' ;;\n  *"issues?state=open"*) printf '%s\\n' '${
           JSON.stringify([[issue]])
@@ -455,7 +516,7 @@ for (const scope of ["urgent", "epic"] as const) {
       );
       await Deno.writeTextFile(
         join(bin, "git"),
-        `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
+        `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "worktree list --porcelain -z") printf 'worktree ${fx.root}\\000HEAD ${head}\\000branch refs/heads/agy/17-task\\000\\000' ;;\n  "rev-parse --show-toplevel") printf '%s\\n' "$PWD" ;;\n  "branch --show-current"|"symbolic-ref --quiet --short HEAD") printf '%s\\n' 'agy/17-task' ;;\n  "rev-parse --verify HEAD^{commit}"|"rev-parse HEAD") printf '%s\\n' '${head}' ;;\n  "check-ref-format "*|"status "*|"diff "*|"ls-files "*) exit 0 ;;\n  "ls-remote --heads origin refs/heads/agy/17-task") printf '${head}\\trefs/heads/agy/17-task\\n' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
         { mode: 0o755 },
       );
       for (const name of ["gdbus", "notify-send"]) {
@@ -631,6 +692,71 @@ for (const scope of ["urgent", "epic"] as const) {
         assertEquals(resumed.kind, "reconciled");
         assertEquals(resumed.record.recoveryHolds, []);
         assertEquals(resumed.record.assignments[0].handoffs[0].outcome.turnStatus, "finished");
+        if (scope === "urgent") {
+          await execute(["observe-issue-worktree", run.runId, handoff.key]);
+          await execute(["observe-issue-pr", run.runId, handoff.key, "7"]);
+          const queue = await execute(["queue", run.runId]);
+          assertEquals(queue.items[0].action, "review");
+          const authors = await execute(["challenge-pr-authors", run.runId, repo, "7"]);
+          await execute(["attest-pr-authors", run.runId, repo, "7"], {
+            digest: authors.digest,
+            contributors: [{ commit: head, source: "body", model: "Terra" }],
+          });
+          const review = await execute([
+            "prepare-direct-review",
+            run.runId,
+            repo,
+            "7",
+            root,
+            "Review the draft fixture",
+          ]);
+          assert(review.prompt.includes("$pr-review"));
+          const reviewBody =
+            "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Fix the fixture.\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: 🛑 Failing.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
+          const bodyFile = join(fx.root, "review-body.md");
+          await Deno.writeTextFile(bodyFile, reviewBody);
+          const posted = await new Deno.Command(Deno.execPath(), {
+            args: [
+              "task",
+              "--config",
+              join(root, "deno.json"),
+              "post-pr-review",
+              "--repo",
+              repo,
+              "--pr",
+              "7",
+              "--body-file",
+              bodyFile,
+              "--head-sha",
+              head,
+              "--director-run",
+              run.runId,
+              "--director-handoff",
+              review.handoffId,
+            ],
+            cwd: root,
+            clearEnv: true,
+            env,
+            stdin: "null",
+            stdout: "piped",
+            stderr: "piped",
+          }).output();
+          assertEquals(posted.code, 0, new TextDecoder().decode(posted.stderr));
+          await Deno.writeTextFile(
+            join(fx.root, "review-state.json"),
+            JSON.stringify({
+              ...details,
+              reviews: [{
+                body: reviewBody,
+                submittedAt: new Date().toISOString(),
+                commit: { oid: head },
+              }],
+            }),
+          );
+          await execute(["finish-pr", run.runId, review.key, review.handoffId]);
+          assertEquals((await execute(["queue", run.runId])).items[0].action, "fix-implementer");
+          assertEquals(draft.draft, true);
+        }
       } finally {
         const store = { stateDir: join(home, ".local/state/web-jam-tools/director") };
         await withFileLock(runPaths(run.runId, store).lock, async () => {
@@ -641,5 +767,5 @@ for (const scope of ["urgent", "epic"] as const) {
         await new Promise((resolve) => setTimeout(resolve, 16_000));
         await Deno.writeTextFile(join(fx.root, "stop"), "");
       }
-    }));
+    }, scope === "urgent" ? "/tmp/agy-worktrees" : undefined));
 }

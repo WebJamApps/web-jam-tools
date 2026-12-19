@@ -38,9 +38,9 @@ export function githubPrAttributionSource(): PrAttributionSource {
       issueKey(ref);
       const before = await prs.read(ref.repo, ref.number);
       if (
-        before.state !== "open" || before.draft ||
+        before.state !== "open" ||
         before.headRepository?.toLowerCase() !== ref.repo.toLowerCase()
-      ) throw new Error("The PR is draft, closed or forked");
+      ) throw new Error("The PR is closed or forked");
       const baseTip = await prs.baseTip(ref.repo, before.baseBranch);
       const output = await new Deno.Command("gh", {
         args: [

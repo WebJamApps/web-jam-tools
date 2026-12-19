@@ -97,7 +97,7 @@ export async function prepareRepairCheckout(
   const pr = initial.pullRequest, action = reviewQueue([initial]).items[0]?.action;
   if (
     pr.repository.toLowerCase() !== repository.toLowerCase() || pr.number !== number ||
-    pr.state !== "open" || pr.draft ||
+    pr.state !== "open" ||
     pr.headRepository?.toLowerCase() !== repository.toLowerCase() ||
     !["repair-base", "fix-small", "fix-implementer"].includes(action ?? "") ||
     initial.activeAuthor !== false || initial.repairInProgress !== false ||
@@ -117,6 +117,7 @@ export async function prepareRepairCheckout(
     number,
     head: pr.head,
     baseBranch: pr.baseBranch,
+    ...(pr.draft ? { draft: true as const } : {}),
     baseTip: initial.currentBaseTip,
     path,
     status: "reserved" as const,
@@ -138,7 +139,8 @@ export async function prepareRepairCheckout(
       const live = await source.pullRequests!.read(repository, number);
       if (
         live.repository.toLowerCase() !== repository.toLowerCase() || live.number !== number ||
-        live.state !== "open" || live.draft || live.head !== claim.head ||
+        live.state !== "open" || live.draft !== (claim.draft === true) ||
+        live.head !== claim.head ||
         live.baseBranch !== claim.baseBranch ||
         live.headRepository?.toLowerCase() !== repository.toLowerCase() ||
         await source.pullRequests!.baseTip(repository, claim.baseBranch) !== claim.baseTip
@@ -278,7 +280,7 @@ export async function reconcileRepairCheckout(
     if (
       pr.repository.toLowerCase() !== claim.repository.toLowerCase() ||
       pr.number !== claim.number ||
-      pr.state !== "open" || pr.draft || pr.head !== claim.head ||
+      pr.state !== "open" || pr.draft !== (claim.draft === true) || pr.head !== claim.head ||
       pr.baseBranch !== claim.baseBranch ||
       pr.headRepository?.toLowerCase() !== claim.repository.toLowerCase() ||
       item.currentBaseTip !== claim.baseTip ||

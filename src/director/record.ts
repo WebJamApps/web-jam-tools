@@ -127,7 +127,7 @@ export interface Assignment {
   worktreeDigest?: string;
   /** Verified worker turn that produced the saved fingerprint. */
   worktreeObservedTurn?: string;
-  pullRequest?: { number: number; review?: string; merge?: string };
+  pullRequest?: { number: number; review?: string; merge?: string; verifiedHead?: string };
   prAction?: {
     head: string;
     baseBranch: string;
@@ -261,6 +261,7 @@ export interface RunRecord {
     number: number;
     head: string;
     baseBranch: string;
+    draft?: true;
     baseTip: string;
     path: string;
     status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
@@ -643,6 +644,14 @@ function checkAssignment(value: Obj, where: string): void {
   if (value.pullRequest !== undefined) {
     if (!isObj(value.pullRequest)) fail(`${where}.pullRequest`, "must be an object");
     positiveInt(value.pullRequest.number, `${where}.pullRequest.number`);
+    if (
+      value.pullRequest.verifiedHead !== undefined &&
+      !/^[0-9a-f]{40}$/i.test(
+        text(value.pullRequest.verifiedHead, `${where}.pullRequest.verifiedHead`),
+      )
+    ) {
+      fail(where, "verified PR head must be a commit SHA");
+    }
     optionalText(value.pullRequest.review, `${where}.pullRequest.review`);
     optionalText(value.pullRequest.merge, `${where}.pullRequest.merge`);
   }
@@ -758,6 +767,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         !/^[0-9a-f]{40}$/i.test(text(claim.baseTip, "repairCheckouts.baseTip")) ||
         !text(claim.baseBranch, "repairCheckouts.baseBranch") ||
         claim.path !== `/tmp/fix-pr-${number}` ||
+        (claim.draft !== undefined && claim.draft !== true) ||
         (!["consumed", "cancelled"].includes(status) && active.has(key)) ||
         ((status === "created" || status === "consumed") &&
           (typeof claim.digest !== "string" || !/^[0-9a-f]{64}$/i.test(claim.digest))) ||

@@ -46,7 +46,7 @@ async function refs(assignment: Assignment, source: PullRequestSource): Promise<
   if (
     pr.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
     pr.number !== assignment.number ||
-    pr.state !== "open" || pr.draft ||
+    pr.state !== "open" ||
     pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
     pr.head !== action.head || pr.baseBranch !== action.baseBranch ||
     await source.baseTip(assignment.repository, action.baseBranch) !== action.baseTip

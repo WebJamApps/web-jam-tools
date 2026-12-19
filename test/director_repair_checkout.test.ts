@@ -11,7 +11,9 @@ import {
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
-for (const mode of ["success", "changed", "fetch-failed", "checkout-interrupted"] as const) {
+for (
+  const mode of ["success", "draft", "changed", "fetch-failed", "checkout-interrupted"] as const
+) {
   Deno.test(`repair checkout claims before local creation (${mode})`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
@@ -23,7 +25,7 @@ for (const mode of ["success", "changed", "fetch-failed", "checkout-interrupted"
         number: 7,
         title: "PR",
         state: "open" as const,
-        draft: false,
+        draft: mode === "draft",
         owner: "author",
         headRepository: repo,
         head,
@@ -200,7 +202,10 @@ for (const mode of ["success", "changed", "fetch-failed", "checkout-interrupted"
           });
         },
       );
-      assertEquals((await claimAware.inspect(repo, 7)).activeAuthor, false);
+      assertEquals(
+        (await claimAware.inspect(repo, 7)).activeAuthor,
+        mode === "draft" ? null : false,
+      );
       const handoffSource = {
         ...source,
         select: () =>
@@ -271,6 +276,8 @@ for (const mode of ["success", "changed", "fetch-failed", "checkout-interrupted"
       const repaired = { ...pr, head: updated, base };
       const finalSource = {
         ...handoffSource,
+        pullRequests: progress.pullRequests,
+        checkout: () => Promise.resolve(updatedDigest),
         stopped: () => Promise.resolve(true),
         workerAuthor: () => Promise.resolve("Codex — GPT-6.1 Terra"),
         inspect: () =>
@@ -302,6 +309,9 @@ for (const mode of ["success", "changed", "fetch-failed", "checkout-interrupted"
         handoff.handoffId,
       ], { director, prHandoffSource: finalSource });
       assertEquals((finished as { status: string }).status, "completed");
+      const verified = await readRun(run.runId, director);
+      assert("record" in verified);
+      assertEquals(verified.record.assignments[0].pullRequest?.verifiedHead, updated);
       const nextItem = {
         ...item,
         pullRequest: repaired,
@@ -317,6 +327,27 @@ for (const mode of ["success", "changed", "fetch-failed", "checkout-interrupted"
         pullRequests: nextPullRequests,
         inspect: () => Promise.resolve(nextItem),
       };
+      if (mode === "draft") {
+        let currentHead = updated;
+        const evidence = githubQueueSource(
+          run.runId,
+          director,
+          {
+            ...nextPullRequests,
+            read: () => Promise.resolve({ ...repaired, head: currentHead }),
+          },
+          () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+          false,
+          (_pr, _base, _record, _home, _run, _author, _claimed, repairPath) => {
+            assertEquals(repairPath, checkout.path);
+            return Promise.resolve({ activeAuthor: false, repairInProgress: false });
+          },
+          (path) => Promise.resolve(String(path)),
+        );
+        assertEquals((await evidence.inspect(repo, 7)).activeAuthor, false);
+        currentHead = "9".repeat(40);
+        assertEquals((await evidence.inspect(repo, 7)).activeAuthor, null);
+      }
       calls.length = 0;
       const reused = await directorCommand(["prepare-repair-checkout", run.runId, repo, "7"], {
         director,

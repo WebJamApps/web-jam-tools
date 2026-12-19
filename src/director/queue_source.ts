@@ -20,6 +20,7 @@ export function githubQueueSource(
   /** Internal handoff reads may inspect their own guarded PR claim; other owners still hold. */
   allowOwnPrClaim = false,
   readFacts: typeof githubQueueFacts = githubQueueFacts,
+  realPath: typeof Deno.realPath = Deno.realPath,
 ): QueueSource {
   return {
     pullRequests,
@@ -59,6 +60,7 @@ export function githubQueueSource(
           claim.status === "consumed" &&
           claim.repository.toLowerCase() === repository.toLowerCase() &&
           claim.number === number && claim.path === action.worktree &&
+          pullRequest.draft === (claim.draft === true) &&
           claim.digest === action.worktreeDigest &&
           claim.head === action.head && claim.baseBranch === action.baseBranch &&
           claim.baseTip === action.baseTip
@@ -75,15 +77,18 @@ export function githubQueueSource(
       const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
       const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
         checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
+        pullRequest.draft === (checkout.claim.draft === true) &&
         checkout.claim.baseBranch === pullRequest.baseBranch;
       const ownReservation = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
         ["reserved", "fetching"].includes(checkout.claim.status) &&
+        pullRequest.draft === (checkout.claim.draft === true) &&
         checkout.claim.head === pullRequest.head &&
         checkout.claim.baseBranch === pullRequest.baseBranch;
       let ownCreating = false;
       if (
         allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
         checkout.claim.status === "creating" && checkout.claim.head === pullRequest.head &&
+        pullRequest.draft === (checkout.claim.draft === true) &&
         checkout.claim.baseBranch === pullRequest.baseBranch
       ) {
         try {
@@ -101,6 +106,7 @@ export function githubQueueSource(
       const owned = owners.length > 0 && !ownClaim ||
         checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating;
       let stoppedCheckout: string | undefined;
+      let verifiedAuthorHead = false;
       const completedAuthors = allRuns.flatMap((item) =>
         "record" in item
           ? item.record.assignments.filter((assignment) =>
@@ -117,19 +123,23 @@ export function githubQueueSource(
         try {
           const observed = await inspectWorker(former);
           if (observed.worker === "stopped" && observed.worktree === "unchanged") {
-            stoppedCheckout = await Deno.realPath(former.worktree!);
+            stoppedCheckout = await realPath(former.worktree!);
+            verifiedAuthorHead = former.pullRequest?.verifiedHead === pullRequest.head;
           }
         } catch { /* Unverifiable checkouts remain owned. */ }
       }
       let stoppedRepairCheckout: string | undefined;
+      let verifiedRepairHead = false;
       const completedRepairs = allRuns.flatMap((item) =>
         "record" in item
           ? item.record.assignments.filter((assignment) =>
-            assignment.status === "completed" && assignment.skill === "fix-pr" &&
+            ["completed", "failed"].includes(assignment.status) && assignment.skill === "fix-pr" &&
             assignment.repository.toLowerCase() === repository.toLowerCase() &&
             assignment.pullRequest?.number === number && !!assignment.worktree &&
             !!assignment.worktreeDigest &&
-            assignment.endedReason === "Verified PR action result"
+            ["Verified PR action result", "Verified repair checks failed"].includes(
+              assignment.endedReason ?? "",
+            )
           )
           : []
       );
@@ -139,11 +149,13 @@ export function githubQueueSource(
           try {
             const observed = await inspectWorker(former);
             if (observed.worker === "stopped" && observed.worktree === "unchanged") {
-              paths.add(await Deno.realPath(former.worktree!));
+              paths.add(await realPath(former.worktree!));
+              if (former.pullRequest?.verifiedHead === pullRequest.head) verifiedRepairHead = true;
             }
           } catch { /* Unverifiable checkouts remain owned. */ }
         }
         if (paths.size === 1) stoppedRepairCheckout = [...paths][0];
+        else verifiedRepairHead = false;
       }
       let resumeAuthor = false;
       if (
@@ -190,19 +202,22 @@ export function githubQueueSource(
       if ((ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip) {
         throw new Error("The repair checkout base changed");
       }
-      const facts = !owned && pullRequest.state === "open" && !pullRequest.draft &&
+      const draftVerified = verifiedAuthorHead || verifiedRepairHead ||
+        (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
+      const facts =
+        !owned && pullRequest.state === "open" && (!pullRequest.draft || draftVerified) &&
           pullRequest.headRepository?.toLowerCase() === repository.toLowerCase() && baseTip
-        ? await readFacts(
-          pullRequest,
-          baseTip,
-          saved.record,
-          options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
-          undefined,
-          stoppedCheckout,
-          ownCheckout || ownCreating ? checkout!.claim.path : consumedCheckout?.path,
-          stoppedRepairCheckout,
-        )
-        : {};
+          ? await readFacts(
+            pullRequest,
+            baseTip,
+            saved.record,
+            options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
+            undefined,
+            stoppedCheckout,
+            ownCheckout || ownCreating ? checkout!.claim.path : consumedCheckout?.path,
+            stoppedRepairCheckout,
+          )
+          : {};
       if (facts.review && Array.isArray(saved.record.smallFixAssessments)) {
         const workers = await smallFixWorkers(
           runId,
@@ -216,7 +231,8 @@ export function githubQueueSource(
         const latest = await pullRequests.read(repository, number);
         const latestBase = await pullRequests.baseTip(repository, pullRequest.baseBranch);
         if (
-          latest.state !== pullRequest.state || latest.head !== pullRequest.head ||
+          latest.state !== pullRequest.state || latest.draft !== pullRequest.draft ||
+          latest.head !== pullRequest.head ||
           latest.baseBranch !== pullRequest.baseBranch || latestBase !== baseTip
         ) {
           throw new Error("Pull request references changed during inspection");
@@ -229,7 +245,7 @@ export function githubQueueSource(
         repairInProgress: owned ? true : null,
         repairAccess: "unknown" as const,
         ...(resumeAuthor ? { resumeAuthor: true } : {}),
-        ...(!owned && pullRequest.draft
+        ...(!owned && pullRequest.draft && !draftVerified
           ? { obstacle: "Draft has no verified stopped author" }
           : {}),
         ...(!owned && pullRequest.headRepository?.toLowerCase() !== repository.toLowerCase()

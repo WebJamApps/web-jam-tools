@@ -118,9 +118,10 @@ verified worker turn; an unchanged fingerprint can be observed again.
 When a stopped implementation worker reports a pull request, run
 `observe-issue-pr <run-id>
 <assignment-key> <pull-request-number>`. Director checks the saved worker
-identity and checkout against the signed, linked live PR twice. A draft remains owned by that
-worker; a ready PR releases the implementation assignment for independent review. A changed or
-unreadable checkout holds.
+identity and checkout against the signed, linked live PR twice. A verified finished worker releases
+the exact observed draft head for independent review; a blocked or uncertain draft stays with its
+worker. A changed or unreadable checkout holds. Director leaves the draft flag unchanged; Josh
+decides when to mark it ready and merge.
 
 Before a review, run `challenge-pr-authors <run-id> <repo> <pr>` and establish the named model
 responsible for every commit in the review range using the PR, signed fix comments and any other

@@ -165,7 +165,13 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
     }
     if (decision.kind === "ready") {
       ready++;
-      decisions.push({ ...target, action: "ready", reason: `Approved by ${decision.reviewer}` });
+      decisions.push({
+        ...target,
+        action: "ready",
+        reason: `Approved by ${decision.reviewer}${
+          pr.draft ? "; draft awaits Josh's ready decision" : ""
+        }`,
+      });
     } else {
       if (decision.kind === "blocked") unknown++;
       decisions.push({ ...target, action: decision.kind, reason: decision.reason });

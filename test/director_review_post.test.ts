@@ -28,7 +28,7 @@ for (const tool of ["agy", "claude-code"] as const) {
         number: 7,
         title: "Change",
         state: "open" as const,
-        draft: false,
+        draft: true,
         owner: "author",
         headRepository: repo,
         head,

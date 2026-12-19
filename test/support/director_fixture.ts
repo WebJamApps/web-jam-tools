@@ -48,8 +48,13 @@ export interface DirectorFixture {
 
 export async function withDirectorFixture(
   test: (fixture: DirectorFixture) => Promise<void>,
+  directory?: string,
 ): Promise<void> {
-  const root = await Deno.makeTempDir({ prefix: "director-" });
+  if (directory) await Deno.mkdir(directory, { recursive: true });
+  const root = await Deno.makeTempDir({
+    prefix: "director-",
+    ...(directory ? { dir: directory } : {}),
+  });
   const codexHome = join(root, "codex");
   const stateDir = join(root, "state", "director");
   const sessionDir = join(codexHome, "sessions", "2026", "12", "18");

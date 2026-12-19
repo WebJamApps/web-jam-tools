@@ -143,5 +143,13 @@ export async function observeIssuePr(
     JSON.stringify(before) !== JSON.stringify(after) ||
     after.worktreeDigest !== assignment.worktreeDigest
   ) throw new Error("The worker PR changed during inspection");
-  return await associateVerifiedIssuePr(runId, assignment, handoff, number, after.draft, options);
+  return await associateVerifiedIssuePr(
+    runId,
+    assignment,
+    handoff,
+    number,
+    after.draft,
+    after.head,
+    options,
+  );
 }

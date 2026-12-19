@@ -3,6 +3,7 @@ import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/direc
 import {
   completePrRun,
   recordAnswer,
+  recordAssignmentProgress,
   recordQuestion,
   refreshPullRequestRun,
   startRun,
@@ -23,13 +24,13 @@ Deno.test("review findings lead to repair, verification and independent repeat r
     let checks: "passed" | "failed" | "pending" | "unknown" = "passed";
     let baseBranch = "dev", workerStopped = true;
     let branchState: "current" | "unknown" = "current";
-    let merged = false, reviewerAuthor = "Claude Code — Sonnet 5.5";
+    let merged = false, draft = true, reviewerAuthor = "Claude Code — Sonnet 5.5";
     const pr = () => ({
       repository: repo,
       number: 7,
       title: "PR",
       state: "open" as const,
-      draft: false,
+      draft,
       owner: "author",
       headRepository: repo,
       head,
@@ -165,6 +166,10 @@ Deno.test("review findings lead to repair, verification and independent repeat r
       director: options,
       launchClaude: launch,
     });
+    await recordAssignmentProgress(run.runId, repair.key, repair.handoffId, {
+      worktree: "/tmp/fixture",
+      worktreeDigest: "c".repeat(64),
+    }, options);
     head = "d".repeat(40);
     checks = "pending";
     await assertRejects(() =>
@@ -217,6 +222,10 @@ Deno.test("review findings lead to repair, verification and independent repeat r
       director: options,
       launchClaude: launch,
     });
+    await recordAssignmentProgress(run.runId, retry.key, retry.handoffId, {
+      worktree: "/tmp/fixture",
+      worktreeDigest: "c".repeat(64),
+    }, options);
     head = "e".repeat(40);
     checks = "passed";
     assertEquals(await finishPrHandoff(run.runId, retry.key, retry.handoffId, source, options), {
@@ -298,7 +307,10 @@ Deno.test("review findings lead to repair, verification and independent repeat r
       approved: true,
     });
     assertEquals(approved.record.pullRequests?.[0].approval?.baseTip, base);
-    assertEquals((await refreshReviewQueue(run.runId, source, undefined, options)).ready, 1);
+    const ready = await refreshReviewQueue(run.runId, source, undefined, options);
+    assertEquals(ready.ready, 1);
+    assertEquals(ready.items[0].reason.includes("draft awaits Josh"), true);
+    assertEquals(draft, true);
     await refreshPullRequestRun(run.runId, {
       ...source.pullRequests,
       baseTip: () => Promise.resolve("f".repeat(40)),
@@ -307,6 +319,7 @@ Deno.test("review findings lead to repair, verification and independent repeat r
     if (!("record" in changed)) throw new Error("missing run");
     assertEquals(changed.record.reviewReceipts, []);
     assertEquals(changed.record.pullRequests?.[0].approval, undefined);
+    draft = false; // Simulate Josh's later ready decision in the offline source.
     merged = true;
     assertEquals((await completePrRun(run.runId, source, options)).status, "complete");
   }));
