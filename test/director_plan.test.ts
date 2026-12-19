@@ -1,0 +1,105 @@
+import { assertEquals } from "@std/assert";
+import { type DirectorIssue, discover, type IssueRef } from "../src/director/discovery.ts";
+import { type PlanChoice, planDiscovery } from "../src/director/plan.ts";
+
+const repo = "WebJamApps/example";
+const key = (n: number) => `${repo.toLowerCase()}#${n}`;
+const ref = (number: number): IssueRef => ({ repo, number });
+const issue = (number: number): DirectorIssue => ({
+  ref: ref(number),
+  title: `Issue ${number}`,
+  body: "",
+  state: "open",
+  epic: number === 1,
+  priority: null,
+  labels: number === 6 ? ["Josh"] : ["Terra"],
+});
+const choice: PlanChoice = {
+  worker: "Terra",
+  reviewer: "Astra",
+  eligible: true,
+  reviewerEligible: true,
+  workerAvailable: true,
+  reviewerAvailable: true,
+  minutes: 10,
+  uncertain: true,
+};
+
+Deno.test("plan shares a prerequisite, limits reviewers and retains manual work", async () => {
+  const items = [1, 2, 3, 4, 5, 6].map(issue);
+  let blockerOpen = true;
+  const source = {
+    issue: (value: IssueRef) => Promise.resolve(items[value.number - 1]),
+    children: (value: IssueRef) => Promise.resolve(value.number === 1 ? [2, 3, 4, 6].map(ref) : []),
+    blockers: (value: IssueRef) =>
+      Promise.resolve(blockerOpen && [2, 3, 4].includes(value.number) ? [ref(5)] : []),
+    openIssues: () => Promise.resolve([]),
+    openEpics: () => Promise.resolve([]),
+  };
+  const discoverRun = () =>
+    discover(
+      source,
+      { kind: "epic", ref: ref(1) },
+      () => Promise.resolve(true),
+      () => Promise.resolve(true),
+    );
+  const choices = Object.fromEntries([2, 3, 4, 5, 6].map((n) => [key(n), [choice]]));
+  const contributors = Object.fromEntries([2, 3, 4, 5, 6].map((n) => [key(n), []]));
+  const input = {
+    places: 2,
+    active: [],
+    manual: [],
+    choices,
+    contributors,
+    reviewerSlots: { Astra: 1 },
+  };
+  const initial = planDiscovery(await discoverRun(), input);
+  assertEquals(initial.filter((item) => item.status === "candidate").map((item) => item.key), [
+    key(5),
+  ]);
+  assertEquals(initial.find((item) => item.key === key(5))?.sharedBy, 3);
+  assertEquals(initial.find((item) => item.key === key(6))?.status, "manual");
+  blockerOpen = false;
+  const unblocked = await discoverRun();
+  const limited = planDiscovery(unblocked, input);
+  assertEquals(limited.filter((item) => item.status === "candidate").length, 1);
+  assertEquals(
+    limited.filter((item) => item.reason === "Waiting for an independent reviewer").length,
+    2,
+  );
+  const changed = planDiscovery(unblocked, {
+    ...input,
+    reviewerSlots: { Astra: 2 },
+    contributors: { ...contributors, [key(2)]: ["Astra"] },
+  });
+  assertEquals(changed.find((item) => item.key === key(2))?.status, "waiting");
+  assertEquals(changed.filter((item) => item.status === "candidate").length, 2);
+});
+
+Deno.test("a flexible task yields a scarce reviewer to an otherwise blocked task", () => {
+  const tasks = [issue(2), issue(3)];
+  const snapshot = {
+    selected: tasks,
+    issues: tasks,
+    children: [],
+    dependencies: [],
+    dependencyClear: tasks,
+    cycles: [],
+    unverified: [],
+    selectedComplete: false,
+  };
+  const plan = planDiscovery(snapshot, {
+    places: 2,
+    active: [],
+    manual: [],
+    contributors: { [key(2)]: [], [key(3)]: [] },
+    reviewerSlots: { Astra: 1, Neon: 1 },
+    choices: {
+      [key(2)]: [{ ...choice, minutes: 30 }, { ...choice, reviewer: "Neon", minutes: 31 }],
+      [key(3)]: [{ ...choice, minutes: 28 }],
+    },
+  });
+  assertEquals(plan.filter((item) => item.status === "candidate").length, 2);
+  assertEquals(plan.find((item) => item.key === key(2))?.choice?.reviewer, "Neon");
+  assertEquals(plan.find((item) => item.key === key(3))?.choice?.reviewer, "Astra");
+});

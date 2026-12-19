@@ -1,0 +1,183 @@
+/** Advisory whole-run plan. Every launch still goes through its live dispatch checks. */
+import { type DiscoverySnapshot, issueKey } from "./discovery.ts";
+
+export interface PlanChoice {
+  worker: string;
+  reviewer: string;
+  eligible: boolean;
+  reviewerEligible: boolean;
+  workerAvailable: boolean;
+  reviewerAvailable: boolean;
+  /** Estimated total effort to approval, with uncertainty retained for the coordinator. */
+  minutes: number;
+  uncertain: boolean;
+}
+
+export interface PlanEvidence {
+  places: number;
+  active: string[];
+  manual: string[];
+  contributors: Record<string, string[]>;
+  choices: Record<string, PlanChoice[]>;
+  /** Available independent-review places by model, after accounting for active work. */
+  reviewerSlots: Record<string, number>;
+}
+
+export interface PlannedIssue {
+  key: string;
+  status: "active" | "manual" | "waiting" | "candidate";
+  reason: string;
+  criticalMinutes: number;
+  sharedBy: number;
+  choice?: PlanChoice;
+}
+
+/** Prioritize shared prerequisites and long remaining paths without treating the plan as authority. */
+export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidence): PlannedIssue[] {
+  if (
+    !snapshot || !evidence || !Number.isSafeInteger(evidence.places) || evidence.places < 0 ||
+    !Array.isArray(evidence.active) || !Array.isArray(evidence.manual) ||
+    !evidence.choices || !evidence.contributors || !evidence.reviewerSlots ||
+    snapshot.cycles.length ||
+    Object.values(evidence.reviewerSlots).some((count) => !Number.isSafeInteger(count) || count < 0)
+  ) {
+    throw new Error("Planning evidence is missing or cyclic");
+  }
+  const issues = new Map(snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
+  if (issues.size !== snapshot.issues.length) throw new Error("Duplicate planning issue");
+  const active = new Set(evidence.active.map((key) => key.toLowerCase()));
+  const manual = new Set(evidence.manual.map((key) => key.toLowerCase()));
+  for (const [key, issue] of issues) {
+    if (issue.labels.some((label) => label.toLowerCase() === "josh")) manual.add(key);
+  }
+  const ready = new Set(snapshot.dependencyClear.map((issue) => issueKey(issue.ref)));
+  if ([...active, ...manual, ...ready].some((key) => !issues.has(key))) {
+    throw new Error("Planning refers to an unknown issue");
+  }
+  const dependents = new Map<string, Set<string>>();
+  for (const edge of snapshot.dependencies) {
+    const issue = issueKey(edge.issue), blocker = issueKey(edge.blockedBy);
+    if (!issues.has(issue) || !issues.has(blocker)) throw new Error("Unknown dependency");
+    const children = dependents.get(blocker) ?? new Set<string>();
+    children.add(issue);
+    dependents.set(blocker, children);
+  }
+  const best = new Map<string, PlanChoice>();
+  const feasible = new Map<string, PlanChoice[]>();
+  for (const [key, issue] of issues) {
+    if (issue.epic || issue.state !== "open" || active.has(key) || manual.has(key)) continue;
+    const contributors = evidence.contributors[key];
+    const choices = evidence.choices[key];
+    if (
+      !Array.isArray(contributors) || contributors.some((item) => typeof item !== "string") ||
+      !Array.isArray(choices)
+    ) continue;
+    const viable = choices.filter((choice) =>
+      choice && typeof choice.worker === "string" && !!choice.worker.trim() &&
+      typeof choice.reviewer === "string" && !!choice.reviewer.trim() &&
+      choice.worker.toLowerCase() !== choice.reviewer.toLowerCase() &&
+      !contributors.some((item) => item.toLowerCase() === choice.reviewer.toLowerCase()) &&
+      choice.eligible === true && choice.reviewerEligible === true &&
+      choice.workerAvailable === true && choice.reviewerAvailable === true &&
+      Number.isFinite(choice.minutes) && choice.minutes > 0 && typeof choice.uncertain === "boolean"
+    );
+    viable.sort((a, b) => a.minutes - b.minutes || a.worker.localeCompare(b.worker));
+    feasible.set(key, viable);
+    if (viable[0]) best.set(key, viable[0]);
+  }
+  const distances = new Map<string, number>();
+  const visiting = new Set<string>();
+  function critical(key: string): number {
+    if (distances.has(key)) return distances.get(key)!;
+    if (visiting.has(key)) throw new Error("Cyclic planning dependencies");
+    visiting.add(key);
+    const duration = best.get(key)?.minutes ?? 0;
+    const value = duration + Math.max(0, ...[...(dependents.get(key) ?? [])].map(critical));
+    visiting.delete(key);
+    distances.set(key, value);
+    return value;
+  }
+  const result: PlannedIssue[] = [];
+  for (const [key, issue] of issues) {
+    if (issue.epic || issue.state !== "open") continue;
+    const choice = best.get(key);
+    const status = active.has(key)
+      ? "active"
+      : manual.has(key)
+      ? "manual"
+      : ready.has(key) && choice
+      ? "candidate"
+      : "waiting";
+    const reason = status === "active"
+      ? "Existing work remains owned"
+      : status === "manual"
+      ? "Josh's manual work remains pending"
+      : !ready.has(key)
+      ? "Waiting for prerequisites"
+      : !choice
+      ? "No verified available worker and independent reviewer"
+      : "Dependency-clear with independent review";
+    result.push({
+      key,
+      status,
+      reason,
+      criticalMinutes: critical(key),
+      sharedBy: dependents.get(key)?.size ?? 0,
+      ...(choice ? { choice } : {}),
+    });
+  }
+  result.sort((a, b) =>
+    b.criticalMinutes - a.criticalMinutes || b.sharedBy - a.sharedBy || a.key.localeCompare(b.key)
+  );
+  let places = Math.max(0, evidence.places - active.size);
+  let selected = new Map<string, PlanChoice>();
+  function assign(
+    key: string,
+    current: Map<string, PlanChoice>,
+    seen: Set<string>,
+  ): Map<string, PlanChoice> | undefined {
+    for (const choice of feasible.get(key) ?? []) {
+      const reviewer = choice.reviewer;
+      if (seen.has(reviewer)) continue;
+      const capacity = evidence.reviewerSlots[reviewer] ?? 0;
+      if (capacity === 0) continue;
+      const occupants = [...current].filter(([, assigned]) => assigned.reviewer === reviewer);
+      if (occupants.length < capacity) {
+        const next = new Map(current);
+        next.set(key, choice);
+        return next;
+      }
+      for (const [occupant] of occupants) {
+        const remaining = new Map(current);
+        remaining.delete(occupant);
+        const relocated = assign(occupant, remaining, new Set([...seen, reviewer]));
+        if (relocated) {
+          relocated.set(key, choice);
+          return relocated;
+        }
+      }
+    }
+    return undefined;
+  }
+  for (const item of result) {
+    if (item.status !== "candidate") continue;
+    if (places === 0) {
+      item.status = "waiting";
+      item.reason = "Waiting for an available place";
+      continue;
+    }
+    const next = assign(item.key, selected, new Set());
+    if (!next) {
+      item.status = "waiting";
+      item.reason = "Waiting for an independent reviewer";
+      delete item.choice;
+      continue;
+    }
+    selected = next;
+    places--;
+  }
+  for (const item of result) {
+    if (item.status === "candidate") item.choice = selected.get(item.key);
+  }
+  return result;
+}

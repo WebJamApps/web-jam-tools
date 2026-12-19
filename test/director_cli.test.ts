@@ -23,8 +23,8 @@ Deno.test("CLI refresh persists a PR list and refuses completion without final v
           draft: true,
           owner: "author",
           headRepository: null,
-          head: "head",
-          base: "old",
+          head: "b".repeat(40),
+          base: "c".repeat(40),
           baseBranch: "dev",
         }]),
       read: () => {
@@ -77,10 +77,24 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       "Respect guards.",
     ];
     let calls = 0;
+    const snapshot = await discoverFixture({
+      kind: "epic",
+      ref: { repo: "WebJamApps/web-jam-tools", number: 2352 },
+    });
+    let designVerified = false;
     const options = {
       director,
       readiness,
-      discover: discoverFixture,
+      discoverySource: {
+        issue: (ref: { number: number }) =>
+          Promise.resolve(snapshot.issues.find((item) => item.ref.number === ref.number)!),
+        children: () => Promise.resolve([snapshot.issues[1].ref]),
+        blockers: () => Promise.resolve([]),
+        openIssues: () => Promise.resolve([]),
+        openEpics: () => Promise.resolve([]),
+      },
+      verifyEpic: () => Promise.resolve(designVerified),
+      verifyClosed: () => Promise.resolve(false),
       launch: (input: { effort: string; ultracode: boolean }) => {
         calls++;
         assertEquals(input.effort, "xhigh");
@@ -98,6 +112,33 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
     };
     await assertRejects(() => directorCommand(args.with(2, "Other/web-jam-tools"), options));
     assertEquals(calls, 0);
+    await assertRejects(() => directorCommand(args, options));
+    assertEquals(calls, 0);
+    designVerified = true;
+    const key = "webjamapps/web-jam-tools#2355";
+    const plan = await directorCommand(["plan", run.runId], {
+      ...options,
+      planEvidence: {
+        places: 2,
+        active: [],
+        manual: [],
+        contributors: { [key]: [] },
+        reviewerSlots: { Astra: 1 },
+        choices: {
+          [key]: [{
+            worker: "Opus",
+            reviewer: "Astra",
+            eligible: true,
+            reviewerEligible: true,
+            workerAvailable: true,
+            reviewerAvailable: true,
+            minutes: 30,
+            uncertain: true,
+          }],
+        },
+      },
+    }) as { status: string }[];
+    assertEquals(plan[0].status, "candidate");
     await directorCommand(args, options);
     const saved = await readRun(run.runId, director);
     assert("record" in saved);

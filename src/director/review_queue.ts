@@ -1,0 +1,115 @@
+/** A fresh review queue is advisory; dispatch and guarded push recheck their own evidence. */
+import type { PullRequest } from "./pull_requests.ts";
+import { decideReview, type ReviewDecision, type ReviewEvidence } from "./review_decision.ts";
+
+export interface QueueItemEvidence {
+  pullRequest: PullRequest;
+  /** Read separately from PR metadata immediately before this decision. */
+  currentBaseTip?: string;
+  review?: ReviewEvidence;
+  activeAuthor: boolean | null;
+  repairInProgress: boolean | null;
+  repairAccess: "allowed" | "denied" | "unknown";
+}
+
+export interface QueueItemDecision {
+  repository: string;
+  number: number;
+  action: ReviewDecision["kind"] | "repair-base" | "active" | "closed";
+  reason: string;
+}
+
+export function reviewQueue(items: readonly QueueItemEvidence[], limit: number | null = 4): {
+  items: QueueItemDecision[];
+  ready: number;
+  mayAssignNewIssues: boolean;
+} {
+  if (!Array.isArray(items) || (limit !== null && (!Number.isSafeInteger(limit) || limit < 0))) {
+    throw new Error("Invalid queue evidence or limit");
+  }
+  const seen = new Set<string>();
+  const decisions: QueueItemDecision[] = [];
+  let ready = 0;
+  let unknown = 0;
+  for (const item of items) {
+    const pr = item?.pullRequest;
+    if (!pr || !pr.repository || !Number.isSafeInteger(pr.number) || pr.number < 1) {
+      throw new Error("Invalid queue target");
+    }
+    const key = `${pr.repository.toLowerCase()}#${pr.number}`;
+    if (seen.has(key)) throw new Error("Duplicate queue target");
+    seen.add(key);
+    const target = { repository: pr.repository, number: pr.number };
+    if (pr.state === "closed" || pr.state === "merged") {
+      decisions.push({ ...target, action: "closed", reason: pr.state });
+      continue;
+    }
+    if (
+      pr.state !== "open" || typeof item.activeAuthor !== "boolean" ||
+      typeof item.repairInProgress !== "boolean"
+    ) {
+      unknown++;
+      decisions.push({ ...target, action: "blocked", reason: "Ownership or state is unreadable" });
+      continue;
+    }
+    if (item.repairInProgress || (pr.draft && item.activeAuthor)) {
+      decisions.push({ ...target, action: "active", reason: "Existing work remains underway" });
+      continue;
+    }
+    if (!item.currentBaseTip || !/^[0-9a-f]{40}$/i.test(item.currentBaseTip)) {
+      unknown++;
+      decisions.push({ ...target, action: "blocked", reason: "The live base tip is unreadable" });
+      continue;
+    }
+    if (pr.base !== item.currentBaseTip) {
+      decisions.push(
+        typeof pr.headRepository !== "string" || !pr.headRepository.trim() ||
+          item.repairAccess !== "allowed"
+          ? { ...target, action: "blocked", reason: "The source repository is unavailable" }
+          : { ...target, action: "repair-base", reason: "The target branch has changed" },
+      );
+      continue;
+    }
+    if (
+      !item.review || item.review.head !== pr.head || item.review.baseTip !== item.currentBaseTip
+    ) {
+      unknown++;
+      decisions.push({
+        ...target,
+        action: "blocked",
+        reason: "Review evidence does not match current refs",
+      });
+      continue;
+    }
+    if (item.review.mergeable === "conflicting") {
+      decisions.push(
+        typeof pr.headRepository !== "string" || !pr.headRepository.trim() ||
+          item.repairAccess !== "allowed"
+          ? { ...target, action: "blocked", reason: "Repair access is unavailable or unknown" }
+          : { ...target, action: "repair-base", reason: "The branch conflicts with its target" },
+      );
+      continue;
+    }
+    const decision = decideReview(item.review);
+    if (
+      (decision.kind === "fix-small" || decision.kind === "fix-implementer") &&
+      (typeof pr.headRepository !== "string" || !pr.headRepository.trim() ||
+        item.repairAccess !== "allowed")
+    ) {
+      decisions.push({
+        ...target,
+        action: "blocked",
+        reason: "Repair access is unavailable or unknown",
+      });
+      continue;
+    }
+    if (decision.kind === "ready") {
+      ready++;
+      decisions.push({ ...target, action: "ready", reason: `Approved by ${decision.reviewer}` });
+    } else {
+      if (decision.kind === "blocked") unknown++;
+      decisions.push({ ...target, action: decision.kind, reason: decision.reason });
+    }
+  }
+  return { items: decisions, ready, mayAssignNewIssues: limit === null || ready + unknown < limit };
+}

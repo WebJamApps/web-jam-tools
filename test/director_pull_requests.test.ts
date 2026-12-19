@@ -10,8 +10,8 @@ function row(number: number) {
     draft: number === 1,
     merged_at: null,
     user: { login: "worker" },
-    head: { repo: { full_name: "fork/project" }, sha: "head" },
-    base: { repo: { full_name: "WebJamApps/project" }, ref: "dev", sha: "base" },
+    head: { repo: { full_name: "fork/project" }, sha: "a".repeat(40) },
+    base: { repo: { full_name: "WebJamApps/project" }, ref: "dev", sha: "b".repeat(40) },
   };
 }
 
@@ -69,7 +69,7 @@ Deno.test("repository PR reads fail closed on incomplete or inconsistent evidenc
 });
 
 Deno.test("a missing source repository does not hide other PRs or a known closure", async () => {
-  const restricted = { ...row(1), head: { repo: null, sha: "head" } };
+  const restricted = { ...row(1), head: { repo: null, sha: "a".repeat(40) } };
   const source = githubPullRequests((args) =>
     Promise.resolve({
       code: 0,

@@ -25,7 +25,8 @@ function validate(pr: PullRequest, repository: string): void {
   issueKey({ repo: pr.repository, number: pr.number });
   if (
     !["open", "closed", "merged"].includes(pr.state) || typeof pr.draft !== "boolean" ||
-    !pr.title?.trim() || !pr.owner?.trim() || !pr.head?.trim() || !pr.base?.trim() ||
+    !pr.title?.trim() || !pr.owner?.trim() || !/^[0-9a-f]{40}$/i.test(pr.head) ||
+    !/^[0-9a-f]{40}$/i.test(pr.base) ||
     !pr.baseBranch?.trim() || (pr.headRepository !== null && !pr.headRepository?.trim())
   ) throw new Error("Incomplete pull request evidence");
 }

@@ -11,6 +11,12 @@ ${must ? "### 🛑 Must Fix Items\n- 🛑 Fix bug" : "### Must Fix Items\n✅ No
 
 ${suggestions ? "### 🟡 Suggestions\n- 🟡 Remove debug" : "### Suggestions\n✅ None"}
 
+### Checklist Verification
+- **Mergeability**: ✅ Clean.
+
+### Nits
+✅ None
+
 🤖 Reviewed by Codex — GPT-6.3 Astra`;
 }
 

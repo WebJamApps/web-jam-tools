@@ -16,8 +16,8 @@ function pr(number: number): PullRequest {
     draft: false,
     owner: "author",
     headRepository: repo,
-    head: "head",
-    base: "old-base",
+    head: "b".repeat(40),
+    base: "c".repeat(40),
     baseBranch: "dev",
   };
 }
@@ -26,11 +26,11 @@ Deno.test("refresh keeps stable approval, discovers arrivals and invalidates mov
   const previous: TrackedPullRequest[] = [1, 2, 3].map((number) => ({
     pullRequest: pr(number),
     baseTip: tip,
-    approval: { head: "head", baseTip: tip, reviewer: "reviewer" },
+    approval: { head: "b".repeat(40), baseTip: tip, reviewer: "reviewer" },
   }));
   const result = await refreshPullRequests(
     {
-      open: () => Promise.resolve([pr(1), { ...pr(2), head: "new" }, pr(3), pr(4)]),
+      open: () => Promise.resolve([pr(1), { ...pr(2), head: "d".repeat(40) }, pr(3), pr(4)]),
       read: () => {
         throw new Error("unexpected read");
       },

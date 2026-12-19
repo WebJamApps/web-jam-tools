@@ -55,6 +55,9 @@ function parse(value: unknown, repository: string): PullRequest {
     base: nonempty(base.sha),
   };
   issueKey({ repo: repository, number: result.number });
+  if (!/^[0-9a-f]{40}$/i.test(result.head) || !/^[0-9a-f]{40}$/i.test(result.base)) {
+    throw new Error("Invalid pull request commit evidence");
+  }
   return result;
 }
 

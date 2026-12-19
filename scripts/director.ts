@@ -10,6 +10,8 @@ import {
 import { githubExistingWork, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
 import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
+import { type DirectorIssue, discover, type DiscoverySource } from "../src/director/discovery.ts";
+import { githubDiscovery } from "../src/director/discovery_github.ts";
 import {
   type DirectorOptions,
   recordObstacleReview,
@@ -19,6 +21,8 @@ import {
 } from "../src/director/run.ts";
 import { githubPullRequests } from "../src/director/pull_requests.ts";
 import type { PullRequestSource } from "../src/director/pull_request_refresh.ts";
+import { replanRun } from "../src/director/plan_run.ts";
+import type { PlanEvidence } from "../src/director/plan.ts";
 import type { ClaudeOutcome, ClaudeTurn } from "../src/director/claude.ts";
 import type { AgyOutcome } from "../src/director/agy.ts";
 import { chooseEffort, codexEfforts, type EffortContext } from "../src/director/effort.ts";
@@ -47,7 +51,11 @@ interface CommandOptions {
   director?: DirectorOptions;
   readiness?: ReadinessSource;
   discover?: DiscoveryProducer;
+  discoverySource?: DiscoverySource;
+  verifyEpic?: (issue: DirectorIssue) => Promise<boolean>;
+  verifyClosed?: (issue: DirectorIssue) => Promise<boolean>;
   pullRequests?: PullRequestSource;
+  planEvidence?: PlanEvidence;
   codexLevels?: (model: string) => Promise<string[]>;
   pickup?: PickupSource;
   capacity?: PickupSource["capacity"];
@@ -100,6 +108,16 @@ export async function directorCommand(
   args: string[],
   options: CommandOptions = {},
 ): Promise<unknown> {
+  const discovery: DiscoveryProducer | undefined = options.discover ??
+    (options.verifyEpic && options.verifyClosed
+      ? (scope) =>
+        discover(
+          options.discoverySource ?? githubDiscovery(),
+          scope,
+          options.verifyEpic!,
+          options.verifyClosed!,
+        )
+      : undefined);
   const [command, ...rest] = args;
   if (command === "resume" && rest.length <= 1) return await resumeRun(rest[0], options.director);
   if (command === "resume-claude" && rest.length === 3) {
@@ -143,7 +161,7 @@ export async function directorCommand(
       pickup,
       triage: options.triage,
       ultracodeEvidence: options.ultracodeEvidence,
-      discover: options.discover,
+      discover: discovery,
       readiness: options.readiness ?? githubReadiness(githubExistingWork(repoDir)),
     };
     if (command === "reconcile-stale") {
@@ -208,6 +226,12 @@ export async function directorCommand(
       options.director,
     );
   }
+  if (command === "plan" && rest.length === 1) {
+    if (!discovery || !options.planEvidence) {
+      throw new Error("Planning requires verified discovery and capacity evidence");
+    }
+    return await replanRun(rest[0], discovery, options.planEvidence, options.director);
+  }
   if (
     (command === "prepare-opus-fallback" && rest.length === 4) ||
     ((command === "launch-opus-fallback" || command === "reconcile-opus-fallback") &&
@@ -221,7 +245,7 @@ export async function directorCommand(
       (home && options.capacity ? githubPickup(home, options.capacity) : undefined);
     if (!pickup) throw new Error("A verified capacity and guarded pickup source is required");
     const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
-    const settings = { readiness, discover: options.discover, pickup, director: options.director };
+    const settings = { readiness, discover: discovery, pickup, director: options.director };
     if (command === "prepare-opus-fallback") {
       return await prepareOpusFallback(runId, subject, issueNumber(third), settings);
     }
@@ -248,7 +272,7 @@ export async function directorCommand(
       selectionReason: selection.reason,
     }, {
       readiness,
-      discover: options.discover,
+      discover: discovery,
       director: options.director,
       launch: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
@@ -291,7 +315,7 @@ export async function directorCommand(
         { cwd: repoDir, prompt, model, effort, ultracode },
         {
           readiness,
-          discover: options.discover,
+          discover: discovery,
           fableChosen: false,
           director: options.director,
           launch: options.launch,
@@ -310,7 +334,7 @@ export async function directorCommand(
         selectionReason: selection.reason,
       },
       prompt,
-      { readiness, discover: options.discover, director: options.director },
+      { readiness, discover: discovery, director: options.director },
     );
     return { selection, result };
   }

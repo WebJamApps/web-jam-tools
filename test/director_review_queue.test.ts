@@ -1,0 +1,98 @@
+import { assertEquals } from "@std/assert";
+import { type QueueItemEvidence, reviewQueue } from "../src/director/review_queue.ts";
+
+function item(number: number): QueueItemEvidence {
+  const head = "a".repeat(40), base = "b".repeat(40);
+  return {
+    pullRequest: {
+      repository: "WebJamApps/example",
+      number,
+      title: `PR ${number}`,
+      state: "open",
+      draft: false,
+      owner: "author",
+      headRepository: "WebJamApps/example",
+      head,
+      base,
+      baseBranch: "dev",
+    },
+    currentBaseTip: base,
+    activeAuthor: false,
+    repairInProgress: false,
+    repairAccess: "allowed",
+    review: {
+      head,
+      reviewedHead: head,
+      baseTip: base,
+      reviewedBaseTip: base,
+      independent: true,
+      reviewer: "Codex — GPT-6.3 Astra",
+      checks: "passed",
+      mergeable: "clean",
+      findings: {
+        reviews: [{
+          submittedAt: "2026-12-18T09:00:00Z",
+          body:
+            "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra",
+        }],
+        comments: [],
+      },
+    },
+  };
+}
+
+Deno.test("four approvals pause new work while fifth approval and repairs remain visible", () => {
+  const first = [1, 2, 3, 4].map(item);
+  assertEquals(reviewQueue(first).mayAssignNewIssues, false);
+  const fifth = reviewQueue([...first, item(5)]);
+  assertEquals(fifth.ready, 5);
+  assertEquals(reviewQueue(first, null).mayAssignNewIssues, true);
+  const changed = { ...first[0], currentBaseTip: "c".repeat(40) };
+  const afterMerge = reviewQueue([changed, ...first.slice(1)]);
+  assertEquals(afterMerge.items[0].action, "repair-base");
+  assertEquals(afterMerge.ready, 3);
+  assertEquals(afterMerge.mayAssignNewIssues, true);
+});
+
+Deno.test("unknown evidence and active drafts stay out of the ready count", () => {
+  const draft = item(1);
+  draft.pullRequest.draft = true;
+  draft.activeAuthor = true;
+  const unknown = { ...item(2), currentBaseTip: undefined };
+  const changed = item(3);
+  changed.review = { ...changed.review!, reviewedHead: "d".repeat(40) };
+  const decisions = reviewQueue([draft, unknown, changed]);
+  assertEquals(decisions.items.map((row) => row.action), ["active", "blocked", "review"]);
+  assertEquals(decisions.ready, 0);
+});
+
+Deno.test("a conflict needs repair while a restricted fork is held", () => {
+  const conflicting = item(1);
+  conflicting.review = { ...conflicting.review!, mergeable: "conflicting" };
+  const restricted = item(2);
+  restricted.currentBaseTip = "c".repeat(40);
+  restricted.repairAccess = "denied";
+  assertEquals(reviewQueue([conflicting, restricted]).items.map((row) => row.action), [
+    "repair-base",
+    "blocked",
+  ]);
+});
+
+Deno.test("unknown evidence cannot allow a fifth issue assignment", () => {
+  const unknown = { ...item(4), currentBaseTip: undefined };
+  const result = reviewQueue([item(1), item(2), item(3), unknown]);
+  assertEquals(result.ready, 3);
+  assertEquals(result.mayAssignNewIssues, false);
+});
+
+Deno.test("approved idle drafts count toward the limit while an active author retains the draft", () => {
+  const drafts = [1, 2, 3, 4].map(item).map((entry) => ({
+    ...entry,
+    pullRequest: { ...entry.pullRequest, draft: true },
+  }));
+  const queue = reviewQueue(drafts);
+  assertEquals(queue.ready, 4);
+  assertEquals(queue.mayAssignNewIssues, false);
+  drafts[0].activeAuthor = true;
+  assertEquals(reviewQueue(drafts).items[0].action, "active");
+});

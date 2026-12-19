@@ -32,6 +32,18 @@ function signedReviewer(body: string): string | undefined {
   return match?.[1];
 }
 
+function section(body: string, name: string): string | undefined {
+  const lines = body.split(/\r?\n/);
+  const indexes = lines.flatMap((line, index) => line.trim() === name ? [index] : []);
+  if (indexes.length !== 1) return undefined;
+  const start = indexes[0] + 1;
+  let end = start;
+  while (
+    end < lines.length && !/^#{1,3} /.test(lines[end]) && !/^🤖 Reviewed by /u.test(lines[end])
+  ) end++;
+  return lines.slice(start, end).join("\n").trim();
+}
+
 /** No approval, reviewer, check or findings read is inferred from an absent value. */
 export function decideReview(evidence: ReviewEvidence): ReviewDecision {
   if (!evidence || !evidence.head || !evidence.baseTip) {
@@ -73,9 +85,16 @@ export function decideReview(evidence: ReviewEvidence): ReviewDecision {
     if (verdicts.length !== 1) {
       return { kind: "blocked", reason: "The review verdict is unreadable" };
     }
-    const red = /^- 🛑 \S/mu.test(body) && /^### 🛑 Must Fix Items\s*$/mu.test(body);
-    const yellow = /^- 🟡 \S/mu.test(body) && /^### 🟡 Suggestions\s*$/mu.test(body);
-    if ((/^- 🛑 /mu.test(body) && !red) || (/^- 🟡 /mu.test(body) && !yellow)) {
+    const redSection = section(body, "### 🛑 Must Fix Items");
+    const yellowSection = section(body, "### 🟡 Suggestions");
+    const red = redSection !== undefined && /^- 🛑 \S/mu.test(redSection);
+    const yellow = yellowSection !== undefined && /^- 🟡 \S/mu.test(yellowSection);
+    const redCount = (body.match(/^- 🛑 /gmu) ?? []).length;
+    const yellowCount = (body.match(/^- 🟡 /gmu) ?? []).length;
+    if (
+      redCount !== (redSection?.match(/^- 🛑 /gmu) ?? []).length ||
+      yellowCount !== (yellowSection?.match(/^- 🟡 /gmu) ?? []).length
+    ) {
       return { kind: "blocked", reason: "Finding sections are unreadable" };
     }
     if (verdicts[0][1] === "🛑 Changes Requested" && !red) {
@@ -89,12 +108,21 @@ export function decideReview(evidence: ReviewEvidence): ReviewDecision {
     if (finding.source === "review") {
       if (
         verdicts[0][1] === "✅ Approved" &&
-        !/^### Must Fix Items[ \t]*\r?\n✅ None[ \t]*$/mu.test(body)
+        (section(body, "### Must Fix Items") !== "✅ None" || redSection !== undefined)
       ) {
         return { kind: "blocked", reason: "Must Fix findings are unreadable" };
       }
-      if (!yellow && !/^### Suggestions[ \t]*\r?\n✅ None[ \t]*$/mu.test(body)) {
+      if (
+        (!yellow && section(body, "### Suggestions") !== "✅ None") ||
+        (yellow && section(body, "### Suggestions") !== undefined)
+      ) {
         return { kind: "blocked", reason: "Suggestions are unreadable" };
+      }
+      if (
+        !section(body, "### Checklist Verification") ||
+        (section(body, "### Nits") === undefined && section(body, "### 🔵 Nits") === undefined)
+      ) {
+        return { kind: "blocked", reason: "Review sections are incomplete" };
       }
     } else if (!red && !yellow) {
       return { kind: "blocked", reason: "Review follow-up findings are unreadable" };
