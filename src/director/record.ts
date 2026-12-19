@@ -67,6 +67,7 @@ export type HandoffOutcomeStatus = "dispatched" | "uncertain" | "identity-mismat
 export interface Handoff {
   id: string;
   intendedAt: string;
+  started?: { sessionRef: string; reportedModel: string };
   outcome?: {
     status: HandoffOutcomeStatus;
     recordedAt: string;
@@ -440,6 +441,12 @@ function checkWorker(value: unknown, where: string): void {
 function checkHandoff(value: Obj, where: string): void {
   text(value.id, `${where}.id`);
   text(value.intendedAt, `${where}.intendedAt`);
+  if (value.started !== undefined) {
+    if (!isObj(value.started)) fail(`${where}.started`, "must be an object");
+    text(value.started.sessionRef, `${where}.started.sessionRef`);
+    optionalSessionRef(value.started.sessionRef, `${where}.started.sessionRef`);
+    text(value.started.reportedModel, `${where}.started.reportedModel`);
+  }
   if (value.outcome === undefined) return;
   if (!isObj(value.outcome)) fail(`${where}.outcome`, "must be an object");
   oneOf(value.outcome.status, OUTCOMES, `${where}.outcome.status`);
@@ -1094,6 +1101,13 @@ export function recordHandoffOutcome(
   if (!assignment) throw new RecordRuleError(`${key} has no active assignment in this run`);
   const handoff = assignment.handoffs.find((item) => item.id === handoffId);
   if (!handoff) throw new RecordRuleError(`Handoff ${handoffId} does not belong to ${key}`);
+  if (
+    handoff.started &&
+    (evidence.sessionRef !== handoff.started.sessionRef ||
+      evidence.reportedModel !== handoff.started.reportedModel)
+  ) {
+    throw new RecordRuleError("The final worker identity differs from its observed start");
+  }
   if (handoff.outcome && handoff.outcome.status !== "uncertain") {
     throw new RecordRuleError(
       `Handoff ${handoffId} already recorded ${handoff.outcome.status}; it is not rewritten`,

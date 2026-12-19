@@ -23,10 +23,12 @@ async function workerIdentity(assignment: Assignment, options: DirectorOptions):
     : assignment.worker.tool === "claude-code"
     ? "CLAUDE_CODE_SESSION_ID"
     : "AGY_CONVERSATION_ID";
-  if (!assignment.worker.sessionRef || env(variable) !== assignment.worker.sessionRef) {
+  const sessionRef = assignment.worker.sessionRef ??
+    assignment.handoffs.at(-1)?.started?.sessionRef;
+  if (!sessionRef || env(variable) !== sessionRef) {
     throw new Error("The posting session is not the assigned reviewer");
   }
-  return await verifiedWorkerAuthor(assignment.worker, options);
+  return await verifiedWorkerAuthor({ ...assignment.worker, sessionRef }, options);
 }
 
 async function refs(assignment: Assignment, source: PullRequestSource): Promise<void> {
@@ -60,7 +62,11 @@ export async function captureReviewPost(
     saved.record.recoveryPending !== undefined
   ) throw new Error("The active run is unavailable");
   const matches = saved.record.assignments.filter((item) =>
-    item.status === "dispatched" && item.targetKind === "pr" && item.skill === "pr-review" &&
+    (item.status === "dispatched" ||
+      (item.status === "intended" && item.worker.tool === "agy" &&
+        item.prAction?.launchConsumed === true &&
+        item.handoffs.at(-1)?.started?.reportedModel === item.worker.model)) &&
+    item.targetKind === "pr" && item.skill === "pr-review" &&
     item.repository.toLowerCase() === repo.toLowerCase() && item.number === number &&
     item.handoffs.at(-1)?.id === handoffId
   );
@@ -108,7 +114,7 @@ export async function captureReviewPost(
     const post = {
       key: assignment.key,
       handoffId,
-      sessionId: assignment.worker.sessionRef!,
+      sessionId: assignment.worker.sessionRef ?? assignment.handoffs.at(-1)!.started!.sessionRef,
       reviewer: author,
       head: action.head,
       baseTip: action.baseTip,
@@ -159,7 +165,7 @@ export async function saveReviewPost(
     const post = {
       key: current.key,
       handoffId: capture.handoffId,
-      sessionId: current.worker.sessionRef!,
+      sessionId: current.worker.sessionRef ?? current.handoffs.at(-1)!.started!.sessionRef,
       reviewer: capture.author,
       head: action.head,
       baseTip: action.baseTip,

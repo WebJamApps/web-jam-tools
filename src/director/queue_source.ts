@@ -8,6 +8,7 @@ import { listRuns, readRun } from "./store.ts";
 import { githubQueueFacts } from "./queue_github.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import type { RecoverySources } from "./recovery.ts";
+import { smallFixWorkers } from "./small_fix_assessment.ts";
 
 export function githubQueueSource(
   runId: string,
@@ -110,6 +111,15 @@ export function githubQueueSource(
           stoppedCheckout,
         )
         : {};
+      if (facts.review && Array.isArray(saved.record.smallFixAssessments)) {
+        const workers = await smallFixWorkers(
+          runId,
+          { repo: repository, number },
+          facts.review,
+          options,
+        );
+        if (workers.length) facts.review = { ...facts.review, onlySmallSuggestions: true };
+      }
       if (baseTip) {
         const latest = await pullRequests.read(repository, number);
         const latestBase = await pullRequests.baseTip(repository, pullRequest.baseBranch);

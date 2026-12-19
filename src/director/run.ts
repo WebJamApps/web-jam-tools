@@ -1086,6 +1086,35 @@ export function consumePrLaunch(
   );
 }
 
+/** Save the identity emitted by the consumed agy launch before its worker may post a review. */
+export function recordAgyPrStart(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionRef: string,
+  model: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key), handoff = assignment?.handoffs.at(-1);
+      if (
+        !assignment || assignment.targetKind !== "pr" || assignment.worker.tool !== "agy" ||
+        assignment.worker.model !== model ||
+        assignment.status !== "intended" || assignment.prAction?.launchConsumed !== true ||
+        !handoff || handoff.id !== handoffId ||
+        handoff.outcome || handoff.started || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionRef)
+      ) throw new DirectorRefusal("conflict", "The agy PR start is not current");
+      handoff.started = { sessionRef, reportedModel: model };
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
 /** Record what the worker's own result showed after dispatch; see `recordHandoffOutcome`. */
 export function recordOutcome(
   runId: string,

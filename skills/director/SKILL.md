@@ -115,6 +115,12 @@ body file. Finish with `finish-pr <run-id>
 `prepare-pr`, spawn the returned task, and observe its session before it posts. A failed or
 uncertain guarded post remains on hold; do not retry it without reconciling the saved state.
 
+When only Suggestions remain and they are small enough for a cheaper qualified worker, inspect
+`challenge-small-fix <run-id> <repo> <pr>`. If the findings support that judgment, send
+`{"digest":"<challenge digest>","small":true,"workers":["Luna"]}` on stdin to `attest-small-fix`
+with the same arguments, listing only workers qualified for those findings. A changed review
+invalidates the judgment. Must Fix items go to the implementing model.
+
 Filtered issue URLs and narrower issue lists are not supported by this command. Tell Josh that the
 requested scope is unavailable; do not substitute the repository-wide Urgent list.
 

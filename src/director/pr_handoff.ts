@@ -6,6 +6,7 @@ import {
   consumePrLaunch,
   type DirectorOptions,
   finishVerifiedPrAssignment,
+  recordAgyPrStart,
   recordOutcome,
   recordOutcomeAndQuestion,
   refreshPullRequestRun,
@@ -473,6 +474,23 @@ export async function launchPrHandoff(
         model: worker.model,
         cwd: action.worktree,
         prompt,
+        onStart: async (started) => {
+          const family = AGY_MODEL_FAMILIES.find((entry) =>
+            worker.model === `${entry.slugStem}-high`
+          );
+          if (
+            !family || ![worker.model, `${family.displayStem} (High)`].includes(started.model) ||
+            await Deno.realPath(started.cwd) !== await Deno.realPath(action.worktree)
+          ) throw new Error("The agy worker start did not match its handoff");
+          await recordAgyPrStart(
+            runId,
+            key,
+            handoffId,
+            started.sessionRef,
+            worker.model,
+            options.director,
+          );
+        },
       });
     } catch {
       outcome = { evidence: {}, turn: "unknown" };

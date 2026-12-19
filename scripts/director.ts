@@ -74,6 +74,7 @@ import {
 } from "../src/director/pr_attribution.ts";
 import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
 import { prepareDirectReview } from "../src/director/direct_review.ts";
+import { attestSmallFix, challengeSmallFix } from "../src/director/small_fix_assessment.ts";
 import {
   withAgyClaudeCapacity,
   withCodexCapacity,
@@ -432,6 +433,15 @@ export async function directorCommand(
       options.director,
       options.prAttributionSource,
     );
+    return { recorded: true };
+  }
+  if ((command === "challenge-small-fix" || command === "attest-small-fix") && rest.length === 3) {
+    if (!queueSource) throw new Error("A current PR queue is required");
+    const ref = { repo: rest[1], number: issueNumber(rest[2]) };
+    if (command === "challenge-small-fix") {
+      return await challengeSmallFix(runId, ref, queueSource, options.director);
+    }
+    await attestSmallFix(runId, ref, options.assessmentInput, queueSource, options.director);
     return { recorded: true };
   }
   const readPlan = options.readPlanEvidence
@@ -906,6 +916,8 @@ export async function directorCommand(
     'attest-plan <run-id> (stdin: {"digest":"...","places":2,"choices":[...]})',
     "challenge-pr-authors <run-id> <repo> <pr>",
     'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
+    "challenge-small-fix <run-id> <repo> <pr>",
+    'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
     "challenge-limit <run-id> <allowance>",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
     "reconcile-limit <run-id> <codex|agy-claude-gpt>",
@@ -999,6 +1011,7 @@ if (import.meta.main) {
         "attest-human-closed",
         "attest-plan",
         "attest-pr-authors",
+        "attest-small-fix",
       ]
         .includes(Deno.args[0])
     ) {

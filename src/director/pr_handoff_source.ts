@@ -25,6 +25,7 @@ import { listRuns, readRun } from "./store.ts";
 import { allowanceForWorker, type Assignment, isActive, type WorkerRef } from "./record.ts";
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
+import { smallFixWorkers } from "./small_fix_assessment.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
 const runCommand: Command = async (name, args, cwd) => {
@@ -115,6 +116,11 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       ) throw new Error("The current PR does not need this action");
       const reviewer = skill === "pr-review" ? modelIdentity(worker.model) : "astra";
       const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);
+      const smallWorkers = action === "fix-small" && item.review
+        ? await smallFixWorkers(runId, { repo: repository, number }, item.review, options)
+        : [];
+      const workerIdentity = modelIdentity(worker.model),
+        originalIdentity = implementer && modelIdentity(implementer);
       const eligible = !!reviewer && contributors.length > 0 &&
         reviewerEligible(
           contributors[0],
@@ -124,6 +130,11 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         ) &&
         (action !== "fix-implementer" ||
           (!!implementer && modelIdentity(implementer) === modelIdentity(worker.model))) &&
+        (action !== "fix-small" ||
+          (!!workerIdentity && !!originalIdentity && Number.isSafeInteger(ranks[workerIdentity]) &&
+            Number.isSafeInteger(ranks[originalIdentity]) &&
+            ranks[workerIdentity] < ranks[originalIdentity] &&
+            smallWorkers.some((candidate) => modelIdentity(candidate) === workerIdentity))) &&
         (action !== "repair-base" ||
           ["luna", "haiku", "hydrogen"].includes(modelIdentity(worker.model) ?? ""));
       let supported = false;
