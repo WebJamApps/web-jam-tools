@@ -51,6 +51,9 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
           choices: {
             [key]: [{
               worker: "gpt-6.1-terra",
+              tool: "codex" as const,
+              effort: "high",
+              allowance: "codex" as const,
               reviewer: "Astra",
               eligible: true,
               reviewerEligible: true,
@@ -107,7 +110,11 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
       () =>
         verifyNewWorkPolicy(
           run.runId,
-          { repository: EPIC_SCOPE.repository, number: 2355, model: "gpt-6.1-terra" },
+          {
+            repository: EPIC_SCOPE.repository,
+            number: 2355,
+            worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          },
           source,
           options,
         ),

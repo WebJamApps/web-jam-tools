@@ -110,6 +110,9 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       choices: {
         [key]: [{
           worker: "claude-opus-5-5",
+          tool: "claude-code" as const,
+          effort: "xhigh",
+          allowance: "claude-code" as const,
           reviewer: "Astra",
           eligible: true,
           reviewerEligible: true,
@@ -160,6 +163,17 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       planEvidence,
     }) as { status: string }[];
     assertEquals(plan[0].status, "candidate");
+    const otherEffort = {
+      ...planEvidence,
+      choices: { [key]: [{ ...planEvidence.choices[key][0], effort: "high" }] },
+    };
+    await assertRejects(() =>
+      directorCommand(args, {
+        ...options,
+        readPlanEvidence: () => Promise.resolve(otherEffort),
+      })
+    );
+    assertEquals(calls, 0);
     await directorCommand(args, options);
     const saved = await readRun(run.runId, director);
     assert("record" in saved);

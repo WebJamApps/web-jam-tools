@@ -106,6 +106,9 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
             choices: {
               "webjamapps/web-jam-tools#2355": [{
                 worker: "claude-opus-5-5",
+                tool: "claude-code" as const,
+                effort: "high",
+                allowance: "claude-code" as const,
                 reviewer: "Astra",
                 eligible: true,
                 reviewerEligible: true,

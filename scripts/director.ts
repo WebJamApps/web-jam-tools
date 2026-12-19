@@ -181,7 +181,12 @@ export async function directorCommand(
       clock: options.monitorClock,
     });
   }
-  function policy(runId: string, repository: string, number: number, model: string) {
+  function policy(
+    runId: string,
+    repository: string,
+    number: number,
+    worker: import("../src/director/record.ts").WorkerRef,
+  ) {
     if (!discovery || !options.readPlanEvidence || !options.queueSource) {
       throw new Error("Dispatch requires current planning and review queue evidence");
     }
@@ -192,7 +197,7 @@ export async function directorCommand(
     };
     return async () => {
       await replanRun(runId, source.discover, await source.plan(), options.director);
-      await verifyNewWorkPolicy(runId, { repository, number, model }, source, options.director);
+      await verifyNewWorkPolicy(runId, { repository, number, worker }, source, options.director);
     };
   }
   if (command === "resume" && rest.length <= 1) {
@@ -246,8 +251,11 @@ export async function directorCommand(
       triage: options.triage,
       ultracodeEvidence: options.ultracodeEvidence,
       discover: discovery,
-      beforeLaunch: (repository: string, number: number, model: string) =>
-        policy(runId, repository, number, model)(),
+      beforeLaunch: (
+        repository: string,
+        number: number,
+        worker: import("../src/director/record.ts").WorkerRef,
+      ) => policy(runId, repository, number, worker)(),
       readiness: options.readiness ?? githubReadiness(githubExistingWork(repoDir)),
     };
     if (command === "reconcile-stale") {
@@ -416,8 +424,11 @@ export async function directorCommand(
       discover: discovery,
       pickup,
       director: options.director,
-      beforeLaunch: (repository: string, number: number, model: string) =>
-        policy(runId, repository, number, model)(),
+      beforeLaunch: (
+        repository: string,
+        number: number,
+        worker: import("../src/director/record.ts").WorkerRef,
+      ) => policy(runId, repository, number, worker)(),
     };
     if (command === "prepare-opus-fallback") {
       return await prepareOpusFallback(runId, subject, issueNumber(third), settings);
@@ -446,7 +457,11 @@ export async function directorCommand(
     }, {
       readiness,
       discover: discovery,
-      beforeLaunch: policy(runId, repository, issueNumber(numberText), model),
+      beforeLaunch: policy(runId, repository, issueNumber(numberText), {
+        tool: "agy",
+        model,
+        effort,
+      }),
       director: options.director,
       agyClaudeUsage: options.agyClaudeUsage,
       launch: options.launchAgy,
@@ -491,7 +506,12 @@ export async function directorCommand(
         {
           readiness,
           discover: discovery,
-          beforeLaunch: policy(runId, repository, number, model),
+          beforeLaunch: policy(runId, repository, number, {
+            tool: "claude-code",
+            model,
+            effort,
+            ultracode,
+          }),
           fableChosen: false,
           director: options.director,
           launch: options.launch,
@@ -514,7 +534,7 @@ export async function directorCommand(
         readiness,
         discover: discovery,
         director: options.director,
-        beforeLaunch: policy(runId, repository, number, model),
+        beforeLaunch: policy(runId, repository, number, { tool: "codex", model, effort }),
       },
     );
     return { selection, result };

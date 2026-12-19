@@ -2,14 +2,14 @@
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { planDiscovery, type PlanEvidence } from "./plan.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
-import { isActive } from "./record.ts";
+import { allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
 import { type DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { DirectorRefusal } from "./identity.ts";
 
 export async function verifyNewWorkPolicy(
   runId: string,
-  target: { repository: string; number: number; model: string },
+  target: { repository: string; number: number; worker: WorkerRef },
   source: { discover: DiscoveryProducer; plan: () => Promise<PlanEvidence>; queue: QueueSource },
   options: DirectorOptions = {},
 ): Promise<void> {
@@ -20,12 +20,18 @@ export async function verifyNewWorkPolicy(
   const active = run.record.assignments.filter((item) => isActive(item) && item.targetKind !== "pr")
     .filter((item) =>
       !(item.key.toLowerCase() === key && item.status === "intended" &&
-        item.worker.model === target.model)
+        item.worker.model === target.worker.model && item.worker.tool === target.worker.tool &&
+        item.worker.effort === target.worker.effort)
     )
     .map((item) => item.key.toLowerCase());
   const plan = planDiscovery(snapshot, { ...await source.plan(), active });
   const candidate = plan.find((item) => item.key === key);
-  if (candidate?.status !== "candidate" || candidate.choice?.worker !== target.model) {
+  if (
+    candidate?.status !== "candidate" || candidate.choice?.worker !== target.worker.model ||
+    candidate.choice.tool !== target.worker.tool ||
+    candidate.choice.effort !== target.worker.effort ||
+    candidate.choice.allowance !== allowanceForWorker(target.worker)
+  ) {
     throw new DirectorRefusal("conflict", "The current plan does not select this worker and issue");
   }
   const queue = await refreshReviewQueue(runId, source.queue, undefined, options);

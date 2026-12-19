@@ -1,9 +1,15 @@
 /** Advisory whole-run plan. Every launch still goes through its live dispatch checks. */
 import { type DiscoverySnapshot, issueKey } from "./discovery.ts";
 import { modelIdentity } from "./model_identity.ts";
+import { allowanceForWorker, type Assignment, type WorkerTool } from "./record.ts";
+import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
+import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 
 export interface PlanChoice {
   worker: string;
+  tool: WorkerTool;
+  effort: string;
+  allowance: NonNullable<Assignment["allowance"]>;
   reviewer: string;
   eligible: boolean;
   reviewerEligible: boolean;
@@ -31,6 +37,19 @@ export interface PlannedIssue {
   criticalMinutes: number;
   sharedBy: number;
   choice?: PlanChoice;
+}
+
+function validTool(choice: PlanChoice): boolean {
+  const model = modelIdentity(choice.worker);
+  if (!model) return false;
+  if (choice.tool === "codex") {
+    return Object.values(CODEX_LABELS).some((name) => name.toLowerCase() === model);
+  }
+  if (choice.tool === "claude-code") {
+    return Object.values(CLAUDE_LABELS).some((name) => name.toLowerCase() === model);
+  }
+  return choice.tool === "agy" && choice.effort === "high" &&
+    AGY_MODEL_FAMILIES.some((family) => `${family.slugStem}-high` === choice.worker);
 }
 
 /** Prioritize shared prerequisites and long remaining paths without treating the plan as authority. */
@@ -77,6 +96,14 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     if (authors.some((item) => item === undefined)) continue;
     const viable = choices.filter((choice) =>
       choice && typeof choice.worker === "string" && !!choice.worker.trim() &&
+      ["codex", "claude-code", "agy"].includes(choice.tool) &&
+      typeof choice.effort === "string" && !!choice.effort.trim() &&
+      validTool(choice) &&
+      !!choice.allowance && choice.allowance === allowanceForWorker({
+          model: choice.worker,
+          tool: choice.tool,
+          effort: choice.effort,
+        }) &&
       typeof choice.reviewer === "string" && !!choice.reviewer.trim() &&
       !!modelIdentity(choice.worker) && modelIdentity(choice.worker) !== "josh" &&
       !!modelIdentity(choice.reviewer) &&

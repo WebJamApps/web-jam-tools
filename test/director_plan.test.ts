@@ -16,6 +16,9 @@ const issue = (number: number): DirectorIssue => ({
 });
 const choice: PlanChoice = {
   worker: "Terra",
+  tool: "codex",
+  effort: "high",
+  allowance: "codex",
   reviewer: "Astra",
   eligible: true,
   reviewerEligible: true,
@@ -102,6 +105,47 @@ Deno.test("a flexible task yields a scarce reviewer to an otherwise blocked task
   assertEquals(plan.filter((item) => item.status === "candidate").length, 2);
   assertEquals(plan.find((item) => item.key === key(2))?.choice?.reviewer, "Neon");
   assertEquals(plan.find((item) => item.key === key(3))?.choice?.reviewer, "Astra");
+});
+
+Deno.test("planning retains the selected Sonnet tool, allowance and effort", () => {
+  const task = issue(2);
+  const snapshot = {
+    selected: [task],
+    issues: [task],
+    children: [],
+    dependencies: [],
+    dependencyClear: [task],
+    cycles: [],
+    unverified: [],
+    selectedComplete: false,
+  };
+  const agy: PlanChoice = {
+    ...choice,
+    worker: "claude-sonnet-5-5-high",
+    tool: "agy",
+    effort: "high",
+    allowance: "agy-claude-gpt",
+  };
+  const claude: PlanChoice = {
+    ...choice,
+    worker: "claude-sonnet-5-5",
+    tool: "claude-code",
+    effort: "high",
+    allowance: "claude-code",
+  };
+  const input = {
+    places: 1,
+    active: [],
+    manual: [],
+    contributors: { [key(2)]: [] },
+    reviewerSlots: { Astra: 1 },
+    choices: { [key(2)]: [agy, { ...claude, workerAvailable: false }] },
+  };
+  assertEquals(planDiscovery(snapshot, input)[0].choice, agy);
+  input.choices[key(2)] = [{ ...agy, workerAvailable: false }, claude];
+  assertEquals(planDiscovery(snapshot, input)[0].choice, claude);
+  input.choices[key(2)] = [{ ...agy, allowance: "claude-code" }];
+  assertEquals(planDiscovery(snapshot, input)[0].status, "waiting");
 });
 
 Deno.test("model slugs and display labels do not create independent reviewers", () => {

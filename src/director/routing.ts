@@ -37,7 +37,11 @@ export async function launchOpusFallback(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
-    beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
+    beforeLaunch?: (
+      repository: string,
+      number: number,
+      worker: import("./record.ts").WorkerRef,
+    ) => Promise<void>;
     pickup: PickupSource;
     director?: DirectorOptions;
     launchAgy?: (
@@ -108,7 +112,7 @@ export async function launchOpusFallback(
   if (!options.beforeLaunch) {
     throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
   }
-  await options.beforeLaunch(assignment.repository, assignment.number, assignment.worker.model);
+  await options.beforeLaunch(assignment.repository, assignment.number, assignment.worker);
   await claimRoutingLaunch(runId, routeId, options.director);
   if (intent.workerLabel === "Terra") {
     return {
@@ -249,7 +253,11 @@ export async function prepareOpusFallback(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
-    beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
+    beforeLaunch?: (
+      repository: string,
+      number: number,
+      worker: import("./record.ts").WorkerRef,
+    ) => Promise<void>;
     pickup: PickupSource;
     director?: DirectorOptions;
   },
@@ -297,7 +305,9 @@ export async function prepareOpusFallback(
     await options.beforeLaunch(
       repo,
       number,
-      route.model === "Neon" ? "gemini-4-neon-high" : "gpt-6.1-terra",
+      route.model === "Neon"
+        ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
+        : { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" },
     );
     return { issue, route: { ...route, model: route.model as "Neon" | "Terra" }, report };
   };

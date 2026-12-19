@@ -44,7 +44,11 @@ export interface StaleOptions {
   triage: StaleSource;
   readiness: ReadinessSource;
   discover?: DiscoveryProducer;
-  beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
+  beforeLaunch?: (
+    repository: string,
+    number: number,
+    worker: import("./record.ts").WorkerRef,
+  ) => Promise<void>;
   pickup: PickupSource;
   director?: DirectorOptions;
   ultracodeEvidence?: import("./dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
@@ -167,7 +171,7 @@ export async function prepareStaleCorrection(
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
-    await options.beforeLaunch(repo, number, decision.request.worker.model);
+    await options.beforeLaunch(repo, number, decision.request.worker);
     return { decision, issue };
   };
   const first = await check();
@@ -337,7 +341,7 @@ export async function launchStaleCorrection(
   if (!options.beforeLaunch) {
     throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
   }
-  await options.beforeLaunch(assignment.repository, assignment.number, worker.model);
+  await options.beforeLaunch(assignment.repository, assignment.number, worker);
   const { intent, request } = await consumeStaleCorrection(runId, id, options);
   const target = `${request.repository.split("/")[1]}#${request.number}`;
   const prompt =
