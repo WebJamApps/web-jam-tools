@@ -18,6 +18,7 @@ import {
   recordOutcome,
   recordOutcomeAndQuestion,
   recordStaleTransition,
+  requireRecovered,
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import { agyModelLabel, ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
@@ -448,6 +449,7 @@ export async function reconcileStaleCorrection(
     saved.record.coordinator.sessionId !== coordinator.sessionId
   ) throw new DirectorRefusal("unreadable", "The owned run cannot be read");
   const intent = saved.record.staleIntents?.find((item) => item.id === id);
+  if (intent) requireRecovered(saved.record, intent.assignment);
   const assignment = intent && activeAssignment(saved.record, intent.assignment);
   if (
     !intent || intent.status !== "intended" || !assignment || assignment.status !== "intended" ||

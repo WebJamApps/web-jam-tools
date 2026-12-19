@@ -1,0 +1,183 @@
+/** Rebuild advisory state after a takeover without retrying an uncertain external action. */
+import type { DiscoveryProducer } from "./discovery_seam.ts";
+import type { PlanEvidence } from "./plan.ts";
+import { replanRun } from "./plan_run.ts";
+import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
+import { ACTIVE_STATUSES, type Assignment } from "./record.ts";
+import { type DirectorOptions, finishRecovery, releaseRecoveryHold, resumeRun } from "./run.ts";
+import { readRun } from "./store.ts";
+
+function unresolvedIntent(
+  record: import("./record.ts").RunRecord,
+  intent: { assignment: string; handoffId: string; status: string },
+): boolean {
+  if (intent.status !== "launching") return true;
+  const outcome = record.assignments.find((assignment) =>
+    assignment.key.toLowerCase() === intent.assignment.toLowerCase() &&
+    assignment.handoffs.some((handoff) => handoff.id === intent.handoffId)
+  )?.handoffs.find((handoff) => handoff.id === intent.handoffId)?.outcome;
+  return !outcome || !["dispatched", "failed"].includes(outcome.status);
+}
+
+export interface RecoverySources {
+  discover?: DiscoveryProducer;
+  plan?: () => Promise<PlanEvidence>;
+  queue?: QueueSource;
+  /** Reads the actual worker and worktree, including any uncommitted work; never starts a worker. */
+  inspect?: (assignment: Assignment) => Promise<{
+    worker: "running" | "stopped" | "unknown";
+    worktree: "unchanged" | "changed" | "unknown" | "none";
+  }>;
+}
+
+/** Recheck a held worker and the remaining plan before allowing a guarded retry. */
+export async function reconcileHeldAssignment(
+  runId: string,
+  key: string,
+  sources: {
+    inspect: NonNullable<RecoverySources["inspect"]>;
+    checkPlan: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
+  },
+  options: DirectorOptions = {},
+) {
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) ||
+    !saved.record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())
+  ) {
+    throw new Error("The assignment has no recovery hold");
+  }
+  const current = saved.record.assignments.find((item) =>
+    item.key.toLowerCase() === key.toLowerCase() && ACTIVE_STATUSES.includes(item.status)
+  );
+  const transfer = saved.record.transferIntents?.find((item) =>
+    item.assignment.toLowerCase() === key.toLowerCase() && item.status !== "completed"
+  );
+  const prelaunch = [...saved.record.routingIntents ?? [], ...saved.record.staleIntents ?? []]
+    .some((intent) =>
+      intent.assignment.toLowerCase() === key.toLowerCase() &&
+      (intent.status === "intended" || intent.status === "verified") &&
+      current?.status === "intended" && current.handoffs.at(-1)?.id === intent.handoffId
+    );
+  if (
+    [...saved.record.routingIntents ?? [], ...saved.record.staleIntents ?? []].some((intent) =>
+      intent.assignment.toLowerCase() === key.toLowerCase() && intent.status === "launching" &&
+      unresolvedIntent(saved.record, intent)
+    )
+  ) throw new Error("An earlier launch outcome remains uncertain");
+  if (!current) {
+    if (
+      transfer || saved.record.routingIntents?.some((item) =>
+        item.assignment.toLowerCase() === key.toLowerCase() && unresolvedIntent(saved.record, item)
+      ) ||
+      saved.record.staleIntents?.some((item) =>
+        item.assignment.toLowerCase() === key.toLowerCase() && unresolvedIntent(saved.record, item)
+      )
+    ) {
+      throw new Error("An unresolved handoff remains");
+    }
+  } else {
+    const observed = transfer
+      ? saved.record.assignments.find((item) =>
+        item.key.toLowerCase() === key.toLowerCase() &&
+        item.handoffs.at(-1)?.id === transfer.previousHandoffId && item.status === "released"
+      )
+      : current;
+    if (
+      !observed || current.prAction?.launchConsumed || observed.status === "uncertain" ||
+      observed.status === "identity-mismatch" ||
+      (!observed.handoffs.at(-1)?.outcome && !prelaunch) ||
+      observed.continuation && !observed.continuation.outcome
+    ) {
+      throw new Error("An external action outcome remains uncertain");
+    }
+    const evidence = await sources.inspect(structuredClone(observed));
+    if (
+      !evidence || evidence.worker !== "stopped" ||
+      evidence.worktree !== (observed.worktree ? "unchanged" : "none")
+    ) {
+      throw new Error("Worker or worktree evidence is not safe for a retry");
+    }
+  }
+  if (await sources.checkPlan(structuredClone(saved.record), key) !== true) {
+    throw new Error("The remaining plan does not authorize this retry");
+  }
+  return await releaseRecoveryHold(runId, key, JSON.stringify(saved.record), options);
+}
+
+export async function resumeAndReconcile(
+  runId: string | undefined,
+  sources: RecoverySources,
+  options: DirectorOptions = {},
+) {
+  const recoveryOptions = { ...options, markRecovery: true };
+  const resumed = await resumeRun(runId, recoveryOptions);
+  if (resumed.kind !== "resumed") return resumed;
+  const id = resumed.record.runId;
+  if (!sources.queue || !sources.inspect) {
+    throw new Error("Fresh queue and worker evidence are required for recovery");
+  }
+  if (resumed.record.scope.kind !== "prs") {
+    if (!sources.discover || !sources.plan) {
+      throw new Error("Fresh discovery and planning evidence are required for recovery");
+    }
+    await replanRun(id, sources.discover, await sources.plan(), recoveryOptions);
+  }
+  await refreshReviewQueue(id, sources.queue, undefined, recoveryOptions);
+  const current = await readRun(id, recoveryOptions);
+  if (!("record" in current)) throw new Error("The run cannot be read during recovery");
+  const report = [];
+  const holds = new Set<string>();
+  for (
+    const assignment of current.record.assignments.filter((item) =>
+      ACTIVE_STATUSES.includes(item.status)
+    )
+  ) {
+    let evidence: Awaited<ReturnType<NonNullable<RecoverySources["inspect"]>>>;
+    try {
+      evidence = await sources.inspect(structuredClone(assignment));
+    } catch {
+      evidence = { worker: "unknown", worktree: "unknown" };
+    }
+    if (
+      !evidence || !["running", "stopped", "unknown"].includes(evidence.worker) ||
+      !["unchanged", "changed", "unknown", "none"].includes(evidence.worktree) ||
+      (assignment.worktree && evidence.worktree === "none")
+    ) {
+      evidence = { worker: "unknown", worktree: "unknown" };
+    }
+    const pendingHandoff = !assignment.handoffs.at(-1)?.outcome;
+    const uncertainPush = assignment.prAction?.launchConsumed === true;
+    if (
+      evidence.worker !== "stopped" || evidence.worktree === "changed" ||
+      evidence.worktree === "unknown" || pendingHandoff || uncertainPush ||
+      assignment.status === "uncertain" || assignment.status === "identity-mismatch" ||
+      (assignment.continuation && !assignment.continuation.outcome)
+    ) holds.add(assignment.key);
+    report.push({
+      key: assignment.key,
+      worker: evidence.worker,
+      worktree: evidence.worktree,
+      pendingHandoff,
+      uncertainPush,
+    });
+  }
+  const transfers = (current.record.transferIntents ?? []).filter((intent) =>
+    intent.status !== "completed"
+  );
+  for (const intent of transfers) holds.add(intent.assignment);
+  for (const intent of current.record.routingIntents ?? []) {
+    if (unresolvedIntent(current.record, intent)) holds.add(intent.assignment);
+  }
+  for (const intent of current.record.staleIntents ?? []) {
+    if (unresolvedIntent(current.record, intent)) holds.add(intent.assignment);
+  }
+  const outstandingTransfers = transfers.map((intent) => intent.id);
+  const saved = await finishRecovery(
+    id,
+    JSON.stringify(current.record),
+    [...holds],
+    recoveryOptions,
+  );
+  return { kind: "reconciled" as const, record: saved, assignments: report, outstandingTransfers };
+}

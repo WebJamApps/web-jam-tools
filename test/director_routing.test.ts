@@ -9,7 +9,13 @@ import {
 import type { OpusCapacityEvidence } from "../src/director/quota.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
 import { activeAssignment } from "../src/director/record.ts";
-import { startRun } from "../src/director/run.ts";
+import {
+  claimRoutingLaunch,
+  finishAssignment,
+  recordOutcome,
+  startRun,
+} from "../src/director/run.ts";
+import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
 import { readRun } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
@@ -262,6 +268,38 @@ Deno.test("an interrupted label readback is reconciled without a second edit", (
     const before = await readRun(run.runId, director);
     assert("record" in before);
     const routeId = before.record.routingIntents![0].id;
+    const intent = before.record.routingIntents![0];
+    await fx.invocation(SESSION_A, `resume ${run.runId}`);
+    const sources = {
+      discover,
+      plan: () =>
+        Promise.resolve({
+          places: 1,
+          active: [],
+          manual: [],
+          choices: {},
+          contributors: {},
+          reviewerSlots: {},
+        }),
+      queue: { inspect: () => Promise.reject(new Error("unexpected")) },
+      inspect: () => Promise.resolve({ worker: "stopped" as const, worktree: "none" as const }),
+    };
+    await resumeAndReconcile(run.runId, sources, director);
+    await assertRejects(
+      () =>
+        reconcileOpusFallback(run.runId, routeId, {
+          readiness: dynamicReadiness,
+          discover,
+          pickup,
+          director,
+        }),
+      Error,
+      "held",
+    );
+    await reconcileHeldAssignment(run.runId, intent.assignment, {
+      inspect: sources.inspect,
+      checkPlan: () => Promise.resolve(true),
+    }, director);
     await reconcileOpusFallback(run.runId, routeId, {
       readiness: dynamicReadiness,
       discover,
@@ -272,4 +310,23 @@ Deno.test("an interrupted label readback is reconciled without a second edit", (
     assert("record" in after);
     assertEquals(after.record.routingIntents?.[0].status, "verified");
     assertEquals(edits, 1);
+    await claimRoutingLaunch(run.runId, routeId, director);
+    await recordOutcome(run.runId, intent.assignment, intent.handoffId, {
+      reportedModel: "gemini-4-neon-high",
+      sessionRef: "neon-session",
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, director);
+    await finishAssignment(
+      run.runId,
+      intent.assignment,
+      intent.handoffId,
+      "completed",
+      "finished",
+      director,
+    );
+    await fx.invocation(SESSION_A, `resume ${run.runId}`);
+    const completed = await resumeAndReconcile(run.runId, sources, director);
+    if (completed.kind !== "reconciled") throw new Error("missing recovery");
+    assertEquals(completed.record.recoveryHolds, []);
   }));

@@ -54,6 +54,22 @@ function rule(fn: () => unknown, includes: string): void {
   assertThrows(fn, RecordRuleError, includes);
 }
 
+Deno.test("assignment tool and allowance survive recovery without moving an active worker", () => {
+  const worker: WorkerRef = { tool: "agy", model: "claude-sonnet-5-5-high", effort: "high" };
+  const saved = intended(worker);
+  assertEquals(saved.assignments[0].allowance, "agy-claude-gpt");
+  const recovered = takeOver(parseRunRecord(JSON.parse(JSON.stringify(saved)), RUN_ID), {
+    sessionId: SESSION_B,
+    author: ASTRA_AUTHOR,
+  }, LATER);
+  assertEquals(recovered.assignments[0].worker, worker);
+  assertEquals(recovered.assignments[0].allowance, "agy-claude-gpt");
+  assertEquals(recovered.assignments[0].status, "intended");
+  const forged = structuredClone(recovered);
+  forged.assignments[0].allowance = "agy-gemini";
+  assertThrows(() => parseRunRecord(forged, RUN_ID));
+});
+
 Deno.test("issue and pull request assignments with the same number remain distinct", () => {
   const issue = request();
   const pr: HandoffRequest = {

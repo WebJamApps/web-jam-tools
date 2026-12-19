@@ -17,6 +17,7 @@ import type { CapacityReport, IssueMetadata, PickupSource } from "../src/directo
 import { activeAssignment, type Assignment, type HandoffRequest } from "../src/director/record.ts";
 import { recordAssignmentProgress, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
+import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import {
@@ -261,6 +262,57 @@ for (const interrupt of [false, true]) {
         assert("record" in interrupted);
         const intent = interrupted.record.transferIntents![0];
         assertEquals(intent.status, "intended");
+        await fx.invocation(SESSION_A, `resume ${run.runId}`);
+        const recovered = await resumeAndReconcile(run.runId, {
+          discover: discoverFixture,
+          plan: () =>
+            Promise.resolve({
+              places: 1,
+              active: [],
+              manual: [],
+              choices: {},
+              contributors: {},
+              reviewerSlots: {},
+            }),
+          queue: { inspect: () => Promise.reject(new Error("PR evidence unavailable")) },
+          inspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+        }, director);
+        assertEquals(recovered.kind, "reconciled");
+        await assertRejects(
+          () => reconcileOpusTransfer(run.runId, intent.id, settings),
+          Error,
+          "held",
+        );
+        assertEquals(edits, 1);
+        for (
+          const evidence of [
+            { worker: "running" as const, worktree: "unchanged" as const },
+            { worker: "stopped" as const, worktree: "changed" as const },
+          ]
+        ) {
+          await assertRejects(() =>
+            reconcileHeldAssignment(run.runId, prior.key, {
+              inspect: () => Promise.resolve(evidence),
+              checkPlan: () => Promise.resolve(true),
+            }, director)
+          );
+        }
+        await assertRejects(() =>
+          reconcileHeldAssignment(run.runId, prior.key, {
+            inspect: () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+            checkPlan: () => Promise.resolve(false),
+          }, director)
+        );
+        await reconcileHeldAssignment(run.runId, prior.key, {
+          inspect: () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+          checkPlan: () => Promise.resolve(true),
+        }, director);
+        currentCapacity = {
+          ...capacity(),
+          evidence: { ...capacity().evidence, neon: "exhausted" },
+        };
+        await assertRejects(() => reconcileOpusTransfer(run.runId, intent.id, settings));
+        currentCapacity = capacity();
         await assertRejects(() =>
           reconcileOpusTransfer(run.runId, intent.id, {
             ...settings,

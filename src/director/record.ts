@@ -10,6 +10,7 @@
  */
 import { decideContinuation } from "./continuation.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
+import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 
 export const RECORD_SCHEMA = 1;
 
@@ -88,6 +89,8 @@ export interface Assignment {
   targetKind?: "issue" | "pr";
   skill: WorkerSkill;
   worker: WorkerRef;
+  /** The allowance used by this tool/model pair, retained through restarts and handoffs. */
+  allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
   selectionReason?: string;
   status: AssignmentStatus;
   handoffs: Handoff[];
@@ -239,6 +242,11 @@ export interface RunRecord {
   transferIntents?: TransferIntent[];
   staleIntents?: StaleIntent[];
   pullRequests?: TrackedPullRequest[];
+  recoveryPending?: string;
+  recoveryHolds?: string[];
+  coordinatorAlerts?: Array<
+    { id: string; sessionId: string; observedAt: string; resetAt?: string; displayedAt?: string }
+  >;
   /** Fields owned by later steps (wait deadline, alerts, usage limits) are kept on rewrite. */
   [key: string]: unknown;
 }
@@ -451,6 +459,12 @@ function checkAssignment(value: Obj, where: string): void {
   }
   oneOf(value.skill, SKILLS, `${where}.skill`);
   checkWorker(value.worker, `${where}.worker`);
+  if (
+    value.allowance !== undefined &&
+    value.allowance !== allowanceForWorker(value.worker as WorkerRef)
+  ) {
+    fail(`${where}.allowance`, "does not match the worker tool and model");
+  }
   oneOf(value.status, ASSIGNMENT_STATUSES, `${where}.status`);
   const handoffs = objects(value.handoffs, `${where}.handoffs`);
   if (handoffs.length === 0) fail(`${where}.handoffs`, "must hold the intended handoff");
@@ -597,6 +611,30 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
   text(value.createdAt, "createdAt");
   text(value.updatedAt, "updatedAt");
   oneOf(value.status, ["active", "paused", "complete"], "status");
+  if (
+    value.recoveryPending !== undefined &&
+    (typeof value.recoveryPending !== "string" || !/^[0-9a-f-]{36}$/i.test(value.recoveryPending))
+  ) {
+    fail("recoveryPending", "must identify a recovery");
+  }
+  if (
+    value.recoveryHolds !== undefined &&
+    (!Array.isArray(value.recoveryHolds) ||
+      value.recoveryHolds.some((key: unknown) => typeof key !== "string" || !KEY_RE.test(key)) ||
+      new Set(value.recoveryHolds.map((key: string) => key.toLowerCase())).size !==
+        value.recoveryHolds.length)
+  ) {
+    fail("recoveryHolds", "must contain unique assignment keys");
+  }
+  if (value.coordinatorAlerts !== undefined) {
+    objects(value.coordinatorAlerts, "coordinatorAlerts").forEach((item, index) => {
+      text(item.id, `coordinatorAlerts[${index}].id`);
+      text(item.sessionId, `coordinatorAlerts[${index}].sessionId`);
+      text(item.observedAt, `coordinatorAlerts[${index}].observedAt`);
+      optionalText(item.resetAt, `coordinatorAlerts[${index}].resetAt`);
+      optionalText(item.displayedAt, `coordinatorAlerts[${index}].displayedAt`);
+    });
+  }
   checkScope(value.scope);
   if (value.pullRequests !== undefined) {
     if (!isObj(value.scope) || value.scope.kind !== "prs") {
@@ -864,6 +902,16 @@ function checkWorkerRequest(worker: WorkerRef): void {
   }
 }
 
+/** Old records may omit allowance; a new assignment records it when the identity is known. */
+export function allowanceForWorker(worker: WorkerRef): Assignment["allowance"] {
+  if (worker.tool === "codex") return "codex";
+  if (worker.tool === "claude-code") return "claude-code";
+  const label = agyModelLabel(worker.model);
+  if (label === "Sonnet" || label === "Opus") return "agy-claude-gpt";
+  if (label === "Hydrogen" || label === "Neon" || label === "Carbon") return "agy-gemini";
+  return undefined;
+}
+
 /**
  * Record the intended handoff before dispatch. Refuses while this run already holds the
  * assignment, including an earlier handoff whose outcome is uncertain: it is verified first.
@@ -904,6 +952,9 @@ export function addHandoffIntent(
       : {}),
     skill: request.skill,
     worker: { ...request.worker },
+    ...(allowanceForWorker(request.worker)
+      ? { allowance: allowanceForWorker(request.worker) }
+      : {}),
     ...(request.selectionReason ? { selectionReason: request.selectionReason } : {}),
     status: "intended",
     handoffs: [{ id: handoffId, intendedAt: now }],

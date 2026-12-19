@@ -16,6 +16,7 @@ import {
   recordOutcomeAndQuestion,
   recordRoutingIntent,
   recordRoutingReadback,
+  requireRecovered,
 } from "./run.ts";
 
 export interface IssueMetadata {
@@ -463,6 +464,7 @@ export async function reconcileOpusFallback(
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
   const intent = saved.record.routingIntents?.find((item) => item.id === routeId);
+  if (intent) requireRecovered(saved.record, intent.assignment);
   const assignment = intent && activeAssignment(saved.record, intent.assignment);
   if (
     !intent || !assignment || intent.status !== "intended" || assignment.status !== "intended" ||

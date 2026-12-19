@@ -1,6 +1,6 @@
 /** Direct human force-push authorization, read from a verified coordinator rollout. */
 import { humanMessages } from "./human_messages.ts";
-import { addApprovalRef, consumeApproval } from "./record.ts";
+import { addApprovalRef, consumeApproval, type RunRecord } from "./record.ts";
 import { readRun, saveRecord, type StoreOptions } from "./store.ts";
 export interface ForceTarget {
   repository: string;
@@ -114,5 +114,7 @@ export async function consumeForceImperative(
     sessionId: imperative.sessionId,
     recordedAt: now,
   });
-  await saveRecord({ ...consumeApproval(recorded, id, now), updatedAt: now }, options);
+  const next: RunRecord = { ...consumeApproval(recorded, id, now), updatedAt: now };
+  delete next.monitorWait;
+  await saveRecord(next, options);
 }

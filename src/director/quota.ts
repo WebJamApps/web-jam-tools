@@ -96,17 +96,86 @@ export function parseGeminiUsage(
   };
 }
 
-/** Read the local, zero-turn usage command with a scrubbed environment. Never persist its raw output. */
-export async function readGeminiUsage(
-  now: Date = new Date(),
-  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
-): Promise<{ status: "exhausted" | "unknown"; resetAt?: string }> {
+/** The two windows of the separate agy Claude/GPT group must both be usable. */
+export function parseAgyClaudeUsage(
+  value: unknown,
+  now: Date,
+): { status: Capacity; resetAt?: string } {
+  if (
+    !value || typeof value !== "object" || Array.isArray(value) || !Number.isFinite(now.getTime())
+  ) {
+    return { status: "unknown" };
+  }
+  const response = value as {
+    status?: unknown;
+    command?: { name?: unknown; data?: { groups?: unknown } };
+  };
+  if (
+    response.status !== "SUCCESS" || response.command?.name !== "usage" ||
+    !Array.isArray(response.command.data?.groups)
+  ) return { status: "unknown" };
+  const groups = response.command.data.groups.filter((item: unknown) =>
+    item && typeof item === "object" &&
+    (item as { name?: unknown }).name === "Claude and GPT models"
+  );
+  if (groups.length !== 1 || !Array.isArray(groups[0].buckets)) return { status: "unknown" };
+  const buckets = groups[0].buckets as Array<Record<string, unknown>>;
+  const windows = ["weekly", "5h"].map((name) =>
+    buckets.filter((bucket) => bucket && bucket.window === name)
+  );
+  if (windows.some((items) => items.length !== 1)) return { status: "unknown" };
+  const values = windows.map((items) => items[0]);
+  const weekly = values[0], fiveHour = values[1];
+  if (fiveHour.disabled === true) {
+    const description = fiveHour.description;
+    const confirmsInactive = typeof description === "string" && description.startsWith(
+      "You have hit your weekly limit, the 5-hour limit does not currently apply.",
+    );
+    const reset = weekly.reset_time;
+    if (
+      !confirmsInactive || fiveHour.remaining_fraction !== 1 ||
+      (fiveHour.reset_time !== undefined && fiveHour.reset_time !== null) ||
+      (weekly.disabled !== undefined && weekly.disabled !== false) ||
+      weekly.remaining_fraction !== 0 || typeof reset !== "string" ||
+      !Number.isFinite(Date.parse(reset)) || Date.parse(reset) <= now.getTime()
+    ) return { status: "unknown" };
+    return { status: "exhausted", resetAt: new Date(reset).toISOString() };
+  }
+  for (const bucket of values) {
+    const fraction = bucket.remaining_fraction;
+    if (
+      (bucket.disabled !== undefined && bucket.disabled !== false) ||
+      typeof fraction !== "number" || !Number.isFinite(fraction) ||
+      fraction < 0 || fraction > 1
+    ) return { status: "unknown" };
+    if (fraction === 1 && bucket.reset_time === null) continue;
+    if (
+      typeof bucket.reset_time !== "string" || !Number.isFinite(Date.parse(bucket.reset_time)) ||
+      Date.parse(bucket.reset_time) <= now.getTime()
+    ) return { status: "unknown" };
+  }
+  const empty = values.filter((bucket) => bucket.remaining_fraction === 0);
+  if (!empty.length) return { status: "available" };
+  return {
+    status: "exhausted",
+    resetAt: new Date(Math.max(...empty.map((bucket) => Date.parse(bucket.reset_time as string))))
+      .toISOString(),
+  };
+}
+
+/** Read the local, zero-turn usage command with a scrubbed environment. Never persist raw output. */
+async function readAgyUsage<T>(
+  parse: (value: unknown, now: Date) => T,
+  unknown: T,
+  now: Date,
+  env: (name: string) => string | undefined,
+): Promise<T> {
   const safeEnv: Record<string, string> = {};
   for (const name of ["HOME", "PATH", "USER"]) {
     const value = env(name);
     if (value !== undefined) safeEnv[name] = value;
   }
-  if (!safeEnv.HOME || !safeEnv.PATH) return { status: "unknown" };
+  if (!safeEnv.HOME || !safeEnv.PATH) return unknown;
   let child: Deno.ChildProcess;
   try {
     child = new Deno.Command("agy", {
@@ -118,7 +187,7 @@ export async function readGeminiUsage(
       stderr: "null",
     }).spawn();
   } catch {
-    return { status: "unknown" };
+    return unknown;
   }
   try {
     const chunks: Uint8Array[] = [];
@@ -128,19 +197,33 @@ export async function readGeminiUsage(
       if (size > 1024 * 1024) throw new Error("Usage evidence is too large");
       chunks.push(chunk);
     }
-    if (!(await child.status).success) return { status: "unknown" };
+    if (!(await child.status).success) return unknown;
     const bytes = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) {
       bytes.set(chunk, offset);
       offset += chunk.length;
     }
-    return parseGeminiUsage(JSON.parse(new TextDecoder().decode(bytes)), now);
+    return parse(JSON.parse(new TextDecoder().decode(bytes)), now);
   } catch {
     try {
       child.kill("SIGKILL");
     } catch { /* already exited */ }
     await child.status;
-    return { status: "unknown" };
+    return unknown;
   }
+}
+
+export function readGeminiUsage(
+  now: Date = new Date(),
+  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+): Promise<{ status: "exhausted" | "unknown"; resetAt?: string }> {
+  return readAgyUsage(parseGeminiUsage, { status: "unknown" }, now, env);
+}
+
+export function readAgyClaudeUsage(
+  now: Date = new Date(),
+  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+): Promise<{ status: Capacity; resetAt?: string }> {
+  return readAgyUsage(parseAgyClaudeUsage, { status: "unknown" }, now, env);
 }
