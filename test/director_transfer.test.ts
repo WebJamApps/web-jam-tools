@@ -145,6 +145,10 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
   const noPr = { ...assignment, pullRequest: undefined };
   branch = "agy/2355-task";
   assertEquals((await source.snapshot(noPr)).localBranch, branch);
+  branch = "claude/2355-task";
+  assertEquals((await source.snapshot(noPr)).localBranch, branch);
+  branch = "codex/2355-task";
+  assertEquals((await source.snapshot(noPr)).localBranch, branch);
   const oldBase = (await source.snapshot(noPr)).baseCommit;
   base = "9".repeat(40);
   assert((await source.snapshot(noPr)).baseCommit !== oldBase);

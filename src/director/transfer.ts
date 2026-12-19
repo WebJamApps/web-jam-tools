@@ -140,7 +140,7 @@ export function githubTransferSource(
         findings = { reviews: pr.reviews, comments: pr.comments, inline };
         checks = pr.statusCheckRollup;
       } else {
-        const issueBranch = /^(?:agy|gemini)\/([0-9]+)-[A-Za-z0-9._-]+$/.exec(branch);
+        const issueBranch = /^(?:agy|gemini|claude|codex)\/([0-9]+)-[A-Za-z0-9._-]+$/i.exec(branch);
         if (assignment.skill !== "work-issue" || issueBranch?.[1] !== String(assignment.number)) {
           throw new Error("The issue checkout branch does not match the assignment");
         }
