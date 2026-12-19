@@ -170,9 +170,6 @@ When only Suggestions remain and they are small enough for a cheaper qualified w
 with the same arguments, listing only workers qualified for those findings. A changed review
 invalidates the judgment. Must Fix items go to the implementing model.
 
-Filtered issue URLs and narrower issue lists are not supported by this command. Tell Josh that the
-requested scope is unavailable; do not substitute the repository-wide Urgent list.
-
 For a clearly stale model assignment, run `challenge-stale <run-id> <repo> <issue>`, inspect the
 issue, current request and scoped plan, and only if the mismatch is clear and no human choice
 conflicts, send

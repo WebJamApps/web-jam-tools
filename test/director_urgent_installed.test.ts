@@ -49,6 +49,11 @@ Deno.test("installed Director selects and refreshes a filtered paginated fixture
       await Deno.realPath(join(home, ".codex/skills/director/SKILL.md")),
       await Deno.realPath(join(actual, "skills/director/SKILL.md")),
     );
+    const installedSkill = await Deno.readTextFile(join(home, ".codex/skills/director/SKILL.md"));
+    assert(installedSkill.includes("For a filtered GitHub issues link"));
+    assert(
+      !installedSkill.includes("Filtered issue URLs and narrower issue lists are not supported"),
+    );
     const sessions = join(home, ".codex/sessions/2026/12/18");
     await Deno.mkdir(sessions, { recursive: true });
     await Deno.copyFile(fx.sessionPath(SESSION_A), join(sessions, `rollout-${SESSION_A}.jsonl`));

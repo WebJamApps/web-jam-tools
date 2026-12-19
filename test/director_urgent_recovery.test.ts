@@ -4,6 +4,7 @@ import { refreshDirectorDiscovery } from "../src/director/discovery_seam.ts";
 import { replanRun } from "../src/director/plan_run.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
+import { resumeAndReconcile } from "../src/director/recovery.ts";
 import { parseRunRecord } from "../src/director/record.ts";
 import {
   claimAssignment,
@@ -13,7 +14,7 @@ import {
 } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
-import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
 Deno.test("relabelled started work remains in the review queue and recovery checks its current lane", () =>
   withDirectorFixture(async (fx) => {
@@ -33,9 +34,10 @@ Deno.test("relabelled started work remains in the review queue and recovery chec
       priority: "Urgent",
       labels: ["Terra"],
     };
+    const promoted = { ...issue, ref: { repo, number: 2 }, priority: "Low" };
     const source: DiscoverySource = {
-      issue: () => Promise.resolve(issue),
-      openIssues: () => Promise.resolve([issue]),
+      issue: (ref) => Promise.resolve(ref.number === 1 ? issue : promoted),
+      openIssues: () => Promise.resolve([issue, promoted]),
       openEpics: () => Promise.resolve([]),
       children: () => Promise.resolve([]),
       blockers: () => Promise.resolve([]),
@@ -73,28 +75,29 @@ Deno.test("relabelled started work remains in the review queue and recovery chec
     };
     assertEquals(await replanRun(run.runId, producer, evidence, options), []);
     const sha = "a".repeat(40);
+    const queueSource = {
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: {
+            repository: repo,
+            number: 22,
+            title: "PR",
+            state: "open" as const,
+            draft: true,
+            owner: "worker",
+            headRepository: repo,
+            head: sha,
+            base: sha,
+            baseBranch: "dev",
+          },
+          activeAuthor: true,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+        }),
+    };
     const queue = await refreshReviewQueue(
       run.runId,
-      {
-        inspect: () =>
-          Promise.resolve({
-            pullRequest: {
-              repository: repo,
-              number: 22,
-              title: "PR",
-              state: "open" as const,
-              draft: true,
-              owner: "worker",
-              headRepository: repo,
-              head: sha,
-              base: sha,
-              baseBranch: "dev",
-            },
-            activeAuthor: true,
-            repairInProgress: false,
-            repairAccess: "allowed" as const,
-          }),
-      },
+      queueSource,
       undefined,
       options,
     );
@@ -125,6 +128,22 @@ Deno.test("relabelled started work remains in the review queue and recovery chec
       corrupted.scope.selection[field] = "tampered";
       assertThrows(() => parseRunRecord(corrupted, run.runId));
     }
+    issue.labels = ["Sonnet"];
+    promoted.priority = "Urgent";
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, `resume ${run.runId}`);
+    const resumed = await resumeAndReconcile(run.runId, {
+      discover: producer,
+      plan: () => Promise.resolve(evidence),
+      queue: queueSource,
+      inspect: () => Promise.resolve({ worker: "running", worktree: "none" }),
+    }, fx.options(SESSION_B));
+    assertEquals(resumed.kind, "reconciled");
+    if (resumed.kind !== "reconciled") throw new Error("not reconciled");
+    assertEquals(resumed.record.scope, run.scope);
+    assertEquals(resumed.record.assignments[0].pullRequest?.number, 22);
+    assertEquals(resumed.record.recoveryHolds, [key.toLowerCase()]);
+    assertEquals(resumed.record.readyCandidates, [`${repo.toLowerCase()}#2`]);
   }));
 
 Deno.test("implementation restriction refuses both Claude and agy, including prerequisite work", () =>
