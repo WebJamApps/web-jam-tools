@@ -95,8 +95,30 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
         director,
         pickup,
         readiness,
+        readPlanEvidence: () =>
+          Promise.resolve({
+            places: 2,
+            active: [],
+            manual: [],
+            contributors: { "webjamapps/web-jam-tools#2355": [] },
+            reviewerSlots: { Astra: 1 },
+            choices: {
+              "webjamapps/web-jam-tools#2355": [{
+                worker: "claude-opus-5-5",
+                reviewer: "Astra",
+                eligible: true,
+                reviewerEligible: true,
+                workerAvailable: true,
+                reviewerAvailable: true,
+                minutes: 30,
+                uncertain: true,
+              }],
+            },
+          }),
+        queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
         triage: { assess: () => Promise.resolve(current) },
         discover,
+        beforeLaunch: () => Promise.resolve(),
         ultracodeEvidence: () =>
           Promise.resolve({
             selectedBy: "operator" as const,

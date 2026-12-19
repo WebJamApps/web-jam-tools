@@ -1,0 +1,159 @@
+/** Refresh the review queue from the run's tracked targets and save its visible decisions. */
+import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
+import {
+  type DirectorOptions,
+  queueLimitAuthorized,
+  recordQueueSnapshot,
+  refreshPullRequestRun,
+} from "./run.ts";
+import { readRun } from "./store.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
+
+export interface QueueSource {
+  pullRequests?: PullRequestSource;
+  /** Read current refs, ancestry, repository version rules, checks, signed findings and ownership. */
+  inspect(repository: string, number: number): Promise<QueueItemEvidence>;
+}
+
+export async function refreshReviewQueue(
+  runId: string,
+  source: QueueSource,
+  limit: number | null | undefined = undefined,
+  options: DirectorOptions = {},
+): Promise<
+  { items: QueueItemDecision[]; ready: number; uncertain: number; mayAssignNewIssues: boolean }
+> {
+  const identity = await verifyCoordinator(options);
+  let saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.coordinator.sessionId !== identity.sessionId
+  ) {
+    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  }
+  if (saved.record.scope.kind === "prs") {
+    if (!source.pullRequests) {
+      throw new DirectorRefusal("unreadable", "A fresh PR list is required");
+    }
+    await refreshPullRequestRun(runId, source.pullRequests, options);
+    saved = await readRun(runId, options);
+    if (!("record" in saved)) {
+      throw new DirectorRefusal("unreadable", "The refreshed run cannot be read");
+    }
+  }
+  const priorQueue = saved.record.reviewQueue;
+  let storedLimit: number | null = 4;
+  if (priorQueue !== undefined) {
+    if (
+      !priorQueue || typeof priorQueue !== "object" || Array.isArray(priorQueue) ||
+      !("limit" in priorQueue)
+    ) throw new DirectorRefusal("unreadable", "Saved queue limit is unreadable");
+    const stored = (priorQueue as { limit: unknown }).limit;
+    if (stored !== null && (!Number.isSafeInteger(stored) || (stored as number) < 0)) {
+      throw new DirectorRefusal("unreadable", "Saved queue limit is unreadable");
+    }
+    storedLimit = stored as number | null;
+  }
+  const effectiveLimit = limit === undefined ? storedLimit : limit;
+  if (
+    (storedLimit !== 4 && !queueLimitAuthorized(saved.record, storedLimit)) ||
+    (effectiveLimit !== storedLimit && !queueLimitAuthorized(saved.record, effectiveLimit))
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Changing the queue limit requires Josh's recorded decision",
+    );
+  }
+  const targets = new Map<string, { repository: string; number: number }>();
+  const knownClosed = new Map<string, "closed" | "merged">();
+  const expected = new Map((saved.record.pullRequests ?? []).map((item) => [
+    `${item.pullRequest.repository.toLowerCase()}#${item.pullRequest.number}`,
+    item,
+  ]));
+  for (const assignment of saved.record.assignments) {
+    if (!assignment.pullRequest) continue;
+    const target = { repository: assignment.repository, number: assignment.pullRequest.number };
+    targets.set(`${target.repository.toLowerCase()}#${target.number}`, target);
+  }
+  for (const item of saved.record.pullRequests ?? []) {
+    const pr = item.pullRequest;
+    const key = `${pr.repository.toLowerCase()}#${pr.number}`;
+    targets.set(key, { repository: pr.repository, number: pr.number });
+    if (pr.state !== "open") knownClosed.set(key, pr.state);
+  }
+  const references = [...targets.values()];
+  const reads: PromiseSettledResult<QueueItemEvidence | undefined>[] = new Array(references.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(4, references.length) }, async () => {
+    while (cursor < references.length) {
+      const index = cursor++;
+      const target = references[index];
+      const closed = knownClosed.get(`${target.repository.toLowerCase()}#${target.number}`);
+      try {
+        reads[index] = {
+          status: "fulfilled",
+          value: closed ? undefined : await source.inspect(target.repository, target.number),
+        };
+      } catch (reason) {
+        reads[index] = { status: "rejected", reason };
+      }
+    }
+  }));
+  const evidence: QueueItemEvidence[] = [];
+  const unreadable: QueueItemDecision[] = [];
+  reads.forEach((read, index) => {
+    const target = references[index];
+    const url = `https://github.com/${target.repository}/pull/${target.number}`;
+    const key = `${target.repository.toLowerCase()}#${target.number}`;
+    const closed = knownClosed.get(key);
+    const prior = expected.get(key);
+    if (closed) {
+      unreadable.push({ ...target, url, action: "closed", reason: closed });
+    } else if (
+      read.status === "fulfilled" && read.value?.pullRequest?.number === target.number &&
+      read.value.pullRequest.repository?.toLowerCase() === target.repository.toLowerCase() &&
+      (!prior ||
+        (prior.pullRequest.state === read.value.pullRequest.state &&
+          prior.pullRequest.head === read.value.pullRequest.head &&
+          prior.pullRequest.baseBranch === read.value.pullRequest.baseBranch &&
+          prior.baseTip === read.value.currentBaseTip))
+    ) {
+      evidence.push(read.value);
+    } else {
+      unreadable.push({
+        ...target,
+        url,
+        action: "blocked",
+        reason: "Current PR evidence is unreadable",
+      });
+    }
+  });
+  const evaluated = reviewQueue(evidence, effectiveLimit);
+  const uncertain = evaluated.uncertain +
+    unreadable.filter((item) => item.action === "blocked").length;
+  const result = {
+    items: [...evaluated.items, ...unreadable],
+    ready: evaluated.ready,
+    uncertain,
+    mayAssignNewIssues: effectiveLimit === null || evaluated.ready + uncertain < effectiveLimit,
+  };
+  const fingerprint = JSON.stringify({
+    pullRequests: saved.record.pullRequests,
+    assignments: saved.record.assignments.map((item) => ({
+      key: item.key,
+      status: item.status,
+      pullRequest: item.pullRequest,
+    })),
+  });
+  await recordQueueSnapshot(runId, {
+    fingerprint,
+    previousQueue: priorQueue,
+    previousLimit: storedLimit,
+  }, {
+    ...result,
+    limit: effectiveLimit,
+    refreshedAt: (options.now?.() ?? new Date()).toISOString(),
+  }, options);
+  return result;
+}

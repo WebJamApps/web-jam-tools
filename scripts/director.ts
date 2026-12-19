@@ -10,12 +10,29 @@ import {
 import { githubExistingWork, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
 import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
+import { type DirectorIssue, discover, type DiscoverySource } from "../src/director/discovery.ts";
+import { githubDiscovery } from "../src/director/discovery_github.ts";
 import {
+  completeIssueRun,
+  completePrRun,
   type DirectorOptions,
   recordObstacleReview,
+  refreshPullRequestRun,
   resumeRun,
   startRun,
 } from "../src/director/run.ts";
+import { githubPullRequests } from "../src/director/pull_requests.ts";
+import type { PullRequestSource } from "../src/director/pull_request_refresh.ts";
+import { replanRun } from "../src/director/plan_run.ts";
+import type { PlanEvidence } from "../src/director/plan.ts";
+import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
+import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
+import {
+  finishPrHandoff,
+  launchPrHandoff,
+  preparePrHandoff,
+  type PrHandoffSource,
+} from "../src/director/pr_handoff.ts";
 import type { ClaudeOutcome, ClaudeTurn } from "../src/director/claude.ts";
 import type { AgyOutcome } from "../src/director/agy.ts";
 import { chooseEffort, codexEfforts, type EffortContext } from "../src/director/effort.ts";
@@ -44,6 +61,17 @@ interface CommandOptions {
   director?: DirectorOptions;
   readiness?: ReadinessSource;
   discover?: DiscoveryProducer;
+  discoverySource?: DiscoverySource;
+  verifyEpic?: (issue: DirectorIssue) => Promise<boolean>;
+  verifyClosed?: (issue: DirectorIssue) => Promise<boolean>;
+  verifyTrackedIssue?: (key: string) => Promise<boolean>;
+  pullRequests?: PullRequestSource;
+  planEvidence?: PlanEvidence;
+  readPlanEvidence?: () => Promise<PlanEvidence>;
+  queueSource?: QueueSource;
+  queueLimit?: number | null;
+  prHandoffSource?: PrHandoffSource;
+  launchPrAgy?: typeof import("../src/director/agy.ts").runAgyPrAction;
   codexLevels?: (model: string) => Promise<string[]>;
   pickup?: PickupSource;
   capacity?: PickupSource["capacity"];
@@ -96,7 +124,31 @@ export async function directorCommand(
   args: string[],
   options: CommandOptions = {},
 ): Promise<unknown> {
+  const discovery: DiscoveryProducer | undefined = options.discover ??
+    (options.verifyEpic && options.verifyClosed
+      ? (scope) =>
+        discover(
+          options.discoverySource ?? githubDiscovery(),
+          scope,
+          options.verifyEpic!,
+          options.verifyClosed!,
+        )
+      : undefined);
   const [command, ...rest] = args;
+  function policy(runId: string, repository: string, number: number, model: string) {
+    if (!discovery || !options.readPlanEvidence || !options.queueSource) {
+      throw new Error("Dispatch requires current planning and review queue evidence");
+    }
+    const source = {
+      discover: discovery,
+      plan: options.readPlanEvidence,
+      queue: options.queueSource,
+    };
+    return async () => {
+      await replanRun(runId, source.discover, await source.plan(), options.director);
+      await verifyNewWorkPolicy(runId, { repository, number, model }, source, options.director);
+    };
+  }
   if (command === "resume" && rest.length <= 1) return await resumeRun(rest[0], options.director);
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], options);
@@ -139,7 +191,9 @@ export async function directorCommand(
       pickup,
       triage: options.triage,
       ultracodeEvidence: options.ultracodeEvidence,
-      discover: options.discover,
+      discover: discovery,
+      beforeLaunch: (repository: string, number: number, model: string) =>
+        policy(runId, repository, number, model)(),
       readiness: options.readiness ?? githubReadiness(githubExistingWork(repoDir)),
     };
     if (command === "reconcile-stale") {
@@ -194,6 +248,102 @@ export async function directorCommand(
   if (command === "start-urgent" && rest.length === 2) {
     return await startRun({ kind: "urgent", repository: rest[0], goal: rest[1] }, options.director);
   }
+  if (command === "start-prs" && rest.length === 2) {
+    return await startRun({ kind: "prs", repository: rest[0], goal: rest[1] }, options.director);
+  }
+  if (command === "refresh-prs" && rest.length === 1) {
+    return await refreshPullRequestRun(
+      rest[0],
+      options.pullRequests ?? githubPullRequests(),
+      options.director,
+    );
+  }
+  if (command === "plan" && rest.length === 1) {
+    if (!discovery || !options.planEvidence) {
+      throw new Error("Planning requires verified discovery and capacity evidence");
+    }
+    return await replanRun(rest[0], discovery, options.planEvidence, options.director);
+  }
+  if (command === "queue" && rest.length === 1) {
+    if (!options.queueSource) throw new Error("Queue inspection requires verified evidence");
+    return await refreshReviewQueue(
+      rest[0],
+      options.queueSource,
+      options.queueLimit,
+      options.director,
+    );
+  }
+  if (command === "complete-prs" && rest.length === 1) {
+    if (!options.queueSource) throw new Error("Final verification requires verified PR evidence");
+    return await completePrRun(rest[0], options.queueSource, options.director);
+  }
+  if (command === "complete-issues" && rest.length === 1) {
+    if (!discovery || !options.queueSource || !options.verifyTrackedIssue) {
+      throw new Error("Final verification requires discovery, queue and tracked-issue evidence");
+    }
+    return await completeIssueRun(
+      rest[0],
+      discovery,
+      options.queueSource,
+      options.verifyTrackedIssue,
+      options.director,
+    );
+  }
+  if (command === "prepare-pr" && (rest.length === 9 || rest.length === 10)) {
+    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
+    const [
+      runId,
+      repository,
+      numberText,
+      skill,
+      tool,
+      model,
+      effort,
+      worktree,
+      instructions,
+      ultra,
+    ] = rest;
+    if (
+      !["pr-review", "fix-pr"].includes(skill) || !["codex", "claude-code", "agy"].includes(tool) ||
+      (tool === "claude-code" ? !["on", "off"].includes(ultra) : ultra !== undefined)
+    ) {
+      throw new Error("Invalid PR handoff skill, worker or Ultracode setting");
+    }
+    const worker = tool === "claude-code"
+      ? { tool: "claude-code" as const, model, effort, ultracode: ultra === "on" }
+      : { tool: tool as "codex" | "agy", model, effort };
+    return await preparePrHandoff(
+      runId,
+      {
+        repository,
+        number: issueNumber(numberText),
+        skill: skill as "pr-review" | "fix-pr",
+        worker,
+        worktree,
+        instructions,
+      },
+      options.prHandoffSource,
+      options.director,
+    );
+  }
+  if (command === "launch-pr" && rest.length === 4) {
+    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
+    return await launchPrHandoff(rest[0], rest[1], rest[2], rest[3], options.prHandoffSource, {
+      director: options.director,
+      launchClaude: options.launch,
+      launchAgy: options.launchPrAgy,
+    });
+  }
+  if (command === "finish-pr" && rest.length === 3) {
+    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
+    return await finishPrHandoff(
+      rest[0],
+      rest[1],
+      rest[2],
+      options.prHandoffSource,
+      options.director,
+    );
+  }
   if (
     (command === "prepare-opus-fallback" && rest.length === 4) ||
     ((command === "launch-opus-fallback" || command === "reconcile-opus-fallback") &&
@@ -207,7 +357,14 @@ export async function directorCommand(
       (home && options.capacity ? githubPickup(home, options.capacity) : undefined);
     if (!pickup) throw new Error("A verified capacity and guarded pickup source is required");
     const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
-    const settings = { readiness, discover: options.discover, pickup, director: options.director };
+    const settings = {
+      readiness,
+      discover: discovery,
+      pickup,
+      director: options.director,
+      beforeLaunch: (repository: string, number: number, model: string) =>
+        policy(runId, repository, number, model)(),
+    };
     if (command === "prepare-opus-fallback") {
       return await prepareOpusFallback(runId, subject, issueNumber(third), settings);
     }
@@ -234,7 +391,8 @@ export async function directorCommand(
       selectionReason: selection.reason,
     }, {
       readiness,
-      discover: options.discover,
+      discover: discovery,
+      beforeLaunch: policy(runId, repository, issueNumber(numberText), model),
       director: options.director,
       launch: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
@@ -277,7 +435,8 @@ export async function directorCommand(
         { cwd: repoDir, prompt, model, effort, ultracode },
         {
           readiness,
-          discover: options.discover,
+          discover: discovery,
+          beforeLaunch: policy(runId, repository, number, model),
           fableChosen: false,
           director: options.director,
           launch: options.launch,
@@ -296,12 +455,26 @@ export async function directorCommand(
         selectionReason: selection.reason,
       },
       prompt,
-      { readiness, discover: options.discover, director: options.director },
+      {
+        readiness,
+        discover: discovery,
+        director: options.director,
+        beforeLaunch: policy(runId, repository, number, model),
+      },
     );
     return { selection, result };
   }
   throw new Error(
-    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions> | start-epic <repo> <issue> <goal> | start-urgent <repo> <goal> | dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort] | dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off] | observe-codex <run-id> <assignment> <handoff-id> <session-id>",
+    [
+      "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
+      "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
+      "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
+      "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
+      "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
+      "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
+      "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
+      "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
+    ].join("\n"),
   );
 }
 

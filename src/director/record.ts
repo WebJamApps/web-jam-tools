@@ -9,13 +9,14 @@
  * `run.ts`. A record that fails validation is unreadable, and an unreadable record decides nothing.
  */
 import { decideContinuation } from "./continuation.ts";
+import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 
 export const RECORD_SCHEMA = 1;
 
 export type RunStatus = "active" | "paused" | "complete";
 export type RunScope =
   | { kind: "epic"; repository: string; epic: number; goal: string }
-  | { kind: "urgent"; repository: string; goal: string };
+  | { kind: "urgent" | "prs"; repository: string; goal: string };
 
 export interface CoordinatorRecord {
   /** The Codex session id that coordinates the run. */
@@ -80,10 +81,11 @@ export interface Handoff {
 }
 
 export interface Assignment {
-  /** `Owner/Repo#number`, so identical numbers in different repositories stay distinct. */
+  /** Issue keys are `Owner/Repo#number`; pull request keys have the `pr:` prefix. */
   key: string;
   repository: string;
   number: number;
+  targetKind?: "issue" | "pr";
   skill: WorkerSkill;
   worker: WorkerRef;
   selectionReason?: string;
@@ -110,6 +112,17 @@ export interface Assignment {
   };
   worktree?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
+  prAction?: {
+    head: string;
+    baseBranch: string;
+    baseTip: string;
+    promptDigest: string;
+    worktree: string;
+    worktreeDigest: string;
+    action: "review" | "fix-small" | "fix-implementer" | "repair-base";
+    reviewer: string;
+    launchConsumed?: boolean;
+  };
   endedReason?: string;
 }
 
@@ -225,6 +238,7 @@ export interface RunRecord {
   routingIntents?: RoutingIntent[];
   transferIntents?: TransferIntent[];
   staleIntents?: StaleIntent[];
+  pullRequests?: TrackedPullRequest[];
   /** Fields owned by later steps (wait deadline, alerts, usage limits) are kept on rewrite. */
   [key: string]: unknown;
 }
@@ -238,7 +252,7 @@ export class RecordRuleError extends Error {
 }
 
 const REPOSITORY_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const KEY_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/;
+const KEY_RE = /^(?:pr:)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/;
 const TOOLS: readonly WorkerTool[] = ["codex", "claude-code", "agy"];
 const SKILLS: readonly WorkerSkill[] = ["work-issue", "fix-pr", "pr-review"];
 const ASSIGNMENT_STATUSES: readonly AssignmentStatus[] = [
@@ -254,14 +268,24 @@ const OUTCOMES: readonly HandoffOutcomeStatus[] = [
   "failed",
 ];
 
-export function assignmentKey(repository: string, number: number): string {
-  if (!REPOSITORY_RE.test(repository)) {
+export function assignmentKey(
+  repository: string,
+  number: number,
+  kind: "issue" | "pr" = "issue",
+): string {
+  if (kind !== "issue" && kind !== "pr") {
+    throw new RecordRuleError("Invalid assignment target kind");
+  }
+  if (
+    !REPOSITORY_RE.test(repository) ||
+    repository.split("/").some((part) => part === "." || part === "..")
+  ) {
     throw new RecordRuleError(`Repository must be Owner/Repo: ${repository}`);
   }
   if (!Number.isInteger(number) || number < 1) {
     throw new RecordRuleError(`Issue or pull request number must be positive: ${number}`);
   }
-  return `${repository}#${number}`;
+  return `${kind === "pr" ? "pr:" : ""}${repository}#${number}`;
 }
 
 export function isActive(assignment: Assignment): boolean {
@@ -331,8 +355,12 @@ function objects(value: unknown, where: string): Obj[] {
 
 function checkScope(value: unknown): void {
   if (!isObj(value)) fail("scope", "must be an object");
-  const kind = oneOf(value.kind, ["epic", "urgent"], "scope.kind");
-  if (!REPOSITORY_RE.test(text(value.repository, "scope.repository"))) {
+  const kind = oneOf(value.kind, ["epic", "urgent", "prs"], "scope.kind");
+  const repository = text(value.repository, "scope.repository");
+  if (
+    !REPOSITORY_RE.test(repository) ||
+    repository.split("/").some((part) => part === "." || part === "..")
+  ) {
     fail("scope.repository", "must be Owner/Repo");
   }
   text(value.goal, "scope.goal");
@@ -412,7 +440,13 @@ function checkAssignment(value: Obj, where: string): void {
   if (!KEY_RE.test(key)) fail(`${where}.key`, "must be Owner/Repo#number");
   const repository = text(value.repository, `${where}.repository`);
   const number = positiveInt(value.number, `${where}.number`);
-  if (key.toLowerCase() !== `${repository}#${number}`.toLowerCase()) {
+  if (value.targetKind !== undefined) {
+    oneOf(value.targetKind, ["issue", "pr"], `${where}.targetKind`);
+  }
+  if (
+    key.toLowerCase() !==
+      assignmentKey(repository, number, value.targetKind === "pr" ? "pr" : "issue").toLowerCase()
+  ) {
     fail(`${where}.key`, "does not match repository#number");
   }
   oneOf(value.skill, SKILLS, `${where}.skill`);
@@ -506,6 +540,53 @@ function checkAssignment(value: Obj, where: string): void {
     optionalText(value.pullRequest.review, `${where}.pullRequest.review`);
     optionalText(value.pullRequest.merge, `${where}.pullRequest.merge`);
   }
+  if (value.prAction !== undefined) {
+    if (!isObj(value.prAction)) fail(`${where}.prAction`, "must be an object");
+    for (const field of ["head", "baseTip"] as const) {
+      if (!/^[0-9a-f]{40}$/i.test(text(value.prAction[field], `${where}.prAction.${field}`))) {
+        fail(`${where}.prAction.${field}`, "must be a commit SHA");
+      }
+    }
+    if (
+      !/^[0-9a-f]{64}$/i.test(text(value.prAction.promptDigest, `${where}.prAction.promptDigest`))
+    ) {
+      fail(`${where}.prAction.promptDigest`, "must be a SHA-256 digest");
+    }
+    if (
+      !/^[0-9a-f]{64}$/i.test(
+        text(value.prAction.worktreeDigest, `${where}.prAction.worktreeDigest`),
+      )
+    ) {
+      fail(`${where}.prAction.worktreeDigest`, "must be a SHA-256 digest");
+    }
+    text(value.prAction.baseBranch, `${where}.prAction.baseBranch`);
+    const action = oneOf(value.prAction.action, [
+      "review",
+      "fix-small",
+      "fix-implementer",
+      "repair-base",
+    ], `${where}.prAction.action`);
+    text(value.prAction.reviewer, `${where}.prAction.reviewer`);
+    if ((value.skill === "pr-review") !== (action === "review")) {
+      fail(`${where}.prAction.action`, "does not match the skill");
+    }
+    if (!text(value.prAction.worktree, `${where}.prAction.worktree`).startsWith("/")) {
+      fail(`${where}.prAction.worktree`, "must be absolute");
+    }
+    if (!value.pullRequest || !["fix-pr", "pr-review"].includes(String(value.skill))) {
+      fail(`${where}.prAction`, "requires a PR review or repair target");
+    }
+    if (value.prAction.launchConsumed !== undefined && value.prAction.launchConsumed !== true) {
+      fail(`${where}.prAction.launchConsumed`, "must be true when present");
+    }
+  }
+  if (
+    value.targetKind === "pr" &&
+    (!isObj(value.pullRequest) || value.pullRequest.number !== number ||
+      value.prAction === undefined)
+  ) {
+    fail(where, "a PR assignment requires its exact action and target");
+  }
 }
 
 /** Validate a parsed record for `runId`, or throw naming the first field that is wrong. */
@@ -517,6 +598,15 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
   text(value.updatedAt, "updatedAt");
   oneOf(value.status, ["active", "paused", "complete"], "status");
   checkScope(value.scope);
+  if (value.pullRequests !== undefined) {
+    if (!isObj(value.scope) || value.scope.kind !== "prs") {
+      fail("pullRequests", "requires PR scope");
+    }
+    validateTrackedPullRequests(
+      value.pullRequests,
+      text(value.scope.repository, "scope.repository"),
+    );
+  }
   checkCoordinator(value.coordinator, "coordinator");
   objects(value.previousCoordinators, "previousCoordinators").forEach((item, index) =>
     checkCoordinator(item, `previousCoordinators[${index}]`)
@@ -746,6 +836,9 @@ export function takeOver(
 export interface HandoffRequest {
   repository: string;
   number: number;
+  targetKind?: "issue" | "pr";
+  pullRequest?: { number: number };
+  prAction?: Assignment["prAction"];
   skill: WorkerSkill;
   worker: WorkerRef;
   selectionReason?: string;
@@ -781,9 +874,18 @@ export function addHandoffIntent(
   handoffId: string,
   now: string,
 ): RunRecord {
-  const key = assignmentKey(request.repository, request.number);
+  const key = assignmentKey(request.repository, request.number, request.targetKind);
   if (!SKILLS.includes(request.skill)) throw new RecordRuleError(`Unknown skill ${request.skill}`);
   checkWorkerRequest(request.worker);
+  if ((request.prAction === undefined) !== (request.pullRequest === undefined)) {
+    throw new RecordRuleError("PR action and target must be recorded together");
+  }
+  if (
+    request.targetKind === "pr" &&
+    (!request.pullRequest || request.pullRequest.number !== request.number)
+  ) {
+    throw new RecordRuleError("PR assignment and target must match");
+  }
   const held = activeAssignment(record, key);
   if (held) {
     throw new RecordRuleError(
@@ -795,6 +897,11 @@ export function addHandoffIntent(
     key,
     repository: request.repository,
     number: request.number,
+    ...(request.targetKind ? { targetKind: request.targetKind } : {}),
+    ...(request.pullRequest ? { pullRequest: { ...request.pullRequest } } : {}),
+    ...(request.prAction
+      ? { prAction: { ...request.prAction }, worktree: request.prAction.worktree }
+      : {}),
     skill: request.skill,
     worker: { ...request.worker },
     ...(request.selectionReason ? { selectionReason: request.selectionReason } : {}),

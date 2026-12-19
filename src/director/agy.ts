@@ -125,6 +125,40 @@ export async function runAgyTurn(
   return await collectAgyTurn(child);
 }
 
+/** Launch only the reserved PR handoff through the one-use, credential-scrubbed wrapper. */
+export async function runAgyPrAction(input: {
+  home: string;
+  runId: string;
+  key: string;
+  handoffId: string;
+  model: string;
+  cwd: string;
+  prompt: string;
+}): Promise<AgyOutcome> {
+  const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
+  let child: Deno.ChildProcess;
+  try {
+    child = new Deno.Command("bash", {
+      args: [
+        wrapper,
+        "--director-pr-action",
+        input.runId,
+        input.key,
+        input.handoffId,
+        input.model,
+        input.prompt,
+      ],
+      cwd: input.cwd,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+  } catch {
+    return { evidence: { notStarted: true }, turn: "failed" };
+  }
+  return await collectAgyTurn(child);
+}
+
 async function collectAgyTurn(
   child: Deno.ChildProcess,
   expectedSession?: string,

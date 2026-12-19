@@ -34,6 +34,7 @@ Deno.test("agy resume guard binds coordinator, reservation, session, model and w
     const result = await dispatchAgy(run.runId, request, {
       readiness,
       discover: discoverWithLabels(["Hydrogen"]),
+      beforeLaunch: () => Promise.resolve(),
       director,
       verifyWorktree: () => Promise.resolve(true),
       launch: () =>

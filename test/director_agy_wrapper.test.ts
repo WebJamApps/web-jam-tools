@@ -1,8 +1,57 @@
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 
 const script = new URL("../scripts/handle-agy-tasks.sh", import.meta.url).pathname;
 const decoder = new TextDecoder();
+
+Deno.test("PR wrapper requires the guard and scrubs the worker environment", async () => {
+  const root = await Deno.makeTempDir({ prefix: "director-pr-wrapper-" });
+  const bin = join(root, "bin");
+  await Deno.mkdir(bin);
+  try {
+    const scripts: Record<string, string> = {
+      pgrep: "#!/usr/bin/env bash\nexit 1\n",
+      deno: '#!/usr/bin/env bash\nexit "${GUARD_RESULT:-0}"\n',
+      agy:
+        '#!/usr/bin/env bash\n[ -z "${DIRECTOR_FAKE_SECRET:-}" ] || exit 50\nprintf \'%s\\n\' "$@" > "$HOME/agy-args"\n',
+    };
+    for (const [name, body] of Object.entries(scripts)) {
+      await Deno.writeTextFile(join(bin, name), body);
+      await Deno.chmod(join(bin, name), 0o755);
+    }
+    const invoke = (guard: string) =>
+      new Deno.Command("bash", {
+        args: [
+          script,
+          "--director-pr-action",
+          "run",
+          "pr:WebJamApps/tools#7",
+          "handoff",
+          "gemini-4-hydrogen-high",
+          "/pr-review WebJamApps/tools#7",
+        ],
+        clearEnv: true,
+        env: {
+          HOME: root,
+          USER: "fixture",
+          PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+          DIRECTOR_FAKE_SECRET: "fixture-only",
+          GUARD_RESULT: guard,
+        },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+    assertEquals((await invoke("1")).code, 1);
+    await assertRejects(() => Deno.stat(join(root, "agy-args")));
+    assertEquals((await invoke("0")).code, 0);
+    const args = await Deno.readTextFile(join(root, "agy-args"));
+    assertStringIncludes(args, "--mode\ndefault\n");
+    assertStringIncludes(args, "/pr-review WebJamApps/tools#7");
+    assert(!args.includes("--dangerously-skip-permissions"));
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 Deno.test("Director agy wrapper runs one scrubbed turn with normal permissions", async () => {
   const root = await Deno.makeTempDir({ prefix: "director-agy-wrapper-" });

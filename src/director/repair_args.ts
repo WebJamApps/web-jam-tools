@@ -13,7 +13,8 @@ export function repairTargetFromArgs(selector: DirectorRepairArgs): RepairTarget
     const index = value.lastIndexOf("#");
     return { repository: value.slice(0, index), number: Number(value.slice(index + 1)) };
   };
-  const assignment = split(selector.assignment);
+  const isPr = selector.assignment.startsWith("pr:");
+  const assignment = split(isPr ? selector.assignment.slice(3) : selector.assignment);
   const target = split(selector.target);
   if (assignment.repository.toLowerCase() !== target.repository.toLowerCase()) {
     throw new Error("The assignment and pull request name different repositories");
@@ -21,6 +22,7 @@ export function repairTargetFromArgs(selector: DirectorRepairArgs): RepairTarget
   return {
     repository: target.repository,
     assignmentNumber: assignment.number,
+    ...(isPr ? { assignmentKind: "pr" as const } : {}),
     pullRequest: target.number,
     handoffId: selector.handoffId,
   };
@@ -43,7 +45,7 @@ export function parseDirectorRepairArgs(args: string[]): DirectorRepairArgs {
     throw new Error("All Director repair selectors are required");
   }
   if (
-    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/.test(values["--assignment"]) ||
+    !/^(?:pr:)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/.test(values["--assignment"]) ||
     !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/.test(values["--target"])
   ) {
     throw new Error("Assignment and target must name exact Owner/Repo#number values");
@@ -56,12 +58,17 @@ export function parseDirectorRepairArgs(args: string[]): DirectorRepairArgs {
     throw new Error("Assignment and pull request numbers must be safe integers");
   }
   if (
-    [values["--assignment"], values["--target"]].some((value) =>
-      value.slice(0, value.lastIndexOf("#")).split("/").some((part) =>
-        part === "." || part === ".."
-      )
-    )
+    [values["--assignment"], values["--target"]].some((value) => {
+      const repository = value.replace(/^pr:/, "").split("#")[0];
+      return repository.split("/").some((part) => part === "." || part === "..");
+    })
   ) throw new Error("Repository names cannot be path traversal components");
+  if (
+    values["--assignment"].startsWith("pr:") &&
+    values["--assignment"].slice(3).toLowerCase() !== values["--target"].toLowerCase()
+  ) {
+    throw new Error("A PR assignment must match its repair target");
+  }
   return {
     runId: values["--director-run"],
     assignment: values["--assignment"],

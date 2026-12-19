@@ -112,7 +112,7 @@ export function requireMatchingLabels(discovered: string[], live: string[]): voi
 }
 
 // Exact model identifiers; an unknown version never silently inherits a known model's authority.
-const CLAUDE_LABELS: Readonly<Record<string, string>> = {
+export const CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-haiku-5-5": "Haiku",
   "claude-sonnet-5-5": "Sonnet",
   "claude-opus-5-5": "Opus",
@@ -122,6 +122,7 @@ const CLAUDE_LABELS: Readonly<Record<string, string>> = {
 export interface ClaudeDispatchOptions {
   readiness: ReadinessSource;
   discover?: DiscoveryProducer;
+  beforeLaunch: () => Promise<void>;
   director?: DirectorOptions;
   /** The recorded human choice is supplied by the coordinator, not by a worker. */
   fableChosen: boolean;
@@ -193,6 +194,10 @@ export async function dispatchClaude(
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
+    if (!options.beforeLaunch) {
+      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+    }
+    await options.beforeLaunch();
   };
   await preflight();
   const claim = await claimAssignment(runId, request, {
@@ -234,7 +239,7 @@ export async function dispatchClaude(
   return { key: claim.key, handoffId: claim.handoffId, outcome };
 }
 
-const CODEX_LABELS: Readonly<Record<string, string>> = {
+export const CODEX_LABELS: Readonly<Record<string, string>> = {
   "gpt-6-luna": "Luna",
   "gpt-6.1-terra": "Terra",
   "gpt-6.2-sol": "Sol",
@@ -249,7 +254,12 @@ export async function prepareCodexHandoff(
   runId: string,
   request: HandoffRequest,
   prompt: string,
-  options: { readiness: ReadinessSource; discover?: DiscoveryProducer; director?: DirectorOptions },
+  options: {
+    readiness: ReadinessSource;
+    discover?: DiscoveryProducer;
+    director?: DirectorOptions;
+    beforeLaunch: () => Promise<void>;
+  },
 ): Promise<
   {
     key: string;
@@ -286,6 +296,10 @@ export async function prepareCodexHandoff(
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
+    if (!options.beforeLaunch) {
+      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+    }
+    await options.beforeLaunch();
   };
   await preflight();
   const claim = await claimAssignment(runId, request, {
@@ -524,6 +538,7 @@ export async function observeCodexHandoff(
       assignment.skill,
       assignment.worker.model,
       assignment.worker.effort,
+      assignment.prAction?.promptDigest,
     );
     if (
       typeof agentPath !== "string" ||
@@ -602,6 +617,7 @@ export async function dispatchAgy(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
+    beforeLaunch: () => Promise<void>;
     director?: DirectorOptions;
     launch?: (
       repo: string,
@@ -647,6 +663,10 @@ export async function dispatchAgy(
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
+    if (!options.beforeLaunch) {
+      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+    }
+    await options.beforeLaunch();
   };
   await preflight();
   const claim = await claimAssignment(runId, request, {

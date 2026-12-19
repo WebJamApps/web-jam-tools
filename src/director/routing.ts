@@ -36,6 +36,7 @@ export async function launchOpusFallback(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
+    beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
     pickup: PickupSource;
     director?: DirectorOptions;
     launchAgy?: (
@@ -103,6 +104,10 @@ export async function launchOpusFallback(
   ) {
     throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before launch");
   }
+  if (!options.beforeLaunch) {
+    throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+  }
+  await options.beforeLaunch(assignment.repository, assignment.number, assignment.worker.model);
   await claimRoutingLaunch(runId, routeId, options.director);
   if (intent.workerLabel === "Terra") {
     return {
@@ -243,6 +248,7 @@ export async function prepareOpusFallback(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
+    beforeLaunch?: (repository: string, number: number, model: string) => Promise<void>;
     pickup: PickupSource;
     director?: DirectorOptions;
   },
@@ -284,6 +290,14 @@ export async function prepareOpusFallback(
         route.kind === "hold" ? route.reason : "Opus remains the selected worker",
       );
     }
+    if (!options.beforeLaunch) {
+      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+    }
+    await options.beforeLaunch(
+      repo,
+      number,
+      route.model === "Neon" ? "gemini-4-neon-high" : "gpt-6.1-terra",
+    );
     return { issue, route: { ...route, model: route.model as "Neon" | "Terra" }, report };
   };
   const initial = await check();

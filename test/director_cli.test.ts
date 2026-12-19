@@ -1,9 +1,65 @@
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { readRun } from "../src/director/store.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("CLI usage names planning, queue, PR handoff and final verification commands", async () => {
+  const error = await assertRejects(() => directorCommand([]));
+  assert(error instanceof Error);
+  for (
+    const command of [
+      "plan",
+      "queue",
+      "prepare-pr",
+      "launch-pr",
+      "finish-pr",
+      "complete-prs",
+      "complete-issues",
+    ]
+  ) {
+    assertStringIncludes(error.message, command);
+  }
+});
+
+Deno.test("CLI refresh persists a PR list and refuses completion without final verification", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fx.options(SESSION_A);
+    const run = await directorCommand(["start-prs", "WebJamApps/web-jam-tools", "PR queue"], {
+      director,
+    }) as { runId: string };
+    const pullRequests = {
+      open: () =>
+        Promise.resolve([{
+          repository: "WebJamApps/web-jam-tools",
+          number: 11,
+          title: "Draft",
+          state: "open" as const,
+          draft: true,
+          owner: "author",
+          headRepository: null,
+          head: "b".repeat(40),
+          base: "c".repeat(40),
+          baseBranch: "dev",
+        }]),
+      read: () => {
+        throw new Error("unexpected read");
+      },
+      baseTip: () => Promise.resolve("a".repeat(40)),
+    };
+    await directorCommand(["refresh-prs", run.runId], { director, pullRequests });
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.pullRequests?.[0].pullRequest.headRepository, null);
+    assertEquals(saved.record.pullRequests?.[0].baseTip, "a".repeat(40));
+    const { updateRun } = await import("../src/director/run.ts");
+    await assertRejects(() =>
+      updateRun(run.runId, (record) => ({ ...record, status: "complete" }), director)
+    );
+  }));
 
 Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
   withDirectorFixture(async (fx) => {
@@ -39,10 +95,46 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       "Respect guards.",
     ];
     let calls = 0;
+    const snapshot = await discoverFixture({
+      kind: "epic",
+      ref: { repo: "WebJamApps/web-jam-tools", number: 2352 },
+    });
+    let designVerified = false;
+    const key = "webjamapps/web-jam-tools#2355";
+    const planEvidence = {
+      places: 2,
+      active: [],
+      manual: [],
+      contributors: { [key]: [] },
+      reviewerSlots: { Astra: 1 },
+      choices: {
+        [key]: [{
+          worker: "claude-opus-5-5",
+          reviewer: "Astra",
+          eligible: true,
+          reviewerEligible: true,
+          workerAvailable: true,
+          reviewerAvailable: true,
+          minutes: 30,
+          uncertain: true,
+        }],
+      },
+    };
     const options = {
       director,
       readiness,
-      discover: discoverFixture,
+      readPlanEvidence: () => Promise.resolve(planEvidence),
+      queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
+      discoverySource: {
+        issue: (ref: { number: number }) =>
+          Promise.resolve(snapshot.issues.find((item) => item.ref.number === ref.number)!),
+        children: () => Promise.resolve([snapshot.issues[1].ref]),
+        blockers: () => Promise.resolve([]),
+        openIssues: () => Promise.resolve([]),
+        openEpics: () => Promise.resolve([]),
+      },
+      verifyEpic: () => Promise.resolve(designVerified),
+      verifyClosed: () => Promise.resolve(false),
       launch: (input: { effort: string; ultracode: boolean }) => {
         calls++;
         assertEquals(input.effort, "xhigh");
@@ -60,6 +152,14 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
     };
     await assertRejects(() => directorCommand(args.with(2, "Other/web-jam-tools"), options));
     assertEquals(calls, 0);
+    await assertRejects(() => directorCommand(args, options));
+    assertEquals(calls, 0);
+    designVerified = true;
+    const plan = await directorCommand(["plan", run.runId], {
+      ...options,
+      planEvidence,
+    }) as { status: string }[];
+    assertEquals(plan[0].status, "candidate");
     await directorCommand(args, options);
     const saved = await readRun(run.runId, director);
     assert("record" in saved);

@@ -16,6 +16,7 @@ import {
 } from "../src/director/record.ts";
 import {
   claimAssignment,
+  completeIssueRun,
   finishAssignment,
   recordApproval,
   recordAssignmentProgress,
@@ -25,6 +26,7 @@ import {
   startRun,
   updateRun,
 } from "../src/director/run.ts";
+import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
 import {
   directorStateDir,
   listRuns,
@@ -34,6 +36,31 @@ import {
   saveRecord,
   withFileLock,
 } from "../src/director/store.ts";
+
+const completedDiscovery: DiscoveryProducer = (scope) => {
+  const root = scope.kind === "epic"
+    ? [{
+      ref: scope.ref,
+      title: "Epic",
+      body: "",
+      state: "open" as const,
+      epic: true,
+      priority: null,
+      labels: [],
+    }]
+    : [];
+  return Promise.resolve({
+    selected: root,
+    issues: root,
+    children: [],
+    dependencies: [],
+    dependencyClear: [],
+    cycles: [],
+    unverified: [],
+    selectedComplete: true,
+  });
+};
+const emptyQueue = { inspect: () => Promise.reject(new Error("unexpected PR read")) };
 import {
   ASTRA_AUTHOR,
   type DirectorFixture,
@@ -243,7 +270,13 @@ Deno.test("resume picks the one unfinished run, asks among several, and says whe
 
     await fx.invocation(SESSION_A, `resume ${urgent.runId}`);
     await resumeRun(urgent.runId, fx.options(SESSION_A));
-    await updateRun(urgent.runId, (r) => ({ ...r, status: "complete" }), fx.options(SESSION_A));
+    await completeIssueRun(
+      urgent.runId,
+      completedDiscovery,
+      emptyQueue,
+      () => Promise.resolve(true),
+      fx.options(SESSION_A),
+    );
     await fx.invocation(SESSION_A, "resume");
     const one = await resumeRun(undefined, fx.options(SESSION_A));
     assert(one.kind === "resumed" && one.record.runId === epic.runId);
@@ -314,7 +347,13 @@ Deno.test("starting a second run for the same work is refused", () =>
     await refused(() => startRun(URGENT_SCOPE, fx.options(SESSION_A)), "conflict", "Urgent issues");
     await fx.invocation(SESSION_A, `resume ${epic.runId}`);
     await resumeRun(epic.runId, fx.options(SESSION_A));
-    await updateRun(epic.runId, (r) => ({ ...r, status: "complete" }), fx.options(SESSION_A));
+    await completeIssueRun(
+      epic.runId,
+      completedDiscovery,
+      emptyQueue,
+      () => Promise.resolve(true),
+      fx.options(SESSION_A),
+    );
     await fx.invocation(SESSION_A, "work on this epic again");
     await startRun(EPIC_SCOPE, fx.options(SESSION_A));
   }));

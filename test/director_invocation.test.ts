@@ -8,6 +8,15 @@ import {
 } from "./support/director_fixture.ts";
 import { invocationMatchesScope } from "../src/director/invocation.ts";
 
+Deno.test("repository PR invocation binds both mode and repository", () => {
+  const scope = { kind: "prs" as const, repository: "WebJamApps/web-jam-tools", goal: "PRs" };
+  assertEquals(invocationMatchesScope("prs web-jam-tools", scope), true);
+  assertEquals(invocationMatchesScope("prs WebJamApps/web-jam-tools", scope), true);
+  assertEquals(invocationMatchesScope("prs other", scope), false);
+  assertEquals(invocationMatchesScope("urgent issues web-jam-tools", scope), false);
+  assertEquals(invocationMatchesScope("prs web-jam-tools", URGENT_SCOPE), false);
+});
+
 Deno.test("clear scope contradictions refuse while descriptive Epic requests stay available", () => {
   assertEquals(invocationMatchesScope("urgent issues web-jam-back", EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("urgent issues web-jam-tools", URGENT_SCOPE), false);

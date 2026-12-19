@@ -97,6 +97,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       headRefName: "feature",
       headRefOid: b,
       baseRefOid: c,
+      baseRefName: "dev",
       headRepository: { nameWithOwner: "Owner/Repo" },
       isCrossRepository: false,
     };
@@ -112,7 +113,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
           : args[0] === "rev-parse"
           ? a
           : args[0] === "ls-remote"
-          ? `${b}\trefs/heads/feature`
+          ? args.at(-1) === "refs/heads/dev" ? `${c}\trefs/heads/dev` : `${b}\trefs/heads/feature`
           : "",
       });
     const deps = {
@@ -151,6 +152,67 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     eq(got.workerSession, worker);
     eq(got.pullRequest, 12);
     eq(got.remoteCommit, b);
+    try {
+      await repairSnapshot(request, {
+        ...deps,
+        runGit: (args: string[]) =>
+          args[0] === "ls-remote" && args.at(-1) === "refs/heads/dev"
+            ? Promise.resolve({ code: 0, stdout: `${"d".repeat(40)}\trefs/heads/dev` })
+            : git(args),
+      });
+      throw new Error("Unexpected acceptance");
+    } catch (e) {
+      if ((e as Error).message === "Unexpected acceptance") throw e;
+    }
+    rec = addHandoffIntent(
+      rec,
+      {
+        repository: "Owner/Repo",
+        number: 12,
+        targetKind: "pr",
+        skill: "fix-pr",
+        worker: { tool: "codex", model: "gpt-6.1-terra" },
+        pullRequest: { number: 12 },
+        prAction: {
+          head: b,
+          baseBranch: "dev",
+          baseTip: c,
+          promptDigest: "e".repeat(64),
+          worktree: tree,
+          worktreeDigest: "f".repeat(64),
+          action: "fix-implementer",
+          reviewer: "Astra",
+        },
+      },
+      "pr-handoff",
+      now,
+    );
+    rec = recordHandoffOutcome(rec, "pr:Owner/Repo#12", "pr-handoff", {
+      reportedModel: "gpt-6.1-terra",
+      sessionRef: worker,
+    }, now);
+    await saveRecord(rec, { stateDir });
+    const prRequest = {
+      ...request,
+      target: {
+        repository: "Owner/Repo",
+        assignmentNumber: 12,
+        assignmentKind: "pr" as const,
+        pullRequest: 12,
+        handoffId: "pr-handoff",
+      },
+    };
+    await repairSnapshot(prRequest, deps);
+    try {
+      await repairSnapshot(prRequest, {
+        ...deps,
+        readPr: () => Promise.resolve({ ...pr, baseRefName: "release" }),
+      });
+      throw new Error("Unexpected acceptance");
+    } catch (e) {
+      if ((e as Error).message === "Unexpected acceptance") throw e;
+      if (!(e as Error).message.includes("base branch changed")) throw e;
+    }
     const bad = [{ ...pr, isCrossRepository: true }, { ...pr, number: 13 }, {
       ...pr,
       headRefName: "dev",

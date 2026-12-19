@@ -181,6 +181,7 @@ for (const interrupt of [false, true]) {
       }, {
         readiness,
         discover: discoverFixture,
+        beforeLaunch: () => Promise.resolve(),
         director,
         fableChosen: false,
         launch: () =>

@@ -1,0 +1,50 @@
+/** Persist advisory planning against a freshly refreshed issue discovery snapshot. */
+import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
+import { planDiscovery, type PlanEvidence, type PlannedIssue } from "./plan.ts";
+import { type DirectorOptions, updateRun } from "./run.ts";
+import { DirectorRefusal } from "./identity.ts";
+import { readRun } from "./store.ts";
+import { isActive } from "./record.ts";
+
+export async function replanRun(
+  runId: string,
+  producer: DiscoveryProducer,
+  evidence: PlanEvidence,
+  options: DirectorOptions = {},
+): Promise<PlannedIssue[]> {
+  const snapshot = await refreshDirectorDiscovery(runId, producer, options);
+  const current = await readRun(runId, options);
+  if (!("record" in current)) throw new DirectorRefusal("unreadable", "The run cannot be read");
+  const active = current.record.assignments.filter((item) =>
+    isActive(item) && item.targetKind !== "pr"
+  )
+    .map((item) => item.key.toLowerCase()).sort();
+  const plan = planDiscovery(snapshot, { ...evidence, active });
+  const ready = snapshot.dependencyClear.map((item) =>
+    `${item.ref.repo}#${item.ref.number}`.toLowerCase()
+  ).sort();
+  const dependencies = snapshot.dependencies.map((edge) => ({
+    issue: `${edge.issue.repo}#${edge.issue.number}`,
+    blockedBy: `${edge.blockedBy.repo}#${edge.blockedBy.number}`,
+  }));
+  await updateRun(runId, (record) => {
+    if (
+      !Array.isArray(record.readyCandidates) || record.readyCandidates.some((item) =>
+        typeof item !== "string"
+      ) ||
+      JSON.stringify([...record.readyCandidates].sort()) !== JSON.stringify(ready) ||
+      JSON.stringify(record.dependencies) !== JSON.stringify(dependencies) ||
+      JSON.stringify(
+          record.assignments.filter((item) => isActive(item) && item.targetKind !== "pr")
+            .map((item) => item.key.toLowerCase()).sort(),
+        ) !== JSON.stringify(active)
+    ) {
+      throw new DirectorRefusal("conflict", "Discovery changed while the plan was prepared");
+    }
+    return {
+      ...record,
+      plan: { items: plan, createdAt: (options.now?.() ?? new Date()).toISOString() },
+    };
+  }, options);
+  return plan;
+}

@@ -58,9 +58,17 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   );
   const urgent = /^urgent(?:\s+issues?)?(?:\s|$)/.test(leading);
   const epic = /^epic(?:\s|$)/.test(leading);
-  if ((urgent && scope.kind !== "urgent") || (epic && scope.kind !== "epic")) return false;
+  const prs = /^prs(?:\s|$)/.test(leading);
+  if (
+    (urgent && scope.kind !== "urgent") || (epic && scope.kind !== "epic") ||
+    (prs && scope.kind !== "prs") || (scope.kind === "prs" && !prs)
+  ) return false;
   const expected = scope.repository.toLowerCase();
   const short = expected.split("/")[1];
+  if (prs) {
+    const selected = /^prs\s+([^\s]+)\s*$/.exec(leading)?.[1];
+    if (!selected || (selected !== expected && selected !== short)) return false;
+  }
   const urls = text.matchAll(
     /https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/issues\/([1-9][0-9]*)(?=$|[\s/?#.,;!])/g,
   );
@@ -79,7 +87,7 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
     if (named !== expected && named !== short) return false;
     if (scope.kind === "epic" && Number(ref[2]) !== scope.epic) return false;
   }
-  if (urgent) {
+  if (urgent || prs) {
     const tokens = text.match(/[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?/g) ?? [];
     const known = tokens.filter((token) =>
       ACTIVE_REPOS.some((repo) =>

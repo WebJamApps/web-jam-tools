@@ -1,0 +1,135 @@
+/** Reconcile fresh repository PR evidence without inferring closure from list disappearance. */
+import { issueKey } from "./discovery.ts";
+import type { PullRequest } from "./pull_requests.ts";
+
+export interface TrackedPullRequest {
+  pullRequest: PullRequest;
+  /** The independently read target branch tip, present only for open PRs. */
+  baseTip?: string;
+  /** An unreadable base blocks decisions for this PR while independent PRs can proceed. */
+  obstacle?: "base-unreadable";
+  /** Evidence from a previous approval, valid only for the recorded head and base tip. */
+  approval?: { head: string; baseTip: string; reviewer: string };
+}
+
+export interface PullRequestSource {
+  open(repository: string): Promise<PullRequest[]>;
+  read(repository: string, number: number): Promise<PullRequest>;
+  baseTip(repository: string, branch: string): Promise<string>;
+}
+
+function validate(pr: PullRequest, repository: string): void {
+  if (!pr || pr.repository.toLowerCase() !== repository.toLowerCase()) {
+    throw new Error("Pull request outside the selected repository");
+  }
+  issueKey({ repo: pr.repository, number: pr.number });
+  if (
+    !["open", "closed", "merged"].includes(pr.state) || typeof pr.draft !== "boolean" ||
+    !pr.title?.trim() || !pr.owner?.trim() || !/^[0-9a-f]{40}$/i.test(pr.head) ||
+    !/^[0-9a-f]{40}$/i.test(pr.base) ||
+    !pr.baseBranch?.trim() || (pr.headRepository !== null && !pr.headRepository?.trim())
+  ) throw new Error("Incomplete pull request evidence");
+}
+
+export function validateTrackedPullRequests(
+  value: unknown,
+  repository: string,
+): asserts value is TrackedPullRequest[] {
+  if (!Array.isArray(value)) throw new Error("Invalid tracked pull requests");
+  const seen = new Set<number>();
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Invalid tracked item");
+    }
+    const tracked = item as TrackedPullRequest;
+    validate(tracked.pullRequest, repository);
+    if (seen.has(tracked.pullRequest.number)) throw new Error("Duplicate tracked item");
+    seen.add(tracked.pullRequest.number);
+    if (tracked.pullRequest.state === "open") {
+      const blocked = tracked.obstacle === "base-unreadable" && tracked.baseTip === undefined &&
+        tracked.approval === undefined;
+      if (
+        !blocked &&
+        (tracked.obstacle !== undefined || typeof tracked.baseTip !== "string" ||
+          !/^[0-9a-f]{40}$/i.test(tracked.baseTip))
+      ) {
+        throw new Error("Missing tracked base tip");
+      }
+    } else if (
+      tracked.baseTip !== undefined || tracked.approval !== undefined ||
+      tracked.obstacle !== undefined
+    ) {
+      throw new Error("A closed pull request cannot retain a ready approval");
+    }
+    if (tracked.approval !== undefined) {
+      const approval = tracked.approval;
+      if (
+        !approval || typeof approval !== "object" || typeof approval.head !== "string" ||
+        typeof approval.baseTip !== "string" || typeof approval.reviewer !== "string" ||
+        !approval.reviewer.trim() || approval.head !== tracked.pullRequest.head ||
+        approval.baseTip !== tracked.baseTip
+      ) throw new Error("Invalid saved approval");
+    }
+  }
+}
+
+/** A failed list or direct read rejects the refresh, preserving the previous record. */
+export async function refreshPullRequests(
+  source: PullRequestSource,
+  repository: string,
+  previous: readonly TrackedPullRequest[],
+): Promise<TrackedPullRequest[]> {
+  issueKey({ repo: repository, number: 1 });
+  validateTrackedPullRequests(previous, repository);
+  const old = new Map<number, TrackedPullRequest>();
+  for (const item of previous) {
+    validate(item.pullRequest, repository);
+    if (old.has(item.pullRequest.number)) throw new Error("Duplicate tracked pull request");
+    old.set(item.pullRequest.number, item);
+  }
+  const open = await source.open(repository);
+  if (!Array.isArray(open)) throw new Error("Incomplete pull request list");
+  const current = new Map<number, PullRequest>();
+  for (const pr of open) {
+    validate(pr, repository);
+    if (pr.state !== "open" || current.has(pr.number)) throw new Error("Invalid open list");
+    current.set(pr.number, pr);
+  }
+  for (const [number, item] of old) {
+    if (current.has(number) || item.pullRequest.state !== "open") continue;
+    const pr = await source.read(repository, number);
+    validate(pr, repository);
+    if (pr.number !== number || pr.state === "open") throw new Error("List changed during refresh");
+    current.set(number, pr);
+  }
+  const result: TrackedPullRequest[] = [];
+  const tips = new Map<string, Promise<string>>();
+  for (const [number, pr] of current) {
+    if (pr.state !== "open") {
+      result.push({ pullRequest: pr });
+      continue;
+    }
+    let baseTip: string;
+    try {
+      let read = tips.get(pr.baseBranch);
+      if (!read) {
+        read = Promise.resolve().then(() => source.baseTip(repository, pr.baseBranch));
+        tips.set(pr.baseBranch, read);
+      }
+      baseTip = await read;
+      if (!/^[0-9a-f]{40}$/i.test(baseTip)) throw new Error("Invalid base tip evidence");
+    } catch {
+      result.push({ pullRequest: pr, obstacle: "base-unreadable" });
+      continue;
+    }
+    const approval = old.get(number)?.approval;
+    const stable = approval && approval.head === pr.head && approval.baseTip === baseTip &&
+      old.get(number)?.pullRequest.state === "open" &&
+      old.get(number)?.pullRequest.baseBranch === pr.baseBranch && !!approval.reviewer?.trim();
+    result.push({ pullRequest: pr, baseTip, ...(stable ? { approval } : {}) });
+  }
+  for (const [number, item] of old) {
+    if (!current.has(number)) result.push(item);
+  }
+  return result;
+}
