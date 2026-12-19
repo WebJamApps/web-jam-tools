@@ -12,7 +12,7 @@ import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 import { listRuns } from "./store.ts";
-import { discoveryScopeFor } from "./urgent_selection.ts";
+import { discoveryScopeFor, splitTrackedWork } from "./urgent_selection.ts";
 
 export function liveRecoveryPlan(
   runId: string,
@@ -47,9 +47,10 @@ export function liveRecoveryPlan(
     const assignment = activeAssignment(record, key);
     const active = record.assignments.filter((item) => isActive(item) && item.targetKind !== "pr")
       .map((item) => item.key.toLowerCase());
+    const tracked = splitTrackedWork(record.scope, snapshot, active);
     const rows = planDiscovery(snapshot, {
       ...evidence,
-      active: [...new Set([...evidence.active, ...active])],
+      active: [...new Set([...evidence.active, ...tracked.inside])],
     });
     if (!assignment) return true;
     if (

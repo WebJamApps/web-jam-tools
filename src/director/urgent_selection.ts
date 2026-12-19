@@ -274,6 +274,30 @@ export function discoveryScopeFor(scope: Exclude<RunScope, { kind: "prs" }>): Di
   };
 }
 
+/** True when an exact label narrows the starting issues, so tracked work may leave the queue. */
+export function labelFiltered(scope: RunScope): boolean {
+  return scope.kind === "urgent" && scope.selection?.label !== undefined;
+}
+
+/**
+ * Started work stays tracked after a label change takes it out of a filtered queue. It still
+ * occupies a place but is no longer part of the selected plan, so planning never sees it.
+ */
+export function splitTrackedWork(
+  scope: RunScope,
+  snapshot: { issues: ReadonlyArray<{ ref: { repo: string; number: number } }> },
+  active: readonly string[],
+): { inside: string[]; outside: string[] } {
+  if (!labelFiltered(scope)) return { inside: [...active], outside: [] };
+  const known = new Set(
+    snapshot.issues.map((issue) => `${issue.ref.repo}#${issue.ref.number}`.toLowerCase()),
+  );
+  return {
+    inside: active.filter((key) => known.has(key.toLowerCase())),
+    outside: active.filter((key) => !known.has(key.toLowerCase())),
+  };
+}
+
 /** A filtered run's separate worker restriction; a run without one permits every worker. */
 export function workerRestriction(scope: RunScope): readonly string[] | undefined {
   return scope.kind === "urgent" && scope.workerRestriction?.length

@@ -5,6 +5,7 @@ import { type DirectorOptions, updateRun } from "./run.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { readRun } from "./store.ts";
 import { isActive } from "./record.ts";
+import { splitTrackedWork } from "./urgent_selection.ts";
 
 export async function replanRun(
   runId: string,
@@ -19,9 +20,11 @@ export async function replanRun(
     isActive(item) && item.targetKind !== "pr"
   )
     .map((item) => item.key.toLowerCase()).sort();
+  const tracked = splitTrackedWork(current.record.scope, snapshot, active);
   const plan = planDiscovery(snapshot, {
     ...evidence,
-    active: [...new Set([...evidence.active, ...active])],
+    places: Math.max(0, evidence.places - tracked.outside.length),
+    active: [...new Set([...evidence.active, ...tracked.inside])],
   });
   const ready = snapshot.dependencyClear.map((item) =>
     `${item.ref.repo}#${item.ref.number}`.toLowerCase()
