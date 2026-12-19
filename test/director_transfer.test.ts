@@ -288,6 +288,20 @@ for (const interrupt of [false, true]) {
           "held",
         );
         assertEquals(edits, 1);
+        let inspectedSession = "";
+        await assertRejects(
+          () =>
+            reconcileHeldAssignment(run.runId, prior.key, {
+              inspect: (assignment) => {
+                inspectedSession = assignment.worker.sessionRef ?? "missing";
+                return Promise.resolve({ worker: "unknown", worktree: "unknown" });
+              },
+              checkPlan: () => Promise.resolve(true),
+            }, director),
+          Error,
+          "not safe",
+        );
+        assertEquals(inspectedSession, "opus-session");
         for (
           const evidence of [
             { worker: "running" as const, worktree: "unchanged" as const },
