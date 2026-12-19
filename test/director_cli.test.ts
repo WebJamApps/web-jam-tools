@@ -5,6 +5,44 @@ import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { readRun } from "../src/director/store.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
+Deno.test("CLI refresh persists a PR list and refuses completion without final verification", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fx.options(SESSION_A);
+    const run = await directorCommand(["start-prs", "WebJamApps/web-jam-tools", "PR queue"], {
+      director,
+    }) as { runId: string };
+    const pullRequests = {
+      open: () =>
+        Promise.resolve([{
+          repository: "WebJamApps/web-jam-tools",
+          number: 11,
+          title: "Draft",
+          state: "open" as const,
+          draft: true,
+          owner: "author",
+          headRepository: null,
+          head: "head",
+          base: "old",
+          baseBranch: "dev",
+        }]),
+      read: () => {
+        throw new Error("unexpected read");
+      },
+      baseTip: () => Promise.resolve("a".repeat(40)),
+    };
+    await directorCommand(["refresh-prs", run.runId], { director, pullRequests });
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.pullRequests?.[0].pullRequest.headRepository, null);
+    assertEquals(saved.record.pullRequests?.[0].baseTip, "a".repeat(40));
+    const { updateRun } = await import("../src/director/run.ts");
+    await assertRejects(() =>
+      updateRun(run.runId, (record) => ({ ...record, status: "complete" }), director)
+    );
+  }));
+
 Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);

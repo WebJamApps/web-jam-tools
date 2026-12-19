@@ -13,6 +13,7 @@ export interface RepairTarget {
   repository: string;
   /** The issue or pull request used as the assignment key. */
   assignmentNumber: number;
+  assignmentKind?: "issue" | "pr";
   pullRequest: number;
   handoffId: string;
 }
@@ -29,7 +30,10 @@ export function verifyRepairAssignment(
   ) {
     throw new Error("The initiating Director session is not the active coordinator");
   }
-  const key = assignmentKey(target.repository, target.assignmentNumber);
+  if (target.assignmentKind === "pr" && target.assignmentNumber !== target.pullRequest) {
+    throw new Error("The PR assignment must identify the repair target");
+  }
+  const key = assignmentKey(target.repository, target.assignmentNumber, target.assignmentKind);
   const assignment = activeAssignment(run, key);
   if (
     !assignment || assignment.skill !== "fix-pr" || assignment.status !== "dispatched" ||

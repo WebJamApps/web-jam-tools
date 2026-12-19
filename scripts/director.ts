@@ -13,9 +13,12 @@ import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
 import {
   type DirectorOptions,
   recordObstacleReview,
+  refreshPullRequestRun,
   resumeRun,
   startRun,
 } from "../src/director/run.ts";
+import { githubPullRequests } from "../src/director/pull_requests.ts";
+import type { PullRequestSource } from "../src/director/pull_request_refresh.ts";
 import type { ClaudeOutcome, ClaudeTurn } from "../src/director/claude.ts";
 import type { AgyOutcome } from "../src/director/agy.ts";
 import { chooseEffort, codexEfforts, type EffortContext } from "../src/director/effort.ts";
@@ -44,6 +47,7 @@ interface CommandOptions {
   director?: DirectorOptions;
   readiness?: ReadinessSource;
   discover?: DiscoveryProducer;
+  pullRequests?: PullRequestSource;
   codexLevels?: (model: string) => Promise<string[]>;
   pickup?: PickupSource;
   capacity?: PickupSource["capacity"];
@@ -197,6 +201,13 @@ export async function directorCommand(
   if (command === "start-prs" && rest.length === 2) {
     return await startRun({ kind: "prs", repository: rest[0], goal: rest[1] }, options.director);
   }
+  if (command === "refresh-prs" && rest.length === 1) {
+    return await refreshPullRequestRun(
+      rest[0],
+      options.pullRequests ?? githubPullRequests(),
+      options.director,
+    );
+  }
   if (
     (command === "prepare-opus-fallback" && rest.length === 4) ||
     ((command === "launch-opus-fallback" || command === "reconcile-opus-fallback") &&
@@ -304,7 +315,7 @@ export async function directorCommand(
     return { selection, result };
   }
   throw new Error(
-    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions> | start-epic <repo> <issue> <goal> | start-urgent <repo> <goal> | dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort] | dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off] | observe-codex <run-id> <assignment> <handoff-id> <session-id>",
+    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions> | start-epic <repo> <issue> <goal> | start-urgent <repo> <goal> | start-prs <repo> <goal> | refresh-prs <run-id> | dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort] | dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off] | observe-codex <run-id> <assignment> <handoff-id> <session-id>",
   );
 }
 

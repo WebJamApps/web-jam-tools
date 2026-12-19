@@ -54,6 +54,17 @@ function rule(fn: () => unknown, includes: string): void {
   assertThrows(fn, RecordRuleError, includes);
 }
 
+Deno.test("issue and pull request assignments with the same number remain distinct", () => {
+  const issue = request();
+  const pr: HandoffRequest = { ...issue, targetKind: "pr", skill: "pr-review" };
+  const record = addHandoffIntent(addHandoffIntent(fresh(), issue, "i", NOW), pr, "p", NOW);
+  assertEquals(record.assignments.map((item) => item.key), [KEY, `pr:${KEY}`]);
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(record)), RUN_ID), record);
+  const malformed = structuredClone(record);
+  malformed.assignments[1].targetKind = "issue";
+  assertThrows(() => parseRunRecord(malformed, RUN_ID));
+});
+
 Deno.test("a new run validates and starts with its coordinator at generation 1", () => {
   const record = fresh();
   assertEquals(record.status, "active");

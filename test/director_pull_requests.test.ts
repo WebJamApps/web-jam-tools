@@ -39,7 +39,14 @@ Deno.test("repository PR reads include all pages and distinguish closed from mer
 });
 
 Deno.test("repository PR reads fail closed on incomplete or inconsistent evidence", async () => {
-  for (const payload of [[], [[row(1), row(1)]], [[{ ...row(1), merged_at: undefined }]]]) {
+  for (
+    const payload of [
+      [],
+      [[row(1), row(1)]],
+      [[{ ...row(1), merged_at: undefined }]],
+      [[{ ...row(1), state: "closed", merged_at: "" }]],
+    ]
+  ) {
     const source = githubPullRequests(() =>
       Promise.resolve({
         code: 0,
@@ -51,4 +58,53 @@ Deno.test("repository PR reads fail closed on incomplete or inconsistent evidenc
   }
   const failed = githubPullRequests(() => Promise.resolve({ code: 1, stdout: "", stderr: "" }));
   await assertRejects(() => failed.open("WebJamApps/project"));
+  const badMerge = githubPullRequests(() =>
+    Promise.resolve({
+      code: 0,
+      stdout: JSON.stringify({ ...row(1), state: "closed", merged_at: "" }),
+      stderr: "",
+    })
+  );
+  await assertRejects(() => badMerge.read("WebJamApps/project", 1));
+});
+
+Deno.test("a missing source repository does not hide other PRs or a known closure", async () => {
+  const restricted = { ...row(1), head: { repo: null, sha: "head" } };
+  const source = githubPullRequests((args) =>
+    Promise.resolve({
+      code: 0,
+      stdout: JSON.stringify(
+        args[1].includes("?") ? [[restricted, row(2)]] : {
+          ...restricted,
+          state: "closed",
+          merged_at: null,
+        },
+      ),
+      stderr: "",
+    })
+  );
+  assertEquals((await source.open("WebJamApps/project")).map((pr) => pr.headRepository), [
+    null,
+    "fork/project",
+  ]);
+  assertEquals((await source.read("WebJamApps/project", 1)).state, "closed");
+});
+
+Deno.test("base tip is read separately and missing evidence fails closed", async () => {
+  const calls: string[][] = [];
+  const sha = "a".repeat(40);
+  const source = githubPullRequests((args) => {
+    calls.push(args);
+    return Promise.resolve({ code: 0, stdout: JSON.stringify({ sha }), stderr: "" });
+  });
+  assertEquals(await source.baseTip("WebJamApps/project", "release/next"), sha);
+  assertEquals(calls[0][1], "repos/WebJamApps/project/commits/release%2Fnext");
+  const invalid = githubPullRequests(() =>
+    Promise.resolve({
+      code: 0,
+      stdout: JSON.stringify({ sha: "" }),
+      stderr: "",
+    })
+  );
+  await assertRejects(() => invalid.baseTip("WebJamApps/project", "dev"));
 });

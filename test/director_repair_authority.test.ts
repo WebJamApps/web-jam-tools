@@ -1,4 +1,4 @@
-import { assertThrows } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import {
   addHandoffIntent,
   newRunRecord,
@@ -6,6 +6,7 @@ import {
   setAssignmentProgress,
 } from "../src/director/record.ts";
 import { verifyRepairAssignment } from "../src/director/repair_authority.ts";
+import { parseDirectorRepairArgs, repairTargetFromArgs } from "../src/director/repair_args.ts";
 
 const now = "2026-12-18T00:00:00Z";
 const identity = {
@@ -20,6 +21,60 @@ const target = {
   pullRequest: 123,
   handoffId: "handoff",
 };
+
+Deno.test("PR repair selectors distinguish an issue and require the exact PR", () => {
+  const args = [
+    "--director-run",
+    "run",
+    "--assignment",
+    "pr:WebJamApps/tools#123",
+    "--handoff",
+    "handoff",
+    "--target",
+    "WebJamApps/tools#123",
+    "--repo-dir",
+    "/tmp/test",
+  ];
+  assertEquals(repairTargetFromArgs(parseDirectorRepairArgs(args)), {
+    ...target,
+    assignmentKind: "pr",
+  });
+  assertThrows(() => parseDirectorRepairArgs(args.with(7, "WebJamApps/tools#124")));
+  assertThrows(() => parseDirectorRepairArgs(args.with(3, "pr:../tools#123")));
+});
+
+Deno.test("PR repair authority does not match an issue assignment of the same number", () => {
+  const record = newRunRecord({
+    runId: "20261218T000000Z-12345678",
+    scope: { kind: "prs", repository: target.repository, goal: "repair" },
+    coordinator: { sessionId: identity.coordinatorSession, author: "Codex — GPT-6.3 Astra" },
+    now,
+  });
+  const intended = addHandoffIntent(
+    record,
+    {
+      repository: target.repository,
+      number: 123,
+      targetKind: "pr",
+      skill: "fix-pr",
+      worker: { tool: "codex", model: "gpt-6.1-terra" },
+    },
+    target.handoffId,
+    now,
+  );
+  const dispatched = recordHandoffOutcome(intended, "pr:WebJamApps/tools#123", target.handoffId, {
+    reportedModel: "gpt-6.1-terra",
+    sessionRef: identity.workerSession,
+  }, now);
+  const ready = setAssignmentProgress(dispatched, "pr:WebJamApps/tools#123", target.handoffId, {
+    pullRequest: { number: 123 },
+  });
+  verifyRepairAssignment(ready, { ...target, assignmentKind: "pr" }, identity);
+  assertThrows(() => verifyRepairAssignment(ready, target, identity));
+  assertThrows(() =>
+    verifyRepairAssignment(ready, { ...target, assignmentKind: "pr", pullRequest: 124 }, identity)
+  );
+});
 
 Deno.test("repair authority binds the coordinator, exact PR, handoff and verified worker", () => {
   const record = newRunRecord({

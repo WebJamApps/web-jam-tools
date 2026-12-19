@@ -67,6 +67,7 @@ import {
   type StoreOptions,
   withFileLock,
 } from "./store.ts";
+import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import {
   type DirectorInvocation,
   invocationMatchesScope,
@@ -433,6 +434,7 @@ function changeRun(
           "routingIntents",
           "transferIntents",
           "staleIntents",
+          "pullRequests",
         ].some((
           key,
         ) => JSON.stringify(next[key]) !== JSON.stringify(record[key]))
@@ -444,6 +446,9 @@ function changeRun(
         next.assignments.some((item) => ACTIVE_STATUSES.includes(item.status))
       ) {
         throw new DirectorRefusal("conflict", "A run with active assignments cannot complete");
+      }
+      if (next.status === "complete" && next.scope.kind === "prs") {
+        throw new DirectorRefusal("conflict", "PR completion requires a fresh final verification");
       }
       const before = activeKeys(record);
       for (const key of before) {
@@ -480,6 +485,31 @@ export function updateRun(
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return changeRun(runId, change, false, options);
+}
+
+/** Refresh against GitHub and publish only if no concurrent update changed the tracked list. */
+export async function refreshPullRequestRun(
+  runId: string,
+  source: PullRequestSource,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  const identity = await verifyCoordinator(options);
+  const call = await invocation(identity, options);
+  const current = await readOwned(runId, identity, options, call);
+  if (current.scope.kind !== "prs") throw new DirectorRefusal("conflict", "Not a PR run");
+  const previous = current.pullRequests ?? [];
+  const tracked = await refreshPullRequests(source, current.scope.repository, previous);
+  return await changeRun(
+    runId,
+    (record) => {
+      if (JSON.stringify(record.pullRequests ?? []) !== JSON.stringify(previous)) {
+        throw new DirectorRefusal("conflict", "Pull request state changed during refresh");
+      }
+      return { ...record, pullRequests: tracked };
+    },
+    true,
+    options,
+  );
 }
 
 export function recordQuestion(
@@ -533,7 +563,7 @@ export function claimAssignment(
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
-    const key = assignmentKey(request.repository, request.number);
+    const key = assignmentKey(request.repository, request.number, request.targetKind);
     return await withFileLock(ownershipLockPath(options), async () => {
       for (const run of await listRuns(options)) {
         if (run.runId === runId) continue;
@@ -560,7 +590,7 @@ export function claimAssignment(
           );
         }
         const record = await readOwned(runId, identity, options, call);
-        if (record.scope.kind === "prs") {
+        if (record.scope.kind === "prs" || request.targetKind === "pr") {
           throw new DirectorRefusal(
             "conflict",
             "Pull request assignments require PR identity and discovery",

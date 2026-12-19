@@ -10,7 +10,8 @@ export interface PullRequest {
   state: "open" | "closed" | "merged";
   draft: boolean;
   owner: string;
-  headRepository: string;
+  /** Null means the source repository is unavailable, so repairs cannot be assumed possible. */
+  headRepository: string | null;
   head: string;
   baseBranch: string;
   base: string;
@@ -29,7 +30,12 @@ function parse(value: unknown, repository: string): PullRequest {
   if ((row.state !== "open" && row.state !== "closed") || typeof row.draft !== "boolean") {
     throw new Error("Invalid pull request state");
   }
-  if (row.merged_at !== null && typeof row.merged_at !== "string") {
+  if (
+    row.merged_at !== null &&
+    (typeof row.merged_at !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(row.merged_at) ||
+      !Number.isFinite(Date.parse(row.merged_at)))
+  ) {
     throw new Error("Missing merge evidence");
   }
   if (row.state === "open" && row.merged_at !== null) throw new Error("Inconsistent merge state");
@@ -43,7 +49,7 @@ function parse(value: unknown, repository: string): PullRequest {
     state: row.merged_at !== null ? "merged" : row.state,
     draft: row.draft,
     owner: nonempty(object(row.user).login),
-    headRepository: nonempty(object(head.repo).full_name),
+    headRepository: head.repo === null ? null : nonempty(object(head.repo).full_name),
     head: nonempty(head.sha),
     baseBranch: nonempty(base.ref),
     base: nonempty(base.sha),
@@ -91,6 +97,21 @@ export function githubPullRequests(runner: CommandRunner = runGh) {
       const result = parse(JSON.parse(response.stdout), repository);
       if (result.number !== number) throw new Error("Wrong pull request");
       return result;
+    },
+    /** PR base metadata can lag the target branch, so always read the current tip separately. */
+    async baseTip(repository: string, branch: string): Promise<string> {
+      issueKey({ repo: repository, number: 1 });
+      if (!branch.trim()) throw new Error("Missing base branch");
+      const response = await runner([
+        "api",
+        `repos/${repository}/commits/${encodeURIComponent(branch)}`,
+        "--method",
+        "GET",
+      ]);
+      if (response.code !== 0) throw new Error("Cannot read base branch tip");
+      const sha = nonempty(object(JSON.parse(response.stdout)).sha);
+      if (!/^[0-9a-f]{40}$/i.test(sha)) throw new Error("Invalid base branch tip");
+      return sha;
     },
   };
 }
