@@ -79,6 +79,8 @@ import {
 export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   /** Require the target to have been recorded as outstanding in this run at claim time. */
   requireCandidate?: boolean;
+  /** A resume must reconcile its evidence before starting any new or continued work. */
+  markRecovery?: boolean;
   now?: () => Date;
   /** Test-only evidence provider; the CLI always reads the live human session. */
   readInvocation?: (
@@ -188,8 +190,13 @@ async function readOwned(
   return read.record;
 }
 
-async function save(record: RunRecord, options: DirectorOptions): Promise<RunRecord> {
-  const next = { ...record, updatedAt: nowIso(options) };
+async function save(
+  record: RunRecord,
+  options: DirectorOptions,
+  preserveMonitor = false,
+): Promise<RunRecord> {
+  const next: RunRecord = { ...record, updatedAt: nowIso(options) };
+  if (!preserveMonitor) delete next.monitorWait;
   await saveRecord(next, options);
   return next;
 }
@@ -340,8 +347,22 @@ export function resumeRun(
           record.coordinator.invocation.timestamp === call.timestamp &&
           record.coordinator.invocation.digest === call.digest;
         if (same) {
-          if (record.status === "active") return { kind: "resumed", record };
-          return { kind: "resumed", record: await save({ ...record, status: "active" }, options) };
+          if (
+            record.status === "active" && record.monitorWait === undefined &&
+            (!options.markRecovery || record.recoveryPending !== undefined)
+          ) {
+            return { kind: "resumed", record };
+          }
+          return {
+            kind: "resumed",
+            record: await save({
+              ...record,
+              status: "active",
+              ...(options.markRecovery
+                ? { recoveryPending: record.recoveryPending ?? crypto.randomUUID() }
+                : {}),
+            }, options),
+          };
         }
         if (!namesResume(call, resumeId, unique)) {
           throw new DirectorRefusal(
@@ -372,6 +393,7 @@ export function resumeRun(
           },
           nowIso(options),
         );
+        if (options.markRecovery) next.recoveryPending = crypto.randomUUID();
         return {
           kind: "resumed",
           record: await save(next, options),
@@ -400,6 +422,7 @@ function changeRun(
   protectedChange: boolean,
   options: DirectorOptions = {},
   verifiedCompletion = false,
+  preserveMonitor = false,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -437,6 +460,10 @@ function changeRun(
           "staleIntents",
           "pullRequests",
           "reviewQueue",
+          "monitorWait",
+          "recoveryPending",
+          "recoveryHolds",
+          "coordinatorAlerts",
         ].some((
           key,
         ) => JSON.stringify(next[key]) !== JSON.stringify(record[key]))
@@ -451,6 +478,12 @@ function changeRun(
       }
       if (next.status === "complete" && !verifiedCompletion) {
         throw new DirectorRefusal("conflict", "Completion requires a fresh final verification");
+      }
+      if (
+        next.status === "complete" &&
+        (record.recoveryPending !== undefined || (record.recoveryHolds?.length ?? 0) > 0)
+      ) {
+        throw new DirectorRefusal("conflict", "Recovery must finish before the run can complete");
       }
       const before = activeKeys(record);
       for (const key of before) {
@@ -476,7 +509,7 @@ function changeRun(
           `${added.join(", ")} can become active only through claimAssignment`,
         );
       }
-      return await save(next, options);
+      return await save(next, options, preserveMonitor);
     }, options);
   });
 }
@@ -499,7 +532,8 @@ export async function completePrRun(
     saved.record.pullRequests.some((item) => item.pullRequest.state === "open") ||
     queue.uncertain > 0 || queue.items.some((item) => item.action !== "closed") ||
     saved.record.assignments.some((item) => ACTIVE_STATUSES.includes(item.status)) ||
-    saved.record.pendingQuestions.some((question) => !question.answer)
+    saved.record.pendingQuestions.some((question) => !question.answer) ||
+    saved.record.recoveryPending !== undefined || (saved.record.recoveryHolds?.length ?? 0) > 0
   ) {
     throw new DirectorRefusal("conflict", "The PR run still has open, unknown or active work");
   }
@@ -555,7 +589,8 @@ export async function completeIssueRun(
     snapshot.cycles.length > 0 || snapshot.unverified.length > 0 || queue.uncertain > 0 ||
     queue.items.some((item) => item.action !== "closed") ||
     saved.record.assignments.some((item) => ACTIVE_STATUSES.includes(item.status)) ||
-    saved.record.pendingQuestions.some((question) => !question.answer)
+    saved.record.pendingQuestions.some((question) => !question.answer) ||
+    saved.record.recoveryPending !== undefined || (saved.record.recoveryHolds?.length ?? 0) > 0
   ) {
     throw new DirectorRefusal("conflict", "The issue run still has open, unknown or active work");
   }
@@ -601,6 +636,117 @@ export function updateRun(
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return changeRun(runId, change, false, options);
+}
+
+export function requireRecovered(record: RunRecord, key?: string): void {
+  if (record.status !== "active") throw new DirectorRefusal("conflict", "The run is paused");
+  if (record.recoveryPending !== undefined) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The run must finish restart reconciliation before launch",
+    );
+  }
+  if (key && record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())) {
+    throw new DirectorRefusal("conflict", "This assignment is held for restart reconciliation");
+  }
+}
+
+/** Remove one hold after a caller has rechecked its exact saved assignment and evidence. */
+export function releaseRecoveryHold(
+  runId: string,
+  key: string,
+  expected: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      if (
+        record.recoveryPending !== undefined || JSON.stringify(record) !== expected ||
+        !record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())
+      ) {
+        throw new DirectorRefusal("conflict", "The recovery hold changed before release");
+      }
+      record.recoveryHolds = record.recoveryHolds.filter((item) =>
+        item.toLowerCase() !== key.toLowerCase()
+      );
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
+/** Clear the recovery hold only if all evidence was checked against this exact saved state. */
+export function finishRecovery(
+  runId: string,
+  expected: string,
+  holds: string[],
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      if (typeof record.recoveryPending !== "string" || JSON.stringify(record) !== expected) {
+        throw new DirectorRefusal("conflict", "The run changed during recovery");
+      }
+      delete record.recoveryPending;
+      record.recoveryHolds = [
+        ...new Set([...(record.recoveryHolds ?? []), ...holds].map((key) => key.toLowerCase())),
+      ];
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
+/** Start a local wait only after fresh independent evidence establishes that only merges help. */
+export async function prepareMonitorWait(
+  runId: string,
+  idle: ((record: RunRecord) => Promise<"only-merges" | "other-work" | "unknown">) | undefined,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  if (!idle) throw new DirectorRefusal("unreadable", "Fresh idle evidence is required");
+  const identity = await verifyCoordinator(options);
+  const prior = await readOwned(runId, identity, options);
+  const queue = prior.reviewQueue as { items?: unknown; uncertain?: unknown } | undefined;
+  if (
+    prior.status !== "active" || prior.monitorWait !== undefined ||
+    prior.recoveryPending !== undefined ||
+    (prior.recoveryHolds?.length ?? 0) > 0 ||
+    prior.assignments.some((item) => ACTIVE_STATUSES.includes(item.status)) ||
+    prior.pendingQuestions.some((item) => !item.answer) || !queue ||
+    !Array.isArray(queue.items) || queue.uncertain !== 0 ||
+    !queue.items.some((item) => item?.action === "ready") ||
+    queue.items.some((item) => !item || !["ready", "closed"].includes(item.action)) ||
+    (prior.scope.kind === "prs" && !prior.pullRequests)
+  ) throw new DirectorRefusal("conflict", "The run is not verified idle waiting only for merges");
+  let evidence: string;
+  try {
+    evidence = await idle(structuredClone(prior));
+  } catch {
+    evidence = "unknown";
+  }
+  if (evidence !== "only-merges") {
+    throw new DirectorRefusal(
+      "unreadable",
+      "Whether only merges can advance the run is unknown or false",
+    );
+  }
+  return await changeRun(
+    runId,
+    (current) => {
+      if (JSON.stringify(current) !== JSON.stringify(prior)) {
+        throw new DirectorRefusal("conflict", "The run changed while idle evidence was checked");
+      }
+      return { ...current, monitorWait: { id: crypto.randomUUID(), startedAt: nowIso(options) } };
+    },
+    true,
+    options,
+    false,
+    true,
+  );
 }
 
 /** A non-default queue limit needs a still-valid, run-scoped decision from Josh. */
@@ -764,6 +910,7 @@ export function claimAssignment(
           );
         }
         const record = await readOwned(runId, identity, options, call);
+        requireRecovered(record, key);
         if (record.scope.kind === "prs" || request.targetKind === "pr") {
           throw new DirectorRefusal(
             "conflict",
@@ -834,6 +981,7 @@ export function claimPullRequestAction(
           );
         }
         const record = await readOwned(runId, identity, options, call);
+        requireRecovered(record, key);
         if (record.scope.kind === "prs") {
           const tracked = record.pullRequests?.find((item) =>
             item.pullRequest.repository.toLowerCase() === request.repository.toLowerCase() &&
@@ -896,6 +1044,7 @@ export function consumePrLaunch(
   return changeRun(
     runId,
     (record) => {
+      requireRecovered(record, key);
       const item = activeAssignment(record, key);
       if (
         !item || item.status !== "intended" || item.worker.tool !== tool ||
@@ -962,7 +1111,10 @@ export async function claimContinuation(
   const continuationId = crypto.randomUUID();
   const record = await changeRun(
     runId,
-    (current) => beginContinuation(current, key, continuationId, nowIso(options)),
+    (current) => {
+      requireRecovered(current, key);
+      return beginContinuation(current, key, continuationId, nowIso(options));
+    },
     true,
     options,
   );
@@ -1066,7 +1218,15 @@ export function recordStaleTransition(
   from?: "intended" | "verified",
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => transitionStale(record, intent, from), true, options);
+  return changeRun(
+    runId,
+    (record) => {
+      if (intent.status === "launching") requireRecovered(record, intent.assignment);
+      return transitionStale(record, intent, from);
+    },
+    true,
+    options,
+  );
 }
 
 export function recordRoutingReadback(
@@ -1082,7 +1242,15 @@ export function claimRoutingLaunch(
   id: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => launchRoutingIntent(record, id), true, options);
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, record.routingIntents?.find((item) => item.id === id)?.assignment);
+      return launchRoutingIntent(record, id);
+    },
+    true,
+    options,
+  );
 }
 
 /** Atomically retain the previous worker and reserve its replacement. */
@@ -1094,7 +1262,10 @@ export function recordTransferIntent(
 ): Promise<RunRecord> {
   return changeRun(
     runId,
-    (record) => addTransferIntent(record, request, intent, nowIso(options)),
+    (record) => {
+      requireRecovered(record, intent.assignment);
+      return addTransferIntent(record, request, intent, nowIso(options));
+    },
     true,
     options,
   );
@@ -1107,7 +1278,20 @@ export function advanceTransferIntent(
   to: "verified" | "launching",
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => advanceTransfer(record, id, from, to), true, options);
+  return changeRun(
+    runId,
+    (record) => {
+      if (to === "launching") {
+        requireRecovered(
+          record,
+          record.transferIntents?.find((item) => item.id === id)?.assignment,
+        );
+      }
+      return advanceTransfer(record, id, from, to);
+    },
+    true,
+    options,
+  );
 }
 
 /** Verify the replacement identity and complete its transfer in the same locked write. */

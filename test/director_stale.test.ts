@@ -14,6 +14,7 @@ import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 import { directorCommand } from "../scripts/director.ts";
+import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
 
 for (const variant of ["normal", "interrupted", "ultracode"] as const) {
   const interrupt = variant === "interrupted", ultracode = variant === "ultracode";
@@ -157,6 +158,23 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
         const interrupted = await readRun(run.runId, director);
         assert("record" in interrupted);
         const intent = interrupted.record.staleIntents![0];
+        await fx.invocation(SESSION_A, `resume ${run.runId}`);
+        const sources = {
+          discover,
+          plan: options.readPlanEvidence,
+          queue: options.queueSource,
+          inspect: () => Promise.resolve({ worker: "stopped" as const, worktree: "none" as const }),
+        };
+        await resumeAndReconcile(run.runId, sources, director);
+        await assertRejects(
+          () => reconcileStaleCorrection(run.runId, intent.id, options),
+          Error,
+          "held",
+        );
+        await reconcileHeldAssignment(run.runId, intent.assignment, {
+          inspect: sources.inspect,
+          checkPlan: () => Promise.resolve(true),
+        }, director);
         await reconcileStaleCorrection(run.runId, intent.id, options);
         correction = { id: intent.id, key: intent.assignment, handoffId: intent.handoffId };
       } else {correction = await directorCommand([

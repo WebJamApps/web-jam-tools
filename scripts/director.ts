@@ -16,12 +16,24 @@ import {
   completeIssueRun,
   completePrRun,
   type DirectorOptions,
+  prepareMonitorWait,
   recordObstacleReview,
   refreshPullRequestRun,
-  resumeRun,
   startRun,
 } from "../src/director/run.ts";
+import {
+  reconcileHeldAssignment,
+  type RecoverySources,
+  resumeAndReconcile,
+} from "../src/director/recovery.ts";
+import { readAgyClaudeUsage } from "../src/director/quota.ts";
+import {
+  captureCoordinatorLimit,
+  type CoordinatorLimitEvent,
+} from "../src/director/coordinator_limit.ts";
 import { githubPullRequests } from "../src/director/pull_requests.ts";
+import { runLocalMonitor } from "../src/director/monitor_run.ts";
+import type { MonitorClock } from "../src/director/monitor.ts";
 import type { PullRequestSource } from "../src/director/pull_request_refresh.ts";
 import { replanRun } from "../src/director/plan_run.ts";
 import type { PlanEvidence } from "../src/director/plan.ts";
@@ -59,6 +71,12 @@ import {
 
 interface CommandOptions {
   director?: DirectorOptions;
+  idleEvidence?: Parameters<typeof prepareMonitorWait>[1];
+  monitorClock?: MonitorClock;
+  recoveryInspect?: RecoverySources["inspect"];
+  checkRecoveryPlan?: Parameters<typeof reconcileHeldAssignment>[2]["checkPlan"];
+  coordinatorLimit?: () => Promise<CoordinatorLimitEvent | undefined>;
+  displayCoordinatorAlert?: () => Promise<void>;
   readiness?: ReadinessSource;
   discover?: DiscoveryProducer;
   discoverySource?: DiscoverySource;
@@ -135,6 +153,31 @@ export async function directorCommand(
         )
       : undefined);
   const [command, ...rest] = args;
+  if (command === "agy-claude-usage" && rest.length === 0) return await readAgyClaudeUsage();
+  if (command === "capture-coordinator-limit" && rest.length === 1) {
+    return await captureCoordinatorLimit(rest[0], options.coordinatorLimit, {
+      ...options.director,
+      display: options.displayCoordinatorAlert,
+    });
+  }
+  if (command === "reconcile-held" && rest.length === 2) {
+    if (!options.recoveryInspect || !options.checkRecoveryPlan) {
+      throw new Error("Fresh worker and planning evidence are required");
+    }
+    return await reconcileHeldAssignment(rest[0], rest[1], {
+      inspect: options.recoveryInspect,
+      checkPlan: options.checkRecoveryPlan,
+    }, options.director);
+  }
+  if (command === "prepare-wait" && rest.length === 1) {
+    return await prepareMonitorWait(rest[0], options.idleEvidence, options.director);
+  }
+  if (command === "monitor" && rest.length === 1) {
+    return await runLocalMonitor(rest[0], options.pullRequests ?? githubPullRequests(), {
+      ...options.director,
+      clock: options.monitorClock,
+    });
+  }
   function policy(runId: string, repository: string, number: number, model: string) {
     if (!discovery || !options.readPlanEvidence || !options.queueSource) {
       throw new Error("Dispatch requires current planning and review queue evidence");
@@ -149,7 +192,14 @@ export async function directorCommand(
       await verifyNewWorkPolicy(runId, { repository, number, model }, source, options.director);
     };
   }
-  if (command === "resume" && rest.length <= 1) return await resumeRun(rest[0], options.director);
+  if (command === "resume" && rest.length <= 1) {
+    return await resumeAndReconcile(rest[0], {
+      discover: discovery,
+      plan: options.readPlanEvidence,
+      queue: options.queueSource,
+      inspect: options.recoveryInspect,
+    }, options.director);
+  }
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], options);
   }
@@ -467,6 +517,7 @@ export async function directorCommand(
   throw new Error(
     [
       "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
+      "prepare-wait|monitor <run-id>",
       "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
       "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
       "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",

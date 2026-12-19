@@ -12,6 +12,7 @@ import {
   type DirectorOptions,
   recordTransferIntent,
   recordTransferOutcome,
+  requireRecovered,
 } from "./run.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { digest, freshRoute, normalized, type PickupSource, validateIssue } from "./routing.ts";
@@ -353,6 +354,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
   const intent = saved.record.transferIntents?.find((item) => item.id === transferId);
+  if (intent) requireRecovered(saved.record, intent.assignment);
   const current = intent && activeAssignment(saved.record, intent.assignment);
   const previous = intent &&
     saved.record.assignments.find((item) =>
@@ -508,6 +510,7 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
     saved.record.coordinator.sessionId !== coordinator.sessionId
   ) throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   const intent = saved.record.transferIntents?.find((item) => item.id === transferId);
+  if (intent) requireRecovered(saved.record, intent.assignment);
   const current = intent && activeAssignment(saved.record, intent.assignment);
   const previous = intent &&
     saved.record.assignments.find((item) =>
