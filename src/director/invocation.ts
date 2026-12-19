@@ -61,7 +61,9 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   const prs = /^prs(?:\s|$)/.test(leading);
   if (
     (urgent && scope.kind !== "urgent") || (epic && scope.kind !== "epic") ||
-    (prs && scope.kind !== "prs") || (scope.kind === "prs" && !prs)
+    (prs && scope.kind !== "prs") || (scope.kind === "prs" && !prs) ||
+    (scope.kind === "urgent" && !urgent) ||
+    /https?:\/\/(?:www\.)?github\.com\/[^\s/]+\/[^\s/]+\/issues\/?(?:[?#\s]|$)/i.test(text)
   ) return false;
   const expected = scope.repository.toLowerCase();
   const short = expected.split("/")[1];
