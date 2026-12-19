@@ -5,7 +5,7 @@ import {
   operatorCapacity,
   reconcileOperatorLimit,
 } from "../src/director/operator_capacity.ts";
-import { startRun } from "../src/director/run.ts";
+import { startRun, updateRun } from "../src/director/run.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 Deno.test("operator exhaustion is bound to the current human message and expires", () =>
@@ -54,4 +54,9 @@ Deno.test("operator exhaustion is bound to the current human message and expires
       () => Promise.resolve({ status: "available" }),
     );
     assertEquals(await operatorCapacity(run.runId, "agy-claude-gpt", later), "none");
+    await updateRun(run.runId, (record) => ({ ...record, operatorLimits: [null] }), options);
+    assertEquals(await operatorCapacity(run.runId, "claude-code", options), "unknown");
+    await assertRejects(() =>
+      attestOperatorLimit(run.runId, "agy-claude-gpt", agy.digest, true, options)
+    );
   }));

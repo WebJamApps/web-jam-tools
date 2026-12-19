@@ -18,6 +18,24 @@ interface Report {
   observedAt: string;
 }
 
+function validReports(value: unknown): value is Report[] {
+  if (!Array.isArray(value)) return false;
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (
+      !item || typeof item !== "object" || Array.isArray(item) ||
+      !allowances.includes(item.allowance) || typeof item.sessionId !== "string" ||
+      !item.sessionId ||
+      typeof item.messageId !== "string" || !item.messageId ||
+      typeof item.digest !== "string" || !/^[a-f0-9]{64}$/.test(item.digest) ||
+      typeof item.observedAt !== "string" || !Number.isFinite(Date.parse(item.observedAt)) ||
+      seen.has(item.allowance)
+    ) return false;
+    seen.add(item.allowance);
+  }
+  return true;
+}
+
 async function owner(runId: string, options: DirectorOptions) {
   const identity = await verifyCoordinator(options);
   const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
@@ -72,7 +90,7 @@ export async function reconcileOperatorLimit(
     );
   }
   const { record } = await owner(runId, options);
-  if (!Array.isArray(record.operatorLimits)) {
+  if (!validReports(record.operatorLimits)) {
     throw new DirectorRefusal("unreadable", "No operator limit can be reconciled");
   }
   const matches = record.operatorLimits.filter((item: Report) => item?.allowance === allowance);
@@ -93,7 +111,7 @@ export async function reconcileOperatorLimit(
     throw new DirectorRefusal("conflict", "Fresh provider capacity is unavailable or unknown");
   }
   await updateRun(runId, (current) => {
-    if (!Array.isArray(current.operatorLimits)) {
+    if (!validReports(current.operatorLimits)) {
       throw new DirectorRefusal("conflict", "The operator limit changed");
     }
     const currentMatches = current.operatorLimits.filter((item: Report) =>
@@ -128,7 +146,10 @@ export async function attestOperatorLimit(
     throw new DirectorRefusal("conflict", "The operator report changed");
   }
   await updateRun(runId, (record) => {
-    const reports = Array.isArray(record.operatorLimits) ? record.operatorLimits : [];
+    const reports = record.operatorLimits ?? [];
+    if (!validReports(reports)) {
+      throw new DirectorRefusal("unreadable", "The saved operator reports are unreadable");
+    }
     return {
       ...record,
       operatorLimits: [...reports.filter((item: Report) => item.allowance !== allowance), report],
@@ -148,7 +169,7 @@ export async function operatorCapacity(
     return "unknown";
   }
   if (saved.record.operatorLimits === undefined) return "none";
-  if (!Array.isArray(saved.record.operatorLimits)) return "unknown";
+  if (!validReports(saved.record.operatorLimits)) return "unknown";
   const reports = saved.record.operatorLimits.filter((item: Report) =>
     item?.allowance === allowance
   ) as Report[];
