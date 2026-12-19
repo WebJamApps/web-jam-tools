@@ -336,8 +336,13 @@ export async function directorCommand(
   }
   if (command === "finish-pr" && rest.length === 3) {
     if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
-    await finishPrHandoff(rest[0], rest[1], rest[2], options.prHandoffSource, options.director);
-    return { verified: true };
+    return await finishPrHandoff(
+      rest[0],
+      rest[1],
+      rest[2],
+      options.prHandoffSource,
+      options.director,
+    );
   }
   if (
     (command === "prepare-opus-fallback" && rest.length === 4) ||

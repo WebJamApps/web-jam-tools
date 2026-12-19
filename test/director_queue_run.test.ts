@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
-import { completePrRun, recordApproval, startRun } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { completePrRun, recordApproval, startRun, updateRun } from "../src/director/run.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -59,6 +59,15 @@ Deno.test("queue refresh discovers PRs, persists results and honors a recorded l
         }),
     };
     assertEquals((await refreshReviewQueue(run.runId, source, undefined, options)).items.length, 0);
+    await assertRejects(
+      () =>
+        updateRun(run.runId, (record) => ({
+          ...record,
+          reviewQueue: { ...(record.reviewQueue as Record<string, unknown>), limit: null },
+        }), options),
+      Error,
+      "Protected state",
+    );
     prs = [pr(1)];
     assertEquals(
       (await refreshReviewQueue(run.runId, source, undefined, options)).items[0].action,
@@ -92,6 +101,28 @@ Deno.test("queue refresh discovers PRs, persists results and honors a recorded l
       }, options)
     );
     assertEquals((await completePrRun(run.runId, source, options)).status, "complete");
+  }));
+
+Deno.test("an unauthorized nondefault saved limit cannot be reused", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fixture.options(SESSION_A);
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    await saveRecord({ ...run, reviewQueue: { limit: null } }, options);
+    const source = {
+      pullRequests: {
+        open: () => Promise.resolve([]),
+        read: () => Promise.reject(new Error("unexpected")),
+        baseTip: () => Promise.resolve(sha),
+      },
+      inspect: () => Promise.reject(new Error("unexpected")),
+    };
+    await assertRejects(
+      () => refreshReviewQueue(run.runId, source, undefined, options),
+      Error,
+      "recorded decision",
+    );
   }));
 
 Deno.test("queue inspection bounds concurrent reads and isolates errors", () =>

@@ -98,6 +98,10 @@ export async function repairSnapshot(
     !oid(pr.baseRefOid) ||
     typeof pr.baseRefName !== "string" || !pr.baseRefName || /^[+-]/.test(pr.baseRefName)
   ) throw new Error("The live pull request is missing, malformed, forked or protected");
+  const action = verified.assignment.prAction;
+  if (action && (pr.headRefOid !== action.head || pr.baseRefName !== action.baseBranch)) {
+    throw new Error("The pull request head or base branch changed since the handoff");
+  }
   await call("check-ref-format", `refs/heads/${pr.headRefName}`);
   await call("check-ref-format", `refs/heads/${pr.baseRefName}`);
   const localBranch = await call("symbolic-ref", "--quiet", "--short", "HEAD");
@@ -115,6 +119,9 @@ export async function repairSnapshot(
     baseRemote[0] !== request.prepared.baseCommit
   ) {
     throw new Error("The live target branch cannot be verified");
+  }
+  if (action && baseRemote[0] !== action.baseTip) {
+    throw new Error("The target branch tip changed since the handoff");
   }
   await call("merge-base", "--is-ancestor", baseRemote[0], localCommit);
   const ref = `refs/heads/${pr.headRefName}`;

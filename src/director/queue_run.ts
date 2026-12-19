@@ -1,7 +1,12 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
-import { type DirectorOptions, refreshPullRequestRun, updateRun } from "./run.ts";
+import {
+  type DirectorOptions,
+  queueLimitAuthorized,
+  recordQueueSnapshot,
+  refreshPullRequestRun,
+} from "./run.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 
@@ -51,13 +56,10 @@ export async function refreshReviewQueue(
     storedLimit = stored as number | null;
   }
   const effectiveLimit = limit === undefined ? storedLimit : limit;
-  const approvalTarget = effectiveLimit === null ? "unlimited" : String(effectiveLimit);
-  const approved = (record: typeof saved.record) =>
-    record.approvals.some((approval) =>
-      approval.action === "queue-limit" && approval.target === approvalTarget &&
-      approval.scope === "run" && !approval.consumedAt
-    );
-  if (effectiveLimit !== storedLimit && !approved(saved.record)) {
+  if (
+    (storedLimit !== 4 && !queueLimitAuthorized(saved.record, storedLimit)) ||
+    (effectiveLimit !== storedLimit && !queueLimitAuthorized(saved.record, effectiveLimit))
+  ) {
     throw new DirectorRefusal(
       "conflict",
       "Changing the queue limit requires Josh's recorded decision",
@@ -144,32 +146,14 @@ export async function refreshReviewQueue(
       pullRequest: item.pullRequest,
     })),
   });
-  await updateRun(runId, (record) => {
-    const current = JSON.stringify({
-      pullRequests: record.pullRequests,
-      assignments: record.assignments.map((item) => ({
-        key: item.key,
-        status: item.status,
-        pullRequest: item.pullRequest,
-      })),
-    });
-    if (current !== fingerprint) {
-      throw new DirectorRefusal("conflict", "Tracked PR targets changed during the queue refresh");
-    }
-    if (
-      JSON.stringify(record.reviewQueue) !== JSON.stringify(priorQueue) ||
-      (effectiveLimit !== storedLimit && !approved(record))
-    ) {
-      throw new DirectorRefusal("conflict", "Queue limit or its approval changed during refresh");
-    }
-    return {
-      ...record,
-      reviewQueue: {
-        ...result,
-        limit: effectiveLimit,
-        refreshedAt: (options.now?.() ?? new Date()).toISOString(),
-      },
-    };
+  await recordQueueSnapshot(runId, {
+    fingerprint,
+    previousQueue: priorQueue,
+    previousLimit: storedLimit,
+  }, {
+    ...result,
+    limit: effectiveLimit,
+    refreshedAt: (options.now?.() ?? new Date()).toISOString(),
   }, options);
   return result;
 }

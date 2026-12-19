@@ -55,6 +55,15 @@ export function decideReview(evidence: ReviewEvidence): ReviewDecision {
   } catch {
     return { kind: "blocked", reason: "Current findings are unreadable" };
   }
+  if (
+    !["passed", "failed"].includes(evidence.checks) ||
+    !["clean", "conflicting"].includes(evidence.mergeable)
+  ) {
+    return { kind: "blocked", reason: "Checks or mergeability are unreadable or pending" };
+  }
+  if (evidence.checks === "failed" || evidence.mergeable === "conflicting") {
+    return { kind: "fix-implementer", reason: "Checks fail or the branch conflicts" };
+  }
   if (!findings.length) return { kind: "review", reason: "No current signed review" };
   if (evidence.head !== evidence.reviewedHead || evidence.baseTip !== evidence.reviewedBaseTip) {
     return { kind: "review", reason: "The reviewed head or base has changed" };
@@ -64,18 +73,6 @@ export function decideReview(evidence: ReviewEvidence): ReviewDecision {
     findings.some((item) => signedReviewer(item.body) !== evidence.reviewer)
   ) {
     return { kind: "blocked", reason: "The reviewer signature or independence is unverified" };
-  }
-  if (
-    evidence.checks === "unknown" || evidence.checks === "pending" ||
-    evidence.mergeable === "unknown"
-  ) {
-    return { kind: "blocked", reason: "Checks or mergeability are unreadable or pending" };
-  }
-  if (evidence.checks === "failed" || evidence.mergeable === "conflicting") {
-    return { kind: "fix-implementer", reason: "Checks fail or the branch conflicts" };
-  }
-  if (evidence.checks !== "passed" || evidence.mergeable !== "clean") {
-    return { kind: "blocked", reason: "Invalid check evidence" };
   }
   let mustFix = false;
   let suggestion = false;

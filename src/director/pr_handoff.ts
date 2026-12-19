@@ -5,7 +5,7 @@ import {
   claimPullRequestAction,
   consumePrLaunch,
   type DirectorOptions,
-  finishAssignment,
+  finishVerifiedPrAssignment,
   recordOutcome,
   recordOutcomeAndQuestion,
   refreshPullRequestRun,
@@ -77,7 +77,7 @@ export async function finishPrHandoff(
   handoffId: string,
   source: PrHandoffSource,
   options: DirectorOptions = {},
-): Promise<void> {
+): Promise<{ status: "completed" | "failed" }> {
   const saved = await readRun(runId, options);
   const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
   const action = assignment?.prAction;
@@ -86,6 +86,17 @@ export async function finishPrHandoff(
     assignment.handoffs.at(-1)?.id !== handoffId || !assignment.worker.sessionRef
   ) {
     throw new DirectorRefusal("conflict", "The verified PR worker is unavailable");
+  }
+  if (
+    "record" in saved && saved.record.pendingQuestions.some((question) =>
+      !question.answer &&
+      (!question.assignment || question.assignment.toLowerCase() === key.toLowerCase())
+    )
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "A pending question needs resolution before finishing this handoff",
+    );
   }
   let item: QueueItemEvidence;
   let stopped: boolean;
@@ -98,11 +109,14 @@ export async function finishPrHandoff(
     throw new DirectorRefusal("unreadable", "The worker or PR result cannot be verified");
   }
   if (
-    !stopped || item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+    !stopped || item.activeAuthor !== false || item.repairInProgress !== false ||
+    item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
     item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
-    !item.currentBaseTip || !item.review || item.review.head !== item.pullRequest.head ||
-    item.review.baseTip !== item.currentBaseTip || item.review.checks === "unknown" ||
-    item.review.checks === "pending" || item.review.mergeable === "unknown"
+    item.pullRequest.baseBranch !== action.baseBranch || item.currentBaseTip !== action.baseTip ||
+    !item.review || item.review.head !== item.pullRequest.head ||
+    item.review.baseTip !== item.currentBaseTip ||
+    !["passed", "failed"].includes(item.review.checks) ||
+    !["clean", "conflicting"].includes(item.review.mergeable)
   ) {
     throw new DirectorRefusal("conflict", "The worker or current PR checks are incomplete");
   }
@@ -121,6 +135,31 @@ export async function finishPrHandoff(
       );
     }
   } else if (assignment.skill === "fix-pr") {
+    if (item.pullRequest.head !== action.head && item.review.checks === "failed") {
+      const branch = item.branch, version = item.version;
+      if (
+        !branch || !version || branch.head !== item.pullRequest.head ||
+        version.head !== item.pullRequest.head ||
+        branch.baseTip !== action.baseTip || version.baseTip !== action.baseTip ||
+        !["current", "behind"].includes(branch.state) ||
+        !["current", "needs-bump", "not-applicable"].includes(version.state) ||
+        item.activeAuthor !== false || item.repairInProgress !== false
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The stopped repair or its current evidence is uncertain",
+        );
+      }
+      await finishVerifiedPrAssignment(
+        runId,
+        assignment,
+        handoffId,
+        "failed",
+        "Verified repair checks failed",
+        options,
+      );
+      return { status: "failed" };
+    }
     if (
       item.review.checks !== "passed" || item.review.mergeable !== "clean" ||
       item.pullRequest.head === action.head || decision.action !== "review"
@@ -131,7 +170,15 @@ export async function finishPrHandoff(
       );
     }
   } else throw new DirectorRefusal("conflict", "The assignment is not a PR action");
-  await finishAssignment(runId, key, handoffId, "completed", "Verified PR action result", options);
+  await finishVerifiedPrAssignment(
+    runId,
+    assignment,
+    handoffId,
+    "completed",
+    "Verified PR action result",
+    options,
+  );
+  return { status: "completed" };
 }
 
 export async function preparePrHandoff(

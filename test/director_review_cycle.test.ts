@@ -1,6 +1,6 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { completePrRun, startRun } from "../src/director/run.ts";
+import { completePrRun, recordAnswer, recordQuestion, startRun } from "../src/director/run.ts";
 import { observeCodexHandoff } from "../src/director/dispatch.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import type { WorkerRef } from "../src/director/record.ts";
@@ -12,7 +12,10 @@ Deno.test("review findings lead to repair, verification and independent repeat r
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
     const options = fixture.options(SESSION_A);
     const repo = "WebJamApps/web-jam-tools", original = "a".repeat(40), base = "b".repeat(40);
-    let head = original, reviewedHead = original, body = "", checks: "passed" | "failed" = "passed";
+    let head = original, reviewedHead = original, body = "";
+    let checks: "passed" | "failed" | "pending" | "unknown" = "passed";
+    let baseBranch = "dev", workerStopped = true;
+    let branchState: "current" | "unknown" = "current";
     let merged = false, reviewerAuthor = "Claude Code — Sonnet 5.5";
     const pr = () => ({
       repository: repo,
@@ -24,7 +27,7 @@ Deno.test("review findings lead to repair, verification and independent repeat r
       headRepository: repo,
       head,
       base,
-      baseBranch: "dev",
+      baseBranch,
     });
     const worker = {
       tool: "claude-code" as const,
@@ -45,7 +48,7 @@ Deno.test("review findings lead to repair, verification and independent repeat r
           activeAuthor: false,
           repairInProgress: false,
           repairAccess: "allowed" as const,
-          branch: { head, baseTip: base, state: "current" as const },
+          branch: { head, baseTip: base, state: branchState },
           version: { head, baseTip: base, state: "not-applicable" as const },
           review: {
             findings: {
@@ -82,7 +85,7 @@ Deno.test("review findings lead to repair, verification and independent repeat r
           reason: "Verified selection",
         }),
       checkout: () => Promise.resolve("c".repeat(64)),
-      stopped: () => Promise.resolve(true),
+      stopped: () => Promise.resolve(workerStopped),
       workerAuthor: (worker: WorkerRef) =>
         Promise.resolve(
           worker.tool === "codex" ? "Codex — GPT-6.3 Astra" : "Claude Code — Sonnet 5.5",
@@ -118,6 +121,28 @@ Deno.test("review findings lead to repair, verification and independent repeat r
     body =
       "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Fix bug\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: 🛑 Failing.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Claude Code — Sonnet 5.5";
     checks = "failed";
+    baseBranch = "release";
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, review.key, review.handoffId, source, options)
+    );
+    baseBranch = "dev";
+    const movedTip = "f".repeat(40);
+    const movedSource = {
+      ...source,
+      inspect: async () => {
+        const item = await source.inspect();
+        return {
+          ...item,
+          currentBaseTip: movedTip,
+          branch: { ...item.branch, baseTip: movedTip },
+          version: { ...item.version, baseTip: movedTip },
+          review: { ...item.review, baseTip: movedTip },
+        };
+      },
+    };
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, review.key, review.handoffId, movedSource, options)
+    );
     await finishPrHandoff(run.runId, review.key, review.handoffId, source, options);
     const repair = await preparePrHandoff(
       run.runId,
@@ -130,8 +155,62 @@ Deno.test("review findings lead to repair, verification and independent repeat r
       launchClaude: launch,
     });
     head = "d".repeat(40);
+    checks = "pending";
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options)
+    );
+    checks = "unknown";
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options)
+    );
+    checks = "failed";
+    workerStopped = false;
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options)
+    );
+    workerStopped = true;
+    branchState = "unknown";
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options)
+    );
+    branchState = "current";
+    await recordQuestion(run.runId, {
+      id: "question",
+      text: "Needs a decision",
+      from: "worker",
+      assignment: repair.key,
+      askedAt: "2026-12-18T09:00:00Z",
+    }, options);
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options)
+    );
+    await recordAnswer(run.runId, "question", "Proceed", options);
+    baseBranch = "release";
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options)
+    );
+    baseBranch = "dev";
+    await assertRejects(() =>
+      finishPrHandoff(run.runId, repair.key, repair.handoffId, movedSource, options)
+    );
+    assertEquals(await finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options), {
+      status: "failed",
+    });
+    const retry = await preparePrHandoff(
+      run.runId,
+      { ...target, skill: "fix-pr", instructions: "Fix the failing checks." },
+      source,
+      options,
+    );
+    await launchPrHandoff(run.runId, retry.key, retry.handoffId, retry.prompt, source, {
+      director: options,
+      launchClaude: launch,
+    });
+    head = "e".repeat(40);
     checks = "passed";
-    await finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options);
+    assertEquals(await finishPrHandoff(run.runId, retry.key, retry.handoffId, source, options), {
+      status: "completed",
+    });
     const again = await preparePrHandoff(
       run.runId,
       { ...target, worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" } },

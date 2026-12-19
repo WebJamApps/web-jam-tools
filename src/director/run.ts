@@ -436,6 +436,7 @@ function changeRun(
           "transferIntents",
           "staleIntents",
           "pullRequests",
+          "reviewQueue",
         ].some((
           key,
         ) => JSON.stringify(next[key]) !== JSON.stringify(record[key]))
@@ -600,6 +601,64 @@ export function updateRun(
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return changeRun(runId, change, false, options);
+}
+
+/** A non-default queue limit needs a still-valid, run-scoped decision from Josh. */
+export function queueLimitAuthorized(record: RunRecord, limit: number | null): boolean {
+  const target = limit === null ? "unlimited" : String(limit);
+  return record.approvals.some((approval) =>
+    approval.action === "queue-limit" &&
+    approval.target === target && approval.scope === "run" && !approval.consumedAt
+  );
+}
+
+/** Publish a freshly inspected queue only if its tracked targets and authority remain unchanged. */
+export function recordQueueSnapshot(
+  runId: string,
+  expected: { fingerprint: string; previousQueue: unknown; previousLimit: number | null },
+  snapshot: {
+    items: import("./review_queue.ts").QueueItemDecision[];
+    ready: number;
+    uncertain: number;
+    mayAssignNewIssues: boolean;
+    limit: number | null;
+    refreshedAt: string;
+  },
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const current = JSON.stringify({
+        pullRequests: record.pullRequests,
+        assignments: record.assignments.map((item) => ({
+          key: item.key,
+          status: item.status,
+          pullRequest: item.pullRequest,
+        })),
+      });
+      if (
+        current !== expected.fingerprint ||
+        JSON.stringify(record.reviewQueue) !== JSON.stringify(expected.previousQueue)
+      ) {
+        throw new DirectorRefusal("conflict", "Tracked PRs or queue state changed during refresh");
+      }
+      const prior = record.reviewQueue === undefined
+        ? 4
+        : (record.reviewQueue as { limit?: unknown } | null)?.limit;
+      if (
+        prior !== expected.previousLimit || (snapshot.limit !== null &&
+          (!Number.isSafeInteger(snapshot.limit) || snapshot.limit < 0)) ||
+        (expected.previousLimit !== 4 && !queueLimitAuthorized(record, expected.previousLimit)) ||
+        (snapshot.limit !== expected.previousLimit && !queueLimitAuthorized(record, snapshot.limit))
+      ) {
+        throw new DirectorRefusal("conflict", "Queue limit or its approval changed during refresh");
+      }
+      return { ...record, reviewQueue: snapshot };
+    },
+    true,
+    options,
+  );
 }
 
 /** Refresh against GitHub and publish only if no concurrent update changed the tracked list. */
@@ -1109,6 +1168,39 @@ export function finishAssignment(
   return changeRun(
     runId,
     (record) => endAssignment(record, key, handoffId, status, reason),
+    true,
+    options,
+  );
+}
+
+/** End a verified PR turn only while its owner and pending questions still match the inspection. */
+export function finishVerifiedPrAssignment(
+  runId: string,
+  assignment: RunRecord["assignments"][number],
+  handoffId: string,
+  status: "completed" | "failed",
+  reason: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const current = activeAssignment(record, assignment.key);
+      if (
+        !current || JSON.stringify(current) !== JSON.stringify(assignment) ||
+        record.pendingQuestions.some((question) =>
+          !question.answer &&
+          (!question.assignment ||
+            question.assignment.toLowerCase() === assignment.key.toLowerCase())
+        )
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The PR worker or pending questions changed during verification",
+        );
+      }
+      return endAssignment(record, assignment.key, handoffId, status, reason);
+    },
     true,
     options,
   );
