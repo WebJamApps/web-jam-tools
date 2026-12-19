@@ -914,6 +914,26 @@ Deno.test("CLI scripts/install-skills.ts: refuses trailing --tool with missing v
   }
 });
 
+Deno.test("worker installers exclude the Codex Director while retaining other skills", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "worker-skill-surfaces-" });
+  try {
+    const src = join(tempDir, "skills");
+    await Deno.mkdir(join(src, "director"), { recursive: true });
+    await Deno.mkdir(join(src, "worker"), { recursive: true });
+    for (const tool of ["Claude", "agy"] as const) {
+      const dest = join(tempDir, tool);
+      await installToDest(src, dest, join(tempDir, `${tool}-backups`), tool, "stamp");
+      assertEquals((await Deno.lstat(join(dest, "worker"))).isSymlink, true);
+      await assertRejects(() => Deno.lstat(join(dest, "director")), Deno.errors.NotFound);
+      const result = await checkSkillsDest(src, dest, tool);
+      assertEquals(result.status, "ok");
+      assertEquals(result.items.map((item) => item.name), ["worker"]);
+    }
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
 Deno.test("checkSkillsDest: linked fixture returns ok and leaves files untouched", async () => {
   const tempDir = await Deno.makeTempDir({ prefix: "check-skills-linked-" });
   try {
