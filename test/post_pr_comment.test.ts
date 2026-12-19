@@ -1,8 +1,14 @@
 // post_pr_comment.test.ts — web-jam-tools#685
 
-import { assertEquals, assertMatch, assertNotMatch } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertMatch,
+  assertNotMatch,
+  assertStringIncludes,
+} from "@std/assert";
 import { type Deps, run } from "../scripts/post-pr-comment.ts";
-import { REVIEW_SUMMARY_HEADER } from "../scripts/gh-write/guard.ts";
+import { REVIEW_SUMMARY_HEADER, runFormGuards } from "../scripts/gh-write/guard.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
 import {
@@ -92,6 +98,13 @@ function fakeDeps(overrides: Partial<Deps> = {}): Deps {
   };
 }
 
+/**
+ * A minimal Step 4 CircleCI follow-up in the colored-icon form
+ * (web-jam-tools#2153), without its closing reviewer line.
+ */
+const FOLLOW_UP =
+  `${REVIEW_SUMMARY_HEADER}\n**✅ Approved**\n\n### 🟡 Suggestions\n- 🟡 CircleCI "Version bump check (PR branches only)" is failing.\n`;
+
 const ARGS = [
   "--repo",
   "WebJamApps/JaMmusic",
@@ -120,8 +133,8 @@ for (
     ],
     [
       "r: review summary",
-      `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by Codex — GPT-6.2 Sol\n`,
-      `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by ${LUNA_SIGNATURE}\n`,
+      `${FOLLOW_UP}\n🤖 Reviewed by Codex — GPT-6.2 Sol\n`,
+      `${FOLLOW_UP}\n🤖 Reviewed by ${LUNA_SIGNATURE}\n`,
     ],
   ] as const
 ) {
@@ -310,7 +323,7 @@ Deno.test("post-pr-comment: a body carrying the review header but no reviewer li
   const code = await run(
     ARGS,
     fakeDeps({
-      readFileText: () => Promise.resolve(`${REVIEW_SUMMARY_HEADER}\n**Approved**\n`),
+      readFileText: () => Promise.resolve(FOLLOW_UP),
       runCmd: () => {
         called = true;
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -326,9 +339,7 @@ Deno.test("post-pr-comment: a body carrying the review header and a reviewer lin
     [...ARGS, "--dry-run"],
     fakeDeps({
       readFileText: () =>
-        Promise.resolve(
-          `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by Claude Code — Claude Opus 5.5\n`,
-        ),
+        Promise.resolve(`${FOLLOW_UP}\n🤖 Reviewed by Claude Code — Claude Opus 5.5\n`),
     }),
   );
   assertEquals(code, 0);
@@ -736,3 +747,106 @@ for (const control of AGY_NEGATIVE_CONTROLS) {
       assertEquals(calls, []);
     }, NEON_XHIGH));
 }
+// web-jam-tools#2153: the post-pr-comment rows of "Review form case list" in
+// pr-review-self-posting-design-2026-08-22.md, as literal inputs. A comment
+// carrying the review header is checked as a Step 4 follow-up; any other
+// comment is posted as before.
+const FOLLOW_UP_FORM_CASES: ReadonlyArray<readonly [string, string, string | null]> = [
+  [
+    "F10",
+    "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Failing: Format check.\n\n🤖 Reviewed by agy — Gemini Neon",
+    null,
+  ],
+  [
+    "F11",
+    '## PR Review Summary\n**✅ Approved**\n\n### 🟡 Suggestions\n- 🟡 CircleCI "Version bump check (PR branches only)" is failing.\n\n🤖 Reviewed by agy — Gemini Neon',
+    null,
+  ],
+  [
+    "F12",
+    "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Failing: Format check.\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n🤖 Reviewed by agy — Gemini Neon",
+    'a CircleCI follow-up must not carry "### Checklist Verification"',
+  ],
+  [
+    "F13",
+    "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Failing: Format check.\n\n### 🔵 Nits\n- 🔵 Stale summary.\n\n🤖 Reviewed by agy — Gemini Neon",
+    'a CircleCI follow-up must not carry "### 🔵 Nits"',
+  ],
+  [
+    "F14",
+    "## PR Fix Summary\n\nFixed both items.\n\n🤖 Fixed by Claude Code — Claude Opus",
+    null,
+  ],
+];
+
+const NEON_REVIEWER = "🤖 Reviewed by agy — Gemini Neon";
+const CLAUDE_REVIEWER = "🤖 Reviewed by Claude Code — Claude Opus";
+
+for (const [name, body, refusal] of FOLLOW_UP_FORM_CASES) {
+  Deno.test(`post-pr-comment form ${name}: ${refusal ? "REFUSED before gh" : "posts"}`, async () => {
+    // The literal row, through the same guards post-pr-comment runs.
+    const isReview = body.includes(REVIEW_SUMMARY_HEADER);
+    const guard = runFormGuards(body, {
+      requireReviewerLine: isReview,
+      ...(isReview ? { reviewForm: "follow-up" as const } : {}),
+    });
+    assertEquals(guard.ok, refusal === null, guard.error);
+    if (refusal) assertStringIncludes(guard.error ?? "", refusal);
+
+    // The same row through the command. An agy signature needs a recorded agy
+    // conversation to sign, so this run signs as Claude Code instead.
+    const signed = body.replace(NEON_REVIEWER, CLAUDE_REVIEWER);
+    const calls: string[][] = [];
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.join(" "));
+    let code: number;
+    try {
+      code = await run(
+        ARGS,
+        fakeDeps({
+          readFileText: () => Promise.resolve(signed),
+          runCmd: (cmd) => {
+            calls.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+          },
+        }),
+      );
+    } finally {
+      console.error = originalError;
+    }
+    if (refusal) {
+      assertEquals(code, 1);
+      assertEquals(calls, []);
+      assertStringIncludes(errors.join("\n"), refusal);
+    } else {
+      assertEquals(code, 0, errors.join("\n"));
+      assert(calls.some((cmd) => cmd[0] === "gh" && cmd[2] === "comment"));
+    }
+  });
+}
+
+Deno.test("post-pr-comment: an unreadable body file is REFUSED with a clear message before gh", async () => {
+  const calls: string[][] = [];
+  const errors: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => errors.push(args.join(" "));
+  let code: number;
+  try {
+    code = await run(
+      ARGS,
+      fakeDeps({
+        readFileText: () => Promise.reject(new Deno.errors.NotFound("No such file")),
+        runCmd: (cmd) => {
+          calls.push(cmd);
+          return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+        },
+      }),
+    );
+  } finally {
+    console.error = originalError;
+  }
+  assertEquals(code, 1);
+  assertEquals(calls, []);
+  assertStringIncludes(errors.join("\n"), "cannot read body file /tmp/example-comment.md");
+});

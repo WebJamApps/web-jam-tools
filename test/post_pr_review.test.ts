@@ -1,9 +1,9 @@
 // post_pr_review.test.ts — web-jam-tools#685
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { type Deps, run } from "../scripts/post-pr-review.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
-import { REVIEW_SUMMARY_HEADER } from "../scripts/gh-write/guard.ts";
+import { REVIEW_SUMMARY_HEADER, runFormGuards } from "../scripts/gh-write/guard.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
 import {
   AGY_IDENTITIES,
@@ -15,8 +15,10 @@ import {
 for (const identity of AGY_IDENTITIES) {
   Deno.test(`agy closing review signs as ${identity.conversationId}, preserving earlier quoted signatures`, () =>
     withAgySigningFixture(async (signing) => {
-      const body =
-        `${REVIEW_SUMMARY_HEADER}\r\nEarlier:\r\n🤖 Reviewed by agy — Gemini Flash\r\nNotes\r\n🤖 Reviewed by agy — Gemini Flash\r\n`;
+      const body = approvedReview("🤖 Reviewed by agy — Gemini Flash", {
+        eol: "\r\n",
+        note: "Earlier:\r\n🤖 Reviewed by agy — Gemini Flash\r\nNotes",
+      });
       const calls: string[][] = [];
       assertEquals(
         await run(
@@ -63,11 +65,38 @@ Deno.test("agy review refuses missing identity before any GitHub call", () =>
 
 const REVIEWER_LINE = "🤖 Reviewed by Claude Code — Claude Sonnet 5.5";
 
+/**
+ * A minimal Approved review in the colored-icon form (web-jam-tools#2153), so
+ * tests of other behavior post a body the form guard accepts. `note` adds lines
+ * to the Must Fix section.
+ */
+function approvedReview(reviewer: string, { eol = "\n", note = "" } = {}): string {
+  return [
+    REVIEW_SUMMARY_HEADER,
+    "**✅ Approved**",
+    "",
+    "### Must Fix Items",
+    "✅ None",
+    ...(note ? [note] : []),
+    "",
+    "### Checklist Verification",
+    "- **Mergeability**: ✅ Clean.",
+    "",
+    "### Suggestions",
+    "✅ None",
+    "",
+    "### Nits",
+    "✅ None",
+    "",
+    reviewer,
+    "",
+  ].join(eol);
+}
+
 function fakeDeps(overrides: Partial<Deps> = {}): Deps {
   return {
     signing: { env: () => undefined },
-    readFileText: () =>
-      Promise.resolve(`${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n${REVIEWER_LINE}\n`),
+    readFileText: () => Promise.resolve(approvedReview(REVIEWER_LINE)),
     runCmd: () => Promise.resolve({ code: 0, stdout: "{}", stderr: "" }),
     sleep: () => Promise.resolve(),
     ...overrides,
@@ -85,8 +114,10 @@ const ARGS = [
 
 Deno.test("signing review u: only the closing reviewer line becomes Luna before posting", () =>
   withSigningFixture(async (signing) => {
-    const body =
-      `${REVIEW_SUMMARY_HEADER}\r\n**Approved**\r\n🤖 Reviewed by Claude Code — Opus\r\nNotes\r\n\r\n🤖 Reviewed by Codex — GPT-6.2 Sol\r\n\r\n`;
+    const body = approvedReview("🤖 Reviewed by Codex — GPT-6.2 Sol", {
+      eol: "\r\n",
+      note: "🤖 Reviewed by Claude Code — Opus\r\nNotes",
+    }) + "\r\n";
     const expected = body.replace(
       "🤖 Reviewed by Codex — GPT-6.2 Sol",
       `🤖 Reviewed by ${LUNA_SIGNATURE}`,
@@ -137,10 +168,7 @@ Deno.test("signing review v: unset session preserves the original review file", 
     await run(
       ARGS,
       fakeDeps({
-        readFileText: () =>
-          Promise.resolve(
-            `${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n🤖 Reviewed by Codex — GPT-6.2 Sol\n`,
-          ),
+        readFileText: () => Promise.resolve(approvedReview("🤖 Reviewed by Codex — GPT-6.2 Sol")),
         signing: {
           env: () => undefined,
           readRoster: () => {
@@ -185,7 +213,7 @@ Deno.test("post-pr-review: a body carrying a credential-shaped literal is REFUSE
     ARGS,
     fakeDeps({
       readFileText: () =>
-        Promise.resolve(`${REVIEW_SUMMARY_HEADER}\nleaked: ${fake}\n\n${REVIEWER_LINE}\n`),
+        Promise.resolve(approvedReview(REVIEWER_LINE, { note: `leaked: ${fake}` })),
     }),
   );
   assertEquals(code, 1);
@@ -467,7 +495,7 @@ Deno.test("post-pr-review: a body with no reviewer line is REFUSED and nothing i
   const code = await run(
     ARGS,
     fakeDeps({
-      readFileText: () => Promise.resolve(`${REVIEW_SUMMARY_HEADER}\n**Approved**\n`),
+      readFileText: () => Promise.resolve(approvedReview("")),
       runCmd: () => {
         called = true;
         return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
@@ -489,7 +517,7 @@ Deno.test("post-pr-review: a malformed reviewer line is REFUSED", async () => {
     const code = await run(
       ARGS,
       fakeDeps({
-        readFileText: () => Promise.resolve(`${REVIEW_SUMMARY_HEADER}\n**Approved**\n\n${line}\n`),
+        readFileText: () => Promise.resolve(approvedReview(line)),
       }),
     );
     assertEquals(code, 1, line);
@@ -528,3 +556,141 @@ for (const control of AGY_NEGATIVE_CONTROLS) {
       assertEquals(calls, []);
     }, NEON_XHIGH));
 }
+// web-jam-tools#2153: the post-pr-review rows of "Review form case list" in
+// pr-review-self-posting-design-2026-08-22.md, as literal inputs. A refused row
+// names the structural element that is missing or malformed, and nothing
+// reaches gh.
+const REVIEW_FORM_CASES: ReadonlyArray<readonly [string, string, string | null]> = [
+  [
+    "F1",
+    "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    null,
+  ],
+  [
+    "F2",
+    "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Missing null check.\n\n### Changes Since Last Review\n- ✅ Fixed prior issue.\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n- **Scope**: 🛑 Bug in diff.\n\n### 🟡 Suggestions\n- 🟡 Extract helper.\n\n### 🔵 Nits\n- 🔵 PR summary is stale.\n\n🤖 Reviewed by agy — Gemini Neon",
+    null,
+  ],
+  [
+    "F3",
+    "## PR Review Summary\n**Verdict: Ready for Human Review & Merge**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    'must be exactly "**✅ Approved**" or "**🛑 Changes Requested**"',
+  ],
+  [
+    "F4",
+    "## PR Review Summary\n**🛑 Changes Requested**\n\nIntro paragraph.\n\n### 🛑 Must Fix Items\n- 🛑 Bug.\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    '"### 🛑 Must Fix Items" must come right after "**🛑 Changes Requested**"',
+  ],
+  [
+    "F5",
+    "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- Missing icon on bullet.\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    '"### 🛑 Must Fix Items" needs at least one "- 🛑 " bullet line',
+  ],
+  [
+    "F6",
+    "## PR Review Summary\n**✅ Approved**\n\n### 🛑 Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    '"### 🛑 Must Fix Items" is not allowed with "**✅ Approved**"',
+  ],
+  [
+    "F7",
+    "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: Clean without icon.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    'checklist row "- **Mergeability**: Clean without icon." needs ✅, 🛑 or 🟡',
+  ],
+  [
+    "F8",
+    "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### 🟡 Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    '"### 🟡 Suggestions" needs at least one "- 🟡 " bullet line',
+  ],
+  [
+    "F9",
+    "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    'missing "### 🔵 Nits" or "### Nits"',
+  ],
+  // Two more rules of "Review post form" the case list does not cover.
+  [
+    "Changes Since Last Review before the Must Fix section",
+    "## PR Review Summary\n**✅ Approved**\n\n### Changes Since Last Review\n- ✅ Fixed prior issue.\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    '"### Changes Since Last Review" must come after the Must Fix section',
+  ],
+  [
+    "a heading inside a fenced code block is not read as form",
+    "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n```md\n### 🛑 Must Fix Items\n- Missing icon.\n```\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
+    null,
+  ],
+];
+
+const NEON_REVIEWER = "🤖 Reviewed by agy — Gemini Neon";
+const CLAUDE_REVIEWER = "🤖 Reviewed by Claude Code — Claude Opus";
+
+for (const [name, body, refusal] of REVIEW_FORM_CASES) {
+  Deno.test(`post-pr-review form ${name}: ${refusal ? "REFUSED before gh" : "posts"}`, async () => {
+    // The literal row, through the same guards post-pr-review runs.
+    const guard = runFormGuards(body, {
+      requireReviewHeader: true,
+      requireReviewerLine: true,
+      reviewForm: "review",
+    });
+    assertEquals(guard.ok, refusal === null, guard.error);
+    if (refusal) assertStringIncludes(guard.error ?? "", refusal);
+
+    // The same row through the command. An agy signature needs a recorded agy
+    // conversation to sign, so this run signs as Claude Code instead.
+    const signed = body.replace(NEON_REVIEWER, CLAUDE_REVIEWER);
+    const calls: string[][] = [];
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.join(" "));
+    let code: number;
+    try {
+      code = await run(
+        ARGS,
+        fakeDeps({
+          readFileText: () => Promise.resolve(signed),
+          runCmd: (cmd) => {
+            calls.push(cmd);
+            return Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({ last_review_sha: null, head_sha: "abc" }),
+              stderr: "",
+            });
+          },
+        }),
+      );
+    } finally {
+      console.error = originalError;
+    }
+    if (refusal) {
+      assertEquals(code, 1);
+      assertEquals(calls, []);
+      assertStringIncludes(errors.join("\n"), refusal);
+    } else {
+      assertEquals(code, 0, errors.join("\n"));
+      assert(calls.some((cmd) => cmd[1] === "pr" && cmd[2] === "review"));
+    }
+  });
+}
+
+Deno.test("post-pr-review: an unreadable body file is REFUSED with a clear message before gh", async () => {
+  const calls: string[][] = [];
+  const errors: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => errors.push(args.join(" "));
+  let code: number;
+  try {
+    code = await run(
+      ARGS,
+      fakeDeps({
+        readFileText: () => Promise.reject(new Deno.errors.NotFound("No such file")),
+        runCmd: (cmd) => {
+          calls.push(cmd);
+          return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+        },
+      }),
+    );
+  } finally {
+    console.error = originalError;
+  }
+  assertEquals(code, 1);
+  assertEquals(calls, []);
+  assertStringIncludes(errors.join("\n"), "cannot read body file /tmp/example-review.md");
+});

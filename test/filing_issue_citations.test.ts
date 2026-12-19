@@ -28,7 +28,11 @@ for (const row of cases) {
     Deno.test(`filing citations: ${verb}, ${row.name}`, async () => {
       const calls: string[][] = [];
       const body = verb === "review"
-        ? `## PR Review Summary\n${row.body}\n\n🤖 Reviewed by ${TEST_AUTHOR}`
+        // A review in the full colored-icon form (web-jam-tools#2153), so only the
+        // citation decides whether it posts.
+        ? `## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n` +
+          `### Checklist Verification\n- **Scope**: ✅ ${row.body}\n\n### Suggestions\n✅ None\n\n` +
+          `### Nits\n✅ None\n\n🤖 Reviewed by ${TEST_AUTHOR}`
         : `## What this builds\n${row.body}`;
       const deps = withPassingProbe({
         readFileText: () => Promise.resolve(body),
