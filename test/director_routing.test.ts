@@ -18,6 +18,13 @@ import {
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
 import { readRun } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { directorCommand } from "../scripts/director.ts";
+import {
+  attestPlan,
+  challengePlan,
+  readAssessedPlan,
+  refreshRoutedPlan,
+} from "../src/director/plan_assessment.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import { fakeAgyWrapper } from "./support/director_fake_agy.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
@@ -60,6 +67,122 @@ const readiness = {
   existingWork: () => Promise.resolve(false),
   modelLabels: loadModelLabels,
 };
+
+Deno.test("standing fallback carries forward only the exact verified label transition", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    let issue = structuredClone(original), changed = false;
+    const discover = async (scope: DiscoveryScope) => {
+      const snapshot = await discoverWithLabels(issue.labels)(scope);
+      if (!changed) return snapshot;
+      return {
+        ...snapshot,
+        issues: snapshot.issues.map((item) =>
+          item.ref.number === 2355 ? { ...item, title: "changed" } : item
+        ),
+      };
+    };
+    const source = {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve([]),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: [0.9, 0.9] },
+          "claude-code": { status: "exhausted" as const, remaining: [0, 0.5] },
+          "agy-gemini": { status: "available" as const, remaining: [0.9, 0.9] },
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+    };
+    const pickup: PickupSource = {
+      capacity: () => Promise.resolve(report()),
+      readIssue: () => Promise.resolve(structuredClone(issue)),
+      editLabels: (_repo, _number, remove, add) => {
+        issue = { ...issue, labels: [...issue.labels.filter((label) => label !== remove), add] };
+        return Promise.resolve();
+      },
+    };
+    const challenge = await challengePlan(run.runId, discover, director, source);
+    await attestPlan(
+      run.runId,
+      {
+        digest: challenge.digest,
+        places: 2,
+        minimums: { codex: 0.1, "agy-gemini": 0.1 },
+        choices: [{
+          key: `${repo.toLowerCase()}#2355`,
+          worker: "gemini-4-neon-high",
+          tool: "agy",
+          effort: "high",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: true,
+          fitsCapacity: true,
+        }],
+      },
+      discover,
+      director,
+      source,
+    );
+    let launches = 0;
+    const options = {
+      director,
+      pickup,
+      discover,
+      planSource: source,
+      readiness: {
+        ...readiness,
+        issue: () =>
+          Promise.resolve({
+            state: "OPEN",
+            labels: issue.labels,
+            body: issue.body,
+            totalBlockedBy: 0,
+            openBlockedBy: 0,
+          }),
+      },
+      queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
+      toolCapacity: (name: string) =>
+        Promise.resolve(
+          name === "claude-code" ? "exhausted" as const : "available" as const,
+        ),
+      reviewRanks: () => Promise.resolve({ neon: 1, astra: 2 }),
+      launchAgy: () => {
+        launches++;
+        return Promise.resolve({ evidence: {}, turn: "unknown" as const });
+      },
+    };
+    const prepared = await directorCommand([
+      "prepare-opus-fallback",
+      run.runId,
+      repo,
+      "2355",
+      "/tmp",
+    ], options) as { routeId: string };
+    await assertRejects(
+      () => readAssessedPlan(run.runId, discover, director, source),
+      Error,
+      "changed",
+    );
+    changed = true;
+    await assertRejects(
+      () => refreshRoutedPlan(run.runId, prepared.routeId, pickup, discover, director, source),
+      Error,
+      "beyond",
+    );
+    changed = false;
+    issue.title = "different";
+    await assertRejects(
+      () => refreshRoutedPlan(run.runId, prepared.routeId, pickup, discover, director, source),
+      Error,
+      "corrected issue changed",
+    );
+    issue.title = original.title;
+    await directorCommand(["launch-opus-fallback", run.runId, prepared.routeId, "/tmp"], options);
+    assertEquals(launches, 1);
+    const plan = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(plan.choices[`${repo.toLowerCase()}#2355`][0].worker, "gemini-4-neon-high");
+  }));
 
 Deno.test("quota pickup records intent and verifies the whole label readback", () =>
   withDirectorFixture(async (fx) => {

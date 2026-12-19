@@ -52,6 +52,7 @@ import {
   challengePlan,
   type PlanSource,
   readAssessedPlan,
+  refreshRoutedPlan,
 } from "../src/director/plan_assessment.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
@@ -922,6 +923,19 @@ export async function directorCommand(
     const pickup = options.pickup ??
       (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);
     if (!pickup) throw new Error("A verified capacity and guarded pickup source is required");
+    if (
+      command === "launch-opus-fallback" && !options.planEvidence && !options.readPlanEvidence
+    ) {
+      if (!discovery) throw new Error("A current discovery source is required");
+      await refreshRoutedPlan(
+        runId,
+        subject,
+        pickup,
+        discovery,
+        options.director,
+        options.planSource,
+      );
+    }
     const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
     const settings = {
       readiness,

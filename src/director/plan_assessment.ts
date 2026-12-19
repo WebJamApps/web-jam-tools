@@ -19,6 +19,7 @@ import { githubExistingBranches, hasPostMergeManualStep } from "./readiness.ts";
 import { allowanceForWorker, isActive, type WorkerTool } from "./record.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { listRuns } from "./store.ts";
+import { digest as issueDigest, normalized, type PickupSource, validateIssue } from "./routing.ts";
 
 interface Judgment {
   key: string;
@@ -47,6 +48,41 @@ export interface PlanSource {
 }
 
 export type PlanningCapacities = Record<Allowance, { status: Capacity; remaining: number[] }>;
+
+function canonicalSnapshot(snapshot: import("./discovery.ts").DiscoverySnapshot) {
+  const issues = (items: DirectorIssue[]) =>
+    items.map((item) => ({ ...item, labels: [...item.labels].sort() }));
+  return {
+    ...snapshot,
+    selected: issues(snapshot.selected),
+    issues: issues(snapshot.issues),
+    dependencyClear: issues(snapshot.dependencyClear),
+    unverified: issues(snapshot.unverified),
+  };
+}
+
+async function planDigest(value: {
+  runId: string;
+  provenance: unknown;
+  scope: unknown;
+  snapshot: import("./discovery.ts").DiscoverySnapshot;
+  work: unknown;
+  nativeDigest: string;
+  capacities: PlanningCapacities;
+  invocation: string;
+}) {
+  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+  return await invocationDigest(JSON.stringify({
+    runId: value.runId,
+    provenance: value.provenance,
+    scope: value.scope,
+    snapshot: canonicalSnapshot(value.snapshot),
+    work: value.work,
+    nativeDigest: value.nativeDigest,
+    capacityStates: Object.fromEntries(names.map((name) => [name, value.capacities[name].status])),
+    arguments: value.invocation,
+  }));
+}
 
 async function planningCapacities(
   runId: string,
@@ -278,20 +314,17 @@ export async function challengePlan(
       )
     )
   ) throw new Error("Allowance evidence is malformed");
-  const capacityStates = Object.fromEntries(names.map((name) => [name, capacities[name].status]));
   const nativeDigest = await invocationDigest(JSON.stringify(native));
-  const digest = await invocationDigest(
-    JSON.stringify({
-      runId,
-      provenance,
-      scope,
-      snapshot,
-      work,
-      nativeDigest,
-      capacityStates,
-      arguments: call.arguments,
-    }),
-  );
+  const digest = await planDigest({
+    runId,
+    provenance,
+    scope,
+    snapshot,
+    work,
+    nativeDigest,
+    capacities,
+    invocation: call.arguments,
+  });
   return {
     runId,
     provenance,
@@ -304,6 +337,82 @@ export async function challengePlan(
     invocation: call.arguments,
     digest,
   };
+}
+
+/** Carry a plan across only the exact verified standing Opus label correction. */
+export async function refreshRoutedPlan(
+  runId: string,
+  routeId: string,
+  pickup: PickupSource,
+  discover: DiscoveryProducer,
+  options: DirectorOptions = {},
+  source: PlanSource = githubPlanSource(options.env),
+): Promise<void> {
+  const { record } = await requireOwnedRun(runId, options);
+  const intent = record.routingIntents?.find((item) => item.id === routeId);
+  const assignment = intent &&
+    record.assignments.find((item) =>
+      item.key === intent.assignment && item.status === "intended" &&
+      item.handoffs.at(-1)?.id === intent.handoffId
+    );
+  const saved = record.planJudgments as SavedJudgments | undefined;
+  if (
+    !intent || intent.status !== "verified" || !assignment || !saved ||
+    saved.sessionId !== record.coordinator.sessionId ||
+    !validInput({
+      digest: saved.digest,
+      places: saved.places,
+      choices: saved.choices,
+      minimums: saved.minimums,
+    })
+  ) throw new Error("The verified fallback plan is unavailable");
+  const issue = await pickup.readIssue(assignment.repository, assignment.number);
+  validateIssue(issue, assignment.repository, assignment.number);
+  const labels = issue.labels.filter((label) => loadModelLabels().has(label));
+  if (
+    labels.length !== 1 || labels[0] !== intent.workerLabel ||
+    await issueDigest(normalized(issue, [
+        ...issue.labels.filter((label) => label !== intent.workerLabel),
+        intent.originalLabel,
+      ])) !== intent.metadataDigest
+  ) throw new Error("The corrected issue changed");
+  const current = await challengePlan(runId, discover, options, source);
+  if (saved.digest === current.digest) return;
+  const restore = (items: DirectorIssue[]) =>
+    items.map((item) => {
+      if (issueKey(item.ref) !== assignment.key.toLowerCase()) return item;
+      const modelLabels = item.labels.filter((label) => loadModelLabels().has(label));
+      if (modelLabels.length !== 1 || modelLabels[0] !== intent.workerLabel) {
+        throw new Error("The corrected issue changed in discovery");
+      }
+      return {
+        ...item,
+        labels: [
+          ...item.labels.filter((label) => label !== intent.workerLabel),
+          intent.originalLabel,
+        ],
+      };
+    });
+  const snapshot = {
+    ...current.snapshot,
+    selected: restore(current.snapshot.selected),
+    issues: restore(current.snapshot.issues),
+    dependencyClear: restore(current.snapshot.dependencyClear),
+    unverified: restore(current.snapshot.unverified),
+  };
+  if (await planDigest({ ...current, snapshot }) !== saved.digest) {
+    throw new Error("Planning evidence changed beyond the verified fallback correction");
+  }
+  await updateRun(runId, (latest) => {
+    if (
+      JSON.stringify(latest.planJudgments) !== JSON.stringify(saved) ||
+      !latest.routingIntents?.some((item) => JSON.stringify(item) === JSON.stringify(intent)) ||
+      !latest.assignments.some((item) => JSON.stringify(item) === JSON.stringify(assignment))
+    ) {
+      throw new Error("Fallback ownership changed during replanning");
+    }
+    return { ...latest, planJudgments: { ...saved, digest: current.digest } };
+  }, options);
 }
 
 export async function attestPlan(
