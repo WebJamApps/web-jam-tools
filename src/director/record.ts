@@ -1588,8 +1588,9 @@ export function addTransferIntent(
     previous.worker.sessionRef !== intent.previousSession ||
     previous.worktree !== intent.worktree ||
     previous.pullRequest?.number !== intent.pullRequest || intent.status !== "intended" ||
-    assignmentKey(request.repository, request.number).toLowerCase() !==
+    assignmentKey(request.repository, request.number, request.targetKind).toLowerCase() !==
       intent.assignment.toLowerCase() ||
+    request.targetKind !== previous.targetKind ||
     request.skill !== previous.skill ||
     !record.assignments.some((item) =>
       item.key.toLowerCase() === intent.assignment.toLowerCase() &&
@@ -1597,6 +1598,19 @@ export function addTransferIntent(
     )
   ) {
     throw new RecordRuleError("Transfer does not match the verified current assignment");
+  }
+  if (previous.targetKind === "pr") {
+    const before = previous.prAction, after = request.prAction;
+    if (
+      !before || !after || request.pullRequest?.number !== previous.pullRequest?.number ||
+      after.head !== before.head || after.baseTip !== before.baseTip ||
+      after.baseBranch !== before.baseBranch ||
+      after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
+      after.action !== before.action || after.reviewer !== before.reviewer ||
+      after.launchConsumed !== undefined
+    ) {
+      throw new RecordRuleError("Transfer PR action does not match the verified repair");
+    }
   }
   if (
     intent.originalModel !== "claude-opus-5-5" ||

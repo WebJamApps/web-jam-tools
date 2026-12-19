@@ -145,6 +145,7 @@ import {
   launchOpusTransfer,
   prepareOpusTransfer,
   reconcileOpusTransfer,
+  transferRecoveryEvidence,
   type TransferSource,
 } from "../src/director/transfer.ts";
 import {
@@ -605,26 +606,66 @@ export async function directorCommand(
       (home
         ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
         : undefined);
+    let transferPickup: PickupSource | undefined;
+    const transferSources = {
+      snapshot: options.transferSource,
+      stopped: options.transferStopped,
+      capacities: options.planSource?.capacities
+        ? () => options.planSource!.capacities!(rest[0], options.director ?? {})
+        : undefined,
+      ranks: options.reviewRanks,
+      attribution: options.prAttributionSource,
+    };
+    transferPickup = options.pickup ?? (home
+      ? githubPickup(home, () => {
+        if (!transferPickup) throw new Error("Transfer evidence is unavailable");
+        return assessedTransferCapacity(
+          rest[0],
+          rest[1],
+          transferPickup,
+          options.director,
+          transferSources,
+        );
+      })
+      : undefined);
+    const issueCheck = options.checkRecoveryPlan ? undefined : liveRecoveryPlan(
+      rest[0],
+      discovery!,
+      readPlan!,
+      queue!,
+      liveCapacity,
+      options.director,
+      pickup
+        ? async (assignment) => {
+          const decision = await assessedStaleSource(rest[0], pickup, options.director).assess(
+            assignment.repository,
+            assignment.number,
+          );
+          return JSON.stringify(decision.request.worker) === JSON.stringify(assignment.worker);
+        }
+        : undefined,
+    );
     return await reconcileHeldAssignment(rest[0], rest[1], {
       inspect: options.recoveryInspect ?? localRecoverySource(options.director),
-      checkPlan: options.checkRecoveryPlan ??
-        liveRecoveryPlan(
-          rest[0],
-          discovery!,
-          readPlan!,
-          queue!,
-          liveCapacity,
-          options.director,
-          pickup
-            ? async (assignment) => {
-              const decision = await assessedStaleSource(rest[0], pickup, options.director).assess(
-                assignment.repository,
-                assignment.number,
-              );
-              return JSON.stringify(decision.request.worker) === JSON.stringify(assignment.worker);
-            }
-            : undefined,
-        ),
+      checkPlan: options.checkRecoveryPlan ?? (async (record, key) => {
+        const transfer = record.transferIntents?.some((item) =>
+          item.assignment.toLowerCase() === key.toLowerCase() &&
+          ["intended", "verified"].includes(item.status)
+        );
+        if (!transfer) return await issueCheck!(record, key);
+        if (
+          !transferPickup || !queue || queue.uncertain !== 0 ||
+          JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
+            JSON.stringify(queue.items)
+        ) return false;
+        return await transferRecoveryEvidence(record, key, {
+          pickup: transferPickup,
+          source: options.transferSource ?? githubTransferSource(transferPickup, options.director),
+          stopped: options.transferStopped,
+          fingerprint: options.fingerprint,
+          director: options.director,
+        });
+      }),
     }, options.director);
   }
   if (command === "prepare-wait" && rest.length === 1) {

@@ -6,7 +6,7 @@ import {
   type TransferIntent,
 } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
-import { readRun } from "./store.ts";
+import { listRuns, readRun } from "./store.ts";
 import {
   advanceTransferIntent,
   type DirectorOptions,
@@ -187,6 +187,106 @@ function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean
     typeof value.reviewer === "string" && !!value.reviewer.trim();
 }
 
+function transferPrompt(assignment: Assignment, handoffId: string): string {
+  const target = assignment.skill === "fix-pr" ? assignment.pullRequest?.number : assignment.number;
+  if (!target) throw new Error("The transfer target is missing");
+  return `Director handoff: ${handoffId}\n$${assignment.skill} ${
+    assignment.repository.split("/")[1]
+  }#${target}\n\nContinue in the existing worktree, preserving the branch and findings. Do not reuse session-bound approvals; use your own normal permission controls and report blocked actions.`;
+}
+
+/** Check a pending transfer before releasing its recovery hold; this performs no mutation. */
+export async function transferRecoveryEvidence(
+  record: import("./record.ts").RunRecord,
+  key: string,
+  options: {
+    source: TransferSource;
+    pickup: PickupSource;
+    director?: DirectorOptions;
+    stopped?: (assignment: Assignment) => Promise<boolean>;
+    fingerprint?: (path: string) => Promise<string>;
+  },
+): Promise<boolean> {
+  const intents = (record.transferIntents ?? []).filter((item) =>
+    item.assignment.toLowerCase() === key.toLowerCase() &&
+    ["intended", "verified"].includes(item.status)
+  );
+  if (intents.length !== 1) return false;
+  const intent = intents[0], current = activeAssignment(record, key);
+  const previous = record.assignments.find((item) =>
+    item.key.toLowerCase() === key.toLowerCase() &&
+    item.handoffs.at(-1)?.id === intent.previousHandoffId && item.status === "released"
+  );
+  if (
+    !current || current.status !== "intended" ||
+    current.handoffs.at(-1)?.id !== intent.nextHandoffId ||
+    !previous || previous.worker.sessionRef !== intent.previousSession ||
+    current.worktree !== intent.worktree ||
+    current.pullRequest?.number !== intent.pullRequest ||
+    record.pendingQuestions.some((question) =>
+      !question.answer &&
+      (!question.assignment || question.assignment.toLowerCase() === key.toLowerCase())
+    )
+  ) return false;
+  const runs = await listRuns(options.director);
+  if (
+    runs.some((item) => !("record" in item)) ||
+    runs.some((item) =>
+      "record" in item && item.runId !== record.runId &&
+      item.record.assignments.some((other) =>
+        ["intended", "dispatched", "uncertain", "identity-mismatch"].includes(other.status) &&
+        other.repository.toLowerCase() === current.repository.toLowerCase() &&
+        (other.key.toLowerCase() === key.toLowerCase() ||
+          !!current.pullRequest && other.pullRequest?.number === current.pullRequest.number)
+      )
+    )
+  ) return false;
+  const expected = intent.workerLabel === "Neon"
+    ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
+    : { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" };
+  if (
+    current.worker.tool !== expected.tool || current.worker.model !== expected.model ||
+    current.worker.effort !== expected.effort
+  ) return false;
+  const [snapshot, route] = await Promise.all([
+    options.source.snapshot(previous),
+    freshRoute(options.pickup, options.director),
+  ]);
+  const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
+  if (
+    !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
+    snapshot.worktreeDigest !== intent.worktreeDigest ||
+    snapshot.localBranch !== intent.localBranch ||
+    snapshot.baseCommit !== intent.baseCommit ||
+    snapshot.findingsDigest !== intent.findingsDigest ||
+    snapshot.checksDigest !== intent.checksDigest ||
+    snapshot.metadataDigest !== intent.pullRequestDigest ||
+    snapshot.reviewer !== intent.reviewer ||
+    await fingerprint(intent.worktree) !== intent.worktreeDigest ||
+    !await (options.stopped ?? ((item) => verifyStoppedWorker(item, options.director, true)))(
+      previous,
+    ) ||
+    route.route.kind !== "worker" || route.route.model !== intent.workerLabel ||
+    route.route.reviewer !== intent.reviewer ||
+    [...route.report.evidence.contributors ?? []].sort().join("\0") !==
+      [...snapshot.contributors].sort().join("\0")
+  ) return false;
+  if (current.skill === "work-issue") {
+    const issue = await options.pickup.readIssue(current.repository, current.number);
+    validateIssue(issue, current.repository, current.number);
+    const labels = issue.labels.filter((item) => loadModelLabels().has(item));
+    if (
+      labels.length !== 1 ||
+      ![intent.previousLabel, intent.workerLabel].includes(labels[0] as "Opus" | "Neon" | "Terra")
+    ) return false;
+    const original = labels[0] === intent.previousLabel
+      ? issue.labels
+      : [...issue.labels.filter((item) => item !== intent.workerLabel), intent.previousLabel];
+    if (await digest(normalized(issue, original)) !== intent.metadataDigest) return false;
+  }
+  return true;
+}
+
 /** Reserve the replacement and verify metadata after the guarded label update; never launch here. */
 export async function prepareOpusTransfer(runId: string, key: string, options: {
   source: TransferSource;
@@ -301,6 +401,19 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     number: previous.number,
     skill: previous.skill,
     worker,
+    ...(previous.targetKind === "issue" ? { targetKind: "issue" as const } : {}),
+    ...(previous.targetKind === "pr" && previous.prAction && previous.pullRequest
+      ? {
+        targetKind: "pr" as const,
+        pullRequest: { number: previous.pullRequest.number },
+        prAction: {
+          ...previous.prAction,
+          launchConsumed: undefined,
+          worktreeDigest: snapshot.worktreeDigest,
+          promptDigest: await digest(transferPrompt(previous, handoffId)),
+        },
+      }
+      : {}),
     selectionReason: `Opus quota transfer to ${label}; independent reviewer ${route.reviewer}`,
   };
   await recordTransferIntent(runId, request, intent, options.director);
@@ -434,9 +547,10 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   }
   const target = current.skill === "fix-pr" ? current.pullRequest?.number : current.number;
   if (!target) throw new DirectorRefusal("unreadable", "The repair target is missing");
-  const prompt = `Director handoff: ${intent.nextHandoffId}\n$${current.skill} ${
-    current.repository.split("/")[1]
-  }#${target}\n\nContinue in the existing worktree, preserving the branch and findings. Do not reuse session-bound approvals; use your own normal permission controls and report blocked actions.`;
+  const prompt = transferPrompt(current, intent.nextHandoffId);
+  if (current.prAction && await digest(prompt) !== current.prAction.promptDigest) {
+    throw new DirectorRefusal("conflict", "The transfer prompt changed");
+  }
   await advanceTransferIntent(runId, transferId, "verified", "launching", options.director);
   if (intent.workerLabel === "Terra") {
     return {
@@ -452,6 +566,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
         current.skill,
         expected.model,
         expected.effort,
+        current.prAction?.promptDigest,
       ),
       prompt,
     };

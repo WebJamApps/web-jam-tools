@@ -193,7 +193,11 @@ fits its allowance; set `fitsReview` only if the independent review also fits. T
 `prepare-opus-transfer <run-id> <assignment-key>` and `launch-opus-transfer <run-id> <transfer-id>`.
 Unknown capacity, changed evidence, or an ineligible reviewer holds the transfer. Use
 `reconcile-opus-transfer <run-id> <transfer-id>` after an interrupted guarded label update; preserve
-the original checkout and worker history.
+the original checkout and worker history. After a new session resumes an interrupted transfer,
+re-establish current PR contributor judgments when applicable, then repeat `challenge-transfer` and
+`attest-transfer`. Run `reconcile-held <run-id> <assignment-key>` before `reconcile-opus-transfer`;
+the prior worker, checkout, refs, findings and current capacity must still match. An uncertain
+launched turn stays held.
 
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that

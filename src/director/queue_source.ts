@@ -61,7 +61,14 @@ export function githubQueueSource(
           claim.repository.toLowerCase() === repository.toLowerCase() &&
           claim.number === number && claim.path === action.worktree &&
           pullRequest.draft === (claim.draft === true) &&
-          claim.digest === action.worktreeDigest &&
+          (claim.digest === action.worktreeDigest ||
+            saved.record.transferIntents?.some((transfer) =>
+              transfer.nextHandoffId === owners[0].assignment.handoffs.at(-1)?.id &&
+              transfer.assignment.toLowerCase() === owners[0].assignment.key.toLowerCase() &&
+              transfer.worktree === claim.path &&
+              transfer.worktreeDigest === action.worktreeDigest &&
+              ["verified", "launching", "completed"].includes(transfer.status)
+            )) &&
           claim.head === action.head && claim.baseBranch === action.baseBranch &&
           claim.baseTip === action.baseTip
         );
