@@ -245,7 +245,26 @@ export interface RunRecord {
   staleIntents?: StaleIntent[];
   pullRequests?: TrackedPullRequest[];
   reviewReceipts?: Array<
-    { repository: string; number: number; head: string; baseTip: string; reviewer: string }
+    {
+      repository: string;
+      number: number;
+      head: string;
+      baseTip: string;
+      reviewer: string;
+      approved?: boolean;
+    }
+  >;
+  reviewPosts?: Array<
+    {
+      key: string;
+      handoffId: string;
+      sessionId: string;
+      reviewer: string;
+      head: string;
+      baseTip: string;
+      bodyDigest: string;
+      status: "posting" | "posted";
+    }
   >;
   recoveryPending?: string;
   recoveryHolds?: string[];
@@ -671,7 +690,26 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         fail("reviewReceipts", "invalid or duplicate review receipt");
       }
       text(receipt.reviewer, "reviewReceipts.reviewer");
+      if (receipt.approved !== undefined && typeof receipt.approved !== "boolean") {
+        fail("reviewReceipts", "invalid approval state");
+      }
       seen.add(key);
+    }
+  }
+  if (value.reviewPosts !== undefined) {
+    const seen = new Set<string>();
+    for (const post of objects(value.reviewPosts, "reviewPosts")) {
+      const handoff = text(post.handoffId, "reviewPosts.handoffId");
+      if (
+        seen.has(handoff) || !KEY_RE.test(text(post.key, "reviewPosts.key")) ||
+        !/^[0-9a-f]{40}$/i.test(text(post.head, "reviewPosts.head")) ||
+        !/^[0-9a-f]{40}$/i.test(text(post.baseTip, "reviewPosts.baseTip")) ||
+        !/^[0-9a-f]{64}$/i.test(text(post.bodyDigest, "reviewPosts.bodyDigest"))
+      ) fail("reviewPosts", "invalid or duplicate guarded post");
+      text(post.sessionId, "reviewPosts.sessionId");
+      text(post.reviewer, "reviewPosts.reviewer");
+      oneOf(post.status, ["posting", "posted"], "reviewPosts.status");
+      seen.add(handoff);
     }
   }
   checkCoordinator(value.coordinator, "coordinator");

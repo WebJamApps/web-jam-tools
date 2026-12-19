@@ -68,6 +68,13 @@ import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import {
+  attestPrAttribution,
+  challengePrAttribution,
+  type PrAttributionSource,
+} from "../src/director/pr_attribution.ts";
+import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
+import { prepareDirectReview } from "../src/director/direct_review.ts";
+import {
   withAgyClaudeCapacity,
   withCodexCapacity,
   withOperatorLimits,
@@ -140,6 +147,7 @@ interface CommandOptions {
   readPlanEvidence?: () => Promise<PlanEvidence>;
   planSource?: PlanSource;
   issuePrSource?: IssuePrSource;
+  prAttributionSource?: PrAttributionSource;
   queueSource?: QueueSource;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
@@ -405,6 +413,27 @@ export async function directorCommand(
     );
     return { recorded: true };
   }
+  if (
+    (command === "challenge-pr-authors" || command === "attest-pr-authors") && rest.length === 3
+  ) {
+    const ref = { repo: rest[1], number: issueNumber(rest[2]) };
+    if (command === "challenge-pr-authors") {
+      return await challengePrAttribution(
+        runId,
+        ref,
+        options.director,
+        options.prAttributionSource,
+      );
+    }
+    await attestPrAttribution(
+      runId,
+      ref,
+      options.assessmentInput,
+      options.director,
+      options.prAttributionSource,
+    );
+    return { recorded: true };
+  }
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
     : discovery && isRunId(runId ?? "")
@@ -641,8 +670,30 @@ export async function directorCommand(
       options.director,
     );
   }
+  if (command === "prepare-direct-review" && rest.length === 5) {
+    const source = options.prHandoffSource ??
+      githubPrHandoffSource(runId, options.director, {
+        attribution: options.prAttributionSource,
+        pullRequests: options.pullRequests,
+      });
+    return await prepareDirectReview(
+      runId,
+      {
+        repository: rest[1],
+        number: issueNumber(rest[2]),
+        worktree: rest[3],
+        instructions: rest[4],
+      },
+      source,
+      options.director,
+    );
+  }
   if (command === "prepare-pr" && (rest.length === 9 || rest.length === 10)) {
-    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
+    const prHandoffSource = options.prHandoffSource ??
+      githubPrHandoffSource(rest[0], options.director, {
+        attribution: options.prAttributionSource,
+        pullRequests: options.pullRequests,
+      });
     const [
       runId,
       repository,
@@ -674,25 +725,33 @@ export async function directorCommand(
         worktree,
         instructions,
       },
-      options.prHandoffSource,
+      prHandoffSource,
       options.director,
     );
   }
   if (command === "launch-pr" && rest.length === 4) {
-    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
-    return await launchPrHandoff(rest[0], rest[1], rest[2], rest[3], options.prHandoffSource, {
+    const prHandoffSource = options.prHandoffSource ??
+      githubPrHandoffSource(runId, options.director, {
+        attribution: options.prAttributionSource,
+        pullRequests: options.pullRequests,
+      });
+    return await launchPrHandoff(rest[0], rest[1], rest[2], rest[3], prHandoffSource, {
       director: options.director,
       launchClaude: options.launch,
       launchAgy: options.launchPrAgy,
     });
   }
   if (command === "finish-pr" && rest.length === 3) {
-    if (!options.prHandoffSource) throw new Error("PR handoff requires verified evidence");
+    const prHandoffSource = options.prHandoffSource ??
+      githubPrHandoffSource(runId, options.director, {
+        attribution: options.prAttributionSource,
+        pullRequests: options.pullRequests,
+      });
     return await finishPrHandoff(
       rest[0],
       rest[1],
       rest[2],
-      options.prHandoffSource,
+      prHandoffSource,
       options.director,
     );
   }
@@ -845,11 +904,14 @@ export async function directorCommand(
     'attest-human-closed <same arguments> (stdin: {"digest":"...","complete":true})',
     "challenge-plan <run-id>",
     'attest-plan <run-id> (stdin: {"digest":"...","places":2,"choices":[...]})',
+    "challenge-pr-authors <run-id> <repo> <pr>",
+    'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
     "challenge-limit <run-id> <allowance>",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
     "reconcile-limit <run-id> <codex|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
     "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
+    "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions>",
     "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
@@ -930,7 +992,14 @@ if (import.meta.main) {
   try {
     let assessmentInput: unknown;
     if (
-      ["attest-epic", "attest-limit", "attest-closed", "attest-human-closed", "attest-plan"]
+      [
+        "attest-epic",
+        "attest-limit",
+        "attest-closed",
+        "attest-human-closed",
+        "attest-plan",
+        "attest-pr-authors",
+      ]
         .includes(Deno.args[0])
     ) {
       const decoder = new TextDecoder();

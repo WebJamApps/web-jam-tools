@@ -460,6 +460,7 @@ function changeRun(
           "staleIntents",
           "pullRequests",
           "reviewReceipts",
+          "reviewPosts",
           "reviewQueue",
           "monitorWait",
           "recoveryPending",
@@ -1501,7 +1502,14 @@ export function finishVerifiedPrAssignment(
   status: "completed" | "failed",
   reason: string,
   options: DirectorOptions = {},
-  receipt?: { repository: string; number: number; head: string; baseTip: string; reviewer: string },
+  receipt?: {
+    repository: string;
+    number: number;
+    head: string;
+    baseTip: string;
+    reviewer: string;
+    approved?: boolean;
+  },
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -1549,19 +1557,26 @@ export function finishVerifiedPrAssignment(
           if (tracked.length !== 1) {
             throw new DirectorRefusal("conflict", "The tracked pull request changed during review");
           }
-          next.pullRequests = next.pullRequests?.map((item) =>
-            item.pullRequest.number === receipt.number && item.pullRequest.state === "open" &&
-              item.pullRequest.head === receipt.head && item.baseTip === receipt.baseTip
-              ? {
-                ...item,
-                approval: {
-                  head: receipt.head,
-                  baseTip: receipt.baseTip,
-                  reviewer: receipt.reviewer,
-                },
-              }
-              : item
-          );
+          next.pullRequests = next.pullRequests?.map((item) => {
+            if (
+              item.pullRequest.number !== receipt.number || item.pullRequest.state !== "open" ||
+              item.pullRequest.head !== receipt.head || item.baseTip !== receipt.baseTip
+            ) {
+              return item;
+            }
+            if (receipt.approved === false) {
+              const { approval: _approval, ...withoutApproval } = item;
+              return withoutApproval;
+            }
+            return {
+              ...item,
+              approval: {
+                head: receipt.head,
+                baseTip: receipt.baseTip,
+                reviewer: receipt.reviewer,
+              },
+            };
+          });
         }
       }
       return next;

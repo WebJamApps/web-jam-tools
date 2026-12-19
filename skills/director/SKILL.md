@@ -97,6 +97,24 @@ identity and checkout against the signed, linked live PR twice. A draft remains 
 worker; a ready PR releases the implementation assignment for independent review. A changed or
 unreadable checkout holds.
 
+Before a review, run `challenge-pr-authors <run-id> <repo> <pr>` and establish the named model
+responsible for every commit in the review range using the PR, signed fix comments and any other
+verified conversation evidence. Do not infer all contributors from the original PR footer. Send
+`{"digest":"<challenge digest>","contributors":[{"commit":"<full commit SHA>","source":"body","model":"Terra"}]}`
+on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment id>` as the source
+for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
+PR.
+
+For Astra to review directly in this session, use
+`prepare-direct-review <run-id> <repo> <pr>
+<repo-dir> <instructions>`. Perform the review against
+the returned captured head, then post it through `deno task post-pr-review` with the returned
+`--director-run`, `--director-handoff` and `--head-sha` arguments as well as the usual repo, PR and
+body file. Finish with `finish-pr <run-id>
+<assignment-key> <handoff-id>`. For a native worker, use
+`prepare-pr`, spawn the returned task, and observe its session before it posts. A failed or
+uncertain guarded post remains on hold; do not retry it without reconciling the saved state.
+
 Filtered issue URLs and narrower issue lists are not supported by this command. Tell Josh that the
 requested scope is unavailable; do not substitute the repository-wide Urgent list.
 

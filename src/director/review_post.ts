@@ -1,0 +1,185 @@
+/** A guarded review post is recorded only by its verified assigned worker session. */
+import type { Assignment, RunRecord } from "./record.ts";
+import { activeAssignment } from "./record.ts";
+import { invocationDigest } from "./invocation.ts";
+import { githubPullRequests } from "./pull_requests.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
+import { verifiedWorkerAuthor } from "./repair_worker.ts";
+import type { DirectorOptions } from "./run.ts";
+import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
+
+export interface ReviewPostCapture {
+  runId: string;
+  assignment: Assignment;
+  handoffId: string;
+  author: string;
+  bodyDigest: string;
+}
+
+async function workerIdentity(assignment: Assignment, options: DirectorOptions): Promise<string> {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  const variable = assignment.worker.tool === "codex"
+    ? "CODEX_THREAD_ID"
+    : assignment.worker.tool === "claude-code"
+    ? "CLAUDE_CODE_SESSION_ID"
+    : "AGY_CONVERSATION_ID";
+  if (!assignment.worker.sessionRef || env(variable) !== assignment.worker.sessionRef) {
+    throw new Error("The posting session is not the assigned reviewer");
+  }
+  return await verifiedWorkerAuthor(assignment.worker, options);
+}
+
+async function refs(assignment: Assignment, source: PullRequestSource): Promise<void> {
+  const action = assignment.prAction;
+  if (!action) throw new Error("Review action is unavailable");
+  const pr = await source.read(assignment.repository, assignment.number);
+  if (
+    pr.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+    pr.number !== assignment.number ||
+    pr.state !== "open" || pr.draft ||
+    pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
+    pr.head !== action.head || pr.baseBranch !== action.baseBranch ||
+    await source.baseTip(assignment.repository, action.baseBranch) !== action.baseTip
+  ) throw new Error("The reviewed head or base changed");
+}
+
+export async function captureReviewPost(
+  runId: string,
+  handoffId: string,
+  repo: string,
+  number: number,
+  head: string | undefined,
+  body: string,
+  options: DirectorOptions = {},
+  source: PullRequestSource = githubPullRequests(),
+  identity: typeof workerIdentity = workerIdentity,
+): Promise<ReviewPostCapture> {
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.recoveryPending !== undefined
+  ) throw new Error("The active run is unavailable");
+  const matches = saved.record.assignments.filter((item) =>
+    item.status === "dispatched" && item.targetKind === "pr" && item.skill === "pr-review" &&
+    item.repository.toLowerCase() === repo.toLowerCase() && item.number === number &&
+    item.handoffs.at(-1)?.id === handoffId
+  );
+  if (matches.length !== 1) throw new Error("A unique dispatched review handoff is required");
+  const assignment = matches[0], action = assignment.prAction;
+  if (
+    !action || head !== action.head ||
+    saved.record.pendingQuestions.some((question) =>
+      !question.answer &&
+      (!question.assignment || question.assignment.toLowerCase() === assignment.key.toLowerCase())
+    )
+  ) throw new Error("The review head or pending questions are not clear");
+  const author = await identity(assignment, options);
+  if (body.trimEnd().split(/\r?\n/).at(-1) !== `🤖 Reviewed by ${author}`) {
+    throw new Error("The posting identity does not match the signed review");
+  }
+  if (
+    saved.record.reviewReceipts?.some((receipt) =>
+      receipt.repository.toLowerCase() === repo.toLowerCase() && receipt.number === number &&
+      receipt.head === action.head && receipt.baseTip === action.baseTip
+    )
+  ) throw new Error("A current review receipt already exists");
+  await refs(assignment, source);
+  const capture = {
+    runId,
+    assignment,
+    handoffId,
+    author,
+    bodyDigest: await invocationDigest(body),
+  };
+  await withFileLock(runPaths(runId, options).lock, async () => {
+    const current = await readRun(runId, options);
+    if (
+      !("record" in current) || current.record.status !== "active" ||
+      current.record.recoveryPending !== undefined ||
+      JSON.stringify(activeAssignment(current.record, assignment.key)) !==
+        JSON.stringify(assignment) ||
+      current.record.pendingQuestions.some((question) =>
+        !question.answer &&
+        (!question.assignment || question.assignment.toLowerCase() === assignment.key.toLowerCase())
+      ) ||
+      current.record.reviewPosts?.some((post) => post.handoffId === handoffId) ||
+      await identity(assignment, options) !== author
+    ) throw new Error("The review handoff changed or was already used");
+    const post = {
+      key: assignment.key,
+      handoffId,
+      sessionId: assignment.worker.sessionRef!,
+      reviewer: author,
+      head: action.head,
+      baseTip: action.baseTip,
+      bodyDigest: capture.bodyDigest,
+      status: "posting" as const,
+    };
+    const next: RunRecord = {
+      ...current.record,
+      updatedAt: (options.now?.() ?? new Date()).toISOString(),
+      reviewPosts: [...current.record.reviewPosts ?? [], post],
+    };
+    delete next.monitorWait;
+    await saveRecord(next, options);
+  }, options);
+  return capture;
+}
+
+export async function saveReviewPost(
+  capture: ReviewPostCapture,
+  options: DirectorOptions = {},
+  source: PullRequestSource = githubPullRequests(),
+  identity: typeof workerIdentity = workerIdentity,
+): Promise<void> {
+  const assignment = capture.assignment;
+  if (await identity(assignment, options) !== capture.author) {
+    throw new Error("The posting session changed");
+  }
+  await refs(assignment, source);
+  await withFileLock(runPaths(capture.runId, options).lock, async () => {
+    const saved = await readRun(capture.runId, options);
+    if (
+      !("record" in saved) || saved.record.status !== "active" ||
+      saved.record.recoveryPending !== undefined
+    ) throw new Error("The run changed after the review post");
+    const current = activeAssignment(saved.record, assignment.key);
+    if (
+      !current || JSON.stringify(current) !== JSON.stringify(assignment) ||
+      current.handoffs.at(-1)?.id !== capture.handoffId ||
+      saved.record.pendingQuestions.some((question) =>
+        !question.answer &&
+        (!question.assignment || question.assignment.toLowerCase() === assignment.key.toLowerCase())
+      )
+    ) throw new Error("The assigned reviewer changed after the post");
+    if (await identity(current, options) !== capture.author) {
+      throw new Error("The reviewer changed");
+    }
+    const action = current.prAction!;
+    const post = {
+      key: current.key,
+      handoffId: capture.handoffId,
+      sessionId: current.worker.sessionRef!,
+      reviewer: capture.author,
+      head: action.head,
+      baseTip: action.baseTip,
+      bodyDigest: capture.bodyDigest,
+      status: "posting" as const,
+    };
+    const existing = saved.record.reviewPosts?.filter((item) =>
+      item.handoffId === capture.handoffId
+    ) ?? [];
+    if (
+      existing.length !== 1 || JSON.stringify(existing[0]) !== JSON.stringify(post)
+    ) throw new Error("The guarded post intent changed");
+    const next: RunRecord = {
+      ...saved.record,
+      updatedAt: (options.now?.() ?? new Date()).toISOString(),
+      reviewPosts: saved.record.reviewPosts!.map((item) =>
+        item.handoffId === capture.handoffId ? { ...item, status: "posted" as const } : item
+      ),
+    };
+    delete next.monitorWait;
+    await saveRecord(next, options);
+  }, options);
+}

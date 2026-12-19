@@ -48,10 +48,20 @@ export interface PrHandoffSource {
     skill: PrSelection["skill"],
   ): Promise<PrSelection>;
   /** Verify repository identity and worktree safety, returning a current SHA-256 fingerprint. */
-  checkout(repository: string, worktree: string, expectedHead: string): Promise<string>;
+  checkout(
+    repository: string,
+    worktree: string,
+    expectedHead: string,
+    skill?: PrSelection["skill"],
+  ): Promise<string>;
   /** Independently verify that the recorded worker has stopped. */
   stopped(assignment: import("./record.ts").Assignment): Promise<boolean>;
   workerAuthor?: typeof verifiedWorkerAuthor;
+  reviewed?: (
+    assignment: import("./record.ts").Assignment,
+    item: QueueItemEvidence,
+    author: string,
+  ) => Promise<NonNullable<QueueItemEvidence["review"]>>;
 }
 
 function independentSelection(worker: WorkerRef, selection: PrSelection): boolean {
@@ -105,6 +115,9 @@ export async function finishPrHandoff(
     stopped = await source.stopped(assignment);
     author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
     item = await source.inspect(assignment.repository, assignment.number);
+    if (assignment.skill === "pr-review" && source.reviewed) {
+      item = { ...item, review: await source.reviewed(assignment, item, author) };
+    }
   } catch {
     throw new DirectorRefusal("unreadable", "The worker or PR result cannot be verified");
   }
@@ -128,6 +141,7 @@ export async function finishPrHandoff(
     head: string;
     baseTip: string;
     reviewer: string;
+    approved: boolean;
   } | undefined;
   if (assignment.skill === "pr-review") {
     const posted = decideReview({ ...item.review, checks: "passed", mergeable: "clean" });
@@ -141,10 +155,7 @@ export async function finishPrHandoff(
         "A current signed review by the assigned worker is required",
       );
     }
-    if (
-      posted.kind === "ready" && item.review.checks === "passed" &&
-      item.review.mergeable === "clean"
-    ) {
+    {
       if (!source.pullRequests) {
         throw new DirectorRefusal("unreadable", "Fresh PR references are required");
       }
@@ -164,7 +175,7 @@ export async function finishPrHandoff(
       ) {
         throw new DirectorRefusal(
           "conflict",
-          "The reviewed references changed before recording approval",
+          "The reviewed references changed before recording the review",
         );
       }
       receipt = {
@@ -173,6 +184,8 @@ export async function finishPrHandoff(
         head: action.head,
         baseTip: action.baseTip,
         reviewer: author,
+        approved: posted.kind === "ready" && item.review.checks === "passed" &&
+          item.review.mergeable === "clean",
       };
     }
   } else if (assignment.skill === "fix-pr") {
@@ -266,11 +279,6 @@ export async function preparePrHandoff(
   const prefix = target.worker.tool === "codex" ? "$" : "/";
   const handoffId = crypto.randomUUID();
   const key = `pr:${target.repository}#${target.number}`;
-  const handoff = target.skill === "fix-pr"
-    ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Prepare and check the repair and its signed fix comment in the assigned worktree. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
-    : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review and post it through the guarded review command. Do not mark ready or merge.`;
-  const prompt =
-    `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
   const inspect = async () => {
     const item = await source.inspect(target.repository, target.number);
     if (
@@ -301,7 +309,12 @@ export async function preparePrHandoff(
         "The current finding, worker or independent reviewer is ineligible",
       );
     }
-    const digest = await source.checkout(target.repository, target.worktree, item.pullRequest.head);
+    const digest = await source.checkout(
+      target.repository,
+      target.worktree,
+      item.pullRequest.head,
+      target.skill,
+    );
     if (!/^[0-9a-f]{64}$/i.test(digest) || !item.currentBaseTip) {
       throw new DirectorRefusal("unreadable", "Checkout or base evidence is unreadable");
     }
@@ -314,6 +327,11 @@ export async function preparePrHandoff(
     if (error instanceof DirectorRefusal) throw error;
     throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
   }
+  const handoff = target.skill === "fix-pr"
+    ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Prepare and check the repair and its signed fix comment in the assigned worktree. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
+    : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review. When posting through the guarded post-pr-review command, include --director-run ${runId} --director-handoff ${handoffId} --head-sha ${initial.item.pullRequest.head}. For a native worker, wait for the coordinator to observe your session before posting. Do not mark ready or merge.`;
+  const prompt =
+    `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
   const action = {
     head: initial.item.pullRequest.head,
     baseBranch: initial.item.pullRequest.baseBranch,
@@ -399,7 +417,7 @@ export async function launchPrHandoff(
       assignment.worker,
       skill,
     );
-    fingerprint = await source.checkout(assignment.repository, action.worktree, action.head);
+    fingerprint = await source.checkout(assignment.repository, action.worktree, action.head, skill);
   } catch {
     throw new DirectorRefusal("unreadable", "Current PR handoff evidence is unreadable");
   }
