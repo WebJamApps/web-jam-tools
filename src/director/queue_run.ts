@@ -138,8 +138,30 @@ export async function refreshReviewQueue(
     uncertain,
     mayAssignNewIssues: effectiveLimit === null || evaluated.ready + uncertain < effectiveLimit,
   };
+  const invalidReceipts = (saved.record.reviewReceipts ?? []).filter((receipt) => {
+    const index = references.findIndex((target) =>
+      target.repository.toLowerCase() === receipt.repository.toLowerCase() &&
+      target.number === receipt.number
+    );
+    if (index < 0) return false;
+    const read = reads[index];
+    if (read.status !== "fulfilled" || !read.value) return false;
+    const pr = read.value.pullRequest;
+    if (
+      !pr || typeof pr.repository !== "string" ||
+      pr.repository.toLowerCase() !== receipt.repository.toLowerCase() ||
+      pr.number !== receipt.number
+    ) return false;
+    if (pr.state === "closed" || pr.state === "merged") return true;
+    return pr.state === "open" &&
+      (typeof pr.head === "string" && /^[0-9a-f]{40}$/i.test(pr.head) && pr.head !== receipt.head ||
+        typeof read.value.currentBaseTip === "string" &&
+          /^[0-9a-f]{40}$/i.test(read.value.currentBaseTip) &&
+          read.value.currentBaseTip !== receipt.baseTip);
+  }).map((receipt) => `${receipt.repository.toLowerCase()}#${receipt.number}`);
   const fingerprint = JSON.stringify({
     pullRequests: saved.record.pullRequests,
+    reviewReceipts: saved.record.reviewReceipts,
     assignments: saved.record.assignments.map((item) => ({
       key: item.key,
       status: item.status,
@@ -152,6 +174,7 @@ export async function refreshReviewQueue(
     previousLimit: storedLimit,
   }, {
     ...result,
+    invalidReceipts,
     limit: effectiveLimit,
     refreshedAt: (options.now?.() ?? new Date()).toISOString(),
   }, options);

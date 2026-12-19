@@ -664,7 +664,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       const number = positiveInt(receipt.number, "reviewReceipts.number");
       const key = `${repository.toLowerCase()}#${number}`;
       if (
-        !KEY_RE.test(key) || seen.has(key) ||
+        !Number.isSafeInteger(number) || !KEY_RE.test(key) || seen.has(key) ||
         !/^[0-9a-f]{40}$/i.test(text(receipt.head, "reviewReceipts.head")) ||
         !/^[0-9a-f]{40}$/i.test(text(receipt.baseTip, "reviewReceipts.baseTip"))
       ) {

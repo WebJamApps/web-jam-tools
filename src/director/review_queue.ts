@@ -10,6 +10,9 @@ export interface QueueItemEvidence {
   review?: ReviewEvidence;
   activeAuthor: boolean | null;
   repairInProgress: boolean | null;
+  /** A saved, verified author has stopped with an unchanged worktree and may be resumed. */
+  resumeAuthor?: boolean;
+  obstacle?: string;
   repairAccess: "allowed" | "denied" | "unknown";
   /** Fresh ancestry and repository-specific version checks, each bound to both current refs. */
   branch?: { head: string; baseTip: string; state: "current" | "behind" | "unknown" };
@@ -24,7 +27,7 @@ export interface QueueItemDecision {
   repository: string;
   number: number;
   url: string;
-  action: ReviewDecision["kind"] | "repair-base" | "active" | "closed";
+  action: ReviewDecision["kind"] | "repair-base" | "active" | "resume-author" | "closed";
   reason: string;
 }
 
@@ -64,7 +67,19 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       typeof item.repairInProgress !== "boolean"
     ) {
       unknown++;
-      decisions.push({ ...target, action: "blocked", reason: "Ownership or state is unreadable" });
+      decisions.push({
+        ...target,
+        action: "blocked",
+        reason: item.obstacle || "Ownership or state is unreadable",
+      });
+      continue;
+    }
+    if (item.resumeAuthor === true) {
+      decisions.push({
+        ...target,
+        action: "resume-author",
+        reason: "The verified author stopped; resume the same worker",
+      });
       continue;
     }
     if (item.repairInProgress || item.activeAuthor) {

@@ -43,7 +43,9 @@ review and repair work. Invoke the command with `--help` for exact argument form
 or ambiguous evidence result is a hold, never permission to substitute an assumed value. For a
 native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after
 spawning it and again after its turn ends. The second observation records a verified terminal turn;
-it does not by itself mark the issue complete.
+it does not by itself mark the issue complete. When the queue reports `resume-author`, continue the
+same saved worker using `resume-agy` or `resume-claude` as appropriate; keep the worktree and
+pending approvals intact.
 
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that

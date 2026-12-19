@@ -768,6 +768,7 @@ export function recordQueueSnapshot(
     ready: number;
     uncertain: number;
     mayAssignNewIssues: boolean;
+    invalidReceipts?: string[];
     limit: number | null;
     refreshedAt: string;
   },
@@ -778,6 +779,7 @@ export function recordQueueSnapshot(
     (record) => {
       const current = JSON.stringify({
         pullRequests: record.pullRequests,
+        reviewReceipts: record.reviewReceipts,
         assignments: record.assignments.map((item) => ({
           key: item.key,
           status: item.status,
@@ -801,7 +803,15 @@ export function recordQueueSnapshot(
       ) {
         throw new DirectorRefusal("conflict", "Queue limit or its approval changed during refresh");
       }
-      return { ...record, reviewQueue: snapshot };
+      const invalid = new Set(snapshot.invalidReceipts ?? []);
+      const receipts = record.reviewReceipts?.filter((item) =>
+        !invalid.has(`${item.repository.toLowerCase()}#${item.number}`)
+      );
+      return {
+        ...record,
+        reviewQueue: snapshot,
+        ...(receipts ? { reviewReceipts: receipts } : {}),
+      };
     },
     true,
     options,

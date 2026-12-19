@@ -4,39 +4,108 @@ import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import type { DirectorOptions } from "./run.ts";
-import { readRun } from "./store.ts";
+import { listRuns, readRun } from "./store.ts";
+import { githubQueueFacts } from "./queue_github.ts";
+import { localRecoverySource } from "./recovery_source.ts";
+import type { RecoverySources } from "./recovery.ts";
 
 export function githubQueueSource(
   runId: string,
   options: DirectorOptions = {},
   pullRequests: PullRequestSource = githubPullRequests(),
+  inspectWorker: NonNullable<RecoverySources["inspect"]> = localRecoverySource(options),
 ): QueueSource {
   return {
     pullRequests,
     async inspect(repository, number) {
-      const [saved, pullRequest] = await Promise.all([
+      const [saved, allRuns, pullRequest] = await Promise.all([
         readRun(runId, options),
+        listRuns(options),
         pullRequests.read(repository, number),
       ]);
       if (!("record" in saved)) throw new Error("The active run cannot be read");
+      if (allRuns.some((item) => "unreadable" in item)) {
+        throw new Error("A Director run is unreadable");
+      }
       if (
         pullRequest.repository.toLowerCase() !== repository.toLowerCase() ||
         pullRequest.number !== number
       ) {
         throw new Error("Pull request evidence names another target");
       }
-      const owned = saved.record.assignments.some((assignment) =>
-        isActive(assignment) && assignment.repository.toLowerCase() === repository.toLowerCase() &&
-        assignment.pullRequest?.number === number
+      const owners = allRuns.flatMap((item) =>
+        "record" in item
+          ? item.record.assignments.filter((assignment) =>
+            isActive(assignment) &&
+            assignment.repository.toLowerCase() === repository.toLowerCase() &&
+            ((assignment.targetKind === "pr" && assignment.number === number) ||
+              assignment.pullRequest?.number === number)
+          )
+            .map((assignment) => ({ runId: item.runId, assignment }))
+          : []
       );
+      const owned = owners.length > 0;
+      let resumeAuthor = false;
+      if (
+        pullRequest.draft && owners.length === 1 && owners[0].runId === runId &&
+        owners[0].assignment.skill === "work-issue" && owners[0].assignment.worker.tool !== "codex"
+      ) {
+        const assignment = owners[0].assignment;
+        const blocked = saved.record.pendingQuestions.some((question) =>
+          !question.answer &&
+          (!question.assignment ||
+            question.assignment.toLowerCase() === assignment.key.toLowerCase())
+        ) ||
+          saved.record.usageLimits?.some((limit) =>
+            !limit.resolvedAt && limit.assignment.toLowerCase() === assignment.key.toLowerCase()
+          ) ||
+          saved.record.recoveryHolds?.some((key) =>
+            key.toLowerCase() === assignment.key.toLowerCase()
+          ) ||
+          saved.record.recoveryPending !== undefined;
+        if (!blocked && assignment.worktree) {
+          try {
+            const evidence = await inspectWorker(assignment);
+            resumeAuthor = evidence.worker === "stopped" && evidence.worktree === "unchanged";
+          } catch { /* Unreadable worker evidence remains owned. */ }
+        }
+      }
+      const baseTip = pullRequest.state === "open"
+        ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
+        : undefined;
+      const facts = !owned && pullRequest.state === "open" && !pullRequest.draft &&
+          pullRequest.headRepository?.toLowerCase() === repository.toLowerCase() && baseTip
+        ? await githubQueueFacts(
+          pullRequest,
+          baseTip,
+          saved.record,
+          options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
+        )
+        : {};
+      if (baseTip) {
+        const latest = await pullRequests.read(repository, number);
+        const latestBase = await pullRequests.baseTip(repository, pullRequest.baseBranch);
+        if (
+          latest.state !== pullRequest.state || latest.head !== pullRequest.head ||
+          latest.baseBranch !== pullRequest.baseBranch || latestBase !== baseTip
+        ) {
+          throw new Error("Pull request references changed during inspection");
+        }
+      }
       return {
         pullRequest,
-        ...(pullRequest.state === "open"
-          ? { currentBaseTip: await pullRequests.baseTip(repository, pullRequest.baseBranch) }
-          : {}),
+        ...(baseTip ? { currentBaseTip: baseTip } : {}),
         activeAuthor: owned ? true : null,
         repairInProgress: owned ? true : null,
         repairAccess: "unknown" as const,
+        ...(resumeAuthor ? { resumeAuthor: true } : {}),
+        ...(!owned && pullRequest.draft
+          ? { obstacle: "Draft has no verified stopped author" }
+          : {}),
+        ...(!owned && pullRequest.headRepository?.toLowerCase() !== repository.toLowerCase()
+          ? { obstacle: "Fork ownership or access is unverified" }
+          : {}),
+        ...facts,
       };
     },
   };
