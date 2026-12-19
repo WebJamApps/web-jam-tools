@@ -40,7 +40,10 @@ import type { PlanEvidence } from "../src/director/plan.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
-import { isRunId } from "../src/director/store.ts";
+import { isRunId, readRun } from "../src/director/store.ts";
+import { withAgyClaudeCapacity } from "../src/director/capacity_plan.ts";
+import { verifyCoordinator } from "../src/director/identity.ts";
+import { readDirectorInvocation } from "../src/director/invocation.ts";
 import {
   finishPrHandoff,
   launchPrHandoff,
@@ -185,6 +188,14 @@ export async function directorCommand(
       ? (issue: DirectorIssue) => epicAgrees(runId, issue, options.director)
       : undefined);
   const verifyClosed = options.verifyClosed ?? (() => Promise.resolve(false));
+  const readPlan = options.readPlanEvidence
+    ? async () =>
+      await withAgyClaudeCapacity(
+        await options.readPlanEvidence!(),
+        options.agyClaudeUsage ??
+          (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+      )
+    : undefined;
   const discovery: DiscoveryProducer | undefined = options.discover ??
     (verifyEpic
       ? (scope) =>
@@ -226,12 +237,12 @@ export async function directorCommand(
     number: number,
     worker: import("../src/director/record.ts").WorkerRef,
   ) {
-    if (!discovery || !options.readPlanEvidence || !options.queueSource) {
+    if (!discovery || !readPlan || !options.queueSource) {
       throw new Error("Dispatch requires current planning and review queue evidence");
     }
     const source = {
       discover: discovery,
-      plan: options.readPlanEvidence,
+      plan: readPlan,
       queue: options.queueSource,
     };
     return async () => {
@@ -242,7 +253,7 @@ export async function directorCommand(
   if (command === "resume" && rest.length <= 1) {
     return await resumeAndReconcile(rest[0], {
       discover: discovery,
-      plan: options.readPlanEvidence,
+      plan: readPlan,
       queue: options.queueSource,
       inspect: options.recoveryInspect,
     }, options.director);
@@ -360,10 +371,32 @@ export async function directorCommand(
     );
   }
   if (command === "plan" && rest.length === 1) {
-    if (!discovery || !options.planEvidence) {
+    const identity = await verifyCoordinator(options.director);
+    const call = await (options.director?.readInvocation ?? readDirectorInvocation)(
+      identity,
+      options.director ?? {},
+    );
+    const saved = await readRun(rest[0], options.director);
+    if (
+      !("record" in saved) || saved.record.status !== "active" ||
+      saved.record.coordinator.sessionId !== identity.sessionId ||
+      saved.record.coordinator.invocation?.messageId !== call.messageId ||
+      saved.record.coordinator.invocation.timestamp !== call.timestamp ||
+      saved.record.coordinator.invocation.digest !== call.digest
+    ) {
+      throw new Error("The active owned run cannot be read");
+    }
+    const evidence = readPlan
+      ? await readPlan()
+      : options.planEvidence && await withAgyClaudeCapacity(
+        options.planEvidence,
+        options.agyClaudeUsage ??
+          (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+      );
+    if (!discovery || !evidence) {
       throw new Error("Planning requires verified discovery and capacity evidence");
     }
-    return await replanRun(rest[0], discovery, options.planEvidence, options.director);
+    return await replanRun(rest[0], discovery, evidence, options.director);
   }
   if (command === "queue" && rest.length === 1) {
     if (!options.queueSource) throw new Error("Queue inspection requires verified evidence");
