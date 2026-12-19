@@ -1,5 +1,6 @@
 /** Read a recent, unfiltered native agent listing from the verified coordinator session. */
 import { readCodexSession } from "../shared/codex_running_model.ts";
+import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import type { DirectorOptions } from "./run.ts";
 
 export async function readNativeWorkers(
@@ -18,9 +19,13 @@ export function parseNativeWorkers(sessionId: string, text: string, time: Date):
   const meta = events.find((event) => event.type === "session_meta")?.payload as
     | Record<string, unknown>
     | undefined;
-  if (!meta || meta.id !== sessionId || typeof meta.agent_path !== "string" || !meta.agent_path) {
-    throw new Error("Coordinator agent path is unavailable");
+  if (
+    !meta || meta.id !== sessionId || !isHumanStartedCodexMeta(meta) ||
+    (meta.agent_path !== undefined && meta.agent_path !== "/root")
+  ) {
+    throw new Error("The coordinator is not the verified top-level session");
   }
+  const coordinatorPath = "/root";
   const callIndex = events.findLastIndex((event) => {
     const payload = event.payload as Record<string, unknown> | undefined;
     return event.type === "response_item" && payload?.type === "function_call" &&
@@ -74,14 +79,14 @@ export function parseNativeWorkers(sessionId: string, text: string, time: Date):
       if (!["running", "idle"].includes(item.agent_status)) {
         throw new Error("The native agent status is unknown");
       }
-      if (item.agent_name !== meta.agent_path) active.push(item.agent_name);
+      if (item.agent_name !== coordinatorPath) active.push(item.agent_name);
     } else if (
       !item.agent_status || typeof item.agent_status !== "object" ||
       Array.isArray(item.agent_status) ||
       !["completed", "failed"].some((key) => Object.hasOwn(item.agent_status!, key))
     ) throw new Error("The native agent status is unknown");
   }
-  if (!names.has(meta.agent_path as string)) {
+  if (!names.has(coordinatorPath)) {
     throw new Error("The coordinator is absent from its native agent listing");
   }
   return active.sort();

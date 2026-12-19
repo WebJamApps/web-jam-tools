@@ -4,7 +4,10 @@ import { parseNativeWorkers } from "../src/director/native_capacity.ts";
 Deno.test("native capacity uses an unfiltered recent listing and invalidates later starts", () => {
   const timestamp = "2026-12-19T12:00:00Z";
   const events: Array<{ type: string; timestamp?: string; payload: Record<string, unknown> }> = [
-    { type: "session_meta", payload: { id: "session", agent_path: "/root" } },
+    {
+      type: "session_meta",
+      payload: { id: "session", source: "cli", originator: "codex-tui", thread_source: "user" },
+    },
     {
       type: "response_item",
       payload: {
@@ -35,6 +38,20 @@ Deno.test("native capacity uses an unfiltered recent listing and invalidates lat
   assertEquals(parseNativeWorkers("session", text(), new Date("2026-12-19T12:00:30Z")), [
     "/root/worker",
   ]);
+  events[0].payload.agent_path = "/root/worker";
+  assertThrows(
+    () => parseNativeWorkers("session", text(), new Date("2026-12-19T12:00:30Z")),
+    Error,
+    "top-level",
+  );
+  delete events[0].payload.agent_path;
+  events[0].payload.thread_source = "subagent";
+  assertThrows(
+    () => parseNativeWorkers("session", text(), new Date("2026-12-19T12:00:30Z")),
+    Error,
+    "top-level",
+  );
+  events[0].payload.thread_source = "user";
   assertThrows(
     () => parseNativeWorkers("session", text(), new Date("2026-12-19T12:01:01Z")),
     Error,
