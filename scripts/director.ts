@@ -106,6 +106,9 @@ interface CommandOptions {
   ) => Promise<boolean>;
   launchTransfer?: typeof import("../src/director/agy.ts").runAgyTransfer;
   launchAgy?: (repo: string, number: number, model: string, home: string) => Promise<AgyOutcome>;
+  agyClaudeUsage?: () => Promise<
+    { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
+  >;
   verifyAgyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
   isAgyIdle?: () => Promise<boolean>;
   verifyAgySession?: (session: string, model: string) => Promise<boolean>;
@@ -206,6 +209,7 @@ export async function directorCommand(
   if (command === "resume-agy" && rest.length === 3) {
     return await resumeAgy(rest[0], rest[1], rest[2], {
       director: options.director,
+      agyClaudeUsage: options.agyClaudeUsage,
       isIdle: options.isAgyIdle,
       verifySession: options.verifyAgySession,
       verifyWorktree: options.verifyAgyWorktree,
@@ -444,6 +448,7 @@ export async function directorCommand(
       discover: discovery,
       beforeLaunch: policy(runId, repository, issueNumber(numberText), model),
       director: options.director,
+      agyClaudeUsage: options.agyClaudeUsage,
       launch: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
     });

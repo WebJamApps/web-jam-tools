@@ -17,6 +17,7 @@ import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { nativeTaskName } from "./native_handoff.ts";
+import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
 import {
   claimAssignment,
   claimContinuation,
@@ -618,6 +619,7 @@ export async function dispatchAgy(
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
     beforeLaunch: () => Promise<void>;
+    agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
     director?: DirectorOptions;
     launch?: (
       repo: string,
@@ -663,6 +665,16 @@ export async function dispatchAgy(
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
+    if (family.label === "Sonnet") {
+      const usage = await (options.agyClaudeUsage ?? (() =>
+        readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
+      if (usage.status !== "available") {
+        throw new DirectorRefusal(
+          "unreadable",
+          "The agy Claude allowance is unavailable or unknown",
+        );
+      }
+    }
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
@@ -825,6 +837,7 @@ export async function resumeAgy(
   prompt: string,
   options: {
     director?: DirectorOptions;
+    agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
     isIdle?: () => Promise<boolean>;
     verifySession?: (session: string, model: string) => Promise<boolean>;
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
@@ -850,6 +863,16 @@ export async function resumeAgy(
         "unreadable",
         "A verified Antigravity conversation and saved worktree are required",
       );
+    }
+    if (worker.model === "claude-sonnet-5-5-high") {
+      const usage = await (options.agyClaudeUsage ?? (() =>
+        readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
+      if (usage.status !== "available") {
+        throw new DirectorRefusal(
+          "unreadable",
+          "The agy Claude allowance is unavailable or unknown",
+        );
+      }
     }
     if (
       !await (options.verifyWorktree ?? verifyAgyWorktree)(
