@@ -14,7 +14,12 @@ import {
   type DiscoveryProducer,
   refreshDirectorDiscovery,
 } from "../src/director/discovery_seam.ts";
-import { type DirectorIssue, discover, type DiscoverySource } from "../src/director/discovery.ts";
+import {
+  type DirectorIssue,
+  discover,
+  type DiscoverySource,
+  issueKey,
+} from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
 import {
   completeIssueRun,
@@ -45,7 +50,15 @@ import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
-import { isRunId, listRuns, readRun } from "../src/director/store.ts";
+import {
+  attestClosed,
+  challengeClosed,
+  type ClosedSource,
+  closedVerified,
+  githubClosedSource,
+} from "../src/director/closed_assessment.ts";
+import { isRunId, listRuns } from "../src/director/store.ts";
+import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import {
   withAgyClaudeCapacity,
@@ -100,6 +113,7 @@ import {
 
 interface CommandOptions {
   assessmentInput?: unknown;
+  closedSource?: ClosedSource;
   watchReady?: () => Promise<void>;
   director?: DirectorOptions;
   idleEvidence?: Parameters<typeof prepareMonitorWait>[1];
@@ -231,6 +245,72 @@ export async function directorCommand(
     await reconcileOperatorLimit(runId, rest[1] as Allowance, options.director);
     return { reconciled: true };
   }
+  if (
+    (command === "challenge-human-closed" || command === "attest-human-closed") && rest.length >= 4
+  ) {
+    const issue = { repo: rest[1], number: issueNumber(rest[2]) };
+    const comments = rest.slice(3).map(issueNumber);
+    if (command === "challenge-human-closed") {
+      return await challengeClosed(
+        runId,
+        issue,
+        [],
+        options.director,
+        options.closedSource,
+        comments,
+      );
+    }
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "complete,digest" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { complete?: unknown }).complete !== true
+    ) throw new Error("A structured completion judgment is required on stdin");
+    await attestClosed(
+      runId,
+      issue,
+      [],
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+      options.closedSource,
+      comments,
+    );
+    return { recorded: true };
+  }
+  if (
+    (command === "challenge-closed" || command === "attest-closed") && rest.length >= 5 &&
+    rest.length % 2 === 1
+  ) {
+    const issue = { repo: rest[1], number: issueNumber(rest[2]) };
+    const pulls = [];
+    for (let index = 3; index < rest.length; index += 2) {
+      pulls.push({ repo: rest[index], number: issueNumber(rest[index + 1]) });
+    }
+    if (command === "challenge-closed") {
+      return await challengeClosed(runId, issue, pulls, options.director, options.closedSource);
+    }
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "complete,digest" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { complete?: unknown }).complete !== true
+    ) {
+      throw new Error("A structured completion judgment is required on stdin");
+    }
+    await attestClosed(
+      runId,
+      issue,
+      pulls,
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+      options.closedSource,
+    );
+    return { recorded: true };
+  }
   if (command === "challenge-epic" && rest.length === 4) {
     return await challengeEpic(
       runId,
@@ -265,7 +345,11 @@ export async function directorCommand(
     (isRunId(runId ?? "")
       ? (issue: DirectorIssue) => epicAgrees(runId, issue, options.director)
       : undefined);
-  const verifyClosed = options.verifyClosed ?? (() => Promise.resolve(false));
+  const verifyClosed = options.verifyClosed ??
+    (isRunId(runId ?? "")
+      ? (issue: DirectorIssue) =>
+        closedVerified(runId, issue, options.director, options.closedSource)
+      : () => Promise.resolve(false));
   const queueSource = options.queueSource ??
     (isRunId(runId ?? "")
       ? githubQueueSource(runId, options.director, options.pullRequests)
@@ -471,21 +555,7 @@ export async function directorCommand(
     );
   }
   if (command === "plan" && rest.length === 1) {
-    const identity = await verifyCoordinator(options.director);
-    const call = await (options.director?.readInvocation ?? readDirectorInvocation)(
-      identity,
-      options.director ?? {},
-    );
-    const saved = await readRun(rest[0], options.director);
-    if (
-      !("record" in saved) || saved.record.status !== "active" ||
-      saved.record.coordinator.sessionId !== identity.sessionId ||
-      saved.record.coordinator.invocation?.messageId !== call.messageId ||
-      saved.record.coordinator.invocation.timestamp !== call.timestamp ||
-      saved.record.coordinator.invocation.digest !== call.digest
-    ) {
-      throw new Error("The active owned run cannot be read");
-    }
+    await requireOwnedRun(rest[0], options.director);
     const evidence = readPlan
       ? await readPlan()
       : options.planEvidence && await applyCapacity(options.planEvidence);
@@ -508,14 +578,22 @@ export async function directorCommand(
     return await completePrRun(rest[0], queueSource, options.director);
   }
   if (command === "complete-issues" && rest.length === 1) {
-    if (!discovery || !queueSource || !options.verifyTrackedIssue) {
+    if (!discovery || !queueSource) {
       throw new Error("Final verification requires discovery, queue and tracked-issue evidence");
     }
+    const source = options.closedSource ?? githubClosedSource();
+    const verifyTrackedIssue = options.verifyTrackedIssue ?? (async (key: string) => {
+      const match = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/.exec(key);
+      if (!match) return false;
+      const issue = await source.issue({ repo: match[1], number: issueNumber(match[2]) });
+      return issueKey(issue.ref) === key.toLowerCase() && issue.state === "closed" &&
+        await closedVerified(rest[0], issue, options.director, source);
+    });
     return await completeIssueRun(
       rest[0],
       discovery,
       queueSource,
-      options.verifyTrackedIssue,
+      verifyTrackedIssue,
       options.director,
     );
   }
@@ -717,6 +795,10 @@ export async function directorCommand(
     "find-epics | discover <run-id>",
     "challenge-epic <run-id> <repo> <issue> <absolute-design-path>",
     'attest-epic <run-id> <repo> <issue> <absolute-design-path> (stdin: {"digest":"...","agrees":true})',
+    "challenge-closed <run-id> <issue-repo> <issue> <pr-repo> <pr> [<pr-repo> <pr> ...]",
+    'attest-closed <same arguments> (stdin: {"digest":"...","complete":true})',
+    "challenge-human-closed <run-id> <issue-repo> <issue> <comment-id> [<comment-id> ...]",
+    'attest-human-closed <same arguments> (stdin: {"digest":"...","complete":true})',
     "challenge-limit <run-id> <allowance>",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
     "reconcile-limit <run-id> <codex|agy-claude-gpt>",
@@ -800,7 +882,9 @@ if (import.meta.main) {
   let watchReadySent = false;
   try {
     let assessmentInput: unknown;
-    if (Deno.args[0] === "attest-epic" || Deno.args[0] === "attest-limit") {
+    if (
+      ["attest-epic", "attest-limit", "attest-closed", "attest-human-closed"].includes(Deno.args[0])
+    ) {
       const decoder = new TextDecoder();
       let input = "", length = 0;
       for await (const chunk of Deno.stdin.readable) {

@@ -1,9 +1,14 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
-import { startRun } from "../src/director/run.ts";
+import { resumeRun, startRun } from "../src/director/run.ts";
 import { directorCommand } from "../scripts/director.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 Deno.test("Epic assessment is tied to the live issue, design and coordinator", () =>
   withDirectorFixture(async (fx) => {
@@ -66,6 +71,12 @@ Deno.test("Epic assessment is tied to the live issue, design and coordinator", (
     await assertRejects(() =>
       attestEpic(run.runId, issue.ref, design, challenge.digest, true, options, read)
     );
+    await Deno.writeTextFile(design, "First revision");
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, `resume ${run.runId}`);
+    const next = fx.options(SESSION_B);
+    await resumeRun(run.runId, next);
+    assertEquals(await epicAgrees(run.runId, issue, next), true);
     await fx.invocation(SESSION_A, "resume a different run");
     await assertRejects(() => challengeEpic(run.runId, issue.ref, design, options, read));
   }));

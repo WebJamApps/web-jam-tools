@@ -2,37 +2,26 @@
 import { isAbsolute, relative, resolve } from "@std/path";
 import { type DirectorIssue, issueKey, type IssueRef } from "./discovery.ts";
 import { githubDiscovery } from "./discovery_github.ts";
-import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
-import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
+import { DirectorRefusal } from "./identity.ts";
+import { invocationDigest } from "./invocation.ts";
+import {
+  type AssessmentProvenance,
+  assessmentProvenance,
+  knownAssessment,
+  requireOwnedRun,
+} from "./authority.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
-import { readRun } from "./store.ts";
 
 interface EpicAssessment {
-  sessionId: string;
+  provenance: AssessmentProvenance;
   key: string;
   design: string;
   digest: string;
 }
 
-async function owner(runId: string, options: DirectorOptions) {
-  const identity = await verifyCoordinator(options);
-  const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
-  const saved = await readRun(runId, options);
-  if (
-    !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== identity.sessionId ||
-    saved.record.coordinator.invocation?.messageId !== call.messageId ||
-    saved.record.coordinator.invocation.timestamp !== call.timestamp ||
-    saved.record.coordinator.invocation.digest !== call.digest
-  ) {
-    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
-  }
-  return identity;
-}
-
 async function fingerprint(
   runId: string,
-  sessionId: string,
+  provenance: AssessmentProvenance,
   issue: DirectorIssue,
   design: string,
   options: DirectorOptions,
@@ -52,7 +41,7 @@ async function fingerprint(
     throw new DirectorRefusal("unreadable", "The design is not a bounded regular file");
   }
   const content = await Deno.readTextFile(actual);
-  return await invocationDigest(JSON.stringify({ runId, sessionId, issue, design, content }));
+  return await invocationDigest(JSON.stringify({ runId, provenance, issue, design, content }));
 }
 
 /** Read the live issue and design before the coordinator evaluates their agreement. */
@@ -63,7 +52,8 @@ export async function challengeEpic(
   options: DirectorOptions = {},
   read = githubDiscovery().issue,
 ) {
-  const identity = await owner(runId, options);
+  const { identity, record } = await requireOwnedRun(runId, options);
+  const provenance = assessmentProvenance(record);
   const issue = await read(ref);
   if (!issue.epic || issueKey(issue.ref) !== issueKey(ref)) {
     throw new DirectorRefusal("conflict", "The target is not the requested Epic");
@@ -71,9 +61,10 @@ export async function challengeEpic(
   return {
     runId,
     sessionId: identity.sessionId,
+    provenance,
     issue,
     design,
-    digest: await fingerprint(runId, identity.sessionId, issue, design, options),
+    digest: await fingerprint(runId, provenance, issue, design, options),
   };
 }
 
@@ -93,7 +84,7 @@ export async function attestEpic(
   const challenge = await challengeEpic(runId, ref, design, options, read);
   if (challenge.digest !== digest) throw new DirectorRefusal("conflict", "The challenge changed");
   const assessment: EpicAssessment = {
-    sessionId: challenge.sessionId,
+    provenance: challenge.provenance,
     key: issueKey(ref),
     design,
     digest,
@@ -115,16 +106,15 @@ export async function epicAgrees(
   issue: DirectorIssue,
   options: DirectorOptions = {},
 ): Promise<boolean> {
-  const identity = await owner(runId, options);
-  const saved = await readRun(runId, options);
-  if (!("record" in saved) || !Array.isArray(saved.record.epicAssessments)) return false;
-  const matches = saved.record.epicAssessments.filter((item: EpicAssessment) =>
-    item && item.sessionId === identity.sessionId && item.key === issueKey(issue.ref)
+  const { record } = await requireOwnedRun(runId, options);
+  if (!Array.isArray(record.epicAssessments)) return false;
+  const matches = record.epicAssessments.filter((item: EpicAssessment) =>
+    item && knownAssessment(record, item.provenance) && item.key === issueKey(issue.ref)
   ) as EpicAssessment[];
   if (matches.length !== 1 || typeof matches[0].design !== "string") return false;
   try {
     return matches[0].digest ===
-      await fingerprint(runId, identity.sessionId, issue, matches[0].design, options);
+      await fingerprint(runId, matches[0].provenance, issue, matches[0].design, options);
   } catch {
     return false;
   }

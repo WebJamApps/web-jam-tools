@@ -7,6 +7,7 @@ import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
 import { readCodexCapacity } from "./codex_capacity.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { readRun } from "./store.ts";
+import { requireOwnedRun } from "./authority.ts";
 
 export type Allowance = "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
 const allowances: readonly string[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
@@ -36,25 +37,9 @@ function validReports(value: unknown): value is Report[] {
   return true;
 }
 
-async function owner(runId: string, options: DirectorOptions) {
-  const identity = await verifyCoordinator(options);
-  const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
-  const saved = await readRun(runId, options);
-  if (
-    !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== identity.sessionId ||
-    saved.record.coordinator.invocation?.messageId !== call.messageId ||
-    saved.record.coordinator.invocation.timestamp !== call.timestamp ||
-    saved.record.coordinator.invocation.digest !== call.digest
-  ) {
-    throw new DirectorRefusal("conflict", "The current invocation does not own the run");
-  }
-  return { identity, record: saved.record };
-}
-
 async function challenge(runId: string, allowance: Allowance, options: DirectorOptions) {
   if (!allowances.includes(allowance)) throw new DirectorRefusal("conflict", "Unknown allowance");
-  const { identity } = await owner(runId, options);
+  const { identity } = await requireOwnedRun(runId, options);
   const session = await readCodexSession(options);
   const latest = humanMessages(session.text).at(-1);
   const now = (options.now?.() ?? new Date()).getTime();
@@ -89,7 +74,7 @@ export async function reconcileOperatorLimit(
       "No verified availability reader exists for this allowance",
     );
   }
-  const { record } = await owner(runId, options);
+  const { record } = await requireOwnedRun(runId, options);
   if (!validReports(record.operatorLimits)) {
     throw new DirectorRefusal("unreadable", "No operator limit can be reconciled");
   }

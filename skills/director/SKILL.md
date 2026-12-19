@@ -33,6 +33,15 @@ For an Epic design assessment, read the current issue and its linked local desig
 arguments. If they disagree or cannot be read, stop and report the discrepancy. A changed issue,
 design or session invalidates the assessment. Repeat for nested Epics.
 
+For a closed child, inspect its acceptance criteria and supporting work. Use
+`challenge-closed
+<run-id> <issue-repo> <issue> <pr-repo> <pr> [...]` for merged PR evidence. For a
+human-only Josh task, use `challenge-human-closed <run-id> <issue-repo> <issue> <comment-id> [...]`
+with the IDs of the owner's comments that document the result. Review the returned fresh evidence
+and send `{"digest":"<challenge digest>","complete":true}` on stdin to the corresponding
+`attest-closed` or `attest-human-closed` command with the same arguments only when it establishes
+completion. Closure alone is not proof; changed supporting evidence requires a fresh assessment.
+
 Use `plan <run-id>` to refresh the whole work plan, `queue <run-id>` for review decisions, and
 `complete-issues <run-id>` or `complete-prs <run-id>` only after the corresponding fresh final
 verification. Check current prerequisites, active work, model eligibility, separate allowances and
