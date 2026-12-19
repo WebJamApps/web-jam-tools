@@ -56,6 +56,9 @@ it does not by itself mark the issue complete. When the queue reports `resume-au
 same saved worker using `resume-agy` or `resume-claude` as appropriate; keep the worktree and
 pending approvals intact.
 
+Filtered issue URLs and narrower issue lists are not supported by this command. Tell Josh that the
+requested scope is unavailable; do not substitute the repository-wide Urgent list.
+
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that
 specific allowance exhausted, send `{"digest":"<challenge digest>","exhausted":true}` on stdin to

@@ -65,6 +65,13 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   ) return false;
   const expected = scope.repository.toLowerCase();
   const short = expected.split("/")[1];
+  if (urgent) {
+    // An unfiltered Urgent run must never silently widen a filtered URL or other qualifiers.
+    const selected = /^urgent(?:\s+issues?)?(?:\s+([^\s]+))?\s*$/.exec(leading);
+    if (!selected || (selected[1] && selected[1] !== expected && selected[1] !== short)) {
+      return false;
+    }
+  }
   if (prs) {
     const selected = /^prs\s+([^\s]+)\s*$/.exec(leading)?.[1];
     if (!selected || (selected !== expected && selected !== short)) return false;

@@ -21,6 +21,14 @@ Deno.test("clear scope contradictions refuse while descriptive Epic requests sta
   assertEquals(invocationMatchesScope("urgent issues web-jam-back", EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("urgent issues web-jam-tools", URGENT_SCOPE), false);
   assertEquals(invocationMatchesScope("urgent issues web-jam-back", URGENT_SCOPE), true);
+  assertEquals(invocationMatchesScope("urgent issues web-jam-back label:bug", URGENT_SCOPE), false);
+  assertEquals(
+    invocationMatchesScope(
+      "urgent issues https://github.com/WebJamApps/web-jam-back/issues?q=is%3Aissue",
+      URGENT_SCOPE,
+    ),
+    false,
+  );
   assertEquals(invocationMatchesScope("epic #99", EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("epic 99", EPIC_SCOPE), false);
   assertEquals(invocationMatchesScope("epic #2352", EPIC_SCOPE), true);
