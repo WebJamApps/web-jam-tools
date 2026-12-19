@@ -330,7 +330,7 @@ export async function preparePrHandoff(
     throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
   }
   const handoff = target.skill === "fix-pr"
-    ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Prepare and check the repair and its signed fix comment in the assigned worktree. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
+    ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}. The assigned worktree is already claimed and verified for this repair. Reuse it; do not remove, reset, recreate, or clean up the worktree or branch. Prepare and check the repair and its signed fix comment there. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
     : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review. When posting through the guarded post-pr-review command, include --director-run ${runId} --director-handoff ${handoffId} --head-sha ${initial.item.pullRequest.head}. For a native worker, wait for the coordinator to observe your session before posting. Do not mark ready or merge.`;
   const prompt =
     `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;

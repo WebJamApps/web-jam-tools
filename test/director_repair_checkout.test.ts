@@ -1,7 +1,13 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { readRun } from "../src/director/store.ts";
-import { completePrRun, recordOutcome, startRun, updateRun } from "../src/director/run.ts";
+import {
+  completePrRun,
+  recordOutcome,
+  reserveRepairCheckout,
+  startRun,
+  updateRun,
+} from "../src/director/run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -125,34 +131,45 @@ for (const mode of ["success", "changed", "fetch-failed", "checkout-interrupted"
         assert("record" in saved);
         assertEquals(saved.record.repairCheckouts?.[0].status, "creating");
         const claimId = saved.record.repairCheckouts![0].id;
-        await fixtureResume();
-        async function fixtureResume() {
-          await fx.session(SESSION_B);
-          await fx.invocation(SESSION_B, `resume ${run.runId}`);
-          const next = fx.options(SESSION_B);
-          const resumed = await directorCommand(["resume", run.runId], {
-            director: next,
-            queueSource: source,
-            recoveryInspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
-          }) as { kind: string; record: { recoveryHolds: string[] } };
-          assertEquals(resumed.kind, "reconciled");
-          assertEquals(resumed.record.recoveryHolds, [`pr:${repo.toLowerCase()}#7`]);
-          verifyFails = false;
-          const result = await directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
-            director: next,
-            queueSource: source,
-            repairCheckoutDependencies: dependencies,
-          }) as { status: string };
-          assertEquals(result.status, "created");
-          saved = await readRun(run.runId, next);
-          assert("record" in saved);
-          assertEquals(saved.record.recoveryHolds, []);
-          assertEquals(saved.record.repairCheckouts?.[0].status, "created");
-        }
+        await fx.session(SESSION_B);
+        await fx.invocation(SESSION_B, `resume ${run.runId}`);
+        const next = fx.options(SESSION_B);
+        const resumed = await directorCommand(["resume", run.runId], {
+          director: next,
+          queueSource: source,
+          recoveryInspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+        }) as { kind: string; record: { recoveryHolds: string[] } };
+        assertEquals(resumed.kind, "reconciled");
+        assertEquals(resumed.record.recoveryHolds, [`pr:${repo.toLowerCase()}#7`]);
+        verifyFails = false;
+        const result = await directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+          director: next,
+          queueSource: source,
+          repairCheckoutDependencies: dependencies,
+        }) as { status: string };
+        assertEquals(result.status, "created");
+        saved = await readRun(run.runId, next);
+        assert("record" in saved);
+        assertEquals(saved.record.recoveryHolds, []);
+        assertEquals(saved.record.repairCheckouts?.[0].status, "created");
         return;
       }
       const checkout = await invoke() as { path: string };
       assertEquals(checkout.path, "/tmp/fix-pr-7");
+      const initial = await readRun(run.runId, director);
+      assert("record" in initial);
+      const otherClaim = {
+        ...initial.record.repairCheckouts![0],
+        id: crypto.randomUUID(),
+        repository: "WebJamApps/another-repo",
+        status: "reserved" as const,
+        digest: undefined,
+      };
+      await assertRejects(
+        () => reserveRepairCheckout(run.runId, otherClaim, director),
+        Error,
+        "active work",
+      );
       await assertRejects(
         () => updateRun(run.runId, (record) => ({ ...record, repairCheckouts: [] }), director),
         Error,
@@ -216,6 +233,11 @@ for (const mode of ["success", "changed", "fetch-failed", "checkout-interrupted"
       assert("record" in saved);
       assertEquals(saved.record.repairCheckouts?.[0].status, "consumed");
       assertEquals(saved.record.assignments[0].prAction?.worktreeDigest, digest);
+      await assertRejects(
+        () => reserveRepairCheckout(run.runId, otherClaim, director),
+        Error,
+        "active work",
+      );
       assertEquals((await claimAware.inspect(repo, 7)).activeAuthor, false);
       await recordOutcome(run.runId, handoff.key, handoff.handoffId, {
         reportedModel: "gpt-6.1-terra",

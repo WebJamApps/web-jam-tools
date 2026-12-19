@@ -999,11 +999,15 @@ export function reserveRepairCheckout(
         }
         if (
           entry.record.assignments.some((item) =>
-            isActiveForPr(item, claim.repository, claim.number)
+            isActiveForPr(item, claim.repository, claim.number) ||
+            ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
+              item.worktree === claim.path
           ) ||
           entry.record.repairCheckouts?.some((item) =>
-            item.repository.toLowerCase() === claim.repository.toLowerCase() &&
-            item.number === claim.number && !["consumed", "cancelled"].includes(item.status)
+            !["consumed", "cancelled"].includes(item.status) &&
+            (item.path === claim.path ||
+              item.repository.toLowerCase() === claim.repository.toLowerCase() &&
+                item.number === claim.number)
           )
         ) {
           throw new DirectorRefusal("conflict", "The pull request already has active work");
@@ -1108,17 +1112,22 @@ export function claimPullRequestAction(
           throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
         }
         const held = run.record.assignments.find((item) =>
-          isActiveForPr(item, request.repository, request.number)
+          isActiveForPr(item, request.repository, request.number) ||
+          request.skill === "fix-pr" && ACTIVE_STATUSES.includes(item.status) &&
+            item.skill === "fix-pr" && item.worktree === request.prAction!.worktree
         );
         if (held) throw new DirectorRefusal("conflict", `${key} already has active work`);
         const checkout = run.record.repairCheckouts?.find((item) =>
-          item.repository.toLowerCase() === request.repository.toLowerCase() &&
-          item.number === request.number &&
-          !["consumed", "cancelled"].includes(item.status)
+          !["consumed", "cancelled"].includes(item.status) &&
+          (item.repository.toLowerCase() === request.repository.toLowerCase() &&
+              item.number === request.number ||
+            request.skill === "fix-pr" && item.path === request.prAction!.worktree)
         );
         if (
           checkout &&
-          (run.runId !== runId || request.skill !== "fix-pr" || checkout.status !== "created" ||
+          (run.runId !== runId || request.skill !== "fix-pr" ||
+            checkout.repository.toLowerCase() !== request.repository.toLowerCase() ||
+            checkout.number !== request.number || checkout.status !== "created" ||
             checkout.path !== request.prAction!.worktree ||
             checkout.digest !== request.prAction!.worktreeDigest ||
             checkout.head !== request.prAction!.head ||
