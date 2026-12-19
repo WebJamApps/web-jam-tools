@@ -107,23 +107,24 @@ export async function reconcileHeldAssignment(
 
 export async function resumeAndReconcile(
   runId: string | undefined,
-  sources: RecoverySources,
+  sources: RecoverySources | ((runId: string) => RecoverySources),
   options: DirectorOptions = {},
 ) {
   const recoveryOptions = { ...options, markRecovery: true };
   const resumed = await resumeRun(runId, recoveryOptions);
   if (resumed.kind !== "resumed") return resumed;
   const id = resumed.record.runId;
-  if (!sources.queue || !sources.inspect) {
+  const currentSources = typeof sources === "function" ? sources(id) : sources;
+  if (!currentSources.queue || !currentSources.inspect) {
     throw new Error("Fresh queue and worker evidence are required for recovery");
   }
   if (resumed.record.scope.kind !== "prs") {
-    if (!sources.discover || !sources.plan) {
+    if (!currentSources.discover || !currentSources.plan) {
       throw new Error("Fresh discovery and planning evidence are required for recovery");
     }
-    await replanRun(id, sources.discover, await sources.plan(), recoveryOptions);
+    await replanRun(id, currentSources.discover, await currentSources.plan(), recoveryOptions);
   }
-  await refreshReviewQueue(id, sources.queue, undefined, recoveryOptions);
+  await refreshReviewQueue(id, currentSources.queue, undefined, recoveryOptions);
   const current = await readRun(id, recoveryOptions);
   if (!("record" in current)) throw new Error("The run cannot be read during recovery");
   const report = [];
@@ -135,7 +136,7 @@ export async function resumeAndReconcile(
   ) {
     let evidence: Awaited<ReturnType<NonNullable<RecoverySources["inspect"]>>>;
     try {
-      evidence = await sources.inspect(structuredClone(assignment));
+      evidence = await currentSources.inspect(structuredClone(assignment));
     } catch {
       evidence = { worker: "unknown", worktree: "unknown" };
     }

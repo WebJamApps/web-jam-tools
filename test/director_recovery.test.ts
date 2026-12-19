@@ -38,6 +38,24 @@ function pr(number: number): PullRequest {
 }
 const emptyQueue = { inspect: () => Promise.reject(new Error("unexpected PR")) };
 
+Deno.test("bare resume attaches sources to the uniquely resolved PR run", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    await startRun({ kind: "prs", repository: repo, goal: "PRs" }, fixture.options(SESSION_A));
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, "resume");
+    const result = await directorCommand(["resume"], {
+      director: fixture.options(SESSION_B),
+      pullRequests: {
+        open: () => Promise.resolve([]),
+        read: () => Promise.reject(new Error("unexpected")),
+        baseTip: () => Promise.reject(new Error("unexpected")),
+      },
+    });
+    assertEquals((result as { kind: string }).kind, "reconciled");
+  }));
+
 Deno.test("resume holds a running worker, refreshes the Epic plan, and refuses duplicate ownership", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);

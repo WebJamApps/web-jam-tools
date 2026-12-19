@@ -434,12 +434,19 @@ export async function directorCommand(
     };
   }
   if (command === "resume" && rest.length <= 1) {
-    return await resumeAndReconcile(rest[0], {
-      discover: discovery,
+    return await resumeAndReconcile(rest[0], (id) => ({
+      discover: options.discover ?? ((scope) =>
+        discover(
+          options.discoverySource ?? githubDiscovery(),
+          scope,
+          options.verifyEpic ?? ((issue) => epicAgrees(id, issue, options.director)),
+          options.verifyClosed ??
+            ((issue) => closedVerified(id, issue, options.director, options.closedSource)),
+        )),
       plan: readPlan,
-      queue: queueSource,
-      inspect: options.recoveryInspect,
-    }, options.director);
+      queue: options.queueSource ?? githubQueueSource(id, options.director, options.pullRequests),
+      inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+    }), options.director);
   }
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], options);
