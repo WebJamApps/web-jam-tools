@@ -48,6 +48,9 @@ export function githubTransferSource(
     read: (command: string, args: string[], cwd: string) => Promise<string>;
     fingerprint: (cwd: string) => Promise<string>;
   },
+  reviewEvidence?: (
+    assignment: Assignment,
+  ) => Promise<{ contributors: string[]; reviewer: string }>,
 ): TransferSource {
   return {
     async snapshot(assignment) {
@@ -69,18 +72,22 @@ export function githubTransferSource(
         }
         return new TextDecoder().decode(result.stdout).trim();
       };
-      const [origin, branch, branchHead, worktreeDigest, route] = await Promise.all([
+      const [origin, branch, branchHead, worktreeDigest, review] = await Promise.all([
         read("git", ["remote", "get-url", "origin"]),
         read("git", ["branch", "--show-current"]),
         read("git", ["rev-parse", "HEAD"]),
         await (fixtures?.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint)(cwd),
-        freshRoute(pickup, director),
+        reviewEvidence
+          ? reviewEvidence(assignment)
+          : freshRoute(pickup, director).then(({ route, report }) => {
+            if (route.kind !== "worker") throw new Error("Reviewer evidence is unavailable");
+            return { contributors: report.evidence.contributors ?? [], reviewer: route.reviewer };
+          }),
       ]);
       const expected = assignment.repository.toLowerCase();
       if (
         !githubOriginMatches(origin, assignment.repository) || !branch ||
-        !/^[0-9a-f]{40,64}$/i.test(branchHead) ||
-        route.route.kind !== "worker"
+        !/^[0-9a-f]{40,64}$/i.test(branchHead)
       ) {
         throw new Error("Checkout or reviewer evidence is invalid");
       }
@@ -158,8 +165,8 @@ export function githubTransferSource(
         findingsDigest: await digest(JSON.stringify(findings)),
         checksDigest: await digest(JSON.stringify(checks)),
         metadataDigest: await digest(JSON.stringify(metadata)),
-        contributors: [...route.report.evidence.contributors ?? []],
-        reviewer: route.route.reviewer,
+        contributors: [...review.contributors],
+        reviewer: review.reviewer,
       };
     },
   };
@@ -222,7 +229,10 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     );
   }
   const snapshot = await options.source.snapshot(previous);
-  if (!validSnapshot(snapshot, previous)) {
+  if (
+    !validSnapshot(snapshot, previous) || !previous.worktreeDigest ||
+    snapshot.worktreeDigest !== previous.worktreeDigest
+  ) {
     throw new DirectorRefusal(
       "unreadable",
       "The branch, review or permission evidence is incomplete",

@@ -24,7 +24,7 @@ export function localIssueWorktreeSource(options: DirectorOptions = {}, deps: {
   return {
     stopped: deps.stopped ?? (async (assignment) => {
       const observed = await localRecoverySource(options)(assignment);
-      return observed.worker === "stopped" && observed.worktree === "none";
+      return observed.worker === "stopped";
     }),
     async inspect(assignment) {
       const home = (options.env ?? ((name: string) => Deno.env.get(name)))("HOME");
@@ -89,11 +89,11 @@ export async function observeIssueWorktree(
   const assignment = activeAssignment(record, key);
   if (
     !assignment || assignment.status !== "dispatched" || assignment.skill !== "work-issue" ||
-    assignment.targetKind === "pr" || assignment.worktree || !assignment.worker.sessionRef ||
+    assignment.targetKind === "pr" || !assignment.worker.sessionRef ||
     assignment.handoffs.at(-1)?.outcome?.status !== "dispatched" ||
     (assignment.continuation && assignment.continuation.outcome?.status !== "observed")
   ) {
-    throw new Error("A stopped, guarded issue assignment without a saved checkout is required");
+    throw new Error("A stopped, guarded issue assignment is required");
   }
   const runs = await listRuns(options);
   if (
@@ -116,7 +116,10 @@ export async function observeIssueWorktree(
     throw new Error("Worker resumed during checkout inspection");
   }
   const after = await source.inspect(assignment);
-  if (JSON.stringify(before) !== JSON.stringify(after) || !/^[0-9a-f]{64}$/.test(after.digest)) {
+  if (
+    JSON.stringify(before) !== JSON.stringify(after) || !/^[0-9a-f]{64}$/.test(after.digest) ||
+    (assignment.worktree !== undefined && assignment.worktree !== after.path)
+  ) {
     throw new Error("The worker checkout changed during inspection");
   }
   return await associateVerifiedIssueWorktree(runId, assignment, after, options);

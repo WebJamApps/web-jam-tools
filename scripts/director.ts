@@ -73,6 +73,11 @@ import {
 } from "../src/director/closed_assessment.ts";
 import { isRunId, listRuns, readRun } from "../src/director/store.ts";
 import { routingCapacity } from "../src/director/routing_capacity.ts";
+import {
+  assessedTransferCapacity,
+  attestTransfer,
+  challengeTransfer,
+} from "../src/director/transfer_capacity.ts";
 import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
@@ -508,6 +513,38 @@ export async function directorCommand(
     );
     return { recorded: true };
   }
+  if ((command === "challenge-transfer" || command === "attest-transfer") && rest.length === 2) {
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(
+          home,
+          () => Promise.reject(new Error("transfer capacity is not used in its challenge")),
+        )
+        : undefined);
+    if (!pickup) throw new Error("Transfer evidence is unavailable");
+    const sources = {
+      snapshot: options.transferSource,
+      stopped: options.transferStopped,
+      capacities: options.planSource?.capacities
+        ? () => options.planSource!.capacities!(runId, options.director ?? {})
+        : undefined,
+      ranks: options.reviewRanks,
+      attribution: options.prAttributionSource,
+    };
+    if (command === "challenge-transfer") {
+      return await challengeTransfer(runId, rest[1], pickup, options.director, sources);
+    }
+    await attestTransfer(
+      runId,
+      rest[1],
+      options.assessmentInput,
+      pickup,
+      options.director,
+      sources,
+    );
+    return { recorded: true };
+  }
   if (
     (command === "challenge-pr-authors" || command === "attest-pr-authors") && rest.length === 3
   ) {
@@ -763,8 +800,29 @@ export async function directorCommand(
       command === "reconcile-opus-transfer") && rest.length === 2
   ) {
     const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
-    const pickup = options.pickup ??
-      (home && options.capacity ? githubPickup(home, options.capacity) : undefined);
+    let key = rest[1];
+    if (command !== "prepare-opus-transfer") {
+      const saved = await readRun(rest[0], options.director);
+      if (!("record" in saved)) throw new Error("The transfer is unavailable");
+      const intent = saved.record.transferIntents?.find((item) => item.id === rest[1]);
+      if (!intent) throw new Error("The transfer is unavailable");
+      key = intent.assignment;
+    }
+    let pickup: PickupSource | undefined;
+    const sources = {
+      snapshot: options.transferSource,
+      stopped: options.transferStopped,
+      capacities: options.planSource?.capacities
+        ? () => options.planSource!.capacities!(rest[0], options.director ?? {})
+        : undefined,
+      ranks: options.reviewRanks,
+      attribution: options.prAttributionSource,
+    };
+    const capacity = options.capacity ?? (() => {
+      if (!pickup) throw new Error("Transfer evidence is unavailable");
+      return assessedTransferCapacity(rest[0], key, pickup, options.director, sources);
+    });
+    pickup = options.pickup ?? (home ? githubPickup(home, capacity) : undefined);
     if (!pickup) throw new Error("Verified capacity evidence is required");
     const settings = {
       source: options.transferSource ?? githubTransferSource(pickup, options.director),
@@ -1148,8 +1206,10 @@ export async function directorCommand(
     "challenge-plan <run-id>",
     'attest-plan <run-id> (stdin: {"digest":"...","places":2,"minimums":{...},"choices":[...]})',
     "challenge-stale|attest-stale <run-id> <repo> <issue> (attest reads structured judgment on stdin)",
+    "challenge-transfer|attest-transfer <run-id> <assignment> (attest reads structured judgment on stdin)",
     "prepare-stale <run-id> <repo> <issue> <repo-dir> | launch-stale <run-id> <correction-id> <repo-dir> <instructions> | reconcile-stale <run-id> <correction-id> <repo-dir>",
     "prepare-opus-fallback <run-id> <repo> <issue> <repo-dir> | launch-opus-fallback|reconcile-opus-fallback <run-id> <route-id> <repo-dir>",
+    "prepare-opus-transfer <run-id> <assignment> | launch-opus-transfer|reconcile-opus-transfer <run-id> <transfer-id>",
     "challenge-pr-authors <run-id> <repo> <pr>",
     'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
     "challenge-small-fix <run-id> <repo> <pr>",
@@ -1253,6 +1313,7 @@ if (import.meta.main) {
         "attest-human-closed",
         "attest-plan",
         "attest-stale",
+        "attest-transfer",
         "attest-pr-authors",
         "attest-small-fix",
       ]

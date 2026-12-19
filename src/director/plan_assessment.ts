@@ -84,7 +84,7 @@ async function planDigest(value: {
   }));
 }
 
-async function planningCapacities(
+export async function planningCapacities(
   runId: string,
   options: DirectorOptions,
 ): Promise<PlanningCapacities> {

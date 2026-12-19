@@ -108,11 +108,11 @@ turn ends, refresh the unfiltered agent listing again and run
 `observe-codex-continuation <run-id> <assignment-key> <continuation-id>`. The command verifies the
 exact follow-up and new terminal turn before recording progress; an uncertain result stays held.
 
-When a stopped issue worker has not yet had its checkout recorded, run
+When a stopped issue worker needs its checkout recorded or its post-turn fingerprint refreshed, run
 `observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
 worktree, verifies its repository, branch, worker identity and stopped state, and records its
-fingerprint. An ambiguous or changed checkout stays on hold. Use this before resuming that worker or
-associating its PR.
+fingerprint. An ambiguous checkout or a different saved path stays on hold. Use this before resuming
+that worker, transferring its work or associating its PR.
 
 When a stopped implementation worker reports a pull request, run
 `observe-issue-pr <run-id>
@@ -178,6 +178,20 @@ For the standing Opus fallback, use `prepare-opus-fallback <run-id> <repo> <issu
 followed by `launch-opus-fallback <run-id> <route-id> <repo-dir>`. The selected fallback and its
 independent reviewer must fit the current assessed plan and separate allowances. If the guarded
 label update is interrupted, use `reconcile-opus-fallback <run-id> <route-id> <repo-dir>`.
+
+To transfer already-started Opus work after a verified allowance interruption, first run
+`observe-issue-worktree <run-id> <assignment-key>` (or `observe-pr-worktree` for a PR repair) after
+the worker stops, and establish the PR's current contributor identities when a PR exists. Run
+`challenge-transfer <run-id> <assignment-key>` and inspect the stopped worker, checkout,
+contributors, current allowance windows and request scope. Send the coordinator's assessment on
+stdin to `attest-transfer` with the same arguments, for example
+`{"digest":"<challenge digest>","neon":true,"terra":true,"fitsNeon":true,"fitsTerra":true,"fitsReview":true,"minimums":{"codex":0.1,"agy-gemini":0.1}}`.
+Set each model's permission and fit to true only when the request permits it and the remaining work
+fits its allowance; set `fitsReview` only if the independent review also fits. Then run
+`prepare-opus-transfer <run-id> <assignment-key>` and `launch-opus-transfer <run-id> <transfer-id>`.
+Unknown capacity, changed evidence, or an ineligible reviewer holds the transfer. Use
+`reconcile-opus-transfer <run-id> <transfer-id>` after an interrupted guarded label update; preserve
+the original checkout and worker history.
 
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that

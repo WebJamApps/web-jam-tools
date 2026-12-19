@@ -15,6 +15,8 @@ import {
 } from "../src/director/transfer.ts";
 import type { CapacityReport, IssueMetadata, PickupSource } from "../src/director/routing.ts";
 import { activeAssignment, type Assignment, type HandoffRequest } from "../src/director/record.ts";
+import { directorCommand } from "../scripts/director.ts";
+import { assessedTransferCapacity } from "../src/director/transfer_capacity.ts";
 import { recordAssignmentProgress, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
@@ -61,6 +63,166 @@ const capacity = () => ({
   observedAt: new Date(Date.now() - 1000).toISOString(),
   validUntil: new Date(Date.now() + 60000).toISOString(),
 });
+
+Deno.test("live transfer assessment follows stopped ownership and fresh independent capacity", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    const prior = await dispatchClaude(run.runId, request, {
+      cwd: fx.root,
+      prompt: "work",
+      model: request.worker.model,
+      effort: "high",
+      ultracode: false,
+    }, {
+      readiness,
+      discover: discoverFixture,
+      beforeLaunch: () => Promise.resolve(),
+      director,
+      fableChosen: false,
+      launch: () =>
+        Promise.resolve({
+          evidence: {
+            reportedModel: request.worker.model,
+            observedEffort: "high",
+            observedUltracode: "unknown" as const,
+            sessionRef: "opus-session",
+            exitCode: 0,
+          },
+          turn: "blocked" as const,
+          quota: {},
+        }),
+    });
+    const hash = "b".repeat(64);
+    await recordAssignmentProgress(run.runId, prior.key, prior.handoffId, {
+      worktree: fx.root,
+      worktreeDigest: hash,
+    }, director);
+    let issue: IssueMetadata = {
+      number: 2355,
+      repository: repo,
+      state: "OPEN",
+      title: "Task",
+      body: "Spec",
+      author: "owner",
+      labels: ["Opus"],
+      assignees: [],
+    };
+    let neon = "available" as "available" | "exhausted", launches = 0, balance = 0.8;
+    let snapshotDigest = hash;
+    const capacities = () =>
+      Promise.resolve({
+        codex: { status: "available" as const, remaining: [0.9, 0.9] },
+        "claude-code": { status: "exhausted" as const, remaining: [0, 0.8] },
+        "agy-gemini": { status: neon, remaining: [balance, 0.8] },
+        "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+      });
+    const snapshot: TransferSource = {
+      snapshot: (assignment) =>
+        Promise.resolve({
+          repository: repo,
+          number: 2355,
+          workerSession: assignment.worker.sessionRef!,
+          worktree: fx.root,
+          branchHead: "a".repeat(40),
+          localBranch: "agy/2355-test",
+          baseCommit: "c".repeat(40),
+          worktreeDigest: snapshotDigest,
+          findingsDigest: "d".repeat(64),
+          checksDigest: "e".repeat(64),
+          metadataDigest: "f".repeat(64),
+          contributors: ["opus"],
+          reviewer: "Astra",
+        }),
+    };
+    const sources = {
+      snapshot,
+      stopped: () => Promise.resolve(true),
+      capacities,
+      ranks: () => Promise.resolve({ opus: 1, neon: 2, terra: 2, astra: 3 }),
+    };
+    const pickup: PickupSource = {
+      readIssue: () => Promise.resolve(structuredClone(issue)),
+      editLabels: (_repo, _number, remove, add) => {
+        issue = { ...issue, labels: issue.labels.filter((label) => label !== remove).concat(add) };
+        return Promise.resolve();
+      },
+      capacity: () => assessedTransferCapacity(run.runId, prior.key, pickup, director, sources),
+    };
+    const options = {
+      director,
+      pickup,
+      transferSource: snapshot,
+      transferStopped: sources.stopped,
+      fingerprint: () => Promise.resolve(hash),
+      planSource: { inspect: () => Promise.resolve("active" as const), capacities },
+      reviewRanks: sources.ranks,
+      launchTransfer: () => {
+        launches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "gemini-4-neon-high",
+            sessionRef: "neon-session",
+            exitCode: 0,
+          },
+          turn: "finished" as const,
+          worktree: fx.root,
+        });
+      },
+    };
+    const challenged = await directorCommand(
+      ["challenge-transfer", run.runId, prior.key],
+      options,
+    ) as { digest: string };
+    const judgment = {
+      digest: challenged.digest,
+      neon: true,
+      terra: true,
+      fitsNeon: true,
+      fitsTerra: true,
+      fitsReview: true,
+      minimums: { codex: 0.1, "agy-gemini": 0.1 },
+    };
+    await directorCommand(["attest-transfer", run.runId, prior.key], {
+      ...options,
+      assessmentInput: judgment,
+    });
+    neon = "exhausted";
+    await assertRejects(
+      () => directorCommand(["prepare-opus-transfer", run.runId, prior.key], options),
+      Error,
+      "changed",
+    );
+    neon = "available";
+    snapshotDigest = "0".repeat(64);
+    await assertRejects(
+      () => directorCommand(["prepare-opus-transfer", run.runId, prior.key], options),
+      Error,
+      "evidence is incomplete",
+    );
+    snapshotDigest = hash;
+    issue.title = "changed";
+    await assertRejects(
+      () => directorCommand(["prepare-opus-transfer", run.runId, prior.key], options),
+      Error,
+      "changed",
+    );
+    issue.title = "Task";
+    balance = 0.01;
+    await assertRejects(
+      () => directorCommand(["prepare-opus-transfer", run.runId, prior.key], options),
+      Error,
+      "unavailable",
+    );
+    balance = 0.8;
+    const prepared = await directorCommand(
+      ["prepare-opus-transfer", run.runId, prior.key],
+      options,
+    ) as { transferId: string };
+    assertEquals(issue.labels, ["Neon"]);
+    await directorCommand(["launch-opus-transfer", run.runId, prepared.transferId], options);
+    assertEquals(launches, 1);
+  }));
 
 Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks and refuses missing evidence", async () => {
   const assignment = {
@@ -204,6 +366,7 @@ for (const interrupt of [false, true]) {
       });
       await recordAssignmentProgress(run.runId, prior.key, prior.handoffId, {
         worktree: fx.root,
+        worktreeDigest: "b".repeat(64),
         pullRequest: { number: 50, review: "findings", merge: "open" },
       }, director);
       let issue: IssueMetadata = {
@@ -400,6 +563,10 @@ for (const interrupt of [false, true]) {
       assertEquals(launched.record.transferIntents?.[0].status, "completed");
       assertEquals(activeAssignment(launched.record, prior.key)?.worker.sessionRef, "neon-session");
       assertEquals(activeAssignment(launched.record, prior.key)?.pullRequest?.number, 50);
+      await recordAssignmentProgress(run.runId, prior.key, prepared.handoffId, {
+        worktree: fx.root,
+        worktreeDigest: snapshot.worktreeDigest,
+      }, director);
       currentCapacity = {
         ...capacity(),
         evidence: {
@@ -522,6 +689,7 @@ Deno.test("paused repair preserves its issue label and verified PR checkout", ()
     }, director);
     await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
       worktree: fx.root,
+      worktreeDigest: "b".repeat(64),
       pullRequest: { number: 50 },
     }, director);
     let edits = 0;

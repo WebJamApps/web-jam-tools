@@ -1704,7 +1704,9 @@ export function associateVerifiedIssueWorktree(
         const current = activeAssignment(record, expected.key);
         if (
           !current || JSON.stringify(current) !== JSON.stringify(expected) ||
-          current.status !== "dispatched" || current.worktree || !current.handoffs.at(-1)?.id
+          current.status !== "dispatched" ||
+          (current.worktree !== undefined && current.worktree !== checkout.path) ||
+          !current.handoffs.at(-1)?.id
         ) {
           throw new DirectorRefusal("conflict", "The worker changed during checkout inspection");
         }

@@ -79,9 +79,25 @@ Deno.test("only a stable stopped guarded worker can associate its checkout", () 
       [saved.record.assignments[0].worktree, saved.record.assignments[0].worktreeDigest],
       ["/tmp/agy-worktrees/fixture", digest],
     );
+    const updated = {
+      ...source,
+      inspect: () =>
+        Promise.resolve({ path: "/tmp/agy-worktrees/fixture", digest: "c".repeat(64) }),
+    };
+    await directorCommand(args, { director, issueWorktreeSource: updated });
+    const reread = await readRun(run.runId, director);
+    if (!("record" in reread)) throw new Error("missing run");
+    assertEquals(reread.record.assignments[0].worktreeDigest, "c".repeat(64));
     await assertRejects(
-      () => directorCommand(args, { director, issueWorktreeSource: source }),
+      () =>
+        directorCommand(args, {
+          director,
+          issueWorktreeSource: {
+            ...source,
+            inspect: () => Promise.resolve({ path: "/tmp/agy-worktrees/other", digest }),
+          },
+        }),
       Error,
-      "without a saved checkout",
+      "changed",
     );
   }));
