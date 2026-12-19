@@ -94,6 +94,7 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
       const discover: DiscoveryProducer = (scope) => discoverWithLabels(issue.labels)(scope);
       const options = {
         director,
+        codexCapacity: () => Promise.resolve({ status: "available" as const }),
         pickup,
         readiness,
         readPlanEvidence: () =>

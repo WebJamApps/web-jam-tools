@@ -125,6 +125,7 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
     };
     const options = {
       director,
+      codexCapacity: () => Promise.resolve({ status: "available" as const }),
       readiness,
       readPlanEvidence: () => Promise.resolve(planEvidence),
       queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },

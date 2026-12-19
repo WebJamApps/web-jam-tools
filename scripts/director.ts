@@ -44,7 +44,8 @@ import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import { isRunId, readRun } from "../src/director/store.ts";
-import { withAgyClaudeCapacity } from "../src/director/capacity_plan.ts";
+import { withAgyClaudeCapacity, withCodexCapacity } from "../src/director/capacity_plan.ts";
+import { readCodexCapacity } from "../src/director/codex_capacity.ts";
 import { verifyCoordinator } from "../src/director/identity.ts";
 import { readDirectorInvocation } from "../src/director/invocation.ts";
 import {
@@ -116,6 +117,9 @@ interface CommandOptions {
   launchTransfer?: typeof import("../src/director/agy.ts").runAgyTransfer;
   launchAgy?: (repo: string, number: number, model: string, home: string) => Promise<AgyOutcome>;
   agyClaudeUsage?: () => Promise<
+    { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
+  >;
+  codexCapacity?: () => Promise<
     { status: import("../src/director/quota.ts").Capacity; resetAt?: string }
   >;
   verifyAgyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
@@ -199,13 +203,17 @@ export async function directorCommand(
       ? (issue: DirectorIssue) => epicAgrees(runId, issue, options.director)
       : undefined);
   const verifyClosed = options.verifyClosed ?? (() => Promise.resolve(false));
-  const readPlan = options.readPlanEvidence
-    ? async () =>
+  const applyCapacity = async (evidence: PlanEvidence) =>
+    await withCodexCapacity(
       await withAgyClaudeCapacity(
-        await options.readPlanEvidence!(),
+        evidence,
         options.agyClaudeUsage ??
           (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
-      )
+      ),
+      options.codexCapacity ?? (() => readCodexCapacity(options.director)),
+    );
+  const readPlan = options.readPlanEvidence
+    ? async () => await applyCapacity(await options.readPlanEvidence!())
     : undefined;
   const discovery: DiscoveryProducer | undefined = options.discover ??
     (verifyEpic
@@ -402,11 +410,7 @@ export async function directorCommand(
     }
     const evidence = readPlan
       ? await readPlan()
-      : options.planEvidence && await withAgyClaudeCapacity(
-        options.planEvidence,
-        options.agyClaudeUsage ??
-          (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
-      );
+      : options.planEvidence && await applyCapacity(options.planEvidence);
     if (!discovery || !evidence) {
       throw new Error("Planning requires verified discovery and capacity evidence");
     }
