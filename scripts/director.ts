@@ -69,6 +69,7 @@ import { isRunId, listRuns, readRun } from "../src/director/store.ts";
 import { routingCapacity } from "../src/director/routing_capacity.ts";
 import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
+import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
@@ -511,12 +512,16 @@ export async function directorCommand(
     });
   }
   if (command === "reconcile-held" && rest.length === 2) {
-    if (!options.recoveryInspect || !options.checkRecoveryPlan) {
+    if (!options.checkRecoveryPlan && (!discovery || !readPlan || !queueSource)) {
       throw new Error("Fresh worker and planning evidence are required");
     }
+    const queue = options.checkRecoveryPlan
+      ? undefined
+      : await refreshReviewQueue(rest[0], queueSource!, undefined, options.director);
     return await reconcileHeldAssignment(rest[0], rest[1], {
       inspect: options.recoveryInspect ?? localRecoverySource(options.director),
-      checkPlan: options.checkRecoveryPlan,
+      checkPlan: options.checkRecoveryPlan ??
+        liveRecoveryPlan(rest[0], discovery!, readPlan!, queue!, liveCapacity, options.director),
     }, options.director);
   }
   if (command === "prepare-wait" && rest.length === 1) {

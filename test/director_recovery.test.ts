@@ -6,13 +6,15 @@ import {
   claimPullRequestAction,
   completePrRun,
   consumePrLaunch,
+  recordAssignmentProgress,
+  recordOutcome,
   refreshPullRequestRun,
   startRun,
 } from "../src/director/run.ts";
 import { directorCommand } from "../scripts/director.ts";
 import { readRun } from "../src/director/store.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
-import { discoverFixture } from "./support/director_discovery_fixture.ts";
+import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
   EPIC_SCOPE,
   SESSION_A,
@@ -37,6 +39,75 @@ function pr(number: number): PullRequest {
   };
 }
 const emptyQueue = { inspect: () => Promise.reject(new Error("unexpected PR")) };
+
+Deno.test("production recovery plan releases only a stopped issue worker with fresh eligible work", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const initial = fixture.options(SESSION_A), run = await startRun(EPIC_SCOPE, initial);
+    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+    const claim = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2355,
+      skill: "work-issue",
+      worker,
+    }, initial);
+    await recordOutcome(run.runId, claim.key, claim.handoffId, {
+      reportedModel: worker.model,
+      sessionRef: "worker",
+      observedEffort: worker.effort,
+      turnStatus: "finished",
+    }, initial);
+    await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
+      worktree: "/tmp/example",
+      worktreeDigest: "a".repeat(64),
+    }, initial);
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, `resume ${run.runId}`);
+    const director = fixture.options(SESSION_B);
+    const evidence = {
+      places: 1,
+      active: [],
+      manual: [],
+      choices: {},
+      contributors: {},
+      reviewerSlots: {},
+    };
+    await resumeAndReconcile(run.runId, {
+      discover: discoverWithLabels(["Terra"]),
+      plan: () => Promise.resolve(evidence),
+      queue: emptyQueue,
+      inspect: () => Promise.resolve({ worker: "running", worktree: "unchanged" }),
+    }, director);
+    let available = false, labels = ["Terra"], blocked = false;
+    const options = {
+      director,
+      discover: async (scope: Parameters<typeof discoverFixture>[0]) => {
+        const snapshot = await discoverWithLabels(labels)(scope);
+        return blocked ? { ...snapshot, dependencyClear: [] } : snapshot;
+      },
+      readPlanEvidence: () => Promise.resolve(evidence),
+      queueSource: emptyQueue,
+      recoveryInspect: () =>
+        Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const }),
+      toolCapacity: () => Promise.resolve(available ? "available" as const : "exhausted" as const),
+      codexCapacity: () => Promise.resolve({ status: "available" as const }),
+      agyClaudeUsage: () => Promise.resolve({ status: "available" as const }),
+      reviewRanks: () => Promise.resolve({ terra: 1, astra: 2 }),
+    };
+    const call = () => directorCommand(["reconcile-held", run.runId, claim.key], options);
+    await assertRejects(call, Error, "remaining plan");
+    available = true;
+    labels = ["Opus"];
+    await assertRejects(call, Error, "remaining plan");
+    labels = ["Terra"];
+    blocked = true;
+    await assertRejects(call, Error, "remaining plan");
+    blocked = false;
+    await call();
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.recoveryHolds, []);
+  }));
 
 Deno.test("bare resume attaches sources to the uniquely resolved PR run", () =>
   withDirectorFixture(async (fixture) => {

@@ -78,6 +78,11 @@ takes ownership. An issue with historical related work stays on hold until its c
 verified. During resume, if fresh planning judgments are required, use these same commands and then
 retry `resume <run-id>`.
 
+For a held issue worker, first refresh and attest the remaining plan, then run
+`reconcile-held <run-id> <assignment-key>`. Director rereads the queue, current labels,
+dependencies, allowance and stopped worker and checkout before releasing the hold. An uncertain
+external outcome or changed evidence remains held for investigation.
+
 The challenge shows validated remaining fractions for the separate provider windows. Assess the
 whole plan through independent review; set `fitsCapacity` only when it fits, and put the estimated
 minimum remaining fraction for each measured allowance in `minimums`. The command holds a choice if
