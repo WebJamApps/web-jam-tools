@@ -142,3 +142,41 @@ Deno.test("Director force push fails closed without direct human request or term
     assertEquals(await runPush([...args, "--force-with-lease"], dir, { director: deps }), 1);
     assertEquals(events, ["human"]);
   }));
+
+Deno.test("Director repair refuses a changed snapshot or unsigned comment before pushing", () =>
+  fixture(async (args, dir, deps, events) => {
+    let reads = 0;
+    deps.snapshot = () =>
+      Promise.resolve({
+        ...snapshot,
+        historyRewritten: false,
+        remoteCommit: ++reads === 1 ? remote : "d".repeat(40),
+      });
+    assertEquals(await runPush(args, dir, { director: deps }), 1);
+    assertEquals(events, []);
+    deps.snapshot = () => Promise.resolve({ ...snapshot, historyRewritten: false });
+    await Deno.writeTextFile(args.at(-1)!, "Fixed without an author signature\n");
+    assertEquals(await runPush(args, dir, { director: deps }), 1);
+    assertEquals(events, []);
+  }));
+
+Deno.test("Director repair never posts after a failed push and reports a failed post separately", () =>
+  fixture(async (args, dir, deps, events) => {
+    deps.snapshot = () => Promise.resolve({ ...snapshot, historyRewritten: false });
+    deps.push = () => {
+      events.push("push");
+      return Promise.resolve(1);
+    };
+    assertEquals(await runPush(args, dir, { director: deps }), 1);
+    assertEquals(events, ["push"]);
+    deps.push = () => {
+      events.push("push");
+      return Promise.resolve(0);
+    };
+    deps.post = () => {
+      events.push("post");
+      return Promise.reject(new Error("simulated failure"));
+    };
+    assertEquals(await runPush(args, dir, { director: deps }), 1);
+    assertEquals(events, ["push", "push", "post"]);
+  }));

@@ -1,0 +1,105 @@
+import { assertEquals, assertRejects } from "@std/assert";
+import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
+import { withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("PR attribution adapter verifies complete evidence and rejects changed refs", () =>
+  withDirectorFixture(async ({ root }) => {
+    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+    const first = "c".repeat(40), ref = { repo, number: 7 };
+    const pr = {
+      number: 7,
+      title: "Work",
+      state: "open",
+      draft: true,
+      merged_at: null,
+      user: { login: "author" },
+      head: { sha: head, repo: { full_name: repo } },
+      base: { sha: base, ref: "dev", repo: { full_name: repo } },
+    };
+    const details = {
+      number: 7,
+      headRefOid: head,
+      baseRefOid: base,
+      body: "Work",
+      commits: [{ oid: first }, { oid: head }],
+      comments: [{ id: "IC_fixture", body: "Fix" }],
+    };
+    const bin = `${root}/bin`;
+    await Deno.mkdir(bin);
+    await Deno.writeTextFile(`${root}/pr`, JSON.stringify(pr));
+    await Deno.writeTextFile(`${root}/base`, JSON.stringify({ sha: base }));
+    await Deno.writeTextFile(`${root}/details`, JSON.stringify(details));
+    await Deno.writeTextFile(
+      `${bin}/gh`,
+      `#!/bin/sh
+case "$1 $2" in
+  'api repos/WebJamApps/web-jam-tools/pulls/7')
+    if [ -f '${root}/change' ] && [ -f '${root}/seen' ]; then
+      cat '${root}/changed-pr'
+    else
+      touch '${root}/seen'
+      cat '${root}/pr'
+    fi ;;
+  'api repos/WebJamApps/web-jam-tools/commits/dev') cat '${root}/base' ;;
+  'pr view') cat '${root}/details' ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+    await Deno.chmod(`${bin}/gh`, 0o700);
+    const oldPath = Deno.env.get("PATH");
+    Deno.env.set("PATH", `${bin}:${oldPath ?? ""}`);
+    try {
+      const source = githubPrAttributionSource();
+      assertEquals(await source.read(ref), {
+        ref,
+        head,
+        baseTip: base,
+        body: "Work",
+        commits: [first, head],
+        comments: [{ id: "IC_fixture", body: "Fix" }],
+      });
+      assertEquals(await source.label("Codex — GPT-6.1 Terra"), "Terra");
+      await assertRejects(() => source.label("untrusted author"), Error, "Invalid signed author");
+      await assertRejects(() => source.label("Codex — Unknown Model"), Error, "not on the roster");
+      for (
+        const bad of [
+          { ...details, baseRefOid: first },
+          { ...details, headRefOid: first },
+          { ...details, commits: [] },
+          { ...details, commits: [{ oid: first }, { oid: first }] },
+          { ...details, commits: [{ oid: "bad" }] },
+          { ...details, comments: [{ id: "!", body: "Fix" }] },
+          { ...details, comments: [details.comments[0], details.comments[0]] },
+        ]
+      ) {
+        await Deno.writeTextFile(`${root}/details`, JSON.stringify(bad));
+        await assertRejects(() => source.read(ref));
+      }
+      await Deno.writeTextFile(`${root}/details`, JSON.stringify(details));
+      await Deno.writeTextFile(
+        `${root}/changed-pr`,
+        JSON.stringify({
+          ...pr,
+          head: { ...pr.head, sha: first },
+        }),
+      );
+      await Deno.remove(`${root}/seen`);
+      await Deno.writeTextFile(`${root}/change`, "enabled");
+      await assertRejects(() => source.read(ref), Error, "refs changed");
+      await Deno.remove(`${root}/change`);
+      await Deno.writeTextFile(
+        `${root}/pr`,
+        JSON.stringify({
+          ...pr,
+          head: { ...pr.head, repo: { full_name: "other/fork" } },
+        }),
+      );
+      await assertRejects(() => source.read(ref), Error, "closed or forked");
+      await Deno.writeTextFile(`${root}/pr`, JSON.stringify({ ...pr, state: "closed" }));
+      await assertRejects(() => source.read(ref), Error, "closed or forked");
+    } finally {
+      if (oldPath === undefined) Deno.env.delete("PATH");
+      else Deno.env.set("PATH", oldPath);
+    }
+  }));
