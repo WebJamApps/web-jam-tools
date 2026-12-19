@@ -3,6 +3,7 @@ import type { PlanEvidence } from "./plan.ts";
 import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { CODEX_LABELS } from "./dispatch.ts";
+import type { Allowance } from "./operator_capacity.ts";
 
 export async function withAgyClaudeCapacity(
   evidence: PlanEvidence,
@@ -52,6 +53,33 @@ export async function withCodexCapacity(
             (choice.tool !== "codex" || status === "available"),
           reviewerAvailable: choice.reviewerAvailable &&
             (!isCodexReviewer(choice.reviewer) || status === "available"),
+        })),
+      ]),
+    ),
+  };
+}
+
+/** A current human report may veto an allowance; it never proves availability. */
+export async function withOperatorLimits(
+  evidence: PlanEvidence,
+  read: (allowance: Allowance) => Promise<Capacity | "none">,
+): Promise<PlanEvidence> {
+  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+  const statuses = await Promise.all(names.map((name) => read(name)));
+  const exhausted = new Set(
+    names.filter((_, index) => statuses[index] === "exhausted" || statuses[index] === "unknown"),
+  );
+  const codexNames = new Set(Object.values(CODEX_LABELS).map((name) => name.toLowerCase()));
+  return {
+    ...evidence,
+    choices: Object.fromEntries(
+      Object.entries(evidence.choices).map(([key, choices]) => [
+        key,
+        choices.map((choice) => ({
+          ...choice,
+          workerAvailable: choice.workerAvailable && !exhausted.has(choice.allowance),
+          reviewerAvailable: choice.reviewerAvailable && !(exhausted.has("codex") &&
+            codexNames.has(modelIdentity(choice.reviewer) ?? "")),
         })),
       ]),
     ),

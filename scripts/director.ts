@@ -44,8 +44,18 @@ import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import { isRunId, readRun } from "../src/director/store.ts";
-import { withAgyClaudeCapacity, withCodexCapacity } from "../src/director/capacity_plan.ts";
+import {
+  withAgyClaudeCapacity,
+  withCodexCapacity,
+  withOperatorLimits,
+} from "../src/director/capacity_plan.ts";
 import { readCodexCapacity } from "../src/director/codex_capacity.ts";
+import {
+  type Allowance,
+  attestOperatorLimit,
+  challengeOperatorLimit,
+  operatorCapacity,
+} from "../src/director/operator_capacity.ts";
 import { verifyCoordinator } from "../src/director/identity.ts";
 import { readDirectorInvocation } from "../src/director/invocation.ts";
 import {
@@ -168,6 +178,28 @@ export async function directorCommand(
     return await (options.discoverySource ?? githubDiscovery()).openEpics();
   }
   const runId = rest[0];
+  if (command === "challenge-limit" && rest.length === 2) {
+    return await challengeOperatorLimit(runId, rest[1] as Allowance, options.director ?? {});
+  }
+  if (command === "attest-limit" && rest.length === 2) {
+    const input = options.assessmentInput;
+    if (
+      !input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).sort().join(",") !== "digest,exhausted" ||
+      typeof (input as { digest?: unknown }).digest !== "string" ||
+      (input as { exhausted?: unknown }).exhausted !== true
+    ) {
+      throw new Error("A structured exhaustion judgment is required on stdin");
+    }
+    await attestOperatorLimit(
+      runId,
+      rest[1] as Allowance,
+      (input as { digest: string }).digest,
+      true,
+      options.director,
+    );
+    return { recorded: true };
+  }
   if (command === "challenge-epic" && rest.length === 4) {
     return await challengeEpic(
       runId,
@@ -204,13 +236,19 @@ export async function directorCommand(
       : undefined);
   const verifyClosed = options.verifyClosed ?? (() => Promise.resolve(false));
   const applyCapacity = async (evidence: PlanEvidence) =>
-    await withCodexCapacity(
-      await withAgyClaudeCapacity(
-        evidence,
-        options.agyClaudeUsage ??
-          (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+    await withOperatorLimits(
+      await withCodexCapacity(
+        await withAgyClaudeCapacity(
+          evidence,
+          options.agyClaudeUsage ??
+            (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
+        ),
+        options.codexCapacity ?? (() => readCodexCapacity(options.director)),
       ),
-      options.codexCapacity ?? (() => readCodexCapacity(options.director)),
+      (allowance) =>
+        isRunId(runId ?? "")
+          ? operatorCapacity(runId, allowance, options.director)
+          : Promise.resolve("unknown"),
     );
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
@@ -637,6 +675,8 @@ export async function directorCommand(
       "find-epics | discover <run-id>",
       "challenge-epic <run-id> <repo> <issue> <absolute-design-path>",
       'attest-epic <run-id> <repo> <issue> <absolute-design-path> (stdin: {"digest":"...","agrees":true})',
+      "challenge-limit <run-id> <allowance>",
+      'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
       "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
       "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
       "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
@@ -650,7 +690,7 @@ export async function directorCommand(
 if (import.meta.main) {
   try {
     let assessmentInput: unknown;
-    if (Deno.args[0] === "attest-epic") {
+    if (Deno.args[0] === "attest-epic" || Deno.args[0] === "attest-limit") {
       const decoder = new TextDecoder();
       let input = "", length = 0;
       for await (const chunk of Deno.stdin.readable) {

@@ -1,0 +1,121 @@
+/** Record a current human report without saving the human message itself. */
+import { readCodexSession } from "../shared/codex_running_model.ts";
+import { humanMessages } from "./human_messages.ts";
+import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
+import type { Capacity } from "./quota.ts";
+import { type DirectorOptions, updateRun } from "./run.ts";
+import { readRun } from "./store.ts";
+
+export type Allowance = "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
+const allowances: readonly string[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+interface Report {
+  allowance: Allowance;
+  sessionId: string;
+  messageId: string;
+  digest: string;
+  observedAt: string;
+}
+
+async function challenge(runId: string, allowance: Allowance, options: DirectorOptions) {
+  if (!allowances.includes(allowance)) throw new DirectorRefusal("conflict", "Unknown allowance");
+  const identity = await verifyCoordinator(options);
+  const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.coordinator.sessionId !== identity.sessionId ||
+    saved.record.coordinator.invocation?.messageId !== call.messageId ||
+    saved.record.coordinator.invocation.timestamp !== call.timestamp ||
+    saved.record.coordinator.invocation.digest !== call.digest
+  ) {
+    throw new DirectorRefusal("conflict", "The current invocation does not own the run");
+  }
+  const session = await readCodexSession(options);
+  const latest = humanMessages(session.text).at(-1);
+  const now = (options.now?.() ?? new Date()).getTime();
+  const at = latest && Date.parse(latest.timestamp);
+  if (
+    session.threadId !== identity.sessionId || !latest || !Number.isFinite(at) ||
+    at! > now || now - at! > 5 * 60_000
+  ) {
+    throw new DirectorRefusal("unreadable", "A recent human message is required");
+  }
+  return {
+    allowance,
+    sessionId: identity.sessionId,
+    messageId: latest.messageId,
+    observedAt: latest.timestamp,
+    digest: await invocationDigest(
+      JSON.stringify({ runId, allowance, sessionId: identity.sessionId, message: latest }),
+    ),
+  };
+}
+
+export const challengeOperatorLimit = challenge;
+
+export async function attestOperatorLimit(
+  runId: string,
+  allowance: Allowance,
+  digest: string,
+  exhausted: boolean,
+  options: DirectorOptions = {},
+): Promise<void> {
+  if (!exhausted || !/^[a-f0-9]{64}$/.test(digest)) {
+    throw new DirectorRefusal("conflict", "An exhausted judgment is required");
+  }
+  const report = await challenge(runId, allowance, options);
+  if (report.digest !== digest) {
+    throw new DirectorRefusal("conflict", "The operator report changed");
+  }
+  await updateRun(runId, (record) => {
+    const reports = Array.isArray(record.operatorLimits) ? record.operatorLimits : [];
+    return {
+      ...record,
+      operatorLimits: [...reports.filter((item: Report) => item.allowance !== allowance), report],
+    };
+  }, options);
+}
+
+/** A report establishes exhaustion only; missing or expired reports establish no availability. */
+export async function operatorCapacity(
+  runId: string,
+  allowance: Allowance,
+  options: DirectorOptions = {},
+): Promise<Capacity | "none"> {
+  const identity = await verifyCoordinator(options);
+  const saved = await readRun(runId, options);
+  if (!("record" in saved) || saved.record.coordinator.sessionId !== identity.sessionId) {
+    return "unknown";
+  }
+  if (saved.record.operatorLimits === undefined) return "none";
+  if (!Array.isArray(saved.record.operatorLimits)) return "unknown";
+  const reports = saved.record.operatorLimits.filter((item: Report) =>
+    item?.allowance === allowance
+  ) as Report[];
+  if (reports.length === 0) return "none";
+  if (reports.length !== 1) return "unknown";
+  if (reports[0].sessionId !== identity.sessionId) return "unknown";
+  try {
+    const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
+    if (
+      saved.record.coordinator.invocation?.messageId !== call.messageId ||
+      saved.record.coordinator.invocation.timestamp !== call.timestamp ||
+      saved.record.coordinator.invocation.digest !== call.digest
+    ) return "unknown";
+    const session = await readCodexSession(options);
+    if (session.threadId !== identity.sessionId) return "unknown";
+    const messages = humanMessages(session.text).filter((message) =>
+      message.messageId === reports[0].messageId
+    );
+    if (messages.length !== 1 || messages[0].timestamp !== reports[0].observedAt) return "unknown";
+    const at = Date.parse(messages[0].timestamp), now = (options.now?.() ?? new Date()).getTime();
+    if (!Number.isFinite(at) || at > now || now - at > 5 * 60_000) return "unknown";
+    const digest = await invocationDigest(
+      JSON.stringify({ runId, allowance, sessionId: identity.sessionId, message: messages[0] }),
+    );
+    return digest === reports[0].digest ? "exhausted" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}

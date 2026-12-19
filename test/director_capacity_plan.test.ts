@@ -1,5 +1,9 @@
 import { assertEquals } from "@std/assert";
-import { withAgyClaudeCapacity, withCodexCapacity } from "../src/director/capacity_plan.ts";
+import {
+  withAgyClaudeCapacity,
+  withCodexCapacity,
+  withOperatorLimits,
+} from "../src/director/capacity_plan.ts";
 import type { PlanEvidence } from "../src/director/plan.ts";
 
 Deno.test("fresh agy Claude usage affects only its own planning choices", async () => {
@@ -43,4 +47,9 @@ Deno.test("fresh agy Claude usage affects only its own planning choices", async 
   );
   assertEquals(codexOut.choices.a.map((choice) => choice.workerAvailable), [true, true, true]);
   assertEquals(codexOut.choices.a.map((choice) => choice.reviewerAvailable), [false, false, false]);
+  const reported = await withOperatorLimits(
+    evidence,
+    (allowance) => Promise.resolve(allowance === "claude-code" ? "exhausted" : "none"),
+  );
+  assertEquals(reported.choices.a.map((choice) => choice.workerAvailable), [true, false, true]);
 });

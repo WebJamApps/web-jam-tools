@@ -18,6 +18,7 @@ import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_se
 import { worktreeFingerprint } from "./progress.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
+import { operatorCapacity } from "./operator_capacity.ts";
 import {
   claimAssignment,
   claimContinuation,
@@ -195,6 +196,9 @@ export async function dispatchClaude(
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
+    if (await operatorCapacity(runId, "claude-code", options.director) !== "none") {
+      throw new DirectorRefusal("conflict", "The Claude Code limit report needs reconciliation");
+    }
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
@@ -402,6 +406,9 @@ export async function resumeClaude(
         "unreadable",
         "A verified Claude session and saved worktree are required",
       );
+    }
+    if (await operatorCapacity(runId, "claude-code", options.director) !== "none") {
+      throw new DirectorRefusal("conflict", "The Claude Code limit report needs reconciliation");
     }
     if (!(await Deno.stat(assignment.worktree)).isDirectory) {
       throw new Error("Saved worktree is unavailable");
@@ -665,6 +672,10 @@ export async function dispatchAgy(
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
+    const allowance = family.label === "Sonnet" ? "agy-claude-gpt" : "agy-gemini";
+    if (await operatorCapacity(runId, allowance, options.director) !== "none") {
+      throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
+    }
     if (family.label === "Sonnet") {
       const usage = await (options.agyClaudeUsage ?? (() =>
         readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
@@ -863,6 +874,10 @@ export async function resumeAgy(
         "unreadable",
         "A verified Antigravity conversation and saved worktree are required",
       );
+    }
+    const allowance = worker.model === "claude-sonnet-5-5-high" ? "agy-claude-gpt" : "agy-gemini";
+    if (await operatorCapacity(runId, allowance, options.director) !== "none") {
+      throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
     }
     if (worker.model === "claude-sonnet-5-5-high") {
       const usage = await (options.agyClaudeUsage ?? (() =>

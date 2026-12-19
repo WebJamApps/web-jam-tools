@@ -1,0 +1,30 @@
+import { assertEquals, assertRejects } from "@std/assert";
+import {
+  attestOperatorLimit,
+  challengeOperatorLimit,
+  operatorCapacity,
+} from "../src/director/operator_capacity.ts";
+import { startRun } from "../src/director/run.ts";
+import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("operator exhaustion is bound to the current human message and expires", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, options);
+    await fx.human(SESSION_A, "Claude Code is out of usage.");
+    const challenge = await challengeOperatorLimit(run.runId, "claude-code", options);
+    await assertRejects(() =>
+      attestOperatorLimit(run.runId, "claude-code", challenge.digest, false, options)
+    );
+    await assertRejects(() =>
+      attestOperatorLimit(run.runId, "codex", challenge.digest, true, options)
+    );
+    await attestOperatorLimit(run.runId, "claude-code", challenge.digest, true, options);
+    assertEquals(await operatorCapacity(run.runId, "claude-code", options), "exhausted");
+    assertEquals(await operatorCapacity(run.runId, "codex", options), "none");
+    const later = fx.options(SESSION_A, { now: () => new Date(Date.now() + 6 * 60_000) });
+    assertEquals(await operatorCapacity(run.runId, "claude-code", later), "unknown");
+    await fx.human(SESSION_A, "The situation changed.");
+    assertEquals(await operatorCapacity(run.runId, "claude-code", options), "exhausted");
+  }));
