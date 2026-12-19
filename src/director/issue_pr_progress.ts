@@ -148,7 +148,6 @@ export async function observeIssuePr(
     assignment,
     handoff,
     number,
-    after.draft,
     after.head,
     options,
   );

@@ -1737,7 +1737,6 @@ export function associateVerifiedIssuePr(
   expected: RunRecord["assignments"][number],
   handoffId: string,
   number: number,
-  draft: boolean,
   head: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
@@ -1792,7 +1791,7 @@ export function associateVerifiedIssuePr(
             ? current.continuation.outcome.turnStatus
             : undefined
           : current.handoffs.at(-1)?.outcome?.turnStatus;
-        if (!draft || turn === "finished") {
+        if (turn === "finished") {
           next = endAssignment(
             next,
             expected.key,

@@ -54,8 +54,15 @@ Deno.test("production PR inspection requires the linked signed PR and exact bran
   await assertRejects(() => source.inspect(assignment, 7, author), Error, "target or signature");
 });
 
-for (const turn of ["finished", "blocked"] as const) {
-  Deno.test(`a verified ${turn} worker handles a draft without changing its flag`, () =>
+for (
+  const { turn, draft } of [
+    { turn: "finished", draft: true },
+    { turn: "blocked", draft: true },
+    { turn: "finished", draft: false },
+    { turn: "blocked", draft: false },
+  ] as const
+) {
+  Deno.test(`a verified ${turn} worker handles PR draft=${draft} without changing its flag`, () =>
     withDirectorFixture(async (fixture) => {
       await fixture.session(SESSION_A);
       const director = fixture.options(SESSION_A);
@@ -78,7 +85,6 @@ for (const turn of ["finished", "blocked"] as const) {
         worktree: "/tmp/fixture",
         worktreeDigest: digest,
       }, director);
-      const draft = true;
       let stopped = false, head = "a".repeat(40);
       const source = {
         stopped: () => Promise.resolve(stopped),
@@ -113,6 +119,5 @@ for (const turn of ["finished", "blocked"] as const) {
         saved.record.assignments[0].pullRequest?.number,
       ], [turn === "finished" ? "completed" : "dispatched", 7]);
       assertEquals(saved.record.assignments[0].pullRequest?.verifiedHead, head);
-      assertEquals(draft, true);
     }));
 }
