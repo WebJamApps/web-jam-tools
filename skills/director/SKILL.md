@@ -42,6 +42,40 @@ and send `{"digest":"<challenge digest>","complete":true}` on stdin to the corre
 `attest-closed` or `attest-human-closed` command with the same arguments only when it establishes
 completion. Closure alone is not proof; changed supporting evidence requires a fresh assessment.
 
+Before planning, call the native `collaboration.list_agents` tool with an empty argument object. The
+command requires an unfiltered listing from the current coordinator session less than a minute old;
+refresh it before assessment, planning and dispatch when needed. If the tool or its listing is
+unavailable, keep new work on hold. Then run `challenge-plan <run-id>` and inspect its issue graph,
+existing-work results, and the current human invocation. Estimate each feasible assignment through
+approval using the linked tier design. Submit the judgments to `attest-plan <run-id>` on stdin, for
+example:
+
+```json
+{
+  "digest": "<challenge digest>",
+  "places": 2,
+  "choices": [
+    {
+      "key": "<owner/repo>#<number>",
+      "worker": "gpt-6.1-terra",
+      "tool": "codex",
+      "effort": "high",
+      "reviewer": "Astra",
+      "minutes": 30,
+      "uncertain": true
+    }
+  ]
+}
+```
+
+`places` is the team limit before accounting for the listed activity, at most two. Include only
+choices within Josh's request, and set it to zero when any other activity is unknown. The command
+independently checks the live model lane, recorded ownership, review eligibility and known provider
+capacity; unknown capacity stays on hold. Reassess after the challenge changes or a new session
+takes ownership. An issue with historical related work stays on hold until its contributors can be
+verified. During resume, if fresh planning judgments are required, use these same commands and then
+retry `resume <run-id>`.
+
 Use `plan <run-id>` to refresh the whole work plan, `queue <run-id>` for review decisions, and
 `complete-issues <run-id>` or `complete-prs <run-id>` only after the corresponding fresh final
 verification. Check current prerequisites, active work, model eligibility, separate allowances and

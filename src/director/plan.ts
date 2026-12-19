@@ -37,6 +37,8 @@ export interface PlannedIssue {
   reason: string;
   criticalMinutes: number;
   sharedBy: number;
+  /** Josh's work remains visible alongside any implementation assignment. */
+  manualPending?: boolean;
   choice?: PlanChoice;
 }
 
@@ -159,6 +161,9 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       reason,
       criticalMinutes: critical(key),
       sharedBy: dependents.get(key)?.size ?? 0,
+      ...(issue.labels.some((label) => label.toLowerCase() === "josh")
+        ? { manualPending: true }
+        : {}),
       ...(choice ? { choice } : {}),
     });
   }

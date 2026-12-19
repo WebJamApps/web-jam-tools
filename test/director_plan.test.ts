@@ -62,6 +62,7 @@ Deno.test("plan shares a prerequisite, limits reviewers and retains manual work"
   ]);
   assertEquals(initial.find((item) => item.key === key(5))?.sharedBy, 3);
   assertEquals(initial.find((item) => item.key === key(6))?.status, "manual");
+  assertEquals(initial.find((item) => item.key === key(6))?.manualPending, true);
   blockerOpen = false;
   const unblocked = await discoverRun();
   const limited = planDiscovery(unblocked, input);
@@ -174,6 +175,7 @@ Deno.test("a post-merge Josh step does not prevent its coding work from being pl
     choices: { [key(2)]: [choice] },
   };
   assertEquals(planDiscovery(snapshot, evidence)[0].status, "candidate");
+  assertEquals(planDiscovery(snapshot, evidence)[0].manualPending, true);
   assertEquals(planDiscovery(snapshot, { ...evidence, manual: [key(2)] })[0].status, "manual");
 });
 

@@ -46,6 +46,12 @@ import type { MonitorClock } from "../src/director/monitor.ts";
 import type { PullRequestSource } from "../src/director/pull_request_refresh.ts";
 import { replanRun } from "../src/director/plan_run.ts";
 import type { PlanEvidence } from "../src/director/plan.ts";
+import {
+  attestPlan,
+  challengePlan,
+  type PlanSource,
+  readAssessedPlan,
+} from "../src/director/plan_assessment.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
@@ -131,6 +137,7 @@ interface CommandOptions {
   pullRequests?: PullRequestSource;
   planEvidence?: PlanEvidence;
   readPlanEvidence?: () => Promise<PlanEvidence>;
+  planSource?: PlanSource;
   queueSource?: QueueSource;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
@@ -372,9 +379,6 @@ export async function directorCommand(
       ),
       await (options.reviewRanks ?? (() => readReviewRanks(options.director?.env)))(),
     );
-  const readPlan = options.readPlanEvidence
-    ? async () => await applyCapacity(await options.readPlanEvidence!())
-    : undefined;
   const discovery: DiscoveryProducer | undefined = options.discover ??
     (verifyEpic
       ? (scope) =>
@@ -385,6 +389,28 @@ export async function directorCommand(
           verifyClosed,
         )
       : undefined);
+  if ((command === "challenge-plan" || command === "attest-plan") && rest.length === 1) {
+    if (!discovery) throw new Error("Planning requires fresh discovery");
+    if (command === "challenge-plan") {
+      return await challengePlan(runId, discovery, options.director, options.planSource);
+    }
+    await attestPlan(
+      runId,
+      options.assessmentInput,
+      discovery,
+      options.director,
+      options.planSource,
+    );
+    return { recorded: true };
+  }
+  const readPlan = options.readPlanEvidence
+    ? async () => await applyCapacity(await options.readPlanEvidence!())
+    : discovery && isRunId(runId ?? "")
+    ? async () =>
+      await applyCapacity(
+        await readAssessedPlan(runId, discovery, options.director, options.planSource),
+      )
+    : undefined;
   if (command === "discover" && rest.length === 1) {
     return await refreshDirectorDiscovery(rest[0], discovery, options.director);
   }
@@ -806,6 +832,8 @@ export async function directorCommand(
     'attest-closed <same arguments> (stdin: {"digest":"...","complete":true})',
     "challenge-human-closed <run-id> <issue-repo> <issue> <comment-id> [<comment-id> ...]",
     'attest-human-closed <same arguments> (stdin: {"digest":"...","complete":true})',
+    "challenge-plan <run-id>",
+    'attest-plan <run-id> (stdin: {"digest":"...","places":2,"choices":[...]})',
     "challenge-limit <run-id> <allowance>",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
     "reconcile-limit <run-id> <codex|agy-claude-gpt>",
@@ -890,13 +918,14 @@ if (import.meta.main) {
   try {
     let assessmentInput: unknown;
     if (
-      ["attest-epic", "attest-limit", "attest-closed", "attest-human-closed"].includes(Deno.args[0])
+      ["attest-epic", "attest-limit", "attest-closed", "attest-human-closed", "attest-plan"]
+        .includes(Deno.args[0])
     ) {
       const decoder = new TextDecoder();
       let input = "", length = 0;
       for await (const chunk of Deno.stdin.readable) {
         length += chunk.byteLength;
-        if (length > 4096) throw new Error("Assessment input is too large");
+        if (length > 256 * 1024) throw new Error("Assessment input is too large");
         input += decoder.decode(chunk, { stream: true });
       }
       assessmentInput = JSON.parse(input + decoder.decode());

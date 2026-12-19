@@ -31,7 +31,10 @@ export async function verifyNewWorkPolicy(
     )
     .map((item) => item.key.toLowerCase());
   const evidence = await source.plan();
-  const plan = planDiscovery(snapshot, { ...evidence, active });
+  const plan = planDiscovery(snapshot, {
+    ...evidence,
+    active: [...new Set([...evidence.active, ...active])],
+  });
   const candidate = plan.find((item) => item.key === key);
   if (
     candidate?.status !== "candidate" || candidate.choice?.worker !== target.worker.model ||
