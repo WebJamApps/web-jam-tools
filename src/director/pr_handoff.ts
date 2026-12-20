@@ -10,6 +10,7 @@ import {
   recordClaudePrStart,
   recordOutcome,
   recordOutcomeAndQuestion,
+  recordPrLaunchRefusal,
   refreshPullRequestRun,
 } from "./run.ts";
 import { readRun } from "./store.ts";
@@ -71,7 +72,7 @@ export interface PrHandoffSource {
   ) => Promise<NonNullable<QueueItemEvidence["review"]>>;
 }
 
-function independentSelection(worker: WorkerRef, selection: PrSelection): boolean {
+export function independentSelection(worker: WorkerRef, selection: PrSelection): boolean {
   const label = modelIdentity(worker.model);
   if (
     !label || !selection.reviewer?.trim() || !Array.isArray(selection.contributors) ||
@@ -434,6 +435,7 @@ export async function launchPrHandoff(
     director?: DirectorOptions;
     launchClaude?: typeof runClaudeTurn;
     launchAgy?: typeof runAgyPrAction;
+    claudeBusy?: () => Promise<boolean>;
   } = {},
 ): Promise<ClaudeOutcome | AgyOutcome> {
   const saved = await readRun(runId, options.director);
@@ -441,7 +443,8 @@ export async function launchPrHandoff(
   const action = assignment?.prAction;
   if (
     !assignment || !action || action.launchConsumed || assignment.status !== "intended" ||
-    assignment.handoffs.at(-1)?.id !== handoffId || !assignment.pullRequest ||
+    assignment.handoffs.at(-1)?.id !== handoffId || assignment.handoffs.at(-1)?.launchRefusal ||
+    !assignment.pullRequest ||
     !["fix-pr", "pr-review"].includes(assignment.skill) ||
     await invocationDigest(prompt) !== action.promptDigest ||
     !prompt.startsWith(`/${assignment.skill} ${assignment.repository}#${assignment.number}\n\n`)
@@ -484,6 +487,27 @@ export async function launchPrHandoff(
   }
   let outcome: ClaudeOutcome | AgyOutcome;
   if (worker.tool === "claude-code") {
+    if (options.claudeBusy) {
+      let busy = true;
+      let refusalReason = "The Claude Code reviewer tool is busy before launch";
+      try {
+        busy = await options.claudeBusy();
+      } catch {
+        busy = true;
+        refusalReason = "Claude Code process state could not be checked before launch";
+      }
+      if (busy) {
+        await recordPrLaunchRefusal(
+          runId,
+          key,
+          handoffId,
+          "claude-code",
+          refusalReason,
+          options.director,
+        );
+        return { evidence: {}, turn: "unknown" };
+      }
+    }
     await consumePrLaunch(
       runId,
       key,
@@ -554,6 +578,16 @@ export async function launchPrHandoff(
     if (family && outcome.evidence.reportedModel === `${family.displayStem} (High)`) {
       outcome.evidence.reportedModel = worker.model;
     }
+    const afterAgy = await readRun(runId, options.director);
+    const current = "record" in afterAgy ? activeAssignment(afterAgy.record, key) : undefined;
+    const latest = current?.handoffs.at(-1);
+    if (
+      current && latest?.id === handoffId && latest.launchRefusal &&
+      !current.prAction?.launchConsumed && !latest.started &&
+      !outcome.evidence.sessionRef && !outcome.evidence.reportedModel
+    ) {
+      return outcome;
+    }
   }
   const evidence = {
     ...outcome.evidence,
@@ -576,6 +610,7 @@ export async function launchPrHandoff(
     question,
     undefined,
     options.director,
+    true,
   );
   return outcome;
 }

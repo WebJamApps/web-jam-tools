@@ -31,6 +31,19 @@ import { smallFixWorkers } from "./small_fix_assessment.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
+
+/** Check whether GitHub findings already contain a review for `head`. */
+export function hasPostedReviewForHead(findings: unknown, head: string): boolean {
+  if (!findings || typeof findings !== "object" || Array.isArray(findings)) return false;
+  const reviews = (findings as Record<string, unknown>).reviews;
+  if (!Array.isArray(reviews)) return false;
+  return reviews.some((raw) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+    const commit = (raw as Record<string, unknown>).commit;
+    return !!commit && typeof commit === "object" && !Array.isArray(commit) &&
+      (commit as Record<string, unknown>).oid === head;
+  });
+}
 const runCommand: Command = async (name, args, cwd) => {
   const result = await new Deno.Command(name, {
     args,
@@ -58,9 +71,10 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   stopped?: (assignment: Assignment) => Promise<boolean>;
   workerAuthor?: PrHandoffSource["workerAuthor"];
   verifyClaimCheckout?: typeof verifyRepairCheckout;
+  recoveryInspect?: import("./recovery.ts").RecoverySources["inspect"];
 } = {}): PrHandoffSource {
   const prs = dependencies.pullRequests ?? githubPullRequests();
-  const recovery = localRecoverySource(options);
+  const recovery = dependencies.recoveryInspect ?? localRecoverySource(options);
   const queue = dependencies.queue ?? githubQueueSource(runId, options, prs, recovery, true);
   const command = dependencies.command ?? runCommand;
   const capacity = dependencies.capacity ?? (async (worker: WorkerRef) => {
@@ -117,6 +131,10 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         skill === "pr-review" && action !== "review" ||
         skill === "fix-pr" && !["fix-small", "fix-implementer", "repair-base"].includes(action)
       ) throw new Error("The current PR does not need this action");
+      if (
+        skill === "pr-review" && item.review &&
+        hasPostedReviewForHead(item.review.findings, item.pullRequest.head)
+      ) throw new Error("A review for the current head already reached GitHub");
       const reviewer = skill === "pr-review" ? modelIdentity(worker.model) : "astra";
       const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);
       const smallWorkers = action === "fix-small" && item.review

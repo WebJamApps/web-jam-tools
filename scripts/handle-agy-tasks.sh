@@ -256,11 +256,15 @@ if [ "${1:-}" = "--director-pr-action" ]; then
   fi
   director_run="$2" director_key="$3" director_handoff="$4" director_model="$5" director_prompt="$6"
   if pgrep -x agy >/dev/null 2>&1; then
+    deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
+      --refuse "An Antigravity process is already running" "$director_run" "$director_key" "$director_handoff" "$director_model" "$director_prompt" >/dev/null 2>&1 || true
     echo "ERROR: An Antigravity process is already running; reconcile it before launch." >&2
     exit 1
   else
     pgrep_status=$?
     if [ "$pgrep_status" -ne 1 ]; then
+      deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
+        --refuse "Antigravity process state could not be checked" "$director_run" "$director_key" "$director_handoff" "$director_model" "$director_prompt" >/dev/null 2>&1 || true
       echo "ERROR: Antigravity process state could not be checked." >&2
       exit 1
     fi
