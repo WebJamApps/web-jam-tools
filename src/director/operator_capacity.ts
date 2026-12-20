@@ -3,7 +3,7 @@ import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { readCodexCapacity } from "./codex_capacity.ts";
-import { humanMessages } from "./human_messages.ts";
+import { type HumanMessage, humanMessages } from "./human_messages.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
@@ -40,6 +40,7 @@ const REPORT_KEYS = new Set([
   "resetAt",
   "resetUntil",
 ]);
+const WATERMARK_KEYS = new Set(["sessionId", "messageId", "observedAt", "cleared"]);
 
 export function allowanceTool(allowance: Allowance): WorkerTool {
   if (allowance === "codex") return "codex";
@@ -51,6 +52,23 @@ export interface ResetInput {
   resetUntil?: string;
   resetAt?: string;
   timeZone?: string;
+  /** Exact original human message reference when intervening messages arrived in the session. */
+  messageId?: string;
+  /** Digest binding the exact intervening messages inspected by the coordinator. */
+  interveningDigest?: string;
+  /** Coordinator attestation that intervening messages contain no superseding correction. */
+  noSupersedingCorrection?: boolean;
+}
+
+export interface OperatorLimitChallenge {
+  tool: WorkerTool;
+  allowance: Allowance;
+  sessionId: string;
+  messageId: string;
+  observedAt: string;
+  digest: string;
+  interveningCount?: number;
+  interveningDigest?: string;
 }
 
 export interface RecordedLimitResult {
@@ -102,6 +120,15 @@ interface Report {
   resetAt?: string;
   resetUntil?: string;
 }
+
+interface Watermark {
+  sessionId: string;
+  messageId: string;
+  observedAt: string;
+  cleared?: boolean;
+}
+
+type Watermarks = Partial<Record<Allowance, Watermark>>;
 
 function validReports(value: unknown): value is Report[] {
   if (!Array.isArray(value)) return false;
@@ -155,6 +182,24 @@ function validReports(value: unknown): value is Report[] {
   return true;
 }
 
+function validWatermarks(value: unknown): value is Watermarks | undefined {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (!allowances.includes(key as Allowance)) return false;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+    const item = raw as Record<string, unknown>;
+    if (Object.keys(item).some((field) => !WATERMARK_KEYS.has(field))) return false;
+    if (
+      typeof item.sessionId !== "string" || !item.sessionId ||
+      typeof item.messageId !== "string" || !item.messageId ||
+      typeof item.observedAt !== "string" || !Number.isFinite(Date.parse(item.observedAt)) ||
+      (item.cleared !== undefined && typeof item.cleared !== "boolean")
+    ) return false;
+  }
+  return true;
+}
+
 function hasValidHumanSessionMeta(text: string, sessionId: string): boolean {
   const metas: Record<string, unknown>[] = [];
   for (const line of text.split("\n")) {
@@ -197,56 +242,203 @@ async function readReportMessage(
   return messages[0];
 }
 
-async function challenge(runId: string, allowance: Allowance, options: DirectorOptions) {
-  if (!allowances.includes(allowance)) throw new DirectorRefusal("conflict", "Unknown allowance");
-  const { identity } = await requireOwnedRun(runId, options);
+async function messageDigest(
+  runId: string,
+  allowance: Allowance,
+  sessionId: string,
+  message: HumanMessage,
+): Promise<string> {
+  return await invocationDigest(
+    JSON.stringify({ runId, allowance, sessionId, message }),
+  );
+}
+
+async function interveningMessagesDigest(
+  runId: string,
+  allowance: Allowance,
+  sessionId: string,
+  messageId: string,
+  after: HumanMessage[],
+): Promise<string> {
+  return await invocationDigest(
+    JSON.stringify({ runId, allowance, sessionId, messageId, after }),
+  );
+}
+
+function isMessageBeforeInSession(
+  messages: HumanMessage[],
+  candidateId: string,
+  referenceId: string,
+): boolean {
+  const candidateIdx = messages.findIndex((item) => item.messageId === candidateId);
+  const referenceIdx = messages.findIndex((item) => item.messageId === referenceId);
+  return candidateIdx >= 0 && referenceIdx >= 0 && candidateIdx < referenceIdx;
+}
+
+function isSuperseded(
+  allowance: Allowance,
+  sessionId: string,
+  messageId: string,
+  observedAt: string,
+  messages: HumanMessage[],
+  reports: Report[],
+  watermarks: Watermarks | undefined,
+): boolean {
+  const candidateMs = Date.parse(observedAt);
+  const watermark = watermarks?.[allowance];
+  if (watermark) {
+    const sameAsWatermark = watermark.sessionId === sessionId && watermark.messageId === messageId;
+    if (sameAsWatermark) {
+      if (watermark.cleared === true) return true;
+    } else {
+      if (candidateMs < Date.parse(watermark.observedAt)) return true;
+      if (
+        watermark.sessionId === sessionId &&
+        isMessageBeforeInSession(messages, messageId, watermark.messageId)
+      ) return true;
+    }
+  }
+  const existing = reports.find((item) => item.allowance === allowance);
+  if (existing && !(existing.sessionId === sessionId && existing.messageId === messageId)) {
+    if (candidateMs < Date.parse(existing.observedAt)) return true;
+    if (
+      existing.sessionId === sessionId &&
+      isMessageBeforeInSession(messages, messageId, existing.messageId)
+    ) return true;
+  }
+  return false;
+}
+
+async function readCoordinatorMessages(
+  sessionId: string,
+  options: DirectorOptions,
+): Promise<HumanMessage[]> {
   const session = await readCodexSession(options);
-  const latest = humanMessages(session.text).at(-1);
+  if (session.threadId !== sessionId || !hasValidHumanSessionMeta(session.text, sessionId)) {
+    throw new DirectorRefusal("unreadable", "The coordinator session cannot be verified");
+  }
+  return humanMessages(session.text);
+}
+
+async function challenge(
+  runId: string,
+  allowance: Allowance,
+  options: DirectorOptions = {},
+  messageId?: string,
+): Promise<OperatorLimitChallenge> {
+  if (!allowances.includes(allowance)) throw new DirectorRefusal("conflict", "Unknown allowance");
+  const { identity, record } = await requireOwnedRun(runId, options);
+  const messages = await readCoordinatorMessages(identity.sessionId, options);
   const now = (options.now?.() ?? new Date()).getTime();
-  const at = latest && Date.parse(latest.timestamp);
+  if (!Number.isFinite(now)) {
+    throw new DirectorRefusal("unreadable", "Current clock is invalid");
+  }
+  if (messageId === undefined) {
+    const latest = messages.at(-1);
+    const at = latest && Date.parse(latest.timestamp);
+    if (!latest || !Number.isFinite(at) || at! > now || now - at! > FIVE_MINUTES_MS) {
+      throw new DirectorRefusal("unreadable", "A recent human message is required");
+    }
+    return {
+      tool: allowanceTool(allowance),
+      allowance,
+      sessionId: identity.sessionId,
+      messageId: latest.messageId,
+      observedAt: latest.timestamp,
+      digest: await messageDigest(runId, allowance, identity.sessionId, latest),
+    };
+  }
+  if (typeof messageId !== "string" || !messageId.trim()) {
+    throw new DirectorRefusal("conflict", "An exact message identifier is required");
+  }
+  const matches = messages.map((message, index) => ({ message, index })).filter(({ message }) =>
+    message.messageId === messageId
+  );
+  if (matches.length !== 1) {
+    throw new DirectorRefusal("unreadable", "The referenced human message cannot be verified");
+  }
+  const { message: target, index } = matches[0];
+  const at = Date.parse(target.timestamp);
+  if (!Number.isFinite(at) || at > now) {
+    throw new DirectorRefusal("unreadable", "The referenced human message timestamp is invalid");
+  }
+  const reports = record.operatorLimits ?? [];
+  if (!validReports(reports) || !validWatermarks(record.operatorLimitWatermarks)) {
+    throw new DirectorRefusal("unreadable", "The saved operator reports are unreadable");
+  }
   if (
-    session.threadId !== identity.sessionId || !latest || !Number.isFinite(at) ||
-    at! > now || now - at! > FIVE_MINUTES_MS
+    isSuperseded(
+      allowance,
+      identity.sessionId,
+      target.messageId,
+      target.timestamp,
+      messages,
+      reports,
+      record.operatorLimitWatermarks as Watermarks | undefined,
+    )
   ) {
-    throw new DirectorRefusal("unreadable", "A recent human message is required");
+    throw new DirectorRefusal("conflict", "The referenced operator report has been superseded");
+  }
+  const after = messages.slice(index + 1);
+  const digest = await messageDigest(runId, allowance, identity.sessionId, target);
+  if (after.length > 0) {
+    return {
+      tool: allowanceTool(allowance),
+      allowance,
+      sessionId: identity.sessionId,
+      messageId: target.messageId,
+      observedAt: target.timestamp,
+      digest,
+      interveningCount: after.length,
+      interveningDigest: await interveningMessagesDigest(
+        runId,
+        allowance,
+        identity.sessionId,
+        target.messageId,
+        after,
+      ),
+    };
   }
   return {
     tool: allowanceTool(allowance),
     allowance,
     sessionId: identity.sessionId,
-    messageId: latest.messageId,
-    observedAt: latest.timestamp,
-    digest: await invocationDigest(
-      JSON.stringify({ runId, allowance, sessionId: identity.sessionId, message: latest }),
-    ),
+    messageId: target.messageId,
+    observedAt: target.timestamp,
+    digest,
+    interveningCount: 0,
   };
+}
+
+function hasResetSpec(reset: ResetInput | undefined): boolean {
+  return reset !== undefined &&
+    (reset.resetUntil !== undefined || reset.resetAt !== undefined || reset.timeZone !== undefined);
 }
 
 function resolveAttestedReset(
   observedAt: string,
   reset: ResetInput | undefined,
 ): { resolved: ResolvedResetTime; resetUntil?: string } | undefined {
-  if (reset === undefined) return undefined;
-  const hasUntil = reset.resetUntil !== undefined;
-  const hasAt = reset.resetAt !== undefined;
-  const hasZone = reset.timeZone !== undefined;
-  if (!hasUntil && !hasAt && !hasZone) return undefined;
+  if (!hasResetSpec(reset)) return undefined;
+  const hasUntil = reset!.resetUntil !== undefined;
+  const hasAt = reset!.resetAt !== undefined;
+  const hasZone = reset!.timeZone !== undefined;
   try {
     if (hasUntil) {
-      const resolved = resolveResetTime(reset.resetUntil!, observedAt, reset.timeZone);
+      const resolved = resolveResetTime(reset!.resetUntil!, observedAt, reset!.timeZone);
       if (hasAt) {
-        const checked = parseStrictResetInstant(reset.resetAt!, observedAt, resolved.timeZone);
+        const checked = parseStrictResetInstant(reset!.resetAt!, observedAt, resolved.timeZone);
         if (checked.resetAt !== resolved.resetAt) {
           throw new Error("Reset instant does not match the resolved reset expression");
         }
       }
-      return { resolved, resetUntil: reset.resetUntil!.trim() };
+      return { resolved, resetUntil: reset!.resetUntil!.trim() };
     }
     if (hasAt) {
-      if (!hasZone || typeof reset.timeZone !== "string" || !reset.timeZone.trim()) {
+      if (!hasZone || typeof reset!.timeZone !== "string" || !reset!.timeZone.trim()) {
         throw new Error("A time zone is required with a reset instant");
       }
-      const resolved = parseStrictResetInstant(reset.resetAt!, observedAt, reset.timeZone);
+      const resolved = parseStrictResetInstant(reset!.resetAt!, observedAt, reset!.timeZone);
       return { resolved };
     }
     throw new Error("A reset time is required when a time zone is supplied");
@@ -256,6 +448,25 @@ function resolveAttestedReset(
       error instanceof Error ? error.message : "Reset time is ambiguous",
     );
   }
+}
+
+function resultForReport(report: Report): RecordedLimitResult {
+  const tool = allowanceTool(report.allowance);
+  if (report.resetAt !== undefined && report.timeZone !== undefined) {
+    return {
+      tool,
+      allowance: report.allowance,
+      observedAt: report.observedAt,
+      timeZone: report.timeZone,
+      resetAt: report.resetAt,
+      displayReset: formatResolvedReset(report.resetAt, report.timeZone),
+    };
+  }
+  return {
+    tool,
+    allowance: report.allowance,
+    observedAt: report.observedAt,
+  };
 }
 
 /** A current provider reading, not an elapsed timer, clears a saved operator limit. */
@@ -272,7 +483,7 @@ export async function reconcileOperatorLimit(
     );
   }
   const { record } = await requireOwnedRun(runId, options);
-  if (!validReports(record.operatorLimits)) {
+  if (!validReports(record.operatorLimits) || !validWatermarks(record.operatorLimitWatermarks)) {
     throw new DirectorRefusal("unreadable", "No operator limit can be reconciled");
   }
   const matches = record.operatorLimits.filter((item: Report) => item?.allowance === allowance);
@@ -297,7 +508,9 @@ export async function reconcileOperatorLimit(
     throw new DirectorRefusal("conflict", "Fresh provider capacity is unavailable or unknown");
   }
   await updateRun(runId, (current) => {
-    if (!validReports(current.operatorLimits)) {
+    if (
+      !validReports(current.operatorLimits) || !validWatermarks(current.operatorLimitWatermarks)
+    ) {
       throw new DirectorRefusal("conflict", "The operator limit changed");
     }
     const currentMatches = current.operatorLimits.filter((item: Report) =>
@@ -306,11 +519,21 @@ export async function reconcileOperatorLimit(
     if (currentMatches.length !== 1 || JSON.stringify(currentMatches[0]) !== fingerprint) {
       throw new DirectorRefusal("conflict", "The operator limit changed");
     }
+    const watermarks: Watermarks = {
+      ...(current.operatorLimitWatermarks as Watermarks | undefined),
+      [allowance]: {
+        sessionId: currentMatches[0].sessionId,
+        messageId: currentMatches[0].messageId,
+        observedAt: currentMatches[0].observedAt,
+        cleared: true,
+      },
+    };
     return {
       ...current,
       operatorLimits: current.operatorLimits.filter((item: Report) =>
         item?.allowance !== allowance
       ),
+      operatorLimitWatermarks: watermarks,
     };
   }, options);
 }
@@ -325,56 +548,207 @@ export async function attestOperatorLimit(
   options: DirectorOptions = {},
   reset?: ResetInput,
 ): Promise<RecordedLimitResult> {
+  if (!allowances.includes(allowance)) throw new DirectorRefusal("conflict", "Unknown allowance");
   if (!exhausted || !/^[a-f0-9]{64}$/.test(digest)) {
     throw new DirectorRefusal("conflict", "An exhausted judgment is required");
   }
-  const report = await challenge(runId, allowance, options);
-  if (report.digest !== digest) {
-    throw new DirectorRefusal("conflict", "The operator report changed");
+  if (
+    reset?.noSupersedingCorrection === false ||
+    (reset?.messageId !== undefined && (typeof reset.messageId !== "string" || !reset.messageId)) ||
+    (reset?.interveningDigest !== undefined &&
+      (typeof reset.interveningDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(reset.interveningDigest)))
+  ) {
+    throw new DirectorRefusal("conflict", "Invalid operator limit reference or verification");
   }
-  const resolved = resolveAttestedReset(report.observedAt, reset);
-  const entry: Report = {
-    tool: report.tool,
-    allowance: report.allowance,
-    sessionId: report.sessionId,
-    messageId: report.messageId,
-    observedAt: report.observedAt,
-    digest: report.digest,
-    status: "exhausted",
-    ...(resolved
-      ? {
-        timeZone: resolved.resolved.timeZone,
-        resetAt: resolved.resolved.resetAt,
-        ...(resolved.resetUntil ? { resetUntil: resolved.resetUntil } : {}),
-      }
-      : {}),
+  const { identity } = await requireOwnedRun(runId, options);
+  const messages = await readCoordinatorMessages(identity.sessionId, options);
+  const now = (options.now?.() ?? new Date()).getTime();
+  if (!Number.isFinite(now)) {
+    throw new DirectorRefusal("unreadable", "Current clock is invalid");
+  }
+  const datedRequest = hasResetSpec(reset);
+  let target: HumanMessage | undefined;
+  let targetIndex = -1;
+  if (reset?.messageId !== undefined) {
+    const found = messages.map((message, index) => ({ message, index })).filter(({ message }) =>
+      message.messageId === reset.messageId
+    );
+    if (found.length !== 1) {
+      throw new DirectorRefusal("unreadable", "The referenced human message cannot be verified");
+    }
+    target = found[0].message;
+    targetIndex = found[0].index;
+    const actualDigest = await messageDigest(runId, allowance, identity.sessionId, target);
+    if (actualDigest !== digest) {
+      throw new DirectorRefusal("conflict", "The operator report changed");
+    }
+  } else {
+    const latest = messages.at(-1);
+    if (!latest) throw new DirectorRefusal("unreadable", "A recent human message is required");
+    const latestDigest = await messageDigest(runId, allowance, identity.sessionId, latest);
+    if (latestDigest !== digest) {
+      throw new DirectorRefusal("conflict", "The operator report changed");
+    }
+    target = latest;
+    targetIndex = messages.length - 1;
+  }
+
+  const at = Date.parse(target.timestamp);
+  if (!Number.isFinite(at) || at > now) {
+    throw new DirectorRefusal("unreadable", "A recent human message is required");
+  }
+  const after = messages.slice(targetIndex + 1);
+  if (after.length > 0) {
+    if (!datedRequest) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Intervening messages require a dated reset report with verified non-superseding check",
+      );
+    }
+    if (reset?.noSupersedingCorrection !== true || !reset.interveningDigest) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Intervening human messages require verified no-superseding-correction attestation",
+      );
+    }
+    const expectedIntervening = await interveningMessagesDigest(
+      runId,
+      allowance,
+      identity.sessionId,
+      target.messageId,
+      after,
+    );
+    if (reset.interveningDigest !== expectedIntervening) {
+      throw new DirectorRefusal("conflict", "Intervening human messages changed");
+    }
+  } else if (reset?.interveningDigest !== undefined) {
+    throw new DirectorRefusal("conflict", "Intervening human messages changed");
+  }
+
+  if (!datedRequest && now - at > FIVE_MINUTES_MS) {
+    throw new DirectorRefusal("unreadable", "A recent human message is required");
+  }
+
+  const resolved = resolveAttestedReset(target.timestamp, reset);
+  if (resolved && Date.parse(resolved.resolved.resetAt) <= now) {
+    throw new DirectorRefusal("conflict", "The stated reset time has already passed");
+  }
+
+  const report = {
+    tool: allowanceTool(allowance),
+    allowance,
+    sessionId: identity.sessionId,
+    messageId: target.messageId,
+    observedAt: target.timestamp,
+    digest,
   };
+  let savedEntry: Report | undefined;
   await updateRun(runId, (record) => {
     const reports = record.operatorLimits ?? [];
-    if (!validReports(reports)) {
+    if (!validReports(reports) || !validWatermarks(record.operatorLimitWatermarks)) {
       throw new DirectorRefusal("unreadable", "The saved operator reports are unreadable");
     }
-    const existing = reports.find((item: Report) => item.allowance === allowance);
-    if (existing && Date.parse(existing.observedAt) > Date.parse(report.observedAt)) {
-      throw new DirectorRefusal("conflict", "A newer operator report already exists");
+    const watermarks = record.operatorLimitWatermarks as Watermarks | undefined;
+    if (
+      isSuperseded(
+        allowance,
+        report.sessionId,
+        report.messageId,
+        report.observedAt,
+        messages,
+        reports,
+        watermarks,
+      )
+    ) {
+      throw new DirectorRefusal("conflict", "The operator report has been superseded");
     }
+    const existing = reports.find((item: Report) => item.allowance === allowance);
+    const existingExhausted = existing !== undefined &&
+      (existing.status ?? "exhausted") === "exhausted";
+    const sameMessage = existing !== undefined &&
+      existing.sessionId === report.sessionId &&
+      existing.messageId === report.messageId;
+    const existingHasDeadline = existingExhausted &&
+      existing.resetAt !== undefined && existing.timeZone !== undefined;
+    const existingLiveDeadline = existingHasDeadline && now < Date.parse(existing.resetAt!);
+
+    if (sameMessage && existingExhausted) {
+      if (existingHasDeadline && !resolved) {
+        // Retry without reset fields preserves the saved deadline intact.
+        savedEntry = existing;
+        return record;
+      }
+      if (existingHasDeadline && resolved) {
+        if (
+          resolved.resolved.resetAt === existing.resetAt &&
+          resolved.resolved.timeZone === existing.timeZone
+        ) {
+          savedEntry = existing;
+          return record;
+        }
+        throw new DirectorRefusal(
+          "conflict",
+          "A conflicting reset time cannot reinterpret the same operator report",
+        );
+      }
+      if (!existingHasDeadline && resolved) {
+        throw new DirectorRefusal(
+          "conflict",
+          "An existing undated operator report cannot be reinterpreted with a reset time",
+        );
+      }
+      savedEntry = existing;
+      return record;
+    }
+
+    if (!sameMessage && existingLiveDeadline) {
+      if (!resolved) {
+        // An undated reminder while a live dated outage is active preserves the saved deadline.
+        savedEntry = existing;
+        return record;
+      }
+      if (Date.parse(resolved.resolved.resetAt) < Date.parse(existing.resetAt!)) {
+        throw new DirectorRefusal(
+          "conflict",
+          "A verified correction is required to shorten an active outage deadline",
+        );
+      }
+    }
+
+    const entry: Report = {
+      tool: report.tool,
+      allowance: report.allowance,
+      sessionId: report.sessionId,
+      messageId: report.messageId,
+      observedAt: report.observedAt,
+      digest: report.digest,
+      status: "exhausted",
+      ...(resolved
+        ? {
+          timeZone: resolved.resolved.timeZone,
+          resetAt: resolved.resolved.resetAt,
+          ...(resolved.resetUntil ? { resetUntil: resolved.resetUntil } : {}),
+        }
+        : {}),
+    };
+    savedEntry = entry;
+    const nextWatermarks: Watermarks = {
+      ...watermarks,
+      [allowance]: {
+        sessionId: report.sessionId,
+        messageId: report.messageId,
+        observedAt: report.observedAt,
+        cleared: false,
+      },
+    };
     return {
       ...record,
       operatorLimits: [...reports.filter((item: Report) => item.allowance !== allowance), entry],
+      operatorLimitWatermarks: nextWatermarks,
     };
   }, options);
-  return {
-    tool: report.tool,
-    allowance: report.allowance,
-    observedAt: report.observedAt,
-    ...(resolved
-      ? {
-        timeZone: resolved.resolved.timeZone,
-        resetAt: resolved.resolved.resetAt,
-        displayReset: resolved.resolved.displayReset,
-      }
-      : {}),
-  };
+  return resultForReport(savedEntry!);
 }
 
 /** A fresh direct human message may also report usable capacity for one named allowance. */
@@ -388,6 +762,7 @@ export async function attestOperatorAvailability(
   if (!available || !/^[a-f0-9]{64}$/.test(digest)) {
     throw new DirectorRefusal("conflict", "A usable-capacity judgment is required");
   }
+  // Strictly latest direct human message within 5 minutes in the current session.
   const report = await challenge(runId, allowance, options);
   if (report.digest !== digest) {
     throw new DirectorRefusal("conflict", "The operator report changed");
@@ -402,9 +777,18 @@ export async function attestOperatorAvailability(
       throw new DirectorRefusal("conflict", "The operator reports changed");
     }
     const reports = current.operatorLimits ?? [];
-    if (!validReports(reports)) {
+    if (!validReports(reports) || !validWatermarks(current.operatorLimitWatermarks)) {
       throw new DirectorRefusal("unreadable", "The saved operator reports are unreadable");
     }
+    const nextWatermarks: Watermarks = {
+      ...(current.operatorLimitWatermarks as Watermarks | undefined),
+      [allowance]: {
+        sessionId: report.sessionId,
+        messageId: report.messageId,
+        observedAt: report.observedAt,
+        cleared: false,
+      },
+    };
     return {
       ...current,
       operatorLimits: [...reports.filter((item: Report) => item.allowance !== allowance), {
@@ -416,26 +800,35 @@ export async function attestOperatorAvailability(
         digest: report.digest,
         status: "available",
       }],
+      operatorLimitWatermarks: nextWatermarks,
     };
   }, options);
 }
 
-/** A verified newer message from Josh may explicitly correct an active exhaustion report. */
+/** A verified newer message from Josh may explicitly clear, mark available, or shorten an outage. */
 export async function correctOperatorLimit(
   runId: string,
   allowance: Allowance,
   digest: string,
   correction: OperatorLimitCorrection,
   options: DirectorOptions = {},
+  reset?: ResetInput,
 ): Promise<{
   corrected: true;
   allowance: Allowance;
   tool: WorkerTool;
-  status: "cleared" | "available";
+  status: "cleared" | "available" | "exhausted";
+  timeZone?: string;
+  resetAt?: string;
+  displayReset?: string;
 }> {
+  const hasReset = hasResetSpec(reset);
   if (
     !correction || correction.corrected !== true ||
     (correction.available !== undefined && typeof correction.available !== "boolean") ||
+    (correction.available === true && hasReset) ||
+    reset?.messageId !== undefined || reset?.interveningDigest !== undefined ||
+    reset?.noSupersedingCorrection !== undefined ||
     !/^[a-f0-9]{64}$/.test(digest)
   ) {
     throw new DirectorRefusal("conflict", "A verified operator correction is required");
@@ -444,8 +837,14 @@ export async function correctOperatorLimit(
   if (report.digest !== digest) {
     throw new DirectorRefusal("conflict", "The operator report changed");
   }
-  const { record } = await requireOwnedRun(runId, options);
-  if (!validReports(record.operatorLimits)) {
+  const now = (options.now?.() ?? new Date()).getTime();
+  const resolved = resolveAttestedReset(report.observedAt, reset);
+  if (resolved && Date.parse(resolved.resolved.resetAt) <= now) {
+    throw new DirectorRefusal("conflict", "The corrected reset time has already passed");
+  }
+  const { record, identity } = await requireOwnedRun(runId, options);
+  const messages = await readCoordinatorMessages(identity.sessionId, options);
+  if (!validReports(record.operatorLimits) || !validWatermarks(record.operatorLimitWatermarks)) {
     throw new DirectorRefusal("unreadable", "The saved operator reports are unreadable");
   }
   const matches = record.operatorLimits.filter((item: Report) => item.allowance === allowance);
@@ -455,7 +854,9 @@ export async function correctOperatorLimit(
   const existing = matches[0];
   if (
     (existing.sessionId === report.sessionId && existing.messageId === report.messageId) ||
-    Date.parse(report.observedAt) < Date.parse(existing.observedAt)
+    Date.parse(report.observedAt) < Date.parse(existing.observedAt) ||
+    (existing.sessionId === report.sessionId &&
+      isMessageBeforeInSession(messages, report.messageId, existing.messageId))
   ) {
     throw new DirectorRefusal("conflict", "A correction requires a newer human message");
   }
@@ -465,33 +866,67 @@ export async function correctOperatorLimit(
       throw new DirectorRefusal("conflict", "The operator reports changed");
     }
     const reports = current.operatorLimits ?? [];
-    if (!validReports(reports)) {
+    if (!validReports(reports) || !validWatermarks(current.operatorLimitWatermarks)) {
       throw new DirectorRefusal("unreadable", "The saved operator reports are unreadable");
     }
     const remaining = reports.filter((item: Report) => item.allowance !== allowance);
+    const nextWatermarks: Watermarks = {
+      ...(current.operatorLimitWatermarks as Watermarks | undefined),
+      [allowance]: {
+        sessionId: report.sessionId,
+        messageId: report.messageId,
+        observedAt: report.observedAt,
+        cleared: correction.available !== true && !resolved,
+      },
+    };
+    const nextLimits = correction.available === true
+      ? [
+        ...remaining,
+        {
+          tool: report.tool,
+          allowance: report.allowance,
+          sessionId: report.sessionId,
+          messageId: report.messageId,
+          observedAt: report.observedAt,
+          digest: report.digest,
+          status: "available" as const,
+        },
+      ]
+      : resolved
+      ? [
+        ...remaining,
+        {
+          tool: report.tool,
+          allowance: report.allowance,
+          sessionId: report.sessionId,
+          messageId: report.messageId,
+          observedAt: report.observedAt,
+          digest: report.digest,
+          status: "exhausted" as const,
+          timeZone: resolved.resolved.timeZone,
+          resetAt: resolved.resolved.resetAt,
+          ...(resolved.resetUntil ? { resetUntil: resolved.resetUntil } : {}),
+        },
+      ]
+      : remaining;
     return {
       ...current,
-      operatorLimits: correction.available === true
-        ? [
-          ...remaining,
-          {
-            tool: report.tool,
-            allowance: report.allowance,
-            sessionId: report.sessionId,
-            messageId: report.messageId,
-            observedAt: report.observedAt,
-            digest: report.digest,
-            status: "available",
-          },
-        ]
-        : remaining,
+      operatorLimits: nextLimits,
+      operatorLimitWatermarks: nextWatermarks,
     };
   }, options);
   return {
     corrected: true,
     allowance,
     tool: report.tool,
-    status: correction.available === true ? "available" : "cleared",
+    status: correction.available === true ? "available" : resolved ? "exhausted" : "cleared",
+    ...(resolved
+      ? {
+        timeZone: resolved.resolved.timeZone,
+        resetAt: resolved.resolved.resetAt,
+        displayReset: resolved.resolved.displayReset,
+      }
+      : {}),
   };
 }
 
@@ -508,6 +943,9 @@ export async function inspectOperatorCapacity(
   const identity = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
   if (!("record" in saved) || saved.record.coordinator.sessionId !== identity.sessionId) {
+    return { status: "unknown", invalid: true };
+  }
+  if (!validWatermarks(saved.record.operatorLimitWatermarks)) {
     return { status: "unknown", invalid: true };
   }
   if (saved.record.operatorLimits === undefined) return { status: "none" };
@@ -538,9 +976,7 @@ export async function inspectOperatorCapacity(
       report.observedAt,
       options,
     );
-    const digest = await invocationDigest(
-      JSON.stringify({ runId, allowance, sessionId: report.sessionId, message }),
-    );
+    const digest = await messageDigest(runId, allowance, report.sessionId, message);
     if (digest !== report.digest) return { status: "unknown", invalid: true };
     const at = Date.parse(message.timestamp);
     const now = (options.now?.() ?? new Date()).getTime();
@@ -612,6 +1048,7 @@ export async function revalidateOperatorLimits(
   options: DirectorOptions = {},
 ): Promise<{ valid: boolean; reports: RevalidatedOperatorLimit[] }> {
   const { record } = await requireOwnedRun(runId, options);
+  if (!validWatermarks(record.operatorLimitWatermarks)) return { valid: false, reports: [] };
   if (record.operatorLimits === undefined) return { valid: true, reports: [] };
   if (!validReports(record.operatorLimits)) return { valid: false, reports: [] };
   const reports: RevalidatedOperatorLimit[] = [];

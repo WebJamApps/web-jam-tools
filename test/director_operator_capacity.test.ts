@@ -931,3 +931,478 @@ Deno.test("dated outage keeps Opus->Neon fallback plan valid past five minutes a
       "reassess",
     );
   }));
+
+Deno.test("live deadline survives retries and undated reminders, rejects conflicting reinterpretations, and requires correction to shorten", () =>
+  withDirectorFixture(async (fx) => {
+    const t0 = new Date("2026-12-20T15:00:00.000Z");
+    const tPlus2m = new Date("2026-12-20T15:02:00.000Z");
+    const tPlus3m = new Date("2026-12-20T15:03:00.000Z");
+    const tPlus6m = new Date("2026-12-20T15:06:00.000Z");
+    const tPlus10m = new Date("2026-12-20T15:10:00.000Z");
+    const tShortenedBefore = new Date("2026-12-21T23:59:00.000Z");
+    const tShortenedAt = new Date("2026-12-22T00:00:00.000Z");
+    const opts = (time: Date) => fx.options(SESSION_A, { now: () => time });
+
+    await fx.session(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, opts(t0));
+
+    // Record Tuesday 7 p.m. Eastern (2026-12-23T00:00:00.000Z).
+    await fx.human(SESSION_A, "Claude Code is out until Tuesday at 7 p.m. Eastern.", t0);
+    const first = await challengeOperatorLimit(run.runId, "claude-code", opts(t0));
+    const recorded = await attestOperatorLimit(
+      run.runId,
+      "claude-code",
+      first.digest,
+      true,
+      opts(t0),
+      { resetUntil: "Tuesday at 7 p.m. Eastern" },
+    );
+    assertEquals(recorded.resetAt, "2026-12-23T00:00:00.000Z");
+
+    // Replaying the exact same exhausted digest with no reset fields preserves the deadline.
+    const retried = await attestOperatorLimit(
+      run.runId,
+      "claude-code",
+      first.digest,
+      true,
+      opts(t0),
+    );
+    assertEquals(retried.resetAt, "2026-12-23T00:00:00.000Z");
+    assertEquals(await operatorCapacity(run.runId, "claude-code", opts(tPlus6m)), "exhausted");
+
+    // Reinterpreting the same message with a conflicting reset time is rejected.
+    await assertRejects(
+      () =>
+        attestOperatorLimit(run.runId, "claude-code", first.digest, true, opts(t0), {
+          resetUntil: "Monday at 7 p.m. Eastern",
+        }),
+      Error,
+      "conflicting reset time",
+    );
+
+    // A newer undated reminder while the deadline is live preserves the original deadline.
+    await fx.human(SESSION_A, "Reminder: Claude Code is still out.", tPlus2m);
+    const reminder = await challengeOperatorLimit(run.runId, "claude-code", opts(tPlus2m));
+    const preserved = await attestOperatorLimit(
+      run.runId,
+      "claude-code",
+      reminder.digest,
+      true,
+      opts(tPlus2m),
+    );
+    assertEquals(preserved.observedAt, t0.toISOString());
+    assertEquals(preserved.resetAt, "2026-12-23T00:00:00.000Z");
+    assertEquals(await operatorCapacity(run.runId, "claude-code", opts(tPlus10m)), "exhausted");
+
+    // A newer message cannot shorten an active deadline through attestOperatorLimit.
+    await fx.human(
+      SESSION_A,
+      "Correction: Claude Code actually resets Monday at 7 p.m. Eastern.",
+      tPlus3m,
+    );
+    const shorter = await challengeOperatorLimit(run.runId, "claude-code", opts(tPlus3m));
+    await assertRejects(
+      () =>
+        attestOperatorLimit(run.runId, "claude-code", shorter.digest, true, opts(tPlus3m), {
+          resetUntil: "Monday at 7 p.m. Eastern",
+        }),
+      Error,
+      "verified correction",
+    );
+
+    // Explicit verified correction can shorten the active deadline.
+    const shortened = await correctOperatorLimit(
+      run.runId,
+      "claude-code",
+      shorter.digest,
+      { corrected: true },
+      opts(tPlus3m),
+      { resetUntil: "Monday at 7 p.m. Eastern" },
+    );
+    assertEquals(shortened.status, "exhausted");
+    assertEquals(shortened.resetAt, "2026-12-22T00:00:00.000Z");
+    assertEquals(
+      await operatorCapacity(run.runId, "claude-code", opts(tShortenedBefore)),
+      "exhausted",
+    );
+    assertEquals(await operatorCapacity(run.runId, "claude-code", opts(tShortenedAt)), "unknown");
+
+    // An existing undated exhaustion report cannot be reinterpreted with a reset time on the same message.
+    await fx.human(SESSION_A, "agy Claude is out right now.", tPlus3m);
+    const undated = await challengeOperatorLimit(run.runId, "agy-claude-gpt", opts(tPlus3m));
+    await attestOperatorLimit(run.runId, "agy-claude-gpt", undated.digest, true, opts(tPlus3m));
+    await assertRejects(
+      () =>
+        attestOperatorLimit(run.runId, "agy-claude-gpt", undated.digest, true, opts(tPlus3m), {
+          resetUntil: "Tuesday at 7 p.m. Eastern",
+        }),
+      Error,
+      "cannot be reinterpreted",
+    );
+  }));
+
+Deno.test("dated report stays tied to its original message across intervening replies without renewing stale positives", () =>
+  withDirectorFixture(async (fx) => {
+    const t0 = new Date("2026-12-20T15:00:00.000Z");
+    const tPlus1m = new Date("2026-12-20T15:01:00.000Z");
+    const tPlus6m = new Date("2026-12-20T15:06:00.000Z");
+    const tPlus7m = new Date("2026-12-20T15:07:00.000Z");
+    const tPlus8m = new Date("2026-12-20T15:08:00.000Z");
+    const tPlus9m = new Date("2026-12-20T15:09:00.000Z");
+    const tPlus15m = new Date("2026-12-20T15:15:00.000Z");
+    const tMinBeforeReset = new Date("2026-12-22T23:59:00.000Z");
+    const tAtReset = new Date("2026-12-23T00:00:00.000Z");
+    const opts = (time: Date) => fx.options(SESSION_A, { now: () => time });
+
+    await fx.session(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, opts(t0));
+
+    // Original dated report M1.
+    await fx.human(SESSION_A, "Claude Code is out until Tuesday at 7 p.m. Eastern.", t0);
+    const c1 = await challengeOperatorLimit(run.runId, "claude-code", opts(t0));
+
+    // Intervening unrelated reply M2 arrives before attestation.
+    await fx.human(SESSION_A, "Also keep an eye on the open PR queue.", tPlus1m);
+
+    // Blind attestation of c1 without inspecting M2 is rejected.
+    await assertRejects(
+      () =>
+        attestOperatorLimit(run.runId, "claude-code", c1.digest, true, opts(tPlus1m), {
+          resetUntil: "Tuesday at 7 p.m. Eastern",
+        }),
+      Error,
+      "operator report changed",
+    );
+
+    // Guarded re-challenge against exact original messageId works even past 5 minutes.
+    const c2 = await challengeOperatorLimit(run.runId, "claude-code", opts(tPlus6m), c1.messageId);
+    assertEquals(c2.digest, c1.digest);
+    assertEquals(c2.observedAt, t0.toISOString());
+    assertEquals(c2.interveningCount, 1);
+    assert(typeof c2.interveningDigest === "string");
+
+    // Missing noSupersedingCorrection verification is rejected.
+    await assertRejects(
+      () =>
+        attestOperatorLimit(run.runId, "claude-code", c2.digest, true, opts(tPlus6m), {
+          resetUntil: "Tuesday at 7 p.m. Eastern",
+          messageId: c2.messageId,
+          interveningDigest: c2.interveningDigest,
+        }),
+      Error,
+      "no-superseding-correction",
+    );
+
+    // Undated attestation cannot bypass intervening replies.
+    await assertRejects(
+      () =>
+        attestOperatorLimit(run.runId, "claude-code", c2.digest, true, opts(tPlus1m), {
+          messageId: c2.messageId,
+          interveningDigest: c2.interveningDigest,
+          noSupersedingCorrection: true,
+        }),
+      Error,
+      "dated reset report",
+    );
+
+    // If another reply M3 arrives before attest, stale interveningDigest is rejected.
+    await fx.human(SESSION_A, "Thanks, keep going.", tPlus7m);
+    await assertRejects(
+      () =>
+        attestOperatorLimit(run.runId, "claude-code", c2.digest, true, opts(tPlus7m), {
+          resetUntil: "Tuesday at 7 p.m. Eastern",
+          messageId: c2.messageId,
+          interveningDigest: c2.interveningDigest,
+          noSupersedingCorrection: true,
+        }),
+      Error,
+      "Intervening human messages changed",
+    );
+
+    // Re-challenging M1 after M3 and attesting with verified non-superseding digest succeeds.
+    const c3 = await challengeOperatorLimit(run.runId, "claude-code", opts(tPlus7m), c1.messageId);
+    assertEquals(c3.interveningCount, 2);
+    const saved = await attestOperatorLimit(
+      run.runId,
+      "claude-code",
+      c3.digest,
+      true,
+      opts(tPlus7m),
+      {
+        resetUntil: "Tuesday at 7 p.m. Eastern",
+        messageId: c3.messageId,
+        interveningDigest: c3.interveningDigest,
+        noSupersedingCorrection: true,
+      },
+    );
+    assertEquals(saved.observedAt, t0.toISOString());
+    assertEquals(saved.resetAt, "2026-12-23T00:00:00.000Z");
+    assertEquals(
+      await operatorCapacity(run.runId, "claude-code", opts(tMinBeforeReset)),
+      "exhausted",
+    );
+    assertEquals(await operatorCapacity(run.runId, "claude-code", opts(tAtReset)), "unknown");
+
+    // Once corrected by a newer message M4, replaying M1 is rejected as superseded.
+    await fx.human(SESSION_A, "Correction: Claude Code is available again.", tPlus8m);
+    const corr = await challengeOperatorLimit(run.runId, "claude-code", opts(tPlus8m));
+    await correctOperatorLimit(
+      run.runId,
+      "claude-code",
+      corr.digest,
+      { corrected: true },
+      opts(tPlus8m),
+    );
+    await assertRejects(
+      () => challengeOperatorLimit(run.runId, "claude-code", opts(tPlus8m), c1.messageId),
+      Error,
+      "superseded",
+    );
+    await assertRejects(
+      () =>
+        attestOperatorLimit(run.runId, "claude-code", c3.digest, true, opts(tPlus8m), {
+          resetUntil: "Tuesday at 7 p.m. Eastern",
+          messageId: c1.messageId,
+          interveningDigest: c3.interveningDigest,
+          noSupersedingCorrection: true,
+        }),
+      Error,
+      "Intervening human messages changed",
+    );
+
+    // Positive capacity stays strictly latest-message, 5-minute, and current-session limited.
+    await fx.human(SESSION_A, "Claude Code has usable capacity now.", tPlus9m);
+    const pos = await challengeOperatorLimit(run.runId, "claude-code", opts(tPlus9m));
+    // Re-challenging the old positive past 5 minutes cannot renew it via attestOperatorAvailability.
+    const stalePos = await challengeOperatorLimit(
+      run.runId,
+      "claude-code",
+      opts(tPlus15m),
+      pos.messageId,
+    );
+    assertEquals(stalePos.digest, pos.digest);
+    await assertRejects(
+      () =>
+        attestOperatorAvailability(run.runId, "claude-code", stalePos.digest, true, opts(tPlus15m)),
+      Error,
+      "recent human message",
+    );
+    // An intervening message after a positive also blocks attestOperatorAvailability for the older digest.
+    await fx.human(SESSION_A, "Unrelated follow-up.", tPlus9m);
+    await assertRejects(
+      () => attestOperatorAvailability(run.runId, "claude-code", pos.digest, true, opts(tPlus9m)),
+      Error,
+      "operator report changed",
+    );
+  }));
+
+Deno.test("plan confirmation refreshes expired availability at attestation, holds only dependent choices, and rejects other changes", () =>
+  withDirectorFixture(async (fx) => {
+    const t0 = new Date("2026-12-20T15:00:00.000Z");
+    const tPlus1m = new Date("2026-12-20T15:01:00.000Z");
+    const tPlus6m = new Date("2026-12-20T15:06:00.000Z");
+    const opts = (time: Date) => fx.options(SESSION_A, { now: () => time });
+
+    await fx.session(SESSION_A);
+    const discoverTwo = async (scope: Parameters<ReturnType<typeof discoverWithLabels>>[0]) => {
+      const base = await discoverWithLabels(["Terra"])(scope);
+      const root = base.issues[0];
+      const first = base.issues[1];
+      const second = {
+        ...first,
+        ref: { repo: EPIC_SCOPE.repository, number: 2356 },
+        labels: ["Opus"],
+      };
+      return {
+        ...base,
+        selected: [root, first, second],
+        issues: [root, first, second],
+        children: [...base.children, { parent: root.ref, child: second.ref }],
+        dependencyClear: [first, second],
+      };
+    };
+
+    // Case A: Two issues — claude-code availability expires between challenge-plan and attest-plan.
+    const runA = await startRun(EPIC_SCOPE, opts(t0));
+    await fx.human(SESSION_A, "Claude Code has capacity right now.", t0);
+    const claudeAvail = await challengeOperatorLimit(runA.runId, "claude-code", opts(t0));
+    await attestOperatorAvailability(runA.runId, "claude-code", claudeAvail.digest, true, opts(t0));
+
+    let nativeWorkers: string[] = [];
+    let workState: "clean" | "history" = "clean";
+    const optionsA = (time: Date) => ({
+      director: opts(time),
+      discover: discoverTwo,
+      planSource: {
+        inspect: () => Promise.resolve(workState),
+        nativeWorkers: () => Promise.resolve(nativeWorkers),
+        capacities: async (id: string, dirOpts: Parameters<typeof planningCapacities>[1]) => {
+          const claude = await inspectOperatorCapacity(id, "claude-code", dirOpts);
+          return {
+            codex: { status: "available" as const, remaining: [0.9, 0.9] },
+            "claude-code": {
+              status: claude.status === "available" ? "available" as const : "unknown" as const,
+              remaining: [],
+            },
+            "agy-gemini": { status: "unknown" as const, remaining: [] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          };
+        },
+      },
+      toolCapacity: (allowance: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt") =>
+        toolCapacity(runA.runId, allowance, opts(time), {
+          provider: (name) =>
+            Promise.resolve({ status: name === "codex" ? "available" : "unknown" }),
+        }),
+      reviewRanks: () => Promise.resolve({ terra: 1, opus: 2, astra: 3 }),
+    });
+
+    const challengeA = await directorCommand(["challenge-plan", runA.runId], optionsA(t0)) as {
+      digest: string;
+    };
+    const choicesA = [
+      {
+        key: `${EPIC_SCOPE.repository.toLowerCase()}#2355`,
+        worker: "gpt-6.1-terra",
+        tool: "codex",
+        effort: "high",
+        reviewer: "Astra",
+        minutes: 20,
+        uncertain: false,
+        fitsCapacity: true,
+      },
+      {
+        key: `${EPIC_SCOPE.repository.toLowerCase()}#2356`,
+        worker: "claude-opus-5-5",
+        tool: "claude-code",
+        effort: "high",
+        reviewer: "Astra",
+        minutes: 30,
+        uncertain: false,
+        fitsCapacity: true,
+      },
+    ];
+    const inputA = {
+      digest: challengeA.digest,
+      places: 2,
+      minimums: { codex: 0.1 },
+      choices: choicesA,
+    };
+
+    // At +6m (before any prior attest), claude-code availability expired.
+    // Attesting the challenged plan still succeeds, holding only #2356 and keeping #2355 ready!
+    await directorCommand(["attest-plan", runA.runId], {
+      ...optionsA(tPlus6m),
+      assessmentInput: inputA,
+    });
+    const planA = await directorCommand(["plan", runA.runId], optionsA(tPlus6m)) as Array<{
+      key: string;
+      status: string;
+    }>;
+    assertEquals(
+      planA.map((row) => [row.key, row.status]),
+      [
+        [`${EPIC_SCOPE.repository.toLowerCase()}#2355`, "candidate"],
+        [`${EPIC_SCOPE.repository.toLowerCase()}#2356`, "waiting"],
+      ],
+    );
+
+    // Changing any other evidence during the timing gap is still rejected at attestation.
+    nativeWorkers = ["/root/other"];
+    await assertRejects(
+      () =>
+        directorCommand(["attest-plan", runA.runId], {
+          ...optionsA(tPlus6m),
+          assessmentInput: inputA,
+        }),
+      Error,
+      "Planning evidence changed",
+    );
+    nativeWorkers = [];
+    workState = "history";
+    await assertRejects(
+      () =>
+        directorCommand(["attest-plan", runA.runId], {
+          ...optionsA(tPlus6m),
+          assessmentInput: inputA,
+        }),
+      Error,
+      "Planning evidence changed",
+    );
+    workState = "clean";
+
+    // Case B: Codex availability answer with no Codex provider reading (1m succeeds, 6m refreshes & holds).
+    await fx.session(SESSION_B);
+    const optsB = (time: Date) => fx.options(SESSION_B, { now: () => time });
+    const runB = await startRun(
+      { ...EPIC_SCOPE, epic: 2353, goal: "Codex expiry during plan confirmation" },
+      optsB(t0),
+    );
+    await fx.human(SESSION_B, "Codex has usable capacity right now.", t0);
+    const codexAvail = await challengeOperatorLimit(runB.runId, "codex", optsB(t0));
+    await attestOperatorAvailability(runB.runId, "codex", codexAvail.digest, true, optsB(t0));
+
+    const optionsB = (time: Date) => ({
+      director: optsB(time),
+      discover: discoverWithLabels(["Terra"]),
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve(nativeWorkers),
+        capacities: async (id: string, dirOpts: Parameters<typeof planningCapacities>[1]) => {
+          const codex = await inspectOperatorCapacity(id, "codex", dirOpts);
+          return {
+            codex: {
+              status: codex.status === "available" ? "available" as const : "unknown" as const,
+              remaining: [],
+            },
+            "claude-code": { status: "unknown" as const, remaining: [] },
+            "agy-gemini": { status: "unknown" as const, remaining: [] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          };
+        },
+      },
+      toolCapacity: (allowance: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt") =>
+        toolCapacity(runB.runId, allowance, optsB(time), {
+          provider: () => Promise.resolve({ status: "unknown" }),
+        }),
+      reviewRanks: () => Promise.resolve({ terra: 1, astra: 2 }),
+    });
+
+    const challengeB = await directorCommand(["challenge-plan", runB.runId], optionsB(t0)) as {
+      digest: string;
+    };
+    const inputB = {
+      digest: challengeB.digest,
+      places: 2,
+      minimums: {},
+      choices: [{
+        key: `${EPIC_SCOPE.repository.toLowerCase()}#2355`,
+        worker: "gpt-6.1-terra",
+        tool: "codex",
+        effort: "high",
+        reviewer: "Astra",
+        minutes: 20,
+        uncertain: false,
+        fitsCapacity: true,
+      }],
+    };
+    // Succeeds at 1 minute with Codex candidate active.
+    await directorCommand(["attest-plan", runB.runId], {
+      ...optionsB(tPlus1m),
+      assessmentInput: inputB,
+    });
+    const planB1 = await directorCommand(["plan", runB.runId], optionsB(tPlus1m)) as Array<{
+      status: string;
+    }>;
+    assertEquals(planB1[0].status, "candidate");
+
+    // Also succeeds at 6 minutes (no "Planning evidence changed"), holding Codex-dependent work!
+    await directorCommand(["attest-plan", runB.runId], {
+      ...optionsB(tPlus6m),
+      assessmentInput: inputB,
+    });
+    const planB6 = await directorCommand(["plan", runB.runId], optionsB(tPlus6m)) as Array<{
+      status: string;
+    }>;
+    assertEquals(planB6[0].status, "waiting");
+  }));

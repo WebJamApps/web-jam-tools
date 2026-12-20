@@ -176,3 +176,58 @@ Deno.test("CLI attest-limit records resolved reset time, rejects ambiguous reset
       "unknown",
     );
   }));
+
+Deno.test("CLI supports guarded original messageId re-challenge across intervening replies and deadline shortening via correct-limit", () =>
+  withDirectorFixture(async (fx) => {
+    const t0 = new Date("2026-12-20T15:00:00.000Z");
+    const tPlus1m = new Date("2026-12-20T15:01:00.000Z");
+    const tPlus2m = new Date("2026-12-20T15:02:00.000Z");
+    const tPlus6m = new Date("2026-12-20T15:06:00.000Z");
+    const opts = (time: Date) => fx.options(SESSION_A, { now: () => time });
+
+    await fx.session(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, opts(t0));
+    await fx.human(SESSION_A, "Claude Code is out until Tuesday at 7 p.m. Eastern.", t0);
+    const initial = await directorCommand(["challenge-limit", run.runId, "claude-code"], {
+      director: opts(t0),
+    }) as { digest: string; messageId: string };
+
+    await fx.human(SESSION_A, "Unrelated status question.", tPlus1m);
+    const guarded = await directorCommand(
+      ["challenge-limit", run.runId, "claude-code", initial.messageId],
+      { director: opts(tPlus6m) },
+    ) as { digest: string; messageId: string; interveningCount: number; interveningDigest: string };
+    assertEquals(guarded.digest, initial.digest);
+    assertEquals(guarded.interveningCount, 1);
+
+    const saved = await directorCommand(["attest-limit", run.runId, "claude-code"], {
+      director: opts(tPlus6m),
+      assessmentInput: {
+        digest: guarded.digest,
+        exhausted: true,
+        resetUntil: "Tuesday at 7 p.m. Eastern",
+        messageId: guarded.messageId,
+        interveningDigest: guarded.interveningDigest,
+        noSupersedingCorrection: true,
+      },
+    }) as { recorded: boolean; resetAt: string };
+    assertEquals(saved.recorded, true);
+    assertEquals(saved.resetAt, "2026-12-23T00:00:00.000Z");
+
+    // Shortening via correct-limit on a newer message succeeds.
+    await fx.human(SESSION_A, "Correction: Claude Code resets Monday at 7 p.m. Eastern.", tPlus2m);
+    const corrChallenge = await directorCommand(["challenge-limit", run.runId, "claude-code"], {
+      director: opts(tPlus2m),
+    }) as { digest: string };
+    const shortened = await directorCommand(["correct-limit", run.runId, "claude-code"], {
+      director: opts(tPlus2m),
+      assessmentInput: {
+        digest: corrChallenge.digest,
+        corrected: true,
+        resetUntil: "Monday at 7 p.m. Eastern",
+      },
+    }) as { corrected: boolean; status: string; resetAt: string };
+    assertEquals(shortened.corrected, true);
+    assertEquals(shortened.status, "exhausted");
+    assertEquals(shortened.resetAt, "2026-12-22T00:00:00.000Z");
+  }));
