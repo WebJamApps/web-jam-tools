@@ -349,8 +349,14 @@ async function reserveTerminalAndAllowance(input: {
         balances = await input.options.readAllowanceBalances();
       } else {
         const [codex, agy] = await Promise.all([
-          readCodexBalances({ ...input.options, codexCapacityCache: undefined }),
-          readAgyBalances(input.options.now?.(), input.options.env),
+          allowanceReservation.allowances.includes("codex")
+            ? readCodexBalances({ ...input.options, codexCapacityCache: undefined })
+            : Promise.resolve(undefined),
+          allowanceReservation.allowances.some((name) =>
+              name === "agy-gemini" || name === "agy-claude-gpt"
+            )
+            ? readAgyBalances(input.options.now?.(), input.options.env)
+            : Promise.resolve(undefined),
         ]);
         const windows = (v: { status: string; weekly?: number; fiveHour?: number }) =>
           v.status === "exhausted"
@@ -359,9 +365,10 @@ async function reserveTerminalAndAllowance(input: {
             ? []
             : [v.weekly, v.fiveHour];
         balances = {
-          codex: codex.status === "exhausted" ? [0] : codex.remaining,
-          "agy-gemini": windows(agy.gemini),
-          "agy-claude-gpt": windows(agy.claude),
+          ...(codex ? { codex: codex.status === "exhausted" ? [0] : codex.remaining } : {}),
+          ...(agy
+            ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) }
+            : {}),
         };
       }
     } catch {
@@ -1236,6 +1243,13 @@ export function claimAssignment(
         }
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
+        const held = activeAssignment(record, key);
+        if (held) {
+          throw new DirectorRefusal(
+            "conflict",
+            `${key} is already ${held.status} for ${held.worker.tool} ${held.worker.model} in this run; verify that handoff before starting another`,
+          );
+        }
         if (record.scope.kind === "prs" || request.targetKind === "pr") {
           throw new DirectorRefusal(
             "conflict",
@@ -1552,25 +1566,51 @@ export function consumePrLaunch(
   expected: NonNullable<RunRecord["assignments"][number]["prAction"]>,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(
-    runId,
-    (record) => {
-      requireRecovered(record, key);
-      const item = activeAssignment(record, key);
-      if (
-        !item || item.status !== "intended" || item.worker.tool !== tool ||
-        item.worker.model !== model || item.handoffs.at(-1)?.id !== handoffId ||
-        !item.prAction || item.prAction.launchConsumed ||
-        JSON.stringify(item.prAction) !== JSON.stringify(expected)
-      ) {
-        throw new DirectorRefusal("conflict", "The prepared PR launch is stale or consumed");
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      const entries = await listRuns(options);
+      if (entries.some((entry) => "unreadable" in entry)) {
+        throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
       }
-      item.prAction.launchConsumed = true;
-      return record;
-    },
-    true,
-    options,
-  );
+      const runs = entries.flatMap((entry) => "record" in entry ? [entry.record] : []);
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for the lock",
+          );
+        }
+        const record = await readOwned(runId, identity, options, call);
+        requireRecovered(record, key);
+        const item = activeAssignment(record, key);
+        if (
+          !item || item.status !== "intended" || item.worker.tool !== tool ||
+          item.worker.model !== model || item.handoffs.at(-1)?.id !== handoffId ||
+          !item.prAction || item.prAction.launchConsumed ||
+          JSON.stringify(item.prAction) !== JSON.stringify(expected)
+        ) {
+          throw new DirectorRefusal("conflict", "The prepared PR launch is stale or consumed");
+        }
+        const handoff = item.handoffs.at(-1)!;
+        const reserved = await reserveTerminalAndAllowance({
+          identity,
+          record,
+          runs: runs.map((run) => run.runId === runId ? record : run),
+          assignment: item,
+          requestMinimums: handoff.allowanceReservation?.minimums,
+          exclude: { runId, key, handoffId, onlyIntended: true },
+          options,
+        });
+        handoff.terminalOrigin = reserved.terminalOrigin;
+        handoff.allowanceReservation = reserved.allowanceReservation;
+        item.prAction.launchConsumed = true;
+        return await save(record, options);
+      }, options);
+    }, options);
+  });
 }
 
 /** Save the identity emitted by the consumed agy launch before its worker may post a review. */

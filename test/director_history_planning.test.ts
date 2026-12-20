@@ -380,6 +380,35 @@ esac
       let counter = 0;
       const runCli = async (args: string[], input?: unknown) => {
         const id = counter++, resultPath = join(fx.root, `result-${id}.json`);
+        const callId = `agents-refresh-${id}`;
+        await Deno.writeTextFile(
+          transcript,
+          [
+            {
+              type: "response_item",
+              payload: {
+                type: "function_call",
+                namespace: "collaboration",
+                name: "list_agents",
+                status: "completed",
+                call_id: callId,
+                arguments: "{}",
+              },
+            },
+            {
+              type: "response_item",
+              timestamp: new Date().toISOString(),
+              payload: {
+                type: "function_call_output",
+                call_id: callId,
+                output: JSON.stringify({
+                  agents: [{ agent_name: "/root", agent_status: "running" }],
+                }),
+              },
+            },
+          ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+          { append: true },
+        );
         await Deno.writeTextFile(
           join(fx.root, `request-${id}.json`),
           JSON.stringify({ args, ...(input ? { input: JSON.stringify(input) } : {}) }),

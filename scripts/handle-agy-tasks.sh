@@ -255,7 +255,7 @@ if [ "${1:-}" = "--director-pr-action" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_handoff="$4" director_model="$5" director_prompt="$6"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux,agy,codex "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
     "$director_run" "$director_key" "$director_handoff" "$director_model" "$director_prompt"; then
     echo "ERROR: Director PR handoff evidence could not be verified." >&2
     exit 1

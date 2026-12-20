@@ -107,7 +107,11 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
-    const options = fixture.options(SESSION_A);
+    let remaining = 0.9;
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "claude-code": [remaining] }),
+      allowanceMinimums: { "claude-code": 0.1 },
+    });
     const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
     const pr = {
       repository: repo,
@@ -199,6 +203,18 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
     );
     assertEquals(calls, 0);
     currentHead = head;
+    remaining = 0;
+    await assertRejects(
+      () =>
+        launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
+          director: options,
+          launchClaude: launch,
+        }),
+      Error,
+      "allowance is unavailable",
+    );
+    assertEquals(calls, 0);
+    remaining = 0.9;
     await launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
       director: options,
       launchClaude: launch,
