@@ -460,6 +460,18 @@ export async function resumeClaude(
     ) {
       throw new DirectorRefusal("unreadable", "The saved issue worktree cannot be verified");
     }
+    if (
+      assignment.skill === "fix-pr" &&
+      !await (options.verifyWorktree
+        ? options.verifyWorktree(assignment.worktree, assignment.repository, assignment.number)
+        : verifyRepairWorktree(
+          assignment.worktree,
+          assignment.repository,
+          assignment.prAction?.worktree,
+        ))
+    ) {
+      throw new DirectorRefusal("unreadable", "The saved repair worktree cannot be verified");
+    }
     if (worker.ultracode) await verifyUltracode(key, options.ultracodeEvidence);
     const verify = options.verifySession ??
       ((session: string, model: string, effort: string) =>
@@ -479,7 +491,9 @@ export async function resumeClaude(
       throw new DirectorRefusal("conflict", "The saved Claude session is still running");
     }
     before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
-    if (!assignment.worktreeDigest || before !== assignment.worktreeDigest) {
+    const expectedDigest = assignment.worktreeDigest ??
+      (assignment.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
+    if (!expectedDigest || before !== expectedDigest) {
       throw new DirectorRefusal("conflict", "The saved worktree changed before continuation");
     }
     turn = {
@@ -876,6 +890,40 @@ export async function dispatchAgy(
   return { key: claim.key, handoffId: claim.handoffId, outcome };
 }
 
+export async function verifyRepairWorktree(
+  path: string,
+  repo: string,
+  expectedWorktree?: string,
+): Promise<boolean> {
+  try {
+    const actual = await Deno.realPath(path);
+    if (expectedWorktree && actual !== await Deno.realPath(expectedWorktree)) return false;
+    const git = async (args: string[]) => {
+      const result = await new Deno.Command("git", {
+        args,
+        cwd: actual,
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      if (!result.success) throw new Error("git read failed");
+      return new TextDecoder().decode(result.stdout).trim();
+    };
+    const root = await git(["rev-parse", "--show-toplevel"]);
+    if (await Deno.realPath(root) !== actual) return false;
+    const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    if (!branch || branch === "dev" || branch === "main") return false;
+    const url = (await git(["remote", "get-url", "origin"])).toLowerCase();
+    return [
+      `https://github.com/${repo}`,
+      `https://github.com/${repo}.git`,
+      `git@github.com:${repo}`,
+      `git@github.com:${repo}.git`,
+    ].some((value) => value.toLowerCase() === url);
+  } catch {
+    return false;
+  }
+}
+
 export async function verifyAgyWorktree(
   path: string,
   repo: string,
@@ -1027,11 +1075,19 @@ export async function resumeAgy(
       }
     }
     if (
-      !await (options.verifyWorktree ?? verifyAgyWorktree)(
-        assignment.worktree,
-        assignment.repository,
-        assignment.number,
-      )
+      assignment.skill === "fix-pr"
+        ? !await (options.verifyWorktree
+          ? options.verifyWorktree(assignment.worktree, assignment.repository, assignment.number)
+          : verifyRepairWorktree(
+            assignment.worktree,
+            assignment.repository,
+            assignment.prAction?.worktree,
+          ))
+        : !await (options.verifyWorktree ?? verifyAgyWorktree)(
+          assignment.worktree,
+          assignment.repository,
+          assignment.number,
+        )
     ) {
       throw new DirectorRefusal("unreadable", "The saved Antigravity worktree cannot be verified");
     }
@@ -1053,7 +1109,9 @@ export async function resumeAgy(
       throw new DirectorRefusal("conflict", "An Antigravity process is still running");
     }
     before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
-    if (!assignment.worktreeDigest || before !== assignment.worktreeDigest) {
+    const expectedDigest = assignment.worktreeDigest ??
+      (assignment.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
+    if (!expectedDigest || before !== expectedDigest) {
       throw new DirectorRefusal("conflict", "The saved worktree changed before continuation");
     }
     const home = env("HOME");

@@ -169,7 +169,17 @@ For an unowned same-repository PR that needs repair, first run
 `prepare-repair-checkout <run-id> <repo> <pr>`. Director reserves the PR, checks its current refs
 and creates the returned isolated checkout without replacing an existing branch or directory. It can
 reuse the same clean checkout after a verified stopped repair. Use that exact path with `prepare-pr`
-for `fix-pr`. If checkout preparation was interrupted, run
+for `fix-pr`; the initial handoff includes the exact PR, reserved checkout, run, assignment and
+handoff so the worker waits before editing while the coordinator observes its actual session and
+model (`observe-codex` for Codex, or `launch-pr` for Claude Code and agy). Treat worker arrival and
+coordinator verification as separate steps: after observing the worker's session and model, run
+`resolve-repair <run-id> <assignment-key> <handoff-id>` (or `deliver-repair-target <run-id>
+<assignment-key> <handoff-id>`), which verifies the current human request, coordinator generation,
+active assignment, worker identity, checkout, origin, branch and live PR commits through
+`director:resolve-repair`, binds the target to that handoff and returns the verified target to that
+same worker before any edits. If verification fails or evidence is indeterminate, stop the repair
+before edits and never fall back to a standalone target call or ask Josh for a standalone command.
+If checkout preparation was interrupted, run
 `reconcile-repair-checkout <run-id> <claim-id>`; an unverified checkout stays held. Once the
 assigned repair worker has stopped, run `observe-pr-worktree <run-id> <assignment-key>` before the
 existing guarded push and `finish-pr`. Director verifies the worker, checkout and current refs and

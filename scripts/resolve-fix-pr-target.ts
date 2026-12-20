@@ -32,7 +32,12 @@ import {
   type TargetResolverDeps,
 } from "../hooks/lib/fix_run.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "../src/director/repair_args.ts";
-import { verifyDirectorRepair } from "../src/director/repair_context.ts";
+import {
+  type RepairContextOptions,
+  verifyDirectorRepair,
+} from "../src/director/repair_context.ts";
+import { compareBaseToTip, isCommitSha } from "../src/director/branch_target.ts";
+import type { WorkerTool } from "../src/director/record.ts";
 
 export interface ResolvedFixPrTarget {
   repo: string;
@@ -41,8 +46,31 @@ export interface ResolvedFixPrTarget {
   build: number | null;
 }
 
+export interface DirectorRepairBinding {
+  runId: string;
+  coordinatorSession: string;
+  coordinatorGeneration: number;
+  assignment: string;
+  handoffId: string;
+  workerTool: WorkerTool;
+  workerModel: string;
+  workerSession: string;
+  workerAuthor: string;
+  worktree: string;
+  checkoutBranch: string;
+  head: string;
+  baseBranch: string;
+  reportedBase: string;
+  baseTip: string;
+  localHead: string;
+}
+
+export interface DirectorBoundRepairTarget extends ResolvedFixPrTarget {
+  director: DirectorRepairBinding;
+}
+
 export type ResolveCliResult =
-  | { ok: true; target: ResolvedFixPrTarget }
+  | { ok: true; target: ResolvedFixPrTarget | DirectorBoundRepairTarget }
   | { ok: false; reason: string };
 
 export interface ResolveCliDeps extends TargetResolverDeps {
@@ -56,17 +84,83 @@ export interface ResolveCliDeps extends TargetResolverDeps {
   /** The environment the session is found through; defaults to `Deno.env`. */
   env?: SessionEnv;
   verifyDirector?: typeof verifyDirectorRepair;
+  directorOptions?: RepairContextOptions;
   checkoutBranch?: (repoDir: string) => Promise<string | null>;
+  checkoutHead?: (repoDir: string) => Promise<string | null>;
+  remoteRef?: (repoDir: string, ref: string) => Promise<string | null>;
+  compareCommits?: (repo: string, base: string, head: string) => Promise<unknown>;
+}
+
+const DIRECTOR_PR_FIELDS =
+  "number,state,headRefName,headRefOid,baseRefName,baseRefOid,headRepository,isCrossRepository";
+
+interface DirectorPullRequestState {
+  number?: unknown;
+  state?: unknown;
+  headRefName?: unknown;
+  headRefOid?: unknown;
+  baseRefName?: unknown;
+  baseRefOid?: unknown;
+  headRepository?: { nameWithOwner?: unknown } | null;
+  isCrossRepository?: unknown;
 }
 
 async function currentBranch(repoDir: string): Promise<string | null> {
-  const result = await new Deno.Command("git", {
-    args: ["symbolic-ref", "--quiet", "--short", "HEAD"],
-    cwd: repoDir,
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
-  return result.code === 0 ? new TextDecoder().decode(result.stdout).trim() || null : null;
+  try {
+    const result = await new Deno.Command("git", {
+      args: ["symbolic-ref", "--quiet", "--short", "HEAD"],
+      cwd: repoDir,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    return result.code === 0 ? new TextDecoder().decode(result.stdout).trim() || null : null;
+  } catch {
+    return null;
+  }
+}
+
+async function currentHead(repoDir: string): Promise<string | null> {
+  try {
+    const result = await new Deno.Command("git", {
+      args: ["rev-parse", "--verify", "HEAD^{commit}"],
+      cwd: repoDir,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const sha = new TextDecoder().decode(result.stdout).trim();
+    return result.code === 0 && isCommitSha(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+async function remoteRef(repoDir: string, ref: string): Promise<string | null> {
+  try {
+    const result = await new Deno.Command("git", {
+      args: ["ls-remote", "--heads", "origin", ref],
+      cwd: repoDir,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    if (result.code !== 0) return null;
+    const lines = new TextDecoder().decode(result.stdout).trim().split("\n").filter(Boolean);
+    if (lines.length !== 1) return null;
+    const parts = lines[0].trim().split(/\s+/);
+    return parts.length === 2 && parts[1] === ref && isCommitSha(parts[0]) ? parts[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+async function compareCommitsViaGh(
+  repo: string,
+  base: string,
+  head: string,
+  runGh: (args: string[]) => Promise<{ code: number; stdout: string }>,
+): Promise<unknown> {
+  const view = await runGh(["api", `repos/${repo}/compare/${base}...${head}`]);
+  if (view.code !== 0) throw new Error("GitHub commit comparison could not be read");
+  return JSON.parse(view.stdout);
 }
 
 async function resolveFromDirector(
@@ -76,16 +170,175 @@ async function resolveFromDirector(
   try {
     const selected = parseDirectorRepairArgs(args);
     const target = repairTargetFromArgs(selected);
-    await (deps.verifyDirector ?? verifyDirectorRepair)(selected.runId, target, selected.repoDir);
-    const checkout = await (deps.checkoutRepo ?? originRepo)(selected.repoDir);
-    if (!checkout) return refuse("the repair checkout's GitHub origin cannot be read");
-    const resolved = await verifyTarget(selected.target, checkout, deps);
-    if (!resolved.ok) return resolved;
-    const branch = await (deps.checkoutBranch ?? currentBranch)(selected.repoDir);
-    if (branch !== resolved.target.branch && branch !== `fix-pr/${target.pullRequest}`) {
-      return refuse("the repair checkout branch does not match the pull request");
+    const runGh = deps.runGh ?? runGhCommand;
+    const inspect = async (
+      expected?: { generation: number; workerSession: string },
+    ): Promise<DirectorBoundRepairTarget> => {
+      const verified = await (deps.verifyDirector ?? verifyDirectorRepair)(
+        selected.runId,
+        target,
+        selected.repoDir,
+        {
+          ...deps.directorOptions,
+          allowStartedPrWorker: true,
+          ...(expected
+            ? {
+              expectedGeneration: expected.generation,
+              expectedWorkerSession: expected.workerSession,
+            }
+            : {}),
+        },
+      );
+      const checkout = await (deps.checkoutRepo ?? originRepo)(selected.repoDir);
+      if (!checkout) throw new Error("the repair checkout's GitHub origin cannot be read");
+      if (checkout.toLowerCase() !== target.repository.toLowerCase()) {
+        throw new Error(`the target is in ${target.repository}, not this checkout's ${checkout}`);
+      }
+      const checkoutBranch = await (deps.checkoutBranch ?? currentBranch)(selected.repoDir);
+      if (!checkoutBranch) throw new Error("the repair checkout branch cannot be read");
+      const localHead = await (deps.checkoutHead ?? currentHead)(selected.repoDir);
+      if (!localHead || !isCommitSha(localHead)) {
+        throw new Error("the repair checkout HEAD commit cannot be read");
+      }
+      let pr: DirectorPullRequestState;
+      try {
+        const view = await runGh([
+          "pr",
+          "view",
+          String(target.pullRequest),
+          "--repo",
+          target.repository,
+          "--json",
+          DIRECTOR_PR_FIELDS,
+        ]);
+        if (view.code !== 0) throw new Error("GitHub could not be read for the pull request");
+        pr = JSON.parse(view.stdout);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("GitHub could not be read")) {
+          throw error;
+        }
+        throw new Error("GitHub returned malformed pull request data");
+      }
+      if (
+        !pr || typeof pr !== "object" || pr.number !== target.pullRequest ||
+        typeof pr.headRefName !== "string" || typeof pr.baseRefName !== "string" ||
+        !isCommitSha(pr.headRefOid) || !isCommitSha(pr.baseRefOid)
+      ) {
+        throw new Error("GitHub returned malformed pull request data");
+      }
+      if (pr.state !== "OPEN") {
+        throw new Error(
+          `pull request ${target.repository}#${target.pullRequest} is ${pr.state}, not open`,
+        );
+      }
+      if (
+        pr.isCrossRepository !== false ||
+        typeof pr.headRepository?.nameWithOwner !== "string" ||
+        pr.headRepository.nameWithOwner.toLowerCase() !== target.repository.toLowerCase()
+      ) {
+        throw new Error("the pull request comes from another repository (a fork)");
+      }
+      if (
+        !pr.headRefName || pr.headRefName === "dev" || pr.headRefName === "main" ||
+        /^[+-]/.test(pr.headRefName) || !pr.baseRefName || /^[+-]/.test(pr.baseRefName)
+      ) {
+        throw new Error(`the pull request's head branch '${pr.headRefName}' is protected`);
+      }
+      if (checkoutBranch !== pr.headRefName && checkoutBranch !== `fix-pr/${target.pullRequest}`) {
+        throw new Error("the repair checkout branch does not match the pull request");
+      }
+      const readRemote = deps.remoteRef ?? remoteRef;
+      const remoteHead = await readRemote(selected.repoDir, `refs/heads/${pr.headRefName}`);
+      if (!remoteHead || !isCommitSha(remoteHead)) {
+        throw new Error("the remote pull request branch commit cannot be read");
+      }
+      if (remoteHead !== pr.headRefOid) {
+        throw new Error("the remote pull request branch moved and disagrees with GitHub");
+      }
+      if (localHead !== pr.headRefOid) {
+        throw new Error("the repair checkout commit does not match the live pull request head");
+      }
+      const baseTip = await readRemote(selected.repoDir, `refs/heads/${pr.baseRefName}`);
+      if (!baseTip || !isCommitSha(baseTip)) {
+        throw new Error("the live target branch tip cannot be read");
+      }
+      if (pr.baseRefOid !== baseTip) {
+        const compare = await (deps.compareCommits
+          ? deps.compareCommits(target.repository, pr.baseRefOid, baseTip)
+          : compareCommitsViaGh(target.repository, pr.baseRefOid, baseTip, runGh));
+        compareBaseToTip(compare, pr.baseRefOid, baseTip);
+      }
+      const action = verified.assignment.prAction;
+      if (action) {
+        if (pr.headRefOid !== action.head) {
+          throw new Error("the pull request head commit moved since the handoff");
+        }
+        if (pr.baseRefName !== action.baseBranch) {
+          throw new Error("the pull request base branch changed since the handoff");
+        }
+        if (baseTip !== action.baseTip) {
+          throw new Error("the target branch tip moved since the handoff");
+        }
+      }
+      const recordedPr = verified.assignment.pullRequest;
+      if (recordedPr?.verifiedHead && pr.headRefOid !== recordedPr.verifiedHead) {
+        throw new Error("the pull request head commit moved since the recorded assignment");
+      }
+      if (recordedPr?.baseBranch && pr.baseRefName !== recordedPr.baseBranch) {
+        throw new Error("the pull request base branch changed since the recorded assignment");
+      }
+      if (recordedPr?.baseTip && baseTip !== recordedPr.baseTip) {
+        throw new Error("the target branch tip moved since the recorded assignment");
+      }
+      return {
+        repo: target.repository,
+        number: target.pullRequest,
+        branch: pr.headRefName,
+        build: null,
+        director: {
+          runId: verified.run.runId,
+          coordinatorSession: verified.run.coordinator.sessionId,
+          coordinatorGeneration: verified.run.coordinator.generation,
+          assignment: verified.assignment.key,
+          handoffId: target.handoffId,
+          workerTool: verified.assignment.worker.tool,
+          workerModel: verified.assignment.worker.model,
+          workerSession: verified.workerSession,
+          workerAuthor: verified.workerAuthor,
+          worktree: verified.worktree,
+          checkoutBranch,
+          head: pr.headRefOid,
+          baseBranch: pr.baseRefName,
+          reportedBase: pr.baseRefOid,
+          baseTip,
+          localHead,
+        },
+      };
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const first = await inspect();
+      const second = await inspect({
+        generation: first.director.coordinatorGeneration,
+        workerSession: first.director.workerSession,
+      });
+      if (JSON.stringify(first) === JSON.stringify(second)) {
+        return { ok: true, target: second };
+      }
+      const { reportedBase: _firstBase, ...firstRest } = first.director;
+      const { reportedBase: _secondBase, ...secondRest } = second.director;
+      if (
+        attempt === 0 &&
+        first.repo === second.repo && first.number === second.number &&
+        first.branch === second.branch &&
+        JSON.stringify(firstRest) === JSON.stringify(secondRest)
+      ) {
+        continue;
+      }
+      return refuse(
+        "Director repair ownership, worker, checkout or pull request refs changed during verification",
+      );
     }
-    return resolved;
+    return refuse("Director repair pull request base metadata kept changing during verification");
   } catch (error) {
     return refuse(
       error instanceof Error ? error.message : "the Director repair cannot be verified",
@@ -241,7 +494,10 @@ export async function resolveTargetCli(
   args: string[],
   deps: ResolveCliDeps = {},
 ): Promise<ResolveCliResult> {
-  if (args.includes("--director-run")) return resolveFromDirector(args, deps);
+  if (
+    args.includes("--director-run") ||
+    args.some((arg) => ["--assignment", "--handoff", "--target"].includes(arg))
+  ) return resolveFromDirector(args, deps);
   if (args.includes("--from-session")) return resolveFromSession(args, deps);
   const flag = args.find((arg) => arg.startsWith("--"));
   if (flag) {
