@@ -912,7 +912,7 @@ export async function verifyRepairWorktree(
     if (await Deno.realPath(root) !== actual) return false;
     const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
     if (!branch || branch === "dev" || branch === "main") return false;
-    const url = (await git(["remote", "get-url", "origin"])).toLowerCase();
+    const url = (await git(["remote", "get-url", "--push", "--all", "origin"])).toLowerCase();
     return [
       `https://github.com/${repo}`,
       `https://github.com/${repo}.git`,

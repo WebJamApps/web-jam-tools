@@ -86,7 +86,11 @@ export async function verifiedWorkerAuthor(
         throw new Error("The Claude Code worker settings cannot be verified");
       }
     }
-    return `Claude Code — ${await claudeRecordedAuthor(path, { ...options, env: isolated }, false)}`;
+    return `Claude Code — ${await claudeRecordedAuthor(
+      path,
+      { ...options, env: isolated },
+      false,
+    )}`;
   }
   if (worker.effort && worker.effort !== "high") {
     throw new Error("The Antigravity worker effort is unsupported");

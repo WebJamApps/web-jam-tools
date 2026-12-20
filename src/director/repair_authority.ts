@@ -83,7 +83,10 @@ export function verifyRepairAssignment(
   ) {
     throw new Error("The repair target or worker does not match the active verified handoff");
   }
-  if (assignment.prAction && assignment.worktree && assignment.prAction.worktree !== assignment.worktree) {
+  if (
+    assignment.prAction && assignment.worktree &&
+    assignment.prAction.worktree !== assignment.worktree
+  ) {
     throw new Error("The repair checkout does not match the reserved PR action");
   }
   // Dispatch owns these optional extensions. A repair must wait until its current worker's

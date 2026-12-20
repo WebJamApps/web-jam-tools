@@ -32,10 +32,7 @@ import {
   type TargetResolverDeps,
 } from "../hooks/lib/fix_run.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "../src/director/repair_args.ts";
-import {
-  type RepairContextOptions,
-  verifyDirectorRepair,
-} from "../src/director/repair_context.ts";
+import { type RepairContextOptions, verifyDirectorRepair } from "../src/director/repair_context.ts";
 import { compareBaseToTip, isCommitSha } from "../src/director/branch_target.ts";
 import type { WorkerTool } from "../src/director/record.ts";
 

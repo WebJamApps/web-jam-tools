@@ -624,7 +624,9 @@ export function formatRepairTargetDelivery(target: DirectorBoundRepairTarget): s
 }
 
 function isDirectorBoundTarget(
-  target: DirectorBoundRepairTarget | import("../../scripts/resolve-fix-pr-target.ts").ResolvedFixPrTarget,
+  target:
+    | DirectorBoundRepairTarget
+    | import("../../scripts/resolve-fix-pr-target.ts").ResolvedFixPrTarget,
 ): target is DirectorBoundRepairTarget {
   return "director" in target && !!target.director && typeof target.director === "object";
 }
@@ -759,7 +761,10 @@ export async function verifyPrRepairTarget(
       currentRecord.coordinator.invocation.timestamp !== call.timestamp ||
       currentRecord.coordinator.invocation.digest !== call.digest
     ) {
-      throw new DirectorRefusal("conflict", "Run ownership changed during repair target verification");
+      throw new DirectorRefusal(
+        "conflict",
+        "Run ownership changed during repair target verification",
+      );
     }
     const currentAssignment = activeAssignment(currentRecord, key);
     const currentSession = observedRepairWorkerSession(currentAssignment, true);

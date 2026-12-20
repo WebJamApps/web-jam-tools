@@ -1544,7 +1544,8 @@ export function setVerifiedRepairTarget(
   if (
     !assignment || assignment.skill !== "fix-pr" || !handoff || handoff.id !== handoffId ||
     !observedSession || observedSession !== target.workerSession ||
-    assignment.worker.tool !== target.workerTool || assignment.worker.model !== target.workerModel ||
+    assignment.worker.tool !== target.workerTool ||
+    assignment.worker.model !== target.workerModel ||
     assignment.repository.toLowerCase() !== target.repository.toLowerCase() ||
     assignment.pullRequest?.number !== target.number ||
     !assignment.worktree
