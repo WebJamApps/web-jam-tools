@@ -39,8 +39,8 @@ export interface DirectorFixture {
   ): Promise<string>;
   /** Append a newer turn, as a model switch inside the session would. */
   switchModel(id: string, model: string): Promise<void>;
-  invocation(id: string, args: string): Promise<void>;
-  human(id: string, text: string): Promise<void>;
+  invocation(id: string, args: string, timestamp?: Date | string): Promise<void>;
+  human(id: string, text: string, timestamp?: Date | string): Promise<void>;
   sessionPath(id: string): string;
   env(id: string): Record<string, string>;
   options(id: string, extra?: Partial<DirectorOptions>): DirectorOptions;
@@ -76,15 +76,20 @@ export async function withDirectorFixture(
       await fixture.invocation(id, "work");
       return sessionPath(id);
     },
-    async invocation(id, args) {
-      await fixture.human(id, `$director ${args}`);
+    async invocation(id, args, timestamp) {
+      await fixture.human(id, `$director ${args}`, timestamp);
     },
-    async human(id, text) {
+    async human(id, text, timestamp) {
+      const iso = timestamp === undefined
+        ? new Date().toISOString()
+        : typeof timestamp === "string"
+        ? timestamp
+        : timestamp.toISOString();
       await Deno.writeTextFile(
         sessionPath(id),
         JSON.stringify({
           type: "response_item",
-          timestamp: new Date().toISOString(),
+          timestamp: iso,
           payload: {
             type: "message",
             role: "user",
