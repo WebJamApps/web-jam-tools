@@ -138,42 +138,61 @@ Deno.test("GitHub page evidence distinguishes no pages from an empty page", asyn
 
 Deno.test("existing work detects linked pull requests, branches and failed reads", async () => {
   const encoder = new TextEncoder();
-  const reader = (pr: unknown, local = "", remote = "") =>
+  const makePr = (number: number, headRef: string, body: string | null) => ({
+    number,
+    state: "open",
+    merged_at: null,
+    body,
+    head: { ref: headRef, sha: "a".repeat(40), repo: { full_name: target.repo } },
+    base: { ref: "dev", repo: { full_name: target.repo } },
+  });
+  const reader = (pages: unknown, local = "", remote = "") =>
     githubExistingWork("/repo", (_cmd, args) => {
+      assertEquals(args.includes("--jq"), false);
       const output = args[0] === "remote"
         ? "https://github.com/WebJamApps/web-jam-tools.git"
-        : args[0] === "pr"
-        ? JSON.stringify(pr)
+        : args[0] === "api"
+        ? JSON.stringify(pages)
         : args[0] === "for-each-ref"
         ? local
         : remote;
       return Promise.resolve({ success: true, stdout: encoder.encode(output) });
     });
-  assertEquals(await reader([])(target.repo, target.number), false);
+  assertEquals(await reader([[]])(target.repo, target.number), false);
   assertEquals(
-    await reader([{ headRefName: "other", body: "Closes #10" }])(target.repo, target.number),
+    await reader([[makePr(1, "other", "Closes #10")]])(target.repo, target.number),
     true,
   );
   for (
     const body of ["Fixes web-jam-tools#10", "Resolves WebJamApps/web-jam-tools#10", "Part of #10"]
   ) {
-    assertEquals(await reader([{ headRefName: "other", body }])(target.repo, target.number), true);
+    assertEquals(await reader([[makePr(2, "other", body)]])(target.repo, target.number), true);
   }
   for (
     const body of ["Closes #100", "Fixes Other/web-jam-tools#10", "Part of #010", "Closes other#10"]
   ) {
-    assertEquals(await reader([{ headRefName: "other", body }])(target.repo, target.number), false);
+    assertEquals(await reader([[makePr(3, "other", body)]])(target.repo, target.number), false);
   }
   assertEquals(
-    await reader([{ headRefName: "codex/10-task", body: "" }])(target.repo, target.number),
+    await reader([[makePr(4, "codex/10-task", "")]])(target.repo, target.number),
     true,
   );
   assertEquals(
-    await reader([{ headRefName: "codex/100-task", body: "" }])(target.repo, target.number),
+    await reader([[makePr(5, "codex/100-task", "")]])(target.repo, target.number),
     false,
   );
-  assertEquals(await reader([], "agy/10-task")(target.repo, target.number), true);
-  assertEquals(await reader([], "", "ref")(target.repo, target.number), true);
+  // Open PR on a second page (after 100 entries on page 1) is detected.
+  const page1 = Array.from({ length: 100 }, (_, i) => makePr(i + 1, "other", "unrelated"));
+  const page2 = [makePr(101, "agy/10-late", "Closes #10")];
+  assertEquals(await reader([page1, page2])(target.repo, target.number), true);
+  // Incomplete intermediate page fails closed.
+  assertEquals(
+    (await checkReadiness({ ...source, existingWork: reader([page1.slice(0, 10), page2]) }, target))
+      .eligible,
+    false,
+  );
+  assertEquals(await reader([[]], "agy/10-task")(target.repo, target.number), true);
+  assertEquals(await reader([[]], "", "ref")(target.repo, target.number), true);
   const bad = githubExistingWork(
     "/repo",
     () => Promise.resolve({ success: false, stdout: new Uint8Array() }),

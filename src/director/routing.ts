@@ -43,6 +43,7 @@ export async function launchOpusFallback(
       number: number,
       worker: import("./record.ts").WorkerRef,
     ) => Promise<void>;
+    withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
     pickup: PickupSource;
     director?: DirectorOptions;
     launchAgy?: (
@@ -78,43 +79,46 @@ export async function launchOpusFallback(
   ) {
     throw new DirectorRefusal("conflict", "The reserved worker does not match the route");
   }
-  const labels = await verifyRunCandidate(
-    runId,
-    assignment.repository,
-    assignment.number,
-    options.discover,
-    options.director,
-  );
-  const readiness = await checkReadiness(options.readiness, {
-    repo: assignment.repository,
-    number: assignment.number,
-    workerLabel: intent.workerLabel,
-    fableChosen: false,
+  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
+  await runPass(async () => {
+    const labels = await verifyRunCandidate(
+      runId,
+      assignment.repository,
+      assignment.number,
+      options.discover,
+      options.director,
+    );
+    const readiness = await checkReadiness(options.readiness, {
+      repo: assignment.repository,
+      number: assignment.number,
+      workerLabel: intent.workerLabel,
+      fableChosen: false,
+    });
+    if (!readiness.eligible) throw new DirectorRefusal("conflict", readiness.reason);
+    requireMatchingLabels(labels, readiness.labels);
+    const issue = await options.pickup.readIssue(assignment.repository, assignment.number);
+    validateIssue(issue, assignment.repository, assignment.number);
+    if (
+      issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
+      await digest(normalized(issue, [
+          ...issue.labels.filter((label) => label !== intent.workerLabel),
+          "Opus",
+        ])) !== intent.metadataDigest
+    ) {
+      throw new DirectorRefusal("unreadable", "The verified label or issue metadata changed");
+    }
+    const { route } = await freshRoute(options.pickup, options.director);
+    if (
+      route.kind !== "worker" || route.model !== intent.workerLabel ||
+      route.reviewer !== intent.reviewer
+    ) {
+      throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before launch");
+    }
+    if (!options.beforeLaunch) {
+      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+    }
+    await options.beforeLaunch(assignment.repository, assignment.number, assignment.worker);
   });
-  if (!readiness.eligible) throw new DirectorRefusal("conflict", readiness.reason);
-  requireMatchingLabels(labels, readiness.labels);
-  const issue = await options.pickup.readIssue(assignment.repository, assignment.number);
-  validateIssue(issue, assignment.repository, assignment.number);
-  if (
-    issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
-    await digest(normalized(issue, [
-        ...issue.labels.filter((label) => label !== intent.workerLabel),
-        "Opus",
-      ])) !== intent.metadataDigest
-  ) {
-    throw new DirectorRefusal("unreadable", "The verified label or issue metadata changed");
-  }
-  const { route } = await freshRoute(options.pickup, options.director);
-  if (
-    route.kind !== "worker" || route.model !== intent.workerLabel ||
-    route.reviewer !== intent.reviewer
-  ) {
-    throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before launch");
-  }
-  if (!options.beforeLaunch) {
-    throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
-  }
-  await options.beforeLaunch(assignment.repository, assignment.number, assignment.worker);
   await claimRoutingLaunch(runId, routeId, options.director);
   if (intent.workerLabel === "Terra") {
     return {
@@ -264,6 +268,7 @@ export async function prepareOpusFallback(
       number: number,
       worker: import("./record.ts").WorkerRef,
     ) => Promise<void>;
+    withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
     pickup: PickupSource;
     director?: DirectorOptions;
   },
@@ -317,7 +322,8 @@ export async function prepareOpusFallback(
     );
     return { issue, route: { ...route, model: route.model as "Neon" | "Terra" }, report };
   };
-  const initial = await check();
+  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
+  const initial = await runPass(check);
   const worker = initial.route.model === "Neon"
     ? { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" }
     : { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" };
@@ -332,7 +338,7 @@ export async function prepareOpusFallback(
   const routeId = crypto.randomUUID();
   let editAttempted = false;
   try {
-    const current = await check();
+    const current = await runPass(check);
     if (
       normalized(current.issue) !== normalized(initial.issue) ||
       current.route.model !== initial.route.model ||

@@ -19,6 +19,13 @@ import { modelIdentity } from "./model_identity.ts";
 import { readNativeWorkers } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import type { PlanChoice, PlanEvidence } from "./plan.ts";
+import {
+  classifyIssuePullRequests,
+  createPrHistoryReader,
+  type PrHistoryReader,
+  type PrHistorySummary,
+  safeHistoryError,
+} from "./pr_history.ts";
 import { githubExistingBranches, hasPostMergeManualStep } from "./readiness.ts";
 import { allowanceForWorker, isActive, type WorkerTool } from "./record.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
@@ -45,9 +52,16 @@ interface PlanJudgments {
 interface SavedJudgments extends PlanJudgments {
   sessionId: string;
 }
+export interface IssueWorkEvidence {
+  state: "clean" | "active" | "history" | "unreadable";
+  pulls?: PrHistorySummary[];
+  failure?: string;
+}
 export interface PlanSource {
   /** A positive clean result means no existing branch, open work or historical related PR. */
   inspect(issue: DirectorIssue): Promise<"clean" | "active" | "history">;
+  /** Rich inspection preserving PR repository, number, state, branch and head commit, and isolating read failures. */
+  inspectWork?(issue: DirectorIssue): Promise<IssueWorkEvidence>;
   nativeWorkers?(sessionId: string, options: DirectorOptions): Promise<string[]>;
   capacities?(runId: string, options: DirectorOptions): Promise<PlanningCapacities>;
 }
@@ -126,100 +140,56 @@ export async function planningCapacities(
   };
 }
 
-const reference =
-  /\b(?:closes|fixes|resolves|part of)\s+((?:[a-z0-9_.-]+\/)?[a-z0-9_.-]+)?#([1-9][0-9]*)(?![0-9])/gi;
-
 /** Check historical PRs as well as existing branches: unknown prior contributors must hold. */
 export function githubPlanSource(
   env: (name: string) => string | undefined = (name) => Deno.env.get(name),
-  history: (repo: string) => Promise<unknown> = readHistory,
+  history?: ((repo: string) => Promise<unknown>) | PrHistoryReader,
   existing: (directory: string, repo: string, number: number) => Promise<boolean> = (
     directory,
     repo,
     number,
   ) => githubExistingBranches(directory)(repo, number),
 ): PlanSource {
-  // This source is made once per inspection, so all issues in a repository share one fresh read.
-  const histories = new Map<string, Promise<unknown[]>>();
-  function repositoryHistory(repo: string): Promise<unknown[]> {
-    const key = repo.toLowerCase();
-    let pending = histories.get(key);
+  // This source is scoped to one pass, so all issues in a repository share one fresh read.
+  const reader = history && typeof history === "object" ? history : createPrHistoryReader(history);
+  const branchChecks = new Map<string, Promise<boolean>>();
+  function checkBranch(repoDir: string, repo: string, number: number): Promise<boolean> {
+    const key = issueKey({ repo, number });
+    let pending = branchChecks.get(key);
     if (!pending) {
-      pending = (async () => {
-        const pages = await history(repo);
-        if (
-          !Array.isArray(pages) || !pages.length || pages.some((page) =>
-            !Array.isArray(page) || page.length > 100
-          ) ||
-          pages.slice(0, -1).some((page) => page.length !== 100)
-        ) throw new Error("PR history is incomplete");
-        return pages.flat();
-      })();
-      histories.set(key, pending);
+      pending = existing(repoDir, repo, number);
+      branchChecks.set(key, pending);
     }
     return pending;
   }
+  async function inspectRaw(
+    issue: DirectorIssue,
+  ): Promise<{ state: "clean" | "active" | "history"; pulls: PrHistorySummary[] }> {
+    const home = env("HOME");
+    if (!home || issue.ref.repo.split("/")[0].toLowerCase() !== "webjamapps") {
+      throw new Error("Repository is unavailable");
+    }
+    const repoDir = join(home, "WebJamApps", issue.ref.repo.split("/")[1]);
+    const [entries, hasBranch] = await Promise.all([
+      reader.read(issue.ref.repo),
+      checkBranch(repoDir, issue.ref.repo, issue.ref.number),
+    ]);
+    const classified = classifyIssuePullRequests(entries, issue.ref.repo, issue.ref.number);
+    return hasBranch ? { state: "active", pulls: classified.pulls } : classified;
+  }
   return {
     async inspect(issue) {
-      const home = env("HOME");
-      if (!home || issue.ref.repo.split("/")[0].toLowerCase() !== "webjamapps") {
-        throw new Error("Repository is unavailable");
+      return (await inspectRaw(issue)).state;
+    },
+    async inspectWork(issue) {
+      try {
+        const result = await inspectRaw(issue);
+        return result.pulls.length ? result : { state: result.state };
+      } catch (error) {
+        return { state: "unreadable", failure: safeHistoryError(issue.ref.repo, error) };
       }
-      const repoDir = join(home, "WebJamApps", issue.ref.repo.split("/")[1]);
-      if (await existing(repoDir, issue.ref.repo, issue.ref.number)) return "active";
-      const entries = await repositoryHistory(issue.ref.repo);
-      const expected = issue.ref.repo.toLowerCase(), short = expected.split("/")[1];
-      let foundHistory = false;
-      for (const value of entries) {
-        if (!value || typeof value !== "object" || Array.isArray(value)) {
-          throw new Error("PR history is malformed");
-        }
-        const entry = value as Record<string, unknown>;
-        if (
-          typeof entry.headRefName !== "string" ||
-          (entry.body !== null && typeof entry.body !== "string") ||
-          !["open", "closed"].includes(String(entry.state))
-        ) throw new Error("PR history is malformed");
-        const branchIssue = /^(?:agy|gemini|claude|codex)\/([0-9]+)(?:-|$)/i.exec(
-          entry.headRefName,
-        )?.[1];
-        if (branchIssue === String(issue.ref.number)) {
-          if (entry.state === "open") return "active";
-          foundHistory = true;
-        }
-        for (const match of ((entry.body as string | null) ?? "").matchAll(reference)) {
-          if (
-            Number(match[2]) === issue.ref.number &&
-            (!match[1] || [expected, short].includes(match[1].toLowerCase()))
-          ) {
-            if (entry.state === "open") return "active";
-            foundHistory = true;
-          }
-        }
-      }
-      return foundHistory ? "history" : "clean";
     },
   };
-}
-
-async function readHistory(repo: string): Promise<unknown> {
-  const result = await new Deno.Command("gh", {
-    args: [
-      "api",
-      "--paginate",
-      "--slurp",
-      `repos/${repo}/pulls?state=all&per_page=100`,
-      "--jq",
-      "map(map({body,state,headRefName:.head.ref}))",
-    ],
-    stdin: "null",
-    stdout: "piped",
-    stderr: "null",
-  }).output();
-  if (!result.success || result.stdout.length > 64 * 1024 * 1024) {
-    throw new Error("PR history is unavailable");
-  }
-  return JSON.parse(new TextDecoder().decode(result.stdout));
 }
 
 export function modelLabel(choice: Judgment): string | undefined {
@@ -314,19 +284,40 @@ export async function challengePlan(
     !(issue.labels.some((label) => label.toLowerCase() === "josh") &&
       !hasPostMergeManualStep(issue.body))
   );
-  const work: Array<{ key: string; state: "clean" | "active" | "history" }> = [];
+  const work: Array<{
+    key: string;
+    state: "clean" | "active" | "history" | "unreadable";
+    pulls?: PrHistorySummary[];
+    failure?: string;
+  }> = [];
   for (let index = 0; index < relevant.length; index += 4) {
     work.push(
       ...await Promise.all(
-        relevant.slice(index, index + 4).map(async (issue) => ({
-          key: issueKey(issue.ref),
-          state: await source.inspect(issue),
-        })),
+        relevant.slice(index, index + 4).map(async (issue) => {
+          const key = issueKey(issue.ref);
+          if (source.inspectWork) {
+            const inspected = await source.inspectWork(issue);
+            return {
+              key,
+              state: inspected.state,
+              ...(inspected.pulls?.length ? { pulls: inspected.pulls } : {}),
+              ...(inspected.failure ? { failure: inspected.failure } : {}),
+            };
+          }
+          return { key, state: await source.inspect(issue) };
+        }),
       ),
     );
   }
-  if (work.some((item) => !["clean", "active", "history"].includes(item.state))) {
+  if (work.some((item) => !["clean", "active", "history", "unreadable"].includes(item.state))) {
     throw new Error("Work evidence is incomplete");
+  }
+  const failures = new Map<string, { repository: string; reason: string }>();
+  for (const item of work) {
+    if (item.state !== "unreadable") continue;
+    const repo = relevant.find((issue) => issueKey(issue.ref) === item.key)?.ref.repo ?? item.key;
+    const reason = item.failure ?? `PR history is unavailable for ${repo}`;
+    failures.set(`${repo.toLowerCase()}\0${reason}`, { repository: repo, reason });
   }
   const provenance = assessmentProvenance(record);
   const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
@@ -361,6 +352,7 @@ export async function challengePlan(
     ...(restriction ? { workerRestriction: restriction } : {}),
     snapshot,
     work,
+    ...(failures.size ? { historyFailures: [...failures.values()] } : {}),
     nativeWorkers: native.length,
     nativeDigest,
     capacities,
@@ -591,7 +583,7 @@ export async function readAssessedPlan(
     throw new Error("Planning evidence changed; reassess the plan");
   }
   const issues = new Map(current.snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
-  const work = new Map(current.work.map((item) => [item.key, item.state]));
+  const work = new Map(current.work.map((item) => [item.key, item]));
   const runs = await listRuns(options);
   if (runs.some((item) => "unreadable" in item)) throw new Error("A Director run is unreadable");
   const elsewhere = runs.flatMap((item) =>
@@ -639,7 +631,13 @@ export async function readAssessedPlan(
   }
   for (const name of native) if (!represented.has(name)) occupied.add(name);
   const outsidePlaces = occupied.size;
-  for (const [key, state] of work) if (state === "active") active.push(key);
+  const pendingReasons: Record<string, string> = {};
+  for (const [key, item] of work) {
+    if (item.state === "active") active.push(key);
+    else if (item.state === "unreadable") {
+      pendingReasons[key] = item.failure ?? "PR history is unavailable";
+    }
+  }
   const choices: Record<string, PlanChoice[]> = {},
     contributors: Record<string, string[]> = {},
     reviewerSlots: Record<string, number> = {};
@@ -652,7 +650,7 @@ export async function readAssessedPlan(
   for (const choice of saved.choices) {
     const issue = issues.get(choice.key), label = modelLabel(choice);
     if (
-      !issue || !label || work.get(choice.key) !== "clean" ||
+      !issue || !label || work.get(choice.key)?.state !== "clean" ||
       !restrictionAllows(record.scope, label) ||
       !eligibleChoice(
         issue,
@@ -690,5 +688,6 @@ export async function readAssessedPlan(
     contributors,
     choices,
     reviewerSlots,
+    ...(Object.keys(pendingReasons).length ? { pendingReasons } : {}),
   };
 }

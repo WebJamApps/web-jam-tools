@@ -8,8 +8,9 @@ import {
   resumeAgy,
   resumeClaude,
 } from "../src/director/dispatch.ts";
-import { githubExistingWork, githubReadiness } from "../src/director/readiness.ts";
+import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
+import { createPrHistoryReader, type PrHistoryReader } from "../src/director/pr_history.ts";
 import {
   type DiscoveryProducer,
   refreshDirectorDiscovery,
@@ -52,6 +53,8 @@ import type { PlanEvidence } from "../src/director/plan.ts";
 import {
   attestPlan,
   challengePlan,
+  githubPlanSource,
+  type IssueWorkEvidence,
   type PlanSource,
   readAssessedPlan,
   refreshRoutedPlan,
@@ -554,7 +557,72 @@ export async function directorCommand(
         : await withToolCapacity(evidence, liveCapacity),
       await (options.reviewRanks ?? (() => readReviewRanks(options.director?.env)))(),
     );
-  const discovery: DiscoveryProducer | undefined = options.discover ??
+  interface PlanningPass {
+    history: PrHistoryReader;
+    discoveries: Map<
+      string,
+      Promise<import("../src/director/discovery_seam.ts").DiscoverySnapshot>
+    >;
+    planSource: PlanSource;
+  }
+  let activePass: PlanningPass | undefined;
+  function createPlanningPass(): PlanningPass {
+    const history = createPrHistoryReader();
+    const base = options.planSource;
+    let planSource: PlanSource;
+    if (base) {
+      const inspectCache = new Map<string, Promise<"clean" | "active" | "history">>();
+      const workCache = new Map<string, Promise<IssueWorkEvidence>>();
+      planSource = {
+        inspect(issue) {
+          const key = issueKey(issue.ref);
+          let pending = inspectCache.get(key);
+          if (!pending) {
+            pending = base.inspect(issue);
+            inspectCache.set(key, pending);
+          }
+          return pending;
+        },
+        ...(base.inspectWork
+          ? {
+            inspectWork(issue) {
+              const key = issueKey(issue.ref);
+              let pending = workCache.get(key);
+              if (!pending) {
+                pending = base.inspectWork!(issue);
+                workCache.set(key, pending);
+              }
+              return pending;
+            },
+          }
+          : {}),
+        ...(base.nativeWorkers ? { nativeWorkers: base.nativeWorkers } : {}),
+        ...(base.capacities ? { capacities: base.capacities } : {}),
+      };
+    } else {
+      planSource = githubPlanSource(options.director?.env, history);
+    }
+    return { history, discoveries: new Map(), planSource };
+  }
+  async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = activePass;
+    activePass = createPlanningPass();
+    try {
+      return await fn();
+    } finally {
+      activePass = previous;
+    }
+  }
+  const passPlanSource = () => activePass?.planSource ?? options.planSource;
+  const passReadiness = (repoDir: string) =>
+    options.readiness ??
+      githubReadiness(
+        githubExistingWorkWithHistory(
+          repoDir,
+          (repo) => (activePass?.history ?? createPrHistoryReader()).read(repo),
+        ),
+      );
+  const rawDiscovery: DiscoveryProducer | undefined = options.discover ??
     (verifyEpic
       ? (scope) =>
         discover(
@@ -564,19 +632,33 @@ export async function directorCommand(
           verifyClosed,
         )
       : undefined);
+  const discovery: DiscoveryProducer | undefined = rawDiscovery
+    ? (scope) => {
+      if (!activePass) return rawDiscovery(scope);
+      const key = JSON.stringify(scope);
+      let pending = activePass.discoveries.get(key);
+      if (!pending) {
+        pending = rawDiscovery(scope);
+        activePass.discoveries.set(key, pending);
+      }
+      return pending;
+    }
+    : undefined;
   if ((command === "challenge-plan" || command === "attest-plan") && rest.length === 1) {
     if (!discovery) throw new Error("Planning requires fresh discovery");
-    if (command === "challenge-plan") {
-      return await challengePlan(runId, discovery, options.director, options.planSource);
-    }
-    await attestPlan(
-      runId,
-      options.assessmentInput,
-      discovery,
-      options.director,
-      options.planSource,
-    );
-    return { recorded: true };
+    return await withPlanningPass(async () => {
+      if (command === "challenge-plan") {
+        return await challengePlan(runId, discovery, options.director, passPlanSource());
+      }
+      await attestPlan(
+        runId,
+        options.assessmentInput,
+        discovery,
+        options.director,
+        passPlanSource(),
+      );
+      return { recorded: true };
+    });
   }
   if ((command === "challenge-stale" || command === "attest-stale") && rest.length === 3) {
     if (!discovery) throw new Error("Triage requires fresh discovery");
@@ -586,28 +668,30 @@ export async function directorCommand(
         ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
         : undefined);
     if (!pickup) throw new Error("Issue metadata is unavailable");
-    if (command === "challenge-stale") {
-      return await challengeStale(
+    return await withPlanningPass(async () => {
+      if (command === "challenge-stale") {
+        return await challengeStale(
+          runId,
+          rest[1],
+          issueNumber(rest[2]),
+          pickup,
+          discovery,
+          options.director,
+          passPlanSource(),
+        );
+      }
+      await attestStale(
         runId,
         rest[1],
         issueNumber(rest[2]),
+        options.assessmentInput,
         pickup,
         discovery,
         options.director,
-        options.planSource,
+        passPlanSource(),
       );
-    }
-    await attestStale(
-      runId,
-      rest[1],
-      issueNumber(rest[2]),
-      options.assessmentInput,
-      pickup,
-      discovery,
-      options.director,
-      options.planSource,
-    );
-    return { recorded: true };
+      return { recorded: true };
+    });
   }
   if ((command === "challenge-transfer" || command === "attest-transfer") && rest.length === 2) {
     const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
@@ -676,7 +760,7 @@ export async function directorCommand(
     : discovery && isRunId(runId ?? "")
     ? async () =>
       await applyCapacity(
-        await readAssessedPlan(runId, discovery, options.director, options.planSource),
+        await readAssessedPlan(runId, discovery, options.director, passPlanSource()),
       )
     : undefined;
   if (command === "discover" && rest.length === 1) {
@@ -758,28 +842,31 @@ export async function directorCommand(
         };
       },
     );
-    return await reconcileHeldAssignment(rest[0], rest[1], {
-      inspect: options.recoveryInspect ?? localRecoverySource(options.director),
-      checkPlan: options.checkRecoveryPlan ?? (async (record, key) => {
-        const transfer = record.transferIntents?.some((item) =>
-          item.assignment.toLowerCase() === key.toLowerCase() &&
-          ["intended", "verified"].includes(item.status)
-        );
-        if (!transfer) return await issueCheck!(record, key);
-        if (
-          !transferPickup || !queue || queue.uncertain !== 0 ||
-          JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
-            JSON.stringify(queue.items)
-        ) return false;
-        return await transferRecoveryEvidence(record, key, {
-          pickup: transferPickup,
-          source: options.transferSource ?? githubTransferSource(transferPickup, options.director),
-          stopped: options.transferStopped,
-          fingerprint: options.fingerprint,
-          director: options.director,
-        });
-      }),
-    }, options.director);
+    return await withPlanningPass(() =>
+      reconcileHeldAssignment(rest[0], rest[1], {
+        inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+        checkPlan: options.checkRecoveryPlan ?? (async (record, key) => {
+          const transfer = record.transferIntents?.some((item) =>
+            item.assignment.toLowerCase() === key.toLowerCase() &&
+            ["intended", "verified"].includes(item.status)
+          );
+          if (!transfer) return await issueCheck!(record, key);
+          if (
+            !transferPickup || !queue || queue.uncertain !== 0 ||
+            JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
+              JSON.stringify(queue.items)
+          ) return false;
+          return await transferRecoveryEvidence(record, key, {
+            pickup: transferPickup,
+            source: options.transferSource ??
+              githubTransferSource(transferPickup, options.director),
+            stopped: options.transferStopped,
+            fingerprint: options.fingerprint,
+            director: options.director,
+          });
+        }),
+      }, options.director)
+    );
   }
   if (command === "prepare-wait" && rest.length === 1) {
     if (!options.idleEvidence) {
@@ -819,19 +906,35 @@ export async function directorCommand(
     };
   }
   if (command === "resume" && rest.length <= 1) {
-    return await resumeAndReconcile(rest[0], (id) => ({
-      discover: options.discover ?? ((scope) =>
-        discover(
-          options.discoverySource ?? githubDiscovery(),
-          scope,
-          options.verifyEpic ?? ((issue) => epicAgrees(id, issue, options.director)),
-          options.verifyClosed ??
-            ((issue) => closedVerified(id, issue, options.director, options.closedSource)),
-        )),
-      plan: readPlan,
-      queue: options.queueSource ?? githubQueueSource(id, options.director, options.pullRequests),
-      inspect: options.recoveryInspect ?? localRecoverySource(options.director),
-    }), options.director);
+    return await withPlanningPass(() =>
+      resumeAndReconcile(rest[0], (id) => {
+        const runDiscover: DiscoveryProducer = discovery && id === runId ? discovery : (scope) => {
+          const raw: DiscoveryProducer = options.discover ?? ((current) =>
+            discover(
+              options.discoverySource ?? githubDiscovery(),
+              current,
+              options.verifyEpic ?? ((issue) => epicAgrees(id, issue, options.director)),
+              options.verifyClosed ??
+                ((issue) => closedVerified(id, issue, options.director, options.closedSource)),
+            ));
+          if (!activePass) return raw(scope);
+          const key = `${id}\0${JSON.stringify(scope)}`;
+          let pending = activePass.discoveries.get(key);
+          if (!pending) {
+            pending = raw(scope);
+            activePass.discoveries.set(key, pending);
+          }
+          return pending;
+        };
+        return {
+          discover: runDiscover,
+          plan: readPlan,
+          queue: options.queueSource ??
+            githubQueueSource(id, options.director, options.pullRequests),
+          inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+        };
+      }, options.director)
+    );
   }
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], {
@@ -910,14 +1013,16 @@ export async function directorCommand(
       !options.readPlanEvidence
     ) {
       if (!discovery) throw new Error("A current discovery source is required");
-      await refreshRoutedPlan(
-        runId,
-        subject,
-        pickup,
-        discovery,
-        options.director,
-        options.planSource,
-        "stale",
+      await withPlanningPass(() =>
+        refreshRoutedPlan(
+          runId,
+          subject,
+          pickup,
+          discovery,
+          options.director,
+          passPlanSource(),
+          "stale",
+        )
       );
     }
     const settings = {
@@ -931,10 +1036,11 @@ export async function directorCommand(
         number: number,
         worker: import("../src/director/record.ts").WorkerRef,
       ) => policy(runId, repository, number, worker)(),
-      readiness: options.readiness ?? githubReadiness(githubExistingWork(repoDir)),
+      withPass: withPlanningPass,
+      readiness: passReadiness(repoDir),
     };
     if (command === "reconcile-stale") {
-      await reconcileStaleCorrection(runId, subject, settings);
+      await withPlanningPass(() => reconcileStaleCorrection(runId, subject, settings));
       return { reconciled: true };
     }
     return command === "prepare-stale"
@@ -1024,14 +1130,16 @@ export async function directorCommand(
     );
   }
   if (command === "plan" && rest.length === 1) {
-    await requireOwnedRun(rest[0], options.director);
-    const evidence = readPlan
-      ? await readPlan()
-      : options.planEvidence && await applyCapacity(options.planEvidence);
-    if (!discovery || !evidence) {
-      throw new Error("Planning requires verified discovery and capacity evidence");
-    }
-    return await replanRun(rest[0], discovery, evidence, options.director);
+    return await withPlanningPass(async () => {
+      await requireOwnedRun(rest[0], options.director);
+      const evidence = readPlan
+        ? await readPlan()
+        : options.planEvidence && await applyCapacity(options.planEvidence);
+      if (!discovery || !evidence) {
+        throw new Error("Planning requires verified discovery and capacity evidence");
+      }
+      return await replanRun(rest[0], discovery, evidence, options.director);
+    });
   }
   if (command === "queue" && rest.length === 1) {
     if (!queueSource) throw new Error("Queue inspection requires verified evidence");
@@ -1217,16 +1325,18 @@ export async function directorCommand(
       command === "launch-opus-fallback" && !options.planEvidence && !options.readPlanEvidence
     ) {
       if (!discovery) throw new Error("A current discovery source is required");
-      await refreshRoutedPlan(
-        runId,
-        subject,
-        pickup,
-        discovery,
-        options.director,
-        options.planSource,
+      await withPlanningPass(() =>
+        refreshRoutedPlan(
+          runId,
+          subject,
+          pickup,
+          discovery,
+          options.director,
+          passPlanSource(),
+        )
       );
     }
-    const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
+    const readiness = passReadiness(repoDir);
     const settings = {
       readiness,
       discover: discovery,
@@ -1237,12 +1347,13 @@ export async function directorCommand(
         number: number,
         worker: import("../src/director/record.ts").WorkerRef,
       ) => policy(runId, repository, number, worker)(),
+      withPass: withPlanningPass,
     };
     if (command === "prepare-opus-fallback") {
       return await prepareOpusFallback(runId, subject, issueNumber(third), settings);
     }
     if (command === "reconcile-opus-fallback") {
-      await reconcileOpusFallback(runId, subject, settings);
+      await withPlanningPass(() => reconcileOpusFallback(runId, subject, settings));
       return { reconciled: true };
     }
     return await launchOpusFallback(runId, subject, {
@@ -1256,7 +1367,7 @@ export async function directorCommand(
     const [runId, repository, numberText, repoDir, model, selectedEffort] = rest;
     const selection = selectEffort(selectedEffort, ["high"]);
     const effort = selection.effort;
-    const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
+    const readiness = passReadiness(repoDir);
     const result = await dispatchAgy(runId, {
       repository,
       number: issueNumber(numberText),
@@ -1271,6 +1382,7 @@ export async function directorCommand(
         model,
         effort,
       }),
+      withPass: withPlanningPass,
       director: options.director,
       agyClaudeUsage: options.agyClaudeUsage,
       capacity: (allowance) => liveCapacity(allowance),
@@ -1302,7 +1414,7 @@ export async function directorCommand(
     const selection = selectEffort(effortToken, levels);
     const effort = selection.effort;
     const number = issueNumber(numberText);
-    const readiness = options.readiness ?? githubReadiness(githubExistingWork(repoDir));
+    const readiness = passReadiness(repoDir);
     if (command === "dispatch-claude") {
       const result = await dispatchClaude(
         runId,
@@ -1323,6 +1435,7 @@ export async function directorCommand(
             effort,
             ultracode,
           }),
+          withPass: withPlanningPass,
           fableChosen: false,
           director: options.director,
           launch: options.launch,
@@ -1347,6 +1460,7 @@ export async function directorCommand(
         discover: discovery,
         director: options.director,
         beforeLaunch: policy(runId, repository, number, { tool: "codex", model, effort }),
+        withPass: withPlanningPass,
       },
     );
     return { selection, result };

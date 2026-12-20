@@ -29,6 +29,8 @@ export interface PlanEvidence {
   choices: Record<string, PlanChoice[]>;
   /** Available independent-review places by model, after accounting for active work. */
   reviewerSlots: Record<string, number>;
+  /** Safe reason why a dependency-clear issue remains pending (e.g. failed PR history read). */
+  pendingReasons?: Record<string, string>;
 }
 
 export interface PlannedIssue {
@@ -153,7 +155,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       : !ready.has(key)
       ? "Waiting for prerequisites"
       : !choice
-      ? "No verified available worker and independent reviewer"
+      ? (evidence.pendingReasons?.[key] ?? "No verified available worker and independent reviewer")
       : "Dependency-clear with independent review";
     result.push({
       key,

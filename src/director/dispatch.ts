@@ -127,6 +127,7 @@ export interface ClaudeDispatchOptions {
   readiness: ReadinessSource;
   discover?: DiscoveryProducer;
   beforeLaunch: () => Promise<void>;
+  withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   director?: DirectorOptions;
   /** The recorded human choice is supplied by the coordinator, not by a worker. */
   fableChosen: boolean;
@@ -210,13 +211,14 @@ export async function dispatchClaude(
     }
     await options.beforeLaunch();
   };
-  await preflight();
+  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
+  await runPass(preflight);
   const claim = await claimAssignment(runId, request, {
     ...options.director,
     requireCandidate: true,
   });
   try {
-    await preflight();
+    await runPass(preflight);
   } catch (error) {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
     throw error;
@@ -270,6 +272,7 @@ export async function prepareCodexHandoff(
     discover?: DiscoveryProducer;
     director?: DirectorOptions;
     beforeLaunch: () => Promise<void>;
+    withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   },
 ): Promise<
   {
@@ -312,13 +315,14 @@ export async function prepareCodexHandoff(
     }
     await options.beforeLaunch();
   };
-  await preflight();
+  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
+  await runPass(preflight);
   const claim = await claimAssignment(runId, request, {
     ...options.director,
     requireCandidate: true,
   });
   try {
-    await preflight();
+    await runPass(preflight);
   } catch (error) {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
     throw error;
@@ -682,6 +686,7 @@ export async function dispatchAgy(
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
     beforeLaunch: () => Promise<void>;
+    withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
     agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
     capacity?: (allowance: "agy-gemini" | "agy-claude-gpt") => Promise<Capacity>;
     fingerprint?: (path: string) => Promise<string>;
@@ -767,13 +772,14 @@ export async function dispatchAgy(
     }
     await options.beforeLaunch();
   };
-  await preflight();
+  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
+  await runPass(preflight);
   const claim = await claimAssignment(runId, request, {
     ...options.director,
     requireCandidate: true,
   });
   try {
-    await preflight();
+    await runPass(preflight);
   } catch (error) {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
     throw error;
