@@ -14,6 +14,7 @@ import {
   releaseRecoveryHold,
   reserveRepairCheckout,
 } from "./run.ts";
+import { hasBlockingQuestion } from "./record.ts";
 import { readRun } from "./store.ts";
 
 type GitResult = { code: number; stdout: string };
@@ -219,11 +220,7 @@ export async function prepareRepairCheckout(
       !latest.record.repairCheckouts?.some((item) =>
         item.id === claim.id && item.status === "fetching"
       ) ||
-      latest.record.pendingQuestions.some((question) =>
-        !question.answer &&
-        (!question.assignment ||
-          question.assignment.toLowerCase() === `pr:${repository}#${number}`.toLowerCase())
-      )
+      hasBlockingQuestion(latest.record, `pr:${repository}#${number}`, [])
     ) {
       throw new Error("The repair checkout claim or coordinator changed");
     }
@@ -265,12 +262,7 @@ export async function reconcileRepairCheckout(
     !claim || !["reserved", "fetching", "creating", "created"].includes(claim.status) ||
     !source.pullRequests ||
     record.recoveryPending !== undefined ||
-    record.pendingQuestions.some((question) =>
-      !question.answer &&
-      (!question.assignment ||
-        question.assignment.toLowerCase() ===
-          `pr:${claim.repository}#${claim.number}`.toLowerCase())
-    )
+    hasBlockingQuestion(record, `pr:${claim.repository}#${claim.number}`, [])
   ) {
     throw new Error("The interrupted repair checkout is unavailable");
   }

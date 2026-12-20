@@ -29,6 +29,7 @@ import {
   advanceTransfer,
   answerQuestion,
   type ApprovalRef,
+  assignmentAllowances,
   assignmentKey,
   type AssignmentProgress,
   beginContinuation,
@@ -37,6 +38,7 @@ import {
   endAssignment,
   type HandoffEvidence,
   type HandoffRequest,
+  hasBlockingQuestion,
   launchRoutingIntent,
   newRunRecord,
   observeContinuation,
@@ -1126,12 +1128,7 @@ export function reserveRepairCheckout(
         const record = await readOwned(runId, identity, options, call);
         const key = assignmentKey(claim.repository, claim.number, "pr");
         requireRecovered(record, key);
-        if (
-          record.pendingQuestions.some((question) =>
-            !question.answer &&
-            (!question.assignment || question.assignment.toLowerCase() === key.toLowerCase())
-          )
-        ) {
+        if (hasBlockingQuestion(record, key, [])) {
           throw new DirectorRefusal("conflict", "A pending decision blocks the repair");
         }
         if (record.scope.kind === "prs") {
@@ -1884,11 +1881,8 @@ export function associateVerifiedIssuePr(
         if (
           !current || JSON.stringify(current) !== JSON.stringify(expected) ||
           current.status !== "dispatched" ||
-          current.handoffs.at(-1)?.id !== handoffId || record.pendingQuestions.some((question) =>
-            !question.answer &&
-            (!question.assignment ||
-              question.assignment.toLowerCase() === expected.key.toLowerCase())
-          )
+          current.handoffs.at(-1)?.id !== handoffId ||
+          hasBlockingQuestion(record, expected.key, assignmentAllowances(current))
         ) {
           throw new DirectorRefusal("conflict", "The worker or pending questions changed");
         }
@@ -1965,11 +1959,7 @@ export function finishVerifiedPrAssignment(
       const current = activeAssignment(record, assignment.key);
       if (
         !current || JSON.stringify(current) !== JSON.stringify(assignment) ||
-        record.pendingQuestions.some((question) =>
-          !question.answer &&
-          (!question.assignment ||
-            question.assignment.toLowerCase() === assignment.key.toLowerCase())
-        )
+        hasBlockingQuestion(record, assignment.key, assignmentAllowances(current))
       ) {
         throw new DirectorRefusal(
           "conflict",

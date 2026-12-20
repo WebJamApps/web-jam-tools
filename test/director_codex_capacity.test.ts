@@ -557,3 +557,129 @@ for await (const chunk of Deno.stdin.readable) {
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("unbounded or malformed reset timestamps never throw and preserve denials or other exhausted windows in both parsers", () => {
+  const validExhaustedIso = new Date(FUTURE_RESET_1 * 1000).toISOString();
+
+  // Account parser: weekly-only response with unbounded resetsAt (1e15) returns unknown without throwing.
+  const unboundedWeeklyAccount = accountResponse({
+    rateLimitsByLimitId: {
+      codex: {
+        limitId: "codex",
+        primary: {
+          usedPercent: 16,
+          windowDurationMins: WEEKLY_WINDOW_MINUTES,
+          resetsAt: 1e15,
+        },
+        secondary: null,
+        spendControlReached: false,
+        rateLimitReachedType: null,
+      },
+    },
+  });
+  assertEquals(parseCodexAccountRateLimits(unboundedWeeklyAccount, NOW).snapshot, {
+    status: "unknown",
+    remaining: [],
+    windows: [],
+    source: "none",
+  });
+
+  // Account parser: explicit denial is preserved even when a window has unbounded resetsAt.
+  const deniedWithUnboundedReset = accountResponse({
+    ordinaryUsageAllowed: false,
+    rateLimitsByLimitId: {
+      codex: {
+        limitId: "codex",
+        primary: {
+          usedPercent: 16,
+          windowDurationMins: WEEKLY_WINDOW_MINUTES,
+          resetsAt: 1e15,
+        },
+        secondary: null,
+        spendControlReached: false,
+        rateLimitReachedType: null,
+      },
+    },
+  });
+  assertEquals(parseCodexAccountRateLimits(deniedWithUnboundedReset, NOW).snapshot, {
+    status: "exhausted",
+    remaining: [],
+    windows: [],
+    denied: true,
+    source: "account",
+  });
+
+  // Account parser: an exhausted window is preserved when the sibling window has unbounded resetsAt (either position).
+  for (const reversed of [false, true]) {
+    const exhaustedWindow = {
+      usedPercent: 100,
+      windowDurationMins: 300,
+      resetsAt: FUTURE_RESET_1,
+    };
+    const unboundedWindow = {
+      usedPercent: 16,
+      windowDurationMins: WEEKLY_WINDOW_MINUTES,
+      resetsAt: 1e15,
+    };
+    const mixed = accountResponse({
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: reversed ? unboundedWindow : exhaustedWindow,
+          secondary: reversed ? exhaustedWindow : unboundedWindow,
+          spendControlReached: false,
+          rateLimitReachedType: null,
+        },
+      },
+    });
+    const parsed = parseCodexAccountRateLimits(mixed, NOW).snapshot;
+    assertEquals(parsed.status, "exhausted");
+    assertEquals(parsed.resetAt, validExhaustedIso);
+    assertEquals(parsed.source, "account");
+  }
+
+  // Session parser: unbounded resets_at returns unknown without throwing.
+  const unboundedSession = sessionEvent({
+    limit_id: "codex",
+    primary: { used_percent: 20, window_minutes: 300, resets_at: 1e15 },
+    secondary: {
+      used_percent: 16,
+      window_minutes: WEEKLY_WINDOW_MINUTES,
+      resets_at: FUTURE_RESET_2,
+    },
+  });
+  assertEquals(parseCodexSessionSnapshot(unboundedSession, NOW), {
+    status: "unknown",
+    remaining: [],
+    windows: [],
+    source: "none",
+  });
+  assertEquals(parseCodexCapacity(unboundedSession, NOW), { status: "unknown" });
+  assertEquals(parseCodexBalances(unboundedSession, NOW), { status: "unknown", remaining: [] });
+
+  // Session parser: explicit denial is preserved even when resets_at is unbounded.
+  const deniedSession = sessionEvent({
+    limit_id: "codex",
+    spend_control_reached: true,
+    primary: { used_percent: 20, window_minutes: 300, resets_at: 1e15 },
+    secondary: null,
+  });
+  const deniedSnap = parseCodexSessionSnapshot(deniedSession, NOW);
+  assertEquals(deniedSnap.status, "exhausted");
+  assertEquals(deniedSnap.denied, true);
+  assertEquals(deniedSnap.source, "session");
+
+  // Session parser: an exhausted sibling window is preserved when the other window has unbounded resets_at.
+  const exhaustedWithUnboundedSession = sessionEvent({
+    limit_id: "codex",
+    primary: { used_percent: 20, window_minutes: WEEKLY_WINDOW_MINUTES, resets_at: 1e15 },
+    secondary: { used_percent: 100, window_minutes: 300, resets_at: FUTURE_RESET_1 },
+  });
+  const exhaustedSnap = parseCodexSessionSnapshot(exhaustedWithUnboundedSession, NOW);
+  assertEquals(exhaustedSnap.status, "exhausted");
+  assertEquals(exhaustedSnap.resetAt, validExhaustedIso);
+  assertEquals(parseCodexCapacity(exhaustedWithUnboundedSession, NOW), {
+    status: "exhausted",
+    resetAt: validExhaustedIso,
+  });
+});

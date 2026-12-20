@@ -1,6 +1,6 @@
 /** The shell wrapper may resume only an already reserved, owned Director continuation. */
 import { verifyCoordinator } from "./identity.ts";
-import { activeAssignment } from "./record.ts";
+import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyAgySession } from "./agy.ts";
@@ -27,7 +27,7 @@ export async function verifyAgyResume(
     !assignment.worktree || !assignment.continuation ||
     assignment.continuation.id !== continuationId ||
     assignment.continuation.outcome !== undefined ||
-    saved.record.pendingQuestions.some((q) => !q.answer && (!q.assignment || q.assignment === key))
+    hasBlockingQuestion(saved.record, key, assignmentAllowances(assignment))
   ) return false;
   if (await Deno.realPath(cwd) !== await Deno.realPath(assignment.worktree)) return false;
   const env = options.env ?? ((name: string) => Deno.env.get(name));

@@ -5,8 +5,10 @@ import {
   consumeAgyPrLaunch,
   consumePrLaunch,
   recordAgyPrStart,
+  recordAllowanceQuestion,
   recordClaudePrStart,
   recordOutcome,
+  recordQuestion,
   refreshPullRequestRun,
   startRun,
 } from "../src/director/run.ts";
@@ -205,4 +207,230 @@ Deno.test("a moved base after the guarded post leaves a one-shot unresolved inte
     if (!("record" in saved)) throw new Error("missing run");
     assertEquals(saved.record.reviewPosts?.[0].status, "posting");
     assertEquals(saved.record.reviewReceipts, undefined);
+  }));
+
+Deno.test("an agy allowance question does not stop an unrelated Codex review while blocking a dependent agy review and retaining global approvals", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fixture.options(SESSION_A),
+      repo = "WebJamApps/web-jam-tools",
+      headA = "a".repeat(40),
+      headB = "1".repeat(40),
+      base = "b".repeat(40);
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    const prA = {
+      repository: repo,
+      number: 11,
+      title: "Codex reviewed PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head: headA,
+      base,
+      baseBranch: "dev",
+    };
+    const prB = {
+      repository: repo,
+      number: 12,
+      title: "Agy reviewed PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head: headB,
+      base,
+      baseBranch: "dev",
+    };
+    const source = {
+      open: () => Promise.resolve([prA, prB]),
+      read: (_repo: string, number: number) => Promise.resolve(number === 11 ? prA : prB),
+      baseTip: () => Promise.resolve(base),
+    };
+    await refreshPullRequestRun(run.runId, source, options);
+
+    // 1) Claim an unrelated Codex review on PR #11.
+    const codexHandoff = crypto.randomUUID();
+    const codexClaim = await claimPullRequestAction(
+      run.runId,
+      {
+        repository: repo,
+        number: 11,
+        targetKind: "pr",
+        skill: "pr-review",
+        worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+        pullRequest: { number: 11 },
+        prAction: {
+          head: headA,
+          baseBranch: "dev",
+          baseTip: base,
+          promptDigest: "c".repeat(64),
+          worktree: "/tmp/fixture-11",
+          worktreeDigest: "d".repeat(64),
+          action: "review",
+          reviewer: "Astra",
+        },
+      },
+      codexHandoff,
+      options,
+    );
+    await recordOutcome(run.runId, codexClaim.key, codexHandoff, {
+      reportedModel: "gpt-6.3-astra",
+      observedEffort: "high",
+      sessionRef: SESSION_A,
+    }, options);
+
+    // 2) Claim a dependent Antigravity Neon review on PR #12.
+    const agyHandoff = crypto.randomUUID();
+    const agyAction = {
+      head: headB,
+      baseBranch: "dev",
+      baseTip: base,
+      promptDigest: "e".repeat(64),
+      worktree: "/tmp/fixture-12",
+      worktreeDigest: "f".repeat(64),
+      action: "review" as const,
+      reviewer: "Neon",
+    };
+    const agyClaim = await claimPullRequestAction(
+      run.runId,
+      {
+        repository: repo,
+        number: 12,
+        targetKind: "pr",
+        skill: "pr-review",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+        pullRequest: { number: 12 },
+        prAction: agyAction,
+      },
+      agyHandoff,
+      options,
+    );
+    await consumeAgyPrLaunch(
+      run.runId,
+      agyClaim.key,
+      agyHandoff,
+      "gemini-4-neon-high",
+      agyAction,
+      options,
+    );
+    await recordAgyPrStart(
+      run.runId,
+      agyClaim.key,
+      agyHandoff,
+      "agy-session-12",
+      "gemini-4-neon-high",
+      options,
+    );
+
+    // Record a missing agy-gemini allowance question (no assignment).
+    await recordAllowanceQuestion(
+      run.runId,
+      "agy-gemini",
+      "Capacity for agy-gemini could not be verified.",
+      options,
+    );
+
+    // Dependent agy-gemini review MUST wait.
+    const agyAuthor = "agy — Gemini 4 Neon (High)";
+    await assertRejects(
+      () =>
+        captureReviewPost(
+          run.runId,
+          agyHandoff,
+          repo,
+          12,
+          headB,
+          `Review\n\n🤖 Reviewed by ${agyAuthor}`,
+          options,
+          source,
+          () => Promise.resolve(agyAuthor),
+        ),
+      Error,
+      "pending questions",
+    );
+
+    // Unrelated Codex review MUST succeed through capture AND save.
+    const codexAuthor = "Codex — GPT-6.3 Astra";
+    const codexBody = `Review\n\n🤖 Reviewed by ${codexAuthor}`;
+    const codexIdentity = () => Promise.resolve(codexAuthor);
+    const capture = await captureReviewPost(
+      run.runId,
+      codexHandoff,
+      repo,
+      11,
+      headA,
+      codexBody,
+      options,
+      source,
+      codexIdentity,
+    );
+    await saveReviewPost(capture, options, source, codexIdentity);
+
+    const afterCodex = await readRun(run.runId, options);
+    if (!("record" in afterCodex)) throw new Error("missing run");
+    assertEquals(afterCodex.record.reviewPosts?.map((post) => [post.handoffId, post.status]), [
+      [codexHandoff, "posted"],
+    ]);
+
+    // Global human approval (no assignment, no allowance) still blocks an unrelated Codex review.
+    const prC = { ...prA, number: 13, head: "2".repeat(40) };
+    const sourceC = {
+      open: () => Promise.resolve([prA, prB, prC]),
+      read: () => Promise.resolve(prC),
+      baseTip: () => Promise.resolve(base),
+    };
+    await refreshPullRequestRun(run.runId, sourceC, options);
+    const codexHandoff2 = crypto.randomUUID();
+    const codexClaim2 = await claimPullRequestAction(
+      run.runId,
+      {
+        repository: repo,
+        number: 13,
+        targetKind: "pr",
+        skill: "pr-review",
+        worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+        pullRequest: { number: 13 },
+        prAction: {
+          head: prC.head,
+          baseBranch: "dev",
+          baseTip: base,
+          promptDigest: "9".repeat(64),
+          worktree: "/tmp/fixture-13",
+          worktreeDigest: "8".repeat(64),
+          action: "review",
+          reviewer: "Astra",
+        },
+      },
+      codexHandoff2,
+      options,
+    );
+    await recordOutcome(run.runId, codexClaim2.key, codexHandoff2, {
+      reportedModel: "gpt-6.3-astra",
+      observedEffort: "high",
+      sessionRef: SESSION_A,
+    }, options);
+    await recordQuestion(run.runId, {
+      id: "q-global-approval",
+      text: "Approve continuing this run?",
+      from: `codex ${SESSION_A}`,
+      askedAt: "2026-12-20T18:15:00.000Z",
+    }, options);
+    await assertRejects(
+      () =>
+        captureReviewPost(
+          run.runId,
+          codexHandoff2,
+          repo,
+          13,
+          prC.head,
+          codexBody,
+          options,
+          sourceC,
+          codexIdentity,
+        ),
+      Error,
+      "pending questions",
+    );
   }));

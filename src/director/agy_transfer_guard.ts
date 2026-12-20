@@ -1,6 +1,6 @@
 /** Recheck a reserved transfer immediately before the scrubbed Antigravity launch. */
 import { verifyCoordinator } from "./identity.ts";
-import { activeAssignment } from "./record.ts";
+import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
@@ -40,7 +40,7 @@ export async function verifyAgyTransfer(
     current.pullRequest?.number !== intent.pullRequest ||
     !Number.isFinite(Date.parse(intent.capacityValidUntil)) ||
     Date.parse(intent.capacityValidUntil) <= Date.now() ||
-    saved.record.pendingQuestions.some((q) => !q.answer && (!q.assignment || q.assignment === key))
+    hasBlockingQuestion(saved.record, key, assignmentAllowances(current, intent.reviewer))
   ) return false;
   if (
     await Deno.realPath(cwd) !== await Deno.realPath(intent.worktree) ||

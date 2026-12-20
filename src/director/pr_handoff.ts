@@ -13,7 +13,12 @@ import {
   refreshPullRequestRun,
 } from "./run.ts";
 import { readRun } from "./store.ts";
-import { activeAssignment, type WorkerRef } from "./record.ts";
+import {
+  activeAssignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
+  type WorkerRef,
+} from "./record.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
@@ -100,10 +105,8 @@ export async function finishPrHandoff(
     throw new DirectorRefusal("conflict", "The verified PR worker is unavailable");
   }
   if (
-    "record" in saved && saved.record.pendingQuestions.some((question) =>
-      !question.answer &&
-      (!question.assignment || question.assignment.toLowerCase() === key.toLowerCase())
-    )
+    "record" in saved &&
+    hasBlockingQuestion(saved.record, key, assignmentAllowances(assignment))
   ) {
     throw new DirectorRefusal(
       "conflict",

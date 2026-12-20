@@ -122,11 +122,19 @@ function parseWindow(
   const resets = format === "session" ? raw.resets_at : raw.resetsAt;
   if (
     typeof used !== "number" || !Number.isFinite(used) || used < 0 || used > 100 ||
-    typeof resets !== "number" || !Number.isFinite(resets) || resets * 1000 <= nowMs
+    typeof resets !== "number" || !Number.isFinite(resets)
   ) {
     return { invalid: true };
   }
-  const resetAt = new Date(resets * 1000).toISOString();
+  const resetMs = resets * 1000;
+  if (!Number.isFinite(resetMs) || resetMs <= nowMs) {
+    return { invalid: true };
+  }
+  const resetDate = new Date(resetMs);
+  if (!Number.isFinite(resetDate.getTime())) {
+    return { invalid: true };
+  }
+  const resetAt = resetDate.toISOString();
   if (duration === undefined && format === "session" && used >= 100) {
     // An older session rollout omitting window_minutes still blocks when exhausted.
     return { exhaustedReset: resetAt, invalid: true };
@@ -221,8 +229,12 @@ function evaluateRateLimitEntry(
     if (result.window.usedPercent >= 100) exhaustedResets.push(Date.parse(result.window.resetAt));
   }
 
-  const resetAt = exhaustedResets.length
-    ? new Date(Math.max(...exhaustedResets)).toISOString()
+  const validExhaustedResets = exhaustedResets.filter((value) => Number.isFinite(value));
+  const maxResetDate = validExhaustedResets.length
+    ? new Date(Math.max(...validExhaustedResets))
+    : undefined;
+  const resetAt = maxResetDate && Number.isFinite(maxResetDate.getTime())
+    ? maxResetDate.toISOString()
     : undefined;
   const remaining = parsedWindows.map((window) => window.remaining);
 

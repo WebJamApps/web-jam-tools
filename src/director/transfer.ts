@@ -2,7 +2,9 @@
 import {
   activeAssignment,
   type Assignment,
+  assignmentAllowances,
   type HandoffRequest,
+  hasBlockingQuestion,
   type TransferIntent,
 } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
@@ -223,10 +225,7 @@ export async function transferRecoveryEvidence(
     !previous || previous.worker.sessionRef !== intent.previousSession ||
     current.worktree !== intent.worktree ||
     current.pullRequest?.number !== intent.pullRequest ||
-    record.pendingQuestions.some((question) =>
-      !question.answer &&
-      (!question.assignment || question.assignment.toLowerCase() === key.toLowerCase())
-    )
+    hasBlockingQuestion(record, key, assignmentAllowances(current, intent.reviewer))
   ) return false;
   const runs = await listRuns(options.director);
   if (
@@ -490,8 +489,10 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     previous.status !== "released" ||
     previous.worker.sessionRef !== intent.previousSession || current.worktree !== intent.worktree ||
     current.pullRequest?.number !== intent.pullRequest ||
-    saved.record.pendingQuestions.some((q) =>
-      !q.answer && (!q.assignment || q.assignment === intent.assignment)
+    hasBlockingQuestion(
+      saved.record,
+      intent.assignment,
+      assignmentAllowances(current, intent.reviewer),
     )
   ) {
     throw new DirectorRefusal("conflict", "The transfer is no longer available");
@@ -647,8 +648,10 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
     current.handoffs.at(-1)?.id !== intent.nextHandoffId ||
     !previous || previous.status !== "released" ||
     previous.worker.sessionRef !== intent.previousSession || current.worktree !== intent.worktree ||
-    saved.record.pendingQuestions.some((q) =>
-      !q.answer && (!q.assignment || q.assignment === intent.assignment)
+    hasBlockingQuestion(
+      saved.record,
+      intent.assignment,
+      assignmentAllowances(current, intent.reviewer),
     )
   ) throw new DirectorRefusal("conflict", "The interrupted transfer cannot be reconciled");
   const snapshot = await options.source.snapshot(previous);

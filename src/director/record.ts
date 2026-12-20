@@ -1055,9 +1055,7 @@ export function transitionStale(
   if (
     !assignment || assignment.status !== "intended" ||
     assignment.handoffs.at(-1)?.id !== intent.handoffId ||
-    next.pendingQuestions.some((question) =>
-      !question.answer && (!question.assignment || question.assignment === intent.assignment)
-    )
+    hasBlockingQuestion(next, intent.assignment, assignmentAllowances(assignment))
   ) throw new RecordRuleError("Stale correction no longer owns its handoff");
   next.staleIntents ??= [];
   const current = next.staleIntents.find((item) => item.id === intent.id);
@@ -1354,11 +1352,7 @@ export function beginContinuation(
   if (prior !== "finished" && prior !== "blocked") {
     throw new RecordRuleError(`${key} has no verified finished or blocked prior turn`);
   }
-  if (
-    next.pendingQuestions.some((question) =>
-      !question.answer && (!question.assignment || question.assignment === key)
-    )
-  ) {
+  if (hasBlockingQuestion(next, key, assignmentAllowances(assignment))) {
     throw new RecordRuleError(`${key} has a pending question`);
   }
   if (
@@ -1574,21 +1568,70 @@ export function endAssignment(
   return next;
 }
 
+function reviewerAllowances(
+  reviewer: string | undefined,
+): NonNullable<Assignment["allowance"]>[] {
+  const id = reviewer?.trim().toLowerCase();
+  if (!id) return [];
+  if (["astra", "terra", "sol", "luna"].includes(id)) return ["codex"];
+  if (["opus", "haiku"].includes(id)) return ["claude-code"];
+  if (id === "sonnet") return ["claude-code", "agy-claude-gpt"];
+  if (["neon", "hydrogen", "carbon"].includes(id)) return ["agy-gemini"];
+  return [];
+}
+
+/**
+ * Allowances an assignment depends on. Returns `undefined` when the worker's allowance cannot
+ * be identified so callers fail closed against allowance-scoped capacity questions.
+ */
+export function assignmentAllowances(
+  assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction">,
+  reviewerOverride?: string,
+): NonNullable<Assignment["allowance"]>[] | undefined {
+  const worker = assignment.allowance ?? allowanceForWorker(assignment.worker);
+  if (!worker) return undefined;
+  const result = new Set<NonNullable<Assignment["allowance"]>>([worker]);
+  if (reviewerOverride) {
+    for (const allowance of reviewerAllowances(reviewerOverride)) result.add(allowance);
+  }
+  if (assignment.skill === "fix-pr") {
+    const reviewer = assignment.prAction?.reviewer;
+    if (reviewer) {
+      for (const allowance of reviewerAllowances(reviewer)) result.add(allowance);
+    } else if (!reviewerOverride) {
+      result.add("codex");
+    }
+  } else if (assignment.skill === "work-issue" && !reviewerOverride) {
+    result.add("codex");
+  }
+  return [...result];
+}
+
 export function blocksAssignmentQuestion(
   question: PendingQuestion,
   key: string,
-  allowance?: Assignment["allowance"],
+  allowance?: Assignment["allowance"] | readonly NonNullable<Assignment["allowance"]>[],
 ): boolean {
   if (question.answer) return false;
-  if (question.allowance) {
-    if (allowance && question.allowance !== allowance && question.allowance !== "codex") {
-      return false;
-    }
-    if (!allowance && question.assignment) {
-      return question.assignment.toLowerCase() === key.toLowerCase();
-    }
+  if (question.assignment) {
+    return question.assignment.toLowerCase() === key.toLowerCase();
   }
-  return !question.assignment || question.assignment.toLowerCase() === key.toLowerCase();
+  if (question.allowance) {
+    if (allowance === undefined) return true;
+    const relevant = Array.isArray(allowance) ? allowance : [allowance];
+    return relevant.includes(question.allowance);
+  }
+  return true;
+}
+
+export function hasBlockingQuestion(
+  record: Pick<RunRecord, "pendingQuestions">,
+  key: string,
+  allowance?: Assignment["allowance"] | readonly NonNullable<Assignment["allowance"]>[],
+): boolean {
+  return record.pendingQuestions.some((question) =>
+    blocksAssignmentQuestion(question, key, allowance)
+  );
 }
 
 export function addPendingQuestion(
@@ -1725,8 +1768,13 @@ export function addTransferIntent(
     throw new RecordRuleError("Transfer is outside the approved Opus quota fallback");
   }
   if (
-    record.pendingQuestions.some((question) =>
-      !question.answer && (!question.assignment || question.assignment === intent.assignment)
+    hasBlockingQuestion(
+      record,
+      intent.assignment,
+      assignmentAllowances(
+        { skill: request.skill, worker: request.worker, prAction: request.prAction },
+        intent.reviewer,
+      ),
     )
   ) {
     throw new RecordRuleError("A pending question prevents transfer");

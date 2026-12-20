@@ -1,7 +1,7 @@
 /** Consume a reserved PR handoff only after rereading its target and checkout. */
 import { verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
-import { activeAssignment } from "./record.ts";
+import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import { consumeAgyPrLaunch, type DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { worktreeFingerprint } from "./progress.ts";
@@ -118,9 +118,7 @@ export async function verifyAndConsumeAgyPr(
     ) ||
     !prompt.startsWith(`/${item.skill} ${item.repository}#${item.number}\n\n`) ||
     await invocationDigest(prompt) !== action.promptDigest ||
-    saved.record.pendingQuestions.some((question) =>
-      !question.answer && (!question.assignment || question.assignment === key)
-    )
+    hasBlockingQuestion(saved.record, key, assignmentAllowances(item))
   ) return false;
   const realPath = options.realPath ?? Deno.realPath;
   if (
