@@ -89,6 +89,17 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
     identity: CoordinatorIdentity,
     options: CoordinatorCheckOptions,
   ) => Promise<DirectorInvocation>;
+  /** Optional provider hook for local read-only `account/rateLimits/read` inspection. */
+  readCodexAccount?: (context: {
+    codexHome?: string;
+    modelProvider?: string;
+    timeoutMs?: number;
+    env?: (name: string) => string | undefined;
+  }) => Promise<unknown>;
+  /** Bounded wait for the local Codex app-server rate-limit query. */
+  codexAppServerTimeoutMs?: number;
+  /** In-memory per-planning-pass cache for Codex capacity readings; never persisted. */
+  codexCapacityCache?: import("./codex_capacity.ts").CodexCapacityCache;
 }
 
 async function invocation(
@@ -890,6 +901,76 @@ export function recordQuestion(
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return changeRun(runId, (record) => addPendingQuestion(record, question), true, options);
+}
+
+/** Record at most one shared unanswered capacity question per allowance in the run. */
+export async function recordAllowanceQuestion(
+  runId: string,
+  allowance: NonNullable<PendingQuestion["allowance"]>,
+  text: string,
+  options: DirectorOptions = {},
+): Promise<{ question: PendingQuestion; created: boolean }> {
+  let result: { question: PendingQuestion; created: boolean } | undefined;
+  await changeRun(
+    runId,
+    (record) => {
+      const existing = record.pendingQuestions.find((question) =>
+        !question.answer && question.allowance === allowance
+      );
+      if (existing) {
+        result = { question: existing, created: false };
+        return record;
+      }
+      const created: PendingQuestion = {
+        id: crypto.randomUUID(),
+        text,
+        from: `codex ${record.coordinator.sessionId}`,
+        allowance,
+        askedAt: nowIso(options),
+      };
+      result = { question: created, created: true };
+      return addPendingQuestion(record, created);
+    },
+    true,
+    options,
+  );
+  return result!;
+}
+
+/** Retire unanswered capacity questions once verified readings resolve those allowances. */
+export async function retireAllowanceQuestions(
+  runId: string,
+  allowances: readonly NonNullable<PendingQuestion["allowance"]>[],
+  reason: (allowance: NonNullable<PendingQuestion["allowance"]>) => string,
+  options: DirectorOptions = {},
+): Promise<number> {
+  if (!allowances.length) return 0;
+  const targetSet = new Set(allowances);
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) ||
+    !saved.record.pendingQuestions.some((question) =>
+      !question.answer && question.allowance && targetSet.has(question.allowance)
+    )
+  ) return 0;
+  let retired = 0;
+  await changeRun(
+    runId,
+    (record) => {
+      let next = record;
+      const now = nowIso(options);
+      for (const question of record.pendingQuestions) {
+        if (!question.answer && question.allowance && targetSet.has(question.allowance)) {
+          next = answerQuestion(next, question.id, reason(question.allowance), now);
+          retired++;
+        }
+      }
+      return next;
+    },
+    true,
+    options,
+  );
+  return retired;
 }
 
 export function recordAnswer(

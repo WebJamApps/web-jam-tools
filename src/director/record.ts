@@ -166,6 +166,8 @@ export interface PendingQuestion {
   /** Who asked: the coordinator or a worker, named by tool and session. */
   from: string;
   assignment?: string;
+  /** When set, this capacity question is shared across retries for one allowance in the run. */
+  allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
   askedAt: string;
   answer?: { text: string; answeredAt: string };
 }
@@ -922,6 +924,13 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     text(item.from, `pendingQuestions[${index}].from`);
     text(item.askedAt, `pendingQuestions[${index}].askedAt`);
     optionalText(item.assignment, `pendingQuestions[${index}].assignment`);
+    if (item.allowance !== undefined) {
+      oneOf(
+        item.allowance,
+        ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"],
+        `pendingQuestions[${index}].allowance`,
+      );
+    }
     if (item.answer !== undefined) {
       if (!isObj(item.answer)) fail(`pendingQuestions[${index}].answer`, "must be an object");
       text(item.answer.text, `pendingQuestions[${index}].answer.text`);
@@ -1565,6 +1574,23 @@ export function endAssignment(
   return next;
 }
 
+export function blocksAssignmentQuestion(
+  question: PendingQuestion,
+  key: string,
+  allowance?: Assignment["allowance"],
+): boolean {
+  if (question.answer) return false;
+  if (question.allowance) {
+    if (allowance && question.allowance !== allowance && question.allowance !== "codex") {
+      return false;
+    }
+    if (!allowance && question.assignment) {
+      return question.assignment.toLowerCase() === key.toLowerCase();
+    }
+  }
+  return !question.assignment || question.assignment.toLowerCase() === key.toLowerCase();
+}
+
 export function addPendingQuestion(
   record: RunRecord,
   question: Omit<PendingQuestion, "answer">,
@@ -1578,6 +1604,7 @@ export function addPendingQuestion(
     text: question.text,
     from: question.from,
     assignment: question.assignment,
+    ...(question.allowance ? { allowance: question.allowance } : {}),
     askedAt: question.askedAt,
   });
   return next;
