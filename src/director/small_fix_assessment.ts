@@ -50,7 +50,8 @@ export async function challengeSmallFix(
     item.pullRequest.state !== "open" || item.activeAuthor !== false ||
     item.repairInProgress !== false ||
     !item.review || item.review.head !== item.pullRequest.head ||
-    item.review.baseTip !== item.currentBaseTip
+    item.review.baseTip !== item.currentBaseTip ||
+    (item.review.baseBranch !== undefined && item.review.baseBranch !== item.pullRequest.baseBranch)
   ) throw new Error("The current review or ownership is unavailable");
   const decision = decideReview({ ...item.review, onlySmallSuggestions: false });
   if (

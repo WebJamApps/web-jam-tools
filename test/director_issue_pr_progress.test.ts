@@ -24,12 +24,17 @@ Deno.test("production PR inspection requires the linked signed PR and exact bran
     headRefName: "claude/2355-test",
     headRefOid: head,
     headRepository: { nameWithOwner: repo },
+    baseRefName: "dev",
     baseRefOid: base,
     body: `Closes #2355\n\n🤖 Work by ${author}`,
   };
   let remoteHead = head;
   const command = (name: string, args: string[]) => {
-    if (name === "gh") return Promise.resolve(JSON.stringify(pr));
+    if (name === "gh") {
+      if (args[0] === "pr") return Promise.resolve(JSON.stringify(pr));
+      if (args[1]?.includes("/commits/")) return Promise.resolve(JSON.stringify({ sha: base }));
+      return Promise.reject(new Error("unexpected gh command"));
+    }
     if (args[0] === "remote") return Promise.resolve(`https://github.com/${repo}.git`);
     if (args[0] === "check-ref-format") return Promise.resolve("");
     if (args[0] === "symbolic-ref") return Promise.resolve(pr.headRefName);

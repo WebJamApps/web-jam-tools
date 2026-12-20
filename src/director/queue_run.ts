@@ -1,4 +1,5 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
+import { BRANCH_CHECK_REASONS, BranchCheckError } from "./branch_target.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
@@ -14,6 +15,16 @@ export interface QueueSource {
   pullRequests?: PullRequestSource;
   /** Read current refs, ancestry, repository version rules, checks, signed findings and ownership. */
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
+}
+
+function safeFailureReason(reason: unknown): string {
+  if (
+    reason instanceof BranchCheckError &&
+    Object.hasOwn(BRANCH_CHECK_REASONS, reason.code)
+  ) {
+    return BRANCH_CHECK_REASONS[reason.code];
+  }
+  return "Current PR evidence is unreadable";
 }
 
 export async function refreshReviewQueue(
@@ -125,7 +136,9 @@ export async function refreshReviewQueue(
         ...target,
         url,
         action: "blocked",
-        reason: "Current PR evidence is unreadable",
+        reason: read.status === "rejected"
+          ? safeFailureReason(read.reason)
+          : "Pull request references changed during queue refresh",
       });
     }
   });
@@ -155,6 +168,7 @@ export async function refreshReviewQueue(
     if (pr.state === "closed" || pr.state === "merged") return true;
     return pr.state === "open" &&
       (typeof pr.head === "string" && /^[0-9a-f]{40}$/i.test(pr.head) && pr.head !== receipt.head ||
+        typeof pr.baseBranch === "string" && pr.baseBranch !== receipt.baseBranch ||
         typeof read.value.currentBaseTip === "string" &&
           /^[0-9a-f]{40}$/i.test(read.value.currentBaseTip) &&
           read.value.currentBaseTip !== receipt.baseTip);

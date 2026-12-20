@@ -1,5 +1,6 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
 import { isActive } from "./record.ts";
+import { BranchCheckError, ReportedBaseRefreshError } from "./branch_target.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -25,241 +26,260 @@ export function githubQueueSource(
   return {
     pullRequests,
     async inspect(repository, number) {
-      const [saved, allRuns, pullRequest] = await Promise.all([
-        readRun(runId, options),
-        listRuns(options),
-        pullRequests.read(repository, number),
-      ]);
-      if (!("record" in saved)) throw new Error("The active run cannot be read");
-      if (allRuns.some((item) => "unreadable" in item)) {
-        throw new Error("A Director run is unreadable");
-      }
-      if (
-        pullRequest.repository.toLowerCase() !== repository.toLowerCase() ||
-        pullRequest.number !== number
-      ) {
-        throw new Error("Pull request evidence names another target");
-      }
-      const owners = allRuns.flatMap((item) =>
-        "record" in item
-          ? item.record.assignments.filter((assignment) =>
-            isActive(assignment) &&
-            assignment.repository.toLowerCase() === repository.toLowerCase() &&
-            ((assignment.targetKind === "pr" && assignment.number === number) ||
-              assignment.pullRequest?.number === number)
-          )
-            .map((assignment) => ({ runId: item.runId, assignment }))
-          : []
-      );
-      const ownClaim = allowOwnPrClaim && owners.length === 1 && owners[0].runId === runId &&
-        owners[0].assignment.targetKind === "pr" && !!owners[0].assignment.prAction &&
-        ["intended", "dispatched"].includes(owners[0].assignment.status);
-      const action = ownClaim ? owners[0].assignment.prAction : undefined;
-      const consumedCheckout = action &&
-        saved.record.repairCheckouts?.find((claim) =>
-          claim.status === "consumed" &&
-          claim.repository.toLowerCase() === repository.toLowerCase() &&
-          claim.number === number && claim.path === action.worktree &&
-          pullRequest.draft === (claim.draft === true) &&
-          (claim.digest === action.worktreeDigest ||
-            saved.record.transferIntents?.some((transfer) =>
-              transfer.nextHandoffId === owners[0].assignment.handoffs.at(-1)?.id &&
-              transfer.assignment.toLowerCase() === owners[0].assignment.key.toLowerCase() &&
-              transfer.worktree === claim.path &&
-              transfer.worktreeDigest === action.worktreeDigest &&
-              ["verified", "launching", "completed"].includes(transfer.status)
-            )) &&
-          claim.head === action.head && claim.baseBranch === action.baseBranch &&
-          claim.baseTip === action.baseTip
-        );
-      const checkoutClaims = allRuns.flatMap((item) =>
-        "record" in item
-          ? (item.record.repairCheckouts ?? []).filter((claim) =>
-            claim.repository.toLowerCase() === repository.toLowerCase() &&
-            claim.number === number &&
-            !["consumed", "cancelled"].includes(claim.status)
-          ).map((claim) => ({ runId: item.runId, claim }))
-          : []
-      );
-      const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
-      const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
-        checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
-        pullRequest.draft === (checkout.claim.draft === true) &&
-        checkout.claim.baseBranch === pullRequest.baseBranch;
-      const ownReservation = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
-        ["reserved", "fetching"].includes(checkout.claim.status) &&
-        pullRequest.draft === (checkout.claim.draft === true) &&
-        checkout.claim.head === pullRequest.head &&
-        checkout.claim.baseBranch === pullRequest.baseBranch;
-      let ownCreating = false;
-      if (
-        allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
-        checkout.claim.status === "creating" && checkout.claim.head === pullRequest.head &&
-        pullRequest.draft === (checkout.claim.draft === true) &&
-        checkout.claim.baseBranch === pullRequest.baseBranch
-      ) {
-        try {
-          ownCreating = /^[0-9a-f]{64}$/i.test(
-            await verifyRepairCheckout(
-              repository,
-              number,
-              checkout.claim.path,
-              checkout.claim.head,
-              options,
-            ),
-          );
-        } catch { /* Interrupted or foreign checkouts remain owned. */ }
-      }
-      const owned = owners.length > 0 && !ownClaim ||
-        checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating;
-      let stoppedCheckout: string | undefined;
-      let verifiedAuthorHead = false;
-      const completedAuthors = allRuns.flatMap((item) =>
-        "record" in item
-          ? item.record.assignments.filter((assignment) =>
-            assignment.status === "completed" && assignment.skill === "work-issue" &&
-            assignment.repository.toLowerCase() === repository.toLowerCase() &&
-            assignment.pullRequest?.number === number && !!assignment.worktree &&
-            !!assignment.worktreeDigest &&
-            assignment.endedReason === "Verified worker pull request is ready for review"
-          )
-          : []
-      );
-      if (!owned && completedAuthors.length === 1) {
-        const former = completedAuthors[0];
-        try {
-          const observed = await inspectWorker(former);
-          if (observed.worker === "stopped" && observed.worktree === "unchanged") {
-            stoppedCheckout = await realPath(former.worktree!);
-            verifiedAuthorHead = former.pullRequest?.verifiedHead === pullRequest.head;
-          }
-        } catch { /* Unverifiable checkouts remain owned. */ }
-      }
-      let stoppedRepairCheckout: string | undefined;
-      let verifiedRepairHead = false;
-      const completedRepairs = allRuns.flatMap((item) =>
-        "record" in item
-          ? item.record.assignments.filter((assignment) =>
-            ["completed", "failed"].includes(assignment.status) && assignment.skill === "fix-pr" &&
-            assignment.repository.toLowerCase() === repository.toLowerCase() &&
-            assignment.pullRequest?.number === number && !!assignment.worktree &&
-            !!assignment.worktreeDigest &&
-            ["Verified PR action result", "Verified repair checks failed"].includes(
-              assignment.endedReason ?? "",
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const [saved, allRuns, pullRequest] = await Promise.all([
+          readRun(runId, options),
+          listRuns(options),
+          pullRequests.read(repository, number),
+        ]);
+        if (!("record" in saved)) throw new Error("The active run cannot be read");
+        if (allRuns.some((item) => "unreadable" in item)) {
+          throw new Error("A Director run is unreadable");
+        }
+        if (
+          pullRequest.repository.toLowerCase() !== repository.toLowerCase() ||
+          pullRequest.number !== number
+        ) {
+          throw new Error("Pull request evidence names another target");
+        }
+        const owners = allRuns.flatMap((item) =>
+          "record" in item
+            ? item.record.assignments.filter((assignment) =>
+              isActive(assignment) &&
+              assignment.repository.toLowerCase() === repository.toLowerCase() &&
+              ((assignment.targetKind === "pr" && assignment.number === number) ||
+                assignment.pullRequest?.number === number)
             )
-          )
-          : []
-      );
-      if (!owned && completedRepairs.length) {
-        const paths = new Set<string>();
-        for (const former of completedRepairs) {
+              .map((assignment) => ({ runId: item.runId, assignment }))
+            : []
+        );
+        const ownClaim = allowOwnPrClaim && owners.length === 1 && owners[0].runId === runId &&
+          owners[0].assignment.targetKind === "pr" && !!owners[0].assignment.prAction &&
+          ["intended", "dispatched"].includes(owners[0].assignment.status);
+        const action = ownClaim ? owners[0].assignment.prAction : undefined;
+        const consumedCheckout = action &&
+          saved.record.repairCheckouts?.find((claim) =>
+            claim.status === "consumed" &&
+            claim.repository.toLowerCase() === repository.toLowerCase() &&
+            claim.number === number && claim.path === action.worktree &&
+            pullRequest.draft === (claim.draft === true) &&
+            (claim.digest === action.worktreeDigest ||
+              saved.record.transferIntents?.some((transfer) =>
+                transfer.nextHandoffId === owners[0].assignment.handoffs.at(-1)?.id &&
+                transfer.assignment.toLowerCase() === owners[0].assignment.key.toLowerCase() &&
+                transfer.worktree === claim.path &&
+                transfer.worktreeDigest === action.worktreeDigest &&
+                ["verified", "launching", "completed"].includes(transfer.status)
+              )) &&
+            claim.head === action.head && claim.baseBranch === action.baseBranch &&
+            claim.baseTip === action.baseTip
+          );
+        const checkoutClaims = allRuns.flatMap((item) =>
+          "record" in item
+            ? (item.record.repairCheckouts ?? []).filter((claim) =>
+              claim.repository.toLowerCase() === repository.toLowerCase() &&
+              claim.number === number &&
+              !["consumed", "cancelled"].includes(claim.status)
+            ).map((claim) => ({ runId: item.runId, claim }))
+            : []
+        );
+        const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
+        const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
+          checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
+          pullRequest.draft === (checkout.claim.draft === true) &&
+          checkout.claim.baseBranch === pullRequest.baseBranch;
+        const ownReservation = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
+          ["reserved", "fetching"].includes(checkout.claim.status) &&
+          pullRequest.draft === (checkout.claim.draft === true) &&
+          checkout.claim.head === pullRequest.head &&
+          checkout.claim.baseBranch === pullRequest.baseBranch;
+        let ownCreating = false;
+        if (
+          allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
+          checkout.claim.status === "creating" && checkout.claim.head === pullRequest.head &&
+          pullRequest.draft === (checkout.claim.draft === true) &&
+          checkout.claim.baseBranch === pullRequest.baseBranch
+        ) {
+          try {
+            ownCreating = /^[0-9a-f]{64}$/i.test(
+              await verifyRepairCheckout(
+                repository,
+                number,
+                checkout.claim.path,
+                checkout.claim.head,
+                options,
+              ),
+            );
+          } catch { /* Interrupted or foreign checkouts remain owned. */ }
+        }
+        const owned = owners.length > 0 && !ownClaim ||
+          checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating;
+        let stoppedCheckout: string | undefined;
+        let verifiedAuthorHead = false;
+        const completedAuthors = allRuns.flatMap((item) =>
+          "record" in item
+            ? item.record.assignments.filter((assignment) =>
+              assignment.status === "completed" && assignment.skill === "work-issue" &&
+              assignment.repository.toLowerCase() === repository.toLowerCase() &&
+              assignment.pullRequest?.number === number && !!assignment.worktree &&
+              !!assignment.worktreeDigest &&
+              assignment.endedReason === "Verified worker pull request is ready for review"
+            )
+            : []
+        );
+        if (!owned && completedAuthors.length === 1) {
+          const former = completedAuthors[0];
           try {
             const observed = await inspectWorker(former);
             if (observed.worker === "stopped" && observed.worktree === "unchanged") {
-              paths.add(await realPath(former.worktree!));
-              if (former.pullRequest?.verifiedHead === pullRequest.head) verifiedRepairHead = true;
+              stoppedCheckout = await realPath(former.worktree!);
+              verifiedAuthorHead = former.pullRequest?.verifiedHead === pullRequest.head;
             }
           } catch { /* Unverifiable checkouts remain owned. */ }
         }
-        if (paths.size === 1) stoppedRepairCheckout = [...paths][0];
-        else verifiedRepairHead = false;
-      }
-      let resumeAuthor = false;
-      if (
-        pullRequest.draft && owners.length === 1 && owners[0].runId === runId &&
-        owners[0].assignment.skill === "work-issue"
-      ) {
-        const assignment = owners[0].assignment;
-        const blocked = saved.record.pendingQuestions.some((question) =>
-          !question.answer &&
-          (!question.assignment ||
-            question.assignment.toLowerCase() === assignment.key.toLowerCase())
-        ) ||
-          saved.record.usageLimits?.some((limit) =>
-            !limit.resolvedAt && limit.assignment.toLowerCase() === assignment.key.toLowerCase()
-          ) ||
-          saved.record.recoveryHolds?.some((key) =>
-            key.toLowerCase() === assignment.key.toLowerCase()
-          ) ||
-          saved.record.recoveryPending !== undefined;
-        if (!blocked && assignment.worktree) {
-          try {
-            const evidence = await inspectWorker(assignment);
-            resumeAuthor = evidence.worker === "stopped" && evidence.worktree === "unchanged";
-            if (resumeAuthor && assignment.worker.tool === "codex") {
-              const env = options.env ?? ((name: string) => Deno.env.get(name));
-              const session = await readCodexIdentity({
-                ...options,
-                env: (name) =>
-                  name === "CODEX_THREAD_ID" ? assignment.worker.sessionRef : env(name),
-              });
-              const source = session.sessionMeta.source as {
-                subagent?: { thread_spawn?: { parent_thread_id?: unknown } };
-              } | undefined;
-              resumeAuthor = session.model === assignment.worker.model &&
-                source?.subagent?.thread_spawn?.parent_thread_id ===
-                  saved.record.coordinator.sessionId;
-            }
-          } catch { /* Unreadable worker evidence remains owned. */ }
-        }
-      }
-      const baseTip = pullRequest.state === "open"
-        ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
-        : undefined;
-      if ((ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip) {
-        throw new Error("The repair checkout base changed");
-      }
-      const draftVerified = verifiedAuthorHead || verifiedRepairHead ||
-        (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
-      const facts =
-        !owned && pullRequest.state === "open" && (!pullRequest.draft || draftVerified) &&
-          pullRequest.headRepository?.toLowerCase() === repository.toLowerCase() && baseTip
-          ? await readFacts(
-            pullRequest,
-            baseTip,
-            saved.record,
-            options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
-            undefined,
-            stoppedCheckout,
-            ownCheckout || ownCreating ? checkout!.claim.path : consumedCheckout?.path,
-            stoppedRepairCheckout,
-          )
-          : {};
-      if (facts.review && Array.isArray(saved.record.smallFixAssessments)) {
-        const workers = await smallFixWorkers(
-          runId,
-          { repo: repository, number },
-          facts.review,
-          options,
+        let stoppedRepairCheckout: string | undefined;
+        let verifiedRepairHead = false;
+        const completedRepairs = allRuns.flatMap((item) =>
+          "record" in item
+            ? item.record.assignments.filter((assignment) =>
+              ["completed", "failed"].includes(assignment.status) &&
+              assignment.skill === "fix-pr" &&
+              assignment.repository.toLowerCase() === repository.toLowerCase() &&
+              assignment.pullRequest?.number === number && !!assignment.worktree &&
+              !!assignment.worktreeDigest &&
+              ["Verified PR action result", "Verified repair checks failed"].includes(
+                assignment.endedReason ?? "",
+              )
+            )
+            : []
         );
-        if (workers.length) facts.review = { ...facts.review, onlySmallSuggestions: true };
-      }
-      if (baseTip) {
-        const latest = await pullRequests.read(repository, number);
-        const latestBase = await pullRequests.baseTip(repository, pullRequest.baseBranch);
-        if (
-          latest.state !== pullRequest.state || latest.draft !== pullRequest.draft ||
-          latest.head !== pullRequest.head ||
-          latest.baseBranch !== pullRequest.baseBranch || latestBase !== baseTip
-        ) {
-          throw new Error("Pull request references changed during inspection");
+        if (!owned && completedRepairs.length) {
+          const paths = new Set<string>();
+          for (const former of completedRepairs) {
+            try {
+              const observed = await inspectWorker(former);
+              if (observed.worker === "stopped" && observed.worktree === "unchanged") {
+                paths.add(await realPath(former.worktree!));
+                if (former.pullRequest?.verifiedHead === pullRequest.head) {
+                  verifiedRepairHead = true;
+                }
+              }
+            } catch { /* Unverifiable checkouts remain owned. */ }
+          }
+          if (paths.size === 1) stoppedRepairCheckout = [...paths][0];
+          else verifiedRepairHead = false;
         }
+        let resumeAuthor = false;
+        if (
+          pullRequest.draft && owners.length === 1 && owners[0].runId === runId &&
+          owners[0].assignment.skill === "work-issue"
+        ) {
+          const assignment = owners[0].assignment;
+          const blocked = saved.record.pendingQuestions.some((question) =>
+            !question.answer &&
+            (!question.assignment ||
+              question.assignment.toLowerCase() === assignment.key.toLowerCase())
+          ) ||
+            saved.record.usageLimits?.some((limit) =>
+              !limit.resolvedAt && limit.assignment.toLowerCase() === assignment.key.toLowerCase()
+            ) ||
+            saved.record.recoveryHolds?.some((key) =>
+              key.toLowerCase() === assignment.key.toLowerCase()
+            ) ||
+            saved.record.recoveryPending !== undefined;
+          if (!blocked && assignment.worktree) {
+            try {
+              const evidence = await inspectWorker(assignment);
+              resumeAuthor = evidence.worker === "stopped" && evidence.worktree === "unchanged";
+              if (resumeAuthor && assignment.worker.tool === "codex") {
+                const env = options.env ?? ((name: string) => Deno.env.get(name));
+                const session = await readCodexIdentity({
+                  ...options,
+                  env: (name) =>
+                    name === "CODEX_THREAD_ID" ? assignment.worker.sessionRef : env(name),
+                });
+                const source = session.sessionMeta.source as {
+                  subagent?: { thread_spawn?: { parent_thread_id?: unknown } };
+                } | undefined;
+                resumeAuthor = session.model === assignment.worker.model &&
+                  source?.subagent?.thread_spawn?.parent_thread_id ===
+                    saved.record.coordinator.sessionId;
+              }
+            } catch { /* Unreadable worker evidence remains owned. */ }
+          }
+        }
+        const baseTip = pullRequest.state === "open"
+          ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
+          : undefined;
+        if ((ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip) {
+          throw new BranchCheckError("repairCheckoutBaseChanged");
+        }
+        const draftVerified = verifiedAuthorHead || verifiedRepairHead ||
+          (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
+        let facts: Partial<import("./review_queue.ts").QueueItemEvidence> = {};
+        if (
+          !owned && pullRequest.state === "open" && (!pullRequest.draft || draftVerified) &&
+          pullRequest.headRepository?.toLowerCase() === repository.toLowerCase() && baseTip
+        ) {
+          try {
+            facts = await readFacts(
+              pullRequest,
+              baseTip,
+              saved.record,
+              options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
+              undefined,
+              stoppedCheckout,
+              ownCheckout || ownCreating ? checkout!.claim.path : consumedCheckout?.path,
+              stoppedRepairCheckout,
+            );
+          } catch (error) {
+            if (error instanceof ReportedBaseRefreshError && attempt === 0) continue;
+            throw error;
+          }
+        }
+        if (facts.review && Array.isArray(saved.record.smallFixAssessments)) {
+          const workers = await smallFixWorkers(
+            runId,
+            { repo: repository, number },
+            facts.review,
+            options,
+          );
+          if (workers.length) facts.review = { ...facts.review, onlySmallSuggestions: true };
+        }
+        if (baseTip) {
+          const latest = await pullRequests.read(repository, number);
+          const latestBase = await pullRequests.baseTip(repository, pullRequest.baseBranch);
+          if (
+            latest.state !== pullRequest.state || latest.draft !== pullRequest.draft ||
+            latest.head !== pullRequest.head ||
+            latest.headBranch !== pullRequest.headBranch ||
+            latest.headRepository !== pullRequest.headRepository ||
+            latest.baseBranch !== pullRequest.baseBranch || latestBase !== baseTip
+          ) {
+            throw new BranchCheckError("prRefsChanged");
+          }
+          if (latest.base !== pullRequest.base) {
+            if (attempt === 0) continue;
+            throw new BranchCheckError("prReportedBaseChanged");
+          }
+        }
+        return {
+          pullRequest,
+          ...(baseTip ? { currentBaseTip: baseTip } : {}),
+          activeAuthor: owned ? true : null,
+          repairInProgress: owned ? true : null,
+          repairAccess: "unknown" as const,
+          ...(resumeAuthor ? { resumeAuthor: true } : {}),
+          ...(!owned && pullRequest.draft && !draftVerified
+            ? { obstacle: "Draft has no verified stopped author" }
+            : {}),
+          ...(!owned && pullRequest.headRepository?.toLowerCase() !== repository.toLowerCase()
+            ? { obstacle: "Fork ownership or access is unverified" }
+            : {}),
+          ...facts,
+        };
       }
-      return {
-        pullRequest,
-        ...(baseTip ? { currentBaseTip: baseTip } : {}),
-        activeAuthor: owned ? true : null,
-        repairInProgress: owned ? true : null,
-        repairAccess: "unknown" as const,
-        ...(resumeAuthor ? { resumeAuthor: true } : {}),
-        ...(!owned && pullRequest.draft && !draftVerified
-          ? { obstacle: "Draft has no verified stopped author" }
-          : {}),
-        ...(!owned && pullRequest.headRepository?.toLowerCase() !== repository.toLowerCase()
-          ? { obstacle: "Fork ownership or access is unverified" }
-          : {}),
-        ...facts,
-      };
+      throw new BranchCheckError("prReportedBaseChanged");
     },
   };
 }

@@ -1,6 +1,13 @@
 /** Read current PR, local ownership, checks and branch facts without mutating either repository. */
 import { join } from "@std/path";
 import { selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
+import {
+  BranchCheckError,
+  compareBaseToTip,
+  compareTipToHead,
+  isCommitSha,
+  ReportedBaseRefreshError,
+} from "./branch_target.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
 import type { PullRequest } from "./pull_requests.ts";
 import type { RunRecord } from "./record.ts";
@@ -52,9 +59,14 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-async function json(run: QueueRead, args: string[]): Promise<Record<string, unknown>> {
+async function json(
+  run: QueueRead,
+  args: string[],
+  unavailableCode: "githubQueueUnavailable" | "baseCompareUnavailable" | "tipCompareUnavailable" =
+    "githubQueueUnavailable",
+): Promise<Record<string, unknown>> {
   const result = await run("gh", args);
-  if (result.code !== 0) throw new Error("GitHub queue evidence is unavailable");
+  if (result.code !== 0) throw new BranchCheckError(unavailableCode);
   return object(JSON.parse(result.stdout));
 }
 
@@ -196,6 +208,14 @@ export async function githubQueueFacts(
   claimedCheckout?: string,
   stoppedRepairCheckout?: string,
 ): Promise<Partial<QueueItemEvidence>> {
+  if (
+    !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
+    !pr.baseBranch?.trim()
+  ) {
+    throw new BranchCheckError("prCommitMalformed");
+  }
+  const fields =
+    "number,state,headRefOid,headRefName,headRepository,baseRefName,baseRefOid,mergeable,statusCheckRollup,reviews,comments";
   const details = await json(run, [
     "pr",
     "view",
@@ -203,22 +223,46 @@ export async function githubQueueFacts(
     "--repo",
     pr.repository,
     "--json",
-    "headRefOid,headRefName,headRepository,baseRefOid,mergeable,statusCheckRollup,reviews,comments",
+    fields,
   ]);
   const headRepo = details.headRepository === null
     ? null
     : object(details.headRepository).nameWithOwner;
+  const repoMatches = headRepo === null
+    ? pr.headRepository === null
+    : typeof headRepo === "string" && pr.headRepository !== null &&
+      headRepo.toLowerCase() === pr.headRepository.toLowerCase();
   if (
-    details.headRefOid !== pr.head || details.baseRefOid !== baseTip ||
+    details.number !== pr.number || details.state !== "OPEN" ||
+    details.headRefOid !== pr.head || details.baseRefName !== pr.baseBranch ||
     typeof details.headRefName !== "string" || !details.headRefName ||
     [...details.headRefName].some((character) =>
       character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127
     ) ||
-    headRepo !== pr.headRepository || !Array.isArray(details.reviews) ||
+    (pr.headBranch !== undefined && details.headRefName !== pr.headBranch) ||
+    !repoMatches || !isCommitSha(details.baseRefOid) || !Array.isArray(details.reviews) ||
     !Array.isArray(details.comments) || details.reviews.length >= 100 ||
     details.comments.length >= 100
   ) {
-    throw new Error("The pull request changed or its metadata is incomplete");
+    throw new BranchCheckError("prMetadataIncomplete");
+  }
+  if (details.baseRefOid !== pr.base) {
+    throw new ReportedBaseRefreshError("prMetadataIncomplete");
+  }
+  let reportedBaseState: "current" | "ancestor" = "current";
+  if (pr.base !== baseTip) {
+    const baseCompare = await json(
+      run,
+      [
+        "api",
+        `repos/${pr.repository}/compare/${pr.base}...${baseTip}`,
+        "--method",
+        "GET",
+      ],
+      "baseCompareUnavailable",
+    );
+    compareBaseToTip(baseCompare, pr.base, baseTip);
+    reportedBaseState = "ancestor";
   }
   const active = await localOwnership(
     run,
@@ -237,28 +281,24 @@ export async function githubQueueFacts(
       ...(active === null ? { obstacle: "Local branch ownership could not be verified" } : {}),
     };
   }
-  const compare = await json(run, [
-    "api",
-    `repos/${pr.repository}/compare/${baseTip}...${pr.head}`,
-    "--method",
-    "GET",
-  ]);
-  const base = object(compare.base_commit).sha, mergeBase = object(compare.merge_base_commit).sha;
-  if (
-    base !== baseTip || typeof mergeBase !== "string" || !/^[0-9a-f]{40}$/i.test(mergeBase) ||
-    !["ahead", "identical", "behind", "diverged"].includes(String(compare.status))
-  ) throw new Error("Branch ancestry is unreadable");
-  if (
-    (compare.status === "ahead" && mergeBase !== baseTip) ||
-    (compare.status === "identical" && pr.head !== baseTip) ||
-    ((compare.status === "behind" || compare.status === "diverged") && mergeBase === baseTip)
-  ) {
-    throw new Error("Branch ancestry is inconsistent");
-  }
+  const compare = await json(
+    run,
+    [
+      "api",
+      `repos/${pr.repository}/compare/${baseTip}...${pr.head}`,
+      "--method",
+      "GET",
+    ],
+    "tipCompareUnavailable",
+  );
+  const headCompare = compareTipToHead(compare, baseTip, pr.head);
   const branch = {
     head: pr.head,
+    baseBranch: pr.baseBranch,
     baseTip,
-    state: mergeBase === baseTip ? "current" as const : "behind" as const,
+    reportedBase: pr.base,
+    reportedBaseState,
+    state: headCompare.state,
   };
   const nodeRepos = [
     "collegelutheran",
@@ -291,9 +331,9 @@ export async function githubQueueFacts(
   selectCurrentReviewFindings(findings);
   const receipts = (record.reviewReceipts ?? []).filter((item) =>
     item.repository.toLowerCase() === pr.repository.toLowerCase() && item.number === pr.number &&
-    item.head === pr.head && item.baseTip === baseTip
+    item.head === pr.head && item.baseTip === baseTip && item.baseBranch === pr.baseBranch
   );
-  if (receipts.length > 1) throw new Error("Review evidence is ambiguous");
+  if (receipts.length > 1) throw new BranchCheckError("reviewEvidenceAmbiguous");
   const receipt = receipts[0];
   const mergeable = details.mergeable === "MERGEABLE"
     ? "clean" as const
@@ -307,22 +347,30 @@ export async function githubQueueFacts(
     "--repo",
     pr.repository,
     "--json",
-    "headRefOid,headRefName,headRepository,baseRefOid,mergeable,statusCheckRollup,reviews,comments",
+    fields,
   ]);
   if (JSON.stringify(latest) !== JSON.stringify(details)) {
-    throw new Error("Pull request evidence changed during inspection");
+    if (
+      isCommitSha(latest.baseRefOid) &&
+      JSON.stringify({ ...latest, baseRefOid: details.baseRefOid }) === JSON.stringify(details)
+    ) {
+      throw new ReportedBaseRefreshError("prEvidenceChanged");
+    }
+    throw new BranchCheckError("prEvidenceChanged");
   }
   return {
     activeAuthor: false,
     repairInProgress: false,
     repairAccess,
     branch,
-    version: { head: pr.head, baseTip, state: versionResult },
+    version: { head: pr.head, baseBranch: pr.baseBranch, baseTip, state: versionResult },
     review: {
       findings,
       head: pr.head,
+      baseBranch: pr.baseBranch,
       baseTip,
       reviewedHead: receipt?.head ?? "",
+      reviewedBaseBranch: receipt?.baseBranch ?? "",
       reviewedBaseTip: receipt?.baseTip ?? "",
       reviewer: receipt?.reviewer ?? "",
       independent: receipt ? true : null,

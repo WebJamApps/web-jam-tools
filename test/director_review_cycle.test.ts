@@ -302,6 +302,7 @@ Deno.test("review findings lead to repair, verification and independent repeat r
       repository: repo,
       number: 7,
       head,
+      baseBranch: "dev",
       baseTip: base,
       reviewer: reviewerAuthor,
       approved: true,

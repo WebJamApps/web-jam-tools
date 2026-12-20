@@ -19,9 +19,12 @@ Deno.test("queue adapter reads bounded local commands and holds incomplete or co
       baseBranch: "dev",
     };
     const details = {
+      number: 7,
+      state: "OPEN",
       headRefOid: head,
       headRefName: "feature",
       headRepository: { nameWithOwner: repo },
+      baseRefName: "dev",
       baseRefOid: base,
       mergeable: "MERGEABLE",
       reviews: [],

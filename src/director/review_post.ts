@@ -1,6 +1,7 @@
 /** A guarded review post is recorded only by its verified assigned worker session. */
 import type { Assignment, RunRecord } from "./record.ts";
 import { activeAssignment } from "./record.ts";
+import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { invocationDigest } from "./invocation.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -42,15 +43,55 @@ async function workerIdentity(assignment: Assignment, options: DirectorOptions):
 async function refs(assignment: Assignment, source: PullRequestSource): Promise<void> {
   const action = assignment.prAction;
   if (!action) throw new Error("Review action is unavailable");
-  const pr = await source.read(assignment.repository, assignment.number);
-  if (
-    pr.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
-    pr.number !== assignment.number ||
-    pr.state !== "open" ||
-    pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
-    pr.head !== action.head || pr.baseBranch !== action.baseBranch ||
-    await source.baseTip(assignment.repository, action.baseBranch) !== action.baseTip
-  ) throw new Error("The reviewed head or base changed");
+  if (!isCommitSha(action.head) || !isCommitSha(action.baseTip) || !action.baseBranch?.trim()) {
+    throw new Error("Review action refs are invalid");
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = await source.read(assignment.repository, assignment.number);
+    const beforeTip = await source.baseTip(assignment.repository, action.baseBranch);
+    if (
+      before.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+      before.number !== assignment.number ||
+      before.state !== "open" ||
+      before.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
+      before.head !== action.head ||
+      before.baseBranch !== action.baseBranch ||
+      !isCommitSha(before.base) ||
+      !isCommitSha(beforeTip) ||
+      beforeTip !== action.baseTip
+    ) {
+      throw new Error("The reviewed head or base changed");
+    }
+    if (before.base !== action.baseTip) {
+      if (!source.compare) {
+        throw new Error("Reported base comparison is unavailable");
+      }
+      const baseCompare = await source.compare(assignment.repository, before.base, action.baseTip);
+      compareBaseToTip(baseCompare, before.base, action.baseTip);
+    }
+    const after = await source.read(assignment.repository, assignment.number);
+    const afterTip = await source.baseTip(assignment.repository, action.baseBranch);
+    if (
+      after.repository.toLowerCase() !== before.repository.toLowerCase() ||
+      after.number !== before.number ||
+      after.state !== before.state ||
+      after.headRepository?.toLowerCase() !== before.headRepository.toLowerCase() ||
+      after.headBranch !== before.headBranch ||
+      after.head !== action.head ||
+      after.baseBranch !== action.baseBranch ||
+      !isCommitSha(after.base) ||
+      !isCommitSha(afterTip) ||
+      afterTip !== action.baseTip
+    ) {
+      throw new Error("The reviewed head or base changed");
+    }
+    if (after.base !== before.base) {
+      if (attempt === 0) continue;
+      throw new Error("The reviewed head or base changed");
+    }
+    return;
+  }
+  throw new Error("The reviewed head or base changed");
 }
 
 export async function captureReviewPost(
@@ -94,7 +135,8 @@ export async function captureReviewPost(
   if (
     saved.record.reviewReceipts?.some((receipt) =>
       receipt.repository.toLowerCase() === repo.toLowerCase() && receipt.number === number &&
-      receipt.head === action.head && receipt.baseTip === action.baseTip
+      receipt.head === action.head && receipt.baseTip === action.baseTip &&
+      receipt.baseBranch === action.baseBranch
     )
   ) throw new Error("A current review receipt already exists");
   await refs(assignment, source);
@@ -125,6 +167,7 @@ export async function captureReviewPost(
       sessionId: assignment.worker.sessionRef ?? assignment.handoffs.at(-1)!.started!.sessionRef,
       reviewer: author,
       head: action.head,
+      baseBranch: action.baseBranch,
       baseTip: action.baseTip,
       bodyDigest: capture.bodyDigest,
       status: "posting" as const,
@@ -176,6 +219,7 @@ export async function saveReviewPost(
       sessionId: current.worker.sessionRef ?? current.handoffs.at(-1)!.started!.sessionRef,
       reviewer: capture.author,
       head: action.head,
+      baseBranch: action.baseBranch,
       baseTip: action.baseTip,
       bodyDigest: capture.bodyDigest,
       status: "posting" as const,

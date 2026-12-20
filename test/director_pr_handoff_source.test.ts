@@ -102,7 +102,12 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       command: (name) =>
         name === "git" ? Promise.resolve(`https://github.com/${repo}.git`) : Promise.resolve(
           JSON.stringify({
+            number: 7,
+            state: "OPEN",
+            headRefName: "feature",
             headRefOid: head,
+            headRepository: { nameWithOwner: repo },
+            baseRefName: "dev",
             baseRefOid: base,
             reviews: [{
               body,

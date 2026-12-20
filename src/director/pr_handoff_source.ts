@@ -1,18 +1,16 @@
 /** Production evidence for a guarded, independent PR review handoff. */
 import { selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
+import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { readNativeWorkers } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { toolCapacity } from "./tool_capacity.ts";
-import {
-  assessedPrContributors,
-  assessedPrDetails,
-  type PrAttributionSource,
-} from "./pr_attribution.ts";
+import { assessedPrDetails, type PrAttributionSource } from "./pr_attribution.ts";
 import type { PrHandoffSource, PrSelection } from "./pr_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubPullRequests } from "./pull_requests.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
@@ -46,7 +44,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   command?: Command;
   fingerprint?: typeof worktreeFingerprint;
   queue?: ReturnType<typeof githubQueueSource>;
-  pullRequests?: ReturnType<typeof githubPullRequests>;
+  pullRequests?: PullRequestSource;
   native?: typeof readNativeWorkers;
   capacity?: (worker: WorkerRef) => Promise<boolean>;
   ranks?: typeof readReviewRanks;
@@ -97,13 +95,17 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         }
       }
       if (occupied >= 2) throw new Error("No workstream place is available");
-      const { contributors, implementer } = await assessedPrDetails(
+      const { contributors, implementer, head, baseBranch, baseTip } = await assessedPrDetails(
         runId,
         { repo: repository, number },
         options,
         dependencies.attribution,
       );
       const item = await queue.inspect(repository, number);
+      if (
+        head !== item.pullRequest.head || baseTip !== item.currentBaseTip ||
+        (baseBranch !== undefined && baseBranch !== item.pullRequest.baseBranch)
+      ) throw new Error("Contributor assessment does not match current PR refs");
       const action = reviewQueue([item]).items[0].action;
       if (
         skill === "pr-review" && action !== "review" ||
@@ -221,86 +223,139 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const action = assignment.prAction, handoff = assignment.handoffs.at(-1);
       if (
         !action || !handoff || !item.review || item.pullRequest.head !== action.head ||
+        item.pullRequest.baseBranch !== action.baseBranch ||
         item.currentBaseTip !== action.baseTip ||
         modelIdentity(assignment.worker.model) !== modelIdentity(action.reviewer)
       ) throw new Error("The reviewed refs or reviewer changed");
-      const contributors = await assessedPrContributors(
+      const assessed = await assessedPrDetails(
         runId,
         { repo: assignment.repository, number: assignment.number },
         options,
         dependencies.attribution,
       );
+      if (
+        assessed.head !== action.head || assessed.baseTip !== action.baseTip ||
+        (assessed.baseBranch !== undefined && assessed.baseBranch !== action.baseBranch)
+      ) throw new Error("Contributor assessment does not match reviewed PR refs");
+      const contributors = assessed.contributors;
       const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);
       if (
         !contributors.length ||
         !reviewerEligible(contributors[0], assignment.worker.model, contributors.slice(1), ranks)
       ) throw new Error("The reviewer is not independent");
-      const details: unknown = JSON.parse(
-        await command("gh", [
-          "pr",
-          "view",
-          String(assignment.number),
-          "--repo",
-          assignment.repository,
-          "--json",
-          "headRefOid,baseRefOid,reviews,comments",
-        ]),
-      );
-      if (!details || typeof details !== "object" || Array.isArray(details)) {
-        throw new Error("Review result is malformed");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const before = await prs.read(assignment.repository, assignment.number);
+        const beforeBase = await prs.baseTip(assignment.repository, action.baseBranch);
+        if (
+          before.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+          before.number !== assignment.number || before.head !== action.head ||
+          before.state !== "open" || before.baseBranch !== action.baseBranch ||
+          before.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
+          !isCommitSha(before.base) || beforeBase !== action.baseTip
+        ) throw new Error("The reviewed refs changed");
+        const details: unknown = JSON.parse(
+          await command("gh", [
+            "pr",
+            "view",
+            String(assignment.number),
+            "--repo",
+            assignment.repository,
+            "--json",
+            "number,state,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,reviews,comments",
+          ]),
+        );
+        if (!details || typeof details !== "object" || Array.isArray(details)) {
+          throw new Error("Review result is malformed");
+        }
+        const result = details as Record<string, unknown>;
+        const headRepo = result.headRepository && typeof result.headRepository === "object" &&
+            !Array.isArray(result.headRepository)
+          ? (result.headRepository as Record<string, unknown>).nameWithOwner
+          : null;
+        if (
+          result.number !== assignment.number || result.state !== "OPEN" ||
+          result.headRefOid !== action.head || result.baseRefName !== action.baseBranch ||
+          typeof result.headRefName !== "string" || !result.headRefName ||
+          (before.headBranch !== undefined && result.headRefName !== before.headBranch) ||
+          typeof headRepo !== "string" ||
+          headRepo.toLowerCase() !== assignment.repository.toLowerCase() ||
+          !isCommitSha(result.baseRefOid) ||
+          !Array.isArray(result.reviews) || result.reviews.length >= 100 ||
+          !Array.isArray(result.comments) || result.comments.length >= 100
+        ) throw new Error("Review result changed");
+        if (result.baseRefOid !== before.base) {
+          if (attempt === 0) continue;
+          throw new Error("Review result changed");
+        }
+        if (before.base !== action.baseTip) {
+          const baseCompare: unknown = JSON.parse(
+            await command("gh", [
+              "api",
+              `repos/${assignment.repository}/compare/${before.base}...${action.baseTip}`,
+              "--method",
+              "GET",
+            ]),
+          );
+          compareBaseToTip(baseCompare, before.base, action.baseTip);
+        }
+        const findings = { reviews: result.reviews, comments: result.comments };
+        const selected = selectCurrentReviewFindings(findings),
+          review = selected.find((entry) => entry.source === "review");
+        const matches = result.reviews.filter((raw: unknown) => {
+          if (!raw || typeof raw !== "object") return false;
+          const row = raw as Record<string, unknown>,
+            commit = row.commit as Record<string, unknown> | undefined;
+          return row.body === review?.body && row.submittedAt === review?.timestamp &&
+            commit?.oid === action.head;
+        });
+        const reviewedAt = review ? Date.parse(review.timestamp) : NaN;
+        if (
+          !review || matches.length !== 1 || !Number.isFinite(reviewedAt) ||
+          reviewedAt < Date.parse(handoff.intendedAt) ||
+          reviewedAt > (options.now?.() ?? new Date()).getTime() + 30_000 ||
+          !review.body.trimEnd().endsWith(`🤖 Reviewed by ${author}`)
+        ) throw new Error("The assigned worker's review is unverified");
+        const saved = await readRun(runId, options);
+        const posts = "record" in saved
+          ? (saved.record.reviewPosts ?? []).filter((post) =>
+            post.handoffId === handoff.id &&
+            post.key.toLowerCase() === assignment.key.toLowerCase() &&
+            post.status === "posted" && post.sessionId === assignment.worker.sessionRef &&
+            post.reviewer === author &&
+            post.head === action.head && post.baseTip === action.baseTip &&
+            (post.baseBranch === undefined || post.baseBranch === action.baseBranch)
+          )
+          : [];
+        if (posts.length !== 1 || posts[0].bodyDigest !== await invocationDigest(review.body)) {
+          throw new Error("The guarded worker post is not verified");
+        }
+        const latest = await prs.read(assignment.repository, assignment.number);
+        const base = await prs.baseTip(assignment.repository, action.baseBranch);
+        if (
+          latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+          latest.number !== assignment.number || latest.head !== action.head ||
+          latest.state !== "open" || latest.baseBranch !== action.baseBranch ||
+          latest.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
+          latest.headBranch !== before.headBranch || base !== action.baseTip
+        ) throw new Error("The reviewed refs changed");
+        if (latest.base !== before.base) {
+          if (attempt === 0) continue;
+          throw new Error("The reviewed refs changed");
+        }
+        return {
+          ...item.review,
+          findings,
+          head: action.head,
+          baseBranch: action.baseBranch,
+          baseTip: action.baseTip,
+          reviewedHead: action.head,
+          reviewedBaseBranch: action.baseBranch,
+          reviewedBaseTip: action.baseTip,
+          reviewer: author,
+          independent: true,
+        };
       }
-      const result = details as Record<string, unknown>;
-      if (
-        result.headRefOid !== action.head || result.baseRefOid !== action.baseTip ||
-        !Array.isArray(result.reviews) || result.reviews.length >= 100 ||
-        !Array.isArray(result.comments) || result.comments.length >= 100
-      ) throw new Error("Review result changed");
-      const findings = { reviews: result.reviews, comments: result.comments };
-      const selected = selectCurrentReviewFindings(findings),
-        review = selected.find((entry) => entry.source === "review");
-      const matches = result.reviews.filter((raw: unknown) => {
-        if (!raw || typeof raw !== "object") return false;
-        const row = raw as Record<string, unknown>,
-          commit = row.commit as Record<string, unknown> | undefined;
-        return row.body === review?.body && row.submittedAt === review?.timestamp &&
-          commit?.oid === action.head;
-      });
-      const reviewedAt = review ? Date.parse(review.timestamp) : NaN;
-      if (
-        !review || matches.length !== 1 || !Number.isFinite(reviewedAt) ||
-        reviewedAt < Date.parse(handoff.intendedAt) ||
-        reviewedAt > (options.now?.() ?? new Date()).getTime() + 30_000 ||
-        !review.body.trimEnd().endsWith(`🤖 Reviewed by ${author}`)
-      ) throw new Error("The assigned worker's review is unverified");
-      const saved = await readRun(runId, options);
-      const posts = "record" in saved
-        ? (saved.record.reviewPosts ?? []).filter((post) =>
-          post.handoffId === handoff.id &&
-          post.key.toLowerCase() === assignment.key.toLowerCase() &&
-          post.status === "posted" && post.sessionId === assignment.worker.sessionRef &&
-          post.reviewer === author &&
-          post.head === action.head && post.baseTip === action.baseTip
-        )
-        : [];
-      if (posts.length !== 1 || posts[0].bodyDigest !== await invocationDigest(review.body)) {
-        throw new Error("The guarded worker post is not verified");
-      }
-      const latest = await prs.read(assignment.repository, assignment.number);
-      const base = await prs.baseTip(assignment.repository, action.baseBranch);
-      if (
-        latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
-        latest.number !== assignment.number || latest.head !== action.head ||
-        latest.state !== "open" || latest.baseBranch !== action.baseBranch ||
-        base !== action.baseTip
-      ) throw new Error("The reviewed refs changed");
-      return {
-        ...item.review,
-        findings,
-        reviewedHead: action.head,
-        reviewedBaseTip: action.baseTip,
-        reviewer: author,
-        independent: true,
-      };
+      throw new Error("The reviewed refs changed");
     },
   };
 }

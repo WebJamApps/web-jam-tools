@@ -43,6 +43,20 @@ for (
         activeAuthor: false,
         repairInProgress: false,
         repairAccess: "allowed" as const,
+        branch: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          reportedBase: pr.base,
+          reportedBaseState: "ancestor" as const,
+          state: "behind" as const,
+        },
+        version: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          state: "not-applicable" as const,
+        },
       };
       let inspections = 0;
       const source = {

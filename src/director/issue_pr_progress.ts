@@ -1,5 +1,6 @@
 /** Connect an observed work-issue handoff to its exact live pull request. */
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
+import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import type { Assignment } from "./record.ts";
 import { activeAssignment } from "./record.ts";
 import { worktreeFingerprint } from "./progress.ts";
@@ -11,6 +12,8 @@ import { readRun } from "./store.ts";
 interface WorkerPr {
   head: string;
   base: string;
+  baseBranch?: string;
+  baseTip?: string;
   draft: boolean;
   worktreeDigest: string;
 }
@@ -65,7 +68,7 @@ export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
           "--repo",
           assignment.repository,
           "--json",
-          "number,state,isDraft,headRefName,headRefOid,headRepository,baseRefOid,body",
+          "number,state,isDraft,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body",
         ]),
       );
       if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -76,8 +79,8 @@ export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
       if (
         pr.number !== number || pr.state !== "OPEN" || typeof pr.isDraft !== "boolean" ||
         typeof pr.headRefName !== "string" || !pr.headRefName ||
-        typeof pr.headRefOid !== "string" || !/^[a-f0-9]{40}$/i.test(pr.headRefOid) ||
-        typeof pr.baseRefOid !== "string" || !/^[a-f0-9]{40}$/i.test(pr.baseRefOid) ||
+        typeof pr.baseRefName !== "string" || !pr.baseRefName.trim() ||
+        !isCommitSha(pr.headRefOid) || !isCommitSha(pr.baseRefOid) ||
         !repo || typeof repo.nameWithOwner !== "string" ||
         repo.nameWithOwner.toLowerCase() !== assignment.repository.toLowerCase() ||
         typeof pr.body !== "string" ||
@@ -96,6 +99,30 @@ export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
         throw new Error("Worker checkout origin changed");
       }
       await command("git", ["check-ref-format", `refs/heads/${pr.headRefName}`], cwd);
+      await command("git", ["check-ref-format", `refs/heads/${pr.baseRefName}`], cwd);
+      const tipRaw: unknown = JSON.parse(
+        await command("gh", [
+          "api",
+          `repos/${assignment.repository}/commits/${encodeURIComponent(pr.baseRefName)}`,
+          "--method",
+          "GET",
+        ]),
+      );
+      const baseTip = tipRaw && typeof tipRaw === "object" && !Array.isArray(tipRaw)
+        ? (tipRaw as Record<string, unknown>).sha
+        : undefined;
+      if (!isCommitSha(baseTip)) throw new Error("The live target branch tip is unreadable");
+      if (pr.baseRefOid !== baseTip) {
+        const baseCompare: unknown = JSON.parse(
+          await command("gh", [
+            "api",
+            `repos/${assignment.repository}/compare/${pr.baseRefOid}...${baseTip}`,
+            "--method",
+            "GET",
+          ]),
+        );
+        compareBaseToTip(baseCompare, pr.baseRefOid, baseTip);
+      }
       if (
         await command("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], cwd) !==
           pr.headRefName ||
@@ -112,7 +139,14 @@ export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
       }
       const worktreeDigest = await (deps.fingerprint ?? worktreeFingerprint)(cwd);
       if (worktreeDigest !== assignment.worktreeDigest) throw new Error("Worker checkout changed");
-      return { head: pr.headRefOid, base: pr.baseRefOid, draft: pr.isDraft, worktreeDigest };
+      return {
+        head: pr.headRefOid,
+        base: pr.baseRefOid,
+        baseBranch: pr.baseRefName,
+        baseTip,
+        draft: pr.isDraft,
+        worktreeDigest,
+      };
     },
   };
 }
@@ -136,19 +170,36 @@ export async function observeIssuePr(
     throw new Error("The worker or checkout is not stopped and unchanged");
   }
   const author = await source.author(assignment);
-  const before = await source.inspect(assignment, number, author);
-  if (!await source.stopped(assignment)) throw new Error("The worker or checkout changed");
-  const after = await source.inspect(assignment, number, author);
-  if (
-    JSON.stringify(before) !== JSON.stringify(after) ||
-    after.worktreeDigest !== assignment.worktreeDigest
-  ) throw new Error("The worker PR changed during inspection");
+  let verified: WorkerPr | undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = await source.inspect(assignment, number, author);
+    if (!await source.stopped(assignment)) throw new Error("The worker or checkout changed");
+    const after = await source.inspect(assignment, number, author);
+    if (after.worktreeDigest !== assignment.worktreeDigest) {
+      throw new Error("The worker PR changed during inspection");
+    }
+    if (JSON.stringify(before) === JSON.stringify(after)) {
+      verified = after;
+      break;
+    }
+    const onlyReportedBaseRefreshed = before.head === after.head &&
+      before.baseBranch === after.baseBranch && before.baseTip === after.baseTip &&
+      before.draft === after.draft && before.worktreeDigest === after.worktreeDigest &&
+      before.base !== after.base;
+    if (!onlyReportedBaseRefreshed || attempt === 1) {
+      throw new Error("The worker PR changed during inspection");
+    }
+  }
+  if (!verified) throw new Error("The worker PR changed during inspection");
   return await associateVerifiedIssuePr(
     runId,
     assignment,
     handoff,
     number,
-    after.head,
+    verified.head,
     options,
+    verified.baseBranch && verified.baseTip
+      ? { baseBranch: verified.baseBranch, reportedBase: verified.base, baseTip: verified.baseTip }
+      : undefined,
   );
 }

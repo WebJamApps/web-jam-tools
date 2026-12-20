@@ -18,9 +18,12 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
     baseBranch: "dev",
   };
   const details = {
+    number: 7,
+    state: "OPEN",
     headRefOid: head,
     headRefName: "feature",
     headRepository: { nameWithOwner: repo },
+    baseRefName: "dev",
     baseRefOid: base,
     mergeable: "MERGEABLE",
     reviews: [] as Array<{ body: string; submittedAt: string }>,
@@ -80,10 +83,14 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
     repository: repo,
     number: 7,
     head,
+    baseBranch: "dev",
     baseTip: base,
     reviewer: "Codex — GPT-6.3 Astra",
   }];
   assertEquals(reviewQueue([await inspect()]).items[0].action, "ready");
+  record.reviewReceipts[0].baseBranch = "release";
+  assertEquals(reviewQueue([await inspect()]).items[0].action, "review");
+  record.reviewReceipts[0].baseBranch = "dev";
   record.reviewReceipts[0].baseTip = "f".repeat(40);
   assertEquals(reviewQueue([await inspect()]).items[0].action, "review");
   checkedOut = true;
@@ -151,9 +158,12 @@ Deno.test("Node repository queue decisions compare package versions at the verif
       return Promise.resolve({
         code: 0,
         stdout: JSON.stringify({
+          number: 9,
+          state: "OPEN",
           headRefOid: head,
           headRefName: "feature",
           headRepository: { nameWithOwner: repository },
+          baseRefName: "dev",
           baseRefOid: base,
           mergeable: "MERGEABLE",
           reviews: [],
@@ -202,4 +212,48 @@ Deno.test("Node repository queue decisions compare package versions at the verif
   assertEquals(reviewQueue([await inspect()]).items[0].action, "repair-base");
   headVersion = "not-semver";
   assertEquals(reviewQueue([await inspect()]).items[0].action, "blocked");
+  // Stale reported base A while live tip is B still compares package.json against live tip B
+  const staleBase = "e".repeat(40);
+  const stalePr = { ...pr, base: staleBase };
+  headVersion = "1.2.3";
+  const staleRun: QueueRead = (command, args) => {
+    if (args[0] === "pr") {
+      return Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify({
+          number: 9,
+          state: "OPEN",
+          headRefOid: head,
+          headRefName: "feature",
+          headRepository: { nameWithOwner: repository },
+          baseRefName: "dev",
+          baseRefOid: staleBase,
+          mergeable: "MERGEABLE",
+          reviews: [],
+          comments: [],
+          statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+        }),
+      });
+    }
+    if (args[1]?.includes(`/compare/${staleBase}...${base}`)) {
+      return Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify({
+          base_commit: { sha: staleBase },
+          merge_base_commit: { sha: staleBase },
+          status: "ahead",
+        }),
+      });
+    }
+    return run(command, args);
+  };
+  const staleInspected = {
+    pullRequest: stalePr,
+    currentBaseTip: base,
+    activeAuthor: null,
+    repairInProgress: null,
+    repairAccess: "unknown" as const,
+    ...await githubQueueFacts(stalePr, base, record, "/tmp/home", staleRun),
+  };
+  assertEquals(reviewQueue([staleInspected]).items[0].action, "repair-base");
 });
