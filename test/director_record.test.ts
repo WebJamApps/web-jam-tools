@@ -776,6 +776,53 @@ Deno.test("PR launch refusals and failed-launch recovery decisions validate stri
     coordinatorGeneration: 1,
   });
   assertEquals(parseRunRecord(JSON.parse(JSON.stringify(refused)), RUN_ID), refused);
+  // Corrupt persisted refusal and action metadata must never be accepted as proof.
+  const corruptRefusals: Array<(r: RunRecord) => void> = [
+    (r) => r.assignments[0].handoffs[0].launchRefusal!.recordedAt = "not-a-date",
+    (r) => r.assignments[0].handoffs[0].launchRefusal!.tool = "claude-code",
+    (r) => r.assignments[0].handoffs[0].launchRefusal!.reason = " ",
+    (r) => r.assignments[0].handoffs[0].launchRefusal!.coordinatorGeneration = 0,
+    (r) =>
+      r.assignments[0].handoffs[0].outcome = {
+        status: "dispatched",
+        recordedAt: LATER,
+        reason: "started",
+        sessionRef: "worker",
+      },
+    (r) => r.assignments[0].prAction!.head = "bad-sha",
+    (r) => r.assignments[0].prAction!.promptDigest = "bad-digest",
+    (r) => r.assignments[0].prAction!.worktreeDigest = "bad-digest",
+    (r) => r.assignments[0].prAction!.worktree = "relative/path",
+    (r) => r.assignments[0].prAction!.action = "fix-small",
+  ];
+  for (const corrupt of corruptRefusals) {
+    const record = structuredClone(refused);
+    corrupt(record);
+    assertThrows(() => parseRunRecord(record, RUN_ID));
+  }
+  const consumedBeforeRefusal = structuredClone(initial);
+  consumedBeforeRefusal.assignments[0].prAction!.launchConsumed = true;
+  rule(() =>
+    recordLaunchRefusal(consumedBeforeRefusal, prKey, "h-pr-1", {
+      recordedAt: LATER,
+      tool: "agy",
+      reason: "busy",
+      coordinatorGeneration: 1,
+    }), "no unconsumed");
+  rule(() =>
+    recordLaunchRefusal(initial, prKey, "wrong-handoff", {
+      recordedAt: LATER,
+      tool: "agy",
+      reason: "busy",
+      coordinatorGeneration: 1,
+    }), "cannot record");
+  rule(() =>
+    recordLaunchRefusal(initial, prKey, "h-pr-1", {
+      recordedAt: LATER,
+      tool: "agy",
+      reason: "busy",
+      coordinatorGeneration: 2,
+    }), "does not match");
   // Duplicate refusal on the same handoff is rejected.
   rule(
     () =>
@@ -834,6 +881,28 @@ Deno.test("PR launch refusals and failed-launch recovery decisions validate stri
   assertEquals(recovered.prRecoveryDecisions?.length, 1);
   assertEquals(recovered.prRecoveryDecisions?.[0].decision, "failed-launch-cleared");
   assertEquals(recovered.prRecoveryDecisions?.[0].handoffId, "h-pr-1");
+  rule(() =>
+    recordPrFailedLaunchRecovery(recovered, {
+      key: prKey,
+      handoffId: "h-pr-1",
+      reason: "busy",
+      now: LATER,
+    }), "no active recovery hold");
+  rule(() =>
+    recordPrFailedLaunchRecovery(held, {
+      key: prKey,
+      handoffId: "wrong-handoff",
+      reason: "busy",
+      now: LATER,
+    }), "pre-start refusal proof");
+  const duplicateDecision = { ...held, prRecoveryDecisions: recovered.prRecoveryDecisions };
+  rule(() =>
+    recordPrFailedLaunchRecovery(duplicateDecision, {
+      key: prKey,
+      handoffId: "h-pr-1",
+      reason: "busy",
+      now: LATER,
+    }), "already recorded");
 
   // Leftover hold on an already-failed launch with durable launchRefusal also succeeds.
   const failedWithLeftoverHold: RunRecord = {

@@ -1,7 +1,11 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { recordAgyPrRefusal, verifyAndConsumeAgyPr } from "../src/director/agy_pr_guard.ts";
+import {
+  recordAgyPrRefusal,
+  verifiedPrCheckout,
+  verifyAndConsumeAgyPr,
+} from "../src/director/agy_pr_guard.ts";
 import { startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
@@ -326,6 +330,34 @@ Deno.test("handle-agy-tasks.sh --director-pr-action records durable refusal on b
     const head = new TextDecoder().decode((await git(["rev-parse", "HEAD"], worktreeDir)).stdout)
       .trim();
     const digest = await worktreeFingerprint(worktreeDir);
+
+    // Exercise production Git checks on a real linked checkout: dirty files,
+    // incorrect heads, different origins and a primary checkout all fail closed.
+    const repository = "WebJamApps/web-jam-tools";
+    assertEquals(await verifiedPrCheckout(repository, worktreeDir, head), digest);
+    await assertRejects(
+      () => verifiedPrCheckout(repository, repoDir, base),
+      Error,
+      "cannot be verified",
+    );
+    await assertRejects(
+      () => verifiedPrCheckout(repository, worktreeDir, base),
+      Error,
+      "cannot be verified",
+    );
+    await assertRejects(
+      () => verifiedPrCheckout("WebJamApps/other", worktreeDir, head),
+      Error,
+      "cannot be verified",
+    );
+    const untracked = join(worktreeDir, "untracked.txt");
+    await Deno.writeTextFile(untracked, "not committed\n");
+    await assertRejects(
+      () => verifiedPrCheckout(repository, worktreeDir, head),
+      Error,
+      "cannot be verified",
+    );
+    await Deno.remove(untracked);
 
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");

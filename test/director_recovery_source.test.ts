@@ -226,4 +226,31 @@ Deno.test("restart inspection verifies refused pre-start PR launches for agy and
     await Promise.all([conflicting.status, unrelated.status]);
     await Deno.remove(otherCheckout, { recursive: true });
   }
+
+  // Claude's pre-start check also binds activity to the saved handoff.
+  const claude = makeRefused("claude-code");
+  claude.handoffs[0].id = crypto.randomUUID();
+  const claudeWorker = new Deno.Command("bash", {
+    args: ["-c", `exec -a 'claude worker ${claude.handoffs[0].id}' /bin/bash -c 'read -r line'`],
+    stdin: "piped",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  try {
+    for (let i = 0; i < 100; i++) {
+      if ((await inspect(claude)).worker === "running") break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assertEquals((await inspect(claude)).worker, "running");
+    claudeWorker.kill();
+    await claudeWorker.status;
+    assertEquals((await inspect(claude)).worker, "stopped");
+    claude.handoffs[0].id = "bad handoff id";
+    assertEquals((await inspect(claude)).worker, "unknown");
+  } finally {
+    try {
+      claudeWorker.kill();
+    } catch { /* already stopped */ }
+    await claudeWorker.status;
+  }
 });

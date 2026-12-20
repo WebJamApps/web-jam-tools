@@ -1,6 +1,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
-import { hasRemoteActivitySinceAttempt } from "../src/director/recovery_plan.ts";
+import {
+  hasRemoteActivitySinceAttempt,
+  livePrRecoveryPlan,
+} from "../src/director/recovery_plan.ts";
+import { reviewQueue } from "../src/director/review_queue.ts";
 import {
   associateVerifiedIssuePr,
   claimAssignment,
@@ -19,7 +23,7 @@ import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/direc
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import type { WorkerRef } from "../src/director/record.ts";
 import { directorCommand } from "../scripts/director.ts";
-import { readRun, saveRecord } from "../src/director/store.ts";
+import { newRunId, readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
@@ -55,6 +59,26 @@ Deno.test("recovery distinguishes earlier human feedback from signed review and 
       head,
     ),
     true,
+  );
+  for (
+    const findings of [
+      null,
+      {},
+      { reviews: [null], comments: [] },
+      { reviews: [{ ...review, submittedAt: null }], comments: [] },
+      { reviews: [], comments: [null] },
+      { reviews: [], comments: [{ createdAt: "bad" }] },
+      { reviews: [], comments: [{ createdAt: intendedAt }] },
+    ]
+  ) assertEquals(hasRemoteActivitySinceAttempt(findings, intendedAt, head), true);
+  assertEquals(hasRemoteActivitySinceAttempt({ reviews: [], comments: [] }, "bad", head), true);
+  assertEquals(
+    hasRemoteActivitySinceAttempt(
+      { reviews: [], comments: [{ submittedAt: "2026-12-20T13:00:00.000Z" }] },
+      intendedAt,
+      head,
+    ),
+    false,
   );
   assertEquals(
     hasRemoteActivitySinceAttempt(
@@ -1145,6 +1169,168 @@ Deno.test("PR recovery allows a previously failed launch with leftover hold and 
     delete beforeLegacyRecovery.record.assignments.find((a) => a.key === h3.key)!.handoffs.at(-1)!
       .launchRefusal;
     await saveRecord(beforeLegacyRecovery.record, resumedDir);
+
+    // Reassess the legacy failure against a fresh queue. Each changed piece of
+    // evidence must retain the hold without replaying the saved launch.
+    const queue = reviewQueue([await prHandoffSource.inspect(repo, 3)]);
+    const baseline = structuredClone(beforeLegacyRecovery.record);
+    baseline.reviewQueue = queue;
+    const plan = livePrRecoveryPlan(run.runId, prHandoffSource, queue, resumedDir);
+    assertEquals(await plan(baseline, h3.key), true);
+    const changedRecord = (change: (record: typeof baseline) => void) => {
+      const result = structuredClone(baseline);
+      change(result);
+      return result;
+    };
+    const deniedRecords = [
+      changedRecord((r) => r.reviewQueue = { items: [] }),
+      changedRecord((r) => r.assignments = r.assignments.filter((a) => a.key !== h3.key)),
+      changedRecord((r) =>
+        r.assignments.find((a) => a.key === h3.key)!.prAction!.launchConsumed = true
+      ),
+      changedRecord((r) =>
+        r.assignments.find((a) => a.key === h3.key)!.worker.sessionRef = "conflict"
+      ),
+      changedRecord((r) => r.pullRequests = []),
+      changedRecord((r) =>
+        r.pullRequests!.find((p) => p.pullRequest.number === 3)!.pullRequest.head = "e".repeat(40)
+      ),
+      changedRecord((r) =>
+        r.reviewPosts!.push({
+          key: h3.key,
+          handoffId: h3.handoffId,
+          sessionId: "other",
+          reviewer: "Neon",
+          head,
+          baseTip: base,
+          bodyDigest: "d".repeat(64),
+          status: "posting",
+        })
+      ),
+      changedRecord((r) =>
+        r.reviewReceipts = [{ repository: repo, number: 3, head, baseTip: base, reviewer: "Neon" }]
+      ),
+    ];
+    for (const record of deniedRecords) assertEquals(await plan(record, h3.key), false);
+
+    // An issue-linked PR needs a completed issue owner; active or missing owners hold it.
+    const issueLinked = structuredClone(baseline);
+    issueLinked.scope = EPIC_SCOPE;
+    const prAssignment = issueLinked.assignments.find((a) => a.key === h3.key)!;
+    issueLinked.assignments.push({
+      ...structuredClone(prAssignment),
+      key: `${repo}#3`,
+      targetKind: "issue",
+      skill: "work-issue",
+      status: "completed",
+      prAction: undefined,
+    });
+    assertEquals(await plan(issueLinked, h3.key), true);
+    issueLinked.assignments.at(-1)!.status = "dispatched";
+    assertEquals(await plan(issueLinked, h3.key), false);
+    issueLinked.assignments.pop();
+    assertEquals(await plan(issueLinked, h3.key), false);
+
+    const claimed = structuredClone(baseline);
+    claimed.repairCheckouts = [{
+      id: "reserved",
+      repository: repo,
+      number: 3,
+      head,
+      baseBranch: "dev",
+      baseTip: base,
+      path: "/tmp/reserved",
+      status: "reserved",
+    }];
+    assertEquals(await plan(claimed, h3.key), false);
+    claimed.repairCheckouts[0].status = "cancelled";
+    assertEquals(await plan(claimed, h3.key), true);
+
+    // Another run with a live assignment or checkout reservation is a separate owner.
+    const other = structuredClone(baseline);
+    other.runId = newRunId(t0);
+    other.assignments = [structuredClone(prAssignment)];
+    const otherAssignment = other.assignments[0];
+    otherAssignment.status = "intended";
+    delete otherAssignment.endedReason;
+    delete otherAssignment.handoffs[0].outcome;
+    other.recoveryHolds = [];
+    other.reviewPosts = [];
+    try {
+      await saveRecord(other, resumedDir);
+      assertEquals(await plan(baseline, h3.key), false);
+      other.assignments = [];
+      other.repairCheckouts = [{
+        id: crypto.randomUUID(),
+        repository: repo,
+        number: 3,
+        head,
+        baseBranch: "dev",
+        baseTip: base,
+        path: "/tmp/fix-pr-3",
+        status: "reserved",
+      }];
+      await saveRecord(other, resumedDir);
+      assertEquals(await plan(baseline, h3.key), false);
+      other.repairCheckouts[0].status = "cancelled";
+      await saveRecord(other, resumedDir);
+      assertEquals(await plan(baseline, h3.key), true);
+    } finally {
+      await Deno.remove(runPaths(other.runId, resumedDir).dir, { recursive: true });
+    }
+
+    const deniedSources = [
+      {
+        ...prHandoffSource,
+        pullRequests: {
+          ...pullRequests,
+          read: () => Promise.resolve({ ...livePr(3), head: "e".repeat(40) }),
+        },
+      },
+      {
+        ...prHandoffSource,
+        pullRequests: { ...pullRequests, baseTip: () => Promise.resolve("e".repeat(40)) },
+      },
+      { ...prHandoffSource, inspect: () => Promise.reject(new Error("unavailable")) },
+      {
+        ...prHandoffSource,
+        inspect: async () => ({ ...await prHandoffSource.inspect(repo, 3), activeAuthor: true }),
+      },
+      { ...prHandoffSource, checkout: () => Promise.resolve("e".repeat(64)) },
+      {
+        ...prHandoffSource,
+        select: async (...args: Parameters<typeof prHandoffSource.select>) => ({
+          ...await prHandoffSource.select(...args),
+          workerSettingsVerified: false,
+        }),
+      },
+      {
+        ...prHandoffSource,
+        select: async (...args: Parameters<typeof prHandoffSource.select>) => ({
+          ...await prHandoffSource.select(...args),
+          reviewer: "Terra",
+        }),
+      },
+    ];
+    for (const source of deniedSources) {
+      assertEquals(
+        await livePrRecoveryPlan(run.runId, source, queue, resumedDir)(baseline, h3.key),
+        false,
+      );
+    }
+    let reads = 0;
+    const moving = {
+      ...prHandoffSource,
+      pullRequests: {
+        ...pullRequests,
+        read: () =>
+          Promise.resolve(++reads === 1 ? livePr(3) : { ...livePr(3), head: "e".repeat(40) }),
+      },
+    };
+    assertEquals(
+      await livePrRecoveryPlan(run.runId, moving, queue, resumedDir)(baseline, h3.key),
+      false,
+    );
     await directorCommand(["reconcile-held", run.runId, h3.key], {
       director: resumedDir,
       prHandoffSource,

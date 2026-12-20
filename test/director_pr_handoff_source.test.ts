@@ -2,7 +2,11 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
 import { finishPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
+import {
+  githubPrHandoffSource,
+  hasPostedReviewForHead,
+} from "../src/director/pr_handoff_source.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import { recordOutcome, refreshPullRequestRun, startRun } from "../src/director/run.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import { readRun } from "../src/director/store.ts";
@@ -180,6 +184,32 @@ Deno.test("production handoff accepts only a review of its captured head and bas
     );
     const saved = await readRun(run.runId, director);
     if (!("record" in saved)) throw new Error("missing run");
+    const partialBody = "Findings from the assigned worker\n🤖 Reviewed by Codex — GPT-6.3 Astra";
+    const withPost = structuredClone(saved.record);
+    withPost.reviewPosts![0].bodyDigest = await invocationDigest(partialBody);
+    const result = { reviews: [{ body: partialBody, commit: { oid: head } }], comments: [] };
+    assertEquals(await hasPostedReviewForHead(result, head, repo, 7, base, [withPost]), true);
+    assertEquals(await hasPostedReviewForHead(result, head, repo, 8, base, [withPost]), false);
+    assertEquals(
+      await hasPostedReviewForHead(result, head, repo, 7, "f".repeat(40), [withPost]),
+      false,
+    );
+    assertEquals(
+      await hasPostedReviewForHead(
+        { ...result, reviews: [{ ...result.reviews[0], body: partialBody + " altered" }] },
+        head,
+        repo,
+        7,
+        base,
+        [withPost],
+      ),
+      false,
+    );
+    await assertRejects(
+      () => hasPostedReviewForHead({ reviews: [null] }, head, repo, 7, base, [withPost]),
+      Error,
+      "malformed",
+    );
     assertEquals(
       saved.record.reviewReceipts?.map((
         receipt,
