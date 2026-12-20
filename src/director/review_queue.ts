@@ -15,9 +15,17 @@ export interface QueueItemEvidence {
   obstacle?: string;
   repairAccess: "allowed" | "denied" | "unknown";
   /** Fresh ancestry and repository-specific version checks, each bound to both current refs. */
-  branch?: { head: string; baseTip: string; state: "current" | "behind" | "unknown" };
+  branch?: {
+    head: string;
+    baseBranch?: string;
+    baseTip: string;
+    reportedBase?: string;
+    reportedBaseState?: "current" | "ancestor" | "unrelated" | "unknown";
+    state: "current" | "behind" | "unknown";
+  };
   version?: {
     head: string;
+    baseBranch?: string;
     baseTip: string;
     state: "current" | "needs-bump" | "not-applicable" | "unknown";
   };
@@ -91,27 +99,81 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       decisions.push({ ...target, action: "blocked", reason: "The live base tip is unreadable" });
       continue;
     }
-    if (pr.base !== item.currentBaseTip) {
-      decisions.push(
-        typeof pr.headRepository !== "string" || !pr.headRepository.trim() ||
-          item.repairAccess !== "allowed"
-          ? { ...target, action: "blocked", reason: "The source repository is unavailable" }
-          : { ...target, action: "repair-base", reason: "The target branch has changed" },
-      );
+    if (
+      !/^[0-9a-f]{40}$/i.test(pr.head) || !/^[0-9a-f]{40}$/i.test(pr.base) || !pr.baseBranch?.trim()
+    ) {
+      unknown++;
+      decisions.push({
+        ...target,
+        action: "blocked",
+        reason: "Pull request commit evidence is unreadable",
+      });
       continue;
     }
     const branch = item.branch, version = item.version;
     if (
-      !branch || !version || branch.head !== pr.head || version.head !== pr.head ||
-      branch.baseTip !== item.currentBaseTip || version.baseTip !== item.currentBaseTip ||
-      !["current", "behind"].includes(branch.state) ||
+      !branch || branch.head !== pr.head || branch.baseTip !== item.currentBaseTip ||
+      (branch.baseBranch !== undefined && branch.baseBranch !== pr.baseBranch)
+    ) {
+      unknown++;
+      decisions.push({
+        ...target,
+        action: "blocked",
+        reason: "Branch ancestry evidence is unreadable",
+      });
+      continue;
+    }
+    if (pr.base !== item.currentBaseTip) {
+      if (branch.reportedBaseState === "unrelated") {
+        unknown++;
+        decisions.push({
+          ...target,
+          action: "blocked",
+          reason: "Reported base commit has unrelated history",
+        });
+        continue;
+      }
+      if (branch.reportedBase !== pr.base || branch.reportedBaseState !== "ancestor") {
+        unknown++;
+        decisions.push({
+          ...target,
+          action: "blocked",
+          reason: "Reported base ancestry is unverified",
+        });
+        continue;
+      }
+    } else if (
+      branch.reportedBase !== undefined &&
+      (branch.reportedBase !== pr.base ||
+        (branch.reportedBaseState !== undefined && branch.reportedBaseState !== "current"))
+    ) {
+      unknown++;
+      decisions.push({
+        ...target,
+        action: "blocked",
+        reason: "Reported base evidence disagrees with the live tip",
+      });
+      continue;
+    }
+    if (!["current", "behind"].includes(branch.state)) {
+      unknown++;
+      decisions.push({
+        ...target,
+        action: "blocked",
+        reason: "Branch ancestry evidence is unreadable",
+      });
+      continue;
+    }
+    if (
+      !version || version.head !== pr.head || version.baseTip !== item.currentBaseTip ||
+      (version.baseBranch !== undefined && version.baseBranch !== pr.baseBranch) ||
       !["current", "needs-bump", "not-applicable"].includes(version.state)
     ) {
       unknown++;
       decisions.push({
         ...target,
         action: "blocked",
-        reason: "Branch ancestry or version evidence is unreadable",
+        reason: "Version evidence is unreadable",
       });
       continue;
     }
@@ -131,7 +193,8 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       continue;
     }
     if (
-      !item.review || item.review.head !== pr.head || item.review.baseTip !== item.currentBaseTip
+      !item.review || item.review.head !== pr.head || item.review.baseTip !== item.currentBaseTip ||
+      (item.review.baseBranch !== undefined && item.review.baseBranch !== pr.baseBranch)
     ) {
       unknown++;
       decisions.push({

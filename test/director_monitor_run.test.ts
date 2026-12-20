@@ -20,20 +20,22 @@ import {
 
 const base = "a".repeat(40);
 const date = Date.parse("2026-12-18T12:00:00.000Z");
-const source = githubPullRequests(() =>
+const source = githubPullRequests((args) =>
   Promise.resolve({
     code: 0,
     stderr: "",
-    stdout: JSON.stringify({
-      number: 7,
-      state: "open",
-      merged_at: null,
-      draft: false,
-      title: "Change",
-      user: { login: "author" },
-      head: { sha: base, repo: { full_name: URGENT_SCOPE.repository } },
-      base: { sha: base, ref: "dev", repo: { full_name: URGENT_SCOPE.repository } },
-    }),
+    stdout: JSON.stringify(
+      args[1].includes("/commits/") ? { sha: base } : {
+        number: 7,
+        state: "open",
+        merged_at: null,
+        draft: false,
+        title: "Change",
+        user: { login: "author" },
+        head: { sha: base, repo: { full_name: URGENT_SCOPE.repository } },
+        base: { sha: base, ref: "dev", repo: { full_name: URGENT_SCOPE.repository } },
+      },
+    ),
   })
 );
 

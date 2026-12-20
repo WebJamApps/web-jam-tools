@@ -141,6 +141,7 @@ export async function finishPrHandoff(
     repository: string;
     number: number;
     head: string;
+    baseBranch: string;
     baseTip: string;
     reviewer: string;
     approved: boolean;
@@ -184,6 +185,7 @@ export async function finishPrHandoff(
         repository: assignment.repository,
         number: assignment.number,
         head: action.head,
+        baseBranch: action.baseBranch,
         baseTip: action.baseTip,
         reviewer: author,
         approved: posted.kind === "ready" && item.review.checks === "passed" &&
@@ -225,6 +227,11 @@ export async function finishPrHandoff(
         !branch || !version || branch.head !== item.pullRequest.head ||
         version.head !== item.pullRequest.head ||
         branch.baseTip !== action.baseTip || version.baseTip !== action.baseTip ||
+        (branch.baseBranch !== undefined && branch.baseBranch !== action.baseBranch) ||
+        (version.baseBranch !== undefined && version.baseBranch !== action.baseBranch) ||
+        (item.pullRequest.base !== action.baseTip &&
+          (branch.reportedBase !== item.pullRequest.base ||
+            branch.reportedBaseState !== "ancestor")) ||
         !["current", "behind"].includes(branch.state) ||
         !["current", "needs-bump", "not-applicable"].includes(version.state) ||
         item.activeAuthor !== false || item.repairInProgress !== false

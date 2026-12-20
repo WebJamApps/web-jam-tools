@@ -18,17 +18,29 @@ Deno.test("PR attribution adapter verifies complete evidence and rejects changed
     };
     const details = {
       number: 7,
+      state: "OPEN",
+      headRefName: "feature",
       headRefOid: head,
+      headRepository: { nameWithOwner: repo },
+      baseRefName: "dev",
       baseRefOid: base,
       body: "Work",
       commits: [{ oid: first }, { oid: head }],
       comments: [{ id: "IC_fixture", body: "Fix" }],
+    };
+    const compare = {
+      base_commit: { sha: base },
+      merge_base_commit: { sha: base },
+      status: "ahead",
+      total_commits: 2,
+      commits: [{ sha: first }, { sha: head }],
     };
     const bin = `${root}/bin`;
     await Deno.mkdir(bin);
     await Deno.writeTextFile(`${root}/pr`, JSON.stringify(pr));
     await Deno.writeTextFile(`${root}/base`, JSON.stringify({ sha: base }));
     await Deno.writeTextFile(`${root}/details`, JSON.stringify(details));
+    await Deno.writeTextFile(`${root}/compare`, JSON.stringify(compare));
     await Deno.writeTextFile(
       `${bin}/gh`,
       `#!/bin/sh
@@ -41,6 +53,7 @@ case "$1 $2" in
       cat '${root}/pr'
     fi ;;
   'api repos/WebJamApps/web-jam-tools/commits/dev') cat '${root}/base' ;;
+  *'/compare/'*) cat '${root}/compare' ;;
   'pr view') cat '${root}/details' ;;
   *) exit 1 ;;
 esac
@@ -54,6 +67,7 @@ esac
       assertEquals(await source.read(ref), {
         ref,
         head,
+        baseBranch: "dev",
         baseTip: base,
         body: "Work",
         commits: [first, head],

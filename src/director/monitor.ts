@@ -1,5 +1,6 @@
 /** Local, model-free observation of the pull requests belonging to a saved Director run. */
 import type { RunRecord } from "./record.ts";
+import { isCommitSha } from "./branch_target.ts";
 import {
   type PullRequestSource,
   refreshPullRequests,
@@ -22,7 +23,6 @@ function signature(items: readonly TrackedPullRequest[]): string {
       headRepository: pullRequest.headRepository,
       head: pullRequest.head,
       baseBranch: pullRequest.baseBranch,
-      base: pullRequest.base,
       baseTip,
       obstacle,
     })).sort((a, b) => a.repository.localeCompare(b.repository) || a.number - b.number),
@@ -40,17 +40,29 @@ export async function observeWait(record: RunRecord, source: PullRequestSource):
     const snapshot = signature(fresh);
     return { changed: snapshot !== signature(record.pullRequests), snapshot };
   }
-  const targets = new Map<string, { repository: string; number: number; knownMerged: boolean }>();
+  const targets = new Map<
+    string,
+    {
+      repository: string;
+      number: number;
+      knownMerged: boolean;
+      expectedOpen: boolean;
+      savedBaseBranch?: string;
+      savedBaseTip?: string;
+    }
+  >();
   for (const assignment of record.assignments) {
     if (!assignment.pullRequest) continue;
-    const target = {
+    const key = `${assignment.repository.toLowerCase()}#${assignment.pullRequest.number}`;
+    const existing = targets.get(key);
+    targets.set(key, {
       repository: assignment.repository,
       number: assignment.pullRequest.number,
-      knownMerged: assignment.pullRequest.merge === "merged",
-    };
-    const key = `${target.repository.toLowerCase()}#${target.number}`;
-    target.knownMerged ||= targets.get(key)?.knownMerged === true;
-    targets.set(key, target);
+      knownMerged: assignment.pullRequest.merge === "merged" || existing?.knownMerged === true,
+      expectedOpen: existing?.expectedOpen === true,
+      savedBaseBranch: assignment.pullRequest.baseBranch ?? existing?.savedBaseBranch,
+      savedBaseTip: assignment.pullRequest.baseTip ?? existing?.savedBaseTip,
+    });
   }
   if (record.reviewQueue !== undefined) {
     const queue = record.reviewQueue as { items?: unknown } | null;
@@ -62,28 +74,64 @@ export async function observeWait(record: RunRecord, source: PullRequestSource):
         typeof item.reason !== "string"
       ) throw new Error("Saved queue target is unreadable");
       const key = `${item.repository.toLowerCase()}#${item.number}`;
+      const existing = targets.get(key);
       const knownMerged = item.action === "closed" && item.reason === "merged";
       targets.set(key, {
         repository: item.repository,
         number: item.number,
-        knownMerged: knownMerged || targets.get(key)?.knownMerged === true,
+        knownMerged: knownMerged || existing?.knownMerged === true,
+        expectedOpen: item.action !== "closed" || existing?.expectedOpen === true,
+        savedBaseBranch: existing?.savedBaseBranch,
+        savedBaseTip: existing?.savedBaseTip,
       });
     }
   }
+  const receipts = new Map(
+    (record.reviewReceipts ?? []).map((receipt) => [
+      `${receipt.repository.toLowerCase()}#${receipt.number}`,
+      receipt,
+    ]),
+  );
   if (!targets.size) throw new Error("No tracked pull requests to wait for");
   const items: TrackedPullRequest[] = [];
+  const tips = new Map<string, Promise<string>>();
   let changed = false;
-  for (const target of targets.values()) {
+  for (const [key, target] of targets) {
     const pr = await source.read(target.repository, target.number);
     if (
       pr.number !== target.number || pr.repository.toLowerCase() !== target.repository.toLowerCase()
     ) {
       throw new Error("Pull request read returned a different target");
     }
-    const tracked = { pullRequest: pr, ...(pr.state === "open" ? { baseTip: pr.base } : {}) };
+    let baseTip: string | undefined;
+    if (pr.state === "open") {
+      const tipKey = `${target.repository.toLowerCase()}#${pr.baseBranch}`;
+      let read = tips.get(tipKey);
+      if (!read) {
+        read = Promise.resolve().then(() => source.baseTip(target.repository, pr.baseBranch));
+        tips.set(tipKey, read);
+      }
+      baseTip = await read;
+      if (!isCommitSha(baseTip)) throw new Error("Invalid base tip evidence");
+    }
+    const tracked: TrackedPullRequest = {
+      pullRequest: pr,
+      ...(baseTip ? { baseTip } : {}),
+    };
     validateTrackedPullRequests([tracked], target.repository);
     items.push(tracked);
-    if (pr.state === "merged" && !target.knownMerged) changed = true;
+    const receipt = receipts.get(key);
+    if (
+      (pr.state === "merged" && !target.knownMerged) ||
+      (pr.state === "closed" && target.expectedOpen) ||
+      (receipt !== undefined &&
+        (pr.state !== "open" || pr.head !== receipt.head ||
+          (receipt.baseBranch !== undefined && pr.baseBranch !== receipt.baseBranch) ||
+          baseTip !== receipt.baseTip)) ||
+      (pr.state === "open" &&
+        ((target.savedBaseBranch !== undefined && pr.baseBranch !== target.savedBaseBranch) ||
+          (target.savedBaseTip !== undefined && baseTip !== target.savedBaseTip)))
+    ) changed = true;
   }
   return { changed, snapshot: signature(items) };
 }
@@ -126,10 +174,7 @@ export async function monitorWait(
     const now = clock.now();
     if (!Number.isFinite(now) || now < last) throw new Error("Clock moved backwards");
     last = now;
-    if (
-      observation.changed ||
-      (record.scope.kind === "prs" && observation.snapshot !== initial.snapshot)
-    ) {
+    if (observation.changed || observation.snapshot !== initial.snapshot) {
       return "changed";
     }
     if (last >= start + DURATION) return "timeout";

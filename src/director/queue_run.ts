@@ -16,6 +16,14 @@ export interface QueueSource {
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
 }
 
+function safeFailureReason(reason: unknown): string {
+  if (reason instanceof Error) {
+    const message = reason.message.trim();
+    if (/^[\x20-\x7e]{1,160}$/.test(message)) return message;
+  }
+  return "Current PR evidence is unreadable";
+}
+
 export async function refreshReviewQueue(
   runId: string,
   source: QueueSource,
@@ -125,7 +133,9 @@ export async function refreshReviewQueue(
         ...target,
         url,
         action: "blocked",
-        reason: "Current PR evidence is unreadable",
+        reason: read.status === "rejected"
+          ? safeFailureReason(read.reason)
+          : "Pull request references changed during queue refresh",
       });
     }
   });
@@ -155,6 +165,7 @@ export async function refreshReviewQueue(
     if (pr.state === "closed" || pr.state === "merged") return true;
     return pr.state === "open" &&
       (typeof pr.head === "string" && /^[0-9a-f]{40}$/i.test(pr.head) && pr.head !== receipt.head ||
+        typeof pr.baseBranch === "string" && pr.baseBranch !== receipt.baseBranch ||
         typeof read.value.currentBaseTip === "string" &&
           /^[0-9a-f]{40}$/i.test(read.value.currentBaseTip) &&
           read.value.currentBaseTip !== receipt.baseTip);

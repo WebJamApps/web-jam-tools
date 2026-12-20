@@ -13,6 +13,8 @@ export interface ReviewEvidence {
   findings: unknown;
   head: string;
   reviewedHead: string;
+  baseBranch?: string;
+  reviewedBaseBranch?: string;
   baseTip: string;
   reviewedBaseTip: string;
   reviewer: string;
@@ -65,7 +67,11 @@ export function decideReview(evidence: ReviewEvidence): ReviewDecision {
     return { kind: "fix-implementer", reason: "Checks fail or the branch conflicts" };
   }
   if (!findings.length) return { kind: "review", reason: "No current signed review" };
-  if (evidence.head !== evidence.reviewedHead || evidence.baseTip !== evidence.reviewedBaseTip) {
+  if (
+    evidence.head !== evidence.reviewedHead || evidence.baseTip !== evidence.reviewedBaseTip ||
+    ((evidence.baseBranch !== undefined || evidence.reviewedBaseBranch !== undefined) &&
+      (!evidence.baseBranch || evidence.baseBranch !== evidence.reviewedBaseBranch))
+  ) {
     return { kind: "review", reason: "The reviewed head or base has changed" };
   }
   if (

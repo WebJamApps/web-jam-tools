@@ -12,6 +12,7 @@ export interface PullRequest {
   owner: string;
   /** Null means the source repository is unavailable, so repairs cannot be assumed possible. */
   headRepository: string | null;
+  headBranch?: string;
   head: string;
   baseBranch: string;
   base: string;
@@ -50,6 +51,7 @@ function parse(value: unknown, repository: string): PullRequest {
     draft: row.draft,
     owner: nonempty(object(row.user).login),
     headRepository: head.repo === null ? null : nonempty(object(head.repo).full_name),
+    ...(head.ref !== undefined ? { headBranch: nonempty(head.ref) } : {}),
     head: nonempty(head.sha),
     baseBranch: nonempty(base.ref),
     base: nonempty(base.sha),

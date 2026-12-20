@@ -110,7 +110,11 @@ Deno.test("the final 60-minute poll sees a merge before timing out", async () =>
   };
   let reads = 0;
   const source = githubPullRequests(
-    runner(() => raw(1, ++reads === 13 ? "closed" : "open", reads === 13)),
+    runner((args) =>
+      args[1].includes("/commits/")
+        ? { sha: base }
+        : raw(1, ++reads === 13 ? "closed" : "open", reads === 13)
+    ),
   );
   assertEquals(await monitorWait(current, source, clock()), "changed");
   assertEquals(reads, 13);
@@ -120,7 +124,11 @@ for (const kind of ["epic", "urgent"] as const) {
   Deno.test(`${kind} scope watches tracked cross-repository PRs for merges`, async () => {
     let reads = 0;
     const source = githubPullRequests(
-      runner(() => raw(1, ++reads > 2 ? "closed" : "open", reads > 2)),
+      runner((args) =>
+        args[1].includes("/commits/")
+          ? { sha: base }
+          : raw(1, ++reads > 2 ? "closed" : "open", reads > 2)
+      ),
     );
     const scope: RunScope = kind === "epic"
       ? { kind, repository: repo, epic: 5, goal: "Epic" }
@@ -153,6 +161,7 @@ Deno.test("saved queue targets are monitored and previously recorded merges do n
     ],
   };
   const source = githubPullRequests(runner((args) => {
+    if (args[1].includes("/commits/")) return { sha: base };
     const number = Number(args[1].split("/").at(-1));
     return raw(number, number === 1 ? "closed" : "open", number === 1);
   }));
@@ -162,7 +171,9 @@ Deno.test("saved queue targets are monitored and previously recorded merges do n
       { repository: repo, number: 2, action: "ready", reason: "approved" },
     ],
   };
-  const merged = githubPullRequests(runner(() => raw(2, "closed", true)));
+  const merged = githubPullRequests(
+    runner((args) => args[1].includes("/commits/") ? { sha: base } : raw(2, "closed", true)),
+  );
   assertEquals((await observeWait(current, merged)).changed, true);
 });
 
@@ -174,7 +185,8 @@ Deno.test("time consumed by GitHub reads counts toward the one-hour deadline", a
       { repository: repo, number: 1, action: "ready", reason: "approved" },
     ],
   };
-  const source = githubPullRequests(runner(() => {
+  const source = githubPullRequests(runner((args) => {
+    if (args[1].includes("/commits/")) return { sha: base };
     now += 4 * 60_000;
     reads++;
     return raw();

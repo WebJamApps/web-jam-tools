@@ -49,7 +49,25 @@ Deno.test("four approvals pause new work while fifth approval and repairs remain
   const fifth = reviewQueue([...first, item(5)]);
   assertEquals(fifth.ready, 5);
   assertEquals(reviewQueue(first, null).mayAssignNewIssues, true);
-  const changed = { ...first[0], currentBaseTip: "c".repeat(40) };
+  const movedTip = "c".repeat(40);
+  const changed = {
+    ...first[0],
+    currentBaseTip: movedTip,
+    branch: {
+      head: first[0].pullRequest.head,
+      baseBranch: "dev",
+      baseTip: movedTip,
+      reportedBase: first[0].pullRequest.base,
+      reportedBaseState: "ancestor" as const,
+      state: "behind" as const,
+    },
+    version: {
+      head: first[0].pullRequest.head,
+      baseBranch: "dev",
+      baseTip: movedTip,
+      state: "not-applicable" as const,
+    },
+  };
   const afterMerge = reviewQueue([changed, ...first.slice(1)]);
   assertEquals(afterMerge.items[0].action, "repair-base");
   assertEquals(afterMerge.ready, 3);
@@ -72,7 +90,22 @@ Deno.test("a conflict needs repair while a restricted fork is held", () => {
   const conflicting = item(1);
   conflicting.review = { ...conflicting.review!, mergeable: "conflicting" };
   const restricted = item(2);
-  restricted.currentBaseTip = "c".repeat(40);
+  const movedTip = "c".repeat(40);
+  restricted.currentBaseTip = movedTip;
+  restricted.branch = {
+    head: restricted.pullRequest.head,
+    baseBranch: "dev",
+    baseTip: movedTip,
+    reportedBase: restricted.pullRequest.base,
+    reportedBaseState: "ancestor",
+    state: "behind",
+  };
+  restricted.version = {
+    head: restricted.pullRequest.head,
+    baseBranch: "dev",
+    baseTip: movedTip,
+    state: "not-applicable",
+  };
   restricted.repairAccess = "denied";
   assertEquals(reviewQueue([conflicting, restricted]).items.map((row) => row.action), [
     "repair-base",

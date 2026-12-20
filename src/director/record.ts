@@ -137,7 +137,15 @@ export interface Assignment {
   worktreeDigest?: string;
   /** Verified worker turn that produced the saved fingerprint. */
   worktreeObservedTurn?: string;
-  pullRequest?: { number: number; review?: string; merge?: string; verifiedHead?: string };
+  pullRequest?: {
+    number: number;
+    review?: string;
+    merge?: string;
+    verifiedHead?: string;
+    baseBranch?: string;
+    reportedBase?: string;
+    baseTip?: string;
+  };
   prAction?: {
     head: string;
     baseBranch: string;
@@ -283,6 +291,7 @@ export interface RunRecord {
       repository: string;
       number: number;
       head: string;
+      baseBranch?: string;
       baseTip: string;
       reviewer: string;
       approved?: boolean;
@@ -295,6 +304,7 @@ export interface RunRecord {
       sessionId: string;
       reviewer: string;
       head: string;
+      baseBranch?: string;
       baseTip: string;
       bodyDigest: string;
       status: "posting" | "posted";
@@ -697,6 +707,23 @@ function checkAssignment(value: Obj, where: string): void {
     ) {
       fail(where, "verified PR head must be a commit SHA");
     }
+    optionalText(value.pullRequest.baseBranch, `${where}.pullRequest.baseBranch`);
+    if (
+      value.pullRequest.reportedBase !== undefined &&
+      !/^[0-9a-f]{40}$/i.test(
+        text(value.pullRequest.reportedBase, `${where}.pullRequest.reportedBase`),
+      )
+    ) {
+      fail(where, "reported PR base must be a commit SHA");
+    }
+    if (
+      value.pullRequest.baseTip !== undefined &&
+      !/^[0-9a-f]{40}$/i.test(
+        text(value.pullRequest.baseTip, `${where}.pullRequest.baseTip`),
+      )
+    ) {
+      fail(where, "verified PR base tip must be a commit SHA");
+    }
     optionalText(value.pullRequest.review, `${where}.pullRequest.review`);
     optionalText(value.pullRequest.merge, `${where}.pullRequest.merge`);
   }
@@ -839,6 +866,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         fail("reviewReceipts", "invalid or duplicate review receipt");
       }
       text(receipt.reviewer, "reviewReceipts.reviewer");
+      optionalText(receipt.baseBranch, "reviewReceipts.baseBranch");
       if (receipt.approved !== undefined && typeof receipt.approved !== "boolean") {
         fail("reviewReceipts", "invalid approval state");
       }
@@ -857,6 +885,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       ) fail("reviewPosts", "invalid or duplicate guarded post");
       text(post.sessionId, "reviewPosts.sessionId");
       text(post.reviewer, "reviewPosts.reviewer");
+      optionalText(post.baseBranch, "reviewPosts.baseBranch");
       oneOf(post.status, ["posting", "posted"], "reviewPosts.status");
       seen.add(handoff);
     }

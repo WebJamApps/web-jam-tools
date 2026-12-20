@@ -116,9 +116,12 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       base: { sha: base, ref: "dev", repo: { full_name: repo } },
     };
     const details = {
+      number: 7,
+      state: "OPEN",
       headRefOid: head,
       headRefName: "feature",
       headRepository: { nameWithOwner: repo },
+      baseRefName: "dev",
       baseRefOid: base,
       mergeable: "MERGEABLE",
       reviews: [],
@@ -127,7 +130,11 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
     };
     const attribution = {
       number: 7,
+      state: "OPEN",
+      headRefName: "feature",
       headRefOid: head,
+      headRepository: { nameWithOwner: repo },
+      baseRefName: "dev",
       baseRefOid: base,
       body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
       commits: [{ oid: head }],
@@ -137,6 +144,8 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       base_commit: { sha: base },
       merge_base_commit: { sha: base },
       status: "ahead",
+      total_commits: 1,
+      commits: [{ sha: head }],
     };
     await Deno.writeTextFile(
       join(bin, "gh"),
@@ -148,7 +157,7 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
         JSON.stringify({ sha: base })
       }' ;;\n  *"compare/"*) printf '%s\\n' '${
         JSON.stringify(compare)
-      }' ;;\n  *"number,headRefOid,baseRefOid,body,commits,comments"*) printf '%s\\n' '${
+      }' ;;\n  *"body,commits,comments"*) printf '%s\\n' '${
         JSON.stringify(attribution)
       }' ;;\n  "pr view "*) printf '%s\\n' '${
         JSON.stringify(details)
@@ -461,21 +470,29 @@ for (const scope of ["urgent", "epic"] as const) {
         headRefName: "agy/17-task",
         headRefOid: head,
         headRepository: { nameWithOwner: repo },
+        baseRefName: "dev",
         baseRefOid: base,
         body,
       };
       const attribution = {
         number: 7,
+        state: "OPEN",
+        headRefName: "agy/17-task",
         headRefOid: head,
+        headRepository: { nameWithOwner: repo },
+        baseRefName: "dev",
         baseRefOid: base,
         body,
         commits: [{ oid: head }],
         comments: [],
       };
       const details = {
+        number: 7,
+        state: "OPEN",
         headRefOid: head,
         headRefName: "agy/17-task",
         headRepository: { nameWithOwner: repo },
+        baseRefName: "dev",
         baseRefOid: base,
         mergeable: "MERGEABLE",
         reviews: [],
@@ -486,14 +503,16 @@ for (const scope of ["urgent", "epic"] as const) {
         base_commit: { sha: base },
         merge_base_commit: { sha: base },
         status: "ahead",
+        total_commits: 1,
+        commits: [{ sha: head }],
       };
       const bin = join(fx.root, "bin");
       await Deno.mkdir(bin);
       await Deno.writeTextFile(
         join(bin, "gh"),
-        `#!/bin/sh\ncase "$*" in\n  *"number,state,isDraft,headRefName,headRefOid,headRepository,baseRefOid,body"*) printf '%s\\n' '${
+        `#!/bin/sh\ncase "$*" in\n  *"isDraft,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body"*) printf '%s\\n' '${
           JSON.stringify(issuePr)
-        }' ;;\n  *"number,headRefOid,baseRefOid,body,commits,comments"*) printf '%s\\n' '${
+        }' ;;\n  *"body,commits,comments"*) printf '%s\\n' '${
           JSON.stringify(attribution)
         }' ;;\n  "pr review "*) exit 0 ;;\n  "pr view "*) if [ -f '${fx.root}/review-state.json' ]; then cat '${fx.root}/review-state.json'; else printf '%s\\n' '${
           JSON.stringify(details)

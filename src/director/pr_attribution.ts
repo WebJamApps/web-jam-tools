@@ -1,6 +1,12 @@
 /** Bind the coordinator's contributor judgments to current PR commits and signed sources. */
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
+import {
+  compareBaseToTip,
+  compareTipToHead,
+  extractCompareCommits,
+  isCommitSha,
+} from "./branch_target.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
@@ -10,6 +16,7 @@ import { type DirectorOptions, updateRun } from "./run.ts";
 export interface PrAttributionFacts {
   ref: IssueRef;
   head: string;
+  baseBranch?: string;
   baseTip: string;
   body: string;
   commits: string[];
@@ -33,73 +40,130 @@ interface PrAssessment {
 
 export function githubPrAttributionSource(): PrAttributionSource {
   const prs = githubPullRequests();
+  const ghJson = async (args: string[], errorMessage: string): Promise<Record<string, unknown>> => {
+    const output = await new Deno.Command("gh", {
+      args,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!output.success || output.stdout.length > 8 * 1024 * 1024) {
+      throw new Error(errorMessage);
+    }
+    const data: unknown = JSON.parse(new TextDecoder().decode(output.stdout));
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("PR attribution evidence is malformed");
+    }
+    return data as Record<string, unknown>;
+  };
   return {
     async read(ref) {
       issueKey(ref);
-      const before = await prs.read(ref.repo, ref.number);
-      if (
-        before.state !== "open" ||
-        before.headRepository?.toLowerCase() !== ref.repo.toLowerCase()
-      ) throw new Error("The PR is closed or forked");
-      const baseTip = await prs.baseTip(ref.repo, before.baseBranch);
-      const output = await new Deno.Command("gh", {
-        args: [
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const before = await prs.read(ref.repo, ref.number);
+        if (
+          before.state !== "open" ||
+          before.headRepository?.toLowerCase() !== ref.repo.toLowerCase()
+        ) throw new Error("The PR is closed or forked");
+        if (!isCommitSha(before.head) || !isCommitSha(before.base) || !before.baseBranch?.trim()) {
+          throw new Error("PR attribution commit evidence is malformed");
+        }
+        const baseTip = await prs.baseTip(ref.repo, before.baseBranch);
+        if (!isCommitSha(baseTip)) throw new Error("The live base tip is unreadable");
+        const details = await ghJson([
           "pr",
           "view",
           String(ref.number),
           "--repo",
           ref.repo,
           "--json",
-          "number,headRefOid,baseRefOid,body,commits,comments",
-        ],
-        stdin: "null",
-        stdout: "piped",
-        stderr: "null",
-      }).output();
-      if (!output.success || output.stdout.length > 8 * 1024 * 1024) {
-        throw new Error("PR attribution evidence is unavailable");
-      }
-      const data: unknown = JSON.parse(new TextDecoder().decode(output.stdout));
-      if (!data || typeof data !== "object" || Array.isArray(data)) {
-        throw new Error("PR attribution evidence is malformed");
-      }
-      const details = data as Record<string, unknown>;
-      if (
-        details.number !== ref.number || details.headRefOid !== before.head ||
-        details.baseRefOid !== baseTip || typeof details.body !== "string" ||
-        !Array.isArray(details.commits) || !details.commits.length ||
-        details.commits.length >= 100 || !Array.isArray(details.comments) ||
-        details.comments.length >= 100
-      ) throw new Error("PR attribution evidence is incomplete");
-      const commits = details.commits.map((raw: unknown) => {
+          "number,state,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body,commits,comments",
+        ], "PR attribution evidence is unavailable");
+        const headRepo = details.headRepository && typeof details.headRepository === "object" &&
+            !Array.isArray(details.headRepository)
+          ? (details.headRepository as Record<string, unknown>).nameWithOwner
+          : null;
         if (
-          !raw || typeof raw !== "object" ||
-          typeof (raw as Record<string, unknown>).oid !== "string" ||
-          !/^[a-f0-9]{40}$/i.test((raw as { oid: string }).oid)
-        ) throw new Error("PR commit is malformed");
-        return (raw as { oid: string }).oid;
-      });
-      if (new Set(commits).size !== commits.length || commits.at(-1) !== before.head) {
-        throw new Error("PR commit range changed");
-      }
-      const comments = details.comments.map((raw: unknown) => {
-        if (!raw || typeof raw !== "object") throw new Error("PR comment is malformed");
-        const comment = raw as Record<string, unknown>;
+          details.number !== ref.number || details.state !== "OPEN" ||
+          details.headRefOid !== before.head || details.baseRefName !== before.baseBranch ||
+          typeof details.headRefName !== "string" || !details.headRefName ||
+          (before.headBranch !== undefined && details.headRefName !== before.headBranch) ||
+          typeof headRepo !== "string" ||
+          headRepo.toLowerCase() !== before.headRepository.toLowerCase() ||
+          !isCommitSha(details.baseRefOid) || typeof details.body !== "string" ||
+          !Array.isArray(details.commits) || !details.commits.length ||
+          details.commits.length >= 100 || !Array.isArray(details.comments) ||
+          details.comments.length >= 100
+        ) throw new Error("PR attribution evidence is incomplete");
+        if (details.baseRefOid !== before.base) {
+          if (attempt === 0) continue;
+          throw new Error("PR attribution evidence is incomplete");
+        }
+        const prCommits = details.commits.map((raw: unknown) => {
+          if (
+            !raw || typeof raw !== "object" ||
+            typeof (raw as Record<string, unknown>).oid !== "string" ||
+            !/^[a-f0-9]{40}$/i.test((raw as { oid: string }).oid)
+          ) throw new Error("PR commit is malformed");
+          return (raw as { oid: string }).oid;
+        });
+        if (new Set(prCommits).size !== prCommits.length || prCommits.at(-1) !== before.head) {
+          throw new Error("PR commit range changed");
+        }
+        if (before.base !== baseTip) {
+          const baseCompare = await ghJson([
+            "api",
+            `repos/${ref.repo}/compare/${before.base}...${baseTip}`,
+            "--method",
+            "GET",
+          ], "Reported base comparison is unavailable");
+          compareBaseToTip(baseCompare, before.base, baseTip);
+        }
+        const headCompare = await ghJson([
+          "api",
+          `repos/${ref.repo}/compare/${baseTip}...${before.head}`,
+          "--method",
+          "GET",
+        ], "Branch ancestry comparison is unavailable");
+        compareTipToHead(headCompare, baseTip, before.head);
+        const commits = extractCompareCommits(headCompare, before.head);
+        const comments = details.comments.map((raw: unknown) => {
+          if (!raw || typeof raw !== "object") throw new Error("PR comment is malformed");
+          const comment = raw as Record<string, unknown>;
+          if (
+            typeof comment.id !== "string" || !/^[A-Za-z0-9_=-]{1,200}$/.test(comment.id) ||
+            typeof comment.body !== "string"
+          ) throw new Error("PR comment is malformed");
+          return { id: comment.id, body: comment.body };
+        });
+        if (new Set(comments.map((item) => item.id)).size !== comments.length) {
+          throw new Error("PR comment evidence is ambiguous");
+        }
+        const after = await prs.read(ref.repo, ref.number);
+        const afterTip = await prs.baseTip(ref.repo, before.baseBranch);
         if (
-          typeof comment.id !== "string" || !/^[A-Za-z0-9_=-]{1,200}$/.test(comment.id) ||
-          typeof comment.body !== "string"
-        ) throw new Error("PR comment is malformed");
-        return { id: comment.id, body: comment.body };
-      });
-      if (new Set(comments.map((item) => item.id)).size !== comments.length) {
-        throw new Error("PR comment evidence is ambiguous");
+          after.repository.toLowerCase() !== before.repository.toLowerCase() ||
+          after.number !== before.number || after.title !== before.title ||
+          after.state !== before.state || after.draft !== before.draft ||
+          after.owner !== before.owner || after.headRepository !== before.headRepository ||
+          after.headBranch !== before.headBranch || after.head !== before.head ||
+          after.baseBranch !== before.baseBranch || afterTip !== baseTip
+        ) throw new Error("PR refs changed during attribution");
+        if (after.base !== before.base) {
+          if (attempt === 0) continue;
+          throw new Error("PR refs changed during attribution");
+        }
+        return {
+          ref,
+          head: before.head,
+          baseBranch: before.baseBranch,
+          baseTip,
+          body: details.body,
+          commits,
+          comments,
+        };
       }
-      const after = await prs.read(ref.repo, ref.number);
-      if (
-        JSON.stringify(after) !== JSON.stringify(before) ||
-        await prs.baseTip(ref.repo, before.baseBranch) !== baseTip
-      ) throw new Error("PR refs changed during attribution");
-      return { ref, head: before.head, baseTip, body: details.body, commits, comments };
+      throw new Error("PR refs changed during attribution");
     },
     async label(author) {
       if (!/^(?:Codex|Claude Code|agy) — [^\r\n\0]+$/.test(author)) {
@@ -249,7 +313,13 @@ export async function assessedPrDetails(
   ref: IssueRef,
   options: DirectorOptions = {},
   source: PrAttributionSource = githubPrAttributionSource(),
-): Promise<{ contributors: string[]; implementer?: string }> {
+): Promise<{
+  contributors: string[];
+  implementer?: string;
+  head: string;
+  baseBranch?: string;
+  baseTip: string;
+}> {
   const { record } = await requireOwnedRun(runId, options);
   const entries = Array.isArray(record.prAttributions)
     ? record.prAttributions.filter((entry: PrAssessment) =>
@@ -267,5 +337,11 @@ export async function assessedPrDetails(
     ...new Set(verifyJudgments(entries[0].contributors, current).map((item) => item.model)),
   ];
   const original = current.signed.filter((item) => item.source === "body");
-  return { contributors, ...(original.length === 1 ? { implementer: original[0].label } : {}) };
+  return {
+    contributors,
+    ...(original.length === 1 ? { implementer: original[0].label } : {}),
+    head: current.facts.head,
+    ...(current.facts.baseBranch !== undefined ? { baseBranch: current.facts.baseBranch } : {}),
+    baseTip: current.facts.baseTip,
+  };
 }

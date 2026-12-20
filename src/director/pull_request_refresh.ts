@@ -8,8 +8,8 @@ export interface TrackedPullRequest {
   baseTip?: string;
   /** An unreadable base blocks decisions for this PR while independent PRs can proceed. */
   obstacle?: "base-unreadable";
-  /** Evidence from a previous approval, valid only for the recorded head and base tip. */
-  approval?: { head: string; baseTip: string; reviewer: string };
+  /** Evidence from a previous approval, valid only for the recorded head, target branch and base tip. */
+  approval?: { head: string; baseBranch?: string; baseTip: string; reviewer: string };
 }
 
 export interface PullRequestSource {
@@ -67,7 +67,10 @@ export function validateTrackedPullRequests(
         !approval || typeof approval !== "object" || typeof approval.head !== "string" ||
         typeof approval.baseTip !== "string" || typeof approval.reviewer !== "string" ||
         !approval.reviewer.trim() || approval.head !== tracked.pullRequest.head ||
-        approval.baseTip !== tracked.baseTip
+        approval.baseTip !== tracked.baseTip ||
+        (approval.baseBranch !== undefined &&
+          (typeof approval.baseBranch !== "string" || !approval.baseBranch.trim() ||
+            approval.baseBranch !== tracked.pullRequest.baseBranch))
       ) throw new Error("Invalid saved approval");
     }
   }
@@ -124,9 +127,14 @@ export async function refreshPullRequests(
     }
     const approval = old.get(number)?.approval;
     const stable = approval && approval.head === pr.head && approval.baseTip === baseTip &&
+      (approval.baseBranch === undefined || approval.baseBranch === pr.baseBranch) &&
       old.get(number)?.pullRequest.state === "open" &&
       old.get(number)?.pullRequest.baseBranch === pr.baseBranch && !!approval.reviewer?.trim();
-    result.push({ pullRequest: pr, baseTip, ...(stable ? { approval } : {}) });
+    result.push({
+      pullRequest: pr,
+      baseTip,
+      ...(stable ? { approval: { ...approval, baseBranch: pr.baseBranch } } : {}),
+    });
   }
   for (const [number, item] of old) {
     if (!current.has(number)) result.push(item);

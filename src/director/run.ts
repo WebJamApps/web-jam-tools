@@ -869,6 +869,7 @@ export async function refreshPullRequestRun(
         tracked.some((item) =>
           item.pullRequest.number === receipt.number &&
           item.pullRequest.state === "open" && item.pullRequest.head === receipt.head &&
+          item.pullRequest.baseBranch === receipt.baseBranch &&
           item.baseTip === receipt.baseTip
         )
       );
@@ -1764,11 +1765,15 @@ export function associateVerifiedIssuePr(
   number: number,
   head: string,
   options: DirectorOptions = {},
+  base?: { baseBranch: string; reportedBase: string; baseTip: string },
 ): Promise<RunRecord> {
   return refusing(async () => {
     if (
       !Number.isSafeInteger(number) || number < 1 || expected.skill !== "work-issue" ||
-      expected.targetKind === "pr" || !/^[0-9a-f]{40}$/i.test(head)
+      expected.targetKind === "pr" || !/^[0-9a-f]{40}$/i.test(head) ||
+      (base !== undefined &&
+        (!base.baseBranch?.trim() || !/^[0-9a-f]{40}$/i.test(base.reportedBase) ||
+          !/^[0-9a-f]{40}$/i.test(base.baseTip)))
     ) throw new DirectorRefusal("conflict", "Invalid worker PR evidence");
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
@@ -1809,7 +1814,13 @@ export function associateVerifiedIssuePr(
         let next = setAssignmentProgress(record, expected.key, handoffId, {
           pullRequest: { number },
         });
-        activeAssignment(next, expected.key)!.pullRequest!.verifiedHead = head;
+        const linked = activeAssignment(next, expected.key)!.pullRequest!;
+        linked.verifiedHead = head;
+        if (base) {
+          linked.baseBranch = base.baseBranch;
+          linked.reportedBase = base.reportedBase;
+          linked.baseTip = base.baseTip;
+        }
         const turn = current.continuation
           ? current.continuation.outcome?.status === "observed" &&
               current.continuation.outcome.attempted
@@ -1860,6 +1871,7 @@ export function finishVerifiedPrAssignment(
     repository: string;
     number: number;
     head: string;
+    baseBranch: string;
     baseTip: string;
     reviewer: string;
     approved?: boolean;
@@ -1902,6 +1914,7 @@ export function finishVerifiedPrAssignment(
           status !== "completed" || assignment.skill !== "pr-review" || !action ||
           receipt.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
           receipt.number !== assignment.number || receipt.head !== action.head ||
+          receipt.baseBranch !== action.baseBranch ||
           receipt.baseTip !== action.baseTip || !receipt.reviewer.trim()
         ) {
           throw new DirectorRefusal(
@@ -1919,7 +1932,9 @@ export function finishVerifiedPrAssignment(
         if (next.scope.kind === "prs") {
           const tracked = next.pullRequests?.filter((item) =>
             item.pullRequest.number === receipt.number && item.pullRequest.state === "open" &&
-            item.pullRequest.head === receipt.head && item.baseTip === receipt.baseTip
+            item.pullRequest.head === receipt.head &&
+            item.pullRequest.baseBranch === receipt.baseBranch &&
+            item.baseTip === receipt.baseTip
           ) ?? [];
           if (tracked.length !== 1) {
             throw new DirectorRefusal("conflict", "The tracked pull request changed during review");
@@ -1927,7 +1942,9 @@ export function finishVerifiedPrAssignment(
           next.pullRequests = next.pullRequests?.map((item) => {
             if (
               item.pullRequest.number !== receipt.number || item.pullRequest.state !== "open" ||
-              item.pullRequest.head !== receipt.head || item.baseTip !== receipt.baseTip
+              item.pullRequest.head !== receipt.head ||
+              item.pullRequest.baseBranch !== receipt.baseBranch ||
+              item.baseTip !== receipt.baseTip
             ) {
               return item;
             }
@@ -1939,6 +1956,7 @@ export function finishVerifiedPrAssignment(
               ...item,
               approval: {
                 head: receipt.head,
+                baseBranch: receipt.baseBranch,
                 baseTip: receipt.baseTip,
                 reviewer: receipt.reviewer,
               },

@@ -94,7 +94,8 @@ export async function captureReviewPost(
   if (
     saved.record.reviewReceipts?.some((receipt) =>
       receipt.repository.toLowerCase() === repo.toLowerCase() && receipt.number === number &&
-      receipt.head === action.head && receipt.baseTip === action.baseTip
+      receipt.head === action.head && receipt.baseTip === action.baseTip &&
+      receipt.baseBranch === action.baseBranch
     )
   ) throw new Error("A current review receipt already exists");
   await refs(assignment, source);
@@ -125,6 +126,7 @@ export async function captureReviewPost(
       sessionId: assignment.worker.sessionRef ?? assignment.handoffs.at(-1)!.started!.sessionRef,
       reviewer: author,
       head: action.head,
+      baseBranch: action.baseBranch,
       baseTip: action.baseTip,
       bodyDigest: capture.bodyDigest,
       status: "posting" as const,
@@ -176,6 +178,7 @@ export async function saveReviewPost(
       sessionId: current.worker.sessionRef ?? current.handoffs.at(-1)!.started!.sessionRef,
       reviewer: capture.author,
       head: action.head,
+      baseBranch: action.baseBranch,
       baseTip: action.baseTip,
       bodyDigest: capture.bodyDigest,
       status: "posting" as const,
