@@ -44,6 +44,8 @@ import {
   observeContinuation,
   type PendingQuestion,
   recordHandoffOutcome,
+  recordLaunchRefusal,
+  recordPrFailedLaunchRecovery,
   RecordRuleError,
   resolveUsageLimit,
   reviewObstacle,
@@ -494,6 +496,7 @@ function changeRun(
           "monitorWait",
           "recoveryPending",
           "recoveryHolds",
+          "prRecoveryDecisions",
           "coordinatorAlerts",
         ].some((
           key,
@@ -1326,6 +1329,7 @@ export function consumePrLaunch(
       if (
         !item || item.status !== "intended" || item.worker.tool !== tool ||
         item.worker.model !== model || item.handoffs.at(-1)?.id !== handoffId ||
+        item.handoffs.at(-1)?.launchRefusal ||
         !item.prAction || item.prAction.launchConsumed ||
         JSON.stringify(item.prAction) !== JSON.stringify(expected)
       ) {
@@ -1337,6 +1341,110 @@ export function consumePrLaunch(
     true,
     options,
   );
+}
+
+/** Durably record a pre-start launcher refusal and hold the PR without consuming the launch. */
+export function recordPrLaunchRefusal(
+  runId: string,
+  key: string,
+  handoffId: string,
+  tool: "agy" | "claude-code",
+  reason: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, key);
+      const next = recordLaunchRefusal(record, key, handoffId, {
+        recordedAt: nowIso(options),
+        tool,
+        reason,
+        coordinatorGeneration: record.coordinator.generation,
+      });
+      next.recoveryHolds = [
+        ...new Set([...(next.recoveryHolds ?? []), key].map((item) => item.toLowerCase())),
+      ];
+      return next;
+    },
+    true,
+    options,
+  );
+}
+
+/**
+ * Atomically record a proven failed PR launch, save the recovery decision, and clear only
+ * that PR's recovery hold under the cross-run ownership lock and the run lock.
+ */
+export function recoverFailedPrLaunch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  expected: string,
+  reason: string,
+  options: DirectorOptions = {},
+  revalidate?: (record: RunRecord) => Promise<boolean>,
+): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      await recheckIdentity(identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Director invocation changed while waiting for ownership",
+        );
+      }
+      const runs = await listRuns(options);
+      if (runs.some((entry) => "unreadable" in entry)) {
+        throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for the lock",
+          );
+        }
+        const record = await readOwned(runId, identity, options, call);
+        if (record.recoveryPending !== undefined || JSON.stringify(record) !== expected) {
+          throw new DirectorRefusal("conflict", "The recovery hold changed before release");
+        }
+        const latest = activeAssignment(record, key) ??
+          record.assignments.findLast((item) => item.key.toLowerCase() === key.toLowerCase());
+        if (!latest || latest.targetKind !== "pr") {
+          throw new DirectorRefusal("conflict", "The held target is not a pull request attempt");
+        }
+        for (const entry of runs) {
+          if (!("record" in entry) || entry.runId === runId) continue;
+          if (
+            entry.record.assignments.some((item) =>
+              isActiveForPr(item, latest.repository, latest.number)
+            ) ||
+            entry.record.repairCheckouts?.some((claim) =>
+              !["consumed", "cancelled"].includes(claim.status) &&
+              claim.repository.toLowerCase() === latest.repository.toLowerCase() &&
+              claim.number === latest.number
+            )
+          ) {
+            throw new DirectorRefusal("conflict", "Another run actively owns this pull request");
+          }
+        }
+        if (revalidate && await revalidate(structuredClone(record)) !== true) {
+          throw new DirectorRefusal("conflict", "The fresh PR recovery evidence changed");
+        }
+        const next = recordPrFailedLaunchRecovery(record, {
+          key,
+          handoffId,
+          reason,
+          now: nowIso(options),
+        });
+        return await save(next, options);
+      }, options);
+    }, options);
+  });
 }
 
 /** Save the identity emitted by the consumed agy launch before its worker may post a review. */
@@ -1381,7 +1489,8 @@ function recordPrWorkerStart(
         assignment.worker.model !== model ||
         assignment.status !== "intended" || assignment.prAction?.launchConsumed !== true ||
         !handoff || handoff.id !== handoffId ||
-        handoff.outcome || handoff.started || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionRef)
+        handoff.outcome || handoff.started || handoff.launchRefusal ||
+        !/^[A-Za-z0-9_-]{1,128}$/.test(sessionRef)
       ) throw new DirectorRefusal("conflict", "The PR worker start is not current");
       handoff.started = { sessionRef, reportedModel: model };
       return record;
@@ -1449,15 +1558,25 @@ export function recordOutcomeAndQuestion(
   question: Omit<PendingQuestion, "answer"> | undefined,
   limit: UsageLimit | undefined,
   options: DirectorOptions = {},
+  holdUncertain = false,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
     (record) => {
       const next = recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options));
       const withQuestion = question ? addPendingQuestion(next, question) : next;
-      return limit && activeAssignment(withQuestion, key)?.status === "dispatched"
+      const updated = limit && activeAssignment(withQuestion, key)?.status === "dispatched"
         ? addUsageLimit(withQuestion, limit)
         : withQuestion;
+      if (holdUncertain) {
+        const status = activeAssignment(updated, key)?.status;
+        if (status === "uncertain" || status === "identity-mismatch") {
+          updated.recoveryHolds = [
+            ...new Set([...(updated.recoveryHolds ?? []), key].map((item) => item.toLowerCase())),
+          ];
+        }
+      }
+      return updated;
     },
     true,
     options,

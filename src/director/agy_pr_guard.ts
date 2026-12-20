@@ -2,7 +2,7 @@
 import { verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
-import { consumeAgyPrLaunch, type DirectorOptions } from "./run.ts";
+import { consumeAgyPrLaunch, type DirectorOptions, recordPrLaunchRefusal } from "./run.ts";
 import { readRun } from "./store.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
@@ -18,6 +18,8 @@ export interface AgyPrGuardOptions extends DirectorOptions {
   isolated?: (path: string) => Promise<boolean>;
   head?: (path: string) => Promise<string>;
   clean?: (path: string) => Promise<boolean>;
+  busy?: () => Promise<boolean>;
+  recordRefusal?: boolean;
 }
 
 async function origin(path: string): Promise<string> {
@@ -86,6 +88,52 @@ export async function verifiedPrCheckout(
   return await worktreeFingerprint(path);
 }
 
+/** Record a durable pre-start refusal on the exact unconsumed Antigravity PR handoff. */
+export async function recordAgyPrRefusal(
+  runId: string,
+  key: string,
+  handoffId: string,
+  model: string,
+  prompt: string,
+  cwd: string,
+  reason: string,
+  options: AgyPrGuardOptions = {},
+): Promise<boolean> {
+  if (!reason.trim()) return false;
+  const coordinator = await verifyCoordinator(options);
+  const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options);
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.recoveryPending !== undefined ||
+    saved.record.recoveryHolds?.some((entry) => entry.toLowerCase() === key.toLowerCase()) ||
+    saved.record.coordinator.sessionId !== coordinator.sessionId ||
+    saved.record.coordinator.invocation?.messageId !== call.messageId ||
+    saved.record.coordinator.invocation.timestamp !== call.timestamp ||
+    saved.record.coordinator.invocation.digest !== call.digest
+  ) return false;
+  const item = activeAssignment(saved.record, key);
+  const action = item?.prAction;
+  const handoff = item?.handoffs.at(-1);
+  if (
+    !item || !action || action.launchConsumed || item.status !== "intended" ||
+    item.targetKind !== "pr" || item.worker.tool !== "agy" || item.worker.model !== model ||
+    item.worker.effort !== "high" || !handoff || handoff.id !== handoffId ||
+    handoff.started || handoff.outcome || handoff.launchRefusal ||
+    !item.pullRequest || item.pullRequest.number !== item.number ||
+    !["pr-review", "fix-pr"].includes(item.skill) ||
+    !ALLOWED_AGY_MODELS.some((candidate) =>
+      candidate.slug === model && !model.startsWith("claude-opus-")
+    ) ||
+    !prompt.startsWith(`/${item.skill} ${item.repository}#${item.number}\n\n`) ||
+    await invocationDigest(prompt) !== action.promptDigest
+  ) return false;
+  const realPath = options.realPath ?? Deno.realPath;
+  if (await realPath(cwd) !== await realPath(action.worktree)) return false;
+  await recordPrLaunchRefusal(runId, key, handoffId, "agy", reason, options);
+  return true;
+}
+
 export async function verifyAndConsumeAgyPr(
   runId: string,
   key: string,
@@ -100,6 +148,8 @@ export async function verifyAndConsumeAgyPr(
   const saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.recoveryPending !== undefined ||
+    saved.record.recoveryHolds?.some((entry) => entry.toLowerCase() === key.toLowerCase()) ||
     saved.record.coordinator.sessionId !== coordinator.sessionId ||
     saved.record.coordinator.invocation?.messageId !== call.messageId ||
     saved.record.coordinator.invocation.timestamp !== call.timestamp ||
@@ -107,42 +157,77 @@ export async function verifyAndConsumeAgyPr(
   ) return false;
   const item = activeAssignment(saved.record, key);
   const action = item?.prAction;
+  const handoff = item?.handoffs.at(-1);
   if (
     !item || !action || action.launchConsumed || item.status !== "intended" ||
     item.targetKind !== "pr" || item.worker.tool !== "agy" || item.worker.model !== model ||
-    item.worker.effort !== "high" || item.handoffs.at(-1)?.id !== handoffId ||
+    item.worker.effort !== "high" || !handoff || handoff.id !== handoffId ||
+    handoff.started || handoff.outcome || handoff.launchRefusal ||
     !item.pullRequest || item.pullRequest.number !== item.number ||
     !["pr-review", "fix-pr"].includes(item.skill) ||
     !ALLOWED_AGY_MODELS.some((candidate) =>
       candidate.slug === model && !model.startsWith("claude-opus-")
     ) ||
     !prompt.startsWith(`/${item.skill} ${item.repository}#${item.number}\n\n`) ||
-    await invocationDigest(prompt) !== action.promptDigest ||
-    hasBlockingQuestion(saved.record, key, assignmentAllowances(item))
+    await invocationDigest(prompt) !== action.promptDigest
   ) return false;
+  const refuse = async (reason: string): Promise<false> => {
+    if (options.recordRefusal) {
+      await recordPrLaunchRefusal(runId, key, handoffId, "agy", reason, options).catch(() => {});
+    }
+    return false;
+  };
   const realPath = options.realPath ?? Deno.realPath;
-  if (
-    await realPath(cwd) !== await realPath(action.worktree) ||
-    await (options.fingerprint ?? worktreeFingerprint)(cwd) !== action.worktreeDigest ||
-    !githubOriginMatches(await (options.origin ?? origin)(cwd), item.repository) ||
-    !await (options.isolated ?? isolated)(cwd) ||
-    !await (options.clean ?? clean)(cwd) ||
-    await (options.head ?? head)(cwd) !== action.head
-  ) return false;
-  const source = options.source ?? githubPullRequests();
-  const pr = await source.read(item.repository, item.number);
-  if (
-    pr.repository.toLowerCase() !== item.repository.toLowerCase() || pr.number !== item.number ||
-    pr.state !== "open" || pr.head !== action.head || pr.baseBranch !== action.baseBranch ||
-    await source.baseTip(item.repository, action.baseBranch) !== action.baseTip
-  ) return false;
+  if (await realPath(cwd) !== await realPath(action.worktree)) return false;
+  if (hasBlockingQuestion(saved.record, key, assignmentAllowances(item))) {
+    return await refuse("A pending question blocks Antigravity launch");
+  }
+  if (options.busy) {
+    try {
+      if (await options.busy()) {
+        return await refuse("An Antigravity process is already running");
+      }
+    } catch {
+      return await refuse("Antigravity process state could not be checked");
+    }
+  }
+  try {
+    if (
+      await (options.fingerprint ?? worktreeFingerprint)(cwd) !== action.worktreeDigest ||
+      !githubOriginMatches(await (options.origin ?? origin)(cwd), item.repository) ||
+      !await (options.isolated ?? isolated)(cwd) ||
+      !await (options.clean ?? clean)(cwd) ||
+      await (options.head ?? head)(cwd) !== action.head
+    ) return await refuse("Checkout verification failed before Antigravity launch");
+    const source = options.source ?? githubPullRequests();
+    const pr = await source.read(item.repository, item.number);
+    if (
+      pr.repository.toLowerCase() !== item.repository.toLowerCase() || pr.number !== item.number ||
+      pr.state !== "open" || pr.head !== action.head || pr.baseBranch !== action.baseBranch ||
+      await source.baseTip(item.repository, action.baseBranch) !== action.baseTip
+    ) return await refuse("Pull request references changed before Antigravity launch");
+  } catch {
+    return await refuse("Pull request or checkout evidence could not be verified before launch");
+  }
   await consumeAgyPrLaunch(runId, key, handoffId, model, action, options);
   return true;
 }
 
 if (import.meta.main) {
   try {
-    if (
+    if (Deno.args.length === 7 && Deno.args[0] === "--refuse") {
+      if (
+        !await recordAgyPrRefusal(
+          Deno.args[2],
+          Deno.args[3],
+          Deno.args[4],
+          Deno.args[5],
+          Deno.args[6],
+          Deno.cwd(),
+          Deno.args[1],
+        )
+      ) Deno.exit(1);
+    } else if (
       Deno.args.length !== 5 ||
       !await verifyAndConsumeAgyPr(
         Deno.args[0],
@@ -151,8 +236,11 @@ if (import.meta.main) {
         Deno.args[3],
         Deno.args[4],
         Deno.cwd(),
+        { recordRefusal: true },
       )
-    ) Deno.exit(1);
+    ) {
+      Deno.exit(1);
+    }
   } catch {
     Deno.exit(1);
   }

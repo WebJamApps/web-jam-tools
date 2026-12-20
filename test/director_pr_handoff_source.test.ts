@@ -2,11 +2,39 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
 import { finishPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
+import {
+  githubPrHandoffSource,
+  hasPostedReviewForHead,
+} from "../src/director/pr_handoff_source.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import { recordOutcome, refreshPullRequestRun, startRun } from "../src/director/run.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import { readRun } from "../src/director/store.ts";
 import { HUMAN_META, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("base advancement uses the old and new tips and rejects unrelated history", async () => {
+  const oldTip = "a".repeat(40), newTip = "b".repeat(40);
+  let status = "ahead";
+  const source = githubPrHandoffSource("unused", {}, {
+    command: (name, args) => {
+      assertEquals(name, "gh");
+      assertEquals(args, [
+        "api",
+        `repos/WebJamApps/web-jam-tools/compare/${oldTip}...${newTip}`,
+        "--method",
+        "GET",
+      ]);
+      return Promise.resolve(JSON.stringify({
+        base_commit: { sha: oldTip },
+        merge_base_commit: { sha: status === "ahead" ? oldTip : "c".repeat(40) },
+        status,
+      }));
+    },
+  });
+  await source.baseAdvanced!("WebJamApps/web-jam-tools", oldTip, newTip);
+  status = "diverged";
+  await assertRejects(() => source.baseAdvanced!("WebJamApps/web-jam-tools", oldTip, newTip));
+});
 
 Deno.test("production handoff accepts only a review of its captured head and base", () =>
   withDirectorFixture(async (fixture) => {
@@ -66,6 +94,7 @@ Deno.test("production handoff accepts only a review of its captured head and bas
     const body =
       "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
     let reviewedCommit = "d".repeat(40);
+    let queueReviews: unknown[] = [];
     const queue = {
       inspect: () =>
         Promise.resolve({
@@ -77,7 +106,7 @@ Deno.test("production handoff accepts only a review of its captured head and bas
           branch: { head, baseTip: base, state: "current" as const },
           version: { head, baseTip: base, state: "not-applicable" as const },
           review: {
-            findings: { reviews: [], comments: [] },
+            findings: { reviews: queueReviews, comments: [] },
             head,
             baseTip: base,
             reviewedHead: "",
@@ -161,12 +190,50 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       captureReviewPost(run.runId, prepared.handoffId, repo, 7, head, body, director, prs, identity)
     );
     await saveReviewPost(capture, director, prs, identity);
+    queueReviews = [{ body, submittedAt: new Date().toISOString(), commit: { oid: head } }];
+    await assertRejects(
+      () =>
+        source.select(
+          repo,
+          7,
+          { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+          "pr-review",
+        ),
+      Error,
+      "already reached GitHub",
+    );
     assertEquals(
       (await finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director)).status,
       "completed",
     );
     const saved = await readRun(run.runId, director);
     if (!("record" in saved)) throw new Error("missing run");
+    const partialBody = "Findings from the assigned worker\n🤖 Reviewed by Codex — GPT-6.3 Astra";
+    const withPost = structuredClone(saved.record);
+    withPost.reviewPosts![0].bodyDigest = await invocationDigest(partialBody);
+    const result = { reviews: [{ body: partialBody, commit: { oid: head } }], comments: [] };
+    assertEquals(await hasPostedReviewForHead(result, head, repo, 7, base, [withPost]), true);
+    assertEquals(await hasPostedReviewForHead(result, head, repo, 8, base, [withPost]), false);
+    assertEquals(
+      await hasPostedReviewForHead(result, head, repo, 7, "f".repeat(40), [withPost]),
+      false,
+    );
+    assertEquals(
+      await hasPostedReviewForHead(
+        { ...result, reviews: [{ ...result.reviews[0], body: partialBody + " altered" }] },
+        head,
+        repo,
+        7,
+        base,
+        [withPost],
+      ),
+      false,
+    );
+    await assertRejects(
+      () => hasPostedReviewForHead({ reviews: [null] }, head, repo, 7, base, [withPost]),
+      Error,
+      "malformed",
+    );
     assertEquals(
       saved.record.reviewReceipts?.map((
         receipt,
@@ -385,4 +452,117 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
     saved = await readRun(run.runId, director);
     if (!("record" in saved)) throw new Error("missing run");
     assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 0);
+  }));
+
+Deno.test("production PR handoff source permits unrelated feedback on head", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fixture.options(SESSION_A);
+    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+    const pr = {
+      repository: repo,
+      number: 15,
+      title: "Reviewed PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+    };
+    const prs = {
+      open: () => Promise.resolve([pr]),
+      read: () => Promise.resolve(pr),
+      baseTip: () => Promise.resolve(base),
+    };
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+    await refreshPullRequestRun(run.runId, prs, director);
+    const attribution = {
+      read: () =>
+        Promise.resolve({
+          ref: { repo, number: 15 },
+          head,
+          baseTip: base,
+          body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
+          commits: [head],
+          comments: [],
+        }),
+      label: () => Promise.resolve("Terra"),
+    };
+    const challenge = await challengePrAttribution(
+      run.runId,
+      { repo, number: 15 },
+      director,
+      attribution,
+    );
+    await attestPrAttribution(
+      run.runId,
+      { repo, number: 15 },
+      {
+        digest: challenge.digest,
+        contributors: [{ commit: head, source: "body", model: "Terra" }],
+      },
+      director,
+      attribution,
+    );
+    let reviews: unknown[] = [{
+      body: "Please check this line.",
+      submittedAt: "2026-12-20T12:00:00.000Z",
+      commit: { oid: head },
+    }];
+    const source = githubPrHandoffSource(run.runId, director, {
+      attribution,
+      pullRequests: prs,
+      queue: {
+        inspect: () =>
+          Promise.resolve({
+            pullRequest: pr,
+            currentBaseTip: base,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+            branch: { head, baseTip: base, state: "current" as const },
+            version: { head, baseTip: base, state: "not-applicable" as const },
+            review: {
+              findings: { reviews, comments: [] },
+              head,
+              baseTip: base,
+              reviewedHead: "",
+              reviewedBaseTip: "",
+              reviewer: "",
+              independent: null,
+              checks: "passed" as const,
+              mergeable: "clean" as const,
+            },
+          }),
+      },
+      native: () => Promise.resolve([]),
+      capacity: () => Promise.resolve(true),
+      ranks: () => Promise.resolve({ terra: 1, neon: 2, sonnet: 2 }),
+      fingerprint: () => Promise.resolve("c".repeat(64)),
+      command: () => Promise.resolve(`https://github.com/${repo}.git`),
+    });
+    const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
+    assertEquals((await source.select(repo, 15, worker, "pr-review")).eligible, true);
+    reviews = [{
+      body: "## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon",
+      submittedAt: "2026-12-20T12:00:00.000Z",
+      commit: { oid: head },
+    }];
+    await assertRejects(
+      () => source.select(repo, 15, worker, "pr-review"),
+      Error,
+      "already reached GitHub",
+    );
+    // An older review on a prior commit does not block reviewing the new head.
+    reviews = [{
+      body: "## PR Review Summary\n**🛑 Changes Requested**",
+      submittedAt: "2026-12-20T10:00:00.000Z",
+      commit: { oid: "9".repeat(40) },
+    }];
+    const selected = await source.select(repo, 15, worker, "pr-review");
+    assertEquals(selected.eligible, true);
+    assertEquals(selected.action, "review");
   }));

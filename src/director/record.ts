@@ -74,6 +74,13 @@ export const ACTIVE_STATUSES: readonly AssignmentStatus[] = [
 
 export type HandoffOutcomeStatus = "dispatched" | "uncertain" | "identity-mismatch" | "failed";
 
+export interface LaunchRefusal {
+  recordedAt: string;
+  tool: WorkerTool;
+  reason: string;
+  coordinatorGeneration: number;
+}
+
 export interface VerifiedRepairTarget {
   runId: string;
   coordinatorSessionId: string;
@@ -101,6 +108,7 @@ export interface Handoff {
   id: string;
   intendedAt: string;
   started?: { sessionRef: string; reportedModel: string };
+  launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
   outcome?: {
     status: HandoffOutcomeStatus;
@@ -114,6 +122,46 @@ export interface Handoff {
     /** Observed even when the worker's identity could not be verified. */
     sessionRef?: string;
   };
+}
+
+/** Durable pre-start evidence, including the outcome written by the original launcher. */
+export function prestartRefusalReason(assignment: Assignment): string | undefined {
+  const handoff = assignment.handoffs.at(-1);
+  const outcome = handoff?.outcome;
+  if (
+    assignment.targetKind !== "pr" || !assignment.prAction ||
+    assignment.prAction.launchConsumed === true || assignment.continuation ||
+    assignment.worker.sessionRef || !handoff || handoff.started || outcome?.sessionRef ||
+    outcome?.reportedModel || outcome?.turnStatus ||
+    (outcome?.observedEffort && outcome.observedEffort !== "unknown") ||
+    (outcome?.observedUltracode && outcome.observedUltracode !== "unknown") ||
+    (outcome && outcome.status !== "uncertain" &&
+      !(outcome.status === "failed" && outcome.reason === "The worker never started"))
+  ) return undefined;
+  if (handoff.launchRefusal) {
+    if (handoff.launchRefusal.tool !== assignment.worker.tool) return undefined;
+    return handoff.launchRefusal.reason.trim() || undefined;
+  }
+  return assignment.status === "failed" && outcome?.status === "failed" &&
+      outcome.reason === "The worker never started"
+    ? outcome.reason
+    : undefined;
+}
+
+export interface PrRecoveryDecision {
+  id: string;
+  key: string;
+  repository: string;
+  number: number;
+  handoffId: string;
+  coordinatorSessionId: string;
+  coordinatorGeneration: number;
+  decision: "failed-launch-cleared";
+  reason: string;
+  head: string;
+  baseBranch: string;
+  baseTip: string;
+  recordedAt: string;
 }
 
 export interface Assignment {
@@ -338,6 +386,7 @@ export interface RunRecord {
   >;
   recoveryPending?: string;
   recoveryHolds?: string[];
+  prRecoveryDecisions?: PrRecoveryDecision[];
   coordinatorAlerts?: Array<
     { id: string; sessionId: string; observedAt: string; resetAt?: string; displayedAt?: string }
   >;
@@ -684,6 +733,27 @@ function checkHandoff(
     optionalSessionRef(value.started.sessionRef, `${where}.started.sessionRef`);
     text(value.started.reportedModel, `${where}.started.reportedModel`);
   }
+  if (value.launchRefusal !== undefined) {
+    if (!isObj(value.launchRefusal)) fail(`${where}.launchRefusal`, "must be an object");
+    const stamp = text(value.launchRefusal.recordedAt, `${where}.launchRefusal.recordedAt`);
+    if (!Number.isFinite(Date.parse(stamp))) {
+      fail(`${where}.launchRefusal.recordedAt`, "must be a valid timestamp");
+    }
+    const tool = oneOf(value.launchRefusal.tool, TOOLS, `${where}.launchRefusal.tool`);
+    if (context && tool !== context.worker.tool) {
+      fail(`${where}.launchRefusal.tool`, "must match the assigned worker tool");
+    }
+    if (text(value.launchRefusal.reason, `${where}.launchRefusal.reason`).trim().length === 0) {
+      fail(`${where}.launchRefusal.reason`, "must not be blank");
+    }
+    positiveInt(
+      value.launchRefusal.coordinatorGeneration,
+      `${where}.launchRefusal.coordinatorGeneration`,
+    );
+    if (value.started !== undefined) {
+      fail(`${where}.launchRefusal`, "cannot coexist with a started worker");
+    }
+  }
   if (value.verifiedTarget !== undefined) {
     if (!context) fail(`${where}.verifiedTarget`, "missing assignment context");
     checkVerifiedRepairTarget(value.verifiedTarget, `${where}.verifiedTarget`, {
@@ -694,10 +764,17 @@ function checkHandoff(
   }
   if (value.outcome === undefined) return;
   if (!isObj(value.outcome)) fail(`${where}.outcome`, "must be an object");
-  oneOf(value.outcome.status, OUTCOMES, `${where}.outcome.status`);
+  const status = oneOf(value.outcome.status, OUTCOMES, `${where}.outcome.status`);
   text(value.outcome.recordedAt, `${where}.outcome.recordedAt`);
   text(value.outcome.reason, `${where}.outcome.reason`);
   optionalSessionRef(value.outcome.sessionRef, `${where}.outcome.sessionRef`);
+  if (
+    value.launchRefusal !== undefined &&
+    (value.outcome.sessionRef !== undefined || status === "dispatched" ||
+      status === "identity-mismatch")
+  ) {
+    fail(`${where}.launchRefusal`, "cannot coexist with observed worker execution");
+  }
   optionalText(value.outcome.reportedModel, `${where}.outcome.reportedModel`);
   optionalText(value.outcome.observedEffort, `${where}.outcome.observedEffort`);
   if (value.outcome.observedUltracode !== undefined) {
@@ -955,6 +1032,15 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
   ) {
     fail(where, "a PR assignment requires its exact action and target");
   }
+  if (
+    latest.launchRefusal !== undefined &&
+    ((isObj(value.worker) && value.worker.sessionRef !== undefined) ||
+      (isObj(value.prAction) && value.prAction.launchConsumed === true) ||
+      value.status === "dispatched" || value.status === "completed" ||
+      value.status === "identity-mismatch")
+  ) {
+    fail(where, "a launch refusal cannot coexist with a consumed or dispatched attempt");
+  }
 }
 
 /** Validate a parsed record for `runId`, or throw naming the first field that is wrong. */
@@ -979,6 +1065,41 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         value.recoveryHolds.length)
   ) {
     fail("recoveryHolds", "must contain unique assignment keys");
+  }
+  if (value.prRecoveryDecisions !== undefined) {
+    const ids = new Set<string>(), handoffs = new Set<string>();
+    for (const item of objects(value.prRecoveryDecisions, "prRecoveryDecisions")) {
+      const id = text(item.id, "prRecoveryDecisions.id");
+      const key = text(item.key, "prRecoveryDecisions.key");
+      const repository = text(item.repository, "prRecoveryDecisions.repository");
+      const number = positiveInt(item.number, "prRecoveryDecisions.number");
+      const handoffId = text(item.handoffId, "prRecoveryDecisions.handoffId");
+      text(item.coordinatorSessionId, "prRecoveryDecisions.coordinatorSessionId");
+      positiveInt(item.coordinatorGeneration, "prRecoveryDecisions.coordinatorGeneration");
+      oneOf(item.decision, ["failed-launch-cleared"], "prRecoveryDecisions.decision");
+      if (text(item.reason, "prRecoveryDecisions.reason").trim().length === 0) {
+        fail("prRecoveryDecisions.reason", "must not be blank");
+      }
+      if (
+        !/^[0-9a-f]{40}$/i.test(text(item.head, "prRecoveryDecisions.head")) ||
+        !/^[0-9a-f]{40}$/i.test(text(item.baseTip, "prRecoveryDecisions.baseTip"))
+      ) {
+        fail("prRecoveryDecisions", "must carry valid commit SHAs");
+      }
+      text(item.baseBranch, "prRecoveryDecisions.baseBranch");
+      const stamp = text(item.recordedAt, "prRecoveryDecisions.recordedAt");
+      if (!Number.isFinite(Date.parse(stamp))) {
+        fail("prRecoveryDecisions.recordedAt", "must be a valid timestamp");
+      }
+      if (
+        ids.has(id) || handoffs.has(handoffId) ||
+        key.toLowerCase() !== assignmentKey(repository, number, "pr").toLowerCase()
+      ) {
+        fail("prRecoveryDecisions", "invalid or duplicate PR recovery decision");
+      }
+      ids.add(id);
+      handoffs.add(handoffId);
+    }
   }
   if (value.coordinatorAlerts !== undefined) {
     objects(value.coordinatorAlerts, "coordinatorAlerts").forEach((item, index) => {
@@ -1486,6 +1607,13 @@ export function recordHandoffOutcome(
     throw new RecordRuleError("A reported worker session must not be blank");
   }
   const decided = decideOutcome(assignment.worker, evidence);
+  if (
+    handoff.launchRefusal &&
+    (evidence.sessionRef || evidence.reportedModel ||
+      (!evidence.notStarted && decided.status !== "uncertain"))
+  ) {
+    throw new RecordRuleError("A recorded launch refusal contradicts observed worker execution");
+  }
   if (evidence.notStarted && (evidence.sessionRef || handoff.outcome?.sessionRef)) {
     throw new RecordRuleError("A reported session contradicts a worker that never started");
   }
@@ -1506,6 +1634,130 @@ export function recordHandoffOutcome(
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   if (decided.status === "failed") assignment.endedReason = decided.reason;
+  return next;
+}
+
+/** Record a durable pre-start refusal on an unconsumed PR handoff without consuming it. */
+export function recordLaunchRefusal(
+  record: RunRecord,
+  key: string,
+  handoffId: string,
+  refusal: LaunchRefusal,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  if (
+    !assignment || assignment.targetKind !== "pr" || assignment.status !== "intended" ||
+    !assignment.prAction || assignment.prAction.launchConsumed === true ||
+    assignment.worker.sessionRef
+  ) {
+    throw new RecordRuleError(`${key} has no unconsumed intended PR handoff`);
+  }
+  const handoff = assignment.handoffs.at(-1);
+  if (
+    !handoff || handoff.id !== handoffId || handoff.started || handoff.outcome ||
+    handoff.launchRefusal
+  ) {
+    throw new RecordRuleError(`Handoff ${handoffId} cannot record a pre-start launch refusal`);
+  }
+  if (
+    refusal.tool !== assignment.worker.tool ||
+    refusal.coordinatorGeneration !== next.coordinator.generation ||
+    !refusal.reason.trim() || !Number.isFinite(Date.parse(refusal.recordedAt))
+  ) {
+    throw new RecordRuleError("Launch refusal metadata does not match the current attempt");
+  }
+  if (next.reviewPosts?.some((post) => post.handoffId === handoffId)) {
+    throw new RecordRuleError("A guarded review post already exists for this handoff");
+  }
+  handoff.launchRefusal = {
+    recordedAt: refusal.recordedAt,
+    tool: refusal.tool,
+    reason: refusal.reason.trim(),
+    coordinatorGeneration: refusal.coordinatorGeneration,
+  };
+  return next;
+}
+
+/**
+ * In one pure transition, record a proven pre-start failed PR launch (when still active),
+ * record the PR recovery decision, and clear only that PR's recovery hold.
+ */
+export function recordPrFailedLaunchRecovery(
+  record: RunRecord,
+  input: { key: string; handoffId: string; reason: string; now: string },
+): RunRecord {
+  if (
+    record.recoveryPending !== undefined ||
+    !record.recoveryHolds?.some((item) => item.toLowerCase() === input.key.toLowerCase())
+  ) {
+    throw new RecordRuleError("The pull request has no active recovery hold");
+  }
+  let next = copy(record);
+  const current = activeAssignment(next, input.key);
+  const latest = current ??
+    next.assignments.findLast((item) => item.key.toLowerCase() === input.key.toLowerCase());
+  const action = latest?.prAction;
+  const handoff = latest?.handoffs.at(-1);
+  if (
+    !latest || latest.targetKind !== "pr" || !action || !latest.pullRequest ||
+    action.launchConsumed === true || latest.continuation || latest.worker.sessionRef ||
+    !handoff || handoff.id !== input.handoffId || !prestartRefusalReason(latest)
+  ) {
+    throw new RecordRuleError("The pull request lacks durable pre-start refusal proof");
+  }
+  if (
+    next.reviewPosts?.some((post) =>
+      post.handoffId === handoff.id ||
+      (post.key.toLowerCase() === input.key.toLowerCase() && post.head === action.head &&
+        post.baseTip === action.baseTip &&
+        (post.baseBranch === undefined || post.baseBranch === action.baseBranch))
+    )
+  ) {
+    throw new RecordRuleError("A guarded review post already exists for this pull request attempt");
+  }
+  if (next.prRecoveryDecisions?.some((item) => item.handoffId === handoff.id)) {
+    throw new RecordRuleError("A recovery decision was already recorded for this handoff");
+  }
+  if (current) {
+    if (
+      (current.status !== "intended" && current.status !== "uncertain") ||
+      (handoff.outcome && handoff.outcome.status !== "uncertain")
+    ) {
+      throw new RecordRuleError("The active pull request attempt cannot be recorded as failed");
+    }
+    next = recordHandoffOutcome(
+      next,
+      input.key,
+      input.handoffId,
+      {
+        notStarted: true,
+        ...(handoff.outcome?.exitCode !== undefined ? { exitCode: handoff.outcome.exitCode } : {}),
+      },
+      input.now,
+    );
+  } else if (latest.status !== "failed" || handoff.outcome?.status !== "failed") {
+    throw new RecordRuleError("The saved pull request attempt is not a recorded failed launch");
+  }
+  next.recoveryHolds = (next.recoveryHolds ?? []).filter((item) =>
+    item.toLowerCase() !== input.key.toLowerCase()
+  );
+  next.prRecoveryDecisions ??= [];
+  next.prRecoveryDecisions.push({
+    id: crypto.randomUUID(),
+    key: latest.key,
+    repository: latest.repository,
+    number: latest.number,
+    handoffId: handoff.id,
+    coordinatorSessionId: next.coordinator.sessionId,
+    coordinatorGeneration: next.coordinator.generation,
+    decision: "failed-launch-cleared",
+    reason: input.reason.trim() || prestartRefusalReason(latest)!,
+    head: action.head,
+    baseBranch: action.baseBranch,
+    baseTip: action.baseTip,
+    recordedAt: input.now,
+  });
   return next;
 }
 
