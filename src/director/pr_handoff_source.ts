@@ -10,6 +10,7 @@ import { assessedPrDetails, type PrAttributionSource } from "./pr_attribution.ts
 import type { PrHandoffSource, PrSelection } from "./pr_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubPullRequests } from "./pull_requests.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
@@ -43,7 +44,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   command?: Command;
   fingerprint?: typeof worktreeFingerprint;
   queue?: ReturnType<typeof githubQueueSource>;
-  pullRequests?: ReturnType<typeof githubPullRequests>;
+  pullRequests?: PullRequestSource;
   native?: typeof readNativeWorkers;
   capacity?: (worker: WorkerRef) => Promise<boolean>;
   ranks?: typeof readReviewRanks;

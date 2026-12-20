@@ -1,10 +1,13 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import { run as postReview } from "../scripts/post-pr-review.ts";
 import {
+  BranchCheckError,
   compareBaseToTip,
   compareTipToHead,
   extractCompareCommits,
 } from "../src/director/branch_target.ts";
+import { prepareDirectReview } from "../src/director/direct_review.ts";
 import { githubIssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { monitorWait, observeWait } from "../src/director/monitor.ts";
 import {
@@ -27,13 +30,15 @@ import { resumeAndReconcile } from "../src/director/recovery.ts";
 import { prepareRepairCheckout } from "../src/director/repair_checkout.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
+import { newRunRecord, type RunScope } from "../src/director/record.ts";
 import {
   claimAssignment,
   recordAssignmentProgress,
   recordOutcome,
+  refreshPullRequestRun,
   startRun,
 } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, runPaths } from "../src/director/store.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
 const REPO = "WebJamApps/web-jam-tools";
@@ -202,17 +207,27 @@ Deno.test("branch_target helpers enforce fail-closed ancestry and commit-range i
     const bad of [
       { base_commit: { sha: a }, merge_base_commit: { sha: c }, status: "diverged" },
       { base_commit: { sha: a }, merge_base_commit: { sha: b }, status: "behind" },
+      { base_commit: { sha: a }, merge_base_commit: { sha: c }, status: "behind" },
+      { base_commit: { sha: a }, merge_base_commit: { sha: a }, status: "diverged" },
+      { base_commit: { sha: a }, merge_base_commit: { sha: b }, status: "diverged" },
       { base_commit: { sha: a }, merge_base_commit: { sha: a }, status: "identical" },
       { base_commit: { sha: c }, merge_base_commit: { sha: a }, status: "ahead" },
       { base_commit: { sha: a }, merge_base_commit: { sha: c }, status: "ahead" },
       { base_commit: { sha: a }, merge_base_commit: { sha: "bad" }, status: "ahead" },
+      { base_commit: { sha: a }, merge_base_commit: { sha: a }, status: ["ahead"] },
+      { base_commit: { sha: a }, merge_base_commit: { sha: a }, status: null },
+      {
+        base_commit: { sha: a },
+        merge_base_commit: { sha: a },
+        status: { toString: () => "ahead" },
+      },
     ]
   ) {
     let threw = false;
     try {
       compareBaseToTip(bad, a, b);
-    } catch {
-      threw = true;
+    } catch (error) {
+      threw = error instanceof BranchCheckError;
     }
     assertEquals(threw, true);
   }
@@ -250,19 +265,78 @@ Deno.test("branch_target helpers enforce fail-closed ancestry and commit-range i
     "behind",
   );
   for (
-    const bad of [
-      { base_commit: { sha: b }, merge_base_commit: { sha: a }, status: "ahead" },
-      { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: "ahead" }, // with head===b
-      { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: "diverged" },
-      { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: "behind" },
-      { base_commit: { sha: b }, merge_base_commit: { sha: a }, status: "identical" },
+    const { payload, head } of [
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: a }, status: "ahead" },
+        head: c,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: "ahead" },
+        head: b,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: "behind" },
+        head: b,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: a }, status: "behind" },
+        head: b,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: a }, status: "diverged" },
+        head: b,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: a }, status: "identical" },
+        head: b,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: a }, status: "behind" },
+        head: c,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: c }, status: "diverged" },
+        head: c,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: "diverged" },
+        head: c,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: "behind" },
+        head: c,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: a }, status: "identical" },
+        head: c,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: ["ahead"] },
+        head: c,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: c }, status: ["behind"] },
+        head: c,
+      },
+      {
+        payload: {
+          base_commit: { sha: b },
+          merge_base_commit: { sha: a },
+          status: { toString: () => "diverged" },
+        },
+        head: c,
+      },
+      {
+        payload: { base_commit: { sha: b }, merge_base_commit: { sha: b }, status: null },
+        head: b,
+      },
     ]
   ) {
     let threw = false;
     try {
-      compareTipToHead(bad, b, bad.status === "ahead" && bad.merge_base_commit.sha === b ? b : c);
-    } catch {
-      threw = true;
+      compareTipToHead(payload, b, head);
+    } catch (error) {
+      threw = error instanceof BranchCheckError;
     }
     assertEquals(threw, true);
   }
@@ -395,6 +469,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
             if (!tip) return Promise.reject(new Error(`Missing branch ${branch}`));
             return Promise.resolve(tip);
           },
+          compare: (_repo: string, base: string, head: string) => gitRepo.compare(base, head),
         };
 
         // Simulated gh/git command runner for queue_github + pr_handoff_source
@@ -940,10 +1015,24 @@ for (const queueMode of ["prs", "urgent"] as const) {
         assertEquals(qEqualReported.items.find((i) => i.number === 13)?.action, "repair-base");
         assertEquals(qEqualReported.items.find((i) => i.number === 14)?.action, "review");
 
-        // 7. AFTER EACH MERGE: dev advances from devB to a new commit devC!
-        //    Wait monitor MUST wake in BOTH prs AND urgent modes, and old approval on PR #11 MUST drop!
+        // 7. AFTER EACH MERGE: verify unchanged devB waits normally (two consecutive calls),
+        //    then dev advances from devB to devC and monitor wakes in BOTH prs AND urgent modes!
         const savedBeforeMerge = await readRun(run.runId, director);
         assert("record" in savedBeforeMerge);
+        for (let waitRun = 0; waitRun < 2; waitRun++) {
+          let idleNow = 0, idleSleeps = 0;
+          const idleResult = await monitorWait(savedBeforeMerge.record, pullRequestSource, {
+            now: () => idleNow,
+            sleep: (ms) => {
+              idleNow += ms;
+              idleSleeps++;
+              return Promise.resolve();
+            },
+          });
+          assertEquals(idleResult, "timeout");
+          assertEquals(idleSleeps, 12);
+          assertEquals(idleNow, 60 * 60_000);
+        }
         const devC = await (async () => {
           await git(gitRepo.dir, "checkout", "dev");
           await Deno.writeTextFile(join(gitRepo.dir, "dev.txt"), "A\nB\nC\n");
@@ -970,6 +1059,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
           },
         });
         assertEquals(monitorResult, "changed");
+        assertEquals(now, 5 * 60_000);
 
         // Advance live dev tip to devC (PR #11 still reports stale devA)
         liveTips.dev = devC;
@@ -1459,3 +1549,764 @@ Deno.test("pull_request_refresh drops approval on retarget at same commit and ke
   );
   assertEquals(retargeted[0].approval, undefined);
 });
+
+for (const kind of ["epic", "urgent"] as const) {
+  Deno.test(
+    `monitorWait uses verified receipt over stale ${kind} issue assignment and wakes on C`,
+    async () => {
+      const a = "a".repeat(40),
+        b = "b".repeat(40),
+        c = "c".repeat(40),
+        headA = "1".repeat(40),
+        headB = "2".repeat(40);
+      const scope: RunScope = kind === "epic"
+        ? { kind: "epic", repository: REPO, epic: 2352, goal: "Epic" }
+        : { kind: "urgent", repository: REPO, goal: "Urgent" };
+      const record = newRunRecord({
+        runId: "20261220T120000Z-12345678",
+        scope,
+        coordinator: { sessionId: "session", author: "Codex — GPT-6.3 Astra" },
+        now: "2026-12-20T12:00:00.000Z",
+      });
+      record.assignments.push(
+        {
+          key: `${REPO}#101`,
+          repository: REPO,
+          number: 101,
+          skill: "work-issue",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          status: "completed",
+          handoffs: [],
+          pullRequest: {
+            number: 11,
+            verifiedHead: headA,
+            baseBranch: "dev",
+            reportedBase: a,
+            baseTip: a,
+          },
+          endedReason: "Verified worker pull request is ready for review",
+        },
+        {
+          key: `pr:${REPO}#11`,
+          repository: REPO,
+          number: 11,
+          targetKind: "pr",
+          skill: "fix-pr",
+          worker: { tool: "codex", model: "gpt-6.1-luna", effort: "high" },
+          status: "completed",
+          handoffs: [],
+          pullRequest: { number: 11, verifiedHead: headB },
+          prAction: {
+            head: headA,
+            baseBranch: "dev",
+            baseTip: b,
+            promptDigest: "d".repeat(64),
+            worktree: "/tmp/fix",
+            worktreeDigest: "e".repeat(64),
+            action: "repair-base",
+            reviewer: "Astra",
+          },
+          endedReason: "Verified PR action result",
+        },
+      );
+      record.reviewReceipts = [{
+        repository: REPO,
+        number: 11,
+        head: headB,
+        baseBranch: "dev",
+        baseTip: b,
+        reviewer: "Codex — GPT-6.3 Astra",
+        approved: true,
+      }];
+      record.reviewQueue = {
+        items: [{ repository: REPO, number: 11, action: "ready", reason: "Approved" }],
+      };
+
+      let liveTip = b;
+      const pr: PullRequest = {
+        repository: REPO,
+        number: 11,
+        title: "Repaired and approved PR",
+        state: "open",
+        draft: false,
+        owner: "author",
+        headRepository: REPO,
+        headBranch: "feature/repaired",
+        head: headB,
+        baseBranch: "dev",
+        base: a,
+      };
+      const source = {
+        open: () => Promise.resolve([pr]),
+        read: () => Promise.resolve(pr),
+        baseTip: () => Promise.resolve(liveTip),
+      };
+
+      // Two consecutive waits on unchanged B both wait the full hour instead of waking at t=0.
+      for (let call = 0; call < 2; call++) {
+        let now = 0, sleeps = 0;
+        const result = await monitorWait(record, source, {
+          now: () => now,
+          sleep: (ms) => {
+            now += ms;
+            sleeps++;
+            return Promise.resolve();
+          },
+        });
+        assertEquals(result, "timeout");
+        assertEquals(sleeps, 12);
+        assertEquals(now, 60 * 60_000);
+      }
+
+      // Advancing dev from B to C on poll 2 wakes the monitor at 10 minutes.
+      let tipReads = 0;
+      let wakeNow = 0, wakeSleeps = 0;
+      const wakeResult = await monitorWait(record, {
+        ...source,
+        baseTip: () => Promise.resolve(++tipReads >= 3 ? c : b),
+      }, {
+        now: () => wakeNow,
+        sleep: (ms) => {
+          wakeNow += ms;
+          wakeSleeps++;
+          return Promise.resolve();
+        },
+      });
+      assertEquals(wakeResult, "changed");
+      assertEquals(wakeSleeps, 2);
+      assertEquals(wakeNow, 10 * 60_000);
+
+      // Already moved to C before waiting wakes immediately.
+      liveTip = c;
+      assertEquals((await observeWait(record, source)).changed, true);
+    },
+  );
+}
+
+Deno.test("contradictory ancestry and non-string status are refused before repair checkout", () =>
+  withDirectorFixture(async (fx) => {
+    const gitRepo = await createDisposableRepo(fx.root);
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fx.options(SESSION_A);
+    const home = fx.env(SESSION_A).HOME;
+    await Deno.mkdir(join(home, "WebJamApps/web-jam-tools"), { recursive: true });
+
+    const run = await startRun({ kind: "prs", repository: REPO, goal: "PRs" }, director);
+    const tipB = gitRepo.devB;
+    const headC = gitRepo.headBehind;
+    const ancestorA = gitRepo.devA;
+    let currentHead = headC;
+    let comparePayload: unknown = {};
+
+    const currentPr = (): PullRequest => ({
+      repository: REPO,
+      number: 60,
+      title: "Contradictory ancestry PR",
+      state: "open",
+      draft: false,
+      owner: "author",
+      headRepository: REPO,
+      headBranch: "feature/behind",
+      head: currentHead,
+      baseBranch: "dev",
+      base: tipB,
+    });
+
+    const pullRequestSource = {
+      open: () => Promise.resolve([currentPr()]),
+      read: () => Promise.resolve(currentPr()),
+      baseTip: () => Promise.resolve(tipB),
+    };
+
+    const queueRead: QueueRead = (command, args) => {
+      if (command === "git") {
+        if (args[0] === "remote") {
+          return Promise.resolve({ code: 0, stdout: `https://github.com/${REPO}.git\n` });
+        }
+        if (args[0] === "worktree") {
+          return Promise.resolve({
+            code: 0,
+            stdout: `worktree /tmp/repo\0HEAD ${ancestorA}\0branch refs/heads/dev\0\0`,
+          });
+        }
+        return Promise.resolve({ code: 1, stdout: "" });
+      }
+      if (args[0] === "pr" && args[1] === "view") {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            number: 60,
+            state: "OPEN",
+            headRefName: "feature/behind",
+            headRefOid: currentHead,
+            headRepository: { nameWithOwner: REPO },
+            baseRefName: "dev",
+            baseRefOid: tipB,
+            mergeable: "MERGEABLE",
+            reviews: [],
+            comments: [],
+            statusCheckRollup: [{
+              __typename: "CheckRun",
+              status: "COMPLETED",
+              conclusion: "SUCCESS",
+            }],
+          }),
+        });
+      }
+      if (args[0] === "api" && args[1]?.includes("/compare/")) {
+        return Promise.resolve({ code: 0, stdout: JSON.stringify(comparePayload) });
+      }
+      if (args[0] === "api" && args[1] === `repos/${REPO}`) {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({ permissions: { push: true } }),
+        });
+      }
+      return Promise.resolve({ code: 1, stdout: "" });
+    };
+
+    const source = githubQueueSource(
+      run.runId,
+      director,
+      pullRequestSource,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      false,
+      (pr, tip, rec, h, _run, sc, cc, src) =>
+        githubQueueFacts(pr, tip, rec, h, queueRead, sc, cc, src),
+      (p) => Promise.resolve(String(p)),
+    );
+
+    const cases: Array<{ label: string; head: string; payload: unknown; expectedReason: string }> =
+      [
+        {
+          label: "behind with merge base A instead of head C",
+          head: headC,
+          payload: {
+            base_commit: { sha: tipB },
+            merge_base_commit: { sha: ancestorA },
+            status: "behind",
+          },
+          expectedReason: "Branch ancestry is inconsistent",
+        },
+        {
+          label: "diverged with merge base C equal to head",
+          head: headC,
+          payload: {
+            base_commit: { sha: tipB },
+            merge_base_commit: { sha: headC },
+            status: "diverged",
+          },
+          expectedReason: "Branch ancestry is inconsistent",
+        },
+        {
+          label: "same IDs with behind direction",
+          head: tipB,
+          payload: {
+            base_commit: { sha: tipB },
+            merge_base_commit: { sha: tipB },
+            status: "behind",
+          },
+          expectedReason: "Branch ancestry is inconsistent",
+        },
+        {
+          label: "non-string status array coerced previously",
+          head: headC,
+          payload: {
+            base_commit: { sha: tipB },
+            merge_base_commit: { sha: headC },
+            status: ["behind"],
+          },
+          expectedReason: "Branch ancestry is unreadable",
+        },
+      ];
+
+    for (const testCase of cases) {
+      currentHead = testCase.head;
+      comparePayload = testCase.payload;
+      const queue = await refreshReviewQueue(run.runId, source, undefined, director);
+      assertEquals(queue.items[0].action, "blocked", testCase.label);
+      assertEquals(queue.items[0].reason, testCase.expectedReason, testCase.label);
+      await assertRejects(
+        () => prepareRepairCheckout(run.runId, REPO, 60, source, director),
+      );
+      const saved = await readRun(run.runId, director);
+      assert("record" in saved);
+      assertEquals(saved.record.repairCheckouts, undefined, testCase.label);
+    }
+  }));
+
+Deno.test("guarded review post verifies reported-base ancestry before capture and on save with zero writes on failure", () =>
+  withDirectorFixture(async (fx) => {
+    const gitRepo = await createDisposableRepo(fx.root);
+    await fx.session(SESSION_A);
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_A),
+      JSON.stringify({
+        type: "turn_context",
+        payload: { model: "gpt-6.3-astra", effort: "high" },
+      }) + "\n",
+      { append: true },
+    );
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fx.options(SESSION_A);
+    const run = await startRun({ kind: "prs", repository: REPO, goal: "PRs" }, director);
+
+    const head = gitRepo.headCurrent;
+    const tip = gitRepo.devB;
+    let reportedBase: string = gitRepo.devA;
+    let includeCompare = true;
+    let readCalls = 0;
+
+    const currentPr = (): PullRequest => ({
+      repository: REPO,
+      number: 7,
+      title: "Current PR",
+      state: "open",
+      draft: false,
+      owner: "author",
+      headRepository: REPO,
+      headBranch: "feature/current",
+      head,
+      baseBranch: "dev",
+      base: reportedBase,
+    });
+
+    const makePrs = () => ({
+      open: () => Promise.resolve([currentPr()]),
+      read: () => Promise.resolve(currentPr()),
+      baseTip: () => Promise.resolve(tip),
+      ...(includeCompare
+        ? {
+          compare: (_repo: string, base: string, target: string) => gitRepo.compare(base, target),
+        }
+        : {}),
+    });
+
+    await refreshPullRequestRun(run.runId, makePrs(), director);
+    const attribution = {
+      read: () =>
+        Promise.resolve({
+          ref: { repo: REPO, number: 7 },
+          head,
+          baseBranch: "dev",
+          baseTip: tip,
+          body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
+          commits: [head],
+          comments: [],
+        }),
+      label: () => Promise.resolve("Terra"),
+    };
+    const challenge = await challengePrAttribution(
+      run.runId,
+      { repo: REPO, number: 7 },
+      director,
+      attribution,
+    );
+    await attestPrAttribution(
+      run.runId,
+      { repo: REPO, number: 7 },
+      {
+        digest: challenge.digest,
+        contributors: [{ commit: head, source: "body", model: "Terra" }],
+      },
+      director,
+      attribution,
+    );
+    const queue = {
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: currentPr(),
+          currentBaseTip: tip,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: {
+            head,
+            baseBranch: "dev",
+            baseTip: tip,
+            reportedBase: gitRepo.devA,
+            reportedBaseState: "ancestor" as const,
+            state: "current" as const,
+          },
+          version: { head, baseBranch: "dev", baseTip: tip, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head,
+            baseBranch: "dev",
+            baseTip: tip,
+            reviewedHead: "",
+            reviewedBaseBranch: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+    };
+    const handoffSource = githubPrHandoffSource(run.runId, director, {
+      attribution,
+      pullRequests: makePrs(),
+      queue,
+      native: () => Promise.resolve([]),
+      capacity: () => Promise.resolve(true),
+      ranks: () => Promise.resolve({ terra: 1, astra: 2 }),
+      effort: () => Promise.resolve(["high"]),
+      fingerprint: () => Promise.resolve("c".repeat(64)),
+      workerAuthor: () => Promise.resolve("Codex — GPT-6.3 Astra"),
+      command: () => Promise.resolve(`https://github.com/${REPO}.git`),
+    });
+    const prepared = await prepareDirectReview(
+      run.runId,
+      {
+        repository: REPO,
+        number: 7,
+        worktree: "/tmp/fixture",
+        instructions: "Review independently.",
+      },
+      handoffSource,
+      director,
+    );
+
+    const runGuardedPost = async (onWrite?: () => void) => {
+      let writes = 0;
+      const prs = makePrs();
+      const exitCode = await postReview([
+        "--repo",
+        REPO,
+        "--pr",
+        "7",
+        "--body-file",
+        "/tmp/review",
+        "--head-sha",
+        head,
+        "--director-run",
+        run.runId,
+        "--director-handoff",
+        prepared.handoffId,
+      ], {
+        signing: director,
+        readFileText: () => Promise.resolve(APPROVED_REVIEW_BODY),
+        runCmd: (args) => {
+          if (args[2] === "review") {
+            writes++;
+            onWrite?.();
+            return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+          }
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({ head_sha: head, last_review_sha: head }),
+            stderr: "",
+          });
+        },
+        directorPost: {
+          capture: (runId, handoff, repository, number, sha, text) =>
+            captureReviewPost(runId, handoff, repository, number, sha, text, director, prs),
+          save: (capture) => saveReviewPost(capture, director, prs),
+        },
+      });
+      return { exitCode, writes };
+    };
+
+    // 1. Malformed reported base after handoff while head, baseBranch and tip stay fixed -> refused with zero writes
+    reportedBase = "not-a-valid-sha";
+    assertEquals(await runGuardedPost(), { exitCode: 1, writes: 0 });
+    let saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.reviewPosts, undefined);
+
+    // 2. Unrelated reported base (force-rewritten history) while head, baseBranch and tip stay fixed -> refused with zero writes
+    reportedBase = gitRepo.rewrittenB;
+    assertEquals(await runGuardedPost(), { exitCode: 1, writes: 0 });
+    saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.reviewPosts, undefined);
+
+    // 3. Missing compare capability when reported base differs from live tip -> fails closed with zero writes
+    reportedBase = gitRepo.devA;
+    includeCompare = false;
+    assertEquals(await runGuardedPost(), { exitCode: 1, writes: 0 });
+    includeCompare = true;
+
+    // 4. Unrelated reported base introduced between capture and save -> save rejects and post stays "posting"
+    reportedBase = gitRepo.devA;
+    const failedSave = await runGuardedPost(() => {
+      reportedBase = gitRepo.rewrittenB;
+    });
+    assertEquals(failedSave, { exitCode: 1, writes: 1 });
+    saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.reviewPosts?.[0].status, "posting");
+    assertEquals(saved.record.reviewReceipts, undefined);
+
+    // 5. Consistent ancestor reported base that refreshes mid-check (devA -> devB) succeeds on PR #8 in same run
+    const pr8: PullRequest = {
+      ...currentPr(),
+      number: 8,
+      base: gitRepo.devA,
+    };
+    readCalls = 0;
+    const prs8 = {
+      open: () => Promise.resolve([currentPr(), pr8]),
+      read: (_repo: string, num: number) => {
+        if (num !== 8) return Promise.resolve(currentPr());
+        readCalls++;
+        return Promise.resolve(readCalls >= 2 ? { ...pr8, base: tip } : pr8);
+      },
+      baseTip: () => Promise.resolve(tip),
+      compare: (_repo: string, base: string, target: string) => gitRepo.compare(base, target),
+    };
+    await refreshPullRequestRun(
+      run.runId,
+      { ...prs8, read: (_repo, num) => Promise.resolve(num === 8 ? pr8 : currentPr()) },
+      director,
+    );
+    const attr8 = {
+      read: () =>
+        Promise.resolve({
+          ref: { repo: REPO, number: 8 },
+          head,
+          baseBranch: "dev",
+          baseTip: tip,
+          body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
+          commits: [head],
+          comments: [],
+        }),
+      label: () => Promise.resolve("Terra"),
+    };
+    const ch8 = await challengePrAttribution(run.runId, { repo: REPO, number: 8 }, director, attr8);
+    await attestPrAttribution(
+      run.runId,
+      { repo: REPO, number: 8 },
+      { digest: ch8.digest, contributors: [{ commit: head, source: "body", model: "Terra" }] },
+      director,
+      attr8,
+    );
+    const hs8 = githubPrHandoffSource(run.runId, director, {
+      attribution: attr8,
+      pullRequests: prs8,
+      queue: {
+        inspect: () =>
+          Promise.resolve({
+            pullRequest: pr8,
+            currentBaseTip: tip,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+            branch: {
+              head,
+              baseBranch: "dev",
+              baseTip: tip,
+              reportedBase: gitRepo.devA,
+              reportedBaseState: "ancestor" as const,
+              state: "current" as const,
+            },
+            version: { head, baseBranch: "dev", baseTip: tip, state: "not-applicable" as const },
+            review: {
+              findings: { reviews: [], comments: [] },
+              head,
+              baseBranch: "dev",
+              baseTip: tip,
+              reviewedHead: "",
+              reviewedBaseBranch: "",
+              reviewedBaseTip: "",
+              reviewer: "",
+              independent: null,
+              checks: "passed" as const,
+              mergeable: "clean" as const,
+            },
+          }),
+      },
+      native: () => Promise.resolve([]),
+      capacity: () => Promise.resolve(true),
+      ranks: () => Promise.resolve({ terra: 1, astra: 2 }),
+      effort: () => Promise.resolve(["high"]),
+      fingerprint: () => Promise.resolve("c".repeat(64)),
+      workerAuthor: () => Promise.resolve("Codex — GPT-6.3 Astra"),
+      command: () => Promise.resolve(`https://github.com/${REPO}.git`),
+    });
+    const prep8 = await prepareDirectReview(
+      run.runId,
+      {
+        repository: REPO,
+        number: 8,
+        worktree: "/tmp/fixture",
+        instructions: "Review independently.",
+      },
+      hs8,
+      director,
+    );
+    let writes8 = 0;
+    const okExit = await postReview([
+      "--repo",
+      REPO,
+      "--pr",
+      "8",
+      "--body-file",
+      "/tmp/review",
+      "--head-sha",
+      head,
+      "--director-run",
+      run.runId,
+      "--director-handoff",
+      prep8.handoffId,
+    ], {
+      signing: director,
+      readFileText: () => Promise.resolve(APPROVED_REVIEW_BODY),
+      runCmd: (args) => {
+        if (args[2] === "review") {
+          writes8++;
+          return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+        }
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({ head_sha: head, last_review_sha: head }),
+          stderr: "",
+        });
+      },
+      directorPost: {
+        capture: (runId, handoff, repository, number, sha, text) =>
+          captureReviewPost(runId, handoff, repository, number, sha, text, director, prs8),
+        save: (capture) => saveReviewPost(capture, director, prs8),
+      },
+    });
+    assertEquals([okExit, writes8], [0, 1]);
+    const saved8 = await readRun(run.runId, director);
+    assert("record" in saved8);
+    assertEquals(
+      saved8.record.reviewPosts?.find((post) => post.handoffId === prep8.handoffId)?.status,
+      "posted",
+    );
+  }));
+
+Deno.test("refreshReviewQueue uses controlled branch failure reasons and never leaks raw exception text", () =>
+  withDirectorFixture(async (fx) => {
+    const gitRepo = await createDisposableRepo(fx.root);
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fx.options(SESSION_A);
+    const home = fx.env(SESSION_A).HOME;
+    await Deno.mkdir(join(home, "WebJamApps/web-jam-tools"), { recursive: true });
+    const run = await startRun({ kind: "prs", repository: REPO, goal: "PRs" }, director);
+
+    const jsonMarker = "HARMLESS_JSON_MARKER_9482";
+    const errMarker = "HARMLESS_ERR_MARKER_7319";
+    const pr70: PullRequest = {
+      repository: REPO,
+      number: 70,
+      title: "JSON parse error PR",
+      state: "open",
+      draft: false,
+      owner: "author",
+      headRepository: REPO,
+      headBranch: "feature/current",
+      head: gitRepo.headCurrent,
+      baseBranch: "dev",
+      base: gitRepo.devB,
+    };
+    const pr71: PullRequest = { ...pr70, number: 71, title: "Unexpected exception PR" };
+    const pr72: PullRequest = {
+      ...pr70,
+      number: 72,
+      title: "Controlled failure PR",
+      base: gitRepo.devA,
+      baseBranch: "dev-rewritten",
+    };
+
+    const pullRequestSource = {
+      open: () => Promise.resolve([pr70, pr71, pr72]),
+      read: (_repo: string, num: number) =>
+        Promise.resolve(num === 70 ? pr70 : num === 71 ? pr71 : pr72),
+      baseTip: (_repo: string, branch: string) =>
+        Promise.resolve(branch === "dev-rewritten" ? gitRepo.rewrittenB : gitRepo.devB),
+    };
+
+    const queueRead: QueueRead = async (command, args) => {
+      if (command === "git") {
+        if (args[0] === "remote") return { code: 0, stdout: `https://github.com/${REPO}.git\n` };
+        if (args[0] === "worktree") {
+          return {
+            code: 0,
+            stdout: `worktree /tmp/repo\0HEAD ${gitRepo.devB}\0branch refs/heads/dev\0\0`,
+          };
+        }
+        return { code: 1, stdout: "" };
+      }
+      if (args[0] === "pr" && args[1] === "view") {
+        const num = Number(args[2]);
+        if (num === 70) {
+          // Malformed JSON carrying a short printable marker in the raw body.
+          return { code: 0, stdout: jsonMarker };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 72,
+            state: "OPEN",
+            headRefName: "feature/current",
+            headRefOid: pr72.head,
+            headRepository: { nameWithOwner: REPO },
+            baseRefName: pr72.baseBranch,
+            baseRefOid: pr72.base,
+            mergeable: "MERGEABLE",
+            reviews: [],
+            comments: [],
+            statusCheckRollup: [{
+              __typename: "CheckRun",
+              status: "COMPLETED",
+              conclusion: "SUCCESS",
+            }],
+          }),
+        };
+      }
+      if (args[0] === "api" && args[1]?.includes("/compare/")) {
+        const [base, head] = args[1].split("/compare/")[1].split("...");
+        return { code: 0, stdout: JSON.stringify(await gitRepo.compare(base, head)) };
+      }
+      if (args[0] === "api" && args[1] === `repos/${REPO}`) {
+        return { code: 0, stdout: JSON.stringify({ permissions: { push: true } }) };
+      }
+      return { code: 1, stdout: "" };
+    };
+
+    const baseSource = githubQueueSource(
+      run.runId,
+      director,
+      pullRequestSource,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      false,
+      (pr, tip, rec, h, _run, sc, cc, src) =>
+        githubQueueFacts(pr, tip, rec, h, queueRead, sc, cc, src),
+      (p) => Promise.resolve(String(p)),
+    );
+
+    const source = {
+      pullRequests: pullRequestSource,
+      inspect: (repository: string, number: number) => {
+        if (number === 71) {
+          return Promise.reject(new Error(`Unexpected failure containing ${errMarker}`));
+        }
+        return baseSource.inspect(repository, number);
+      },
+    };
+
+    const result = await refreshReviewQueue(run.runId, source, undefined, director);
+    const d70 = result.items.find((item) => item.number === 70);
+    const d71 = result.items.find((item) => item.number === 71);
+    const d72 = result.items.find((item) => item.number === 72);
+    assertEquals(d70?.action, "blocked");
+    assertEquals(d70?.reason, "Current PR evidence is unreadable");
+    assertEquals(d71?.action, "blocked");
+    assertEquals(d71?.reason, "Current PR evidence is unreadable");
+    assertEquals(d72?.action, "blocked");
+    assertEquals(d72?.reason, "Reported base commit has unrelated history");
+
+    const outputText = JSON.stringify(result);
+    assert(!outputText.includes(jsonMarker));
+    assert(!outputText.includes(errMarker));
+
+    const savedRaw = await Deno.readTextFile(runPaths(run.runId, director).state);
+    assert(!savedRaw.includes(jsonMarker));
+    assert(!savedRaw.includes(errMarker));
+  }));

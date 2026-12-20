@@ -1,8 +1,44 @@
 /** Verify reported PR base ancestry and live target-branch comparison fail-closed. */
 
-export class ReportedBaseRefreshError extends Error {
-  constructor(message: string) {
-    super(message);
+export const BRANCH_CHECK_REASONS = {
+  invalidInputs: "Branch ancestry inputs are invalid",
+  baseInputsInvalid: "Reported base comparison inputs are invalid",
+  baseCompareUnavailable: "Reported base comparison is unavailable",
+  baseCompareUnreadable: "Reported base comparison is unreadable",
+  baseCompareInconsistent: "Reported base comparison is inconsistent",
+  baseUnrelatedHistory: "Reported base commit has unrelated history",
+  tipCompareUnavailable: "Branch ancestry comparison is unavailable",
+  tipCompareUnreadable: "Branch ancestry is unreadable",
+  tipCompareInconsistent: "Branch ancestry is inconsistent",
+  commitMalformed: "PR commit is malformed",
+  commitRangeUnreadable: "PR commit range is unreadable",
+  commitRangeEmptyOrTruncated: "PR commit range is empty or truncated",
+  commitRangeTruncated: "PR commit range is truncated",
+  commitRangeChanged: "PR commit range changed",
+  prCommitMalformed: "Pull request commit evidence is malformed",
+  prMetadataIncomplete: "The pull request changed or its metadata is incomplete",
+  prEvidenceChanged: "Pull request evidence changed during inspection",
+  prRefsChanged: "Pull request references changed during inspection",
+  prReportedBaseChanged: "Pull request reported base changed during inspection",
+  githubQueueUnavailable: "GitHub queue evidence is unavailable",
+  reviewEvidenceAmbiguous: "Review evidence is ambiguous",
+  repairCheckoutBaseChanged: "The repair checkout base changed",
+} as const;
+
+export type BranchCheckFailureCode = keyof typeof BRANCH_CHECK_REASONS;
+
+export class BranchCheckError extends Error {
+  readonly code: BranchCheckFailureCode;
+  constructor(code: BranchCheckFailureCode) {
+    super(BRANCH_CHECK_REASONS[code]);
+    this.name = "BranchCheckError";
+    this.code = code;
+  }
+}
+
+export class ReportedBaseRefreshError extends BranchCheckError {
+  constructor(code: "prMetadataIncomplete" | "prEvidenceChanged" = "prMetadataIncomplete") {
+    super(code);
     this.name = "ReportedBaseRefreshError";
   }
 }
@@ -11,9 +47,9 @@ export function isCommitSha(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
 }
 
-function recordObject(value: unknown, message: string): Record<string, unknown> {
+function recordObject(value: unknown, code: BranchCheckFailureCode): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(message);
+    throw new BranchCheckError(code);
   }
   return value as Record<string, unknown>;
 }
@@ -24,24 +60,29 @@ function recordObject(value: unknown, message: string): Record<string, unknown> 
  */
 export function compareBaseToTip(compare: unknown, reportedBase: string, baseTip: string): void {
   if (!isCommitSha(reportedBase) || !isCommitSha(baseTip) || reportedBase === baseTip) {
-    throw new Error("Reported base comparison inputs are invalid");
+    throw new BranchCheckError("baseInputsInvalid");
   }
-  const data = recordObject(compare, "Reported base comparison is unreadable");
-  const base = recordObject(data.base_commit, "Reported base comparison is unreadable").sha;
-  const mergeBase = recordObject(data.merge_base_commit, "Reported base comparison is unreadable")
-    .sha;
-  const status = String(data.status);
+  const data = recordObject(compare, "baseCompareUnreadable");
+  const base = recordObject(data.base_commit, "baseCompareUnreadable").sha;
+  const mergeBase = recordObject(data.merge_base_commit, "baseCompareUnreadable").sha;
+  const status = data.status;
   if (
     base !== reportedBase || !isCommitSha(mergeBase) ||
+    typeof status !== "string" ||
     !["ahead", "identical", "behind", "diverged"].includes(status)
   ) {
-    throw new Error("Reported base comparison is unreadable");
+    throw new BranchCheckError("baseCompareUnreadable");
   }
-  if (status === "identical" || (status === "ahead" && mergeBase !== reportedBase)) {
-    throw new Error("Reported base comparison is inconsistent");
+  if (
+    status === "identical" ||
+    (status === "ahead" && mergeBase !== reportedBase) ||
+    (status === "behind" && mergeBase !== baseTip) ||
+    (status === "diverged" && (mergeBase === reportedBase || mergeBase === baseTip))
+  ) {
+    throw new BranchCheckError("baseCompareInconsistent");
   }
-  if (status !== "ahead" || mergeBase !== reportedBase) {
-    throw new Error("Reported base commit has unrelated history");
+  if (status !== "ahead") {
+    throw new BranchCheckError("baseUnrelatedHistory");
   }
 }
 
@@ -55,48 +96,62 @@ export function compareTipToHead(
   head: string,
 ): { state: "current" | "behind"; mergeBase: string } {
   if (!isCommitSha(baseTip) || !isCommitSha(head)) {
-    throw new Error("Branch ancestry inputs are invalid");
+    throw new BranchCheckError("invalidInputs");
   }
-  const data = recordObject(compare, "Branch ancestry is unreadable");
-  const base = recordObject(data.base_commit, "Branch ancestry is unreadable").sha;
-  const mergeBase = recordObject(data.merge_base_commit, "Branch ancestry is unreadable").sha;
-  const status = String(data.status);
+  const data = recordObject(compare, "tipCompareUnreadable");
+  const base = recordObject(data.base_commit, "tipCompareUnreadable").sha;
+  const mergeBase = recordObject(data.merge_base_commit, "tipCompareUnreadable").sha;
+  const status = data.status;
   if (
     base !== baseTip || !isCommitSha(mergeBase) ||
+    typeof status !== "string" ||
     !["ahead", "identical", "behind", "diverged"].includes(status)
   ) {
-    throw new Error("Branch ancestry is unreadable");
+    throw new BranchCheckError("tipCompareUnreadable");
   }
-  if (
-    (status === "ahead" && (mergeBase !== baseTip || head === baseTip)) ||
-    (status === "identical" && (head !== baseTip || mergeBase !== baseTip)) ||
-    ((status === "behind" || status === "diverged") && mergeBase === baseTip)
-  ) {
-    throw new Error("Branch ancestry is inconsistent");
+  if (head === baseTip) {
+    if (status !== "identical" || mergeBase !== baseTip) {
+      throw new BranchCheckError("tipCompareInconsistent");
+    }
+    return { state: "current", mergeBase };
   }
-  return { state: mergeBase === baseTip ? "current" : "behind", mergeBase };
+  if (status === "ahead") {
+    if (mergeBase !== baseTip) throw new BranchCheckError("tipCompareInconsistent");
+    return { state: "current", mergeBase };
+  }
+  if (status === "behind") {
+    if (mergeBase !== head) throw new BranchCheckError("tipCompareInconsistent");
+    return { state: "behind", mergeBase };
+  }
+  if (status === "diverged") {
+    if (mergeBase === baseTip || mergeBase === head) {
+      throw new BranchCheckError("tipCompareInconsistent");
+    }
+    return { state: "behind", mergeBase };
+  }
+  throw new BranchCheckError("tipCompareInconsistent");
 }
 
 /** Extract and validate the actual commit range returned by GitHub compare(baseTip...head). */
 export function extractCompareCommits(compare: unknown, head: string): string[] {
-  if (!isCommitSha(head)) throw new Error("PR head commit is malformed");
-  const data = recordObject(compare, "PR commit range is unreadable");
+  if (!isCommitSha(head)) throw new BranchCheckError("commitMalformed");
+  const data = recordObject(compare, "commitRangeUnreadable");
   if (!Array.isArray(data.commits) || !data.commits.length || data.commits.length >= 250) {
-    throw new Error("PR commit range is empty or truncated");
+    throw new BranchCheckError("commitRangeEmptyOrTruncated");
   }
   if (
     data.total_commits !== undefined &&
     (!Number.isSafeInteger(data.total_commits) || data.total_commits !== data.commits.length)
   ) {
-    throw new Error("PR commit range is truncated");
+    throw new BranchCheckError("commitRangeTruncated");
   }
   const commits = data.commits.map((raw) => {
-    const sha = recordObject(raw, "PR commit is malformed").sha;
-    if (!isCommitSha(sha)) throw new Error("PR commit is malformed");
+    const sha = recordObject(raw, "commitMalformed").sha;
+    if (!isCommitSha(sha)) throw new BranchCheckError("commitMalformed");
     return sha;
   });
   if (new Set(commits).size !== commits.length || commits.at(-1) !== head) {
-    throw new Error("PR commit range changed");
+    throw new BranchCheckError("commitRangeChanged");
   }
   return commits;
 }

@@ -1,6 +1,7 @@
 /** Read-only evidence for a repository pull request run. */
 import { object, runGh } from "../backlog-groom/github.ts";
 import type { CommandRunner } from "../shared/repos.ts";
+import { isCommitSha } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 
 export interface PullRequest {
@@ -117,6 +118,20 @@ export function githubPullRequests(runner: CommandRunner = runGh) {
       const sha = nonempty(object(JSON.parse(response.stdout)).sha);
       if (!/^[0-9a-f]{40}$/i.test(sha)) throw new Error("Invalid base branch tip");
       return sha;
+    },
+    async compare(repository: string, base: string, head: string): Promise<unknown> {
+      issueKey({ repo: repository, number: 1 });
+      if (!isCommitSha(base) || !isCommitSha(head)) {
+        throw new Error("Invalid comparison commit evidence");
+      }
+      const response = await runner([
+        "api",
+        `repos/${repository}/compare/${base}...${head}`,
+        "--method",
+        "GET",
+      ]);
+      if (response.code !== 0) throw new Error("Cannot compare commits");
+      return object(JSON.parse(response.stdout));
     },
   };
 }

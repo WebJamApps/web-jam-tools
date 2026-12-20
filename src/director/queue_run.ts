@@ -1,4 +1,5 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
+import { BRANCH_CHECK_REASONS, BranchCheckError } from "./branch_target.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
@@ -17,9 +18,11 @@ export interface QueueSource {
 }
 
 function safeFailureReason(reason: unknown): string {
-  if (reason instanceof Error) {
-    const message = reason.message.trim();
-    if (/^[\x20-\x7e]{1,160}$/.test(message)) return message;
+  if (
+    reason instanceof BranchCheckError &&
+    Object.hasOwn(BRANCH_CHECK_REASONS, reason.code)
+  ) {
+    return BRANCH_CHECK_REASONS[reason.code];
   }
   return "Current PR evidence is unreadable";
 }

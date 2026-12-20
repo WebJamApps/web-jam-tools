@@ -55,13 +55,17 @@ export async function observeWait(record: RunRecord, source: PullRequestSource):
     if (!assignment.pullRequest) continue;
     const key = `${assignment.repository.toLowerCase()}#${assignment.pullRequest.number}`;
     const existing = targets.get(key);
+    const savedBaseBranch = assignment.pullRequest.baseBranch ??
+      (assignment.status === "completed" ? assignment.prAction?.baseBranch : undefined);
+    const savedBaseTip = assignment.pullRequest.baseTip ??
+      (assignment.status === "completed" ? assignment.prAction?.baseTip : undefined);
     targets.set(key, {
       repository: assignment.repository,
       number: assignment.pullRequest.number,
       knownMerged: assignment.pullRequest.merge === "merged" || existing?.knownMerged === true,
       expectedOpen: existing?.expectedOpen === true,
-      savedBaseBranch: assignment.pullRequest.baseBranch ?? existing?.savedBaseBranch,
-      savedBaseTip: assignment.pullRequest.baseTip ?? existing?.savedBaseTip,
+      savedBaseBranch: savedBaseBranch ?? existing?.savedBaseBranch,
+      savedBaseTip: savedBaseTip ?? existing?.savedBaseTip,
     });
   }
   if (record.reviewQueue !== undefined) {
@@ -124,13 +128,13 @@ export async function observeWait(record: RunRecord, source: PullRequestSource):
     if (
       (pr.state === "merged" && !target.knownMerged) ||
       (pr.state === "closed" && target.expectedOpen) ||
-      (receipt !== undefined &&
-        (pr.state !== "open" || pr.head !== receipt.head ||
+      (receipt !== undefined
+        ? (pr.state !== "open" || pr.head !== receipt.head ||
           (receipt.baseBranch !== undefined && pr.baseBranch !== receipt.baseBranch) ||
-          baseTip !== receipt.baseTip)) ||
-      (pr.state === "open" &&
-        ((target.savedBaseBranch !== undefined && pr.baseBranch !== target.savedBaseBranch) ||
-          (target.savedBaseTip !== undefined && baseTip !== target.savedBaseTip)))
+          baseTip !== receipt.baseTip)
+        : (pr.state === "open" &&
+          ((target.savedBaseBranch !== undefined && pr.baseBranch !== target.savedBaseBranch) ||
+            (target.savedBaseTip !== undefined && baseTip !== target.savedBaseTip))))
     ) changed = true;
   }
   return { changed, snapshot: signature(items) };

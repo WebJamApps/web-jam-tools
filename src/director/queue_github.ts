@@ -2,6 +2,7 @@
 import { join } from "@std/path";
 import { selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
 import {
+  BranchCheckError,
   compareBaseToTip,
   compareTipToHead,
   isCommitSha,
@@ -58,9 +59,14 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-async function json(run: QueueRead, args: string[]): Promise<Record<string, unknown>> {
+async function json(
+  run: QueueRead,
+  args: string[],
+  unavailableCode: "githubQueueUnavailable" | "baseCompareUnavailable" | "tipCompareUnavailable" =
+    "githubQueueUnavailable",
+): Promise<Record<string, unknown>> {
   const result = await run("gh", args);
-  if (result.code !== 0) throw new Error("GitHub queue evidence is unavailable");
+  if (result.code !== 0) throw new BranchCheckError(unavailableCode);
   return object(JSON.parse(result.stdout));
 }
 
@@ -206,7 +212,7 @@ export async function githubQueueFacts(
     !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
     !pr.baseBranch?.trim()
   ) {
-    throw new Error("Pull request commit evidence is malformed");
+    throw new BranchCheckError("prCommitMalformed");
   }
   const fields =
     "number,state,headRefOid,headRefName,headRepository,baseRefName,baseRefOid,mergeable,statusCheckRollup,reviews,comments";
@@ -238,19 +244,23 @@ export async function githubQueueFacts(
     !Array.isArray(details.comments) || details.reviews.length >= 100 ||
     details.comments.length >= 100
   ) {
-    throw new Error("The pull request changed or its metadata is incomplete");
+    throw new BranchCheckError("prMetadataIncomplete");
   }
   if (details.baseRefOid !== pr.base) {
-    throw new ReportedBaseRefreshError("The pull request changed or its metadata is incomplete");
+    throw new ReportedBaseRefreshError("prMetadataIncomplete");
   }
   let reportedBaseState: "current" | "ancestor" = "current";
   if (pr.base !== baseTip) {
-    const baseCompare = await json(run, [
-      "api",
-      `repos/${pr.repository}/compare/${pr.base}...${baseTip}`,
-      "--method",
-      "GET",
-    ]);
+    const baseCompare = await json(
+      run,
+      [
+        "api",
+        `repos/${pr.repository}/compare/${pr.base}...${baseTip}`,
+        "--method",
+        "GET",
+      ],
+      "baseCompareUnavailable",
+    );
     compareBaseToTip(baseCompare, pr.base, baseTip);
     reportedBaseState = "ancestor";
   }
@@ -271,12 +281,16 @@ export async function githubQueueFacts(
       ...(active === null ? { obstacle: "Local branch ownership could not be verified" } : {}),
     };
   }
-  const compare = await json(run, [
-    "api",
-    `repos/${pr.repository}/compare/${baseTip}...${pr.head}`,
-    "--method",
-    "GET",
-  ]);
+  const compare = await json(
+    run,
+    [
+      "api",
+      `repos/${pr.repository}/compare/${baseTip}...${pr.head}`,
+      "--method",
+      "GET",
+    ],
+    "tipCompareUnavailable",
+  );
   const headCompare = compareTipToHead(compare, baseTip, pr.head);
   const branch = {
     head: pr.head,
@@ -319,7 +333,7 @@ export async function githubQueueFacts(
     item.repository.toLowerCase() === pr.repository.toLowerCase() && item.number === pr.number &&
     item.head === pr.head && item.baseTip === baseTip && item.baseBranch === pr.baseBranch
   );
-  if (receipts.length > 1) throw new Error("Review evidence is ambiguous");
+  if (receipts.length > 1) throw new BranchCheckError("reviewEvidenceAmbiguous");
   const receipt = receipts[0];
   const mergeable = details.mergeable === "MERGEABLE"
     ? "clean" as const
@@ -340,9 +354,9 @@ export async function githubQueueFacts(
       isCommitSha(latest.baseRefOid) &&
       JSON.stringify({ ...latest, baseRefOid: details.baseRefOid }) === JSON.stringify(details)
     ) {
-      throw new ReportedBaseRefreshError("Pull request evidence changed during inspection");
+      throw new ReportedBaseRefreshError("prEvidenceChanged");
     }
-    throw new Error("Pull request evidence changed during inspection");
+    throw new BranchCheckError("prEvidenceChanged");
   }
   return {
     activeAuthor: false,

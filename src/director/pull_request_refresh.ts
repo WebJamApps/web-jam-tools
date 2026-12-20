@@ -16,6 +16,7 @@ export interface PullRequestSource {
   open(repository: string): Promise<PullRequest[]>;
   read(repository: string, number: number): Promise<PullRequest>;
   baseTip(repository: string, branch: string): Promise<string>;
+  compare?(repository: string, base: string, head: string): Promise<unknown>;
 }
 
 function validate(pr: PullRequest, repository: string): void {

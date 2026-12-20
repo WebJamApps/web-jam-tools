@@ -1,6 +1,6 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
 import { isActive } from "./record.ts";
-import { ReportedBaseRefreshError } from "./branch_target.ts";
+import { BranchCheckError, ReportedBaseRefreshError } from "./branch_target.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -212,7 +212,7 @@ export function githubQueueSource(
           ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
           : undefined;
         if ((ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip) {
-          throw new Error("The repair checkout base changed");
+          throw new BranchCheckError("repairCheckoutBaseChanged");
         }
         const draftVerified = verifiedAuthorHead || verifiedRepairHead ||
           (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
@@ -256,11 +256,11 @@ export function githubQueueSource(
             latest.headRepository !== pullRequest.headRepository ||
             latest.baseBranch !== pullRequest.baseBranch || latestBase !== baseTip
           ) {
-            throw new Error("Pull request references changed during inspection");
+            throw new BranchCheckError("prRefsChanged");
           }
           if (latest.base !== pullRequest.base) {
             if (attempt === 0) continue;
-            throw new Error("Pull request reported base changed during inspection");
+            throw new BranchCheckError("prReportedBaseChanged");
           }
         }
         return {
@@ -279,7 +279,7 @@ export function githubQueueSource(
           ...facts,
         };
       }
-      throw new Error("Pull request reported base changed during inspection");
+      throw new BranchCheckError("prReportedBaseChanged");
     },
   };
 }
