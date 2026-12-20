@@ -56,3 +56,95 @@ Deno.test("restart inspection holds unknown workers and verifies saved PR checko
   });
   assertEquals(await changed(assignment), { worker: "running", worktree: "changed" });
 });
+
+Deno.test("restart inspection verifies refused pre-start PR launches for agy and Claude Code and fails closed without refusal or after consumption", async () => {
+  const makeRefused = (tool: "agy" | "claude-code"): Assignment => ({
+    key: "pr:WebJamApps/example#19",
+    repository: "WebJamApps/example",
+    number: 19,
+    targetKind: "pr",
+    skill: "pr-review",
+    worker: tool === "agy"
+      ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
+      : { tool: "claude-code", model: "claude-sonnet-5-5", effort: "high", ultracode: false },
+    status: "intended",
+    worktree: "/tmp/fixture-pr",
+    pullRequest: { number: 19 },
+    prAction: {
+      head: "a".repeat(40),
+      baseBranch: "dev",
+      baseTip: "b".repeat(40),
+      promptDigest: "c".repeat(64),
+      worktree: "/tmp/fixture-pr",
+      worktreeDigest: "d".repeat(64),
+      action: "review",
+      reviewer: tool === "agy" ? "Neon" : "Sonnet",
+    },
+    handoffs: [{
+      id: "11111111-1111-4111-8111-111111111111",
+      intendedAt: "2026-12-20T00:00:00.000Z",
+      launchRefusal: {
+        recordedAt: "2026-12-20T00:00:05.000Z",
+        tool,
+        reason: "Reviewer tool was busy before launch",
+        coordinatorGeneration: 1,
+      },
+    }],
+  });
+
+  for (const tool of ["agy", "claude-code"] as const) {
+    const refused = makeRefused(tool);
+    // Permitted: idle tool + unchanged checkout.
+    assertEquals(
+      await localRecoverySource({}, {
+        idle: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("d".repeat(64)),
+      })(refused),
+      { worker: "stopped", worktree: "unchanged" },
+    );
+    // Denied: conflicting process still running.
+    assertEquals(
+      await localRecoverySource({}, {
+        idle: () => Promise.resolve(false),
+        fingerprint: () => Promise.resolve("d".repeat(64)),
+      })(refused),
+      { worker: "running", worktree: "unchanged" },
+    );
+    // Denied: checkout changed.
+    assertEquals(
+      await localRecoverySource({}, {
+        idle: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("f".repeat(64)),
+      })(refused),
+      { worker: "stopped", worktree: "changed" },
+    );
+    // Indeterminate: process probe fails -> unknown.
+    assertEquals(
+      await localRecoverySource({}, {
+        idle: () => Promise.reject(new Error("pgrep unavailable")),
+        fingerprint: () => Promise.resolve("d".repeat(64)),
+      })(refused),
+      { worker: "unknown", worktree: "unchanged" },
+    );
+    // Fail closed: launch already consumed -> worker MUST stay unknown even if idle returns true.
+    const consumed = structuredClone(refused);
+    consumed.prAction!.launchConsumed = true;
+    assertEquals(
+      await localRecoverySource({}, {
+        idle: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("d".repeat(64)),
+      })(consumed),
+      { worker: "unknown", worktree: "unchanged" },
+    );
+    // Fail closed: no recorded launchRefusal -> worker MUST stay unknown even if idle returns true.
+    const unrefused = structuredClone(refused);
+    delete unrefused.handoffs[0].launchRefusal;
+    assertEquals(
+      await localRecoverySource({}, {
+        idle: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve("d".repeat(64)),
+      })(unrefused),
+      { worker: "unknown", worktree: "unchanged" },
+    );
+  }
+});
