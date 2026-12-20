@@ -12,13 +12,14 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { directorCommand } from "../scripts/director.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, runPaths } from "../src/director/store.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
+  SESSION_C,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 
@@ -372,4 +373,169 @@ Deno.test("resume holds a consumed PR launch until its uncertain outcome is veri
       Error,
       "held",
     );
+  }));
+
+Deno.test("Recovery across two Directors preserves other run's finished repair and uncertain review untouched until explicit selection", () =>
+  withDirectorFixture(async (fixture) => {
+    const term1 = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/default:77:%1",
+      tmuxSocket: "/tmp/tmux-1000/default",
+      tmuxServerPid: 77,
+      tmuxPane: "%1",
+      tty: "/dev/pts/1",
+    };
+    const term2 = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/default:77:%2",
+      tmuxSocket: "/tmp/tmux-1000/default",
+      tmuxServerPid: 77,
+      tmuxPane: "%2",
+      tty: "/dev/pts/2",
+    };
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, "work");
+    const opts1 = fixture.options(SESSION_A, { readTerminalOrigin: () => Promise.resolve(term1) });
+    const opts2 = fixture.options(SESSION_B, { readTerminalOrigin: () => Promise.resolve(term2) });
+
+    const prRun = await startRun({ kind: "prs", repository: repo, goal: "PR queue" }, opts1);
+    const pr1 = pr(51);
+    const pr2 = pr(52);
+    const prs = {
+      open: () => Promise.resolve([pr1, pr2]),
+      read: (_r: string, n: number) => Promise.resolve(n === 51 ? pr1 : pr2),
+      baseTip: () => Promise.resolve(base),
+    };
+    await refreshPullRequestRun(prRun.runId, prs, opts1);
+    // Finished repair awaiting publication in Terminal 1.
+    const repairHandoff = crypto.randomUUID();
+    const repairClaim = await claimPullRequestAction(
+      prRun.runId,
+      {
+        repository: repo,
+        number: 51,
+        targetKind: "pr",
+        skill: "fix-pr",
+        worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+        pullRequest: { number: 51 },
+        prAction: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          promptDigest: "c".repeat(64),
+          worktree: "/tmp/fix-pr-51",
+          worktreeDigest: "d".repeat(64),
+          action: "repair-base",
+          reviewer: "Astra",
+        },
+      },
+      repairHandoff,
+      opts1,
+    );
+    await recordOutcome(prRun.runId, repairClaim.key, repairClaim.handoffId, {
+      reportedModel: "gemini-4-hydrogen-high",
+      observedEffort: "high",
+      sessionRef: "conv-repair-51",
+      turnStatus: "finished",
+    }, opts1);
+    // Uncertain review in Terminal 1.
+    const reviewHandoff = crypto.randomUUID();
+    const reviewClaim = await claimPullRequestAction(
+      prRun.runId,
+      {
+        repository: repo,
+        number: 52,
+        targetKind: "pr",
+        skill: "pr-review",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+        pullRequest: { number: 52 },
+        prAction: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          promptDigest: "e".repeat(64),
+          worktree: "/tmp/review-pr-52",
+          worktreeDigest: "f".repeat(64),
+          action: "review",
+          reviewer: "Neon",
+        },
+      },
+      reviewHandoff,
+      opts1,
+    );
+    await recordOutcome(prRun.runId, reviewClaim.key, reviewClaim.handoffId, {
+      exitCode: 1,
+    }, opts1);
+
+    // Start Epic in Terminal 2 and capture Terminal 1's state bytes before Epic restarts.
+    const epicRun = await startRun(EPIC_SCOPE, opts2);
+    const prStateBefore = await Deno.readTextFile(
+      runPaths(prRun.runId, { stateDir: fixture.stateDir }).state,
+    );
+
+    // Restart Epic in a new session SESSION_C in Terminal 2.
+    await fixture.session(SESSION_C);
+    await fixture.invocation(SESSION_C, `resume ${epicRun.runId}`);
+    const opts3 = fixture.options(SESSION_C, { readTerminalOrigin: () => Promise.resolve(term2) });
+    const epicRecovered = await resumeAndReconcile(
+      epicRun.runId,
+      {
+        discover: discoverFixture,
+        plan: () =>
+          Promise.resolve({
+            places: 2,
+            active: [],
+            manual: [],
+            contributors: {},
+            choices: {},
+            reviewerSlots: {},
+          }),
+        queue: { inspect: () => Promise.reject(new Error("no PRs in epic")) },
+        inspect: () => Promise.resolve({ worker: "stopped", worktree: "none" }),
+      },
+      opts3,
+    );
+    assertEquals(epicRecovered.kind, "reconciled");
+    if (epicRecovered.kind !== "reconciled") throw new Error("expected reconciled");
+    assertEquals(epicRecovered.record.pendingQuestions.length, 0);
+    assertEquals(epicRecovered.record.coordinatorAlerts ?? [], []);
+
+    // Terminal 1's PR queue state file must be byte-for-byte untouched!
+    const prStateAfter = await Deno.readTextFile(
+      runPaths(prRun.runId, { stateDir: fixture.stateDir }).state,
+    );
+    assertEquals(prStateAfter, prStateBefore);
+
+    // Explicitly select Terminal 1's PR queue -> normal transfer of control!
+    await fixture.invocation(SESSION_C, `resume ${prRun.runId}`);
+    const prTransferred = await resumeAndReconcile(
+      prRun.runId,
+      {
+        queue: {
+          pullRequests: prs,
+          inspect: (_r, n) =>
+            Promise.resolve({
+              pullRequest: n === 51 ? pr1 : pr2,
+              currentBaseTip: base,
+              activeAuthor: true,
+              repairInProgress: true,
+              repairAccess: "unknown" as const,
+            }),
+        },
+        inspect: (assignment) =>
+          Promise.resolve(
+            assignment.number === 51
+              ? { worker: "stopped", worktree: "unchanged" }
+              : { worker: "unknown", worktree: "unknown" },
+          ),
+      },
+      opts3,
+    );
+    assertEquals(prTransferred.kind, "reconciled");
+    if (prTransferred.kind !== "reconciled") throw new Error("expected reconciled");
+    assertEquals(prTransferred.record.coordinator.sessionId, SESSION_C);
+    assertEquals(prTransferred.record.coordinator.generation, 2);
+    assertEquals(prTransferred.record.recoveryHolds, [reviewClaim.key.toLowerCase()]);
   }));

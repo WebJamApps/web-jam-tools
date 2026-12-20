@@ -22,7 +22,15 @@ import {
 } from "../src/director/dispatch.ts";
 import { activeAssignment, type HandoffRequest } from "../src/director/record.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
-import { recordAssignmentProgress, recordObstacleReview, startRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  recordAssignmentProgress,
+  recordObstacleReview,
+  recordOutcome,
+  startRun,
+} from "../src/director/run.ts";
+import { MAX_RUNNING_SUBAGENTS } from "../hooks/lib/check_agent_concurrency.ts";
+import { DIRECTOR_TERMINAL_LIMIT } from "../src/director/terminal_capacity.ts";
 import { readRun } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
@@ -1345,6 +1353,327 @@ Deno.test("shared Director dispatch exercises agy worker separately against live
       agyRun.runId,
       EPIC_SCOPE.repository,
       "2355",
+      fx.root,
+      "gemini-4-neon-high",
+      "high",
+    ], agyCmdOpts);
+    assertEquals(agyLaunches, 1);
+  }));
+
+Deno.test("shared Director commands exercise Claude Code and agy workers separately up to 3 places while standalone workflows stay capped at 2", () =>
+  withDirectorFixture(async (fx) => {
+    // Verify non-Director standalone concurrency cap remains 2 while Director limit is 3.
+    assertEquals(MAX_RUNNING_SUBAGENTS, 2);
+    assertEquals(DIRECTOR_TERMINAL_LIMIT, 3);
+
+    const term = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/default:303:%1",
+      tmuxSocket: "/tmp/tmux-1000/default",
+      tmuxServerPid: 303,
+      tmuxPane: "%1",
+      tty: "/dev/pts/1",
+    };
+
+    // 1) Claude Code worker through shared Director commands with 2 live jobs already in terminal
+    //    (from a sibling run sharing the terminal -> 3rd place succeeds, continuation at 3/3 refused, succeeds once one finishes).
+    await fx.session(SESSION_A);
+    const dirA = fx.options(SESSION_A, { readTerminalOrigin: () => Promise.resolve(term) });
+    const runA = await startRun(EPIC_SCOPE, dirA);
+    // Sibling run in the same terminal occupies 2 places.
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "work on urgent issues");
+    const dirSibling = fx.options(SESSION_B, { readTerminalOrigin: () => Promise.resolve(term) });
+    const siblingRun = await startRun({
+      kind: "urgent",
+      repository: "WebJamApps/web-jam-back",
+      goal: "Sibling terminal jobs",
+    }, dirSibling);
+    const live1 = await claimAssignment(siblingRun.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 501,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, dirSibling);
+    await claimAssignment(siblingRun.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 502,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6-luna", effort: "high" },
+    }, dirSibling);
+
+    const claudeReadiness: ReadinessSource = {
+      issue: () =>
+        Promise.resolve({
+          state: "OPEN",
+          labels: ["Opus"],
+          body: "",
+          totalBlockedBy: 0,
+          openBlockedBy: 0,
+        }),
+      blockers: () => Promise.resolve([]),
+      existingWork: () => Promise.resolve(false),
+      modelLabels: loadModelLabels,
+    };
+    const key2355 = `${EPIC_SCOPE.repository.toLowerCase()}#2355`;
+    let claudeLaunches = 0;
+    const claudeCmdOpts = {
+      director: dirA,
+      discover: discoverWithLabels(["Opus"]),
+      readiness: claudeReadiness,
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities: () =>
+          Promise.resolve({
+            codex: { status: "available" as const, remaining: [0.9, 0.9] },
+            "claude-code": { status: "available" as const, remaining: [] },
+            "agy-gemini": { status: "unknown" as const, remaining: [] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          }),
+      },
+      toolCapacity: () => Promise.resolve("available" as const),
+      reviewRanks: () => Promise.resolve({ opus: 4, astra: 5 }),
+      queueSource: { inspect: () => Promise.reject(new Error("no PRs")) },
+      launch: () => {
+        claudeLaunches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "claude-opus-5-5",
+            observedEffort: "high",
+            observedUltracode: "off" as const,
+            sessionRef: "claude-sess-3rd",
+            exitCode: 0,
+          },
+          turn: "finished" as const,
+        });
+      },
+    };
+    const chA = await directorCommand(["challenge-plan", runA.runId], claudeCmdOpts) as {
+      digest: string;
+    };
+    await directorCommand(["attest-plan", runA.runId], {
+      ...claudeCmdOpts,
+      assessmentInput: {
+        digest: chA.digest,
+        places: 3,
+        minimums: { codex: 0.1 },
+        choices: [{
+          key: key2355,
+          worker: "claude-opus-5-5",
+          tool: "claude-code",
+          effort: "high",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: false,
+          fitsCapacity: true,
+        }],
+      },
+    });
+    await directorCommand([
+      "dispatch-claude",
+      runA.runId,
+      EPIC_SCOPE.repository,
+      "2355",
+      fx.root,
+      "claude-opus-5-5",
+      "high",
+      "Implement with Claude in 3rd place",
+      "off",
+    ], claudeCmdOpts);
+    assertEquals(claudeLaunches, 1);
+
+    // Record worktree for the finished Claude worker.
+    const savedA = await readRun(runA.runId, dirA);
+    if (!("record" in savedA)) throw new Error("missing runA");
+    const claudeAssign = activeAssignment(savedA.record, key2355)!;
+    assertEquals(claudeAssign.handoffs[0].terminalOrigin?.id, term.id);
+    await recordAssignmentProgress(runA.runId, claudeAssign.key, claudeAssign.handoffs[0].id, {
+      worktree: fx.root,
+      worktreeDigest: "a".repeat(64),
+    }, dirA);
+
+    // Now occupy the 3rd place in the sibling run (finished Claude released its place!) -> 3/3 full -> continuation refuses!
+    const live3 = await claimAssignment(siblingRun.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 503,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+    }, dirSibling);
+    await assertRejects(
+      () =>
+        directorCommand(["resume-claude", runA.runId, claudeAssign.key, "Continue"], {
+          ...claudeCmdOpts,
+          verifyAgyWorktree: () => Promise.resolve(true),
+          verifySession: () => Promise.resolve(true),
+          isIdle: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve("a".repeat(64)),
+        }),
+      Error,
+      "No workstream place",
+    );
+
+    // Finish live1 -> frees a place -> Claude continuation immediately succeeds!
+    await recordOutcome(siblingRun.runId, live1.key, live1.handoffId, {
+      reportedModel: "gpt-6.1-terra",
+      observedEffort: "high",
+      sessionRef: "worker-501",
+      turnStatus: "finished",
+    }, dirSibling);
+    await directorCommand(["resume-claude", runA.runId, claudeAssign.key, "Continue"], {
+      ...claudeCmdOpts,
+      verifyAgyWorktree: () => Promise.resolve(true),
+      verifySession: () => Promise.resolve(true),
+      isIdle: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("a".repeat(64)),
+    });
+    assertEquals(claudeLaunches, 2);
+
+    // Release live3, then exercise agy/Antigravity worker separately in a second terminal!
+    await recordOutcome(
+      siblingRun.runId,
+      live3.key,
+      live3.handoffId,
+      { notStarted: true },
+      dirSibling,
+    );
+
+    const term2 = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/default:303:%2",
+      tmuxSocket: "/tmp/tmux-1000/default",
+      tmuxServerPid: 303,
+      tmuxPane: "%2",
+      tty: "/dev/pts/2",
+    };
+    const SESSION_D = "0d0d0d0d-4444-4ddd-8ddd-0d0d0d0d0d0d";
+    await fx.session(SESSION_D);
+    await fx.invocation(SESSION_D, "urgent issues web-jam-tools");
+    const dirB = fx.options(SESSION_D, { readTerminalOrigin: () => Promise.resolve(term2) });
+    const runB = await startRun({
+      kind: "urgent",
+      repository: EPIC_SCOPE.repository,
+      goal: "Urgent Neon",
+    }, dirB);
+    // Occupy 2 places in term2 via external standalone helpers -> 3rd place for agy succeeds!
+    const dirBWithHelpers = fx.options(SESSION_D, {
+      readTerminalOrigin: () => Promise.resolve(term2),
+      readExternalJobs: () =>
+        Promise.resolve([
+          { id: "standalone-1", tool: "helper" as const, terminalOrigin: term2 },
+          { id: "standalone-2", tool: "helper" as const, terminalOrigin: term2 },
+        ]),
+    });
+
+    const agyReadiness: ReadinessSource = {
+      issue: () =>
+        Promise.resolve({
+          state: "OPEN",
+          labels: ["Neon"],
+          body: "",
+          totalBlockedBy: 0,
+          openBlockedBy: 0,
+        }),
+      blockers: () => Promise.resolve([]),
+      existingWork: () => Promise.resolve(false),
+      modelLabels: loadModelLabels,
+    };
+    const key2360 = `${EPIC_SCOPE.repository.toLowerCase()}#2360`;
+    const discover2360 = () =>
+      Promise.resolve({
+        selected: [{
+          ref: { repo: EPIC_SCOPE.repository, number: 2360 },
+          title: "Neon task",
+          body: "",
+          state: "open" as const,
+          epic: false,
+          priority: "Urgent" as const,
+          labels: ["Neon"],
+        }],
+        issues: [{
+          ref: { repo: EPIC_SCOPE.repository, number: 2360 },
+          title: "Neon task",
+          body: "",
+          state: "open" as const,
+          epic: false,
+          priority: "Urgent" as const,
+          labels: ["Neon"],
+        }],
+        children: [],
+        dependencies: [],
+        dependencyClear: [{
+          ref: { repo: EPIC_SCOPE.repository, number: 2360 },
+          title: "Neon task",
+          body: "",
+          state: "open" as const,
+          epic: false,
+          priority: "Urgent" as const,
+          labels: ["Neon"],
+        }],
+        cycles: [],
+        unverified: [],
+        selectedComplete: true,
+      });
+    let agyLaunches = 0;
+    const agyCmdOpts = {
+      director: dirBWithHelpers,
+      discover: discover2360,
+      readiness: agyReadiness,
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities: () =>
+          Promise.resolve({
+            codex: { status: "available" as const, remaining: [0.9, 0.9] },
+            "claude-code": { status: "unknown" as const, remaining: [] },
+            "agy-gemini": { status: "available" as const, remaining: [0.9, 0.9] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          }),
+      },
+      toolCapacity: () => Promise.resolve("available" as const),
+      reviewRanks: () => Promise.resolve({ neon: 3, astra: 5 }),
+      queueSource: { inspect: () => Promise.reject(new Error("no PRs")) },
+      verifyAgyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve("b".repeat(64)),
+      launchAgy: () => {
+        agyLaunches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "gemini-4-neon-high",
+            sessionRef: "agy-conv-3rd",
+            exitCode: 0,
+          },
+          turn: "finished" as const,
+          worktree: fx.root,
+        });
+      },
+    };
+    const chB = await directorCommand(["challenge-plan", runB.runId], agyCmdOpts) as {
+      digest: string;
+    };
+    await directorCommand(["attest-plan", runB.runId], {
+      ...agyCmdOpts,
+      assessmentInput: {
+        digest: chB.digest,
+        places: 3,
+        minimums: { codex: 0.1, "agy-gemini": 0.1 },
+        choices: [{
+          key: key2360,
+          worker: "gemini-4-neon-high",
+          tool: "agy",
+          effort: "high",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: false,
+          fitsCapacity: true,
+        }],
+      },
+    });
+    await directorCommand([
+      "dispatch-agy",
+      runB.runId,
+      EPIC_SCOPE.repository,
+      "2360",
       fx.root,
       "gemini-4-neon-high",
       "high",
