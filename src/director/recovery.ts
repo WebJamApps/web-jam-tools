@@ -3,7 +3,8 @@ import type { DiscoveryProducer } from "./discovery_seam.ts";
 import type { PlanEvidence } from "./plan.ts";
 import { replanRun } from "./plan_run.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
-import { ACTIVE_STATUSES, type Assignment } from "./record.ts";
+import { revalidateOperatorLimits } from "./operator_capacity.ts";
+import { ACTIVE_STATUSES, allowanceForWorker, type Assignment } from "./record.ts";
 import { type DirectorOptions, finishRecovery, releaseRecoveryHold, resumeRun } from "./run.ts";
 import { readRun } from "./store.ts";
 
@@ -130,6 +131,12 @@ export async function resumeAndReconcile(
   await refreshReviewQueue(id, currentSources.queue, undefined, recoveryOptions);
   const current = await readRun(id, recoveryOptions);
   if (!("record" in current)) throw new Error("The run cannot be read during recovery");
+  const operatorLimits = await revalidateOperatorLimits(id, recoveryOptions);
+  const unverifiedAllowances = new Set(
+    operatorLimits.reports.filter((item) => item.status === "unverified").map((item) =>
+      item.allowance
+    ),
+  );
   const report = [];
   const holds = new Set<string>();
   for (
@@ -152,9 +159,13 @@ export async function resumeAndReconcile(
     }
     const pendingHandoff = !assignment.handoffs.at(-1)?.outcome;
     const uncertainPush = assignment.prAction?.launchConsumed === true;
+    const allowance = assignment.allowance ?? allowanceForWorker(assignment.worker);
+    const unverifiedLimit = !operatorLimits.valid ||
+      (allowance !== undefined && unverifiedAllowances.has(allowance));
     if (
       evidence.worker !== "stopped" || evidence.worktree === "changed" ||
       evidence.worktree === "unknown" || pendingHandoff || uncertainPush ||
+      unverifiedLimit ||
       assignment.status === "uncertain" || assignment.status === "identity-mismatch" ||
       (assignment.continuation && !assignment.continuation.outcome)
     ) holds.add(assignment.key);
@@ -188,5 +199,11 @@ export async function resumeAndReconcile(
     [...holds],
     recoveryOptions,
   );
-  return { kind: "reconciled" as const, record: saved, assignments: report, outstandingTransfers };
+  return {
+    kind: "reconciled" as const,
+    record: saved,
+    assignments: report,
+    outstandingTransfers,
+    operatorLimits: operatorLimits.reports,
+  };
 }

@@ -9,7 +9,11 @@ import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
-import { type Allowance, operatorCapacity } from "./operator_capacity.ts";
+import {
+  type Allowance,
+  inspectOperatorCapacity,
+  type OperatorCapacityState,
+} from "./operator_capacity.ts";
 import { type Capacity, readAgyBalances } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { readNativeWorkers } from "./native_capacity.ts";
@@ -94,16 +98,18 @@ export async function planningCapacities(
     readAgyBalances(options.now?.(), options.env),
     Promise.all(
       (["codex", "claude-code", "agy-gemini", "agy-claude-gpt"] as const).map((name) =>
-        operatorCapacity(runId, name, options)
+        inspectOperatorCapacity(runId, name, options)
       ),
     ),
   ]);
-  const merge = (provider: Capacity, report: Capacity | "none", remaining: number[]) => ({
-    status: provider === "exhausted" || report === "exhausted"
+  const merge = (provider: Capacity, report: OperatorCapacityState, remaining: number[]) => ({
+    status: provider === "exhausted" || report.status === "exhausted"
       ? "exhausted" as const
-      : report === "unknown"
+      : report.invalid
       ? "unknown" as const
-      : provider === "available" || report === "available"
+      : report.expired
+      ? (provider === "available" ? "available" as const : "unknown" as const)
+      : provider === "available" || report.status === "available"
       ? "available" as const
       : "unknown" as const,
     remaining,
@@ -520,8 +526,37 @@ export async function readAssessedPlan(
     saved.sessionId !== record.coordinator.sessionId
   ) throw new Error("Current planning judgments are required");
   const current = await challengePlan(runId, discover, options, source);
+  let eligibilityCapacities = current.capacities;
   if (saved.digest !== current.digest) {
-    throw new Error("Planning evidence changed; reassess the plan");
+    // If only an availability report expired during planning, refresh that balance and keep
+    // all other verified decisions while holding assignments whose balance is now unavailable.
+    const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+    const states = await Promise.all(
+      names.map((name) => inspectOperatorCapacity(runId, name, options)),
+    );
+    const expiredAvailable = names.filter((name, index) =>
+      states[index].kind === "available" && states[index].expired === true &&
+      !states[index].invalid && current.capacities[name].status !== "available"
+    );
+    if (expiredAvailable.length > 0) {
+      const subsets = 1 << expiredAvailable.length;
+      for (let mask = 1; mask < subsets; mask++) {
+        const priorCapacities: PlanningCapacities = { ...current.capacities };
+        for (let bit = 0; bit < expiredAvailable.length; bit++) {
+          if ((mask & (1 << bit)) !== 0) {
+            const name = expiredAvailable[bit];
+            priorCapacities[name] = { ...current.capacities[name], status: "available" };
+          }
+        }
+        if (await planDigest({ ...current, capacities: priorCapacities }) === saved.digest) {
+          eligibilityCapacities = priorCapacities;
+          break;
+        }
+      }
+    }
+    if (eligibilityCapacities === current.capacities) {
+      throw new Error("Planning evidence changed; reassess the plan");
+    }
   }
   const issues = new Map(current.snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
   const work = new Map(current.work.map((item) => [item.key, item.state]));
@@ -590,9 +625,9 @@ export async function readAssessedPlan(
       !eligibleChoice(
         issue,
         choice,
-        current.capacities,
+        eligibilityCapacities,
         record.staleAssessment as Parameters<typeof eligibleChoice>[3],
-        current.digest,
+        saved.digest,
         record.coordinator.sessionId,
         options.now?.() ?? new Date(),
       )
