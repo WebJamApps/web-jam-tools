@@ -68,7 +68,8 @@ export async function readExternalLocalJobs(
       [[ "$arg" =~ ^[A-Za-z0-9_-]{1,128}$ ]] && session="$arg"
       next=; continue
     fi
-    case "$arg" in -p|--print) print=1; break;; --conversation|--resume) next=session;; esac
+    if [ "$next" = prompt ]; then next=; continue; fi
+    case "$arg" in -p|--print) print=1; next=prompt;; --conversation|--resume) next=session;; esac
   done < "$dir/cmdline"
   [ -n "$tool" ] && [ "$print" = 1 ] || continue
   cwd=$(readlink -f "$dir/cwd" 2>/dev/null) || cwd=
@@ -627,6 +628,34 @@ export async function countTerminalLiveJobs(
   const representedNative = new Set<string>();
   const matchedExternalIndices = new Set<number>();
   const externalJobs = input.externalJobs ?? [];
+  const anonymousMatches = new Map<number, Assignment>();
+  for (let i = 0; i < externalJobs.length; i++) {
+    const ext = externalJobs[i];
+    if (ext.sessionRef || !ext.worktree || !ext.tool || !ext.terminalOrigin) continue;
+    const path = await canonicalPath(ext.worktree);
+    const peers = await Promise.all(
+      externalJobs.map(async (other) =>
+        !other.sessionRef && other.tool === ext.tool && !!other.worktree &&
+        sameTerminalOrigin(other.terminalOrigin, ext.terminalOrigin) === true &&
+        await canonicalPath(other.worktree) === path
+      ),
+    );
+    if (peers.filter(Boolean).length !== 1) continue;
+    const candidates: Assignment[] = [];
+    for (const run of input.runs) {
+      for (const assignment of run.assignments.filter(isActive)) {
+        const handoff = assignment.handoffs.at(-1);
+        const checkout = assignment.worktree ?? handoff?.started?.worktree ??
+          assignment.prAction?.worktree;
+        if (
+          handoff && checkout && assignment.worker.tool === ext.tool &&
+          sameTerminalOrigin(assignmentOrigin(assignment), ext.terminalOrigin) === true &&
+          await canonicalPath(checkout) === path
+        ) candidates.push(assignment);
+      }
+    }
+    if (candidates.length === 1) anonymousMatches.set(i, candidates[0]);
+  }
   let elsewhereCount = 0;
   let finishedClaimCount = 0;
 
@@ -721,7 +750,12 @@ export async function countTerminalLiveJobs(
         const matches = (!!ext.handoffId && ext.handoffId === handoff.id) ||
           (!!ext.continuationId && ext.continuationId === assignment.continuation?.id) ||
           (!!ext.nativePath && !!nativePath && ext.nativePath === nativePath) ||
-          (!!ext.sessionRef && ext.tool === assignment.worker.tool && sessions.has(ext.sessionRef));
+          (!!ext.sessionRef && ext.tool === assignment.worker.tool &&
+            sessions.has(ext.sessionRef) &&
+            externalJobs.filter((other) =>
+                other.tool === ext.tool && other.sessionRef === ext.sessionRef
+              ).length === 1) ||
+          anonymousMatches.get(i) === assignment;
         if (matches) {
           matchedExternalIndices.add(i);
           externalMatchesRunning = true;
@@ -802,7 +836,9 @@ export async function countTerminalLiveJobs(
       elsewhereCount++;
       continue;
     }
-    const dedupKey = ext.handoffId
+    const dedupKey = /^pid:\d+$/.test(ext.id)
+      ? `external:${ext.id}`
+      : ext.handoffId
       ? `handoff-ref:${ext.handoffId}`
       : ext.sessionRef
       ? `session-ref:${ext.tool ?? "any"}:${ext.sessionRef}`

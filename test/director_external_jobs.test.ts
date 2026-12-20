@@ -1,6 +1,10 @@
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { readExternalLocalJobs } from "../src/director/terminal_capacity.ts";
+import { countTerminalLiveJobs, type ExternalLocalJob } from "../src/director/terminal_capacity.ts";
+import { claimAssignment, startRun } from "../src/director/run.ts";
+import { readRun } from "../src/director/store.ts";
+import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 Deno.test("production external snapshot finds print workers but not an interactive agy process", async () => {
   const dir = await Deno.makeTempDir();
@@ -19,7 +23,7 @@ Deno.test("production external snapshot finds print workers but not an interacti
     }).spawn();
   const print = spawn(agy, ["--conversation", "fixture-session", "-p", "fixture"]);
   const interactive = spawn(agy, []);
-  const claudePrint = spawn(claude, ["-p", "fixture"]);
+  const claudePrint = spawn(claude, ["-p", "fixture", "--resume", "claude-session"]);
   try {
     let jobs = await readExternalLocalJobs(undefined);
     for (
@@ -35,7 +39,12 @@ Deno.test("production external snapshot finds print workers but not an interacti
     assertEquals(found.tool, "agy");
     assertEquals(found.sessionRef, "fixture-session");
     assertEquals(found.worktree, dir);
-    assert(jobs.some((j) => j.id === `pid:${claudePrint.pid}` && j.tool === "claude-code"));
+    assert(
+      jobs.some((j) =>
+        j.id === `pid:${claudePrint.pid}` && j.tool === "claude-code" &&
+        j.sessionRef === "claude-session"
+      ),
+    );
     assert(!jobs.some((j) => j.id === `pid:${interactive.pid}`));
   } finally {
     for (const child of [print, interactive, claudePrint]) await child.stdin.close();
@@ -43,6 +52,55 @@ Deno.test("production external snapshot finds print workers but not an interacti
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("anonymous print snapshot matches only a unique compatible handoff", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const origin = { kind: "tty" as const, id: "tty:/dev/pts/81", tty: "/dev/pts/81" };
+    const options = fx.options(SESSION_A, {
+      readTerminalOrigin: () => Promise.resolve(origin),
+      readExternalJobs: () => Promise.resolve([]),
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 9001,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, options);
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const handoff = saved.record.assignments[0].handoffs[0];
+    handoff.started = {
+      sessionRef: "known-session",
+      reportedModel: "gemini-4-neon-high",
+      worktree: fx.root,
+    };
+    const external = {
+      id: "pid:9999",
+      tool: "agy" as const,
+      worktree: fx.root,
+      terminalOrigin: origin,
+    };
+    const count = (externalJobs: ExternalLocalJob[]) =>
+      countTerminalLiveJobs({
+        currentTerminal: origin,
+        coordinatorSessionId: SESSION_A,
+        runs: [saved.record],
+        nativeListing: { "/root": "running" },
+        externalJobs,
+      });
+    assertEquals((await count([external])).occupied, 1);
+    assertEquals((await count([{ ...external, sessionRef: "other-session" }])).occupied, 2);
+    assertEquals((await count([external, { ...external, id: "pid:10000" }])).occupied, 3);
+    assertEquals(
+      (await count([
+        { ...external, sessionRef: "known-session" },
+        { ...external, id: "pid:10000", sessionRef: "known-session" },
+      ])).occupied,
+      3,
+    );
+  }));
 
 Deno.test("production external snapshot associates a print worker with its real terminal", async () => {
   const dir = await Deno.makeTempDir();
