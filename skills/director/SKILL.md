@@ -210,25 +210,29 @@ the prior worker, checkout, refs, findings and current capacity must still match
 launched turn stays held.
 
 For a current direct human report that an allowance is exhausted, use
-`challenge-limit <run-id> <allowance>` (or pass `<message-id>` when an unrelated reply arrived
-after a dated outage message) and inspect Josh's actual message. If it reports that specific
-allowance exhausted, send `{"digest":"<challenge digest>","exhausted":true}` on stdin to
-`attest-limit` with the same arguments, adding `"resetUntil"` (and `"timeZone"` when omitted from
-the message) if a reset deadline is given, plus `"messageId"`, `"interveningDigest"` and
-`"noSupersedingCorrection":true` after verifying any later replies did not supersede it; display
-the returned resolved reset instant to Josh. Accepted allowance names are `codex`, `claude-code`,
-`agy-gemini` and `agy-claude-gpt`; each allowance is tracked independently. Use
-`correct-limit <run-id> <allowance>` with `{"digest":"<challenge digest>","corrected":true}` (and
-optional `"available":true` or updated `"resetUntil"`/`"timeZone"`) for a newer explicit correction
-that clears, marks available, or shortens an active outage. For `codex`, `agy-gemini` and
-`agy-claude-gpt`, `reconcile-limit <run-id> <allowance>` clears an expired limit once a fresh
-provider check proves capacity. If another allowance lacks a verified balance, keep its dependent
-work on hold.
+`challenge-limit <run-id> <allowance> [<message-id>]` (pass `<message-id>` only when an unrelated
+reply arrived after a dated outage message) and inspect Josh's actual message. If it reports that
+specific allowance exhausted, send `{"digest":"<challenge digest>","exhausted":true}` on stdin to
+`attest-limit <run-id> <allowance>` (two positional arguments only). When Josh states a reset
+deadline, include `"resetUntil"` in the JSON, and include `"timeZone"` only when he stated or
+confirmed an unambiguous zone—if the time zone or clock time is missing or ambiguous, ask Josh
+rather than guessing. When re-challenging an earlier dated message, put its original ID in the JSON
+as `"messageId"`, and include `"interveningDigest"` and `"noSupersedingCorrection":true` only when
+`challenge-limit` returned an `interveningDigest` after you inspect every later message and verify
+none superseded it; display the returned resolved reset instant to Josh. Accepted allowance names
+are `codex`, `claude-code`, `agy-gemini` and `agy-claude-gpt`; each allowance is tracked
+independently. Use `correct-limit <run-id> <allowance>` with
+`{"digest":"<challenge digest>","corrected":true}` (and optional `"available":true`, or updated
+`"resetUntil"` and confirmed `"timeZone"`) for a newer explicit correction that clears, marks
+available, or shortens an active outage. For `codex`, `agy-gemini` and `agy-claude-gpt`,
+`reconcile-limit <run-id> <allowance>` clears an expired limit once a fresh provider check proves
+capacity. If another allowance lacks a verified balance, keep its dependent work on hold.
 
-If Josh directly reports usable capacity for a named allowance, use `challenge-limit` and send
-`{"digest":"<challenge digest>","available":true}` on stdin to `attest-availability` with the same
-arguments. Active exhaustion or an exhausted provider window wins. Availability entries stay scoped
-to the current session and expire after five minutes without hiding later provider checks.
+If Josh directly reports usable capacity for a named allowance, use
+`challenge-limit <run-id> <allowance>` and send `{"digest":"<challenge digest>","available":true}`
+on stdin to `attest-availability <run-id> <allowance>`. Active exhaustion or an exhausted provider
+window wins. Availability entries stay scoped to the current session and expire after five minutes
+without hiding later provider checks.
 
 Show pending questions as they arise, continue unrelated work, and keep guarded confirmation and
 merge decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
