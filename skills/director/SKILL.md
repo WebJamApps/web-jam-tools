@@ -95,13 +95,8 @@ challenge changes or a new session takes ownership. An issue with historical rel
 hold until its contributors can be verified. During resume, if fresh planning judgments are
 required, use these same commands and then retry `resume <run-id>`.
 
-Stay with the run Josh selected. Inspect other Director runs read-only for ownership, dependencies
-and local terminal capacity; leave their workers, claims, questions and approvals with their
-owners. Never suggest switching terminals or resuming another run, or send an alert, just because
-another run's worker stopped or its result is unclear (see "When another Director owns the work"
-in the design). If a prerequisite belongs to another run, name that dependency when reporting
-progress and continue independent eligible work. Only a verified request from Josh selecting the
-other run transfers control under the recovery rules.
+Stay with the run Josh selected and follow "When another Director owns the work" in the design
+when reporting progress, checking dependencies, or handling ownership across runs.
 
 Two Directors may run Neon concurrently in separate Antigravity conversations and isolated
 checkouts ("Two Directors using Neon" in the design). Never infer worker ownership from model name,
