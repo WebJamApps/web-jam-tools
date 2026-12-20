@@ -4,8 +4,19 @@ import type { PlanEvidence } from "./plan.ts";
 import { replanRun } from "./plan_run.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
 import { revalidateOperatorLimits } from "./operator_capacity.ts";
-import { ACTIVE_STATUSES, allowanceForWorker, type Assignment } from "./record.ts";
-import { type DirectorOptions, finishRecovery, releaseRecoveryHold, resumeRun } from "./run.ts";
+import {
+  ACTIVE_STATUSES,
+  allowanceForWorker,
+  type Assignment,
+  prestartRefusalReason,
+} from "./record.ts";
+import {
+  type DirectorOptions,
+  finishRecovery,
+  recoverFailedPrLaunch,
+  releaseRecoveryHold,
+  resumeRun,
+} from "./run.ts";
 import { readRun } from "./store.ts";
 
 function unresolvedIntent(
@@ -38,12 +49,13 @@ export async function reconcileHeldAssignment(
   sources: {
     inspect: NonNullable<RecoverySources["inspect"]>;
     checkPlan: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
+    checkObsoletePlan?: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
   },
   options: DirectorOptions = {},
 ) {
   const saved = await readRun(runId, options);
   if (
-    !("record" in saved) ||
+    !("record" in saved) || saved.record.recoveryPending !== undefined ||
     !saved.record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())
   ) {
     throw new Error("The assignment has no recovery hold");
@@ -54,6 +66,110 @@ export async function reconcileHeldAssignment(
   const transfer = saved.record.transferIntents?.find((item) =>
     item.assignment.toLowerCase() === key.toLowerCase() && item.status !== "completed"
   );
+  if (/^pr:/i.test(key) && !transfer) {
+    if (
+      [...saved.record.routingIntents ?? [], ...saved.record.staleIntents ?? []].some((intent) =>
+        intent.assignment.toLowerCase() === key.toLowerCase() &&
+        unresolvedIntent(saved.record, intent)
+      )
+    ) throw new Error("An earlier launch outcome remains uncertain");
+    const latest = current ??
+      saved.record.assignments.findLast((item) => item.key.toLowerCase() === key.toLowerCase());
+    const action = latest?.prAction;
+    const handoff = latest?.handoffs.at(-1);
+    if (!latest || latest.targetKind !== "pr" || !action || !latest.pullRequest || !handoff) {
+      throw new Error("The held pull request has no verifiable saved attempt");
+    }
+    if (
+      saved.record.repairCheckouts?.some((claim) =>
+        !["consumed", "cancelled"].includes(claim.status) &&
+        claim.repository.toLowerCase() === latest.repository.toLowerCase() &&
+        claim.number === latest.number
+      )
+    ) throw new Error("An unresolved repair checkout claim remains");
+    if (current?.status === "dispatched") {
+      const observed = await sources.inspect(structuredClone(current));
+      if (observed?.worker === "running") {
+        throw new Error(
+          "A pull request worker is still running; reconnect and keep its assignment",
+        );
+      }
+      throw new Error("A dispatched pull request worker cannot be cleared as a failed launch");
+    }
+    if (current?.status === "identity-mismatch") {
+      throw new Error("The pull request worker identity mismatch requires reconciliation");
+    }
+    if (action.launchConsumed === true) {
+      throw new Error(
+        "An external action outcome remains uncertain: the PR launch was already consumed",
+      );
+    }
+    if (
+      handoff.started || latest.worker.sessionRef || handoff.outcome?.sessionRef ||
+      latest.continuation
+    ) {
+      throw new Error("An external action outcome remains uncertain");
+    }
+    if (
+      saved.record.reviewPosts?.some((post) =>
+        post.handoffId === handoff.id ||
+        (post.key.toLowerCase() === key.toLowerCase() && post.head === action.head &&
+          post.baseTip === action.baseTip &&
+          (post.baseBranch === undefined || post.baseBranch === action.baseBranch))
+      )
+    ) {
+      throw new Error("A guarded review post already exists for this pull request attempt");
+    }
+    if (
+      !prestartRefusalReason(latest)
+    ) {
+      throw new Error(
+        "A recorded launch refusal before worker start is required to clear this PR hold",
+      );
+    }
+    if (current) {
+      if (
+        (current.status !== "intended" && current.status !== "uncertain") ||
+        (handoff.outcome && handoff.outcome.status !== "uncertain")
+      ) {
+        throw new Error("The active pull request attempt cannot be recorded as failed");
+      }
+    } else if (latest.status !== "failed" || handoff.outcome?.status !== "failed") {
+      throw new Error("The saved pull request attempt is not a recorded failed launch");
+    }
+    const evidence = await sources.inspect(structuredClone(latest));
+    if (evidence?.worker === "running") {
+      throw new Error("A conflicting reviewer or worker process is still running");
+    }
+    if (!evidence || evidence.worker !== "stopped" || evidence.worktree !== "unchanged") {
+      throw new Error("Worker or worktree evidence is not safe for PR recovery");
+    }
+    const currentPlan = await sources.checkPlan(structuredClone(saved.record), key) === true;
+    const obsolete = !currentPlan && sources.checkObsoletePlan &&
+      await sources.checkObsoletePlan(structuredClone(saved.record), key) === true;
+    if (!currentPlan && !obsolete) {
+      throw new Error("The current PR queue or review eligibility does not authorize recovery");
+    }
+    return await recoverFailedPrLaunch(
+      runId,
+      key,
+      handoff.id,
+      JSON.stringify(saved.record),
+      prestartRefusalReason(latest)!,
+      options,
+      obsolete
+        ? async (record) => {
+          const refreshed = record.assignments.findLast((item) =>
+            item.key.toLowerCase() === key.toLowerCase()
+          );
+          if (!refreshed) return false;
+          const observed = await sources.inspect(structuredClone(refreshed));
+          return observed?.worker === "stopped" && observed.worktree === "unchanged" &&
+            await sources.checkObsoletePlan!(record, key) === true;
+        }
+        : undefined,
+    );
+  }
   const prelaunch = [...saved.record.routingIntents ?? [], ...saved.record.staleIntents ?? []]
     .some((intent) =>
       intent.assignment.toLowerCase() === key.toLowerCase() &&

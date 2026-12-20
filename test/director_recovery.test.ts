@@ -1,6 +1,12 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
 import {
+  hasRemoteActivitySinceAttempt,
+  livePrRecoveryPlan,
+} from "../src/director/recovery_plan.ts";
+import { reviewQueue } from "../src/director/review_queue.ts";
+import {
+  associateVerifiedIssuePr,
   claimAssignment,
   claimContinuation,
   claimPullRequestAction,
@@ -8,11 +14,16 @@ import {
   consumePrLaunch,
   recordAssignmentProgress,
   recordOutcome,
+  recordPrLaunchRefusal,
+  recordQuestion,
   refreshPullRequestRun,
   startRun,
 } from "../src/director/run.ts";
+import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
+import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
+import type { WorkerRef } from "../src/director/record.ts";
 import { directorCommand } from "../scripts/director.ts";
-import { readRun, runPaths } from "../src/director/store.ts";
+import { newRunId, readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
@@ -25,6 +36,68 @@ import {
 
 const repo = EPIC_SCOPE.repository;
 const head = "b".repeat(40), base = "a".repeat(40);
+Deno.test("recovery distinguishes earlier human feedback from signed review and uncertain activity", () => {
+  const intendedAt = "2026-12-20T14:00:00.000Z";
+  const review = {
+    body: "Please fix the line",
+    submittedAt: "2026-12-20T13:00:00.000Z",
+    commit: { oid: head },
+  };
+  assertEquals(
+    hasRemoteActivitySinceAttempt({ reviews: [review], comments: [] }, intendedAt, head),
+    false,
+  );
+  assertEquals(
+    hasRemoteActivitySinceAttempt(
+      {
+        reviews: [{
+          ...review,
+          body: "## PR Review Summary\n🤖 Reviewed by Codex — GPT-6.3 Astra",
+        }],
+        comments: [],
+      },
+      intendedAt,
+      head,
+    ),
+    true,
+  );
+  for (
+    const findings of [
+      null,
+      {},
+      { reviews: [null], comments: [] },
+      { reviews: [{ ...review, submittedAt: null }], comments: [] },
+      { reviews: [], comments: [null] },
+      { reviews: [], comments: [{ createdAt: "bad" }] },
+      { reviews: [], comments: [{ createdAt: intendedAt }] },
+    ]
+  ) assertEquals(hasRemoteActivitySinceAttempt(findings, intendedAt, head), true);
+  assertEquals(hasRemoteActivitySinceAttempt({ reviews: [], comments: [] }, "bad", head), true);
+  assertEquals(
+    hasRemoteActivitySinceAttempt(
+      { reviews: [], comments: [{ submittedAt: "2026-12-20T13:00:00.000Z" }] },
+      intendedAt,
+      head,
+    ),
+    false,
+  );
+  assertEquals(
+    hasRemoteActivitySinceAttempt(
+      { reviews: [{ ...review, submittedAt: intendedAt }], comments: [] },
+      intendedAt,
+      head,
+    ),
+    true,
+  );
+  assertEquals(
+    hasRemoteActivitySinceAttempt(
+      { reviews: [{ ...review, commit: null }], comments: [] },
+      intendedAt,
+      head,
+    ),
+    true,
+  );
+});
 function pr(number: number): PullRequest {
   return {
     repository: repo,
@@ -108,6 +181,235 @@ Deno.test("production recovery plan releases only a stopped issue worker with fr
     const saved = await readRun(run.runId, director);
     assert("record" in saved);
     assertEquals(saved.record.recoveryHolds, []);
+  }));
+
+Deno.test("guarded recovery retires a legacy failed review after a verified base advance without replaying it", () =>
+  withDirectorFixture(async (fixture) => {
+    const now = new Date("2026-12-20T14:00:00.000Z"), advanced = "c".repeat(40);
+    const number = 2330, digest = "d".repeat(64);
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fixture.options(SESSION_A, { now: () => now });
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    let liveTip = base, liveHead = head, branchName = "dev", changedCheckout = false;
+    let inspectWorker: "stopped" | "running" | "unknown" = "stopped";
+    let ancestry: "verified" | "unrelated" | "second-read-fails" | "moves-source" = "verified",
+      ancestryCalls = 0;
+    let sourceBranch = "feature";
+    let remoteReview = false, selectCalls = 0;
+    let staleReview: "head" | "base" | "branch" | undefined;
+    const currentPr = () => ({
+      ...pr(number),
+      head: liveHead,
+      baseBranch: branchName,
+      headBranch: sourceBranch,
+    });
+    const pullRequests = {
+      open: () => Promise.resolve([currentPr()]),
+      read: () => Promise.resolve(currentPr()),
+      baseTip: () => Promise.resolve(liveTip),
+    };
+    const source = {
+      pullRequests,
+      baseAdvanced: (_repo: string, oldTip: string, newTip: string) => {
+        ancestryCalls++;
+        if (ancestry === "unrelated" || ancestry === "second-read-fails" && ancestryCalls === 2) {
+          return Promise.reject(new Error("unverified ancestry"));
+        }
+        assertEquals([oldTip, newTip], [base, advanced]);
+        if (ancestry === "moves-source" && ancestryCalls === 2) sourceBranch = "moved-feature";
+        return Promise.resolve();
+      },
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: currentPr(),
+          currentBaseTip: liveTip,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: {
+            head: liveHead,
+            baseTip: liveTip,
+            baseBranch: branchName,
+            reportedBase: base,
+            reportedBaseState: liveTip === base ? "current" as const : "ancestor" as const,
+            state: liveTip === base ? "current" as const : "behind" as const,
+          },
+          version: { head: liveHead, baseTip: liveTip, state: "not-applicable" as const },
+          review: {
+            findings: {
+              reviews: remoteReview
+                ? [{
+                  body: "## PR Review Summary\n🤖 Reviewed by Codex — GPT-6.3 Astra",
+                  submittedAt: "2026-12-20T13:00:00.000Z",
+                  commit: { oid: head },
+                }]
+                : [],
+              comments: [],
+            },
+            head: staleReview === "head" ? "f".repeat(40) : liveHead,
+            baseTip: staleReview === "base" ? base : liveTip,
+            baseBranch: staleReview === "branch" ? "other" : branchName,
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+      select: (
+        _repo: string,
+        _number: number,
+        worker: WorkerRef,
+        skill: "pr-review" | "fix-pr",
+      ) => {
+        selectCalls++;
+        return Promise.resolve({
+          eligible: true,
+          workerSettingsVerified: true,
+          contributors: ["Terra"],
+          model: worker.model,
+          skill,
+          action: "review" as const,
+          reviewer: "Neon",
+          reason: "independent",
+        });
+      },
+      checkout: () => Promise.resolve(changedCheckout ? "e".repeat(64) : digest),
+      stopped: () => Promise.resolve(true),
+    };
+    await refreshPullRequestRun(run.runId, pullRequests, options);
+    const handoff = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number,
+        skill: "pr-review",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+        worktree: "/tmp/fix-pr-2330",
+        instructions: "Review independently.",
+      },
+      source,
+      options,
+    );
+    await recordOutcome(run.runId, handoff.key, handoff.handoffId, { notStarted: true }, options);
+    const stored = await readRun(run.runId, options);
+    assert("record" in stored);
+    const failed = stored.record.assignments.at(-1)!;
+    const previous = structuredClone(failed);
+    previous.skill = "fix-pr";
+    previous.status = "completed";
+    previous.endedReason = "Verified PR action result";
+    previous.worker.sessionRef = "prior-worker";
+    previous.prAction!.action = "fix-implementer";
+    previous.prAction!.launchConsumed = true;
+    previous.handoffs[0].id = crypto.randomUUID();
+    previous.handoffs[0].outcome = {
+      status: "dispatched",
+      recordedAt: now.toISOString(),
+      reason: "verified",
+      reportedModel: previous.worker.model,
+      sessionRef: "prior-worker",
+    };
+    stored.record.assignments.unshift(previous);
+    stored.record.recoveryHolds = [handoff.key.toLowerCase(), `pr:${repo.toLowerCase()}#99`];
+    stored.record.repairCheckouts = [{
+      id: crypto.randomUUID(),
+      repository: repo,
+      number,
+      head,
+      baseBranch: "dev",
+      baseTip: base,
+      path: "/tmp/fix-pr-2330",
+      status: "consumed",
+      digest,
+    }];
+    await saveRecord(stored.record, options);
+    liveTip = advanced;
+    const recover = () =>
+      directorCommand(["reconcile-held", run.runId, handoff.key], {
+        director: options,
+        prHandoffSource: source,
+        recoveryInspect: () =>
+          Promise.resolve({
+            worker: inspectWorker,
+            worktree: changedCheckout ? "changed" as const : "unchanged" as const,
+          }),
+      });
+    const stillHeld = async () => {
+      const state = await readRun(run.runId, options);
+      assert("record" in state);
+      assert(state.record.recoveryHolds?.includes(handoff.key.toLowerCase()));
+      assertEquals(state.record.prRecoveryDecisions?.length ?? 0, 0);
+    };
+    ancestry = "unrelated";
+    await assertRejects(recover);
+    await stillHeld();
+    ancestry = "second-read-fails";
+    ancestryCalls = 0;
+    await assertRejects(recover, Error, "fresh PR recovery evidence changed");
+    assertEquals(ancestryCalls, 2);
+    await stillHeld();
+    ancestry = "moves-source";
+    ancestryCalls = 0;
+    await assertRejects(recover, Error, "fresh PR recovery evidence changed");
+    await stillHeld();
+    sourceBranch = "feature";
+    ancestry = "verified";
+    remoteReview = true;
+    await assertRejects(recover);
+    await stillHeld();
+    remoteReview = false;
+    for (const stale of ["head", "base", "branch"] as const) {
+      staleReview = stale;
+      await assertRejects(recover);
+      await stillHeld();
+    }
+    staleReview = undefined;
+    inspectWorker = "running";
+    await assertRejects(recover, Error, "still running");
+    await stillHeld();
+    inspectWorker = "stopped";
+    changedCheckout = true;
+    await assertRejects(recover);
+    await stillHeld();
+    changedCheckout = false;
+    liveHead = "e".repeat(40);
+    await assertRejects(recover);
+    await stillHeld();
+    liveHead = head;
+    branchName = "release";
+    await assertRejects(recover);
+    await stillHeld();
+    branchName = "dev";
+    const priorSelections = selectCalls;
+    await recover();
+    const final = await readRun(run.runId, options);
+    assert("record" in final);
+    assertEquals(final.record.recoveryHolds, [`pr:${repo.toLowerCase()}#99`]);
+    assertEquals(final.record.assignments.map((a) => a.status), ["completed", "failed"]);
+    assertEquals(
+      final.record.assignments[1].handoffs[0].outcome?.reason,
+      "The worker never started",
+    );
+    assertEquals(final.record.prRecoveryDecisions?.[0].baseTip, base);
+    assertEquals(
+      (final.record.reviewQueue as { items: { action: string }[] }).items[0].action,
+      "repair-base",
+    );
+    let launches = 0;
+    await assertRejects(() =>
+      launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
+        director: options,
+        launchAgy: () => {
+          launches++;
+          throw new Error("stale review must not start");
+        },
+      })
+    );
+    assertEquals(launches, 0);
+    assertEquals(selectCalls, priorSelections);
   }));
 
 Deno.test("bare resume attaches sources to the uniquely resolved PR run", () =>
@@ -543,4 +845,914 @@ Deno.test("Recovery across two Directors preserves other run's finished repair a
     assertEquals(prTransferred.record.coordinator.sessionId, SESSION_C);
     assertEquals(prTransferred.record.coordinator.generation, 2);
     assertEquals(prTransferred.record.recoveryHolds, [reviewClaim.key.toLowerCase()]);
+  }));
+
+Deno.test("PR queue recovers a busy agy review launch once, preserves an unrelated hold, and posts one review", () =>
+  withDirectorFixture(async (fixture) => {
+    const t0 = new Date("2026-12-20T12:00:00.000Z");
+    let clock = t0;
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fixture.options(SESSION_A, {
+      now: () => clock,
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9] }),
+      allowanceMinimums: { "agy-gemini": 0.1 },
+    });
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+    const pr1 = pr(1), pr2 = pr(2);
+    const reviewBody =
+      "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon";
+    const postedReviews: Array<{ body: string; submittedAt: string; commit: { oid: string } }> = [];
+    let agyStarts = 0;
+    let agyBusy = true;
+    const pullRequests = {
+      open: () => Promise.resolve([pr1, pr2]),
+      read: (_r: string, n: number) => Promise.resolve(n === 1 ? pr1 : pr2),
+      baseTip: () => Promise.resolve(base),
+    };
+    const prHandoffSource = {
+      pullRequests,
+      inspect: (_r: string, n: number) => {
+        if (n === 2) {
+          return Promise.resolve({
+            pullRequest: pr2,
+            currentBaseTip: base,
+            activeAuthor: null,
+            repairInProgress: null,
+            repairAccess: "unknown" as const,
+            obstacle: "Unrelated held PR is unreadable",
+          });
+        }
+        return Promise.resolve({
+          pullRequest: pr1,
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: postedReviews, comments: [] },
+            head,
+            reviewedHead: postedReviews.length ? head : "",
+            baseTip: base,
+            reviewedBaseTip: postedReviews.length ? base : "",
+            reviewer: postedReviews.length ? "agy — Gemini Neon" : "",
+            independent: postedReviews.length ? true : null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        });
+      },
+      select: (_r: string, _n: number, worker: WorkerRef, skill: "pr-review" | "fix-pr") =>
+        Promise.resolve({
+          eligible: true,
+          workerSettingsVerified: true,
+          contributors: ["Terra"],
+          model: worker.model,
+          skill,
+          action: "review" as const,
+          reviewer: "Neon",
+          reason: "Independent reviewer",
+        }),
+      checkout: () => Promise.resolve("d".repeat(64)),
+      stopped: () => Promise.resolve(!agyBusy),
+      workerAuthor: () => Promise.resolve("agy — Gemini Neon"),
+    };
+    const model = "gemini-4-neon-high";
+    const worker = { tool: "agy" as const, model, effort: "high" };
+    // Create an unrelated held item (PR 2) via a consumed launch with missing response.
+    const h2 = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 2,
+        skill: "pr-review",
+        worker,
+        worktree: "/tmp/pr-2",
+        instructions: "Review PR 2.",
+      },
+      {
+        ...prHandoffSource,
+        inspect: () =>
+          Promise.resolve({
+            pullRequest: pr2,
+            currentBaseTip: base,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+            branch: { head, baseTip: base, state: "current" as const },
+            version: { head, baseTip: base, state: "not-applicable" as const },
+            review: {
+              findings: { reviews: [], comments: [] },
+              head,
+              reviewedHead: "",
+              baseTip: base,
+              reviewedBaseTip: "",
+              reviewer: "",
+              independent: null,
+              checks: "passed" as const,
+              mergeable: "clean" as const,
+            },
+          }),
+      },
+      director,
+    );
+    await consumePrLaunch(
+      run.runId,
+      h2.key,
+      h2.handoffId,
+      "agy",
+      model,
+      (await readRun(run.runId, director) as {
+        record: import("../src/director/record.ts").RunRecord;
+      })
+        .record.assignments[0].prAction!,
+      director,
+    );
+    await launchPrHandoff(
+      run.runId,
+      h2.key,
+      h2.handoffId,
+      h2.prompt,
+      prHandoffSource,
+      { director },
+    ).catch(() => {});
+    // Put PR 2 explicitly into recoveryHolds via resume.
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, `resume ${run.runId}`);
+    const resumedDir = fixture.options(SESSION_B, {
+      now: () => clock,
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9] }),
+      allowanceMinimums: { "agy-gemini": 0.1 },
+    });
+    await resumeAndReconcile(run.runId, {
+      queue: { pullRequests, inspect: prHandoffSource.inspect },
+      inspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+    }, resumedDir);
+
+    // Prepare and attempt PR 1 while agy is busy -> wrapper records pre-start refusal, 0 starts.
+    const h1 = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 1,
+        skill: "pr-review",
+        worker,
+        worktree: fixture.root,
+        instructions: "Review PR 1.",
+      },
+      prHandoffSource,
+      resumedDir,
+    );
+    await directorCommand(["launch-pr", run.runId, h1.key, h1.handoffId, h1.prompt], {
+      director: resumedDir,
+      prHandoffSource,
+      launchPrAgy: async () => {
+        await recordPrLaunchRefusal(
+          run.runId,
+          h1.key,
+          h1.handoffId,
+          "agy",
+          "An Antigravity process is already running",
+          resumedDir,
+        );
+        return { evidence: { exitCode: 1 }, turn: "unknown" as const };
+      },
+    });
+    assertEquals(agyStarts, 0);
+
+    // While agy is still busy (running), reconcile-held MUST refuse.
+    const reconcile = () =>
+      directorCommand(["reconcile-held", run.runId, h1.key], {
+        director: resumedDir,
+        prHandoffSource,
+        recoveryInspect: () =>
+          Promise.resolve({
+            worker: agyBusy ? "running" as const : "stopped" as const,
+            worktree: "unchanged" as const,
+          }),
+      });
+    await assertRejects(reconcile, Error, "still running");
+
+    // Once agy is idle, race two concurrent recoveries: exactly one clears PR 1's hold.
+    agyBusy = false;
+    clock = new Date("2026-12-20T12:01:00.000Z");
+    const raced = await Promise.allSettled([reconcile(), reconcile()]);
+    assertEquals(raced.filter((r) => r.status === "fulfilled").length, 1);
+    assertEquals(raced.filter((r) => r.status === "rejected").length, 1);
+
+    // Compare recorded outcomes and holds: PR 1 is failed & cleared, PR 2 stays held!
+    let saved = await readRun(run.runId, resumedDir);
+    assert("record" in saved);
+    const attempt1 = saved.record.assignments.find((a) => a.handoffs[0].id === h1.handoffId)!;
+    assertEquals(attempt1.status, "failed");
+    assertEquals(attempt1.handoffs[0].outcome?.status, "failed");
+    assertEquals(saved.record.prRecoveryDecisions?.length, 1);
+    assertEquals(saved.record.prRecoveryDecisions?.[0].handoffId, h1.handoffId);
+    assertEquals(saved.record.recoveryHolds, [h2.key.toLowerCase()]);
+
+    // Unrelated PR 2 (consumed launch without refusal) still fails closed on reconcile-held.
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-held", run.runId, h2.key], {
+          director: resumedDir,
+          prHandoffSource,
+          recoveryInspect: () =>
+            Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const }),
+        }),
+      Error,
+      "consumed",
+    );
+
+    // Reassess and retry PR 1 once: race two prepare-pr calls -> at most one succeeds.
+    const retryTarget = {
+      repository: repo,
+      number: 1,
+      skill: "pr-review" as const,
+      worker,
+      worktree: fixture.root,
+      instructions: "Review PR 1.",
+    };
+    const preparedRace = await Promise.allSettled([
+      preparePrHandoff(run.runId, retryTarget, prHandoffSource, resumedDir),
+      preparePrHandoff(run.runId, retryTarget, prHandoffSource, resumedDir),
+    ]);
+    const won = preparedRace.filter((r) => r.status === "fulfilled");
+    assertEquals(won.length, 1);
+    const h1Retry = (won[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof preparePrHandoff>>>)
+      .value;
+
+    // Launch the single retry -> 1 actual agy start, 1 posted review.
+    clock = new Date("2026-12-20T12:02:00.000Z");
+    await directorCommand(
+      ["launch-pr", run.runId, h1Retry.key, h1Retry.handoffId, h1Retry.prompt],
+      {
+        director: resumedDir,
+        prHandoffSource,
+        launchPrAgy: async (input) => {
+          agyStarts++;
+          const current = await readRun(run.runId, resumedDir);
+          assert("record" in current);
+          const action = current.record.assignments.find((a) =>
+            a.handoffs[0].id === h1Retry.handoffId
+          )!.prAction!;
+          await consumePrLaunch(
+            run.runId,
+            h1Retry.key,
+            h1Retry.handoffId,
+            "agy",
+            model,
+            action,
+            resumedDir,
+          );
+          await input.onStart?.({
+            sessionRef: "agy-conv-1",
+            model,
+            cwd: fixture.root,
+          });
+          postedReviews.push({
+            body: reviewBody,
+            submittedAt: clock.toISOString(),
+            commit: { oid: head },
+          });
+          return {
+            evidence: {
+              reportedModel: model,
+              sessionRef: "agy-conv-1",
+              observedEffort: "high",
+              observedUltracode: "unknown" as const,
+              exitCode: 0,
+            },
+            turn: "finished" as const,
+            worktree: fixture.root,
+          };
+        },
+      },
+    );
+    assertEquals(agyStarts, 1);
+    const finished = await finishPrHandoff(
+      run.runId,
+      h1Retry.key,
+      h1Retry.handoffId,
+      prHandoffSource,
+      resumedDir,
+    );
+    assertEquals(finished.status, "completed");
+    saved = await readRun(run.runId, resumedDir);
+    assert("record" in saved);
+    assertEquals(postedReviews.length, 1);
+    assertEquals(saved.record.reviewReceipts?.length, 1);
+    assertEquals(saved.record.recoveryHolds, [h2.key.toLowerCase()]);
+  }));
+
+Deno.test("issue-linked PR recovers a busy Claude Code launch without an issue plan and preserves unrelated issue holds", () =>
+  withDirectorFixture(async (fixture) => {
+    const t0 = new Date("2026-12-20T13:00:00.000Z");
+    await fixture.session(SESSION_A);
+    const director = fixture.options(SESSION_A, { now: () => t0 });
+    const run = await startRun(EPIC_SCOPE, director);
+    // Completed issue assignment linked to PR #77.
+    const issueClaim = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, director);
+    await recordOutcome(run.runId, issueClaim.key, issueClaim.handoffId, {
+      reportedModel: "gpt-6.1-terra",
+      sessionRef: "terra-worker",
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, director);
+    const beforeLink = await readRun(run.runId, director);
+    assert("record" in beforeLink);
+    await associateVerifiedIssuePr(
+      run.runId,
+      beforeLink.record.assignments[0],
+      issueClaim.handoffId,
+      77,
+      head,
+      director,
+      { baseBranch: "dev", reportedBase: base, baseTip: base },
+    );
+    // Unrelated held issue #2356 in the same Epic run.
+    const unrelatedIssue = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2356,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, director);
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, `resume ${run.runId}`);
+    const resumedDir = fixture.options(SESSION_B, { now: () => t0 });
+    const pr77 = pr(77);
+    const pullRequests = {
+      open: () => Promise.resolve([pr77]),
+      read: () => Promise.resolve(pr77),
+      baseTip: () => Promise.resolve(base),
+    };
+    const prHandoffSource = {
+      pullRequests,
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: pr77,
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head,
+            reviewedHead: "",
+            baseTip: base,
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+      select: (_r: string, _n: number, worker: WorkerRef, skill: "pr-review" | "fix-pr") =>
+        Promise.resolve({
+          eligible: true,
+          workerSettingsVerified: true,
+          contributors: ["Terra"],
+          model: worker.model,
+          skill,
+          action: "review" as const,
+          reviewer: "Sonnet",
+          reason: "Independent Claude reviewer",
+        }),
+      checkout: () => Promise.resolve("d".repeat(64)),
+      stopped: () => Promise.resolve(true),
+    };
+    await resumeAndReconcile(run.runId, {
+      discover: async (scope) => {
+        const baseSnap = await discoverFixture(scope);
+        const second = {
+          ref: { repo, number: 2356 },
+          title: "Unrelated held issue",
+          body: "",
+          state: "open" as const,
+          labels: ["Terra"],
+          epic: false,
+          priority: null,
+        };
+        return {
+          ...baseSnap,
+          selected: [...baseSnap.selected, second],
+          issues: [...baseSnap.issues, second],
+          children: [...baseSnap.children, { parent: baseSnap.selected[0].ref, child: second.ref }],
+          dependencyClear: [...baseSnap.dependencyClear, second],
+        };
+      },
+      plan: () =>
+        Promise.resolve({
+          places: 1,
+          active: [],
+          manual: [],
+          choices: {},
+          contributors: {},
+          reviewerSlots: {},
+        }),
+      queue: { pullRequests, inspect: prHandoffSource.inspect },
+      inspect: () => Promise.resolve({ worker: "unknown", worktree: "none" }),
+    }, resumedDir);
+
+    const claudeWorker = {
+      tool: "claude-code" as const,
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      ultracode: false,
+    };
+    const h77 = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 77,
+        skill: "pr-review",
+        worker: claudeWorker,
+        worktree: "/tmp/pr-77",
+        instructions: "Review issue-linked PR.",
+      },
+      prHandoffSource,
+      resumedDir,
+    );
+    let claudeStarts = 0;
+    await directorCommand(["launch-pr", run.runId, h77.key, h77.handoffId, h77.prompt], {
+      director: resumedDir,
+      prHandoffSource,
+      claudeBusy: () => Promise.resolve(true),
+      launch: () => {
+        claudeStarts++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: claudeWorker.model,
+            sessionRef: "claude-1",
+            observedEffort: "high",
+            observedUltracode: "unknown" as const,
+          },
+          turn: "finished" as const,
+        });
+      },
+    });
+    assertEquals(claudeStarts, 0);
+
+    // Recover PR 77 WITHOUT supplying discover/readPlan (PR recovery uses live PR queue only).
+    await directorCommand(["reconcile-held", run.runId, h77.key], {
+      director: resumedDir,
+      prHandoffSource,
+      recoveryInspect: () =>
+        Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const }),
+    });
+    const afterRecover = await readRun(run.runId, resumedDir);
+    assert("record" in afterRecover);
+    assertEquals(afterRecover.record.recoveryHolds, [unrelatedIssue.key.toLowerCase()]);
+    assertEquals(afterRecover.record.prRecoveryDecisions?.length, 1);
+
+    // Now retry once on Claude Code -> 1 actual start, dispatched!
+    const h77Retry = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 77,
+        skill: "pr-review",
+        worker: claudeWorker,
+        worktree: "/tmp/pr-77",
+        instructions: "Review issue-linked PR.",
+      },
+      prHandoffSource,
+      resumedDir,
+    );
+    await directorCommand(
+      ["launch-pr", run.runId, h77Retry.key, h77Retry.handoffId, h77Retry.prompt],
+      {
+        director: resumedDir,
+        prHandoffSource,
+        claudeBusy: () => Promise.resolve(false),
+        launch: () => {
+          claudeStarts++;
+          return Promise.resolve({
+            evidence: {
+              reportedModel: claudeWorker.model,
+              sessionRef: "claude-1",
+              observedEffort: "high",
+              observedUltracode: "unknown" as const,
+            },
+            turn: "finished" as const,
+          });
+        },
+      },
+    );
+    assertEquals(claudeStarts, 1);
+  }));
+
+Deno.test("PR recovery allows a previously failed launch with leftover hold and refuses denied or indeterminate cases", () =>
+  withDirectorFixture(async (fixture) => {
+    const t0 = new Date("2026-12-20T14:00:00.000Z");
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fixture.options(SESSION_A, { now: () => t0 });
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+    let currentHead = head;
+    let postedReviews: unknown[] = [];
+    let eligible = true;
+    let inspectFails = false;
+    const livePr = (n: number) => ({ ...pr(n), head: currentHead });
+    const pullRequests = {
+      open: () => Promise.resolve([livePr(1), livePr(2), livePr(3)]),
+      read: (_r: string, n: number) => Promise.resolve(livePr(n)),
+      baseTip: () => Promise.resolve(base),
+    };
+    const prHandoffSource = {
+      pullRequests,
+      inspect: (_r: string, n: number) => {
+        if (inspectFails) return Promise.reject(new Error("GitHub unavailable"));
+        return Promise.resolve({
+          pullRequest: livePr(n),
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head: currentHead, baseTip: base, state: "current" as const },
+          version: { head: currentHead, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: n === 1 ? postedReviews : [], comments: [] },
+            head: currentHead,
+            reviewedHead: "",
+            baseTip: base,
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        });
+      },
+      select: (_r: string, _n: number, worker: WorkerRef, skill: "pr-review" | "fix-pr") =>
+        Promise.resolve({
+          eligible,
+          workerSettingsVerified: true,
+          contributors: ["Terra"],
+          model: worker.model,
+          skill,
+          action: "review" as const,
+          reviewer: "Neon",
+          reason: "Independent",
+        }),
+      checkout: () => Promise.resolve("d".repeat(64)),
+      stopped: () => Promise.resolve(true),
+    };
+    const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
+
+    // PR 1: Legacy failed launch, recorded before launchRefusal existed, with leftover hold.
+    const h1 = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 1,
+        skill: "pr-review",
+        worker,
+        worktree: "/tmp/pr-1",
+        instructions: "Review PR 1.",
+      },
+      prHandoffSource,
+      director,
+    );
+    await recordOutcome(run.runId, h1.key, h1.handoffId, { notStarted: true }, director);
+    const legacy = await readRun(run.runId, director);
+    if (!("record" in legacy)) throw new Error("missing run");
+    legacy.record.recoveryHolds = [h1.key.toLowerCase()];
+    await saveRecord(legacy.record, director);
+
+    const tryRecover1 = (
+      inspect: () => Promise<
+        {
+          worker: "running" | "stopped" | "unknown";
+          worktree: "unchanged" | "changed" | "unknown" | "none";
+        }
+      > = () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+    ) =>
+      directorCommand(["reconcile-held", run.runId, h1.key], {
+        director,
+        prHandoffSource,
+        recoveryInspect: inspect,
+      });
+
+    // Denied: changed head.
+    currentHead = "e".repeat(40);
+    await assertRejects(() => tryRecover1(), Error, "does not authorize");
+    currentHead = head;
+
+    // Denied: review already posted on GitHub for head.
+    postedReviews = [{
+      body: "## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon",
+      submittedAt: "2026-12-20T14:01:00.000Z",
+      commit: { oid: head },
+    }];
+    await assertRejects(() => tryRecover1(), Error, "does not authorize");
+    postedReviews = [];
+
+    // Denied: no eligible independent reviewer / capacity unavailable.
+    eligible = false;
+    await assertRejects(() => tryRecover1(), Error, "does not authorize");
+    eligible = true;
+
+    // Indeterminate: unreadable GitHub inspect -> fails closed.
+    inspectFails = true;
+    await assertRejects(() => tryRecover1());
+    inspectFails = false;
+
+    // Indeterminate: unknown worker or changed checkout -> fails closed.
+    await assertRejects(
+      () => tryRecover1(() => Promise.resolve({ worker: "unknown", worktree: "unchanged" })),
+      Error,
+      "not safe",
+    );
+    await assertRejects(
+      () => tryRecover1(() => Promise.resolve({ worker: "stopped", worktree: "changed" })),
+      Error,
+      "not safe",
+    );
+
+    // Denied: blocking pending question.
+    await recordQuestion(run.runId, {
+      id: "q-block-1",
+      text: "Hold PR 1?",
+      from: `codex ${SESSION_A}`,
+      assignment: h1.key,
+      askedAt: t0.toISOString(),
+    }, director);
+    await assertRejects(() => tryRecover1(), Error, "does not authorize");
+    // Unblock via a fresh PR 3? Let's instead verify PR 2 (live dispatched worker) and PR 3 (permitted leftover hold)!
+
+    // PR 2: Live dispatched worker -> denied (must reconnect and keep assignment).
+    const h2 = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 2,
+        skill: "pr-review",
+        worker,
+        worktree: "/tmp/pr-2",
+        instructions: "Review PR 2.",
+      },
+      prHandoffSource,
+      director,
+    );
+    await recordOutcome(run.runId, h2.key, h2.handoffId, {
+      reportedModel: worker.model,
+      sessionRef: "live-agy-worker",
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, director);
+    // Capture a review post on PR 2 to also verify posted-review guard.
+    const body =
+      "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon";
+    const capture = await captureReviewPost(
+      run.runId,
+      h2.handoffId,
+      repo,
+      2,
+      head,
+      body,
+      director,
+      pullRequests,
+      () => Promise.resolve("agy — Gemini Neon"),
+    );
+    await saveReviewPost(
+      capture,
+      director,
+      pullRequests,
+      () => Promise.resolve("agy — Gemini Neon"),
+    );
+    // Put PR 2 in recoveryHolds via resume while worker is running.
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, `resume ${run.runId}`);
+    const resumedDir = fixture.options(SESSION_B, { now: () => t0 });
+    await resumeAndReconcile(run.runId, {
+      queue: { pullRequests, inspect: prHandoffSource.inspect },
+      inspect: () => Promise.resolve({ worker: "running", worktree: "unchanged" }),
+    }, resumedDir);
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-held", run.runId, h2.key], {
+          director: resumedDir,
+          prHandoffSource,
+          recoveryInspect: () =>
+            Promise.resolve({ worker: "running" as const, worktree: "unchanged" as const }),
+        }),
+      Error,
+      "still running",
+    );
+
+    // PR 3: Permitted previously recorded failed launch with leftover hold -> clears ONLY PR 3!
+    const h3 = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 3,
+        skill: "pr-review",
+        worker,
+        worktree: "/tmp/pr-3",
+        instructions: "Review PR 3.",
+      },
+      prHandoffSource,
+      resumedDir,
+    );
+    await recordPrLaunchRefusal(
+      run.runId,
+      h3.key,
+      h3.handoffId,
+      "agy",
+      "An Antigravity process is already running",
+      resumedDir,
+    );
+    await recordOutcome(run.runId, h3.key, h3.handoffId, { notStarted: true }, resumedDir);
+    const beforeLegacyRecovery = await readRun(run.runId, resumedDir);
+    if (!("record" in beforeLegacyRecovery)) throw new Error("missing run");
+    delete beforeLegacyRecovery.record.assignments.find((a) => a.key === h3.key)!.handoffs.at(-1)!
+      .launchRefusal;
+    await saveRecord(beforeLegacyRecovery.record, resumedDir);
+
+    // Reassess the legacy failure against a fresh queue. Each changed piece of
+    // evidence must retain the hold without replaying the saved launch.
+    const queue = reviewQueue([await prHandoffSource.inspect(repo, 3)]);
+    const baseline = structuredClone(beforeLegacyRecovery.record);
+    baseline.reviewQueue = queue;
+    const plan = livePrRecoveryPlan(run.runId, prHandoffSource, queue, resumedDir);
+    assertEquals(await plan(baseline, h3.key), true);
+    const changedRecord = (change: (record: typeof baseline) => void) => {
+      const result = structuredClone(baseline);
+      change(result);
+      return result;
+    };
+    const deniedRecords = [
+      changedRecord((r) => r.reviewQueue = { items: [] }),
+      changedRecord((r) => r.assignments = r.assignments.filter((a) => a.key !== h3.key)),
+      changedRecord((r) =>
+        r.assignments.find((a) => a.key === h3.key)!.prAction!.launchConsumed = true
+      ),
+      changedRecord((r) =>
+        r.assignments.find((a) => a.key === h3.key)!.worker.sessionRef = "conflict"
+      ),
+      changedRecord((r) => r.pullRequests = []),
+      changedRecord((r) =>
+        r.pullRequests!.find((p) => p.pullRequest.number === 3)!.pullRequest.head = "e".repeat(40)
+      ),
+      changedRecord((r) =>
+        r.reviewPosts!.push({
+          key: h3.key,
+          handoffId: h3.handoffId,
+          sessionId: "other",
+          reviewer: "Neon",
+          head,
+          baseTip: base,
+          bodyDigest: "d".repeat(64),
+          status: "posting",
+        })
+      ),
+      changedRecord((r) =>
+        r.reviewReceipts = [{ repository: repo, number: 3, head, baseTip: base, reviewer: "Neon" }]
+      ),
+    ];
+    for (const record of deniedRecords) assertEquals(await plan(record, h3.key), false);
+
+    // An issue-linked PR needs a completed issue owner; active or missing owners hold it.
+    const issueLinked = structuredClone(baseline);
+    issueLinked.scope = EPIC_SCOPE;
+    const prAssignment = issueLinked.assignments.find((a) => a.key === h3.key)!;
+    issueLinked.assignments.push({
+      ...structuredClone(prAssignment),
+      key: `${repo}#3`,
+      targetKind: "issue",
+      skill: "work-issue",
+      status: "completed",
+      prAction: undefined,
+    });
+    assertEquals(await plan(issueLinked, h3.key), true);
+    issueLinked.assignments.at(-1)!.status = "dispatched";
+    assertEquals(await plan(issueLinked, h3.key), false);
+    issueLinked.assignments.pop();
+    assertEquals(await plan(issueLinked, h3.key), false);
+
+    const claimed = structuredClone(baseline);
+    claimed.repairCheckouts = [{
+      id: "reserved",
+      repository: repo,
+      number: 3,
+      head,
+      baseBranch: "dev",
+      baseTip: base,
+      path: "/tmp/reserved",
+      status: "reserved",
+    }];
+    assertEquals(await plan(claimed, h3.key), false);
+    claimed.repairCheckouts[0].status = "cancelled";
+    assertEquals(await plan(claimed, h3.key), true);
+
+    // Another run with a live assignment or checkout reservation is a separate owner.
+    const other = structuredClone(baseline);
+    other.runId = newRunId(t0);
+    other.assignments = [structuredClone(prAssignment)];
+    const otherAssignment = other.assignments[0];
+    otherAssignment.status = "intended";
+    delete otherAssignment.endedReason;
+    delete otherAssignment.handoffs[0].outcome;
+    other.recoveryHolds = [];
+    other.reviewPosts = [];
+    try {
+      await saveRecord(other, resumedDir);
+      assertEquals(await plan(baseline, h3.key), false);
+      other.assignments = [];
+      other.repairCheckouts = [{
+        id: crypto.randomUUID(),
+        repository: repo,
+        number: 3,
+        head,
+        baseBranch: "dev",
+        baseTip: base,
+        path: "/tmp/fix-pr-3",
+        status: "reserved",
+      }];
+      await saveRecord(other, resumedDir);
+      assertEquals(await plan(baseline, h3.key), false);
+      other.repairCheckouts[0].status = "cancelled";
+      await saveRecord(other, resumedDir);
+      assertEquals(await plan(baseline, h3.key), true);
+    } finally {
+      await Deno.remove(runPaths(other.runId, resumedDir).dir, { recursive: true });
+    }
+
+    const deniedSources = [
+      {
+        ...prHandoffSource,
+        pullRequests: {
+          ...pullRequests,
+          read: () => Promise.resolve({ ...livePr(3), head: "e".repeat(40) }),
+        },
+      },
+      {
+        ...prHandoffSource,
+        pullRequests: { ...pullRequests, baseTip: () => Promise.resolve("e".repeat(40)) },
+      },
+      { ...prHandoffSource, inspect: () => Promise.reject(new Error("unavailable")) },
+      {
+        ...prHandoffSource,
+        inspect: async () => ({ ...await prHandoffSource.inspect(repo, 3), activeAuthor: true }),
+      },
+      { ...prHandoffSource, checkout: () => Promise.resolve("e".repeat(64)) },
+      {
+        ...prHandoffSource,
+        select: async (...args: Parameters<typeof prHandoffSource.select>) => ({
+          ...await prHandoffSource.select(...args),
+          workerSettingsVerified: false,
+        }),
+      },
+      {
+        ...prHandoffSource,
+        select: async (...args: Parameters<typeof prHandoffSource.select>) => ({
+          ...await prHandoffSource.select(...args),
+          reviewer: "Terra",
+        }),
+      },
+    ];
+    for (const source of deniedSources) {
+      assertEquals(
+        await livePrRecoveryPlan(run.runId, source, queue, resumedDir)(baseline, h3.key),
+        false,
+      );
+    }
+    let reads = 0;
+    const moving = {
+      ...prHandoffSource,
+      pullRequests: {
+        ...pullRequests,
+        read: () =>
+          Promise.resolve(++reads === 1 ? livePr(3) : { ...livePr(3), head: "e".repeat(40) }),
+      },
+    };
+    assertEquals(
+      await livePrRecoveryPlan(run.runId, moving, queue, resumedDir)(baseline, h3.key),
+      false,
+    );
+    await directorCommand(["reconcile-held", run.runId, h3.key], {
+      director: resumedDir,
+      prHandoffSource,
+      recoveryInspect: () =>
+        Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const }),
+    });
+    const finalSaved = await readRun(run.runId, resumedDir);
+    assert("record" in finalSaved);
+    assertEquals(
+      finalSaved.record.recoveryHolds?.includes(h3.key.toLowerCase()),
+      false,
+    );
+    assert(finalSaved.record.recoveryHolds?.includes(h1.key.toLowerCase()));
+    assert(finalSaved.record.recoveryHolds?.includes(h2.key.toLowerCase()));
+    assertEquals(finalSaved.record.prRecoveryDecisions?.length, 1);
+    assertEquals(finalSaved.record.prRecoveryDecisions?.[0].handoffId, h3.handoffId);
   }));

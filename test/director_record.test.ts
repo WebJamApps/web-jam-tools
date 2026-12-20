@@ -17,6 +17,8 @@ import {
   newRunRecord,
   parseRunRecord,
   recordHandoffOutcome,
+  recordLaunchRefusal,
+  recordPrFailedLaunchRecovery,
   RecordRuleError,
   type RunRecord,
   takeOver,
@@ -719,5 +721,240 @@ Deno.test("allowance-scoped questions block dependent continuations without hold
       "pr:WebJamApps/web-jam-tools#9",
       codexReviewAllowances,
     ),
+  );
+});
+
+Deno.test("PR launch refusals and failed-launch recovery decisions validate strictly and preserve unrelated holds", () => {
+  const head = "a".repeat(40), base = "b".repeat(40);
+  const prRequest: HandoffRequest = {
+    repository: "WebJamApps/web-jam-tools",
+    number: 42,
+    targetKind: "pr",
+    skill: "pr-review",
+    worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    pullRequest: { number: 42 },
+    prAction: {
+      head,
+      baseBranch: "dev",
+      baseTip: base,
+      promptDigest: "c".repeat(64),
+      worktreeDigest: "d".repeat(64),
+      worktree: "/tmp/pr-42",
+      action: "review",
+      reviewer: "Neon",
+    },
+  };
+  const prKey = "pr:WebJamApps/web-jam-tools#42";
+  const unrelatedKey = "pr:WebJamApps/web-jam-tools#99";
+  const initial = addHandoffIntent(fresh(), prRequest, "h-pr-1", NOW);
+
+  // Refusal must match tool, generation, and non-blank reason.
+  rule(
+    () =>
+      recordLaunchRefusal(initial, prKey, "h-pr-1", {
+        recordedAt: LATER,
+        tool: "claude-code",
+        reason: "busy",
+        coordinatorGeneration: 1,
+      }),
+    "does not match",
+  );
+  rule(
+    () =>
+      recordLaunchRefusal(initial, prKey, "h-pr-1", {
+        recordedAt: LATER,
+        tool: "agy",
+        reason: "   ",
+        coordinatorGeneration: 1,
+      }),
+    "does not match",
+  );
+  const refused = recordLaunchRefusal(initial, prKey, "h-pr-1", {
+    recordedAt: LATER,
+    tool: "agy",
+    reason: "An Antigravity process is already running",
+    coordinatorGeneration: 1,
+  });
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(refused)), RUN_ID), refused);
+  // Corrupt persisted refusal and action metadata must never be accepted as proof.
+  const corruptRefusals: Array<(r: RunRecord) => void> = [
+    (r) => r.assignments[0].handoffs[0].launchRefusal!.recordedAt = "not-a-date",
+    (r) => r.assignments[0].handoffs[0].launchRefusal!.tool = "claude-code",
+    (r) => r.assignments[0].handoffs[0].launchRefusal!.reason = " ",
+    (r) => r.assignments[0].handoffs[0].launchRefusal!.coordinatorGeneration = 0,
+    (r) =>
+      r.assignments[0].handoffs[0].outcome = {
+        status: "dispatched",
+        recordedAt: LATER,
+        reason: "started",
+        sessionRef: "worker",
+      },
+    (r) => r.assignments[0].prAction!.head = "bad-sha",
+    (r) => r.assignments[0].prAction!.promptDigest = "bad-digest",
+    (r) => r.assignments[0].prAction!.worktreeDigest = "bad-digest",
+    (r) => r.assignments[0].prAction!.worktree = "relative/path",
+    (r) => r.assignments[0].prAction!.action = "fix-small",
+  ];
+  for (const corrupt of corruptRefusals) {
+    const record = structuredClone(refused);
+    corrupt(record);
+    assertThrows(() => parseRunRecord(record, RUN_ID));
+  }
+  const consumedBeforeRefusal = structuredClone(initial);
+  consumedBeforeRefusal.assignments[0].prAction!.launchConsumed = true;
+  rule(() =>
+    recordLaunchRefusal(consumedBeforeRefusal, prKey, "h-pr-1", {
+      recordedAt: LATER,
+      tool: "agy",
+      reason: "busy",
+      coordinatorGeneration: 1,
+    }), "no unconsumed");
+  rule(() =>
+    recordLaunchRefusal(initial, prKey, "wrong-handoff", {
+      recordedAt: LATER,
+      tool: "agy",
+      reason: "busy",
+      coordinatorGeneration: 1,
+    }), "cannot record");
+  rule(() =>
+    recordLaunchRefusal(initial, prKey, "h-pr-1", {
+      recordedAt: LATER,
+      tool: "agy",
+      reason: "busy",
+      coordinatorGeneration: 2,
+    }), "does not match");
+  // Duplicate refusal on the same handoff is rejected.
+  rule(
+    () =>
+      recordLaunchRefusal(refused, prKey, "h-pr-1", {
+        recordedAt: LATER,
+        tool: "agy",
+        reason: "second refusal",
+        coordinatorGeneration: 1,
+      }),
+    "cannot record",
+  );
+  // Observed worker execution contradicts a recorded launch refusal.
+  rule(
+    () =>
+      recordHandoffOutcome(refused, prKey, "h-pr-1", {
+        reportedModel: "gemini-4-neon-high",
+        sessionRef: "agy-conv-1",
+      }, LATER),
+    "contradicts",
+  );
+
+  // Coexisting launchRefusal with launchConsumed or started is rejected by parseRunRecord.
+  const consumedWithRefusal = structuredClone(refused);
+  consumedWithRefusal.assignments[0].prAction!.launchConsumed = true;
+  assertThrows(
+    () => parseRunRecord(consumedWithRefusal, RUN_ID),
+    Error,
+    "cannot coexist",
+  );
+  const startedWithRefusal = structuredClone(refused);
+  startedWithRefusal.assignments[0].handoffs[0].started = {
+    sessionRef: "agy-conv-1",
+    reportedModel: "gemini-4-neon-high",
+  };
+  assertThrows(
+    () => parseRunRecord(startedWithRefusal, RUN_ID),
+    Error,
+    "cannot coexist",
+  );
+
+  // Atomic failed-launch recovery records failed status + decision and clears ONLY target hold.
+  const held: RunRecord = {
+    ...refused,
+    recoveryHolds: [prKey.toLowerCase(), unrelatedKey.toLowerCase()],
+  };
+  const recovered = recordPrFailedLaunchRecovery(held, {
+    key: prKey,
+    handoffId: "h-pr-1",
+    reason: "An Antigravity process is already running",
+    now: LATER,
+  });
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(recovered)), RUN_ID), recovered);
+  assertEquals(recovered.assignments[0].status, "failed");
+  assertEquals(recovered.assignments[0].handoffs[0].outcome?.status, "failed");
+  assertEquals(recovered.recoveryHolds, [unrelatedKey.toLowerCase()]);
+  assertEquals(recovered.prRecoveryDecisions?.length, 1);
+  assertEquals(recovered.prRecoveryDecisions?.[0].decision, "failed-launch-cleared");
+  assertEquals(recovered.prRecoveryDecisions?.[0].handoffId, "h-pr-1");
+  rule(() =>
+    recordPrFailedLaunchRecovery(recovered, {
+      key: prKey,
+      handoffId: "h-pr-1",
+      reason: "busy",
+      now: LATER,
+    }), "no active recovery hold");
+  rule(() =>
+    recordPrFailedLaunchRecovery(held, {
+      key: prKey,
+      handoffId: "wrong-handoff",
+      reason: "busy",
+      now: LATER,
+    }), "pre-start refusal proof");
+  const duplicateDecision = { ...held, prRecoveryDecisions: recovered.prRecoveryDecisions };
+  rule(() =>
+    recordPrFailedLaunchRecovery(duplicateDecision, {
+      key: prKey,
+      handoffId: "h-pr-1",
+      reason: "busy",
+      now: LATER,
+    }), "already recorded");
+
+  // Leftover hold on an already-failed launch with durable launchRefusal also succeeds.
+  const failedWithLeftoverHold: RunRecord = {
+    ...recordHandoffOutcome(refused, prKey, "h-pr-1", { notStarted: true }, LATER),
+    recoveryHolds: [prKey.toLowerCase(), unrelatedKey.toLowerCase()],
+  };
+  const clearedLeftover = recordPrFailedLaunchRecovery(failedWithLeftoverHold, {
+    key: prKey,
+    handoffId: "h-pr-1",
+    reason: "An Antigravity process is already running",
+    now: LATER,
+  });
+  assertEquals(clearedLeftover.recoveryHolds, [unrelatedKey.toLowerCase()]);
+  assertEquals(clearedLeftover.prRecoveryDecisions?.length, 1);
+
+  // Missing launchRefusal or existing reviewPosts cannot clear.
+  const unrefusedHeld: RunRecord = {
+    ...initial,
+    recoveryHolds: [prKey.toLowerCase()],
+  };
+  rule(
+    () =>
+      recordPrFailedLaunchRecovery(unrefusedHeld, {
+        key: prKey,
+        handoffId: "h-pr-1",
+        reason: "no refusal",
+        now: LATER,
+      }),
+    "pre-start refusal proof",
+  );
+  const postedHeld: RunRecord = {
+    ...held,
+    reviewPosts: [{
+      key: prKey,
+      handoffId: "h-pr-1",
+      sessionId: "agy-conv-1",
+      reviewer: "agy — Gemini Neon",
+      head,
+      baseBranch: "dev",
+      baseTip: base,
+      bodyDigest: "e".repeat(64),
+      status: "posted",
+    }],
+  };
+  rule(
+    () =>
+      recordPrFailedLaunchRecovery(postedHeld, {
+        key: prKey,
+        handoffId: "h-pr-1",
+        reason: "busy",
+        now: LATER,
+      }),
+    "review post already exists",
   );
 });

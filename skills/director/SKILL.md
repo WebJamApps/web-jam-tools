@@ -108,6 +108,17 @@ For a held issue worker, first refresh and attest the remaining plan, then run
 dependencies, allowance and stopped worker and checkout before releasing the hold. An uncertain
 external outcome or changed evidence remains held for investigation.
 
+For a held pull request (in a repository PR queue or linked to an issue), run
+`reconcile-held <run-id> pr:<owner/repo>#<number>` without an issue plan. Director rereads the
+saved attempt, recorded pre-start launch refusal, worker process and checkout, live target branch
+comparison, checks, signed comments, reviews, reviewer eligibility and allowances. When the
+launcher durably rejected the attempt before starting a worker — including a previously recorded
+failed launch with a leftover hold — Director records the failed launch and clears only that
+attempt's hold in the same guarded operation so the PR can be reassessed in queue order. A live
+worker keeps its assignment, an already-posted review or changed head prevents a duplicate launch,
+and an interrupted launch after consumption or missing evidence remains held while independent work
+continues.
+
 The challenge shows validated remaining fractions for the separate provider windows. Assess the
 whole plan through independent review; set `fitsCapacity` only when it fits, and put the estimated
 minimum remaining fraction for each measured allowance in `minimums`. The command holds a choice if
