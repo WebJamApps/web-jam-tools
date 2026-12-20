@@ -1,6 +1,12 @@
 /** Read-only, fail-closed checks immediately before a work-issue handoff. */
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
+import {
+  fetchPrHistoryPages,
+  hasOpenPullRequestForIssue,
+  parsePrHistoryPages,
+  type PrHistoryEntry,
+} from "./pr_history.ts";
 
 export interface ReadinessSource {
   issue(repo: string, number: number): Promise<{
@@ -161,9 +167,27 @@ type ReadCommand = (command: string, args: string[], cwd?: string) => Promise<{
 const runRead: ReadCommand = (command, args, cwd) =>
   new Deno.Command(command, { args, cwd, stdout: "piped", stderr: "null" }).output();
 
-/** Check open PR references and dispatch branches without creating or changing a checkout. */
+/** Check open PR references via paginated `gh api --slurp` and dispatch branches without changing a checkout. */
 export function githubExistingWork(
   repoDir: string,
+  run: ReadCommand = runRead,
+): ReadinessSource["existingWork"] {
+  return githubExistingWorkWithHistory(
+    repoDir,
+    async (repo) =>
+      parsePrHistoryPages(
+        repo,
+        await fetchPrHistoryPages(repo, "open", (command, args) => run(command, args)),
+        "open",
+      ),
+    run,
+  );
+}
+
+/** Share a pass-scoped PR history read with readiness while checking local and remote branches live. */
+export function githubExistingWorkWithHistory(
+  repoDir: string,
+  readHistory: (repo: string) => Promise<readonly PrHistoryEntry[]>,
   run: ReadCommand = runRead,
 ): ReadinessSource["existingWork"] {
   return async (repo, number) => {
@@ -171,39 +195,11 @@ export function githubExistingWork(
       throw new Error("Invalid target");
     }
     await verifyOrigin(repoDir, repo, run);
-    const pr = await run("gh", [
-      "pr",
-      "list",
-      "--repo",
-      repo,
-      "--state",
-      "open",
-      "--limit",
-      "1000",
-      "--json",
-      "body,headRefName",
+    const [entries, hasBranch] = await Promise.all([
+      readHistory(repo),
+      branchExists(repoDir, number, run),
     ]);
-    if (!pr.success) throw new Error("PR read failed");
-    const prs: unknown = JSON.parse(new TextDecoder().decode(pr.stdout));
-    if (!Array.isArray(prs) || prs.length >= 1000) throw new Error("PR evidence incomplete");
-    const issueLink =
-      /\b(?:closes|fixes|resolves|part of)\s+((?:[a-z0-9_.-]+\/)?[a-z0-9_.-]+)?#([0-9]+)(?![0-9])/gi;
-    const branch = /^(?:agy|gemini|claude|codex)\/([0-9]+)(?:-|$)/i;
-    const expectedRepos = new Set([repo.toLowerCase(), repo.split("/")[1].toLowerCase()]);
-    for (const item of prs) {
-      if (
-        !item || typeof item !== "object" || typeof item.headRefName !== "string" ||
-        (item.body !== null && typeof item.body !== "string")
-      ) throw new Error("PR evidence malformed");
-      const branchNumber = branch.exec(item.headRefName)?.[1];
-      if (branchNumber === String(number)) return true;
-      for (const match of (item.body ?? "").matchAll(issueLink)) {
-        if (
-          match[2] === String(number) && (!match[1] || expectedRepos.has(match[1].toLowerCase()))
-        ) return true;
-      }
-    }
-    return await branchExists(repoDir, number, run);
+    return hasBranch || hasOpenPullRequestForIssue(entries, repo, number);
   };
 }
 
