@@ -121,8 +121,10 @@ import {
   attestOperatorAvailability,
   attestOperatorLimit,
   challengeOperatorLimit,
-  operatorCapacity,
+  correctOperatorLimit,
+  inspectOperatorCapacity,
   reconcileOperatorLimit,
+  type ResetInput,
 } from "../src/director/operator_capacity.ts";
 import { verifyCoordinator } from "../src/director/identity.ts";
 import { readDirectorInvocation } from "../src/director/invocation.ts";
@@ -275,27 +277,113 @@ export async function directorCommand(
       runId = candidates[0].runId;
     }
   }
-  if (command === "challenge-limit" && rest.length === 2) {
-    return await challengeOperatorLimit(runId, rest[1] as Allowance, options.director ?? {});
+  if (command === "challenge-limit" && (rest.length === 2 || rest.length === 3)) {
+    return await challengeOperatorLimit(
+      runId,
+      rest[1] as Allowance,
+      options.director ?? {},
+      rest[2],
+    );
   }
   if (command === "attest-limit" && rest.length === 2) {
     const input = options.assessmentInput;
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("A structured exhaustion judgment is required on stdin");
+    }
+    const body = input as Record<string, unknown>;
+    const allowedKeys = new Set([
+      "digest",
+      "exhausted",
+      "resetUntil",
+      "resetAt",
+      "timeZone",
+      "messageId",
+      "interveningDigest",
+      "noSupersedingCorrection",
+    ]);
     if (
-      !input || typeof input !== "object" || Array.isArray(input) ||
-      Object.keys(input).sort().join(",") !== "digest,exhausted" ||
-      typeof (input as { digest?: unknown }).digest !== "string" ||
-      (input as { exhausted?: unknown }).exhausted !== true
+      Object.keys(body).some((key) => !allowedKeys.has(key)) ||
+      typeof body.digest !== "string" || body.exhausted !== true ||
+      (body.resetUntil !== undefined && typeof body.resetUntil !== "string") ||
+      (body.resetAt !== undefined && typeof body.resetAt !== "string") ||
+      (body.timeZone !== undefined && typeof body.timeZone !== "string") ||
+      (body.messageId !== undefined && typeof body.messageId !== "string") ||
+      (body.interveningDigest !== undefined && typeof body.interveningDigest !== "string") ||
+      (body.noSupersedingCorrection !== undefined &&
+        typeof body.noSupersedingCorrection !== "boolean")
     ) {
       throw new Error("A structured exhaustion judgment is required on stdin");
     }
-    await attestOperatorLimit(
+    const reset: ResetInput | undefined = body.resetUntil !== undefined ||
+        body.resetAt !== undefined || body.timeZone !== undefined ||
+        body.messageId !== undefined || body.interveningDigest !== undefined ||
+        body.noSupersedingCorrection !== undefined
+      ? {
+        ...(body.resetUntil !== undefined ? { resetUntil: body.resetUntil as string } : {}),
+        ...(body.resetAt !== undefined ? { resetAt: body.resetAt as string } : {}),
+        ...(body.timeZone !== undefined ? { timeZone: body.timeZone as string } : {}),
+        ...(body.messageId !== undefined ? { messageId: body.messageId as string } : {}),
+        ...(body.interveningDigest !== undefined
+          ? { interveningDigest: body.interveningDigest as string }
+          : {}),
+        ...(body.noSupersedingCorrection !== undefined
+          ? { noSupersedingCorrection: body.noSupersedingCorrection as boolean }
+          : {}),
+      }
+      : undefined;
+    const recorded = await attestOperatorLimit(
       runId,
       rest[1] as Allowance,
-      (input as { digest: string }).digest,
+      body.digest,
       true,
       options.director,
+      reset,
     );
-    return { recorded: true };
+    return recorded.resetAt ? { recorded: true, ...recorded } : { recorded: true };
+  }
+  if (command === "correct-limit" && rest.length === 2) {
+    const input = options.assessmentInput;
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("A structured correction judgment is required on stdin");
+    }
+    const body = input as Record<string, unknown>;
+    const allowedKeys = new Set([
+      "digest",
+      "corrected",
+      "available",
+      "resetUntil",
+      "resetAt",
+      "timeZone",
+    ]);
+    if (
+      Object.keys(body).some((key) => !allowedKeys.has(key)) ||
+      typeof body.digest !== "string" || body.corrected !== true ||
+      (body.available !== undefined && typeof body.available !== "boolean") ||
+      (body.resetUntil !== undefined && typeof body.resetUntil !== "string") ||
+      (body.resetAt !== undefined && typeof body.resetAt !== "string") ||
+      (body.timeZone !== undefined && typeof body.timeZone !== "string")
+    ) {
+      throw new Error("A structured correction judgment is required on stdin");
+    }
+    const reset: ResetInput | undefined =
+      body.resetUntil !== undefined || body.resetAt !== undefined || body.timeZone !== undefined
+        ? {
+          ...(body.resetUntil !== undefined ? { resetUntil: body.resetUntil as string } : {}),
+          ...(body.resetAt !== undefined ? { resetAt: body.resetAt as string } : {}),
+          ...(body.timeZone !== undefined ? { timeZone: body.timeZone as string } : {}),
+        }
+        : undefined;
+    return await correctOperatorLimit(
+      runId,
+      rest[1] as Allowance,
+      body.digest,
+      {
+        corrected: true,
+        ...(body.available !== undefined ? { available: body.available as boolean } : {}),
+      },
+      options.director,
+      reset,
+    );
   }
   if (command === "attest-availability" && rest.length === 2) {
     const input = options.assessmentInput;
@@ -453,10 +541,15 @@ export async function directorCommand(
             ),
             options.codexCapacity ?? (() => readCodexCapacity(options.director)),
           ),
-          (allowance) =>
-            isRunId(runId ?? "")
-              ? operatorCapacity(runId, allowance, options.director)
-              : Promise.resolve("unknown"),
+          async (allowance) => {
+            if (!isRunId(runId ?? "")) return "unknown";
+            const state = await inspectOperatorCapacity(runId, allowance, options.director);
+            if (
+              state.expired && !state.invalid &&
+              (allowance === "codex" || allowance === "agy-claude-gpt")
+            ) return "none";
+            return state.status;
+          },
         )
         : await withToolCapacity(evidence, liveCapacity),
       await (options.reviewRanks ?? (() => readReviewRanks(options.director?.env)))(),
@@ -1281,10 +1374,11 @@ export async function directorCommand(
     'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
     "challenge-small-fix <run-id> <repo> <pr>",
     'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
-    "challenge-limit <run-id> <allowance>",
-    'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true})',
+    "challenge-limit <run-id> <allowance> [<message-id>]",
+    'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true[,"resetUntil":"...","timeZone":"...","messageId":"...","interveningDigest":"...","noSupersedingCorrection":true]})',
+    'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
     'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
-    "reconcile-limit <run-id> <codex|agy-claude-gpt>",
+    "reconcile-limit <run-id> <codex|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
     "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
     "prepare-repair-checkout <run-id> <repo> <pr>",
@@ -1376,6 +1470,7 @@ if (import.meta.main) {
       [
         "attest-epic",
         "attest-limit",
+        "correct-limit",
         "attest-availability",
         "attest-closed",
         "attest-human-closed",

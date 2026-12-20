@@ -17,8 +17,8 @@ import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { nativeTaskName } from "./native_handoff.ts";
-import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
-import { operatorCapacity } from "./operator_capacity.ts";
+import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
+import { inspectOperatorCapacity, operatorCapacity } from "./operator_capacity.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
 import {
   claimAssignment,
@@ -731,22 +731,35 @@ export async function dispatchAgy(
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
     const allowance = family.label === "Sonnet" ? "agy-claude-gpt" : "agy-gemini";
-    const report = await operatorCapacity(runId, allowance, options.director);
-    if (
-      options.capacity
-        ? await options.capacity(allowance) !== "available"
-        : !["none", "available"].includes(report)
-    ) {
-      throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
-    }
-    if (!options.capacity && family.label === "Sonnet") {
-      const usage = await (options.agyClaudeUsage ?? (() =>
-        readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
-      if (usage.status !== "available") {
-        throw new DirectorRefusal(
-          "unreadable",
-          "The agy Claude allowance is unavailable or unknown",
+    if (options.capacity) {
+      if (await options.capacity(allowance) !== "available") {
+        throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
+      }
+    } else {
+      const report = await inspectOperatorCapacity(runId, allowance, options.director);
+      if (report.status === "exhausted" || report.invalid) {
+        throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
+      }
+      if (family.label === "Sonnet") {
+        const usage = await (options.agyClaudeUsage ?? (() =>
+          readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
+        if (usage.status !== "available") {
+          throw new DirectorRefusal(
+            "unreadable",
+            "The agy Claude allowance is unavailable or unknown",
+          );
+        }
+      } else if (report.expired) {
+        const usage = await readAgyGeminiCapacity(
+          options.director?.now?.(),
+          options.director?.env,
         );
+        if (usage.status !== "available") {
+          throw new DirectorRefusal(
+            "unreadable",
+            "The agy Gemini allowance is unavailable or unknown",
+          );
+        }
       }
     }
     if (!options.beforeLaunch) {
@@ -943,22 +956,35 @@ export async function resumeAgy(
       );
     }
     const allowance = worker.model === "claude-sonnet-5-5-high" ? "agy-claude-gpt" : "agy-gemini";
-    const report = await operatorCapacity(runId, allowance, options.director);
-    if (
-      options.capacity
-        ? await options.capacity(allowance) !== "available"
-        : !["none", "available"].includes(report)
-    ) {
-      throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
-    }
-    if (!options.capacity && worker.model === "claude-sonnet-5-5-high") {
-      const usage = await (options.agyClaudeUsage ?? (() =>
-        readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
-      if (usage.status !== "available") {
-        throw new DirectorRefusal(
-          "unreadable",
-          "The agy Claude allowance is unavailable or unknown",
+    if (options.capacity) {
+      if (await options.capacity(allowance) !== "available") {
+        throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
+      }
+    } else {
+      const report = await inspectOperatorCapacity(runId, allowance, options.director);
+      if (report.status === "exhausted" || report.invalid) {
+        throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
+      }
+      if (worker.model === "claude-sonnet-5-5-high") {
+        const usage = await (options.agyClaudeUsage ?? (() =>
+          readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
+        if (usage.status !== "available") {
+          throw new DirectorRefusal(
+            "unreadable",
+            "The agy Claude allowance is unavailable or unknown",
+          );
+        }
+      } else if (report.expired) {
+        const usage = await readAgyGeminiCapacity(
+          options.director?.now?.(),
+          options.director?.env,
         );
+        if (usage.status !== "available") {
+          throw new DirectorRefusal(
+            "unreadable",
+            "The agy Gemini allowance is unavailable or unknown",
+          );
+        }
       }
     }
     if (

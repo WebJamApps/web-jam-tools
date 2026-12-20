@@ -9,7 +9,11 @@ import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
-import { type Allowance, operatorCapacity } from "./operator_capacity.ts";
+import {
+  type Allowance,
+  inspectOperatorCapacity,
+  type OperatorCapacityState,
+} from "./operator_capacity.ts";
 import { type Capacity, readAgyBalances } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { readNativeWorkers } from "./native_capacity.ts";
@@ -94,16 +98,18 @@ export async function planningCapacities(
     readAgyBalances(options.now?.(), options.env),
     Promise.all(
       (["codex", "claude-code", "agy-gemini", "agy-claude-gpt"] as const).map((name) =>
-        operatorCapacity(runId, name, options)
+        inspectOperatorCapacity(runId, name, options)
       ),
     ),
   ]);
-  const merge = (provider: Capacity, report: Capacity | "none", remaining: number[]) => ({
-    status: provider === "exhausted" || report === "exhausted"
+  const merge = (provider: Capacity, report: OperatorCapacityState, remaining: number[]) => ({
+    status: provider === "exhausted" || report.status === "exhausted"
       ? "exhausted" as const
-      : report === "unknown"
+      : report.invalid
       ? "unknown" as const
-      : provider === "available" || report === "available"
+      : report.expired
+      ? (provider === "available" ? "available" as const : "unknown" as const)
+      : provider === "available" || report.status === "available"
       ? "available" as const
       : "unknown" as const,
     remaining,
@@ -442,7 +448,13 @@ export async function refreshRoutedPlan(
     dependencyClear: restore(current.snapshot.dependencyClear),
     unverified: restore(current.snapshot.unverified),
   };
-  if (await planDigest({ ...current, snapshot }) !== saved.digest) {
+  const matched = await matchExpiredAvailabilityDigest(
+    runId,
+    saved.digest,
+    { ...current, snapshot },
+    options,
+  );
+  if (!matched) {
     throw new Error("Planning evidence changed beyond the verified fallback correction");
   }
   await updateRun(runId, (latest) => {
@@ -461,6 +473,49 @@ export async function refreshRoutedPlan(
   }, options);
 }
 
+async function matchExpiredAvailabilityDigest(
+  runId: string,
+  expectedDigest: string,
+  current: Pick<
+    Awaited<ReturnType<typeof challengePlan>>,
+    | "runId"
+    | "provenance"
+    | "scope"
+    | "snapshot"
+    | "work"
+    | "nativeDigest"
+    | "capacities"
+    | "invocation"
+    | "digest"
+  >,
+  options: DirectorOptions,
+): Promise<PlanningCapacities | null> {
+  if (await planDigest(current) === expectedDigest) return current.capacities;
+  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
+  const states = await Promise.all(
+    names.map((name) => inspectOperatorCapacity(runId, name, options)),
+  );
+  const expiredAvailable = names.filter((name, index) =>
+    states[index].kind === "available" && states[index].expired === true &&
+    !states[index].invalid && current.capacities[name].status !== "available"
+  );
+  if (expiredAvailable.length === 0) return null;
+  const subsets = 1 << expiredAvailable.length;
+  for (let mask = 1; mask < subsets; mask++) {
+    const priorCapacities: PlanningCapacities = { ...current.capacities };
+    for (let bit = 0; bit < expiredAvailable.length; bit++) {
+      if ((mask & (1 << bit)) !== 0) {
+        const name = expiredAvailable[bit];
+        priorCapacities[name] = { ...current.capacities[name], status: "available" };
+      }
+    }
+    if (await planDigest({ ...current, capacities: priorCapacities }) === expectedDigest) {
+      return priorCapacities;
+    }
+  }
+  return null;
+}
+
 export async function attestPlan(
   runId: string,
   input: unknown,
@@ -470,7 +525,13 @@ export async function attestPlan(
 ): Promise<void> {
   if (!validInput(input)) throw new Error("Planning judgments are malformed");
   const current = await challengePlan(runId, discover, options, source);
-  if (input.digest !== current.digest) throw new Error("Planning evidence changed");
+  const eligibilityCapacities = await matchExpiredAvailabilityDigest(
+    runId,
+    input.digest,
+    current,
+    options,
+  );
+  if (!eligibilityCapacities) throw new Error("Planning evidence changed");
   const { record } = await requireOwnedRun(runId, options);
   const stale = record.staleAssessment as Parameters<typeof eligibleChoice>[3];
   const issues = new Map(current.snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
@@ -486,9 +547,9 @@ export async function attestPlan(
       !eligibleChoice(
         issue,
         choice,
-        current.capacities,
+        eligibilityCapacities,
         stale,
-        current.digest,
+        input.digest,
         record.coordinator.sessionId,
         options.now?.() ?? new Date(),
       ) || seen.has(id)
@@ -520,7 +581,13 @@ export async function readAssessedPlan(
     saved.sessionId !== record.coordinator.sessionId
   ) throw new Error("Current planning judgments are required");
   const current = await challengePlan(runId, discover, options, source);
-  if (saved.digest !== current.digest) {
+  const eligibilityCapacities = await matchExpiredAvailabilityDigest(
+    runId,
+    saved.digest,
+    current,
+    options,
+  );
+  if (!eligibilityCapacities) {
     throw new Error("Planning evidence changed; reassess the plan");
   }
   const issues = new Map(current.snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
@@ -590,9 +657,9 @@ export async function readAssessedPlan(
       !eligibleChoice(
         issue,
         choice,
-        current.capacities,
+        eligibilityCapacities,
         record.staleAssessment as Parameters<typeof eligibleChoice>[3],
-        current.digest,
+        saved.digest,
         record.coordinator.sessionId,
         options.now?.() ?? new Date(),
       )
