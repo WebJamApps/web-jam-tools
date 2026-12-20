@@ -317,9 +317,16 @@ Deno.test("handle-agy-tasks.sh --director-pr-action records durable refusal on b
       .trim();
     assert(
       (await git(
-        ["remote", "add", "origin", "https://github.com/WebJamApps/web-jam-tools.git"],
+        ["remote", "add", "origin", "git@github.com:WebJamApps/web-jam-tools.git"],
         repoDir,
       )).success,
+    );
+    const originResult = await git(["remote", "get-url", "origin"], repoDir);
+    assert(originResult.success);
+    assert(
+      new TextDecoder().decode(originResult.stdout).trim() ===
+        "git@github.com:WebJamApps/web-jam-tools.git",
+      "Fixture origin was rewritten by Git configuration",
     );
     assert(
       (await git(["worktree", "add", "-b", "feature/pr-12", worktreeDir, "dev"], repoDir)).success,
