@@ -12,6 +12,7 @@ import { listRuns, readRun } from "./store.ts";
 import {
   advanceTransferIntent,
   type DirectorOptions,
+  recordAgyWorkerStart,
   recordTransferIntent,
   recordTransferOutcome,
   requireRecovered,
@@ -584,6 +585,23 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
       model: expected.model,
       cwd: intent.worktree,
       prompt,
+      onStart: async (started) => {
+        const allowed = (await import("../../hooks/lib/check_agy_model.ts")).ALLOWED_AGY_MODELS
+          .find((item) => item.slug === expected.model);
+        if (
+          ![expected.model, allowed?.displayName].includes(started.model) ||
+          await Deno.realPath(started.cwd) !== await Deno.realPath(intent.worktree)
+        ) throw new Error("The agy transfer start did not match its handoff");
+        await recordAgyWorkerStart(
+          runId,
+          intent.assignment,
+          intent.nextHandoffId,
+          started.sessionRef,
+          expected.model,
+          started.cwd,
+          options.director,
+        );
+      },
     });
   } catch {
     outcome = { evidence: {}, turn: "unknown" };

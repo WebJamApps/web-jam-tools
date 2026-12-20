@@ -255,17 +255,7 @@ if [ "${1:-}" = "--director-pr-action" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_handoff="$4" director_model="$5" director_prompt="$6"
-  if pgrep -x agy >/dev/null 2>&1; then
-    echo "ERROR: An Antigravity process is already running; reconcile it before launch." >&2
-    exit 1
-  else
-    pgrep_status=$?
-    if [ "$pgrep_status" -ne 1 ]; then
-      echo "ERROR: Antigravity process state could not be checked." >&2
-      exit 1
-    fi
-  fi
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
     "$director_run" "$director_key" "$director_handoff" "$director_model" "$director_prompt"; then
     echo "ERROR: Director PR handoff evidence could not be verified." >&2
     exit 1
@@ -284,20 +274,10 @@ if [ "${1:-}" = "--director-transfer" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_transfer="$4" director_model="$5" director_prompt="$6"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,git,gh,pgrep "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
     "$director_run" "$director_key" "$director_transfer" "$director_model"; then
     echo "ERROR: Director transfer evidence could not be verified." >&2
     exit 1
-  fi
-  if pgrep -x agy >/dev/null 2>&1; then
-    echo "ERROR: An Antigravity process is already running; reconcile it before transfer." >&2
-    exit 1
-  else
-    pgrep_status=$?
-    if [ "$pgrep_status" -ne 1 ]; then
-      echo "ERROR: Antigravity process state could not be checked." >&2
-      exit 1
-    fi
   fi
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
@@ -314,20 +294,10 @@ if [ "${1:-}" = "--director-resume" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_continuation="$4" director_session="$5" director_model="$6" director_prompt="$7"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
     "$director_run" "$director_key" "$director_continuation" "$director_session" "$director_model"; then
     echo "ERROR: Director continuation evidence could not be verified." >&2
     exit 1
-  fi
-  if pgrep -x agy >/dev/null 2>&1; then
-    echo "ERROR: An Antigravity process is already running; reconcile it before continuing." >&2
-    exit 1
-  else
-    pgrep_status=$?
-    if [ "$pgrep_status" -ne 1 ]; then
-      echo "ERROR: Antigravity process state could not be checked." >&2
-      exit 1
-    fi
   fi
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"

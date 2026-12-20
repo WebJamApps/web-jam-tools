@@ -6,6 +6,7 @@ import type { RecoverySources } from "./recovery.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
+import { agyWorkerIdle } from "./terminal_capacity.ts";
 
 async function idle(assignment: Assignment, options: DirectorOptions): Promise<boolean> {
   const session = assignment.worker.sessionRef;
@@ -26,7 +27,14 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
     ) throw new Error("Codex worker turn is not terminal");
     return true;
   }
-  const args = assignment.worker.tool === "agy" ? ["-x", "agy"] : ["-f", `claude.*${session}`];
+  if (assignment.worker.tool === "agy") {
+    return await agyWorkerIdle(
+      session,
+      assignment.worktree ?? assignment.prAction?.worktree,
+      options,
+    );
+  }
+  const args = ["-f", `claude.*${session}`];
   const result = await new Deno.Command("pgrep", {
     args,
     stdin: "null",

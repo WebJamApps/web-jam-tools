@@ -9,6 +9,7 @@ import { githubOriginMatches } from "./origin.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
+import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
 
 export interface AgyPrGuardOptions extends DirectorOptions {
   source?: PullRequestSource;
@@ -107,10 +108,13 @@ export async function verifyAndConsumeAgyPr(
   ) return false;
   const item = activeAssignment(saved.record, key);
   const action = item?.prAction;
+  const handoff = item?.handoffs.at(-1);
   if (
-    !item || !action || action.launchConsumed || item.status !== "intended" ||
+    !item || !action || !handoff || action.launchConsumed || item.status !== "intended" ||
     item.targetKind !== "pr" || item.worker.tool !== "agy" || item.worker.model !== model ||
-    item.worker.effort !== "high" || item.handoffs.at(-1)?.id !== handoffId ||
+    item.worker.effort !== "high" || handoff.id !== handoffId ||
+    (handoff.coordinatorGeneration !== undefined &&
+      handoff.coordinatorGeneration !== saved.record.coordinator.generation) ||
     !item.pullRequest || item.pullRequest.number !== item.number ||
     !["pr-review", "fix-pr"].includes(item.skill) ||
     !ALLOWED_AGY_MODELS.some((candidate) =>
@@ -120,6 +124,14 @@ export async function verifyAndConsumeAgyPr(
     await invocationDigest(prompt) !== action.promptDigest ||
     hasBlockingQuestion(saved.record, key, assignmentAllowances(item))
   ) return false;
+  if (handoff.terminalOrigin) {
+    const originMatch = sameTerminalOrigin(
+      handoff.terminalOrigin,
+      await resolveTerminalOrigin(options),
+    );
+    if (originMatch !== true) return false;
+  }
+  if (!await agyCheckoutIdle(cwd, handoff.started?.sessionRef, options)) return false;
   const realPath = options.realPath ?? Deno.realPath;
   if (
     await realPath(cwd) !== await realPath(action.worktree) ||
