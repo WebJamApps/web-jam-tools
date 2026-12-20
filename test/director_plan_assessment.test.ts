@@ -7,7 +7,11 @@ import {
   challengeOperatorLimit,
   inspectOperatorCapacity,
 } from "../src/director/operator_capacity.ts";
-import { githubPlanSource, planningCapacities } from "../src/director/plan_assessment.ts";
+import {
+  githubPlanSource,
+  planningCapacities,
+  readAssessedPlan,
+} from "../src/director/plan_assessment.ts";
 import {
   claimAssignment,
   claimPullRequestAction,
@@ -22,7 +26,7 @@ import {
   DIRECTOR_TERMINAL_LIMIT,
   resolveTerminalOrigin,
 } from "../src/director/terminal_capacity.ts";
-import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
+import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
   EPIC_SCOPE,
   HUMAN_META,
@@ -456,6 +460,118 @@ Deno.test("live planning accepts only scoped judgments and invalidates changed e
       (await directorCommand(["plan", run.runId], options) as Array<{ status: string }>)[0].status,
       "waiting",
     );
+  }));
+
+Deno.test("issue plans hold non-Codex reviewers without consuming a competing Neon worker", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const director = fixture.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, director);
+    const discover: typeof discoverFixture = async (scope) => {
+      const snapshot = await discoverWithLabels(["Terra"])(scope);
+      const root = snapshot.selected[0];
+      const neon = { ...snapshot.issues[1], ref: { repo, number: 2356 }, labels: ["Neon"] };
+      return {
+        ...snapshot,
+        selected: [...snapshot.selected, neon],
+        issues: [...snapshot.issues, neon],
+        children: [...snapshot.children, { parent: root.ref, child: neon.ref }],
+        dependencyClear: [...snapshot.dependencyClear, neon],
+      };
+    };
+    let codexRemaining = 0.9;
+    const source = {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve([]),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: [codexRemaining] },
+          "claude-code": { status: "available" as const, remaining: [0.9] },
+          "agy-gemini": { status: "available" as const, remaining: [0.15] },
+          "agy-claude-gpt": { status: "available" as const, remaining: [0.9] },
+        }),
+    };
+    const options = {
+      director,
+      discover,
+      planSource: source,
+      codexCapacity: () => Promise.resolve({ status: "available" as const }),
+      agyGeminiUsage: () => Promise.resolve({ status: "available" as const }),
+      reviewRanks: () => Promise.resolve({ terra: 1, neon: 2, astra: 5, sol: 4, luna: 3 }),
+    };
+    const terraKey = `${repo.toLowerCase()}#2355`, neonKey = `${repo.toLowerCase()}#2356`;
+    const baseChoice = { effort: "high", minutes: 30, uncertain: false, fitsCapacity: true };
+    const terra = {
+      ...baseChoice,
+      key: terraKey,
+      worker: "gpt-6.1-terra",
+      tool: "codex",
+      reviewer: "Neon",
+    };
+    const neon = {
+      ...baseChoice,
+      key: neonKey,
+      worker: "gemini-4-neon-high",
+      tool: "agy",
+      reviewer: "Astra",
+    };
+    const challenge = await directorCommand(["challenge-plan", run.runId], options) as {
+      digest: string;
+    };
+    const attest = (choices: unknown[]) =>
+      directorCommand(["attest-plan", run.runId], {
+        ...options,
+        assessmentInput: {
+          digest: challenge.digest,
+          places: 2,
+          minimums: { codex: 0.1, "agy-gemini": 0.1 },
+          choices,
+        },
+      });
+    await attest([terra, neon]);
+    const plan = await directorCommand(["plan", run.runId], options) as Array<
+      { key: string; status: string }
+    >;
+    assertEquals(plan.find((item) => item.key === terraKey)?.status, "waiting");
+    assertEquals(
+      plan.find((item) => item.key === neonKey)?.status,
+      "candidate",
+      JSON.stringify(plan),
+    );
+    const evidence = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(evidence.choices[terraKey][0].reviewerAvailable, false);
+    assertEquals(evidence.choices[neonKey][0].reviewerAvailable, true);
+
+    await attest(
+      ["Neon", "Hydrogen", "Carbon", "Opus", "Haiku"].map((reviewer) => ({ ...terra, reviewer })),
+    );
+    const unsupported = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(unsupported.choices[terraKey].map((choice) => choice.reviewerAvailable), [
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    await attest(["Astra", "Terra", "Sol", "Luna"].map((reviewer) => ({ ...neon, reviewer })));
+    const codexReviewers = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(codexReviewers.choices[neonKey].map((choice) => choice.reviewerAvailable), [
+      true,
+      true,
+      true,
+      true,
+    ]);
+    assertEquals(codexReviewers.reviewerSlots.Astra, 2);
+    codexRemaining = 0.05;
+    const scarce = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(scarce.choices[neonKey].map((choice) => choice.reviewerAvailable), [
+      false,
+      false,
+      false,
+      false,
+    ]);
+    assertEquals(scarce.reviewerSlots.Astra, 0);
   }));
 
 Deno.test("human-only steps stay visible without requiring a worker checkout", () =>

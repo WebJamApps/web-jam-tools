@@ -272,9 +272,7 @@ async function nativeListingDigest(listing: NativeListing): Promise<string> {
 
 function reviewerAllowanceFor(reviewer: string | undefined): Allowance | undefined {
   if (!reviewer) return undefined;
-  if (["astra", "terra", "sol", "luna"].includes(reviewer)) return "codex";
-  if (["neon", "hydrogen", "carbon"].includes(reviewer)) return "agy-gemini";
-  if (["opus", "haiku"].includes(reviewer)) return "claude-code";
+  if (Object.values(CODEX_LABELS).some((label) => label.toLowerCase() === reviewer)) return "codex";
   return undefined;
 }
 
