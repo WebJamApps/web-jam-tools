@@ -133,11 +133,14 @@ import {
 import { verifyCoordinator } from "../src/director/identity.ts";
 import { readDirectorInvocation } from "../src/director/invocation.ts";
 import {
+  deliverPrRepairTarget,
   finishPrHandoff,
   launchPrHandoff,
   preparePrHandoff,
   type PrHandoffSource,
+  verifyPrRepairTarget,
 } from "../src/director/pr_handoff.ts";
+import type { ResolveCliDeps, resolveTargetCli } from "./resolve-fix-pr-target.ts";
 import type { ClaudeOutcome, ClaudeTurn } from "../src/director/claude.ts";
 import type { AgyOutcome } from "../src/director/agy.ts";
 import { chooseEffort, codexEfforts, type EffortContext } from "../src/director/effort.ts";
@@ -192,6 +195,8 @@ interface CommandOptions {
   prWorktreeSource?: PrWorktreeSource;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
+  resolveRepairTarget?: typeof resolveTargetCli;
+  resolveRepairDeps?: ResolveCliDeps;
   launchPrAgy?: typeof import("../src/director/agy.ts").runAgyPrAction;
   codexLevels?: (model: string) => Promise<string[]>;
   pickup?: PickupSource;
@@ -1349,6 +1354,38 @@ export async function directorCommand(
       launchAgy: options.launchPrAgy,
     });
   }
+  if (command === "resolve-repair" && rest.length === 3) {
+    return await verifyPrRepairTarget(rest[0], rest[1], rest[2], {
+      director: options.director,
+      resolveTarget: options.resolveRepairTarget,
+      resolveDeps: options.resolveRepairDeps,
+    });
+  }
+  if (command === "deliver-repair-target" && rest.length === 3) {
+    return await deliverPrRepairTarget(rest[0], rest[1], rest[2], {
+      director: options.director,
+      resolveTarget: options.resolveRepairTarget,
+      resolveDeps: options.resolveRepairDeps,
+      claude: {
+        launch: options.launch,
+        isIdle: options.isIdle,
+        verifySession: options.verifySession,
+        verifyWorktree: options.verifyAgyWorktree,
+        fingerprint: options.fingerprint,
+        ultracodeEvidence: options.ultracodeEvidence,
+        capacity: () => liveCapacity("claude-code"),
+      },
+      agy: {
+        agyClaudeUsage: options.agyClaudeUsage,
+        capacity: (allowance: "agy-gemini" | "agy-claude-gpt") => liveCapacity(allowance),
+        isIdle: options.isAgyIdle,
+        verifySession: options.verifyAgySession,
+        verifyWorktree: options.verifyAgyWorktree,
+        launch: options.continueAgy,
+        fingerprint: options.fingerprint,
+      },
+    });
+  }
   if (command === "finish-pr" && rest.length === 3) {
     const prHandoffSource = options.prHandoffSource ??
       githubPrHandoffSource(runId, options.director, {
@@ -1568,7 +1605,7 @@ export async function directorCommand(
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions>",
-    "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | finish-pr <run-id> <assignment> <handoff-id>",
+    "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "approve-urgent-epic <run-id> <repo> <issue>",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",

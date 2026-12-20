@@ -56,6 +56,7 @@ import {
   type TransferIntent,
   transitionStale,
   type UsageLimit,
+  type VerifiedRepairTarget,
   verifiedWorktreeTurn,
   verifyRoutingIntent,
 } from "./record.ts";
@@ -1468,12 +1469,30 @@ export async function claimContinuation(
   runId: string,
   key: string,
   options: DirectorOptions = {},
+  repairTarget?: VerifiedRepairTarget,
 ): Promise<{ record: RunRecord; continuationId: string }> {
   const continuationId = crypto.randomUUID();
   const record = await changeRun(
     runId,
     (current) => {
       requireRecovered(current, key);
+      const assignment = activeAssignment(current, key);
+      if (
+        assignment?.skill === "fix-pr" && assignment.prAction &&
+        !assignment.continuation?.outcome?.attempted
+      ) {
+        const handoff = assignment.handoffs.at(-1);
+        const saved = handoff?.verifiedTarget;
+        if (
+          !saved || !repairTarget || JSON.stringify(saved) !== JSON.stringify(repairTarget) ||
+          saved.coordinatorSessionId !== current.coordinator.sessionId ||
+          saved.coordinatorGeneration !== current.coordinator.generation ||
+          saved.handoffId !== handoff?.id || saved.workerSession !== assignment.worker.sessionRef ||
+          saved.worktree !== assignment.worktree
+        ) {
+          throw new DirectorRefusal("conflict", "A current verified repair target is required");
+        }
+      }
       return beginContinuation(current, key, continuationId, nowIso(options));
     },
     true,
