@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
+import { hasRemoteActivitySinceAttempt } from "../src/director/recovery_plan.ts";
 import {
   associateVerifiedIssuePr,
   claimAssignment,
@@ -18,7 +19,7 @@ import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/direc
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import type { WorkerRef } from "../src/director/record.ts";
 import { directorCommand } from "../scripts/director.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
@@ -30,6 +31,48 @@ import {
 
 const repo = EPIC_SCOPE.repository;
 const head = "b".repeat(40), base = "a".repeat(40);
+Deno.test("recovery distinguishes earlier human feedback from signed review and uncertain activity", () => {
+  const intendedAt = "2026-12-20T14:00:00.000Z";
+  const review = {
+    body: "Please fix the line",
+    submittedAt: "2026-12-20T13:00:00.000Z",
+    commit: { oid: head },
+  };
+  assertEquals(
+    hasRemoteActivitySinceAttempt({ reviews: [review], comments: [] }, intendedAt, head),
+    false,
+  );
+  assertEquals(
+    hasRemoteActivitySinceAttempt(
+      {
+        reviews: [{
+          ...review,
+          body: "## PR Review Summary\n🤖 Reviewed by Codex — GPT-6.3 Astra",
+        }],
+        comments: [],
+      },
+      intendedAt,
+      head,
+    ),
+    true,
+  );
+  assertEquals(
+    hasRemoteActivitySinceAttempt(
+      { reviews: [{ ...review, submittedAt: intendedAt }], comments: [] },
+      intendedAt,
+      head,
+    ),
+    true,
+  );
+  assertEquals(
+    hasRemoteActivitySinceAttempt(
+      { reviews: [{ ...review, commit: null }], comments: [] },
+      intendedAt,
+      head,
+    ),
+    true,
+  );
+});
 function pr(number: number): PullRequest {
   return {
     repository: repo,
@@ -933,7 +976,7 @@ Deno.test("PR recovery allows a previously failed launch with leftover hold and 
     };
     const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
 
-    // PR 1: Previously recorded failed launch WITH durable launchRefusal and leftover hold.
+    // PR 1: Legacy failed launch, recorded before launchRefusal existed, with leftover hold.
     const h1 = await preparePrHandoff(
       run.runId,
       {
@@ -947,15 +990,11 @@ Deno.test("PR recovery allows a previously failed launch with leftover hold and 
       prHandoffSource,
       director,
     );
-    await recordPrLaunchRefusal(
-      run.runId,
-      h1.key,
-      h1.handoffId,
-      "agy",
-      "An Antigravity process is already running",
-      director,
-    );
     await recordOutcome(run.runId, h1.key, h1.handoffId, { notStarted: true }, director);
+    const legacy = await readRun(run.runId, director);
+    if (!("record" in legacy)) throw new Error("missing run");
+    legacy.record.recoveryHolds = [h1.key.toLowerCase()];
+    await saveRecord(legacy.record, director);
 
     const tryRecover1 = (
       inspect: () => Promise<
@@ -1101,6 +1140,11 @@ Deno.test("PR recovery allows a previously failed launch with leftover hold and 
       resumedDir,
     );
     await recordOutcome(run.runId, h3.key, h3.handoffId, { notStarted: true }, resumedDir);
+    const beforeLegacyRecovery = await readRun(run.runId, resumedDir);
+    if (!("record" in beforeLegacyRecovery)) throw new Error("missing run");
+    delete beforeLegacyRecovery.record.assignments.find((a) => a.key === h3.key)!.handoffs.at(-1)!
+      .launchRefusal;
+    await saveRecord(beforeLegacyRecovery.record, resumedDir);
     await directorCommand(["reconcile-held", run.runId, h3.key], {
       director: resumedDir,
       prHandoffSource,

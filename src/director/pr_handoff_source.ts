@@ -1,5 +1,5 @@
 /** Production evidence for a guarded, independent PR review handoff. */
-import { selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
+import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
@@ -24,7 +24,13 @@ import type { DirectorOptions } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { invocationDigest } from "./invocation.ts";
 import { listRuns, readRun } from "./store.ts";
-import { allowanceForWorker, type Assignment, isActive, type WorkerRef } from "./record.ts";
+import {
+  allowanceForWorker,
+  type Assignment,
+  isActive,
+  type RunRecord,
+  type WorkerRef,
+} from "./record.ts";
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
@@ -32,17 +38,47 @@ import { verifyRepairCheckout } from "./repair_checkout.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
 
-/** Check whether GitHub findings already contain a review for `head`. */
-export function hasPostedReviewForHead(findings: unknown, head: string): boolean {
-  if (!findings || typeof findings !== "object" || Array.isArray(findings)) return false;
+/** Find signed reviews or guarded posts for the same PR and refs. */
+export async function hasPostedReviewForHead(
+  findings: unknown,
+  head: string,
+  repository: string,
+  number: number,
+  baseTip: string,
+  runs: RunRecord[],
+): Promise<boolean> {
+  if (!findings || typeof findings !== "object" || Array.isArray(findings)) {
+    throw new Error("Review evidence is malformed");
+  }
   const reviews = (findings as Record<string, unknown>).reviews;
-  if (!Array.isArray(reviews)) return false;
-  return reviews.some((raw) => {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-    const commit = (raw as Record<string, unknown>).commit;
-    return !!commit && typeof commit === "object" && !Array.isArray(commit) &&
-      (commit as Record<string, unknown>).oid === head;
-  });
+  if (!Array.isArray(reviews)) throw new Error("Review evidence is malformed");
+  for (const raw of reviews) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("Review evidence is malformed");
+    }
+    const row = raw as Record<string, unknown>, commit = row.commit;
+    if (
+      !commit || typeof commit !== "object" || Array.isArray(commit) ||
+      typeof (commit as Record<string, unknown>).oid !== "string" || typeof row.body !== "string"
+    ) throw new Error("Review evidence is malformed");
+    if ((commit as Record<string, unknown>).oid !== head) continue;
+    if (isSignedReviewBody(row.body)) return true;
+    const digest = await invocationDigest(row.body);
+    if (
+      runs.some((run) =>
+        (run.reviewPosts ?? []).some((post) =>
+          post.head === head && post.baseTip === baseTip && post.bodyDigest === digest &&
+          row.body!.toString().trimEnd().endsWith(`🤖 Reviewed by ${post.reviewer}`) &&
+          run.assignments.some((a) =>
+            a.repository.toLowerCase() === repository.toLowerCase() &&
+            a.number === number && a.key === post.key &&
+            a.handoffs.some((handoff) => handoff.id === post.handoffId)
+          )
+        )
+      )
+    ) return true;
+  }
+  return false;
 }
 const runCommand: Command = async (name, args, cwd) => {
   const result = await new Deno.Command(name, {
@@ -133,7 +169,14 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       ) throw new Error("The current PR does not need this action");
       if (
         skill === "pr-review" && item.review &&
-        hasPostedReviewForHead(item.review.findings, item.pullRequest.head)
+        await hasPostedReviewForHead(
+          item.review.findings,
+          head,
+          repository,
+          number,
+          baseTip,
+          runs.flatMap((entry) => "record" in entry ? [entry.record] : []),
+        )
       ) throw new Error("A review for the current head already reached GitHub");
       const reviewer = skill === "pr-review" ? modelIdentity(worker.model) : "astra";
       const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);

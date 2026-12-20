@@ -78,6 +78,12 @@ function isAutomatedReviewBody(body: string): boolean {
   return SUMMARY_HEADING_RE.test(stripFencedCodeBlocks(body));
 }
 
+/** A complete automated review signature outside quoted code. */
+export function isSignedReviewBody(body: string): boolean {
+  const stripped = stripFencedCodeBlocks(body);
+  return SUMMARY_HEADING_RE.test(stripped) && REVIEWER_SIGNATURE_RE.test(stripped);
+}
+
 function isAutomatedReviewCommentBody(body: string): boolean {
   const stripped = stripFencedCodeBlocks(body);
   return SUMMARY_HEADING_RE.test(stripped) && REVIEWER_SIGNATURE_RE.test(stripped);

@@ -4,7 +4,12 @@ import type { PlanEvidence } from "./plan.ts";
 import { replanRun } from "./plan_run.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
 import { revalidateOperatorLimits } from "./operator_capacity.ts";
-import { ACTIVE_STATUSES, allowanceForWorker, type Assignment } from "./record.ts";
+import {
+  ACTIVE_STATUSES,
+  allowanceForWorker,
+  type Assignment,
+  prestartRefusalReason,
+} from "./record.ts";
 import {
   type DirectorOptions,
   finishRecovery,
@@ -115,8 +120,7 @@ export async function reconcileHeldAssignment(
       throw new Error("A guarded review post already exists for this pull request attempt");
     }
     if (
-      !handoff.launchRefusal || handoff.launchRefusal.tool !== latest.worker.tool ||
-      !handoff.launchRefusal.reason.trim()
+      !prestartRefusalReason(latest)
     ) {
       throw new Error(
         "A recorded launch refusal before worker start is required to clear this PR hold",
@@ -147,7 +151,7 @@ export async function reconcileHeldAssignment(
       key,
       handoff.id,
       JSON.stringify(saved.record),
-      handoff.launchRefusal.reason,
+      prestartRefusalReason(latest)!,
       options,
     );
   }

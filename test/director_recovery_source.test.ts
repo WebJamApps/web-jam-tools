@@ -1,6 +1,6 @@
 import { assertEquals } from "@std/assert";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
-import type { Assignment } from "../src/director/record.ts";
+import { type Assignment, prestartRefusalReason } from "../src/director/record.ts";
 
 Deno.test("restart inspection holds unknown workers and verifies saved PR checkouts", async () => {
   const assignment: Assignment = {
@@ -146,5 +146,84 @@ Deno.test("restart inspection verifies refused pre-start PR launches for agy and
       })(unrefused),
       { worker: "unknown", worktree: "unchanged" },
     );
+  }
+
+  const refused = makeRefused("agy");
+  refused.handoffs[0].id = crypto.randomUUID();
+  const legacy = structuredClone(refused);
+  delete legacy.handoffs[0].launchRefusal;
+  legacy.status = "failed";
+  legacy.handoffs[0].outcome = {
+    status: "failed",
+    reason: "The worker never started",
+    recordedAt: "2026-12-20T00:00:05.000Z",
+    observedEffort: "unknown",
+    observedUltracode: "unknown",
+    exitCode: 1,
+  };
+  assertEquals(prestartRefusalReason(legacy), "The worker never started");
+  legacy.handoffs[0].outcome.reason = "Unknown launch";
+  assertEquals(prestartRefusalReason(legacy), undefined);
+  legacy.handoffs[0].outcome.reason = "The worker never started";
+  legacy.handoffs[0].outcome.reportedModel = "gemini-4-neon-high";
+  assertEquals(prestartRefusalReason(legacy), undefined);
+  delete legacy.handoffs[0].outcome.reportedModel;
+  legacy.handoffs[0].started = { sessionRef: "worker", reportedModel: "gemini-4-neon-high" };
+  assertEquals(prestartRefusalReason(legacy), undefined);
+  const inspect = localRecoverySource({}, {
+    fingerprint: () => Promise.resolve("d".repeat(64)),
+  });
+  const otherCheckout = await Deno.makeTempDir();
+  await Deno.symlink("/bin/bash", `${otherCheckout}/agy`);
+  const unrelated = new Deno.Command(`${otherCheckout}/agy`, {
+    args: ["-c", "read -r line"],
+    cwd: otherCheckout,
+    stdin: "piped",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  const conflicting = new Deno.Command("bash", {
+    args: [
+      "-c",
+      `exec -a "bash --director-pr-action ${refused.handoffs[0].id}" sleep 30`,
+    ],
+    stdin: "null",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  try {
+    let seenUnrelated = false;
+    for (let i = 0; i < 100; i++) {
+      const probe = await new Deno.Command("pgrep", {
+        args: ["-x", "agy"],
+        stdout: "piped",
+        stderr: "null",
+        stdin: "null",
+      }).output();
+      seenUnrelated = new TextDecoder().decode(probe.stdout).split(/\s+/).includes(
+        String(unrelated.pid),
+      );
+      if (seenUnrelated) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assertEquals(seenUnrelated, true);
+    // Wait until the simulated launcher has exec'd, without relying on a timing delay.
+    for (let i = 0; i < 100; i++) {
+      if ((await inspect(refused)).worker === "running") break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assertEquals((await inspect(refused)).worker, "running");
+    conflicting.kill();
+    await conflicting.status;
+    assertEquals((await inspect(refused)).worker, "stopped");
+  } finally {
+    try {
+      conflicting.kill();
+    } catch { /* already stopped */ }
+    try {
+      unrelated.kill();
+    } catch { /* already stopped */ }
+    await Promise.all([conflicting.status, unrelated.status]);
+    await Deno.remove(otherCheckout, { recursive: true });
   }
 });

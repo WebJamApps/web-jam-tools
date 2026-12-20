@@ -1,5 +1,6 @@
 /** Read-only fresh-plan check before releasing an existing issue worker's recovery hold. */
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
+import { isSignedReviewBody } from "../fix-pr/review_findings.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { type DirectorIssue, issueKey } from "./discovery.ts";
@@ -13,6 +14,7 @@ import {
   assignmentAllowances,
   hasBlockingQuestion,
   isActive,
+  prestartRefusalReason,
   type RunRecord,
 } from "./record.ts";
 import { modelIdentity } from "./model_identity.ts";
@@ -119,7 +121,8 @@ export function hasRemoteActivitySinceAttempt(
     const commit = row.commit && typeof row.commit === "object" && !Array.isArray(row.commit)
       ? (row.commit as Record<string, unknown>).oid
       : undefined;
-    if (commit === head) return true;
+    if (typeof commit !== "string" || typeof row.body !== "string") return true;
+    if (commit === head && isSignedReviewBody(row.body)) return true;
     const submitted = typeof row.submittedAt === "string" ? Date.parse(row.submittedAt) : NaN;
     if (!Number.isFinite(submitted) || submitted >= since) return true;
   }
@@ -157,8 +160,7 @@ export function livePrRecoveryPlan(
     if (
       !latest || latest.targetKind !== "pr" || !action || !latest.pullRequest ||
       action.launchConsumed === true || latest.continuation || latest.worker.sessionRef ||
-      !handoff || handoff.started || handoff.outcome?.sessionRef || !handoff.launchRefusal ||
-      handoff.launchRefusal.tool !== latest.worker.tool || !handoff.launchRefusal.reason.trim() ||
+      !handoff || !prestartRefusalReason(latest) ||
       !["pr-review", "fix-pr"].includes(latest.skill)
     ) return false;
     const { repository, number } = latest;

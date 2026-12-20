@@ -100,6 +100,30 @@ export interface Handoff {
   };
 }
 
+/** Durable pre-start evidence, including the outcome written by the original launcher. */
+export function prestartRefusalReason(assignment: Assignment): string | undefined {
+  const handoff = assignment.handoffs.at(-1);
+  const outcome = handoff?.outcome;
+  if (
+    assignment.targetKind !== "pr" || !assignment.prAction ||
+    assignment.prAction.launchConsumed === true || assignment.continuation ||
+    assignment.worker.sessionRef || !handoff || handoff.started || outcome?.sessionRef ||
+    outcome?.reportedModel || outcome?.turnStatus ||
+    (outcome?.observedEffort && outcome.observedEffort !== "unknown") ||
+    (outcome?.observedUltracode && outcome.observedUltracode !== "unknown") ||
+    (outcome && outcome.status !== "uncertain" &&
+      !(outcome.status === "failed" && outcome.reason === "The worker never started"))
+  ) return undefined;
+  if (handoff.launchRefusal) {
+    if (handoff.launchRefusal.tool !== assignment.worker.tool) return undefined;
+    return handoff.launchRefusal.reason.trim() || undefined;
+  }
+  return assignment.status === "failed" && outcome?.status === "failed" &&
+      outcome.reason === "The worker never started"
+    ? outcome.reason
+    : undefined;
+}
+
 export interface PrRecoveryDecision {
   id: string;
   key: string;
@@ -1493,9 +1517,7 @@ export function recordPrFailedLaunchRecovery(
   if (
     !latest || latest.targetKind !== "pr" || !action || !latest.pullRequest ||
     action.launchConsumed === true || latest.continuation || latest.worker.sessionRef ||
-    !handoff || handoff.id !== input.handoffId || handoff.started || handoff.outcome?.sessionRef ||
-    !handoff.launchRefusal || handoff.launchRefusal.tool !== latest.worker.tool ||
-    !handoff.launchRefusal.reason.trim()
+    !handoff || handoff.id !== input.handoffId || !prestartRefusalReason(latest)
   ) {
     throw new RecordRuleError("The pull request lacks durable pre-start refusal proof");
   }
@@ -1545,7 +1567,7 @@ export function recordPrFailedLaunchRecovery(
     coordinatorSessionId: next.coordinator.sessionId,
     coordinatorGeneration: next.coordinator.generation,
     decision: "failed-launch-cleared",
-    reason: input.reason.trim() || handoff.launchRefusal.reason,
+    reason: input.reason.trim() || prestartRefusalReason(latest)!,
     head: action.head,
     baseBranch: action.baseBranch,
     baseTip: action.baseTip,

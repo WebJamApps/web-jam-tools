@@ -2,10 +2,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
 import { finishPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
-import {
-  githubPrHandoffSource,
-  hasPostedReviewForHead,
-} from "../src/director/pr_handoff_source.ts";
+import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
 import { recordOutcome, refreshPullRequestRun, startRun } from "../src/director/run.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import { readRun } from "../src/director/store.ts";
@@ -69,6 +66,7 @@ Deno.test("production handoff accepts only a review of its captured head and bas
     const body =
       "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
     let reviewedCommit = "d".repeat(40);
+    let queueReviews: unknown[] = [];
     const queue = {
       inspect: () =>
         Promise.resolve({
@@ -80,7 +78,7 @@ Deno.test("production handoff accepts only a review of its captured head and bas
           branch: { head, baseTip: base, state: "current" as const },
           version: { head, baseTip: base, state: "not-applicable" as const },
           review: {
-            findings: { reviews: [], comments: [] },
+            findings: { reviews: queueReviews, comments: [] },
             head,
             baseTip: base,
             reviewedHead: "",
@@ -164,6 +162,18 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       captureReviewPost(run.runId, prepared.handoffId, repo, 7, head, body, director, prs, identity)
     );
     await saveReviewPost(capture, director, prs, identity);
+    queueReviews = [{ body, submittedAt: new Date().toISOString(), commit: { oid: head } }];
+    await assertRejects(
+      () =>
+        source.select(
+          repo,
+          7,
+          { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+          "pr-review",
+        ),
+      Error,
+      "already reached GitHub",
+    );
     assertEquals(
       (await finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director)).status,
       "completed",
@@ -390,7 +400,7 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
     assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 0);
   }));
 
-Deno.test("production PR handoff source refuses selecting a duplicate review when GitHub already has a review on head", () =>
+Deno.test("production PR handoff source permits unrelated feedback on head", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
@@ -444,12 +454,10 @@ Deno.test("production PR handoff source refuses selecting a duplicate review whe
       attribution,
     );
     let reviews: unknown[] = [{
-      body: "## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon",
+      body: "Please check this line.",
       submittedAt: "2026-12-20T12:00:00.000Z",
       commit: { oid: head },
     }];
-    assertEquals(hasPostedReviewForHead({ reviews, comments: [] }, head), true);
-    assertEquals(hasPostedReviewForHead({ reviews, comments: [] }, "f".repeat(40)), false);
     const source = githubPrHandoffSource(run.runId, director, {
       attribution,
       pullRequests: prs,
@@ -483,7 +491,12 @@ Deno.test("production PR handoff source refuses selecting a duplicate review whe
       command: () => Promise.resolve(`https://github.com/${repo}.git`),
     });
     const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
-    // Even without a saved reviewReceipt, an existing review for `head` blocks duplicate selection.
+    assertEquals((await source.select(repo, 15, worker, "pr-review")).eligible, true);
+    reviews = [{
+      body: "## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon",
+      submittedAt: "2026-12-20T12:00:00.000Z",
+      commit: { oid: head },
+    }];
     await assertRejects(
       () => source.select(repo, 15, worker, "pr-review"),
       Error,
