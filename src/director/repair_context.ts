@@ -1,6 +1,13 @@
 /** Director authorization for a specific repair, derived from the initiating human session. */
-import { activeAssignment, type Assignment, assignmentKey, type RunRecord } from "./record.ts";
-import { readRun, type StoreOptions } from "./store.ts";
+import {
+  ACTIVE_STATUSES,
+  activeAssignment,
+  type Assignment,
+  assignmentKey,
+  observedRepairWorkerSession,
+  type RunRecord,
+} from "./record.ts";
+import { listRuns, readRun, type StoreOptions } from "./store.ts";
 import { type CoordinatorCheckOptions, verifyCoordinator } from "./identity.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { type RepairTarget, verifyRepairAssignment } from "./repair_authority.ts";
@@ -12,6 +19,34 @@ export interface RepairContextOptions extends StoreOptions, CoordinatorCheckOpti
   /** Injection is for isolated tests; production uses the recorded human session. */
   readSession?: typeof readCodexSession;
   realPath?: (path: string) => Promise<string>;
+  /** Permit an observed started Claude/agy PR worker before its first turn ends. */
+  allowStartedPrWorker?: boolean;
+  /** Optional expected coordinator generation; refuses if ownership advanced. */
+  expectedGeneration?: number;
+  /** Optional expected observed worker session; refuses if a different session is active. */
+  expectedWorkerSession?: string;
+}
+
+export interface VerifiedDirectorRepair {
+  run: RunRecord;
+  assignment: Assignment;
+  workerAuthor: string;
+  workerSession: string;
+  worktree: string;
+}
+
+async function sameCanonicalPath(
+  candidate: string | undefined,
+  canonicalTarget: string,
+  canonical: (path: string) => Promise<string>,
+): Promise<boolean> {
+  if (!candidate) return false;
+  if (candidate === canonicalTarget) return true;
+  try {
+    return await canonical(candidate) === canonicalTarget;
+  } catch {
+    return false;
+  }
 }
 
 export async function verifyDirectorRepair(
@@ -19,7 +54,7 @@ export async function verifyDirectorRepair(
   target: RepairTarget,
   repoDir: string,
   options: RepairContextOptions = {},
-): Promise<{ run: RunRecord; assignment: Assignment; workerAuthor: string }> {
+): Promise<VerifiedDirectorRepair> {
   const identity = await verifyCoordinator(options);
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   if (env("WJT_UNATTENDED") === "1") {
@@ -49,23 +84,105 @@ export async function verifyDirectorRepair(
   ) {
     throw new Error("The current human Director invocation did not authorize this run");
   }
-  const assignment = activeAssignment(
-    read.record,
-    assignmentKey(target.repository, target.assignmentNumber, target.assignmentKind),
+  if (
+    options.expectedGeneration !== undefined &&
+    read.record.coordinator.generation !== options.expectedGeneration
+  ) {
+    throw new Error("The Director coordinator generation changed");
+  }
+  const key = assignmentKey(target.repository, target.assignmentNumber, target.assignmentKind);
+  const assignment = activeAssignment(read.record, key);
+  const workerSession = observedRepairWorkerSession(
+    assignment,
+    options.allowStartedPrWorker === true,
   );
-  if (!assignment?.worker.sessionRef || !assignment.worktree) {
+  if (!assignment || !workerSession || !assignment.worktree) {
     throw new Error("The repair handoff has no verified worker or worktree");
+  }
+  if (
+    options.expectedWorkerSession !== undefined &&
+    workerSession !== options.expectedWorkerSession
+  ) {
+    throw new Error("The observed worker session does not match the repair handoff");
   }
   verifyRepairAssignment(read.record, target, {
     coordinatorSession: identity.sessionId,
     coordinatorSkill: call.name,
+    coordinatorGeneration: read.record.coordinator.generation,
     workerTool: assignment.worker.tool,
-    workerSession: assignment.worker.sessionRef,
+    workerSession,
+    allowStartedPrWorker: options.allowStartedPrWorker === true,
   });
   const canonical = options.realPath ?? Deno.realPath;
-  if (await canonical(repoDir) !== await canonical(assignment.worktree)) {
+  const canonicalRepoDir = await canonical(repoDir);
+  const canonicalWorktree = await canonical(assignment.worktree);
+  if (canonicalRepoDir !== canonicalWorktree) {
     throw new Error("The checkout does not match the recorded repair worktree");
   }
-  const workerAuthor = await verifiedWorkerAuthor(assignment.worker, options);
-  return { run: read.record, assignment, workerAuthor };
+  if (
+    assignment.prAction &&
+    await canonical(assignment.prAction.worktree) !== canonicalWorktree
+  ) {
+    throw new Error("The repair checkout does not match the reserved PR action");
+  }
+  if (read.record.scope.kind === "prs") {
+    if (read.record.scope.repository.toLowerCase() !== target.repository.toLowerCase()) {
+      throw new Error("The repair pull request is outside this run's repository");
+    }
+    if (read.record.pullRequests !== undefined) {
+      const tracked = read.record.pullRequests.find((item) =>
+        item.pullRequest.repository.toLowerCase() === target.repository.toLowerCase() &&
+        item.pullRequest.number === target.pullRequest
+      );
+      if (
+        !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
+        (assignment.prAction &&
+          (tracked.pullRequest.head !== assignment.prAction.head ||
+            tracked.pullRequest.baseBranch !== assignment.prAction.baseBranch ||
+            tracked.baseTip !== assignment.prAction.baseTip))
+      ) {
+        throw new Error("The tracked pull request moved or is outside the run");
+      }
+    }
+  }
+  for (const entry of await listRuns(options)) {
+    if (!("record" in entry)) {
+      throw new Error("Director run ownership is unreadable");
+    }
+    if (entry.runId === runId) continue;
+    for (const other of entry.record.assignments) {
+      if (!ACTIVE_STATUSES.includes(other.status)) continue;
+      if (
+        other.repository.toLowerCase() === target.repository.toLowerCase() &&
+        other.pullRequest?.number === target.pullRequest
+      ) {
+        throw new Error("Another Director run owns this pull request");
+      }
+      if (
+        other.skill === "fix-pr" &&
+        await sameCanonicalPath(other.worktree, canonicalWorktree, canonical)
+      ) {
+        throw new Error("Another Director run owns this repair checkout");
+      }
+    }
+    for (const claim of entry.record.repairCheckouts ?? []) {
+      if (["consumed", "cancelled"].includes(claim.status)) continue;
+      const samePr = claim.repository.toLowerCase() === target.repository.toLowerCase() &&
+        claim.number === target.pullRequest;
+      if (samePr || await sameCanonicalPath(claim.path, canonicalWorktree, canonical)) {
+        throw new Error("Another Director run holds a repair checkout for this pull request");
+      }
+    }
+  }
+  const workerAuthor = await verifiedWorkerAuthor(
+    { ...assignment.worker, sessionRef: workerSession },
+    options,
+  );
+  return {
+    run: read.record,
+    assignment,
+    workerAuthor,
+    workerSession,
+    worktree: canonicalWorktree,
+  };
 }
