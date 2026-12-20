@@ -1,9 +1,22 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import { githubPlanSource } from "../src/director/plan_assessment.ts";
+import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
+import {
+  attestOperatorAvailability,
+  attestOperatorLimit,
+  challengeOperatorLimit,
+  inspectOperatorCapacity,
+} from "../src/director/operator_capacity.ts";
+import { githubPlanSource, planningCapacities } from "../src/director/plan_assessment.ts";
 import { startRun } from "../src/director/run.ts";
+import { readRun } from "../src/director/store.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  HUMAN_META,
+  SESSION_A,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 const capacities = () =>
   Promise.resolve({
@@ -508,4 +521,353 @@ Deno.test("an exhausted Opus lane can plan the standing Neon fallback", () =>
       { status: string; choice?: { worker: string } }
     >;
     assertEquals([planned.status, planned.choice?.worker], ["candidate", "gemini-4-neon-high"]);
+  }));
+
+Deno.test("weekly-only Codex account response drives planning, fallback, long-wait refresh, shared question, and preserved outage", () =>
+  withDirectorFixture(async (fixture) => {
+    const t0 = new Date("2026-12-20T18:11:00.000Z");
+    const tPlus6m = new Date("2026-12-20T18:17:00.000Z");
+    const tPlus7m = new Date("2026-12-20T18:18:00.000Z");
+    const tPlus8m = new Date("2026-12-20T18:19:00.000Z");
+    const futureReset = Math.floor(Date.parse("2026-12-27T18:00:00.000Z") / 1000);
+
+    await fixture.session(SESSION_A, {
+      meta: {
+        ...HUMAN_META,
+        account_scoped: true,
+        creator_account_id: "acct-codex-1",
+        model_provider: "openai",
+      },
+    });
+    await Deno.writeTextFile(
+      fixture.sessionPath(SESSION_A),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-12-20T18:10:00.000Z",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            primary: {
+              used_percent: 16,
+              window_minutes: WEEKLY_WINDOW_MINUTES,
+              resets_at: futureReset,
+            },
+            secondary: null,
+          },
+        },
+      }) + "\n",
+      { append: true },
+    );
+
+    let now = t0;
+    let accountReads = 0;
+    let nextAccount: () => Promise<unknown> = () =>
+      Promise.resolve({
+        ordinaryUsageAllowed: true,
+        accountId: "acct-codex-1",
+        rateLimits: {},
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            primary: {
+              usedPercent: 16,
+              windowDurationMins: WEEKLY_WINDOW_MINUTES,
+              resetsAt: futureReset,
+            },
+            secondary: null,
+            spendControlReached: false,
+            rateLimitReachedType: null,
+          },
+        },
+      });
+    const director = () =>
+      fixture.options(SESSION_A, {
+        now: () => now,
+        readCodexAccount: () => {
+          accountReads++;
+          return nextAccount();
+        },
+      });
+
+    const run = await startRun(EPIC_SCOPE, director());
+
+    // Record a dated Claude Code outage until Tuesday at 7 p.m. Eastern (2026-12-23T00:00:00Z).
+    await fixture.human(SESSION_A, "Claude Code is out until Tuesday at 7 p.m. Eastern.", t0);
+    const claudeChallenge = await challengeOperatorLimit(run.runId, "claude-code", director());
+    await attestOperatorLimit(run.runId, "claude-code", claudeChallenge.digest, true, director(), {
+      resetUntil: "Tuesday at 7 p.m. Eastern",
+    });
+
+    // Also record a fresh positive Codex report at t0 while the terminal is full.
+    await fixture.human(SESSION_A, "Codex is available right now.", t0);
+    const codexPos = await challengeOperatorLimit(run.runId, "codex", director());
+    await attestOperatorAvailability(
+      run.runId,
+      "codex",
+      codexPos.digest,
+      true,
+      director(),
+      () => Promise.resolve({ status: "unknown" }),
+    );
+
+    let nativeWorkers = ["/root/worker-one", "/root/worker-two"];
+    const makeOptions = () => ({
+      director: director(),
+      discover: discoverWithLabels(["Opus"]),
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve(nativeWorkers),
+        capacities: async (id: string, dirOpts: Parameters<typeof planningCapacities>[1]) => {
+          const live = await planningCapacities(id, dirOpts);
+          return {
+            ...live,
+            "agy-gemini": { status: "available" as const, remaining: [0.8, 0.7] },
+          };
+        },
+      },
+      agyGeminiUsage: () => Promise.resolve({ status: "available" as const }),
+      reviewRanks: () => Promise.resolve({ neon: 2, astra: 2 }),
+    });
+
+    const choice = {
+      key: `${EPIC_SCOPE.repository.toLowerCase()}#2355`,
+      worker: "gemini-4-neon-high",
+      tool: "agy" as const,
+      effort: "high",
+      reviewer: "Astra",
+      minutes: 45,
+      uncertain: true,
+      fitsCapacity: true,
+    };
+
+    // 1) At t0 while terminal is full: weekly-only Codex account response is shared once per pass,
+    //    pairing and wait reason are retained, and 0 capacity questions are asked.
+    accountReads = 0;
+    const challengeFull = await directorCommand(["challenge-plan", run.runId], makeOptions()) as {
+      digest: string;
+      capacities: { codex: { status: string; remaining: number[] } };
+    };
+    assertEquals(challengeFull.capacities.codex, { status: "available", remaining: [0.84] });
+    assertEquals(accountReads, 1);
+
+    await directorCommand(["attest-plan", run.runId], {
+      ...makeOptions(),
+      assessmentInput: {
+        digest: challengeFull.digest,
+        places: 2,
+        minimums: { codex: 0.1, "agy-gemini": 0.2 },
+        choices: [choice],
+      },
+    });
+    accountReads = 0;
+    const planFull = await directorCommand(["plan", run.runId], makeOptions()) as Array<{
+      status: string;
+      reason: string;
+      choice?: { worker: string; reviewer: string };
+    }>;
+    assertEquals(planFull[0].status, "waiting");
+    assertEquals(planFull[0].reason, "Waiting for an available place");
+    assertEquals(planFull[0].choice?.worker, "gemini-4-neon-high");
+    assertEquals(planFull[0].choice?.reviewer, "Astra");
+    assertEquals(accountReads, 1); // Shared across readAssessedPlan + withToolCapacity + reconcile!
+    let saved = await readRun(run.runId, director());
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.pendingQuestions.length, 0);
+
+    // 2) Advance past 5 minutes (tPlus6m) while still full and app server times out:
+    //    positive Codex report expired, still 0 questions asked, dated Claude outage preserved!
+    now = tPlus6m;
+    nextAccount = () => Promise.resolve(undefined);
+    const planFullTimedOut = await directorCommand(["plan", run.runId], makeOptions()) as Array<{
+      status: string;
+    }>;
+    assertEquals(planFullTimedOut[0].status, "waiting");
+    saved = await readRun(run.runId, director());
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.pendingQuestions.length, 0);
+    const claudeState6m = await inspectOperatorCapacity(run.runId, "claude-code", director());
+    assertEquals(claudeState6m.status, "exhausted");
+    assertEquals(claudeState6m.resetAt, "2026-12-23T00:00:00.000Z");
+
+    // 3) Wait clears at tPlus7m (1 worker finishes) while app server still times out:
+    //    reassess -> plan records exactly 1 shared codex question across retries!
+    now = tPlus7m;
+    nativeWorkers = ["/root/worker-one"];
+    const challengeTimeout = await directorCommand(
+      ["challenge-plan", run.runId],
+      makeOptions(),
+    ) as { digest: string; capacities: { codex: { status: string } } };
+    assertEquals(challengeTimeout.capacities.codex.status, "unknown");
+    await directorCommand(["attest-plan", run.runId], {
+      ...makeOptions(),
+      assessmentInput: {
+        digest: challengeTimeout.digest,
+        places: 2,
+        minimums: { codex: 0.1, "agy-gemini": 0.2 },
+        choices: [choice],
+      },
+    });
+    const planTimeout1 = await directorCommand(["plan", run.runId], makeOptions()) as Array<{
+      status: string;
+      reason: string;
+      choice?: { worker: string; reviewer: string };
+    }>;
+    assertEquals(planTimeout1[0].status, "waiting");
+    assertEquals(planTimeout1[0].reason, "Waiting for verified codex review capacity");
+    assertEquals(planTimeout1[0].choice?.reviewer, "Astra");
+    await directorCommand(["plan", run.runId], makeOptions());
+    saved = await readRun(run.runId, director());
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 1);
+
+    // 4) App server recovers at tPlus8m with weekly-only ordinaryUsageAllowed=true:
+    //    refresh -> plan promotes Neon + Astra to candidate AND retires the codex question!
+    now = tPlus8m;
+    nextAccount = () =>
+      Promise.resolve({
+        ordinaryUsageAllowed: true,
+        accountId: "acct-codex-1",
+        rateLimits: {},
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            primary: {
+              usedPercent: 16,
+              windowDurationMins: WEEKLY_WINDOW_MINUTES,
+              resetsAt: futureReset,
+            },
+            secondary: null,
+            spendControlReached: false,
+            rateLimitReachedType: null,
+          },
+        },
+      });
+    const challengeRecovered = await directorCommand(
+      ["challenge-plan", run.runId],
+      makeOptions(),
+    ) as { digest: string; capacities: { codex: { status: string; remaining: number[] } } };
+    assertEquals(challengeRecovered.capacities.codex, { status: "available", remaining: [0.84] });
+    await directorCommand(["attest-plan", run.runId], {
+      ...makeOptions(),
+      assessmentInput: {
+        digest: challengeRecovered.digest,
+        places: 2,
+        minimums: { codex: 0.1, "agy-gemini": 0.2 },
+        choices: [choice],
+      },
+    });
+    const planRecovered = await directorCommand(["plan", run.runId], makeOptions()) as Array<{
+      status: string;
+      choice?: { worker: string; reviewer: string };
+    }>;
+    assertEquals(planRecovered[0].status, "candidate");
+    assertEquals(planRecovered[0].choice?.worker, "gemini-4-neon-high");
+    assertEquals(planRecovered[0].choice?.reviewer, "Astra");
+    saved = await readRun(run.runId, director());
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 0);
+
+    // 5) Two windows with different balances ([0.85, 0.05]) hold when minimums.codex is 0.1.
+    nextAccount = () =>
+      Promise.resolve({
+        ordinaryUsageAllowed: true,
+        accountId: "acct-codex-1",
+        rateLimits: {},
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: futureReset },
+            secondary: {
+              usedPercent: 95,
+              windowDurationMins: WEEKLY_WINDOW_MINUTES,
+              resetsAt: futureReset,
+            },
+            spendControlReached: false,
+            rateLimitReachedType: null,
+          },
+        },
+      });
+    const planTight = await directorCommand(["plan", run.runId], makeOptions()) as Array<{
+      status: string;
+    }>;
+    assertEquals(planTight[0].status, "waiting");
+
+    // 6) Denial, exhaustion, missing field, and changed account all block while preserving the dated Claude outage.
+    for (
+      const variant of [
+        {
+          ordinaryUsageAllowed: false,
+          accountId: "acct-codex-1",
+          rateLimits: {},
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: "codex",
+              primary: {
+                usedPercent: 16,
+                windowDurationMins: WEEKLY_WINDOW_MINUTES,
+                resetsAt: futureReset,
+              },
+              secondary: null,
+            },
+          },
+        },
+        {
+          ordinaryUsageAllowed: true,
+          accountId: "acct-codex-1",
+          rateLimits: {},
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: "codex",
+              primary: {
+                usedPercent: 100,
+                windowDurationMins: WEEKLY_WINDOW_MINUTES,
+                resetsAt: futureReset,
+              },
+              secondary: null,
+            },
+          },
+        },
+        {
+          ordinaryUsageAllowed: true,
+          accountId: "acct-codex-1",
+          rateLimits: {},
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: "codex",
+              primary: {
+                usedPercent: 16,
+                windowDurationMins: WEEKLY_WINDOW_MINUTES,
+                resetsAt: futureReset,
+              },
+            },
+          },
+        },
+        {
+          ordinaryUsageAllowed: true,
+          accountId: "acct-different-2",
+          rateLimits: {},
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: "codex",
+              primary: {
+                usedPercent: 16,
+                windowDurationMins: WEEKLY_WINDOW_MINUTES,
+                resetsAt: futureReset,
+              },
+              secondary: null,
+            },
+          },
+        },
+      ]
+    ) {
+      nextAccount = () => Promise.resolve(variant);
+      const ch = await directorCommand(["challenge-plan", run.runId], makeOptions()) as {
+        capacities: { codex: { status: string }; "claude-code": { status: string } };
+      };
+      assertEquals(ch.capacities.codex.status === "available", false);
+      assertEquals(ch.capacities["claude-code"].status, "exhausted");
+      const claudeState = await inspectOperatorCapacity(run.runId, "claude-code", director());
+      assertEquals(claudeState.resetAt, "2026-12-23T00:00:00.000Z");
+    }
   }));

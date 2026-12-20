@@ -1189,10 +1189,10 @@ export async function directorCommand(
           statuses[name] = await liveCapacity(name);
         }
         const saved = await readRun(rest[0], dir);
-        const queueAllowsNewWork = "record" in saved &&
-            saved.record.reviewQueue?.mayAssignNewIssues === false
-          ? false
-          : true;
+        const queueState = "record" in saved
+          ? (saved.record.reviewQueue as { mayAssignNewIssues?: unknown } | undefined)
+          : undefined;
+        const queueAllowsNewWork = queueState?.mayAssignNewIssues === false ? false : true;
         await reconcilePlanCapacityQuestions(rest[0], planned, evidence, statuses, {
           ...dir,
           queueAllowsNewWork,
