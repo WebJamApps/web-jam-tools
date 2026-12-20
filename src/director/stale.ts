@@ -50,6 +50,7 @@ export interface StaleOptions {
     number: number,
     worker: import("./record.ts").WorkerRef,
   ) => Promise<void>;
+  withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   pickup: PickupSource;
   director?: DirectorOptions;
   ultracodeEvidence?: import("./dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
@@ -175,14 +176,15 @@ export async function prepareStaleCorrection(
     await options.beforeLaunch(repo, number, decision.request.worker);
     return { decision, issue };
   };
-  const first = await check();
+  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
+  const first = await runPass(check);
   const claim = await claimAssignment(runId, {
     ...first.decision.request,
     selectionReason: first.decision.reason,
   }, { ...options.director, requireCandidate: true });
   let attempted = false;
   try {
-    const current = await check();
+    const current = await runPass(check);
     if (
       JSON.stringify(current.decision) !== JSON.stringify(first.decision) ||
       normalized(current.issue) !== normalized(first.issue)
@@ -343,8 +345,11 @@ export async function launchStaleCorrection(
   if (!options.beforeLaunch) {
     throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
   }
-  await options.beforeLaunch(assignment.repository, assignment.number, worker);
-  const { intent, request } = await consumeStaleCorrection(runId, id, options);
+  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
+  const { intent, request } = await runPass(async () => {
+    await options.beforeLaunch!(assignment.repository, assignment.number, worker);
+    return await consumeStaleCorrection(runId, id, options);
+  });
   const target = `${request.repository.split("/")[1]}#${request.number}`;
   const prompt =
     `Director handoff: ${intent.handoffId}\n$work-issue ${target}\n\n${options.prompt}`;
