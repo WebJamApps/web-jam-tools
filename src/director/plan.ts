@@ -91,6 +91,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     dependents.set(blocker, children);
   }
   const best = new Map<string, PlanChoice>();
+  const retained = new Map<string, PlanChoice>();
   const feasible = new Map<string, PlanChoice[]>();
   for (const [key, issue] of issues) {
     if (issue.epic || issue.state !== "open" || active.has(key) || manual.has(key)) continue;
@@ -102,7 +103,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     ) continue;
     const authors = contributors.map(modelIdentity);
     if (authors.some((item) => item === undefined)) continue;
-    const viable = choices.filter((choice) =>
+    const eligiblePairs = choices.filter((choice) =>
       choice && typeof choice.worker === "string" && !!choice.worker.trim() &&
       ["codex", "claude-code", "agy"].includes(choice.tool) &&
       typeof choice.effort === "string" && !!choice.effort.trim() &&
@@ -118,10 +119,13 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       modelIdentity(choice.worker) !== modelIdentity(choice.reviewer) &&
       !authors.includes(modelIdentity(choice.reviewer)) &&
       choice.eligible === true && choice.reviewerEligible === true &&
-      choice.workerAvailable === true && choice.reviewerAvailable === true &&
       Number.isFinite(choice.minutes) && choice.minutes > 0 && typeof choice.uncertain === "boolean"
     );
-    viable.sort((a, b) => a.minutes - b.minutes || a.worker.localeCompare(b.worker));
+    eligiblePairs.sort((a, b) => a.minutes - b.minutes || a.worker.localeCompare(b.worker));
+    if (eligiblePairs[0]) retained.set(key, eligiblePairs[0]);
+    const viable = eligiblePairs.filter((choice) =>
+      choice.workerAvailable === true && choice.reviewerAvailable === true
+    );
     feasible.set(key, viable);
     if (viable[0]) best.set(key, viable[0]);
   }
@@ -141,6 +145,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
   for (const [key, issue] of issues) {
     if (issue.epic || issue.state !== "open") continue;
     const choice = best.get(key);
+    const heldPair = !choice && ready.has(key) ? retained.get(key) : undefined;
     const status = active.has(key)
       ? "active"
       : manual.has(key)
@@ -148,6 +153,13 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       : ready.has(key) && choice
       ? "candidate"
       : "waiting";
+    const capacityReason = heldPair
+      ? (!heldPair.workerAvailable && !heldPair.reviewerAvailable
+        ? "Waiting for verified worker and reviewer capacity"
+        : !heldPair.reviewerAvailable
+        ? "Waiting for verified reviewer capacity"
+        : "Waiting for verified worker capacity")
+      : "No verified available worker and independent reviewer";
     const reason = status === "active"
       ? "Existing work remains owned"
       : status === "manual"
@@ -155,7 +167,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       : !ready.has(key)
       ? "Waiting for prerequisites"
       : !choice
-      ? (evidence.pendingReasons?.[key] ?? "No verified available worker and independent reviewer")
+      ? (evidence.pendingReasons?.[key] ?? capacityReason)
       : "Dependency-clear with independent review";
     result.push({
       key,
@@ -166,7 +178,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       ...(issue.labels.some((label) => label.toLowerCase() === "josh")
         ? { manualPending: true }
         : {}),
-      ...(choice ? { choice } : {}),
+      ...(choice ? { choice } : heldPair ? { choice: heldPair } : {}),
     });
   }
   result.sort((a, b) =>
@@ -213,7 +225,6 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     if (!next) {
       item.status = "waiting";
       item.reason = "Waiting for an independent reviewer";
-      delete item.choice;
       continue;
     }
     selected = next;

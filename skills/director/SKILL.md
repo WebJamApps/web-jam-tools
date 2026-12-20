@@ -101,6 +101,17 @@ whole plan through independent review; set `fitsCapacity` only when it fits, and
 minimum remaining fraction for each measured allowance in `minimums`. The command holds a choice if
 any current window falls below its minimum. A positive balance alone does not prove the work fits.
 
+Director applies one Codex capacity check across planning, fallback, review, dispatch, recovery and
+expiry checks: it validates the coordinator's fresh session snapshot and, when that cannot establish
+capacity, runs a bounded read-only `account/rateLimits/read` query through the local Codex app
+server in the coordinator's provider context before asking Josh. A valid weekly-only window
+establishes capacity when the verified account permits ordinary use and the second window is
+explicitly null; two windows require room in both; explicit denial, exhaustion, missing fields,
+account changes or timeouts block pickup. Director checks that an assignment could otherwise start
+before asking Josh, retains the pairing and wait reason during a wait, refreshes automatically when
+the wait clears, shares one unanswered question per allowance across retries in the run and retires
+it once a verified reading resolves it. Never renew a report by replaying an earlier message.
+
 Use `plan <run-id>` to refresh the whole work plan, `queue <run-id>` for review decisions, and
 `complete-issues <run-id>` or `complete-prs <run-id>` only after the corresponding fresh final
 verification. Check current prerequisites, active work, model eligibility, separate allowances and

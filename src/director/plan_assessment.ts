@@ -345,6 +345,25 @@ export async function challengePlan(
     capacities,
     invocation: call.arguments,
   });
+  const codexNames = new Set(Object.values(CODEX_LABELS).map((label) => label.toLowerCase()));
+  const activeReservations: Record<Allowance, number> = {
+    codex: 0,
+    "claude-code": 0,
+    "agy-gemini": 0,
+    "agy-claude-gpt": 0,
+  };
+  for (const assignment of record.assignments.filter(isActive)) {
+    const workerAllowance = assignment.allowance ?? allowanceForWorker(assignment.worker);
+    if (workerAllowance) activeReservations[workerAllowance]++;
+    if (
+      workerAllowance !== "codex" &&
+      (assignment.prAction?.reviewer
+        ? codexNames.has(modelIdentity(assignment.prAction.reviewer) ?? "")
+        : assignment.skill === "work-issue")
+    ) {
+      activeReservations.codex++;
+    }
+  }
   return {
     runId,
     provenance,
@@ -356,6 +375,7 @@ export async function challengePlan(
     nativeWorkers: native.length,
     nativeDigest,
     capacities,
+    activeReservations,
     invocation: call.arguments,
     digest,
   };

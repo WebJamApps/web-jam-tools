@@ -132,6 +132,7 @@ export interface ClaudeDispatchOptions {
   /** The recorded human choice is supplied by the coordinator, not by a worker. */
   fableChosen: boolean;
   capacity?: () => Promise<Capacity>;
+  reviewerCapacity?: () => Promise<Capacity>;
   launch?: (turn: ClaudeTurn) => Promise<ClaudeOutcome>;
   ultracodeEvidence?: (
     key: string,
@@ -206,6 +207,16 @@ export async function dispatchClaude(
     if (options.capacity ? capacity !== "available" : !["none", "available"].includes(capacity)) {
       throw new DirectorRefusal("conflict", "The Claude Code limit report needs reconciliation");
     }
+    if (options.reviewerCapacity) {
+      if (await options.reviewerCapacity() !== "available") {
+        throw new DirectorRefusal("conflict", "Codex review capacity is unavailable or unknown");
+      }
+    } else {
+      const codexReport = await inspectOperatorCapacity(runId, "codex", options.director);
+      if (codexReport.status === "exhausted" || codexReport.invalid) {
+        throw new DirectorRefusal("conflict", "Codex review capacity is unavailable or unknown");
+      }
+    }
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
@@ -271,6 +282,7 @@ export async function prepareCodexHandoff(
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
     director?: DirectorOptions;
+    capacity?: () => Promise<Capacity>;
     beforeLaunch: () => Promise<void>;
     withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   },
@@ -310,6 +322,16 @@ export async function prepareCodexHandoff(
     const decision = await checkReadiness(options.readiness, target);
     if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
     requireMatchingLabels(labels, decision.labels);
+    if (options.capacity) {
+      if (await options.capacity() !== "available") {
+        throw new DirectorRefusal("conflict", "Codex capacity is unavailable or unknown");
+      }
+    } else {
+      const codexReport = await inspectOperatorCapacity(runId, "codex", options.director);
+      if (codexReport.status === "exhausted" || codexReport.invalid) {
+        throw new DirectorRefusal("conflict", "Codex capacity is unavailable or unknown");
+      }
+    }
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
@@ -689,6 +711,7 @@ export async function dispatchAgy(
     withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
     agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
     capacity?: (allowance: "agy-gemini" | "agy-claude-gpt") => Promise<Capacity>;
+    reviewerCapacity?: () => Promise<Capacity>;
     fingerprint?: (path: string) => Promise<string>;
     director?: DirectorOptions;
     launch?: (
@@ -765,6 +788,16 @@ export async function dispatchAgy(
             "The agy Gemini allowance is unavailable or unknown",
           );
         }
+      }
+    }
+    if (options.reviewerCapacity) {
+      if (await options.reviewerCapacity() !== "available") {
+        throw new DirectorRefusal("conflict", "Codex review capacity is unavailable or unknown");
+      }
+    } else {
+      const codexReport = await inspectOperatorCapacity(runId, "codex", options.director);
+      if (codexReport.status === "exhausted" || codexReport.invalid) {
+        throw new DirectorRefusal("conflict", "Codex review capacity is unavailable or unknown");
       }
     }
     if (!options.beforeLaunch) {

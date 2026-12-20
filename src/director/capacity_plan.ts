@@ -1,43 +1,100 @@
-/** Apply the live agy Claude/GPT window independently of other provider allowances. */
-import type { PlanEvidence } from "./plan.ts";
+/** Apply live tool allowances and reconcile missing-capacity questions without premature prompts. */
+import type { PlanChoice, PlanEvidence, PlannedIssue } from "./plan.ts";
 import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { CODEX_LABELS } from "./dispatch.ts";
-import type { Allowance } from "./operator_capacity.ts";
+import {
+  type Allowance,
+  recordCapacityQuestion,
+  retireCapacityQuestions,
+} from "./operator_capacity.ts";
+import type { DirectorOptions } from "./run.ts";
+
+const ALLOWANCES: readonly Allowance[] = [
+  "codex",
+  "claude-code",
+  "agy-gemini",
+  "agy-claude-gpt",
+];
+
+function isCodexReviewer(name: string): boolean {
+  const codexNames = new Set(Object.values(CODEX_LABELS).map((label) => label.toLowerCase()));
+  return codexNames.has(modelIdentity(name) ?? "");
+}
+
+function waitReasonForChoices(
+  choices: PlanChoice[],
+  status: Map<Allowance, Capacity>,
+): string | undefined {
+  const eligible = choices.filter((choice) => choice.eligible && choice.reviewerEligible);
+  if (!eligible.length) return undefined;
+  if (eligible.some((choice) => choice.workerAvailable && choice.reviewerAvailable)) {
+    return undefined;
+  }
+  const preferred =
+    [...eligible].sort((a, b) => a.minutes - b.minutes || a.worker.localeCompare(b.worker))[0];
+  const workerStatus = status.get(preferred.allowance);
+  const reviewerCodex = isCodexReviewer(preferred.reviewer);
+  const reviewerStatus = reviewerCodex ? status.get("codex") : "available";
+  if (!preferred.workerAvailable) {
+    if (workerStatus === "exhausted") {
+      return `Waiting for ${preferred.allowance} capacity (exhausted or denied)`;
+    }
+    if (workerStatus === "unknown") {
+      return `Waiting for verified ${preferred.allowance} capacity`;
+    }
+    return `Waiting for sufficient ${preferred.allowance} capacity`;
+  }
+  if (!preferred.reviewerAvailable && reviewerCodex) {
+    if (reviewerStatus === "exhausted") {
+      return "Waiting for codex review capacity (exhausted or denied)";
+    }
+    if (reviewerStatus === "unknown") {
+      return "Waiting for verified codex review capacity";
+    }
+    return "Waiting for sufficient codex review capacity";
+  }
+  return undefined;
+}
 
 /** Recheck each selected allowance, including the independent Codex reviewer. */
 export async function withToolCapacity(
   evidence: PlanEvidence,
   read: (allowance: Allowance) => Promise<Capacity>,
 ): Promise<PlanEvidence> {
-  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
   const needed = new Set(
     Object.values(evidence.choices).flatMap((choices) => choices.map((choice) => choice.allowance)),
   );
-  const codexNames = new Set(Object.values(CODEX_LABELS).map((name) => name.toLowerCase()));
   if (
     Object.values(evidence.choices).some((choices) =>
-      choices.some((choice) => codexNames.has(modelIdentity(choice.reviewer) ?? ""))
+      choices.some((choice) => isCodexReviewer(choice.reviewer))
     )
   ) needed.add("codex");
   const results = await Promise.all(
-    names.map((name) => needed.has(name) ? read(name) : Promise.resolve("unknown" as const)),
+    ALLOWANCES.map((name) => needed.has(name) ? read(name) : Promise.resolve("unknown" as const)),
   );
-  const status = new Map(names.map((name, index) => [name, results[index]]));
+  const status = new Map(ALLOWANCES.map((name, index) => [name, results[index]]));
+  const nextChoices = Object.fromEntries(
+    Object.entries(evidence.choices).map(([key, choices]) => [
+      key,
+      choices.map((choice) => ({
+        ...choice,
+        workerAvailable: choice.workerAvailable && status.get(choice.allowance) === "available",
+        reviewerAvailable: choice.reviewerAvailable &&
+          (!isCodexReviewer(choice.reviewer) || status.get("codex") === "available"),
+      })),
+    ]),
+  );
+  const pendingReasons: Record<string, string> = { ...(evidence.pendingReasons ?? {}) };
+  for (const [key, choices] of Object.entries(nextChoices)) {
+    if (pendingReasons[key]) continue;
+    const reason = waitReasonForChoices(choices, status);
+    if (reason) pendingReasons[key] = reason;
+  }
   return {
     ...evidence,
-    choices: Object.fromEntries(
-      Object.entries(evidence.choices).map(([key, choices]) => [
-        key,
-        choices.map((choice) => ({
-          ...choice,
-          workerAvailable: choice.workerAvailable && status.get(choice.allowance) === "available",
-          reviewerAvailable: choice.reviewerAvailable &&
-            (!codexNames.has(modelIdentity(choice.reviewer) ?? "") ||
-              status.get("codex") === "available"),
-        })),
-      ]),
-    ),
+    choices: nextChoices,
+    ...(Object.keys(pendingReasons).length ? { pendingReasons } : {}),
   };
 }
 
@@ -70,8 +127,6 @@ export async function withCodexCapacity(
   evidence: PlanEvidence,
   read: () => Promise<{ status: Capacity; resetAt?: string }>,
 ): Promise<PlanEvidence> {
-  const codexNames = new Set(Object.values(CODEX_LABELS).map((name) => name.toLowerCase()));
-  const isCodexReviewer = (name: string) => codexNames.has(modelIdentity(name) ?? "");
   if (
     !Object.values(evidence.choices).some((choices) =>
       choices.some((choice) => choice.tool === "codex" || isCodexReviewer(choice.reviewer))
@@ -100,12 +155,12 @@ export async function withOperatorLimits(
   evidence: PlanEvidence,
   read: (allowance: Allowance) => Promise<Capacity | "none">,
 ): Promise<PlanEvidence> {
-  const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
-  const statuses = await Promise.all(names.map((name) => read(name)));
+  const statuses = await Promise.all(ALLOWANCES.map((name) => read(name)));
   const exhausted = new Set(
-    names.filter((_, index) => statuses[index] === "exhausted" || statuses[index] === "unknown"),
+    ALLOWANCES.filter((_, index) =>
+      statuses[index] === "exhausted" || statuses[index] === "unknown"
+    ),
   );
-  const codexNames = new Set(Object.values(CODEX_LABELS).map((name) => name.toLowerCase()));
   return {
     ...evidence,
     choices: Object.fromEntries(
@@ -115,9 +170,100 @@ export async function withOperatorLimits(
           ...choice,
           workerAvailable: choice.workerAvailable && !exhausted.has(choice.allowance),
           reviewerAvailable: choice.reviewerAvailable && !(exhausted.has("codex") &&
-            codexNames.has(modelIdentity(choice.reviewer) ?? "")),
+            isCodexReviewer(choice.reviewer)),
         })),
       ]),
     ),
   };
+}
+
+/**
+ * Determine which allowances need a human question (only when an assignment could otherwise start)
+ * and which allowances are now resolved by a verified reading so any open question can be retired.
+ */
+export function neededCapacityQuestions(
+  plan: PlannedIssue[],
+  evidence: PlanEvidence,
+  statuses: Partial<Record<Allowance, Capacity>>,
+  options: { queueAllowsNewWork?: boolean } = {},
+): { ask: Allowance[]; resolved: Allowance[] } {
+  const resolved = ALLOWANCES.filter((name) =>
+    statuses[name] === "available" || statuses[name] === "exhausted"
+  );
+  const candidates = plan.filter((item) => item.status === "candidate");
+  const freePlaces = Math.max(0, evidence.places - evidence.active.length - candidates.length);
+  if (freePlaces === 0 || options.queueAllowsNewWork === false) {
+    return { ask: [], resolved };
+  }
+  const usedReviewers = new Map<string, number>();
+  for (const item of candidates) {
+    if (!item.choice) continue;
+    usedReviewers.set(item.choice.reviewer, (usedReviewers.get(item.choice.reviewer) ?? 0) + 1);
+  }
+  const ask = new Set<Allowance>();
+  for (const item of plan) {
+    if (item.status !== "waiting" || !item.choice) continue;
+    if (
+      item.reason === "Waiting for prerequisites" ||
+      item.reason === "Waiting for an available place" ||
+      item.reason === "Waiting for an independent reviewer" ||
+      item.reason.startsWith("PR history")
+    ) continue;
+    const choice = item.choice;
+    if (!choice.eligible || !choice.reviewerEligible) continue;
+    const reviewerCapacity = evidence.reviewerSlots[choice.reviewer] ?? 0;
+    if (reviewerCapacity <= (usedReviewers.get(choice.reviewer) ?? 0)) continue;
+    const workerStatus = statuses[choice.allowance];
+    const reviewerCodex = isCodexReviewer(choice.reviewer);
+    const reviewerStatus = reviewerCodex ? statuses.codex : "available";
+    if (workerStatus === "exhausted" || reviewerStatus === "exhausted") continue;
+    if (workerStatus === "unknown") ask.add(choice.allowance);
+    if (reviewerCodex && reviewerStatus === "unknown" && workerStatus === "available") {
+      ask.add("codex");
+    }
+  }
+  return { ask: [...ask], resolved };
+}
+
+export function capacityQuestionText(allowance: Allowance): string {
+  if (allowance === "codex") {
+    return "Codex capacity could not be verified from the session or local app server; please confirm whether Codex has usable capacity for this work and independent review.";
+  }
+  return `Capacity for ${allowance} could not be verified; please confirm whether ${allowance} has usable capacity for this work.`;
+}
+
+/**
+ * Retire resolved capacity questions and record (or reuse) one unanswered question per missing
+ * allowance that currently blocks an assignment that could otherwise start.
+ */
+export async function reconcilePlanCapacityQuestions(
+  runId: string,
+  plan: PlannedIssue[],
+  evidence: PlanEvidence,
+  statuses: Partial<Record<Allowance, Capacity>>,
+  options: DirectorOptions & { queueAllowsNewWork?: boolean } = {},
+): Promise<{ asked: Allowance[]; retired: number }> {
+  const { ask, resolved } = neededCapacityQuestions(plan, evidence, statuses, {
+    queueAllowsNewWork: options.queueAllowsNewWork,
+  });
+  const retired = await retireCapacityQuestions(
+    runId,
+    resolved,
+    (allowance) =>
+      statuses[allowance] === "exhausted"
+        ? `Resolved by verified ${allowance} exhaustion/denial reading.`
+        : `Resolved by verified ${allowance} capacity reading.`,
+    options,
+  );
+  const asked: Allowance[] = [];
+  for (const allowance of ask) {
+    const result = await recordCapacityQuestion(
+      runId,
+      allowance,
+      capacityQuestionText(allowance),
+      options,
+    );
+    if (result.created) asked.push(allowance);
+  }
+  return { asked, retired };
 }
