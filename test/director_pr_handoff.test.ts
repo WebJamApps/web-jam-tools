@@ -84,6 +84,8 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
       "high",
       target.worktree,
       target.instructions,
+      "--minimums",
+      '{"codex":0.1}',
     ], { director: options, prHandoffSource: source }) as {
       key: string;
       handoffId: string;
@@ -95,6 +97,9 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
     const saved = await readRun(run.runId, options);
     assert("record" in saved);
     assertEquals(saved.record.assignments[0].prAction?.head, head);
+    assertEquals(saved.record.assignments[0].handoffs.at(-1)?.allowanceReservation?.minimums, {
+      codex: 0.1,
+    });
     await assertRejects(() => preparePrHandoff(run.runId, target, source, options));
   }));
 

@@ -71,10 +71,13 @@ import {
   type DirectorAllowance,
   type ExternalLocalJob,
   readCoordinatorNativeListing,
+  readExternalLocalJobs,
   resolveTerminalOrigin,
   type TmuxPaneInfo,
 } from "./terminal_capacity.ts";
 import type { NativeListing } from "./native_capacity.ts";
+import { readCodexBalances } from "./codex_capacity.ts";
+import { readAgyBalances } from "./quota.ts";
 import {
   listRuns,
   newRunId,
@@ -303,16 +306,14 @@ async function reserveTerminalAndAllowance(input: {
         }`,
       );
     }
-    let externalJobs: ExternalLocalJob[] = [];
-    if (input.options.readExternalJobs) {
-      try {
-        externalJobs = await input.options.readExternalJobs(currentTerminal);
-      } catch {
-        throw new DirectorRefusal(
-          "unreadable",
-          "External local worker activity cannot be verified",
-        );
-      }
+    let externalJobs: ExternalLocalJob[];
+    try {
+      externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
+    } catch {
+      throw new DirectorRefusal(
+        "unreadable",
+        "External local worker activity cannot be verified",
+      );
     }
     const budget = input.usePlanBudget ? savedPlanBudget(input.record) : DIRECTOR_TERMINAL_LIMIT;
     const report = await countTerminalLiveJobs({
@@ -341,18 +342,48 @@ async function reserveTerminalAndAllowance(input: {
     minimums,
     input.reviewerOverride,
   );
-  if (allowanceReservation && input.options.readAllowanceBalances) {
+  if (allowanceReservation) {
     let balances: Partial<Record<DirectorAllowance, number[]>>;
     try {
-      balances = await input.options.readAllowanceBalances();
+      if (input.options.readAllowanceBalances) {
+        balances = await input.options.readAllowanceBalances();
+      } else {
+        const [codex, agy] = await Promise.all([
+          readCodexBalances({ ...input.options, codexCapacityCache: undefined }),
+          readAgyBalances(input.options.now?.(), input.options.env),
+        ]);
+        const windows = (v: { status: string; weekly?: number; fiveHour?: number }) =>
+          v.status === "exhausted"
+            ? [0]
+            : v.weekly === undefined || v.fiveHour === undefined
+            ? []
+            : [v.weekly, v.fiveHour];
+        balances = {
+          codex: codex.status === "exhausted" ? [0] : codex.remaining,
+          "agy-gemini": windows(agy.gemini),
+          "agy-claude-gpt": windows(agy.claude),
+        };
+      }
     } catch {
       throw new DirectorRefusal("unreadable", "Shared allowance balances cannot be verified");
     }
     const active = activeAllowanceReservations(input.runs, input.exclude);
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
-      if (!remaining || remaining.length === 0) continue;
       const required = allowanceReservation.minimums?.[allowance];
+      if (remaining?.some((amount) => !Number.isFinite(amount) || amount <= 0 || amount > 1)) {
+        throw new DirectorRefusal("conflict", `The ${allowance} allowance is unavailable`);
+      }
+      if (
+        active.counts[allowance] > 0 &&
+        (!required || active.unsized[allowance] > 0 || !remaining?.length)
+      ) {
+        throw new DirectorRefusal(
+          "unreadable",
+          `Cannot size overlapping ${allowance} reservations against a current balance`,
+        );
+      }
+      if (!remaining || remaining.length === 0) continue;
       if (
         !allowanceFitsWithReservations({
           remaining,

@@ -431,13 +431,21 @@ Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review
       { append: true },
     );
 
+    const allowanceEvidence = {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9], "agy-gemini": [0.9], "claude-code": [0.9] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "claude-code": 0.1 },
+    };
     const optsA = fixture.options(SESSION_A, {
+      ...allowanceEvidence,
       readTerminalOrigin: () => Promise.resolve(terminalA),
     });
     const optsB = fixture.options(SESSION_B, {
+      ...allowanceEvidence,
       readTerminalOrigin: () => Promise.resolve(terminalA), // Same terminal for race!
     });
     const optsOtherTerminal = fixture.options(SESSION_B, {
+      ...allowanceEvidence,
       readTerminalOrigin: () => Promise.resolve(terminalB),
     });
 

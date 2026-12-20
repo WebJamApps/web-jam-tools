@@ -14,6 +14,7 @@ import {
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
   nativeWorkersToListing,
+  readExternalLocalJobs,
   resolveTerminalOrigin,
 } from "./terminal_capacity.ts";
 import { inspectToolCapacity, toolCapacity } from "./tool_capacity.ts";
@@ -108,9 +109,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           nativeListing = await readNativeListing(identity.sessionId, options);
         }
         const currentTerminal = await resolveTerminalOrigin(options);
-        const externalJobs = options.readExternalJobs
-          ? await options.readExternalJobs(currentTerminal)
-          : [];
+        const externalJobs = await readExternalLocalJobs(currentTerminal, options);
         const terminalReport = await countTerminalLiveJobs({
           currentTerminal,
           coordinatorSessionId: identity.sessionId,

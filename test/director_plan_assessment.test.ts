@@ -913,6 +913,9 @@ Deno.test("Counting live work in a terminal: 3-place limit, deduplication, idle 
             panePid: 4445,
           }),
         readCallerPids: () => Promise.resolve([4446, 4445, 4444, 1]),
+        readAllowanceBalances: () =>
+          Promise.resolve({ codex: [0.9], "agy-gemini": [0.9], "claude-code": [0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "claude-code": 0.1 },
         ...extra,
       });
 
@@ -931,6 +934,12 @@ Deno.test("Counting live work in a terminal: 3-place limit, deduplication, idle 
       }),
     );
     assertEquals(forged, undefined);
+    const otherPane = await resolveTerminalOrigin(
+      makeOpts(SESSION_A, paneA, {
+        readCallerPids: () => Promise.resolve([4446, 9999, 4444, 1]),
+      }),
+    );
+    assertEquals(otherPane, undefined);
 
     const optsA = makeOpts(SESSION_A, paneA);
     const optsB = makeOpts(SESSION_B, paneB);

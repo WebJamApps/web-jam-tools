@@ -135,7 +135,12 @@ verification. Check current prerequisites, active work, model eligibility, separ
 an independent reviewer before each handoff. Use `dispatch-agy`, `dispatch-claude`, or
 `handoff-codex` with the exact tool, model and effort selected by the plan; use the returned handoff
 and observed worker identity to track progress. Use `prepare-pr`, `launch-pr`, and `finish-pr` for
-review and repair work. Invoke the command with `--help` for exact argument forms. A missing, stale
+review and repair work.
+For PR-only work and continuations, pass a final `--minimums` JSON argument with the estimated
+remaining fraction for each measured worker and reviewer allowance, for example
+`--minimums '{"agy-gemini":0.1,"codex":0.1}'`. When concurrent reservations lack usable estimates,
+Director holds the competing launch until the missing evidence is available.
+Invoke the command with `--help` for exact argument forms. A missing, stale
 or ambiguous evidence result is a hold, never permission to substitute an assumed value. For a
 native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after
 spawning it and again after its turn ends. The second observation records a verified terminal turn;

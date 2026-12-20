@@ -50,6 +50,64 @@ export interface ExternalLocalJob {
   terminalOrigin?: TerminalOrigin;
 }
 
+/** Read only headless print-mode local agent processes; never return their prompts. */
+export async function readExternalLocalJobs(
+  origin: TerminalOrigin | undefined,
+  options: DirectorOptions = {},
+): Promise<ExternalLocalJob[]> {
+  if (options.readExternalJobs) return await options.readExternalJobs(origin);
+  const script = `for dir in /proc/[0-9]*; do
+  pid=\${dir##*/}; [ -r "$dir/cmdline" ] || continue
+  tool=; print=0; next=; session=; index=0
+  while IFS= read -r -d '' arg; do
+    index=$((index+1))
+    if [ "$index" -le 2 ]; then
+      case "\${arg##*/}" in agy) tool=agy;; claude) tool=claude-code;; esac
+    fi
+    if [ "$next" = session ]; then
+      [[ "$arg" =~ ^[A-Za-z0-9_-]{1,128}$ ]] && session="$arg"
+      next=; continue
+    fi
+    case "$arg" in -p|--print) print=1; break;; --conversation|--resume) next=session;; esac
+  done < "$dir/cmdline"
+  [ -n "$tool" ] && [ "$print" = 1 ] || continue
+  cwd=$(readlink -f "$dir/cwd" 2>/dev/null) || cwd=
+  ancestor=$pid; tty=; count=0
+  while [ "$ancestor" -gt 1 ] && [ "$count" -lt 65 ]; do
+    path=$(readlink -f "/proc/$ancestor/fd/0" 2>/dev/null) || path=
+    if [[ "$path" =~ ^/dev/(pts/[0-9]+|tty[A-Za-z0-9_.-]+)$ ]]; then tty=$path; break; fi
+    parent=
+    while IFS= read -r line; do case "$line" in PPid:*) parent=\${line#PPid:};; esac; done < "/proc/$ancestor/status" 2>/dev/null || break
+    [[ "$parent" =~ ^[[:space:]]*[0-9]+$ ]] || break
+    ancestor=$((parent)); count=$((count+1))
+  done
+  printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$pid" "$tool" "$session" "$tty" "$cwd"
+done`;
+  const result = await new Deno.Command("/bin/bash", {
+    args: ["-c", script],
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!result.success) throw new Error("External worker activity cannot be verified");
+  return new TextDecoder().decode(result.stdout).split("\n").filter(Boolean).map((line) => {
+    const [pid, tool, sessionRef, tty, worktree] = line.split("\t");
+    if (!/^\d+$/.test(pid) || (tool !== "agy" && tool !== "claude-code")) {
+      throw new Error("External worker activity is malformed");
+    }
+    const terminalOrigin = tty && TTY_PATH_RE.test(tty)
+      ? origin?.tty === tty ? origin : { kind: "tty" as const, id: `tty:${tty}`, tty }
+      : undefined;
+    return {
+      id: `pid:${pid}`,
+      tool,
+      ...(sessionRef ? { sessionRef } : {}),
+      ...(terminalOrigin ? { terminalOrigin } : {}),
+      ...(worktree?.startsWith("/") ? { worktree } : {}),
+    };
+  });
+}
+
 export interface CountedLiveJob {
   id: string;
   source: "handoff" | "native" | "external";
@@ -259,9 +317,7 @@ export async function resolveTerminalOrigin(
       const pids = await options.readCallerPids();
       if (
         !pids ||
-        (info.panePid !== undefined
-          ? !pids.includes(info.panePid) && !pids.includes(info.serverPid)
-          : !pids.includes(info.serverPid))
+        !info.panePid || !pids.includes(info.panePid)
       ) {
         return undefined;
       }
@@ -269,9 +325,7 @@ export async function resolveTerminalOrigin(
       const pids = await defaultReadCallerPids();
       if (
         !pids ||
-        (info.panePid !== undefined
-          ? !pids.includes(info.panePid) && !pids.includes(info.serverPid)
-          : !pids.includes(info.serverPid))
+        !info.panePid || !pids.includes(info.panePid)
       ) {
         return undefined;
       }
@@ -576,10 +630,6 @@ export async function countTerminalLiveJobs(
   let elsewhereCount = 0;
   let finishedClaimCount = 0;
 
-  const externalWorktrees = await Promise.all(
-    externalJobs.map((job) => job.worktree ? canonicalPath(job.worktree) : Promise.resolve("")),
-  );
-
   for (const run of input.runs) {
     for (const assignment of run.assignments.filter(isActive)) {
       const handoff = assignment.handoffs.at(-1);
@@ -658,11 +708,6 @@ export async function countTerminalLiveJobs(
       }
 
       // Match any external job records referring to this exact assignment/handoff/session/worktree.
-      const assignmentWorktree = assignment.worktree
-        ? await canonicalPath(assignment.worktree)
-        : assignment.prAction?.worktree
-        ? await canonicalPath(assignment.prAction.worktree)
-        : undefined;
       const sessions = new Set<string>(
         [
           assignment.worker.sessionRef,
@@ -676,10 +721,7 @@ export async function countTerminalLiveJobs(
         const matches = (!!ext.handoffId && ext.handoffId === handoff.id) ||
           (!!ext.continuationId && ext.continuationId === assignment.continuation?.id) ||
           (!!ext.nativePath && !!nativePath && ext.nativePath === nativePath) ||
-          (!!ext.sessionRef && sessions.has(ext.sessionRef)) ||
-          (!!assignmentWorktree && !!externalWorktrees[i] &&
-            externalWorktrees[i] === assignmentWorktree &&
-            (ext.tool === undefined || ext.tool === assignment.worker.tool));
+          (!!ext.sessionRef && ext.tool === assignment.worker.tool && sessions.has(ext.sessionRef));
         if (matches) {
           matchedExternalIndices.add(i);
           externalMatchesRunning = true;
@@ -811,6 +853,7 @@ export function activeAllowanceReservations(
 ): {
   counts: Record<DirectorAllowance, number>;
   minimums: Record<DirectorAllowance, number>;
+  unsized: Record<DirectorAllowance, number>;
 } {
   const counts: Record<DirectorAllowance, number> = {
     codex: 0,
@@ -824,6 +867,7 @@ export function activeAllowanceReservations(
     "agy-gemini": 0,
     "agy-claude-gpt": 0,
   };
+  const unsized = { ...minimums };
   const codexLabels = new Set(["astra", "terra", "sol", "luna"]);
   for (const run of runs) {
     for (const assignment of run.assignments.filter(isActive)) {
@@ -858,13 +902,18 @@ export function activeAllowanceReservations(
           const amount = reservation.minimums?.[allowance];
           if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
             minimums[allowance] += amount;
+          } else {
+            unsized[allowance]++;
           }
         }
         continue;
       }
       // Fallback for older records without an explicit allowanceReservation.
       const workerAllowance = assignment.allowance ?? allowanceForWorker(assignment.worker);
-      if (workerAllowance) counts[workerAllowance]++;
+      if (workerAllowance) {
+        counts[workerAllowance]++;
+        unsized[workerAllowance]++;
+      }
       const reviewerToken = assignment.prAction?.reviewer?.trim().toLowerCase() ?? "";
       if (
         workerAllowance !== "codex" &&
@@ -873,10 +922,11 @@ export function activeAllowanceReservations(
           : assignment.skill === "work-issue")
       ) {
         counts.codex++;
+        unsized.codex++;
       }
     }
   }
-  return { counts, minimums };
+  return { counts, minimums, unsized };
 }
 
 /** Check whether a proposed allowance usage fits within remaining balance after existing reservations. */

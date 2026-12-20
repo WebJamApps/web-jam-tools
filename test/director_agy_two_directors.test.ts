@@ -419,6 +419,9 @@ for (const order of ["issue-first", "pr-first"] as const) {
         const optsC = fx.options(SESSION_C, {
           readTerminalOrigin: () => Promise.resolve(termA),
           readAgyProcesses: () => Promise.resolve([...liveProcs]),
+          readAllowanceBalances: () =>
+            Promise.resolve({ "agy-gemini": [0.9, 0.9], codex: [0.9, 0.9] }),
+          allowanceMinimums: { "agy-gemini": 0.2, codex: 0.1 },
         });
         await resumeRun(epicRun.runId, optsC);
 

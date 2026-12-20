@@ -131,7 +131,12 @@ Deno.test("bare resume attaches sources to the uniquely resolved PR run", () =>
 Deno.test("resume holds a running worker, refreshes the Epic plan, and refuses duplicate ownership", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
-    const oldOptions = fixture.options(SESSION_A);
+    const estimates = {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9], "agy-claude-gpt": [0.9], "agy-gemini": [0.9] }),
+      allowanceMinimums: { codex: 0.1, "agy-claude-gpt": 0.1, "agy-gemini": 0.1 },
+    };
+    const oldOptions = fixture.options(SESSION_A, estimates);
     const run = await startRun(EPIC_SCOPE, oldOptions);
     await claimAssignment(run.runId, {
       repository: repo,
@@ -141,7 +146,7 @@ Deno.test("resume holds a running worker, refreshes the Epic plan, and refuses d
     }, oldOptions);
     await fixture.session(SESSION_B);
     await fixture.invocation(SESSION_B, `resume ${run.runId}`);
-    const options = fixture.options(SESSION_B);
+    const options = fixture.options(SESSION_B, estimates);
     const result = await resumeAndReconcile(run.runId, {
       discover: discoverFixture,
       plan: () =>

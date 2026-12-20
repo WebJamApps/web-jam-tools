@@ -23,6 +23,16 @@ Deno.test("CLI usage names planning, queue, PR handoff and final verification co
   }
 });
 
+Deno.test("CLI rejects malformed and out-of-range reservation estimates", async () => {
+  for (const input of ["{}", "null", '{"codex":0}', '{"codex":1.1}', '{"other":0.1}', "not-json"]) {
+    await assertRejects(
+      () => directorCommand(["prepare-pr", "--minimums", input]),
+      Error,
+      "minimums",
+    );
+  }
+});
+
 Deno.test("CLI refresh persists a PR list and refuses completion without final verification", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);

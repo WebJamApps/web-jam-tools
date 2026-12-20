@@ -1378,12 +1378,23 @@ Deno.test("shared Director commands exercise Claude Code and agy workers separat
     // 1) Claude Code worker through shared Director commands with 2 live jobs already in terminal
     //    (from a sibling run sharing the terminal -> 3rd place succeeds, continuation at 3/3 refused, succeeds once one finishes).
     await fx.session(SESSION_A);
-    const dirA = fx.options(SESSION_A, { readTerminalOrigin: () => Promise.resolve(term) });
+    const allowanceEvidence = {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9], "agy-gemini": [0.9], "claude-code": [0.9] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "claude-code": 0.1 },
+    };
+    const dirA = fx.options(SESSION_A, {
+      ...allowanceEvidence,
+      readTerminalOrigin: () => Promise.resolve(term),
+    });
     const runA = await startRun(EPIC_SCOPE, dirA);
     // Sibling run in the same terminal occupies 2 places.
     await fx.session(SESSION_B);
     await fx.invocation(SESSION_B, "work on urgent issues");
-    const dirSibling = fx.options(SESSION_B, { readTerminalOrigin: () => Promise.resolve(term) });
+    const dirSibling = fx.options(SESSION_B, {
+      ...allowanceEvidence,
+      readTerminalOrigin: () => Promise.resolve(term),
+    });
     const siblingRun = await startRun({
       kind: "urgent",
       repository: "WebJamApps/web-jam-back",
@@ -1557,6 +1568,7 @@ Deno.test("shared Director commands exercise Claude Code and agy workers separat
     }, dirB);
     // Occupy 2 places in term2 via external standalone helpers -> 3rd place for agy succeeds!
     const dirBWithHelpers = fx.options(SESSION_D, {
+      ...allowanceEvidence,
       readTerminalOrigin: () => Promise.resolve(term2),
       readExternalJobs: () =>
         Promise.resolve([

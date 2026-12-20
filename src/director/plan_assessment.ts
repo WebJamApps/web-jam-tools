@@ -24,6 +24,7 @@ import {
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
   nativeWorkersToListing,
+  readExternalLocalJobs,
   resolveTerminalOrigin,
 } from "./terminal_capacity.ts";
 import {
@@ -410,9 +411,7 @@ export async function challengePlan(
   const runRecords = allRuns.flatMap((item) => "record" in item ? [item.record] : []);
   const activeReservations = activeAllowanceReservations(runRecords).counts;
   const currentTerminal = await resolveTerminalOrigin(options);
-  const externalJobs = options.readExternalJobs
-    ? await options.readExternalJobs(currentTerminal)
-    : [];
+  const externalJobs = await readExternalLocalJobs(currentTerminal, options);
   const terminalCapacity = await countTerminalLiveJobs({
     currentTerminal,
     coordinatorSessionId: identity.sessionId,
@@ -695,9 +694,7 @@ export async function readAssessedPlan(
     throw new Error("Native worker evidence changed");
   }
   const currentTerminal = await resolveTerminalOrigin(options);
-  const externalJobs = options.readExternalJobs
-    ? await options.readExternalJobs(currentTerminal)
-    : [];
+  const externalJobs = await readExternalLocalJobs(currentTerminal, options);
   const exclude = excludeOwnIntended
     ? { runId, key: excludeOwnIntended.key, onlyIntended: true }
     : undefined;
