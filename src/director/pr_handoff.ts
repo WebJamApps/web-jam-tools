@@ -64,6 +64,8 @@ export interface PrSelection {
 
 export interface PrHandoffSource {
   pullRequests?: PullRequestSource;
+  /** Verify that the earlier target tip is an ancestor of the current target tip. */
+  baseAdvanced?: (repository: string, oldTip: string, newTip: string) => Promise<void>;
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
   select(
     repository: string,

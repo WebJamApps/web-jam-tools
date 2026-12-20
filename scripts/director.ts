@@ -85,7 +85,11 @@ import {
 } from "../src/director/transfer_capacity.ts";
 import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
-import { livePrRecoveryPlan, liveRecoveryPlan } from "../src/director/recovery_plan.ts";
+import {
+  liveObsoletePrRecoveryPlan,
+  livePrRecoveryPlan,
+  liveRecoveryPlan,
+} from "../src/director/recovery_plan.ts";
 import {
   prepareRepairCheckout,
   reconcileRepairCheckout,
@@ -856,6 +860,9 @@ export async function directorCommand(
           inspect: options.recoveryInspect ?? localRecoverySource(dir),
           checkPlan: options.checkRecoveryPlan ??
             livePrRecoveryPlan(rest[0], prSource, queue!, dir),
+          ...(!options.checkRecoveryPlan
+            ? { checkObsoletePlan: liveObsoletePrRecoveryPlan(prSource, queue!) }
+            : {}),
         }, dir);
       });
     }

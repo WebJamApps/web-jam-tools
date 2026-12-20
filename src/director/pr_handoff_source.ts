@@ -119,6 +119,17 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   });
   return {
     pullRequests: prs,
+    async baseAdvanced(repository, oldTip, newTip) {
+      const comparison: unknown = JSON.parse(
+        await command("gh", [
+          "api",
+          `repos/${repository}/compare/${oldTip}...${newTip}`,
+          "--method",
+          "GET",
+        ]),
+      );
+      compareBaseToTip(comparison, oldTip, newTip);
+    },
     inspect: queue.inspect,
     async select(repository, number, worker, skill): Promise<PrSelection> {
       const { identity } = await requireOwnedRun(runId, options);

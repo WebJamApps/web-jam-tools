@@ -182,6 +182,235 @@ Deno.test("production recovery plan releases only a stopped issue worker with fr
     assertEquals(saved.record.recoveryHolds, []);
   }));
 
+Deno.test("guarded recovery retires a legacy failed review after a verified base advance without replaying it", () =>
+  withDirectorFixture(async (fixture) => {
+    const now = new Date("2026-12-20T14:00:00.000Z"), advanced = "c".repeat(40);
+    const number = 2330, digest = "d".repeat(64);
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fixture.options(SESSION_A, { now: () => now });
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    let liveTip = base, liveHead = head, branchName = "dev", changedCheckout = false;
+    let inspectWorker: "stopped" | "running" | "unknown" = "stopped";
+    let ancestry: "verified" | "unrelated" | "second-read-fails" | "moves-source" = "verified",
+      ancestryCalls = 0;
+    let sourceBranch = "feature";
+    let remoteReview = false, selectCalls = 0;
+    let staleReview: "head" | "base" | "branch" | undefined;
+    const currentPr = () => ({
+      ...pr(number),
+      head: liveHead,
+      baseBranch: branchName,
+      headBranch: sourceBranch,
+    });
+    const pullRequests = {
+      open: () => Promise.resolve([currentPr()]),
+      read: () => Promise.resolve(currentPr()),
+      baseTip: () => Promise.resolve(liveTip),
+    };
+    const source = {
+      pullRequests,
+      baseAdvanced: (_repo: string, oldTip: string, newTip: string) => {
+        ancestryCalls++;
+        if (ancestry === "unrelated" || ancestry === "second-read-fails" && ancestryCalls === 2) {
+          return Promise.reject(new Error("unverified ancestry"));
+        }
+        assertEquals([oldTip, newTip], [base, advanced]);
+        if (ancestry === "moves-source" && ancestryCalls === 2) sourceBranch = "moved-feature";
+        return Promise.resolve();
+      },
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: currentPr(),
+          currentBaseTip: liveTip,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: {
+            head: liveHead,
+            baseTip: liveTip,
+            baseBranch: branchName,
+            reportedBase: base,
+            reportedBaseState: liveTip === base ? "current" as const : "ancestor" as const,
+            state: liveTip === base ? "current" as const : "behind" as const,
+          },
+          version: { head: liveHead, baseTip: liveTip, state: "not-applicable" as const },
+          review: {
+            findings: {
+              reviews: remoteReview
+                ? [{
+                  body: "## PR Review Summary\n🤖 Reviewed by Codex — GPT-6.3 Astra",
+                  submittedAt: "2026-12-20T13:00:00.000Z",
+                  commit: { oid: head },
+                }]
+                : [],
+              comments: [],
+            },
+            head: staleReview === "head" ? "f".repeat(40) : liveHead,
+            baseTip: staleReview === "base" ? base : liveTip,
+            baseBranch: staleReview === "branch" ? "other" : branchName,
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+      select: (
+        _repo: string,
+        _number: number,
+        worker: WorkerRef,
+        skill: "pr-review" | "fix-pr",
+      ) => {
+        selectCalls++;
+        return Promise.resolve({
+          eligible: true,
+          workerSettingsVerified: true,
+          contributors: ["Terra"],
+          model: worker.model,
+          skill,
+          action: "review" as const,
+          reviewer: "Neon",
+          reason: "independent",
+        });
+      },
+      checkout: () => Promise.resolve(changedCheckout ? "e".repeat(64) : digest),
+      stopped: () => Promise.resolve(true),
+    };
+    await refreshPullRequestRun(run.runId, pullRequests, options);
+    const handoff = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number,
+        skill: "pr-review",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+        worktree: "/tmp/fix-pr-2330",
+        instructions: "Review independently.",
+      },
+      source,
+      options,
+    );
+    await recordOutcome(run.runId, handoff.key, handoff.handoffId, { notStarted: true }, options);
+    const stored = await readRun(run.runId, options);
+    assert("record" in stored);
+    const failed = stored.record.assignments.at(-1)!;
+    const previous = structuredClone(failed);
+    previous.skill = "fix-pr";
+    previous.status = "completed";
+    previous.endedReason = "Verified PR action result";
+    previous.worker.sessionRef = "prior-worker";
+    previous.prAction!.action = "fix-implementer";
+    previous.prAction!.launchConsumed = true;
+    previous.handoffs[0].id = crypto.randomUUID();
+    previous.handoffs[0].outcome = {
+      status: "dispatched",
+      recordedAt: now.toISOString(),
+      reason: "verified",
+      reportedModel: previous.worker.model,
+      sessionRef: "prior-worker",
+    };
+    stored.record.assignments.unshift(previous);
+    stored.record.recoveryHolds = [handoff.key.toLowerCase(), `pr:${repo.toLowerCase()}#99`];
+    stored.record.repairCheckouts = [{
+      id: crypto.randomUUID(),
+      repository: repo,
+      number,
+      head,
+      baseBranch: "dev",
+      baseTip: base,
+      path: "/tmp/fix-pr-2330",
+      status: "consumed",
+      digest,
+    }];
+    await saveRecord(stored.record, options);
+    liveTip = advanced;
+    const recover = () =>
+      directorCommand(["reconcile-held", run.runId, handoff.key], {
+        director: options,
+        prHandoffSource: source,
+        recoveryInspect: () =>
+          Promise.resolve({
+            worker: inspectWorker,
+            worktree: changedCheckout ? "changed" as const : "unchanged" as const,
+          }),
+      });
+    const stillHeld = async () => {
+      const state = await readRun(run.runId, options);
+      assert("record" in state);
+      assert(state.record.recoveryHolds?.includes(handoff.key.toLowerCase()));
+      assertEquals(state.record.prRecoveryDecisions?.length ?? 0, 0);
+    };
+    ancestry = "unrelated";
+    await assertRejects(recover);
+    await stillHeld();
+    ancestry = "second-read-fails";
+    ancestryCalls = 0;
+    await assertRejects(recover, Error, "fresh PR recovery evidence changed");
+    assertEquals(ancestryCalls, 2);
+    await stillHeld();
+    ancestry = "moves-source";
+    ancestryCalls = 0;
+    await assertRejects(recover, Error, "fresh PR recovery evidence changed");
+    await stillHeld();
+    sourceBranch = "feature";
+    ancestry = "verified";
+    remoteReview = true;
+    await assertRejects(recover);
+    await stillHeld();
+    remoteReview = false;
+    for (const stale of ["head", "base", "branch"] as const) {
+      staleReview = stale;
+      await assertRejects(recover);
+      await stillHeld();
+    }
+    staleReview = undefined;
+    inspectWorker = "running";
+    await assertRejects(recover, Error, "still running");
+    await stillHeld();
+    inspectWorker = "stopped";
+    changedCheckout = true;
+    await assertRejects(recover);
+    await stillHeld();
+    changedCheckout = false;
+    liveHead = "e".repeat(40);
+    await assertRejects(recover);
+    await stillHeld();
+    liveHead = head;
+    branchName = "release";
+    await assertRejects(recover);
+    await stillHeld();
+    branchName = "dev";
+    const priorSelections = selectCalls;
+    await recover();
+    const final = await readRun(run.runId, options);
+    assert("record" in final);
+    assertEquals(final.record.recoveryHolds, [`pr:${repo.toLowerCase()}#99`]);
+    assertEquals(final.record.assignments.map((a) => a.status), ["completed", "failed"]);
+    assertEquals(
+      final.record.assignments[1].handoffs[0].outcome?.reason,
+      "The worker never started",
+    );
+    assertEquals(final.record.prRecoveryDecisions?.[0].baseTip, base);
+    assertEquals(
+      (final.record.reviewQueue as { items: { action: string }[] }).items[0].action,
+      "repair-base",
+    );
+    let launches = 0;
+    await assertRejects(() =>
+      launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
+        director: options,
+        launchAgy: () => {
+          launches++;
+          throw new Error("stale review must not start");
+        },
+      })
+    );
+    assertEquals(launches, 0);
+    assertEquals(selectCalls, priorSelections);
+  }));
+
 Deno.test("bare resume attaches sources to the uniquely resolved PR run", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);

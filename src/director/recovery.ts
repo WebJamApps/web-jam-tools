@@ -49,6 +49,7 @@ export async function reconcileHeldAssignment(
   sources: {
     inspect: NonNullable<RecoverySources["inspect"]>;
     checkPlan: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
+    checkObsoletePlan?: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
   },
   options: DirectorOptions = {},
 ) {
@@ -143,7 +144,10 @@ export async function reconcileHeldAssignment(
     if (!evidence || evidence.worker !== "stopped" || evidence.worktree !== "unchanged") {
       throw new Error("Worker or worktree evidence is not safe for PR recovery");
     }
-    if (await sources.checkPlan(structuredClone(saved.record), key) !== true) {
+    const currentPlan = await sources.checkPlan(structuredClone(saved.record), key) === true;
+    const obsolete = !currentPlan && sources.checkObsoletePlan &&
+      await sources.checkObsoletePlan(structuredClone(saved.record), key) === true;
+    if (!currentPlan && !obsolete) {
       throw new Error("The current PR queue or review eligibility does not authorize recovery");
     }
     return await recoverFailedPrLaunch(
@@ -153,6 +157,17 @@ export async function reconcileHeldAssignment(
       JSON.stringify(saved.record),
       prestartRefusalReason(latest)!,
       options,
+      obsolete
+        ? async (record) => {
+          const refreshed = record.assignments.findLast((item) =>
+            item.key.toLowerCase() === key.toLowerCase()
+          );
+          if (!refreshed) return false;
+          const observed = await sources.inspect(structuredClone(refreshed));
+          return observed?.worker === "stopped" && observed.worktree === "unchanged" &&
+            await sources.checkObsoletePlan!(record, key) === true;
+        }
+        : undefined,
     );
   }
   const prelaunch = [...saved.record.routingIntents ?? [], ...saved.record.staleIntents ?? []]

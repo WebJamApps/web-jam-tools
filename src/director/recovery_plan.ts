@@ -140,6 +140,122 @@ export function hasRemoteActivitySinceAttempt(
   return false;
 }
 
+/** Retire a proven failed review when a verified target advance now requires repair. */
+export function liveObsoletePrRecoveryPlan(
+  source: PrHandoffSource,
+  queue: { items: readonly QueueItemDecision[]; uncertain: number },
+): (record: RunRecord, key: string) => Promise<boolean> {
+  return async (record, key) => {
+    if (
+      JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
+        JSON.stringify(queue.items) ||
+      !source.pullRequests || !source.baseAdvanced ||
+      activeAssignment(record, key)
+    ) return false;
+    const latest = record.assignments.findLast((item) =>
+      item.key.toLowerCase() === key.toLowerCase()
+    );
+    const action = latest?.prAction, handoff = latest?.handoffs.at(-1);
+    if (
+      !latest || latest.status !== "failed" || latest.targetKind !== "pr" ||
+      latest.skill !== "pr-review" || !action || action.action !== "review" || !handoff ||
+      !latest.pullRequest || !prestartRefusalReason(latest) ||
+      hasBlockingQuestion(record, key, assignmentAllowances(latest))
+    ) return false;
+    const { repository, number } = latest;
+    if (
+      record.repairCheckouts?.some((claim) =>
+        !["consumed", "cancelled"].includes(claim.status) &&
+        claim.repository.toLowerCase() === repository.toLowerCase() && claim.number === number
+      ) || record.reviewPosts?.some((post) =>
+        post.handoffId === handoff.id ||
+        (post.key.toLowerCase() === key.toLowerCase() && post.head === action.head)
+      ) ||
+      record.reviewReceipts?.some((receipt) =>
+        receipt.repository.toLowerCase() === repository.toLowerCase() &&
+        receipt.number === number &&
+        receipt.head === action.head
+      )
+    ) return false;
+    if (record.scope.kind === "prs") {
+      if (record.scope.repository.toLowerCase() !== repository.toLowerCase()) return false;
+    } else {
+      const owners = record.assignments.filter((item) =>
+        item.targetKind !== "pr" && item.repository.toLowerCase() === repository.toLowerCase() &&
+        item.pullRequest?.number === number
+      );
+      if (!owners.length || owners.some(isActive)) return false;
+    }
+    const queued = queue.items.find((item) =>
+      item.repository.toLowerCase() === repository.toLowerCase() && item.number === number
+    );
+    if (queued?.action !== "repair-base") return false;
+    try {
+      const prs = source.pullRequests;
+      const before = await prs.read(repository, number);
+      const tip = await prs.baseTip(repository, action.baseBranch);
+      if (
+        before.repository.toLowerCase() !== repository.toLowerCase() || before.number !== number ||
+        before.state !== "open" || before.head !== action.head ||
+        before.baseBranch !== action.baseBranch ||
+        !before.headBranch?.trim() ||
+        before.headRepository?.toLowerCase() !== repository.toLowerCase() || tip === action.baseTip
+      ) return false;
+      if (record.scope.kind === "prs") {
+        const tracked = record.pullRequests?.find((item) =>
+          item.pullRequest.repository.toLowerCase() === repository.toLowerCase() &&
+          item.pullRequest.number === number
+        );
+        if (
+          !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
+          tracked.pullRequest.head !== action.head ||
+          tracked.pullRequest.baseBranch !== action.baseBranch ||
+          (tracked.pullRequest.headBranch !== undefined &&
+            tracked.pullRequest.headBranch !== before.headBranch) ||
+          tracked.pullRequest.headRepository?.toLowerCase() !==
+            before.headRepository.toLowerCase() ||
+          tracked.baseTip !== tip
+        ) return false;
+      }
+      await source.baseAdvanced(repository, action.baseTip, tip);
+      const item = await source.inspect(repository, number);
+      if (
+        item.pullRequest.repository.toLowerCase() !== repository.toLowerCase() ||
+        item.pullRequest.number !== number || item.pullRequest.state !== "open" ||
+        item.pullRequest.head !== action.head ||
+        item.pullRequest.baseBranch !== action.baseBranch ||
+        item.pullRequest.base !== before.base ||
+        item.pullRequest.headBranch !== before.headBranch ||
+        item.pullRequest.headRepository !== before.headRepository ||
+        item.pullRequest.draft !== before.draft ||
+        item.currentBaseTip !== tip || item.activeAuthor !== false ||
+        item.repairInProgress !== false ||
+        item.branch?.head !== action.head || item.branch.baseTip !== tip ||
+        item.branch.state !== "behind" ||
+        reviewQueue([item]).items[0]?.action !== "repair-base" || !item.review ||
+        item.review.head !== action.head || item.review.baseBranch !== action.baseBranch ||
+        item.review.baseTip !== tip ||
+        hasRemoteActivitySinceAttempt(item.review.findings, handoff.intendedAt, action.head)
+      ) return false;
+      if (
+        await source.checkout(repository, action.worktree, action.head, "pr-review") !==
+          action.worktreeDigest
+      ) return false;
+      const after = await prs.read(repository, number);
+      const afterTip = await prs.baseTip(repository, action.baseBranch);
+      return after.repository.toLowerCase() === repository.toLowerCase() &&
+        after.number === number &&
+        after.state === "open" && after.head === action.head &&
+        after.baseBranch === action.baseBranch &&
+        after.base === before.base && after.headBranch === before.headBranch &&
+        after.headRepository === before.headRepository && after.draft === before.draft &&
+        afterTip === tip;
+    } catch {
+      return false;
+    }
+  };
+}
+
 /** Read-only live-queue check before clearing a proven failed PR launch hold. */
 export function livePrRecoveryPlan(
   runId: string,

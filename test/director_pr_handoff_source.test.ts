@@ -12,6 +12,30 @@ import { captureReviewPost, saveReviewPost } from "../src/director/review_post.t
 import { readRun } from "../src/director/store.ts";
 import { HUMAN_META, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
+Deno.test("base advancement uses the old and new tips and rejects unrelated history", async () => {
+  const oldTip = "a".repeat(40), newTip = "b".repeat(40);
+  let status = "ahead";
+  const source = githubPrHandoffSource("unused", {}, {
+    command: (name, args) => {
+      assertEquals(name, "gh");
+      assertEquals(args, [
+        "api",
+        `repos/WebJamApps/web-jam-tools/compare/${oldTip}...${newTip}`,
+        "--method",
+        "GET",
+      ]);
+      return Promise.resolve(JSON.stringify({
+        base_commit: { sha: oldTip },
+        merge_base_commit: { sha: status === "ahead" ? oldTip : "c".repeat(40) },
+        status,
+      }));
+    },
+  });
+  await source.baseAdvanced!("WebJamApps/web-jam-tools", oldTip, newTip);
+  status = "diverged";
+  await assertRejects(() => source.baseAdvanced!("WebJamApps/web-jam-tools", oldTip, newTip));
+});
+
 Deno.test("production handoff accepts only a review of its captured head and base", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);

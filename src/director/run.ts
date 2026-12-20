@@ -1383,6 +1383,7 @@ export function recoverFailedPrLaunch(
   expected: string,
   reason: string,
   options: DirectorOptions = {},
+  revalidate?: (record: RunRecord) => Promise<boolean>,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -1430,6 +1431,9 @@ export function recoverFailedPrLaunch(
           ) {
             throw new DirectorRefusal("conflict", "Another run actively owns this pull request");
           }
+        }
+        if (revalidate && await revalidate(structuredClone(record)) !== true) {
+          throw new DirectorRefusal("conflict", "The fresh PR recovery evidence changed");
         }
         const next = recordPrFailedLaunchRecovery(record, {
           key,
