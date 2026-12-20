@@ -7,7 +7,7 @@ import { type HumanMessage, humanMessages } from "./human_messages.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
-import type { WorkerTool } from "./record.ts";
+import type { PendingQuestion, WorkerTool } from "./record.ts";
 import {
   formatResolvedReset,
   parseStrictResetInstant,
@@ -15,7 +15,12 @@ import {
   resolveResetTime,
   validateTimeZone,
 } from "./reset_time.ts";
-import { type DirectorOptions, updateRun } from "./run.ts";
+import {
+  type DirectorOptions,
+  recordAllowanceQuestion,
+  retireAllowanceQuestions,
+  updateRun,
+} from "./run.ts";
 import { readRun } from "./store.ts";
 
 export { formatResolvedReset, type ResolvedResetTime, resolveResetTime, validateTimeZone };
@@ -469,6 +474,35 @@ function resultForReport(report: Report): RecordedLimitResult {
   };
 }
 
+/** Record at most one shared unanswered capacity question per allowance in a run. */
+export async function recordCapacityQuestion(
+  runId: string,
+  allowance: Allowance,
+  text: string,
+  options: DirectorOptions = {},
+): Promise<{ question: PendingQuestion; created: boolean }> {
+  if (!allowances.includes(allowance)) throw new DirectorRefusal("conflict", "Unknown allowance");
+  const now = options.now?.() ?? new Date();
+  if (!Number.isFinite(now.getTime())) {
+    throw new DirectorRefusal("unreadable", "Current clock is invalid");
+  }
+  return await recordAllowanceQuestion(runId, allowance, text, options);
+}
+
+/** Retire unanswered capacity questions once a verified reading resolves those allowances. */
+export async function retireCapacityQuestions(
+  runId: string,
+  resolved: readonly Allowance[],
+  reason: (allowance: Allowance) => string = (allowance) =>
+    `Resolved by verified ${allowance} capacity reading.`,
+  options: DirectorOptions = {},
+): Promise<number> {
+  if (!resolved.length) return 0;
+  const now = options.now?.() ?? new Date();
+  if (!Number.isFinite(now.getTime())) return 0;
+  return await retireAllowanceQuestions(runId, resolved, reason, options);
+}
+
 /** A current provider reading, not an elapsed timer, clears a saved operator limit. */
 export async function reconcileOperatorLimit(
   runId: string,
@@ -536,6 +570,12 @@ export async function reconcileOperatorLimit(
       operatorLimitWatermarks: watermarks,
     };
   }, options);
+  await retireCapacityQuestions(
+    runId,
+    [allowance],
+    (name) => `Resolved by verified ${name} provider capacity reading.`,
+    options,
+  );
 }
 
 export const challengeOperatorLimit = challenge;
@@ -748,6 +788,12 @@ export async function attestOperatorLimit(
       operatorLimitWatermarks: nextWatermarks,
     };
   }, options);
+  await retireCapacityQuestions(
+    runId,
+    [allowance],
+    (name) => `Resolved by operator exhaustion report for ${name}.`,
+    options,
+  );
   return resultForReport(savedEntry!);
 }
 
@@ -758,6 +804,7 @@ export async function attestOperatorAvailability(
   digest: string,
   available: boolean,
   options: DirectorOptions = {},
+  readProvider?: () => Promise<{ status: Capacity }>,
 ): Promise<void> {
   if (!available || !/^[a-f0-9]{64}$/.test(digest)) {
     throw new DirectorRefusal("conflict", "A usable-capacity judgment is required");
@@ -770,7 +817,22 @@ export async function attestOperatorAvailability(
   if (await operatorCapacity(runId, allowance, options) === "exhausted") {
     throw new DirectorRefusal("conflict", "A current exhaustion report must be reconciled first");
   }
-  const { record } = await requireOwnedRun(runId, options);
+  const provider = await (readProvider ??
+    (allowance === "codex"
+      ? () => readCodexCapacity(options)
+      : allowance === "agy-claude-gpt"
+      ? () => readAgyClaudeUsage(options.now?.(), options.env)
+      : allowance === "agy-gemini"
+      ? () => readAgyGeminiCapacity(options.now?.(), options.env)
+      : () => Promise.resolve({ status: "unknown" as const })))();
+  if (provider.status === "exhausted") {
+    throw new DirectorRefusal(
+      "conflict",
+      "A positive report cannot clear a current provider denial or exhausted window",
+    );
+  }
+  const { record, identity } = await requireOwnedRun(runId, options);
+  const messages = await readCoordinatorMessages(identity.sessionId, options);
   const before = JSON.stringify(record.operatorLimits);
   await updateRun(runId, (current) => {
     if (JSON.stringify(current.operatorLimits) !== before) {
@@ -780,8 +842,33 @@ export async function attestOperatorAvailability(
     if (!validReports(reports) || !validWatermarks(current.operatorLimitWatermarks)) {
       throw new DirectorRefusal("unreadable", "The saved operator reports are unreadable");
     }
+    const watermarks = current.operatorLimitWatermarks as Watermarks | undefined;
+    if (
+      isSuperseded(
+        allowance,
+        report.sessionId,
+        report.messageId,
+        report.observedAt,
+        messages,
+        reports,
+        watermarks,
+      )
+    ) {
+      throw new DirectorRefusal("conflict", "The operator report has been superseded");
+    }
+    const existing = reports.find((item: Report) => item.allowance === allowance);
+    if (
+      existing &&
+      existing.sessionId === report.sessionId &&
+      existing.messageId === report.messageId
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A capacity report cannot be renewed by replaying the same message",
+      );
+    }
     const nextWatermarks: Watermarks = {
-      ...(current.operatorLimitWatermarks as Watermarks | undefined),
+      ...watermarks,
       [allowance]: {
         sessionId: report.sessionId,
         messageId: report.messageId,
@@ -803,6 +890,12 @@ export async function attestOperatorAvailability(
       operatorLimitWatermarks: nextWatermarks,
     };
   }, options);
+  await retireCapacityQuestions(
+    runId,
+    [allowance],
+    (name) => `Resolved by operator availability report for ${name}.`,
+    options,
+  );
 }
 
 /** A verified newer message from Josh may explicitly clear, mark available, or shorten an outage. */
@@ -915,6 +1008,12 @@ export async function correctOperatorLimit(
       operatorLimitWatermarks: nextWatermarks,
     };
   }, options);
+  await retireCapacityQuestions(
+    runId,
+    [allowance],
+    (name) => `Resolved by operator correction for ${name}.`,
+    options,
+  );
   return {
     corrected: true,
     allowance,

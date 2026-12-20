@@ -1,5 +1,5 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
-import { isActive } from "./record.ts";
+import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
 import { BranchCheckError, ReportedBaseRefreshError } from "./branch_target.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
@@ -175,11 +175,8 @@ export function githubQueueSource(
           owners[0].assignment.skill === "work-issue"
         ) {
           const assignment = owners[0].assignment;
-          const blocked = saved.record.pendingQuestions.some((question) =>
-            !question.answer &&
-            (!question.assignment ||
-              question.assignment.toLowerCase() === assignment.key.toLowerCase())
-          ) ||
+          const blocked =
+            hasBlockingQuestion(saved.record, assignment.key, assignmentAllowances(assignment)) ||
             saved.record.usageLimits?.some((limit) =>
               !limit.resolvedAt && limit.assignment.toLowerCase() === assignment.key.toLowerCase()
             ) ||

@@ -79,8 +79,8 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
             type: "token_count",
             rate_limits: {
               limit_id: "codex",
-              primary: { used_percent: 10, resets_at: reset },
-              secondary: { used_percent: 10, resets_at: reset },
+              primary: { used_percent: 10, window_minutes: 300, resets_at: reset },
+              secondary: { used_percent: 10, window_minutes: 10080, resets_at: reset },
             },
           },
         },
@@ -401,8 +401,8 @@ for (const scope of ["urgent", "epic"] as const) {
               type: "token_count",
               rate_limits: {
                 limit_id: "codex",
-                primary: { used_percent: 10, resets_at: reset },
-                secondary: { used_percent: 10, resets_at: reset },
+                primary: { used_percent: 10, window_minutes: 300, resets_at: reset },
+                secondary: { used_percent: 10, window_minutes: 10080, resets_at: reset },
               },
             },
           },

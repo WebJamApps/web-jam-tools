@@ -107,12 +107,13 @@ import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
 import { prepareDirectReview } from "../src/director/direct_review.ts";
 import { attestSmallFix, challengeSmallFix } from "../src/director/small_fix_assessment.ts";
 import {
+  reconcilePlanCapacityQuestions,
   withAgyClaudeCapacity,
   withCodexCapacity,
   withOperatorLimits,
   withToolCapacity,
 } from "../src/director/capacity_plan.ts";
-import { readCodexCapacity } from "../src/director/codex_capacity.ts";
+import { CodexCapacityCache, readCodexCapacity } from "../src/director/codex_capacity.ts";
 import {
   showLocalAlert,
   verifyAlertChannel,
@@ -396,17 +397,37 @@ export async function directorCommand(
       typeof (input as { digest?: unknown }).digest !== "string" ||
       (input as { available?: unknown }).available !== true
     ) throw new Error("A structured availability judgment is required on stdin");
+    const allowance = rest[1] as Allowance;
     await attestOperatorAvailability(
       runId,
-      rest[1] as Allowance,
+      allowance,
       (input as { digest: string }).digest,
       true,
       options.director,
+      allowance === "codex"
+        ? options.codexCapacity
+        : allowance === "agy-claude-gpt"
+        ? options.agyClaudeUsage
+        : allowance === "agy-gemini"
+        ? options.agyGeminiUsage
+        : undefined,
     );
     return { recorded: true };
   }
   if (command === "reconcile-limit" && rest.length === 2) {
-    await reconcileOperatorLimit(runId, rest[1] as Allowance, options.director);
+    const allowance = rest[1] as Allowance;
+    await reconcileOperatorLimit(
+      runId,
+      allowance,
+      options.director,
+      allowance === "codex"
+        ? options.codexCapacity
+        : allowance === "agy-claude-gpt"
+        ? options.agyClaudeUsage
+        : allowance === "agy-gemini"
+        ? options.agyGeminiUsage
+        : undefined,
+    );
     return { reconciled: true };
   }
   if (
@@ -518,45 +539,6 @@ export async function directorCommand(
     (isRunId(runId ?? "")
       ? githubQueueSource(runId, options.director, options.pullRequests)
       : undefined);
-  const liveCapacity = options.toolCapacity ??
-    ((allowance: Allowance) =>
-      toolCapacity(runId, allowance, options.director, {
-        provider: async (name) =>
-          name === "codex"
-            ? await (options.codexCapacity ?? (() => readCodexCapacity(options.director)))()
-            : name === "agy-claude-gpt"
-            ? await (options.agyClaudeUsage ??
-              (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))()
-            : name === "agy-gemini"
-            ? await (options.agyGeminiUsage ??
-              (() => readAgyGeminiCapacity(options.director?.now?.(), options.director?.env)))()
-            : { status: "unknown" as const },
-      }));
-  const applyCapacity = async (evidence: PlanEvidence) =>
-    withReviewerEligibility(
-      options.readPlanEvidence || options.planEvidence
-        ? await withOperatorLimits(
-          await withCodexCapacity(
-            await withAgyClaudeCapacity(
-              evidence,
-              options.agyClaudeUsage ??
-                (() => readAgyClaudeUsage(options.director?.now?.(), options.director?.env)),
-            ),
-            options.codexCapacity ?? (() => readCodexCapacity(options.director)),
-          ),
-          async (allowance) => {
-            if (!isRunId(runId ?? "")) return "unknown";
-            const state = await inspectOperatorCapacity(runId, allowance, options.director);
-            if (
-              state.expired && !state.invalid &&
-              (allowance === "codex" || allowance === "agy-claude-gpt")
-            ) return "none";
-            return state.status;
-          },
-        )
-        : await withToolCapacity(evidence, liveCapacity),
-      await (options.reviewRanks ?? (() => readReviewRanks(options.director?.env)))(),
-    );
   interface PlanningPass {
     history: PrHistoryReader;
     discoveries: Map<
@@ -564,10 +546,60 @@ export async function directorCommand(
       Promise<import("../src/director/discovery_seam.ts").DiscoverySnapshot>
     >;
     planSource: PlanSource;
+    codexCache: CodexCapacityCache;
   }
   let activePass: PlanningPass | undefined;
+  const passDirectorOptions = (): DirectorOptions => ({
+    ...options.director,
+    ...(activePass ? { codexCapacityCache: activePass.codexCache } : {}),
+  });
+  const liveCapacity = options.toolCapacity ??
+    ((allowance: Allowance) => {
+      const dir = passDirectorOptions();
+      return toolCapacity(runId, allowance, dir, {
+        provider: async (name) =>
+          name === "codex"
+            ? await (options.codexCapacity ?? (() => readCodexCapacity(dir)))()
+            : name === "agy-claude-gpt"
+            ? await (options.agyClaudeUsage ??
+              (() => readAgyClaudeUsage(dir.now?.(), dir.env)))()
+            : name === "agy-gemini"
+            ? await (options.agyGeminiUsage ??
+              (() => readAgyGeminiCapacity(dir.now?.(), dir.env)))()
+            : { status: "unknown" as const },
+      });
+    });
+  const applyCapacity = async (evidence: PlanEvidence) => {
+    const dir = passDirectorOptions();
+    return withReviewerEligibility(
+      options.readPlanEvidence || options.planEvidence
+        ? await withOperatorLimits(
+          await withCodexCapacity(
+            await withAgyClaudeCapacity(
+              evidence,
+              options.agyClaudeUsage ??
+                (() => readAgyClaudeUsage(dir.now?.(), dir.env)),
+            ),
+            options.codexCapacity ?? (() => readCodexCapacity(dir)),
+          ),
+          async (allowance) => {
+            if (!isRunId(runId ?? "")) return "unknown";
+            const state = await inspectOperatorCapacity(runId, allowance, dir);
+            if (
+              state.expired && !state.invalid &&
+              (allowance === "codex" || allowance === "agy-claude-gpt" ||
+                allowance === "agy-gemini")
+            ) return "none";
+            return state.status;
+          },
+        )
+        : await withToolCapacity(evidence, liveCapacity),
+      await (options.reviewRanks ?? (() => readReviewRanks(dir.env)))(),
+    );
+  };
   function createPlanningPass(): PlanningPass {
     const history = createPrHistoryReader();
+    const codexCache = new CodexCapacityCache();
     const base = options.planSource;
     let planSource: PlanSource;
     if (base) {
@@ -602,7 +634,7 @@ export async function directorCommand(
     } else {
       planSource = githubPlanSource(options.director?.env, history);
     }
-    return { history, discoveries: new Map(), planSource };
+    return { history, discoveries: new Map(), planSource, codexCache };
   }
   async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
     const previous = activePass;
@@ -648,13 +680,13 @@ export async function directorCommand(
     if (!discovery) throw new Error("Planning requires fresh discovery");
     return await withPlanningPass(async () => {
       if (command === "challenge-plan") {
-        return await challengePlan(runId, discovery, options.director, passPlanSource());
+        return await challengePlan(runId, discovery, passDirectorOptions(), passPlanSource());
       }
       await attestPlan(
         runId,
         options.assessmentInput,
         discovery,
-        options.director,
+        passDirectorOptions(),
         passPlanSource(),
       );
       return { recorded: true };
@@ -676,7 +708,7 @@ export async function directorCommand(
           issueNumber(rest[2]),
           pickup,
           discovery,
-          options.director,
+          passDirectorOptions(),
           passPlanSource(),
         );
       }
@@ -687,7 +719,7 @@ export async function directorCommand(
         options.assessmentInput,
         pickup,
         discovery,
-        options.director,
+        passDirectorOptions(),
         passPlanSource(),
       );
       return { recorded: true };
@@ -703,27 +735,30 @@ export async function directorCommand(
         )
         : undefined);
     if (!pickup) throw new Error("Transfer evidence is unavailable");
-    const sources = {
-      snapshot: options.transferSource,
-      stopped: options.transferStopped,
-      capacities: options.planSource?.capacities
-        ? () => options.planSource!.capacities!(runId, options.director ?? {})
-        : undefined,
-      ranks: options.reviewRanks,
-      attribution: options.prAttributionSource,
-    };
-    if (command === "challenge-transfer") {
-      return await challengeTransfer(runId, rest[1], pickup, options.director, sources);
-    }
-    await attestTransfer(
-      runId,
-      rest[1],
-      options.assessmentInput,
-      pickup,
-      options.director,
-      sources,
-    );
-    return { recorded: true };
+    return await withPlanningPass(async () => {
+      const dir = passDirectorOptions();
+      const sources = {
+        snapshot: options.transferSource,
+        stopped: options.transferStopped,
+        capacities: options.planSource?.capacities
+          ? () => options.planSource!.capacities!(runId, dir)
+          : undefined,
+        ranks: options.reviewRanks,
+        attribution: options.prAttributionSource,
+      };
+      if (command === "challenge-transfer") {
+        return await challengeTransfer(runId, rest[1], pickup, dir, sources);
+      }
+      await attestTransfer(
+        runId,
+        rest[1],
+        options.assessmentInput,
+        pickup,
+        dir,
+        sources,
+      );
+      return { recorded: true };
+    });
   }
   if (
     (command === "challenge-pr-authors" || command === "attest-pr-authors") && rest.length === 3
@@ -760,7 +795,7 @@ export async function directorCommand(
     : discovery && isRunId(runId ?? "")
     ? async () =>
       await applyCapacity(
-        await readAssessedPlan(runId, discovery, options.director, passPlanSource()),
+        await readAssessedPlan(runId, discovery, passDirectorOptions(), passPlanSource()),
       )
     : undefined;
   if (command === "discover" && rest.length === 1) {
@@ -1131,14 +1166,39 @@ export async function directorCommand(
   }
   if (command === "plan" && rest.length === 1) {
     return await withPlanningPass(async () => {
-      await requireOwnedRun(rest[0], options.director);
+      const dir = passDirectorOptions();
+      await requireOwnedRun(rest[0], dir);
       const evidence = readPlan
         ? await readPlan()
         : options.planEvidence && await applyCapacity(options.planEvidence);
       if (!discovery || !evidence) {
         throw new Error("Planning requires verified discovery and capacity evidence");
       }
-      return await replanRun(rest[0], discovery, evidence, options.director);
+      const planned = await replanRun(rest[0], discovery, evidence, dir);
+      const needed = new Set<Allowance>();
+      for (const choices of Object.values(evidence.choices)) {
+        for (const choice of choices) {
+          needed.add(choice.allowance);
+          needed.add("codex");
+        }
+      }
+      if (needed.size > 0) {
+        const statuses: Partial<Record<Allowance, import("../src/director/quota.ts").Capacity>> =
+          {};
+        for (const name of needed) {
+          statuses[name] = await liveCapacity(name);
+        }
+        const saved = await readRun(rest[0], dir);
+        const queueState = "record" in saved
+          ? (saved.record.reviewQueue as { mayAssignNewIssues?: unknown } | undefined)
+          : undefined;
+        const queueAllowsNewWork = queueState?.mayAssignNewIssues === false ? false : true;
+        await reconcilePlanCapacityQuestions(rest[0], planned, evidence, statuses, {
+          ...dir,
+          queueAllowsNewWork,
+        });
+      }
+      return planned;
     });
   }
   if (command === "queue" && rest.length === 1) {
@@ -1175,29 +1235,27 @@ export async function directorCommand(
     );
   }
   if (command === "prepare-direct-review" && rest.length === 5) {
-    const source = options.prHandoffSource ??
-      githubPrHandoffSource(runId, options.director, {
-        attribution: options.prAttributionSource,
-        pullRequests: options.pullRequests,
-      });
-    return await prepareDirectReview(
-      runId,
-      {
-        repository: rest[1],
-        number: issueNumber(rest[2]),
-        worktree: rest[3],
-        instructions: rest[4],
-      },
-      source,
-      options.director,
-    );
+    return await withPlanningPass(async () => {
+      const dir = passDirectorOptions();
+      const source = options.prHandoffSource ??
+        githubPrHandoffSource(runId, dir, {
+          attribution: options.prAttributionSource,
+          pullRequests: options.pullRequests,
+        });
+      return await prepareDirectReview(
+        runId,
+        {
+          repository: rest[1],
+          number: issueNumber(rest[2]),
+          worktree: rest[3],
+          instructions: rest[4],
+        },
+        source,
+        dir,
+      );
+    });
   }
   if (command === "prepare-pr" && (rest.length === 9 || rest.length === 10)) {
-    const prHandoffSource = options.prHandoffSource ??
-      githubPrHandoffSource(rest[0], options.director, {
-        attribution: options.prAttributionSource,
-        pullRequests: options.pullRequests,
-      });
     const [
       runId,
       repository,
@@ -1219,19 +1277,27 @@ export async function directorCommand(
     const worker = tool === "claude-code"
       ? { tool: "claude-code" as const, model, effort, ultracode: ultra === "on" }
       : { tool: tool as "codex" | "agy", model, effort };
-    return await preparePrHandoff(
-      runId,
-      {
-        repository,
-        number: issueNumber(numberText),
-        skill: skill as "pr-review" | "fix-pr",
-        worker,
-        worktree,
-        instructions,
-      },
-      prHandoffSource,
-      options.director,
-    );
+    return await withPlanningPass(async () => {
+      const dir = passDirectorOptions();
+      const prHandoffSource = options.prHandoffSource ??
+        githubPrHandoffSource(runId, dir, {
+          attribution: options.prAttributionSource,
+          pullRequests: options.pullRequests,
+        });
+      return await preparePrHandoff(
+        runId,
+        {
+          repository,
+          number: issueNumber(numberText),
+          skill: skill as "pr-review" | "fix-pr",
+          worker,
+          worktree,
+          instructions,
+        },
+        prHandoffSource,
+        dir,
+      );
+    });
   }
   if (command === "observe-pr-worktree" && rest.length === 2) {
     return await observePrWorktree(runId, rest[1], options.director, options.prWorktreeSource);
@@ -1316,7 +1382,7 @@ export async function directorCommand(
         if (!intent) throw new Error("The fallback route is unavailable");
         key = intent.assignment;
       }
-      return await routingCapacity(runId, key, readPlan, liveCapacity, options.director);
+      return await routingCapacity(runId, key, readPlan, liveCapacity, passDirectorOptions());
     };
     const pickup = options.pickup ??
       (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);
@@ -1331,7 +1397,7 @@ export async function directorCommand(
           subject,
           pickup,
           discovery,
-          options.director,
+          passDirectorOptions(),
           passPlanSource(),
         )
       );
@@ -1386,6 +1452,7 @@ export async function directorCommand(
       director: options.director,
       agyClaudeUsage: options.agyClaudeUsage,
       capacity: (allowance) => liveCapacity(allowance),
+      reviewerCapacity: () => liveCapacity("codex"),
       launch: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
@@ -1441,6 +1508,7 @@ export async function directorCommand(
           launch: options.launch,
           ultracodeEvidence: options.ultracodeEvidence,
           capacity: () => liveCapacity("claude-code"),
+          reviewerCapacity: () => liveCapacity("codex"),
         },
       );
       return { selection, result };
@@ -1459,6 +1527,7 @@ export async function directorCommand(
         readiness,
         discover: discovery,
         director: options.director,
+        capacity: () => liveCapacity("codex"),
         beforeLaunch: policy(runId, repository, number, { tool: "codex", model, effort }),
         withPass: withPlanningPass,
       },

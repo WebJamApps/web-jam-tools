@@ -124,8 +124,16 @@ Deno.test("installed Director reads paginated PR history once per pass and stops
             type: "token_count",
             rate_limits: {
               limit_id: "codex",
-              primary: { used_percent: 10, resets_at: Math.floor(Date.now() / 1000) + 3600 },
-              secondary: { used_percent: 10, resets_at: Math.floor(Date.now() / 1000) + 86400 },
+              primary: {
+                used_percent: 10,
+                window_minutes: 300,
+                resets_at: Math.floor(Date.now() / 1000) + 3600,
+              },
+              secondary: {
+                used_percent: 10,
+                window_minutes: 10080,
+                resets_at: Math.floor(Date.now() / 1000) + 86400,
+              },
             },
           },
         },

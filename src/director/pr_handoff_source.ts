@@ -5,7 +5,13 @@ import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { readNativeWorkers } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
-import { toolCapacity } from "./tool_capacity.ts";
+import { inspectToolCapacity, toolCapacity } from "./tool_capacity.ts";
+import { capacityQuestionText } from "./capacity_plan.ts";
+import {
+  type Allowance,
+  recordCapacityQuestion,
+  retireCapacityQuestions,
+} from "./operator_capacity.ts";
 import { assessedPrDetails, type PrAttributionSource } from "./pr_attribution.ts";
 import type { PrHandoffSource, PrSelection } from "./pr_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
@@ -145,9 +151,69 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         supported = worker.ultracode === false && !!worker.effort &&
           ["low", "medium", "high", "xhigh", "max"].includes(worker.effort);
       }
-      const available = await capacity(worker);
-      const reviewerAvailable = skill === "pr-review" ||
-        await capacity({ tool: "codex", model: "gpt-6.3-astra", effort: "high" });
+      let available: boolean;
+      let reviewerAvailable: boolean;
+      if (dependencies.capacity) {
+        available = await capacity(worker);
+        reviewerAvailable = skill === "pr-review" ||
+          await capacity({ tool: "codex", model: "gpt-6.3-astra", effort: "high" });
+      } else {
+        const workerAllowance = allowanceForWorker(worker);
+        const workerCheck = workerAllowance
+          ? await inspectToolCapacity(runId, workerAllowance, options)
+          : { status: "unknown" as const };
+        const needsSeparateCodexReview = skill !== "pr-review" && workerAllowance !== "codex";
+        const reviewCheck = needsSeparateCodexReview
+          ? await inspectToolCapacity(runId, "codex", options)
+          : workerAllowance === "codex"
+          ? workerCheck
+          : { status: "available" as const };
+        available = workerCheck.status === "available";
+        reviewerAvailable = skill === "pr-review" || reviewCheck.status === "available";
+        const resolvedAllowances: Allowance[] = [];
+        if (workerAllowance && workerCheck.status !== "unknown") {
+          resolvedAllowances.push(workerAllowance);
+        }
+        if (needsSeparateCodexReview && reviewCheck.status !== "unknown") {
+          resolvedAllowances.push("codex");
+        }
+        if (resolvedAllowances.length) {
+          await retireCapacityQuestions(
+            runId,
+            resolvedAllowances,
+            (name) => {
+              const st = name === workerAllowance ? workerCheck.status : reviewCheck.status;
+              return st === "exhausted"
+                ? `Resolved by verified ${name} exhaustion/denial reading.`
+                : `Resolved by verified ${name} capacity reading.`;
+            },
+            options,
+          );
+        }
+        if (eligible && supported) {
+          if (
+            workerAllowance && workerCheck.status === "unknown" &&
+            reviewCheck.status !== "exhausted"
+          ) {
+            await recordCapacityQuestion(
+              runId,
+              workerAllowance,
+              capacityQuestionText(workerAllowance),
+              options,
+            );
+          } else if (
+            needsSeparateCodexReview && reviewCheck.status === "unknown" &&
+            workerCheck.status === "available"
+          ) {
+            await recordCapacityQuestion(
+              runId,
+              "codex",
+              capacityQuestionText("codex"),
+              options,
+            );
+          }
+        }
+      }
       return {
         eligible: eligible && available && reviewerAvailable,
         workerSettingsVerified: supported,

@@ -1,11 +1,12 @@
 import { assertEquals, assertRejects } from "@std/assert";
+import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
 import { finishPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
 import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
 import { recordOutcome, refreshPullRequestRun, startRun } from "../src/director/run.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import { readRun } from "../src/director/store.ts";
-import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { HUMAN_META, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 Deno.test("production handoff accepts only a review of its captured head and base", () =>
   withDirectorFixture(async (fixture) => {
@@ -172,4 +173,216 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       ) => [receipt.head, receipt.baseTip, receipt.reviewer]),
       [[head, base, "Codex — GPT-6.3 Astra"]],
     );
+  }));
+
+Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks failures, shares timeout question, and retires it on recovery", () =>
+  withDirectorFixture(async (fixture) => {
+    const now = new Date("2026-12-20T18:11:00.000Z");
+    const futureReset = Math.floor(Date.parse("2026-12-27T18:00:00.000Z") / 1000);
+    await fixture.session(SESSION_A, {
+      meta: {
+        ...HUMAN_META,
+        account_scoped: true,
+        creator_account_id: "acct-codex-1",
+        model_provider: "openai",
+      },
+    });
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    await Deno.writeTextFile(
+      fixture.sessionPath(SESSION_A),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-12-20T18:10:00.000Z",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            primary: {
+              used_percent: 16,
+              window_minutes: WEEKLY_WINDOW_MINUTES,
+              resets_at: futureReset,
+            },
+            secondary: null,
+          },
+        },
+      }) + "\n",
+      { append: true },
+    );
+
+    let nextAccount: unknown = undefined;
+    const director = fixture.options(SESSION_A, {
+      now: () => now,
+      readCodexAccount: () => Promise.resolve(nextAccount),
+    });
+    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+    const pr = {
+      repository: repo,
+      number: 11,
+      title: "Worker change",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+    };
+    const prs = {
+      open: () => Promise.resolve([pr]),
+      read: () => Promise.resolve(pr),
+      baseTip: () => Promise.resolve(base),
+    };
+    await refreshPullRequestRun(run.runId, prs, director);
+    const attribution = {
+      read: () =>
+        Promise.resolve({
+          ref: { repo, number: 11 },
+          head,
+          baseTip: base,
+          body: "Work\n\n🤖 Work by Claude Code — Claude Opus 5.5",
+          commits: [head],
+          comments: [],
+        }),
+      label: () => Promise.resolve("Opus"),
+    };
+    const challenge = await challengePrAttribution(
+      run.runId,
+      { repo, number: 11 },
+      director,
+      attribution,
+    );
+    await attestPrAttribution(
+      run.runId,
+      { repo, number: 11 },
+      {
+        digest: challenge.digest,
+        contributors: [{ commit: head, source: "body", model: "Opus" }],
+      },
+      director,
+      attribution,
+    );
+    const queue = {
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: pr,
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head,
+            baseTip: base,
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+    };
+    let nativeWorkers: string[] = ["/root/one", "/root/two"];
+    const makeSource = () =>
+      githubPrHandoffSource(run.runId, director, {
+        attribution,
+        pullRequests: prs,
+        queue,
+        native: () => Promise.resolve(nativeWorkers),
+        ranks: () => Promise.resolve({ opus: 4, astra: 5 }),
+        effort: () => Promise.resolve(["high"]),
+        fingerprint: () => Promise.resolve("c".repeat(64)),
+        command: () => Promise.resolve(`https://github.com/${repo}.git`),
+      });
+    const reviewRequest = {
+      repository: repo,
+      number: 11,
+      skill: "pr-review" as const,
+      worker: { tool: "codex" as const, model: "gpt-6.3-astra", effort: "high" },
+      worktree: "/tmp/fixture",
+      instructions: "Review Claude PR independently.",
+    };
+
+    // 1) When terminal is full, refuse without asking a Codex capacity question.
+    await assertRejects(() => preparePrHandoff(run.runId, reviewRequest, makeSource(), director));
+    let saved = await readRun(run.runId, director);
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.pendingQuestions.length, 0);
+
+    // 2) Once a place opens and app server times out, refuse and share 1 question across retries.
+    nativeWorkers = [];
+    await assertRejects(() => preparePrHandoff(run.runId, reviewRequest, makeSource(), director));
+    await assertRejects(() => preparePrHandoff(run.runId, reviewRequest, makeSource(), director));
+    saved = await readRun(run.runId, director);
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 1);
+
+    // 3) Denied account retires the missing-fact question (now known denied) and still blocks launch.
+    nextAccount = {
+      ordinaryUsageAllowed: false,
+      accountId: "acct-codex-1",
+      rateLimits: {},
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: {
+            usedPercent: 16,
+            windowDurationMins: WEEKLY_WINDOW_MINUTES,
+            resetsAt: futureReset,
+          },
+          secondary: null,
+        },
+      },
+    };
+    await assertRejects(() => preparePrHandoff(run.runId, reviewRequest, makeSource(), director));
+    saved = await readRun(run.runId, director);
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 0);
+
+    // 4) Changed account also blocks launch.
+    nextAccount = {
+      ordinaryUsageAllowed: true,
+      accountId: "acct-other-2",
+      rateLimits: {},
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: {
+            usedPercent: 16,
+            windowDurationMins: WEEKLY_WINDOW_MINUTES,
+            resetsAt: futureReset,
+          },
+          secondary: null,
+        },
+      },
+    };
+    await assertRejects(() => preparePrHandoff(run.runId, reviewRequest, makeSource(), director));
+
+    // 5) Valid weekly-only response for the verified account retires any open question and succeeds!
+    nextAccount = {
+      ordinaryUsageAllowed: true,
+      accountId: "acct-codex-1",
+      rateLimits: {},
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: {
+            usedPercent: 16,
+            windowDurationMins: WEEKLY_WINDOW_MINUTES,
+            resetsAt: futureReset,
+          },
+          secondary: null,
+          spendControlReached: false,
+          rateLimitReachedType: null,
+        },
+      },
+    };
+    const prepared = await preparePrHandoff(run.runId, reviewRequest, makeSource(), director);
+    assertEquals(prepared.key, `pr:${repo}#11`);
+    saved = await readRun(run.runId, director);
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 0);
   }));

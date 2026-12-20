@@ -1,3 +1,12 @@
+import { directorCommand } from "../scripts/director.ts";
+import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
+import {
+  attestOperatorAvailability,
+  attestOperatorLimit,
+  challengeOperatorLimit,
+  inspectOperatorCapacity,
+} from "../src/director/operator_capacity.ts";
+import { planningCapacities } from "../src/director/plan_assessment.ts";
 import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -17,6 +26,7 @@ import { recordAssignmentProgress, recordObstacleReview, startRun } from "../src
 import { readRun } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
+  HUMAN_META,
   SESSION_A,
   SESSION_B,
   withDirectorFixture,
@@ -993,4 +1003,351 @@ Deno.test("Claude continuation records observed settings and holds a disagreemen
     assertEquals(outcome?.status, "uncertain");
     assertEquals(outcome?.observedEffort, "high");
     assertEquals(outcome?.observedUltracode, "unknown");
+  }));
+
+Deno.test("shared Director dispatch exercises Claude Code worker separately against live weekly-only Codex review capacity", () =>
+  withDirectorFixture(async (fx) => {
+    const now = new Date("2026-12-20T18:11:00.000Z");
+    const futureReset = Math.floor(Date.parse("2026-12-27T18:00:00.000Z") / 1000);
+    const weeklyOk = () => ({
+      ordinaryUsageAllowed: true,
+      accountId: "acct-codex-1",
+      rateLimits: {},
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: {
+            usedPercent: 16,
+            windowDurationMins: WEEKLY_WINDOW_MINUTES,
+            resetsAt: futureReset,
+          },
+          secondary: null,
+          spendControlReached: false,
+          rateLimitReachedType: null,
+        },
+      },
+    });
+    const blockedVariants = [
+      // Denied
+      { ...weeklyOk(), ordinaryUsageAllowed: false },
+      // Exhausted
+      {
+        ...weeklyOk(),
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            primary: {
+              usedPercent: 100,
+              windowDurationMins: WEEKLY_WINDOW_MINUTES,
+              resetsAt: futureReset,
+            },
+            secondary: null,
+          },
+        },
+      },
+      // Missing secondary field
+      {
+        ...weeklyOk(),
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            primary: {
+              usedPercent: 16,
+              windowDurationMins: WEEKLY_WINDOW_MINUTES,
+              resetsAt: futureReset,
+            },
+          },
+        },
+      },
+      // Changed account
+      { ...weeklyOk(), accountId: "acct-other-2" },
+      // Timeout / unavailable
+      undefined,
+    ];
+
+    // Surface 1: Claude Code worker via shared `dispatch-claude` with Codex review capacity.
+    await fx.session(SESSION_A, {
+      meta: {
+        ...HUMAN_META,
+        account_scoped: true,
+        creator_account_id: "acct-codex-1",
+        model_provider: "openai",
+      },
+    });
+    let claudeCodexResp: unknown = weeklyOk();
+    const claudeDir = fx.options(SESSION_A, {
+      now: () => now,
+      readCodexAccount: () => Promise.resolve(claudeCodexResp),
+    });
+    const claudeRun = await startRun(EPIC_SCOPE, claudeDir);
+    await fx.human(SESSION_A, "Claude Code is available right now.", now);
+    const ccAvail = await challengeOperatorLimit(claudeRun.runId, "claude-code", claudeDir);
+    await attestOperatorAvailability(
+      claudeRun.runId,
+      "claude-code",
+      ccAvail.digest,
+      true,
+      claudeDir,
+    );
+    await fx.human(SESSION_A, "Antigravity Claude is out until Tuesday at 7 p.m. Eastern.", now);
+    const agyOut = await challengeOperatorLimit(claudeRun.runId, "agy-claude-gpt", claudeDir);
+    await attestOperatorLimit(claudeRun.runId, "agy-claude-gpt", agyOut.digest, true, claudeDir, {
+      resetUntil: "Tuesday at 7 p.m. Eastern",
+    });
+
+    let claudeLaunches = 0;
+    const claudeCmdOpts = {
+      director: claudeDir,
+      discover: discoverWithLabels(["Opus"]),
+      readiness: ready,
+      queueSource: { inspect: () => Promise.reject(new Error("no PR")) },
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities: (id: string, opts: Parameters<typeof planningCapacities>[1]) =>
+          planningCapacities(id, opts),
+      },
+      reviewRanks: () => Promise.resolve({ opus: 4, astra: 5 }),
+      launch: () => {
+        claudeLaunches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "claude-opus-5-5",
+            observedEffort: "xhigh",
+            observedUltracode: "unknown" as const,
+            sessionRef: "claude-session-1",
+          },
+          turn: "finished" as const,
+        });
+      },
+    };
+    const claudeChallenge = await directorCommand(
+      ["challenge-plan", claudeRun.runId],
+      claudeCmdOpts,
+    ) as { digest: string };
+    await directorCommand(["attest-plan", claudeRun.runId], {
+      ...claudeCmdOpts,
+      assessmentInput: {
+        digest: claudeChallenge.digest,
+        places: 2,
+        minimums: { codex: 0.1 },
+        choices: [{
+          key: `${EPIC_SCOPE.repository.toLowerCase()}#2355`,
+          worker: "claude-opus-5-5",
+          tool: "claude-code",
+          effort: "xhigh",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: true,
+          fitsCapacity: true,
+        }],
+      },
+    });
+    // Every Codex failure arriving between assessment and dispatch stops launch and preserves the dated outage.
+    for (const bad of blockedVariants) {
+      claudeCodexResp = bad;
+      await assertRejects(() =>
+        directorCommand([
+          "dispatch-claude",
+          claudeRun.runId,
+          EPIC_SCOPE.repository,
+          "2355",
+          fx.root,
+          "claude-opus-5-5",
+          "xhigh",
+          "Implement with Codex review check.",
+        ], claudeCmdOpts)
+      );
+      assertEquals(claudeLaunches, 0);
+      assertEquals(
+        (await inspectOperatorCapacity(claudeRun.runId, "agy-claude-gpt", claudeDir)).resetAt,
+        "2026-12-23T00:00:00.000Z",
+      );
+    }
+    // Restoring weekly-only Codex capacity lets Claude Code dispatch succeed.
+    claudeCodexResp = weeklyOk();
+    await directorCommand([
+      "dispatch-claude",
+      claudeRun.runId,
+      EPIC_SCOPE.repository,
+      "2355",
+      fx.root,
+      "claude-opus-5-5",
+      "xhigh",
+      "Implement with Codex review check.",
+    ], claudeCmdOpts);
+    assertEquals(claudeLaunches, 1);
+  }));
+
+Deno.test("shared Director dispatch exercises agy worker separately against live weekly-only Codex review capacity", () =>
+  withDirectorFixture(async (fx) => {
+    const now = new Date("2026-12-20T18:11:00.000Z");
+    const futureReset = Math.floor(Date.parse("2026-12-27T18:00:00.000Z") / 1000);
+    const weeklyOk = () => ({
+      ordinaryUsageAllowed: true,
+      accountId: "acct-codex-1",
+      rateLimits: {},
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: {
+            usedPercent: 16,
+            windowDurationMins: WEEKLY_WINDOW_MINUTES,
+            resetsAt: futureReset,
+          },
+          secondary: null,
+          spendControlReached: false,
+          rateLimitReachedType: null,
+        },
+      },
+    });
+    const blockedVariants = [
+      { ...weeklyOk(), ordinaryUsageAllowed: false },
+      {
+        ...weeklyOk(),
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            primary: {
+              usedPercent: 100,
+              windowDurationMins: WEEKLY_WINDOW_MINUTES,
+              resetsAt: futureReset,
+            },
+            secondary: null,
+          },
+        },
+      },
+      {
+        ...weeklyOk(),
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            primary: {
+              usedPercent: 16,
+              windowDurationMins: WEEKLY_WINDOW_MINUTES,
+              resetsAt: futureReset,
+            },
+          },
+        },
+      },
+      { ...weeklyOk(), accountId: "acct-other-2" },
+      undefined,
+    ];
+
+    // Surface 2: agy/Antigravity worker via shared `dispatch-agy` with Codex review capacity.
+    await fx.session(SESSION_B, {
+      meta: {
+        ...HUMAN_META,
+        account_scoped: true,
+        creator_account_id: "acct-codex-1",
+        model_provider: "openai",
+      },
+    });
+    let agyCodexResp: unknown = weeklyOk();
+    const agyDir = fx.options(SESSION_B, {
+      now: () => now,
+      readCodexAccount: () => Promise.resolve(agyCodexResp),
+    });
+    const agyRun = await startRun(
+      { ...EPIC_SCOPE, epic: 2353, goal: "Antigravity surface run" },
+      agyDir,
+    );
+    await fx.human(SESSION_B, "Claude Code is out until Tuesday at 7 p.m. Eastern.", now);
+    const ccOut = await challengeOperatorLimit(agyRun.runId, "claude-code", agyDir);
+    await attestOperatorLimit(agyRun.runId, "claude-code", ccOut.digest, true, agyDir, {
+      resetUntil: "Tuesday at 7 p.m. Eastern",
+    });
+
+    let agyLaunches = 0;
+    const neonReady: ReadinessSource = {
+      ...ready,
+      issue: () =>
+        Promise.resolve({
+          state: "OPEN",
+          labels: ["Neon"],
+          body: "",
+          totalBlockedBy: 0,
+          openBlockedBy: 0,
+        }),
+    };
+    const agyCmdOpts = {
+      director: agyDir,
+      discover: discoverWithLabels(["Neon"]),
+      readiness: neonReady,
+      queueSource: { inspect: () => Promise.reject(new Error("no PR")) },
+      agyGeminiUsage: () => Promise.resolve({ status: "available" as const }),
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities: async (id: string, opts: Parameters<typeof planningCapacities>[1]) => ({
+          ...await planningCapacities(id, opts),
+          "agy-gemini": { status: "available" as const, remaining: [0.8, 0.8] },
+        }),
+      },
+      reviewRanks: () => Promise.resolve({ neon: 2, astra: 5 }),
+      launchAgy: () => {
+        agyLaunches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "gemini-4-neon-high",
+            observedEffort: "high",
+            observedUltracode: "unknown" as const,
+            sessionRef: "agy-conv-1",
+          },
+          turn: "finished" as const,
+        });
+      },
+    };
+    const agyChallenge = await directorCommand(
+      ["challenge-plan", agyRun.runId],
+      agyCmdOpts,
+    ) as { digest: string };
+    await directorCommand(["attest-plan", agyRun.runId], {
+      ...agyCmdOpts,
+      assessmentInput: {
+        digest: agyChallenge.digest,
+        places: 2,
+        minimums: { codex: 0.1, "agy-gemini": 0.2 },
+        choices: [{
+          key: `${EPIC_SCOPE.repository.toLowerCase()}#2355`,
+          worker: "gemini-4-neon-high",
+          tool: "agy",
+          effort: "high",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: true,
+          fitsCapacity: true,
+        }],
+      },
+    });
+    for (const bad of blockedVariants) {
+      agyCodexResp = bad;
+      await assertRejects(() =>
+        directorCommand([
+          "dispatch-agy",
+          agyRun.runId,
+          EPIC_SCOPE.repository,
+          "2355",
+          fx.root,
+          "gemini-4-neon-high",
+          "high",
+        ], agyCmdOpts)
+      );
+      assertEquals(agyLaunches, 0);
+      assertEquals(
+        (await inspectOperatorCapacity(agyRun.runId, "claude-code", agyDir)).resetAt,
+        "2026-12-23T00:00:00.000Z",
+      );
+    }
+    agyCodexResp = weeklyOk();
+    await directorCommand([
+      "dispatch-agy",
+      agyRun.runId,
+      EPIC_SCOPE.repository,
+      "2355",
+      fx.root,
+      "gemini-4-neon-high",
+      "high",
+    ], agyCmdOpts);
+    assertEquals(agyLaunches, 1);
   }));

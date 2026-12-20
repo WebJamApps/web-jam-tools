@@ -7,7 +7,10 @@ import {
   answerQuestion,
   approvalApplies,
   type ApprovalRef,
+  assignmentAllowances,
   assignmentKey,
+  beginContinuation,
+  blocksAssignmentQuestion,
   consumeApproval,
   endAssignment,
   type HandoffRequest,
@@ -612,4 +615,109 @@ Deno.test("observed settings are recorded separately and conflicts or missing ef
     observedUltracode: "on",
   }, LATER);
   assertEquals(activeAssignment(conflict, KEY)?.status, "identity-mismatch");
+});
+
+Deno.test("allowance-scoped questions block dependent continuations without holding unrelated ones, while global approvals still hold all", () => {
+  const codexKey = "WebJamApps/web-jam-tools#2401";
+  const claudeKey = "WebJamApps/web-jam-tools#2402";
+  const agyKey = "WebJamApps/web-jam-tools#2403";
+
+  let record = fresh();
+  record = addHandoffIntent(record, request(WORKERS.codex, 2401), "h-codex", NOW);
+  record = recordHandoffOutcome(record, codexKey, "h-codex", {
+    reportedModel: "gpt-6.1-terra",
+    sessionRef: "codex-worker-1",
+    turnStatus: "finished",
+  }, LATER);
+  record = addHandoffIntent(record, request(WORKERS.claude, 2402), "h-claude", NOW);
+  record = recordHandoffOutcome(record, claudeKey, "h-claude", {
+    reportedModel: "claude-opus-5-5",
+    sessionRef: "claude-worker-1",
+    observedEffort: "xhigh",
+    observedUltracode: "on",
+    turnStatus: "finished",
+  }, LATER);
+  record = addHandoffIntent(
+    record,
+    request({ tool: "agy", model: "gemini-4-neon-high", effort: "high" }, 2403),
+    "h-agy",
+    NOW,
+  );
+  record = recordHandoffOutcome(record, agyKey, "h-agy", {
+    reportedModel: "gemini-4-neon-high",
+    sessionRef: "agy-worker-1",
+    observedEffort: "high",
+    turnStatus: "finished",
+  }, LATER);
+
+  // Record an allowance-scoped capacity question for agy-gemini (no assignment field).
+  const withAgyQuestion = addPendingQuestion(record, {
+    id: "q-agy",
+    text: "Capacity for agy-gemini could not be verified.",
+    from: `codex ${SESSION_A}`,
+    allowance: "agy-gemini",
+    askedAt: LATER,
+  });
+
+  // Unrelated Codex and Claude Code continuations proceed.
+  const continuedCodex = beginContinuation(withAgyQuestion, codexKey, "cont-codex", LATER);
+  assertEquals(activeAssignment(continuedCodex, codexKey)?.continuation?.id, "cont-codex");
+  const continuedClaude = beginContinuation(withAgyQuestion, claudeKey, "cont-claude", LATER);
+  assertEquals(activeAssignment(continuedClaude, claudeKey)?.continuation?.id, "cont-claude");
+
+  // Dependent Antigravity Neon continuation MUST still wait.
+  rule(
+    () => beginContinuation(withAgyQuestion, agyKey, "cont-agy", LATER),
+    "has a pending question",
+  );
+
+  // A Codex allowance question blocks work relying on Codex (both Codex and Neon-reviewed-by-Astra).
+  const withCodexQuestion = addPendingQuestion(record, {
+    id: "q-codex",
+    text: "Codex capacity could not be verified.",
+    from: `codex ${SESSION_A}`,
+    allowance: "codex",
+    askedAt: LATER,
+  });
+  rule(
+    () => beginContinuation(withCodexQuestion, codexKey, "cont-codex-2", LATER),
+    "has a pending question",
+  );
+  rule(
+    () => beginContinuation(withCodexQuestion, agyKey, "cont-agy-2", LATER),
+    "has a pending question",
+  );
+
+  // A global human approval (no assignment, no allowance) still blocks every continuation.
+  const withGlobalQuestion = addPendingQuestion(record, {
+    id: "q-global",
+    text: "Approve run scope change?",
+    from: `codex ${SESSION_A}`,
+    askedAt: LATER,
+  });
+  rule(
+    () => beginContinuation(withGlobalQuestion, codexKey, "cont-global", LATER),
+    "has a pending question",
+  );
+
+  // Direct helper checks: PR review on Codex is not blocked by agy-gemini, while global approval blocks.
+  const codexReviewAllowances = assignmentAllowances({
+    skill: "pr-review",
+    worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+  });
+  assertEquals(codexReviewAllowances, ["codex"]);
+  assertFalse(
+    blocksAssignmentQuestion(
+      withAgyQuestion.pendingQuestions[0],
+      "pr:WebJamApps/web-jam-tools#9",
+      codexReviewAllowances,
+    ),
+  );
+  assert(
+    blocksAssignmentQuestion(
+      withGlobalQuestion.pendingQuestions[0],
+      "pr:WebJamApps/web-jam-tools#9",
+      codexReviewAllowances,
+    ),
+  );
 });

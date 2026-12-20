@@ -1,6 +1,6 @@
 /** A guarded review post is recorded only by its verified assigned worker session. */
 import type { Assignment, RunRecord } from "./record.ts";
-import { activeAssignment } from "./record.ts";
+import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { invocationDigest } from "./invocation.ts";
 import { githubPullRequests } from "./pull_requests.ts";
@@ -123,10 +123,7 @@ export async function captureReviewPost(
   const assignment = matches[0], action = assignment.prAction;
   if (
     !action || head !== action.head ||
-    saved.record.pendingQuestions.some((question) =>
-      !question.answer &&
-      (!question.assignment || question.assignment.toLowerCase() === assignment.key.toLowerCase())
-    )
+    hasBlockingQuestion(saved.record, assignment.key, assignmentAllowances(assignment))
   ) throw new Error("The review head or pending questions are not clear");
   const author = await identity(assignment, options);
   if (body.trimEnd().split(/\r?\n/).at(-1) !== `🤖 Reviewed by ${author}`) {
@@ -154,10 +151,7 @@ export async function captureReviewPost(
       current.record.recoveryPending !== undefined ||
       JSON.stringify(activeAssignment(current.record, assignment.key)) !==
         JSON.stringify(assignment) ||
-      current.record.pendingQuestions.some((question) =>
-        !question.answer &&
-        (!question.assignment || question.assignment.toLowerCase() === assignment.key.toLowerCase())
-      ) ||
+      hasBlockingQuestion(current.record, assignment.key, assignmentAllowances(assignment)) ||
       current.record.reviewPosts?.some((post) => post.handoffId === handoffId) ||
       await identity(assignment, options) !== author
     ) throw new Error("The review handoff changed or was already used");
@@ -204,10 +198,7 @@ export async function saveReviewPost(
     if (
       !current || JSON.stringify(current) !== JSON.stringify(assignment) ||
       current.handoffs.at(-1)?.id !== capture.handoffId ||
-      saved.record.pendingQuestions.some((question) =>
-        !question.answer &&
-        (!question.assignment || question.assignment.toLowerCase() === assignment.key.toLowerCase())
-      )
+      hasBlockingQuestion(saved.record, current.key, assignmentAllowances(current))
     ) throw new Error("The assigned reviewer changed after the post");
     if (await identity(current, options) !== capture.author) {
       throw new Error("The reviewer changed");
