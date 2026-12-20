@@ -886,6 +886,7 @@ export function activeAllowanceReservations(
     continuationId?: string;
     onlyIntended?: boolean;
   },
+  observedLive = new Set<string>(),
 ): {
   counts: Record<DirectorAllowance, number>;
   minimums: Record<DirectorAllowance, number>;
@@ -925,7 +926,7 @@ export function activeAllowanceReservations(
       // Finished turns release their execution reservation; only live/pending/uncertain work reserves.
       if (
         assignment.status === "dispatched" && verifiedTurn !== undefined && !pendingCont &&
-        !uncertainCont
+        !uncertainCont && !observedLive.has(`${run.runId}\0${assignment.key.toLowerCase()}`)
       ) {
         continue;
       }

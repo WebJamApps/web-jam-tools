@@ -1,8 +1,8 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { readExternalLocalJobs } from "../src/director/terminal_capacity.ts";
 import { countTerminalLiveJobs, type ExternalLocalJob } from "../src/director/terminal_capacity.ts";
-import { claimAssignment, startRun } from "../src/director/run.ts";
+import { claimAssignment, recordOutcome, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -100,6 +100,40 @@ Deno.test("anonymous print snapshot matches only a unique compatible handoff", (
       ])).occupied,
       3,
     );
+  }));
+
+Deno.test("live external evidence retains a finished worker's shared allowance", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const origin = { kind: "tty" as const, id: "tty:/dev/pts/81", tty: "/dev/pts/81" };
+    let jobs: ExternalLocalJob[] = [];
+    const options = fx.options(SESSION_A, {
+      readTerminalOrigin: () => Promise.resolve(origin),
+      readExternalJobs: () => Promise.resolve(jobs),
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.15], codex: [0.9] }),
+      allowanceMinimums: { "agy-gemini": 0.1, codex: 0.1 },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const request = {
+      repository: EPIC_SCOPE.repository,
+      number: 9001,
+      skill: "work-issue" as const,
+      worker: { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" },
+    };
+    const first = await claimAssignment(run.runId, request, options);
+    await recordOutcome(run.runId, first.key, first.handoffId, {
+      reportedModel: request.worker.model,
+      sessionRef: "known-session",
+      turnStatus: "finished",
+    }, options);
+    jobs = [{ id: "pid:9999", tool: "agy", sessionRef: "known-session", terminalOrigin: origin }];
+    await assertRejects(
+      () => claimAssignment(run.runId, { ...request, number: 9002 }, options),
+      Error,
+      "reservations",
+    );
+    jobs = [];
+    await claimAssignment(run.runId, { ...request, number: 9002 }, options);
   }));
 
 Deno.test("production external snapshot associates a print worker with its real terminal", async () => {

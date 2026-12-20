@@ -294,8 +294,14 @@ async function reserveTerminalAndAllowance(input: {
   options: DirectorOptions;
 }): Promise<{ terminalOrigin?: TerminalOrigin; allowanceReservation?: AllowanceReservation }> {
   const currentTerminal = await resolveTerminalOrigin(input.options);
+  let externalJobs: ExternalLocalJob[];
+  try {
+    externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
+  } catch {
+    throw new DirectorRefusal("unreadable", "External local worker activity cannot be verified");
+  }
+  let nativeListing: NativeListing = { "/root": "running" };
   if (!input.directReview) {
-    let nativeListing: NativeListing;
     try {
       nativeListing = await readCoordinatorNativeListing(input.identity.sessionId, input.options);
     } catch (error) {
@@ -304,15 +310,6 @@ async function reserveTerminalAndAllowance(input: {
         `Native worker activity cannot be verified: ${
           error instanceof Error ? error.message : String(error)
         }`,
-      );
-    }
-    let externalJobs: ExternalLocalJob[];
-    try {
-      externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
-    } catch {
-      throw new DirectorRefusal(
-        "unreadable",
-        "External local worker activity cannot be verified",
       );
     }
     const budget = input.usePlanBudget ? savedPlanBudget(input.record) : DIRECTOR_TERMINAL_LIMIT;
@@ -374,7 +371,19 @@ async function reserveTerminalAndAllowance(input: {
     } catch {
       throw new DirectorRefusal("unreadable", "Shared allowance balances cannot be verified");
     }
-    const active = activeAllowanceReservations(input.runs, input.exclude);
+    const activity = await countTerminalLiveJobs({
+      coordinatorSessionId: input.identity.sessionId,
+      runs: input.runs,
+      nativeListing,
+      externalJobs,
+      exclude: input.exclude,
+    });
+    const observedLive = new Set(
+      activity.jobs.flatMap((job) =>
+        job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
+      ),
+    );
+    const active = activeAllowanceReservations(input.runs, input.exclude, observedLive);
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
       const required = allowanceReservation.minimums?.[allowance];
