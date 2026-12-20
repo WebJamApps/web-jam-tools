@@ -440,8 +440,9 @@ esac
         3,
       );
 
-      // 2. Close PR #204 (leaving 1 open PR #205 on the last page -> 1 available place) so #17 is
-      // selected as candidate while #21 waits for a place. Verify attest-plan + plan each read PR
+      // 2. Close PR #204 (leaving 1 open PR #205 on the last page for #18). Under "Counting live
+      // work in a terminal", an open PR alone consumes no background place, so #18 stays active
+      // while both #17 and #21 are selected as candidates. Verify attest-plan + plan each read PR
       // history ONCE and `plan` shares discovery across readAssessedPlan and replanRun.
       await writeState({ pullPages: makeThreePages("4".repeat(40), false) });
       const readyChallenge = await execute(["challenge-plan", run.runId]) as {
@@ -501,7 +502,11 @@ esac
       );
       assertEquals(
         planned.filter((item) => item.status === "candidate").map((item) => item.key),
-        [`${REPO.toLowerCase()}#17`],
+        [`${REPO.toLowerCase()}#17`, `${REPO.toLowerCase()}#21`],
+      );
+      assertEquals(
+        planned.find((item) => item.key === `${REPO.toLowerCase()}#18`)?.status,
+        "active",
       );
 
       // 3. Failure on a later page (page 2 returns HTTP 500 with private body):

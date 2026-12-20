@@ -191,7 +191,7 @@ export function neededCapacityQuestions(
     statuses[name] === "available" || statuses[name] === "exhausted"
   );
   const candidates = plan.filter((item) => item.status === "candidate");
-  const freePlaces = Math.max(0, evidence.places - evidence.active.length - candidates.length);
+  const freePlaces = Math.max(0, evidence.places - candidates.length);
   if (freePlaces === 0 || options.queueAllowsNewWork === false) {
     return { ask: [], resolved };
   }

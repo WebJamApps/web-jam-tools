@@ -5,6 +5,7 @@ import { type DirectorOptions, updateRun } from "./run.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { readRun } from "./store.ts";
 import { isActive } from "./record.ts";
+import { DIRECTOR_TERMINAL_LIMIT } from "./terminal_capacity.ts";
 import { splitTrackedWork } from "./urgent_selection.ts";
 
 export async function replanRun(
@@ -13,9 +14,21 @@ export async function replanRun(
   evidence: PlanEvidence,
   options: DirectorOptions = {},
 ): Promise<PlannedIssue[]> {
+  if (
+    !Number.isSafeInteger(evidence.places) || evidence.places < 0 ||
+    evidence.places > DIRECTOR_TERMINAL_LIMIT
+  ) {
+    throw new DirectorRefusal("conflict", "Planning places exceed the Director terminal limit");
+  }
   const snapshot = await refreshDirectorDiscovery(runId, producer, options);
   const current = await readRun(runId, options);
   if (!("record" in current)) throw new DirectorRefusal("unreadable", "The run cannot be read");
+  const savedPlaces = (current.record.planJudgments as { places?: unknown } | undefined)?.places;
+  const maxPlaces =
+    typeof savedPlaces === "number" && Number.isSafeInteger(savedPlaces) && savedPlaces >= 0 &&
+      savedPlaces <= DIRECTOR_TERMINAL_LIMIT
+      ? Math.min(DIRECTOR_TERMINAL_LIMIT, savedPlaces)
+      : DIRECTOR_TERMINAL_LIMIT;
   const active = current.record.assignments.filter((item) =>
     isActive(item) && item.targetKind !== "pr"
   )
@@ -23,6 +36,7 @@ export async function replanRun(
   const tracked = splitTrackedWork(current.record.scope, snapshot, active);
   const plan = planDiscovery(snapshot, {
     ...evidence,
+    places: Math.min(evidence.places, maxPlaces),
     active: [...new Set([...evidence.active, ...tracked.inside])],
   });
   const ready = snapshot.dependencyClear.map((item) =>

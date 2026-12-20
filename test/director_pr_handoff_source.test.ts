@@ -285,7 +285,7 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
           },
         }),
     };
-    let nativeWorkers: string[] = ["/root/one", "/root/two"];
+    let nativeWorkers: string[] = ["/root/one", "/root/two", "/root/three"];
     const makeSource = () =>
       githubPrHandoffSource(run.runId, director, {
         attribution,

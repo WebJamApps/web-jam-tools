@@ -16,9 +16,16 @@ import {
 } from "./operator_capacity.ts";
 import { type Capacity, readAgyBalances } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { readNativeWorkers } from "./native_capacity.ts";
-import { nativeTaskName } from "./native_handoff.ts";
+import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import type { PlanChoice, PlanEvidence } from "./plan.ts";
+import {
+  activeAllowanceReservations,
+  allowanceFitsWithReservations,
+  countTerminalLiveJobs,
+  DIRECTOR_TERMINAL_LIMIT,
+  nativeWorkersToListing,
+  resolveTerminalOrigin,
+} from "./terminal_capacity.ts";
 import {
   classifyIssuePullRequests,
   createPrHistoryReader,
@@ -27,7 +34,7 @@ import {
   safeHistoryError,
 } from "./pr_history.ts";
 import { githubExistingBranches, hasPostMergeManualStep } from "./readiness.ts";
-import { allowanceForWorker, isActive, type WorkerTool } from "./record.ts";
+import { allowanceForWorker, isActive, type WorkerRef, type WorkerTool } from "./record.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { listRuns } from "./store.ts";
 import { discoveryScopeFor, restrictionAllows, workerRestriction } from "./urgent_selection.ts";
@@ -63,6 +70,7 @@ export interface PlanSource {
   /** Rich inspection preserving PR repository, number, state, branch and head commit, and isolating read failures. */
   inspectWork?(issue: DirectorIssue): Promise<IssueWorkEvidence>;
   nativeWorkers?(sessionId: string, options: DirectorOptions): Promise<string[]>;
+  nativeListing?(sessionId: string, options: DirectorOptions): Promise<NativeListing>;
   capacities?(runId: string, options: DirectorOptions): Promise<PlanningCapacities>;
 }
 
@@ -241,6 +249,55 @@ function eligibleChoice(
     (label !== "Terra" || capacities["agy-gemini"].status === "exhausted");
 }
 
+async function readPlanNativeListing(
+  sessionId: string,
+  source: PlanSource,
+  options: DirectorOptions,
+): Promise<NativeListing> {
+  if (source.nativeListing) return await source.nativeListing(sessionId, options);
+  if (source.nativeWorkers) {
+    return nativeWorkersToListing(await source.nativeWorkers(sessionId, options));
+  }
+  if (options.readNativeListing) return await options.readNativeListing(sessionId, options);
+  return await readNativeListing(sessionId, options);
+}
+
+async function nativeListingDigest(listing: NativeListing): Promise<string> {
+  const entries = Object.entries(listing)
+    .filter(([name, status]) => name !== "/root" && (status === "running" || status === "idle"))
+    .sort(([a], [b]) => a.localeCompare(b));
+  return await invocationDigest(JSON.stringify(entries));
+}
+
+function reviewerAllowanceFor(reviewer: string | undefined): Allowance | undefined {
+  if (!reviewer) return undefined;
+  if (["astra", "terra", "sol", "luna"].includes(reviewer)) return "codex";
+  if (["neon", "hydrogen", "carbon"].includes(reviewer)) return "agy-gemini";
+  if (["opus", "haiku"].includes(reviewer)) return "claude-code";
+  return undefined;
+}
+
+function computeReviewerSlots(
+  allowance: Allowance,
+  capacities: PlanningCapacities,
+  minimums: Partial<Record<Allowance, number>>,
+  reserved: Record<Allowance, number>,
+  maxPlaces: number,
+): number {
+  const cap = capacities[allowance];
+  if (cap.status === "exhausted") return 0;
+  const req = minimums[allowance];
+  if (
+    cap.status === "available" && cap.remaining.length > 0 && typeof req === "number" && req > 0
+  ) {
+    const minAvail = Math.min(
+      ...cap.remaining.map((amount) => amount - (reserved[allowance] ?? 0)),
+    );
+    return Math.max(0, Math.min(maxPlaces, Math.floor((minAvail + 1e-9) / req)));
+  }
+  return Math.max(0, Math.min(maxPlaces, DIRECTOR_TERMINAL_LIMIT));
+}
+
 function validInput(input: unknown): input is PlanJudgments {
   if (!input || typeof input !== "object" || Array.isArray(input)) return false;
   const value = input as Record<string, unknown>;
@@ -248,7 +305,8 @@ function validInput(input: unknown): input is PlanJudgments {
     Object.keys(value).sort().join(",") !== "choices,digest,minimums,places" ||
     typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest) ||
     !Number.isSafeInteger(value.places) || (value.places as number) < 0 ||
-    (value.places as number) > 2 || !Array.isArray(value.choices) || value.choices.length > 1000 ||
+    (value.places as number) > DIRECTOR_TERMINAL_LIMIT ||
+    !Array.isArray(value.choices) || value.choices.length > 1000 ||
     !value.minimums || typeof value.minimums !== "object" || Array.isArray(value.minimums) ||
     Object.entries(value.minimums).some(([key, amount]) =>
       !["codex", "claude-code", "agy-gemini", "agy-claude-gpt"].includes(key) ||
@@ -321,7 +379,7 @@ export async function challengePlan(
   }
   const provenance = assessmentProvenance(record);
   const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
-  const native = await (source.nativeWorkers ?? readNativeWorkers)(identity.sessionId, options);
+  const nativeListing = await readPlanNativeListing(identity.sessionId, source, options);
   const capacities = await (source.capacities ?? planningCapacities)(runId, options);
   const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
   if (
@@ -333,7 +391,7 @@ export async function challengePlan(
       )
     )
   ) throw new Error("Allowance evidence is malformed");
-  const nativeDigest = await invocationDigest(JSON.stringify(native));
+  const nativeDigest = await nativeListingDigest(nativeListing);
   const restriction = workerRestriction(record.scope);
   const digest = await planDigest({
     runId,
@@ -345,25 +403,28 @@ export async function challengePlan(
     capacities,
     invocation: call.arguments,
   });
-  const codexNames = new Set(Object.values(CODEX_LABELS).map((label) => label.toLowerCase()));
-  const activeReservations: Record<Allowance, number> = {
-    codex: 0,
-    "claude-code": 0,
-    "agy-gemini": 0,
-    "agy-claude-gpt": 0,
-  };
-  for (const assignment of record.assignments.filter(isActive)) {
-    const workerAllowance = assignment.allowance ?? allowanceForWorker(assignment.worker);
-    if (workerAllowance) activeReservations[workerAllowance]++;
-    if (
-      workerAllowance !== "codex" &&
-      (assignment.prAction?.reviewer
-        ? codexNames.has(modelIdentity(assignment.prAction.reviewer) ?? "")
-        : assignment.skill === "work-issue")
-    ) {
-      activeReservations.codex++;
-    }
+  const allRuns = await listRuns(options);
+  if (allRuns.some((item) => "unreadable" in item)) {
+    throw new Error("A Director run is unreadable");
   }
+  const runRecords = allRuns.flatMap((item) => "record" in item ? [item.record] : []);
+  const activeReservations = activeAllowanceReservations(runRecords).counts;
+  const currentTerminal = await resolveTerminalOrigin(options);
+  const externalJobs = options.readExternalJobs
+    ? await options.readExternalJobs(currentTerminal)
+    : [];
+  const terminalCapacity = await countTerminalLiveJobs({
+    currentTerminal,
+    coordinatorSessionId: identity.sessionId,
+    runs: runRecords,
+    nativeListing,
+    externalJobs,
+    budget: DIRECTOR_TERMINAL_LIMIT,
+  });
+  const liveNativeCount =
+    Object.entries(nativeListing).filter(([name, status]) =>
+      name !== "/root" && (status === "running" || status === "idle")
+    ).length;
   return {
     runId,
     provenance,
@@ -372,10 +433,18 @@ export async function challengePlan(
     snapshot,
     work,
     ...(failures.size ? { historyFailures: [...failures.values()] } : {}),
-    nativeWorkers: native.length,
+    nativeWorkers: liveNativeCount,
     nativeDigest,
     capacities,
     activeReservations,
+    terminalCapacity: {
+      limit: terminalCapacity.limit,
+      occupied: terminalCapacity.occupied,
+      remaining: terminalCapacity.remaining,
+      elsewhereCount: terminalCapacity.elsewhereCount,
+      finishedClaimCount: terminalCapacity.finishedClaimCount,
+      ...(terminalCapacity.waitReason ? { waitReason: terminalCapacity.waitReason } : {}),
+    },
     invocation: call.arguments,
     digest,
   };
@@ -579,6 +648,7 @@ export async function readAssessedPlan(
   discover: DiscoveryProducer,
   options: DirectorOptions = {},
   source: PlanSource = githubPlanSource(options.env),
+  excludeOwnIntended?: { key: string; worker?: WorkerRef },
 ): Promise<PlanEvidence> {
   const { record } = await requireOwnedRun(runId, options);
   const saved = record.planJudgments as SavedJudgments | undefined;
@@ -606,51 +676,41 @@ export async function readAssessedPlan(
   const work = new Map(current.work.map((item) => [item.key, item]));
   const runs = await listRuns(options);
   if (runs.some((item) => "unreadable" in item)) throw new Error("A Director run is unreadable");
-  const elsewhere = runs.flatMap((item) =>
-    "record" in item && item.runId !== runId ? item.record.assignments.filter(isActive) : []
-  );
-  const active = elsewhere.filter((assignment) => assignment.targetKind !== "pr").map((
-    assignment,
-  ) => assignment.key.toLowerCase()).filter((key) => issues.has(key));
-  const allAssignments = runs.flatMap((item) =>
-    "record" in item
-      ? item.record.assignments.filter(isActive).map((assignment) => ({
-        runId: item.runId,
-        assignment,
-      }))
-      : []
-  );
-  const native = await (source.nativeWorkers ?? readNativeWorkers)(
-    record.coordinator.sessionId,
-    options,
-  );
-  if (await invocationDigest(JSON.stringify(native)) !== current.nativeDigest) {
+  const runRecords = runs.flatMap((item) => "record" in item ? [item.record] : []);
+  const ownedByOtherRun: Record<string, string> = {};
+  const active: string[] = [];
+  for (const item of runRecords) {
+    if (item.runId === runId) continue;
+    for (const assignment of item.assignments.filter(isActive)) {
+      if (assignment.targetKind === "pr") continue;
+      const key = assignment.key.toLowerCase();
+      if (issues.has(key)) {
+        active.push(key);
+        ownedByOtherRun[key] = item.runId;
+      }
+    }
+  }
+  const nativeListing = await readPlanNativeListing(record.coordinator.sessionId, source, options);
+  if (await nativeListingDigest(nativeListing) !== current.nativeDigest) {
     throw new Error("Native worker evidence changed");
   }
-  const represented = new Set<string>(), occupied = new Set<string>();
-  for (const item of allAssignments) {
-    const assignment = item.assignment;
-    const inPlan = assignment.targetKind !== "pr" && issues.has(assignment.key.toLowerCase());
-    let path: string | undefined;
-    if (assignment.worker.tool === "codex" && assignment.handoffs.at(-1)) {
-      const task = await nativeTaskName(
-        assignment.handoffs.at(-1)!.id,
-        assignment.repository,
-        assignment.number,
-        assignment.skill,
-        assignment.worker.model,
-        assignment.worker.effort,
-        assignment.prAction?.promptDigest,
-      );
-      const matching = native.filter((name) => name.split("/").at(-1) === task);
-      if (matching.length > 1) throw new Error("Native worker ownership is ambiguous");
-      path = matching[0];
-      if (path) represented.add(path);
-    }
-    if (!inPlan) occupied.add(path ?? `${item.runId}:${assignment.key}`);
-  }
-  for (const name of native) if (!represented.has(name)) occupied.add(name);
-  const outsidePlaces = occupied.size;
+  const currentTerminal = await resolveTerminalOrigin(options);
+  const externalJobs = options.readExternalJobs
+    ? await options.readExternalJobs(currentTerminal)
+    : [];
+  const exclude = excludeOwnIntended
+    ? { runId, key: excludeOwnIntended.key, onlyIntended: true }
+    : undefined;
+  const terminalReport = await countTerminalLiveJobs({
+    currentTerminal,
+    coordinatorSessionId: record.coordinator.sessionId,
+    runs: runRecords,
+    nativeListing,
+    externalJobs,
+    budget: saved.places,
+    exclude,
+  });
+  const reserved = activeAllowanceReservations(runRecords, exclude);
   const pendingReasons: Record<string, string> = {};
   for (const [key, item] of work) {
     if (item.state === "active") active.push(key);
@@ -661,11 +721,16 @@ export async function readAssessedPlan(
   const choices: Record<string, PlanChoice[]> = {},
     contributors: Record<string, string[]> = {},
     reviewerSlots: Record<string, number> = {};
-  const codex = new Set(Object.values(CODEX_LABELS).map((label) => label.toLowerCase()));
   const fits = (allowance: Allowance) => {
     const capacity = current.capacities[allowance], required = saved.minimums[allowance];
-    return capacity.status === "available" && (capacity.remaining.length === 0 ||
-      (typeof required === "number" && capacity.remaining.every((amount) => amount >= required)));
+    if (capacity.status !== "available") return false;
+    if (capacity.remaining.length === 0) return true;
+    if (typeof required !== "number") return false;
+    return allowanceFitsWithReservations({
+      remaining: capacity.remaining,
+      activeReserved: reserved.minimums[allowance],
+      required,
+    });
   };
   for (const choice of saved.choices) {
     const issue = issues.get(choice.key), label = modelLabel(choice);
@@ -689,25 +754,35 @@ export async function readAssessedPlan(
     });
     if (!allowance) continue;
     const reviewer = modelIdentity(choice.reviewer);
-    const knownReviewer = !!reviewer && codex.has(reviewer);
+    const reviewerAllowance = reviewerAllowanceFor(reviewer);
     contributors[choice.key] = [];
-    reviewerSlots[choice.reviewer] = 1;
+    reviewerSlots[choice.reviewer] = reviewerAllowance
+      ? computeReviewerSlots(
+        reviewerAllowance,
+        current.capacities,
+        saved.minimums,
+        reserved.minimums,
+        saved.places,
+      )
+      : 0;
     (choices[choice.key] ??= []).push({
       ...choice,
       allowance,
       eligible: true,
       reviewerEligible: true,
       workerAvailable: choice.fitsCapacity && fits(allowance),
-      reviewerAvailable: choice.fitsCapacity && knownReviewer && fits("codex"),
+      reviewerAvailable: choice.fitsCapacity && !!reviewerAllowance && fits(reviewerAllowance),
     });
   }
   return {
-    places: Math.max(0, saved.places - outsidePlaces),
+    places: terminalReport.remaining,
     active: [...new Set(active)],
     manual: [],
     contributors,
     choices,
     reviewerSlots,
     ...(Object.keys(pendingReasons).length ? { pendingReasons } : {}),
+    ...(terminalReport.waitReason ? { waitPlaceDetail: terminalReport.waitReason } : {}),
+    ...(Object.keys(ownedByOtherRun).length ? { ownedByOtherRun } : {}),
   };
 }

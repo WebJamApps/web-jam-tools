@@ -629,6 +629,7 @@ export async function directorCommand(
           }
           : {}),
         ...(base.nativeWorkers ? { nativeWorkers: base.nativeWorkers } : {}),
+        ...(base.nativeListing ? { nativeListing: base.nativeListing } : {}),
         ...(base.capacities ? { capacities: base.capacities } : {}),
       };
     } else {
@@ -793,9 +794,17 @@ export async function directorCommand(
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
     : discovery && isRunId(runId ?? "")
-    ? async () =>
+    ? async (
+      excludeOwnIntended?: { key: string; worker: import("../src/director/record.ts").WorkerRef },
+    ) =>
       await applyCapacity(
-        await readAssessedPlan(runId, discovery, passDirectorOptions(), passPlanSource()),
+        await readAssessedPlan(
+          runId,
+          discovery,
+          passDirectorOptions(),
+          passPlanSource(),
+          excludeOwnIntended,
+        ),
       )
     : undefined;
   if (command === "discover" && rest.length === 1) {
@@ -936,7 +945,8 @@ export async function directorCommand(
       reviewRanks: options.reviewRanks,
     };
     return async () => {
-      await replanRun(runId, source.discover, await source.plan(), options.director);
+      const own = { key: `${repository}#${number}`.toLowerCase(), worker };
+      await replanRun(runId, source.discover, await source.plan(own), options.director);
       await verifyNewWorkPolicy(runId, { repository, number, worker }, source, options.director);
     };
   }
@@ -1547,7 +1557,7 @@ export async function directorCommand(
     "challenge-human-closed <run-id> <issue-repo> <issue> <comment-id> [<comment-id> ...]",
     'attest-human-closed <same arguments> (stdin: {"digest":"...","complete":true})',
     "challenge-plan <run-id>",
-    'attest-plan <run-id> (stdin: {"digest":"...","places":2,"minimums":{...},"choices":[...]})',
+    'attest-plan <run-id> (stdin: {"digest":"...","places":3,"minimums":{...},"choices":[...]})',
     "challenge-stale|attest-stale <run-id> <repo> <issue> (attest reads structured judgment on stdin)",
     "challenge-transfer|attest-transfer <run-id> <assignment> (attest reads structured judgment on stdin)",
     "prepare-stale <run-id> <repo> <issue> <repo-dir> | launch-stale <run-id> <correction-id> <repo-dir> <instructions> | reconcile-stale <run-id> <correction-id> <repo-dir>",

@@ -5,6 +5,7 @@ import { allowanceForWorker, type Assignment, type WorkerTool } from "./record.t
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
+import { DIRECTOR_TERMINAL_LIMIT } from "./terminal_capacity.ts";
 
 export interface PlanChoice {
   worker: string;
@@ -22,6 +23,7 @@ export interface PlanChoice {
 }
 
 export interface PlanEvidence {
+  /** Remaining background places available in this terminal (0..DIRECTOR_TERMINAL_LIMIT). */
   places: number;
   active: string[];
   manual: string[];
@@ -31,6 +33,10 @@ export interface PlanEvidence {
   reviewerSlots: Record<string, number>;
   /** Safe reason why a dependency-clear issue remains pending (e.g. failed PR history read). */
   pendingReasons?: Record<string, string>;
+  /** Actual cause when no terminal place is currently available (local job, uncertain launch, etc.). */
+  waitPlaceDetail?: string;
+  /** Read-only map of issues currently owned by another Director run. */
+  ownedByOtherRun?: Record<string, string>;
 }
 
 export interface PlannedIssue {
@@ -41,6 +47,12 @@ export interface PlannedIssue {
   sharedBy: number;
   /** Josh's work remains visible alongside any implementation assignment. */
   manualPending?: boolean;
+  /** Open prerequisite keys blocking this issue when status is waiting on prerequisites. */
+  blockedBy?: string[];
+  /** Another Director run currently owning this issue (read-only). */
+  ownedByRun?: string;
+  /** Detailed cause when waiting for a terminal place. */
+  waitDetail?: string;
   choice?: PlanChoice;
 }
 
@@ -61,6 +73,7 @@ function validTool(choice: PlanChoice): boolean {
 export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidence): PlannedIssue[] {
   if (
     !snapshot || !evidence || !Number.isSafeInteger(evidence.places) || evidence.places < 0 ||
+    evidence.places > DIRECTOR_TERMINAL_LIMIT ||
     !Array.isArray(evidence.active) || !Array.isArray(evidence.manual) ||
     !evidence.choices || !evidence.contributors || !evidence.reviewerSlots ||
     snapshot.cycles.length ||
@@ -83,12 +96,18 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     throw new Error("Planning refers to an unknown issue");
   }
   const dependents = new Map<string, Set<string>>();
+  const blockersByIssue = new Map<string, Set<string>>();
   for (const edge of snapshot.dependencies) {
     const issue = issueKey(edge.issue), blocker = issueKey(edge.blockedBy);
     if (!issues.has(issue) || !issues.has(blocker)) throw new Error("Unknown dependency");
     const children = dependents.get(blocker) ?? new Set<string>();
     children.add(issue);
     dependents.set(blocker, children);
+    if (issues.get(blocker)?.state === "open") {
+      const openBlockers = blockersByIssue.get(issue) ?? new Set<string>();
+      openBlockers.add(blocker);
+      blockersByIssue.set(issue, openBlockers);
+    }
   }
   const best = new Map<string, PlanChoice>();
   const retained = new Map<string, PlanChoice>();
@@ -169,6 +188,10 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       : !choice
       ? (evidence.pendingReasons?.[key] ?? capacityReason)
       : "Dependency-clear with independent review";
+    const openBlockers = !ready.has(key) && status === "waiting"
+      ? [...(blockersByIssue.get(key) ?? [])].sort()
+      : [];
+    const ownedByRun = status === "active" ? evidence.ownedByOtherRun?.[key] : undefined;
     result.push({
       key,
       status,
@@ -178,13 +201,16 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       ...(issue.labels.some((label) => label.toLowerCase() === "josh")
         ? { manualPending: true }
         : {}),
+      ...(openBlockers.length ? { blockedBy: openBlockers } : {}),
+      ...(ownedByRun ? { ownedByRun } : {}),
       ...(choice ? { choice } : heldPair ? { choice: heldPair } : {}),
     });
   }
   result.sort((a, b) =>
     b.criticalMinutes - a.criticalMinutes || b.sharedBy - a.sharedBy || a.key.localeCompare(b.key)
   );
-  let places = Math.max(0, evidence.places - active.size);
+  // Local live jobs are already deducted once; use the remaining places directly.
+  let places = evidence.places;
   let selected = new Map<string, PlanChoice>();
   function assign(
     key: string,
@@ -219,6 +245,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     if (places === 0) {
       item.status = "waiting";
       item.reason = "Waiting for an available place";
+      if (evidence.waitPlaceDetail) item.waitDetail = evidence.waitPlaceDetail;
       continue;
     }
     const next = assign(item.key, selected, new Set());
