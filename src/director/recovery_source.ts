@@ -38,6 +38,45 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
   throw new Error("Worker process state is unavailable");
 }
 
+async function prestartIdle(assignment: Assignment): Promise<boolean> {
+  const handoff = assignment.handoffs.at(-1);
+  if (assignment.worker.tool === "agy") {
+    const result = await new Deno.Command("pgrep", {
+      args: ["-x", "agy"],
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    if (result.code === 1) return true;
+    if (result.code === 0) return false;
+    throw new Error("Antigravity process state is unavailable");
+  }
+  if (assignment.worker.tool === "claude-code") {
+    if (!handoff || !/^[A-Za-z0-9_-]{1,128}$/.test(handoff.id)) {
+      throw new Error("Invalid handoff identifier");
+    }
+    const result = await new Deno.Command("pgrep", {
+      args: ["-f", `claude.*${handoff.id}`],
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    if (result.code === 1) return true;
+    if (result.code === 0) return false;
+    throw new Error("Claude Code process state is unavailable");
+  }
+  throw new Error("Pre-start worker state is unavailable");
+}
+
+function hasRecordedPrestartRefusal(assignment: Assignment): boolean {
+  const handoff = assignment.handoffs.at(-1);
+  return assignment.targetKind === "pr" && !!assignment.prAction &&
+    assignment.prAction.launchConsumed !== true && !assignment.worker.sessionRef &&
+    !!handoff && !handoff.started && !handoff.outcome?.sessionRef &&
+    !!handoff.launchRefusal && handoff.launchRefusal.tool === assignment.worker.tool &&
+    handoff.launchRefusal.reason.trim().length > 0;
+}
+
 export function localRecoverySource(
   options: DirectorOptions = {},
   dependencies: {
@@ -47,10 +86,9 @@ export function localRecoverySource(
   } = {},
 ): NonNullable<RecoverySources["inspect"]> {
   return async (assignment) => {
+    const checkout = assignment.worktree ?? assignment.prAction?.worktree;
     let worker: "running" | "stopped" | "unknown" = "unknown";
-    let worktree: "unchanged" | "changed" | "unknown" | "none" = assignment.worktree
-      ? "unknown"
-      : "none";
+    let worktree: "unchanged" | "changed" | "unknown" | "none" = checkout ? "unknown" : "none";
     const outcome = assignment.handoffs.at(-1)?.outcome;
     if (
       assignment.worker.sessionRef && outcome?.status === "dispatched" &&
@@ -63,17 +101,20 @@ export function localRecoverySource(
           ? "stopped"
           : "running";
       } catch { /* Unknown identity or process state retains the hold. */ }
+    } else if (hasRecordedPrestartRefusal(assignment)) {
+      try {
+        worker = await (dependencies.idle ?? prestartIdle)(assignment) ? "stopped" : "running";
+      } catch { /* Unknown process state retains the hold. */ }
     }
     const expected = assignment.worktreeDigest ??
-      (assignment.prAction?.worktree === assignment.worktree
+      (assignment.prAction?.worktree === checkout
         ? assignment.prAction?.worktreeDigest
         : undefined);
-    if (assignment.worktree && expected) {
+    if (checkout && expected) {
       try {
-        worktree =
-          await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree) === expected
-            ? "unchanged"
-            : "changed";
+        worktree = await (dependencies.fingerprint ?? worktreeFingerprint)(checkout) === expected
+          ? "unchanged"
+          : "changed";
       } catch { /* Unreadable checkout remains unknown. */ }
     }
     return { worker, worktree };

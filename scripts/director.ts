@@ -85,7 +85,7 @@ import {
 } from "../src/director/transfer_capacity.ts";
 import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
-import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
+import { livePrRecoveryPlan, liveRecoveryPlan } from "../src/director/recovery_plan.ts";
 import {
   prepareRepairCheckout,
   reconcileRepairCheckout,
@@ -193,6 +193,7 @@ interface CommandOptions {
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
   launchPrAgy?: typeof import("../src/director/agy.ts").runAgyPrAction;
+  claudeBusy?: () => Promise<boolean>;
   codexLevels?: (model: string) => Promise<string[]>;
   pickup?: PickupSource;
   capacity?: PickupSource["capacity"];
@@ -815,6 +816,44 @@ export async function directorCommand(
     });
   }
   if (command === "reconcile-held" && rest.length === 2) {
+    const isPrKey = /^pr:/i.test(rest[1]);
+    const savedForRecovery = isPrKey ? await readRun(rest[0], options.director) : undefined;
+    const hasTransfer = isPrKey && savedForRecovery && "record" in savedForRecovery &&
+      savedForRecovery.record.transferIntents?.some((item) =>
+        item.assignment.toLowerCase() === rest[1].toLowerCase() && item.status !== "completed"
+      );
+    if (isPrKey && !hasTransfer) {
+      const prQueueSource = options.queueSource ??
+        (options.prHandoffSource
+          ? {
+            ...(options.prHandoffSource.pullRequests
+              ? { pullRequests: options.prHandoffSource.pullRequests }
+              : {}),
+            inspect: options.prHandoffSource.inspect,
+          }
+          : queueSource);
+      if (!options.checkRecoveryPlan && !prQueueSource) {
+        throw new Error("Fresh PR queue evidence is required");
+      }
+      return await withPlanningPass(async () => {
+        const dir = passDirectorOptions();
+        const queue = options.checkRecoveryPlan
+          ? undefined
+          : await refreshReviewQueue(rest[0], prQueueSource!, undefined, dir);
+        const prSource = options.prHandoffSource ??
+          githubPrHandoffSource(rest[0], dir, {
+            attribution: options.prAttributionSource,
+            pullRequests: options.pullRequests ?? prQueueSource?.pullRequests,
+            ...(options.queueSource ? { queue: options.queueSource } : {}),
+            ...(options.recoveryInspect ? { recoveryInspect: options.recoveryInspect } : {}),
+          });
+        return await reconcileHeldAssignment(rest[0], rest[1], {
+          inspect: options.recoveryInspect ?? localRecoverySource(dir),
+          checkPlan: options.checkRecoveryPlan ??
+            livePrRecoveryPlan(rest[0], prSource, queue!, dir),
+        }, dir);
+      });
+    }
     if (!options.checkRecoveryPlan && (!discovery || !readPlan || !queueSource)) {
       throw new Error("Fresh worker and planning evidence are required");
     }
@@ -1347,6 +1386,7 @@ export async function directorCommand(
       director: options.director,
       launchClaude: options.launch,
       launchAgy: options.launchPrAgy,
+      claudeBusy: options.claudeBusy,
     });
   }
   if (command === "finish-pr" && rest.length === 3) {
