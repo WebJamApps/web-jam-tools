@@ -91,6 +91,29 @@ export interface AllowanceReservation {
   releasedAt?: string;
 }
 
+export interface VerifiedRepairTarget {
+  runId: string;
+  coordinatorSessionId: string;
+  coordinatorGeneration: number;
+  assignment: string;
+  handoffId: string;
+  workerTool: WorkerTool;
+  workerModel: string;
+  workerSession: string;
+  workerAuthor: string;
+  repository: string;
+  number: number;
+  branch: string;
+  head: string;
+  baseBranch: string;
+  reportedBase: string;
+  baseTip: string;
+  worktree: string;
+  checkoutBranch: string;
+  localHead: string;
+  verifiedAt: string;
+}
+
 export interface Handoff {
   id: string;
   intendedAt: string;
@@ -98,6 +121,7 @@ export interface Handoff {
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
+  verifiedTarget?: VerifiedRepairTarget;
   outcome?: {
     status: HandoffOutcomeStatus;
     recordedAt: string;
@@ -401,6 +425,33 @@ export function activeAssignment(record: RunRecord, key: string): Assignment | u
   );
 }
 
+/**
+ * The observed worker session for an active `fix-pr` handoff.
+ * A Codex worker must be dispatched through `observe-codex`; a live Claude Code or agy PR worker
+ * may also be verified once its consumed launch has recorded `handoff.started` when `allowStarted`
+ * is explicitly enabled for pre-edit target verification.
+ */
+export function observedRepairWorkerSession(
+  assignment: Assignment | undefined,
+  allowStarted = false,
+): string | undefined {
+  if (!assignment || assignment.skill !== "fix-pr") return undefined;
+  if (assignment.status === "dispatched" && assignment.worker.sessionRef?.trim()) {
+    return assignment.worker.sessionRef;
+  }
+  const latest = assignment.handoffs.at(-1);
+  if (
+    allowStarted && assignment.status === "intended" && assignment.targetKind === "pr" &&
+    (assignment.worker.tool === "claude-code" || assignment.worker.tool === "agy") &&
+    assignment.prAction?.launchConsumed === true && !latest?.outcome &&
+    latest?.started?.sessionRef?.trim() &&
+    latest.started.reportedModel === assignment.worker.model
+  ) {
+    return latest.started.sessionRef;
+  }
+  return undefined;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Validation. Every field the ownership and recovery rules read is required and checked; a record
 // that fails is unreadable, never partly trusted.
@@ -600,8 +651,113 @@ function checkAllowanceReservation(value: unknown, where: string): void {
   optionalText(value.releasedAt, `${where}.releasedAt`);
 }
 
-function checkHandoff(value: Obj, where: string): void {
-  text(value.id, `${where}.id`);
+function checkVerifiedRepairTarget(
+  value: unknown,
+  where: string,
+  context: {
+    runId: string;
+    assignmentKey: string;
+    repository: string;
+    skill: WorkerSkill;
+    worker: WorkerRef;
+    handoffId: string;
+    startedSession?: string;
+    pullRequestNumber?: number;
+    prAction?: Obj;
+  },
+): void {
+  if (!isObj(value)) fail(where, "must be an object");
+  if (context.skill !== "fix-pr") fail(where, "applies only to fix-pr assignments");
+  if (text(value.runId, `${where}.runId`) !== context.runId) {
+    fail(`${where}.runId`, "does not match the run");
+  }
+  text(value.coordinatorSessionId, `${where}.coordinatorSessionId`);
+  positiveInt(value.coordinatorGeneration, `${where}.coordinatorGeneration`);
+  if (
+    text(value.assignment, `${where}.assignment`).toLowerCase() !==
+      context.assignmentKey.toLowerCase()
+  ) {
+    fail(`${where}.assignment`, "does not match the assignment");
+  }
+  if (text(value.handoffId, `${where}.handoffId`) !== context.handoffId) {
+    fail(`${where}.handoffId`, "does not match the handoff");
+  }
+  if (oneOf(value.workerTool, TOOLS, `${where}.workerTool`) !== context.worker.tool) {
+    fail(`${where}.workerTool`, "does not match the worker tool");
+  }
+  if (text(value.workerModel, `${where}.workerModel`) !== context.worker.model) {
+    fail(`${where}.workerModel`, "does not match the worker model");
+  }
+  const workerSession = text(value.workerSession, `${where}.workerSession`);
+  if (!workerSession.trim()) fail(`${where}.workerSession`, "must not be blank");
+  if (context.worker.sessionRef && workerSession !== context.worker.sessionRef) {
+    fail(`${where}.workerSession`, "does not match the recorded worker session");
+  }
+  if (context.startedSession && workerSession !== context.startedSession) {
+    fail(`${where}.workerSession`, "does not match the started worker session");
+  }
+  text(value.workerAuthor, `${where}.workerAuthor`);
+  const repo = text(value.repository, `${where}.repository`);
+  if (
+    !REPOSITORY_RE.test(repo) ||
+    repo.split("/").some((part) => part === "." || part === "..") ||
+    repo.toLowerCase() !== context.repository.toLowerCase()
+  ) {
+    fail(`${where}.repository`, "does not match the assignment repository");
+  }
+  const number = positiveInt(value.number, `${where}.number`);
+  if (context.pullRequestNumber !== undefined && number !== context.pullRequestNumber) {
+    fail(`${where}.number`, "does not match the pull request");
+  }
+  const branch = text(value.branch, `${where}.branch`);
+  if (branch === "dev" || branch === "main" || /^[+-]/.test(branch)) {
+    fail(`${where}.branch`, "must name a non-protected branch");
+  }
+  const checkoutBranch = text(value.checkoutBranch, `${where}.checkoutBranch`);
+  if (checkoutBranch !== branch && checkoutBranch !== `fix-pr/${number}`) {
+    fail(`${where}.checkoutBranch`, "must match the pull request branch");
+  }
+  const baseBranch = text(value.baseBranch, `${where}.baseBranch`);
+  if (/^[+-]/.test(baseBranch)) fail(`${where}.baseBranch`, "must be a valid branch");
+  for (const field of ["head", "reportedBase", "baseTip", "localHead"] as const) {
+    if (!/^[0-9a-f]{40}$/i.test(text(value[field], `${where}.${field}`))) {
+      fail(`${where}.${field}`, "must be a commit SHA");
+    }
+  }
+  if (!text(value.worktree, `${where}.worktree`).startsWith("/")) {
+    fail(`${where}.worktree`, "must be absolute");
+  }
+  const verifiedAt = text(value.verifiedAt, `${where}.verifiedAt`);
+  if (!Number.isFinite(Date.parse(verifiedAt))) {
+    fail(`${where}.verifiedAt`, "must be a valid timestamp");
+  }
+  if (context.prAction) {
+    if (value.head !== context.prAction.head) {
+      fail(`${where}.head`, "does not match prAction.head");
+    }
+    if (value.baseBranch !== context.prAction.baseBranch) {
+      fail(`${where}.baseBranch`, "does not match prAction.baseBranch");
+    }
+    if (value.baseTip !== context.prAction.baseTip) {
+      fail(`${where}.baseTip`, "does not match prAction.baseTip");
+    }
+  }
+}
+
+function checkHandoff(
+  value: Obj,
+  where: string,
+  context?: {
+    runId: string;
+    assignmentKey: string;
+    repository: string;
+    skill: WorkerSkill;
+    worker: WorkerRef;
+    pullRequestNumber?: number;
+    prAction?: Obj;
+  },
+): void {
+  const handoffId = text(value.id, `${where}.id`);
   text(value.intendedAt, `${where}.intendedAt`);
   if (value.coordinatorGeneration !== undefined) {
     positiveInt(value.coordinatorGeneration, `${where}.coordinatorGeneration`);
@@ -612,9 +768,10 @@ function checkHandoff(value: Obj, where: string): void {
   if (value.allowanceReservation !== undefined) {
     checkAllowanceReservation(value.allowanceReservation, `${where}.allowanceReservation`);
   }
+  let startedSession: string | undefined;
   if (value.started !== undefined) {
     if (!isObj(value.started)) fail(`${where}.started`, "must be an object");
-    text(value.started.sessionRef, `${where}.started.sessionRef`);
+    startedSession = text(value.started.sessionRef, `${where}.started.sessionRef`);
     optionalSessionRef(value.started.sessionRef, `${where}.started.sessionRef`);
     text(value.started.reportedModel, `${where}.started.reportedModel`);
     if (value.started.worktree !== undefined) {
@@ -622,6 +779,14 @@ function checkHandoff(value: Obj, where: string): void {
         fail(`${where}.started.worktree`, "must be absolute");
       }
     }
+  }
+  if (value.verifiedTarget !== undefined) {
+    if (!context) fail(`${where}.verifiedTarget`, "missing assignment context");
+    checkVerifiedRepairTarget(value.verifiedTarget, `${where}.verifiedTarget`, {
+      ...context,
+      handoffId,
+      startedSession,
+    });
   }
   if (value.outcome === undefined) return;
   if (!isObj(value.outcome)) fail(`${where}.outcome`, "must be an object");
@@ -650,7 +815,7 @@ function checkHandoff(value: Obj, where: string): void {
   }
 }
 
-function checkAssignment(value: Obj, where: string): void {
+function checkAssignment(value: Obj, where: string, runId: string): void {
   const key = text(value.key, `${where}.key`);
   if (!KEY_RE.test(key)) fail(`${where}.key`, "must be Owner/Repo#number");
   const repository = text(value.repository, `${where}.repository`);
@@ -664,7 +829,7 @@ function checkAssignment(value: Obj, where: string): void {
   ) {
     fail(`${where}.key`, "does not match repository#number");
   }
-  oneOf(value.skill, SKILLS, `${where}.skill`);
+  const skill = oneOf(value.skill, SKILLS, `${where}.skill`);
   checkWorker(value.worker, `${where}.worker`);
   if (
     value.allowance !== undefined &&
@@ -675,7 +840,21 @@ function checkAssignment(value: Obj, where: string): void {
   oneOf(value.status, ASSIGNMENT_STATUSES, `${where}.status`);
   const handoffs = objects(value.handoffs, `${where}.handoffs`);
   if (handoffs.length === 0) fail(`${where}.handoffs`, "must hold the intended handoff");
-  handoffs.forEach((handoff, index) => checkHandoff(handoff, `${where}.handoffs[${index}]`));
+  const pullRequestNumber = isObj(value.pullRequest) && typeof value.pullRequest.number === "number"
+    ? value.pullRequest.number
+    : undefined;
+  const prAction = isObj(value.prAction) ? value.prAction : undefined;
+  handoffs.forEach((handoff, index) =>
+    checkHandoff(handoff, `${where}.handoffs[${index}]`, {
+      runId,
+      assignmentKey: key,
+      repository,
+      skill,
+      worker: value.worker as WorkerRef,
+      pullRequestNumber,
+      prAction,
+    })
+  );
   if (value.continuation !== undefined) {
     if (!isObj(value.continuation)) fail(`${where}.continuation`, "must be an object");
     text(value.continuation.id, `${where}.continuation.id`);
@@ -1024,7 +1203,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
   const assignments = objects(value.assignments, "assignments");
   const active = new Set<string>();
   assignments.forEach((item, index) => {
-    checkAssignment(item, `assignments[${index}]`);
+    checkAssignment(item, `assignments[${index}]`, runId);
     if (!ACTIVE_STATUSES.includes(item.status as AssignmentStatus)) return;
     const canonicalKey = (item.key as string).toLowerCase();
     if (active.has(canonicalKey)) {
@@ -1427,6 +1606,15 @@ export function recordHandoffOutcome(
   ) {
     throw new RecordRuleError("The final worker identity differs from its observed start");
   }
+  if (
+    handoff.verifiedTarget &&
+    ((evidence.sessionRef !== undefined &&
+      evidence.sessionRef !== handoff.verifiedTarget.workerSession) ||
+      (evidence.reportedModel !== undefined &&
+        evidence.reportedModel !== handoff.verifiedTarget.workerModel))
+  ) {
+    throw new RecordRuleError("The final worker identity differs from the verified repair target");
+  }
   if (handoff.outcome && handoff.outcome.status !== "uncertain") {
     throw new RecordRuleError(
       `Handoff ${handoffId} already recorded ${handoff.outcome.status}; it is not rewritten`,
@@ -1472,6 +1660,55 @@ export interface AssignmentProgress {
   worktree?: string;
   worktreeDigest?: string;
   pullRequest?: { number: number; review?: string; merge?: string };
+}
+
+/** Bind a freshly verified repair target to the current observed `fix-pr` handoff. */
+export function setVerifiedRepairTarget(
+  record: RunRecord,
+  key: string,
+  handoffId: string,
+  target: VerifiedRepairTarget,
+): RunRecord {
+  const next = copy(record);
+  if (
+    next.status !== "active" || next.recoveryPending !== undefined ||
+    next.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())
+  ) {
+    throw new RecordRuleError("The run is not active or has pending recovery holds");
+  }
+  if (
+    target.runId !== next.runId ||
+    target.coordinatorSessionId !== next.coordinator.sessionId ||
+    target.coordinatorGeneration !== next.coordinator.generation
+  ) {
+    throw new RecordRuleError(
+      "The verified repair target does not match the active run and coordinator generation",
+    );
+  }
+  const assignment = activeAssignment(next, key);
+  const handoff = assignment?.handoffs.at(-1);
+  const observedSession = observedRepairWorkerSession(assignment, true);
+  if (
+    !assignment || assignment.skill !== "fix-pr" || !handoff || handoff.id !== handoffId ||
+    !observedSession || observedSession !== target.workerSession ||
+    assignment.worker.tool !== target.workerTool ||
+    assignment.worker.model !== target.workerModel ||
+    assignment.repository.toLowerCase() !== target.repository.toLowerCase() ||
+    assignment.pullRequest?.number !== target.number ||
+    !assignment.worktree
+  ) {
+    throw new RecordRuleError(
+      "The verified repair target does not match the active observed handoff",
+    );
+  }
+  if (
+    handoff.verifiedTarget &&
+    handoff.verifiedTarget.coordinatorGeneration > target.coordinatorGeneration
+  ) {
+    throw new RecordRuleError("A stale coordinator generation cannot overwrite a verified target");
+  }
+  handoff.verifiedTarget = { ...target };
+  return parseRunRecord(next, next.runId);
 }
 
 /** Record a continuation intent before resuming the already verified session. */

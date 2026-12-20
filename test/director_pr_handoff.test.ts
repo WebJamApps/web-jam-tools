@@ -1,9 +1,21 @@
-import { assert, assertEquals, assertRejects } from "@std/assert";
-import { launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { startRun } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
-import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { join } from "@std/path";
+import {
+  launchPrHandoff,
+  preparePrHandoff,
+  verifyPrRepairTarget,
+} from "../src/director/pr_handoff.ts";
+import { claimContinuation, startRun } from "../src/director/run.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
+import { activeAssignment, takeOver } from "../src/director/record.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
+import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 import { directorCommand } from "../scripts/director.ts";
+import {
+  type DirectorBoundRepairTarget,
+  resolveTargetCli,
+} from "../scripts/resolve-fix-pr-target.ts";
+import { worktreeFingerprint } from "../src/director/progress.ts";
 
 Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", () =>
   withDirectorFixture(async (fixture) => {
@@ -227,3 +239,633 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
       })
     );
   }));
+
+async function gitCmd(cwd: string, args: string[]): Promise<string> {
+  const result = await new Deno.Command("git", {
+    args,
+    cwd,
+    env: {
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  if (!result.success) {
+    throw new Error(`git ${args.join(" ")} failed: ${new TextDecoder().decode(result.stderr)}`);
+  }
+  return new TextDecoder().decode(result.stdout).trim();
+}
+
+async function createRepairCheckoutFixture(root: string, repo: string, prNumber: number): Promise<{
+  origin: string;
+  worktree: string;
+  baseSha: string;
+  headSha: string;
+  digest: string;
+}> {
+  const origin = join(root, `origin-${prNumber}.git`);
+  const seed = join(root, `seed-${prNumber}`);
+  const worktree = join(root, `fix-pr-${prNumber}`);
+  await Deno.mkdir(origin, { recursive: true });
+  await gitCmd(origin, ["init", "--bare", "--initial-branch=dev"]);
+  await Deno.mkdir(seed, { recursive: true });
+  await gitCmd(seed, ["init", "--initial-branch=dev"]);
+  await Deno.writeTextFile(join(seed, "base.txt"), "base\n");
+  await gitCmd(seed, ["add", "base.txt"]);
+  await gitCmd(seed, ["commit", "-m", "base"]);
+  const baseSha = await gitCmd(seed, ["rev-parse", "HEAD"]);
+  await gitCmd(seed, ["remote", "add", "origin", origin]);
+  await gitCmd(seed, ["push", "origin", "dev"]);
+  await gitCmd(seed, ["checkout", "-b", `feature-${prNumber}`]);
+  await Deno.writeTextFile(join(seed, "pr.txt"), `pr ${prNumber}\n`);
+  await gitCmd(seed, ["add", "pr.txt"]);
+  await gitCmd(seed, ["commit", "-m", `pr ${prNumber}`]);
+  const headSha = await gitCmd(seed, ["rev-parse", "HEAD"]);
+  await gitCmd(seed, ["push", "origin", `feature-${prNumber}`]);
+  await gitCmd(root, ["clone", origin, worktree]);
+  await gitCmd(worktree, ["checkout", "-b", `fix-pr/${prNumber}`, `origin/feature-${prNumber}`]);
+  await gitCmd(worktree, [
+    "remote",
+    "set-url",
+    "--push",
+    "origin",
+    `git@github.com:${repo}.git`,
+  ]);
+  const digest = await worktreeFingerprint(worktree);
+  return { origin, worktree, baseSha, headSha, digest };
+}
+
+for (const surface of ["codex", "claude-code", "agy"] as const) {
+  Deno.test(`initial repair handoff verifies target via director:resolve-repair before edits on ${surface}`, () =>
+    withDirectorFixture(async (fixture) => {
+      await fixture.session(SESSION_A);
+      await fixture.invocation(SESSION_A, "prs web-jam-tools");
+      const repo = "WebJamApps/web-jam-tools";
+      const prNumber = surface === "codex" ? 21 : surface === "claude-code" ? 22 : 23;
+      const { origin, worktree, baseSha, headSha, digest } = await createRepairCheckoutFixture(
+        fixture.root,
+        repo,
+        prNumber,
+      );
+      const agyRecordPath = join(fixture.root, "agy-hooks.jsonl");
+      const baseOptions = fixture.options(SESSION_A);
+      const options = {
+        ...baseOptions,
+        env: (name: string) =>
+          name === "AGY_HOOK_RECORD_PATH" ? agyRecordPath : baseOptions.env?.(name),
+        readRoster: () =>
+          Promise.resolve([
+            "GPT-6.3 Astra",
+            "GPT-6.1 Terra",
+            "Claude Opus",
+            "Gemini Hydrogen",
+          ]),
+      };
+      const pr = {
+        repository: repo,
+        number: prNumber,
+        title: `Repair ${surface}`,
+        state: "open" as const,
+        draft: false,
+        owner: "author",
+        headRepository: repo,
+        head: headSha,
+        base: baseSha,
+        baseBranch: "dev",
+      };
+      const workerSpec = surface === "codex"
+        ? { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" }
+        : surface === "claude-code"
+        ? {
+          tool: "claude-code" as const,
+          model: "claude-opus-5-5",
+          effort: "high",
+          ultracode: false,
+        }
+        : { tool: "agy" as const, model: "gemini-4-hydrogen-high", effort: "high" };
+      const run = await startRun({ kind: "prs", repository: repo, goal: "PR repairs" }, options);
+      const source = {
+        pullRequests: {
+          open: () => Promise.resolve([pr]),
+          read: () => Promise.resolve(pr),
+          baseTip: () => Promise.resolve(baseSha),
+        },
+        inspect: () =>
+          Promise.resolve({
+            pullRequest: pr,
+            currentBaseTip: baseSha,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+            branch: { head: headSha, baseTip: baseSha, state: "behind" as const },
+            version: { head: headSha, baseTip: baseSha, state: "not-applicable" as const },
+            review: {
+              findings: { reviews: [], comments: [] },
+              head: headSha,
+              reviewedHead: headSha,
+              baseTip: baseSha,
+              reviewedBaseTip: baseSha,
+              reviewer: "Codex — GPT-6.3 Astra",
+              independent: true,
+              checks: "passed" as const,
+              mergeable: "clean" as const,
+            },
+          }),
+        select: () =>
+          Promise.resolve({
+            eligible: true,
+            workerSettingsVerified: true,
+            contributors: ["Terra"],
+            model: workerSpec.model,
+            skill: "fix-pr" as const,
+            action: "repair-base" as const,
+            reviewer: "Astra",
+            reason: "Rebase behind dev",
+          }),
+        checkout: () => Promise.resolve(digest),
+        stopped: () => Promise.resolve(true),
+      };
+
+      const prepareArgs = [
+        "prepare-pr",
+        run.runId,
+        repo,
+        String(prNumber),
+        "fix-pr",
+        workerSpec.tool,
+        workerSpec.model,
+        workerSpec.effort,
+        worktree,
+        "Rebase onto dev.",
+        ...(surface === "claude-code" ? ["off"] : []),
+      ];
+      const prepared = await directorCommand(prepareArgs, {
+        director: options,
+        prHandoffSource: source,
+      }) as { key: string; handoffId: string; taskName: string; prompt: string };
+
+      // Initial handoff prompt must include PR, reserved checkout, run, assignment, handoff, and wait rule.
+      assertStringIncludes(prepared.prompt, `${repo}#${prNumber}`);
+      assertStringIncludes(prepared.prompt, worktree);
+      assertStringIncludes(prepared.prompt, run.runId);
+      assertStringIncludes(prepared.prompt, prepared.key);
+      assertStringIncludes(prepared.prompt, prepared.handoffId);
+      assertStringIncludes(prepared.prompt, "director:resolve-repair");
+
+      const ghState = {
+        code: 0,
+        body: {
+          number: prNumber,
+          state: "OPEN",
+          headRefName: `feature-${prNumber}`,
+          headRefOid: headSha,
+          baseRefName: "dev",
+          baseRefOid: baseSha,
+          headRepository: { nameWithOwner: repo },
+          isCrossRepository: false,
+        },
+      };
+      const resolveDeps = {
+        runGh: () =>
+          Promise.resolve({
+            code: ghState.code,
+            stdout: ghState.code === 0 ? JSON.stringify(ghState.body) : "",
+          }),
+      };
+
+      // Track which worker received the target and whether any edit started.
+      const receivedBy: string[] = [];
+      const editsStarted: string[] = [];
+
+      // Step 1: Worker arrives BEFORE observation -> resolve-repair and deliver-repair-target MUST refuse; zero edits start.
+      await assertRejects(() =>
+        directorCommand(["resolve-repair", run.runId, prepared.key, prepared.handoffId], {
+          director: options,
+          resolveRepairDeps: resolveDeps,
+        })
+      );
+      await assertRejects(() =>
+        directorCommand(["deliver-repair-target", run.runId, prepared.key, prepared.handoffId], {
+          director: options,
+          resolveRepairDeps: resolveDeps,
+          toolCapacity: () => Promise.resolve("available"),
+          launch: () => {
+            editsStarted.push("unexpected-claude");
+            throw new Error("must not start edit before observation");
+          },
+          continueAgy: () => {
+            editsStarted.push("unexpected-agy");
+            throw new Error("must not start edit before observation");
+          },
+        })
+      );
+      assertEquals(receivedBy, []);
+      assertEquals(editsStarted, []);
+
+      // Step 2: Observe the worker on its surface.
+      const workerSession = surface === "codex"
+        ? SESSION_B
+        : surface === "claude-code"
+        ? "claude-repair-session-22"
+        : "agy-repair-conv-23";
+      let verifiedWhileStarted = false;
+
+      if (surface === "codex") {
+        const childPath = `/root/${prepared.taskName}`;
+        await fixture.session(SESSION_B, {
+          model: "gpt-6.1-terra",
+          meta: {
+            source: {
+              subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },
+            },
+          },
+        });
+        await Deno.writeTextFile(
+          fixture.sessionPath(SESSION_B),
+          JSON.stringify({
+            type: "turn_context",
+            payload: { model: "gpt-6.1-terra", effort: "high" },
+          }) + "\n",
+          { append: true },
+        );
+        await Deno.writeTextFile(
+          fixture.sessionPath(SESSION_A),
+          [
+            {
+              type: "response_item",
+              payload: {
+                type: "function_call",
+                namespace: "collaboration",
+                name: "spawn_agent",
+                call_id: "spawn-fix-21",
+                arguments: JSON.stringify({ task_name: prepared.taskName, message: "[opaque]" }),
+              },
+            },
+            {
+              type: "response_item",
+              payload: {
+                type: "function_call_output",
+                call_id: "spawn-fix-21",
+                output: JSON.stringify({ task_name: childPath }),
+              },
+            },
+          ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+          { append: true },
+        );
+        await directorCommand(
+          ["observe-codex", run.runId, prepared.key, prepared.handoffId, SESSION_B],
+          { director: options },
+        );
+      } else if (surface === "claude-code") {
+        const projectDir = join(fixture.root, "home", ".claude", "projects", "fixture");
+        await Deno.mkdir(projectDir, { recursive: true });
+        await Deno.writeTextFile(
+          join(projectDir, `${workerSession}.jsonl`),
+          [
+            JSON.stringify({
+              type: "user",
+              sessionId: workerSession,
+              message: { role: "user", content: prepared.prompt },
+            }),
+            JSON.stringify({
+              type: "assistant",
+              sessionId: workerSession,
+              effort: "high",
+              perTurnEffort: "high",
+              message: { role: "assistant", model: "claude-opus-5-5" },
+            }),
+          ].join("\n") + "\n",
+        );
+        await directorCommand(
+          ["launch-pr", run.runId, prepared.key, prepared.handoffId, prepared.prompt],
+          {
+            director: options,
+            prHandoffSource: source,
+            launch: async (turn) => {
+              // Before onStart -> director:resolve-repair refuses.
+              const pre = await resolveTargetCli([
+                "--director-run",
+                run.runId,
+                "--assignment",
+                prepared.key,
+                "--handoff",
+                prepared.handoffId,
+                "--target",
+                `${repo}#${prNumber}`,
+                "--repo-dir",
+                worktree,
+              ], { ...resolveDeps, directorOptions: options });
+              assertEquals(pre.ok, false);
+              await turn.onStart?.({ sessionRef: workerSession, model: "claude-opus-5-5" });
+              // After onStart -> director:resolve-repair succeeds even while arrival turn is active.
+              const live = await resolveTargetCli([
+                "--director-run",
+                run.runId,
+                "--assignment",
+                prepared.key,
+                "--handoff",
+                prepared.handoffId,
+                "--target",
+                `${repo}#${prNumber}`,
+                "--repo-dir",
+                worktree,
+              ], { ...resolveDeps, directorOptions: options });
+              assert(live.ok, live.ok ? "" : live.reason);
+              verifiedWhileStarted = true;
+              return {
+                evidence: {
+                  reportedModel: "claude-opus-5-5",
+                  sessionRef: workerSession,
+                  observedEffort: "high",
+                  observedUltracode: "unknown" as const,
+                },
+                turn: "finished" as const,
+              };
+            },
+          },
+        );
+        assertEquals(verifiedWhileStarted, true);
+      } else {
+        const transcriptPath = join(fixture.root, "agy-transcript.jsonl");
+        await Deno.writeTextFile(transcriptPath, "{}\n");
+        await Deno.writeTextFile(
+          agyRecordPath,
+          JSON.stringify({
+            conversationId: workerSession,
+            modelName: "Gemini 4 Hydrogen (High)",
+            transcriptPath,
+          }) + "\n",
+        );
+        await directorCommand(
+          ["launch-pr", run.runId, prepared.key, prepared.handoffId, prepared.prompt],
+          {
+            director: options,
+            prHandoffSource: source,
+            launchPrAgy: async (input) => {
+              // Simulate wrapper consuming the one-use handoff before starting agy.
+              const savedBefore = await readRun(run.runId, options);
+              assert("record" in savedBefore);
+              savedBefore.record.assignments[0].prAction!.launchConsumed = true;
+              await saveRecord(savedBefore.record, options);
+              const pre = await resolveTargetCli([
+                "--director-run",
+                run.runId,
+                "--assignment",
+                prepared.key,
+                "--handoff",
+                prepared.handoffId,
+                "--target",
+                `${repo}#${prNumber}`,
+                "--repo-dir",
+                worktree,
+              ], { ...resolveDeps, directorOptions: options });
+              assertEquals(pre.ok, false);
+              await input.onStart?.({
+                sessionRef: workerSession,
+                model: "Gemini 4 Hydrogen (High)",
+                cwd: worktree,
+              });
+              const live = await resolveTargetCli([
+                "--director-run",
+                run.runId,
+                "--assignment",
+                prepared.key,
+                "--handoff",
+                prepared.handoffId,
+                "--target",
+                `${repo}#${prNumber}`,
+                "--repo-dir",
+                worktree,
+              ], { ...resolveDeps, directorOptions: options });
+              assert(live.ok, live.ok ? "" : live.reason);
+              verifiedWhileStarted = true;
+              return {
+                evidence: {
+                  reportedModel: "Gemini 4 Hydrogen (High)",
+                  sessionRef: workerSession,
+                  observedEffort: "high",
+                  observedUltracode: "unknown" as const,
+                },
+                worktree,
+                turn: "finished" as const,
+              };
+            },
+          },
+        );
+        assertEquals(verifiedWhileStarted, true);
+      }
+
+      // Step 3: Denied (wrong handoff, unreadable GitHub) -> refused, zero edits started.
+      await assertRejects(() =>
+        directorCommand(["deliver-repair-target", run.runId, prepared.key, "wrong-handoff"], {
+          director: options,
+          resolveRepairDeps: resolveDeps,
+          toolCapacity: () => Promise.resolve("available"),
+          isIdle: () => Promise.resolve(true),
+          isAgyIdle: () => Promise.resolve(true),
+          launch: () => {
+            editsStarted.push("should-not-run");
+            throw new Error("must not run on wrong handoff");
+          },
+          continueAgy: () => {
+            editsStarted.push("should-not-run");
+            throw new Error("must not run on wrong handoff");
+          },
+        })
+      );
+      ghState.code = 1;
+      await assertRejects(() =>
+        directorCommand(["deliver-repair-target", run.runId, prepared.key, prepared.handoffId], {
+          director: options,
+          resolveRepairDeps: resolveDeps,
+          toolCapacity: () => Promise.resolve("available"),
+          isIdle: () => Promise.resolve(true),
+          isAgyIdle: () => Promise.resolve(true),
+          launch: () => {
+            editsStarted.push("should-not-run-unreadable");
+            throw new Error("must not run on unreadable gh");
+          },
+          continueAgy: () => {
+            editsStarted.push("should-not-run-unreadable");
+            throw new Error("must not run on unreadable gh");
+          },
+        })
+      );
+      ghState.code = 0;
+      assertEquals(receivedBy, []);
+      assertEquals(editsStarted, []);
+
+      if (surface !== "codex") {
+        await assertRejects(
+          () =>
+            directorCommand(
+              [
+                surface === "agy" ? "resume-agy" : "resume-claude",
+                run.runId,
+                prepared.key,
+                "Verified target",
+              ],
+              { director: options, toolCapacity: () => Promise.resolve("available") },
+            ),
+          Error,
+          "verified repair target is required",
+        );
+        const current = await verifyPrRepairTarget(run.runId, prepared.key, prepared.handoffId, {
+          director: options,
+          resolveDeps,
+        });
+        await assertRejects(
+          () =>
+            claimContinuation(run.runId, prepared.key, options, {
+              ...current.verifiedTarget,
+              workerSession: "stale-session",
+            }),
+          Error,
+          "verified repair target is required",
+        );
+        assertEquals(editsStarted, []);
+      }
+
+      if (surface === "codex") {
+        await Deno.writeTextFile(join(worktree, "pr.txt"), "unauthorized edit\n");
+        assertEquals(await gitCmd(worktree, ["rev-parse", "HEAD"]), headSha);
+        for (const command of ["resolve-repair", "deliver-repair-target"]) {
+          await assertRejects(
+            () =>
+              directorCommand(
+                [command, run.runId, prepared.key, prepared.handoffId],
+                { director: options, resolveRepairDeps: resolveDeps },
+              ),
+            Error,
+            "checkout changed",
+          );
+        }
+        assertEquals(receivedBy, []);
+        assertEquals(editsStarted, []);
+        await Deno.writeTextFile(join(worktree, "pr.txt"), `pr ${prNumber}\n`);
+      }
+
+      // Step 4: Permitted delivery -> target is bound in run record and returned ONLY to the observed worker before edits.
+      const delivered = await directorCommand(
+        ["deliver-repair-target", run.runId, prepared.key, prepared.handoffId],
+        {
+          director: options,
+          resolveRepairDeps: resolveDeps,
+          toolCapacity: () => Promise.resolve("available"),
+          isIdle: () => Promise.resolve(true),
+          isAgyIdle: () => Promise.resolve(true),
+          verifyAgySession: (session, model) =>
+            Promise.resolve(session === workerSession && model === workerSpec.model),
+          launch: (turn) => {
+            assertEquals(turn.sessionRef, workerSession);
+            assertEquals(turn.cwd, worktree);
+            assertStringIncludes(turn.prompt, `"workerSession":"${workerSession}"`);
+            assertStringIncludes(turn.prompt, `"head":"${headSha}"`);
+            receivedBy.push(turn.sessionRef!);
+            editsStarted.push(turn.sessionRef!);
+            return Promise.resolve({
+              evidence: {
+                reportedModel: "claude-opus-5-5",
+                sessionRef: workerSession,
+                observedEffort: "high",
+                observedUltracode: "unknown" as const,
+              },
+              turn: "finished" as const,
+            });
+          },
+          continueAgy: (input) => {
+            assertEquals(input.session, workerSession);
+            assertEquals(input.cwd, worktree);
+            assertStringIncludes(input.prompt, `"workerSession":"${workerSession}"`);
+            assertStringIncludes(input.prompt, `"head":"${headSha}"`);
+            receivedBy.push(input.session);
+            editsStarted.push(input.session);
+            return Promise.resolve({
+              evidence: {
+                reportedModel: "Gemini 4 Hydrogen (High)",
+                sessionRef: workerSession,
+                observedEffort: "high",
+                observedUltracode: "unknown" as const,
+              },
+              worktree,
+              turn: "finished" as const,
+            });
+          },
+        },
+      ) as {
+        delivered: boolean;
+        mode: string;
+        target: DirectorBoundRepairTarget;
+        workerSession: string;
+        deliveryPrompt: string;
+      };
+
+      assertEquals(delivered.workerSession, workerSession);
+      assertEquals(delivered.target.number, prNumber);
+      assertEquals(delivered.target.director.runId, run.runId);
+      assertEquals(delivered.target.director.coordinatorGeneration, 1);
+      assertEquals(delivered.target.director.handoffId, prepared.handoffId);
+      assertEquals(delivered.target.director.head, headSha);
+      assertEquals(delivered.target.director.baseTip, baseSha);
+      if (surface === "codex") {
+        assertEquals(delivered.mode, "native");
+        assertEquals(delivered.delivered, false);
+        // Simulate coordinator handing deliveryPrompt to the verified Codex worker session.
+        receivedBy.push(delivered.workerSession);
+        editsStarted.push(delivered.workerSession);
+      } else {
+        assertEquals(delivered.delivered, true);
+        assertEquals(delivered.mode, surface);
+      }
+      assertEquals(receivedBy, [workerSession]);
+      assertEquals(editsStarted, [workerSession]);
+
+      // Verify the run record durably bound the verifiedTarget onto this handoff.
+      const saved = await readRun(run.runId, options);
+      assert("record" in saved);
+      const savedAssignment = activeAssignment(saved.record, prepared.key);
+      assertEquals(savedAssignment?.handoffs[0].verifiedTarget?.workerSession, workerSession);
+      assertEquals(savedAssignment?.handoffs[0].verifiedTarget?.head, headSha);
+      assertEquals(savedAssignment?.handoffs[0].verifiedTarget?.coordinatorGeneration, 1);
+
+      // Step 5: Moved remote branch + stale coordinator generation refuse any subsequent resolve-repair.
+      const pusher = join(fixture.root, `pusher-${prNumber}`);
+      await gitCmd(fixture.root, ["clone", origin, pusher]);
+      await gitCmd(pusher, ["checkout", `feature-${prNumber}`]);
+      await Deno.writeTextFile(join(pusher, "pr.txt"), "moved remotely\n");
+      await gitCmd(pusher, ["add", "pr.txt"]);
+      await gitCmd(pusher, ["commit", "-m", "move remote"]);
+      await gitCmd(pusher, ["push", "origin", `feature-${prNumber}`]);
+      await assertRejects(() =>
+        directorCommand(["resolve-repair", run.runId, prepared.key, prepared.handoffId], {
+          director: options,
+          resolveRepairDeps: resolveDeps,
+        })
+      );
+
+      // Stale coordinator after takeover also refuses.
+      const takenOver = takeOver(
+        saved.record,
+        {
+          sessionId: SESSION_B,
+          author: "Codex — GPT-6.3 Astra",
+          invocation: {
+            messageId: "msg-takeover",
+            timestamp: "2026-12-20T01:00:00Z",
+            digest: await invocationDigest("$director resume"),
+          },
+        },
+        "2026-12-20T01:00:00Z",
+      );
+      await saveRecord(takenOver, options);
+      await assertRejects(() =>
+        directorCommand(["resolve-repair", run.runId, prepared.key, prepared.handoffId], {
+          director: options,
+          resolveRepairDeps: resolveDeps,
+        })
+      );
+    }));
+}

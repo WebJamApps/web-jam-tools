@@ -12,24 +12,40 @@ import {
   recordOutcomeAndQuestion,
   refreshPullRequestRun,
 } from "./run.ts";
-import { readRun } from "./store.ts";
+import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
   activeAssignment,
   assignmentAllowances,
   hasBlockingQuestion,
+  observedRepairWorkerSession,
+  type RunRecord,
+  setVerifiedRepairTarget,
+  type VerifiedRepairTarget,
   type WorkerRef,
 } from "./record.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { DirectorRefusal } from "./identity.ts";
+import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
-import { invocationDigest } from "./invocation.ts";
+import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
 import { type AgyOutcome, runAgyPrAction } from "./agy.ts";
 import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check_agy_model.ts";
-import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
+import {
+  CLAUDE_LABELS,
+  CODEX_LABELS,
+  resumeAgy,
+  resumeClaude,
+  verifyReservedRepairCheckout,
+} from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
+import { verifyBoundRepairTarget } from "./repair_authority.ts";
+import {
+  type DirectorBoundRepairTarget,
+  type ResolveCliDeps,
+  resolveTargetCli,
+} from "../../scripts/resolve-fix-pr-target.ts";
 
 export interface PrSelection {
   /** Verified against named-model rules, contributors, capacity and the proposed repair. */
@@ -374,7 +390,7 @@ export async function preparePrHandoff(
     throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
   }
   const handoff = target.skill === "fix-pr"
-    ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}. The assigned worktree is already claimed and verified for this repair. Reuse it; do not remove, reset, recreate, or clean up the worktree or branch. Prepare and check the repair and its signed fix comment there. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
+    ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}, PR ${target.repository}#${target.number}, reserved checkout ${target.worktree}. Wait for the coordinator to observe your actual session and model, verify this assignment with director:resolve-repair, and return the verified target before making any edits. Do not edit files, start another worker, ask Josh for a standalone command, or fall back to a standalone target call while waiting. The assigned worktree is already claimed and verified for this repair. Reuse it; do not remove, reset, recreate, or clean up the worktree or branch. After the coordinator returns the verified target for this handoff, prepare and check the repair and its signed fix comment there. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
     : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review. When posting through the guarded post-pr-review command, include --director-run ${runId} --director-handoff ${handoffId} --head-sha ${initial.item.pullRequest.head}. For a native worker, wait for the coordinator to observe your session before posting. Do not mark ready or merge.`;
   const prompt =
     `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
@@ -583,4 +599,294 @@ export async function launchPrHandoff(
     options.director,
   );
   return outcome;
+}
+
+export interface VerifyRepairTargetOptions {
+  director?: DirectorOptions;
+  resolveTarget?: typeof resolveTargetCli;
+  resolveDeps?: ResolveCliDeps;
+}
+
+export interface VerifiedRepairDelivery {
+  target: DirectorBoundRepairTarget;
+  verifiedTarget: VerifiedRepairTarget;
+  workerTool: WorkerRef["tool"];
+  workerSession: string;
+  worktree: string;
+  deliveryPrompt: string;
+}
+
+/** Format the handoff-bound verified repair target returned to the observed worker before edits. */
+export function formatRepairTargetDelivery(target: DirectorBoundRepairTarget): string {
+  const { director } = target;
+  return [
+    `Verified Director repair target for run ${director.runId} (coordinator generation ${director.coordinatorGeneration}), assignment ${director.assignment}, handoff ${director.handoffId}, worker ${director.workerTool} session ${director.workerSession}:`,
+    `- Repository: ${target.repo}`,
+    `- Pull request: #${target.number}`,
+    `- PR head branch: ${target.branch} (commit ${director.head})`,
+    `- Base branch: ${director.baseBranch} (reported base ${director.reportedBase}, live tip ${director.baseTip})`,
+    `- Reserved checkout: ${director.worktree} (branch ${director.checkoutBranch}, HEAD ${director.localHead})`,
+    "",
+    "Target JSON:",
+    JSON.stringify(target),
+    "",
+    `Proceed with the fix-pr procedure on ${director.worktree} using this verified target. Do not run a standalone target check, do not switch checkouts or recreate the branch, and do not push. Return the exact local, remote and base commits, checks report and signed fix comment to the coordinator.`,
+  ].join("\n");
+}
+
+function isDirectorBoundTarget(
+  target:
+    | DirectorBoundRepairTarget
+    | import("../../scripts/resolve-fix-pr-target.ts").ResolvedFixPrTarget,
+): target is DirectorBoundRepairTarget {
+  return "director" in target && !!target.director && typeof target.director === "object";
+}
+
+/**
+ * Verify an observed `fix-pr` worker's assigned pull request through `director:resolve-repair`
+ * in the verified Codex coordinator, bind the result to the handoff, and prepare the target
+ * message for that worker before any edits begin.
+ */
+export async function verifyPrRepairTarget(
+  runId: string,
+  key: string,
+  handoffId: string,
+  options: VerifyRepairTargetOptions = {},
+): Promise<VerifiedRepairDelivery> {
+  const director = options.director ?? {};
+  const identity = await verifyCoordinator(director);
+  const call = await (director.readInvocation ?? readDirectorInvocation)(identity, director);
+  const initialRead = await readRun(runId, director);
+  if (!("record" in initialRead)) {
+    throw new DirectorRefusal("unreadable", "The Director run cannot be read");
+  }
+  const initialRecord = initialRead.record;
+  if (
+    initialRecord.status !== "active" || initialRecord.recoveryPending !== undefined ||
+    initialRecord.coordinator.sessionId !== identity.sessionId ||
+    initialRecord.coordinator.invocation?.messageId !== call.messageId ||
+    initialRecord.coordinator.invocation.timestamp !== call.timestamp ||
+    initialRecord.coordinator.invocation.digest !== call.digest
+  ) {
+    throw new DirectorRefusal("conflict", "The verified coordinator does not own this active run");
+  }
+  const initialAssignment = activeAssignment(initialRecord, key);
+  const observedSession = observedRepairWorkerSession(initialAssignment, true);
+  if (
+    !initialAssignment || initialAssignment.skill !== "fix-pr" ||
+    initialAssignment.handoffs.at(-1)?.id !== handoffId ||
+    !initialAssignment.pullRequest || !initialAssignment.worktree || !observedSession
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The repair worker session must be observed before verifying its pull request target",
+    );
+  }
+  const resolveArgs = [
+    "--director-run",
+    runId,
+    "--assignment",
+    initialAssignment.key,
+    "--handoff",
+    handoffId,
+    "--target",
+    `${initialAssignment.repository}#${initialAssignment.pullRequest.number}`,
+    "--repo-dir",
+    initialAssignment.worktree,
+  ];
+  const resolved = await (options.resolveTarget ?? resolveTargetCli)(resolveArgs, {
+    ...options.resolveDeps,
+    directorOptions: { ...director, ...options.resolveDeps?.directorOptions },
+  });
+  if (!resolved.ok) {
+    throw new DirectorRefusal("conflict", resolved.reason);
+  }
+  if (!isDirectorBoundTarget(resolved.target)) {
+    throw new DirectorRefusal("unreadable", "The repair target is missing its Director binding");
+  }
+  const boundTarget = resolved.target;
+  const binding = boundTarget.director;
+  if (
+    binding.runId !== runId ||
+    binding.coordinatorSession !== identity.sessionId ||
+    binding.coordinatorGeneration !== initialRecord.coordinator.generation ||
+    binding.assignment.toLowerCase() !== initialAssignment.key.toLowerCase() ||
+    binding.handoffId !== handoffId ||
+    binding.workerSession !== observedSession
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The resolved repair target does not match this coordinator generation or observed worker",
+    );
+  }
+  const verifiedAt = (director.now?.() ?? new Date()).toISOString();
+  const verifiedTarget: VerifiedRepairTarget = {
+    runId: binding.runId,
+    coordinatorSessionId: binding.coordinatorSession,
+    coordinatorGeneration: binding.coordinatorGeneration,
+    assignment: binding.assignment,
+    handoffId: binding.handoffId,
+    workerTool: binding.workerTool,
+    workerModel: binding.workerModel,
+    workerSession: binding.workerSession,
+    workerAuthor: binding.workerAuthor,
+    repository: boundTarget.repo,
+    number: boundTarget.number,
+    branch: boundTarget.branch,
+    head: binding.head,
+    baseBranch: binding.baseBranch,
+    reportedBase: binding.reportedBase,
+    baseTip: binding.baseTip,
+    worktree: binding.worktree,
+    checkoutBranch: binding.checkoutBranch,
+    localHead: binding.localHead,
+    verifiedAt,
+  };
+  await withFileLock(runPaths(runId, director).lock, async () => {
+    const currentIdentity = await verifyCoordinator(director);
+    if (
+      currentIdentity.sessionId !== identity.sessionId ||
+      currentIdentity.author !== identity.author
+    ) {
+      throw new DirectorRefusal("conflict", "The coordinator identity changed during verification");
+    }
+    const currentCall = await (director.readInvocation ?? readDirectorInvocation)(
+      currentIdentity,
+      director,
+    );
+    if (!sameInvocation(call, currentCall)) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The Director invocation changed during repair target verification",
+      );
+    }
+    const currentRead = await readRun(runId, director);
+    if (!("record" in currentRead)) {
+      throw new DirectorRefusal("unreadable", "The Director run cannot be read");
+    }
+    const currentRecord = currentRead.record;
+    if (
+      currentRecord.coordinator.sessionId !== identity.sessionId ||
+      currentRecord.coordinator.generation !== initialRecord.coordinator.generation ||
+      currentRecord.coordinator.invocation?.messageId !== call.messageId ||
+      currentRecord.coordinator.invocation.timestamp !== call.timestamp ||
+      currentRecord.coordinator.invocation.digest !== call.digest
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Run ownership changed during repair target verification",
+      );
+    }
+    const currentAssignment = activeAssignment(currentRecord, key);
+    const currentSession = observedRepairWorkerSession(currentAssignment, true);
+    if (
+      !currentAssignment || !currentSession || currentSession !== observedSession ||
+      currentAssignment.handoffs.at(-1)?.id !== handoffId || !currentAssignment.pullRequest
+    ) {
+      throw new DirectorRefusal("conflict", "The repair assignment changed during verification");
+    }
+    try {
+      verifyBoundRepairTarget(
+        currentRecord,
+        {
+          repository: currentAssignment.repository,
+          assignmentNumber: currentAssignment.number,
+          ...(currentAssignment.targetKind === "pr" ? { assignmentKind: "pr" as const } : {}),
+          pullRequest: currentAssignment.pullRequest.number,
+          handoffId,
+        },
+        {
+          coordinatorSession: identity.sessionId,
+          coordinatorSkill: "director",
+          coordinatorGeneration: currentRecord.coordinator.generation,
+          workerTool: currentAssignment.worker.tool,
+          workerSession: currentSession,
+          allowStartedPrWorker: true,
+        },
+        verifiedTarget,
+        {
+          worktree: binding.worktree,
+          originRepository: boundTarget.repo,
+          branch: boundTarget.branch,
+          checkoutBranch: binding.checkoutBranch,
+          pullRequest: boundTarget.number,
+          head: binding.head,
+          baseBranch: binding.baseBranch,
+          reportedBase: binding.reportedBase,
+          baseTip: binding.baseTip,
+          localHead: binding.localHead,
+        },
+      );
+    } catch (error) {
+      throw new DirectorRefusal(
+        "conflict",
+        error instanceof Error ? error.message : "The verified repair target failed binding checks",
+      );
+    }
+    await verifyReservedRepairCheckout(verifiedTarget, currentAssignment.prAction?.worktreeDigest);
+    const updated = setVerifiedRepairTarget(currentRecord, key, handoffId, verifiedTarget);
+    const next: RunRecord = { ...updated, updatedAt: verifiedAt };
+    delete next.monitorWait;
+    await saveRecord(next, director);
+  }, director);
+  const saved = await readRun(runId, director);
+  const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.coordinator.sessionId !== verifiedTarget.coordinatorSessionId ||
+    saved.record.coordinator.generation !== verifiedTarget.coordinatorGeneration ||
+    !assignment || observedRepairWorkerSession(assignment, true) !== verifiedTarget.workerSession ||
+    JSON.stringify(assignment.handoffs.at(-1)?.verifiedTarget) !== JSON.stringify(verifiedTarget)
+  ) {
+    throw new DirectorRefusal("conflict", "The verified repair target changed before delivery");
+  }
+  await verifyReservedRepairCheckout(verifiedTarget, assignment.prAction?.worktreeDigest);
+  return {
+    target: boundTarget,
+    verifiedTarget,
+    workerTool: verifiedTarget.workerTool,
+    workerSession: verifiedTarget.workerSession,
+    worktree: verifiedTarget.worktree,
+    deliveryPrompt: formatRepairTargetDelivery(boundTarget),
+  };
+}
+
+export interface DeliverRepairTargetOptions extends VerifyRepairTargetOptions {
+  claude?: Omit<Parameters<typeof resumeClaude>[3], "director">;
+  agy?: Omit<Parameters<typeof resumeAgy>[3], "director">;
+}
+
+/**
+ * Verify the assigned repair target through `director:resolve-repair` and return it to the
+ * observed worker before edits: native prompt for Codex, or resumed turn for Claude Code and agy.
+ * Any refusal or indeterminate evidence stops before any worker turn or edit starts.
+ */
+export async function deliverPrRepairTarget(
+  runId: string,
+  key: string,
+  handoffId: string,
+  options: DeliverRepairTargetOptions = {},
+): Promise<
+  | ({ delivered: false; mode: "native" } & VerifiedRepairDelivery)
+  | ({ delivered: true; mode: "claude-code"; outcome: ClaudeOutcome } & VerifiedRepairDelivery)
+  | ({ delivered: true; mode: "agy"; outcome: AgyOutcome } & VerifiedRepairDelivery)
+> {
+  const verified = await verifyPrRepairTarget(runId, key, handoffId, options);
+  if (verified.workerTool === "codex") {
+    return { delivered: false, mode: "native", ...verified };
+  }
+  if (verified.workerTool === "claude-code") {
+    const outcome = await resumeClaude(runId, key, verified.deliveryPrompt, {
+      ...options.claude,
+      director: options.director,
+      repairTarget: verified.verifiedTarget,
+    });
+    return { delivered: true, mode: "claude-code", ...verified, outcome };
+  }
+  const outcome = await resumeAgy(runId, key, verified.deliveryPrompt, {
+    ...options.agy,
+    director: options.director,
+    repairTarget: verified.verifiedTarget,
+  });
+  return { delivered: true, mode: "agy", ...verified, outcome };
 }

@@ -58,6 +58,7 @@ import {
   type TransferIntent,
   transitionStale,
   type UsageLimit,
+  type VerifiedRepairTarget,
   verifiedWorktreeTurn,
   verifyRoutingIntent,
 } from "./record.ts";
@@ -1839,6 +1840,7 @@ export function claimContinuation(
   runId: string,
   key: string,
   options: DirectorOptions = {},
+  repairTarget?: VerifiedRepairTarget,
 ): Promise<{ record: RunRecord; continuationId: string }> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -1866,6 +1868,23 @@ export function claimContinuation(
         const assignment = activeAssignment(record, key);
         if (!assignment) {
           throw new DirectorRefusal("conflict", `${key} has no verified active session`);
+        }
+        if (
+          assignment.skill === "fix-pr" && assignment.prAction &&
+          !assignment.continuation?.outcome?.attempted
+        ) {
+          const handoff = assignment.handoffs.at(-1);
+          const saved = handoff?.verifiedTarget;
+          if (
+            !saved || !repairTarget || JSON.stringify(saved) !== JSON.stringify(repairTarget) ||
+            saved.coordinatorSessionId !== record.coordinator.sessionId ||
+            saved.coordinatorGeneration !== record.coordinator.generation ||
+            saved.handoffId !== handoff?.id ||
+            saved.workerSession !== assignment.worker.sessionRef ||
+            saved.worktree !== assignment.worktree
+          ) {
+            throw new DirectorRefusal("conflict", "A current verified repair target is required");
+          }
         }
         const reserved = await reserveTerminalAndAllowance({
           identity,

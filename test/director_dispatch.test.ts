@@ -19,18 +19,23 @@ import {
   prepareCodexHandoff,
   resumeAgy,
   resumeClaude,
+  verifyRepairWorktree,
 } from "../src/director/dispatch.ts";
 import { activeAssignment, type HandoffRequest } from "../src/director/record.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
 import {
   claimAssignment,
+  claimPullRequestAction,
   recordAssignmentProgress,
   recordObstacleReview,
   recordOutcome,
+  refreshPullRequestRun,
   startRun,
 } from "../src/director/run.ts";
 import { MAX_RUNNING_SUBAGENTS } from "../hooks/lib/check_agent_concurrency.ts";
 import { DIRECTOR_TERMINAL_LIMIT } from "../src/director/terminal_capacity.ts";
+import { worktreeFingerprint } from "../src/director/progress.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import { readRun } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
@@ -1691,4 +1696,309 @@ Deno.test("shared Director commands exercise Claude Code and agy workers separat
       "high",
     ], agyCmdOpts);
     assertEquals(agyLaunches, 1);
+  }));
+
+Deno.test("fix-pr repair dispatch observes Codex arrival and verifies Claude and agy repair checkouts before target delivery", () =>
+  withDirectorFixture(async (fx) => {
+    const git = async (cwd: string, args: string[]) => {
+      const result = await new Deno.Command("git", {
+        args,
+        cwd,
+        env: {
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      if (!result.success) {
+        throw new Error(`git ${args.join(" ")} failed: ${new TextDecoder().decode(result.stderr)}`);
+      }
+      return new TextDecoder().decode(result.stdout).trim();
+    };
+    const repo = "WebJamApps/web-jam-tools";
+    const repairDir = join(fx.root, "fix-pr-77");
+    await Deno.mkdir(repairDir, { recursive: true });
+    await git(repairDir, ["init", "--initial-branch=fix-pr/77"]);
+    await Deno.writeTextFile(join(repairDir, "file.txt"), "initial\n");
+    await git(repairDir, ["add", "file.txt"]);
+    await git(repairDir, ["commit", "-m", "initial"]);
+    await git(repairDir, ["remote", "add", "origin", `git@github.com:${repo}.git`]);
+    const head = await git(repairDir, ["rev-parse", "HEAD"]);
+    const base = "b".repeat(40);
+    const digest = await worktreeFingerprint(repairDir);
+
+    assertEquals(await verifyRepairWorktree(repairDir, repo, repairDir), true);
+    assertEquals(await verifyRepairWorktree(repairDir, "WebJamApps/other", repairDir), false);
+    await git(repairDir, ["checkout", "-b", "main"]);
+    assertEquals(await verifyRepairWorktree(repairDir, repo, repairDir), false);
+    await git(repairDir, ["checkout", "fix-pr/77"]);
+
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const director = {
+      ...fx.options(SESSION_A),
+      readRoster: () => Promise.resolve(["GPT-6.3 Astra", "GPT-6.1 Terra"]),
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9], "claude-code": [0.9], "agy-gemini": [0.9] }),
+      allowanceMinimums: { codex: 0.1, "claude-code": 0.1, "agy-gemini": 0.1 },
+    };
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PR repairs" }, director);
+    const pr = {
+      repository: repo,
+      number: 77,
+      title: "Repair target",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+    };
+    await refreshPullRequestRun(run.runId, {
+      open: () => Promise.resolve([pr]),
+      read: () => Promise.resolve(pr),
+      baseTip: () => Promise.resolve(base),
+    }, director);
+
+    // 1. Codex PR repair arrival observed through observeCodexHandoff using prAction.promptDigest.
+    const codexHandoffId = crypto.randomUUID();
+    const promptDigest = await invocationDigest("fix-pr prompt");
+    const codexClaim = await claimPullRequestAction(
+      run.runId,
+      {
+        repository: repo,
+        number: 77,
+        targetKind: "pr",
+        skill: "fix-pr",
+        worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+        pullRequest: { number: 77 },
+        prAction: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          promptDigest,
+          worktree: repairDir,
+          worktreeDigest: digest,
+          action: "repair-base",
+          reviewer: "Astra",
+        },
+      },
+      codexHandoffId,
+      director,
+    );
+    const taskName = await nativeTaskName(
+      codexHandoffId,
+      repo,
+      77,
+      "fix-pr",
+      "gpt-6.1-terra",
+      "high",
+      promptDigest,
+    );
+    const childPath = `/root/${taskName}`;
+    await fx.session(SESSION_B, {
+      model: "gpt-6.1-terra",
+      meta: {
+        source: {
+          subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },
+        },
+      },
+    });
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_B),
+      JSON.stringify({
+        type: "turn_context",
+        payload: { model: "gpt-6.1-terra", effort: "high" },
+      }) +
+        "\n",
+      { append: true },
+    );
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_A),
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            namespace: "collaboration",
+            name: "spawn_agent",
+            call_id: "call-pr-77",
+            arguments: JSON.stringify({ task_name: taskName, message: "[opaque]" }),
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "call-pr-77",
+            output: JSON.stringify({ task_name: childPath }),
+          },
+        },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+      { append: true },
+    );
+    await observeCodexHandoff(run.runId, codexClaim.key, codexHandoffId, SESSION_B, director);
+    const afterCodex = await readRun(run.runId, director);
+    assert("record" in afterCodex);
+    assertEquals(activeAssignment(afterCodex.record, codexClaim.key)?.worker.sessionRef, SESSION_B);
+
+    // 2. Claude Code & agy PR repair target delivery through resumeClaude / resumeAgy on a non-/tmp/agy-worktrees repair checkout.
+    const openPrs = [pr];
+    for (const surface of ["claude-code", "agy"] as const) {
+      const prNum = surface === "claude-code" ? 78 : 79;
+      const surfaceDir = join(fx.root, `fix-pr-${prNum}`);
+      await Deno.mkdir(surfaceDir, { recursive: true });
+      await git(surfaceDir, ["init", `--initial-branch=fix-pr/${prNum}`]);
+      await Deno.writeTextFile(join(surfaceDir, "file.txt"), "clean\n");
+      await git(surfaceDir, ["add", "file.txt"]);
+      await git(surfaceDir, ["commit", "-m", "clean"]);
+      await git(surfaceDir, ["remote", "add", "origin", `git@github.com:${repo}.git`]);
+      const surfaceHead = await git(surfaceDir, ["rev-parse", "HEAD"]);
+      const surfaceDigest = await worktreeFingerprint(surfaceDir);
+      const surfacePr = { ...pr, number: prNum, head: surfaceHead };
+      openPrs.push(surfacePr);
+      await refreshPullRequestRun(run.runId, {
+        open: () => Promise.resolve([...openPrs]),
+        read: (_r, n) => Promise.resolve(openPrs.find((item) => item.number === n) ?? pr),
+        baseTip: () => Promise.resolve(base),
+      }, director);
+      const hid = crypto.randomUUID();
+      const worker = surface === "claude-code"
+        ? {
+          tool: "claude-code" as const,
+          model: "claude-opus-5-5",
+          effort: "high",
+          ultracode: false,
+        }
+        : { tool: "agy" as const, model: "gemini-4-hydrogen-high", effort: "high" };
+      const claim = await claimPullRequestAction(
+        run.runId,
+        {
+          repository: repo,
+          number: prNum,
+          targetKind: "pr",
+          skill: "fix-pr",
+          worker,
+          pullRequest: { number: prNum },
+          prAction: {
+            head: surfaceHead,
+            baseBranch: "dev",
+            baseTip: base,
+            promptDigest,
+            worktree: surfaceDir,
+            worktreeDigest: surfaceDigest,
+            action: "repair-base",
+            reviewer: "Astra",
+          },
+        },
+        hid,
+        director,
+      );
+      await recordOutcome(run.runId, claim.key, hid, {
+        reportedModel: worker.model,
+        sessionRef: `${surface}-session-${prNum}`,
+        observedEffort: "high",
+        turnStatus: "finished",
+      }, director);
+
+      // An unauthorized pre-verification edit changes the worktree fingerprint and must refuse delivery.
+      await Deno.writeTextFile(join(surfaceDir, "file.txt"), "unverified edit\n");
+      let delivered = 0;
+      if (surface === "claude-code") {
+        await assertRejects(
+          () =>
+            resumeClaude(run.runId, claim.key, "Verified target", {
+              director,
+              capacity: () => Promise.resolve("available"),
+              isIdle: () => Promise.resolve(true),
+              verifySession: () => Promise.resolve(true),
+              launch: () => {
+                delivered++;
+                throw new Error("must not launch with unverified edits");
+              },
+            }),
+          Error,
+          "verified repair target is required",
+        );
+      } else {
+        await assertRejects(
+          () =>
+            resumeAgy(run.runId, claim.key, "Verified target", {
+              director,
+              capacity: () => Promise.resolve("available"),
+              isIdle: () => Promise.resolve(true),
+              verifySession: () => Promise.resolve(true),
+              launch: () => {
+                delivered++;
+                throw new Error("must not launch with unverified edits");
+              },
+            }),
+          Error,
+          "verified repair target is required",
+        );
+      }
+      assertEquals(delivered, 0);
+
+      // A clean checkout still cannot authorize a caller-supplied target.
+      await Deno.writeTextFile(join(surfaceDir, "file.txt"), "clean\n");
+      if (surface === "claude-code") {
+        await assertRejects(
+          () =>
+            resumeClaude(run.runId, claim.key, "Verified target", {
+              director,
+              capacity: () => Promise.resolve("available"),
+              isIdle: () => Promise.resolve(true),
+              verifySession: () => Promise.resolve(true),
+              launch: (input) => {
+                delivered++;
+                assertEquals(input.sessionRef, `${surface}-session-${prNum}`);
+                assertEquals(input.cwd, surfaceDir);
+                return Promise.resolve({
+                  evidence: {
+                    reportedModel: worker.model,
+                    sessionRef: `${surface}-session-${prNum}`,
+                    observedEffort: "high",
+                    observedUltracode: "unknown" as const,
+                  },
+                  turn: "finished" as const,
+                });
+              },
+            }),
+          Error,
+          "verified repair target is required",
+        );
+      } else {
+        await assertRejects(
+          () =>
+            resumeAgy(run.runId, claim.key, "Verified target", {
+              director,
+              capacity: () => Promise.resolve("available"),
+              isIdle: () => Promise.resolve(true),
+              verifySession: () => Promise.resolve(true),
+              launch: (input) => {
+                delivered++;
+                assertEquals(input.session, `${surface}-session-${prNum}`);
+                assertEquals(input.cwd, surfaceDir);
+                return Promise.resolve({
+                  evidence: {
+                    reportedModel: worker.model,
+                    sessionRef: `${surface}-session-${prNum}`,
+                    observedEffort: "high",
+                    observedUltracode: "unknown" as const,
+                  },
+                  worktree: surfaceDir,
+                  turn: "finished" as const,
+                });
+              },
+            }),
+          Error,
+          "verified repair target is required",
+        );
+      }
+      assertEquals(delivered, 0);
+    }
   }));
