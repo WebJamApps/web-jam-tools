@@ -212,24 +212,19 @@ launched turn stays held.
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance>` and inspect Josh's actual message. If it reports that
 specific allowance exhausted, send `{"digest":"<challenge digest>","exhausted":true}` on stdin to
-`attest-limit` with the same arguments; when Josh gives a reset time, include `"resetUntil"` (and
-`"timeZone"` when not stated in the message) so the tool, allowance, report time, time zone, reset
-instant and message reference are saved, and show the resolved reset time to Josh. Ask only if the
-allowance or reset time is ambiguous. The accepted allowance names are `codex`, `claude-code`,
-`agy-gemini` and `agy-claude-gpt`, and separate allowances remain independent. A dated outage stays
-in effect through planning, handoffs and restarts until the stated reset or a verified correction
-via `correct-limit <run-id> <allowance>` with `{"digest":"<challenge digest>","corrected":true}`
-(optionally `"available":true`); an undated outage stays current for five minutes. The passage of
-time alone leaves capacity unknown. For `codex`, `agy-gemini` and `agy-claude-gpt`,
-`reconcile-limit <run-id> <allowance>` clears a stale report only after a fresh provider reading
-proves capacity. If a different allowance cannot be verified, keep its affected work on hold.
+`attest-limit` with the same arguments, adding `"resetUntil"` (and `"timeZone"` when omitted from
+the message) if a reset deadline is given, and display the returned resolved reset instant to Josh.
+Accepted allowance names are `codex`, `claude-code`, `agy-gemini` and `agy-claude-gpt`; each
+allowance is tracked independently. Use `correct-limit <run-id> <allowance>` with
+`{"digest":"<challenge digest>","corrected":true}` (and optional `"available":true`) for an
+explicit later correction from Josh. For `codex`, `agy-gemini` and `agy-claude-gpt`,
+`reconcile-limit <run-id> <allowance>` clears an expired limit once a fresh provider check proves
+capacity. If another allowance lacks a verified balance, keep its dependent work on hold.
 
-If Josh directly reports that a named allowance currently has usable capacity, use the same
-`challenge-limit` and send `{"digest":"<challenge digest>","available":true}` on stdin to
-`attest-availability` with the same arguments. A current exhaustion report or a verified exhausted
-provider window takes precedence. The report applies only to the named allowance in the reporting
-session for at most five minutes and is never extended to an outage deadline; when it expires,
-fresh provider readings refresh the balance automatically without being hidden by the stale report.
+If Josh directly reports usable capacity for a named allowance, use `challenge-limit` and send
+`{"digest":"<challenge digest>","available":true}` on stdin to `attest-availability` with the same
+arguments. Active exhaustion or an exhausted provider window wins. Availability entries stay scoped
+to the current session and expire after five minutes without hiding later provider checks.
 
 Show pending questions as they arise, continue unrelated work, and keep guarded confirmation and
 merge decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
