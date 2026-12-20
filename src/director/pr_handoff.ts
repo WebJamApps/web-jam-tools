@@ -30,7 +30,13 @@ import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invo
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
 import { type AgyOutcome, runAgyPrAction } from "./agy.ts";
 import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check_agy_model.ts";
-import { CLAUDE_LABELS, CODEX_LABELS, resumeAgy, resumeClaude } from "./dispatch.ts";
+import {
+  CLAUDE_LABELS,
+  CODEX_LABELS,
+  resumeAgy,
+  resumeClaude,
+  verifyReservedRepairCheckout,
+} from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
@@ -812,11 +818,24 @@ export async function verifyPrRepairTarget(
         error instanceof Error ? error.message : "The verified repair target failed binding checks",
       );
     }
+    await verifyReservedRepairCheckout(verifiedTarget, currentAssignment.prAction?.worktreeDigest);
     const updated = setVerifiedRepairTarget(currentRecord, key, handoffId, verifiedTarget);
     const next: RunRecord = { ...updated, updatedAt: verifiedAt };
     delete next.monitorWait;
     await saveRecord(next, director);
   }, director);
+  const saved = await readRun(runId, director);
+  const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    saved.record.coordinator.sessionId !== verifiedTarget.coordinatorSessionId ||
+    saved.record.coordinator.generation !== verifiedTarget.coordinatorGeneration ||
+    !assignment || observedRepairWorkerSession(assignment, true) !== verifiedTarget.workerSession ||
+    JSON.stringify(assignment.handoffs.at(-1)?.verifiedTarget) !== JSON.stringify(verifiedTarget)
+  ) {
+    throw new DirectorRefusal("conflict", "The verified repair target changed before delivery");
+  }
+  await verifyReservedRepairCheckout(verifiedTarget, assignment.prAction?.worktreeDigest);
   return {
     target: boundTarget,
     verifiedTarget,
@@ -855,12 +874,14 @@ export async function deliverPrRepairTarget(
     const outcome = await resumeClaude(runId, key, verified.deliveryPrompt, {
       ...options.claude,
       director: options.director,
+      repairTarget: verified.verifiedTarget,
     });
     return { delivered: true, mode: "claude-code", ...verified, outcome };
   }
   const outcome = await resumeAgy(runId, key, verified.deliveryPrompt, {
     ...options.agy,
     director: options.director,
+    repairTarget: verified.verifiedTarget,
   });
   return { delivered: true, mode: "agy", ...verified, outcome };
 }

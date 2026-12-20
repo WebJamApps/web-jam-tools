@@ -12,10 +12,12 @@ import {
   type HandoffRequest,
   type PendingQuestion,
   type UsageLimit,
+  type VerifiedRepairTarget,
 } from "./record.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { worktreeFingerprint } from "./progress.ts";
+import { githubOriginMatches } from "./origin.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
 import { inspectOperatorCapacity, operatorCapacity } from "./operator_capacity.ts";
@@ -30,6 +32,60 @@ import {
   recordOutcomeAndQuestion,
   recordTransferOutcome,
 } from "./run.ts";
+
+async function repairTargetPrompt(target: VerifiedRepairTarget): Promise<string> {
+  const { formatRepairTargetDelivery } = await import("./pr_handoff.ts");
+  return formatRepairTargetDelivery({
+    repo: target.repository,
+    number: target.number,
+    branch: target.branch,
+    build: null,
+    director: {
+      runId: target.runId,
+      coordinatorSession: target.coordinatorSessionId,
+      coordinatorGeneration: target.coordinatorGeneration,
+      assignment: target.assignment,
+      handoffId: target.handoffId,
+      workerTool: target.workerTool,
+      workerModel: target.workerModel,
+      workerSession: target.workerSession,
+      workerAuthor: target.workerAuthor,
+      worktree: target.worktree,
+      checkoutBranch: target.checkoutBranch,
+      head: target.head,
+      baseBranch: target.baseBranch,
+      reportedBase: target.reportedBase,
+      baseTip: target.baseTip,
+      localHead: target.localHead,
+    },
+  });
+}
+
+export async function verifyReservedRepairCheckout(
+  target: VerifiedRepairTarget,
+  digest: string | undefined,
+  fingerprint: (path: string) => Promise<string> = worktreeFingerprint,
+): Promise<void> {
+  const branch = await new Deno.Command("git", {
+    args: ["symbolic-ref", "--quiet", "HEAD"],
+    cwd: target.worktree,
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  const status = await new Deno.Command("git", {
+    args: ["status", "--porcelain=v1", "--untracked-files=all"],
+    cwd: target.worktree,
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (
+    !branch.success || !status.success || status.stdout.length !== 0 ||
+    new TextDecoder().decode(branch.stdout).trim() !== `refs/heads/${target.checkoutBranch}` ||
+    !digest || await fingerprint(target.worktree) !== digest
+  ) {
+    throw new DirectorRefusal("conflict", "The reserved repair checkout changed before delivery");
+  }
+}
 
 function blockedQuestion(
   key: string,
@@ -422,10 +478,11 @@ export async function resumeClaude(
     verifyWorktree?: typeof verifyAgyWorktree;
     ultracodeEvidence?: ClaudeDispatchOptions["ultracodeEvidence"];
     capacity?: () => Promise<Capacity>;
+    repairTarget?: VerifiedRepairTarget;
   } = {},
 ): Promise<ClaudeOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
-  const claimed = await claimContinuation(runId, key, options.director);
+  const claimed = await claimContinuation(runId, key, options.director, options.repairTarget);
   const assignment = activeAssignment(claimed.record, key);
   const worker = assignment?.worker;
   let turn: ClaudeTurn;
@@ -491,14 +548,21 @@ export async function resumeClaude(
       throw new DirectorRefusal("conflict", "The saved Claude session is still running");
     }
     before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
-    const expectedDigest = assignment.worktreeDigest ??
-      (assignment.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
+    const expectedDigest =
+      (options.repairTarget ? assignment.prAction?.worktreeDigest : undefined) ??
+        assignment.worktreeDigest ??
+        (assignment.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
     if (!expectedDigest || before !== expectedDigest) {
       throw new DirectorRefusal("conflict", "The saved worktree changed before continuation");
     }
+    if (options.repairTarget) {
+      await verifyReservedRepairCheckout(options.repairTarget, expectedDigest, options.fingerprint);
+    }
     turn = {
       cwd: assignment.worktree,
-      prompt: askObstacle
+      prompt: options.repairTarget
+        ? await repairTargetPrompt(options.repairTarget)
+        : askObstacle
         ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
         : prompt,
       model: worker.model,
@@ -910,15 +974,13 @@ export async function verifyRepairWorktree(
     };
     const root = await git(["rev-parse", "--show-toplevel"]);
     if (await Deno.realPath(root) !== actual) return false;
-    const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    if (!branch || branch === "dev" || branch === "main") return false;
-    const url = (await git(["remote", "get-url", "--push", "--all", "origin"])).toLowerCase();
-    return [
-      `https://github.com/${repo}`,
-      `https://github.com/${repo}.git`,
-      `git@github.com:${repo}`,
-      `git@github.com:${repo}.git`,
-    ].some((value) => value.toLowerCase() === url);
+    const branch = await git(["symbolic-ref", "--quiet", "HEAD"]);
+    if (
+      !branch.startsWith("refs/heads/") || branch === "refs/heads/dev" ||
+      branch === "refs/heads/main"
+    ) return false;
+    const url = await git(["remote", "get-url", "--push", "--all", "origin"]);
+    return githubOriginMatches(url, repo);
   } catch {
     return false;
   }
@@ -1020,13 +1082,14 @@ export async function resumeAgy(
     verifySession?: (session: string, model: string) => Promise<boolean>;
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
     fingerprint?: (path: string) => Promise<string>;
+    repairTarget?: VerifiedRepairTarget;
     launch?: (
       input: Parameters<typeof import("./agy.ts").runAgyContinuation>[0],
     ) => Promise<import("./agy.ts").AgyOutcome>;
   } = {},
 ): Promise<import("./agy.ts").AgyOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
-  const claim = await claimContinuation(runId, key, options.director);
+  const claim = await claimContinuation(runId, key, options.director, options.repairTarget);
   const assignment = activeAssignment(claim.record, key);
   const worker = assignment?.worker;
   let input: Parameters<typeof import("./agy.ts").runAgyContinuation>[0];
@@ -1109,10 +1172,15 @@ export async function resumeAgy(
       throw new DirectorRefusal("conflict", "An Antigravity process is still running");
     }
     before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
-    const expectedDigest = assignment.worktreeDigest ??
-      (assignment.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
+    const expectedDigest =
+      (options.repairTarget ? assignment.prAction?.worktreeDigest : undefined) ??
+        assignment.worktreeDigest ??
+        (assignment.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
     if (!expectedDigest || before !== expectedDigest) {
       throw new DirectorRefusal("conflict", "The saved worktree changed before continuation");
+    }
+    if (options.repairTarget) {
+      await verifyReservedRepairCheckout(options.repairTarget, expectedDigest, options.fingerprint);
     }
     const home = env("HOME");
     if (!home) throw new Error("HOME is unset");
@@ -1124,7 +1192,9 @@ export async function resumeAgy(
       session: worker.sessionRef,
       model: worker.model,
       cwd: assignment.worktree,
-      prompt: askObstacle
+      prompt: options.repairTarget
+        ? await repairTargetPrompt(options.repairTarget)
+        : askObstacle
         ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
         : prompt,
     };

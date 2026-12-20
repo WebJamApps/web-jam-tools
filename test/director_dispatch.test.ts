@@ -1389,13 +1389,16 @@ Deno.test("fix-pr repair dispatch observes Codex arrival and verifies Claude and
     await Deno.writeTextFile(join(repairDir, "file.txt"), "initial\n");
     await git(repairDir, ["add", "file.txt"]);
     await git(repairDir, ["commit", "-m", "initial"]);
-    await git(repairDir, ["remote", "add", "origin", `https://github.com/${repo}.git`]);
+    await git(repairDir, ["remote", "add", "origin", `git@github.com:${repo}.git`]);
     const head = await git(repairDir, ["rev-parse", "HEAD"]);
     const base = "b".repeat(40);
     const digest = await worktreeFingerprint(repairDir);
 
     assertEquals(await verifyRepairWorktree(repairDir, repo, repairDir), true);
     assertEquals(await verifyRepairWorktree(repairDir, "WebJamApps/other", repairDir), false);
+    await git(repairDir, ["checkout", "-b", "main"]);
+    assertEquals(await verifyRepairWorktree(repairDir, repo, repairDir), false);
+    await git(repairDir, ["checkout", "fix-pr/77"]);
 
     await fx.session(SESSION_A);
     await fx.invocation(SESSION_A, "prs web-jam-tools");
@@ -1514,7 +1517,7 @@ Deno.test("fix-pr repair dispatch observes Codex arrival and verifies Claude and
       await Deno.writeTextFile(join(surfaceDir, "file.txt"), "clean\n");
       await git(surfaceDir, ["add", "file.txt"]);
       await git(surfaceDir, ["commit", "-m", "clean"]);
-      await git(surfaceDir, ["remote", "add", "origin", `https://github.com/${repo}.git`]);
+      await git(surfaceDir, ["remote", "add", "origin", `git@github.com:${repo}.git`]);
       const surfaceHead = await git(surfaceDir, ["rev-parse", "HEAD"]);
       const surfaceDigest = await worktreeFingerprint(surfaceDir);
       const surfacePr = { ...pr, number: prNum, head: surfaceHead };
@@ -1580,7 +1583,7 @@ Deno.test("fix-pr repair dispatch observes Codex arrival and verifies Claude and
               },
             }),
           Error,
-          "worktree changed",
+          "verified repair target is required",
         );
       } else {
         await assertRejects(
@@ -1596,57 +1599,67 @@ Deno.test("fix-pr repair dispatch observes Codex arrival and verifies Claude and
               },
             }),
           Error,
-          "worktree changed",
+          "verified repair target is required",
         );
       }
       assertEquals(delivered, 0);
 
-      // Restore clean checkout -> permitted delivery proceeds using prAction.worktreeDigest and real git verification.
+      // A clean checkout still cannot authorize a caller-supplied target.
       await Deno.writeTextFile(join(surfaceDir, "file.txt"), "clean\n");
       if (surface === "claude-code") {
-        await resumeClaude(run.runId, claim.key, "Verified target", {
-          director,
-          capacity: () => Promise.resolve("available"),
-          isIdle: () => Promise.resolve(true),
-          verifySession: () => Promise.resolve(true),
-          launch: (input) => {
-            delivered++;
-            assertEquals(input.sessionRef, `${surface}-session-${prNum}`);
-            assertEquals(input.cwd, surfaceDir);
-            return Promise.resolve({
-              evidence: {
-                reportedModel: worker.model,
-                sessionRef: `${surface}-session-${prNum}`,
-                observedEffort: "high",
-                observedUltracode: "unknown" as const,
+        await assertRejects(
+          () =>
+            resumeClaude(run.runId, claim.key, "Verified target", {
+              director,
+              capacity: () => Promise.resolve("available"),
+              isIdle: () => Promise.resolve(true),
+              verifySession: () => Promise.resolve(true),
+              launch: (input) => {
+                delivered++;
+                assertEquals(input.sessionRef, `${surface}-session-${prNum}`);
+                assertEquals(input.cwd, surfaceDir);
+                return Promise.resolve({
+                  evidence: {
+                    reportedModel: worker.model,
+                    sessionRef: `${surface}-session-${prNum}`,
+                    observedEffort: "high",
+                    observedUltracode: "unknown" as const,
+                  },
+                  turn: "finished" as const,
+                });
               },
-              turn: "finished" as const,
-            });
-          },
-        });
+            }),
+          Error,
+          "verified repair target is required",
+        );
       } else {
-        await resumeAgy(run.runId, claim.key, "Verified target", {
-          director,
-          capacity: () => Promise.resolve("available"),
-          isIdle: () => Promise.resolve(true),
-          verifySession: () => Promise.resolve(true),
-          launch: (input) => {
-            delivered++;
-            assertEquals(input.session, `${surface}-session-${prNum}`);
-            assertEquals(input.cwd, surfaceDir);
-            return Promise.resolve({
-              evidence: {
-                reportedModel: worker.model,
-                sessionRef: `${surface}-session-${prNum}`,
-                observedEffort: "high",
-                observedUltracode: "unknown" as const,
+        await assertRejects(
+          () =>
+            resumeAgy(run.runId, claim.key, "Verified target", {
+              director,
+              capacity: () => Promise.resolve("available"),
+              isIdle: () => Promise.resolve(true),
+              verifySession: () => Promise.resolve(true),
+              launch: (input) => {
+                delivered++;
+                assertEquals(input.session, `${surface}-session-${prNum}`);
+                assertEquals(input.cwd, surfaceDir);
+                return Promise.resolve({
+                  evidence: {
+                    reportedModel: worker.model,
+                    sessionRef: `${surface}-session-${prNum}`,
+                    observedEffort: "high",
+                    observedUltracode: "unknown" as const,
+                  },
+                  worktree: surfaceDir,
+                  turn: "finished" as const,
+                });
               },
-              worktree: surfaceDir,
-              turn: "finished" as const,
-            });
-          },
-        });
+            }),
+          Error,
+          "verified repair target is required",
+        );
       }
-      assertEquals(delivered, 1);
+      assertEquals(delivered, 0);
     }
   }));

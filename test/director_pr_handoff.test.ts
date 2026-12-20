@@ -1,7 +1,11 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
-import { launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { startRun } from "../src/director/run.ts";
+import {
+  launchPrHandoff,
+  preparePrHandoff,
+  verifyPrRepairTarget,
+} from "../src/director/pr_handoff.ts";
+import { claimContinuation, startRun } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { activeAssignment, takeOver } from "../src/director/record.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
@@ -267,7 +271,7 @@ async function createRepairCheckoutFixture(root: string, repo: string, prNumber:
     "set-url",
     "--push",
     "origin",
-    `https://github.com/${repo}.git`,
+    `git@github.com:${repo}.git`,
   ]);
   const digest = await worktreeFingerprint(worktree);
   return { origin, worktree, baseSha, headSha, digest };
@@ -672,6 +676,56 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
       ghState.code = 0;
       assertEquals(receivedBy, []);
       assertEquals(editsStarted, []);
+
+      if (surface !== "codex") {
+        await assertRejects(
+          () =>
+            directorCommand(
+              [
+                surface === "agy" ? "resume-agy" : "resume-claude",
+                run.runId,
+                prepared.key,
+                "Verified target",
+              ],
+              { director: options, toolCapacity: () => Promise.resolve("available") },
+            ),
+          Error,
+          "verified repair target is required",
+        );
+        const current = await verifyPrRepairTarget(run.runId, prepared.key, prepared.handoffId, {
+          director: options,
+          resolveDeps,
+        });
+        await assertRejects(
+          () =>
+            claimContinuation(run.runId, prepared.key, options, {
+              ...current.verifiedTarget,
+              workerSession: "stale-session",
+            }),
+          Error,
+          "verified repair target is required",
+        );
+        assertEquals(editsStarted, []);
+      }
+
+      if (surface === "codex") {
+        await Deno.writeTextFile(join(worktree, "pr.txt"), "unauthorized edit\n");
+        assertEquals(await gitCmd(worktree, ["rev-parse", "HEAD"]), headSha);
+        for (const command of ["resolve-repair", "deliver-repair-target"]) {
+          await assertRejects(
+            () =>
+              directorCommand(
+                [command, run.runId, prepared.key, prepared.handoffId],
+                { director: options, resolveRepairDeps: resolveDeps },
+              ),
+            Error,
+            "checkout changed",
+          );
+        }
+        assertEquals(receivedBy, []);
+        assertEquals(editsStarted, []);
+        await Deno.writeTextFile(join(worktree, "pr.txt"), `pr ${prNumber}\n`);
+      }
 
       // Step 4: Permitted delivery -> target is bound in run record and returned ONLY to the observed worker before edits.
       const delivered = await directorCommand(
