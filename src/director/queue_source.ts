@@ -22,6 +22,8 @@ export function githubQueueSource(
   allowOwnPrClaim = false,
   readFacts: typeof githubQueueFacts = githubQueueFacts,
   realPath: typeof Deno.realPath = Deno.realPath,
+  /** Only the reconciliation command may inspect the specified stale created claim. */
+  staleCheckoutId?: string,
 ): QueueSource {
   return {
     pullRequests,
@@ -208,7 +210,10 @@ export function githubQueueSource(
         const baseTip = pullRequest.state === "open"
           ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
           : undefined;
-        if ((ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip) {
+        if (
+          (ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip &&
+          !(ownCheckout && checkout!.claim.id === staleCheckoutId)
+        ) {
           throw new BranchCheckError("repairCheckoutBaseChanged");
         }
         const draftVerified = verifiedAuthorHead || verifiedRepairHead ||

@@ -1095,6 +1095,96 @@ export function claimAssignment(
 /** Reserve a PR review or repair under the same cross-run ownership lock as issue work. */
 type RepairCheckout = NonNullable<RunRecord["repairCheckouts"]>[number];
 
+/** Replace one unconsumed checkout claim while excluding competing owners and writes. */
+export function refreshCreatedRepairCheckout(
+  runId: string,
+  expected: RunRecord,
+  claimId: string,
+  tip: string,
+  live: import("./pull_requests.ts").PullRequest,
+  recheck: () => Promise<void>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      const original = expected.repairCheckouts?.find((item) => item.id === claimId);
+      if (
+        !original || original.status !== "created" || !original.digest ||
+        !/^[0-9a-f]{40}$/i.test(tip) || tip === original.baseTip
+      ) {
+        throw new DirectorRefusal("conflict", "The created repair checkout cannot be refreshed");
+      }
+      const key = assignmentKey(original.repository, original.number, "pr").toLowerCase();
+      for (const entry of await listRuns(options)) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
+        }
+        if (
+          entry.record.assignments.some((item) =>
+            isActiveForPr(item, original.repository, original.number) ||
+            ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
+              item.worktree === original.path
+          ) || entry.record.repairCheckouts?.some((item) =>
+            !["consumed", "cancelled"].includes(item.status) &&
+            (item.path === original.path ||
+              item.repository.toLowerCase() === original.repository.toLowerCase() &&
+                item.number === original.number) &&
+            (entry.runId !== runId || item.id !== claimId)
+          )
+        ) throw new DirectorRefusal("conflict", "The repair has conflicting ownership");
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        const record = await readOwned(runId, identity, options, call);
+        if (
+          JSON.stringify(record) !== JSON.stringify(expected) ||
+          record.recoveryPending !== undefined ||
+          hasBlockingQuestion(record, key, []) ||
+          record.transferIntents?.some((item) =>
+            item.assignment.toLowerCase() === key && item.status !== "completed"
+          ) ||
+          [...record.routingIntents ?? [], ...record.staleIntents ?? []].some((item) =>
+            item.assignment.toLowerCase() === key && (item.status !== "launching" ||
+              !record.assignments.some((a) =>
+                a.key.toLowerCase() === key && a.handoffs.some((h) =>
+                  h.id === item.handoffId &&
+                  ["dispatched", "failed"].includes(h.outcome?.status ?? "")
+                )
+              ))
+          )
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The repair record or its recovery evidence changed",
+          );
+        }
+        await recheck();
+        const old = record.repairCheckouts!.find((item) => item.id === claimId)!;
+        old.status = "cancelled";
+        const replacement: RepairCheckout = {
+          ...old,
+          id: crypto.randomUUID(),
+          status: "created",
+          baseTip: tip,
+        };
+        record.repairCheckouts!.push(replacement);
+        const tracked = record.pullRequests?.find((item) =>
+          item.pullRequest.repository.toLowerCase() === original.repository.toLowerCase() &&
+          item.pullRequest.number === original.number
+        );
+        if (tracked) {
+          tracked.pullRequest = live;
+          tracked.baseTip = tip;
+          delete tracked.approval;
+        }
+        record.recoveryHolds = record.recoveryHolds?.filter((item) => item.toLowerCase() !== key);
+        return await save(record, options);
+      }, options);
+    }, options);
+  });
+}
+
 /** Claim an exact PR before any worktree creation, under the same lock as PR handoffs. */
 export function reserveRepairCheckout(
   runId: string,

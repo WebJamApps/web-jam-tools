@@ -352,6 +352,7 @@ export interface RunRecord {
     repository: string;
     number: number;
     head: string;
+    headBranch?: string;
     baseBranch: string;
     draft?: true;
     baseTip: string;
@@ -1138,6 +1139,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (
         !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || ids.has(id) ||
         !/^[0-9a-f]{40}$/i.test(text(claim.head, "repairCheckouts.head")) ||
+        (claim.headBranch !== undefined && !text(claim.headBranch, "repairCheckouts.headBranch")) ||
         !/^[0-9a-f]{40}$/i.test(text(claim.baseTip, "repairCheckouts.baseTip")) ||
         !text(claim.baseBranch, "repairCheckouts.baseBranch") ||
         claim.path !== `/tmp/fix-pr-${number}` ||

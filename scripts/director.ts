@@ -1361,6 +1361,9 @@ export async function directorCommand(
         options.pullRequests,
         localRecoverySource(options.director),
         true,
+        undefined,
+        undefined,
+        rest[1],
       );
     return await reconcileRepairCheckout(
       runId,
