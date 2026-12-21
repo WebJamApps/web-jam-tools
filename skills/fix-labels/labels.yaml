@@ -91,6 +91,12 @@ labels:
     description: "Everyday coding via Codex: GPT-6.1 Terra (gpt-6.1-terra), high effort"
     repos: all
     modelTier: true
+  # Keep Hydrogen available for existing assignments during the Helium rollout.
+  - name: Helium
+    hex: "E67E22"
+    description: "Shared-lane coding via agy: Gemini Helium"
+    repos: all
+    modelTier: true
   - name: Hydrogen
     hex: "E67E22"
     description: "Shared-lane coding via agy: Gemini 4 Hydrogen (gemini-4-hydrogen-high), high effort"

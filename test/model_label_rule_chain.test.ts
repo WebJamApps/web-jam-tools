@@ -76,6 +76,7 @@ function githubFixture() {
 const ALLOWED_NO_REASON_CELLS: Array<[string, string[]]> = [
   ["Sol", ["Sol"]],
   ["Sonnet", ["Sonnet"]],
+  ["Helium", ["Helium"]],
   ["Hydrogen", ["Hydrogen"]],
   ["Carbon", ["Carbon"]],
   ["Terra / Sonnet", ["Terra", "Sonnet"]],

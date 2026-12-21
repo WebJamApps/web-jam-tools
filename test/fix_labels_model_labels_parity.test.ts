@@ -57,10 +57,10 @@ Deno.test("labels.yaml and model-labels.json include Carbon and omit retired Arg
   assertEquals(parsed.modelLabels.includes("Argon"), false);
 });
 
-Deno.test("current model vocabulary includes Terra, Hydrogen, Neon and Fable and excludes retired Flash", async () => {
+Deno.test("model vocabulary keeps both shared labels during the Helium rollout and excludes retired Flash", async () => {
   const schema = await loadSchema(DEFAULT_SCHEMA_PATH);
   const parsed = JSON.parse(await Deno.readTextFile(MODEL_LABELS_JSON_PATH));
-  for (const name of ["Terra", "Hydrogen", "Fable", "Neon"]) {
+  for (const name of ["Terra", "Helium", "Hydrogen", "Fable", "Neon"]) {
     const label = schema.labels.find((entry) => entry.name === name);
     assertEquals(label?.modelTier, true);
     assertEquals(label?.repos, "all");
