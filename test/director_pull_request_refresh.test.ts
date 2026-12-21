@@ -99,3 +99,41 @@ Deno.test("one base read per branch per refresh; an unreadable branch does not b
   await refreshPullRequests(source, repo, tracked);
   assertEquals(calls, ["dev", "other", "dev", "other"]);
 });
+
+Deno.test("oldest-first refresh resolves missing dates and preserves creation order across arrivals", async () => {
+  const dates = ["2020-01-01T00:00:00Z", "2021-01-01T00:00:00Z", "2021-01-01T00:00:00Z"];
+  let list = [3, 2, 1].map((n) => ({ ...pr(n), createdAt: dates[n - 1] }));
+  list[2].createdAt = "invalid";
+  const reads: number[] = [];
+  const source = {
+    open: () => Promise.resolve(list),
+    read: (_repo: string, n: number) => {
+      reads.push(n);
+      return Promise.resolve({ ...pr(n), createdAt: dates[n - 1] });
+    },
+    baseTip: () => Promise.resolve(tip),
+  };
+  const first = await refreshPullRequests(source, repo, [], "oldest-first");
+  assertEquals(first.map((item) => item.pullRequest.number), [1, 2, 3]);
+  assertEquals(reads, [1]);
+  list = [3, 2, 1].map((n) => ({ ...pr(n), createdAt: dates[n - 1] }));
+  const second = await refreshPullRequests(source, repo, first, "oldest-first");
+  assertEquals(second.map((item) => item.pullRequest.number), [1, 2, 3]);
+  const legacy = await refreshPullRequests(source, repo, []);
+  assertEquals(legacy.map((item) => item.pullRequest.number), [3, 2, 1]);
+  await assertRejects(
+    () =>
+      refreshPullRequests(
+        {
+          ...source,
+          open: () => Promise.resolve([{ ...pr(1), createdAt: "bad" }]),
+          read: () => Promise.resolve({ ...pr(1), createdAt: "2021-02-30T00:00:00Z" }),
+        },
+        repo,
+        [],
+        "oldest-first",
+      ),
+    Error,
+    `${repo}#1`,
+  );
+});

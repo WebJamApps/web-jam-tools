@@ -1,5 +1,6 @@
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
+import { refreshReviewQueue } from "./queue_run.ts";
 import { decideReview } from "./review_decision.ts";
 import {
   claimPullRequestAction,
@@ -324,7 +325,9 @@ export async function preparePrHandoff(
     if (!source.pullRequests) {
       throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
     }
-    await refreshPullRequestRun(runId, source.pullRequests, options);
+    if (run.record.scope.order === "oldest-first") {
+      await refreshReviewQueue(runId, source, undefined, options);
+    } else await refreshPullRequestRun(runId, source.pullRequests, options);
   }
   if (!target.worktree.startsWith("/") || !target.instructions.trim() || target.worker.sessionRef) {
     throw new DirectorRefusal(

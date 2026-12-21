@@ -96,6 +96,7 @@ import {
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import {
   type DirectorInvocation,
+  invocationDigest,
   invocationMatchesScope,
   namesResume,
   readDirectorInvocation,
@@ -196,7 +197,9 @@ async function refusing<T>(fn: () => Promise<T>): Promise<T> {
 
 function describeScope(scope: RunScope): string {
   if (scope.kind === "epic") return `Epic ${scope.repository}#${scope.epic}`;
-  if (scope.kind === "prs") return `Pull requests in ${scope.repository}`;
+  if (scope.kind === "prs") {
+    return `Pull requests in ${scope.repository}${scope.order ? " (oldest first)" : ""}`;
+  }
   return `Urgent issues in ${scope.repository}${
     scope.selection ? ` selected by ${scope.selection.query}` : ""
   }`;
@@ -535,6 +538,7 @@ export function resumeRun(
             runId: run.runId,
             repository: scope.repository,
             goal: scope.goal,
+            ...(scope.kind === "prs" && scope.order ? { order: scope.order } : {}),
             ...(scope.kind === "urgent" && scope.selection
               ? {
                 selection: scope.selection.query,
@@ -1020,6 +1024,7 @@ export function recordQueueSnapshot(
     uncertain: number;
     mayAssignNewIssues: boolean;
     invalidReceipts?: string[];
+    orderedPullRequests?: string;
     limit: number | null;
     refreshedAt: string;
   },
@@ -1032,6 +1037,9 @@ export function recordQueueSnapshot(
         pullRequests: record.pullRequests,
         reviewReceipts: record.reviewReceipts,
         repairCheckouts: record.repairCheckouts,
+        ...(record.scope.kind === "prs" && record.scope.order === "oldest-first"
+          ? { pendingQuestions: record.pendingQuestions, recoveryHolds: record.recoveryHolds }
+          : {}),
         assignments: record.assignments.map((item) => ({
           key: item.key,
           status: item.status,
@@ -1081,7 +1089,12 @@ export async function refreshPullRequestRun(
   const current = await readOwned(runId, identity, options, call);
   if (current.scope.kind !== "prs") throw new DirectorRefusal("conflict", "Not a PR run");
   const previous = current.pullRequests ?? [];
-  const tracked = await refreshPullRequests(source, current.scope.repository, previous);
+  const tracked = await refreshPullRequests(
+    source,
+    current.scope.repository,
+    previous,
+    current.scope.order,
+  );
   return await changeRun(
     runId,
     (record) => {
@@ -1426,6 +1439,64 @@ export function refreshCreatedRepairCheckout(
   });
 }
 
+export function orderedQueueDigest(record: RunRecord): Promise<string> {
+  return invocationDigest(JSON.stringify({
+    pullRequests: record.pullRequests,
+    pendingQuestions: record.pendingQuestions,
+    recoveryHolds: record.recoveryHolds,
+  }));
+}
+
+/** An ordered run may start only the first eligible, unowned item in its refreshed queue. */
+async function requireOldestQueued(
+  record: RunRecord,
+  repository: string,
+  number: number,
+): Promise<void> {
+  if (record.scope.kind !== "prs" || record.scope.order !== "oldest-first") return;
+  const queue = record.reviewQueue as
+    | { items?: import("./review_queue.ts").QueueItemDecision[]; orderedPullRequests?: string }
+    | undefined;
+  const open = (record.pullRequests ?? []).filter((item) => item.pullRequest.state === "open");
+  if (
+    !queue || !Array.isArray(queue.items) || !open.length ||
+    queue.orderedPullRequests !== await orderedQueueDigest(record) ||
+    open.some((item, index) =>
+      queue.items![index]?.number !== item.pullRequest.number ||
+      queue.items![index]?.repository.toLowerCase() !== item.pullRequest.repository.toLowerCase()
+    )
+  ) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The ordered PR queue must be refreshed before starting work",
+    );
+  }
+  const available = queue.items.find((item) => {
+    if (!["review", "repair-base", "fix-small", "fix-implementer"].includes(item.action)) {
+      return false;
+    }
+    const key = assignmentKey(item.repository, item.number, "pr");
+    if (
+      hasBlockingQuestion(record, key, []) ||
+      record.recoveryHolds?.some((hold) => hold.toLowerCase() === key.toLowerCase())
+    ) return false;
+    return !record.assignments.some((assignment) =>
+      isActiveForPr(assignment, item.repository, item.number)
+    ) &&
+      !record.repairCheckouts?.some((checkout) =>
+        !["cancelled", "consumed"].includes(checkout.status) &&
+        checkout.repository.toLowerCase() === item.repository.toLowerCase() &&
+        checkout.number === item.number
+      );
+  });
+  if (
+    !available || available.repository.toLowerCase() !== repository.toLowerCase() ||
+    available.number !== number
+  ) {
+    throw new DirectorRefusal("conflict", "The target is not the oldest eligible pull request");
+  }
+}
+
 /** Claim an exact PR before any worktree creation, under the same lock as PR handoffs. */
 export function reserveRepairCheckout(
   runId: string,
@@ -1463,6 +1534,7 @@ export function reserveRepairCheckout(
         const record = await readOwned(runId, identity, options, call);
         const key = assignmentKey(claim.repository, claim.number, "pr");
         requireRecovered(record, key);
+        await requireOldestQueued(record, claim.repository, claim.number);
         if (hasBlockingQuestion(record, key, [])) {
           throw new DirectorRefusal("conflict", "A pending decision blocks the repair");
         }
@@ -1593,6 +1665,9 @@ export function claimPullRequestAction(
         }
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
+        if (request.skill === "pr-review") {
+          await requireOldestQueued(record, request.repository, request.number);
+        }
         if (record.scope.kind === "prs") {
           const tracked = record.pullRequests?.find((item) =>
             item.pullRequest.repository.toLowerCase() === request.repository.toLowerCase() &&
@@ -1602,6 +1677,9 @@ export function claimPullRequestAction(
             item.repository.toLowerCase() === request.repository.toLowerCase() &&
             item.number === request.number && item.status === "created"
           );
+          if (request.skill === "fix-pr" && !checkout) {
+            await requireOldestQueued(record, request.repository, request.number);
+          }
           if (
             !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
             tracked.pullRequest.head !== request.prAction!.head ||

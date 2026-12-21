@@ -1258,7 +1258,18 @@ export async function directorCommand(
     return await startRun(urgentScopeFor(rest[0], rest[1], call.arguments), options.director);
   }
   if (command === "start-prs" && rest.length === 2) {
-    return await startRun({ kind: "prs", repository: rest[0], goal: rest[1] }, options.director);
+    const identity = await verifyCoordinator(options.director);
+    const call = await (options.director?.readInvocation ?? readDirectorInvocation)(
+      identity,
+      options.director ?? {},
+    );
+    const order = /\boldest first\s*$/i.test(call.arguments) ? "oldest-first" as const : undefined;
+    return await startRun({
+      kind: "prs",
+      repository: rest[0],
+      goal: rest[1],
+      ...(order ? { order } : {}),
+    }, options.director);
   }
   if (command === "refresh-prs" && rest.length === 1) {
     return await refreshPullRequestRun(

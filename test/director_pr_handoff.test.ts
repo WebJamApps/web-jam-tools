@@ -5,7 +5,12 @@ import {
   preparePrHandoff,
   verifyPrRepairTarget,
 } from "../src/director/pr_handoff.ts";
-import { claimContinuation, recordPrLaunchRefusal, startRun } from "../src/director/run.ts";
+import {
+  claimContinuation,
+  recordPrLaunchRefusal,
+  recordQuestion,
+  startRun,
+} from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { activeAssignment, takeOver } from "../src/director/record.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
@@ -16,6 +21,122 @@ import {
   resolveTargetCli,
 } from "../scripts/resolve-fix-pr-target.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+
+Deno.test("ordered queue skips a pending decision and hands off the oldest eligible PR", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools oldest first");
+    let options = fixture.options(SESSION_A);
+    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+    const rows = [3, 2, 1].map((number) => ({
+      repository: repo,
+      number,
+      title: `PR ${number}`,
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+      createdAt: `2020-01-0${number}T00:00:00Z`,
+    }));
+    const source = {
+      pullRequests: {
+        open: () => Promise.resolve(rows),
+        read: (_repo: string, number: number) =>
+          Promise.resolve(rows.find((p) => p.number === number)!),
+        baseTip: () => Promise.resolve(base),
+      },
+      inspect: (_repo: string, number: number) =>
+        Promise.resolve({
+          pullRequest: rows.find((p) => p.number === number)!,
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head,
+            reviewedHead: head,
+            baseTip: base,
+            reviewedBaseTip: base,
+            reviewer: "Astra",
+            independent: true,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+      select: () =>
+        Promise.resolve({
+          eligible: true,
+          workerSettingsVerified: true,
+          contributors: ["Terra"],
+          model: "gpt-6.3-astra",
+          skill: "pr-review" as const,
+          action: "review" as const,
+          reviewer: "Astra",
+          reason: "Independent reviewer",
+        }),
+      checkout: () => Promise.resolve("c".repeat(64)),
+      stopped: () => Promise.resolve(true),
+    };
+    const run = await startRun({
+      kind: "prs",
+      repository: repo,
+      goal: "PRs",
+      order: "oldest-first",
+    }, options);
+    await refreshReviewQueue(run.runId, source, undefined, options);
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, `resume ${run.runId}`);
+    options = fixture.options(SESSION_B);
+    await directorCommand(["resume", run.runId], {
+      director: options,
+      queueSource: source,
+      recoveryInspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+    });
+    const resumed = await readRun(run.runId, options);
+    assert("record" in resumed);
+    assertEquals(resumed.record.scope.kind === "prs" && resumed.record.scope.order, "oldest-first");
+    resumed.record.recoveryHolds = [`pr:${repo}#1`];
+    await saveRecord(resumed.record, options);
+    const held = await refreshReviewQueue(run.runId, source, undefined, options);
+    assertEquals(held.items[0].action, "blocked");
+    assertStringIncludes(held.items[0].reason, "reconciliation");
+    const afterHold = await readRun(run.runId, options);
+    assert("record" in afterHold);
+    afterHold.record.recoveryHolds = [];
+    await saveRecord(afterHold.record, options);
+    await recordQuestion(run.runId, {
+      id: "hold-first",
+      text: "Hold this PR?",
+      from: `codex ${SESSION_A}`,
+      assignment: `pr:${repo}#1`,
+      askedAt: new Date().toISOString(),
+    }, options);
+    const queue = await refreshReviewQueue(run.runId, source, undefined, options);
+    assertEquals(queue.items.map((item) => item.number), [1, 2, 3]);
+    assertEquals(queue.items[0].action, "blocked");
+    const target = {
+      repository: repo,
+      number: 3,
+      skill: "pr-review" as const,
+      worker: { tool: "codex" as const, model: "gpt-6.3-astra", effort: "high" },
+      worktree: "/tmp/fixture",
+      instructions: "Review independently.",
+    };
+    await assertRejects(
+      () => preparePrHandoff(run.runId, target, source, options),
+      Error,
+      "oldest eligible",
+    );
+    const handoff = await preparePrHandoff(run.runId, { ...target, number: 2 }, source, options);
+    assertEquals(handoff.key, `pr:${repo}#2`);
+  }));
 
 Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", () =>
   withDirectorFixture(async (fixture) => {

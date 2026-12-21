@@ -88,8 +88,12 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
     }
   }
   if (prs) {
-    const selected = /^prs\s+([^\s]+)\s*$/.exec(leading)?.[1];
-    if (!selected || (selected !== expected && selected !== short)) return false;
+    const selected = /^prs\s+([^\s]+)(?:\s+(oldest first))?\s*$/.exec(leading);
+    if (
+      !selected || (selected[1] !== expected && selected[1] !== short) ||
+      (scope.kind === "prs" &&
+        (selected[2] === "oldest first") !== (scope.order === "oldest-first"))
+    ) return false;
   }
   const urls = text.matchAll(
     /https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/issues\/([1-9][0-9]*)(?=$|[\s/?#.,;!])/g,

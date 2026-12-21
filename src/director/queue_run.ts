@@ -4,12 +4,14 @@ import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
   type DirectorOptions,
+  orderedQueueDigest,
   queueLimitAuthorized,
   recordQueueSnapshot,
   refreshPullRequestRun,
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
+import { hasBlockingQuestion } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
@@ -143,6 +145,23 @@ export async function refreshReviewQueue(
     }
   });
   const evaluated = reviewQueue(evidence, effectiveLimit);
+  if (saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first") {
+    for (const item of evaluated.items) {
+      const key = `pr:${item.repository}#${item.number}`;
+      const hold = saved.record.recoveryHolds?.some((entry) =>
+        entry.toLowerCase() === key.toLowerCase()
+      );
+      const question = hasBlockingQuestion(saved.record, key, []);
+      if (item.action !== "closed" && item.action !== "active" && (hold || question)) {
+        if (item.action === "ready") evaluated.ready--;
+        if (item.action !== "blocked") evaluated.uncertain++;
+        item.action = "blocked";
+        item.reason = hold
+          ? "Restart reconciliation holds this pull request"
+          : "A pending decision blocks this pull request";
+      }
+    }
+  }
   const uncertain = evaluated.uncertain +
     unreadable.filter((item) => item.action === "blocked").length;
   const result = {
@@ -151,6 +170,16 @@ export async function refreshReviewQueue(
     uncertain,
     mayAssignNewIssues: effectiveLimit === null || evaluated.ready + uncertain < effectiveLimit,
   };
+  if (saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first") {
+    const rank = new Map((saved.record.pullRequests ?? []).map((item, index) => [
+      `${item.pullRequest.repository.toLowerCase()}#${item.pullRequest.number}`,
+      index,
+    ]));
+    result.items.sort((a, b) =>
+      (rank.get(`${a.repository.toLowerCase()}#${a.number}`) ?? Infinity) -
+      (rank.get(`${b.repository.toLowerCase()}#${b.number}`) ?? Infinity)
+    );
+  }
   const invalidReceipts = (saved.record.reviewReceipts ?? []).filter((receipt) => {
     const index = references.findIndex((target) =>
       target.repository.toLowerCase() === receipt.repository.toLowerCase() &&
@@ -177,6 +206,12 @@ export async function refreshReviewQueue(
     pullRequests: saved.record.pullRequests,
     reviewReceipts: saved.record.reviewReceipts,
     repairCheckouts: saved.record.repairCheckouts,
+    ...(saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first"
+      ? {
+        pendingQuestions: saved.record.pendingQuestions,
+        recoveryHolds: saved.record.recoveryHolds,
+      }
+      : {}),
     assignments: saved.record.assignments.map((item) => ({
       key: item.key,
       status: item.status,
@@ -189,6 +224,9 @@ export async function refreshReviewQueue(
     previousLimit: storedLimit,
   }, {
     ...result,
+    ...(saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first"
+      ? { orderedPullRequests: await orderedQueueDigest(saved.record) }
+      : {}),
     invalidReceipts,
     limit: effectiveLimit,
     refreshedAt: (options.now?.() ?? new Date()).toISOString(),

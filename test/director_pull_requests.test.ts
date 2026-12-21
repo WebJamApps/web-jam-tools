@@ -1,6 +1,7 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { githubPullRequests } from "../src/director/pull_requests.ts";
 import type { CommandRunner } from "../src/shared/repos.ts";
+import { refreshPullRequests } from "../src/director/pull_request_refresh.ts";
 
 function row(number: number) {
   return {
@@ -14,6 +15,22 @@ function row(number: number) {
     base: { repo: { full_name: "WebJamApps/project" }, ref: "dev", sha: "b".repeat(40) },
   };
 }
+
+Deno.test("oldest-first sorting uses all GitHub pages and retries missing creation dates", async () => {
+  const source = githubPullRequests((args) => {
+    const payload = args[1].includes("?state=open")
+      ? [[{ ...row(3), created_at: "2021-01-01T00:00:00Z" }], [
+        { ...row(2), created_at: "2021-01-01T00:00:00Z" },
+        row(1),
+      ]]
+      : args[1].includes("/pulls/1")
+      ? { ...row(1), created_at: "2020-01-01T00:00:00Z" }
+      : { sha: "b".repeat(40) };
+    return Promise.resolve({ code: 0, stdout: JSON.stringify(payload), stderr: "" });
+  });
+  const tracked = await refreshPullRequests(source, "WebJamApps/project", [], "oldest-first");
+  assertEquals(tracked.map((item) => item.pullRequest.number), [1, 2, 3]);
+});
 
 Deno.test("repository PR reads include all pages and distinguish closed from merged", async () => {
   const calls: string[][] = [];

@@ -19,6 +19,15 @@ export interface PullRequestSource {
   compare?(repository: string, base: string, head: string): Promise<unknown>;
 }
 
+/** Only accept canonical GitHub UTC timestamps, including calendar validity. */
+export function validCreationTime(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)) {
+    return false;
+  }
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value.replace("Z", ".000Z");
+}
+
 function validate(pr: PullRequest, repository: string): void {
   if (!pr || pr.repository.toLowerCase() !== repository.toLowerCase()) {
     throw new Error("Pull request outside the selected repository");
@@ -82,6 +91,7 @@ export async function refreshPullRequests(
   source: PullRequestSource,
   repository: string,
   previous: readonly TrackedPullRequest[],
+  order?: "oldest-first",
 ): Promise<TrackedPullRequest[]> {
   issueKey({ repo: repository, number: 1 });
   validateTrackedPullRequests(previous, repository);
@@ -139,6 +149,33 @@ export async function refreshPullRequests(
   }
   for (const [number, item] of old) {
     if (!current.has(number)) result.push(item);
+  }
+  if (order === "oldest-first") {
+    for (const item of result) {
+      if (item.pullRequest.state !== "open" || validCreationTime(item.pullRequest.createdAt)) {
+        continue;
+      }
+      let direct: PullRequest;
+      try {
+        direct = await source.read(repository, item.pullRequest.number);
+        validate(direct, repository);
+        if (
+          direct.number !== item.pullRequest.number || direct.state !== "open" ||
+          !validCreationTime(direct.createdAt)
+        ) throw new Error("Invalid creation time");
+      } catch {
+        throw new Error(
+          `Cannot establish creation time for ${repository}#${item.pullRequest.number}`,
+        );
+      }
+      item.pullRequest.createdAt = direct.createdAt;
+    }
+    result.sort((a, b) => {
+      if (a.pullRequest.state !== "open") return b.pullRequest.state === "open" ? 1 : 0;
+      if (b.pullRequest.state !== "open") return -1;
+      return Date.parse(a.pullRequest.createdAt!) - Date.parse(b.pullRequest.createdAt!) ||
+        a.pullRequest.number - b.pullRequest.number;
+    });
   }
   return result;
 }

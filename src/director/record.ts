@@ -27,7 +27,7 @@ export type RunScope =
     /** Model labels Josh separately restricted implementation to, including prerequisites. */
     workerRestriction?: string[];
   }
-  | { kind: "prs"; repository: string; goal: string };
+  | { kind: "prs"; repository: string; goal: string; order?: "oldest-first" };
 
 export interface CoordinatorRecord {
   /** The Codex session id that coordinates the run. */
@@ -584,6 +584,9 @@ function checkScope(value: unknown): void {
     fail("scope.repository", "must be Owner/Repo");
   }
   text(value.goal, "scope.goal");
+  if (value.order !== undefined && (kind !== "prs" || value.order !== "oldest-first")) {
+    fail("scope.order", "must be oldest-first on a PR run");
+  }
   if (kind === "epic") positiveInt(value.epic, "scope.epic");
   if (kind !== "urgent") {
     for (const name of ["selection", "workerRestriction"]) {

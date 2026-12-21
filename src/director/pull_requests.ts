@@ -8,6 +8,8 @@ export interface PullRequest {
   repository: string;
   number: number;
   title: string;
+  /** GitHub's original creation time, including after a pull request is reopened. */
+  createdAt?: string;
   state: "open" | "closed" | "merged";
   draft: boolean;
   owner: string;
@@ -48,6 +50,7 @@ function parse(value: unknown, repository: string): PullRequest {
     repository,
     number: row.number as number,
     title: nonempty(row.title),
+    ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
     state: row.merged_at !== null ? "merged" : row.state,
     draft: row.draft,
     owner: nonempty(object(row.user).login),
