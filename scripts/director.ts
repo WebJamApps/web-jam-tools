@@ -267,6 +267,31 @@ export async function directorCommand(
   options: CommandOptions = {},
 ): Promise<unknown> {
   const [command, ...rest] = args;
+  if (
+    ["prepare-pr", "resume-claude", "resume-agy", "prepare-codex-continuation"].includes(command)
+  ) {
+    const marker = rest.indexOf("--minimums");
+    if (marker !== -1) {
+      if (marker !== rest.length - 2) throw new Error("--minimums must be the final option");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rest[marker + 1]);
+      } catch {
+        throw new Error("Invalid allowance minimums");
+      }
+      if (
+        !parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+        Object.entries(parsed).length === 0 || Object.entries(parsed).some(([key, value]) =>
+          !["codex", "claude-code", "agy-gemini", "agy-claude-gpt"].includes(key) ||
+          typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 1
+        )
+      ) {
+        throw new Error("Invalid allowance minimums");
+      }
+      options = { ...options, director: { ...options.director, allowanceMinimums: parsed } };
+      rest.splice(marker, 2);
+    }
+  }
   if (command === "watch-limit" && rest.length === 1) {
     return await watchCoordinatorLimit(rest[0], { ...options.director, ready: options.watchReady });
   }
@@ -639,6 +664,7 @@ export async function directorCommand(
           }
           : {}),
         ...(base.nativeWorkers ? { nativeWorkers: base.nativeWorkers } : {}),
+        ...(base.nativeListing ? { nativeListing: base.nativeListing } : {}),
         ...(base.capacities ? { capacities: base.capacities } : {}),
       };
     } else {
@@ -803,9 +829,17 @@ export async function directorCommand(
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
     : discovery && isRunId(runId ?? "")
-    ? async () =>
+    ? async (
+      excludeOwnIntended?: { key: string; worker: import("../src/director/record.ts").WorkerRef },
+    ) =>
       await applyCapacity(
-        await readAssessedPlan(runId, discovery, passDirectorOptions(), passPlanSource()),
+        await readAssessedPlan(
+          runId,
+          discovery,
+          passDirectorOptions(),
+          passPlanSource(),
+          excludeOwnIntended,
+        ),
       )
     : undefined;
   if (command === "discover" && rest.length === 1) {
@@ -987,7 +1021,8 @@ export async function directorCommand(
       reviewRanks: options.reviewRanks,
     };
     return async () => {
-      await replanRun(runId, source.discover, await source.plan(), options.director);
+      const own = { key: `${repository}#${number}`.toLowerCase(), worker };
+      await replanRun(runId, source.discover, await source.plan(own), options.director);
       await verifyNewWorkPolicy(runId, { repository, number, worker }, source, options.director);
     };
   }
@@ -1622,7 +1657,7 @@ export async function directorCommand(
     return { selection, result };
   }
   const usage = [
-    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions>",
+    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions> [--minimums JSON]",
     "prepare-wait|monitor <run-id>",
     "watch-limit <run-id>",
     "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
@@ -1634,7 +1669,7 @@ export async function directorCommand(
     "challenge-human-closed <run-id> <issue-repo> <issue> <comment-id> [<comment-id> ...]",
     'attest-human-closed <same arguments> (stdin: {"digest":"...","complete":true})',
     "challenge-plan <run-id>",
-    'attest-plan <run-id> (stdin: {"digest":"...","places":2,"minimums":{...},"choices":[...]})',
+    'attest-plan <run-id> (stdin: {"digest":"...","places":3,"minimums":{...},"choices":[...]})',
     "challenge-stale|attest-stale <run-id> <repo> <issue> (attest reads structured judgment on stdin)",
     "challenge-transfer|attest-transfer <run-id> <assignment> (attest reads structured judgment on stdin)",
     "prepare-stale <run-id> <repo> <issue> <repo-dir> | launch-stale <run-id> <correction-id> <repo-dir> <instructions> | reconcile-stale <run-id> <correction-id> <repo-dir>",
@@ -1650,7 +1685,7 @@ export async function directorCommand(
     'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
     "reconcile-limit <run-id> <codex|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
-    "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off]",
+    "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off] [--minimums JSON]",
     "prepare-repair-checkout <run-id> <repo> <pr>",
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
@@ -1660,7 +1695,7 @@ export async function directorCommand(
     "approve-urgent-epic <run-id> <repo> <issue>",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
-    "prepare-codex-continuation <run-id> <assignment> <instructions> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
+    "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | observe-codex-continuation <run-id> <assignment> <continuation-id>",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;

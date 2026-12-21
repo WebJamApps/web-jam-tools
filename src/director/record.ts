@@ -74,6 +74,23 @@ export const ACTIVE_STATUSES: readonly AssignmentStatus[] = [
 
 export type HandoffOutcomeStatus = "dispatched" | "uncertain" | "identity-mismatch" | "failed";
 
+export interface TerminalOrigin {
+  kind: "tmux" | "tty" | "session";
+  /** Verified stable terminal identity, never a tab title, tab number, or run ID alone. */
+  id: string;
+  tmuxSocket?: string;
+  tmuxServerPid?: number;
+  tmuxPane?: string;
+  tty?: string;
+}
+
+export interface AllowanceReservation {
+  allowances: NonNullable<Assignment["allowance"]>[];
+  minimums?: Partial<Record<NonNullable<Assignment["allowance"]>, number>>;
+  reservedAt: string;
+  releasedAt?: string;
+}
+
 export interface LaunchRefusal {
   recordedAt: string;
   tool: WorkerTool;
@@ -107,7 +124,10 @@ export interface VerifiedRepairTarget {
 export interface Handoff {
   id: string;
   intendedAt: string;
-  started?: { sessionRef: string; reportedModel: string };
+  coordinatorGeneration?: number;
+  terminalOrigin?: TerminalOrigin;
+  allowanceReservation?: AllowanceReservation;
+  started?: { sessionRef: string; reportedModel: string; worktree?: string };
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
   outcome?: {
@@ -180,6 +200,9 @@ export interface Assignment {
   continuation?: {
     id: string;
     intendedAt: string;
+    coordinatorGeneration?: number;
+    terminalOrigin?: TerminalOrigin;
+    allowanceReservation?: AllowanceReservation;
     priorTurnStatus: "finished" | "blocked";
     priorPrompted: boolean;
     priorObservableChange?: boolean;
@@ -228,6 +251,8 @@ export interface Assignment {
     action: "review" | "fix-small" | "fix-implementer" | "repair-base";
     reviewer: string;
     launchConsumed?: boolean;
+    /** True when Astra performs the review directly inside the coordinator session (0 background places). */
+    directReview?: true;
   };
   endedReason?: string;
 }
@@ -619,6 +644,63 @@ function checkWorker(value: unknown, where: string): void {
   }
 }
 
+function checkTerminalOrigin(value: unknown, where: string): void {
+  if (!isObj(value)) fail(where, "must be an object");
+  const kind = oneOf(value.kind, ["tmux", "tty", "session"], `${where}.kind`);
+  const id = text(value.id, `${where}.id`);
+  if (id.trim().length === 0 || /[\r\n\0]/.test(id)) fail(`${where}.id`, "must be a clean id");
+  if (value.tmuxSocket !== undefined) {
+    if (!text(value.tmuxSocket, `${where}.tmuxSocket`).startsWith("/")) {
+      fail(`${where}.tmuxSocket`, "must be an absolute path");
+    }
+  }
+  if (value.tmuxServerPid !== undefined) positiveInt(value.tmuxServerPid, `${where}.tmuxServerPid`);
+  if (value.tmuxPane !== undefined) {
+    if (!/^%[0-9]+$/.test(text(value.tmuxPane, `${where}.tmuxPane`))) {
+      fail(`${where}.tmuxPane`, "must be a tmux pane identifier");
+    }
+  }
+  if (value.tty !== undefined) {
+    if (!text(value.tty, `${where}.tty`).startsWith("/dev/")) {
+      fail(`${where}.tty`, "must be a device path");
+    }
+  }
+  if (
+    kind === "tmux" &&
+    (!value.tmuxSocket || value.tmuxServerPid === undefined || !value.tmuxPane)
+  ) {
+    fail(where, "tmux origin requires socket, server pid and pane");
+  }
+}
+
+const KNOWN_ALLOWANCES = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"] as const;
+
+function checkAllowanceReservation(value: unknown, where: string): void {
+  if (!isObj(value)) fail(where, "must be an object");
+  const allowances = list(value.allowances, `${where}.allowances`);
+  if (
+    allowances.length === 0 ||
+    allowances.some((item) =>
+      typeof item !== "string" || !(KNOWN_ALLOWANCES as readonly string[]).includes(item)
+    )
+  ) {
+    fail(`${where}.allowances`, "must list known allowances");
+  }
+  if (value.minimums !== undefined) {
+    if (!isObj(value.minimums)) fail(`${where}.minimums`, "must be an object");
+    for (const [key, amount] of Object.entries(value.minimums)) {
+      if (
+        !(KNOWN_ALLOWANCES as readonly string[]).includes(key) ||
+        typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0 || amount > 1
+      ) {
+        fail(`${where}.minimums.${key}`, "must be a fraction in (0, 1]");
+      }
+    }
+  }
+  text(value.reservedAt, `${where}.reservedAt`);
+  optionalText(value.releasedAt, `${where}.releasedAt`);
+}
+
 function checkVerifiedRepairTarget(
   value: unknown,
   where: string,
@@ -727,12 +809,26 @@ function checkHandoff(
 ): void {
   const handoffId = text(value.id, `${where}.id`);
   text(value.intendedAt, `${where}.intendedAt`);
+  if (value.coordinatorGeneration !== undefined) {
+    positiveInt(value.coordinatorGeneration, `${where}.coordinatorGeneration`);
+  }
+  if (value.terminalOrigin !== undefined) {
+    checkTerminalOrigin(value.terminalOrigin, `${where}.terminalOrigin`);
+  }
+  if (value.allowanceReservation !== undefined) {
+    checkAllowanceReservation(value.allowanceReservation, `${where}.allowanceReservation`);
+  }
   let startedSession: string | undefined;
   if (value.started !== undefined) {
     if (!isObj(value.started)) fail(`${where}.started`, "must be an object");
     startedSession = text(value.started.sessionRef, `${where}.started.sessionRef`);
     optionalSessionRef(value.started.sessionRef, `${where}.started.sessionRef`);
     text(value.started.reportedModel, `${where}.started.reportedModel`);
+    if (value.started.worktree !== undefined) {
+      if (!text(value.started.worktree, `${where}.started.worktree`).startsWith("/")) {
+        fail(`${where}.started.worktree`, "must be absolute");
+      }
+    }
   }
   if (value.launchRefusal !== undefined) {
     if (!isObj(value.launchRefusal)) fail(`${where}.launchRefusal`, "must be an object");
@@ -841,6 +937,24 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     if (!isObj(value.continuation)) fail(`${where}.continuation`, "must be an object");
     text(value.continuation.id, `${where}.continuation.id`);
     text(value.continuation.intendedAt, `${where}.continuation.intendedAt`);
+    if (value.continuation.coordinatorGeneration !== undefined) {
+      positiveInt(
+        value.continuation.coordinatorGeneration,
+        `${where}.continuation.coordinatorGeneration`,
+      );
+    }
+    if (value.continuation.terminalOrigin !== undefined) {
+      checkTerminalOrigin(
+        value.continuation.terminalOrigin,
+        `${where}.continuation.terminalOrigin`,
+      );
+    }
+    if (value.continuation.allowanceReservation !== undefined) {
+      checkAllowanceReservation(
+        value.continuation.allowanceReservation,
+        `${where}.continuation.allowanceReservation`,
+      );
+    }
     oneOf(
       value.continuation.priorTurnStatus,
       ["finished", "blocked"],
@@ -1024,6 +1138,9 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     }
     if (value.prAction.launchConsumed !== undefined && value.prAction.launchConsumed !== true) {
       fail(`${where}.prAction.launchConsumed`, "must be true when present");
+    }
+    if (value.prAction.directReview !== undefined && value.prAction.directReview !== true) {
+      fail(`${where}.prAction.directReview`, "must be true when present");
     }
   }
   if (
@@ -1434,6 +1551,9 @@ export interface HandoffRequest {
   skill: WorkerSkill;
   worker: WorkerRef;
   selectionReason?: string;
+  coordinatorGeneration?: number;
+  terminalOrigin?: TerminalOrigin;
+  allowanceReservation?: AllowanceReservation;
 }
 
 function checkWorkerRequest(worker: WorkerRef): void {
@@ -1511,7 +1631,28 @@ export function addHandoffIntent(
       : {}),
     ...(request.selectionReason ? { selectionReason: request.selectionReason } : {}),
     status: "intended",
-    handoffs: [{ id: handoffId, intendedAt: now }],
+    handoffs: [{
+      id: handoffId,
+      intendedAt: now,
+      ...(request.coordinatorGeneration !== undefined
+        ? { coordinatorGeneration: request.coordinatorGeneration }
+        : {}),
+      ...(request.terminalOrigin ? { terminalOrigin: { ...request.terminalOrigin } } : {}),
+      ...(request.allowanceReservation
+        ? {
+          allowanceReservation: {
+            allowances: [...request.allowanceReservation.allowances],
+            ...(request.allowanceReservation.minimums
+              ? { minimums: { ...request.allowanceReservation.minimums } }
+              : {}),
+            reservedAt: request.allowanceReservation.reservedAt,
+            ...(request.allowanceReservation.releasedAt
+              ? { releasedAt: request.allowanceReservation.releasedAt }
+              : {}),
+          },
+        }
+        : {}),
+    }],
   });
   return next;
 }
@@ -1636,6 +1777,12 @@ export function recordHandoffOutcome(
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   if (decided.status === "failed") assignment.endedReason = decided.reason;
+  if (
+    handoff.allowanceReservation && !handoff.allowanceReservation.releasedAt &&
+    (decided.status === "failed" || evidence.turnStatus !== undefined)
+  ) {
+    handoff.allowanceReservation.releasedAt = now;
+  }
   return next;
 }
 
@@ -1824,6 +1971,10 @@ export function beginContinuation(
   key: string,
   id: string,
   now: string,
+  meta?: {
+    terminalOrigin?: TerminalOrigin;
+    allowanceReservation?: AllowanceReservation;
+  },
 ): RunRecord {
   const next = copy(record);
   const assignment = activeAssignment(next, key);
@@ -1880,6 +2031,22 @@ export function beginContinuation(
   assignment.continuation = {
     id,
     intendedAt: now,
+    coordinatorGeneration: record.coordinator.generation,
+    ...(meta?.terminalOrigin ? { terminalOrigin: { ...meta.terminalOrigin } } : {}),
+    ...(meta?.allowanceReservation
+      ? {
+        allowanceReservation: {
+          allowances: [...meta.allowanceReservation.allowances],
+          ...(meta.allowanceReservation.minimums
+            ? { minimums: { ...meta.allowanceReservation.minimums } }
+            : {}),
+          reservedAt: meta.allowanceReservation.reservedAt,
+          ...(meta.allowanceReservation.releasedAt
+            ? { releasedAt: meta.allowanceReservation.releasedAt }
+            : {}),
+        },
+      }
+      : {}),
     priorTurnStatus: prior,
     priorPrompted,
     priorObservableChange,
@@ -1936,6 +2103,9 @@ export function observeContinuation(
     continuation.outcome.turnStatus = evidence.notStarted
       ? continuation.priorTurnStatus
       : evidence.turnStatus;
+    if (continuation.allowanceReservation && !continuation.allowanceReservation.releasedAt) {
+      continuation.allowanceReservation.releasedAt = now;
+    }
   }
   return next;
 }

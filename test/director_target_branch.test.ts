@@ -1849,7 +1849,10 @@ Deno.test("guarded review post verifies reported-base ancestry before capture an
       { append: true },
     );
     await fx.invocation(SESSION_A, "prs web-jam-tools");
-    const director = fx.options(SESSION_A);
+    const director = fx.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      allowanceMinimums: { codex: 0.1 },
+    });
     const run = await startRun({ kind: "prs", repository: REPO, goal: "PRs" }, director);
 
     const head = gitRepo.headCurrent;

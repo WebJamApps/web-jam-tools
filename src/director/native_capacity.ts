@@ -11,13 +11,27 @@ function parseListingEvidence(text: string): unknown {
   }
 }
 
+export type NativeAgentStatus = "running" | "idle" | "completed" | "failed";
+export type NativeListing = Record<string, NativeAgentStatus>;
+
+export async function readNativeListing(
+  sessionId: string,
+  options: DirectorOptions = {},
+): Promise<NativeListing> {
+  const session = await readCodexSession(options);
+  if (session.threadId !== sessionId) throw new Error("Coordinator session changed");
+  return parseNativeListing(sessionId, session.text, options.now?.() ?? new Date());
+}
+
 export async function readNativeWorkers(
   sessionId: string,
   options: DirectorOptions = {},
 ): Promise<string[]> {
-  const session = await readCodexSession(options);
-  if (session.threadId !== sessionId) throw new Error("Coordinator session changed");
-  return parseNativeWorkers(sessionId, session.text, options.now?.() ?? new Date());
+  const listing = await readNativeListing(sessionId, options);
+  return Object.entries(listing).filter(([name, status]) =>
+    name !== "/root" && (status === "running" || status === "idle")
+  )
+    .map(([name]) => name).sort();
 }
 
 export function parseNativeWorkers(sessionId: string, text: string, time: Date): string[] {
@@ -33,7 +47,7 @@ export function parseNativeListing(
   sessionId: string,
   text: string,
   time: Date,
-): Record<string, "running" | "idle" | "completed" | "failed"> {
+): NativeListing {
   const events = text.split("\n").filter((line) => line.trim()).map((line) =>
     parseListingEvidence(line) as Record<string, unknown>
   );

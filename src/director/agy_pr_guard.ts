@@ -9,6 +9,7 @@ import { githubOriginMatches } from "./origin.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
+import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
 
 export interface AgyPrGuardOptions extends DirectorOptions {
   source?: PullRequestSource;
@@ -120,6 +121,8 @@ export async function recordAgyPrRefusal(
     item.targetKind !== "pr" || item.worker.tool !== "agy" || item.worker.model !== model ||
     item.worker.effort !== "high" || !handoff || handoff.id !== handoffId ||
     handoff.started || handoff.outcome || handoff.launchRefusal ||
+    (handoff.coordinatorGeneration !== undefined &&
+      handoff.coordinatorGeneration !== saved.record.coordinator.generation) ||
     !item.pullRequest || item.pullRequest.number !== item.number ||
     !["pr-review", "fix-pr"].includes(item.skill) ||
     !ALLOWED_AGY_MODELS.some((candidate) =>
@@ -159,10 +162,12 @@ export async function verifyAndConsumeAgyPr(
   const action = item?.prAction;
   const handoff = item?.handoffs.at(-1);
   if (
-    !item || !action || action.launchConsumed || item.status !== "intended" ||
+    !item || !action || !handoff || action.launchConsumed || item.status !== "intended" ||
     item.targetKind !== "pr" || item.worker.tool !== "agy" || item.worker.model !== model ||
-    item.worker.effort !== "high" || !handoff || handoff.id !== handoffId ||
+    item.worker.effort !== "high" || handoff.id !== handoffId ||
     handoff.started || handoff.outcome || handoff.launchRefusal ||
+    (handoff.coordinatorGeneration !== undefined &&
+      handoff.coordinatorGeneration !== saved.record.coordinator.generation) ||
     !item.pullRequest || item.pullRequest.number !== item.number ||
     !["pr-review", "fix-pr"].includes(item.skill) ||
     !ALLOWED_AGY_MODELS.some((candidate) =>
@@ -171,14 +176,34 @@ export async function verifyAndConsumeAgyPr(
     !prompt.startsWith(`/${item.skill} ${item.repository}#${item.number}\n\n`) ||
     await invocationDigest(prompt) !== action.promptDigest
   ) return false;
+  const realPath = options.realPath ?? Deno.realPath;
+  try {
+    if (await realPath(cwd) !== await realPath(action.worktree)) return false;
+  } catch {
+    return false;
+  }
   const refuse = async (reason: string): Promise<false> => {
     if (options.recordRefusal) {
       await recordPrLaunchRefusal(runId, key, handoffId, "agy", reason, options).catch(() => {});
     }
     return false;
   };
-  const realPath = options.realPath ?? Deno.realPath;
-  if (await realPath(cwd) !== await realPath(action.worktree)) return false;
+  try {
+    if (handoff.terminalOrigin) {
+      const originMatch = sameTerminalOrigin(
+        handoff.terminalOrigin,
+        await resolveTerminalOrigin(options),
+      );
+      if (originMatch !== true) {
+        return await refuse("Terminal origin could not be verified before Antigravity launch");
+      }
+    }
+    if (!await agyCheckoutIdle(cwd, undefined, options)) {
+      return await refuse("An Antigravity worker is already running in this checkout");
+    }
+  } catch {
+    return await refuse("Antigravity process ownership could not be verified");
+  }
   if (hasBlockingQuestion(saved.record, key, assignmentAllowances(item))) {
     return await refuse("A pending question blocks Antigravity launch");
   }
@@ -209,7 +234,11 @@ export async function verifyAndConsumeAgyPr(
   } catch {
     return await refuse("Pull request or checkout evidence could not be verified before launch");
   }
-  await consumeAgyPrLaunch(runId, key, handoffId, model, action, options);
+  try {
+    await consumeAgyPrLaunch(runId, key, handoffId, model, action, options);
+  } catch {
+    return await refuse("Terminal or allowance reservation could not be verified before launch");
+  }
   return true;
 }
 

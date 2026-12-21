@@ -1,6 +1,7 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import { type DirectorIssue, discover, type IssueRef } from "../src/director/discovery.ts";
 import { type PlanChoice, planDiscovery } from "../src/director/plan.ts";
+import { DIRECTOR_TERMINAL_LIMIT } from "../src/director/terminal_capacity.ts";
 
 const repo = "WebJamApps/example";
 const key = (n: number) => `${repo.toLowerCase()}#${n}`;
@@ -200,4 +201,94 @@ Deno.test("model slugs and display labels do not create independent reviewers", 
     choices: { [key(2)]: [{ ...choice, worker: "gpt-6.3-astra", reviewer: "Astra" }] },
   });
   assertEquals(result[0].status, "waiting");
+});
+
+Deno.test("Counting live work in a terminal: admits 3 of 4, rejects >limit, and does not deduct active claims twice", () => {
+  assertEquals(DIRECTOR_TERMINAL_LIMIT, 3);
+  const tasks = [2, 3, 4, 5].map(issue);
+  const snapshot = {
+    selected: tasks,
+    issues: tasks,
+    children: [],
+    dependencies: [],
+    dependencyClear: tasks,
+    cycles: [],
+    unverified: [],
+    selectedComplete: false,
+  };
+  const choices = Object.fromEntries(
+    [2, 3, 4, 5].map((n, idx) => [key(n), [{ ...choice, minutes: 40 - idx * 5 }]]),
+  );
+  const contributors = Object.fromEntries([2, 3, 4, 5].map((n) => [key(n), []]));
+
+  // Reject values above the shared Director limit (3).
+  assertThrows(
+    () =>
+      planDiscovery(snapshot, {
+        places: DIRECTOR_TERMINAL_LIMIT + 1,
+        active: [],
+        manual: [],
+        contributors,
+        reviewerSlots: { Astra: 3 },
+        choices,
+      }),
+    Error,
+    "Planning evidence",
+  );
+
+  // Starting from an empty terminal with enough reviewer capacity: admit 3 and queue the 4th.
+  const full = planDiscovery(snapshot, {
+    places: 3,
+    active: [],
+    manual: [],
+    contributors,
+    reviewerSlots: { Astra: 3 },
+    choices,
+  });
+  assertEquals(full.filter((item) => item.status === "candidate").map((item) => item.key), [
+    key(2),
+    key(3),
+    key(4),
+  ]);
+  assertEquals(full.find((item) => item.key === key(5))?.status, "waiting");
+  assertEquals(full.find((item) => item.key === key(5))?.reason, "Waiting for an available place");
+
+  // Reviewer capacity for just 1 job: others wait for an independent reviewer even with places free.
+  const oneReviewer = planDiscovery(snapshot, {
+    places: 3,
+    active: [],
+    manual: [],
+    contributors,
+    reviewerSlots: { Astra: 1 },
+    choices,
+  });
+  assertEquals(oneReviewer.filter((item) => item.status === "candidate").map((item) => item.key), [
+    key(2),
+  ]);
+  assertEquals(
+    oneReviewer.filter((item) => item.reason === "Waiting for an independent reviewer").length,
+    3,
+  );
+
+  // An open prerequisite or existing branch in `active` stays protected without deducting a place.
+  const withOpenPrereq = planDiscovery({
+    ...snapshot,
+    dependencies: [{ issue: ref(5), blockedBy: ref(2) }],
+    dependencyClear: [tasks[0], tasks[1], tasks[2]],
+  }, {
+    places: 2,
+    active: [key(2)],
+    manual: [],
+    contributors,
+    reviewerSlots: { Astra: 3 },
+    choices,
+    ownedByOtherRun: { [key(2)]: "other-run-1" },
+  });
+  assertEquals(withOpenPrereq.find((item) => item.key === key(2))?.status, "active");
+  assertEquals(withOpenPrereq.find((item) => item.key === key(2))?.ownedByRun, "other-run-1");
+  assertEquals(
+    withOpenPrereq.filter((item) => item.status === "candidate").map((item) => item.key),
+    [key(3), key(4)],
+  );
+  assertEquals(withOpenPrereq.find((item) => item.key === key(5))?.blockedBy, [key(2)]);
 });

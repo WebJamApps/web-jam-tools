@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
+import { prepareDirectReview } from "../src/director/direct_review.ts";
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
 import { finishPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
 import {
@@ -7,10 +8,21 @@ import {
   hasPostedReviewForHead,
 } from "../src/director/pr_handoff_source.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
-import { recordOutcome, refreshPullRequestRun, startRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  recordOutcome,
+  refreshPullRequestRun,
+  startRun,
+} from "../src/director/run.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import { readRun } from "../src/director/store.ts";
-import { HUMAN_META, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  HUMAN_META,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 Deno.test("base advancement uses the old and new tips and rejects unrelated history", async () => {
   const oldTip = "a".repeat(40), newTip = "b".repeat(40);
@@ -352,7 +364,7 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
           },
         }),
     };
-    let nativeWorkers: string[] = ["/root/one", "/root/two"];
+    let nativeWorkers: string[] = ["/root/one", "/root/two", "/root/three"];
     const makeSource = () =>
       githubPrHandoffSource(run.runId, director, {
         attribution,
@@ -452,6 +464,288 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
     saved = await readRun(run.runId, director);
     if (!("record" in saved)) throw new Error("missing run");
     assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 0);
+  }));
+
+Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review atomically, releases finished repair and keeps direct review place-free", () =>
+  withDirectorFixture(async (fixture) => {
+    const terminalA = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/default:101:%1",
+      tmuxSocket: "/tmp/tmux-1000/default",
+      tmuxServerPid: 101,
+      tmuxPane: "%1",
+      tty: "/dev/pts/1",
+    };
+    const terminalB = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/default:101:%2",
+      tmuxSocket: "/tmp/tmux-1000/default",
+      tmuxServerPid: 101,
+      tmuxPane: "%2",
+      tty: "/dev/pts/2",
+    };
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "work");
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, "prs web-jam-tools");
+    // Ensure turn_context has effort for direct review in SESSION_B.
+    await Deno.writeTextFile(
+      fixture.sessionPath(SESSION_B),
+      JSON.stringify({
+        type: "turn_context",
+        payload: { model: "gpt-6.3-astra", effort: "high" },
+      }) + "\n",
+      { append: true },
+    );
+
+    const allowanceEvidence = {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9], "agy-gemini": [0.9], "claude-code": [0.9] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "claude-code": 0.1 },
+    };
+    const optsA = fixture.options(SESSION_A, {
+      ...allowanceEvidence,
+      readTerminalOrigin: () => Promise.resolve(terminalA),
+    });
+    const optsB = fixture.options(SESSION_B, {
+      ...allowanceEvidence,
+      readTerminalOrigin: () => Promise.resolve(terminalA), // Same terminal for race!
+    });
+    const optsOtherTerminal = fixture.options(SESSION_B, {
+      ...allowanceEvidence,
+      readTerminalOrigin: () => Promise.resolve(terminalB),
+    });
+
+    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+    const epicRun = await startRun(EPIC_SCOPE, optsA);
+    const prRun = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, optsB);
+    const makePr = (number: number) => ({
+      repository: repo,
+      number,
+      title: `PR ${number}`,
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+    });
+    const pr7 = makePr(7);
+    const pr8 = makePr(8);
+    const pr9 = makePr(9);
+    const prs = {
+      open: () => Promise.resolve([pr7, pr8, pr9]),
+      read: (_r: string, n: number) => Promise.resolve(n === 7 ? pr7 : n === 8 ? pr8 : pr9),
+      baseTip: () => Promise.resolve(base),
+    };
+    await refreshPullRequestRun(prRun.runId, prs, optsB);
+
+    const attribution = {
+      read: (_r: { repo: string; number: number }) =>
+        Promise.resolve({
+          ref: _r,
+          head,
+          baseTip: base,
+          body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
+          commits: [head],
+          comments: [],
+        }),
+      label: () => Promise.resolve("Terra"),
+    };
+    for (const num of [7, 8, 9]) {
+      const ch = await challengePrAttribution(
+        prRun.runId,
+        { repo, number: num },
+        optsB,
+        attribution,
+      );
+      await attestPrAttribution(
+        prRun.runId,
+        { repo, number: num },
+        { digest: ch.digest, contributors: [{ commit: head, source: "body", model: "Terra" }] },
+        optsB,
+        attribution,
+      );
+    }
+
+    // Occupy 2 places in Terminal A (two live issue workers in epicRun).
+    await claimAssignment(epicRun.runId, {
+      repository: repo,
+      number: 101,
+      skill: "work-issue",
+      worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+    }, optsA);
+    await claimAssignment(epicRun.runId, {
+      repository: repo,
+      number: 102,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, optsA);
+
+    const makeQueue = (num: number) => ({
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: num === 7 ? pr7 : num === 8 ? pr8 : pr9,
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head,
+            baseTip: base,
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+    });
+    const makeSource = (num: number, dirOpts = optsB) =>
+      githubPrHandoffSource(prRun.runId, dirOpts, {
+        attribution,
+        pullRequests: prs,
+        queue: makeQueue(num),
+        native: () => Promise.resolve([]),
+        capacity: () => Promise.resolve(true),
+        ranks: () => Promise.resolve({ terra: 1, neon: 2, astra: 5 }),
+        effort: () => Promise.resolve(["high"]),
+        fingerprint: () => Promise.resolve("c".repeat(64)),
+        command: () => Promise.resolve(`https://github.com/${repo}.git`),
+      });
+
+    // Race an issue launch against a PR review for the 3rd (last) place in Terminal A!
+    const [issueRace, prRace] = await Promise.allSettled([
+      claimAssignment(epicRun.runId, {
+        repository: repo,
+        number: 103,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+      }, optsA),
+      preparePrHandoff(
+        prRun.runId,
+        {
+          repository: repo,
+          number: 7,
+          skill: "pr-review",
+          worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+          worktree: "/tmp/fixture-pr7",
+          instructions: "Review independently.",
+        },
+        makeSource(7),
+        optsB,
+      ),
+    ]);
+    const wins = [issueRace, prRace].filter((r) => r.status === "fulfilled");
+    const losses = [issueRace, prRace].filter((r) => r.status === "rejected");
+    assertEquals(wins.length, 1, "Exactly one competitor must win the last place");
+    assertEquals(losses.length, 1, "The other competitor must be refused under ownership lock");
+
+    // With Terminal A now full (3/3), a direct coordinator review by Astra takes 0 background places!
+    const direct = await prepareDirectReview(
+      prRun.runId,
+      {
+        repository: repo,
+        number: 8,
+        worktree: "/tmp/fixture-pr8",
+        instructions: "Direct Astra review.",
+      },
+      makeSource(8),
+      optsB,
+    );
+    assertEquals(direct.direct, true);
+
+    // Release the winning 3rd reservation as notStarted -> frees the 3rd place immediately!
+    if (issueRace.status === "fulfilled") {
+      await recordOutcome(
+        epicRun.runId,
+        issueRace.value.key,
+        issueRace.value.handoffId,
+        { notStarted: true },
+        optsA,
+      );
+      // Now PR #7 can claim the freed 3rd place!
+      const prepared7 = await preparePrHandoff(
+        prRun.runId,
+        {
+          repository: repo,
+          number: 7,
+          skill: "pr-review",
+          worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+          worktree: "/tmp/fixture-pr7",
+          instructions: "Review independently.",
+        },
+        makeSource(7),
+        optsB,
+      );
+      assertEquals(prepared7.key, `pr:${repo}#7`);
+      // Finish PR #7's turn (keeping its claim!) -> releases its place so #103 can start,
+      // while duplicate pickup of PR #7 is still refused!
+      await recordOutcome(prRun.runId, prepared7.key, prepared7.handoffId, {
+        reportedModel: "gemini-4-neon-high",
+        observedEffort: "high",
+        sessionRef: "conv-pr7",
+        turnStatus: "finished",
+      }, optsB);
+      await assertRejects(() =>
+        preparePrHandoff(
+          prRun.runId,
+          {
+            repository: repo,
+            number: 7,
+            skill: "pr-review",
+            worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+            worktree: "/tmp/fixture-pr7",
+            instructions: "Duplicate review must fail.",
+          },
+          makeSource(7),
+          optsB,
+        )
+      );
+      const claim103 = await claimAssignment(epicRun.runId, {
+        repository: repo,
+        number: 103,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+      }, optsA);
+      assertEquals(claim103.key, `${repo}#103`);
+    } else if (prRace.status === "fulfilled") {
+      await recordOutcome(
+        prRun.runId,
+        prRace.value.key,
+        prRace.value.handoffId,
+        { notStarted: true },
+        optsB,
+      );
+      const claim103 = await claimAssignment(epicRun.runId, {
+        repository: repo,
+        number: 103,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+      }, optsA);
+      assertEquals(claim103.key, `${repo}#103`);
+    }
+
+    // Even with Terminal A full (3/3), Terminal B is completely free to start PR #9!
+    const prepared9 = await preparePrHandoff(
+      prRun.runId,
+      {
+        repository: repo,
+        number: 9,
+        skill: "pr-review",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+        worktree: "/tmp/fixture-pr9",
+        instructions: "Review in Terminal B.",
+      },
+      makeSource(9, optsOtherTerminal),
+      optsOtherTerminal,
+    );
+    assertEquals(prepared9.key, `pr:${repo}#9`);
   }));
 
 Deno.test("production PR handoff source permits unrelated feedback on head", () =>

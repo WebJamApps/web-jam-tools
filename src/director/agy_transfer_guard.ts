@@ -7,6 +7,7 @@ import { verifyStoppedWorker } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
 import { githubOriginMatches } from "./origin.ts";
+import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
 
 export async function verifyAgyTransfer(
   runId: string,
@@ -24,6 +25,7 @@ export async function verifyAgyTransfer(
   ) return false;
   const intent = saved.record.transferIntents?.find((item) => item.id === transferId);
   const current = activeAssignment(saved.record, key);
+  const handoff = current?.handoffs.at(-1);
   const previous = saved.record.assignments.find((item) =>
     item.key.toLowerCase() === key.toLowerCase() &&
     item.handoffs.at(-1)?.id === intent?.previousHandoffId
@@ -31,9 +33,12 @@ export async function verifyAgyTransfer(
   if (
     !intent || intent.status !== "launching" ||
     intent.assignment.toLowerCase() !== key.toLowerCase() || intent.workerLabel !== "Neon" ||
-    !current || current.status !== "intended" || current.worker.tool !== "agy" ||
+    !current || !handoff || current.status !== "intended" || current.worker.tool !== "agy" ||
     current.worker.model !== model || model !== "gemini-4-neon-high" ||
-    current.handoffs.at(-1)?.id !== intent.nextHandoffId || !previous ||
+    handoff.id !== intent.nextHandoffId ||
+    (handoff.coordinatorGeneration !== undefined &&
+      handoff.coordinatorGeneration !== saved.record.coordinator.generation) ||
+    !previous ||
     previous.status !== "released" ||
     previous.worker.sessionRef !== intent.previousSession || !current.worktree ||
     current.worktree !== intent.worktree ||
@@ -42,10 +47,18 @@ export async function verifyAgyTransfer(
     Date.parse(intent.capacityValidUntil) <= Date.now() ||
     hasBlockingQuestion(saved.record, key, assignmentAllowances(current, intent.reviewer))
   ) return false;
+  if (handoff.terminalOrigin) {
+    const originMatch = sameTerminalOrigin(
+      handoff.terminalOrigin,
+      await resolveTerminalOrigin(options),
+    );
+    if (originMatch !== true) return false;
+  }
   if (
     await Deno.realPath(cwd) !== await Deno.realPath(intent.worktree) ||
     await worktreeFingerprint(cwd) !== intent.worktreeDigest ||
-    !await verifyStoppedWorker(previous, options, true)
+    !await verifyStoppedWorker(previous, options, true) ||
+    !await agyCheckoutIdle(cwd, handoff.started?.sessionRef, options)
   ) return false;
   const head = await new Deno.Command("git", {
     args: ["rev-parse", "HEAD"],

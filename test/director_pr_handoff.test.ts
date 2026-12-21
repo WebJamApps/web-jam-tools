@@ -96,6 +96,8 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
       "high",
       target.worktree,
       target.instructions,
+      "--minimums",
+      '{"codex":0.1}',
     ], { director: options, prHandoffSource: source }) as {
       key: string;
       handoffId: string;
@@ -107,6 +109,9 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
     const saved = await readRun(run.runId, options);
     assert("record" in saved);
     assertEquals(saved.record.assignments[0].prAction?.head, head);
+    assertEquals(saved.record.assignments[0].handoffs.at(-1)?.allowanceReservation?.minimums, {
+      codex: 0.1,
+    });
     await assertRejects(() => preparePrHandoff(run.runId, target, source, options));
   }));
 
@@ -114,7 +119,11 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
-    const options = fixture.options(SESSION_A);
+    let remaining = 0.9;
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "claude-code": [remaining] }),
+      allowanceMinimums: { "claude-code": 0.1 },
+    });
     const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
     const pr = {
       repository: repo,
@@ -206,6 +215,18 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
     );
     assertEquals(calls, 0);
     currentHead = head;
+    remaining = 0;
+    await assertRejects(
+      () =>
+        launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
+          director: options,
+          launchClaude: launch,
+        }),
+      Error,
+      "allowance is unavailable",
+    );
+    assertEquals(calls, 0);
+    remaining = 0.9;
     await launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
       director: options,
       launchClaude: launch,
@@ -223,7 +244,10 @@ Deno.test("Claude PR launch records pre-start busy refusal without consuming and
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
-    const options = fixture.options(SESSION_A);
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "claude-code": [0.9] }),
+      allowanceMinimums: { "claude-code": 0.1 },
+    });
     const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
     const makePr = (number: number) => ({
       repository: repo,
@@ -365,7 +389,10 @@ Deno.test("Antigravity PR launch preserves durable wrapper refusal and holds pos
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
-    const options = fixture.options(SESSION_A);
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9] }),
+      allowanceMinimums: { "agy-gemini": 0.1 },
+    });
     const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
     const makePr = (number: number) => ({
       repository: repo,

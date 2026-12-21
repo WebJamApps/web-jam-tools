@@ -14,7 +14,7 @@ export async function verifyNewWorkPolicy(
   target: { repository: string; number: number; worker: WorkerRef },
   source: {
     discover: DiscoveryProducer;
-    plan: () => Promise<PlanEvidence>;
+    plan: (excludeOwnIntended?: { key: string; worker: WorkerRef }) => Promise<PlanEvidence>;
     queue: QueueSource;
     reviewRanks?: () => Promise<ReviewRanks>;
   },
@@ -31,7 +31,7 @@ export async function verifyNewWorkPolicy(
         item.worker.effort === target.worker.effort)
     )
     .map((item) => item.key.toLowerCase());
-  const evidence = await source.plan();
+  const evidence = await source.plan({ key, worker: target.worker });
   const tracked = splitTrackedWork(run.record.scope, snapshot, active);
   const plan = planDiscovery(snapshot, {
     ...evidence,

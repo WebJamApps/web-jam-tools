@@ -6,6 +6,7 @@ import type { RecoverySources } from "./recovery.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
+import { agyCheckoutIdle, agyWorkerIdle } from "./terminal_capacity.ts";
 
 async function idle(assignment: Assignment, options: DirectorOptions): Promise<boolean> {
   const session = assignment.worker.sessionRef;
@@ -26,7 +27,14 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
     ) throw new Error("Codex worker turn is not terminal");
     return true;
   }
-  const args = assignment.worker.tool === "agy" ? ["-x", "agy"] : ["-f", `claude.*${session}`];
+  if (assignment.worker.tool === "agy") {
+    return await agyWorkerIdle(
+      session,
+      assignment.worktree ?? assignment.prAction?.worktree,
+      options,
+    );
+  }
+  const args = ["-f", `claude.*${session}`];
   const result = await new Deno.Command("pgrep", {
     args,
     stdin: "null",
@@ -38,7 +46,7 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
   throw new Error("Worker process state is unavailable");
 }
 
-async function prestartIdle(assignment: Assignment): Promise<boolean> {
+async function prestartIdle(assignment: Assignment, options: DirectorOptions): Promise<boolean> {
   const handoff = assignment.handoffs.at(-1);
   if (assignment.worker.tool === "agy") {
     if (!handoff || !/^[A-Za-z0-9_-]{1,128}$/.test(handoff.id)) {
@@ -52,7 +60,9 @@ async function prestartIdle(assignment: Assignment): Promise<boolean> {
     }).output();
     if (wrapper.code === 0) return false;
     if (wrapper.code !== 1) throw new Error("Launcher state is unavailable");
-    return true;
+    const checkout = assignment.worktree ?? assignment.prAction?.worktree;
+    if (!checkout) throw new Error("Attempt checkout is unavailable");
+    return await agyCheckoutIdle(checkout, undefined, options);
   }
   if (assignment.worker.tool === "claude-code") {
     if (!handoff || !/^[A-Za-z0-9_-]{1,128}$/.test(handoff.id)) {
@@ -97,7 +107,9 @@ export function localRecoverySource(
       } catch { /* Unknown identity or process state retains the hold. */ }
     } else if (prestartRefusalReason(assignment)) {
       try {
-        worker = await (dependencies.idle ?? prestartIdle)(assignment) ? "stopped" : "running";
+        worker = await (dependencies.idle ?? ((item) => prestartIdle(item, options)))(assignment)
+          ? "stopped"
+          : "running";
       } catch { /* Unknown process state retains the hold. */ }
     }
     const expected = assignment.worktreeDigest ??

@@ -216,6 +216,16 @@ Deno.test("restart inspection verifies refused pre-start PR launches for agy and
     conflicting.kill();
     await conflicting.status;
     assertEquals((await inspect(refused)).worker, "stopped");
+    const sameCheckout = localRecoverySource({
+      readAgyProcesses: () =>
+        Promise.resolve([{ pid: 42, cwd: refused.worktree, conversationId: "other-neon" }]),
+    }, { fingerprint: () => Promise.resolve("d".repeat(64)) });
+    assertEquals((await sameCheckout(refused)).worker, "running");
+    const distinctCheckout = localRecoverySource({
+      readAgyProcesses: () =>
+        Promise.resolve([{ pid: 43, cwd: otherCheckout, conversationId: "other-neon" }]),
+    }, { fingerprint: () => Promise.resolve("d".repeat(64)) });
+    assertEquals((await distinctCheckout(refused)).worker, "stopped");
   } finally {
     try {
       conflicting.kill();

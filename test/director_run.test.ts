@@ -365,7 +365,11 @@ Deno.test("one owner per assignment across runs", () =>
     await fx.session(SESSION_B);
     await fx.invocation(SESSION_B, "urgent issues web-jam-back");
     const urgent = await startRun(URGENT_SCOPE, fx.options(SESSION_B));
-    const claim = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
+    const capacity = {
+      readAllowanceBalances: () => Promise.resolve({ "claude-code": [0.9], codex: [0.9] }),
+      allowanceMinimums: { "claude-code": 0.1, codex: 0.1 },
+    };
+    const claim = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A, capacity));
     assertEquals(activeAssignment(await recordOf(fx, epic.runId), KEY)?.status, "intended");
     const before = await snapshot(fx.stateDir);
     await refused(
@@ -383,7 +387,7 @@ Deno.test("one owner per assignment across runs", () =>
     await claimAssignment(
       urgent.runId,
       { ...OPUS, repository: "WebJamApps/web-jam-back" },
-      fx.options(SESSION_B),
+      fx.options(SESSION_B, capacity),
     );
 
     await recordOutcome(epic.runId, KEY, claim.handoffId, { exitCode: 0 }, fx.options(SESSION_A));
@@ -400,7 +404,7 @@ Deno.test("one owner per assignment across runs", () =>
       "Josh moved it to the Urgent run",
       fx.options(SESSION_A),
     );
-    const moved = await claimAssignment(urgent.runId, OPUS, fx.options(SESSION_B));
+    const moved = await claimAssignment(urgent.runId, OPUS, fx.options(SESSION_B, capacity));
     assertEquals(moved.key, KEY);
   }));
 

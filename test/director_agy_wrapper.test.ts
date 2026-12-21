@@ -109,3 +109,63 @@ Deno.test("Director agy wrapper runs one scrubbed turn with normal permissions",
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test("PR, transfer, and resume wrappers do not block on an unrelated running agy process", async () => {
+  const root = await Deno.makeTempDir({ prefix: "director-agy-two-neon-wrapper-" });
+  const bin = join(root, "bin");
+  await Deno.mkdir(bin);
+  try {
+    // Simulate another Neon worker or idle agy process running (pgrep -x agy exits 0!).
+    const scripts: Record<string, string> = {
+      pgrep: "#!/usr/bin/env bash\necho 99999\nexit 0\n",
+      deno: "#!/usr/bin/env bash\nexit 0\n",
+      agy: '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "$HOME/agy-args"\n',
+    };
+    for (const [name, body] of Object.entries(scripts)) {
+      await Deno.writeTextFile(join(bin, name), body);
+      await Deno.chmod(join(bin, name), 0o755);
+    }
+    for (
+      const args of [
+        [
+          "--director-pr-action",
+          "run",
+          "pr:WebJamApps/tools#7",
+          "handoff",
+          "gemini-4-neon-high",
+          "/pr-review WebJamApps/tools#7",
+        ],
+        [
+          "--director-transfer",
+          "run",
+          "WebJamApps/tools#7",
+          "transfer",
+          "gemini-4-neon-high",
+          "continue transfer",
+        ],
+        [
+          "--director-resume",
+          "run",
+          "WebJamApps/tools#7",
+          "continuation",
+          "conv-neon-1",
+          "gemini-4-neon-high",
+          "continue work",
+        ],
+      ]
+    ) {
+      const result = await new Deno.Command("bash", {
+        args: [script, ...args],
+        clearEnv: true,
+        env: { HOME: root, USER: "fixture", PATH: `${bin}:${Deno.env.get("PATH") ?? ""}` },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(result.code, 0, `${args[0]} failed: ${decoder.decode(result.stderr)}`);
+      const recorded = await Deno.readTextFile(join(root, "agy-args"));
+      assertStringIncludes(recorded, "gemini-4-neon-high");
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});

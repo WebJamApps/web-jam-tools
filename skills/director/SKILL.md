@@ -66,7 +66,7 @@ example:
 ```json
 {
   "digest": "<challenge digest>",
-  "places": 2,
+  "places": 3,
   "minimums": { "codex": 0.1 },
   "choices": [
     {
@@ -83,13 +83,25 @@ example:
 }
 ```
 
-`places` is the team limit before accounting for the listed activity, at most two. Include only
-choices within Josh's request, and set it to zero when any other activity is unknown. The command
-independently checks the live model lane, recorded ownership, review eligibility and known provider
-capacity; unknown capacity stays on hold. Reassess after the challenge changes or a new session
-takes ownership. An issue with historical related work stays on hold until its contributors can be
-verified. During resume, if fresh planning judgments are required, use these same commands and then
-retry `resume <run-id>`.
+`places` is the Director terminal budget before accounting for live local work — at most three per
+"Counting live work in a terminal" in the design (the Director exception to the general team cap).
+Include only choices within Josh's request, and set it to zero when any other activity in this
+terminal is unknown. A lower budget is respected on resume until a fresh assessment changes it.
+Live background jobs are counted per verified terminal; finished workers release their place while
+preserving ownership, and a direct review Astra performs in the coordinator session takes no
+background place. The command independently checks the live model lane, recorded ownership,
+review eligibility and known provider capacity; unknown capacity stays on hold. Reassess after the
+challenge changes or a new session takes ownership. An issue with historical related work stays on
+hold until its contributors can be verified. During resume, if fresh planning judgments are
+required, use these same commands and then retry `resume <run-id>`.
+
+Stay with the run Josh selected and follow "When another Director owns the work" in the design
+when reporting progress, checking dependencies, or handling ownership across runs.
+
+Two Directors may run Neon concurrently in separate Antigravity conversations and isolated
+checkouts ("Two Directors using Neon" in the design). Never infer worker ownership from model name,
+newest conversation or process presence; check shared allowance reservations under the ownership
+lock and keep Neon self-review forbidden across conversations.
 
 For a held issue worker, first refresh and attest the remaining plan, then run
 `reconcile-held <run-id> <assignment-key>`. Director rereads the queue, current labels,
@@ -129,7 +141,12 @@ verification. Check current prerequisites, active work, model eligibility, separ
 an independent reviewer before each handoff. Use `dispatch-agy`, `dispatch-claude`, or
 `handoff-codex` with the exact tool, model and effort selected by the plan; use the returned handoff
 and observed worker identity to track progress. Use `prepare-pr`, `launch-pr`, and `finish-pr` for
-review and repair work. Invoke the command with `--help` for exact argument forms. A missing, stale
+review and repair work.
+For PR-only work and continuations, pass a final `--minimums` JSON argument with the estimated
+remaining fraction for each measured worker and reviewer allowance, for example
+`--minimums '{"agy-gemini":0.1,"codex":0.1}'`. When concurrent reservations lack usable estimates,
+Director holds the competing launch until the missing evidence is available.
+Invoke the command with `--help` for exact argument forms. A missing, stale
 or ambiguous evidence result is a hold, never permission to substitute an assumed value. For a
 native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after
 spawning it and again after its turn ends. The second observation records a verified terminal turn;

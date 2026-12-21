@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   CodexCapacityCache,
@@ -12,12 +12,41 @@ import {
   readCodexSnapshot,
   WEEKLY_WINDOW_MINUTES,
 } from "../src/director/codex_capacity.ts";
-import { HUMAN_META, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  HUMAN_META,
+  SESSION_A,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+import { claimAssignment, startRun } from "../src/director/run.ts";
 
 const NOW = new Date("2026-12-20T18:11:00.000Z");
 const FUTURE_RESET_1 = Math.floor(Date.parse("2026-12-20T22:00:00.000Z") / 1000);
 const FUTURE_RESET_2 = Math.floor(Date.parse("2026-12-27T18:00:00.000Z") / 1000);
 const PAST_RESET = Math.floor(Date.parse("2026-12-20T17:00:00.000Z") / 1000);
+
+Deno.test("locked reservation respects live account denial even with positive fractions", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A, {
+      now: () => NOW,
+      readExternalJobs: () => Promise.resolve([]),
+      readCodexAccount: () => Promise.resolve(accountResponse({ ordinaryUsageAllowed: false })),
+      allowanceMinimums: { codex: 0.1 },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    await assertRejects(
+      () =>
+        claimAssignment(run.runId, {
+          repository: EPIC_SCOPE.repository,
+          number: 9001,
+          skill: "work-issue",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+        }, options),
+      Error,
+      "allowance is unavailable",
+    );
+  }));
 
 function sessionEvent(
   rateLimits: Record<string, unknown>,

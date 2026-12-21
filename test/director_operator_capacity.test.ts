@@ -711,7 +711,7 @@ Deno.test("availability report is session-bound, never hides fresh provider read
       },
     });
 
-    // At t0, Astra has one review slot so the longer verified Opus task (#2356) is the candidate.
+    // At t0, both tasks fit the two available places and Astra's remaining Codex review allowance.
     const initialPlan = await directorCommand(["plan", run.runId], makeOptions(t0)) as Array<{
       key: string;
       status: string;
@@ -720,7 +720,7 @@ Deno.test("availability report is session-bound, never hides fresh provider read
       initialPlan.map((row) => [row.key, row.status]),
       [
         [`${EPIC_SCOPE.repository.toLowerCase()}#2356`, "candidate"],
-        [`${EPIC_SCOPE.repository.toLowerCase()}#2355`, "waiting"],
+        [`${EPIC_SCOPE.repository.toLowerCase()}#2355`, "candidate"],
       ],
     );
 
