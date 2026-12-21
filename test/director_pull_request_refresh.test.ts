@@ -137,3 +137,18 @@ Deno.test("oldest-first refresh resolves missing dates and preserves creation or
     `${repo}#1`,
   );
 });
+
+Deno.test("a reopened PR keeps its original place when new PRs arrive", async () => {
+  const first = { ...pr(1), createdAt: "2019-01-01T00:00:00Z" };
+  const newer = { ...pr(2), createdAt: "2021-01-01T00:00:00Z" };
+  const prior: TrackedPullRequest[] = [{ pullRequest: { ...first, state: "closed" } }];
+  const source = {
+    open: () => Promise.resolve([newer, first]),
+    read: () => Promise.reject(new Error("unexpected read")),
+    baseTip: () => Promise.resolve(tip),
+  };
+  const refreshed = await refreshPullRequests(source, repo, prior, "oldest-first");
+  assertEquals(refreshed.map((item) => item.pullRequest.number), [1, 2]);
+  assertEquals(refreshed[0].pullRequest.state, "open");
+  assertEquals(refreshed[0].approval, undefined);
+});
