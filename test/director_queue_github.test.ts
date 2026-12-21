@@ -11,10 +11,14 @@ Deno.test("queue ownership recognizes only the exact independently observed repa
       checkout = join(root, "repair"),
       other = join(root, "other");
     await Deno.mkdir(repo, { recursive: true });
+    // Host Git configuration can rewrite the fixture's origin; keep this repository isolated.
+    const env = { HOME: root, PATH: Deno.env.get("PATH") ?? "", GIT_CONFIG_NOSYSTEM: "1" };
     const git = async (cwd: string, args: string[]) => {
       const result = await new Deno.Command("git", {
         args,
         cwd,
+        clearEnv: true,
+        env,
         stdin: "null",
         stdout: "piped",
         stderr: "piped",
@@ -56,6 +60,8 @@ Deno.test("queue ownership recognizes only the exact independently observed repa
         const result = await new Deno.Command("git", {
           args,
           cwd,
+          clearEnv: true,
+          env,
           stdin: "null",
           stdout: "piped",
           stderr: "null",
