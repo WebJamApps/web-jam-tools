@@ -732,7 +732,7 @@ Deno.test("runPush: confirmed force-with-lease can update a rewritten feature br
         return true;
       },
     });
-    assertEquals(confirmedBranch, "probe-branch");
+    assertEquals(confirmedBranch, "feature branch 'probe-branch' to 'origin/probe-branch'");
     assertEquals(code, 0);
     const remoteHead = await env.git(["ls-remote", "origin", "refs/heads/probe-branch"]);
     assertEquals(remoteHead.split(/\s+/)[0], await env.git(["rev-parse", "HEAD"]));
@@ -754,7 +754,7 @@ Deno.test("confirmForcePush: only asks in a terminal and requires an affirmative
   assertEquals(confirmForcePush("probe-branch", () => true, () => false), false);
   assertEquals(
     confirmForcePush("probe-branch", () => true, (message) => {
-      assertStringIncludes(message, "'probe-branch' to origin with --force-with-lease");
+      assertStringIncludes(message, "probe-branch with --force-with-lease");
       return true;
     }),
     true,
@@ -1230,8 +1230,10 @@ Deno.test("resolution failure never grants a fix run or falls back to another ty
     ...deps,
     prepareComment: () => Promise.resolve(),
     postComment: () => Promise.resolve(0),
-    confirmForce: () => {
-      throw new Error("active fix must never ask");
+    confirmForce: (target) => {
+      assertStringIncludes(target, targetRepo + " PR #1318");
+      assertStringIncludes(target, "to 'origin/probe-branch'");
+      return true;
     },
     spawnPush: (args) => {
       assertEquals(args.at(-1), "refs/heads/probe-branch:refs/heads/probe-branch");
@@ -1330,8 +1332,12 @@ Deno.test("push: a typed CircleCI build or job link resolves to its open pull re
     ...circleDeps(`https://circleci.com/gh/${targetRepo}/2856`, build2856),
     prepareComment: () => Promise.resolve(),
     postComment: () => Promise.resolve(0),
-    confirmForce: () => {
-      throw new Error("an active fix run never asks");
+    confirmForce: (target) => {
+      assertStringIncludes(
+        target,
+        targetRepo + " PR #1318 from local 'fix-pr/1318' to 'origin/probe-branch'",
+      );
+      return true;
     },
     spawnPush: (args) => {
       refspec = args.at(-1)!;
@@ -1567,25 +1573,27 @@ async function createFixFixture(surface: Surface) {
 }
 
 for (const surface of ["claude", "agy", "codex"] as const) {
-  Deno.test(`${surface}: real Deno task pushes a rebased branch only for the closed fix-run case list`, async () => {
+  Deno.test(`${surface}: real Deno task preserves standalone confirmation even in a verified fix run`, async () => {
     const fixture = await createFixFixture(surface);
     try {
       await fixture.git(["push", "-q", "-u", "origin", "probe-branch"]);
       await Deno.writeTextFile(`${fixture.repoDir}/file.txt`, "rebased probe\n");
       await fixture.git(["commit", "-qam", "changed probe"]);
-      // The remote stays at its original probe commit, while local HEAD replaces it.
-      await fixture.git(["reset", "--soft", "HEAD~1"]);
-      await fixture.git(["commit", "--amend", "-qm", "rebased probe"]);
+      // Keep this history fast-forwardable for the ordinary push cases.
       const forceArgs = ["--force-with-lease", "--fix-comment", "c.md"];
       const cases = [
-        { texts: [fixCall.text], args: forceArgs, ok: true },
+        { texts: [fixCall.text], args: forceArgs, rule: "force-with-lease-confirmation" },
         {
           texts: ["/fix-pr https://github.com/WebJamApps/web-jam-tools/pull/1318"],
           args: forceArgs,
-          ok: true,
+          rule: "force-with-lease-confirmation",
         },
-        { texts: ["/fix-pr 1318"], args: forceArgs, ok: true },
-        { texts: [fixCall.text, "also bump the version"], args: forceArgs, ok: true },
+        { texts: ["/fix-pr 1318"], args: forceArgs, rule: "force-with-lease-confirmation" },
+        {
+          texts: [fixCall.text, "also bump the version"],
+          args: forceArgs,
+          rule: "force-with-lease-confirmation",
+        },
         { texts: [fixCall.text], args: ["--fix-comment", "c.md"], ok: true },
         { texts: [fixCall.text], args: ["--force-with-lease"], rule: "missing-fix-comment" },
         { texts: [fixCall.text], args: [], rule: "missing-fix-comment" },
@@ -1695,7 +1703,7 @@ for (const surface of ["claude", "agy", "codex"] as const) {
         await fixture.writeSession(["$fix-pr web-jam-tools#1318", "yes"]);
         assertEquals(
           (await runDenoTaskPush(forceArgs, fixture.repoDir, true, fixture.shellEnv)).code,
-          0,
+          1,
         );
       }
     } finally {
@@ -1855,10 +1863,56 @@ Deno.test("web-jam-tools#1916: closed 13-row case list for fix-pr/<number> throw
     lookupPullRequest: () => Promise.resolve(pr),
     prepareComment: () => Promise.resolve(),
     postComment: () => Promise.resolve(0),
-    confirmForce: () => {
-      throw new Error("must not prompt");
-    },
+    confirmForce: () => true,
   });
+
+  const args = ["--fix-comment", "/tmp/c.md", "--force-with-lease"];
+  for (const branch of ["fix-pr/1907", pr1907.headRefName]) {
+    const events: string[] = [];
+    const attempt = (answer: boolean | Error, flags = args) =>
+      runPush(flags, undefined, {
+        ...baseDeps(pr1907Call, pr1907),
+        branch,
+        prepareComment: () => {
+          events.push("prepare");
+          return Promise.resolve();
+        },
+        confirmForce: (target) => {
+          events.push(target);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+        spawnPush: () => {
+          events.push("push");
+          return Promise.resolve(0);
+        },
+        postComment: () => {
+          events.push("post");
+          return Promise.resolve(0);
+        },
+      });
+    const target = targetRepo + " PR #1907 from local '" + branch + "' to 'origin/agy/1894-fix'";
+    for (const answer of [false, new Error("no terminal"), true, false]) {
+      events.length = 0;
+      assertEquals(await attempt(answer), answer === true ? 0 : 1);
+      assertEquals(events, ["prepare", target, ...(answer === true ? ["push", "post"] : [])]);
+    }
+    events.length = 0;
+    assertEquals(await attempt(false, args.slice(0, 2)), 0);
+    assertEquals(events, ["prepare", "push", "post"]);
+    for (
+      const partial of [["--director-run"], ["--handoff", "unknown"], [
+        "--director-run",
+        "wrong",
+        "--assignment",
+        "bad",
+      ]]
+    ) {
+      events.length = 0;
+      assertEquals(await attempt(true, [...args, ...partial]), 1);
+      assertEquals(events, []);
+    }
+  }
 
   // Row 1: fix-pr/1907 + active PR 1907 + --fix-comment + --force-with-lease -> pushes cross-branch refspec
   let seenArgs: string[] = [];
@@ -2040,7 +2094,7 @@ Deno.test("web-jam-tools#1916: closed 13-row case list for fix-pr/<number> throw
   assertEquals(seenArgs, ["push", "-u", "origin", "refs/heads/feat/other:refs/heads/feat/other"]);
 });
 
-Deno.test("web-jam-tools#1916: end-to-end throwaway fix-pr/<number> worktree pushes to pr.headRefName and leaves sibling worktree untouched", async () => {
+Deno.test("web-jam-tools#1916: unconfirmed throwaway fix preserves the destination and sibling worktree", async () => {
   const fixture = await createFixFixture("claude");
   const wtDir = `${fixture.tempDir}/fix-pr-1318`;
   try {
@@ -2084,7 +2138,7 @@ Deno.test("web-jam-tools#1916: end-to-end throwaway fix-pr/<number> worktree pus
       remoteBefore,
     );
 
-    // Inside active fix-pr run, deno task push pushes fix-pr/1318 -> refs/heads/probe-branch with --force-with-lease
+    // Even a verified fix cannot confirm a noninteractive force push.
     await fixture.writeSession([fixCall.text]);
     await Deno.writeTextFile(`${wtDir}/c.md`, "Fixed.\n\n🤖 Fixed by Claude Code — Claude Opus\n");
     const allowed = await runDenoTaskPush(
@@ -2093,9 +2147,13 @@ Deno.test("web-jam-tools#1916: end-to-end throwaway fix-pr/<number> worktree pus
       true,
       fixture.shellEnv,
     );
-    assertEquals(allowed.code, 0, allowed.stderr);
-    const remoteAfter = await fixture.git(["ls-remote", "origin", "refs/heads/probe-branch"]);
-    assertEquals(remoteAfter.split(/\s+/)[0], throwawayHead);
+    assertEquals(allowed.code, 1, allowed.stderr);
+    assertStringIncludes(allowed.stderr, "force-with-lease-confirmation");
+    assertEquals(
+      await fixture.git(["ls-remote", "origin", "refs/heads/probe-branch"]),
+      remoteBefore,
+    );
+    assertEquals(await runWtGit(["rev-parse", "HEAD"]), throwawayHead);
     // Remote must NOT gain a stray fix-pr/1318 branch
     assertEquals(await fixture.git(["ls-remote", "origin", "refs/heads/fix-pr/1318"]), "");
     // Sibling worktree holding probe-branch must stay untouched
