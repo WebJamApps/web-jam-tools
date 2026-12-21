@@ -61,9 +61,14 @@ import {
   type NativeContinuationRead,
   type NativeDelivery,
   newRunRecord,
+  type ContinuationEvidenceSource,
+  type ContinuationLaunchEvidence,
+  type ContinuationRecoveryDecision,
+  type ContinuationRecoveryKind,
   NOTICE_SCHEMA,
   observeContinuation,
   type PendingQuestion,
+  recordContinuationRecovery,
   recordHandoffOutcome,
   recordLaunchRefusal,
   recordNativeRead,
@@ -1000,6 +1005,7 @@ function changeRun(
           "recoveryPending",
           "recoveryHolds",
           "prRecoveryDecisions",
+          "continuationRecoveryDecisions",
           "coordinatorAlerts",
         ].some((
           key,
@@ -3316,14 +3322,14 @@ export function claimContinuation(
   });
 }
 
-/** Attach a single native follow-up to its already reserved continuation. */
+/** Attach external transcript delivery evidence to its already reserved continuation. */
 export function recordExternalContinuation(
   runId: string,
   key: string,
   id: string,
   evidence: import("./external_receipt.ts").ExternalReceipt,
   digest: string,
-  repairRefsDigest: string,
+  repairRefsDigest?: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return changeRun(
@@ -3331,12 +3337,16 @@ export function recordExternalContinuation(
     (record) => {
       requireRecovered(record, key);
       const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
+      const expectedDigest = assignment?.worktreeDigest ??
+        (assignment?.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
       if (
         !assignment || !["claude-code", "agy"].includes(assignment.worker.tool) ||
         !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
         assignment.worker.sessionRef !== evidence.sessionId ||
-        assignment.worktreeDigest !== digest ||
-        !/^[a-f0-9]{64}$/.test(repairRefsDigest)
+        !/^[a-f0-9]{64}$/i.test(digest) || expectedDigest !== digest ||
+        (assignment.skill === "fix-pr"
+          ? !repairRefsDigest || !/^[a-f0-9]{64}$/.test(repairRefsDigest)
+          : repairRefsDigest !== undefined)
       ) {
         throw new DirectorRefusal(
           "conflict",
@@ -3346,13 +3356,273 @@ export function recordExternalContinuation(
       continuation.external = {
         ...evidence,
         coordinatorSessionId: record.coordinator.sessionId,
-        repairRefsDigest,
+        ...(repairRefsDigest ? { repairRefsDigest } : { worktreeDigest: digest }),
       };
       return record;
     },
     true,
     options,
   );
+}
+
+/** Durably bind pre-delivery launch metadata (launcher PID/startTime, token digest, checkout) before invoking the wrapper/provider. */
+export function recordContinuationLaunch(
+  runId: string,
+  key: string,
+  id: string,
+  launch: Omit<ContinuationLaunchEvidence, "updatedAt">,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key);
+      const continuation = assignment?.continuation;
+      if (
+        !assignment || assignment.status !== "dispatched" ||
+        assignment.worker.tool !== launch.tool || !assignment.worktree ||
+        !continuation || continuation.id !== id || continuation.outcome || continuation.launch ||
+        (continuation.coordinatorGeneration !== undefined &&
+          continuation.coordinatorGeneration !== record.coordinator.generation) ||
+        !["reserved", "delivering"].includes(launch.state) ||
+        !/^[a-f0-9]{64}$/i.test(launch.promptDigest) ||
+        !/^[a-f0-9]{64}$/i.test(launch.worktreeDigest)
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The continuation launch evidence cannot be attached to this attempt",
+        );
+      }
+      continuation.launch = {
+        ...launch,
+        updatedAt: nowIso(options),
+      };
+      return record;
+    },
+    true,
+    options,
+  );
+}
+
+/**
+ * Atomically record the trusted launcher's final decision before returning ("refused") or before
+ * handing control to the provider ("delivering"). Only transitions a live "reserved" attempt.
+ */
+export function transitionContinuationLaunch(
+  runId: string,
+  key: string,
+  id: string,
+  transition:
+    | { state: "delivering"; expectedTokenDigest?: string }
+    | { state: "refused"; refusalCode: string; refusalReason?: string; expectedTokenDigest?: string },
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
+    const execute = async () =>
+      await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while recording launcher state",
+          );
+        }
+        const record = await readOwned(runId, identity, options, call);
+        requireRecovered(record, key);
+        const assignment = activeAssignment(record, key);
+        const continuation = assignment?.continuation;
+        const launch = continuation?.launch;
+        if (
+          !assignment || assignment.status !== "dispatched" || !continuation ||
+          continuation.id !== id || continuation.outcome !== undefined || !launch ||
+          launch.state !== "reserved" ||
+          (continuation.coordinatorGeneration !== undefined &&
+            continuation.coordinatorGeneration !== record.coordinator.generation) ||
+          (transition.expectedTokenDigest !== undefined &&
+            launch.tokenDigest !== transition.expectedTokenDigest)
+        ) {
+          throw new DirectorRefusal("conflict", "The continuation launch reservation is not active");
+        }
+        const now = nowIso(options);
+        if (transition.state === "refused") {
+          if (!/^[a-z0-9-]+$/.test(transition.refusalCode)) {
+            throw new DirectorRefusal("conflict", "Invalid launcher refusal code");
+          }
+          continuation.launch = {
+            ...launch,
+            state: "refused",
+            refusalCode: transition.refusalCode,
+            ...(transition.refusalReason?.trim()
+              ? { refusalReason: transition.refusalReason.trim() }
+              : {}),
+            updatedAt: now,
+          };
+        } else {
+          continuation.launch = {
+            ...launch,
+            state: "delivering",
+            updatedAt: now,
+          };
+        }
+        return await save(record, options);
+      }, options);
+    if (transition.state === "delivering") {
+      return await withFileLock(ownershipLockPath(options), async () => {
+        const entries = await listRuns(options);
+        if (entries.some((entry) => "unreadable" in entry)) {
+          throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+        }
+        return await execute();
+      }, options);
+    }
+    return await execute();
+  });
+}
+
+/**
+ * Resolve an unresolved issue continuation under both the cross-run ownership lock and run lock.
+ * When `retry` is true and a pre-delivery refusal is proven, atomically reserves ONE successor
+ * before releasing the locks so competing recoveries find that successor and never double-deliver.
+ */
+export function resolveIssueContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  evaluate: (
+    record: RunRecord,
+    runs: RunRecord[],
+  ) => Promise<{
+    decision: ContinuationRecoveryKind;
+    evidenceSource: ContinuationEvidenceSource;
+    reason: string;
+    clearHold?: boolean;
+    reserveSuccessor?: boolean;
+    finished?: {
+      turnStatus: "finished" | "blocked" | "failed";
+      observableChange: boolean;
+      observedEffort: string;
+      observedUltracode: "on" | "off" | "unknown";
+      worktreeDigest: string;
+    };
+  }>,
+  options: DirectorOptions = {},
+): Promise<{
+  alreadyRecovered: boolean;
+  record: RunRecord;
+  decision: ContinuationRecoveryDecision;
+  successorContinuationId?: string;
+}> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      await recheckIdentity(identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Director invocation changed while waiting for ownership",
+        );
+      }
+      const entries = await listRuns(options);
+      if (entries.some((entry) => "unreadable" in entry)) {
+        throw new DirectorRefusal("unreadable", "Issue ownership is unreadable");
+      }
+      const runs = entries.flatMap((entry) => "record" in entry ? [entry.record] : []);
+      for (const other of runs) {
+        if (other.runId === runId) continue;
+        if (activeAssignment(other, key)) {
+          throw new DirectorRefusal("conflict", `Another run (${other.runId}) owns ${key}`);
+        }
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for the run lock",
+          );
+        }
+        const record = await readOwned(runId, identity, options, call);
+        if (record.recoveryPending !== undefined) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The run must finish restart reconciliation before recovering a continuation",
+          );
+        }
+        const existingFinal = record.continuationRecoveryDecisions?.find((item) =>
+          item.continuationId === continuationId &&
+          item.key.toLowerCase() === key.toLowerCase() &&
+          (item.decision === "refused-before-delivery" ||
+            item.decision === "message-arrived-finished")
+        );
+        if (existingFinal) {
+          return {
+            alreadyRecovered: true,
+            record,
+            decision: existingFinal,
+            ...(existingFinal.successorContinuationId
+              ? { successorContinuationId: existingFinal.successorContinuationId }
+              : {}),
+          };
+        }
+        const refreshedRuns = runs.map((item) => item.runId === runId ? record : item);
+        const assessed = await evaluate(structuredClone(record), structuredClone(refreshedRuns));
+        const assignment = activeAssignment(record, key);
+        if (!assignment) {
+          throw new DirectorRefusal("conflict", `${key} has no active assignment in this run`);
+        }
+        let reserveMeta:
+          | {
+            successorId: string;
+            terminalOrigin?: TerminalOrigin;
+            allowanceReservation?: AllowanceReservation;
+          }
+          | undefined;
+        if (assessed.decision === "refused-before-delivery" && assessed.reserveSuccessor) {
+          const reserved = await reserveTerminalAndAllowance({
+            identity,
+            record,
+            runs: refreshedRuns,
+            assignment,
+            usePlanBudget: record.scope.kind !== "prs",
+            exclude: {
+              runId,
+              key,
+              handoffId: assignment.handoffs.at(-1)?.id,
+              continuationId,
+            },
+            options,
+          });
+          reserveMeta = {
+            successorId: crypto.randomUUID(),
+            ...reserved,
+          };
+        }
+        const next = recordContinuationRecovery(record, {
+          key,
+          continuationId,
+          decision: assessed.decision,
+          evidenceSource: assessed.evidenceSource,
+          reason: assessed.reason,
+          now: nowIso(options),
+          clearHold: assessed.clearHold,
+          finished: assessed.finished,
+          reserveSuccessor: reserveMeta,
+        });
+        const saved = await save(next, options);
+        const decision = saved.continuationRecoveryDecisions!.at(-1)!;
+        return {
+          alreadyRecovered: false,
+          record: saved,
+          decision,
+          ...(reserveMeta ? { successorContinuationId: reserveMeta.successorId } : {}),
+        };
+      }, options);
+    }, options);
+  });
 }
 
 /** Attach a single native follow-up to its already reserved continuation. */

@@ -1,7 +1,24 @@
 /** Rebuild advisory state after a takeover without retrying an uncertain external action. */
+import {
+  isUserTurnBoundary,
+  type TranscriptEntry,
+} from "../../hooks/lib/select_transcript_entry.ts";
+import { claudeSessionRecord } from "../../scripts/running-model.ts";
+import { verifyAgySession } from "./agy.ts";
+import { observeClaudeSettings, verifyClaudeSettings } from "./claude.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
+import {
+  deliverReservedAgyContinuation,
+  deliverReservedClaudeContinuation,
+  type ResumeAgyOptions,
+  type ResumeClaudeOptions,
+  verifyAgyWorktree,
+} from "./dispatch.ts";
+import { verifyExternalReceipt } from "./external_receipt.ts";
+import { invocationDigest } from "./invocation.ts";
 import type { PlanEvidence } from "./plan.ts";
 import { replanRun } from "./plan_run.ts";
+import { worktreeFingerprint } from "./progress.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
 import { revalidateOperatorLimits } from "./operator_capacity.ts";
 import {
@@ -10,9 +27,12 @@ import {
 } from "./native_continue.ts";
 import {
   ACTIVE_STATUSES,
+  activeAssignment,
   allowanceForWorker,
   type Assignment,
   assignmentAllowances,
+  type ContinuationRecord,
+  type ContinuationRecoveryDecision,
   hasBlockingQuestion,
   hasPendingWriteForPr,
   nativeDeliveryOwner,
@@ -27,10 +47,12 @@ import {
   type ReadUnder,
   recoverFailedPrLaunch,
   releaseRecoveryHold,
+  resolveIssueContinuation,
   resumeRun,
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import { workerChecks } from "./worker_notices.ts";
+import { agyWorkerIdle } from "./terminal_capacity.ts";
 
 function unresolvedIntent(
   record: import("./record.ts").RunRecord,
@@ -489,5 +511,880 @@ export async function resumeAndReconcile(
     ...(saved.scope.kind === "prs"
       ? { listRequest: await recoveredListRequest(saved, recoveryOptions) }
       : {}),
+  };
+}
+
+export interface TrustedLaunchTrace {
+  schema: 1;
+  source: "codex-rollout" | "launcher-trace";
+  complete: true;
+  runId: string;
+  key: string;
+  continuationId: string;
+  coordinatorSessionId: string;
+  coordinatorGeneration?: number;
+  workerTool: "agy" | "claude-code";
+  sessionRef: string;
+  model: string;
+  worktree: string;
+  startedAt: string;
+  stoppedAt: string;
+  stoppedBeforeProvider: true;
+  stoppedAtStage: "verifyCoordinator" | "agy_resume_guard" | "handle-agy-tasks.sh" | "preflight";
+  reason: string;
+  providerInvoked: false;
+  priorTurn?: string;
+}
+
+/** Verify that a supplied launch trace conclusively proves THIS exact older invocation stopped before provider entry. */
+export async function verifyTrustedLaunchTrace(
+  trace: unknown,
+  context: {
+    record: RunRecord;
+    assignment: Assignment;
+    continuation: ContinuationRecord;
+    realPath?: (path: string) => Promise<string>;
+  },
+): Promise<{ ok: true; reason: string; priorTurn?: string } | { ok: false; reason: string }> {
+  if (!trace || typeof trace !== "object" || Array.isArray(trace)) {
+    return { ok: false, reason: "Launch trace is missing or malformed" };
+  }
+  const t = trace as Record<string, unknown>;
+  if (t.schema !== 1) return { ok: false, reason: "Unsupported launch trace schema" };
+  if (t.source !== "codex-rollout" && t.source !== "launcher-trace") {
+    return {
+      ok: false,
+      reason: "Evidence source cannot prove pre-provider refusal for this invocation",
+    };
+  }
+  if (t.complete !== true) return { ok: false, reason: "Launch trace is incomplete" };
+  if (t.stoppedBeforeProvider !== true || t.providerInvoked !== false) {
+    return { ok: false, reason: "Launch trace does not prove the provider never ran" };
+  }
+  if (
+    !["verifyCoordinator", "agy_resume_guard", "handle-agy-tasks.sh", "preflight"].includes(
+      String(t.stoppedAtStage),
+    )
+  ) {
+    return { ok: false, reason: "Launch trace stop stage is not a verified pre-provider gate" };
+  }
+  if (typeof t.reason !== "string" || !t.reason.trim()) {
+    return { ok: false, reason: "Launch trace lacks a refusal reason" };
+  }
+  if (
+    t.runId !== context.record.runId ||
+    typeof t.key !== "string" ||
+    t.key.toLowerCase() !== context.assignment.key.toLowerCase() ||
+    t.continuationId !== context.continuation.id ||
+    t.workerTool !== context.assignment.worker.tool ||
+    t.sessionRef !== context.assignment.worker.sessionRef ||
+    t.model !== context.assignment.worker.model
+  ) {
+    return { ok: false, reason: "Launch trace does not match this run, assignment, or worker" };
+  }
+  if (
+    t.coordinatorGeneration !== undefined &&
+    context.continuation.coordinatorGeneration !== undefined &&
+    t.coordinatorGeneration !== context.continuation.coordinatorGeneration
+  ) {
+    return { ok: false, reason: "Launch trace coordinator generation does not match this attempt" };
+  }
+  const allCoordinators = [context.record.coordinator, ...context.record.previousCoordinators];
+  const expectedCoordinator = context.continuation.coordinatorGeneration !== undefined
+    ? allCoordinators.find((c) => c.generation === context.continuation.coordinatorGeneration)
+    : allCoordinators.find((c) => c.sessionId === t.coordinatorSessionId);
+  if (!expectedCoordinator || t.coordinatorSessionId !== expectedCoordinator.sessionId) {
+    return { ok: false, reason: "Launch trace coordinator session does not match this attempt" };
+  }
+  const realPath = context.realPath ?? Deno.realPath;
+  if (typeof t.worktree !== "string" || !t.worktree.startsWith("/") || !context.assignment.worktree) {
+    return { ok: false, reason: "Launch trace worktree is missing" };
+  }
+  try {
+    const [traceReal, savedReal] = await Promise.all([
+      realPath(t.worktree),
+      realPath(context.assignment.worktree),
+    ]);
+    if (traceReal !== savedReal) {
+      return { ok: false, reason: "Launch trace checkout does not match the saved worktree" };
+    }
+  } catch {
+    return { ok: false, reason: "Launch trace checkout could not be resolved" };
+  }
+  const startedAt = typeof t.startedAt === "string" ? Date.parse(t.startedAt) : NaN;
+  const stoppedAt = typeof t.stoppedAt === "string" ? Date.parse(t.stoppedAt) : NaN;
+  const intendedAt = Date.parse(context.continuation.intendedAt);
+  if (
+    !Number.isFinite(startedAt) || !Number.isFinite(stoppedAt) || !Number.isFinite(intendedAt) ||
+    stoppedAt < startedAt
+  ) {
+    return { ok: false, reason: "Launch trace timestamps are invalid" };
+  }
+  // Reject reproductions captured on a later run rather than the original invocation.
+  if (startedAt < intendedAt - 5_000 || startedAt > intendedAt + 5 * 60_000) {
+    return {
+      ok: false,
+      reason: "Launch trace timestamp does not match the original continuation invocation",
+    };
+  }
+  if (context.continuation.outcome?.recordedAt) {
+    const recordedAt = Date.parse(context.continuation.outcome.recordedAt);
+    if (Number.isFinite(recordedAt) && stoppedAt > recordedAt + 5_000) {
+      return {
+        ok: false,
+        reason: "Launch trace ended after the attempt outcome was already recorded",
+      };
+    }
+  }
+  if (t.priorTurn !== undefined && (typeof t.priorTurn !== "string" || !t.priorTurn.trim())) {
+    return { ok: false, reason: "Launch trace priorTurn is invalid" };
+  }
+  return {
+    ok: true,
+    reason: t.reason.trim(),
+    ...(typeof t.priorTurn === "string" ? { priorTurn: t.priorTurn } : {}),
+  };
+}
+
+type TranscriptInspection =
+  | { kind: "unchanged"; transcriptPath: string }
+  | { kind: "arrived-finished"; transcriptPath: string }
+  | { kind: "arrived-not-finished"; transcriptPath: string }
+  | { kind: "older-terminal"; transcriptPath: string; lastTurn: string }
+  | { kind: "conflict"; reason: string }
+  | { kind: "unreadable"; reason: string };
+
+type TranscriptRow = Record<string, unknown>;
+
+function parseCompleteRows(text: string, allowTrailingPartial = false): TranscriptRow[] | null {
+  if (text.length > 50_000_000) return null;
+  const lines = text.split("\n");
+  if (!text.endsWith("\n")) {
+    if (!allowTrailingPartial) return null;
+    lines.pop();
+  }
+  const rows: TranscriptRow[] = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      rows.push(parsed as TranscriptRow);
+    } catch {
+      return null;
+    }
+  }
+  return rows;
+}
+
+function unwrapAgyPrompt(content: unknown): string | undefined {
+  if (typeof content !== "string") return undefined;
+  const wrapped = content.match(
+    /^<USER_REQUEST>\n([\s\S]*)\n<\/USER_REQUEST>(?:\n<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?(?:\n<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>)?$/,
+  );
+  return wrapped ? wrapped[1] : content;
+}
+
+function extractClaudePrompt(row: TranscriptRow): string | undefined {
+  const content = (row.message as { content?: unknown } | undefined)?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content) && content.length === 1 && content[0]?.type === "text") {
+    return typeof content[0].text === "string" ? content[0].text : undefined;
+  }
+  return undefined;
+}
+
+async function locateWorkerTranscript(
+  tool: "agy" | "claude-code",
+  sessionId: string,
+  env: (name: string) => string | undefined,
+): Promise<string | undefined> {
+  try {
+    if (tool === "claude-code") {
+      return await claudeSessionRecord(sessionId, env("HOME"));
+    }
+    const log = await Deno.readTextFile(
+      env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
+    );
+    const rows = parseCompleteRows(log);
+    if (!rows) return undefined;
+    const paths = new Set(
+      rows.filter((row) => row.conversationId === sessionId).map((row) => row.transcriptPath),
+    );
+    if (paths.size !== 1 || typeof [...paths][0] !== "string") return undefined;
+    return [...paths][0] as string;
+  } catch {
+    return undefined;
+  }
+}
+
+async function inspectExternalTranscript(
+  tool: "agy" | "claude-code",
+  assignment: Assignment,
+  continuation: ContinuationRecord,
+  env: (name: string) => string | undefined,
+  workerIdle: boolean,
+): Promise<TranscriptInspection> {
+  const sessionId = assignment.worker.sessionRef;
+  if (!sessionId) return { kind: "unreadable", reason: "Worker session reference is missing" };
+  const located = await locateWorkerTranscript(tool, sessionId, env);
+  const receipt = continuation.external;
+  if (receipt) {
+    if (!located || located !== receipt.transcriptPath) {
+      return {
+        kind: "conflict",
+        reason: "Worker conversation transcript path changed or could not be verified",
+      };
+    }
+    let text: string;
+    try {
+      text = await Deno.readTextFile(receipt.transcriptPath);
+    } catch {
+      return { kind: "unreadable", reason: "Conversation transcript could not be read" };
+    }
+    if (text.length < receipt.prefixLength) {
+      return { kind: "conflict", reason: "Conversation transcript shrank below saved prefix" };
+    }
+    if (await invocationDigest(text.slice(0, receipt.prefixLength)) !== receipt.prefixDigest) {
+      return { kind: "conflict", reason: "Conversation transcript prefix no longer matches" };
+    }
+    if (text.length === receipt.prefixLength) {
+      return { kind: "unchanged", transcriptPath: receipt.transcriptPath };
+    }
+    try {
+      if (await verifyExternalReceipt(tool, receipt)) {
+        return { kind: "arrived-finished", transcriptPath: receipt.transcriptPath };
+      }
+    } catch { /* fall through to suffix inspection */ }
+    const suffix = text.slice(receipt.prefixLength);
+    const rows = parseCompleteRows(suffix, !workerIdle);
+    if (!rows) {
+      return { kind: "conflict", reason: "Conversation transcript suffix is unreadable" };
+    }
+    if (tool === "claude-code") {
+      const users = rows.filter((row) => isUserTurnBoundary(row as TranscriptEntry));
+      if (users.length === 1 && users[0].sessionId === receipt.sessionId) {
+        const promptText = extractClaudePrompt(users[0]);
+        if (
+          typeof promptText === "string" &&
+          await invocationDigest(promptText) === receipt.promptDigest
+        ) {
+          return { kind: "arrived-not-finished", transcriptPath: receipt.transcriptPath };
+        }
+      }
+      return {
+        kind: "conflict",
+        reason: "Conversation transcript contains unexpected or mismatched events",
+      };
+    }
+    const users = rows.filter((row) => row.type === "USER_INPUT" && row.source === "USER_EXPLICIT");
+    if (
+      users.length === 1 &&
+      typeof users[0].step_index === "number" &&
+      users[0].step_index > Number(receipt.priorTurn)
+    ) {
+      const promptText = unwrapAgyPrompt(users[0].content);
+      if (
+        typeof promptText === "string" &&
+        await invocationDigest(promptText) === receipt.promptDigest
+      ) {
+        return { kind: "arrived-not-finished", transcriptPath: receipt.transcriptPath };
+      }
+    }
+    return {
+      kind: "conflict",
+      reason: "Conversation transcript contains unexpected or mismatched events",
+    };
+  }
+  // Older saved attempt without an external receipt.
+  if (!located) {
+    return { kind: "unreadable", reason: "Conversation transcript could not be located" };
+  }
+  let text: string;
+  try {
+    text = await Deno.readTextFile(located);
+  } catch {
+    return { kind: "unreadable", reason: "Conversation transcript could not be read" };
+  }
+  const rows = parseCompleteRows(text);
+  if (!rows || rows.length === 0) {
+    return { kind: "unreadable", reason: "Conversation transcript is incomplete or empty" };
+  }
+  if (tool === "claude-code") {
+    const last = rows.findLast((row) =>
+      isUserTurnBoundary(row as TranscriptEntry) ||
+      (row.type === "assistant" && row.isSidechain !== true && row.isApiErrorMessage !== true)
+    );
+    const msg = last?.message as { stop_reason?: unknown } | undefined;
+    if (
+      !last || last.type !== "assistant" || last.sessionId !== sessionId ||
+      msg?.stop_reason !== "end_turn" || typeof last.uuid !== "string" || !last.uuid
+    ) {
+      return { kind: "conflict", reason: "Conversation transcript is not at a terminal turn" };
+    }
+    return { kind: "older-terminal", transcriptPath: located, lastTurn: last.uuid };
+  }
+  const last = rows.findLast((row) =>
+    row.type === "USER_INPUT" || (row.source === "MODEL" && row.type === "PLANNER_RESPONSE")
+  );
+  if (
+    !last || last.source !== "MODEL" || last.type !== "PLANNER_RESPONSE" ||
+    last.status !== "DONE" || typeof last.content !== "string" || !last.content.trim() ||
+    last.tool_calls || typeof last.step_index !== "number"
+  ) {
+    return { kind: "conflict", reason: "Conversation transcript is not at a terminal turn" };
+  }
+  return { kind: "older-terminal", transcriptPath: located, lastTurn: String(last.step_index) };
+}
+
+async function claudeWorkerIdle(session: string): Promise<boolean> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) return false;
+  const result = await new Deno.Command("pgrep", {
+    args: ["-f", `claude.*${session}`],
+    stdin: "null",
+    stdout: "null",
+    stderr: "null",
+  }).output();
+  if (result.code === 1) return true;
+  if (result.code === 0) return false;
+  throw new Error("Cannot check Claude worker process");
+}
+
+async function defaultCheckRemoteWork(
+  assignment: Assignment,
+): Promise<"none" | "changed" | "unknown"> {
+  if (!assignment.worktree) return "unknown";
+  try {
+    const branchOut = await new Deno.Command("git", {
+      args: ["branch", "--show-current"],
+      cwd: assignment.worktree,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    const headOut = await new Deno.Command("git", {
+      args: ["rev-parse", "HEAD"],
+      cwd: assignment.worktree,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!branchOut.success || !headOut.success) return "unknown";
+    const branch = new TextDecoder().decode(branchOut.stdout).trim();
+    const localHead = new TextDecoder().decode(headOut.stdout).trim();
+    if (!branch || !/^[0-9a-f]{40}$/i.test(localHead)) return "unknown";
+    const remoteOut = await new Deno.Command("git", {
+      args: ["ls-remote", "origin", `refs/heads/${branch}`],
+      cwd: assignment.worktree,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!remoteOut.success) return "unknown";
+    const remoteText = new TextDecoder().decode(remoteOut.stdout).trim();
+    if (remoteText) {
+      const remoteHead = remoteText.split(/\s+/)[0];
+      if (remoteHead !== localHead) return "changed";
+    }
+    const prOut = await new Deno.Command("gh", {
+      args: [
+        "pr",
+        "list",
+        "-R",
+        assignment.repository,
+        "--state",
+        "all",
+        "--head",
+        branch,
+        "--json",
+        "number,state,headRefOid",
+      ],
+      cwd: assignment.worktree,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!prOut.success) return "unknown";
+    const prs = JSON.parse(new TextDecoder().decode(prOut.stdout)) as Array<{
+      number?: number;
+      state?: string;
+      headRefOid?: string;
+    }>;
+    if (!Array.isArray(prs)) return "unknown";
+    const savedPr = assignment.pullRequest;
+    if (!savedPr) {
+      if (prs.length > 0) return "changed";
+    } else {
+      const unexpected = prs.some((pr) =>
+        pr.number !== savedPr.number ||
+        (savedPr.verifiedHead && pr.headRefOid !== savedPr.verifiedHead)
+      );
+      if (unexpected) return "changed";
+    }
+    return "none";
+  } catch {
+    return "unknown";
+  }
+}
+
+export interface IssueContinuationRecoveryOptions {
+  director?: DirectorOptions;
+  /** Optional parsed trusted launch trace for older attempts without a launcher receipt. */
+  trace?: unknown;
+  /** When set and pre-delivery refusal is proven, atomically reserve ONE successor and deliver once. */
+  retryPrompt?: string;
+  /** Required before retrying a verified refusal: rechecks current plan, scope, labels, blockers and allowance. */
+  checkPlan?: (record: RunRecord, key: string) => Promise<boolean>;
+  checkRemoteWork?: (assignment: Assignment) => Promise<"none" | "changed" | "unknown">;
+  verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
+  fingerprint?: (path: string) => Promise<string>;
+  isIdle?: (assignment: Assignment) => Promise<boolean>;
+  verifySession?: (assignment: Assignment) => Promise<boolean>;
+  realPath?: (path: string) => Promise<string>;
+  claudeSettings?: typeof observeClaudeSettings;
+  agyDelivery?: ResumeAgyOptions;
+  claudeDelivery?: ResumeClaudeOptions;
+}
+
+export type IssueContinuationRecoveryResult =
+  | {
+    kind: "already-recovered";
+    decision: ContinuationRecoveryDecision;
+    successorContinuationId?: string;
+  }
+  | {
+    kind: "retried";
+    decision: ContinuationRecoveryDecision;
+    successorContinuationId: string;
+    outcome: unknown;
+  }
+  | {
+    kind: "retry-failed";
+    decision: ContinuationRecoveryDecision;
+    successorContinuationId: string;
+    obstacle: string;
+    outcome?: unknown;
+  }
+  | {
+    kind:
+      | "refused-before-delivery"
+      | "message-arrived-finished"
+      | "message-arrived-active"
+      | "message-arrived-incomplete"
+      | "indeterminate";
+    decision: ContinuationRecoveryDecision;
+  };
+
+/**
+ * Guarded recovery for an uncertain issue continuation (current or older installation record).
+ * Checks the exact attempt under ownership + run locks, keeps the original attempt with its
+ * finding, never resends a delivered prompt, and reserves at most one successor per verified refusal.
+ */
+export async function recoverIssueContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  options: IssueContinuationRecoveryOptions = {},
+): Promise<IssueContinuationRecoveryResult> {
+  const dir = options.director ?? {};
+  const env = dir.env ?? ((name: string) => Deno.env.get(name));
+  const retryPrompt = options.retryPrompt;
+  if (retryPrompt !== undefined && !retryPrompt.trim()) {
+    throw new Error("Retry instructions must not be empty");
+  }
+  const resolved = await resolveIssueContinuation(
+    runId,
+    key,
+    continuationId,
+    async (record) => {
+      const assignment = activeAssignment(record, key);
+      const continuation = assignment?.continuation;
+      if (
+        !assignment || assignment.status !== "dispatched" || assignment.targetKind === "pr" ||
+        assignment.skill !== "work-issue" || !assignment.worker.sessionRef ||
+        !assignment.worktree || !["agy", "claude-code"].includes(assignment.worker.tool) ||
+        !continuation || continuation.id !== continuationId ||
+        continuation.outcome?.status === "observed"
+      ) {
+        throw new Error(`No unresolved external issue continuation ${continuationId} for ${key}`);
+      }
+      const tool = assignment.worker.tool as "agy" | "claude-code";
+      const hasOtherIntents = (record.transferIntents ?? []).some((i) =>
+        i.assignment.toLowerCase() === key.toLowerCase() && i.status !== "completed"
+      ) || [...record.routingIntents ?? [], ...record.staleIntents ?? []].some((i) =>
+        i.assignment.toLowerCase() === key.toLowerCase() && unresolvedIntent(record, i)
+      );
+      const clearHold = !hasOtherIntents;
+
+      let workerIdle = false;
+      let idleKnown = false;
+      try {
+        workerIdle = options.isIdle
+          ? await options.isIdle(structuredClone(assignment))
+          : tool === "agy"
+          ? await agyWorkerIdle(assignment.worker.sessionRef, assignment.worktree, dir)
+          : await claudeWorkerIdle(assignment.worker.sessionRef);
+        idleKnown = true;
+      } catch {
+        idleKnown = false;
+      }
+
+      let sessionOk = false;
+      try {
+        sessionOk = options.verifySession
+          ? await options.verifySession(structuredClone(assignment))
+          : tool === "agy"
+          ? await verifyAgySession(
+            assignment.worker.sessionRef,
+            assignment.worker.model,
+            env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
+            assignment.worktree,
+          )
+          : await verifyClaudeSettings(
+            assignment.worker.sessionRef,
+            assignment.worker.model,
+            assignment.worker.effort ?? "high",
+            env("HOME"),
+          );
+      } catch {
+        sessionOk = false;
+      }
+
+      let worktreeOk = false;
+      let currentDigest: string | undefined;
+      try {
+        worktreeOk = await (options.verifyWorktree ?? verifyAgyWorktree)(
+          assignment.worktree,
+          assignment.repository,
+          assignment.number,
+        );
+        if (worktreeOk) {
+          currentDigest = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
+        }
+      } catch {
+        worktreeOk = false;
+        currentDigest = undefined;
+      }
+
+      const transcript = await inspectExternalTranscript(
+        tool,
+        assignment,
+        continuation,
+        env,
+        idleKnown && workerIdle,
+      );
+      const expectedBeforeDigest = continuation.launch?.worktreeDigest ??
+        continuation.external?.worktreeDigest ??
+        assignment.worktreeDigest;
+
+      // 1. Message arrived and finished in transcript.
+      if (transcript.kind === "arrived-finished") {
+        if (continuation.launch?.state === "refused") {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason:
+              "Conflicting evidence: launcher recorded refusal yet the continuation prompt arrived in the transcript",
+          };
+        }
+        if (
+          !idleKnown || !workerIdle || !sessionOk || !worktreeOk || !currentDigest ||
+          !/^[0-9a-f]{64}$/i.test(currentDigest)
+        ) {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason:
+              "Delivered turn appears finished in transcript, but worker idle state, session identity, or checkout fingerprint could not be verified",
+          };
+        }
+        let observedEffort = assignment.worker.effort ?? "high";
+        let observedUltracode: "on" | "off" | "unknown" = "unknown";
+        if (tool === "claude-code") {
+          try {
+            const settings = await (options.claudeSettings ?? observeClaudeSettings)(
+              assignment.worker.sessionRef,
+              assignment.worker.model,
+              env("HOME"),
+            );
+            if (
+              settings.effort !== assignment.worker.effort ||
+              (assignment.worker.ultracode && settings.ultracode !== "on")
+            ) {
+              return {
+                decision: "indeterminate" as const,
+                evidenceSource: "insufficient" as const,
+                reason: "Delivered Claude session settings do not match the saved assignment",
+              };
+            }
+            observedEffort = settings.effort;
+            observedUltracode = settings.ultracode;
+          } catch {
+            return {
+              decision: "indeterminate" as const,
+              evidenceSource: "insufficient" as const,
+              reason: "Delivered Claude session settings could not be verified",
+            };
+          }
+        }
+        return {
+          decision: "message-arrived-finished" as const,
+          evidenceSource: "transcript" as const,
+          reason:
+            "Verified receiving conversation, delivered prompt, new terminal turn, and resulting checkout",
+          clearHold,
+          finished: {
+            turnStatus: "finished" as const,
+            observableChange: expectedBeforeDigest !== undefined
+              ? currentDigest !== expectedBeforeDigest
+              : true,
+            observedEffort,
+            observedUltracode,
+            worktreeDigest: currentDigest,
+          },
+        };
+      }
+
+      // 2. Message arrived in transcript, turn not yet terminal -> NEVER resend.
+      if (transcript.kind === "arrived-not-finished") {
+        if (continuation.launch?.state === "refused") {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason:
+              "Conflicting evidence: launcher recorded refusal yet the continuation prompt arrived in the transcript",
+          };
+        }
+        if (idleKnown && !workerIdle) {
+          return {
+            decision: "message-arrived-active" as const,
+            evidenceSource: "transcript" as const,
+            reason:
+              "Continuation prompt arrived in the verified conversation and the worker turn is still running; reconnect without resending",
+          };
+        }
+        return {
+          decision: "message-arrived-incomplete" as const,
+          evidenceSource: "transcript" as const,
+          reason:
+            "Continuation prompt arrived in the verified conversation without a terminal turn; preserve checkout and never resend",
+        };
+      }
+
+      // 3. Check for proven refusal before delivery was possible.
+      let refusalProof:
+        | { source: "launcher-receipt" | "trusted-launch-trace"; reason: string; priorTurn?: string }
+        | undefined;
+      let missingReason: string | undefined;
+
+      if (continuation.launch?.state === "refused" && continuation.launch.refusalCode) {
+        refusalProof = {
+          source: "launcher-receipt",
+          reason: `${continuation.launch.refusalCode}${
+            continuation.launch.refusalReason ? `: ${continuation.launch.refusalReason}` : ""
+          }`,
+        };
+      } else if (continuation.launch?.state === "delivering") {
+        missingReason =
+          "Launcher recorded that delivery could start and no delivery receipt appeared in the transcript; delivery remains possible";
+      } else if (continuation.launch?.state === "reserved") {
+        missingReason =
+          "Reserved continuation has no recorded pre-delivery refusal; delivery remains possible";
+      } else if (!continuation.launch && !continuation.external) {
+        if (options.trace === undefined) {
+          missingReason =
+            "Older continuation lacks a launcher receipt and no complete trusted launch trace was provided";
+        } else {
+          const checked = await verifyTrustedLaunchTrace(options.trace, {
+            record,
+            assignment,
+            continuation,
+            realPath: options.realPath,
+          });
+          if (checked.ok) {
+            refusalProof = {
+              source: "trusted-launch-trace",
+              reason: checked.reason,
+              priorTurn: checked.priorTurn,
+            };
+          } else {
+            missingReason = `Supplied launch trace is not conclusive: ${checked.reason}`;
+          }
+        }
+      } else {
+        missingReason =
+          "Continuation lacks a durable pre-delivery refusal receipt; delivery remains possible";
+      }
+
+      if (refusalProof) {
+        const remoteState = await (options.checkRemoteWork ?? defaultCheckRemoteWork)(assignment);
+        const transcriptClean = continuation.external
+          ? transcript.kind === "unchanged"
+          : transcript.kind === "older-terminal" &&
+            (refusalProof.priorTurn === undefined ||
+              transcript.lastTurn === refusalProof.priorTurn);
+        if (!transcriptClean) {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason: transcript.kind === "conflict" || transcript.kind === "unreadable"
+              ? `Transcript check failed: ${transcript.reason}`
+              : "Conversation transcript advanced beyond the prior turn; refusing to clear attempt",
+          };
+        }
+        if (!idleKnown || !workerIdle) {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason:
+              "Worker is running or its process state is unknown; cannot prove pre-delivery refusal",
+          };
+        }
+        if (!sessionOk) {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason: "Worker conversation identity could not be verified",
+          };
+        }
+        if (
+          !worktreeOk || !currentDigest || !expectedBeforeDigest ||
+          currentDigest !== expectedBeforeDigest
+        ) {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason: "Saved checkout changed or could not be verified unchanged",
+          };
+        }
+        if (remoteState !== "none") {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason: remoteState === "changed"
+              ? "Unexpected remote branch or pull request activity was observed for this issue"
+              : "Remote repository state could not be verified",
+          };
+        }
+
+        if (retryPrompt !== undefined) {
+          if (hasBlockingQuestion(record, key, assignmentAllowances(assignment))) {
+            throw new Error("A pending question or missing permission blocks retrying this issue");
+          }
+          if (
+            record.usageLimits?.some((limit) =>
+              limit.assignment.toLowerCase() === key.toLowerCase() && !limit.resolvedAt &&
+              limit.tool === assignment.worker.tool && limit.model === assignment.worker.model &&
+              limit.sessionRef === assignment.worker.sessionRef
+            )
+          ) {
+            throw new Error("An unresolved usage limit blocks retrying this issue");
+          }
+          if (!options.checkPlan || await options.checkPlan(structuredClone(record), key) !== true) {
+            throw new Error(
+              "The current plan, scope, permissions, or allowance does not authorize retrying this issue",
+            );
+          }
+        }
+
+        return {
+          decision: "refused-before-delivery" as const,
+          evidenceSource: refusalProof.source,
+          reason: refusalProof.reason,
+          clearHold,
+          reserveSuccessor: retryPrompt !== undefined,
+        };
+      }
+
+      return {
+        decision: "indeterminate" as const,
+        evidenceSource: "insufficient" as const,
+        reason: missingReason ??
+          (transcript.kind === "conflict" || transcript.kind === "unreadable"
+            ? transcript.reason
+            : "Delivery remains possible or evidence is incomplete"),
+      };
+    },
+    dir,
+  );
+
+  if (resolved.alreadyRecovered) {
+    return {
+      kind: "already-recovered",
+      decision: resolved.decision,
+      ...(resolved.successorContinuationId
+        ? { successorContinuationId: resolved.successorContinuationId }
+        : {}),
+    };
+  }
+
+  if (
+    resolved.decision.decision === "refused-before-delivery" &&
+    resolved.successorContinuationId && retryPrompt !== undefined
+  ) {
+    const assignment = activeAssignment(resolved.record, key);
+    const tool = assignment?.worker.tool;
+    try {
+      const outcome = tool === "agy"
+        ? await deliverReservedAgyContinuation(
+          runId,
+          key,
+          resolved.successorContinuationId,
+          resolved.record,
+          retryPrompt,
+          {
+            director: dir,
+            ...(options.verifyWorktree ? { verifyWorktree: options.verifyWorktree } : {}),
+            ...(options.fingerprint ? { fingerprint: options.fingerprint } : {}),
+            ...options.agyDelivery,
+          },
+        )
+        : await deliverReservedClaudeContinuation(
+          runId,
+          key,
+          resolved.successorContinuationId,
+          resolved.record,
+          retryPrompt,
+          {
+            director: dir,
+            ...(options.verifyWorktree ? { verifyWorktree: options.verifyWorktree } : {}),
+            ...(options.fingerprint ? { fingerprint: options.fingerprint } : {}),
+            ...options.claudeDelivery,
+          },
+        );
+      if (outcome.turn === "unknown" || outcome.turn === "failed") {
+        const after = await readRun(runId, dir);
+        const launchRefusal = "record" in after
+          ? activeAssignment(after.record, key)?.continuation?.launch?.refusalCode
+          : undefined;
+        return {
+          kind: "retry-failed",
+          decision: resolved.decision,
+          successorContinuationId: resolved.successorContinuationId,
+          obstacle: launchRefusal
+            ? `Retry refused before delivery (${launchRefusal}); inspect the specific obstacle before trying again`
+            : `Retry ended with ${outcome.turn} turn status; inspect the saved conversation and obstacle before trying again`,
+          outcome,
+        };
+      }
+      return {
+        kind: "retried",
+        decision: resolved.decision,
+        successorContinuationId: resolved.successorContinuationId,
+        outcome,
+      };
+    } catch (error) {
+      return {
+        kind: "retry-failed",
+        decision: resolved.decision,
+        successorContinuationId: resolved.successorContinuationId,
+        obstacle: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  return {
+    kind: resolved.decision.decision,
+    decision: resolved.decision,
   };
 }

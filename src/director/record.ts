@@ -288,6 +288,102 @@ export function nativeDeliveryOwner(record: RunRecord, assignment: Assignment) {
   return owner;
 }
 
+export interface ContinuationLaunchEvidence {
+  tool: "agy" | "claude-code";
+  state: "reserved" | "refused" | "delivering";
+  promptDigest: string;
+  worktree: string;
+  worktreeDigest: string;
+  updatedAt: string;
+  launcherPid?: number;
+  launcherStartTime?: string;
+  /** SHA-256 digest of the single-use resume token (never plaintext). */
+  tokenDigest?: string;
+  /** Short machine-readable reason code recorded by the trusted launcher on pre-delivery refusal. */
+  refusalCode?: string;
+  refusalReason?: string;
+}
+
+export type ContinuationRecoveryKind =
+  | "refused-before-delivery"
+  | "message-arrived-finished"
+  | "message-arrived-active"
+  | "message-arrived-incomplete"
+  | "indeterminate";
+
+export type ContinuationEvidenceSource =
+  | "launcher-receipt"
+  | "transcript"
+  | "trusted-launch-trace"
+  | "insufficient";
+
+export interface ContinuationRecoveryFinding {
+  decision: ContinuationRecoveryKind;
+  evidenceSource: ContinuationEvidenceSource;
+  reason: string;
+  recordedAt: string;
+  coordinatorSessionId: string;
+  coordinatorGeneration: number;
+  successorContinuationId?: string;
+}
+
+export interface ContinuationRecoveryDecision {
+  id: string;
+  key: string;
+  continuationId: string;
+  coordinatorSessionId: string;
+  coordinatorGeneration: number;
+  originalCoordinatorGeneration?: number;
+  decision: ContinuationRecoveryKind;
+  evidenceSource: ContinuationEvidenceSource;
+  reason: string;
+  successorContinuationId?: string;
+  recordedAt: string;
+}
+
+export interface ContinuationRecord {
+  id: string;
+  intendedAt: string;
+  predecessorId?: string;
+  coordinatorGeneration?: number;
+  terminalOrigin?: TerminalOrigin;
+  allowanceReservation?: AllowanceReservation;
+  priorTurnStatus: "finished" | "blocked";
+  priorPrompted: boolean;
+  priorObservableChange?: boolean;
+  askObstacle: boolean;
+  native?: {
+    path: string;
+    coordinatorSessionId: string;
+    sessionId: string;
+    priorTurnId: string;
+    worktreeDigest: string;
+    promptDigest: string;
+    noticeDigest?: string;
+    repairRefsDigest?: string;
+    read?: NativeContinuationRead;
+    delivery?: NativeDelivery;
+  };
+  external?: import("./external_receipt.ts").ExternalReceipt & {
+    coordinatorSessionId: string;
+    repairRefsDigest?: string;
+    worktreeDigest?: string;
+  };
+  launch?: ContinuationLaunchEvidence;
+  recovery?: ContinuationRecoveryFinding;
+  outcome?: {
+    status: "observed" | "uncertain";
+    recordedAt: string;
+    reason: string;
+    turnStatus?: "finished" | "blocked" | "failed";
+    attempted: boolean;
+    observableChange?: boolean;
+    obstacleReviewed?: boolean;
+    observedEffort?: string | "unknown";
+    observedUltracode?: "on" | "off" | "unknown";
+  };
+}
+
 export interface Assignment {
   /** Issue keys are `Owner/Repo#number`; pull request keys have the `pr:` prefix. */
   key: string;
@@ -303,44 +399,8 @@ export interface Assignment {
   issueReviewer?: string;
   status: AssignmentStatus;
   handoffs: Handoff[];
-  continuation?: {
-    id: string;
-    intendedAt: string;
-    coordinatorGeneration?: number;
-    terminalOrigin?: TerminalOrigin;
-    allowanceReservation?: AllowanceReservation;
-    priorTurnStatus: "finished" | "blocked";
-    priorPrompted: boolean;
-    priorObservableChange?: boolean;
-    askObstacle: boolean;
-    native?: {
-      path: string;
-      coordinatorSessionId: string;
-      sessionId: string;
-      priorTurnId: string;
-      worktreeDigest: string;
-      promptDigest: string;
-      noticeDigest?: string;
-      repairRefsDigest?: string;
-      read?: NativeContinuationRead;
-      delivery?: NativeDelivery;
-    };
-    external?: import("./external_receipt.ts").ExternalReceipt & {
-      coordinatorSessionId: string;
-      repairRefsDigest: string;
-    };
-    outcome?: {
-      status: "observed" | "uncertain";
-      recordedAt: string;
-      reason: string;
-      turnStatus?: "finished" | "blocked" | "failed";
-      attempted: boolean;
-      observableChange?: boolean;
-      obstacleReviewed?: boolean;
-      observedEffort?: string | "unknown";
-      observedUltracode?: "on" | "off" | "unknown";
-    };
-  };
+  continuation?: ContinuationRecord;
+  previousContinuations?: ContinuationRecord[];
   worktree?: string;
   /** Fingerprint observed after the latest verified worker turn. */
   worktreeDigest?: string;
@@ -594,6 +654,7 @@ export interface RunRecord {
     }
   >;
   prRecoveryDecisions?: PrRecoveryDecision[];
+  continuationRecoveryDecisions?: ContinuationRecoveryDecision[];
   coordinatorAlerts?: Array<
     {
       id: string;
@@ -1151,6 +1212,274 @@ function checkHandoff(
   }
 }
 
+const RECOVERY_DECISIONS: readonly ContinuationRecoveryKind[] = [
+  "refused-before-delivery",
+  "message-arrived-finished",
+  "message-arrived-active",
+  "message-arrived-incomplete",
+  "indeterminate",
+];
+const RECOVERY_EVIDENCE_SOURCES: readonly ContinuationEvidenceSource[] = [
+  "launcher-receipt",
+  "transcript",
+  "trusted-launch-trace",
+  "insufficient",
+];
+
+function checkContinuation(
+  continuation: unknown,
+  where: string,
+  context: { skill: WorkerSkill; worker: WorkerRef },
+): void {
+  if (!isObj(continuation)) fail(where, "must be an object");
+  text(continuation.id, `${where}.id`);
+  text(continuation.intendedAt, `${where}.intendedAt`);
+  optionalText(continuation.predecessorId, `${where}.predecessorId`);
+  if (continuation.coordinatorGeneration !== undefined) {
+    positiveInt(continuation.coordinatorGeneration, `${where}.coordinatorGeneration`);
+  }
+  if (continuation.terminalOrigin !== undefined) {
+    checkTerminalOrigin(continuation.terminalOrigin, `${where}.terminalOrigin`);
+  }
+  if (continuation.allowanceReservation !== undefined) {
+    checkAllowanceReservation(continuation.allowanceReservation, `${where}.allowanceReservation`);
+  }
+  oneOf(continuation.priorTurnStatus, ["finished", "blocked"], `${where}.priorTurnStatus`);
+  if (
+    typeof continuation.priorPrompted !== "boolean" ||
+    typeof continuation.askObstacle !== "boolean" ||
+    (continuation.priorObservableChange !== undefined &&
+      typeof continuation.priorObservableChange !== "boolean")
+  ) {
+    fail(where, "invalid prior progress evidence");
+  }
+  if (continuation.native !== undefined) {
+    if (!isObj(continuation.native)) fail(`${where}.native`, "must be an object");
+    const native = continuation.native;
+    const allowedNativeKeys = new Set([
+      "path",
+      "coordinatorSessionId",
+      "sessionId",
+      "priorTurnId",
+      "worktreeDigest",
+      "promptDigest",
+      "noticeDigest",
+      "repairRefsDigest",
+      "read",
+      "delivery",
+    ]);
+    if (Object.keys(native).some((key) => !allowedNativeKeys.has(key))) {
+      fail(`${where}.native`, "unexpected native field");
+    }
+    for (
+      const field of [
+        "path",
+        "coordinatorSessionId",
+        "sessionId",
+        "priorTurnId",
+        "worktreeDigest",
+        "promptDigest",
+      ]
+    ) text(native[field], `${where}.native.${field}`);
+    if (
+      typeof native.path !== "string" || !/^\/root\/director_[a-f0-9]{32}$/.test(native.path) ||
+      typeof native.worktreeDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.worktreeDigest) ||
+      typeof native.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.promptDigest) ||
+      (native.noticeDigest !== undefined &&
+        (typeof native.noticeDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(native.noticeDigest) ||
+          native.noticeDigest === native.promptDigest)) ||
+      (native.repairRefsDigest !== undefined &&
+        (typeof native.repairRefsDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(native.repairRefsDigest)))
+    ) {
+      fail(`${where}.native`, "invalid native evidence");
+    }
+    if (native.read !== undefined) {
+      if (!isObj(native.read)) fail(`${where}.native.read`, "must be an object");
+      const read = native.read;
+      const allowedReadKeys = new Set([
+        "turnId",
+        "recordedAt",
+        "preparationRef",
+        "preparationDigest",
+        "followupCallId",
+        "followupMessageDigest",
+        "promptDigest",
+        "noticeDigest",
+        "worktreeDigest",
+        "repairRefsDigest",
+      ]);
+      if (Object.keys(read).some((key) => !allowedReadKeys.has(key))) {
+        fail(`${where}.native.read`, "unexpected native read field");
+      }
+      for (
+        const key of [
+          "turnId",
+          "recordedAt",
+          "preparationRef",
+          "preparationDigest",
+          "followupCallId",
+          "followupMessageDigest",
+          "promptDigest",
+          "worktreeDigest",
+        ]
+      ) text(read[key], `${where}.native.read.${key}`);
+      if (
+        read.turnId === native.priorTurnId ||
+        typeof read.preparationRef !== "string" || read.preparationRef.length > 128 ||
+        /\s/.test(read.preparationRef) ||
+        typeof read.followupCallId !== "string" || read.followupCallId.length > 128 ||
+        /\s/.test(read.followupCallId) ||
+        typeof read.preparationDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(read.preparationDigest) ||
+        typeof read.followupMessageDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(read.followupMessageDigest) ||
+        read.followupMessageDigest === native.promptDigest ||
+        read.promptDigest !== native.promptDigest ||
+        read.worktreeDigest !== native.worktreeDigest ||
+        read.noticeDigest !== native.noticeDigest ||
+        read.repairRefsDigest !== native.repairRefsDigest
+      ) {
+        fail(`${where}.native.read`, "invalid native read evidence");
+      }
+    }
+    if (native.delivery !== undefined) {
+      const delivery = native.delivery;
+      if (
+        !isObj(delivery) ||
+        Object.keys(delivery).some((name) =>
+          !["turnId", "resultRef", "resultDigest", "observedGeneration"].includes(name)
+        ) ||
+        !isObj(continuation.outcome) || continuation.outcome.status !== "observed" ||
+        typeof delivery.turnId !== "string" || !delivery.turnId ||
+        delivery.turnId === native.priorTurnId ||
+        (native.noticeDigest !== undefined &&
+          (!isObj(native.read) || native.read.turnId !== delivery.turnId)) ||
+        typeof delivery.resultRef !== "string" || !/^\S{1,128}$/.test(delivery.resultRef) ||
+        typeof delivery.resultDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(delivery.resultDigest) ||
+        !Number.isSafeInteger(delivery.observedGeneration) ||
+        typeof continuation.coordinatorGeneration !== "number" ||
+        (delivery.observedGeneration as number) < continuation.coordinatorGeneration
+      ) fail(`${where}.native.delivery`, "invalid delivery evidence");
+    }
+  }
+  if (continuation.external !== undefined) {
+    const external = continuation.external;
+    if (
+      !isObj(external) || typeof external.sessionId !== "string" || !external.sessionId ||
+      typeof external.transcriptPath !== "string" || !external.transcriptPath.startsWith("/") ||
+      !Number.isSafeInteger(external.prefixLength) || (external.prefixLength as number) < 1 ||
+      typeof external.priorTurn !== "string" || !external.priorTurn ||
+      typeof external.coordinatorSessionId !== "string" || !external.coordinatorSessionId ||
+      typeof external.prefixDigest !== "string" || !/^[a-f0-9]{64}$/.test(external.prefixDigest) ||
+      typeof external.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(external.promptDigest) ||
+      (context.skill === "fix-pr"
+        ? typeof external.repairRefsDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(external.repairRefsDigest)
+        : external.repairRefsDigest !== undefined) ||
+      (external.worktreeDigest !== undefined &&
+        (typeof external.worktreeDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(external.worktreeDigest)))
+    ) {
+      fail(`${where}.external`, "invalid transcript evidence");
+    }
+  }
+  if (continuation.launch !== undefined) {
+    const launch = continuation.launch;
+    if (!isObj(launch)) fail(`${where}.launch`, "must be an object");
+    const tool = oneOf(launch.tool, ["agy", "claude-code"], `${where}.launch.tool`);
+    if (tool !== context.worker.tool) {
+      fail(`${where}.launch.tool`, "must match assigned worker tool");
+    }
+    const state = oneOf(
+      launch.state,
+      ["reserved", "refused", "delivering"],
+      `${where}.launch.state`,
+    );
+    if (
+      typeof launch.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(launch.promptDigest) ||
+      typeof launch.worktree !== "string" || !launch.worktree.startsWith("/") ||
+      typeof launch.worktreeDigest !== "string" || !/^[a-f0-9]{64}$/.test(launch.worktreeDigest)
+    ) {
+      fail(`${where}.launch`, "invalid continuation launch evidence");
+    }
+    const updatedAt = text(launch.updatedAt, `${where}.launch.updatedAt`);
+    if (!Number.isFinite(Date.parse(updatedAt))) {
+      fail(`${where}.launch.updatedAt`, "must be a valid timestamp");
+    }
+    if (launch.launcherPid !== undefined) {
+      positiveInt(launch.launcherPid, `${where}.launch.launcherPid`);
+    }
+    if (
+      launch.launcherStartTime !== undefined &&
+      (typeof launch.launcherStartTime !== "string" || !/^[0-9]+$/.test(launch.launcherStartTime))
+    ) {
+      fail(`${where}.launch.launcherStartTime`, "must be numeric");
+    }
+    if (
+      launch.tokenDigest !== undefined &&
+      (typeof launch.tokenDigest !== "string" || !/^[a-f0-9]{64}$/.test(launch.tokenDigest))
+    ) {
+      fail(`${where}.launch.tokenDigest`, "must be a SHA-256 digest");
+    }
+    if (state === "refused") {
+      const code = text(launch.refusalCode, `${where}.launch.refusalCode`);
+      if (!/^[a-z0-9-]+$/.test(code)) fail(`${where}.launch.refusalCode`, "invalid reason code");
+      optionalText(launch.refusalReason, `${where}.launch.refusalReason`);
+    } else if (launch.refusalCode !== undefined || launch.refusalReason !== undefined) {
+      fail(`${where}.launch`, "refusal details require refused state");
+    }
+  }
+  if (continuation.recovery !== undefined) {
+    const rec = continuation.recovery;
+    if (!isObj(rec)) fail(`${where}.recovery`, "must be an object");
+    oneOf(rec.decision, RECOVERY_DECISIONS, `${where}.recovery.decision`);
+    oneOf(rec.evidenceSource, RECOVERY_EVIDENCE_SOURCES, `${where}.recovery.evidenceSource`);
+    if (text(rec.reason, `${where}.recovery.reason`).trim().length === 0) {
+      fail(`${where}.recovery.reason`, "must not be blank");
+    }
+    const stamp = text(rec.recordedAt, `${where}.recovery.recordedAt`);
+    if (!Number.isFinite(Date.parse(stamp))) {
+      fail(`${where}.recovery.recordedAt`, "must be a valid timestamp");
+    }
+    text(rec.coordinatorSessionId, `${where}.recovery.coordinatorSessionId`);
+    positiveInt(rec.coordinatorGeneration, `${where}.recovery.coordinatorGeneration`);
+    optionalText(rec.successorContinuationId, `${where}.recovery.successorContinuationId`);
+  }
+  if (continuation.outcome !== undefined) {
+    if (!isObj(continuation.outcome)) fail(`${where}.outcome`, "must be an object");
+    optionalText(continuation.outcome.observedEffort, `${where}.outcome.observedEffort`);
+    if (continuation.outcome.observedUltracode !== undefined) {
+      oneOf(
+        continuation.outcome.observedUltracode,
+        ["on", "off", "unknown"],
+        `${where}.outcome.observedUltracode`,
+      );
+    }
+    oneOf(continuation.outcome.status, ["observed", "uncertain"], `${where}.outcome.status`);
+    text(continuation.outcome.recordedAt, `${where}.outcome.recordedAt`);
+    text(continuation.outcome.reason, `${where}.outcome.reason`);
+    if (continuation.outcome.turnStatus !== undefined) {
+      oneOf(
+        continuation.outcome.turnStatus,
+        ["finished", "blocked", "failed"],
+        `${where}.outcome.turnStatus`,
+      );
+    }
+    if (
+      typeof continuation.outcome.attempted !== "boolean" ||
+      (continuation.outcome.observableChange !== undefined &&
+        typeof continuation.outcome.observableChange !== "boolean") ||
+      (continuation.outcome.obstacleReviewed !== undefined &&
+        typeof continuation.outcome.obstacleReviewed !== "boolean")
+    ) {
+      fail(`${where}.outcome`, "invalid progress evidence");
+    }
+  }
+}
+
 function checkAssignment(value: Obj, where: string, runId: string): void {
   const key = text(value.key, `${where}.key`);
   if (!KEY_RE.test(key)) fail(`${where}.key`, "must be Owner/Repo#number");
@@ -1192,211 +1521,20 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     })
   );
   if (value.continuation !== undefined) {
-    if (!isObj(value.continuation)) fail(`${where}.continuation`, "must be an object");
-    text(value.continuation.id, `${where}.continuation.id`);
-    text(value.continuation.intendedAt, `${where}.continuation.intendedAt`);
-    if (value.continuation.coordinatorGeneration !== undefined) {
-      positiveInt(
-        value.continuation.coordinatorGeneration,
-        `${where}.continuation.coordinatorGeneration`,
-      );
-    }
-    if (value.continuation.terminalOrigin !== undefined) {
-      checkTerminalOrigin(
-        value.continuation.terminalOrigin,
-        `${where}.continuation.terminalOrigin`,
-      );
-    }
-    if (value.continuation.allowanceReservation !== undefined) {
-      checkAllowanceReservation(
-        value.continuation.allowanceReservation,
-        `${where}.continuation.allowanceReservation`,
-      );
-    }
-    oneOf(
-      value.continuation.priorTurnStatus,
-      ["finished", "blocked"],
-      `${where}.continuation.priorTurnStatus`,
+    checkContinuation(value.continuation, `${where}.continuation`, {
+      skill,
+      worker: value.worker as WorkerRef,
+    });
+  }
+  if (value.previousContinuations !== undefined) {
+    const history = list(value.previousContinuations, `${where}.previousContinuations`);
+    if (history.length > 100) fail(`${where}.previousContinuations`, "too many saved attempts");
+    history.forEach((item, index) =>
+      checkContinuation(item, `${where}.previousContinuations[${index}]`, {
+        skill,
+        worker: value.worker as WorkerRef,
+      })
     );
-    if (
-      typeof value.continuation.priorPrompted !== "boolean" ||
-      typeof value.continuation.askObstacle !== "boolean" ||
-      (value.continuation.priorObservableChange !== undefined &&
-        typeof value.continuation.priorObservableChange !== "boolean")
-    ) {
-      fail(`${where}.continuation`, "invalid prior progress evidence");
-    }
-    if (value.continuation.native !== undefined) {
-      if (!isObj(value.continuation.native)) {
-        fail(`${where}.continuation.native`, "must be an object");
-      }
-      const native = value.continuation.native;
-      const allowedNativeKeys = new Set([
-        "path",
-        "coordinatorSessionId",
-        "sessionId",
-        "priorTurnId",
-        "worktreeDigest",
-        "promptDigest",
-        "noticeDigest",
-        "repairRefsDigest",
-        "read",
-        "delivery",
-      ]);
-      if (Object.keys(native).some((key) => !allowedNativeKeys.has(key))) {
-        fail(`${where}.continuation.native`, "unexpected native field");
-      }
-      for (
-        const key of [
-          "path",
-          "coordinatorSessionId",
-          "sessionId",
-          "priorTurnId",
-          "worktreeDigest",
-          "promptDigest",
-        ]
-      ) text(native[key], `${where}.continuation.native.${key}`);
-      if (
-        typeof native.path !== "string" || !/^\/root\/director_[a-f0-9]{32}$/.test(native.path) ||
-        typeof native.worktreeDigest !== "string" ||
-        !/^[a-f0-9]{64}$/.test(native.worktreeDigest) ||
-        typeof native.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.promptDigest) ||
-        (native.noticeDigest !== undefined &&
-          (typeof native.noticeDigest !== "string" ||
-            !/^[a-f0-9]{64}$/.test(native.noticeDigest) ||
-            native.noticeDigest === native.promptDigest)) ||
-        (native.repairRefsDigest !== undefined &&
-          (typeof native.repairRefsDigest !== "string" ||
-            !/^[a-f0-9]{64}$/.test(native.repairRefsDigest)))
-      ) {
-        fail(`${where}.continuation.native`, "invalid native evidence");
-      }
-      if (native.read !== undefined) {
-        if (!isObj(native.read)) fail(`${where}.continuation.native.read`, "must be an object");
-        const read = native.read;
-        const allowedReadKeys = new Set([
-          "turnId",
-          "recordedAt",
-          "preparationRef",
-          "preparationDigest",
-          "followupCallId",
-          "followupMessageDigest",
-          "promptDigest",
-          "noticeDigest",
-          "worktreeDigest",
-          "repairRefsDigest",
-        ]);
-        if (Object.keys(read).some((key) => !allowedReadKeys.has(key))) {
-          fail(`${where}.continuation.native.read`, "unexpected native read field");
-        }
-        for (
-          const key of [
-            "turnId",
-            "recordedAt",
-            "preparationRef",
-            "preparationDigest",
-            "followupCallId",
-            "followupMessageDigest",
-            "promptDigest",
-            "worktreeDigest",
-          ]
-        ) text(read[key], `${where}.continuation.native.read.${key}`);
-        if (
-          read.turnId === native.priorTurnId ||
-          typeof read.preparationRef !== "string" || read.preparationRef.length > 128 ||
-          /\s/.test(read.preparationRef) ||
-          typeof read.followupCallId !== "string" || read.followupCallId.length > 128 ||
-          /\s/.test(read.followupCallId) ||
-          typeof read.preparationDigest !== "string" ||
-          !/^[a-f0-9]{64}$/.test(read.preparationDigest) ||
-          typeof read.followupMessageDigest !== "string" ||
-          !/^[a-f0-9]{64}$/.test(read.followupMessageDigest) ||
-          read.followupMessageDigest === native.promptDigest ||
-          read.promptDigest !== native.promptDigest ||
-          read.worktreeDigest !== native.worktreeDigest ||
-          read.noticeDigest !== native.noticeDigest ||
-          read.repairRefsDigest !== native.repairRefsDigest
-        ) {
-          fail(`${where}.continuation.native.read`, "invalid native read evidence");
-        }
-      }
-      if (native.delivery !== undefined) {
-        const delivery = native.delivery;
-        if (
-          !isObj(delivery) ||
-          Object.keys(delivery).some((name) =>
-            !["turnId", "resultRef", "resultDigest", "observedGeneration"].includes(name)
-          ) ||
-          !isObj(value.continuation.outcome) || value.continuation.outcome.status !== "observed" ||
-          typeof delivery.turnId !== "string" || !delivery.turnId ||
-          delivery.turnId === native.priorTurnId ||
-          (native.noticeDigest !== undefined &&
-            (!isObj(native.read) || native.read.turnId !== delivery.turnId)) ||
-          typeof delivery.resultRef !== "string" || !/^\S{1,128}$/.test(delivery.resultRef) ||
-          typeof delivery.resultDigest !== "string" ||
-          !/^[a-f0-9]{64}$/.test(delivery.resultDigest) ||
-          !Number.isSafeInteger(delivery.observedGeneration) ||
-          typeof value.continuation.coordinatorGeneration !== "number" ||
-          (delivery.observedGeneration as number) < value.continuation.coordinatorGeneration
-        ) fail(`${where}.continuation.native.delivery`, "invalid delivery evidence");
-      }
-    }
-    if (value.continuation.external !== undefined) {
-      const external = value.continuation.external;
-      if (
-        !isObj(external) || typeof external.sessionId !== "string" || !external.sessionId ||
-        typeof external.transcriptPath !== "string" || !external.transcriptPath.startsWith("/") ||
-        !Number.isSafeInteger(external.prefixLength) || (external.prefixLength as number) < 1 ||
-        typeof external.priorTurn !== "string" || !external.priorTurn ||
-        typeof external.coordinatorSessionId !== "string" || !external.coordinatorSessionId ||
-        typeof external.repairRefsDigest !== "string" ||
-        !/^[a-f0-9]{64}$/.test(external.repairRefsDigest) ||
-        typeof external.prefixDigest !== "string" ||
-        !/^[a-f0-9]{64}$/.test(external.prefixDigest) ||
-        typeof external.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(external.promptDigest)
-      ) {
-        fail(`${where}.continuation.external`, "invalid transcript evidence");
-      }
-    }
-    if (value.continuation.outcome !== undefined) {
-      if (!isObj(value.continuation.outcome)) {
-        fail(`${where}.continuation.outcome`, "must be an object");
-      }
-      optionalText(
-        value.continuation.outcome.observedEffort,
-        `${where}.continuation.outcome.observedEffort`,
-      );
-      if (value.continuation.outcome.observedUltracode !== undefined) {
-        oneOf(
-          value.continuation.outcome.observedUltracode,
-          ["on", "off", "unknown"],
-          `${where}.continuation.outcome.observedUltracode`,
-        );
-      }
-      oneOf(
-        value.continuation.outcome.status,
-        ["observed", "uncertain"],
-        `${where}.continuation.outcome.status`,
-      );
-      text(value.continuation.outcome.recordedAt, `${where}.continuation.outcome.recordedAt`);
-      text(value.continuation.outcome.reason, `${where}.continuation.outcome.reason`);
-      if (value.continuation.outcome.turnStatus !== undefined) {
-        oneOf(
-          value.continuation.outcome.turnStatus,
-          ["finished", "blocked", "failed"],
-          `${where}.continuation.outcome.turnStatus`,
-        );
-      }
-      if (
-        typeof value.continuation.outcome.attempted !== "boolean" ||
-        (value.continuation.outcome.observableChange !== undefined &&
-          typeof value.continuation.outcome.observableChange !== "boolean") ||
-        (value.continuation.outcome.obstacleReviewed !== undefined &&
-          typeof value.continuation.outcome.obstacleReviewed !== "boolean")
-      ) {
-        fail(`${where}.continuation.outcome`, "invalid progress evidence");
-      }
-    }
   }
   const latest = handoffs[handoffs.length - 1];
   if (value.status === "intended" && latest.outcome !== undefined) {
@@ -1660,6 +1798,65 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
   }
   if (value.draftNotices !== undefined) {
     for (const item of list(value.draftNotices, "draftNotices")) text(item, "draftNotices");
+  }
+  if (value.continuationRecoveryDecisions !== undefined) {
+    const ids = new Set<string>();
+    const finalized = new Set<string>();
+    for (
+      const item of objects(
+        value.continuationRecoveryDecisions,
+        "continuationRecoveryDecisions",
+      )
+    ) {
+      const id = text(item.id, "continuationRecoveryDecisions.id");
+      const key = text(item.key, "continuationRecoveryDecisions.key");
+      const continuationId = text(
+        item.continuationId,
+        "continuationRecoveryDecisions.continuationId",
+      );
+      text(item.coordinatorSessionId, "continuationRecoveryDecisions.coordinatorSessionId");
+      positiveInt(
+        item.coordinatorGeneration,
+        "continuationRecoveryDecisions.coordinatorGeneration",
+      );
+      if (item.originalCoordinatorGeneration !== undefined) {
+        positiveInt(
+          item.originalCoordinatorGeneration,
+          "continuationRecoveryDecisions.originalCoordinatorGeneration",
+        );
+      }
+      const decision = oneOf(
+        item.decision,
+        RECOVERY_DECISIONS,
+        "continuationRecoveryDecisions.decision",
+      );
+      oneOf(
+        item.evidenceSource,
+        RECOVERY_EVIDENCE_SOURCES,
+        "continuationRecoveryDecisions.evidenceSource",
+      );
+      if (text(item.reason, "continuationRecoveryDecisions.reason").trim().length === 0) {
+        fail("continuationRecoveryDecisions.reason", "must not be blank");
+      }
+      optionalText(
+        item.successorContinuationId,
+        "continuationRecoveryDecisions.successorContinuationId",
+      );
+      const stamp = text(item.recordedAt, "continuationRecoveryDecisions.recordedAt");
+      if (!Number.isFinite(Date.parse(stamp))) {
+        fail("continuationRecoveryDecisions.recordedAt", "must be a valid timestamp");
+      }
+      if (!KEY_RE.test(key) || ids.has(id)) {
+        fail("continuationRecoveryDecisions", "invalid or duplicate recovery decision");
+      }
+      if (decision === "refused-before-delivery" || decision === "message-arrived-finished") {
+        if (finalized.has(continuationId)) {
+          fail("continuationRecoveryDecisions", "duplicate final continuation recovery decision");
+        }
+        finalized.add(continuationId);
+      }
+      ids.add(id);
+    }
   }
   if (value.coordinatorAlerts !== undefined) {
     objects(value.coordinatorAlerts, "coordinatorAlerts").forEach((item, index) => {
@@ -2680,6 +2877,7 @@ export function beginContinuation(
   meta?: {
     terminalOrigin?: TerminalOrigin;
     allowanceReservation?: AllowanceReservation;
+    predecessorId?: string;
   },
 ): RunRecord {
   const next = copy(record);
@@ -2737,9 +2935,14 @@ export function beginContinuation(
   if (decision.action !== "continue" && decision.action !== "ask-obstacle") {
     throw new RecordRuleError(`${key} cannot continue`);
   }
+  if (previous) {
+    assignment.previousContinuations ??= [];
+    assignment.previousContinuations.push(previous);
+  }
   assignment.continuation = {
     id,
     intendedAt: now,
+    ...(meta?.predecessorId ? { predecessorId: meta.predecessorId } : {}),
     coordinatorGeneration: record.coordinator.generation,
     ...(meta?.terminalOrigin ? { terminalOrigin: { ...meta.terminalOrigin } } : {}),
     ...(meta?.allowanceReservation
@@ -2841,13 +3044,17 @@ export function observeContinuation(
       (evidence.turnStatus === "finished" || evidence.turnStatus === "blocked" ||
         evidence.turnStatus === "failed"))
   );
+  const refusalNote = !verified && continuation.launch?.state === "refused" &&
+      continuation.launch.refusalCode
+    ? `Launcher refused before delivery (${continuation.launch.refusalCode})`
+    : undefined;
   continuation.outcome = {
     status: verified ? "observed" : "uncertain",
     recordedAt: now,
-    attempted: !evidence.notStarted,
+    attempted: !evidence.notStarted && !refusalNote,
     reason: verified
       ? "The saved worker session reported its identity after the turn"
-      : "Continuation outcome needs verification",
+      : refusalNote ?? "Continuation outcome needs verification",
   };
   continuation.outcome.observedEffort = evidence.observedEffort ?? "unknown";
   const handoff = assignment.handoffs.at(-1)!;
@@ -2865,6 +3072,144 @@ export function observeContinuation(
     }
   }
   return next;
+}
+
+/** Record a guarded recovery finding for an unresolved issue continuation without losing the attempt. */
+export function recordContinuationRecovery(
+  record: RunRecord,
+  input: {
+    key: string;
+    continuationId: string;
+    decision: ContinuationRecoveryKind;
+    evidenceSource: ContinuationEvidenceSource;
+    reason: string;
+    now: string;
+    clearHold?: boolean;
+    finished?: {
+      turnStatus: "finished" | "blocked" | "failed";
+      observableChange: boolean;
+      observedEffort: string;
+      observedUltracode: "on" | "off" | "unknown";
+      worktreeDigest: string;
+    };
+    reserveSuccessor?: {
+      successorId: string;
+      terminalOrigin?: TerminalOrigin;
+      allowanceReservation?: AllowanceReservation;
+    };
+  },
+): RunRecord {
+  let next = copy(record);
+  const assignment = activeAssignment(next, input.key);
+  const continuation = assignment?.continuation;
+  if (
+    !assignment || assignment.status !== "dispatched" || assignment.skill !== "work-issue" ||
+    assignment.targetKind === "pr" || !continuation || continuation.id !== input.continuationId ||
+    continuation.outcome?.status === "observed"
+  ) {
+    throw new RecordRuleError(`${input.key} has no unresolved issue continuation ${input.continuationId}`);
+  }
+  if (!input.reason.trim()) throw new RecordRuleError("A recovery decision needs a reason");
+  const priorFinal = next.continuationRecoveryDecisions?.find((item) =>
+    item.continuationId === input.continuationId &&
+    (item.decision === "refused-before-delivery" || item.decision === "message-arrived-finished")
+  );
+  if (priorFinal) {
+    throw new RecordRuleError(`Continuation ${input.continuationId} was already recovered`);
+  }
+  const finding: ContinuationRecoveryFinding = {
+    decision: input.decision,
+    evidenceSource: input.evidenceSource,
+    reason: input.reason.trim(),
+    recordedAt: input.now,
+    coordinatorSessionId: next.coordinator.sessionId,
+    coordinatorGeneration: next.coordinator.generation,
+    ...(input.reserveSuccessor
+      ? { successorContinuationId: input.reserveSuccessor.successorId }
+      : {}),
+  };
+  continuation.recovery = finding;
+  next.continuationRecoveryDecisions ??= [];
+  next.continuationRecoveryDecisions.push({
+    id: crypto.randomUUID(),
+    key: assignment.key,
+    continuationId: continuation.id,
+    coordinatorSessionId: next.coordinator.sessionId,
+    coordinatorGeneration: next.coordinator.generation,
+    ...(continuation.coordinatorGeneration !== undefined
+      ? { originalCoordinatorGeneration: continuation.coordinatorGeneration }
+      : {}),
+    decision: input.decision,
+    evidenceSource: input.evidenceSource,
+    reason: input.reason.trim(),
+    ...(input.reserveSuccessor
+      ? { successorContinuationId: input.reserveSuccessor.successorId }
+      : {}),
+    recordedAt: input.now,
+  });
+  if (input.decision === "refused-before-delivery") {
+    continuation.outcome = {
+      status: "observed",
+      recordedAt: input.now,
+      attempted: false,
+      turnStatus: continuation.priorTurnStatus,
+      reason: `Restored prior stopped turn: ${input.reason.trim()}`,
+      observedEffort: continuation.outcome?.observedEffort ?? "unknown",
+      observedUltracode: continuation.outcome?.observedUltracode ?? "unknown",
+    };
+    if (continuation.allowanceReservation && !continuation.allowanceReservation.releasedAt) {
+      continuation.allowanceReservation.releasedAt = input.now;
+    }
+    if (input.clearHold) {
+      next.recoveryHolds = next.recoveryHolds?.filter((item) =>
+        item.toLowerCase() !== input.key.toLowerCase()
+      );
+      next.recoveryReceiptHolds = next.recoveryReceiptHolds?.filter((item) =>
+        item.key.toLowerCase() !== input.key.toLowerCase()
+      );
+    }
+    if (input.reserveSuccessor) {
+      next = beginContinuation(next, input.key, input.reserveSuccessor.successorId, input.now, {
+        terminalOrigin: input.reserveSuccessor.terminalOrigin,
+        allowanceReservation: input.reserveSuccessor.allowanceReservation,
+        predecessorId: input.continuationId,
+      });
+    }
+  } else if (input.decision === "message-arrived-finished") {
+    if (!input.finished || !assignment.worktree) {
+      throw new RecordRuleError("Finished continuation recovery requires verified turn and checkout");
+    }
+    continuation.outcome = {
+      status: "observed",
+      recordedAt: input.now,
+      attempted: true,
+      turnStatus: input.finished.turnStatus,
+      observableChange: input.finished.observableChange,
+      observedEffort: input.finished.observedEffort,
+      observedUltracode: input.finished.observedUltracode,
+      reason: `Verified delivered continuation result: ${input.reason.trim()}`,
+    };
+    if (continuation.allowanceReservation && !continuation.allowanceReservation.releasedAt) {
+      continuation.allowanceReservation.releasedAt = input.now;
+    }
+    next = setAssignmentProgress(next, input.key, assignment.handoffs.at(-1)!.id, {
+      worktree: assignment.worktree,
+      worktreeDigest: input.finished.worktreeDigest,
+    });
+    if (input.clearHold) {
+      next.recoveryHolds = next.recoveryHolds?.filter((item) =>
+        item.toLowerCase() !== input.key.toLowerCase()
+      );
+      next.recoveryReceiptHolds = next.recoveryReceiptHolds?.filter((item) =>
+        item.key.toLowerCase() !== input.key.toLowerCase()
+      );
+    }
+  } else if (input.decision === "indeterminate" || input.decision === "message-arrived-incomplete") {
+    next.recoveryHolds = [
+      ...new Set([...(next.recoveryHolds ?? []), input.key].map((item) => item.toLowerCase())),
+    ];
+  }
+  return parseRunRecord(next, next.runId);
 }
 
 /** Record the coordinator's review of the same worker's obstacle response. */
