@@ -1,9 +1,11 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import {
+  claimPullRequestAction,
   completePrRun,
   recordOutcome,
+  refreshPullRequestRun,
   reserveRepairCheckout,
   startRun,
   updateRun,
@@ -64,7 +66,11 @@ for (
           const pr = {
             ...original,
             head: advanced && mode === "head" ? "e".repeat(40) : head,
-            headBranch: advanced && mode === "branch" ? "different" : "feature",
+            headBranch: !advanced
+              ? original.headBranch
+              : mode === "branch"
+              ? "different"
+              : "feature",
             baseBranch: advanced && mode === "base-branch" ? "main" : "dev",
             title: advanced && mode === "moving" && ++inspections > 1 ? "changed" : "PR",
           };
@@ -115,6 +121,10 @@ for (
         repairCheckoutDependencies: dependencies,
       });
       if (mode === "advance") {
+        const legacy = await readRun(run.runId, director);
+        assert("record" in legacy);
+        delete legacy.record.repairCheckouts![0].headBranch;
+        await saveRecord(legacy.record, director);
         await fx.session(SESSION_B);
         await fx.invocation(SESSION_B, `resume ${run.runId}`);
         director = fx.options(SESSION_B);
@@ -153,9 +163,44 @@ for (
         "created",
       ]);
       assertEquals(after.record.repairCheckouts?.[1].id, result.claimId);
+      assertEquals(after.record.repairCheckouts?.[1].headBranch, "feature");
       assertEquals(after.record.repairCheckouts?.[1].digest, digest);
       assertEquals(after.record.recoveryHolds, []);
       await assertRejects(reconcile);
+      const swapped = { ...original, headBranch: "other-feature" };
+      await refreshPullRequestRun(run.runId, {
+        ...pullRequests,
+        open: () => Promise.resolve([swapped]),
+        read: () => Promise.resolve(swapped),
+      }, director);
+      await assertRejects(
+        () =>
+          claimPullRequestAction(
+            run.runId,
+            {
+              repository: repo,
+              number: 7,
+              targetKind: "pr",
+              pullRequest: { number: 7 },
+              skill: "fix-pr",
+              worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+              prAction: {
+                head,
+                baseBranch: "dev",
+                baseTip: newTip,
+                promptDigest: "f".repeat(64),
+                worktree: claim.path,
+                worktreeDigest: digest,
+                action: "repair-base",
+                reviewer: "Astra",
+              },
+            },
+            crypto.randomUUID(),
+            director,
+          ),
+        Error,
+        "moved",
+      );
     }));
 }
 

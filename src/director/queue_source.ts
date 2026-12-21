@@ -88,10 +88,14 @@ export function githubQueueSource(
         const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
         const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
+          (checkout.claim.headBranch === undefined ||
+            checkout.claim.headBranch === pullRequest.headBranch) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.baseBranch === pullRequest.baseBranch;
         const ownReservation = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           ["reserved", "fetching"].includes(checkout.claim.status) &&
+          (checkout.claim.headBranch === undefined ||
+            checkout.claim.headBranch === pullRequest.headBranch) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.head === pullRequest.head &&
           checkout.claim.baseBranch === pullRequest.baseBranch;

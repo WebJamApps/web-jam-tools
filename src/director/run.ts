@@ -1167,6 +1167,7 @@ export function refreshCreatedRepairCheckout(
           id: crypto.randomUUID(),
           status: "created",
           baseTip: tip,
+          headBranch: live.headBranch,
         };
         record.repairCheckouts!.push(replacement);
         const tracked = record.pullRequests?.find((item) =>
@@ -1234,6 +1235,8 @@ export function reserveRepairCheckout(
             !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
             tracked.pullRequest.draft !== (claim.draft === true) ||
             tracked.pullRequest.head !== claim.head ||
+            (claim.headBranch !== undefined &&
+              tracked.pullRequest.headBranch !== claim.headBranch) ||
             tracked.pullRequest.baseBranch !== claim.baseBranch || tracked.baseTip !== claim.baseTip
           ) {
             throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
@@ -1352,9 +1355,15 @@ export function claimPullRequestAction(
             item.pullRequest.repository.toLowerCase() === request.repository.toLowerCase() &&
             item.pullRequest.number === request.number
           );
+          const checkout = record.repairCheckouts?.find((item) =>
+            item.repository.toLowerCase() === request.repository.toLowerCase() &&
+            item.number === request.number && item.status === "created"
+          );
           if (
             !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
             tracked.pullRequest.head !== request.prAction!.head ||
+            (checkout?.headBranch !== undefined &&
+              checkout.headBranch !== tracked.pullRequest.headBranch) ||
             tracked.pullRequest.baseBranch !== request.prAction!.baseBranch ||
             tracked.baseTip !== request.prAction!.baseTip
           ) {
