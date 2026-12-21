@@ -201,6 +201,12 @@ for (
         worktreeDigest: digest,
       }, options);
       let key = claim.key;
+      if (mode === "initial") {
+        const fixtureRecord = await readRun(run.runId, options);
+        assert("record" in fixtureRecord);
+        fixtureRecord.record.assignments[0].pullRequest!.reportedBase = "3".repeat(40);
+        await saveRecord(fixtureRecord.record, options);
+      }
       if (mode === "issue-scope") {
         const fixtureRecord = await readRun(run.runId, options);
         assert("record" in fixtureRecord);
@@ -289,6 +295,11 @@ for (
       let saved = await readRun(run.runId, options);
       assert("record" in saved);
       assertEquals(saved.record.assignments[0].prAction?.baseTip, tip);
+      if (mode === "initial") {
+        assertEquals(saved.record.assignments[0].handoffs.at(-1)?.previousReportedBases, [
+          "3".repeat(40),
+        ]);
+      }
       assertEquals(
         saved.record.assignments[0].handoffs.at(-1)?.verifiedTarget?.localHead,
         mode === "saved-commit" ? localHead : head,

@@ -131,6 +131,7 @@ export interface Handoff {
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
   previousVerifiedTargets?: VerifiedRepairTarget[];
+  previousReportedBases?: string[];
   outcome?: {
     status: HandoffOutcomeStatus;
     recordedAt: string;
@@ -892,6 +893,15 @@ function checkHandoff(
         startedSession,
       });
     }
+  }
+  if (
+    value.previousReportedBases !== undefined &&
+    (!Array.isArray(value.previousReportedBases) || value.previousReportedBases.length > 100 ||
+      value.previousReportedBases.some((base: unknown) =>
+        typeof base !== "string" || !/^[0-9a-f]{40}$/i.test(base)
+      ))
+  ) {
+    fail(`${where}.previousReportedBases`, "invalid reported base history");
   }
   if (value.outcome === undefined) return;
   if (!isObj(value.outcome)) fail(`${where}.outcome`, "must be an object");

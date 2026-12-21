@@ -2130,6 +2130,12 @@ export function claimContinuation(
           action.baseTip = tip;
           assignment.pullRequest.baseTip = tip;
           assignment.pullRequest.baseBranch = pr.baseBranch;
+          if (
+            assignment.pullRequest.reportedBase && assignment.pullRequest.reportedBase !== pr.base
+          ) {
+            handoff.previousReportedBases ??= [];
+            handoff.previousReportedBases.push(assignment.pullRequest.reportedBase);
+          }
           assignment.pullRequest.reportedBase = pr.base;
           handoff.verifiedTarget = {
             runId,
