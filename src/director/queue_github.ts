@@ -144,9 +144,12 @@ async function localOwnership(
   stoppedCheckout?: string,
   claimedCheckout?: string,
   stoppedRepairCheckout?: string,
+  claimedCheckoutHead?: string,
 ): Promise<boolean | null> {
   if (
-    (pr.draft && !stoppedCheckout && !stoppedRepairCheckout) || !pr.headRepository ||
+    (pr.draft && !stoppedCheckout && !stoppedRepairCheckout &&
+      !(claimedCheckout && claimedCheckoutHead)) ||
+    !pr.headRepository ||
     pr.headRepository.toLowerCase() !== pr.repository.toLowerCase()
   ) return null;
   const cwd = join(home, "WebJamApps", pr.repository.split("/")[1]);
@@ -181,7 +184,8 @@ async function localOwnership(
   const exempt = await Promise.all(matching.map(async (record) => {
     if (
       claimedCheckout && record.includes(`worktree ${claimedCheckout}`) &&
-      record.includes(`branch refs/heads/fix-pr/${pr.number}`) && record.includes(`HEAD ${pr.head}`)
+      record.includes(`branch refs/heads/fix-pr/${pr.number}`) &&
+      record.includes(`HEAD ${claimedCheckoutHead ?? pr.head}`)
     ) return true;
     if (
       stoppedCheckout && record.includes(`worktree ${stoppedCheckout}`) &&
@@ -207,6 +211,7 @@ export async function githubQueueFacts(
   stoppedCheckout?: string,
   claimedCheckout?: string,
   stoppedRepairCheckout?: string,
+  claimedCheckoutHead?: string,
 ): Promise<Partial<QueueItemEvidence>> {
   if (
     !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
@@ -272,6 +277,7 @@ export async function githubQueueFacts(
     stoppedCheckout,
     claimedCheckout,
     stoppedRepairCheckout,
+    claimedCheckoutHead,
   );
   if (active !== false) {
     return {

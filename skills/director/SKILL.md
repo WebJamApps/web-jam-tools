@@ -209,6 +209,13 @@ assigned repair worker has stopped, run `observe-pr-worktree <run-id> <assignmen
 existing guarded push and `finish-pr`. Director verifies the worker, checkout and current refs and
 records the new fingerprint; a changed or unreadable checkout stays held.
 
+For a paused repair, follow "Continuing a delegated repair" in the linked design using the same
+checkout and the continuation commands above: `prepare-codex-continuation` and
+`observe-codex-continuation` for Codex, or `resume-claude` and `resume-agy` for the other workers.
+If a Claude Code or agy continuation's response was lost, use
+`observe-external-continuation <run-id> <assignment-key> <continuation-id>` to reconcile its saved
+receipt before any retry. Use `observe-codex-continuation` for a Codex receipt. A refusal stays held.
+
 When only Suggestions remain and they are small enough for a cheaper qualified worker, inspect
 `challenge-small-fix <run-id> <repo> <pr>`. If the findings support that judgment, send
 `{"digest":"<challenge digest>","small":true,"workers":["Luna"]}` on stdin to `attest-small-fix`

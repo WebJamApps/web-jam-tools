@@ -191,6 +191,28 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       reportedModel: "gpt-6.1-terra",
       sessionRef: worker,
     }, now);
+    rec.assignments.at(-1)!.handoffs.at(-1)!.verifiedTarget = {
+      runId,
+      coordinatorSessionId: coord,
+      coordinatorGeneration: rec.coordinator.generation,
+      assignment: "pr:Owner/Repo#12",
+      handoffId: "pr-handoff",
+      workerTool: "codex",
+      workerModel: "gpt-6.1-terra",
+      workerSession: worker,
+      workerAuthor: "Codex — GPT-6.1 Terra",
+      repository: "Owner/Repo",
+      number: 12,
+      branch: "feature",
+      head: b,
+      baseBranch: "dev",
+      reportedBase: c,
+      baseTip: c,
+      worktree: tree,
+      checkoutBranch: "fix-pr/12",
+      localHead: b,
+      verifiedAt: now,
+    };
     await saveRecord(rec, { stateDir });
     const prRequest = {
       ...request,
@@ -203,6 +225,16 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       },
     };
     await repairSnapshot(prRequest, deps);
+    try {
+      await repairSnapshot(prRequest, {
+        ...deps,
+        readPr: () => Promise.resolve({ ...pr, headRefName: "other" }),
+      });
+      throw new Error("Unexpected acceptance");
+    } catch (e) {
+      if ((e as Error).message === "Unexpected acceptance") throw e;
+      if (!(e as Error).message.includes("source branch changed")) throw e;
+    }
     try {
       await repairSnapshot(prRequest, {
         ...deps,

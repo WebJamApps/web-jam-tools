@@ -103,6 +103,10 @@ import {
   prepareNativeContinuation,
 } from "../src/director/native_continue.ts";
 import {
+  type ExternalObservationDependencies,
+  observeExternalContinuation,
+} from "../src/director/external_continue.ts";
+import {
   attestPrAttribution,
   challengePrAttribution,
   type PrAttributionSource,
@@ -197,6 +201,8 @@ interface CommandOptions {
   queueSource?: QueueSource;
   repairCheckoutDependencies?: RepairCheckoutDependencies;
   prWorktreeSource?: PrWorktreeSource;
+  stoppedRepairDependencies?: import("../src/director/stopped_repair.ts").StoppedRepairDependencies;
+  externalObservationDependencies?: ExternalObservationDependencies;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
   resolveRepairTarget?: typeof resolveTargetCli;
@@ -1062,6 +1068,7 @@ export async function directorCommand(
       ...options,
       verifyWorktree: options.verifyAgyWorktree,
       capacity: () => liveCapacity("claude-code"),
+      repair: options.stoppedRepairDependencies,
     });
   }
   if (command === "resume-agy" && rest.length === 3) {
@@ -1074,6 +1081,7 @@ export async function directorCommand(
       verifyWorktree: options.verifyAgyWorktree,
       launch: options.continueAgy,
       fingerprint: options.fingerprint,
+      repair: options.stoppedRepairDependencies,
     });
   }
   if (command === "prepare-codex-continuation" && rest.length === 3) {
@@ -1081,12 +1089,21 @@ export async function directorCommand(
       verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
       capacity: () => liveCapacity("codex"),
+      repair: options.stoppedRepairDependencies,
     });
   }
   if (command === "observe-codex-continuation" && rest.length === 3) {
     return await observeNativeContinuation(rest[0], rest[1], rest[2], options.director, {
       verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
+      repair: options.stoppedRepairDependencies,
+    });
+  }
+  if (command === "observe-external-continuation" && rest.length === 3) {
+    return await observeExternalContinuation(rest[0], rest[1], rest[2], options.director, {
+      ...options.externalObservationDependencies,
+      fingerprint: options.fingerprint ?? options.externalObservationDependencies?.fingerprint,
+      repair: options.stoppedRepairDependencies ?? options.externalObservationDependencies?.repair,
     });
   }
   if (command === "review-obstacle" && rest.length === 3) {
@@ -1696,6 +1713,7 @@ export async function directorCommand(
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
     "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | observe-codex-continuation <run-id> <assignment> <continuation-id>",
+    "observe-external-continuation <run-id> <assignment> <continuation-id>",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;

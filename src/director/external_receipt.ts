@@ -1,0 +1,140 @@
+/** Bind an external continuation to an append-only verified conversation transcript. */
+import { claudeSessionRecord } from "../../scripts/running-model.ts";
+import { invocationDigest } from "./invocation.ts";
+import {
+  isUserTurnBoundary,
+  type TranscriptEntry,
+} from "../../hooks/lib/select_transcript_entry.ts";
+
+export interface ExternalReceipt {
+  sessionId: string;
+  transcriptPath: string;
+  prefixLength: number;
+  prefixDigest: string;
+  priorTurn: string;
+  promptDigest: string;
+}
+type Row = Record<string, unknown>;
+function entries(text: string): Row[] {
+  if (!text.endsWith("\n") || text.length > 50_000_000) throw new Error("Transcript is incomplete");
+  return text.split("\n").filter(Boolean).map((line) => {
+    const row: unknown = JSON.parse(line);
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      throw new Error("Transcript is unreadable");
+    }
+    return row as Row;
+  });
+}
+function mainClaude(row: Row, session: string): boolean {
+  return row.type === "assistant" && row.isSidechain !== true && row.isApiErrorMessage !== true &&
+    row.sessionId === session;
+}
+function agyModel(row: Row): boolean {
+  return row.source === "MODEL" && row.type === "PLANNER_RESPONSE" && row.status === "DONE" &&
+    typeof row.step_index === "number";
+}
+function relevantClaude(row: Row): boolean {
+  return isUserTurnBoundary(row as TranscriptEntry) ||
+    row.type === "assistant" && row.isSidechain !== true && row.isApiErrorMessage !== true;
+}
+function terminalClaude(row: Row | undefined, session: string): boolean {
+  const message = row?.message as { stop_reason?: unknown } | undefined;
+  return !!row && mainClaude(row, session) && message?.stop_reason === "end_turn";
+}
+function relevantAgy(row: Row): boolean {
+  return row.type === "USER_INPUT" || row.source === "MODEL" && row.type === "PLANNER_RESPONSE";
+}
+function terminalAgy(row: Row | undefined): boolean {
+  return !!row && agyModel(row) && typeof row.content === "string" &&
+    row.content.trim().length > 0 && !row.tool_calls;
+}
+
+export async function prepareExternalReceipt(
+  tool: "claude-code" | "agy",
+  sessionId: string,
+  prompt: string,
+  env: (name: string) => string | undefined,
+): Promise<ExternalReceipt> {
+  let transcriptPath: string;
+  if (tool === "claude-code") {
+    transcriptPath = await claudeSessionRecord(sessionId, env("HOME"));
+  } else {
+    const log = await Deno.readTextFile(
+      env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
+    );
+    const paths = new Set(
+      entries(log).filter((row) => row.conversationId === sessionId).map((row) =>
+        row.transcriptPath
+      ),
+    );
+    if (paths.size !== 1 || typeof [...paths][0] !== "string") {
+      throw new Error("The conversation transcript is unverified");
+    }
+    transcriptPath = [...paths][0] as string;
+  }
+  const text = await Deno.readTextFile(transcriptPath), rows = entries(text);
+  const prior = tool === "claude-code" ? rows.findLast(relevantClaude) : rows.findLast(relevantAgy);
+  if (!(tool === "claude-code" ? terminalClaude(prior, sessionId) : terminalAgy(prior))) {
+    throw new Error("The previous worker turn is not terminal");
+  }
+  const priorTurn = tool === "claude-code" ? prior?.uuid : prior?.step_index;
+  if (
+    (typeof priorTurn !== "string" || !priorTurn) &&
+    (typeof priorTurn !== "number" || !Number.isSafeInteger(priorTurn))
+  ) {
+    throw new Error("The prior terminal turn is unreadable");
+  }
+  return {
+    sessionId,
+    transcriptPath,
+    prefixLength: text.length,
+    prefixDigest: await invocationDigest(text),
+    priorTurn: String(priorTurn),
+    promptDigest: await invocationDigest(prompt),
+  };
+}
+
+export async function verifyExternalReceipt(
+  tool: "claude-code" | "agy",
+  receipt: ExternalReceipt,
+  prompt?: string,
+): Promise<boolean> {
+  const text = await Deno.readTextFile(receipt.transcriptPath);
+  if (
+    (prompt !== undefined && await invocationDigest(prompt) !== receipt.promptDigest) ||
+    text.length <= receipt.prefixLength ||
+    await invocationDigest(text.slice(0, receipt.prefixLength)) !== receipt.prefixDigest
+  ) return false;
+  const rows = entries(text.slice(receipt.prefixLength));
+  if (tool === "claude-code") {
+    const users = rows.filter((row) => isUserTurnBoundary(row as TranscriptEntry));
+    if (users.length !== 1 || users[0].sessionId !== receipt.sessionId) return false;
+    const message = users[0].message as { content?: unknown } | undefined;
+    const content = message?.content;
+    const actual = typeof content === "string"
+      ? content
+      : Array.isArray(content) && content.length === 1 &&
+          content[0]?.type === "text"
+      ? content[0].text
+      : undefined;
+    const last = rows.findLast(relevantClaude);
+    return typeof actual === "string" && await invocationDigest(actual) === receipt.promptDigest &&
+      rows.indexOf(users[0]) < rows.indexOf(last!) && terminalClaude(last, receipt.sessionId) &&
+      typeof last?.uuid === "string" && last.uuid !== receipt.priorTurn;
+  }
+  const users = rows.filter((row) => row.type === "USER_INPUT" && row.source === "USER_EXPLICIT");
+  const last = rows.findLast(relevantAgy);
+  const content = users[0]?.content;
+  const wrapped = typeof content === "string"
+    ? content.match(
+      /^<USER_REQUEST>\n([\s\S]*)\n<\/USER_REQUEST>(?:\n<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?(?:\n<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>)?$/,
+    )
+    : null;
+  const actual = wrapped ? wrapped[1] : content;
+  return users.length === 1 && typeof actual === "string" &&
+    await invocationDigest(actual) === receipt.promptDigest &&
+    typeof users[0].step_index === "number" && users[0].step_index > Number(receipt.priorTurn) &&
+    terminalAgy(last) && typeof last?.step_index === "number" &&
+    last.step_index > users[0].step_index &&
+    rows.indexOf(last) > rows.indexOf(users[0]);
+}

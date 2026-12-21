@@ -99,6 +99,10 @@ export async function repairSnapshot(
     typeof pr.baseRefName !== "string" || !pr.baseRefName || /^[+-]/.test(pr.baseRefName)
   ) throw new Error("The live pull request is missing, malformed, forked or protected");
   const action = verified.assignment.prAction;
+  const verifiedTarget = verified.assignment.handoffs.at(-1)?.verifiedTarget;
+  if (verifiedTarget && pr.headRefName !== verifiedTarget.branch) {
+    throw new Error("The pull request source branch changed since verification");
+  }
   if (action && (pr.headRefOid !== action.head || pr.baseRefName !== action.baseBranch)) {
     throw new Error("The pull request head or base branch changed since the handoff");
   }

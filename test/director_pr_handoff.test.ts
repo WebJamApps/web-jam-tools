@@ -604,6 +604,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         draft: false,
         owner: "author",
         headRepository: repo,
+        headBranch: `feature-${prNumber}`,
         head: headSha,
         base: baseSha,
         baseBranch: "dev",

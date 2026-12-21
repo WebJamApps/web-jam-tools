@@ -29,13 +29,85 @@ import {
   recordAgyWorkerStart,
   recordCodexTerminal,
   recordContinuation,
+  recordExternalContinuation,
   recordOutcome,
   recordOutcomeAndQuestion,
   recordTransferOutcome,
 } from "./run.ts";
+import {
+  type ExternalReceipt,
+  prepareExternalReceipt,
+  verifyExternalReceipt,
+} from "./external_receipt.ts";
+import { invocationDigest } from "./invocation.ts";
+
+type RepairResumeDependencies = import("./stopped_repair.ts").StoppedRepairDependencies;
+type RepairResume = Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>;
+
+async function repairResumeEvidence(
+  runId: string,
+  key: string,
+  options: DirectorOptions | undefined,
+  deps: RepairResumeDependencies | undefined,
+): Promise<RepairResume | undefined> {
+  const { requireOwnedRun } = await import("./authority.ts");
+  const { record } = await requireOwnedRun(runId, options);
+  const assignment = activeAssignment(record, key);
+  if (assignment?.skill !== "fix-pr" || !assignment.prAction) return undefined;
+  return await (await import("./stopped_repair.ts")).verifyStoppedRepair(runId, key, options, deps);
+}
+
+function repairRecheck(
+  runId: string,
+  key: string,
+  initial: RepairResume,
+  options: DirectorOptions | undefined,
+  deps: RepairResumeDependencies | undefined,
+) {
+  return async (record: import("./record.ts").RunRecord): Promise<RepairResume> => {
+    if (JSON.stringify(activeAssignment(record, key)) !== JSON.stringify(initial.assignment)) {
+      throw new Error("The stopped repair assignment changed");
+    }
+    const current = await (await import("./stopped_repair.ts")).verifyStoppedRepair(
+      runId,
+      key,
+      options,
+      deps,
+    );
+    if (JSON.stringify(current.target) !== JSON.stringify(initial.target)) {
+      throw new Error("The stopped repair target changed");
+    }
+    return current;
+  };
+}
+
+async function recheckContinuedRepair(
+  runId: string,
+  key: string,
+  id: string,
+  digest: string,
+  expected: RepairResume,
+  options: DirectorOptions | undefined,
+  deps: RepairResumeDependencies | undefined,
+): Promise<void> {
+  const checked = await (await import("./stopped_repair.ts")).verifyStoppedRepair(
+    runId,
+    key,
+    options,
+    {
+      ...deps,
+      pendingContinuationId: id,
+      afterDigest: digest,
+    },
+  );
+  if (
+    JSON.stringify({ pr: checked.target.pr, tip: checked.target.tip }) !==
+      JSON.stringify({ pr: expected.target.pr, tip: expected.target.tip })
+  ) throw new Error("The repair target changed during continuation");
+}
 import { agyWorkerIdle } from "./terminal_capacity.ts";
 
-async function repairTargetPrompt(target: VerifiedRepairTarget): Promise<string> {
+export async function repairTargetPrompt(target: VerifiedRepairTarget): Promise<string> {
   const { formatRepairTargetDelivery } = await import("./pr_handoff.ts");
   return formatRepairTargetDelivery({
     repo: target.repository,
@@ -481,14 +553,27 @@ export async function resumeClaude(
     ultracodeEvidence?: ClaudeDispatchOptions["ultracodeEvidence"];
     capacity?: () => Promise<Capacity>;
     repairTarget?: VerifiedRepairTarget;
+    repair?: RepairResumeDependencies;
+    receipt?: { prepare: typeof prepareExternalReceipt; verify: typeof verifyExternalReceipt };
+    worktreeExists?: (path: string) => Promise<boolean>;
   } = {},
 ): Promise<ClaudeOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
-  const claimed = await claimContinuation(runId, key, options.director, options.repairTarget);
+  const repair = options.repairTarget
+    ? undefined
+    : await repairResumeEvidence(runId, key, options.director, options.repair);
+  const claimed = await claimContinuation(
+    runId,
+    key,
+    options.director,
+    options.repairTarget,
+    repair ? repairRecheck(runId, key, repair, options.director, options.repair) : undefined,
+  );
   const assignment = activeAssignment(claimed.record, key);
   const worker = assignment?.worker;
   let turn: ClaudeTurn;
   let before: string;
+  let receipt: ExternalReceipt | undefined;
   const askObstacle = assignment?.continuation?.askObstacle === true;
   try {
     if (
@@ -506,7 +591,10 @@ export async function resumeClaude(
     if (options.capacity ? capacity !== "available" : !["none", "available"].includes(capacity)) {
       throw new DirectorRefusal("conflict", "The Claude Code limit report needs reconciliation");
     }
-    if (!(await Deno.stat(assignment.worktree)).isDirectory) {
+    if (
+      !(await (options.worktreeExists ??
+        (async (path: string) => (await Deno.stat(path)).isDirectory))(assignment.worktree))
+    ) {
       throw new Error("Saved worktree is unavailable");
     }
     if (
@@ -560,18 +648,57 @@ export async function resumeClaude(
     if (options.repairTarget) {
       await verifyReservedRepairCheckout(options.repairTarget, expectedDigest, options.fingerprint);
     }
+    const prior = repair?.assignment;
+    const repairContext = repair && prior && !prior.handoffs.at(-1)?.verifiedTarget &&
+        !prior.continuation && prior.worktreeDigest === prior.prAction?.worktreeDigest
+      ? `${await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)}\n\n`
+      : repair
+      ? `Verified repair checkout ${assignment.worktree}; remote head ${repair.target.pr.head}, local head ${repair.target.checkout.head}, target ${repair.target.pr.baseBranch} at ${repair.target.tip}. Preserve saved work and do not push.\n\n`
+      : "";
     turn = {
       cwd: assignment.worktree,
       prompt: options.repairTarget
         ? await repairTargetPrompt(options.repairTarget)
         : askObstacle
         ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
+        : repair
+        ? `Director continuation: ${claimed.continuationId}\n\n${repairContext}${prompt}`
         : prompt,
       model: worker.model,
       effort: worker.effort,
       ultracode: worker.ultracode,
       sessionRef: worker.sessionRef,
     };
+    if (repair) {
+      await recheckContinuedRepair(
+        runId,
+        key,
+        claimed.continuationId,
+        before,
+        repair,
+        options.director,
+        options.repair,
+      );
+      const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
+      receipt = await (options.receipt?.prepare ?? prepareExternalReceipt)(
+        "claude-code",
+        worker.sessionRef,
+        turn.prompt,
+        env,
+      );
+      const refsDigest = await invocationDigest(
+        JSON.stringify({ pr: repair.target.pr, tip: repair.target.tip }),
+      );
+      await recordExternalContinuation(
+        runId,
+        key,
+        claimed.continuationId,
+        receipt,
+        before,
+        refsDigest,
+        options.director,
+      );
+    }
   } catch (error) {
     await recordContinuation(
       runId,
@@ -592,7 +719,7 @@ export async function resumeClaude(
   } catch {
     outcome = { evidence: {}, turn: "unknown" };
   }
-  const evidence = {
+  let evidence = {
     ...outcome.evidence,
     ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
   };
@@ -602,6 +729,47 @@ export async function resumeClaude(
     after = await (options.fingerprint ?? worktreeFingerprint)(turn.cwd);
     observableChange = before !== after;
   } catch { /* progress remains unknown */ }
+  if (repair) {
+    try {
+      const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
+      if (
+        !receipt || !after ||
+        !await (options.receipt?.verify ?? verifyExternalReceipt)(
+          "claude-code",
+          receipt,
+          turn.prompt,
+        ) ||
+        (await (options.receipt?.prepare ?? prepareExternalReceipt)(
+            "claude-code",
+            turn.sessionRef!,
+            turn.prompt,
+            env,
+          )).transcriptPath !== receipt.transcriptPath ||
+        !await (options.verifySession ?? ((session, model, effort) =>
+          verifyClaudeSettings(
+            session,
+            model,
+            effort,
+            options.director?.env?.("HOME") ?? Deno.env.get("HOME"),
+          )))(turn.sessionRef!, turn.model, turn.effort) ||
+        !await (options.isIdle ?? claudeSessionIdle)(turn.sessionRef!)
+      ) throw new Error("The continued Claude session is unverified");
+      await recheckContinuedRepair(
+        runId,
+        key,
+        claimed.continuationId,
+        after,
+        repair,
+        options.director,
+        options.repair,
+      );
+    } catch {
+      outcome = { evidence: {}, turn: "unknown" };
+      evidence = {};
+      observableChange = undefined;
+      after = undefined;
+    }
+  }
   await recordContinuation(
     runId,
     key,
@@ -1093,17 +1261,30 @@ export async function resumeAgy(
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
     fingerprint?: (path: string) => Promise<string>;
     repairTarget?: VerifiedRepairTarget;
+    repair?: RepairResumeDependencies;
+    receipt?: { prepare: typeof prepareExternalReceipt; verify: typeof verifyExternalReceipt };
+    realPath?: typeof Deno.realPath;
     launch?: (
       input: Parameters<typeof import("./agy.ts").runAgyContinuation>[0],
     ) => Promise<import("./agy.ts").AgyOutcome>;
   } = {},
 ): Promise<import("./agy.ts").AgyOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
-  const claim = await claimContinuation(runId, key, options.director, options.repairTarget);
+  const repair = options.repairTarget
+    ? undefined
+    : await repairResumeEvidence(runId, key, options.director, options.repair);
+  const claim = await claimContinuation(
+    runId,
+    key,
+    options.director,
+    options.repairTarget,
+    repair ? repairRecheck(runId, key, repair, options.director, options.repair) : undefined,
+  );
   const assignment = activeAssignment(claim.record, key);
   const worker = assignment?.worker;
   let input: Parameters<typeof import("./agy.ts").runAgyContinuation>[0];
   let before: string;
+  let receipt: ExternalReceipt | undefined;
   const askObstacle = assignment?.continuation?.askObstacle === true;
   try {
     if (
@@ -1201,6 +1382,13 @@ export async function resumeAgy(
     }
     const home = env("HOME");
     if (!home) throw new Error("HOME is unset");
+    const prior = repair?.assignment;
+    const repairContext = repair && prior && !prior.handoffs.at(-1)?.verifiedTarget &&
+        !prior.continuation && prior.worktreeDigest === prior.prAction?.worktreeDigest
+      ? `${await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)}\n\n`
+      : repair
+      ? `Verified repair checkout ${assignment.worktree}; remote head ${repair.target.pr.head}, local head ${repair.target.checkout.head}, target ${repair.target.pr.baseBranch} at ${repair.target.tip}. Preserve saved work and do not push.\n\n`
+      : "";
     input = {
       home,
       runId,
@@ -1213,8 +1401,39 @@ export async function resumeAgy(
         ? await repairTargetPrompt(options.repairTarget)
         : askObstacle
         ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
+        : repair
+        ? `Director continuation: ${claim.continuationId}\n\n${repairContext}${prompt}`
         : prompt,
     };
+    if (repair) {
+      await recheckContinuedRepair(
+        runId,
+        key,
+        claim.continuationId,
+        before,
+        repair,
+        options.director,
+        options.repair,
+      );
+      receipt = await (options.receipt?.prepare ?? prepareExternalReceipt)(
+        "agy",
+        worker.sessionRef,
+        input.prompt,
+        env,
+      );
+      const refsDigest = await invocationDigest(
+        JSON.stringify({ pr: repair.target.pr, tip: repair.target.tip }),
+      );
+      await recordExternalContinuation(
+        runId,
+        key,
+        claim.continuationId,
+        receipt,
+        before,
+        refsDigest,
+        options.director,
+      );
+    }
   } catch (error) {
     await recordContinuation(
       runId,
@@ -1244,7 +1463,9 @@ export async function resumeAgy(
   };
   try {
     if (
-      !outcome.worktree || await Deno.realPath(outcome.worktree) !== await Deno.realPath(input.cwd)
+      !outcome.worktree ||
+      await (options.realPath ?? Deno.realPath)(outcome.worktree) !==
+        await (options.realPath ?? Deno.realPath)(input.cwd)
     ) {
       evidence = { sessionRef: evidence.sessionRef, exitCode: evidence.exitCode };
     }
@@ -1267,6 +1488,49 @@ export async function resumeAgy(
     after = await (options.fingerprint ?? worktreeFingerprint)(input.cwd);
     observableChange = before !== after;
   } catch { /* progress remains unknown */ }
+  if (repair) {
+    try {
+      const verify = options.verifySession ??
+        ((session: string, model: string) =>
+          import("./agy.ts").then((agy) =>
+            agy.verifyAgySession(
+              session,
+              model,
+              options.director?.env?.("AGY_HOOK_RECORD_PATH") ||
+                Deno.env.get("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
+              input.cwd,
+            )
+          ));
+      if (
+        !receipt || !after ||
+        !await (options.receipt?.verify ?? verifyExternalReceipt)("agy", receipt, input.prompt) ||
+        (await (options.receipt?.prepare ?? prepareExternalReceipt)(
+            "agy",
+            input.session,
+            input.prompt,
+            options.director?.env ?? ((name: string) => Deno.env.get(name)),
+          )).transcriptPath !== receipt.transcriptPath ||
+        !await verify(input.session, input.model) || !await (options.isIdle ?? (() =>
+          agyWorkerIdle(input.session, input.cwd, options.director)))()
+      ) {
+        throw new Error("The continued agy session is unverified");
+      }
+      await recheckContinuedRepair(
+        runId,
+        key,
+        claim.continuationId,
+        after,
+        repair,
+        options.director,
+        options.repair,
+      );
+    } catch {
+      outcome = { evidence: {}, turn: "unknown" };
+      evidence = {};
+      observableChange = undefined;
+      after = undefined;
+    }
+  }
   await recordContinuation(
     runId,
     key,

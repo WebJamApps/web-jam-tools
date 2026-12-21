@@ -690,6 +690,7 @@ function changeRun(
           "transferIntents",
           "staleIntents",
           "repairCheckouts",
+          "recoveryReceiptHolds",
           "pullRequests",
           "reviewReceipts",
           "reviewPosts",
@@ -915,6 +916,9 @@ export function releaseRecoveryHold(
       record.recoveryHolds = record.recoveryHolds.filter((item) =>
         item.toLowerCase() !== key.toLowerCase()
       );
+      record.recoveryReceiptHolds = record.recoveryReceiptHolds?.filter((item) =>
+        item.key.toLowerCase() !== key.toLowerCase()
+      );
       return record;
     },
     true,
@@ -928,6 +932,7 @@ export function finishRecovery(
   expected: string,
   holds: string[],
   options: DirectorOptions = {},
+  receiptHolds: NonNullable<RunRecord["recoveryReceiptHolds"]> = [],
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -939,6 +944,7 @@ export function finishRecovery(
       record.recoveryHolds = [
         ...new Set([...(record.recoveryHolds ?? []), ...holds].map((key) => key.toLowerCase())),
       ];
+      record.recoveryReceiptHolds = receiptHolds;
       return record;
     },
     true,
@@ -2058,6 +2064,9 @@ export function claimContinuation(
   key: string,
   options: DirectorOptions = {},
   repairTarget?: VerifiedRepairTarget,
+  repairRecheck?: (
+    record: RunRecord,
+  ) => Promise<Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>>,
 ): Promise<{ record: RunRecord; continuationId: string }> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -2086,7 +2095,74 @@ export function claimContinuation(
         if (!assignment) {
           throw new DirectorRefusal("conflict", `${key} has no verified active session`);
         }
-        if (
+        if (assignment.skill === "fix-pr" && assignment.prAction && repairRecheck) {
+          const verified = await repairRecheck(record);
+          if (
+            JSON.stringify(assignment) !== JSON.stringify(verified.assignment) ||
+            !assignment.pullRequest || !assignment.worktree || !assignment.worker.sessionRef
+          ) {
+            throw new DirectorRefusal("conflict", "The stopped repair assignment changed");
+          }
+          const action = assignment.prAction, handoff = assignment.handoffs.at(-1)!;
+          const { pr, tip, checkout } = verified.target;
+          const original = record.repairCheckouts?.filter((item) =>
+            item.status === "consumed" &&
+            item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            item.number === assignment.pullRequest!.number && item.path === assignment.worktree &&
+            item.head === action.head && item.baseBranch === action.baseBranch &&
+            item.baseTip === action.baseTip && item.digest === action.worktreeDigest
+          );
+          if (original?.length !== 1 || !pr.headBranch) {
+            throw new DirectorRefusal("conflict", "The stopped repair checkout changed");
+          }
+          if (tip !== action.baseTip) {
+            record.repairCheckouts!.push({
+              ...original[0],
+              id: crypto.randomUUID(),
+              baseTip: tip,
+              headBranch: pr.headBranch,
+            });
+          }
+          if (handoff.verifiedTarget) {
+            handoff.previousVerifiedTargets ??= [];
+            handoff.previousVerifiedTargets.push(handoff.verifiedTarget);
+          }
+          action.baseTip = tip;
+          assignment.pullRequest.baseTip = tip;
+          assignment.pullRequest.baseBranch = pr.baseBranch;
+          assignment.pullRequest.reportedBase = pr.base;
+          handoff.verifiedTarget = {
+            runId,
+            coordinatorSessionId: record.coordinator.sessionId,
+            coordinatorGeneration: record.coordinator.generation,
+            assignment: assignment.key,
+            handoffId: handoff.id,
+            workerTool: assignment.worker.tool,
+            workerModel: assignment.worker.model,
+            workerSession: assignment.worker.sessionRef,
+            workerAuthor: verified.workerAuthor,
+            repository: assignment.repository,
+            number: assignment.pullRequest.number,
+            branch: pr.headBranch,
+            head: pr.head,
+            baseBranch: pr.baseBranch,
+            reportedBase: pr.base,
+            baseTip: tip,
+            worktree: assignment.worktree,
+            checkoutBranch: `fix-pr/${assignment.pullRequest.number}`,
+            localHead: checkout.head,
+            verifiedAt: nowIso(options),
+          };
+          const tracked = record.pullRequests?.find((item) =>
+            item.pullRequest.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            item.pullRequest.number === assignment.pullRequest!.number
+          );
+          if (tracked) {
+            tracked.pullRequest = pr;
+            tracked.baseTip = tip;
+            delete tracked.approval;
+          }
+        } else if (
           assignment.skill === "fix-pr" && assignment.prAction &&
           !assignment.continuation?.outcome?.attempted
         ) {
@@ -2102,6 +2178,8 @@ export function claimContinuation(
           ) {
             throw new DirectorRefusal("conflict", "A current verified repair target is required");
           }
+        } else if (assignment.skill === "fix-pr" && assignment.prAction) {
+          throw new DirectorRefusal("conflict", "The stopped repair must be revalidated");
         }
         const reserved = await reserveTerminalAndAllowance({
           identity,
@@ -2117,6 +2195,45 @@ export function claimContinuation(
       }, options);
     }, options);
   });
+}
+
+/** Attach a single native follow-up to its already reserved continuation. */
+export function recordExternalContinuation(
+  runId: string,
+  key: string,
+  id: string,
+  evidence: import("./external_receipt.ts").ExternalReceipt,
+  digest: string,
+  repairRefsDigest: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
+      if (
+        !assignment || !["claude-code", "agy"].includes(assignment.worker.tool) ||
+        !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
+        assignment.worker.sessionRef !== evidence.sessionId ||
+        assignment.worktreeDigest !== digest ||
+        !/^[a-f0-9]{64}$/.test(repairRefsDigest)
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The external continuation changed before preparation",
+        );
+      }
+      continuation.external = {
+        ...evidence,
+        coordinatorSessionId: record.coordinator.sessionId,
+        repairRefsDigest,
+      };
+      return record;
+    },
+    true,
+    options,
+  );
 }
 
 /** Attach a single native follow-up to its already reserved continuation. */
@@ -2160,10 +2277,17 @@ export function recordContinuation(
   limit: UsageLimit | undefined,
   options: DirectorOptions = {},
   worktreeSnapshot?: { path: string; digest: string },
+  receiptExpected?: string,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
     (current) => {
+      if (receiptExpected !== undefined && JSON.stringify(current) !== receiptExpected) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The continuation changed during receipt observation",
+        );
+      }
       const next = observeContinuation(
         current,
         key,
@@ -2189,6 +2313,25 @@ export function recordContinuation(
         });
       }
       const withQuestion = question ? addPendingQuestion(verified, question) : verified;
+      const receiptHold = receiptExpected !== undefined &&
+        withQuestion.recoveryReceiptHolds?.find((item) =>
+          item.key.toLowerCase() === key.toLowerCase() &&
+          item.continuationId === continuationId &&
+          item.coordinatorSessionId === withQuestion.coordinator.sessionId &&
+          item.coordinatorGeneration === withQuestion.coordinator.generation
+        );
+      if (
+        receiptHold &&
+        activeAssignment(withQuestion, key)?.continuation?.outcome?.status === "observed" &&
+        !question && !limit
+      ) {
+        withQuestion.recoveryHolds = withQuestion.recoveryHolds?.filter((item) =>
+          item.toLowerCase() !== key.toLowerCase()
+        );
+        withQuestion.recoveryReceiptHolds = withQuestion.recoveryReceiptHolds?.filter((item) =>
+          item !== receiptHold
+        );
+      }
       return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
     },
     true,

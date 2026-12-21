@@ -8,6 +8,8 @@ import {
   ACTIVE_STATUSES,
   allowanceForWorker,
   type Assignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
   prestartRefusalReason,
 } from "./record.ts";
 import {
@@ -255,6 +257,7 @@ export async function resumeAndReconcile(
   );
   const report = [];
   const holds = new Set<string>();
+  const receiptHolds: NonNullable<import("./record.ts").RunRecord["recoveryReceiptHolds"]> = [];
   for (
     const assignment of current.record.assignments.filter((item) =>
       ACTIVE_STATUSES.includes(item.status)
@@ -274,16 +277,47 @@ export async function resumeAndReconcile(
       evidence = { worker: "unknown", worktree: "unknown" };
     }
     const pendingHandoff = !assignment.handoffs.at(-1)?.outcome;
-    const uncertainPush = assignment.prAction?.launchConsumed === true;
+    // launchConsumed records a worker launch, not publication. Once its handoff is
+    // observed as dispatched it is no longer an unknown launch outcome.
+    const uncertainPush = assignment.prAction?.launchConsumed === true &&
+      assignment.handoffs.at(-1)?.outcome?.status !== "dispatched";
     const allowance = assignment.allowance ?? allowanceForWorker(assignment.worker);
     const unverifiedLimit = !operatorLimits.valid ||
       (allowance !== undefined && unverifiedAllowances.has(allowance));
+    const continuation = assignment.continuation;
+    const priorHold = resumed.record.recoveryHolds?.some((item) =>
+      item.toLowerCase() === assignment.key.toLowerCase()
+    );
+    const priorReceipt = resumed.record.recoveryReceiptHolds?.some((item) =>
+      item.key.toLowerCase() === assignment.key.toLowerCase() &&
+      item.continuationId === continuation?.id &&
+      item.coordinatorSessionId === current.record.coordinator.sessionId &&
+      item.coordinatorGeneration === current.record.coordinator.generation
+    );
+    if (
+      assignment.skill === "fix-pr" && assignment.prAction && continuation &&
+      continuation.outcome?.status !== "observed" &&
+      (continuation.native || continuation.external) && assignment.status === "dispatched" &&
+      assignment.handoffs.at(-1)?.outcome?.status === "dispatched" &&
+      continuation.coordinatorGeneration === current.record.coordinator.generation &&
+      (continuation.native?.coordinatorSessionId ?? continuation.external?.coordinatorSessionId) ===
+        current.record.coordinator.sessionId &&
+      (!priorHold || priorReceipt) && !pendingHandoff && !unverifiedLimit &&
+      !hasBlockingQuestion(current.record, assignment.key, assignmentAllowances(assignment))
+    ) {
+      receiptHolds.push({
+        key: assignment.key.toLowerCase(),
+        continuationId: continuation.id,
+        coordinatorSessionId: current.record.coordinator.sessionId,
+        coordinatorGeneration: current.record.coordinator.generation,
+      });
+    }
     if (
       evidence.worker !== "stopped" || evidence.worktree === "changed" ||
       evidence.worktree === "unknown" || pendingHandoff || uncertainPush ||
       unverifiedLimit ||
       assignment.status === "uncertain" || assignment.status === "identity-mismatch" ||
-      (assignment.continuation && !assignment.continuation.outcome)
+      (assignment.continuation && assignment.continuation.outcome?.status !== "observed")
     ) holds.add(assignment.key);
     report.push({
       key: assignment.key,
@@ -308,12 +342,24 @@ export async function resumeAndReconcile(
       holds.add(`pr:${claim.repository.toLowerCase()}#${claim.number}`);
     }
   }
+  const safeReceiptHolds = receiptHolds.filter((item) =>
+    [...holds].some((key) => key.toLowerCase() === item.key) &&
+    !transfers.some((intent) => intent.assignment.toLowerCase() === item.key) &&
+    ![...current.record.routingIntents ?? [], ...current.record.staleIntents ?? []].some((intent) =>
+      intent.assignment.toLowerCase() === item.key && unresolvedIntent(current.record, intent)
+    ) &&
+    !current.record.repairCheckouts?.some((claim) =>
+      !["consumed", "cancelled"].includes(claim.status) &&
+      `pr:${claim.repository}#${claim.number}`.toLowerCase() === item.key
+    )
+  );
   const outstandingTransfers = transfers.map((intent) => intent.id);
   const saved = await finishRecovery(
     id,
     JSON.stringify(current.record),
     [...holds],
     recoveryOptions,
+    safeReceiptHolds,
   );
   return {
     kind: "reconciled" as const,

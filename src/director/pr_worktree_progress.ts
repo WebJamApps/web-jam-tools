@@ -54,7 +54,7 @@ export async function observePrWorktree(
   const { record } = await requireOwnedRun(runId, options);
   const assignment = activeAssignment(record, key), action = assignment?.prAction;
   if (
-    !assignment || assignment.status !== "dispatched" || assignment.targetKind !== "pr" ||
+    !assignment || assignment.status !== "dispatched" || !assignment.pullRequest ||
     assignment.skill !== "fix-pr" || !assignment.worker.sessionRef || !assignment.worktree ||
     !action ||
     assignment.worktree !== action.worktree ||
@@ -66,12 +66,13 @@ export async function observePrWorktree(
   const claims = (record.repairCheckouts ?? []).filter((claim) =>
     claim.status === "consumed" &&
     claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-    claim.number === assignment.number &&
+    claim.number === assignment.pullRequest!.number &&
     claim.path === assignment.worktree && claim.head === action.head &&
     claim.baseTip === action.baseTip &&
     claim.baseBranch === action.baseBranch
   );
   if (claims.length !== 1) throw new Error("A matching guarded repair checkout claim is required");
+  const sourceBranch = assignment.handoffs.at(-1)?.verifiedTarget?.branch ?? claims[0].headBranch;
   const inspect = async () => {
     if (!await source.stopped(assignment)) {
       throw new Error("The PR repair worker is not verified stopped");
@@ -79,17 +80,21 @@ export async function observePrWorktree(
     const head = await source.head(assignment.worktree!);
     const digest = await source.verify(
       assignment.repository,
-      assignment.number,
+      assignment.pullRequest!.number,
       assignment.worktree!,
       head,
     );
-    const pr = await source.pullRequests.read(assignment.repository, assignment.number);
+    const pr = await source.pullRequests.read(
+      assignment.repository,
+      assignment.pullRequest!.number,
+    );
     const base = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     if (
       pr.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
-      pr.number !== assignment.number ||
+      pr.number !== assignment.pullRequest!.number ||
       pr.state !== "open" ||
       pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
+      (sourceBranch !== undefined && pr.headBranch !== sourceBranch) ||
       pr.baseBranch !== action.baseBranch || base !== action.baseTip ||
       ![action.head, head].includes(pr.head) ||
       !/^[0-9a-f]{64}$/i.test(digest) || await source.head(assignment.worktree!) !== head
