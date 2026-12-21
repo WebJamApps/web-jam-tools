@@ -4,7 +4,7 @@ import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/sto
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
-import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 
 Deno.test("scoped installed command starts a local PR run with no provider", () =>
   withDirectorFixture(async (fx) => {
@@ -97,10 +97,9 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
     );
     const tierDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
     await Deno.mkdir(tierDir, { recursive: true });
-    const labels = [...loadModelLabels()].filter((name) => name !== "Astra");
     await Deno.writeTextFile(
       join(tierDir, "model-tier-order-design-2026-10-02.md"),
-      `## The tier order\n\n**${labels.join(" → ")} → Astra**\n`,
+      INSTALLED_TIER_ORDER,
     );
     const bin = join(fx.root, "bin");
     await Deno.mkdir(bin);
@@ -422,8 +421,7 @@ for (const scope of ["urgent", "epic"] as const) {
         "Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md",
       );
       await Deno.mkdir(join(home, "Dropbox/web-jam-llms/Token_Savings"), { recursive: true });
-      const labels = [...loadModelLabels()].filter((name) => name !== "Astra");
-      await Deno.writeTextFile(tier, `## The tier order\n\n**${labels.join(" → ")} → Astra**\n`);
+      await Deno.writeTextFile(tier, INSTALLED_TIER_ORDER);
       const design = join(home, "Dropbox/web-jam-llms/director-fixture.md");
       await Deno.writeTextFile(design, "Offline Epic fixture");
       const issue = {

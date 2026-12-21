@@ -271,7 +271,9 @@ Deno.test("loadSchema: parses the real labels.yaml with the expected shape", asy
     "Claude Fable 5.2 at high effort: top-tier reasoning and design, only for work Josh names",
   );
   assertEquals(byName.get("Flash"), undefined);
-  for (const name of ["Terra", "Hydrogen"]) {
+  assertEquals(byName.get("Helium")?.hex, "E67E22");
+  assertEquals(byName.get("Helium")?.description, "Shared-lane coding via agy: Gemini Helium");
+  for (const name of ["Terra", "Helium", "Hydrogen"]) {
     assertEquals(byName.get(name)?.modelTier, true);
     assertEquals(byName.get(name)?.repos, "all");
   }
@@ -281,6 +283,7 @@ Deno.test("loadSchema: parses the real labels.yaml with the expected shape", asy
     "Carbon",
     "Fable",
     "Haiku",
+    "Helium",
     "Hydrogen",
     "Luna",
     "Neon",

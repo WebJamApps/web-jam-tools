@@ -5,6 +5,7 @@ import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
 import { startRun } from "../src/director/run.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
 import type { IssueMetadata, PickupSource } from "../src/director/routing.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
@@ -191,14 +192,9 @@ Deno.test("installed Director reads paginated PR history once per pass and stops
     );
     const designDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
     await Deno.mkdir(designDir, { recursive: true });
-    const orderedLabels = [
-      ...[...loadModelLabels()].filter((label) => !["Sol", "Astra"].includes(label)),
-      "Sol",
-      "Astra",
-    ];
     await Deno.writeTextFile(
       join(designDir, "model-tier-order-design-2026-10-02.md"),
-      `## The tier order\n\n**${orderedLabels.join(" → ")}**\n`,
+      INSTALLED_TIER_ORDER,
     );
 
     // Build 3 pages of PR history (205 PRs):

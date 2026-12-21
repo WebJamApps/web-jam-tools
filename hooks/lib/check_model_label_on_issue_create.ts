@@ -773,7 +773,7 @@ export async function findIssueCreateFooterDenial(
 
 // Frozen copy of the tier-order policy. The parity suite checks the shared reader.
 const ALLOWED_MULTI_LABEL_LANES: readonly (readonly string[])[] = [
-  ["Hydrogen"],
+  ["Helium"],
   ["Terra", "Sonnet"],
   ["Sol", "Opus"],
 ];
