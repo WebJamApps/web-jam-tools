@@ -170,3 +170,64 @@ Deno.test("PR, transfer, and resume wrappers do not block on an unrelated runnin
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test("resume wrapper forwards prompt and resume token to guard only, and scrubs token from agy", async () => {
+  const root = await Deno.makeTempDir({ prefix: "director-resume-wrapper-token-" });
+  const bin = join(root, "bin");
+  await Deno.mkdir(bin);
+  try {
+    const scripts: Record<string, string> = {
+      pgrep: "#!/usr/bin/env bash\nexit 1\n",
+      deno:
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "$HOME/guard-args"\nprintf \'%s\' "${DIRECTOR_RESUME_TOKEN:-}" > "$HOME/guard-token"\nexit "${GUARD_RESULT:-0}"\n',
+      agy:
+        '#!/usr/bin/env bash\n[ -z "${DIRECTOR_RESUME_TOKEN:-}" ] || exit 51\n[ -z "${DIRECTOR_FAKE_SECRET:-}" ] || exit 50\nprintf \'%s\\n\' "$@" > "$HOME/agy-args"\n',
+    };
+    for (const [name, body] of Object.entries(scripts)) {
+      await Deno.writeTextFile(join(bin, name), body);
+      await Deno.chmod(join(bin, name), 0o755);
+    }
+    const invoke = (guardResult: string) =>
+      new Deno.Command("bash", {
+        args: [
+          script,
+          "--director-resume",
+          "run-1",
+          "WebJamApps/web-jam-tools#2438",
+          "cont-1",
+          "conv-neon-1",
+          "gemini-4-neon-high",
+          "Continue the saved issue work",
+        ],
+        clearEnv: true,
+        env: {
+          HOME: root,
+          USER: "fixture",
+          PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+          DIRECTOR_RESUME_TOKEN: "a".repeat(64),
+          DIRECTOR_FAKE_SECRET: "must-be-scrubbed",
+          GUARD_RESULT: guardResult,
+        },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+
+    // Guard refusal stops before agy runs.
+    assertEquals((await invoke("1")).code, 1);
+    await assertRejects(() => Deno.stat(join(root, "agy-args")));
+
+    // Guard success passes write permission, git, prompt and token to guard, then scrubs token from agy.
+    const ok = await invoke("0");
+    assertEquals(ok.code, 0, decoder.decode(ok.stderr));
+    const guardArgs = await Deno.readTextFile(join(root, "guard-args"));
+    assertStringIncludes(guardArgs, `--allow-write=${root}/.local/state/web-jam-tools/director`);
+    assertStringIncludes(guardArgs, "git");
+    assertStringIncludes(guardArgs, "Continue the saved issue work");
+    assertEquals(await Deno.readTextFile(join(root, "guard-token")), "a".repeat(64));
+    const agyArgs = await Deno.readTextFile(join(root, "agy-args"));
+    assertStringIncludes(agyArgs, "--conversation\nconv-neon-1\n");
+    assertStringIncludes(agyArgs, "Continue the saved issue work");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});

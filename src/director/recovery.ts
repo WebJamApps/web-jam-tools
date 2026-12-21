@@ -597,7 +597,9 @@ export async function verifyTrustedLaunchTrace(
     return { ok: false, reason: "Launch trace coordinator session does not match this attempt" };
   }
   const realPath = context.realPath ?? Deno.realPath;
-  if (typeof t.worktree !== "string" || !t.worktree.startsWith("/") || !context.assignment.worktree) {
+  if (
+    typeof t.worktree !== "string" || !t.worktree.startsWith("/") || !context.assignment.worktree
+  ) {
     return { ok: false, reason: "Launch trace worktree is missing" };
   }
   try {
@@ -1009,11 +1011,12 @@ export async function recoverIssueContinuation(
         throw new Error(`No unresolved external issue continuation ${continuationId} for ${key}`);
       }
       const tool = assignment.worker.tool as "agy" | "claude-code";
-      const hasOtherIntents = (record.transferIntents ?? []).some((i) =>
-        i.assignment.toLowerCase() === key.toLowerCase() && i.status !== "completed"
-      ) || [...record.routingIntents ?? [], ...record.staleIntents ?? []].some((i) =>
-        i.assignment.toLowerCase() === key.toLowerCase() && unresolvedIntent(record, i)
-      );
+      const hasOtherIntents =
+        (record.transferIntents ?? []).some((i) =>
+          i.assignment.toLowerCase() === key.toLowerCase() && i.status !== "completed"
+        ) || [...record.routingIntents ?? [], ...record.staleIntents ?? []].some((i) =>
+          i.assignment.toLowerCase() === key.toLowerCase() && unresolvedIntent(record, i)
+        );
       const clearHold = !hasOtherIntents;
 
       let workerIdle = false;
@@ -1173,7 +1176,11 @@ export async function recoverIssueContinuation(
 
       // 3. Check for proven refusal before delivery was possible.
       let refusalProof:
-        | { source: "launcher-receipt" | "trusted-launch-trace"; reason: string; priorTurn?: string }
+        | {
+          source: "launcher-receipt" | "trusted-launch-trace";
+          reason: string;
+          priorTurn?: string;
+        }
         | undefined;
       let missingReason: string | undefined;
 
@@ -1280,7 +1287,9 @@ export async function recoverIssueContinuation(
           ) {
             throw new Error("An unresolved usage limit blocks retrying this issue");
           }
-          if (!options.checkPlan || await options.checkPlan(structuredClone(record), key) !== true) {
+          if (
+            !options.checkPlan || await options.checkPlan(structuredClone(record), key) !== true
+          ) {
             throw new Error(
               "The current plan, scope, permissions, or allowance does not authorize retrying this issue",
             );

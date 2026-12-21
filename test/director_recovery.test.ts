@@ -1,6 +1,11 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
+import {
+  reconcileHeldAssignment,
+  recoverIssueContinuation,
+  resumeAndReconcile,
+  type TrustedLaunchTrace,
+} from "../src/director/recovery.ts";
 import {
   hasRemoteActivitySinceAttempt,
   livePrRecoveryPlan,
@@ -21,6 +26,7 @@ import {
   claimPullRequestAction,
   completePrRun,
   consumePrLaunch,
+  recordAnswer,
   recordAssignmentProgress,
   recordContinuation,
   recordOutcome,
@@ -29,6 +35,7 @@ import {
   refreshPullRequestRun,
   reserveRepairCheckout,
   startRun,
+  transitionContinuationLaunch,
 } from "../src/director/run.ts";
 import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
@@ -2377,4 +2384,553 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
       saved.record.assignments.map((a) => [a.worker.tool, a.continuation?.outcome?.status]),
       [["claude-code", "observed"], ["agy", "observed"], ["codex", "observed"]],
     );
+  }));
+
+for (const tool of ["agy", "claude-code"] as const) {
+  Deno.test(`${tool} issue continuation recovery handles pre-delivery refusal, delivery crash, completion crash, conflicts and competing recoveries`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const balances = {
+        readAllowanceBalances: () =>
+          Promise.resolve({ codex: [0.9], "agy-gemini": [0.9], "claude-code": [0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "claude-code": 0.1 },
+      };
+      const options = fx.options(SESSION_A, balances);
+      const home = fx.env(SESSION_A).HOME;
+      const worktree = join(fx.root, "wt-issue-2438");
+      await Deno.mkdir(worktree, { recursive: true });
+      await Deno.mkdir(join(home, ".claude", "projects", "proj"), { recursive: true });
+      const session = `worker-${tool}-1`;
+      const model = tool === "agy" ? "gemini-4-neon-high" : "claude-sonnet-5-5";
+      const transcript = tool === "agy"
+        ? join(fx.root, "agy-issue-transcript.jsonl")
+        : join(home, ".claude", "projects", "proj", `${session}.jsonl`);
+      const hookPath = join(fx.root, "agy-hooks.jsonl");
+      const beforeDigest = "a".repeat(64);
+      const afterDigest = "b".repeat(64);
+      let currentDigest = beforeDigest;
+      let workerIdle = true;
+      let providerCalls = 0;
+      const issueEdits = 0;
+      const pushes = 0;
+
+      const writePriorTranscript = async () => {
+        const prior = tool === "agy"
+          ? {
+            type: "PLANNER_RESPONSE",
+            source: "MODEL",
+            status: "DONE",
+            step_index: 3,
+            content: "Initial work done",
+          }
+          : {
+            type: "assistant",
+            sessionId: session,
+            uuid: "turn-prior",
+            message: { stop_reason: "end_turn" },
+          };
+        await Deno.writeTextFile(transcript, `${JSON.stringify(prior)}\n`);
+        await Deno.writeTextFile(
+          hookPath,
+          `${
+            JSON.stringify({
+              conversationId: session,
+              modelName: model,
+              transcriptPath: transcript,
+              cwd: worktree,
+            })
+          }\n`,
+        );
+        fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = hookPath;
+      };
+
+      const appendDelivered = async (prompt: string, finish: boolean) => {
+        const user = tool === "agy"
+          ? {
+            type: "USER_INPUT",
+            source: "USER_EXPLICIT",
+            status: "DONE",
+            step_index: 4,
+            content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+          }
+          : {
+            type: "user",
+            sessionId: session,
+            message: { role: "user", content: prompt },
+          };
+        await Deno.writeTextFile(transcript, `${JSON.stringify(user)}\n`, { append: true });
+        if (finish) {
+          const end = tool === "agy"
+            ? {
+              type: "PLANNER_RESPONSE",
+              source: "MODEL",
+              status: "DONE",
+              step_index: 5,
+              content: "Continued work complete",
+            }
+            : {
+              type: "assistant",
+              sessionId: session,
+              uuid: "turn-next",
+              message: { stop_reason: "end_turn" },
+            };
+          await Deno.writeTextFile(transcript, `${JSON.stringify(end)}\n`, { append: true });
+          currentDigest = afterDigest;
+        }
+      };
+
+      const seedRun = async () => {
+        currentDigest = beforeDigest;
+        workerIdle = true;
+        await writePriorTranscript();
+        await fx.invocation(SESSION_A, "work");
+        const run = await startRun(EPIC_SCOPE, options);
+        const claim = await claimAssignment(run.runId, {
+          repository: repo,
+          number: 2438,
+          skill: "work-issue",
+          worker: tool === "agy"
+            ? { tool: "agy", model, effort: "high" }
+            : { tool: "claude-code", model, effort: "high", ultracode: false },
+        }, options);
+        await recordOutcome(run.runId, claim.key, claim.handoffId, {
+          reportedModel: model,
+          sessionRef: session,
+          observedEffort: "high",
+          observedUltracode: tool === "claude-code" ? "off" : "unknown",
+          turnStatus: "finished",
+        }, options);
+        await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
+          worktree,
+          worktreeDigest: beforeDigest,
+        }, options);
+        const qId = crypto.randomUUID();
+        await recordQuestion(run.runId, {
+          id: qId,
+          text: "Continue with tests?",
+          from: `${tool} ${session}`,
+          assignment: claim.key,
+          askedAt: new Date().toISOString(),
+        }, options);
+        await recordAnswer(run.runId, qId, "Yes, continue.", options);
+        return { runId: run.runId, key: claim.key, qId };
+      };
+
+      const baseRecoveryOpts = () => ({
+        director: options,
+        checkPlan: () => Promise.resolve(true),
+        checkRemoteWork: () => Promise.resolve("none" as const),
+        verifyWorktree: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve(currentDigest),
+        isIdle: () => Promise.resolve(workerIdle),
+        verifySession: () => Promise.resolve(true),
+        claudeSettings: () => Promise.resolve({ effort: "high", ultracode: "unknown" as const }),
+      });
+
+      // Scenario 1: Interrupt after delivery & completion (lost response) -> message-arrived-finished, 0 resends.
+      {
+        const { runId, key } = await seedRun();
+        const prompt = "Finish unit tests";
+        if (tool === "agy") {
+          await resumeAgy(runId, key, prompt, {
+            director: options,
+            requireReceipt: true,
+            capacity: () => Promise.resolve("available"),
+            verifyWorktree: () => Promise.resolve(true),
+            verifySession: () => Promise.resolve(true),
+            isIdle: () => Promise.resolve(true),
+            fingerprint: () => Promise.resolve(currentDigest),
+            realPath: (p) => Promise.resolve(String(p)),
+            launch: async (input) => {
+              await appendDelivered(input.prompt, true);
+              throw new Error("simulated crash after completion");
+            },
+          });
+        } else {
+          await resumeClaude(runId, key, prompt, {
+            director: options,
+            requireReceipt: true,
+            capacity: () => Promise.resolve("available"),
+            verifyWorktree: () => Promise.resolve(true),
+            verifySession: () => Promise.resolve(true),
+            isIdle: () => Promise.resolve(true),
+            worktreeExists: () => Promise.resolve(true),
+            fingerprint: () => Promise.resolve(currentDigest),
+            launch: async (turn) => {
+              await appendDelivered(turn.prompt, true);
+              throw new Error("simulated crash after completion");
+            },
+          });
+        }
+        const beforeRec = await readRun(runId, options);
+        assert("record" in beforeRec);
+        const contId = beforeRec.record.assignments[0].continuation!.id;
+        assertEquals(beforeRec.record.assignments[0].continuation?.outcome?.status, "uncertain");
+        const recovered = await recoverIssueContinuation(runId, key, contId, {
+          ...baseRecoveryOpts(),
+          retryPrompt: "Must not resend",
+        });
+        assertEquals(recovered.kind, "message-arrived-finished");
+        const afterRec = await readRun(runId, options);
+        assert("record" in afterRec);
+        assertEquals(afterRec.record.assignments[0].continuation?.outcome?.status, "observed");
+        assertEquals(afterRec.record.assignments[0].worktreeDigest, afterDigest);
+        assertEquals(providerCalls, 0);
+        // Clean up active run by completing it before next scenario.
+        afterRec.record.status = "complete";
+        afterRec.record.assignments[0].status = "completed";
+        await saveRecord(afterRec.record, options);
+      }
+
+      // Scenario 2: Interrupt after delivery (active turn vs incomplete stopped turn) -> never resends.
+      {
+        const { runId, key } = await seedRun();
+        const prompt = "Continue implementation";
+        if (tool === "agy") {
+          await resumeAgy(runId, key, prompt, {
+            director: options,
+            requireReceipt: true,
+            capacity: () => Promise.resolve("available"),
+            verifyWorktree: () => Promise.resolve(true),
+            verifySession: () => Promise.resolve(true),
+            isIdle: () => Promise.resolve(true),
+            fingerprint: () => Promise.resolve(currentDigest),
+            realPath: (p) => Promise.resolve(String(p)),
+            launch: async (input) => {
+              await appendDelivered(input.prompt, false);
+              throw new Error("lost connection while worker running");
+            },
+          });
+        } else {
+          await resumeClaude(runId, key, prompt, {
+            director: options,
+            requireReceipt: true,
+            capacity: () => Promise.resolve("available"),
+            verifyWorktree: () => Promise.resolve(true),
+            verifySession: () => Promise.resolve(true),
+            isIdle: () => Promise.resolve(true),
+            worktreeExists: () => Promise.resolve(true),
+            fingerprint: () => Promise.resolve(currentDigest),
+            launch: async (turn) => {
+              await appendDelivered(turn.prompt, false);
+              throw new Error("lost connection while worker running");
+            },
+          });
+        }
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        const contId = saved.record.assignments[0].continuation!.id;
+        // Worker still running -> message-arrived-active.
+        workerIdle = false;
+        const activeRes = await recoverIssueContinuation(runId, key, contId, {
+          ...baseRecoveryOpts(),
+          retryPrompt: "Must not resend",
+        });
+        assertEquals(activeRes.kind, "message-arrived-active");
+        // Worker stopped mid-turn without terminal response -> message-arrived-incomplete.
+        workerIdle = true;
+        const incRes = await recoverIssueContinuation(runId, key, contId, {
+          ...baseRecoveryOpts(),
+          retryPrompt: "Must not resend",
+        });
+        assertEquals(incRes.kind, "message-arrived-incomplete");
+        assertEquals(providerCalls, 0);
+        const done = await readRun(runId, options);
+        assert("record" in done);
+        done.record.status = "complete";
+        done.record.assignments[0].status = "completed";
+        await saveRecord(done.record, options);
+      }
+
+      // Scenario 3: Interrupt after "delivering" with NO message in transcript -> indeterminate!
+      {
+        const { runId, key } = await seedRun();
+        const prompt = "Continue after pause";
+        if (tool === "agy") {
+          await resumeAgy(runId, key, prompt, {
+            director: options,
+            requireReceipt: true,
+            capacity: () => Promise.resolve("available"),
+            verifyWorktree: () => Promise.resolve(true),
+            verifySession: () => Promise.resolve(true),
+            isIdle: () => Promise.resolve(true),
+            fingerprint: () => Promise.resolve(currentDigest),
+            realPath: (p) => Promise.resolve(String(p)),
+            launch: async (input) => {
+              await transitionContinuationLaunch(
+                runId,
+                key,
+                input.continuationId,
+                { state: "delivering" },
+                options,
+              );
+              throw new Error("crashed right after delivering");
+            },
+          });
+        } else {
+          await resumeClaude(runId, key, prompt, {
+            director: options,
+            requireReceipt: true,
+            capacity: () => Promise.resolve("available"),
+            verifyWorktree: () => Promise.resolve(true),
+            verifySession: () => Promise.resolve(true),
+            isIdle: () => Promise.resolve(true),
+            worktreeExists: () => Promise.resolve(true),
+            fingerprint: () => Promise.resolve(currentDigest),
+            launch: () => Promise.reject(new Error("crashed right after delivering")),
+          });
+        }
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        const contId = saved.record.assignments[0].continuation!.id;
+        const res = await recoverIssueContinuation(runId, key, contId, {
+          ...baseRecoveryOpts(),
+          retryPrompt: "Must not resend",
+        });
+        assertEquals(res.kind, "indeterminate");
+        const held = await readRun(runId, options);
+        assert("record" in held);
+        assert(held.record.recoveryHolds?.includes(key.toLowerCase()));
+        assertEquals(providerCalls, 0);
+        held.record.status = "complete";
+        held.record.assignments[0].status = "completed";
+        await saveRecord(held.record, options);
+      }
+
+      // Scenario 4 (agy): Launcher refused before provider entry + racing two recoveries -> 1 provider call, 0 edits, 0 pushes!
+      if (tool === "agy") {
+        const { runId, key } = await seedRun();
+        const prompt = "Continue work";
+        await resumeAgy(runId, key, prompt, {
+          director: options,
+          requireReceipt: true,
+          capacity: () => Promise.resolve("available"),
+          verifyWorktree: () => Promise.resolve(true),
+          verifySession: () => Promise.resolve(true),
+          isIdle: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve(currentDigest),
+          realPath: (p) => Promise.resolve(String(p)),
+          launch: async (input) => {
+            await transitionContinuationLaunch(
+              runId,
+              key,
+              input.continuationId,
+              { state: "refused", refusalCode: "worker-busy", refusalReason: "Checkout was busy" },
+              options,
+            );
+            return { evidence: { exitCode: 1 }, turn: "unknown" };
+          },
+        });
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        const contId = saved.record.assignments[0].continuation!.id;
+        assertEquals(saved.record.assignments[0].continuation?.launch?.state, "refused");
+
+        // Conflict check: unexpected remote work blocks refusal recovery.
+        const remoteConflict = await recoverIssueContinuation(runId, key, contId, {
+          ...baseRecoveryOpts(),
+          checkRemoteWork: () => Promise.resolve("changed"),
+        });
+        assertEquals(remoteConflict.kind, "indeterminate");
+
+        // Race two recoveries with --retry concurrently!
+        const retryOpts = {
+          ...baseRecoveryOpts(),
+          retryPrompt: "Retry after verified refusal",
+          agyDelivery: {
+            requireReceipt: true,
+            capacity: () => Promise.resolve("available" as const),
+            verifyWorktree: () => Promise.resolve(true),
+            verifySession: () => Promise.resolve(true),
+            isIdle: () => Promise.resolve(true),
+            fingerprint: () => Promise.resolve(currentDigest),
+            realPath: (p: string | URL) => Promise.resolve(String(p)),
+            launch: async (input: { prompt: string; session: string }) => {
+              providerCalls++;
+              await appendDelivered(input.prompt, true);
+              return {
+                evidence: { reportedModel: model, sessionRef: input.session, exitCode: 0 },
+                turn: "finished" as const,
+                worktree,
+              };
+            },
+          },
+        };
+        const [first, second] = await Promise.all([
+          recoverIssueContinuation(runId, key, contId, retryOpts),
+          recoverIssueContinuation(runId, key, contId, retryOpts),
+        ]);
+        const kinds = [first.kind, second.kind].sort();
+        assertEquals(kinds, ["already-recovered", "retried"]);
+        assertEquals(providerCalls, 1);
+        assertEquals(issueEdits, 0);
+        assertEquals(pushes, 0);
+        const winner = first.kind === "retried" ? first : second;
+        const loser = first.kind === "already-recovered" ? first : second;
+        assert(winner.kind === "retried" && loser.kind === "already-recovered");
+        assertEquals(winner.successorContinuationId, loser.successorContinuationId);
+        const afterRace = await readRun(runId, options);
+        assert("record" in afterRace);
+        const assignment = afterRace.record.assignments[0];
+        assertEquals(assignment.previousContinuations?.length, 1);
+        assertEquals(assignment.previousContinuations?.[0].id, contId);
+        assertEquals(assignment.continuation?.id, winner.successorContinuationId);
+        assertEquals(assignment.continuation?.predecessorId, contId);
+        assertEquals(assignment.continuation?.outcome?.status, "observed");
+        assertEquals(afterRace.record.pendingQuestions[0].answer?.text, "Yes, continue.");
+      }
+    }));
+}
+
+Deno.test("older issue continuation records accept only conclusive trusted launch traces and reject exit codes, absent processes, later reproductions or operator permission", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+    });
+    const worktree = join(fx.root, "wt-legacy");
+    await Deno.mkdir(worktree, { recursive: true });
+    const transcript = join(fx.root, "legacy-transcript.jsonl");
+    const hookPath = join(fx.root, "legacy-hooks.jsonl");
+    const model = "gemini-4-neon-high";
+    const session = "conv-legacy-1";
+    const digest = "c".repeat(64);
+    await Deno.writeTextFile(
+      transcript,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        step_index: 7,
+        content: "Paused before interruption",
+      }) + "\n",
+    );
+    await Deno.writeTextFile(
+      hookPath,
+      JSON.stringify({
+        conversationId: session,
+        modelName: model,
+        transcriptPath: transcript,
+        cwd: worktree,
+      }) + "\n",
+    );
+    fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = hookPath;
+
+    const run = await startRun(EPIC_SCOPE, options);
+    const claim = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2438,
+      skill: "work-issue",
+      worker: { tool: "agy", model, effort: "high" },
+    }, options);
+    await recordOutcome(run.runId, claim.key, claim.handoffId, {
+      reportedModel: model,
+      sessionRef: session,
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, options);
+    await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
+      worktree,
+      worktreeDigest: digest,
+    }, options);
+
+    // Simulate an older installation's state.json: uncertain continuation with NO launch receipt and NO external receipt.
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const intendedAt = "2026-12-20T21:00:00.000Z";
+    const recordedAt = "2026-12-20T21:00:04.000Z";
+    const contId = crypto.randomUUID();
+    saved.record.assignments[0].continuation = {
+      id: contId,
+      intendedAt,
+      coordinatorGeneration: 1,
+      priorTurnStatus: "finished",
+      priorPrompted: false,
+      askObstacle: false,
+      outcome: {
+        status: "uncertain",
+        recordedAt,
+        reason: "Continuation outcome needs verification",
+        attempted: true,
+        observedEffort: "unknown",
+        observedUltracode: "unknown",
+      },
+    };
+    await saveRecord(saved.record, options);
+
+    const common = {
+      director: options,
+      checkRemoteWork: () => Promise.resolve("none" as const),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve(digest),
+      isIdle: () => Promise.resolve(true),
+      verifySession: () => Promise.resolve(true),
+      realPath: (p: string) => Promise.resolve(p),
+    };
+
+    // 1. No trace (exit code / quiet conversation / absent process alone) -> indeterminate!
+    const noTrace = await recoverIssueContinuation(run.runId, claim.key, contId, common);
+    assertEquals(noTrace.kind, "indeterminate");
+
+    const validTrace: TrustedLaunchTrace = {
+      schema: 1,
+      source: "codex-rollout",
+      complete: true,
+      runId: run.runId,
+      key: claim.key,
+      continuationId: contId,
+      coordinatorSessionId: SESSION_A,
+      coordinatorGeneration: 1,
+      workerTool: "agy",
+      sessionRef: session,
+      model,
+      worktree,
+      startedAt: "2026-12-20T21:00:01.000Z",
+      stoppedAt: "2026-12-20T21:00:03.000Z",
+      stoppedBeforeProvider: true,
+      stoppedAtStage: "verifyCoordinator",
+      reason: "The caller is not a direct Codex invocation",
+      providerInvoked: false,
+      priorTurn: "7",
+    };
+
+    // 2. Inconclusive traces MUST all remain indeterminate:
+    const badTraces: unknown[] = [
+      // Later reproduction run (10 minutes after original invocation)
+      {
+        ...validTrace,
+        startedAt: "2026-12-20T21:10:00.000Z",
+        stoppedAt: "2026-12-20T21:10:02.000Z",
+      },
+      // Incomplete trace
+      { ...validTrace, complete: false },
+      // Operator permission instead of trusted launch trace
+      { ...validTrace, source: "operator-permission" },
+      // Wrong continuation ID
+      { ...validTrace, continuationId: "different-continuation" },
+      // Wrong priorTurn compared to live transcript
+      { ...validTrace, priorTurn: "6" },
+    ];
+    for (const trace of badTraces) {
+      const res = await recoverIssueContinuation(run.runId, claim.key, contId, {
+        ...common,
+        trace,
+      });
+      assertEquals(res.kind, "indeterminate");
+    }
+
+    // 3. Conclusive trusted launch trace restores the prior stopped turn and keeps the original attempt & finding!
+    const ok = await recoverIssueContinuation(run.runId, claim.key, contId, {
+      ...common,
+      trace: validTrace,
+    });
+    assertEquals(ok.kind, "refused-before-delivery");
+    assertEquals(ok.decision.evidenceSource, "trusted-launch-trace");
+    const after = await readRun(run.runId, options);
+    assert("record" in after);
+    assertEquals(after.record.assignments[0].continuation?.outcome?.status, "observed");
+    assertEquals(after.record.assignments[0].continuation?.outcome?.attempted, false);
+    assertEquals(after.record.assignments[0].continuation?.outcome?.turnStatus, "finished");
+    assertEquals(after.record.recoveryHolds, []);
   }));

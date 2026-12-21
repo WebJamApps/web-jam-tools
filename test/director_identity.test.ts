@@ -3,7 +3,10 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   DirectorRefusal,
+  type NestedProcessInfo,
+  type NestedRouteExpectation,
   parseCallerStatus,
+  parseProcStatStartTime,
   PERMITTED_COORDINATORS,
   type RefusalKind,
   verifyCodexWorker,
@@ -603,4 +606,148 @@ Deno.test("verifyCodexWorker refuses human coordinator sessions, invalid spawn m
     } finally {
       await Deno.chmod(fx.sessionPath(SESSION_B), 0o600);
     }
+  }));
+
+Deno.test("nested route verification authorizes only the expected installed program chain and preserves direct caller checks", () =>
+  withDirectorFixture(async (fx) => {
+    assertEquals(
+      parseProcStatStartTime(
+        "42 (deno (worker)) S 41 42 42 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0",
+      ),
+      "987654",
+    );
+    await fx.session(SESSION_A);
+    const route: Omit<NestedRouteExpectation, "readProcessChain"> = {
+      kind: "agy-resume",
+      wrapperScript: "/repo/scripts/handle-agy-tasks.sh",
+      directorScript: "/repo/scripts/director.ts",
+      denoConfig: "/repo/deno.json",
+      launcherPid: 200,
+      launcherStartTime: "12345",
+      runId: "run-1",
+      key: "WebJamApps/web-jam-tools#2438",
+      continuationId: "cont-1",
+    };
+    const validChain = (
+      subcommand = "resume-agy",
+      withShell = true,
+    ): NestedProcessInfo[] => [
+      {
+        pid: 300,
+        parent: 200,
+        name: "bash",
+        exe: "/usr/bin/bash",
+        scriptPath: route.wrapperScript,
+        wrapperMode: "--director-resume",
+        wrapperBinding: {
+          runId: route.runId,
+          key: route.key,
+          continuationId: route.continuationId,
+        },
+      },
+      {
+        pid: 200,
+        parent: 150,
+        name: "deno",
+        startTime: "12345",
+        exe: "/home/joshua/.deno/bin/deno",
+        denoCommand: "run",
+        scriptPath: route.directorScript,
+        directorSubcommand: subcommand,
+      },
+      {
+        pid: 150,
+        parent: withShell ? 120 : 100,
+        name: "deno",
+        exe: "/home/joshua/.deno/bin/deno",
+        denoCommand: "task",
+        denoTaskConfig: route.denoConfig,
+        denoTaskName: "director",
+      },
+      ...(withShell ? [{ pid: 120, parent: 100, name: "bash", exe: "/usr/bin/bash" }] : []),
+      { pid: 100, parent: 1, name: "codex", exe: "/usr/local/bin/codex" },
+    ];
+
+    // Permitted nested route with and without intermediate Codex shell, plus recovery retry subcommand.
+    for (
+      const chain of [
+        validChain("resume-agy", true),
+        validChain("resume-agy", false),
+        validChain("recover-issue-continuation", true),
+        validChain("deliver-repair-target", true),
+      ]
+    ) {
+      const id = await verifyCoordinator(fx.options(SESSION_A, {
+        nestedRoute: { ...route, readProcessChain: () => Promise.resolve(chain) },
+      }));
+      assertEquals(id.sessionId, SESSION_A);
+    }
+
+    // Direct caller check MUST still reject consecutive identical process names when nestedRoute is absent.
+    await refusedAs(
+      () =>
+        verifyCoordinator(fx.options(SESSION_A, {
+          readCallerAncestry: () => Promise.resolve(["bash", "deno", "deno", "bash", "codex"]),
+        })),
+      "ineligible",
+      "direct Codex",
+    );
+
+    // Process names alone (without matching scripts, bindings, PID/startTime, or deno task) are rejected!
+    const badChains: NestedProcessInfo[][] = [
+      // Same process names only, no program metadata.
+      [
+        { pid: 300, parent: 200, name: "bash" },
+        { pid: 200, parent: 150, name: "deno" },
+        { pid: 150, parent: 120, name: "deno" },
+        { pid: 120, parent: 100, name: "bash" },
+        { pid: 100, parent: 1, name: "codex" },
+      ],
+      // Wrong wrapper script path.
+      validChain().map((p, i) => i === 0 ? { ...p, scriptPath: "/tmp/evil.sh" } : p),
+      // Wrong continuation binding on wrapper.
+      validChain().map((p, i) =>
+        i === 0 ? { ...p, wrapperBinding: { ...p.wrapperBinding!, continuationId: "other" } } : p
+      ),
+      // Wrong launcher PID or startTime.
+      validChain().map((p, i) => i === 1 ? { ...p, startTime: "99999" } : p),
+      // Wrong director script.
+      validChain().map((p, i) => i === 1 ? { ...p, scriptPath: "/tmp/other.ts" } : p),
+      // Wrong deno task name.
+      validChain().map((p, i) => i === 2 ? { ...p, denoTaskName: "test" } : p),
+      // Broken parent chain.
+      validChain().map((p, i) => i === 0 ? { ...p, parent: 999 } : p),
+      // Unrelated intermediate process (e.g., agy worker).
+      [
+        ...validChain("resume-agy", false).slice(0, 3),
+        { pid: 100, parent: 90, name: "agy" },
+        { pid: 90, parent: 1, name: "codex" },
+      ],
+      // Duplicate codex ancestor.
+      [
+        ...validChain("resume-agy", false),
+        { pid: 1, parent: 0, name: "codex" },
+      ],
+    ];
+    for (const chain of badChains) {
+      await refusedAs(
+        () =>
+          verifyCoordinator(fx.options(SESSION_A, {
+            nestedRoute: { ...route, readProcessChain: () => Promise.resolve(chain) },
+          })),
+        "ineligible",
+        "nested Director launch route",
+      );
+    }
+
+    // Inherited worker session is rejected even when the nested route chain matches.
+    fx.env(SESSION_A).AGY_CONVERSATION_ID = "worker-conv";
+    await refusedAs(
+      () =>
+        verifyCoordinator(fx.options(SESSION_A, {
+          nestedRoute: { ...route, readProcessChain: () => Promise.resolve(validChain()) },
+        })),
+      "ambiguous",
+      "both claim this session",
+    );
   }));
