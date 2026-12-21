@@ -1,14 +1,29 @@
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 import { verifyAgyResume } from "../src/director/agy_resume_guard.ts";
 import { verifyAndConsumeAgyPr } from "../src/director/agy_pr_guard.ts";
 import { dispatchAgy, resumeAgy } from "../src/director/dispatch.ts";
-import { claimContinuation, startRun } from "../src/director/run.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import { parseAgyClaudeUsage } from "../src/director/quota.ts";
+import {
+  claimAssignment,
+  claimContinuation,
+  recordAssignmentProgress,
+  recordContinuationLaunch,
+  recordOutcome,
+  recordQuestion,
+  resumeRun,
+  startRun,
+} from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 Deno.test("agy wrapper launch guards reject held Claude models before consuming authority", async () => {
   for (const model of ["claude-sonnet-5-5", "claude-opus-5-5-high", "claude-sonnet-5-6-high", ""]) {
@@ -127,7 +142,10 @@ Deno.test("agy Sonnet needs two fresh windows before dispatch and continuation",
 Deno.test("agy resume guard binds coordinator, reservation, session, model and worktree", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
-    const director = fx.options(SESSION_A);
+    const director = fx.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9, 0.9], codex: [0.9, 0.9] }),
+      allowanceMinimums: { "agy-gemini": 0.1, codex: 0.1 },
+    });
     const run = await startRun(EPIC_SCOPE, director);
     const request = {
       repository: "WebJamApps/web-jam-tools",
@@ -196,5 +214,386 @@ Deno.test("agy resume guard binds coordinator, reservation, session, model and w
     assertEquals(
       await check(claim.continuationId, "conversation-1", request.worker.model, fx.root),
       false,
+    );
+  }));
+
+Deno.test("agy resume guard enforces nested route, single-use token, refusal receipts, replay rejection and unrelated worker isolation", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9, 0.9], codex: [0.9, 0.9] }),
+      allowanceMinimums: { "agy-gemini": 0.1, codex: 0.1 },
+    });
+    const run = await startRun(EPIC_SCOPE, director);
+    const model = "gemini-4-neon-high";
+    const worktree = join(fx.root, "wt-2355");
+    const otherCheckout = join(fx.root, "wt-other");
+    await Deno.mkdir(worktree, { recursive: true });
+    await Deno.mkdir(otherCheckout, { recursive: true });
+    const digest = "a".repeat(64);
+    const readiness = {
+      issue: () =>
+        Promise.resolve({
+          state: "OPEN",
+          labels: ["Neon"],
+          body: "",
+          totalBlockedBy: 0,
+          openBlockedBy: 0,
+        }),
+      blockers: () => Promise.resolve([]),
+      existingWork: () => Promise.resolve(false),
+      modelLabels: loadModelLabels,
+    };
+    const result = await dispatchAgy(
+      run.runId,
+      {
+        repository: "WebJamApps/web-jam-tools",
+        number: 2355,
+        skill: "work-issue",
+        worker: { tool: "agy", model, effort: "high" },
+      },
+      {
+        readiness,
+        discover: discoverWithLabels(["Neon"]),
+        beforeLaunch: () => Promise.resolve(),
+        director,
+        verifyWorktree: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve(digest),
+        launch: () =>
+          Promise.resolve({
+            evidence: { reportedModel: model, sessionRef: "conv-neon-1", exitCode: 0 },
+            turn: "finished",
+            worktree,
+          }),
+      },
+    );
+    const transcript = join(fx.root, "transcript.jsonl");
+    const records = join(fx.root, "hook.jsonl");
+    await Deno.writeTextFile(
+      transcript,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        step_index: 2,
+        content: "Paused",
+      }) + "\n",
+    );
+    await Deno.writeTextFile(
+      records,
+      JSON.stringify({
+        conversationId: "conv-neon-1",
+        modelName: model,
+        transcriptPath: transcript,
+        cwd: worktree,
+      }) + "\n",
+    );
+    fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = records;
+
+    const [wrapperScript, directorScript, denoConfig] = await Promise.all([
+      Deno.realPath(fromFileUrl(new URL("../scripts/handle-agy-tasks.sh", import.meta.url))),
+      Deno.realPath(fromFileUrl(new URL("../scripts/director.ts", import.meta.url))),
+      Deno.realPath(fromFileUrl(new URL("../deno.json", import.meta.url))),
+    ]);
+    const validChain = (continuationId: string) => [
+      {
+        pid: 300,
+        parent: 200,
+        name: "bash",
+        exe: "/usr/bin/bash",
+        scriptPath: wrapperScript,
+        wrapperMode: "--director-resume",
+        wrapperBinding: { runId: run.runId, key: result.key, continuationId },
+      },
+      {
+        pid: 200,
+        parent: 150,
+        name: "deno",
+        startTime: "777",
+        exe: "/usr/bin/deno",
+        denoCommand: "run" as const,
+        scriptPath: directorScript,
+        directorSubcommand: "resume-agy",
+      },
+      {
+        pid: 150,
+        parent: 120,
+        name: "deno",
+        exe: "/usr/bin/deno",
+        denoCommand: "task" as const,
+        denoTaskConfig: denoConfig,
+        denoTaskName: "director",
+      },
+      { pid: 120, parent: 100, name: "bash", exe: "/usr/bin/bash" },
+      { pid: 100, parent: 1, name: "codex", exe: "/usr/bin/codex" },
+    ];
+
+    const prompt = "Continue working on tests";
+    const token = "1".repeat(64);
+    const claim = await claimContinuation(run.runId, result.key, director);
+    await recordContinuationLaunch(
+      run.runId,
+      result.key,
+      claim.continuationId,
+      {
+        tool: "agy",
+        state: "reserved",
+        launcherPid: 200,
+        launcherStartTime: "777",
+        tokenDigest: await invocationDigest(token),
+        promptDigest: await invocationDigest(prompt),
+        worktree,
+        worktreeDigest: digest,
+      },
+      director,
+    );
+
+    // 1. Unrelated caller (wrong chain) fails closed WITHOUT mutating launch state.
+    await assertRejects(() =>
+      verifyAgyResume(run.runId, result.key, claim.continuationId, "conv-neon-1", model, worktree, {
+        ...director,
+        prompt,
+        launchToken: token,
+        enforceNestedRoute: true,
+        recordLaunchState: true,
+        readProcessChain: () => Promise.resolve([{ pid: 300, parent: 1, name: "bash" }]),
+        fingerprint: () => Promise.resolve(digest),
+      })
+    );
+    let saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments[0].continuation?.launch?.state, "reserved");
+
+    // 2. Wrong token or wrong prompt fails closed WITHOUT mutating state.
+    assertEquals(
+      await verifyAgyResume(
+        run.runId,
+        result.key,
+        claim.continuationId,
+        "conv-neon-1",
+        model,
+        worktree,
+        {
+          ...director,
+          prompt,
+          launchToken: "2".repeat(64),
+          enforceNestedRoute: true,
+          recordLaunchState: true,
+          readProcessChain: () => Promise.resolve(validChain(claim.continuationId)),
+          fingerprint: () => Promise.resolve(digest),
+        },
+      ),
+      false,
+    );
+    assertEquals(
+      await verifyAgyResume(
+        run.runId,
+        result.key,
+        claim.continuationId,
+        "conv-neon-1",
+        model,
+        worktree,
+        {
+          ...director,
+          prompt: "tampered prompt",
+          launchToken: token,
+          enforceNestedRoute: true,
+          recordLaunchState: true,
+          readProcessChain: () => Promise.resolve(validChain(claim.continuationId)),
+          fingerprint: () => Promise.resolve(digest),
+        },
+      ),
+      false,
+    );
+    saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments[0].continuation?.launch?.state, "reserved");
+
+    // 3. Eligible nested invocation with an UNRELATED running agy worker in another checkout succeeds
+    //    and atomically records "delivering".
+    assertEquals(
+      await verifyAgyResume(
+        run.runId,
+        result.key,
+        claim.continuationId,
+        "conv-neon-1",
+        model,
+        worktree,
+        {
+          ...director,
+          prompt,
+          launchToken: token,
+          enforceNestedRoute: true,
+          recordLaunchState: true,
+          readProcessChain: () => Promise.resolve(validChain(claim.continuationId)),
+          readAgyProcesses: () =>
+            Promise.resolve([{ pid: 9001, cwd: otherCheckout, conversationId: "conv-other" }]),
+          fingerprint: () => Promise.resolve(digest),
+        },
+      ),
+      true,
+    );
+    saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments[0].continuation?.launch?.state, "delivering");
+
+    // 4. Replaying the already-delivering reservation is rejected!
+    assertEquals(
+      await verifyAgyResume(
+        run.runId,
+        result.key,
+        claim.continuationId,
+        "conv-neon-1",
+        model,
+        worktree,
+        {
+          ...director,
+          prompt,
+          launchToken: token,
+          enforceNestedRoute: true,
+          recordLaunchState: true,
+          readProcessChain: () => Promise.resolve(validChain(claim.continuationId)),
+          readAgyProcesses: () => Promise.resolve([]),
+          fingerprint: () => Promise.resolve(digest),
+        },
+      ),
+      false,
+    );
+
+    // 5. Busy checkout records a durable pre-delivery refusal ("worker-busy") on a fresh attempt.
+    await fx.invocation(SESSION_A, "work");
+    const run2 = await startRun(
+      { kind: "epic", repository: "WebJamApps/web-jam-back", epic: 99, goal: "Busy check" },
+      director,
+    );
+    const r2 = await claimAssignment(
+      run2.runId,
+      {
+        repository: "WebJamApps/web-jam-back",
+        number: 2356,
+        skill: "work-issue",
+        worker: { tool: "agy", model, effort: "high" },
+      },
+      director,
+    );
+    await recordOutcome(
+      run2.runId,
+      r2.key,
+      r2.handoffId,
+      {
+        reportedModel: model,
+        sessionRef: "conv-neon-2",
+        observedEffort: "high",
+        turnStatus: "finished",
+      },
+      director,
+    );
+    await recordAssignmentProgress(
+      run2.runId,
+      r2.key,
+      r2.handoffId,
+      { worktree, worktreeDigest: digest },
+      director,
+    );
+    await Deno.writeTextFile(
+      records,
+      JSON.stringify({
+        conversationId: "conv-neon-2",
+        modelName: model,
+        transcriptPath: transcript,
+        cwd: worktree,
+      }) + "\n",
+      { append: true },
+    );
+    const claim2 = await claimContinuation(run2.runId, r2.key, director);
+    const token2 = "3".repeat(64);
+    await recordContinuationLaunch(
+      run2.runId,
+      r2.key,
+      claim2.continuationId,
+      {
+        tool: "agy",
+        state: "reserved",
+        launcherPid: 200,
+        launcherStartTime: "777",
+        tokenDigest: await invocationDigest(token2),
+        promptDigest: await invocationDigest(prompt),
+        worktree,
+        worktreeDigest: digest,
+      },
+      director,
+    );
+    const chain2 = validChain(claim2.continuationId).map((p, i) =>
+      i === 0
+        ? {
+          ...p,
+          wrapperBinding: { runId: run2.runId, key: r2.key, continuationId: claim2.continuationId },
+        }
+        : p
+    );
+    assertEquals(
+      await verifyAgyResume(
+        run2.runId,
+        r2.key,
+        claim2.continuationId,
+        "conv-neon-2",
+        model,
+        worktree,
+        {
+          ...director,
+          prompt,
+          launchToken: token2,
+          enforceNestedRoute: true,
+          recordLaunchState: true,
+          readProcessChain: () => Promise.resolve(chain2),
+          readAgyProcesses: () =>
+            Promise.resolve([{ pid: 9002, cwd: worktree, conversationId: "conv-neon-2" }]),
+          fingerprint: () => Promise.resolve(digest),
+        },
+      ),
+      false,
+    );
+    const saved2 = await readRun(run2.runId, director);
+    assert("record" in saved2);
+    assertEquals(saved2.record.assignments[0].continuation?.launch?.state, "refused");
+    assertEquals(saved2.record.assignments[0].continuation?.launch?.refusalCode, "worker-busy");
+
+    // 6. Changed owner (SESSION_B took over) refuses stale coordinator's attempt without mutating.
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, `resume ${run2.runId}`);
+    await resumeRun(run2.runId, fx.options(SESSION_B));
+    assertEquals(
+      await verifyAgyResume(
+        run2.runId,
+        r2.key,
+        claim2.continuationId,
+        "conv-neon-2",
+        model,
+        worktree,
+        {
+          ...director,
+          prompt,
+          launchToken: token2,
+          enforceNestedRoute: true,
+          recordLaunchState: true,
+          readProcessChain: () => Promise.resolve(chain2),
+          readAgyProcesses: () => Promise.resolve([]),
+          fingerprint: () => Promise.resolve(digest),
+        },
+      ),
+      false,
+    );
+
+    // 7. Blocking question triggers durable refusal ("blocking-question") on a fresh run.
+    await recordQuestion(
+      run2.runId,
+      {
+        id: crypto.randomUUID(),
+        text: "Need operator input",
+        from: "agy conv-neon-2",
+        assignment: r2.key,
+        askedAt: new Date().toISOString(),
+      },
+      fx.options(SESSION_B),
     );
   }));

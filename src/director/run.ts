@@ -52,6 +52,10 @@ import {
   type AssignmentProgress,
   beginContinuation,
   consumeApproval,
+  type ContinuationEvidenceSource,
+  type ContinuationLaunchEvidence,
+  type ContinuationRecoveryDecision,
+  type ContinuationRecoveryKind,
   type CoordinatorRecord,
   endAssignment,
   type HandoffEvidence,
@@ -3497,7 +3501,12 @@ export function transitionContinuationLaunch(
   id: string,
   transition:
     | { state: "delivering"; expectedTokenDigest?: string }
-    | { state: "refused"; refusalCode: string; refusalReason?: string; expectedTokenDigest?: string },
+    | {
+      state: "refused";
+      refusalCode: string;
+      refusalReason?: string;
+      expectedTokenDigest?: string;
+    },
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return refusing(async () => {
@@ -3526,7 +3535,10 @@ export function transitionContinuationLaunch(
           (transition.expectedTokenDigest !== undefined &&
             launch.tokenDigest !== transition.expectedTokenDigest)
         ) {
-          throw new DirectorRefusal("conflict", "The continuation launch reservation is not active");
+          throw new DirectorRefusal(
+            "conflict",
+            "The continuation launch reservation is not active",
+          );
         }
         const now = nowIso(options);
         if (transition.state === "refused") {

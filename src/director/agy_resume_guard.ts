@@ -113,7 +113,10 @@ export async function verifyAgyResume(
   }
 
   if (options.enforceNestedRoute || options.recordLaunchState) {
-    const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, guardOptions);
+    const call = await (options.readInvocation ?? readDirectorInvocation)(
+      coordinator,
+      guardOptions,
+    );
     if (
       saved.record.coordinator.invocation?.messageId !== call.messageId ||
       saved.record.coordinator.invocation.timestamp !== call.timestamp ||
@@ -222,7 +225,10 @@ export async function verifyAgyResume(
         text.length !== continuation.external.prefixLength ||
         await invocationDigest(text) !== continuation.external.prefixDigest
       ) {
-        return await refuse("transcript-changed", "Conversation transcript changed before delivery");
+        return await refuse(
+          "transcript-changed",
+          "Conversation transcript changed before delivery",
+        );
       }
     } catch {
       return await refuse("transcript-unreadable", "Conversation transcript could not be read");

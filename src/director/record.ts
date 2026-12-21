@@ -3107,7 +3107,9 @@ export function recordContinuationRecovery(
     assignment.targetKind === "pr" || !continuation || continuation.id !== input.continuationId ||
     continuation.outcome?.status === "observed"
   ) {
-    throw new RecordRuleError(`${input.key} has no unresolved issue continuation ${input.continuationId}`);
+    throw new RecordRuleError(
+      `${input.key} has no unresolved issue continuation ${input.continuationId}`,
+    );
   }
   if (!input.reason.trim()) throw new RecordRuleError("A recovery decision needs a reason");
   const priorFinal = next.continuationRecoveryDecisions?.find((item) =>
@@ -3177,7 +3179,9 @@ export function recordContinuationRecovery(
     }
   } else if (input.decision === "message-arrived-finished") {
     if (!input.finished || !assignment.worktree) {
-      throw new RecordRuleError("Finished continuation recovery requires verified turn and checkout");
+      throw new RecordRuleError(
+        "Finished continuation recovery requires verified turn and checkout",
+      );
     }
     continuation.outcome = {
       status: "observed",
@@ -3204,7 +3208,9 @@ export function recordContinuationRecovery(
         item.key.toLowerCase() !== input.key.toLowerCase()
       );
     }
-  } else if (input.decision === "indeterminate" || input.decision === "message-arrived-incomplete") {
+  } else if (
+    input.decision === "indeterminate" || input.decision === "message-arrived-incomplete"
+  ) {
     next.recoveryHolds = [
       ...new Set([...(next.recoveryHolds ?? []), input.key].map((item) => item.toLowerCase())),
     ];
