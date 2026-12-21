@@ -40,7 +40,6 @@ import {
   allowanceForWorker,
   type Assignment,
   assignmentKey,
-  isActive,
   type RunRecord,
   type WorkerRef,
 } from "./record.ts";
