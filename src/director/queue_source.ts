@@ -12,6 +12,14 @@ import type { RecoverySources } from "./recovery.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
 import { readCodexIdentity } from "../shared/codex_running_model.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
+import { worktreeFingerprint } from "./progress.ts";
+
+export interface StoppedCheckoutProof {
+  path: string;
+  head: string;
+  digest: string;
+  continuationId?: string;
+}
 
 export function githubQueueSource(
   runId: string,
@@ -22,6 +30,9 @@ export function githubQueueSource(
   allowOwnPrClaim = false,
   readFacts: typeof githubQueueFacts = githubQueueFacts,
   realPath: typeof Deno.realPath = Deno.realPath,
+  /** Only the reconciliation command may inspect the specified stale created claim. */
+  staleCheckoutId?: string,
+  stoppedProof?: StoppedCheckoutProof,
 ): QueueSource {
   return {
     pullRequests,
@@ -54,7 +65,8 @@ export function githubQueueSource(
             : []
         );
         const ownClaim = allowOwnPrClaim && owners.length === 1 && owners[0].runId === runId &&
-          owners[0].assignment.targetKind === "pr" && !!owners[0].assignment.prAction &&
+          !!owners[0].assignment.prAction &&
+          (owners[0].assignment.targetKind === "pr" || owners[0].assignment.skill === "fix-pr") &&
           ["intended", "dispatched"].includes(owners[0].assignment.status);
         const action = ownClaim ? owners[0].assignment.prAction : undefined;
         const consumedCheckout = action &&
@@ -74,6 +86,52 @@ export function githubQueueSource(
             claim.head === action.head && claim.baseBranch === action.baseBranch &&
             claim.baseTip === action.baseTip
           );
+        let stoppedClaimHead: string | undefined;
+        if (stoppedProof) {
+          const assignment = ownClaim ? owners[0].assignment : undefined;
+          const pending = assignment?.continuation;
+          const digestMatches = assignment?.worktreeDigest === stoppedProof.digest ||
+            (!!stoppedProof.continuationId && pending?.id === stoppedProof.continuationId &&
+              pending.outcome?.status !== "observed");
+          if (
+            !assignment || assignment.skill !== "fix-pr" || assignment.status !== "dispatched" ||
+            !assignment.worker.sessionRef || !consumedCheckout ||
+            assignment.worktree !== stoppedProof.path || action?.worktree !== stoppedProof.path ||
+            stoppedProof.path !== `/tmp/fix-pr-${number}` || !digestMatches ||
+            !/^[0-9a-f]{40}$/i.test(stoppedProof.head) ||
+            !/^[0-9a-f]{64}$/i.test(stoppedProof.digest)
+          ) {
+            throw new Error("The stopped repair checkout proof does not match its owner");
+          }
+          const worker = await inspectWorker({
+            ...assignment,
+            worktreeDigest: stoppedProof.digest,
+          });
+          const readGit = async (args: string[]) => {
+            const result = await new Deno.Command("git", {
+              args,
+              cwd: stoppedProof.path,
+              stdin: "null",
+              stdout: "piped",
+              stderr: "null",
+            }).output();
+            if (!result.success) throw new Error("The stopped repair checkout cannot be read");
+            return new TextDecoder().decode(result.stdout).trim();
+          };
+          const [head, branch, digest] = await Promise.all([
+            readGit(["rev-parse", "--verify", "HEAD^{commit}"]),
+            readGit(["symbolic-ref", "--quiet", "--short", "HEAD"]),
+            worktreeFingerprint(stoppedProof.path),
+          ]);
+          if (
+            worker.worker !== "stopped" || worker.worktree !== "unchanged" ||
+            head !== stoppedProof.head ||
+            branch !== `fix-pr/${number}` || digest !== stoppedProof.digest
+          ) {
+            throw new Error("The stopped repair checkout changed during queue inspection");
+          }
+          stoppedClaimHead = head;
+        }
         const checkoutClaims = allRuns.flatMap((item) =>
           "record" in item
             ? (item.record.repairCheckouts ?? []).filter((claim) =>
@@ -86,10 +144,14 @@ export function githubQueueSource(
         const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
         const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
+          (checkout.claim.headBranch === undefined ||
+            checkout.claim.headBranch === pullRequest.headBranch) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.baseBranch === pullRequest.baseBranch;
         const ownReservation = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           ["reserved", "fetching"].includes(checkout.claim.status) &&
+          (checkout.claim.headBranch === undefined ||
+            checkout.claim.headBranch === pullRequest.headBranch) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.head === pullRequest.head &&
           checkout.claim.baseBranch === pullRequest.baseBranch;
@@ -208,7 +270,10 @@ export function githubQueueSource(
         const baseTip = pullRequest.state === "open"
           ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
           : undefined;
-        if ((ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip) {
+        if (
+          (ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip &&
+          !(ownCheckout && checkout!.claim.id === staleCheckoutId)
+        ) {
           throw new BranchCheckError("repairCheckoutBaseChanged");
         }
         const draftVerified = verifiedAuthorHead || verifiedRepairHead ||
@@ -228,6 +293,7 @@ export function githubQueueSource(
               stoppedCheckout,
               ownCheckout || ownCreating ? checkout!.claim.path : consumedCheckout?.path,
               stoppedRepairCheckout,
+              stoppedClaimHead,
             );
           } catch (error) {
             if (error instanceof ReportedBaseRefreshError && attempt === 0) continue;

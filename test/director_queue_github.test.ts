@@ -2,6 +2,118 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
 import type { RunRecord } from "../src/director/record.ts";
+import { join } from "@std/path";
+
+Deno.test("queue ownership recognizes only the exact independently observed repair commit", async () => {
+  const root = await Deno.makeTempDir(), repository = "WebJamApps/web-jam-tools";
+  try {
+    const repo = join(root, "WebJamApps", "web-jam-tools"),
+      checkout = join(root, "repair"),
+      other = join(root, "other");
+    await Deno.mkdir(repo, { recursive: true });
+    // Host Git configuration can rewrite the fixture's origin; keep this repository isolated.
+    const env = { HOME: root, PATH: Deno.env.get("PATH") ?? "", GIT_CONFIG_NOSYSTEM: "1" };
+    const git = async (cwd: string, args: string[]) => {
+      const result = await new Deno.Command("git", {
+        args,
+        cwd,
+        clearEnv: true,
+        env,
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      if (!result.success) throw new Error(`git ${args[0]} failed`);
+      return new TextDecoder().decode(result.stdout).trim();
+    };
+    await git(repo, ["init", "-b", "dev"]);
+    await git(repo, ["config", "user.name", "Fixture"]);
+    await git(repo, ["config", "user.email", "fixture@example.invalid"]);
+    await git(repo, ["remote", "add", "origin", `https://github.com/${repository}.git`]);
+    await Deno.writeTextFile(join(repo, "fixture.txt"), "before\n");
+    await git(repo, ["add", "fixture.txt"]);
+    await git(repo, ["commit", "-m", "fixture"]);
+    const head = await git(repo, ["rev-parse", "HEAD"]), base = "b".repeat(40);
+    await git(repo, ["worktree", "add", "-b", "fix-pr/7", checkout, head]);
+    await Deno.writeTextFile(join(checkout, "fixture.txt"), "after\n");
+    await git(checkout, ["add", "fixture.txt"]);
+    await git(checkout, ["commit", "-m", "saved repair"]);
+    const localHead = await git(checkout, ["rev-parse", "HEAD"]);
+    await Deno.writeTextFile(join(repo, "dev.txt"), "advanced\n");
+    await git(repo, ["add", "dev.txt"]);
+    await git(repo, ["commit", "-m", "advance dev"]);
+    const pr = {
+      repository,
+      number: 7,
+      title: "PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repository,
+      headBranch: "feature",
+      head,
+      base,
+      baseBranch: "dev",
+    };
+    const run: QueueRead = async (command, args, cwd) => {
+      if (command === "git") {
+        const result = await new Deno.Command("git", {
+          args,
+          cwd,
+          clearEnv: true,
+          env,
+          stdin: "null",
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+        return { code: result.code, stdout: new TextDecoder().decode(result.stdout) };
+      }
+      if (args[0] === "pr") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            number: 7,
+            state: "OPEN",
+            headRefOid: head,
+            headRefName: "feature",
+            headRepository: { nameWithOwner: repository },
+            baseRefName: "dev",
+            baseRefOid: base,
+            mergeable: "MERGEABLE",
+            reviews: [],
+            comments: [],
+            statusCheckRollup: [],
+          }),
+        };
+      }
+      if (args[1]?.includes("/compare/")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            base_commit: { sha: base },
+            merge_base_commit: { sha: base },
+            status: "ahead",
+          }),
+        };
+      }
+      if (args[1] === `repos/${repository}`) {
+        return { code: 0, stdout: JSON.stringify({ permissions: { push: true } }) };
+      }
+      return { code: 1, stdout: "" };
+    };
+    const record = { reviewReceipts: [] } as unknown as RunRecord;
+    const read = (path: string, proof?: string) =>
+      githubQueueFacts(pr, base, record, root, run, undefined, path, undefined, proof);
+    assertEquals((await read(checkout)).activeAuthor, true);
+    assertEquals((await read(checkout, localHead)).activeAuthor, false);
+    assertEquals((await read(checkout, "f".repeat(40))).activeAuthor, true);
+    assertEquals((await read(other, localHead)).activeAuthor, true);
+    await git(repo, ["worktree", "add", "-b", "feature", other, head]);
+    assertEquals((await read(checkout, localHead)).activeAuthor, true);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 Deno.test("live queue facts permit an unowned PR and retain only reference-bound reviews", async () => {
   const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);

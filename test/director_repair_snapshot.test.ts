@@ -1,4 +1,5 @@
 import { repairSnapshot } from "../src/director/repair_snapshot.ts";
+import { assertRejects } from "@std/assert";
 import {
   addHandoffIntent,
   newRunRecord,
@@ -152,6 +153,62 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     eq(got.workerSession, worker);
     eq(got.pullRequest, 12);
     eq(got.remoteCommit, b);
+    for (
+      const [command, value, message] of [
+        ["symbolic-ref", "other-branch", "local branch"],
+        ["status", " M changed.txt", "uncommitted changes"],
+        ["rev-parse", "not-an-object-id", "local commit"],
+      ]
+    ) {
+      await assertRejects(
+        () =>
+          repairSnapshot(request, {
+            ...deps,
+            runGit: (args) =>
+              args[0] === command ? Promise.resolve({ code: 0, stdout: value }) : git(args),
+          }),
+        Error,
+        message,
+      );
+    }
+    await assertRejects(
+      () =>
+        repairSnapshot(request, {
+          ...deps,
+          runGit: (args) =>
+            args[0] === "ls-remote" && args.at(-1) === "refs/heads/feature"
+              ? Promise.resolve({ code: 0, stdout: `${c}\trefs/heads/feature` })
+              : git(args),
+        }),
+      Error,
+      "remote ref",
+    );
+    await assertRejects(
+      () =>
+        repairSnapshot(request, {
+          ...deps,
+          runGit: (args) =>
+            args[0] === "merge-base" && args[2] === b
+              ? Promise.resolve({ code: 128, stdout: "" })
+              : git(args),
+        }),
+      Error,
+      "remote ancestry",
+    );
+    for (
+      const report of [
+        { localCommit: b, baseCommit: c, checks: [{ name: "test", result: "passed" }] },
+        { localCommit: a, baseCommit: c, checks: [] },
+        { localCommit: a, baseCommit: c, checks: [{ name: "test", result: "failed" }] },
+      ]
+    ) {
+      await assertRejects(() =>
+        repairSnapshot(request, {
+          ...deps,
+          readChecks: () => Promise.resolve(JSON.stringify(report)),
+        })
+      );
+    }
     try {
       await repairSnapshot(request, {
         ...deps,
@@ -191,6 +248,28 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       reportedModel: "gpt-6.1-terra",
       sessionRef: worker,
     }, now);
+    rec.assignments.at(-1)!.handoffs.at(-1)!.verifiedTarget = {
+      runId,
+      coordinatorSessionId: coord,
+      coordinatorGeneration: rec.coordinator.generation,
+      assignment: "pr:Owner/Repo#12",
+      handoffId: "pr-handoff",
+      workerTool: "codex",
+      workerModel: "gpt-6.1-terra",
+      workerSession: worker,
+      workerAuthor: "Codex — GPT-6.1 Terra",
+      repository: "Owner/Repo",
+      number: 12,
+      branch: "feature",
+      head: b,
+      baseBranch: "dev",
+      reportedBase: c,
+      baseTip: c,
+      worktree: tree,
+      checkoutBranch: "fix-pr/12",
+      localHead: b,
+      verifiedAt: now,
+    };
     await saveRecord(rec, { stateDir });
     const prRequest = {
       ...request,
@@ -203,6 +282,16 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       },
     };
     await repairSnapshot(prRequest, deps);
+    try {
+      await repairSnapshot(prRequest, {
+        ...deps,
+        readPr: () => Promise.resolve({ ...pr, headRefName: "other" }),
+      });
+      throw new Error("Unexpected acceptance");
+    } catch (e) {
+      if ((e as Error).message === "Unexpected acceptance") throw e;
+      if (!(e as Error).message.includes("source branch changed")) throw e;
+    }
     try {
       await repairSnapshot(prRequest, {
         ...deps,

@@ -119,11 +119,12 @@ export async function finishPrHandoff(
   const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
   const action = assignment?.prAction;
   if (
-    !assignment || !action || assignment.status !== "dispatched" ||
+    !assignment || !assignment.pullRequest || !action || assignment.status !== "dispatched" ||
     assignment.handoffs.at(-1)?.id !== handoffId || !assignment.worker.sessionRef
   ) {
     throw new DirectorRefusal("conflict", "The verified PR worker is unavailable");
   }
+  const prNumber = assignment.pullRequest.number;
   if (
     "record" in saved &&
     hasBlockingQuestion(saved.record, key, assignmentAllowances(assignment))
@@ -139,7 +140,7 @@ export async function finishPrHandoff(
   try {
     stopped = await source.stopped(assignment);
     author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
-    item = await source.inspect(assignment.repository, assignment.number);
+    item = await source.inspect(assignment.repository, prNumber);
     if (assignment.skill === "pr-review" && source.reviewed) {
       item = { ...item, review: await source.reviewed(assignment, item, author) };
     }
@@ -149,7 +150,9 @@ export async function finishPrHandoff(
   if (
     !stopped || item.activeAuthor !== false || item.repairInProgress !== false ||
     item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
-    item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
+    item.pullRequest.number !== prNumber || item.pullRequest.state !== "open" ||
+    (assignment.handoffs.at(-1)?.verifiedTarget &&
+      item.pullRequest.headBranch !== assignment.handoffs.at(-1)?.verifiedTarget?.branch) ||
     item.pullRequest.baseBranch !== action.baseBranch || item.currentBaseTip !== action.baseTip ||
     !item.review || item.review.head !== item.pullRequest.head ||
     item.review.baseTip !== item.currentBaseTip ||
@@ -188,14 +191,14 @@ export async function finishPrHandoff(
       let latest: Awaited<ReturnType<PullRequestSource["read"]>>;
       let base: string;
       try {
-        latest = await source.pullRequests.read(assignment.repository, assignment.number);
+        latest = await source.pullRequests.read(assignment.repository, prNumber);
         base = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
       } catch {
         throw new DirectorRefusal("unreadable", "The reviewed references cannot be reread");
       }
       if (
         latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
-        latest.number !== assignment.number || latest.state !== "open" ||
+        latest.number !== prNumber || latest.state !== "open" ||
         latest.head !== action.head || latest.baseBranch !== action.baseBranch ||
         base !== action.baseTip
       ) {
@@ -206,7 +209,7 @@ export async function finishPrHandoff(
       }
       receipt = {
         repository: assignment.repository,
-        number: assignment.number,
+        number: prNumber,
         head: action.head,
         baseBranch: action.baseBranch,
         baseTip: action.baseTip,
@@ -219,7 +222,7 @@ export async function finishPrHandoff(
     if (!source.pullRequests || !assignment.worktree || !assignment.worktreeDigest) {
       throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
     }
-    const latest = await source.pullRequests.read(assignment.repository, assignment.number);
+    const latest = await source.pullRequests.read(assignment.repository, prNumber);
     const latestBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     const checkout = await source.checkout(
       assignment.repository,
@@ -227,7 +230,7 @@ export async function finishPrHandoff(
       item.pullRequest.head,
       "fix-pr",
     );
-    const after = await source.pullRequests.read(assignment.repository, assignment.number);
+    const after = await source.pullRequests.read(assignment.repository, prNumber);
     const afterBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     const afterCheckout = await source.checkout(
       assignment.repository,
@@ -237,6 +240,8 @@ export async function finishPrHandoff(
     );
     if (
       latest.state !== "open" || latest.head !== item.pullRequest.head ||
+      (assignment.handoffs.at(-1)?.verifiedTarget &&
+        latest.headBranch !== assignment.handoffs.at(-1)?.verifiedTarget?.branch) ||
       latest.baseBranch !== action.baseBranch || latestBase !== action.baseTip ||
       JSON.stringify(after) !== JSON.stringify(latest) || afterBase !== latestBase ||
       checkout !== assignment.worktreeDigest || afterCheckout !== checkout ||

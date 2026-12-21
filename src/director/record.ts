@@ -130,6 +130,8 @@ export interface Handoff {
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
+  previousVerifiedTargets?: VerifiedRepairTarget[];
+  previousReportedBases?: string[];
   outcome?: {
     status: HandoffOutcomeStatus;
     recordedAt: string;
@@ -214,6 +216,11 @@ export interface Assignment {
       priorTurnId: string;
       worktreeDigest: string;
       promptDigest: string;
+      repairRefsDigest?: string;
+    };
+    external?: import("./external_receipt.ts").ExternalReceipt & {
+      coordinatorSessionId: string;
+      repairRefsDigest: string;
     };
     outcome?: {
       status: "observed" | "uncertain";
@@ -377,6 +384,7 @@ export interface RunRecord {
     repository: string;
     number: number;
     head: string;
+    headBranch?: string;
     baseBranch: string;
     draft?: true;
     baseTip: string;
@@ -411,6 +419,15 @@ export interface RunRecord {
   >;
   recoveryPending?: string;
   recoveryHolds?: string[];
+  /** Holds known to arise only from an unfinished continuation receipt. */
+  recoveryReceiptHolds?: Array<
+    {
+      key: string;
+      continuationId: string;
+      coordinatorSessionId: string;
+      coordinatorGeneration: number;
+    }
+  >;
   prRecoveryDecisions?: PrRecoveryDecision[];
   coordinatorAlerts?: Array<
     { id: string; sessionId: string; observedAt: string; resetAt?: string; displayedAt?: string }
@@ -858,6 +875,34 @@ function checkHandoff(
       startedSession,
     });
   }
+  if (value.previousVerifiedTargets !== undefined) {
+    if (
+      !context || !Array.isArray(value.previousVerifiedTargets) ||
+      value.previousVerifiedTargets.length > 100
+    ) {
+      fail(`${where}.previousVerifiedTargets`, "invalid target history");
+    }
+    for (const target of value.previousVerifiedTargets) {
+      if (!isObj(target) || !context.prAction) {
+        fail(`${where}.previousVerifiedTargets`, "invalid target history");
+      }
+      checkVerifiedRepairTarget(target, `${where}.previousVerifiedTargets`, {
+        ...context,
+        prAction: { ...context.prAction, baseTip: target.baseTip },
+        handoffId,
+        startedSession,
+      });
+    }
+  }
+  if (
+    value.previousReportedBases !== undefined &&
+    (!Array.isArray(value.previousReportedBases) || value.previousReportedBases.length > 100 ||
+      value.previousReportedBases.some((base: unknown) =>
+        typeof base !== "string" || !/^[0-9a-f]{40}$/i.test(base)
+      ))
+  ) {
+    fail(`${where}.previousReportedBases`, "invalid reported base history");
+  }
   if (value.outcome === undefined) return;
   if (!isObj(value.outcome)) fail(`${where}.outcome`, "must be an object");
   const status = oneOf(value.outcome.status, OUTCOMES, `${where}.outcome.status`);
@@ -986,9 +1031,29 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
         typeof native.path !== "string" || !/^\/root\/director_[a-f0-9]{32}$/.test(native.path) ||
         typeof native.worktreeDigest !== "string" ||
         !/^[a-f0-9]{64}$/.test(native.worktreeDigest) ||
-        typeof native.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.promptDigest)
+        typeof native.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.promptDigest) ||
+        (native.repairRefsDigest !== undefined &&
+          (typeof native.repairRefsDigest !== "string" ||
+            !/^[a-f0-9]{64}$/.test(native.repairRefsDigest)))
       ) {
         fail(`${where}.continuation.native`, "invalid native evidence");
+      }
+    }
+    if (value.continuation.external !== undefined) {
+      const external = value.continuation.external;
+      if (
+        !isObj(external) || typeof external.sessionId !== "string" || !external.sessionId ||
+        typeof external.transcriptPath !== "string" || !external.transcriptPath.startsWith("/") ||
+        !Number.isSafeInteger(external.prefixLength) || (external.prefixLength as number) < 1 ||
+        typeof external.priorTurn !== "string" || !external.priorTurn ||
+        typeof external.coordinatorSessionId !== "string" || !external.coordinatorSessionId ||
+        typeof external.repairRefsDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(external.repairRefsDigest) ||
+        typeof external.prefixDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(external.prefixDigest) ||
+        typeof external.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(external.promptDigest)
+      ) {
+        fail(`${where}.continuation.external`, "invalid transcript evidence");
       }
     }
     if (value.continuation.outcome !== undefined) {
@@ -1183,6 +1248,28 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
   ) {
     fail("recoveryHolds", "must contain unique assignment keys");
   }
+  if (value.recoveryReceiptHolds !== undefined) {
+    if (!Array.isArray(value.recoveryReceiptHolds)) {
+      fail("recoveryReceiptHolds", "must be an array");
+    }
+    const seen = new Set<string>();
+    for (const item of value.recoveryReceiptHolds) {
+      if (
+        !isObj(item) || typeof item.key !== "string" || !KEY_RE.test(item.key) ||
+        seen.has(item.key.toLowerCase()) || typeof item.continuationId !== "string" ||
+        !item.continuationId ||
+        typeof item.coordinatorSessionId !== "string" || !item.coordinatorSessionId ||
+        !Number.isSafeInteger(item.coordinatorGeneration) ||
+        (item.coordinatorGeneration as number) < 1 ||
+        !Array.isArray(value.recoveryHolds) || !value.recoveryHolds.some((key: string) =>
+          key.toLowerCase() === (item.key as string).toLowerCase()
+        )
+      ) {
+        fail("recoveryReceiptHolds", "invalid continuation hold evidence");
+      }
+      seen.add(item.key.toLowerCase());
+    }
+  }
   if (value.prRecoveryDecisions !== undefined) {
     const ids = new Set<string>(), handoffs = new Set<string>();
     for (const item of objects(value.prRecoveryDecisions, "prRecoveryDecisions")) {
@@ -1255,6 +1342,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (
         !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || ids.has(id) ||
         !/^[0-9a-f]{40}$/i.test(text(claim.head, "repairCheckouts.head")) ||
+        (claim.headBranch !== undefined && !text(claim.headBranch, "repairCheckouts.headBranch")) ||
         !/^[0-9a-f]{40}$/i.test(text(claim.baseTip, "repairCheckouts.baseTip")) ||
         !text(claim.baseBranch, "repairCheckouts.baseBranch") ||
         claim.path !== `/tmp/fix-pr-${number}` ||

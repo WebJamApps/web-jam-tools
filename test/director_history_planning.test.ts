@@ -75,8 +75,28 @@ Deno.test("installed Director reads paginated PR history once per pass and stops
     const home = fx.env(SESSION_A).HOME;
     const root = join(home, "WebJamApps/web-jam-tools");
     await Deno.mkdir(join(root, "skills/director"), { recursive: true });
-    for (const name of ["scripts", "src", "hooks", "codex"]) {
+    for (const name of ["src", "hooks", "codex"]) {
       await Deno.symlink(join(actual, name), join(root, name));
+    }
+    // The detached fixture has no terminal origin. Inject an empty external-job source only in
+    // its disposable CLI copy so unrelated real laptop workers cannot consume its test budget.
+    const fixtureScripts = join(root, "scripts");
+    await Deno.mkdir(fixtureScripts);
+    for await (const entry of Deno.readDir(join(actual, "scripts"))) {
+      const destination = join(fixtureScripts, entry.name),
+        original = join(actual, "scripts", entry.name);
+      if (entry.name === "director.ts") {
+        const source = await Deno.readTextFile(original);
+        const call = "directorCommand(Deno.args, { assessmentInput, watchReady })";
+        assert(source.includes(call), "Director CLI call was not found");
+        await Deno.writeTextFile(
+          destination,
+          source.replace(
+            call,
+            "directorCommand(Deno.args, { assessmentInput, watchReady, director: { readExternalJobs: () => Promise.resolve([]) } })",
+          ),
+        );
+      } else await Deno.symlink(original, destination);
     }
     for (const name of ["deno.json", "deno.lock"]) {
       await Deno.copyFile(join(actual, name), join(root, name));

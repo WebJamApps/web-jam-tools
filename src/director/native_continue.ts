@@ -2,7 +2,12 @@
 import { readCodexIdentity, readCodexSession } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { codexTurnEvidence } from "./codex_turn.ts";
-import { matchesNativeSpawn, verifyAgyWorktree } from "./dispatch.ts";
+import {
+  matchesNativeSpawn,
+  repairTargetPrompt,
+  verifyAgyWorktree,
+  verifyRepairWorktree,
+} from "./dispatch.ts";
 import { invocationDigest } from "./invocation.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { parseNativeListing } from "./native_capacity.ts";
@@ -16,11 +21,13 @@ import {
   recordNativeContinuation,
 } from "./run.ts";
 import { toolCapacity } from "./tool_capacity.ts";
+import { type StoppedRepairDependencies, verifyStoppedRepair } from "./stopped_repair.ts";
 
 type Dependencies = {
   verifyWorktree?: typeof verifyAgyWorktree;
   fingerprint?: typeof worktreeFingerprint;
   capacity?: () => Promise<"available" | "exhausted" | "unknown">;
+  repair?: StoppedRepairDependencies;
 };
 
 function parseEvidence(text: string): unknown {
@@ -230,11 +237,34 @@ export async function prepareNativeContinuation(
   const { identity, record } = await requireOwnedRun(runId, options);
   const previous = activeAssignment(record, key);
   if (
-    !previous || previous.skill !== "work-issue" || !previous.worktree ||
+    !previous || !["work-issue", "fix-pr"].includes(previous.skill) || !previous.worktree ||
     !previous.worktreeDigest ||
     previous.status !== "dispatched"
-  ) throw new Error("A verified issue worker and checkout are required");
-  const claimed = await claimContinuation(runId, key, options);
+  ) throw new Error("A verified worker and checkout are required");
+  const repair = previous.skill === "fix-pr"
+    ? await verifyStoppedRepair(runId, key, options, dependencies.repair)
+    : undefined;
+  const repairRefsDigest = repair
+    ? await invocationDigest(JSON.stringify({ pr: repair.target.pr, tip: repair.target.tip }))
+    : undefined;
+  const claimed = await claimContinuation(
+    runId,
+    key,
+    options,
+    undefined,
+    repair
+      ? async (current) => {
+        if (JSON.stringify(activeAssignment(current, key)) !== JSON.stringify(previous)) {
+          throw new Error("The stopped repair assignment changed");
+        }
+        const again = await verifyStoppedRepair(runId, key, options, dependencies.repair);
+        if (JSON.stringify(again.target) !== JSON.stringify(repair.target)) {
+          throw new Error("The stopped repair evidence changed");
+        }
+        return again;
+      }
+      : undefined,
+  );
   const assignment = activeAssignment(claimed.record, key);
   try {
     if (
@@ -253,11 +283,17 @@ export async function prepareNativeContinuation(
       throw new Error("The native worker or checkout is not verified stopped");
     }
     if (
-      !await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
-        assignment.worktree,
-        assignment.repository,
-        assignment.number,
-      )
+      !(assignment.skill === "fix-pr" && !dependencies.verifyWorktree
+        ? await verifyRepairWorktree(
+          assignment.worktree,
+          assignment.repository,
+          assignment.prAction?.worktree,
+        )
+        : await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
+          assignment.worktree,
+          assignment.repository,
+          assignment.number,
+        ))
     ) {
       throw new Error("The saved issue worktree cannot be verified");
     }
@@ -273,7 +309,26 @@ export async function prepareNativeContinuation(
     ) {
       throw new Error("The native worker or checkout changed during preparation");
     }
-    const prompt = `Director continuation: ${claimed.continuationId}\n\n${
+    if (repair) {
+      const checked = await verifyStoppedRepair(runId, key, options, {
+        ...dependencies.repair,
+        pendingContinuationId: claimed.continuationId,
+      });
+      if (JSON.stringify(checked.target) !== JSON.stringify(repair.target)) {
+        throw new Error("The repair target changed before continuation");
+      }
+    }
+    const firstTarget = repair && !previous.handoffs.at(-1)?.verifiedTarget &&
+      !previous.continuation &&
+      previous.worktreeDigest === previous.prAction?.worktreeDigest;
+    const repairContext = firstTarget
+      ? `${await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)}\n\n`
+      : repair
+      ? `Verified repair for ${assignment.repository} pull request ${
+        assignment.pullRequest!.number
+      }, session ${evidence.sessionId}, checkout ${assignment.worktree}: source branch ${repair.target.pr.headBranch}, remote head ${repair.target.pr.head}, local head ${repair.target.checkout.head}, target branch ${repair.target.pr.baseBranch}, live target ${repair.target.tip}. Preserve the saved work and return results to the coordinator; do not push.\n\n`
+      : "";
+    const prompt = `Director continuation: ${claimed.continuationId}\n\n${repairContext}${
       assignment.continuation?.askObstacle
         ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
         : instructions
@@ -285,6 +340,7 @@ export async function prepareNativeContinuation(
       priorTurnId: evidence.turnId,
       worktreeDigest: before,
       promptDigest: await invocationDigest(prompt),
+      ...(repairRefsDigest ? { repairRefsDigest } : {}),
     }, options);
     return { key, continuationId: claimed.continuationId, target: evidence.path, prompt };
   } catch (error) {
@@ -317,6 +373,8 @@ export async function observeNativeContinuation(
   if (
     !assignment || !continuation || continuation.id !== id || continuation.outcome || !native ||
     native.coordinatorSessionId !== identity.sessionId ||
+    (assignment.skill === "fix-pr" &&
+      continuation.coordinatorGeneration !== record.coordinator.generation) ||
     assignment.worker.sessionRef !== native.sessionId || !assignment.worktree
   ) {
     throw new Error("The prepared native continuation is unavailable");
@@ -337,16 +395,39 @@ export async function observeNativeContinuation(
     throw new Error("The exact native follow-up and its new terminal turn are unverified");
   }
   if (
-    !await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
-      assignment.worktree,
-      assignment.repository,
-      assignment.number,
-    )
+    !(assignment.skill === "fix-pr" && !dependencies.verifyWorktree
+      ? await verifyRepairWorktree(
+        assignment.worktree,
+        assignment.repository,
+        assignment.prAction?.worktree,
+      )
+      : await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
+        assignment.worktree,
+        assignment.repository,
+        assignment.number,
+      ))
   ) {
     throw new Error("The saved issue worktree cannot be verified");
   }
   const after = await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree);
   if (!/^[a-f0-9]{64}$/.test(after)) throw new Error("Worktree progress is unreadable");
+  const checkRepair = async () => {
+    if (assignment.skill !== "fix-pr") return;
+    if (!native.repairRefsDigest) throw new Error("The repair continuation target is unverified");
+    const checked = await verifyStoppedRepair(runId, key, options, {
+      ...dependencies.repair,
+      pendingContinuationId: id,
+      afterDigest: after,
+      receiptOnly: true,
+    });
+    if (
+      await invocationDigest(JSON.stringify({ pr: checked.target.pr, tip: checked.target.tip })) !==
+        native.repairRefsDigest
+    ) {
+      throw new Error("The repair target changed during continuation");
+    }
+  };
+  await checkRepair();
   const again = await workerEvidence(assignment, identity.sessionId, options, true);
   if (
     again.path !== observed.path || again.turnId !== observed.turnId ||
@@ -364,6 +445,7 @@ export async function observeNativeContinuation(
   ) {
     throw new Error("The native worker or checkout changed during observation");
   }
+  await checkRepair();
   return await recordContinuation(
     runId,
     key,
@@ -380,5 +462,6 @@ export async function observeNativeContinuation(
     undefined,
     options,
     { path: assignment.worktree, digest: after },
+    assignment.skill === "fix-pr" ? JSON.stringify(record) : undefined,
   );
 }

@@ -1,0 +1,258 @@
+/** Revalidate a stopped repair without changing the original pre-edit target check. */
+import { join } from "@std/path";
+import { requireOwnedRun } from "./authority.ts";
+import { compareBaseToTip, compareTipToHead } from "./branch_target.ts";
+import { verifyRepairWorktree } from "./dispatch.ts";
+import { worktreeFingerprint } from "./progress.ts";
+import { githubQueueSource } from "./queue_source.ts";
+import type { QueueSource } from "./queue_run.ts";
+import { localRecoverySource } from "./recovery_source.ts";
+import {
+  ACTIVE_STATUSES,
+  activeAssignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
+  verifiedWorktreeTurn,
+} from "./record.ts";
+import { reviewQueue } from "./review_queue.ts";
+import { verifiedWorkerAuthor } from "./repair_worker.ts";
+import { type DirectorOptions, requireRecovered } from "./run.ts";
+import { listRuns } from "./store.ts";
+
+type Checkout = { head: string; digest: string };
+
+async function checkoutEvidence(
+  path: string,
+  repository: string,
+  number: number,
+  options: DirectorOptions,
+): Promise<Checkout> {
+  if (path !== `/tmp/fix-pr-${number}` || !await verifyRepairWorktree(path, repository, path)) {
+    throw new Error("The repair checkout cannot be verified");
+  }
+  const home = options.env?.("HOME") ?? Deno.env.get("HOME"), repo = repository.split("/")[1];
+  if (!home || !repo) throw new Error("The repair repository is unavailable");
+  const git = async (cwd: string, args: string[]) => {
+    const result = await new Deno.Command("git", {
+      args,
+      cwd,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!result.success) throw new Error("The repair checkout evidence is unreadable");
+    return new TextDecoder().decode(result.stdout).trim();
+  };
+  const [branch, head, common, expectedCommon, digest] = await Promise.all([
+    git(path, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+    git(path, ["rev-parse", "--verify", "HEAD^{commit}"]),
+    git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+    git(join(home, "WebJamApps", repo), [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    ]),
+    worktreeFingerprint(path),
+  ]);
+  if (
+    branch !== `fix-pr/${number}` || !/^[0-9a-f]{40}$/i.test(head) ||
+    await Deno.realPath(common) !== await Deno.realPath(expectedCommon)
+  ) {
+    throw new Error("The repair checkout identity changed");
+  }
+  return { head, digest };
+}
+
+export interface StoppedRepairDependencies {
+  source?: QueueSource;
+  inspectWorker?: ReturnType<typeof localRecoverySource>;
+  checkout?: typeof checkoutEvidence;
+  author?: typeof verifiedWorkerAuthor;
+  pendingContinuationId?: string;
+  afterDigest?: string;
+  receiptOnly?: boolean;
+}
+
+/** Read the same stopped session, saved fingerprint, ownership and fresh PR facts twice. */
+export async function verifyStoppedRepair(
+  runId: string,
+  key: string,
+  options: DirectorOptions = {},
+  dependencies: StoppedRepairDependencies = {},
+) {
+  const { record } = await requireOwnedRun(runId, options);
+  requireRecovered(record, dependencies.receiptOnly ? undefined : key);
+  const assignment = activeAssignment(record, key), action = assignment?.prAction;
+  if (
+    dependencies.receiptOnly && (!dependencies.pendingContinuationId ||
+      assignment?.continuation?.id !== dependencies.pendingContinuationId ||
+      assignment.continuation.coordinatorGeneration !== record.coordinator.generation ||
+      (assignment.continuation.native &&
+        assignment.continuation.native.coordinatorSessionId !== record.coordinator.sessionId) ||
+      (assignment.continuation.external &&
+        assignment.continuation.external.coordinatorSessionId !== record.coordinator.sessionId))
+  ) {
+    throw new Error("The continuation belongs to another coordinator generation");
+  }
+  if (
+    !assignment || assignment.status !== "dispatched" || !assignment.pullRequest ||
+    assignment.skill !== "fix-pr" || !assignment.worker.sessionRef || !assignment.worktree ||
+    !assignment.worktreeDigest || !action || assignment.worktree !== action.worktree ||
+    assignment.handoffs.at(-1)?.outcome?.status !== "dispatched" ||
+    (assignment.continuation && assignment.continuation.outcome?.status !== "observed" &&
+      assignment.continuation.id !== dependencies.pendingContinuationId) ||
+    hasBlockingQuestion(record, key, assignmentAllowances(assignment)) ||
+    (assignment.worktreeDigest !== action.worktreeDigest &&
+      !(dependencies.pendingContinuationId &&
+        assignment.continuation?.id === dependencies.pendingContinuationId) &&
+      (!assignment.worktreeObservedTurn ||
+        assignment.worktreeObservedTurn !== verifiedWorktreeTurn(assignment)))
+  ) {
+    throw new Error(
+      "A current verified repair target is required: the repair and its checkout must be observed stopped",
+    );
+  }
+  const number = assignment.pullRequest.number;
+  const claim = (record.repairCheckouts ?? []).filter((item) =>
+    item.status === "consumed" &&
+    item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+    item.number === number &&
+    item.path === assignment.worktree && item.head === action.head &&
+    item.baseBranch === action.baseBranch &&
+    item.baseTip === action.baseTip && item.digest === action.worktreeDigest
+  );
+  if (claim.length !== 1) throw new Error("The consumed repair checkout is unverified");
+  const tracked = record.pullRequests?.find((item) =>
+    item.pullRequest.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+    item.pullRequest.number === number
+  );
+  const originalBranch = claim[0].headBranch ??
+    assignment.handoffs.at(-1)?.verifiedTarget?.branch ?? tracked?.pullRequest.headBranch;
+  if (
+    !originalBranch || ["dev", "main"].includes(originalBranch) || /^[+-]/.test(originalBranch) ||
+    (tracked && (tracked.obstacle || tracked.pullRequest.headBranch !== originalBranch ||
+      tracked.pullRequest.head !== action.head ||
+      tracked.pullRequest.baseBranch !== action.baseBranch)) ||
+    (!tracked && !claim[0].headBranch && !assignment.handoffs.at(-1)?.verifiedTarget?.branch)
+  ) {
+    throw new Error("The saved pull request references cannot be verified");
+  }
+  for (const entry of await listRuns(options)) {
+    if (!("record" in entry)) throw new Error("Repair ownership is unreadable");
+    if (
+      entry.record.assignments.some((other) =>
+        ACTIVE_STATUSES.includes(other.status) &&
+        !(entry.runId === runId && other.key.toLowerCase() === key.toLowerCase()) &&
+        (other.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            other.pullRequest?.number === number ||
+          other.skill === "fix-pr" && other.worktree === assignment.worktree)
+      ) ||
+      entry.record.repairCheckouts?.some((other) =>
+        !["consumed", "cancelled"].includes(other.status) &&
+        (other.path === assignment.worktree ||
+          other.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            other.number === number)
+      )
+    ) {
+      throw new Error("Another run owns the repair");
+    }
+  }
+  if (
+    record.transferIntents?.some((item) =>
+      item.assignment.toLowerCase() === key.toLowerCase() && item.status !== "completed"
+    ) ||
+    [...record.routingIntents ?? [], ...record.staleIntents ?? []].some((item) =>
+      item.assignment.toLowerCase() === key.toLowerCase() && (item.status !== "launching" ||
+        !record.assignments.some((a) =>
+          a.key.toLowerCase() === key.toLowerCase() &&
+          a.handoffs.some((h) =>
+            h.id === item.handoffId && ["dispatched", "failed"].includes(h.outcome?.status ?? "")
+          )
+        ))
+    )
+  ) throw new Error("The repair has unresolved recovery evidence");
+  const inspect = async () => {
+    const workerAssignment = dependencies.afterDigest
+      ? { ...assignment, worktreeDigest: dependencies.afterDigest }
+      : assignment;
+    const worker = await (dependencies.inspectWorker ?? localRecoverySource(options))(
+      workerAssignment,
+    );
+    const checkout = await (dependencies.checkout ?? checkoutEvidence)(
+      assignment.worktree!,
+      assignment.repository,
+      number,
+      options,
+    );
+    const source = dependencies.source ?? githubQueueSource(
+      runId,
+      options,
+      undefined,
+      dependencies.inspectWorker ?? localRecoverySource(options),
+      true,
+      undefined,
+      undefined,
+      undefined,
+      {
+        path: assignment.worktree!,
+        head: checkout.head,
+        digest: checkout.digest,
+        ...(dependencies.pendingContinuationId
+          ? { continuationId: dependencies.pendingContinuationId }
+          : {}),
+      },
+    );
+    if (!source.pullRequests?.compare) throw new Error("Live repair comparisons are unavailable");
+    const item = await source.inspect(assignment.repository, number);
+    const pr = item.pullRequest, tip = item.currentBaseTip;
+    if (
+      worker.worker !== "stopped" || worker.worktree !== "unchanged" ||
+      checkout.digest !== (dependencies.afterDigest ?? assignment.worktreeDigest) ||
+      pr.repository.toLowerCase() !== assignment.repository.toLowerCase() || pr.number !== number ||
+      pr.state !== "open" ||
+      pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
+      pr.head !== action.head || pr.headBranch !== originalBranch ||
+      pr.baseBranch !== action.baseBranch ||
+      !tip || item.activeAuthor !== false || item.repairInProgress !== false ||
+      item.repairAccess !== "allowed" ||
+      reviewQueue([item]).items[0]?.action !== action.action
+    ) {
+      throw new Error("The stopped repair, target or checkout changed");
+    }
+    if (tip !== action.baseTip) {
+      compareBaseToTip(
+        await source.pullRequests!.compare!(assignment.repository, action.baseTip, tip),
+        action.baseTip,
+        tip,
+      );
+    }
+    if (pr.base !== tip) {
+      compareBaseToTip(
+        await source.pullRequests!.compare!(assignment.repository, pr.base, tip),
+        pr.base,
+        tip,
+      );
+    }
+    const ancestry = compareTipToHead(
+      await source.pullRequests!.compare!(assignment.repository, tip, pr.head),
+      tip,
+      pr.head,
+    );
+    if (action.action === "repair-base" && ancestry.state !== "behind") {
+      throw new Error("The repair is no longer needed");
+    }
+    if (await source.pullRequests!.baseTip(assignment.repository, action.baseBranch) !== tip) {
+      throw new Error("The target moved during repair verification");
+    }
+    return { pr, tip, checkout };
+  };
+  const before = await inspect(), after = await inspect();
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    throw new Error("The stopped repair evidence changed");
+  }
+  const workerAuthor = await (dependencies.author ?? verifiedWorkerAuthor)(
+    assignment.worker,
+    options,
+  );
+  return { assignment, target: after, workerAuthor };
+}

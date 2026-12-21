@@ -2,6 +2,7 @@
 import { join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
+import { compareBaseToTip } from "./branch_target.ts";
 import { githubOriginMatches } from "./origin.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { reviewQueue } from "./review_queue.ts";
@@ -10,6 +11,7 @@ import type { RecoverySources } from "./recovery.ts";
 import {
   advanceRepairCheckout,
   type DirectorOptions,
+  refreshCreatedRepairCheckout,
   refreshPullRequestRun,
   releaseRecoveryHold,
   reserveRepairCheckout,
@@ -117,6 +119,7 @@ export async function prepareRepairCheckout(
     repository,
     number,
     head: pr.head,
+    ...(pr.headBranch ? { headBranch: pr.headBranch } : {}),
     baseBranch: pr.baseBranch,
     ...(pr.draft ? { draft: true as const } : {}),
     baseTip: initial.currentBaseTip,
@@ -142,6 +145,7 @@ export async function prepareRepairCheckout(
         live.repository.toLowerCase() !== repository.toLowerCase() || live.number !== number ||
         live.state !== "open" || live.draft !== (claim.draft === true) ||
         live.head !== claim.head ||
+        (claim.headBranch !== undefined && live.headBranch !== claim.headBranch) ||
         live.baseBranch !== claim.baseBranch ||
         live.headRepository?.toLowerCase() !== repository.toLowerCase() ||
         await source.pullRequests!.baseTip(repository, claim.baseBranch) !== claim.baseTip
@@ -275,7 +279,8 @@ export async function reconcileRepairCheckout(
       pr.state !== "open" || pr.draft !== (claim.draft === true) || pr.head !== claim.head ||
       pr.baseBranch !== claim.baseBranch ||
       pr.headRepository?.toLowerCase() !== claim.repository.toLowerCase() ||
-      item.currentBaseTip !== claim.baseTip ||
+      (!item.currentBaseTip ||
+        (item.currentBaseTip !== claim.baseTip && claim.status !== "created")) ||
       item.activeAuthor !== false || item.repairInProgress !== false ||
       item.repairAccess !== "allowed" ||
       !["repair-base", "fix-small", "fix-implementer"].includes(action ?? "")
@@ -285,6 +290,75 @@ export async function reconcileRepairCheckout(
     return item;
   };
   const before = await inspect();
+  if (before.currentBaseTip !== claim.baseTip) {
+    const tracked = record.pullRequests?.find((item) =>
+      item.pullRequest.repository.toLowerCase() === claim.repository.toLowerCase() &&
+      item.pullRequest.number === claim.number
+    );
+    const original = tracked?.pullRequest, live = before.pullRequest;
+    const tip = before.currentBaseTip!;
+    if (
+      !tracked || tracked.obstacle || !original?.headBranch || !live.headBranch ||
+      original.headBranch !== live.headBranch || original.head !== claim.head ||
+      (claim.headBranch !== undefined && claim.headBranch !== live.headBranch) ||
+      original.baseBranch !== claim.baseBranch || original.state !== "open" ||
+      original.headRepository?.toLowerCase() !== live.headRepository?.toLowerCase() ||
+      !source.pullRequests.compare || !claim.digest
+    ) throw new Error("The original repair references cannot be verified");
+    const recheck = async () => {
+      const current = await inspect();
+      if (
+        JSON.stringify(current) !== JSON.stringify(before) ||
+        await source.pullRequests!.baseTip(claim.repository, claim.baseBranch) !== tip ||
+        await verifyRepairCheckout(
+            claim.repository,
+            claim.number,
+            claim.path,
+            claim.head,
+            options,
+            dependencies,
+          ) !== claim.digest
+      ) {
+        throw new Error("The PR or repair checkout changed during refresh");
+      }
+      compareBaseToTip(
+        await source.pullRequests!.compare!(claim.repository, claim.baseTip, tip),
+        claim.baseTip,
+        tip,
+      );
+      const after = await inspect();
+      if (
+        JSON.stringify(after) !== JSON.stringify(before) ||
+        await source.pullRequests!.baseTip(claim.repository, claim.baseBranch) !== tip ||
+        await verifyRepairCheckout(
+            claim.repository,
+            claim.number,
+            claim.path,
+            claim.head,
+            options,
+            dependencies,
+          ) !== claim.digest
+      ) {
+        throw new Error("The PR or repair checkout changed during refresh");
+      }
+    };
+    await recheck();
+    const refreshed = await refreshCreatedRepairCheckout(
+      runId,
+      record,
+      id,
+      tip,
+      live,
+      recheck,
+      options,
+    );
+    const replacement = refreshed.repairCheckouts?.find((item) =>
+      item.id !== id && item.status === "created" && item.path === claim.path &&
+      item.baseTip === tip
+    );
+    if (!replacement) throw new Error("The refreshed checkout claim is unavailable");
+    return { status: "created", claimId: replacement.id, path: claim.path, baseTip: tip };
+  }
   const unstarted = claim.status === "reserved" || claim.status === "fetching";
   const safeToCancel = async () => {
     const home = (options.env ?? ((name: string) => Deno.env.get(name)))("HOME"),

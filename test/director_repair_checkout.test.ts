@@ -1,15 +1,208 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import {
+  claimPullRequestAction,
   completePrRun,
   recordOutcome,
+  refreshPullRequestRun,
   reserveRepairCheckout,
   startRun,
   updateRun,
 } from "../src/director/run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+
+for (
+  const mode of [
+    "advance",
+    "head",
+    "branch",
+    "missing",
+    "base-branch",
+    "diverged",
+    "unreadable",
+    "digest",
+    "moving",
+  ] as const
+) {
+  Deno.test(`created checkout refresh checks live and saved evidence (${mode})`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      await fx.invocation(SESSION_A, "prs web-jam-tools");
+      let director = fx.options(SESSION_A);
+      const repo = "WebJamApps/web-jam-tools";
+      const head = "a".repeat(40), oldTip = "b".repeat(40), newTip = "c".repeat(40);
+      const digest = "d".repeat(64);
+      let advanced = false, inspections = 0;
+      const original = {
+        repository: repo,
+        number: 7,
+        title: "PR",
+        state: "open" as const,
+        draft: false,
+        owner: "author",
+        headRepository: repo,
+        headBranch: mode === "missing" ? undefined : "feature",
+        head,
+        base: "f".repeat(40),
+        baseBranch: "dev",
+      };
+      const pullRequests = {
+        open: () => Promise.resolve([original]),
+        read: () => Promise.resolve(original),
+        baseTip: () => Promise.resolve(advanced ? newTip : oldTip),
+        compare: () =>
+          mode === "unreadable" ? Promise.reject(new Error("unreadable")) : Promise.resolve({
+            base_commit: { sha: oldTip },
+            merge_base_commit: { sha: mode === "diverged" ? head : oldTip },
+            status: mode === "diverged" ? "diverged" : "ahead",
+          }),
+      };
+      const source = {
+        pullRequests,
+        inspect: () => {
+          const tip = advanced ? newTip : oldTip;
+          const pr = {
+            ...original,
+            head: advanced && mode === "head" ? "e".repeat(40) : head,
+            headBranch: !advanced
+              ? original.headBranch
+              : mode === "branch"
+              ? "different"
+              : "feature",
+            baseBranch: advanced && mode === "base-branch" ? "main" : "dev",
+            title: advanced && mode === "moving" && ++inspections > 1 ? "changed" : "PR",
+          };
+          return Promise.resolve({
+            pullRequest: pr,
+            currentBaseTip: tip,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+            branch: {
+              head: pr.head,
+              baseBranch: "dev",
+              baseTip: tip,
+              reportedBase: original.base,
+              reportedBaseState: "ancestor" as const,
+              state: "behind" as const,
+            },
+            version: {
+              head: pr.head,
+              baseBranch: "dev",
+              baseTip: tip,
+              state: "not-applicable" as const,
+            },
+          });
+        },
+      };
+      const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+      const dependencies = {
+        absent: () => Promise.resolve(true),
+        verify: () => Promise.resolve(advanced && mode === "digest" ? "e".repeat(64) : digest),
+        realPath: (path: string | URL) => Promise.resolve(String(path)),
+        git: (_cwd: string, args: string[]) =>
+          Promise.resolve(
+            args[0] === "remote"
+              ? { code: 0, stdout: `https://github.com/${repo}.git` }
+              : args[0] === "show-ref"
+              ? { code: 1, stdout: "" }
+              : args[0] === "rev-parse"
+              ? { code: 0, stdout: args[1] === "--verify" ? head : "/tmp/common-git" }
+              : args[0] === "symbolic-ref"
+              ? { code: 0, stdout: "fix-pr/7" }
+              : { code: 0, stdout: "" },
+          ),
+      };
+      await directorCommand(["prepare-repair-checkout", run.runId, repo, "7"], {
+        director,
+        queueSource: source,
+        repairCheckoutDependencies: dependencies,
+      });
+      if (mode === "advance") {
+        const legacy = await readRun(run.runId, director);
+        assert("record" in legacy);
+        delete legacy.record.repairCheckouts![0].headBranch;
+        await saveRecord(legacy.record, director);
+        await fx.session(SESSION_B);
+        await fx.invocation(SESSION_B, `resume ${run.runId}`);
+        director = fx.options(SESSION_B);
+        await directorCommand(["resume", run.runId], {
+          director,
+          queueSource: source,
+          recoveryInspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+        });
+      }
+      const saved = await readRun(run.runId, director);
+      assert("record" in saved);
+      if (mode === "advance") {
+        assertEquals(saved.record.recoveryHolds, [`pr:${repo.toLowerCase()}#7`]);
+      }
+      const claim = saved.record.repairCheckouts![0];
+      advanced = true;
+      const reconcile = () =>
+        directorCommand(["reconcile-repair-checkout", run.runId, claim.id], {
+          director,
+          queueSource: source,
+          repairCheckoutDependencies: dependencies,
+        });
+      if (mode !== "advance") {
+        await assertRejects(reconcile);
+        const after = await readRun(run.runId, director);
+        assert("record" in after);
+        assertEquals(after.record.repairCheckouts, saved.record.repairCheckouts);
+        return;
+      }
+      const result = await reconcile() as { claimId: string; baseTip: string };
+      const after = await readRun(run.runId, director);
+      assert("record" in after);
+      assertEquals(result.baseTip, newTip);
+      assertEquals(after.record.repairCheckouts?.map((item) => item.status), [
+        "cancelled",
+        "created",
+      ]);
+      assertEquals(after.record.repairCheckouts?.[1].id, result.claimId);
+      assertEquals(after.record.repairCheckouts?.[1].headBranch, "feature");
+      assertEquals(after.record.repairCheckouts?.[1].digest, digest);
+      assertEquals(after.record.recoveryHolds, []);
+      await assertRejects(reconcile);
+      const swapped = { ...original, headBranch: "other-feature" };
+      await refreshPullRequestRun(run.runId, {
+        ...pullRequests,
+        open: () => Promise.resolve([swapped]),
+        read: () => Promise.resolve(swapped),
+      }, director);
+      await assertRejects(
+        () =>
+          claimPullRequestAction(
+            run.runId,
+            {
+              repository: repo,
+              number: 7,
+              targetKind: "pr",
+              pullRequest: { number: 7 },
+              skill: "fix-pr",
+              worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+              prAction: {
+                head,
+                baseBranch: "dev",
+                baseTip: newTip,
+                promptDigest: "f".repeat(64),
+                worktree: claim.path,
+                worktreeDigest: digest,
+                action: "repair-base",
+                reviewer: "Astra",
+              },
+            },
+            crypto.randomUUID(),
+            director,
+          ),
+        Error,
+        "moved",
+      );
+    }));
+}
 
 for (
   const mode of ["success", "draft", "changed", "fetch-failed", "checkout-interrupted"] as const
@@ -220,6 +413,33 @@ for (
         (await claimAware.inspect(repo, 7)).activeAuthor,
         mode === "draft" ? null : false,
       );
+      const advancedSource = { ...pullRequests, baseTip: () => Promise.resolve("8".repeat(40)) };
+      const queueFacts = () =>
+        Promise.resolve({
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+        });
+      const ordinary = githubQueueSource(
+        run.runId,
+        director,
+        advancedSource,
+        () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+        true,
+        queueFacts,
+      );
+      await assertRejects(() => ordinary.inspect(repo, 7), Error, "checkout base changed");
+      const reconcileSource = githubQueueSource(
+        run.runId,
+        director,
+        advancedSource,
+        () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+        true,
+        queueFacts,
+        undefined,
+        initial.record.repairCheckouts![0].id,
+      );
+      assertEquals((await reconcileSource.inspect(repo, 7)).currentBaseTip, "8".repeat(40));
       const handoffSource = {
         ...source,
         select: () =>

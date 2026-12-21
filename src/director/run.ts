@@ -690,6 +690,7 @@ function changeRun(
           "transferIntents",
           "staleIntents",
           "repairCheckouts",
+          "recoveryReceiptHolds",
           "pullRequests",
           "reviewReceipts",
           "reviewPosts",
@@ -915,6 +916,9 @@ export function releaseRecoveryHold(
       record.recoveryHolds = record.recoveryHolds.filter((item) =>
         item.toLowerCase() !== key.toLowerCase()
       );
+      record.recoveryReceiptHolds = record.recoveryReceiptHolds?.filter((item) =>
+        item.key.toLowerCase() !== key.toLowerCase()
+      );
       return record;
     },
     true,
@@ -928,6 +932,7 @@ export function finishRecovery(
   expected: string,
   holds: string[],
   options: DirectorOptions = {},
+  receiptHolds: NonNullable<RunRecord["recoveryReceiptHolds"]> = [],
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -939,6 +944,7 @@ export function finishRecovery(
       record.recoveryHolds = [
         ...new Set([...(record.recoveryHolds ?? []), ...holds].map((key) => key.toLowerCase())),
       ];
+      record.recoveryReceiptHolds = receiptHolds;
       return record;
     },
     true,
@@ -1329,6 +1335,97 @@ export function claimAssignment(
 /** Reserve a PR review or repair under the same cross-run ownership lock as issue work. */
 type RepairCheckout = NonNullable<RunRecord["repairCheckouts"]>[number];
 
+/** Replace one unconsumed checkout claim while excluding competing owners and writes. */
+export function refreshCreatedRepairCheckout(
+  runId: string,
+  expected: RunRecord,
+  claimId: string,
+  tip: string,
+  live: import("./pull_requests.ts").PullRequest,
+  recheck: () => Promise<void>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      const original = expected.repairCheckouts?.find((item) => item.id === claimId);
+      if (
+        !original || original.status !== "created" || !original.digest ||
+        !/^[0-9a-f]{40}$/i.test(tip) || tip === original.baseTip
+      ) {
+        throw new DirectorRefusal("conflict", "The created repair checkout cannot be refreshed");
+      }
+      const key = assignmentKey(original.repository, original.number, "pr").toLowerCase();
+      for (const entry of await listRuns(options)) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
+        }
+        if (
+          entry.record.assignments.some((item) =>
+            isActiveForPr(item, original.repository, original.number) ||
+            ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
+              item.worktree === original.path
+          ) || entry.record.repairCheckouts?.some((item) =>
+            !["consumed", "cancelled"].includes(item.status) &&
+            (item.path === original.path ||
+              item.repository.toLowerCase() === original.repository.toLowerCase() &&
+                item.number === original.number) &&
+            (entry.runId !== runId || item.id !== claimId)
+          )
+        ) throw new DirectorRefusal("conflict", "The repair has conflicting ownership");
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        const record = await readOwned(runId, identity, options, call);
+        if (
+          JSON.stringify(record) !== JSON.stringify(expected) ||
+          record.recoveryPending !== undefined ||
+          hasBlockingQuestion(record, key, []) ||
+          record.transferIntents?.some((item) =>
+            item.assignment.toLowerCase() === key && item.status !== "completed"
+          ) ||
+          [...record.routingIntents ?? [], ...record.staleIntents ?? []].some((item) =>
+            item.assignment.toLowerCase() === key && (item.status !== "launching" ||
+              !record.assignments.some((a) =>
+                a.key.toLowerCase() === key && a.handoffs.some((h) =>
+                  h.id === item.handoffId &&
+                  ["dispatched", "failed"].includes(h.outcome?.status ?? "")
+                )
+              ))
+          )
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The repair record or its recovery evidence changed",
+          );
+        }
+        await recheck();
+        const old = record.repairCheckouts!.find((item) => item.id === claimId)!;
+        old.status = "cancelled";
+        const replacement: RepairCheckout = {
+          ...old,
+          id: crypto.randomUUID(),
+          status: "created",
+          baseTip: tip,
+          headBranch: live.headBranch,
+        };
+        record.repairCheckouts!.push(replacement);
+        const tracked = record.pullRequests?.find((item) =>
+          item.pullRequest.repository.toLowerCase() === original.repository.toLowerCase() &&
+          item.pullRequest.number === original.number
+        );
+        if (tracked) {
+          tracked.pullRequest = live;
+          tracked.baseTip = tip;
+          delete tracked.approval;
+        }
+        record.recoveryHolds = record.recoveryHolds?.filter((item) => item.toLowerCase() !== key);
+        return await save(record, options);
+      }, options);
+    }, options);
+  });
+}
+
 /** Claim an exact PR before any worktree creation, under the same lock as PR handoffs. */
 export function reserveRepairCheckout(
   runId: string,
@@ -1378,6 +1475,8 @@ export function reserveRepairCheckout(
             !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
             tracked.pullRequest.draft !== (claim.draft === true) ||
             tracked.pullRequest.head !== claim.head ||
+            (claim.headBranch !== undefined &&
+              tracked.pullRequest.headBranch !== claim.headBranch) ||
             tracked.pullRequest.baseBranch !== claim.baseBranch || tracked.baseTip !== claim.baseTip
           ) {
             throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
@@ -1499,9 +1598,15 @@ export function claimPullRequestAction(
             item.pullRequest.repository.toLowerCase() === request.repository.toLowerCase() &&
             item.pullRequest.number === request.number
           );
+          const checkout = record.repairCheckouts?.find((item) =>
+            item.repository.toLowerCase() === request.repository.toLowerCase() &&
+            item.number === request.number && item.status === "created"
+          );
           if (
             !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
             tracked.pullRequest.head !== request.prAction!.head ||
+            (checkout?.headBranch !== undefined &&
+              checkout.headBranch !== tracked.pullRequest.headBranch) ||
             tracked.pullRequest.baseBranch !== request.prAction!.baseBranch ||
             tracked.baseTip !== request.prAction!.baseTip
           ) {
@@ -1959,6 +2064,9 @@ export function claimContinuation(
   key: string,
   options: DirectorOptions = {},
   repairTarget?: VerifiedRepairTarget,
+  repairRecheck?: (
+    record: RunRecord,
+  ) => Promise<Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>>,
 ): Promise<{ record: RunRecord; continuationId: string }> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -1987,7 +2095,80 @@ export function claimContinuation(
         if (!assignment) {
           throw new DirectorRefusal("conflict", `${key} has no verified active session`);
         }
-        if (
+        if (assignment.skill === "fix-pr" && assignment.prAction && repairRecheck) {
+          const verified = await repairRecheck(record);
+          if (
+            JSON.stringify(assignment) !== JSON.stringify(verified.assignment) ||
+            !assignment.pullRequest || !assignment.worktree || !assignment.worker.sessionRef
+          ) {
+            throw new DirectorRefusal("conflict", "The stopped repair assignment changed");
+          }
+          const action = assignment.prAction, handoff = assignment.handoffs.at(-1)!;
+          const { pr, tip, checkout } = verified.target;
+          const original = record.repairCheckouts?.filter((item) =>
+            item.status === "consumed" &&
+            item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            item.number === assignment.pullRequest!.number && item.path === assignment.worktree &&
+            item.head === action.head && item.baseBranch === action.baseBranch &&
+            item.baseTip === action.baseTip && item.digest === action.worktreeDigest
+          );
+          if (original?.length !== 1 || !pr.headBranch) {
+            throw new DirectorRefusal("conflict", "The stopped repair checkout changed");
+          }
+          if (tip !== action.baseTip) {
+            record.repairCheckouts!.push({
+              ...original[0],
+              id: crypto.randomUUID(),
+              baseTip: tip,
+              headBranch: pr.headBranch,
+            });
+          }
+          if (handoff.verifiedTarget) {
+            handoff.previousVerifiedTargets ??= [];
+            handoff.previousVerifiedTargets.push(handoff.verifiedTarget);
+          }
+          action.baseTip = tip;
+          assignment.pullRequest.baseTip = tip;
+          assignment.pullRequest.baseBranch = pr.baseBranch;
+          if (
+            assignment.pullRequest.reportedBase && assignment.pullRequest.reportedBase !== pr.base
+          ) {
+            handoff.previousReportedBases ??= [];
+            handoff.previousReportedBases.push(assignment.pullRequest.reportedBase);
+          }
+          assignment.pullRequest.reportedBase = pr.base;
+          handoff.verifiedTarget = {
+            runId,
+            coordinatorSessionId: record.coordinator.sessionId,
+            coordinatorGeneration: record.coordinator.generation,
+            assignment: assignment.key,
+            handoffId: handoff.id,
+            workerTool: assignment.worker.tool,
+            workerModel: assignment.worker.model,
+            workerSession: assignment.worker.sessionRef,
+            workerAuthor: verified.workerAuthor,
+            repository: assignment.repository,
+            number: assignment.pullRequest.number,
+            branch: pr.headBranch,
+            head: pr.head,
+            baseBranch: pr.baseBranch,
+            reportedBase: pr.base,
+            baseTip: tip,
+            worktree: assignment.worktree,
+            checkoutBranch: `fix-pr/${assignment.pullRequest.number}`,
+            localHead: checkout.head,
+            verifiedAt: nowIso(options),
+          };
+          const tracked = record.pullRequests?.find((item) =>
+            item.pullRequest.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            item.pullRequest.number === assignment.pullRequest!.number
+          );
+          if (tracked) {
+            tracked.pullRequest = pr;
+            tracked.baseTip = tip;
+            delete tracked.approval;
+          }
+        } else if (
           assignment.skill === "fix-pr" && assignment.prAction &&
           !assignment.continuation?.outcome?.attempted
         ) {
@@ -2003,6 +2184,8 @@ export function claimContinuation(
           ) {
             throw new DirectorRefusal("conflict", "A current verified repair target is required");
           }
+        } else if (assignment.skill === "fix-pr" && assignment.prAction) {
+          throw new DirectorRefusal("conflict", "The stopped repair must be revalidated");
         }
         const reserved = await reserveTerminalAndAllowance({
           identity,
@@ -2018,6 +2201,45 @@ export function claimContinuation(
       }, options);
     }, options);
   });
+}
+
+/** Attach a single native follow-up to its already reserved continuation. */
+export function recordExternalContinuation(
+  runId: string,
+  key: string,
+  id: string,
+  evidence: import("./external_receipt.ts").ExternalReceipt,
+  digest: string,
+  repairRefsDigest: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
+      if (
+        !assignment || !["claude-code", "agy"].includes(assignment.worker.tool) ||
+        !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
+        assignment.worker.sessionRef !== evidence.sessionId ||
+        assignment.worktreeDigest !== digest ||
+        !/^[a-f0-9]{64}$/.test(repairRefsDigest)
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The external continuation changed before preparation",
+        );
+      }
+      continuation.external = {
+        ...evidence,
+        coordinatorSessionId: record.coordinator.sessionId,
+        repairRefsDigest,
+      };
+      return record;
+    },
+    true,
+    options,
+  );
 }
 
 /** Attach a single native follow-up to its already reserved continuation. */
@@ -2061,10 +2283,17 @@ export function recordContinuation(
   limit: UsageLimit | undefined,
   options: DirectorOptions = {},
   worktreeSnapshot?: { path: string; digest: string },
+  receiptExpected?: string,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
     (current) => {
+      if (receiptExpected !== undefined && JSON.stringify(current) !== receiptExpected) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The continuation changed during receipt observation",
+        );
+      }
       const next = observeContinuation(
         current,
         key,
@@ -2090,6 +2319,25 @@ export function recordContinuation(
         });
       }
       const withQuestion = question ? addPendingQuestion(verified, question) : verified;
+      const receiptHold = receiptExpected !== undefined &&
+        withQuestion.recoveryReceiptHolds?.find((item) =>
+          item.key.toLowerCase() === key.toLowerCase() &&
+          item.continuationId === continuationId &&
+          item.coordinatorSessionId === withQuestion.coordinator.sessionId &&
+          item.coordinatorGeneration === withQuestion.coordinator.generation
+        );
+      if (
+        receiptHold &&
+        activeAssignment(withQuestion, key)?.continuation?.outcome?.status === "observed" &&
+        !question && !limit
+      ) {
+        withQuestion.recoveryHolds = withQuestion.recoveryHolds?.filter((item) =>
+          item.toLowerCase() !== key.toLowerCase()
+        );
+        withQuestion.recoveryReceiptHolds = withQuestion.recoveryReceiptHolds?.filter((item) =>
+          item !== receiptHold
+        );
+      }
       return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
     },
     true,
