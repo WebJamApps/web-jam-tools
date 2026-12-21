@@ -1,4 +1,5 @@
 import { repairSnapshot } from "../src/director/repair_snapshot.ts";
+import { assertRejects } from "@std/assert";
 import {
   addHandoffIntent,
   newRunRecord,
@@ -152,6 +153,62 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     eq(got.workerSession, worker);
     eq(got.pullRequest, 12);
     eq(got.remoteCommit, b);
+    for (
+      const [command, value, message] of [
+        ["symbolic-ref", "other-branch", "local branch"],
+        ["status", " M changed.txt", "uncommitted changes"],
+        ["rev-parse", "not-an-object-id", "local commit"],
+      ]
+    ) {
+      await assertRejects(
+        () =>
+          repairSnapshot(request, {
+            ...deps,
+            runGit: (args) =>
+              args[0] === command ? Promise.resolve({ code: 0, stdout: value }) : git(args),
+          }),
+        Error,
+        message,
+      );
+    }
+    await assertRejects(
+      () =>
+        repairSnapshot(request, {
+          ...deps,
+          runGit: (args) =>
+            args[0] === "ls-remote" && args.at(-1) === "refs/heads/feature"
+              ? Promise.resolve({ code: 0, stdout: `${c}\trefs/heads/feature` })
+              : git(args),
+        }),
+      Error,
+      "remote ref",
+    );
+    await assertRejects(
+      () =>
+        repairSnapshot(request, {
+          ...deps,
+          runGit: (args) =>
+            args[0] === "merge-base" && args[2] === b
+              ? Promise.resolve({ code: 128, stdout: "" })
+              : git(args),
+        }),
+      Error,
+      "remote ancestry",
+    );
+    for (
+      const report of [
+        { localCommit: b, baseCommit: c, checks: [{ name: "test", result: "passed" }] },
+        { localCommit: a, baseCommit: c, checks: [] },
+        { localCommit: a, baseCommit: c, checks: [{ name: "test", result: "failed" }] },
+      ]
+    ) {
+      await assertRejects(() =>
+        repairSnapshot(request, {
+          ...deps,
+          readChecks: () => Promise.resolve(JSON.stringify(report)),
+        })
+      );
+    }
     try {
       await repairSnapshot(request, {
         ...deps,
