@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   type IssueMetadata,
   launchOpusFallback,
@@ -6,17 +6,19 @@ import {
   prepareOpusFallback,
   reconcileOpusFallback,
 } from "../src/director/routing.ts";
+import { routingCapacity } from "../src/director/routing_capacity.ts";
 import type { OpusCapacityEvidence } from "../src/director/quota.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
 import { activeAssignment } from "../src/director/record.ts";
 import {
+  claimAssignment,
   claimRoutingLaunch,
   finishAssignment,
   recordOutcome,
   startRun,
 } from "../src/director/run.ts";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { directorCommand } from "../scripts/director.ts";
 import {
@@ -27,7 +29,12 @@ import {
 } from "../src/director/plan_assessment.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import { fakeAgyWrapper } from "./support/director_fake_agy.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 const repo = "WebJamApps/web-jam-tools";
 const original: IssueMetadata = {
@@ -71,7 +78,11 @@ const readiness = {
 Deno.test("standing fallback carries forward only the exact verified label transition", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
-    const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    const director = fx.options(SESSION_A, {
+        readAllowanceBalances: () =>
+          Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.9, 0.9] }),
+      }),
+      run = await startRun(EPIC_SCOPE, director);
     let issue = structuredClone(original), changed = false;
     const discover = async (scope: DiscoveryScope) => {
       const snapshot = await discoverWithLabels(issue.labels)(scope);
@@ -330,6 +341,23 @@ Deno.test("a verified Neon pickup reaches one simulated setup and launch without
           return fake.launch(name, number, model);
         },
       };
+      const balances = { codex: [0.9, 0.9], "agy-gemini": [0.8, 0.8] };
+      for (const allowance of ["agy-gemini", "codex"]) {
+        await assertRejects(
+          () =>
+            launchOpusFallback(run.runId, prepared.routeId, {
+              ...options,
+              director: {
+                ...director,
+                readAllowanceBalances: () => Promise.resolve({ ...balances, [allowance]: [] }),
+              },
+            }),
+          Error,
+          `Missing current ${allowance}`,
+        );
+        assertEquals(launches, 0);
+      }
+      options.director.readAllowanceBalances = () => Promise.resolve(balances);
       await launchOpusFallback(run.runId, prepared.routeId, options);
       await assertRejects(() => launchOpusFallback(run.runId, prepared.routeId, options));
       const saved = await readRun(run.runId, director);
@@ -433,7 +461,10 @@ Deno.test("an interrupted label readback is reconciled without a second edit", (
     assert("record" in after);
     assertEquals(after.record.routingIntents?.[0].status, "verified");
     assertEquals(edits, 1);
-    await claimRoutingLaunch(run.runId, routeId, director);
+    await claimRoutingLaunch(run.runId, routeId, {
+      ...director,
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.8, 0.8] }),
+    });
     await recordOutcome(run.runId, intent.assignment, intent.handoffId, {
       reportedModel: "gemini-4-neon-high",
       sessionRef: "neon-session",
@@ -452,4 +483,710 @@ Deno.test("an interrupted label readback is reconciled without a second edit", (
     const completed = await resumeAndReconcile(run.runId, sources, director);
     if (completed.kind !== "reconciled") throw new Error("missing recovery");
     assertEquals(completed.record.recoveryHolds, []);
+  }));
+
+Deno.test("fallback counts a pending reservation once across 43.92%, 42%, 41.99%, 5h/reviewer/terminal shifts, Terra, Opus control, and competing Director", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "work on urgent issues");
+
+    const termA = { kind: "tty" as const, id: "tty:/dev/pts/41", tty: "/dev/pts/41" };
+    const termB = { kind: "tty" as const, id: "tty:/dev/pts/42", tty: "/dev/pts/42" };
+
+    let geminiRemaining = [0.4392, 0.9498];
+    let codexRemaining = [0.9, 0.9];
+    let claudeStatus: "available" | "exhausted" = "exhausted";
+    let geminiStatus: "available" | "exhausted" = "available";
+    let nativeWorkersA: string[] = ["/root/local-1", "/root/local-2"];
+
+    const dirB = fx.options(SESSION_B, {
+      readTerminalOrigin: () => Promise.resolve(termB),
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.9, 0.95] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.15 },
+    });
+    const runB = await startRun({
+      kind: "urgent",
+      repository: "WebJamApps/web-jam-back",
+      goal: "Two earlier 15% Gemini claims",
+    }, dirB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 11,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, dirB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 12,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, dirB);
+
+    const dirA = fx.options(SESSION_A, {
+      readTerminalOrigin: () => Promise.resolve(termA),
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: codexRemaining, "agy-gemini": geminiRemaining }),
+    });
+    const runA = await startRun(EPIC_SCOPE, dirA);
+
+    let issue = structuredClone(original);
+    let edits = 0;
+    let agyLaunches = 0;
+    let claudeLaunches = 0;
+
+    const discover = (scope: DiscoveryScope) => discoverWithLabels(issue.labels)(scope);
+    const planSource = {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve(nativeWorkersA),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: codexRemaining },
+          "claude-code": { status: claudeStatus, remaining: [] },
+          "agy-gemini": { status: geminiStatus, remaining: geminiRemaining },
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+    };
+    const cap = (allowance: string) =>
+      Promise.resolve(
+        allowance === "claude-code"
+          ? claudeStatus
+          : allowance === "agy-gemini"
+          ? geminiStatus
+          : "available" as const,
+      );
+    const pickup: PickupSource = {
+      capacity: (pending) =>
+        routingCapacity(
+          runA.runId,
+          `${repo.toLowerCase()}#2355`,
+          (claim) => readAssessedPlan(runA.runId, discover, dirA, planSource, claim),
+          cap,
+          dirA,
+          pending,
+        ),
+      readIssue: () => Promise.resolve(structuredClone(issue)),
+      editLabels: (_r, _n, remove, add) => {
+        edits++;
+        issue = { ...issue, labels: [...issue.labels.filter((l) => l !== remove), add] };
+        return Promise.resolve();
+      },
+    };
+    const makeOpts = () => ({
+      director: dirA,
+      pickup,
+      discover,
+      planSource,
+      readiness: {
+        ...readiness,
+        issue: () =>
+          Promise.resolve({
+            state: "OPEN",
+            labels: [...issue.labels],
+            body: issue.body,
+            totalBlockedBy: 0,
+            openBlockedBy: 0,
+          }),
+      },
+      queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
+      toolCapacity: cap,
+      reviewRanks: () => Promise.resolve({ neon: 2, terra: 1, opus: 4, astra: 5 }),
+      launchAgy: () => {
+        agyLaunches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "gemini-4-neon-high",
+            sessionRef: `neon-${agyLaunches}`,
+            observedEffort: "high",
+            exitCode: 0,
+          },
+          turn: "finished" as const,
+        });
+      },
+      launch: () => {
+        claudeLaunches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "claude-opus-5-6",
+            sessionRef: `opus-${claudeLaunches}`,
+            observedEffort: "high",
+            observedUltracode: "off" as const,
+            exitCode: 0,
+          },
+          turn: "finished" as const,
+        });
+      },
+    });
+
+    const attest = async (
+      minimums: Record<string, number>,
+      choices: Array<{
+        worker: string;
+        tool: "agy" | "codex" | "claude-code";
+        effort: string;
+        reviewer: string;
+      }>,
+    ) => {
+      const ch = await directorCommand(["challenge-plan", runA.runId], makeOpts()) as {
+        digest: string;
+      };
+      await directorCommand(["attest-plan", runA.runId], {
+        ...makeOpts(),
+        assessmentInput: {
+          digest: ch.digest,
+          places: 3,
+          minimums,
+          choices: choices.map((c) => ({
+            ...c,
+            key: `${repo.toLowerCase()}#2355`,
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          })),
+        },
+      });
+    };
+
+    const neonChoice = {
+      worker: "gemini-4-neon-high",
+      tool: "agy" as const,
+      effort: "high",
+      reviewer: "Astra",
+    };
+    await attest({ "agy-gemini": 0.12, codex: 0.1 }, [neonChoice]);
+
+    // 1) 41.99% before pickup: refuses before claiming, editing, or launching; explains shortfall.
+    geminiRemaining = [0.4199, 0.9498];
+    const err4199 = await assertRejects(
+      () =>
+        directorCommand(["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"], makeOpts()),
+      Error,
+    );
+    assertStringIncludes(err4199.message, "agy-gemini");
+    assertStringIncludes(err4199.message, "weekly");
+    assertStringIncludes(err4199.message, "41.99% remaining");
+    assertStringIncludes(err4199.message, "30% reserved for other work");
+    assertStringIncludes(err4199.message, "12% needed");
+    assertEquals([edits, agyLaunches], [0, 0]);
+
+    // 2) Full terminal before pickup (3 live local jobs): refuses naming terminal.
+    geminiRemaining = [0.4392, 0.9498];
+    nativeWorkersA = ["/root/local-1", "/root/local-2", "/root/local-3"];
+    await attest({ "agy-gemini": 0.12, codex: 0.1 }, [neonChoice]);
+    const errTerminal = await assertRejects(
+      () =>
+        directorCommand(["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"], makeOpts()),
+      Error,
+    );
+    assertStringIncludes(errTerminal.message, "live local jobs");
+    assertEquals([edits, agyLaunches], [0, 0]);
+
+    // 3) 43.92% with 1 free terminal place (2 local jobs): prepare succeeds, pending reservation
+    //    and pending terminal place are each counted once, and competing Director B sees 42%.
+    nativeWorkersA = ["/root/local-1", "/root/local-2"];
+    await attest({ "agy-gemini": 0.12, codex: 0.1 }, [neonChoice]);
+    const prep4392 = await directorCommand(
+      ["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"],
+      makeOpts(),
+    ) as { routeId: string; handoffId: string; key: string };
+    assertEquals(edits, 1);
+    assertEquals(issue.labels.sort(), ["Neon", "Urgent"]);
+
+    // Competing Director B cannot fit a new 12% Neon claim while Director A holds its 12% (total 42%).
+    await assertRejects(
+      () =>
+        claimAssignment(runB.runId, {
+          repository: "WebJamApps/web-jam-back",
+          number: 13,
+          skill: "work-issue",
+          worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+        }, {
+          ...dirB,
+          readAllowanceBalances: () =>
+            Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.4392, 0.9498] }),
+          allowanceMinimums: { codex: 0.1, "agy-gemini": 0.12 },
+        }),
+      Error,
+      "42% reserved for other work",
+    );
+
+    // Lower only 5h window after reservation -> launch waits naming 5h, 0 launches, reservation kept.
+    geminiRemaining = [0.4392, 0.4199];
+    const err5h = await assertRejects(
+      () =>
+        directorCommand(
+          ["launch-opus-fallback", runA.runId, prep4392.routeId, "/tmp"],
+          makeOpts(),
+        ),
+      Error,
+    );
+    assertStringIncludes(err5h.message, "5h");
+    assertEquals(agyLaunches, 0);
+
+    // Lower only Codex reviewer balance after reservation -> launch waits naming Reviewer Astra / codex.
+    geminiRemaining = [0.4392, 0.9498];
+    codexRemaining = [0.29, 0.9];
+    const errRev = await assertRejects(
+      () =>
+        directorCommand(
+          ["launch-opus-fallback", runA.runId, prep4392.routeId, "/tmp"],
+          makeOpts(),
+        ),
+      Error,
+    );
+    assertStringIncludes(errRev.message, "Reviewer Astra is unavailable");
+    assertStringIncludes(errRev.message, "codex");
+    assertEquals(agyLaunches, 0);
+
+    // Restore balances at exactly 42.00% -> launch succeeds once!
+    codexRemaining = [0.9, 0.9];
+    geminiRemaining = [0.42, 0.9498];
+    await directorCommand(
+      ["launch-opus-fallback", runA.runId, prep4392.routeId, "/tmp"],
+      makeOpts(),
+    );
+    assertEquals([edits, agyLaunches], [1, 1]);
+    await finishAssignment(
+      runA.runId,
+      prep4392.key,
+      prep4392.handoffId,
+      "completed",
+      "done",
+      dirA,
+    );
+
+    // 4) Terra fallback sharing Codex with Astra (Claude + Gemini exhausted; Run B reserves 30% Codex).
+    const savedB = await readRun(runB.runId, dirB);
+    assert("record" in savedB);
+    savedB.record.assignments[0].handoffs[0].allowanceReservation!.minimums = {
+      codex: 0.15,
+      "agy-gemini": 0.15,
+    };
+    savedB.record.assignments[1].handoffs[0].allowanceReservation!.minimums = {
+      codex: 0.15,
+      "agy-gemini": 0.15,
+    };
+    await saveRecord(savedB.record, dirB);
+    issue = structuredClone(original);
+    geminiStatus = "exhausted";
+    geminiRemaining = [0, 0];
+    codexRemaining = [0.4199, 0.9498];
+    const terraChoice = {
+      worker: "gpt-6.1-terra",
+      tool: "codex" as const,
+      effort: "xhigh",
+      reviewer: "Astra",
+    };
+    await attest({ codex: 0.12 }, [terraChoice]);
+    const terraErr = await assertRejects(
+      () =>
+        directorCommand(["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"], makeOpts()),
+      Error,
+    );
+    assertStringIncludes(terraErr.message, "codex");
+    assertStringIncludes(terraErr.message, "41.99% remaining");
+    assertEquals(edits, 1);
+
+    codexRemaining = [0.42, 0.9498];
+    const prepTerra = await directorCommand(
+      ["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"],
+      makeOpts(),
+    ) as { routeId: string; handoffId: string; key: string; model: string };
+    assertEquals(prepTerra.model, "Terra");
+    assertEquals(edits, 2);
+    const terraLaunch = await directorCommand(
+      ["launch-opus-fallback", runA.runId, prepTerra.routeId, "/tmp"],
+      makeOpts(),
+    ) as { kind: string; model: string; effort: string };
+    assertEquals(terraLaunch.kind, "native-handoff");
+    assertEquals([terraLaunch.model, terraLaunch.effort], ["gpt-6.1-terra", "xhigh"]);
+    await recordOutcome(runA.runId, prepTerra.key, prepTerra.handoffId, {
+      reportedModel: "gpt-6.1-terra",
+      sessionRef: "terra-sess-1",
+      observedEffort: "xhigh",
+      turnStatus: "finished",
+    }, dirA);
+    await finishAssignment(
+      runA.runId,
+      prepTerra.key,
+      prepTerra.handoffId,
+      "completed",
+      "done",
+      dirA,
+    );
+
+    // 5) Control: Opus available -> fallback refuses ("Opus remains the selected worker"),
+    //    and ordinary Claude Code Opus dispatch counts its 12% Codex review reservation once.
+    issue = structuredClone(original);
+    claudeStatus = "available";
+    geminiStatus = "available";
+    geminiRemaining = [0.9, 0.9];
+    codexRemaining = [0.42, 0.9498];
+    await attest({ codex: 0.12 }, [{
+      worker: "claude-opus-5-6",
+      tool: "claude-code",
+      effort: "high",
+      reviewer: "Astra",
+    }]);
+    await assertRejects(
+      () =>
+        directorCommand(["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"], makeOpts()),
+      Error,
+      "Opus remains the selected worker",
+    );
+    codexRemaining = [0.4199, 0.9498];
+    await assertRejects(
+      () =>
+        directorCommand([
+          "dispatch-claude",
+          runA.runId,
+          repo,
+          "2355",
+          fx.root,
+          "claude-opus-5-6",
+          "high",
+          "Ordinary Opus pickup",
+          "off",
+        ], makeOpts()),
+      Error,
+      "41.99% remaining",
+    );
+    assertEquals(claudeLaunches, 0);
+    codexRemaining = [0.42, 0.9498];
+    await directorCommand([
+      "dispatch-claude",
+      runA.runId,
+      repo,
+      "2355",
+      fx.root,
+      "claude-opus-5-6",
+      "high",
+      "Ordinary Opus pickup",
+      "off",
+    ], makeOpts());
+    assertEquals(claudeLaunches, 1);
+  }));
+
+Deno.test("fallback interrupts on each side of the label edit, resumes twice, and refuses changed owner/run/handoff/uncertain/unsized", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "work on urgent issues");
+
+    const dirB = fx.options(SESSION_B, {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.9, 0.95] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.15 },
+    });
+    const runB = await startRun({
+      kind: "urgent",
+      repository: "WebJamApps/web-jam-back",
+      goal: "Competing 30% reservations",
+    }, dirB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 21,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, dirB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 22,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, dirB);
+
+    const dirA = fx.options(SESSION_A, {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.4392, 0.9498] }),
+    });
+    const runA = await startRun(EPIC_SCOPE, dirA);
+
+    let issue = structuredClone(original);
+    let edits = 0;
+    let launches = 0;
+    let failBeforeWrite = false;
+    let failReadbackOnce = false;
+
+    const discover = (scope: DiscoveryScope) => discoverWithLabels(issue.labels)(scope);
+    const planSource = {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve([]),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: [0.9, 0.9] },
+          "claude-code": { status: "exhausted" as const, remaining: [] },
+          "agy-gemini": { status: "available" as const, remaining: [0.4392, 0.9498] },
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+    };
+    const cap = (allowance: string) =>
+      Promise.resolve(allowance === "claude-code" ? "exhausted" as const : "available" as const);
+    const pickupFor = (targetRunId: string, opts: typeof dirA): PickupSource => ({
+      capacity: (pending) =>
+        routingCapacity(
+          targetRunId,
+          `${repo.toLowerCase()}#2355`,
+          (claim) => readAssessedPlan(targetRunId, discover, opts, planSource, claim),
+          cap,
+          opts,
+          pending,
+        ),
+      readIssue: () => {
+        if (failReadbackOnce) {
+          failReadbackOnce = false;
+          return Promise.reject(new Error("readback interrupted"));
+        }
+        return Promise.resolve(structuredClone(issue));
+      },
+      editLabels: (_r, _n, remove, add) => {
+        if (failBeforeWrite) {
+          failBeforeWrite = false;
+          return Promise.reject(new Error("edit interrupted before write"));
+        }
+        edits++;
+        return new Promise<void>((resolve) =>
+          setTimeout(() => {
+            issue = { ...issue, labels: [...issue.labels.filter((l) => l !== remove), add] };
+            resolve();
+          }, 60)
+        );
+      },
+    });
+    const makeOpts = (targetRunId = runA.runId, opts = dirA) => ({
+      director: opts,
+      pickup: pickupFor(targetRunId, opts),
+      discover,
+      planSource,
+      readiness: {
+        ...readiness,
+        issue: () =>
+          Promise.resolve({
+            state: "OPEN",
+            labels: [...issue.labels],
+            body: issue.body,
+            totalBlockedBy: 0,
+            openBlockedBy: 0,
+          }),
+      },
+      queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
+      recoveryInspect: () =>
+        Promise.resolve({ worker: "stopped" as const, worktree: "none" as const }),
+      toolCapacity: cap,
+      reviewRanks: () => Promise.resolve({ neon: 2, astra: 5 }),
+      launchAgy: () => {
+        launches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "gemini-4-neon-high",
+            sessionRef: `neon-rec-${launches}`,
+            observedEffort: "high",
+            exitCode: 0,
+          },
+          turn: "finished" as const,
+        });
+      },
+    });
+
+    const attestA = async () => {
+      const ch = await directorCommand(["challenge-plan", runA.runId], makeOpts()) as {
+        digest: string;
+      };
+      await directorCommand(["attest-plan", runA.runId], {
+        ...makeOpts(),
+        assessmentInput: {
+          digest: ch.digest,
+          places: 3,
+          minimums: { "agy-gemini": 0.12, codex: 0.1 },
+          choices: [{
+            key: `${repo.toLowerCase()}#2355`,
+            worker: "gemini-4-neon-high",
+            tool: "agy",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        },
+      });
+    };
+
+    // Case A: Interrupt BEFORE label edit writes, then resume twice -> 1 edit, 1 launch.
+    await attestA();
+    failBeforeWrite = true;
+    await assertRejects(
+      () =>
+        directorCommand(["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"], makeOpts()),
+      Error,
+      "interrupted before write",
+    );
+    assertEquals(edits, 0);
+    let saved = await readRun(runA.runId, dirA);
+    assert("record" in saved);
+    const routeBefore = saved.record.routingIntents![0].id;
+    const key = saved.record.routingIntents![0].assignment;
+    const handoffBefore = saved.record.routingIntents![0].handoffId;
+
+    // Resume #1 -> re-attest -> reconcile-held -> reconcile-opus-fallback writes label ONCE.
+    await fx.invocation(SESSION_A, `resume ${runA.runId}`);
+    await assertRejects(() => directorCommand(["resume", runA.runId], makeOpts()));
+    await attestA();
+    await directorCommand(["resume", runA.runId], makeOpts());
+    await directorCommand(["reconcile-held", runA.runId, key], makeOpts());
+    const retry = () =>
+      directorCommand(["reconcile-opus-fallback", runA.runId, routeBefore, "/tmp"], makeOpts());
+    const retried = await Promise.allSettled([retry(), retry()]);
+    assertEquals(retried.filter((result) => result.status === "fulfilled").length, 1);
+    assertEquals(launches, 0);
+    assertEquals(edits, 1);
+    assertEquals(issue.labels.sort(), ["Neon", "Urgent"]);
+
+    // Resume #2 -> reconcile-held -> second reconcile-opus-fallback refuses (0 extra edits) -> launch once.
+    await fx.invocation(SESSION_A, `resume ${runA.runId}`);
+    await assertRejects(() => directorCommand(["resume", runA.runId], makeOpts()));
+    await attestA();
+    await directorCommand(["resume", runA.runId], makeOpts());
+    await directorCommand(["reconcile-held", runA.runId, key], makeOpts());
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-opus-fallback", runA.runId, routeBefore, "/tmp"], makeOpts()),
+      Error,
+      "already verified",
+    );
+    assertEquals(edits, 1);
+    await directorCommand(["launch-opus-fallback", runA.runId, routeBefore, "/tmp"], makeOpts());
+    assertEquals([edits, launches], [1, 1]);
+    await finishAssignment(runA.runId, key, handoffBefore, "completed", "done", dirA);
+
+    // Case B: Interrupt AFTER label edit writes (before readback), resume twice -> 1 edit, 1 launch.
+    issue = structuredClone(original);
+    edits = 0;
+    launches = 0;
+    await attestA();
+    const afterWritePickup = pickupFor(runA.runId, dirA);
+    const wrappedEdit = afterWritePickup.editLabels;
+    afterWritePickup.editLabels = async (r, n, rm, add) => {
+      await wrappedEdit(r, n, rm, add);
+      failReadbackOnce = true;
+    };
+    await assertRejects(
+      () =>
+        directorCommand(["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"], {
+          ...makeOpts(),
+          pickup: afterWritePickup,
+        }),
+      Error,
+      "readback interrupted",
+    );
+    assertEquals(edits, 1);
+    saved = await readRun(runA.runId, dirA);
+    assert("record" in saved);
+    const routeAfter = saved.record.routingIntents!.at(-1)!.id;
+    const handoffAfter = saved.record.routingIntents!.at(-1)!.handoffId;
+
+    // Resume #1 -> reconcile-opus-fallback verifies readback without writing again.
+    await fx.invocation(SESSION_A, `resume ${runA.runId}`);
+    await assertRejects(() => directorCommand(["resume", runA.runId], makeOpts()));
+    await attestA();
+    await directorCommand(["resume", runA.runId], makeOpts());
+    await directorCommand(["reconcile-held", runA.runId, key], makeOpts());
+    await directorCommand(["reconcile-opus-fallback", runA.runId, routeAfter, "/tmp"], makeOpts());
+    assertEquals(edits, 1);
+
+    // Resume #2 -> launch once, then refuse a second launch.
+    await fx.invocation(SESSION_A, `resume ${runA.runId}`);
+    await assertRejects(() => directorCommand(["resume", runA.runId], makeOpts()));
+    await attestA();
+    await directorCommand(["resume", runA.runId], makeOpts());
+    await directorCommand(["reconcile-held", runA.runId, key], makeOpts());
+
+    // Refusal matrix BEFORE launching routeAfter:
+    // 1) Different run with the same routeId is refused; Run A retains its reservation.
+    await assertRejects(
+      () =>
+        directorCommand(
+          ["launch-opus-fallback", runB.runId, routeAfter, "/tmp"],
+          makeOpts(runB.runId, dirB),
+        ),
+      Error,
+      "does not belong to this run",
+    );
+    // 2) Different coordinator (SESSION_B) trying to launch Run A is refused as changed owner.
+    await assertRejects(
+      () =>
+        directorCommand(
+          ["launch-opus-fallback", runA.runId, routeAfter, "/tmp"],
+          makeOpts(runA.runId, dirB),
+        ),
+      Error,
+      "does not own",
+    );
+    // 3) Removing a competing estimate in Run B fails closed with missing-estimate reason.
+    const savedB = await readRun(runB.runId, dirB);
+    assert("record" in savedB);
+    const savedBMinimums = structuredClone(
+      savedB.record.assignments[0].handoffs[0].allowanceReservation!.minimums,
+    );
+    delete savedB.record.assignments[0].handoffs[0].allowanceReservation!.minimums;
+    await saveRecord(savedB.record, dirB);
+    await assertRejects(
+      () => directorCommand(["launch-opus-fallback", runA.runId, routeAfter, "/tmp"], makeOpts()),
+      Error,
+      "Missing estimate",
+    );
+    savedB.record.assignments[0].handoffs[0].allowanceReservation!.minimums = savedBMinimums;
+    await saveRecord(savedB.record, dirB);
+
+    // 4) Replaced handoff fails closed, preserving the active assignment.
+    saved = await readRun(runA.runId, dirA);
+    assert("record" in saved);
+    const backupA = structuredClone(saved.record);
+    const currentAssign = activeAssignment(saved.record, key)!;
+    currentAssign.handoffs.push({
+      id: crypto.randomUUID(),
+      intendedAt: new Date().toISOString(),
+    });
+    await saveRecord(saved.record, dirA);
+    await assertRejects(
+      () => directorCommand(["launch-opus-fallback", runA.runId, routeAfter, "/tmp"], makeOpts()),
+      Error,
+      "replaced",
+    );
+
+    // 5) Prior uncertain launch fails closed and preserves the uncertain claim.
+    await saveRecord(backupA, dirA);
+    await recordOutcome(runA.runId, key, handoffAfter, { exitCode: 1 }, dirA);
+    await assertRejects(
+      () => directorCommand(["launch-opus-fallback", runA.runId, routeAfter, "/tmp"], makeOpts()),
+      Error,
+      "uncertain",
+    );
+    const afterUncertain = await readRun(runA.runId, dirA);
+    assert("record" in afterUncertain);
+    assertEquals(activeAssignment(afterUncertain.record, key)?.status, "uncertain");
+    assertEquals(
+      activeAssignment(afterUncertain.record, key)?.handoffs.at(-1)?.allowanceReservation
+        ?.releasedAt,
+      undefined,
+    );
+
+    // Restore valid verified state and launch once -> 1 edit, 1 launch, and Run B's two 15% reservations survive.
+    await saveRecord(backupA, dirA);
+    await directorCommand(["launch-opus-fallback", runA.runId, routeAfter, "/tmp"], makeOpts());
+    assertEquals([edits, launches], [1, 1]);
+    await assertRejects(
+      () => directorCommand(["launch-opus-fallback", runA.runId, routeAfter, "/tmp"], makeOpts()),
+      Error,
+    );
+    const finalB = await readRun(runB.runId, dirB);
+    assert("record" in finalB);
+    assertEquals(
+      finalB.record.assignments.map((a) =>
+        a.handoffs[0].allowanceReservation?.minimums?.["agy-gemini"]
+      ),
+      [0.15, 0.15],
+    );
+    await finishAssignment(runA.runId, key, handoffAfter, "completed", "done", dirA);
   }));

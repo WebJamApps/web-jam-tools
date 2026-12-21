@@ -1,9 +1,10 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
-import { startRun } from "../src/director/run.ts";
+import { finishAssignment, recordOutcome, startRun } from "../src/director/run.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
@@ -12,6 +13,7 @@ import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
   EPIC_SCOPE,
   SESSION_A,
+  SESSION_B,
   stubDirectorServices,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
@@ -689,7 +691,9 @@ esac
 Deno.test("fallback preparation and launch share one PR history and discovery read per pass", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
-    const director = fx.options(SESSION_A);
+    const director = fx.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.9, 0.9] }),
+    });
     const run = await startRun(EPIC_SCOPE, director);
     let issue: IssueMetadata = {
       number: 2355,
@@ -810,4 +814,806 @@ Deno.test("fallback preparation and launch share one PR history and discovery re
       pickup,
     });
     assertEquals([discoveryReads, inspectReads], [2, 2]);
+  }));
+
+Deno.test("installed Director fallback trial counts a reservation once with simulated GitHub and providers", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-tools");
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "work on urgent issues");
+
+    const actual = fromFileUrl(new URL("../", import.meta.url));
+    const home = fx.env(SESSION_A).HOME;
+    const root = join(home, "WebJamApps/web-jam-tools");
+    await Deno.mkdir(join(root, "skills/director"), { recursive: true });
+    for (const name of ["src", "hooks", "codex"]) {
+      await Deno.symlink(join(actual, name), join(root, name));
+    }
+
+    const agyStartsFile = join(fx.root, "agy-starts.jsonl");
+    const claudeStartsFile = join(fx.root, "claude-starts.jsonl");
+    await Deno.writeTextFile(agyStartsFile, "");
+    await Deno.writeTextFile(claudeStartsFile, "");
+
+    const fixtureScripts = join(root, "scripts");
+    await Deno.mkdir(fixtureScripts);
+    for await (const entry of Deno.readDir(join(actual, "scripts"))) {
+      const destination = join(fixtureScripts, entry.name);
+      const original = join(actual, "scripts", entry.name);
+      if (entry.name === "director.ts") {
+        const source = await Deno.readTextFile(original);
+        const call = "directorCommand(Deno.args, { assessmentInput, watchReady })";
+        assert(source.includes(call), "Director CLI call was not found");
+        await Deno.writeTextFile(
+          destination,
+          source.replace(
+            call,
+            "directorCommand(Deno.args, { assessmentInput, watchReady, director: { readExternalJobs: () => Promise.resolve([]) } })",
+          ),
+        );
+      } else if (entry.name === "handle-agy-tasks.sh") {
+        // Simulated wrapper logging each Neon launch and returning a verified Antigravity JSONL turn.
+        await Deno.writeTextFile(
+          destination,
+          `#!/bin/sh
+echo "{\\"model\\":\\"$AGY_MODELS\\",\\"args\\":\\"$*\\"}" >> '${agyStartsFile}'
+conv="agy-conv-$(wc -l < '${agyStartsFile}' | tr -d ' ')"
+printf '{"event":"init","conversation_id":"%s","init":{"model":"%s","cwd":"%s","permission_mode":"request-review"}}\\n' "$conv" "$AGY_MODELS" "${root}"
+printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS"}}\\n' "$conv"
+`,
+          { mode: 0o755 },
+        );
+      } else {
+        await Deno.symlink(original, destination);
+      }
+    }
+    for (const name of ["deno.json", "deno.lock"]) {
+      await Deno.copyFile(join(actual, name), join(root, name));
+    }
+    await Deno.symlink(
+      join(actual, "skills/director/SKILL.md"),
+      join(root, "skills/director/SKILL.md"),
+    );
+    await Deno.symlink(join(actual, "skills/fix-labels"), join(root, "skills/fix-labels"));
+    const hooks = join(home, ".claude/hooks");
+    await Deno.mkdir(hooks, { recursive: true });
+    for (
+      const groups of Object.values(
+        readHookRegistrations(
+          await Deno.readTextFile(join(actual, "scripts/install-hooks.sh")),
+          home,
+        ),
+      )
+    ) {
+      for (const group of groups) {
+        await Deno.writeTextFile(
+          join(hooks, group.hooks[0].command.split("/").at(-1)!.slice(0, -1)),
+          "#!/bin/sh\nexit 0\n",
+        );
+      }
+    }
+    assertEquals(installCodex({ home, repo: root }), 0);
+
+    const codexHome = join(home, ".codex");
+    const sessions = join(codexHome, "sessions/2026/12/21");
+    await Deno.mkdir(sessions, { recursive: true });
+    const transcript = join(sessions, `rollout-${SESSION_A}.jsonl`);
+    await Deno.copyFile(fx.sessionPath(SESSION_A), transcript);
+    const futureReset = Math.floor(Date.now() / 1000) + 86400;
+    const futureResetIso = new Date(futureReset * 1000).toISOString();
+
+    let codexUsedWeekly = 10;
+    let codexUsed5h = 10;
+    const nativeAgents = [
+      { agent_name: "/root", agent_status: "running" },
+      { agent_name: "/root/local-1", agent_status: "running" },
+      { agent_name: "/root/local-2", agent_status: "running" },
+    ];
+    let transcriptSeq = 0;
+    const appendTranscript = async (entries: unknown[]) => {
+      await Deno.writeTextFile(
+        transcript,
+        entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+        { append: true },
+      );
+    };
+    const refreshCodexTranscript = async () => {
+      const id = ++transcriptSeq;
+      await appendTranscript([
+        {
+          type: "event_msg",
+          timestamp: new Date().toISOString(),
+          payload: {
+            type: "token_count",
+            rate_limits: {
+              limit_id: "codex",
+              primary: {
+                used_percent: codexUsed5h,
+                window_minutes: 300,
+                resets_at: futureReset,
+              },
+              secondary: {
+                used_percent: codexUsedWeekly,
+                window_minutes: 10080,
+                resets_at: futureReset,
+              },
+            },
+          },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            namespace: "collaboration",
+            name: "list_agents",
+            status: "completed",
+            call_id: `agents-${id}`,
+            arguments: "{}",
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: new Date().toISOString(),
+          payload: {
+            type: "function_call_output",
+            call_id: `agents-${id}`,
+            output: JSON.stringify({ agents: nativeAgents }),
+          },
+        },
+      ]);
+    };
+    await refreshCodexTranscript();
+    await Deno.writeTextFile(
+      join(codexHome, "models_cache.json"),
+      JSON.stringify({
+        models: [{
+          slug: "gpt-6.1-terra",
+          supported_reasoning_levels: [{ effort: "high" }, { effort: "xhigh" }],
+        }],
+      }),
+    );
+    const designDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
+    await Deno.mkdir(designDir, { recursive: true });
+    await Deno.writeTextFile(
+      join(designDir, "model-tier-order-design-2026-10-02.md"),
+      INSTALLED_TIER_ORDER,
+    );
+
+    // Seed Run B (a second Director in another terminal) in the disposable home's real Director
+    // state directory, holding two 15% Gemini / 10% Codex reservations.
+    const installedStateDir = join(home, ".local/state/web-jam-tools/director");
+    const termB = { kind: "tty" as const, id: "tty:/dev/pts/99", tty: "/dev/pts/99" };
+    const dirB = fx.options(SESSION_B, {
+      stateDir: installedStateDir,
+      readTerminalOrigin: () => Promise.resolve(termB),
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.9, 0.95] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.15 },
+    });
+    const runB = await startRun({
+      kind: "urgent",
+      repository: "WebJamApps/web-jam-back",
+      goal: "Competing Director reservations",
+    }, dirB);
+    const { claimAssignment } = await import("../src/director/run.ts");
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 301,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, dirB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 302,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, dirB);
+
+    const stateFile = join(fx.root, "github-state.json");
+    const portFile = join(fx.root, "github-port.txt");
+    const logFile = join(fx.root, "github-requests.jsonl");
+    const agyUsageFile = join(fx.root, "agy-usage.json");
+    await Deno.writeTextFile(logFile, "");
+
+    const setAgyUsage = async (weekly: number, fiveHour: number) => {
+      await Deno.writeTextFile(
+        agyUsageFile,
+        JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    { window: "weekly", remaining_fraction: weekly, reset_time: futureResetIso },
+                    { window: "5h", remaining_fraction: fiveHour, reset_time: futureResetIso },
+                  ],
+                },
+                {
+                  name: "Claude and GPT models",
+                  buckets: [
+                    { window: "weekly", remaining_fraction: 0, reset_time: futureResetIso },
+                    { window: "5h", remaining_fraction: 0, reset_time: futureResetIso },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      );
+    };
+    await setAgyUsage(0.4392, 0.9498);
+
+    const writeGitHubState = async (
+      issues: Record<string, ReturnType<typeof rawIssue>>,
+      extra: Record<string, unknown> = {},
+    ) => {
+      await Deno.writeTextFile(
+        stateFile,
+        JSON.stringify({
+          repo: REPO,
+          issues,
+          openIssues: Object.values(issues),
+          blockers: {},
+          pullPages: [[]],
+          ...extra,
+        }),
+      );
+    };
+    await writeGitHubState({
+      "41": rawIssue(41, "Opus"),
+      "42": rawIssue(42, "Opus"),
+      "43": rawIssue(43, "Opus"),
+      "44": rawIssue(44, "Opus"),
+      "45": rawIssue(45, "Opus"),
+    });
+
+    const serverScript = fromFileUrl(
+      new URL("./support/director_local_github_server.ts", import.meta.url),
+    );
+    const server = new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-net=127.0.0.1",
+        "--allow-read",
+        "--allow-write",
+        serverScript,
+        stateFile,
+        portFile,
+        logFile,
+      ],
+      stdin: "null",
+      stdout: "null",
+      stderr: "piped",
+    }).spawn();
+
+    try {
+      let port = "";
+      for (let i = 0; i < 100 && !port; i++) {
+        try {
+          port = (await Deno.readTextFile(portFile)).trim();
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      assert(/^[0-9]+$/.test(port), "local GitHub HTTP server did not start");
+
+      const bin = join(fx.root, "bin");
+      await Deno.mkdir(bin);
+      await stubDirectorServices(bin);
+      const ghClient = join(fx.root, "gh_client.ts");
+      await Deno.writeTextFile(
+        ghClient,
+        `const args = Deno.args;
+const base = "http://127.0.0.1:${port}/";
+if (args[0] === "issue" && args[1] === "edit") {
+  const num = args[2];
+  let repo = "";
+  const add: string[] = [];
+  const remove: string[] = [];
+  for (let i = 3; i < args.length; i++) {
+    if (args[i] === "--repo") { repo = args[++i]; continue; }
+    if (args[i] === "--add-label") { add.push(args[++i]); continue; }
+    if (args[i] === "--remove-label") { remove.push(args[++i]); continue; }
+  }
+  const res = await fetch(new URL(\`repos/\${repo}/issues/\${num}/labels\`, base), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ add, remove }),
+  });
+  const text = await res.text();
+  if (!res.ok) { console.error(text); Deno.exit(1); }
+  Deno.exit(0);
+}
+if (args[0] !== "api") {
+  console.error("unexpected gh subcommand: " + args.join(" "));
+  Deno.exit(1);
+}
+const hasSlurp = args.includes("--slurp");
+const hasPaginate = args.includes("--paginate");
+let endpoint = "";
+for (let i = 1; i < args.length; i++) {
+  if (args[i] === "--method" || args[i] === "-X") { i++; continue; }
+  if (args[i].startsWith("-")) continue;
+  endpoint = args[i];
+  break;
+}
+let nextUrl: string | null = new URL(endpoint.replace(/^\\//, ""), base).toString();
+const pages: unknown[] = [];
+while (nextUrl) {
+  const res = await fetch(nextUrl);
+  const text = await res.text();
+  if (!res.ok) { console.error(text); Deno.exit(1); }
+  const parsed = JSON.parse(text);
+  if (!hasPaginate) { console.log(JSON.stringify(parsed)); Deno.exit(0); }
+  pages.push(parsed);
+  const link = res.headers.get("link") ?? "";
+  const match = /<([^>]+)>;\\s*rel="next"/.exec(link);
+  nextUrl = match ? match[1] : null;
+}
+console.log(JSON.stringify(hasSlurp ? pages : pages.flat()));
+`,
+      );
+      await Deno.writeTextFile(
+        join(bin, "gh"),
+        `#!/bin/sh\nexec '${Deno.execPath()}' run --no-prompt --allow-net=127.0.0.1 '${ghClient}' "$@"\n`,
+        { mode: 0o755 },
+      );
+      await Deno.writeTextFile(
+        join(bin, "agy"),
+        `#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  cat '${agyUsageFile}'
+  exit 0
+fi
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      await Deno.writeTextFile(
+        join(bin, "claude"),
+        `#!/bin/sh
+printf '{"started":true}\\n' >> '${claudeStartsFile}'
+printf '{"type":"result","subtype":"success","session_id":"claude-installed-1","modelUsage":{"claude-opus-5-6":{}}}\\n'
+`,
+        { mode: 0o755 },
+      );
+      await Deno.writeTextFile(
+        join(bin, "git"),
+        `#!/bin/sh
+case "$*" in
+  "remote get-url origin") printf 'https://github.com/${REPO}.git\\n' ;;
+  "for-each-ref "*) exit 0 ;;
+  "ls-remote "*) exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      for (const name of ["gdbus", "notify-send"]) {
+        await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      }
+      const fake = join(bin, "codex");
+      await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
+      const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
+      const env = {
+        ...fx.env(SESSION_A),
+        CODEX_HOME: codexHome,
+        TTY: "/dev/pts/88",
+        PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+        DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+      };
+      const started = await new Deno.Command("setsid", {
+        args: ["-f", fake, "run", "-A", parent, root, "--server", fx.root],
+        cwd: root,
+        clearEnv: true,
+        env: { ...env, DIRECTOR_TEST_DETACHED: "1" },
+        stdin: "null",
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      assertEquals(started.code, 0);
+
+      let counter = 0;
+      const runCli = async (args: string[], input?: unknown) => {
+        await refreshCodexTranscript();
+        const id = counter++, resultPath = join(fx.root, `result-${id}.json`);
+        await Deno.writeTextFile(
+          join(fx.root, `request-${id}.json`),
+          JSON.stringify({ args, ...(input ? { input: JSON.stringify(input) } : {}) }),
+        );
+        let result: { code: number; stdout: string; stderr: string } | undefined;
+        for (let i = 0; i < 200 && !result; i++) {
+          try {
+            result = JSON.parse(await Deno.readTextFile(resultPath));
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        }
+        assert(result, `timeout running ${args.join(" ")}`);
+        return result;
+      };
+      const execute = async (args: string[], input?: unknown) => {
+        const result = await runCli(args, input);
+        assertEquals(result.code, 0, `${args.join(" ")} failed: ${result.stderr}`);
+        return JSON.parse(result.stdout);
+      };
+      const countLabelWrites = async (issueNum: number) => {
+        const lines = (await Deno.readTextFile(logFile)).trim().split("\n").filter(Boolean);
+        return lines.map((l) => JSON.parse(l)).filter((e) =>
+          e.method === "POST" && e.path === `/repos/${REPO}/issues/${issueNum}/labels`
+        ).length;
+      };
+      const countAgyStarts = async () =>
+        (await Deno.readTextFile(agyStartsFile)).trim().split("\n").filter(Boolean).length;
+      const countClaudeStarts = async () =>
+        (await Deno.readTextFile(claudeStartsFile)).trim().split("\n").filter(Boolean).length;
+
+      const appendHuman = async (text: string) => {
+        await appendTranscript([{
+          type: "response_item",
+          timestamp: new Date().toISOString(),
+          payload: {
+            type: "message",
+            role: "user",
+            id: crypto.randomUUID(),
+            internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
+            content: [{ type: "input_text", text }],
+          },
+        }]);
+      };
+
+      const run = await execute(["start-urgent", REPO, "Installed reservation trial"]);
+
+      // Mark Claude Code exhausted via installed challenge-limit + attest-limit.
+      await appendHuman("Claude Code is out until tomorrow at 7 p.m. Eastern.");
+      const limitCh = await execute(["challenge-limit", run.runId, "claude-code"]) as {
+        digest: string;
+      };
+      await execute(["attest-limit", run.runId, "claude-code"], {
+        digest: limitCh.digest,
+        exhausted: true,
+        resetUntil: "tomorrow at 7 p.m. Eastern",
+      });
+
+      const attestNeonPlan = async (nums: number[]) => {
+        const ch = await execute(["challenge-plan", run.runId]) as { digest: string };
+        await execute(["attest-plan", run.runId], {
+          digest: ch.digest,
+          places: 3,
+          minimums: { "agy-gemini": 0.12, codex: 0.1 },
+          choices: nums.map((n) => ({
+            key: `${REPO.toLowerCase()}#${n}`,
+            worker: "gemini-4-neon-high",
+            tool: "agy",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          })),
+        });
+      };
+
+      // 1) 41.99% before pickup: refuses before edit or launch; names allowance, window, balances.
+      await setAgyUsage(0.4199, 0.9498);
+      await attestNeonPlan([41, 42, 43]);
+      const fail4199 = await runCli(["prepare-opus-fallback", run.runId, REPO, "41", root]);
+      assertEquals(fail4199.code, 1);
+      assertStringIncludes(fail4199.stderr, "agy-gemini");
+      assertStringIncludes(fail4199.stderr, "weekly");
+      assertStringIncludes(fail4199.stderr, "41.99% remaining");
+      assertStringIncludes(fail4199.stderr, "30% reserved for other work");
+      assertStringIncludes(fail4199.stderr, "12% needed");
+      assertEquals(await countLabelWrites(41), 0);
+      assertEquals(await countAgyStarts(), 0);
+
+      // 2) 43.92% with 1 free terminal place (2 local live native agents): prepare succeeds once,
+      //    lower 5h & reviewer balances hold launch, then 42.00% launches ONCE!
+      await setAgyUsage(0.4392, 0.9498);
+      const prep41 = await execute(["prepare-opus-fallback", run.runId, REPO, "41", root]) as {
+        routeId: string;
+        handoffId: string;
+        key: string;
+      };
+      assertEquals(await countLabelWrites(41), 1);
+
+      // Lower only 5h window after reservation -> waits naming 5h.
+      await setAgyUsage(0.4392, 0.4199);
+      const fail5h = await runCli(["launch-opus-fallback", run.runId, prep41.routeId, root]);
+      assertEquals(fail5h.code, 1);
+      assertStringIncludes(fail5h.stderr, "5h");
+      assertEquals(await countAgyStarts(), 0);
+
+      // Lower only reviewer Codex balance after reservation -> waits naming Reviewer Astra / codex.
+      await setAgyUsage(0.4392, 0.9498);
+      codexUsedWeekly = 71; // 29% remaining vs 20% reserved by Run B + 10% needed
+      const failRev = await runCli(["launch-opus-fallback", run.runId, prep41.routeId, root]);
+      assertEquals(failRev.code, 1);
+      assertStringIncludes(failRev.stderr, "Reviewer Astra is unavailable");
+      assertStringIncludes(failRev.stderr, "codex");
+      assertEquals(await countAgyStarts(), 0);
+
+      // Restore Codex and test exact 42.00% boundary -> launches Neon ONCE!
+      codexUsedWeekly = 10;
+      await setAgyUsage(0.42, 0.9498);
+      await execute(["launch-opus-fallback", run.runId, prep41.routeId, root]);
+      assertEquals(await countLabelWrites(41), 1);
+      assertEquals(await countAgyStarts(), 1);
+      // Mark finished assignment completed so next trial starts cleanly.
+      const dirA = fx.options(SESSION_A, {
+        stateDir: installedStateDir,
+        readInvocation: () =>
+          Promise.resolve({
+            sessionId: SESSION_A,
+            messageId: "msg-1",
+            timestamp: "2026-12-21T00:00:00Z",
+            digest: "0".repeat(64),
+            arguments: "urgent issues web-jam-tools",
+          }),
+      });
+      const recAfter41 = await readRun(run.runId, dirA);
+      assert("record" in recAfter41);
+      const inv41 = recAfter41.record.coordinator.invocation!;
+      await finishAssignment(
+        run.runId,
+        prep41.key,
+        prep41.handoffId,
+        "completed",
+        "done",
+        fx.options(SESSION_A, {
+          stateDir: installedStateDir,
+          readInvocation: () =>
+            Promise.resolve({
+              sessionId: SESSION_A,
+              ...inv41,
+              arguments: "urgent issues web-jam-tools",
+            }),
+        }),
+      );
+
+      // 3) Interrupt BEFORE label edit on #42, resume twice -> 1 actual write, 1 start.
+      await setAgyUsage(0.4392, 0.9498);
+      await writeGitHubState({
+        "42": rawIssue(42, "Opus"),
+        "43": rawIssue(43, "Opus"),
+        "44": rawIssue(44, "Opus"),
+        "45": rawIssue(45, "Opus"),
+      }, { failEditBeforeWrite: true });
+      await attestNeonPlan([42, 43]);
+      const preEditFail = await runCli(["prepare-opus-fallback", run.runId, REPO, "42", root]);
+      assertEquals(preEditFail.code, 1);
+      // Note: POST /labels received 1 attempt which returned 500 before writing, so labels on GitHub stayed Opus.
+      const stateAfterFail = JSON.parse(await Deno.readTextFile(stateFile));
+      assertEquals(stateAfterFail.issues["42"].labels, [{ name: "Opus" }]);
+
+      const rec42 = await readRun(run.runId, dirA);
+      assert("record" in rec42);
+      const route42 = rec42.record.routingIntents!.at(-1)!.id;
+      const key42 = rec42.record.routingIntents!.at(-1)!.assignment;
+      const handoff42 = rec42.record.routingIntents!.at(-1)!.handoffId;
+
+      const resumeTwice = async (
+        id: string,
+        targetKey: string,
+        planNums: number[],
+        afterReconcile?: () => Promise<void>,
+      ) => {
+        await appendHuman(`$director resume ${run.runId}`);
+        await runCli(["resume", run.runId]);
+        await attestNeonPlan(planNums);
+        await execute(["resume", run.runId]);
+        await execute(["reconcile-held", run.runId, targetKey]);
+        await execute(["reconcile-opus-fallback", run.runId, id, root]);
+        if (afterReconcile) await afterReconcile();
+        await appendHuman(`$director resume ${run.runId}`);
+        await runCli(["resume", run.runId]);
+        await attestNeonPlan(planNums);
+        await execute(["resume", run.runId]);
+        await execute(["reconcile-held", run.runId, targetKey]);
+        const dupRec = await runCli(["reconcile-opus-fallback", run.runId, id, root]);
+        assertEquals(dupRec.code, 1);
+        assertStringIncludes(dupRec.stderr, "already verified");
+        await execute(["launch-opus-fallback", run.runId, id, root]);
+      };
+
+      const startsBefore42 = await countAgyStarts();
+      await resumeTwice(route42, key42, [42, 43]);
+      assertEquals(await countAgyStarts(), startsBefore42 + 1);
+      const stateAfter42 = JSON.parse(await Deno.readTextFile(stateFile));
+      assertEquals(stateAfter42.issues["42"].labels, [{ name: "Neon" }]);
+
+      const rec42Done = await readRun(run.runId, dirA);
+      assert("record" in rec42Done);
+      await finishAssignment(
+        run.runId,
+        key42,
+        handoff42,
+        "completed",
+        "done",
+        fx.options(SESSION_A, {
+          stateDir: installedStateDir,
+          readInvocation: () =>
+            Promise.resolve({
+              sessionId: SESSION_A,
+              ...rec42Done.record.coordinator.invocation!,
+              arguments: `resume ${run.runId}`,
+            }),
+        }),
+      );
+
+      // 4) Interrupt AFTER label edit (before readback) on #43, resume twice -> 1 write, 1 start.
+      await writeGitHubState({
+        "43": rawIssue(43, "Opus"),
+        "44": rawIssue(44, "Opus"),
+        "45": rawIssue(45, "Opus"),
+      }, { failReadAfterEdit: true });
+      await attestNeonPlan([43]);
+      const postEditFail = await runCli(["prepare-opus-fallback", run.runId, REPO, "43", root]);
+      assertEquals(postEditFail.code, 1);
+      assertEquals(await countLabelWrites(43), 1);
+
+      const rec43 = await readRun(run.runId, dirA);
+      assert("record" in rec43);
+      const route43 = rec43.record.routingIntents!.at(-1)!.id;
+      const key43 = rec43.record.routingIntents!.at(-1)!.assignment;
+      const handoff43 = rec43.record.routingIntents!.at(-1)!.handoffId;
+
+      const startsBefore43 = await countAgyStarts();
+      await resumeTwice(route43, key43, [43], async () => {
+        assertEquals(await countLabelWrites(43), 1);
+      });
+      assertEquals(await countLabelWrites(43), 1);
+      assertEquals(await countAgyStarts(), startsBefore43 + 1);
+
+      const rec43Done = await readRun(run.runId, dirA);
+      assert("record" in rec43Done);
+      await finishAssignment(
+        run.runId,
+        key43,
+        handoff43,
+        "completed",
+        "done",
+        fx.options(SESSION_A, {
+          stateDir: installedStateDir,
+          readInvocation: () =>
+            Promise.resolve({
+              sessionId: SESSION_A,
+              ...rec43Done.record.coordinator.invocation!,
+              arguments: `resume ${run.runId}`,
+            }),
+        }),
+      );
+
+      // 5) Terra fallback sharing Codex capacity with Astra on #44 (Gemini exhausted, Codex 42%,
+      //    Run B reserves 30% Codex, #44 needs 12% combined Codex).
+      const savedB = await readRun(runB.runId, dirB);
+      assert("record" in savedB);
+      savedB.record.assignments[0].handoffs[0].allowanceReservation!.minimums = {
+        codex: 0.15,
+        "agy-gemini": 0.15,
+      };
+      savedB.record.assignments[1].handoffs[0].allowanceReservation!.minimums = {
+        codex: 0.15,
+        "agy-gemini": 0.15,
+      };
+      await saveRecord(savedB.record, dirB);
+      await setAgyUsage(0, 0);
+      codexUsedWeekly = 58; // 42% remaining
+      codexUsed5h = 5; // 95% remaining
+      await writeGitHubState({
+        "44": rawIssue(44, "Opus"),
+        "45": rawIssue(45, "Opus"),
+      });
+      const chTerra = await execute(["challenge-plan", run.runId]) as { digest: string };
+      await execute(["attest-plan", run.runId], {
+        digest: chTerra.digest,
+        places: 3,
+        minimums: { codex: 0.12 },
+        choices: [{
+          key: `${REPO.toLowerCase()}#44`,
+          worker: "gpt-6.1-terra",
+          tool: "codex",
+          effort: "xhigh",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: true,
+          fitsCapacity: true,
+        }],
+      });
+      const prep44 = await execute(["prepare-opus-fallback", run.runId, REPO, "44", root]) as {
+        routeId: string;
+        handoffId: string;
+        key: string;
+        model: string;
+      };
+      assertEquals(prep44.model, "Terra");
+      assertEquals(await countLabelWrites(44), 1);
+      const launch44 = await execute(["launch-opus-fallback", run.runId, prep44.routeId, root]) as {
+        kind: string;
+        model: string;
+        effort: string;
+      };
+      assertEquals(launch44.kind, "native-handoff");
+      assertEquals([launch44.model, launch44.effort], ["gpt-6.1-terra", "xhigh"]);
+      const rec44Done = await readRun(run.runId, dirA);
+      assert("record" in rec44Done);
+      const dir44 = fx.options(SESSION_A, {
+        stateDir: installedStateDir,
+        readInvocation: () =>
+          Promise.resolve({
+            sessionId: SESSION_A,
+            ...rec44Done.record.coordinator.invocation!,
+            arguments: `resume ${run.runId}`,
+          }),
+      });
+      await recordOutcome(run.runId, prep44.key, prep44.handoffId, {
+        reportedModel: "gpt-6.1-terra",
+        sessionRef: "terra-installed-1",
+        observedEffort: "xhigh",
+        turnStatus: "finished",
+      }, dir44);
+      await finishAssignment(
+        run.runId,
+        prep44.key,
+        prep44.handoffId,
+        "completed",
+        "done",
+        dir44,
+      );
+
+      // 6) Control: ordinary Claude Code Opus pickup on #45 when Claude Code is back and Codex is 42%.
+      await appendHuman("Correction: Claude Code is back and available.");
+      const corrCh = await execute(["challenge-limit", run.runId, "claude-code"]) as {
+        digest: string;
+      };
+      await execute(["correct-limit", run.runId, "claude-code"], {
+        digest: corrCh.digest,
+        corrected: true,
+        available: true,
+      });
+      await setAgyUsage(0.9, 0.9);
+      await writeGitHubState({ "45": rawIssue(45, "Opus") });
+      const chOpus = await execute(["challenge-plan", run.runId]) as { digest: string };
+      await execute(["attest-plan", run.runId], {
+        digest: chOpus.digest,
+        places: 3,
+        minimums: { codex: 0.12 },
+        choices: [{
+          key: `${REPO.toLowerCase()}#45`,
+          worker: "claude-opus-5-6",
+          tool: "claude-code",
+          effort: "high",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: true,
+          fitsCapacity: true,
+        }],
+      });
+      const fallbackRefused = await runCli(["prepare-opus-fallback", run.runId, REPO, "45", root]);
+      assertEquals(fallbackRefused.code, 1);
+      assertStringIncludes(fallbackRefused.stderr, "Opus remains the selected worker");
+      await execute([
+        "dispatch-claude",
+        run.runId,
+        REPO,
+        "45",
+        root,
+        "claude-opus-5-6",
+        "high",
+        "Ordinary Opus control",
+        "off",
+      ]);
+      assertEquals(await countClaudeStarts(), 1);
+
+      await Deno.writeTextFile(join(fx.root, "stop"), "");
+    } finally {
+      try {
+        server.kill("SIGTERM");
+      } catch { /* already stopped */ }
+      await server.status;
+    }
   }));

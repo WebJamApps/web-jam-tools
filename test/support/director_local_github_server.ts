@@ -12,6 +12,9 @@ interface ServerState {
   failPullPage?: number;
   failPullBody?: string;
   incompletePullPages?: boolean;
+  failEditBeforeWrite?: boolean;
+  failReadAfterEdit?: boolean;
+  failNextIssueRead?: boolean;
 }
 
 const server = Deno.serve(
@@ -33,6 +36,40 @@ const server = Deno.serve(
     );
     const base = `http://127.0.0.1:${(server.addr as Deno.NetAddr).port}`;
     const repoPrefix = `/repos/${state.repo}`;
+
+    const labelEditMatch = new RegExp(`^${repoPrefix}/issues/([0-9]+)/labels$`).exec(url.pathname);
+    if (labelEditMatch && req.method === "POST") {
+      if (state.failEditBeforeWrite) {
+        state.failEditBeforeWrite = false;
+        await Deno.writeTextFile(stateFile, JSON.stringify(state));
+        return new Response("Simulated pre-write interruption", { status: 500 });
+      }
+      const num = labelEditMatch[1];
+      const found = state.issues[num];
+      if (!found) return new Response("Not Found", { status: 404 });
+      const body = await req.json() as { remove?: string[]; add?: string[] };
+      const existing = Array.isArray(found.labels)
+        ? (found.labels as Array<{ name: string }>).map((l) => l.name)
+        : [];
+      const removeSet = new Set(body.remove ?? []);
+      const nextLabels = [...existing.filter((name) => !removeSet.has(name))];
+      for (const add of body.add ?? []) {
+        if (!nextLabels.includes(add)) nextLabels.push(add);
+      }
+      found.labels = nextLabels.map((name) => ({ name }));
+      state.openIssues = state.openIssues.map((item) =>
+        String(item.number) === num ? { ...item, labels: found.labels } : item
+      );
+      if (state.failReadAfterEdit) {
+        state.failReadAfterEdit = false;
+        state.failNextIssueRead = true;
+      }
+      await Deno.writeTextFile(stateFile, JSON.stringify(state));
+      return new Response(JSON.stringify(found.labels), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
 
     if (url.pathname === `${repoPrefix}/pulls`) {
       if (state.failPullPage === page) {
@@ -71,6 +108,11 @@ const server = Deno.serve(
 
     const issueMatch = new RegExp(`^${repoPrefix}/issues/([0-9]+)$`).exec(url.pathname);
     if (issueMatch) {
+      if (state.failNextIssueRead) {
+        state.failNextIssueRead = false;
+        await Deno.writeTextFile(stateFile, JSON.stringify(state));
+        return new Response("Simulated post-edit readback interruption", { status: 500 });
+      }
       const found = state.issues[issueMatch[1]];
       if (!found) return new Response("Not Found", { status: 404 });
       return new Response(JSON.stringify(found), {
