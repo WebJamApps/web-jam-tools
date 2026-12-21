@@ -24,12 +24,13 @@ import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 import { listRuns } from "./store.ts";
+import type { PendingReservationRef } from "./terminal_capacity.ts";
 import { discoveryScopeFor, restrictionAllows, splitTrackedWork } from "./urgent_selection.ts";
 
 export function liveRecoveryPlan(
   runId: string,
   discover: DiscoveryProducer,
-  plan: () => Promise<PlanEvidence>,
+  plan: (pending?: PendingReservationRef) => Promise<PlanEvidence>,
   queue: { items: unknown[]; uncertain: number },
   capacity: (allowance: Allowance) => Promise<Capacity>,
   options: DirectorOptions = {},
@@ -44,10 +45,43 @@ export function liveRecoveryPlan(
       JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
         JSON.stringify(queue.items)
     ) return false;
+    const assignment = activeAssignment(record, key);
+    const latestHandoffId = assignment?.handoffs.at(-1)?.id;
+    const routingIntent = assignment?.status === "intended" && latestHandoffId
+      ? record.routingIntents?.find((intent) =>
+        intent.assignment.toLowerCase() === key.toLowerCase() &&
+        intent.handoffId === latestHandoffId &&
+        (intent.status === "intended" || intent.status === "verified")
+      )
+      : undefined;
+    const staleIntent = !routingIntent && assignment?.status === "intended" && latestHandoffId
+      ? record.staleIntents?.find((intent) =>
+        intent.assignment.toLowerCase() === key.toLowerCase() &&
+        intent.handoffId === latestHandoffId &&
+        (intent.status === "intended" || intent.status === "verified")
+      )
+      : undefined;
+    const pending: PendingReservationRef | undefined = routingIntent && assignment
+      ? {
+        runId,
+        key: assignment.key,
+        handoffId: routingIntent.handoffId,
+        routeId: routingIntent.id,
+        worker: assignment.worker,
+        reviewer: routingIntent.reviewer,
+      }
+      : staleIntent && assignment
+      ? {
+        runId,
+        key: assignment.key,
+        handoffId: staleIntent.handoffId,
+        worker: assignment.worker,
+      }
+      : undefined;
     const scope = discoveryScopeFor(record.scope, record.approvals);
     const [snapshot, evidence, runs] = await Promise.all([
       discover(scope),
-      plan(),
+      plan(pending),
       listRuns(options),
     ]);
     if (
@@ -59,7 +93,6 @@ export function liveRecoveryPlan(
         )
       )
     ) return false;
-    const assignment = activeAssignment(record, key);
     const active = record.assignments.filter((item) => isActive(item) && item.targetKind !== "pr")
       .map((item) => item.key.toLowerCase());
     const tracked = splitTrackedWork(record.scope, snapshot, active);
@@ -91,15 +124,26 @@ export function liveRecoveryPlan(
       ? CLAUDE_LABELS[assignment.worker.model]
       : agyModelLabel(assignment.worker.model);
     const allowance = allowanceForWorker(assignment.worker);
+    const modelLabels = loadModelLabels();
     const eligible = !!label && restrictionAllows(record.scope, label) &&
-      checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible;
-    const triaged = !eligible && assignment.status === "intended" && !!stale &&
+      checkIssueEligibility(issue.labels, modelLabels, label, false).eligible;
+    const fallback = !eligible && assignment.status === "intended" && !!routingIntent &&
+      routingIntent.status === "intended" && !!label && restrictionAllows(record.scope, label) &&
+      issue.labels.filter((item) => modelLabels.has(item)).length === 1 &&
+      issue.labels.includes("Opus") &&
+      (evidence.choices[key.toLowerCase()] ?? []).some((choice) =>
+        choice.worker === assignment.worker.model && choice.tool === assignment.worker.tool &&
+        choice.effort === assignment.worker.effort && choice.reviewer === routingIntent.reviewer &&
+        choice.eligible && choice.reviewerEligible &&
+        choice.workerAvailable && choice.reviewerAvailable
+      );
+    const triaged = !eligible && !fallback && assignment.status === "intended" && !!stale &&
       (evidence.choices[key.toLowerCase()] ?? []).some((choice) =>
         choice.worker === assignment.worker.model && choice.tool === assignment.worker.tool &&
         choice.effort === assignment.worker.effort && choice.eligible && choice.reviewerEligible &&
         pairAvailable(choice)
       ) && await stale(assignment);
-    return !!label && !!allowance && (eligible || triaged) &&
+    return !!label && !!allowance && (eligible || fallback || triaged) &&
       await capacity(allowance) === "available";
   };
 }

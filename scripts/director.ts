@@ -81,6 +81,7 @@ import {
 } from "../src/director/closed_assessment.ts";
 import { isRunId, listRuns, readRun } from "../src/director/store.ts";
 import { routingCapacity } from "../src/director/routing_capacity.ts";
+import type { PendingReservationRef } from "../src/director/terminal_capacity.ts";
 import {
   assessedTransferCapacity,
   attestTransfer,
@@ -859,16 +860,14 @@ export async function directorCommand(
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
     : discovery && isRunId(runId ?? "")
-    ? async (
-      excludeOwnIntended?: { key: string; worker: import("../src/director/record.ts").WorkerRef },
-    ) =>
+    ? async (pendingClaim?: PendingReservationRef) =>
       await applyCapacity(
         await readAssessedPlan(
           runId,
           discovery,
           passDirectorOptions(),
           passPlanSource(),
-          excludeOwnIntended,
+          pendingClaim,
         ),
       )
     : undefined;
@@ -1045,7 +1044,7 @@ export async function directorCommand(
       clock: options.monitorClock,
     });
   }
-  async function checkPolicy(
+  function checkPolicy(
     runId: string,
     repository: string,
     number: number,
@@ -1060,18 +1059,21 @@ export async function directorCommand(
       queue: queueSource,
       reviewRanks: options.reviewRanks,
     };
-    const own = { key: `${repository}#${number}`.toLowerCase(), worker };
-    await replanRun(runId, source.discover, await source.plan(own), options.director);
-    return await verifyNewWorkPolicy(
-      runId,
-      { repository, number, worker },
-      source,
-      options.director,
-    );
+    return async (pending?: PendingReservationRef) => {
+      await replanRun(runId, source.discover, await source.plan(pending), options.director);
+      return await verifyNewWorkPolicy(
+        runId,
+        { repository, number, worker },
+        source,
+        options.director,
+        pending,
+      );
+    };
   }
   function policy(...args: Parameters<typeof checkPolicy>) {
-    return async () => {
-      await checkPolicy(...args);
+    const check = checkPolicy(...args);
+    return async (pending?: PendingReservationRef) => {
+      await check(pending);
     };
   }
   if (command === "resume" && rest.length <= 1) {
@@ -1215,7 +1217,8 @@ export async function directorCommand(
         repository: string,
         number: number,
         worker: import("../src/director/record.ts").WorkerRef,
-      ) => policy(runId, repository, number, worker)(),
+        pending?: PendingReservationRef,
+      ) => policy(runId, repository, number, worker)(pending),
       withPass: withPlanningPass,
       readiness: passReadiness(repoDir),
     };
@@ -1554,7 +1557,7 @@ export async function directorCommand(
     const repoDir = command === "prepare-opus-fallback" ? fourth : third;
     const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
     const home = env("HOME");
-    const derivedCapacity = async () => {
+    const derivedCapacity = async (pending?: PendingReservationRef) => {
       if (!readPlan) throw new Error("A current assessed plan is required");
       let key = command === "prepare-opus-fallback" ? `${subject}#${issueNumber(third)}` : "";
       if (!key) {
@@ -1564,7 +1567,14 @@ export async function directorCommand(
         if (!intent) throw new Error("The fallback route is unavailable");
         key = intent.assignment;
       }
-      return await routingCapacity(runId, key, readPlan, liveCapacity, passDirectorOptions());
+      return await routingCapacity(
+        runId,
+        key,
+        readPlan,
+        liveCapacity,
+        passDirectorOptions(),
+        pending,
+      );
     };
     const pickup = options.pickup ??
       (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);
@@ -1594,7 +1604,8 @@ export async function directorCommand(
         repository: string,
         number: number,
         worker: import("../src/director/record.ts").WorkerRef,
-      ) => policy(runId, repository, number, worker)(),
+        pending?: PendingReservationRef,
+      ) => policy(runId, repository, number, worker)(pending),
       withPass: withPlanningPass,
     };
     if (command === "prepare-opus-fallback") {
@@ -1710,8 +1721,7 @@ export async function directorCommand(
         discover: discovery,
         director: options.director,
         capacity: () => liveCapacity("codex"),
-        beforeLaunch: () =>
-          checkPolicy(runId, repository, number, { tool: "codex", model, effort }),
+        beforeLaunch: checkPolicy(runId, repository, number, { tool: "codex", model, effort }),
         withPass: withPlanningPass,
       },
     );

@@ -106,7 +106,7 @@ async function recheckContinuedRepair(
       JSON.stringify({ pr: expected.target.pr, tip: expected.target.tip })
   ) throw new Error("The repair target changed during continuation");
 }
-import { agyWorkerIdle } from "./terminal_capacity.ts";
+import { agyWorkerIdle, type PendingReservationRef } from "./terminal_capacity.ts";
 
 export async function repairTargetPrompt(target: VerifiedRepairTarget): Promise<string> {
   const { formatRepairTargetDelivery } = await import("./pr_handoff.ts");
@@ -257,7 +257,7 @@ export const CLAUDE_LABELS: Readonly<Record<string, string>> = {
 export interface ClaudeDispatchOptions {
   readiness: ReadinessSource;
   discover?: DiscoveryProducer;
-  beforeLaunch: () => Promise<void>;
+  beforeLaunch: (pending?: PendingReservationRef) => Promise<void>;
   withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   director?: DirectorOptions;
   /** The recorded human choice is supplied by the coordinator, not by a worker. */
@@ -319,7 +319,7 @@ export async function dispatchClaude(
     workerLabel: label,
     fableChosen: options.fableChosen,
   };
-  const preflight = async () => {
+  const preflight = async (pending?: PendingReservationRef) => {
     if (turn.ultracode) {
       await verifyUltracode(`${request.repository}#${request.number}`, options.ultracodeEvidence);
     }
@@ -352,16 +352,18 @@ export async function dispatchClaude(
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
-    await options.beforeLaunch();
+    await options.beforeLaunch(pending);
   };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  await runPass(preflight);
+  await runPass(() => preflight(undefined));
   const claim = await claimAssignment(runId, request, {
     ...options.director,
     requireCandidate: true,
   });
   try {
-    await runPass(preflight);
+    await runPass(() =>
+      preflight({ runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker })
+    );
   } catch (error) {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
     throw error;
@@ -415,7 +417,7 @@ export async function prepareCodexHandoff(
     discover?: DiscoveryProducer;
     director?: DirectorOptions;
     capacity?: () => Promise<Capacity>;
-    beforeLaunch: () => Promise<string | void>;
+    beforeLaunch: (pending?: PendingReservationRef) => Promise<string | void>;
     withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   },
 ): Promise<
@@ -443,7 +445,7 @@ export async function prepareCodexHandoff(
     workerLabel: label,
     fableChosen: false,
   };
-  const preflight = async () => {
+  const preflight = async (pending?: PendingReservationRef) => {
     const labels = await verifyRunCandidate(
       runId,
       request.repository,
@@ -467,7 +469,7 @@ export async function prepareCodexHandoff(
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
-    return await options.beforeLaunch();
+    return await options.beforeLaunch(pending);
   };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
   const reviewer = await runPass(preflight);
@@ -479,7 +481,10 @@ export async function prepareCodexHandoff(
     requireCandidate: true,
   });
   try {
-    if (await runPass(preflight) !== reviewer) {
+    const confirmedReviewer = await runPass(() =>
+      preflight({ runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker })
+    );
+    if (confirmedReviewer !== reviewer) {
       throw new DirectorRefusal("conflict", "The independent reviewer changed before launch");
     }
   } catch (error) {
@@ -974,7 +979,7 @@ export async function dispatchAgy(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
-    beforeLaunch: () => Promise<void>;
+    beforeLaunch: (pending?: PendingReservationRef) => Promise<void>;
     withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
     agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
     capacity?: (allowance: "agy-gemini" | "agy-claude-gpt") => Promise<Capacity>;
@@ -1016,7 +1021,7 @@ export async function dispatchAgy(
     workerLabel: family.label,
     fableChosen: false,
   };
-  const preflight = async () => {
+  const preflight = async (pending?: PendingReservationRef) => {
     const labels = await verifyRunCandidate(
       runId,
       request.repository,
@@ -1072,16 +1077,18 @@ export async function dispatchAgy(
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
-    await options.beforeLaunch();
+    await options.beforeLaunch(pending);
   };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  await runPass(preflight);
+  await runPass(() => preflight(undefined));
   const claim = await claimAssignment(runId, request, {
     ...options.director,
     requireCandidate: true,
   });
   try {
-    await runPass(preflight);
+    await runPass(() =>
+      preflight({ runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker })
+    );
   } catch (error) {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
     throw error;

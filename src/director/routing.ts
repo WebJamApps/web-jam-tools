@@ -1,13 +1,13 @@
 /** Guarded pickup for Josh's standing Opus quota fallback. */
 import { requireMatchingLabels, verifyAgyWorktree, verifyRunCandidate } from "./dispatch.ts";
-import { verifyCoordinator } from "./identity.ts";
+import { requireOwnedRun } from "./authority.ts";
 import { activeAssignment } from "./record.ts";
-import { readRun } from "./store.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { chooseOpusRoute, type OpusCapacityEvidence } from "./quota.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
+import type { PendingReservationRef } from "./terminal_capacity.ts";
 import {
   claimAssignment,
   claimRoutingLaunch,
@@ -43,6 +43,7 @@ export async function launchOpusFallback(
       repository: string,
       number: number,
       worker: import("./record.ts").WorkerRef,
+      pending?: PendingReservationRef,
     ) => Promise<void>;
     withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
     pickup: PickupSource;
@@ -58,20 +59,37 @@ export async function launchOpusFallback(
     fingerprint?: (path: string) => Promise<string>;
   },
 ): Promise<unknown> {
-  const identity = await verifyCoordinator(options.director);
-  const saved = await readRun(runId, options.director);
-  if (
-    !("record" in saved) || saved.record.coordinator.sessionId !== identity.sessionId ||
-    saved.record.status !== "active"
-  ) {
-    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  const { record } = await requireOwnedRun(runId, options.director);
+  const intent = record.routingIntents?.find((item) => item.id === routeId);
+  if (!intent) {
+    throw new DirectorRefusal("conflict", "The fallback route does not belong to this run");
   }
-  const intent = saved.record.routingIntents?.find((item) => item.id === routeId);
-  const assignment = intent && activeAssignment(saved.record, intent.assignment);
-  if (
-    !intent || intent.status !== "verified" || !assignment || assignment.status !== "intended" ||
-    assignment.handoffs.at(-1)?.id !== intent.handoffId
-  ) throw new DirectorRefusal("conflict", "The verified pickup is no longer available");
+  requireRecovered(record, intent.assignment);
+  if (intent.status === "launching") {
+    throw new DirectorRefusal(
+      "conflict",
+      "The fallback route reservation has already been consumed for launch",
+    );
+  }
+  if (intent.status !== "verified") {
+    throw new DirectorRefusal("conflict", "The fallback route has not verified its label readback");
+  }
+  const assignment = activeAssignment(record, intent.assignment);
+  if (!assignment) {
+    throw new DirectorRefusal("conflict", "The pending reservation is missing or no longer active");
+  }
+  if (assignment.status !== "intended") {
+    throw new DirectorRefusal(
+      "conflict",
+      `The reservation is no longer pending launch (assignment status is ${assignment.status})`,
+    );
+  }
+  if (assignment.handoffs.at(-1)?.id !== intent.handoffId) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The pending handoff was replaced and no longer matches the saved reservation",
+    );
+  }
   const expected = intent.workerLabel === "Neon"
     ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
     : { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" };
@@ -81,6 +99,14 @@ export async function launchOpusFallback(
   ) {
     throw new DirectorRefusal("conflict", "The reserved worker does not match the route");
   }
+  const pending: PendingReservationRef = {
+    runId,
+    key: intent.assignment,
+    handoffId: intent.handoffId,
+    routeId,
+    worker: assignment.worker,
+    reviewer: intent.reviewer,
+  };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
   await runPass(async () => {
     const labels = await verifyRunCandidate(
@@ -109,17 +135,28 @@ export async function launchOpusFallback(
     ) {
       throw new DirectorRefusal("unreadable", "The verified label or issue metadata changed");
     }
-    const { route } = await freshRoute(options.pickup, options.director);
+    const { route, report } = await freshRoute(options.pickup, options.director, pending);
     if (
       route.kind !== "worker" || route.model !== intent.workerLabel ||
       route.reviewer !== intent.reviewer
     ) {
-      throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before launch");
+      const detail = report.holdReason ?? (route.kind === "hold" ? route.reason : undefined);
+      throw new DirectorRefusal(
+        "conflict",
+        detail
+          ? `Capacity or reviewer evidence changed before launch: ${detail}`
+          : "Capacity or reviewer evidence changed before launch",
+      );
     }
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
-    await options.beforeLaunch(assignment.repository, assignment.number, assignment.worker);
+    await options.beforeLaunch(
+      assignment.repository,
+      assignment.number,
+      assignment.worker,
+      pending,
+    );
   });
   await claimRoutingLaunch(runId, routeId, options.director);
   if (intent.workerLabel === "Terra") {
@@ -217,7 +254,7 @@ export async function launchOpusFallback(
 }
 export interface PickupSource {
   readIssue(repo: string, number: number): Promise<IssueMetadata>;
-  capacity(): Promise<CapacityReport>;
+  capacity(pending?: PendingReservationRef): Promise<CapacityReport>;
   /** Must use the guarded issue-edit task. */
   editLabels(repo: string, number: number, remove: string, add: string): Promise<void>;
 }
@@ -228,10 +265,15 @@ export interface CapacityReport {
   sourceRef: string;
   observedAt: string;
   validUntil: string;
+  holdReason?: string;
 }
 
-export async function freshRoute(source: PickupSource, options?: DirectorOptions) {
-  const report = await source.capacity();
+export async function freshRoute(
+  source: PickupSource,
+  options?: DirectorOptions,
+  pending?: PendingReservationRef,
+) {
+  const report = await source.capacity(pending);
   const now = (options?.now?.() ?? new Date()).getTime();
   const observed = Date.parse(report?.observedAt), expiry = Date.parse(report?.validUntil);
   if (
@@ -283,6 +325,7 @@ export async function prepareOpusFallback(
       repository: string,
       number: number,
       worker: import("./record.ts").WorkerRef,
+      pending?: PendingReservationRef,
     ) => Promise<void>;
     withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
     pickup: PickupSource;
@@ -294,7 +337,7 @@ export async function prepareOpusFallback(
   if (repo.split("/")[0].toLowerCase() !== "webjamapps") {
     throw new DirectorRefusal("conflict", "Unsupported repository owner");
   }
-  const check = async () => {
+  const check = async (pending?: PendingReservationRef) => {
     const labels = await verifyRunCandidate(
       runId,
       repo,
@@ -319,11 +362,13 @@ export async function prepareOpusFallback(
     ) {
       throw new DirectorRefusal("conflict", "The current model assignment is not solely Opus");
     }
-    const { route, report } = await freshRoute(options.pickup, options.director);
+    const { route, report } = await freshRoute(options.pickup, options.director, pending);
     if (route.kind !== "worker" || route.model === "Opus") {
       throw new DirectorRefusal(
         "conflict",
-        route.kind === "hold" ? route.reason : "Opus remains the selected worker",
+        route.kind === "hold"
+          ? (report.holdReason ?? route.reason)
+          : "Opus remains the selected worker",
       );
     }
     if (!options.beforeLaunch) {
@@ -335,11 +380,12 @@ export async function prepareOpusFallback(
       route.model === "Neon"
         ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
         : { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" },
+      pending,
     );
     return { issue, route: { ...route, model: route.model as "Neon" | "Terra" }, report };
   };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  const initial = await runPass(check);
+  const initial = await runPass(() => check(undefined));
   const worker = initial.route.model === "Neon"
     ? { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" }
     : { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" };
@@ -351,10 +397,17 @@ export async function prepareOpusFallback(
     selectionReason:
       `Opus quota fallback to ${initial.route.model}; independent reviewer ${initial.route.reviewer}`,
   }, { ...options.director, requireCandidate: true });
+  const pending: PendingReservationRef = {
+    runId,
+    key: claim.key,
+    handoffId: claim.handoffId,
+    worker,
+    reviewer: initial.route.reviewer,
+  };
   const routeId = crypto.randomUUID();
   let editAttempted = false;
   try {
-    const current = await runPass(check);
+    const current = await runPass(() => check(pending));
     if (
       normalized(current.issue) !== normalized(initial.issue) ||
       current.route.model !== initial.route.model ||
@@ -365,7 +418,7 @@ export async function prepareOpusFallback(
         "Assignment, capacity or reviewer changed before pickup",
       );
     }
-    await recordRoutingIntent(runId, {
+    const saved = await recordRoutingIntent(runId, {
       id: routeId,
       assignment: claim.key,
       handoffId: claim.handoffId,
@@ -380,20 +433,8 @@ export async function prepareOpusFallback(
       recordedAt: (options.director?.now?.() ?? new Date()).toISOString(),
     }, options.director);
     editAttempted = true;
-    await options.pickup.editLabels(repo, number, "Opus", initial.route.model);
-    const after = await options.pickup.readIssue(repo, number);
-    validateIssue(after, repo, number);
-    const labels = [
-      ...current.issue.labels.filter((label) => label !== "Opus"),
-      initial.route.model,
-    ];
-    if (normalized(after) !== normalized(current.issue, labels)) {
-      throw new DirectorRefusal(
-        "unreadable",
-        "The complete label and metadata readback did not match",
-      );
-    }
-    await recordRoutingReadback(runId, routeId, options.director);
+    const intent = saved.routingIntents!.find((item) => item.id === routeId)!;
+    await applyRoute(runId, intent, repo, number, options, true);
   } catch (error) {
     if (!editAttempted) {
       await recordOutcome(
@@ -482,6 +523,47 @@ export function githubPickup(home: string, capacity: PickupSource["capacity"]): 
   };
 }
 
+/** Serialize the last live read, possible edit and readback with the run transition. */
+async function applyRoute(
+  runId: string,
+  intent: import("./record.ts").RoutingIntent,
+  repo: string,
+  number: number,
+  options: { pickup: PickupSource; director?: DirectorOptions },
+  mayEdit: boolean,
+) {
+  const read = async () => {
+    const issue = await options.pickup.readIssue(repo, number);
+    validateIssue(issue, repo, number);
+    return issue;
+  };
+  const matches = async (issue: IssueMetadata) =>
+    issue.labels.filter((label) => label === intent.workerLabel).length === 1 &&
+    await digest(
+        normalized(issue, [
+          ...issue.labels.filter((label) => label !== intent.workerLabel),
+          "Opus",
+        ]),
+      ) === intent.metadataDigest;
+  await recordRoutingReadback(runId, intent, async () => {
+    const live = await read();
+    if (await matches(live)) return;
+    if (!mayEdit || await digest(normalized(live)) !== intent.metadataDigest) {
+      throw new DirectorRefusal(
+        "unreadable",
+        "The label edit outcome or issue metadata is ambiguous",
+      );
+    }
+    await options.pickup.editLabels(repo, number, "Opus", intent.workerLabel);
+    if (!await matches(await read())) {
+      throw new DirectorRefusal(
+        "unreadable",
+        "The complete label and metadata readback did not match",
+      );
+    }
+  }, options.director);
+}
+
 /** Reconcile an interrupted label write by reading the live issue before considering a retry. */
 export async function reconcileOpusFallback(
   runId: string,
@@ -489,25 +571,56 @@ export async function reconcileOpusFallback(
   options: {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
+    beforeLaunch?: (
+      repository: string,
+      number: number,
+      worker: import("./record.ts").WorkerRef,
+      pending?: PendingReservationRef,
+    ) => Promise<void>;
     pickup: PickupSource;
     director?: DirectorOptions;
   },
 ): Promise<void> {
-  const identity = await verifyCoordinator(options.director);
-  const saved = await readRun(runId, options.director);
-  if (
-    !("record" in saved) || saved.record.coordinator.sessionId !== identity.sessionId ||
-    saved.record.status !== "active"
-  ) {
-    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  const { record } = await requireOwnedRun(runId, options.director);
+  const intent = record.routingIntents?.find((item) => item.id === routeId);
+  if (!intent) {
+    throw new DirectorRefusal("conflict", "The fallback route does not belong to this run");
   }
-  const intent = saved.record.routingIntents?.find((item) => item.id === routeId);
-  if (intent) requireRecovered(saved.record, intent.assignment);
-  const assignment = intent && activeAssignment(saved.record, intent.assignment);
+  requireRecovered(record, intent.assignment);
+  if (intent.status === "verified") {
+    throw new DirectorRefusal("conflict", "The fallback route is already verified");
+  }
+  if (intent.status === "launching") {
+    throw new DirectorRefusal(
+      "conflict",
+      "The fallback route reservation has already been consumed for launch",
+    );
+  }
+  const assignment = activeAssignment(record, intent.assignment);
+  if (!assignment) {
+    throw new DirectorRefusal("conflict", "The pending reservation is missing or no longer active");
+  }
+  if (assignment.status !== "intended") {
+    throw new DirectorRefusal(
+      "conflict",
+      `The reservation is no longer pending launch (assignment status is ${assignment.status})`,
+    );
+  }
+  if (assignment.handoffs.at(-1)?.id !== intent.handoffId) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The pending handoff was replaced and no longer matches the saved reservation",
+    );
+  }
+  const expected = intent.workerLabel === "Neon"
+    ? { tool: "agy", model: "gemini-4-neon-high", effort: "high" }
+    : { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" };
   if (
-    !intent || !assignment || intent.status !== "intended" || assignment.status !== "intended" ||
-    assignment.handoffs.at(-1)?.id !== intent.handoffId
-  ) throw new DirectorRefusal("conflict", "The pending pickup is no longer current");
+    assignment.worker.tool !== expected.tool || assignment.worker.model !== expected.model ||
+    assignment.worker.effort !== expected.effort
+  ) {
+    throw new DirectorRefusal("conflict", "The reserved worker does not match the route");
+  }
   const issue = await options.pickup.readIssue(assignment.repository, assignment.number);
   validateIssue(issue, assignment.repository, assignment.number);
   const reversed = [...issue.labels.filter((label) => label !== intent.workerLabel), "Opus"];
@@ -515,7 +628,7 @@ export async function reconcileOpusFallback(
     issue.labels.filter((label) => label === intent.workerLabel).length === 1 &&
     await digest(normalized(issue, reversed)) === intent.metadataDigest
   ) {
-    await recordRoutingReadback(runId, routeId, options.director);
+    await applyRoute(runId, intent, assignment.repository, assignment.number, options, false);
     return;
   }
   if (await digest(normalized(issue)) !== intent.metadataDigest) {
@@ -539,32 +652,34 @@ export async function reconcileOpusFallback(
   });
   if (!readiness.eligible) throw new DirectorRefusal("conflict", readiness.reason);
   requireMatchingLabels(labels, readiness.labels);
-  const { route } = await freshRoute(options.pickup, options.director);
+  const pending: PendingReservationRef = {
+    runId,
+    key: intent.assignment,
+    handoffId: intent.handoffId,
+    routeId,
+    worker: assignment.worker,
+    reviewer: intent.reviewer,
+  };
+  const { route, report } = await freshRoute(options.pickup, options.director, pending);
   if (
     route.kind !== "worker" || route.model !== intent.workerLabel ||
     route.reviewer !== intent.reviewer
   ) {
-    throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before retry");
-  }
-  await options.pickup.editLabels(
-    assignment.repository,
-    assignment.number,
-    "Opus",
-    intent.workerLabel,
-  );
-  const after = await options.pickup.readIssue(assignment.repository, assignment.number);
-  validateIssue(after, assignment.repository, assignment.number);
-  if (
-    after.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
-    await digest(normalized(after, [
-        ...after.labels.filter((label) => label !== intent.workerLabel),
-        "Opus",
-      ])) !== intent.metadataDigest
-  ) {
+    const detail = report.holdReason ?? (route.kind === "hold" ? route.reason : undefined);
     throw new DirectorRefusal(
-      "unreadable",
-      "The complete label and metadata readback did not match",
+      "conflict",
+      detail
+        ? `Capacity or reviewer evidence changed before retry: ${detail}`
+        : "Capacity or reviewer evidence changed before retry",
     );
   }
-  await recordRoutingReadback(runId, routeId, options.director);
+  if (options.beforeLaunch) {
+    await options.beforeLaunch(
+      assignment.repository,
+      assignment.number,
+      assignment.worker,
+      pending,
+    );
+  }
+  await applyRoute(runId, intent, assignment.repository, assignment.number, options, true);
 }
