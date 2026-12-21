@@ -12,6 +12,7 @@ import {
   type HumanImperative,
   latestForceImperative,
 } from "./repair_imperative.ts";
+import { invocationDigest } from "./invocation.ts";
 import { repairSnapshot } from "./repair_snapshot.ts";
 import { listRuns, runPaths, type StoreOptions, withFileLock } from "./store.ts";
 
@@ -125,6 +126,7 @@ export async function runDirectorRepairPush(
       target,
       repoDir: parsed.selector.repoDir,
       checksFile: resolve(parsed.selector.repoDir, parsed.checksFile),
+      fixComment: resolve(parsed.selector.repoDir, parsed.fixComment),
       prepared,
     };
     return await withFileLock(runPaths(request.runId, deps.store).lock, async () => {
@@ -136,7 +138,10 @@ export async function runDirectorRepairPush(
         }
         return current;
       };
-      const body = await Deno.readTextFile(resolve(parsed.selector.repoDir, parsed.fixComment));
+      const body = await Deno.readTextFile(request.fixComment);
+      if (initial.commentDigest && initial.commentDigest !== await invocationDigest(body)) {
+        throw new Error("The signed comment changed after verification");
+      }
       validComment(body, initial.workerAuthor);
       const temp = await Deno.makeTempFile({ prefix: "director-fix-comment-" });
       try {

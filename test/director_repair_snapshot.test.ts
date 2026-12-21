@@ -1,8 +1,10 @@
 import { remoteCommit } from "../src/director/git_output.ts";
+import { verifyRebaseRange } from "../src/director/rebase_evidence.ts";
 import { repairSnapshot } from "../src/director/repair_snapshot.ts";
 import { assertRejects } from "@std/assert";
 import {
   addHandoffIntent,
+  allowanceForWorker,
   newRunRecord,
   recordHandoffOutcome,
   setAssignmentProgress,
@@ -299,10 +301,10 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
           reviewer: "Astra",
         },
       },
-      "pr-handoff",
+      "aa11bb22",
       now,
     );
-    rec = recordHandoffOutcome(rec, "pr:Owner/Repo#12", "pr-handoff", {
+    rec = recordHandoffOutcome(rec, "pr:Owner/Repo#12", "aa11bb22", {
       reportedModel: "gpt-6.1-terra",
       sessionRef: worker,
     }, now);
@@ -311,7 +313,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       coordinatorSessionId: coord,
       coordinatorGeneration: rec.coordinator.generation,
       assignment: "pr:Owner/Repo#12",
-      handoffId: "pr-handoff",
+      handoffId: "aa11bb22",
       workerTool: "codex",
       workerModel: "gpt-6.1-terra",
       workerSession: worker,
@@ -336,7 +338,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
         assignmentNumber: 12,
         assignmentKind: "pr" as const,
         pullRequest: 12,
-        handoffId: "pr-handoff",
+        handoffId: "aa11bb22",
       },
     };
     await repairSnapshot(prRequest, deps);
@@ -390,7 +392,239 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     } catch (e) {
       if ((e as Error).message === "Unexpected acceptance") throw e;
     }
+
+    const call = "$director prs Owner/Repo";
+    const project = root + "/.claude/projects/test";
+    await Deno.mkdir(project, { recursive: true });
+    await Deno.writeTextFile(
+      project + "/" + worker + ".jsonl",
+      JSON.stringify({
+        type: "user",
+        sessionId: worker,
+        message: { role: "user", content: "/fix-pr" },
+      }) + "\n" + JSON.stringify({
+        type: "assistant",
+        sessionId: worker,
+        effort: "high",
+        perTurnEffort: "high",
+        message: { role: "assistant", model: "claude-opus-5-5" },
+      }) + "\n",
+    );
+    vars.AGY_HOOK_RECORD_PATH = root + "/agy.jsonl";
+    await Deno.writeTextFile(
+      vars.AGY_HOOK_RECORD_PATH,
+      JSON.stringify({
+        conversationId: worker,
+        modelName: "gemini-4-hydrogen-high",
+        transcriptPath: root + "/transcript",
+      }) + "\n",
+    );
+    rec.scope = { kind: "prs", repository: "Owner/Repo", goal: "repair" };
+    rec.coordinator.invocation!.digest = await invocationDigest(call);
+    rec.assignments.shift();
+    const job = rec.assignments[0], handoff = job.handoffs[0];
+    job.prAction!.action = "repair-base";
+    job.worktreeObservedTurn = "handoff:aa11bb22";
+    job.worktreeDigest = "2".repeat(64);
+    handoff.outcome!.turnStatus = "finished";
+    const fixComment = root + "/comment.md";
+    const checkout = {
+      stopped: () => Promise.resolve(true),
+      verify: () => Promise.resolve(job.worktreeDigest!),
+    };
+    const fork = "d".repeat(40);
+    const replayDeps = {
+      ...deps,
+      checkout,
+      readRoster: () =>
+        Promise.resolve(["GPT-6.3 Astra", "GPT-6.1 Terra", "Claude Opus", "Gemini Hydrogen"]),
+      readSession: async () => {
+        const session = await deps.readSession();
+        return {
+          ...session,
+          text: session.text.replace("$director urgent issues Owner/Repo", call),
+        };
+      },
+      runGit: async (args: string[]) => {
+        if (args[0] === "merge-base" && args[2] === b) return { code: 1, stdout: "" };
+        if (args[0] !== "--no-replace-objects") return await git(args);
+        if (args[1] === "rev-list") {
+          return { code: 0, stdout: args[4].endsWith(b) ? b + " " + fork : a + " " + c };
+        }
+        return { code: 0, stdout: args[1] === "merge-base" ? fork : "e".repeat(40) };
+      },
+    };
+    const captured = { ...prRequest, fixComment };
+    for (
+      const [tool, model, author] of [
+        ["codex", "gpt-6.1-terra", "Codex — GPT-6.1 Terra"],
+        ["claude-code", "claude-opus-5-5", "Claude Code — Claude Opus"],
+        ["agy", "gemini-4-hydrogen-high", "agy — Gemini Hydrogen"],
+      ] as const
+    ) {
+      job.worker = {
+        tool,
+        model,
+        sessionRef: worker,
+        ...(tool === "codex" ? {} : { effort: "high" }),
+        ...(tool === "claude-code" ? { ultracode: false } : {}),
+      };
+      job.allowance = allowanceForWorker(job.worker);
+      Object.assign(handoff.outcome!, { reportedModel: model });
+      Object.assign(handoff.verifiedTarget!, {
+        workerTool: tool,
+        workerModel: model,
+        workerAuthor: author,
+      });
+      await saveRecord(rec, { stateDir });
+      const body = "Rebased.\n\n🤖 Fixed by " + author;
+      await Deno.writeTextFile(fixComment, body);
+      const verified = await repairSnapshot(captured, replayDeps);
+      eq(verified.commentDigest, await invocationDigest(body));
+      eq(verified.workerTool, tool);
+      await Deno.writeTextFile(fixComment, "Changed. " + body);
+      eq(
+        (await repairSnapshot(captured, replayDeps)).commentDigest === verified.commentDigest,
+        false,
+      );
+      await assertRejects(
+        () =>
+          repairSnapshot(captured, {
+            ...replayDeps,
+            checkout: { ...checkout, verify: () => Promise.resolve("0".repeat(64)) },
+          }),
+        Error,
+        "observed repair checkout changed",
+      );
+      await assertRejects(
+        () =>
+          repairSnapshot(captured, {
+            ...replayDeps,
+            checkout: { ...checkout, stopped: () => Promise.resolve(false) },
+          }),
+        Error,
+        "Missing stopped worker",
+      );
+    }
   } finally {
     await Deno.remove(root, { recursive: true });
   }
 });
+
+async function withHistory(
+  test: (
+    git: (...args: string[]) => Promise<string>,
+    commit: (files: Record<string, string>) => Promise<string>,
+  ) => Promise<void>,
+) {
+  const cwd = await Deno.makeTempDir();
+  try {
+    const git = async (...args: string[]) => {
+      const r = await new Deno.Command("git", {
+        cwd,
+        args,
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+        env: {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_AUTHOR_NAME: "Fixture",
+          GIT_COMMITTER_NAME: "Fixture",
+          GIT_AUTHOR_EMAIL: "test@example.invalid",
+          GIT_COMMITTER_EMAIL: "test@example.invalid",
+        },
+      }).output();
+      if (r.code !== 0) throw new Error("Git fixture could not " + args[0]);
+      return new TextDecoder().decode(r.stdout).trim();
+    };
+    await git("init", "-q", "-b", "target");
+    await test(git, async (files) => {
+      for (const [file, text] of Object.entries(files)) {
+        await Deno.writeTextFile(cwd + "/" + file, text);
+      }
+      await git("add", "--all");
+      await git("commit", "-qm", "test change");
+      return await git("rev-parse", "HEAD");
+    });
+  } finally {
+    await Deno.remove(cwd, { recursive: true });
+  }
+}
+
+Deno.test("rebase verifies every tree in order, including conflict resolutions, without moving HEAD", () =>
+  withHistory(async (git, commit) => {
+    const reportedBase = await commit({ text: "before\n" });
+    await git("switch", "-c", "pr");
+    const first = await commit({ text: "incoming\n" });
+    const remoteCommit = await commit({ second: "second" });
+    await git("switch", "target");
+    const baseCommit = await commit({ text: "upstream\n", unrelated: "preserve" });
+    const check = (
+      localCommit: string,
+      original = remoteCommit,
+      tip = baseCommit,
+      reported = reportedBase,
+    ) =>
+      verifyRebaseRange({
+        repository: "WebJamApps/web-jam-tools",
+        localCommit,
+        baseCommit: tip,
+        remoteCommit: original,
+        reportedBase: reported,
+      }, git);
+    const dropped = await commit({ text: "incoming\n" });
+    const replay = await commit({ second: "second" });
+    await check(replay);
+    await check(replay, remoteCommit, baseCommit, baseCommit);
+    await assertRejects(() => check(dropped), Error, "Missing or extra");
+    await assertRejects(() => check(replay, first), Error, "Missing or extra");
+    await assertRejects(() => check(replay, remoteCommit, reportedBase), Error, "divergent");
+    await assertRejects(() => check(replay, remoteCommit, baseCommit, first));
+    await assertRejects(() => check(replay, "a".repeat(40)));
+    await assertRejects(() => check(replay, "--help"));
+    eq(await git("rev-parse", "HEAD"), replay);
+    await git("switch", "-c", "wrong", baseCommit);
+    await commit({ text: "edited outside original" });
+    const wrong = await commit({ text: "incoming\n", second: "second" });
+    eq(await git("rev-parse", wrong + "^{tree}"), await git("rev-parse", replay + "^{tree}"));
+    await assertRejects(() => check(wrong), Error, "differs");
+    await git("switch", "-c", "extra", baseCommit);
+    await commit({ text: "incoming\n", unrelated: "overwritten" });
+    const altered = await commit({ second: "second" });
+    await assertRejects(() => check(altered), Error, "differs");
+    const extra = await commit({ extra: "unrelated" });
+    await assertRejects(() => check(extra), Error, "Missing or extra");
+  }));
+
+Deno.test("rebase permits a needed Node patch adjustment, never unrelated manifest edits", () =>
+  withHistory(async (git, commit) => {
+    const manifests = (version: string) => ({
+      "package.json": JSON.stringify({ version }),
+      "package-lock.json": JSON.stringify({ version, packages: { "": { version } } }),
+    });
+    const reportedBase = await commit(manifests("1.0.0"));
+    await git("switch", "-c", "pr");
+    const remoteCommit = await commit({ feature: "change", ...manifests("1.0.1") });
+    await git("switch", "target");
+    const baseCommit = await commit({ target: "update", ...manifests("1.0.1") });
+    const check = (localCommit: string, repository = "WebJamApps/JaMmusic") =>
+      verifyRebaseRange({ repository, baseCommit, localCommit, remoteCommit, reportedBase }, git);
+    const needsBump = await commit({ feature: "change" });
+    await assertRejects(() => check(needsBump), Error, "not current");
+    const bumped = await commit(manifests("1.0.2"));
+    await check(bumped);
+    await assertRejects(() => check(bumped, "WebJamApps/web-jam-tools"));
+    await git("switch", "-c", "integrated", baseCommit);
+    await check(await commit({ feature: "change", ...manifests("1.0.2") }));
+    await git("switch", "-c", "extra", baseCommit);
+    const changed = await commit({
+      feature: "change",
+      ...manifests("1.0.2"),
+      "package.json": JSON.stringify({ version: "1.0.2", sideEffect: true }),
+    });
+    await assertRejects(() => check(changed), Error, "Unexpected version");
+    await git("switch", "-c", "other", baseCommit);
+    const files = await commit({ feature: "change", ...manifests("1.0.2"), unrelated: "extra" });
+    await assertRejects(() => check(files), Error, "Unrelated");
+  }));
