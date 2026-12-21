@@ -23,7 +23,12 @@ export async function prepareDirectReview(
   const effort = latest.effort as string;
   const prepared = await preparePrHandoff(
     runId,
-    { ...target, skill: "pr-review", worker: { tool: "codex", model: "gpt-6.3-astra", effort } },
+    {
+      ...target,
+      skill: "pr-review",
+      worker: { tool: "codex", model: "gpt-6.3-astra", effort },
+      directReview: true,
+    },
     source,
     options,
   );

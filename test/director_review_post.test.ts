@@ -213,7 +213,10 @@ Deno.test("an agy allowance question does not stop an unrelated Codex review whi
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
-    const options = fixture.options(SESSION_A),
+    const options = fixture.options(SESSION_A, {
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+      }),
       repo = "WebJamApps/web-jam-tools",
       headA = "a".repeat(40),
       headB = "1".repeat(40),

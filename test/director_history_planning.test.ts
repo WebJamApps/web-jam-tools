@@ -380,6 +380,35 @@ esac
       let counter = 0;
       const runCli = async (args: string[], input?: unknown) => {
         const id = counter++, resultPath = join(fx.root, `result-${id}.json`);
+        const callId = `agents-refresh-${id}`;
+        await Deno.writeTextFile(
+          transcript,
+          [
+            {
+              type: "response_item",
+              payload: {
+                type: "function_call",
+                namespace: "collaboration",
+                name: "list_agents",
+                status: "completed",
+                call_id: callId,
+                arguments: "{}",
+              },
+            },
+            {
+              type: "response_item",
+              timestamp: new Date().toISOString(),
+              payload: {
+                type: "function_call_output",
+                call_id: callId,
+                output: JSON.stringify({
+                  agents: [{ agent_name: "/root", agent_status: "running" }],
+                }),
+              },
+            },
+          ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+          { append: true },
+        );
         await Deno.writeTextFile(
           join(fx.root, `request-${id}.json`),
           JSON.stringify({ args, ...(input ? { input: JSON.stringify(input) } : {}) }),
@@ -440,8 +469,9 @@ esac
         3,
       );
 
-      // 2. Close PR #204 (leaving 1 open PR #205 on the last page -> 1 available place) so #17 is
-      // selected as candidate while #21 waits for a place. Verify attest-plan + plan each read PR
+      // 2. Close PR #204 (leaving 1 open PR #205 on the last page for #18). Under "Counting live
+      // work in a terminal", an open PR alone consumes no background place, so #18 stays active
+      // while both #17 and #21 are selected as candidates. Verify attest-plan + plan each read PR
       // history ONCE and `plan` shares discovery across readAssessedPlan and replanRun.
       await writeState({ pullPages: makeThreePages("4".repeat(40), false) });
       const readyChallenge = await execute(["challenge-plan", run.runId]) as {
@@ -501,7 +531,11 @@ esac
       );
       assertEquals(
         planned.filter((item) => item.status === "candidate").map((item) => item.key),
-        [`${REPO.toLowerCase()}#17`],
+        [`${REPO.toLowerCase()}#17`, `${REPO.toLowerCase()}#21`],
+      );
+      assertEquals(
+        planned.find((item) => item.key === `${REPO.toLowerCase()}#18`)?.status,
+        "active",
       );
 
       // 3. Failure on a later page (page 2 returns HTTP 500 with private body):

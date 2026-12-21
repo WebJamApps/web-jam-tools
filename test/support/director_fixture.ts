@@ -121,6 +121,7 @@ export async function withDirectorFixture(
         env: (name) => env[name],
         readRoster: () => Promise.resolve([...FIXTURE_ROSTER]),
         readCallerAncestry: () => Promise.resolve(["bash", "codex", "tmux"]),
+        readExternalJobs: () => Promise.resolve([]),
         lockWaitMs: 5_000,
         ...extra,
       };

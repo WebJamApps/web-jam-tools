@@ -12,6 +12,7 @@ import {
   claimAssignment,
   claimRoutingLaunch,
   type DirectorOptions,
+  recordAgyWorkerStart,
   recordAssignmentProgress,
   recordOutcome,
   recordOutcomeAndQuestion,
@@ -51,6 +52,7 @@ export async function launchOpusFallback(
       number: number,
       model: string,
       home: string,
+      onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>,
     ) => Promise<import("./agy.ts").AgyOutcome>;
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
     fingerprint?: (path: string) => Promise<string>;
@@ -149,6 +151,20 @@ export async function launchOpusFallback(
       assignment.number,
       expected.model,
       home,
+      async (started) => {
+        if (![expected.model, "Gemini 4 Neon (High)"].includes(started.model)) {
+          throw new Error("The agy worker start did not match its fallback model");
+        }
+        await recordAgyWorkerStart(
+          runId,
+          intent.assignment,
+          intent.handoffId,
+          started.sessionRef,
+          expected.model,
+          started.cwd,
+          options.director,
+        );
+      },
     );
   } catch {
     outcome = { evidence: {}, turn: "unknown" };

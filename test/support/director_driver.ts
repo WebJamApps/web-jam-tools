@@ -31,6 +31,15 @@ const options = {
   env: (name: string) => env[name],
   readRoster: () => Promise.resolve([...FIXTURE_ROSTER]),
   readCallerAncestry: () => Promise.resolve(["bash", "codex", "tmux"]),
+  readExternalJobs: () => Promise.resolve([]),
+  readAllowanceBalances: () =>
+    Promise.resolve({
+      codex: [0.9],
+      "agy-gemini": [0.9],
+      "agy-claude-gpt": [0.9],
+      "claude-code": [0.9],
+    }),
+  allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "agy-claude-gpt": 0.1, "claude-code": 0.1 },
   lockWaitMs: 20_000,
 };
 

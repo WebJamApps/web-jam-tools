@@ -3,8 +3,20 @@ import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/revie
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { readNativeWorkers } from "./native_capacity.ts";
-import { nativeTaskName } from "./native_handoff.ts";
+import {
+  type NativeListing,
+  readNativeListing,
+  type readNativeWorkers,
+} from "./native_capacity.ts";
+import {
+  activeAllowanceReservations,
+  allowanceFitsWithReservations,
+  countTerminalLiveJobs,
+  DIRECTOR_TERMINAL_LIMIT,
+  nativeWorkersToListing,
+  readExternalLocalJobs,
+  resolveTerminalOrigin,
+} from "./terminal_capacity.ts";
 import { inspectToolCapacity, toolCapacity } from "./tool_capacity.ts";
 import { capacityQuestionText } from "./capacity_plan.ts";
 import {
@@ -27,7 +39,7 @@ import { listRuns, readRun } from "./store.ts";
 import {
   allowanceForWorker,
   type Assignment,
-  isActive,
+  assignmentKey,
   type RunRecord,
   type WorkerRef,
 } from "./record.ts";
@@ -101,6 +113,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   queue?: ReturnType<typeof githubQueueSource>;
   pullRequests?: PullRequestSource;
   native?: typeof readNativeWorkers;
+  nativeListing?: typeof readNativeListing;
   capacity?: (worker: WorkerRef) => Promise<boolean>;
   ranks?: typeof readReviewRanks;
   effort?: typeof codexEfforts;
@@ -131,37 +144,50 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       compareBaseToTip(comparison, oldTip, newTip);
     },
     inspect: queue.inspect,
-    async select(repository, number, worker, skill): Promise<PrSelection> {
+    async select(repository, number, worker, skill, directReview): Promise<PrSelection> {
       const { identity } = await requireOwnedRun(runId, options);
-      const native = await (dependencies.native ?? readNativeWorkers)(identity.sessionId, options);
       const runs = await listRuns(options);
       if (runs.some((entry) => "unreadable" in entry)) {
         throw new Error("Workstream ownership is unreadable");
       }
-      let occupied = native.length;
-      for (const entry of runs) {
-        if (!("record" in entry)) continue;
-        for (const active of entry.record.assignments.filter(isActive)) {
-          if (
-            entry.runId === runId && active.targetKind === "pr" &&
-            active.repository.toLowerCase() === repository.toLowerCase() && active.number === number
-          ) continue;
-          const handoff = active.handoffs.at(-1);
-          const task = active.worker.tool === "codex" && handoff
-            ? await nativeTaskName(
-              handoff.id,
-              active.repository,
-              active.number,
-              active.skill,
-              active.worker.model,
-              active.worker.effort,
-              active.prAction?.promptDigest,
-            )
-            : undefined;
-          if (!task || !native.some((path) => path.split("/").at(-1) === task)) occupied++;
+      const runRecords = runs.flatMap((entry) => "record" in entry ? [entry.record] : []);
+      const exclude = {
+        runId,
+        key: assignmentKey(repository, number, "pr"),
+        onlyIntended: true,
+      };
+      if (!directReview) {
+        let nativeListing: NativeListing;
+        if (dependencies.nativeListing) {
+          nativeListing = await dependencies.nativeListing(identity.sessionId, options);
+        } else if (dependencies.native) {
+          nativeListing = nativeWorkersToListing(
+            await dependencies.native(identity.sessionId, options),
+          );
+        } else if (options.readNativeListing) {
+          nativeListing = await options.readNativeListing(identity.sessionId, options);
+        } else {
+          nativeListing = await readNativeListing(identity.sessionId, options);
+        }
+        const currentTerminal = await resolveTerminalOrigin(options);
+        const externalJobs = await readExternalLocalJobs(currentTerminal, options);
+        const terminalReport = await countTerminalLiveJobs({
+          currentTerminal,
+          coordinatorSessionId: identity.sessionId,
+          runs: runRecords,
+          nativeListing,
+          externalJobs,
+          budget: DIRECTOR_TERMINAL_LIMIT,
+          exclude,
+        });
+        if (terminalReport.remaining < 1) {
+          throw new Error(
+            terminalReport.waitReason
+              ? `No workstream place is available: ${terminalReport.waitReason}`
+              : "No workstream place is available",
+          );
         }
       }
-      if (occupied >= 2) throw new Error("No workstream place is available");
       const { contributors, implementer, head, baseBranch, baseTip } = await assessedPrDetails(
         runId,
         { repo: repository, number },
@@ -242,6 +268,24 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           : { status: "available" as const };
         available = workerCheck.status === "available";
         reviewerAvailable = skill === "pr-review" || reviewCheck.status === "available";
+        if (options.readAllowanceBalances && (available || reviewerAvailable)) {
+          const balances = await options.readAllowanceBalances();
+          const reserved = activeAllowanceReservations(runRecords, exclude);
+          if (available && workerAllowance && balances[workerAllowance]?.length) {
+            available = allowanceFitsWithReservations({
+              remaining: balances[workerAllowance]!,
+              activeReserved: reserved.minimums[workerAllowance],
+              required: options.allowanceMinimums?.[workerAllowance],
+            });
+          }
+          if (reviewerAvailable && needsSeparateCodexReview && balances.codex?.length) {
+            reviewerAvailable = allowanceFitsWithReservations({
+              remaining: balances.codex,
+              activeReserved: reserved.minimums.codex,
+              required: options.allowanceMinimums?.codex,
+            });
+          }
+        }
         const resolvedAllowances: Allowance[] = [];
         if (workerAllowance && workerCheck.status !== "unknown") {
           resolvedAllowances.push(workerAllowance);

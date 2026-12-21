@@ -107,7 +107,10 @@ skill.
 - **MAX 2 CONCURRENT WORKSTREAMS PER TERMINAL**: Two live background jobs (e.g. a subagent + a
   headless agy dispatch) is the cap. When a THIRD thread (new discussion, dispatch, or background
   job) starts in the same session, the agent must WARN Josh first and propose a separate terminal —
-  never comply silently. - **ISSUE CITATIONS ALWAYS CARRY REPO + NUMBER + TITLE**: Every mention of a GitHub issue or PR — in
+  never comply silently. **Director exception:** Only a verified Director launch may use the
+  Director terminal limit; see "Counting live work in a terminal" in
+  `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`. Other workflows keep
+  the cap of two and count every live background job in that terminal. - **ISSUE CITATIONS ALWAYS CARRY REPO + NUMBER + TITLE**: Every mention of a GitHub issue or PR — in
   chat, in a commit message, in an issue/PR body, in a memory or queue file — must be written as
   `repo#number "title"`, e.g.
   `web-jam-back#998 "email subject or title still not easy for  me to see its target venue"`. **`#`

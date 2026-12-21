@@ -26,12 +26,14 @@ import {
   claimAssignment,
   claimContinuation,
   type DirectorOptions,
+  recordAgyWorkerStart,
   recordCodexTerminal,
   recordContinuation,
   recordOutcome,
   recordOutcomeAndQuestion,
   recordTransferOutcome,
 } from "./run.ts";
+import { agyWorkerIdle } from "./terminal_capacity.ts";
 
 async function repairTargetPrompt(target: VerifiedRepairTarget): Promise<string> {
   const { formatRepairTargetDelivery } = await import("./pr_handoff.ts");
@@ -797,6 +799,7 @@ export async function dispatchAgy(
       number: number,
       model: string,
       home: string,
+      onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>,
     ) => Promise<import("./agy.ts").AgyOutcome>;
     verifyWorktree?: (path: string, repo: string, number: number) => Promise<boolean>;
   },
@@ -900,11 +903,27 @@ export async function dispatchAgy(
     const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
     if (!home) throw new Error("HOME is unset");
     const launch = options.launch ?? (await import("./agy.ts")).runAgyTurn;
+    const onStart = async (started: { sessionRef: string; model: string; cwd: string }) => {
+      const display = `${family.displayStem} (High)`;
+      if (![request.worker.model, display].includes(started.model)) {
+        throw new Error("The agy worker start did not match its handoff model");
+      }
+      await recordAgyWorkerStart(
+        runId,
+        claim.key,
+        claim.handoffId,
+        started.sessionRef,
+        request.worker.model,
+        started.cwd,
+        options.director,
+      );
+    };
     outcome = await launch(
       request.repository.split("/")[1],
       request.number,
       request.worker.model,
       home,
+      onStart,
     );
   } catch {
     outcome = { evidence: {}, turn: "unknown" };
@@ -1019,17 +1038,6 @@ export async function verifyAgyWorktree(
   }
 }
 
-async function noAgyProcess(): Promise<boolean> {
-  const result = await new Deno.Command("pgrep", {
-    args: ["-x", "agy"],
-    stdout: "null",
-    stderr: "null",
-  }).output();
-  if (result.code === 0) return false;
-  if (result.code === 1) return true;
-  throw new Error("Cannot check Antigravity process state");
-}
-
 /** Process absence is only a veto check; the saved finished turn and provider record are also required. */
 export async function verifyStoppedWorker(
   assignment: Assignment,
@@ -1057,11 +1065,13 @@ export async function verifyStoppedWorker(
         await claudeSessionIdle(assignment.worker.sessionRef);
     }
     if (assignment.worker.tool === "agy") {
+      const worktree = assignment.worktree ?? assignment.prAction?.worktree;
       return await (await import("./agy.ts")).verifyAgySession(
         assignment.worker.sessionRef,
         assignment.worker.model,
         env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
-      ) && await noAgyProcess();
+        worktree,
+      ) && await agyWorkerIdle(assignment.worker.sessionRef, worktree, options);
     }
     return false;
   } catch {
@@ -1161,6 +1171,7 @@ export async function resumeAgy(
           session,
           model,
           env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
+          assignment.worktree,
         ));
     if (!await verify(worker.sessionRef, worker.model)) {
       throw new DirectorRefusal(
@@ -1168,8 +1179,14 @@ export async function resumeAgy(
         "Antigravity conversation evidence cannot be verified",
       );
     }
-    if (!await (options.isIdle ?? noAgyProcess)()) {
-      throw new DirectorRefusal("conflict", "An Antigravity process is still running");
+    if (
+      !await (options.isIdle ??
+        (() => agyWorkerIdle(worker.sessionRef!, assignment.worktree, options.director)))()
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The saved Antigravity conversation is still running",
+      );
     }
     before = await (options.fingerprint ?? worktreeFingerprint)(assignment.worktree);
     const expectedDigest =

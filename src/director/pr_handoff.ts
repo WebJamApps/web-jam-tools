@@ -72,6 +72,7 @@ export interface PrHandoffSource {
     number: number,
     worker: WorkerRef,
     skill: PrSelection["skill"],
+    directReview?: boolean,
   ): Promise<PrSelection>;
   /** Verify repository identity and worktree safety, returning a current SHA-256 fingerprint. */
   checkout(
@@ -307,6 +308,7 @@ export async function preparePrHandoff(
     worker: WorkerRef;
     worktree: string;
     instructions: string;
+    directReview?: true;
   },
   source: PrHandoffSource,
   options: DirectorOptions = {},
@@ -355,6 +357,7 @@ export async function preparePrHandoff(
       target.number,
       target.worker,
       target.skill,
+      target.directReview,
     );
     if (
       !selection || selection.eligible !== true || selection.workerSettingsVerified !== true ||
@@ -403,6 +406,7 @@ export async function preparePrHandoff(
     action: initial.selection.action,
     reviewer: initial.selection.reviewer,
     promptDigest: await invocationDigest(prompt),
+    ...(target.directReview ? { directReview: true as const } : {}),
   };
   const claim = await claimPullRequestAction(
     runId,
@@ -586,6 +590,7 @@ export async function launchPrHandoff(
             started.sessionRef,
             worker.model,
             options.director,
+            started.cwd,
           );
         },
       });

@@ -114,6 +114,7 @@ export async function runAgyTurn(
   number: number,
   model: string,
   home: string,
+  onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>,
 ): Promise<AgyOutcome> {
   const wrapper = `${home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
@@ -128,7 +129,7 @@ export async function runAgyTurn(
   } catch {
     return { evidence: { notStarted: true }, turn: "failed" };
   }
-  return await collectAgyTurn(child);
+  return await collectAgyTurn(child, undefined, onStart);
 }
 
 /** Launch only the reserved PR handoff through the one-use, credential-scrubbed wrapper. */
@@ -265,6 +266,7 @@ export async function runAgyTransfer(input: {
   model: string;
   cwd: string;
   prompt: string;
+  onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>;
 }): Promise<AgyOutcome> {
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
@@ -287,7 +289,7 @@ export async function runAgyTransfer(input: {
   } catch {
     return { evidence: { notStarted: true }, turn: "failed" };
   }
-  return await collectAgyTurn(child);
+  return await collectAgyTurn(child, undefined, input.onStart);
 }
 
 /** Corroborate a saved conversation with its per-conversation hook evidence. */
@@ -295,6 +297,7 @@ export async function verifyAgySession(
   session: string,
   model: string,
   recordPath: string,
+  expectedWorktree?: string,
 ): Promise<boolean> {
   const { ALLOWED_AGY_MODELS } = await import("../../hooks/lib/check_agy_model.ts");
   const allowed = ALLOWED_AGY_MODELS.find((entry) => entry.slug === model);
@@ -305,7 +308,9 @@ export async function verifyAgySession(
   if (records.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry))) {
     return false;
   }
-  const matched = records.filter((entry) => entry.conversationId === session);
+  const matched = records.filter((entry) =>
+    typeof entry.conversationId === "string" && entry.conversationId === session
+  );
   if (
     !matched.length ||
     matched.some((entry) =>
@@ -315,7 +320,19 @@ export async function verifyAgySession(
   ) return false;
   const paths = new Set(matched.map((entry) => entry.transcriptPath as string));
   if (paths.size !== 1) return false;
-  const latest = matched.at(-1)!;
-  if (latest.modelName !== allowed.slug && latest.modelName !== allowed.displayName) return false;
+  if (
+    matched.some((entry) =>
+      entry.modelName !== allowed.slug && entry.modelName !== allowed.displayName
+    )
+  ) return false;
+  if (expectedWorktree) {
+    const expectedReal = await Deno.realPath(expectedWorktree).catch(() => expectedWorktree);
+    for (const entry of matched) {
+      if (typeof entry.cwd === "string" && entry.cwd.trim()) {
+        const entryReal = await Deno.realPath(entry.cwd).catch(() => entry.cwd as string);
+        if (entryReal !== expectedReal) return false;
+      }
+    }
+  }
   return (await Deno.stat([...paths][0])).isFile;
 }

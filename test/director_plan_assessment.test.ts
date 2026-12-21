@@ -7,14 +7,32 @@ import {
   challengeOperatorLimit,
   inspectOperatorCapacity,
 } from "../src/director/operator_capacity.ts";
-import { githubPlanSource, planningCapacities } from "../src/director/plan_assessment.ts";
-import { startRun } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
-import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
+import {
+  githubPlanSource,
+  planningCapacities,
+  readAssessedPlan,
+} from "../src/director/plan_assessment.ts";
+import {
+  claimAssignment,
+  claimPullRequestAction,
+  recordOutcome,
+  refreshPullRequestRun,
+  startRun,
+} from "../src/director/run.ts";
+import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import { nativeTaskName } from "../src/director/native_handoff.ts";
+import {
+  countTerminalLiveJobs,
+  DIRECTOR_TERMINAL_LIMIT,
+  resolveTerminalOrigin,
+} from "../src/director/terminal_capacity.ts";
+import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
   EPIC_SCOPE,
   HUMAN_META,
   SESSION_A,
+  SESSION_B,
+  SESSION_C,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 
@@ -444,6 +462,118 @@ Deno.test("live planning accepts only scoped judgments and invalidates changed e
     );
   }));
 
+Deno.test("issue plans hold non-Codex reviewers without consuming a competing Neon worker", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const director = fixture.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, director);
+    const discover: typeof discoverFixture = async (scope) => {
+      const snapshot = await discoverWithLabels(["Terra"])(scope);
+      const root = snapshot.selected[0];
+      const neon = { ...snapshot.issues[1], ref: { repo, number: 2356 }, labels: ["Neon"] };
+      return {
+        ...snapshot,
+        selected: [...snapshot.selected, neon],
+        issues: [...snapshot.issues, neon],
+        children: [...snapshot.children, { parent: root.ref, child: neon.ref }],
+        dependencyClear: [...snapshot.dependencyClear, neon],
+      };
+    };
+    let codexRemaining = 0.9;
+    const source = {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve([]),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: [codexRemaining] },
+          "claude-code": { status: "available" as const, remaining: [0.9] },
+          "agy-gemini": { status: "available" as const, remaining: [0.15] },
+          "agy-claude-gpt": { status: "available" as const, remaining: [0.9] },
+        }),
+    };
+    const options = {
+      director,
+      discover,
+      planSource: source,
+      codexCapacity: () => Promise.resolve({ status: "available" as const }),
+      agyGeminiUsage: () => Promise.resolve({ status: "available" as const }),
+      reviewRanks: () => Promise.resolve({ terra: 1, neon: 2, astra: 5, sol: 4, luna: 3 }),
+    };
+    const terraKey = `${repo.toLowerCase()}#2355`, neonKey = `${repo.toLowerCase()}#2356`;
+    const baseChoice = { effort: "high", minutes: 30, uncertain: false, fitsCapacity: true };
+    const terra = {
+      ...baseChoice,
+      key: terraKey,
+      worker: "gpt-6.1-terra",
+      tool: "codex",
+      reviewer: "Neon",
+    };
+    const neon = {
+      ...baseChoice,
+      key: neonKey,
+      worker: "gemini-4-neon-high",
+      tool: "agy",
+      reviewer: "Astra",
+    };
+    const challenge = await directorCommand(["challenge-plan", run.runId], options) as {
+      digest: string;
+    };
+    const attest = (choices: unknown[]) =>
+      directorCommand(["attest-plan", run.runId], {
+        ...options,
+        assessmentInput: {
+          digest: challenge.digest,
+          places: 2,
+          minimums: { codex: 0.1, "agy-gemini": 0.1 },
+          choices,
+        },
+      });
+    await attest([terra, neon]);
+    const plan = await directorCommand(["plan", run.runId], options) as Array<
+      { key: string; status: string }
+    >;
+    assertEquals(plan.find((item) => item.key === terraKey)?.status, "waiting");
+    assertEquals(
+      plan.find((item) => item.key === neonKey)?.status,
+      "candidate",
+      JSON.stringify(plan),
+    );
+    const evidence = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(evidence.choices[terraKey][0].reviewerAvailable, false);
+    assertEquals(evidence.choices[neonKey][0].reviewerAvailable, true);
+
+    await attest(
+      ["Neon", "Hydrogen", "Carbon", "Opus", "Haiku"].map((reviewer) => ({ ...terra, reviewer })),
+    );
+    const unsupported = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(unsupported.choices[terraKey].map((choice) => choice.reviewerAvailable), [
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    await attest(["Astra", "Terra", "Sol", "Luna"].map((reviewer) => ({ ...neon, reviewer })));
+    const codexReviewers = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(codexReviewers.choices[neonKey].map((choice) => choice.reviewerAvailable), [
+      true,
+      true,
+      true,
+      true,
+    ]);
+    assertEquals(codexReviewers.reviewerSlots.Astra, 2);
+    codexRemaining = 0.05;
+    const scarce = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(scarce.choices[neonKey].map((choice) => choice.reviewerAvailable), [
+      false,
+      false,
+      false,
+      false,
+    ]);
+    assertEquals(scarce.reviewerSlots.Astra, 0);
+  }));
+
 Deno.test("human-only steps stay visible without requiring a worker checkout", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
@@ -870,4 +1000,644 @@ Deno.test("weekly-only Codex account response drives planning, fallback, long-wa
       const claudeState = await inspectOperatorCapacity(run.runId, "claude-code", director());
       assertEquals(claudeState.resetAt, "2026-12-23T00:00:00.000Z");
     }
+  }));
+
+Deno.test("Counting live work in a terminal: 3-place limit, deduplication, idle finished worker, legacy origin, terminal change, and reviewer cap", () =>
+  withDirectorFixture(async (fixture) => {
+    const tmuxEnvA = "/tmp/tmux-1000/default,4444,0";
+    const paneA = "%11";
+    const paneB = "%22";
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "work");
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, "prs web-jam-tools");
+
+    const makeOpts = (
+      session: string,
+      pane: string,
+      extra: Partial<Parameters<typeof fixture.options>[1]> = {},
+    ) =>
+      fixture.options(session, {
+        env: (name) =>
+          name === "TMUX" ? tmuxEnvA : name === "TMUX_PANE" ? pane : fixture.env(session)[name],
+        readTmuxPane: (_tmux, requestedPane) =>
+          Promise.resolve({
+            socketPath: "/tmp/tmux-1000/default",
+            serverPid: 4444,
+            paneId: requestedPane,
+            paneTty: requestedPane === paneA ? "/dev/pts/11" : "/dev/pts/22",
+            panePid: 4445,
+          }),
+        readCallerPids: () => Promise.resolve([4446, 4445, 4444, 1]),
+        readAllowanceBalances: () =>
+          Promise.resolve({ codex: [0.9], "agy-gemini": [0.9], "claude-code": [0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "claude-code": 0.1 },
+        ...extra,
+      });
+
+    // Verify tmux server + pane origin resolution and reject mismatched/forged pane.
+    const originA = await resolveTerminalOrigin(makeOpts(SESSION_A, paneA));
+    assertEquals(originA?.id, "tmux:/tmp/tmux-1000/default:4444:%11");
+    const forged = await resolveTerminalOrigin(
+      makeOpts(SESSION_A, paneA, {
+        readTmuxPane: () =>
+          Promise.resolve({
+            socketPath: "/tmp/tmux-1000/default",
+            serverPid: 9999,
+            paneId: paneA,
+            paneTty: "/dev/pts/11",
+          }),
+      }),
+    );
+    assertEquals(forged, undefined);
+    const otherPane = await resolveTerminalOrigin(
+      makeOpts(SESSION_A, paneA, {
+        readCallerPids: () => Promise.resolve([4446, 9999, 4444, 1]),
+      }),
+    );
+    assertEquals(otherPane, undefined);
+
+    const optsA = makeOpts(SESSION_A, paneA);
+    const optsB = makeOpts(SESSION_B, paneB);
+    const epicRun = await startRun(EPIC_SCOPE, optsA);
+    const prRun = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, optsB);
+    const head = "a".repeat(40), base = "b".repeat(40);
+    const prObj = (n: number) => ({
+      repository: repo,
+      number: n,
+      title: `PR ${n}`,
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+    });
+    await refreshPullRequestRun(
+      prRun.runId,
+      {
+        open: () => Promise.resolve([prObj(1), prObj(2)]),
+        read: (_r, n) => Promise.resolve(prObj(n)),
+        baseTip: () => Promise.resolve(base),
+      },
+      optsB,
+    );
+
+    // Leave two finished repairs awaiting publication in Terminal B (PR run).
+    for (const num of [1, 2]) {
+      const h = crypto.randomUUID();
+      const c = await claimPullRequestAction(
+        prRun.runId,
+        {
+          repository: repo,
+          number: num,
+          targetKind: "pr",
+          skill: "fix-pr",
+          worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+          pullRequest: { number: num },
+          prAction: {
+            head,
+            baseBranch: "dev",
+            baseTip: base,
+            promptDigest: "c".repeat(64),
+            worktree: `/tmp/fix-pr-${num}`,
+            worktreeDigest: "d".repeat(64),
+            action: "repair-base",
+            reviewer: "Astra",
+          },
+        },
+        h,
+        optsB,
+      );
+      await recordOutcome(prRun.runId, c.key, c.handoffId, {
+        reportedModel: "gemini-4-hydrogen-high",
+        observedEffort: "high",
+        sessionRef: `conv-repair-${num}`,
+        turnStatus: "finished",
+      }, optsB);
+    }
+
+    // Build a 4-issue Epic snapshot in Terminal A (plus Epic root #2352 and open prerequisite PR on #2359).
+    const epicRoot = {
+      ref: { repo, number: 2352 },
+      title: "Director Epic",
+      body: "",
+      state: "open" as const,
+      epic: true,
+      priority: null,
+      labels: [],
+    };
+    const makeIssue = (number: number, labels: string[] = ["Terra"]) => ({
+      ref: { repo, number },
+      title: `Issue ${number}`,
+      body: "",
+      state: "open" as const,
+      epic: false,
+      priority: null,
+      labels,
+    });
+    const fourIssues = [2355, 2356, 2357, 2358].map((n) => makeIssue(n));
+    const openPrereq = makeIssue(2359);
+    const snapshot = {
+      selected: [epicRoot],
+      issues: [epicRoot, openPrereq, ...fourIssues],
+      children: [openPrereq, ...fourIssues].map((item) => ({
+        parent: epicRoot.ref,
+        child: item.ref,
+      })),
+      dependencies: [],
+      dependencyClear: [openPrereq, ...fourIssues],
+      cycles: [],
+      unverified: [],
+      selectedComplete: true,
+    };
+
+    let codexRemaining = [0.9];
+    let nativeListing: Record<string, "running" | "idle" | "completed" | "failed"> = {
+      "/root": "running",
+    };
+    let externalJobs: Array<{
+      id: string;
+      tool?: "codex" | "claude-code" | "agy" | "helper";
+      nativePath?: string;
+      terminalOrigin?: typeof originA;
+    }> = [];
+
+    const makePlanOpts = (dir = optsA) => ({
+      director: {
+        ...dir,
+        readExternalJobs: () => Promise.resolve(externalJobs),
+      },
+      discover: () => Promise.resolve(snapshot),
+      planSource: {
+        inspect: (issue: { ref: { number: number } }) =>
+          Promise.resolve(issue.ref.number === 2359 ? "active" as const : "clean" as const),
+        nativeListing: () => Promise.resolve(nativeListing),
+        capacities: () =>
+          Promise.resolve({
+            codex: { status: "available" as const, remaining: codexRemaining },
+            "claude-code": { status: "unknown" as const, remaining: [] },
+            "agy-gemini": { status: "available" as const, remaining: [0.9, 0.9] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          }),
+      },
+      codexCapacity: () => Promise.resolve({ status: "available" as const }),
+      reviewRanks: () => Promise.resolve({ terra: 1, astra: 5 }),
+    });
+
+    const choices = fourIssues.map((item, idx) => ({
+      key: `${repo.toLowerCase()}#${item.ref.number}`,
+      worker: "gpt-6.1-terra",
+      tool: "codex" as const,
+      effort: "high",
+      reviewer: "Astra",
+      minutes: 40 - idx * 5,
+      uncertain: true,
+      fitsCapacity: true,
+    }));
+
+    const challenge = await directorCommand(["challenge-plan", epicRun.runId], makePlanOpts()) as {
+      digest: string;
+      terminalCapacity: {
+        limit: number;
+        occupied: number;
+        remaining: number;
+        finishedClaimCount: number;
+      };
+    };
+    assertEquals(challenge.terminalCapacity.limit, DIRECTOR_TERMINAL_LIMIT);
+    assertEquals(challenge.terminalCapacity.occupied, 0);
+    assertEquals(challenge.terminalCapacity.remaining, 3);
+    assertEquals(challenge.terminalCapacity.finishedClaimCount, 2);
+
+    // Reject places > 3.
+    await assertRejects(
+      () =>
+        directorCommand(["attest-plan", epicRun.runId], {
+          ...makePlanOpts(),
+          assessmentInput: {
+            digest: challenge.digest,
+            places: 4,
+            minimums: { codex: 0.1 },
+            choices,
+          },
+        }),
+      Error,
+      "malformed",
+    );
+
+    // Admit 3 of 4 in empty Terminal A while open prerequisite #2359 consumes 0 places!
+    await directorCommand(["attest-plan", epicRun.runId], {
+      ...makePlanOpts(),
+      assessmentInput: {
+        digest: challenge.digest,
+        places: 3,
+        minimums: { codex: 0.1 },
+        choices,
+      },
+    });
+    const plan3 = await directorCommand(["plan", epicRun.runId], makePlanOpts()) as Array<{
+      key: string;
+      status: string;
+      reason: string;
+    }>;
+    assertEquals(plan3.filter((r) => r.status === "candidate").length, 3);
+    assertEquals(plan3.find((r) => r.key === `${repo.toLowerCase()}#2359`)?.status, "active");
+    assertEquals(plan3.find((r) => r.key === `${repo.toLowerCase()}#2358`)?.status, "waiting");
+
+    // Reviewer capacity for just 1 job (codexRemaining = [0.15], minimum = 0.1 -> 1 Astra slot).
+    codexRemaining = [0.15];
+    const plan1Reviewer = await directorCommand(["plan", epicRun.runId], makePlanOpts()) as Array<{
+      key: string;
+      status: string;
+      reason: string;
+    }>;
+    assertEquals(plan1Reviewer.filter((r) => r.status === "candidate").length, 1);
+    assertEquals(
+      plan1Reviewer.filter((r) => r.reason === "Waiting for an independent reviewer").length,
+      3,
+    );
+    codexRemaining = [0.9];
+
+    // Helper visible TWICE (in both nativeListing and externalJobs) is counted ONCE!
+    nativeListing = { "/root": "running", "/root/standalone-helper": "running" };
+    externalJobs = [{
+      id: "helper-1",
+      tool: "helper",
+      nativePath: "/root/standalone-helper",
+      terminalOrigin: originA,
+    }];
+    const chHelper = await directorCommand(["challenge-plan", epicRun.runId], makePlanOpts()) as {
+      digest: string;
+      terminalCapacity: { occupied: number; remaining: number };
+    };
+    assertEquals(chHelper.terminalCapacity.occupied, 1);
+    assertEquals(chHelper.terminalCapacity.remaining, 2);
+
+    // Idle native worker with a verified finished turn releases its place!
+    const finishedClaim = await claimAssignment(epicRun.runId, {
+      repository: repo,
+      number: 990,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, optsA);
+    await recordOutcome(epicRun.runId, finishedClaim.key, finishedClaim.handoffId, {
+      reportedModel: "gpt-6.1-terra",
+      observedEffort: "high",
+      sessionRef: "worker-finished-990",
+      turnStatus: "finished",
+    }, optsA);
+    const finishedTask = await nativeTaskName(
+      finishedClaim.handoffId,
+      repo,
+      990,
+      "work-issue",
+      "gpt-6.1-terra",
+      "high",
+    );
+    nativeListing = {
+      "/root": "running",
+      [`/root/${finishedTask}`]: "idle",
+    };
+    externalJobs = [];
+    const savedEpic = await readRun(epicRun.runId, optsA);
+    if (!("record" in savedEpic)) throw new Error("missing epic");
+    const idleReport = await countTerminalLiveJobs({
+      currentTerminal: originA,
+      coordinatorSessionId: SESSION_A,
+      runs: [savedEpic.record],
+      nativeListing,
+    });
+    assertEquals(idleReport.occupied, 0);
+    assertEquals(idleReport.finishedClaimCount, 1);
+
+    // Interrupted launch (status: intended) + legacy record without origin (no terminalOrigin, no turnStatus)
+    // both fail closed and count in this terminal!
+    const pendingClaim = await claimAssignment(epicRun.runId, {
+      repository: repo,
+      number: 991,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, optsA);
+    const legacyClaim = await claimAssignment(epicRun.runId, {
+      repository: repo,
+      number: 992,
+      skill: "work-issue",
+      worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+    }, optsA);
+    await recordOutcome(epicRun.runId, legacyClaim.key, legacyClaim.handoffId, {
+      reportedModel: "claude-opus-5-5",
+      observedEffort: "high",
+      sessionRef: "legacy-claude-992",
+    }, optsA);
+    // Strip terminalOrigin to simulate an older saved record without an origin.
+    const latestEpic = await readRun(epicRun.runId, optsA);
+    if (!("record" in latestEpic)) throw new Error("missing epic");
+    const stripped = structuredClone(latestEpic.record);
+    const legacyAssignment = stripped.assignments.find((a) => a.number === 992)!;
+    delete legacyAssignment.handoffs[0].terminalOrigin;
+    await saveRecord(stripped, optsA);
+
+    const mixedReport = await countTerminalLiveJobs({
+      currentTerminal: originA,
+      coordinatorSessionId: SESSION_A,
+      runs: [stripped],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(mixedReport.occupied, 2);
+    assertEquals(mixedReport.jobs.some((j) => j.kind === "pending-launch"), true);
+    assertEquals(mixedReport.jobs.some((j) => j.kind === "unattributed-origin"), true);
+
+    // Change of terminal: in Terminal B, pendingClaim (originA) is elsewhere (0 places in B),
+    // while legacyAssignment (no origin) still fails closed (1 place in B)!
+    const originB = await resolveTerminalOrigin(optsB);
+    const reportInB = await countTerminalLiveJobs({
+      currentTerminal: originB,
+      coordinatorSessionId: SESSION_B,
+      runs: [stripped],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(reportInB.occupied, 1);
+    assertEquals(reportInB.elsewhereCount, 1);
+
+    // Fresh conversation SESSION_C in the SAME terminal A inherits its live jobs!
+    await fixture.session(SESSION_C);
+    const reportSameTerminalNewSession = await countTerminalLiveJobs({
+      currentTerminal: originA,
+      coordinatorSessionId: SESSION_C,
+      runs: [stripped],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(reportSameTerminalNewSession.occupied, 2);
+    assertEquals(pendingClaim.key, `${repo}#991`);
+  }));
+
+Deno.test("When another Director owns the work: Two Directors trial with finished repair, uncertain review, dependent issue, and independent pickup", () =>
+  withDirectorFixture(async (fixture) => {
+    const term1 = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/default:88:%1",
+      tmuxSocket: "/tmp/tmux-1000/default",
+      tmuxServerPid: 88,
+      tmuxPane: "%1",
+      tty: "/dev/pts/1",
+    };
+    const term2 = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/default:88:%2",
+      tmuxSocket: "/tmp/tmux-1000/default",
+      tmuxServerPid: 88,
+      tmuxPane: "%2",
+      tty: "/dev/pts/2",
+    };
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, "work");
+    const opts1 = fixture.options(SESSION_A, { readTerminalOrigin: () => Promise.resolve(term1) });
+    const opts2 = fixture.options(SESSION_B, { readTerminalOrigin: () => Promise.resolve(term2) });
+
+    const head = "a".repeat(40), base = "b".repeat(40);
+    const prRun = await startRun({ kind: "prs", repository: repo, goal: "PR queue" }, opts1);
+    const pr1 = {
+      repository: repo,
+      number: 71,
+      title: "Finished repair",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      head,
+      base,
+      baseBranch: "dev",
+    };
+    const pr2 = { ...pr1, number: 72, title: "Uncertain review" };
+    await refreshPullRequestRun(
+      prRun.runId,
+      {
+        open: () => Promise.resolve([pr1, pr2]),
+        read: (_r, n) => Promise.resolve(n === 71 ? pr1 : pr2),
+        baseTip: () => Promise.resolve(base),
+      },
+      opts1,
+    );
+    // Terminal 1: finished repair + uncertain review.
+    const r1 = await claimPullRequestAction(
+      prRun.runId,
+      {
+        repository: repo,
+        number: 71,
+        targetKind: "pr",
+        skill: "fix-pr",
+        worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+        pullRequest: { number: 71 },
+        prAction: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          promptDigest: "c".repeat(64),
+          worktree: "/tmp/fix-pr-71",
+          worktreeDigest: "d".repeat(64),
+          action: "repair-base",
+          reviewer: "Astra",
+        },
+      },
+      crypto.randomUUID(),
+      opts1,
+    );
+    await recordOutcome(prRun.runId, r1.key, r1.handoffId, {
+      reportedModel: "gemini-4-hydrogen-high",
+      observedEffort: "high",
+      sessionRef: "conv-r71",
+      turnStatus: "finished",
+    }, opts1);
+    const r2 = await claimPullRequestAction(
+      prRun.runId,
+      {
+        repository: repo,
+        number: 72,
+        targetKind: "pr",
+        skill: "pr-review",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+        pullRequest: { number: 72 },
+        prAction: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          promptDigest: "e".repeat(64),
+          worktree: "/tmp/review-pr-72",
+          worktreeDigest: "f".repeat(64),
+          action: "review",
+          reviewer: "Neon",
+        },
+      },
+      crypto.randomUUID(),
+      opts1,
+    );
+    await recordOutcome(prRun.runId, r2.key, r2.handoffId, { exitCode: 1 }, opts1);
+
+    const prStateSnapshot = await Deno.readTextFile(
+      runPaths(prRun.runId, { stateDir: fixture.stateDir }).state,
+    );
+
+    // Terminal 2: Helium Epic with prerequisite #2355 (open PR), dependent #2356, independent #2357.
+    const epicRun = await startRun(EPIC_SCOPE, opts2);
+    let prereqOpen = true;
+    const makeDiscover = () => () => {
+      const epicRoot = {
+        ref: { repo, number: 2352 },
+        title: "Director Epic",
+        body: "",
+        state: "open" as const,
+        epic: true,
+        priority: null,
+        labels: [],
+      };
+      const prereq = {
+        ref: { repo, number: 2355 },
+        title: "Prerequisite",
+        body: "",
+        state: prereqOpen ? "open" as const : "closed" as const,
+        epic: false,
+        priority: null,
+        labels: ["Terra"],
+      };
+      const dep = {
+        ref: { repo, number: 2356 },
+        title: "Dependent",
+        body: "",
+        state: "open" as const,
+        epic: false,
+        priority: null,
+        labels: ["Terra"],
+      };
+      const indep = {
+        ref: { repo, number: 2357 },
+        title: "Independent",
+        body: "",
+        state: "open" as const,
+        epic: false,
+        priority: null,
+        labels: ["Terra"],
+      };
+      return Promise.resolve({
+        selected: [epicRoot],
+        issues: [epicRoot, prereq, dep, indep],
+        children: [prereq, dep, indep].map((item) => ({ parent: epicRoot.ref, child: item.ref })),
+        dependencies: prereqOpen ? [{ issue: dep.ref, blockedBy: prereq.ref }] : [],
+        dependencyClear: prereqOpen ? [prereq, indep] : [dep, indep],
+        cycles: [],
+        unverified: [],
+        selectedComplete: true,
+      });
+    };
+    const makeOpts2 = () => ({
+      director: opts2,
+      discover: makeDiscover(),
+      planSource: {
+        inspect: (issue: { ref: { number: number } }) =>
+          Promise.resolve(issue.ref.number === 2355 ? "active" as const : "clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities,
+      },
+      codexCapacity: () => Promise.resolve({ status: "available" as const }),
+      reviewRanks: () => Promise.resolve({ terra: 1, astra: 5 }),
+    });
+    const ch = await directorCommand(["challenge-plan", epicRun.runId], makeOpts2()) as {
+      digest: string;
+    };
+    await directorCommand(["attest-plan", epicRun.runId], {
+      ...makeOpts2(),
+      assessmentInput: {
+        digest: ch.digest,
+        places: 3,
+        minimums: { codex: 0.1 },
+        choices: [
+          {
+            key: `${repo.toLowerCase()}#2356`,
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 25,
+            uncertain: false,
+            fitsCapacity: true,
+          },
+          {
+            key: `${repo.toLowerCase()}#2357`,
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 20,
+            uncertain: false,
+            fitsCapacity: true,
+          },
+        ],
+      },
+    });
+    const plan = await directorCommand(["plan", epicRun.runId], makeOpts2()) as Array<{
+      key: string;
+      status: string;
+      blockedBy?: string[];
+    }>;
+    assertEquals(plan.find((i) => i.key === `${repo.toLowerCase()}#2357`)?.status, "candidate");
+    assertEquals(plan.find((i) => i.key === `${repo.toLowerCase()}#2356`)?.status, "waiting");
+    assertEquals(plan.find((i) => i.key === `${repo.toLowerCase()}#2356`)?.blockedBy, [
+      `${repo.toLowerCase()}#2355`,
+    ]);
+    // Zero changes to Terminal 1's PR queue, zero questions/alerts in Terminal 2!
+    assertEquals(
+      await Deno.readTextFile(runPaths(prRun.runId, { stateDir: fixture.stateDir }).state),
+      prStateSnapshot,
+    );
+    const savedEpic = await readRun(epicRun.runId, opts2);
+    if (!("record" in savedEpic)) throw new Error("missing epic");
+    assertEquals(savedEpic.record.pendingQuestions.length, 0);
+    assertEquals(savedEpic.record.coordinatorAlerts ?? [], []);
+
+    // Once the prerequisite clears, #2356 becomes eligible after re-assessment!
+    prereqOpen = false;
+    const chAfter = await directorCommand(["challenge-plan", epicRun.runId], makeOpts2()) as {
+      digest: string;
+    };
+    await directorCommand(["attest-plan", epicRun.runId], {
+      ...makeOpts2(),
+      assessmentInput: {
+        digest: chAfter.digest,
+        places: 3,
+        minimums: { codex: 0.1 },
+        choices: [
+          {
+            key: `${repo.toLowerCase()}#2356`,
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 25,
+            uncertain: false,
+            fitsCapacity: true,
+          },
+          {
+            key: `${repo.toLowerCase()}#2357`,
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 20,
+            uncertain: false,
+            fitsCapacity: true,
+          },
+        ],
+      },
+    });
+    const planAfter = await directorCommand(["plan", epicRun.runId], makeOpts2()) as Array<{
+      key: string;
+      status: string;
+    }>;
+    assertEquals(
+      planAfter.find((i) => i.key === `${repo.toLowerCase()}#2356`)?.status,
+      "candidate",
+    );
   }));

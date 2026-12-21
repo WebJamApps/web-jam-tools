@@ -91,6 +91,8 @@ Deno.test("Antigravity PR launch binds the exact handoff, target, prompt and ref
       head: () => Promise.resolve(head),
       clean: () => Promise.resolve(true),
       origin: () => Promise.resolve("https://github.com/WebJamApps/web-jam-tools.git"),
+      readAgyProcesses: () =>
+        Promise.resolve([{ pid: 91, cwd: "/tmp/unrelated", conversationId: "other-neon" }]),
     };
     assertEquals(
       await verifyAndConsumeAgyPr(
@@ -153,137 +155,148 @@ Deno.test("Antigravity PR launch binds the exact handoff, target, prompt and ref
     );
   }));
 
-Deno.test("Antigravity PR guard records durable pre-start refusal on busy or changed refs and blocks later consumption", () =>
-  withDirectorFixture(async (fixture) => {
-    await fixture.session(SESSION_A);
-    await fixture.invocation(SESSION_A, "prs web-jam-tools");
-    const options = fixture.options(SESSION_A);
-    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
-    const pr = {
-      repository: repo,
-      number: 9,
-      title: "PR",
-      state: "open" as const,
-      draft: false,
-      owner: "author",
-      headRepository: repo,
-      head,
-      base,
-      baseBranch: "dev",
-    };
-    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
-    const model = "gemini-4-neon-high", digest = "c".repeat(64);
-    const pullRequests = {
-      open: () => Promise.resolve([pr]),
-      read: () => Promise.resolve(pr),
-      baseTip: () => Promise.resolve(base),
-    };
-    const source = {
-      pullRequests,
-      inspect: () =>
-        Promise.resolve({
-          pullRequest: pr,
-          currentBaseTip: base,
-          activeAuthor: false,
-          repairInProgress: false,
-          repairAccess: "allowed" as const,
-          branch: { head, baseTip: base, state: "current" as const },
-          version: { head, baseTip: base, state: "not-applicable" as const },
-          review: {
-            findings: { reviews: [], comments: [] },
-            head,
-            reviewedHead: "",
-            baseTip: base,
-            reviewedBaseTip: "",
-            reviewer: "",
-            independent: null,
-            checks: "passed" as const,
-            mergeable: "clean" as const,
-          },
-        }),
-      select: () =>
-        Promise.resolve({
-          eligible: true,
-          workerSettingsVerified: true,
-          contributors: ["Terra"],
+for (const refusal of ["busy", "capacity"] as const) {
+  Deno.test(`Antigravity PR guard records a durable ${refusal} refusal and blocks later consumption`, () =>
+    withDirectorFixture(async (fixture) => {
+      await fixture.session(SESSION_A);
+      await fixture.invocation(SESSION_A, "prs web-jam-tools");
+      const options = fixture.options(SESSION_A);
+      const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+      const pr = {
+        repository: repo,
+        number: 9,
+        title: "PR",
+        state: "open" as const,
+        draft: false,
+        owner: "author",
+        headRepository: repo,
+        head,
+        base,
+        baseBranch: "dev",
+      };
+      const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+      const model = "gemini-4-neon-high", digest = "c".repeat(64);
+      const pullRequests = {
+        open: () => Promise.resolve([pr]),
+        read: () => Promise.resolve(pr),
+        baseTip: () => Promise.resolve(base),
+      };
+      const source = {
+        pullRequests,
+        inspect: () =>
+          Promise.resolve({
+            pullRequest: pr,
+            currentBaseTip: base,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+            branch: { head, baseTip: base, state: "current" as const },
+            version: { head, baseTip: base, state: "not-applicable" as const },
+            review: {
+              findings: { reviews: [], comments: [] },
+              head,
+              reviewedHead: "",
+              baseTip: base,
+              reviewedBaseTip: "",
+              reviewer: "",
+              independent: null,
+              checks: "passed" as const,
+              mergeable: "clean" as const,
+            },
+          }),
+        select: () =>
+          Promise.resolve({
+            eligible: true,
+            workerSettingsVerified: true,
+            contributors: ["Terra"],
+            model,
+            skill: "pr-review" as const,
+            action: "review" as const,
+            reviewer: "Neon",
+            reason: "Independent reviewer",
+          }),
+        checkout: () => Promise.resolve(digest),
+        stopped: () => Promise.resolve(true),
+      };
+      const target = {
+        repository: repo,
+        number: 9,
+        skill: "pr-review" as const,
+        worker: { tool: "agy" as const, model, effort: "high" },
+        worktree: "/tmp/fixture-9",
+        instructions: "Review independently.",
+      };
+      const handoff = await preparePrHandoff(run.runId, target, source, options);
+      const guard = {
+        ...options,
+        source: pullRequests,
+        realPath: (path: string) => Promise.resolve(path),
+        fingerprint: () => Promise.resolve(digest),
+        isolated: () => Promise.resolve(true),
+        head: () => Promise.resolve(head),
+        clean: () => Promise.resolve(true),
+        origin: () => Promise.resolve("https://github.com/WebJamApps/web-jam-tools.git"),
+        readAgyProcesses: () => Promise.resolve([]),
+      };
+      // A verified pre-start refusal must preserve the hold without consuming the launch.
+      assertEquals(
+        await verifyAndConsumeAgyPr(
+          run.runId,
+          handoff.key,
+          handoff.handoffId,
           model,
-          skill: "pr-review" as const,
-          action: "review" as const,
-          reviewer: "Neon",
-          reason: "Independent reviewer",
-        }),
-      checkout: () => Promise.resolve(digest),
-      stopped: () => Promise.resolve(true),
-    };
-    const target = {
-      repository: repo,
-      number: 9,
-      skill: "pr-review" as const,
-      worker: { tool: "agy" as const, model, effort: "high" },
-      worktree: "/tmp/fixture-9",
-      instructions: "Review independently.",
-    };
-    const handoff = await preparePrHandoff(run.runId, target, source, options);
-    const guard = {
-      ...options,
-      source: pullRequests,
-      realPath: (path: string) => Promise.resolve(path),
-      fingerprint: () => Promise.resolve(digest),
-      isolated: () => Promise.resolve(true),
-      head: () => Promise.resolve(head),
-      clean: () => Promise.resolve(true),
-      origin: () => Promise.resolve("https://github.com/WebJamApps/web-jam-tools.git"),
-    };
-    // Busy refusal with recordRefusal records launchRefusal + hold without consuming launch.
-    assertEquals(
-      await verifyAndConsumeAgyPr(
-        run.runId,
-        handoff.key,
-        handoff.handoffId,
-        model,
-        handoff.prompt,
-        target.worktree,
-        { ...guard, busy: () => Promise.resolve(true), recordRefusal: true },
-      ),
-      false,
-    );
-    const afterRefusal = await readRun(run.runId, options);
-    assert("record" in afterRefusal);
-    const assignment = afterRefusal.record.assignments[0];
-    assertEquals(assignment.status, "intended");
-    assertEquals(assignment.prAction?.launchConsumed, undefined);
-    assertEquals(assignment.handoffs[0].launchRefusal?.tool, "agy");
-    assertEquals(afterRefusal.record.recoveryHolds, [handoff.key.toLowerCase()]);
-    // Once refused, the same handoff cannot be consumed even if agy becomes idle.
-    assertEquals(
-      await verifyAndConsumeAgyPr(
-        run.runId,
-        handoff.key,
-        handoff.handoffId,
-        model,
-        handoff.prompt,
-        target.worktree,
-        { ...guard, busy: () => Promise.resolve(false) },
-      ),
-      false,
-    );
-    // Duplicate refusal is also rejected.
-    assertEquals(
-      await recordAgyPrRefusal(
-        run.runId,
-        handoff.key,
-        handoff.handoffId,
-        model,
-        handoff.prompt,
-        target.worktree,
-        "another reason",
-        guard,
-      ),
-      false,
-    );
-  }));
+          handoff.prompt,
+          target.worktree,
+          {
+            ...guard,
+            busy: () => Promise.resolve(refusal === "busy"),
+            readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0] }),
+            recordRefusal: true,
+          },
+        ),
+        false,
+      );
+      const afterRefusal = await readRun(run.runId, options);
+      assert("record" in afterRefusal);
+      const assignment = afterRefusal.record.assignments[0];
+      assertEquals(assignment.status, "intended");
+      assertEquals(assignment.prAction?.launchConsumed, undefined);
+      assertEquals(assignment.handoffs[0].launchRefusal?.tool, "agy");
+      assert((assignment.handoffs[0].launchRefusal?.reason ?? "").includes(
+        refusal === "busy" ? "already running" : "reservation could not be verified",
+      ));
+      assertEquals(afterRefusal.record.recoveryHolds, [handoff.key.toLowerCase()]);
+      // Once refused, the same handoff cannot be consumed even if agy becomes idle.
+      assertEquals(
+        await verifyAndConsumeAgyPr(
+          run.runId,
+          handoff.key,
+          handoff.handoffId,
+          model,
+          handoff.prompt,
+          target.worktree,
+          { ...guard, busy: () => Promise.resolve(false) },
+        ),
+        false,
+      );
+      // Duplicate refusal is also rejected.
+      assertEquals(
+        await recordAgyPrRefusal(
+          run.runId,
+          handoff.key,
+          handoff.handoffId,
+          model,
+          handoff.prompt,
+          target.worktree,
+          "another reason",
+          guard,
+        ),
+        false,
+      );
+    }));
+}
 
-Deno.test("handle-agy-tasks.sh --director-pr-action records durable refusal on busy pgrep and never starts agy", () =>
+Deno.test("handle-agy-tasks.sh records a durable refusal for a worker in the same checkout", () =>
   withDirectorFixture(async (fixture) => {
     const home = join(fixture.root, "home");
     const stateDir = join(home, ".local", "state", "web-jam-tools", "director");
@@ -439,23 +452,40 @@ Deno.test("handle-agy-tasks.sh --director-pr-action records durable refusal on b
       options,
     );
 
-    // Fake pgrep reports busy (exit 0), fake agy logs if started, fake codex supplies real ancestry.
-    await Deno.writeTextFile(join(binDir, "pgrep"), "#!/usr/bin/env bash\nexit 0\n");
-    await Deno.writeTextFile(
-      join(binDir, "agy"),
-      `#!/usr/bin/env bash\necho started >> ${JSON.stringify(agyStartsFile)}\nexit 0\n`,
-    );
-    await Deno.chmod(join(binDir, "pgrep"), 0o755);
-    await Deno.chmod(join(binDir, "agy"), 0o755);
+    // Point process discovery at a real disposable worker in the guarded checkout.
+    const busyWorker = new Deno.Command(Deno.execPath(), {
+      args: [
+        "eval",
+        "await new Promise(() => setInterval(() => {}, 1000));",
+        "--",
+        "--conversation",
+        "busy-worker",
+      ],
+      cwd: worktreeDir,
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).spawn();
+    try {
+      await Deno.writeTextFile(
+        join(binDir, "pgrep"),
+        `#!/usr/bin/env bash\nprintf '%s\\n' '${busyWorker.pid}'\n`,
+      );
+      await Deno.writeTextFile(
+        join(binDir, "agy"),
+        `#!/usr/bin/env bash\necho started >> ${JSON.stringify(agyStartsFile)}\nexit 0\n`,
+      );
+      await Deno.chmod(join(binDir, "pgrep"), 0o755);
+      await Deno.chmod(join(binDir, "agy"), 0o755);
 
-    const fakeCodex = join(binDir, "codex");
-    await Deno.symlink(await Deno.realPath(Deno.execPath()), fakeCodex);
-    const runnerPath = join(fixture.root, "run-wrapper.ts");
-    const resultPath = join(fixture.root, "wrapper-result.json");
-    const script = new URL("../scripts/handle-agy-tasks.sh", import.meta.url).pathname;
-    await Deno.writeTextFile(
-      runnerPath,
-      `
+      const fakeCodex = join(binDir, "codex");
+      await Deno.symlink(await Deno.realPath(Deno.execPath()), fakeCodex);
+      const runnerPath = join(fixture.root, "run-wrapper.ts");
+      const resultPath = join(fixture.root, "wrapper-result.json");
+      const script = new URL("../scripts/handle-agy-tasks.sh", import.meta.url).pathname;
+      await Deno.writeTextFile(
+        runnerPath,
+        `
 let previous = 0, stable = 0;
 for (let attempt = 0; attempt < 100; attempt++) {
   try {
@@ -481,60 +511,66 @@ await Deno.writeTextFile(resultFile, JSON.stringify({
   stderr: new TextDecoder().decode(out.stderr),
 }));
 `,
-    );
-    const denoDir = Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno");
-    const started = await new Deno.Command("setsid", {
-      args: [
-        "-f",
-        fakeCodex,
-        "run",
-        "-A",
-        runnerPath,
-        worktreeDir,
-        resultPath,
-        script,
-        "--director-pr-action",
-        run.runId,
-        handoff.key,
-        handoff.handoffId,
-        model,
-        handoff.prompt,
-      ],
-      cwd: worktreeDir,
-      stdin: "null",
-      stdout: "null",
-      stderr: "null",
-      clearEnv: true,
-      env: {
-        HOME: home,
-        USER: "fixture",
-        CODEX_HOME: fixture.codexHome,
-        CODEX_THREAD_ID: SESSION_A,
-        PATH: `${binDir}:${Deno.env.get("PATH") ?? ""}`,
-        DENO_DIR: denoDir,
-        AGY_HOOK_RECORD_PATH: "off",
-      },
-    }).output();
-    assertEquals(started.code, 0);
-    let result: { code: number; stdout: string; stderr: string } | undefined;
-    for (let i = 0; i < 150 && !result; i++) {
-      try {
-        result = JSON.parse(await Deno.readTextFile(resultPath));
-      } catch {
-        await new Promise((r) => setTimeout(r, 100));
+      );
+      const denoDir = Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno");
+      const started = await new Deno.Command("setsid", {
+        args: [
+          "-f",
+          fakeCodex,
+          "run",
+          "-A",
+          runnerPath,
+          worktreeDir,
+          resultPath,
+          script,
+          "--director-pr-action",
+          run.runId,
+          handoff.key,
+          handoff.handoffId,
+          model,
+          handoff.prompt,
+        ],
+        cwd: worktreeDir,
+        stdin: "null",
+        stdout: "null",
+        stderr: "null",
+        clearEnv: true,
+        env: {
+          HOME: home,
+          USER: "fixture",
+          CODEX_HOME: fixture.codexHome,
+          CODEX_THREAD_ID: SESSION_A,
+          PATH: `${binDir}:${Deno.env.get("PATH") ?? ""}`,
+          DENO_DIR: denoDir,
+          AGY_HOOK_RECORD_PATH: "off",
+        },
+      }).output();
+      assertEquals(started.code, 0);
+      let result: { code: number; stdout: string; stderr: string } | undefined;
+      for (let i = 0; i < 150 && !result; i++) {
+        try {
+          result = JSON.parse(await Deno.readTextFile(resultPath));
+        } catch {
+          await new Promise((r) => setTimeout(r, 100));
+        }
       }
+      assert(result);
+      assertEquals(result.code, 1);
+      const startsExists = await Deno.stat(agyStartsFile).then(() => true).catch(() => false);
+      assertEquals(startsExists, false);
+      const saved = await readRun(run.runId, options);
+      assert("record" in saved);
+      assertEquals(saved.record.assignments[0].status, "intended");
+      assertEquals(saved.record.assignments[0].prAction?.launchConsumed, undefined);
+      assertEquals(saved.record.assignments[0].handoffs[0].launchRefusal?.tool, "agy");
+      assert(
+        saved.record.assignments[0].handoffs[0].launchRefusal?.reason.includes("already running"),
+      );
+      assertEquals(saved.record.recoveryHolds, [handoff.key.toLowerCase()]);
+    } finally {
+      try {
+        busyWorker.kill("SIGTERM");
+      } catch { /* already exited */ }
+      await busyWorker.status;
     }
-    assert(result);
-    assertEquals(result.code, 1);
-    const startsExists = await Deno.stat(agyStartsFile).then(() => true).catch(() => false);
-    assertEquals(startsExists, false);
-    const saved = await readRun(run.runId, options);
-    assert("record" in saved);
-    assertEquals(saved.record.assignments[0].status, "intended");
-    assertEquals(saved.record.assignments[0].prAction?.launchConsumed, undefined);
-    assertEquals(saved.record.assignments[0].handoffs[0].launchRefusal?.tool, "agy");
-    assert(
-      saved.record.assignments[0].handoffs[0].launchRefusal?.reason.includes("already running"),
-    );
-    assertEquals(saved.record.recoveryHolds, [handoff.key.toLowerCase()]);
   }));
