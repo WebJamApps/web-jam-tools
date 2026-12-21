@@ -39,7 +39,17 @@ export interface CanonicalLabel {
    * hardcoded copy of the nine names anywhere.
    */
   modelTier?: boolean;
+  /**
+   * Transition marker: this label is being retired via `fix-labels:migrate`
+   * after open issues move to its replacement. While `retiring: true`, generic
+   * `fix-labels:diff` neither recreates it when absent nor proposes deleting,
+   * recoloring, or renaming it while open assignments remain.
+   */
+  retiring?: boolean;
 }
+
+/** GitHub rejects label descriptions longer than 100 characters. */
+export const MAX_LABEL_DESCRIPTION_LENGTH = 100;
 
 /**
  * A canonical topic — formerly a `gig-outreach`-style label, now a
@@ -117,6 +127,11 @@ export function allRepos(schema: Schema): string[] {
   return [...schema.repoClasses.frontend, ...schema.repoClasses.other];
 }
 
+/** Look up a canonical label entry by exact name. */
+export function findCanonicalLabel(schema: Schema, name: string): CanonicalLabel | undefined {
+  return schema.labels.find((label) => label.name === name);
+}
+
 /**
  * Pure diff: classify one repo's actual labels against the canonical schema.
  * No network calls — safe to unit test with hand-built fixtures.
@@ -138,6 +153,12 @@ export function classifyRepoDrift(
     if (!resolveRepos(schema, label.repos).includes(repo)) continue; // not canonical here
 
     const exact = actualByName.get(label.name);
+    if (label.retiring) {
+      // Keep retiring labels out of generic create/recolor/delete actions until
+      // the verified migration workflow deletes them after zero open issues remain.
+      if (exact) consumed.add(exact.name);
+      continue;
+    }
     if (exact) {
       consumed.add(exact.name);
       if (exact.color.toUpperCase() !== label.hex.toUpperCase()) {
@@ -247,6 +268,26 @@ export async function loadSchema(path: string): Promise<Schema> {
   if (!Array.isArray(parsed.milestoneTopics)) {
     parsed.milestoneTopics = [];
   }
+  const canonicalNames = new Set(parsed.labels.map((label) => label.name));
+  for (const label of parsed.labels) {
+    if (label.description && label.description.length > MAX_LABEL_DESCRIPTION_LENGTH) {
+      throw new Error(
+        `${path}: label "${label.name}" description exceeds ${MAX_LABEL_DESCRIPTION_LENGTH} characters (${label.description.length})`,
+      );
+    }
+    if (label.modelTier && label.retiring) {
+      throw new Error(
+        `${path}: label "${label.name}" cannot set both modelTier: true and retiring: true`,
+      );
+    }
+    for (const alias of label.aliases ?? []) {
+      if (canonicalNames.has(alias)) {
+        throw new Error(
+          `${path}: label "${label.name}" alias "${alias}" collides with another canonical label (never rename an existing canonical label in place)`,
+        );
+      }
+    }
+  }
   return parsed;
 }
 
@@ -321,6 +362,8 @@ export async function fetchBlastRadius(
     label,
     "--state",
     "open",
+    "--limit",
+    "1000",
     "--json",
     "number",
     "-q",

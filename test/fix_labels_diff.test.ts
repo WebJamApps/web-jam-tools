@@ -31,9 +31,11 @@ import {
   type DriftItem,
   fetchActualLabels,
   fetchBlastRadius,
+  findCanonicalLabel,
   formatReport,
   loadSchema,
   main,
+  MAX_LABEL_DESCRIPTION_LENGTH,
   resolveRepos,
   scanRepo,
   type Schema,
@@ -883,4 +885,126 @@ Deno.test("retired parked label proposes deletion with blast radius rather than 
     classifyRepoDrift(schema, "JaMmusic", []).some((item) => item.name === "parked"),
     false,
   );
+});
+
+Deno.test("real labels.yaml: every label description fits GitHub's 100-character limit", async () => {
+  const schema = await loadSchema(LABELS_YAML_PATH);
+  for (const label of schema.labels) {
+    const desc = label.description ?? "";
+    assert(
+      desc.length <= MAX_LABEL_DESCRIPTION_LENGTH,
+      `label "${label.name}" description is ${desc.length} chars (max ${MAX_LABEL_DESCRIPTION_LENGTH})`,
+    );
+  }
+});
+
+Deno.test("Helium migration staging: Helium is proposed for create in all 8 repos while Hydrogen stays intact without rename", async () => {
+  const schema = await loadSchema(LABELS_YAML_PATH);
+  const helium = findCanonicalLabel(schema, "Helium");
+  assert(helium !== undefined, "expected Helium in labels.yaml");
+  assertEquals(helium.hex, "F59E0B");
+  assertEquals(helium.repos, "all");
+  assertEquals(helium.aliases, undefined);
+  assertEquals(helium.modelTier, undefined);
+
+  const hydrogen = findCanonicalLabel(schema, "Hydrogen");
+  assert(hydrogen !== undefined, "expected Hydrogen kept in labels.yaml until migration finishes");
+
+  for (const repo of allRepos(schema)) {
+    const drift = classifyRepoDrift(schema, repo, [
+      { name: "Hydrogen", color: hydrogen.hex, description: hydrogen.description },
+    ]);
+    const heliumDrift = findByName(drift, "Helium");
+    assertEquals(heliumDrift?.kind, "missing", `expected Helium missing/create in ${repo}`);
+    assertEquals(heliumDrift?.action, "create");
+    assertEquals(heliumDrift?.hex, "F59E0B");
+    // Hydrogen is kept intact — neither renamed to Helium nor deleted prematurely.
+    assertEquals(findByName(drift, "Hydrogen"), undefined);
+    assertEquals(drift.some((item) => item.action === "rename"), false);
+  }
+});
+
+Deno.test("retiring labels: kept out of generic create, recolor, and delete drift actions", () => {
+  const retiringSchema: Schema = {
+    ...mockSchema,
+    labels: [
+      { name: "Helium", hex: "F59E0B", description: "New label", repos: "all", modelTier: true },
+      { name: "Hydrogen", hex: "E67E22", description: "Old label", repos: "all", retiring: true },
+    ],
+  };
+  // When Hydrogen is still present (even with drifted color/description), generic diff leaves it alone.
+  const whilePresent = classifyRepoDrift(retiringSchema, "FrontA", [
+    { name: "Helium", color: "F59E0B", description: "New label" },
+    { name: "Hydrogen", color: "000000", description: "old" },
+  ]);
+  assertEquals(whilePresent, []);
+
+  // Once Hydrogen is retired and absent, generic diff does not propose recreating it.
+  const onceAbsent = classifyRepoDrift(retiringSchema, "FrontA", [
+    { name: "Helium", color: "F59E0B", description: "New label" },
+  ]);
+  assertEquals(onceAbsent, []);
+});
+
+Deno.test("loadSchema: rejects descriptions over 100 chars, colliding aliases, and modelTier+retiring", async () => {
+  const over100 = `
+repoClasses:
+  frontend: [RepoA]
+  other: [RepoB]
+labels:
+  - name: TooLong
+    hex: "111111"
+    description: "${"x".repeat(101)}"
+    repos: all
+keep: {}
+`;
+  await withTempSchema(over100, async (schemaPath) => {
+    await assertRejects(() => loadSchema(schemaPath), Error, 'label "TooLong"');
+  });
+
+  const collidingAlias = `
+repoClasses:
+  frontend: [RepoA]
+  other: [RepoB]
+labels:
+  - name: Hydrogen
+    hex: "E67E22"
+    repos: all
+  - name: Helium
+    hex: "F59E0B"
+    repos: all
+    aliases: [Hydrogen]
+keep: {}
+`;
+  await withTempSchema(collidingAlias, async (schemaPath) => {
+    await assertRejects(() => loadSchema(schemaPath), Error, 'alias "Hydrogen"');
+  });
+
+  const activeAndRetiring = `
+repoClasses:
+  frontend: [RepoA]
+  other: [RepoB]
+labels:
+  - name: Hydrogen
+    hex: "E67E22"
+    repos: all
+    modelTier: true
+    retiring: true
+keep: {}
+`;
+  await withTempSchema(activeAndRetiring, async (schemaPath) => {
+    await assertRejects(() => loadSchema(schemaPath), Error, "modelTier: true and retiring: true");
+  });
+});
+
+Deno.test("fetchBlastRadius: passes --limit 1000 so repos over 30 open issues are not truncated", async () => {
+  let capturedArgs: string[] = [];
+  const runner: CommandRunner = (args) => {
+    capturedArgs = args;
+    return Promise.resolve({ code: 0, stdout: "101\n", stderr: "" });
+  };
+  assertEquals(await fetchBlastRadius("web-jam-tools", "Hydrogen", runner), 101);
+  const limitIdx = capturedArgs.indexOf("--limit");
+  assert(limitIdx >= 0, "expected --limit flag");
+  assertEquals(capturedArgs[limitIdx + 1], "1000");
 });
