@@ -70,14 +70,14 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     }
     let rec = newRunRecord({
       runId,
-      scope: { kind: "urgent", repository: "Owner/Repo", goal: "repair" },
+      scope: { kind: "urgent", repository: "WebJamApps/web-jam-tools", goal: "repair" },
       coordinator: {
         sessionId: coord,
         author: "Codex — GPT-6.3 Astra",
         invocation: {
           messageId: "human",
           timestamp: now,
-          digest: await invocationDigest("$director urgent issues Owner/Repo"),
+          digest: await invocationDigest("$director urgent issues WebJamApps/web-jam-tools"),
         },
       },
       now,
@@ -85,7 +85,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     rec = addHandoffIntent(
       rec,
       {
-        repository: "Owner/Repo",
+        repository: "WebJamApps/web-jam-tools",
         number: 11,
         skill: "fix-pr",
         worker: { tool: "codex", model: "gpt-6.1-terra" },
@@ -93,18 +93,18 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       "handoff",
       now,
     );
-    rec = recordHandoffOutcome(rec, "Owner/Repo#11", "handoff", {
+    rec = recordHandoffOutcome(rec, "WebJamApps/web-jam-tools#11", "handoff", {
       reportedModel: "gpt-6.1-terra",
       sessionRef: worker,
     }, now);
-    rec = setAssignmentProgress(rec, "Owner/Repo#11", "handoff", {
+    rec = setAssignmentProgress(rec, "WebJamApps/web-jam-tools#11", "handoff", {
       worktree: tree,
       pullRequest: { number: 12 },
     });
     await saveRecord(rec, { stateDir });
     const vars: Record<string, string> = { HOME: root, CODEX_HOME: codex, CODEX_THREAD_ID: coord };
     const target = {
-      repository: "Owner/Repo",
+      repository: "WebJamApps/web-jam-tools",
       assignmentNumber: 11,
       pullRequest: 12,
       handoffId: "handoff",
@@ -124,14 +124,14 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       headRefOid: b,
       baseRefOid: c,
       baseRefName: "dev",
-      headRepository: { nameWithOwner: "Owner/Repo" },
+      headRepository: { nameWithOwner: "WebJamApps/web-jam-tools" },
       isCrossRepository: false,
     };
     const git = (args: string[]) =>
       Promise.resolve({
         code: 0,
         stdout: args[0] === "remote"
-          ? "https://github.com/Owner/Repo.git"
+          ? "https://github.com/WebJamApps/web-jam-tools.git"
           : args[0] === "symbolic-ref"
           ? "fix-pr/12"
           : args[0] === "status"
@@ -159,7 +159,10 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
               role: "user",
               id: "human",
               internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
-              content: [{ type: "input_text", text: "$director urgent issues Owner/Repo" }],
+              content: [{
+                type: "input_text",
+                text: "$director urgent issues WebJamApps/web-jam-tools",
+              }],
             },
           }) + "\n",
         }),
@@ -284,7 +287,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     rec = addHandoffIntent(
       rec,
       {
-        repository: "Owner/Repo",
+        repository: "WebJamApps/web-jam-tools",
         number: 12,
         targetKind: "pr",
         skill: "fix-pr",
@@ -304,7 +307,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       "aa11bb22",
       now,
     );
-    rec = recordHandoffOutcome(rec, "pr:Owner/Repo#12", "aa11bb22", {
+    rec = recordHandoffOutcome(rec, "pr:WebJamApps/web-jam-tools#12", "aa11bb22", {
       reportedModel: "gpt-6.1-terra",
       sessionRef: worker,
     }, now);
@@ -312,13 +315,13 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       runId,
       coordinatorSessionId: coord,
       coordinatorGeneration: rec.coordinator.generation,
-      assignment: "pr:Owner/Repo#12",
+      assignment: "pr:WebJamApps/web-jam-tools#12",
       handoffId: "aa11bb22",
       workerTool: "codex",
       workerModel: "gpt-6.1-terra",
       workerSession: worker,
       workerAuthor: "Codex — GPT-6.1 Terra",
-      repository: "Owner/Repo",
+      repository: "WebJamApps/web-jam-tools",
       number: 12,
       branch: "feature",
       head: b,
@@ -334,7 +337,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     const prRequest = {
       ...request,
       target: {
-        repository: "Owner/Repo",
+        repository: "WebJamApps/web-jam-tools",
         assignmentNumber: 12,
         assignmentKind: "pr" as const,
         pullRequest: 12,
@@ -393,7 +396,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       if ((e as Error).message === "Unexpected acceptance") throw e;
     }
 
-    const call = "$director prs Owner/Repo";
+    const call = "$director prs WebJamApps/web-jam-tools";
     const project = root + "/.claude/projects/test";
     await Deno.mkdir(project, { recursive: true });
     await Deno.writeTextFile(
@@ -419,7 +422,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
         transcriptPath: root + "/transcript",
       }) + "\n",
     );
-    rec.scope = { kind: "prs", repository: "Owner/Repo", goal: "repair" };
+    rec.scope = { kind: "prs", repository: "WebJamApps/web-jam-tools", goal: "repair" };
     rec.coordinator.invocation!.digest = await invocationDigest(call);
     rec.assignments.shift();
     const job = rec.assignments[0], handoff = job.handoffs[0];
@@ -442,7 +445,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
         const session = await deps.readSession();
         return {
           ...session,
-          text: session.text.replace("$director urgent issues Owner/Repo", call),
+          text: session.text.replace("$director urgent issues WebJamApps/web-jam-tools", call),
         };
       },
       runGit: async (args: string[]) => {
@@ -645,6 +648,27 @@ Deno.test("rebase verifies every tree in order, including conflict resolutions, 
     await assertRejects(() => check(extra), Error, "conflict");
   }));
 
+Deno.test("a mid-file rebase preserves the inserted permission check and the PR edit", () =>
+  withHistory(async (git, commit) => {
+    const reportedBase = await commit({ code: "start\nold\nend\n" });
+    await git("switch", "-c", "pr");
+    const remoteCommit = await commit({ code: "start\nnew\nend\n" });
+    await git("switch", "target");
+    const baseCommit = await commit({ code: "start\ncheckPermission(x);\nold\nend\n" });
+    const check = (localCommit: string) =>
+      verifyRebaseRange({
+        repository: "WebJamApps/web-jam-tools",
+        reportedBase,
+        remoteCommit,
+        baseCommit,
+        localCommit,
+      }, git);
+    await git("switch", "-c", "lossy");
+    await assertRejects(() => commit({ code: "start\nnew\nend\n" }).then(check), Error, "conflict");
+    await git("switch", "target");
+    await check(await commit({ code: "start\ncheckPermission(x);\nnew\nend\n" }));
+  }));
+
 Deno.test("rebase permits a needed Node patch adjustment, never unrelated manifest edits", () =>
   withHistory(async (git, commit) => {
     const manifests = (version: string) => ({
@@ -679,6 +703,24 @@ Deno.test("rebase permits a needed Node patch adjustment, never unrelated manife
     await git("switch", "-c", "other", baseCommit);
     const files = await commit({ feature: "change", ...manifests("1.0.2"), unrelated: "extra" });
     await assertRejects(() => check(files), Error, "Unrelated");
+    await git("switch", "-c", "advanced", baseCommit);
+    const advanced = await commit(manifests("1.0.2"));
+    const verify = (localCommit: string) =>
+      verifyRebaseRange({
+        repository: "WebJamApps/JaMmusic",
+        reportedBase,
+        remoteCommit,
+        baseCommit: advanced,
+        localCommit,
+      }, git);
+    await git("switch", "-c", "bad-lock");
+    await assertRejects(() =>
+      commit({ feature: "change", "package.json": manifests("1.0.3")["package.json"] }).then(verify)
+    );
+    await git("switch", "-c", "bad-code", advanced);
+    await assertRejects(() => commit({ feature: "lost", ...manifests("1.0.3") }).then(verify));
+    await git("switch", "advanced");
+    await verify(await commit({ feature: "change", ...manifests("1.0.3") }));
   }));
 
 Deno.test("replay skips only changes already on target and checks the remaining attribution", () =>
