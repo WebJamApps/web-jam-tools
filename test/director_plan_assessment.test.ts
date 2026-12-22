@@ -1641,3 +1641,57 @@ Deno.test("When another Director owns the work: Two Directors trial with finishe
       "candidate",
     );
   }));
+
+Deno.test("an estimated Claude Code assignment with unreadable windows waits during planning", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const director = fixture.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    const options = {
+      director,
+      discover: discoverWithLabels(["Opus"]),
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        // Available from Josh's report, with no reading from the display.
+        capacities: async () => ({
+          ...await capacities(),
+          "claude-code": { status: "available" as const, remaining: [] },
+        }),
+      },
+      toolCapacity: () => Promise.resolve("available" as const),
+      reviewRanks: () => Promise.resolve({ opus: 4, astra: 5 }),
+    };
+    const challenge = await directorCommand(["challenge-plan", run.runId], options) as {
+      digest: string;
+    };
+    const planned = async (minimums: Record<string, number>) => {
+      await directorCommand(["attest-plan", run.runId], {
+        ...options,
+        assessmentInput: {
+          digest: challenge.digest,
+          places: 2,
+          minimums,
+          choices: [{
+            key: `${EPIC_SCOPE.repository.toLowerCase()}#2355`,
+            worker: "claude-opus-5-6",
+            tool: "claude-code",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 60,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        },
+      });
+      const [item] = await directorCommand(["plan", run.runId], options) as Array<
+        { status: string; reason: string }
+      >;
+      return [item.status, item.reason];
+    };
+    assertEquals(await planned({ codex: 0.1, "claude-code": 0.1 }), [
+      "waiting",
+      "Fresh Claude Code windows are required for the estimate",
+    ]);
+    // Without an estimate there is nothing to size, so the report still allows the work.
+    assertEquals((await planned({ codex: 0.1 }))[0], "candidate");
+  }));

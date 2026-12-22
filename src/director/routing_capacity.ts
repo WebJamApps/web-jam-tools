@@ -1,7 +1,7 @@
 /** Construct an Opus fallback report from the current assessed plan and live allowances. */
 import { requireOwnedRun } from "./authority.ts";
 import { modelIdentity } from "./model_identity.ts";
-import type { PlanEvidence } from "./plan.ts";
+import { pairAvailable, type PlanEvidence } from "./plan.ts";
 import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { CapacityReport } from "./routing.ts";
@@ -28,8 +28,8 @@ export async function routingCapacity(
     choices.some((choice) => modelIdentity(choice.worker) === model.toLowerCase());
   const usable = (model: string) =>
     choices.some((choice) =>
-      modelIdentity(choice.worker) === model.toLowerCase() && choice.workerAvailable &&
-      choice.reviewerAvailable && choice.eligible && choice.reviewerEligible &&
+      modelIdentity(choice.worker) === model.toLowerCase() && pairAvailable(choice) &&
+      choice.eligible && choice.reviewerEligible &&
       modelIdentity(choice.reviewer) === "astra"
     );
   const allowedModels = ["Opus", ...["Neon", "Terra"].filter(has)].filter((model) =>
@@ -37,7 +37,8 @@ export async function routingCapacity(
   );
   const reviewer =
     choices.some((choice) =>
-        modelIdentity(choice.reviewer) === "astra" && choice.reviewerAvailable &&
+        modelIdentity(choice.reviewer) === "astra" && choice.fitsCapacity !== false &&
+        choice.reviewerAvailable &&
         choice.reviewerEligible
       )
       ? { model: "Astra", capacity: "available" as const, eligible: true }

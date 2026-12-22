@@ -4,15 +4,18 @@
  * Reads a shim-normalized PreToolUse payload (hooks/lib/agy_hook_shim.ts)
  * from stdin and checks its `modelName` field — carried directly in agy's
  * own payload (finding 7, unlike Claude Code, which exposes no model field
- * to hooks at all) — against the same Hydrogen/Neon/Carbon/Sonnet/Opus high allowlist already used by
- * hooks/block-agy-non-flash-model.sh (hooks/lib/check_agy_model.ts), so the
- * two guards can never drift apart on what counts as an allowed model.
+ * to hooks at all) — against the shared table of approved agy models in
+ * hooks/lib/check_agy_model.ts (tier-order design, "The agy model guard").
  *
- * Fail OPEN when `modelName` is missing/empty: this is a cost-control guard,
- * so an unparseable/absent field is let through with additionalContext
- * telling the agent to verify the session model.
+ * Every effort of an approved model passes on every tool call, so the operator can change effort
+ * at any time without losing tools (tier-order design, "Choosing reasoning effort"). The hook cannot
+ * tell who chose the effort, so it never tries to. Effort grants nothing else: each other guard
+ * still decides its own actions.
+ *
+ * Fail OPEN when `modelName` is missing/empty: an unparseable/absent field is let through with
+ * additionalContext telling the agent to verify the session model.
  */
-import { ALLOWED_SESSION_SLUGS, isAllowedModelSlug } from "./check_agy_model.ts";
+import { AGY_EFFORTS, AGY_MODEL_FAMILIES, agyModelLabel } from "./check_agy_model.ts";
 import { checkAndConsumeWorkflowSwitch, type SwitchCheckResult } from "./workflow_switch.ts";
 
 export interface SessionModelResult {
@@ -20,18 +23,30 @@ export interface SessionModelResult {
   reason?: string;
 }
 
+export const MISSING_MODEL_NOTE =
+  "could not determine modelName; proceeding. Verify the agy session uses an approved agy model before continuing.";
+
+function joinWithOr(items: readonly string[]): string {
+  return items.length < 2
+    ? items.join("")
+    : `${items.slice(0, -1).join(", ")} or ${items[items.length - 1]}`;
+}
+
+/** The approved models, named from the shared table so the message can never list a stale set. */
+function approvedModelsText(): string {
+  const stems = joinWithOr(AGY_MODEL_FAMILIES.map((family) => family.slugStem));
+  const efforts = joinWithOr(AGY_EFFORTS.map(([slug]) => `-${slug}`));
+  return `${stems}, each followed by one effort suffix (${efforts})`;
+}
+
 export function checkSessionModel(
   modelName: string | undefined | null,
   switchChecker?: (guardName: string) => SwitchCheckResult,
 ): SessionModelResult {
   if (!modelName?.trim()) {
-    return {
-      allowed: true,
-      reason:
-        "could not determine modelName; proceeding. Verify the agy session uses an allowed high model before continuing.",
-    };
+    return { allowed: true, reason: MISSING_MODEL_NOTE };
   }
-  if (isAllowedModelSlug(modelName)) {
+  if (agyModelLabel(modelName) !== undefined) {
     return { allowed: true };
   }
   if (switchChecker) {
@@ -40,12 +55,11 @@ export function checkSessionModel(
       return { allowed: true, reason: sw.reason };
     }
   }
-  const allowedSlugs = ALLOWED_SESSION_SLUGS.join(" or ");
   return {
     allowed: false,
     reason:
-      `agy session model '${modelName}' is not an allowed agy model slug (allowed: ${allowedSlugs}). ` +
-      `(design: web-jam-tools#267, web-jam-tools#432)`,
+      `agy session model '${modelName}' is not an approved agy model. Approved: ${approvedModelsText()}. ` +
+      `(design: tier-order design, "The agy model guard")`,
   };
 }
 

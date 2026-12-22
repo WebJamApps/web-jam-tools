@@ -160,22 +160,10 @@ skill.
   Human-consumed credentials belong in KeePass only and must never be exported to shell profiles or
   stored in application configuration files (web-jam-tools#344 "Human-only credentials register and
   guard hook").
-- **NO AI DELETES OR FORCE-PUSHES A REMOTE BRANCH, EVER, WITHOUT AN EXPLICIT IMPERATIVE FROM JOSH
-  NAMING THAT BRANCH — OR THE PULL REQUEST IT BELONGS TO.** "The PR is merged" is NOT such an
-  instruction — it states a fact, it does not authorize deleting anything.
-
-  **Naming the PR counts as naming the branch** (Josh, 2026-08-13: *"I can ask for a PR to be fixed
-  (not just the branch, but the PR)"*). A pull request resolves to exactly one head branch, so "fix
-  PR 521" or "rebase web-jam-tools#521" identifies the target as precisely as the branch name does,
-  and it is how Josh actually works. Resolve it before acting —
-  `gh pr view <N> --repo WebJamApps/<Repo> --json headRefName` — and act on **that** branch and no
-  other. This widens what counts as a valid imperative; it does not weaken the requirement that one
-  exist. A bare "fix it", a merged-PR notification, or your own inference that a rebase is needed
-  are still not authorization.
-
-  **DELETION is unaffected by this paragraph.** Naming a PR authorizes a `--force-with-lease` push
-  to its head branch. It never authorizes deleting that branch, and the deletion patterns stay in
-  `permissions.deny` with no prompt and no exception.
+- **Remote branches.** For skill-based pushes follow “The push” in
+  `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`, including its Director reference.
+  Outside a skill, follow [the standing safety rules](safety-rules.md#2-no-deleting-or-force-pushing-a-remote-branch).
+  A push instruction never authorizes deletion. Keep the deletion rules in `permissions.deny` intact.
 
 - **POST-MERGE MANUAL STEPS BECOME THEIR OWN `Josh` ISSUE:** Replaced by the canonical design
   document `/home/joshua/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md`

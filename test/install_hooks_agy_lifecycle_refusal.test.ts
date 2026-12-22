@@ -304,6 +304,17 @@ Deno.test("a full sandboxed install-hooks.sh run writes agy Stop hook into agy h
     // The two agy-only hooks must be present in the wrapped set.
     assert(allCommands.some((c: string) => c.includes("block-agy-gmail-send-delete.sh")));
     assert(allCommands.some((c: string) => c.includes("agy-model-guard.sh")));
+    // The session guard runs on every agy tool call, through the shim, at the installed link.
+    const modelGuardEntries = agyHooks.hooks.PreToolUse.filter(
+      (entry: { hooks: Array<{ command: string }> }) =>
+        entry.hooks.some((h) => h.command.includes("agy-model-guard.sh")),
+    );
+    assertEquals(modelGuardEntries.map((entry: { matcher: string }) => entry.matcher), [".*"]);
+    assertEquals(allCommands.filter((c: string) => c.includes("agy-model-guard.sh")), [
+      `$HOME/.claude/hooks/agy-hook-shim.sh PreToolUse ${
+        btoa(".*")
+      } $HOME/.claude/hooks/agy-model-guard.sh`,
+    ]);
 
     // Claude Code's settings.json is unaffected by any of this: no shim
     // wrapping, no agy-only hooks (they are agy-surface only).

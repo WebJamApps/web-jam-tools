@@ -3,7 +3,12 @@ import { fromFileUrl, join } from "@std/path";
 import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/store.ts";
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
-import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  SESSION_A,
+  SESSION_B,
+  stubDirectorServices,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 
 Deno.test("scoped installed command starts a local PR run with no provider", () =>
@@ -168,9 +173,7 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/${repo}.git' ;;\n  "worktree list --porcelain -z") printf 'worktree %s\\000HEAD ${base}\\000branch refs/heads/dev\\000\\000' "$PWD" ;;\n  "rev-parse HEAD") printf '%s\\n' '${base}' ;;\n  "status "*|"diff "*|"ls-files "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
       { mode: 0o755 },
     );
-    for (const name of ["gdbus", "notify-send"]) {
-      await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    }
+    await stubDirectorServices(bin);
     const fake = join(bin, "codex");
     await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
     const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
@@ -372,28 +375,6 @@ for (const scope of ["urgent", "epic"] as const) {
         const event of [
           { type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "high" } },
           {
-            type: "response_item",
-            payload: {
-              type: "function_call",
-              namespace: "collaboration",
-              name: "list_agents",
-              status: "completed",
-              call_id: "list",
-              arguments: "{}",
-            },
-          },
-          {
-            type: "response_item",
-            timestamp: now.toISOString(),
-            payload: {
-              type: "function_call_output",
-              call_id: "list",
-              output: JSON.stringify({
-                agents: [{ agent_name: "/root", agent_status: "running" }],
-              }),
-            },
-          },
-          {
             type: "event_msg",
             timestamp: now.toISOString(),
             payload: {
@@ -536,10 +517,7 @@ for (const scope of ["urgent", "epic"] as const) {
         `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "worktree list --porcelain -z") printf 'worktree ${fx.root}\\000HEAD ${head}\\000branch refs/heads/agy/17-task\\000\\000' ;;\n  "rev-parse --show-toplevel") printf '%s\\n' "$PWD" ;;\n  "branch --show-current"|"symbolic-ref --quiet --short HEAD") printf '%s\\n' 'agy/17-task' ;;\n  "rev-parse --verify HEAD^{commit}"|"rev-parse HEAD") printf '%s\\n' '${head}' ;;\n  "check-ref-format "*|"status "*|"diff "*|"ls-files "*) exit 0 ;;\n  "ls-remote --heads origin refs/heads/agy/17-task") printf '${head}\\trefs/heads/agy/17-task\\n' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
         { mode: 0o755 },
       );
-      for (const name of ["gdbus", "notify-send"]) {
-        await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      }
-      await Deno.writeTextFile(join(bin, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      await stubDirectorServices(bin);
       const fake = join(bin, "codex");
       await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
       const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
@@ -559,8 +537,51 @@ for (const scope of ["urgent", "epic"] as const) {
         stderr: "null",
       }).output();
       assertEquals(started.code, 0);
+      // Each installed command may wait behind other coverage workers. Capture
+      // a new listing at the point of use, with the same production freshness checks.
+      const listWorkers = async (completed?: string) => {
+        const call_id = crypto.randomUUID();
+        const events = [
+          {
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              namespace: "collaboration",
+              name: "list_agents",
+              status: "completed",
+              call_id,
+              arguments: "{}",
+            },
+          },
+          {
+            type: "response_item",
+            timestamp: new Date().toISOString(),
+            payload: {
+              type: "function_call_output",
+              call_id,
+              output: JSON.stringify({
+                agents: [
+                  { agent_name: "/root", agent_status: "running" },
+                  ...(completed
+                    ? [{ agent_name: completed, agent_status: { completed: "finished" } }]
+                    : []),
+                ],
+              }),
+            },
+          },
+        ];
+        await Deno.writeTextFile(
+          transcript,
+          events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+          { append: true },
+        );
+      };
+      await listWorkers();
       let counter = 0;
       async function execute(args: string[], input?: unknown) {
+        if (["challenge-plan", "attest-plan", "plan", "handoff-codex"].includes(args[0])) {
+          await listWorkers();
+        }
         const number = counter++, resultPath = join(fx.root, `result-${number}.json`);
         await Deno.writeTextFile(
           join(fx.root, `request-${number}.json`),
@@ -674,37 +695,7 @@ for (const scope of ["urgent", "epic"] as const) {
           { append: true },
         );
         await execute(["observe-codex", run.runId, handoff.key, handoff.handoffId, SESSION_B]);
-        await Deno.writeTextFile(
-          transcript,
-          [
-            {
-              type: "response_item",
-              payload: {
-                type: "function_call",
-                namespace: "collaboration",
-                name: "list_agents",
-                status: "completed",
-                call_id: "fresh-list",
-                arguments: "{}",
-              },
-            },
-            {
-              type: "response_item",
-              timestamp: new Date().toISOString(),
-              payload: {
-                type: "function_call_output",
-                call_id: "fresh-list",
-                output: JSON.stringify({
-                  agents: [
-                    { agent_name: "/root", agent_status: "running" },
-                    { agent_name: childPath, agent_status: { completed: "finished" } },
-                  ],
-                }),
-              },
-            },
-          ].map((event) => JSON.stringify(event)).join("\n") + "\n",
-          { append: true },
-        );
+        await listWorkers(childPath);
         const resumed = await execute(["resume", run.runId]);
         assertEquals(resumed.kind, "reconciled");
         assertEquals(resumed.record.recoveryHolds, []);

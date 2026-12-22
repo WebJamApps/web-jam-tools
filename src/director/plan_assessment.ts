@@ -9,6 +9,7 @@ import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
+import { CLAUDE_WINDOWS_REQUIRED, readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
 import {
   type Allowance,
@@ -18,7 +19,7 @@ import {
 import { type Capacity, readAgyBalances } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
-import type { PlanChoice, PlanEvidence } from "./plan.ts";
+import { pairAvailable, type PlanChoice, type PlanEvidence } from "./plan.ts";
 import {
   activeAllowanceReservations,
   allowanceFitsWithReservations,
@@ -117,7 +118,8 @@ export async function planningCapacities(
   runId: string,
   options: DirectorOptions,
 ): Promise<PlanningCapacities> {
-  const [codex, agy, reports] = await Promise.all([
+  const [claude, codex, agy, reports] = await Promise.all([
+    readClaudeCapacity(options),
     readCodexBalances(options),
     readAgyBalances(options.now?.(), options.env),
     Promise.all(
@@ -144,7 +146,7 @@ export async function planningCapacities(
       : [value.weekly, value.fiveHour];
   return {
     codex: merge(codex.status, reports[0], codex.remaining),
-    "claude-code": merge("unknown", reports[1], []),
+    "claude-code": merge(claude.status, reports[1], claude.remaining),
     "agy-gemini": merge(agy.gemini.status, reports[2], windows(agy.gemini)),
     "agy-claude-gpt": merge(agy.claude.status, reports[3], windows(agy.claude)),
   };
@@ -721,10 +723,15 @@ export async function readAssessedPlan(
   const choices: Record<string, PlanChoice[]> = {},
     contributors: Record<string, string[]> = {},
     reviewerSlots: Record<string, number> = {};
+  // An operator report alone gives no windows to size an estimate against; launch refuses that.
+  const windowsUnread = (allowance: Allowance | undefined) =>
+    allowance === "claude-code" && !!saved.minimums[allowance] &&
+    current.capacities[allowance].status === "available" &&
+    current.capacities[allowance].remaining.length === 0;
   const fits = (allowance: Allowance) => {
     const capacity = current.capacities[allowance], required = saved.minimums[allowance];
     if (capacity.status !== "available") return false;
-    if (capacity.remaining.length === 0) return true;
+    if (capacity.remaining.length === 0) return !windowsUnread(allowance);
     if (typeof required !== "number") return false;
     return allowanceFitsWithReservations({
       remaining: capacity.remaining,
@@ -770,9 +777,20 @@ export async function readAssessedPlan(
       allowance,
       eligible: true,
       reviewerEligible: true,
-      workerAvailable: choice.fitsCapacity && fits(allowance),
-      reviewerAvailable: choice.fitsCapacity && !!reviewerAllowance && fits(reviewerAllowance),
+      ...(current.capacities[allowance].remaining.length && !saved.minimums[allowance]
+        ? { missingEstimate: true }
+        : {}),
+      workerAvailable: fits(allowance),
+      reviewerAvailable: !!reviewerAllowance && fits(reviewerAllowance),
     });
+  }
+  for (const [key, list] of Object.entries(choices)) {
+    if (
+      !list.some(pairAvailable) && list.some((choice) =>
+        windowsUnread(choice.allowance) ||
+        windowsUnread(reviewerAllowanceFor(modelIdentity(choice.reviewer)))
+      )
+    ) pendingReasons[key] ??= CLAUDE_WINDOWS_REQUIRED;
   }
   return {
     places: terminalReport.remaining,
