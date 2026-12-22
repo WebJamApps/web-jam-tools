@@ -214,6 +214,30 @@ export async function rewriteSigningLines(
 }
 
 /**
+ * Every check a pull request comment must pass, with its signing lines written out. The push
+ * command runs this too, so nothing it accepts is refused only after the push has landed.
+ */
+export async function checkedComment(
+  original: string,
+  signing: RunningModelOptions,
+  runCmd: RunCmd,
+  scriptPath?: string,
+): Promise<string> {
+  const body = await rewriteSigningLines(original, signing);
+  // A body carrying the review header is a Step 4 follow-up review; any other
+  // comment (e.g. a "Fixed by" note) is posted exactly as before.
+  const isReview = body.includes(REVIEW_SUMMARY_HEADER);
+  const form = runFormGuards(body, { requireReviewerLine: isReview });
+  if (!form.ok) throw new Error(form.error);
+  // --- Author roster check for Work-by footers and a follow-up review's reviewer line ---
+  const signers = extractFooterEntries(body);
+  if (isReview) signers.push(closingReviewer(body));
+  const roster = await checkSignersOnRoster(signers, runCmd, scriptPath);
+  if (!roster.ok) throw new Error(roster.error);
+  return body;
+}
+
+/**
  * Extracts all "🤖 Work by" footer lines and their author strings from a comment body.
  *
  * Matching is by line start only, after any leading whitespace:

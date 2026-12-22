@@ -5,14 +5,7 @@
  * Guarded CLI over `gh pr comment`. hooks/block-raw-gh-write.sh denies the
  * raw form on both agent surfaces; this is the only route to it.
  */
-import {
-  checkSignersOnRoster,
-  closingReviewer,
-  extractFooterEntries,
-  REVIEW_SUMMARY_HEADER,
-  rewriteSigningLines,
-  runFormGuards,
-} from "./gh-write/guard.ts";
+import { checkedComment } from "./gh-write/guard.ts";
 import type { RunningModelOptions } from "../src/shared/codex_running_model.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
 
@@ -59,30 +52,11 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   const originalBody = await deps.readFileText(opts.bodyFile);
   let body: string;
   try {
-    body = await rewriteSigningLines(originalBody, {
-      ...deps.signing,
-      work: { files: [opts.bodyFile], dir: opts.workDir },
-    });
+    const work = { files: [opts.bodyFile], dir: opts.workDir };
+    const signing = { ...deps.signing, work };
+    body = await checkedComment(originalBody, signing, deps.runCmd, deps.createPrScriptPath);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
-    return 1;
-  }
-  const formResult = runFormGuards(body, {
-    // A body carrying the review header is a Step 4 follow-up review; any other
-    // comment (e.g. a "Fixed by" note) is posted exactly as before.
-    requireReviewerLine: body.includes(REVIEW_SUMMARY_HEADER),
-  });
-  if (!formResult.ok) {
-    console.error(formResult.error);
-    return 1;
-  }
-
-  // --- Author roster check for Work-by footers and a follow-up review's reviewer line ---
-  const signers = extractFooterEntries(body);
-  if (body.includes(REVIEW_SUMMARY_HEADER)) signers.push(closingReviewer(body));
-  const roster = await checkSignersOnRoster(signers, deps.runCmd, deps.createPrScriptPath);
-  if (!roster.ok) {
-    console.error(roster.error);
     return 1;
   }
 

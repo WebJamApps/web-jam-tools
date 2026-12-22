@@ -6,12 +6,12 @@ import {
   claudeSessionRecord,
   resolveRunningModel,
 } from "../../scripts/running-model.ts";
-import { REVIEW_SUMMARY_HEADER, runFormGuards } from "../../scripts/gh-write/guard.ts";
+import { realProbeRunner } from "../../hooks/lib/authored_by_footer.ts";
+import { checkedComment } from "../../scripts/gh-write/guard.ts";
 import {
   codexRunningModel,
   findSessionFiles,
   readCodexSession,
-  resolveSigningAuthor,
   type RunningModelOptions,
 } from "./codex_running_model.ts";
 
@@ -137,10 +137,10 @@ export async function signedFixComment(
       "--fix-comment must describe the fix; an empty or signature-only file is refused",
     );
   }
-  const form = runFormGuards(body, { requireReviewerLine: body.includes(REVIEW_SUMMARY_HEADER) });
-  if (!form.ok) throw new Error(form.error);
   const author = await fixCommentAuthor(`${signature[1]} — ${signature[2]}`, call, options);
-  // Refuse here, before the push, whatever the comment command would refuse after it.
-  if (author.startsWith("Claude Code — ")) await resolveSigningAuthor(author, options);
-  return `${lines.slice(0, -1).join("\n")}\n🤖 Fixed by ${author}\n`;
+  const signed = `${lines.slice(0, -1).join("\n")}\n🤖 Fixed by ${author}\n`;
+  // Refuse here, before the push, whatever the comment command would refuse after it. The push
+  // task may start bash but not the roster script itself.
+  await checkedComment(signed, options, (cmd) => realProbeRunner(["bash", ...cmd]));
+  return signed;
 }

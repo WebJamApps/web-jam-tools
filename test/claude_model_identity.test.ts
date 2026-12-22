@@ -4,6 +4,7 @@ import { rewriteSigningLines } from "../scripts/gh-write/guard.ts";
 import { type Deps as CommentDeps, run as postComment } from "../scripts/post-pr-comment.ts";
 import { type Deps as ReviewDeps, run as postReview } from "../scripts/post-pr-review.ts";
 import { type Deps as EditDeps, run as editIssue } from "../scripts/edit-issue.ts";
+import { runPush } from "../scripts/push.ts";
 import { claudeRecordedAuthor, resolveRunningModel } from "../scripts/running-model.ts";
 import { selectCurrentReviewFindings } from "../src/fix-pr/review_findings.ts";
 import { realProbeRunner } from "../hooks/lib/authored_by_footer.ts";
@@ -155,13 +156,20 @@ Deno.test("a helper's running call is found once its turn reaches the transcript
   withClaudeSigningFixture([OPUS], async (options, env) => {
     const signed = resolveSetupAuthor(SONNET56, { ...options, callWaitMs: 5_000 });
     await new Promise((done) => setTimeout(done, 300));
-    await writeHelper(env.HOME, "late.jsonl", running(S56, `setup --author "${SONNET56}"`));
+    await writeHelper(
+      env.HOME,
+      "late.jsonl",
+      running(S56, `handle-agy-tasks.sh --setup-only --author "${SONNET56}"`),
+    );
     assertEquals(await signed, SONNET56);
   }, { "late.jsonl": ["claude-haiku-5-5"] }));
 
 type Work = NonNullable<Parameters<typeof resolveSigningAuthor>[1]>["work"];
-const commit = (model: string, options = {}) =>
-  call(model, "Bash", { command: `cd ${CHECKOUT} && git commit -qm x` }, options);
+const POST = `deno task post-pr-review --body-file ${BODY}`;
+const shell = (model: string, command: string, options = {}) =>
+  call(model, "Bash", { command }, options);
+const commit = (model: string, options = {}, dir = CHECKOUT) =>
+  shell(model, `cd ${dir} && git commit -qm x`, options);
 const later = { at: "2026-12-21T11:00:00Z" };
 const FILE: Work = { files: [BODY] }, DIR: Work = { dir: CHECKOUT };
 
@@ -171,9 +179,67 @@ for (
     ["the last writer of the file", [...wrote(S55), ...wrote(S56, BODY, later)], [], FILE, [
       SONNET56,
     ]],
+    [
+      "nobody after another model overwrites the file",
+      [...wrote(S55), ...wrote(OPUS, BODY, later)],
+      [],
+      FILE,
+      [],
+    ],
+    [
+      "nobody after another model's shell overwrites it",
+      [...wrote(S55), ...shell(OPUS, "sed -i s/a/b/ body.md", later)],
+      [],
+      FILE,
+      [],
+    ],
+    [
+      "the writer, not a later writer of a namesake",
+      [...wrote(S55), ...shell(S56, "date > /other/body.md", later)],
+      [],
+      FILE,
+      [SONNET55],
+    ],
+    [
+      "a writer naming the file by a variable",
+      [...shell(S55, 'F="/work/body.md"; date > "$F"'), S56],
+      [],
+      FILE,
+      [SONNET55],
+    ],
+    ...[
+      "cat /other/body.md",
+      `cat ${BODY}`,
+      "deno task post-pr-review --body-file /other/body.md",
+      `echo post-pr-review ${BODY}`,
+      `grep "${SONNET55}" ${BODY}`,
+    ].map((
+      command,
+    ) => [`nobody while a helper only runs: ${command}`, [OPUS], running(S55, command), FILE, []]),
+    ...[
+      `timeout 60 ${POST} 2>&1 | tail -3`,
+      `cd /work && OUT=$(deno task --config /x/deno.json post-pr-review --body-file=body.md); echo "$OUT"`,
+      `if true; then bash -c "${POST}"; fi`,
+    ].map((
+      command,
+    ) => [`the helper running: ${command}`, [OPUS], running(S55, command), FILE, [SONNET55]]),
+    [
+      "the helper naming itself in the checkout",
+      [OPUS],
+      running(S55, `cd ${CHECKOUT} && create-draft-pr.sh --author "${SONNET55}"`),
+      DIR,
+      [SONNET55],
+    ],
+    [
+      "nobody while a helper signs in a sibling",
+      [OPUS],
+      running(S55, `cd ${CHECKOUT}-2 && create-draft-pr.sh --author "${SONNET55}"`),
+      DIR,
+      [],
+    ],
     ["a shell writer", call(S55, "Bash", { command: "cat > body.md" }), [S56], FILE, [SONNET55]],
     ["the session, never an unrelated helper", wrote(S56), [S55], FILE, [SONNET56]],
-    ["the session running the command", running(S56, `post ${BODY}`), [S55], FILE, [SONNET56]],
+    ["the session running the command", running(S56, POST), [S55], FILE, [SONNET56]],
     ["nobody after a failed write", [...wrote(S55, BODY, { failed: true }), OPUS], [], FILE, []],
     ["nobody without a responsible turn", [S56], [S55], FILE, []],
     ["the committer before a switch", [...commit(S55), S56], [], DIR, [SONNET55]],
@@ -182,11 +248,39 @@ for (
     ["a sibling checkout's own helper only", commit(S56), wrote(S55, `${CHECKOUT}-2/a.ts`), DIR, [
       SONNET56,
     ]],
+    ...[
+      `cd ${CHECKOUT}-2 && git commit -qm x`,
+      `git -C ${CHECKOUT}-2 commit -qm x`,
+      `cd ${CHECKOUT} && git -C ../checkout-2 commit -qm x`,
+      `git --git-dir=${CHECKOUT}-2/.git commit -qm x`,
+      `cd ${CHECKOUT}-2 && git commit -qm "same as ${CHECKOUT}"`,
+      `echo git commit ${CHECKOUT}`,
+    ].map((
+      command,
+    ) => [
+      `the committer, never a later: ${command}`,
+      commit(S55),
+      shell(S56, command, later),
+      DIR,
+      [SONNET55],
+    ]),
+    ...[
+      `git -C ${CHECKOUT} -c user.name=x commit -qm x`,
+      `W=${CHECKOUT}; cd "$W" && git add -A && git commit -qm x | tail -1`,
+      `cd ${CHECKOUT}/src && git commit -qm x`,
+    ].map((
+      command,
+    ) => [`the last committer by: ${command}`, commit(S55), shell(S56, command, later), DIR, [
+      SONNET56,
+    ]]),
+    ["the Sonnet helper whose parent committed later", commit(OPUS, later), commit(S56), DIR, [
+      SONNET56,
+    ]],
     [
       "a fix by its worker or publisher",
       [
         OPUS,
-        ...running(S56, `push ${BODY}`),
+        ...running(S56, `deno task push --fix-comment ${BODY}`),
       ],
       commit(S55),
       { ...FILE, ...DIR, fix: true },
@@ -202,6 +296,68 @@ for (
         else await assertRejects(sign, Error, "Refusing to sign");
       }
     }, helpers.length ? { "one.jsonl": helpers } : {}));
+}
+
+Deno.test("a nested checkout's commits never sign the checkout around it", async () => {
+  const outer = await Deno.makeTempDir({ prefix: "nested-checkout-" });
+  try {
+    const inner = `${outer}/worktree`;
+    for (const dir of [outer, inner]) await Deno.mkdir(`${dir}/.git`, { recursive: true });
+    await withClaudeSigningFixture([OPUS], async (options) => {
+      for (const [dir, own, other] of [[outer, SONNET55, SONNET56], [inner, SONNET56, SONNET55]]) {
+        const signing = { ...options, work: { dir } };
+        assertEquals(await resolveSigningAuthor(own, signing), own);
+        await assertRejects(() => resolveSigningAuthor(other, signing), Error, "did this work ran");
+      }
+    }, { "one.jsonl": [...commit(S55, {}, outer), ...commit(S56, later, inner)] });
+  } finally {
+    await Deno.remove(outer, { recursive: true });
+  }
+});
+
+for (
+  const [work, pushes] of [
+    [SONNET56, true],
+    [SONNET55, false],
+    ["Claude Code — Bogus 9", false],
+  ] as const
+) {
+  Deno.test(`a fix comment with work by '${work}' ${pushes ? "is pushed" : "never reaches the push"}`, async () => {
+    const file = await Deno.makeTempFile({ suffix: ".md" });
+    try {
+      await Deno.writeTextFile(
+        file,
+        `Fixed it.\n\n🤖 Work by ${work}\n\n🤖 Fixed by ${SONNET56}\n`,
+      );
+      await withClaudeSigningFixture(wrote(S56, file), async (signing) => {
+        const repo = "WebJamApps/fixture", reached: string[] = [];
+        const reach = (step: string) => () => {
+          reached.push(step);
+          return Promise.resolve(0);
+        };
+        const text = "/fix-pr fixture#7";
+        const code = await runPush(["--fix-comment", file], undefined, {
+          branch: "fixture",
+          signing,
+          readSkillCall: () => Promise.resolve({ name: "fix-pr", arguments: "fixture#7", text }),
+          runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${repo}.git` }),
+          lookupPullRequest: () =>
+            Promise.resolve({
+              number: 7,
+              state: "OPEN",
+              headRefName: "fixture",
+              headRepository: { nameWithOwner: repo },
+              isCrossRepository: false,
+            }),
+          spawnPush: reach("push"),
+          postComment: reach("comment"),
+        });
+        assertEquals([code, reached], pushes ? [0, ["push", "comment"]] : [1, []]);
+      });
+    } finally {
+      await Deno.remove(file);
+    }
+  });
 }
 
 Deno.test("mixed-version sibling helpers each sign only the file they wrote", () =>
