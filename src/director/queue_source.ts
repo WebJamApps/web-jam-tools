@@ -33,6 +33,7 @@ export function githubQueueSource(
   /** Only the reconciliation command may inspect the specified stale created claim. */
   staleCheckoutId?: string,
   stoppedProof?: StoppedCheckoutProof,
+  verifyCheckout: typeof verifyRepairCheckout = verifyRepairCheckout,
 ): QueueSource {
   return {
     pullRequests,
@@ -164,7 +165,7 @@ export function githubQueueSource(
         ) {
           try {
             ownCreating = /^[0-9a-f]{64}$/i.test(
-              await verifyRepairCheckout(
+              await verifyCheckout(
                 repository,
                 number,
                 checkout.claim.path,
@@ -174,8 +175,61 @@ export function githubQueueSource(
             );
           } catch { /* Interrupted or foreign checkouts remain owned. */ }
         }
+        let ownStaleCheckout = false;
+        let staleCheckoutPath: string | undefined;
+        if (
+          allowOwnPrClaim && !owners.length && !!staleCheckoutId && checkout?.runId === runId &&
+          checkout.claim.id === staleCheckoutId && checkout.claim.head !== pullRequest.head &&
+          (checkout.claim.headBranch === undefined ||
+            checkout.claim.headBranch === pullRequest.headBranch) &&
+          pullRequest.draft === (checkout.claim.draft === true) &&
+          checkout.claim.baseBranch === pullRequest.baseBranch
+        ) {
+          if (["reserved", "fetching"].includes(checkout.claim.status)) {
+            ownStaleCheckout = true;
+          } else if (checkout.claim.status === "created" && checkout.claim.digest) {
+            try {
+              if (
+                await verifyCheckout(
+                  repository,
+                  number,
+                  checkout.claim.path,
+                  checkout.claim.head,
+                  options,
+                ) === checkout.claim.digest
+              ) {
+                ownStaleCheckout = true;
+                staleCheckoutPath = checkout.claim.path;
+              }
+            } catch { /* Changed or unreadable checkouts remain owned. */ }
+          } else if (checkout.claim.status === "creating") {
+            try {
+              if (
+                /^[0-9a-f]{64}$/i.test(
+                  await verifyCheckout(
+                    repository,
+                    number,
+                    checkout.claim.path,
+                    checkout.claim.head,
+                    options,
+                  ),
+                )
+              ) {
+                ownStaleCheckout = true;
+                staleCheckoutPath = checkout.claim.path;
+              }
+            } catch {
+              try {
+                await Deno.lstat(checkout.claim.path);
+              } catch (error) {
+                if (error instanceof Deno.errors.NotFound) ownStaleCheckout = true;
+              }
+            }
+          }
+        }
         const owned = owners.length > 0 && !ownClaim ||
-          checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating;
+          checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating &&
+            !ownStaleCheckout;
         let stoppedCheckout: string | undefined;
         let verifiedAuthorHead = false;
         const completedAuthors = allRuns.flatMap((item) =>
@@ -215,7 +269,25 @@ export function githubQueueSource(
             )
             : []
         );
-        if (!owned && completedRepairs.length) {
+        const releasedUnused = allRuns.flatMap((item) =>
+          "record" in item
+            ? (item.record.repairCheckouts ?? []).filter((claim) =>
+              claim.repository.toLowerCase() === repository.toLowerCase() &&
+              claim.number === number && !!claim.digest &&
+              ((claim.status === "cancelled" &&
+                claim.release?.reason === "source-head-changed") ||
+                (claim.status === "consumed" &&
+                  item.record.prRecoveryDecisions?.some((decision) =>
+                    decision.decision === "unused-repair-released" &&
+                    decision.repository.toLowerCase() === repository.toLowerCase() &&
+                    decision.number === number && decision.head === claim.head &&
+                    decision.baseBranch === claim.baseBranch &&
+                    decision.baseTip === claim.baseTip
+                  )))
+            )
+            : []
+        );
+        if (!owned && (completedRepairs.length || releasedUnused.length)) {
           const paths = new Set<string>();
           for (const former of completedRepairs) {
             try {
@@ -227,6 +299,20 @@ export function githubQueueSource(
                 }
               }
             } catch { /* Unverifiable checkouts remain owned. */ }
+          }
+          for (const unused of releasedUnused) {
+            try {
+              const digest = await verifyCheckout(
+                repository,
+                number,
+                unused.path,
+                unused.head,
+                options,
+              );
+              if (digest === unused.digest) {
+                paths.add(await realPath(unused.path));
+              }
+            } catch { /* Modified or absent preserved checkouts are not exempted. */ }
           }
           if (paths.size === 1) stoppedRepairCheckout = [...paths][0];
           else verifiedRepairHead = false;
@@ -291,9 +377,13 @@ export function githubQueueSource(
               options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
               undefined,
               stoppedCheckout,
-              ownCheckout || ownCreating ? checkout!.claim.path : consumedCheckout?.path,
+              ownCheckout || ownCreating
+                ? checkout!.claim.path
+                : ownStaleCheckout
+                ? staleCheckoutPath
+                : consumedCheckout?.path,
               stoppedRepairCheckout,
-              stoppedClaimHead,
+              ownStaleCheckout && staleCheckoutPath ? checkout!.claim.head : stoppedClaimHead,
             );
           } catch (error) {
             if (error instanceof ReportedBaseRefreshError && attempt === 0) continue;

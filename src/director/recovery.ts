@@ -10,6 +10,7 @@ import {
   type Assignment,
   assignmentAllowances,
   hasBlockingQuestion,
+  hasPendingWriteForPr,
   prestartRefusalReason,
 } from "./record.ts";
 import {
@@ -52,6 +53,10 @@ export async function reconcileHeldAssignment(
     inspect: NonNullable<RecoverySources["inspect"]>;
     checkPlan: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
     checkObsoletePlan?: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
+    checkUnusedRepairRelease?: (
+      record: import("./record.ts").RunRecord,
+      key: string,
+    ) => Promise<{ live: import("./pull_requests.ts").PullRequest; baseTip: string } | false>;
   },
   options: DirectorOptions = {},
 ) {
@@ -122,6 +127,9 @@ export async function reconcileHeldAssignment(
     ) {
       throw new Error("A guarded review post already exists for this pull request attempt");
     }
+    if (hasPendingWriteForPr(saved.record, latest.repository, latest.number, action.head)) {
+      throw new Error("An outstanding write blocks releasing this pull request hold");
+    }
     if (
       !prestartRefusalReason(latest)
     ) {
@@ -149,7 +157,19 @@ export async function reconcileHeldAssignment(
     const currentPlan = await sources.checkPlan(structuredClone(saved.record), key) === true;
     const obsolete = !currentPlan && sources.checkObsoletePlan &&
       await sources.checkObsoletePlan(structuredClone(saved.record), key) === true;
-    if (!currentPlan && !obsolete) {
+    const unusedRelease = !currentPlan && !obsolete && latest.skill === "fix-pr" &&
+        sources.checkUnusedRepairRelease
+      ? await sources.checkUnusedRepairRelease(structuredClone(saved.record), key)
+      : false;
+    const validUnusedRelease = unusedRelease &&
+      unusedRelease.live.state === "open" &&
+      unusedRelease.live.repository.toLowerCase() === latest.repository.toLowerCase() &&
+      unusedRelease.live.number === latest.number &&
+      unusedRelease.live.baseBranch === action.baseBranch &&
+      /^[0-9a-f]{40}$/i.test(unusedRelease.live.head) &&
+      unusedRelease.live.head !== action.head &&
+      /^[0-9a-f]{40}$/i.test(unusedRelease.baseTip);
+    if (!currentPlan && !obsolete && !validUnusedRelease) {
       throw new Error("The current PR queue or review eligibility does not authorize recovery");
     }
     return await recoverFailedPrLaunch(
@@ -169,6 +189,20 @@ export async function reconcileHeldAssignment(
           return observed?.worker === "stopped" && observed.worktree === "unchanged" &&
             await sources.checkObsoletePlan!(record, key) === true;
         }
+        : validUnusedRelease
+        ? async (record) => {
+          const refreshed = record.assignments.findLast((item) =>
+            item.key.toLowerCase() === key.toLowerCase()
+          );
+          if (!refreshed) return false;
+          const observed = await sources.inspect(structuredClone(refreshed));
+          if (observed?.worker !== "stopped" || observed.worktree !== "unchanged") return false;
+          const again = await sources.checkUnusedRepairRelease!(record, key);
+          return !!again && JSON.stringify(again) === JSON.stringify(unusedRelease);
+        }
+        : undefined,
+      validUnusedRelease
+        ? { live: unusedRelease.live, observedBaseTip: unusedRelease.baseTip }
         : undefined,
     );
   }
@@ -342,6 +376,9 @@ export async function resumeAndReconcile(
       holds.add(`pr:${claim.repository.toLowerCase()}#${claim.number}`);
     }
   }
+  for (const post of current.record.reviewPosts ?? []) {
+    if (post.status === "posting") holds.add(post.key);
+  }
   const safeReceiptHolds = receiptHolds.filter((item) =>
     [...holds].some((key) => key.toLowerCase() === item.key) &&
     !transfers.some((intent) => intent.assignment.toLowerCase() === item.key) &&
@@ -351,6 +388,9 @@ export async function resumeAndReconcile(
     !current.record.repairCheckouts?.some((claim) =>
       !["consumed", "cancelled"].includes(claim.status) &&
       `pr:${claim.repository}#${claim.number}`.toLowerCase() === item.key
+    ) &&
+    !current.record.reviewPosts?.some((post) =>
+      post.status === "posting" && post.key.toLowerCase() === item.key
     )
   );
   const outstandingTransfers = transfers.map((intent) => intent.id);

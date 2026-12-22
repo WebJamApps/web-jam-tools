@@ -41,6 +41,7 @@ import {
   type HandoffEvidence,
   type HandoffRequest,
   hasBlockingQuestion,
+  hasPendingWriteForPr,
   launchRoutingIntent,
   newRunRecord,
   observeContinuation,
@@ -1477,6 +1478,148 @@ export function refreshCreatedRepairCheckout(
   });
 }
 
+/**
+ * Retire one unused checkout reservation when the PR's source head changed, while excluding
+ * competing owners, possible launches, unpublished local work and outstanding writes.
+ */
+export function releaseUnusedRepairCheckout(
+  runId: string,
+  expected: RunRecord,
+  claimId: string,
+  live: import("./pull_requests.ts").PullRequest,
+  tip: string,
+  recheck: () => Promise<void>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      await recheckIdentity(identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Director invocation changed while waiting for ownership",
+        );
+      }
+      const original = expected.repairCheckouts?.find((item) => item.id === claimId);
+      if (
+        !original || !["reserved", "fetching", "creating", "created"].includes(original.status) ||
+        (original.status === "created" && !original.digest) ||
+        live.state !== "open" ||
+        live.repository.toLowerCase() !== original.repository.toLowerCase() ||
+        live.number !== original.number ||
+        live.baseBranch !== original.baseBranch ||
+        live.draft !== (original.draft === true) ||
+        live.headRepository?.toLowerCase() !== original.repository.toLowerCase() ||
+        (original.headBranch !== undefined && live.headBranch !== original.headBranch) ||
+        !/^[0-9a-f]{40}$/i.test(live.head) || live.head === original.head ||
+        !/^[0-9a-f]{40}$/i.test(tip)
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The unused repair checkout reservation cannot be released",
+        );
+      }
+      const key = assignmentKey(original.repository, original.number, "pr").toLowerCase();
+      for (const entry of await listRuns(options)) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
+        }
+        if (
+          entry.record.assignments.some((item) => {
+            const targetsPr = isActiveForPr(item, original.repository, original.number) ||
+              (ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
+                item.worktree === original.path);
+            const matchesThisPr =
+              (item.repository.toLowerCase() === original.repository.toLowerCase() &&
+                (item.number === original.number && item.targetKind === "pr" ||
+                  item.pullRequest?.number === original.number)) ||
+              (item.skill === "fix-pr" && item.worktree === original.path);
+            const possibleLaunch = matchesThisPr && (
+              (item.prAction?.launchConsumed === true &&
+                !["completed", "failed"].includes(item.status)) ||
+              (item.continuation !== undefined &&
+                item.continuation.outcome?.status !== "observed") ||
+              item.handoffs.some((handoff) => !handoff.outcome)
+            );
+            return targetsPr || possibleLaunch;
+          }) ||
+          entry.record.repairCheckouts?.some((item) =>
+            !["consumed", "cancelled"].includes(item.status) &&
+            (item.path === original.path ||
+              item.repository.toLowerCase() === original.repository.toLowerCase() &&
+                item.number === original.number) &&
+            (entry.runId !== runId || item.id !== claimId)
+          ) ||
+          hasPendingWriteForPr(entry.record, original.repository, original.number, original.head)
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The repair has competing ownership, a possible launch, or a pending write",
+          );
+        }
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for the lock",
+          );
+        }
+        const record = await readOwned(runId, identity, options, call);
+        if (
+          JSON.stringify(record) !== JSON.stringify(expected) ||
+          record.recoveryPending !== undefined ||
+          hasBlockingQuestion(record, key, []) ||
+          record.recoveryReceiptHolds?.some((item) => item.key.toLowerCase() === key) ||
+          hasPendingWriteForPr(record, original.repository, original.number, original.head) ||
+          record.transferIntents?.some((item) =>
+            item.assignment.toLowerCase() === key && item.status !== "completed"
+          ) ||
+          [...record.routingIntents ?? [], ...record.staleIntents ?? []].some((item) =>
+            item.assignment.toLowerCase() === key && (item.status !== "launching" ||
+              !record.assignments.some((a) =>
+                a.key.toLowerCase() === key && a.handoffs.some((h) =>
+                  h.id === item.handoffId &&
+                  ["dispatched", "failed"].includes(h.outcome?.status ?? "")
+                )
+              ))
+          )
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The repair record or its recovery evidence changed",
+          );
+        }
+        await recheck();
+        const old = record.repairCheckouts!.find((item) => item.id === claimId)!;
+        old.status = "cancelled";
+        old.release = {
+          reason: "source-head-changed",
+          observedHead: live.head,
+          observedBaseTip: tip,
+          coordinatorSessionId: record.coordinator.sessionId,
+          coordinatorGeneration: record.coordinator.generation,
+          releasedAt: nowIso(options),
+        };
+        const tracked = record.pullRequests?.find((item) =>
+          item.pullRequest.repository.toLowerCase() === original.repository.toLowerCase() &&
+          item.pullRequest.number === original.number
+        );
+        if (tracked) {
+          tracked.pullRequest = live;
+          tracked.baseTip = tip;
+          delete tracked.obstacle;
+          delete tracked.approval;
+        }
+        record.recoveryHolds = record.recoveryHolds?.filter((item) => item.toLowerCase() !== key);
+        return await save(record, options);
+      }, options);
+    }, options);
+  });
+}
+
 /** Claim an exact PR before any worktree creation, under the same lock as PR handoffs. */
 export function reserveRepairCheckout(
   runId: string,
@@ -1824,6 +1967,10 @@ export function recoverFailedPrLaunch(
   reason: string,
   options: DirectorOptions = {},
   revalidate?: (record: RunRecord) => Promise<boolean>,
+  unusedSourceChange?: {
+    live: import("./pull_requests.ts").PullRequest;
+    observedBaseTip: string;
+  },
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -1858,7 +2005,21 @@ export function recoverFailedPrLaunch(
           throw new DirectorRefusal("conflict", "The held target is not a pull request attempt");
         }
         for (const entry of runs) {
-          if (!("record" in entry) || entry.runId === runId) continue;
+          if (!("record" in entry)) continue;
+          if (
+            hasPendingWriteForPr(
+              entry.record,
+              latest.repository,
+              latest.number,
+              latest.prAction?.head,
+            )
+          ) {
+            throw new DirectorRefusal(
+              "conflict",
+              "A pending write blocks releasing this pull request hold",
+            );
+          }
+          if (entry.runId === runId) continue;
           if (
             entry.record.assignments.some((item) =>
               isActiveForPr(item, latest.repository, latest.number)
@@ -1880,7 +2041,27 @@ export function recoverFailedPrLaunch(
           handoffId,
           reason,
           now: nowIso(options),
+          ...(unusedSourceChange
+            ? {
+              unusedRepairRelease: {
+                observedHead: unusedSourceChange.live.head,
+                observedBaseTip: unusedSourceChange.observedBaseTip,
+              },
+            }
+            : {}),
         });
+        if (unusedSourceChange) {
+          const tracked = next.pullRequests?.find((item) =>
+            item.pullRequest.repository.toLowerCase() === latest.repository.toLowerCase() &&
+            item.pullRequest.number === latest.number
+          );
+          if (tracked) {
+            tracked.pullRequest = unusedSourceChange.live;
+            tracked.baseTip = unusedSourceChange.observedBaseTip;
+            delete tracked.obstacle;
+            delete tracked.approval;
+          }
+        }
         return await save(next, options);
       }, options);
     }, options);
