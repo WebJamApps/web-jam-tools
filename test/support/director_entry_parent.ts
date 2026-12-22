@@ -15,7 +15,7 @@ if (Deno.env.get("DIRECTOR_TEST_DETACHED")) {
   }
 }
 async function execute(resultFile: string, command: string[], input?: string) {
-  const child = new Deno.Command(Deno.execPath(), {
+  const child = new Deno.Command(Deno.env.get("DIRECTOR_TEST_DENO") ?? Deno.execPath(), {
     args: ["task", "--config", `${repo}/deno.json`, "director", ...command],
     cwd: repo,
     stdin: input ? "piped" : "null",

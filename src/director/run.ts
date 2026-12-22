@@ -18,6 +18,7 @@ import {
   type CoordinatorCheckOptions,
   type CoordinatorIdentity,
   DirectorRefusal,
+  sameCallerPair,
   verifyCodexWorker,
   verifyCoordinator,
 } from "./identity.ts";
@@ -199,7 +200,7 @@ async function recheckIdentity(
   const actual = await verifyCoordinator(options);
   if (
     actual.tool !== expected.tool || actual.sessionId !== expected.sessionId ||
-    actual.author !== expected.author
+    actual.author !== expected.author || !sameCallerPair(expected, actual)
   ) {
     throw new DirectorRefusal(
       "conflict",
