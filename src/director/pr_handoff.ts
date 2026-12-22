@@ -38,6 +38,7 @@ import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { isBranchName } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
+import { savedLink } from "./issue_pr_links.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
@@ -426,7 +427,9 @@ export async function preparePrHandoff(
     : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review. When posting through the guarded post-pr-review command, include --director-run ${runId} --director-handoff ${handoffId} --head-sha ${initial.item.pullRequest.head}. For a native worker, wait for the coordinator to observe your session before posting. Do not mark ready or merge.`;
   const prompt =
     `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
+  const link = savedLink(run.record, target.repository, target.number);
   const action = {
+    ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
     head: initial.item.pullRequest.head,
     headBranch: initial.item.pullRequest.headBranch,
     baseBranch: initial.item.pullRequest.baseBranch,

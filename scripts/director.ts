@@ -621,7 +621,10 @@ export async function directorCommand(
     });
   const queueSource = options.queueSource ??
     (isRunId(runId ?? "")
-      ? startChecked(runId, githubQueueSource(runId, options.director, options.pullRequests))
+      ? startChecked(runId, {
+        ...githubQueueSource(runId, options.director, options.pullRequests),
+        issueHistory: () => activePass?.history ?? createPrHistoryReader(),
+      })
       : undefined);
   interface PlanningPass {
     history: PrHistoryReader;
@@ -704,11 +707,11 @@ export async function directorCommand(
         },
         ...(base.inspectWork
           ? {
-            inspectWork(issue) {
-              const key = issueKey(issue.ref);
+            inspectWork(issue, repositories) {
+              const key = JSON.stringify([issueKey(issue.ref), repositories]);
               let pending = workCache.get(key);
               if (!pending) {
-                pending = base.inspectWork!(issue);
+                pending = base.inspectWork!(issue, repositories);
                 workCache.set(key, pending);
               }
               return pending;
@@ -1124,8 +1127,10 @@ export async function directorCommand(
           discover: runDiscover,
           nativeReceipt,
           plan: readPlan,
-          queue: options.queueSource ??
-            startChecked(id, githubQueueSource(id, options.director, options.pullRequests)),
+          queue: options.queueSource ?? startChecked(runId, {
+            ...githubQueueSource(id, options.director, options.pullRequests),
+            issueHistory: () => activePass?.history ?? createPrHistoryReader(),
+          }),
           inspect: options.recoveryInspect ?? localRecoverySource(options.director),
         };
       }, options.director)

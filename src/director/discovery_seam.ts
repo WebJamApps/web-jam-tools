@@ -1,6 +1,7 @@
 /** Typed boundary for the independently owned Director discovery producer. */
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
+import { hasPostMergeManualStep } from "./readiness.ts";
 import { readRun } from "./store.ts";
 import { discoveryScopeFor, matchesSelection } from "./urgent_selection.ts";
 
@@ -240,6 +241,11 @@ export async function refreshDirectorDiscovery(
       return {
         ...record,
         issues: [...old.values()],
+        selectedIssueRefs: open.filter((issue) =>
+          reachable.has(key(issue.ref)) &&
+          (!issue.labels.some((label) => label.toLowerCase() === "josh") ||
+            hasPostMergeManualStep(issue.body))
+        ).map((issue) => issue.ref),
         readyCandidates: [...ready],
         dependencies: snapshot.dependencies.map((edge) => ({
           issue: `${edge.issue.repo}#${edge.issue.number}`,

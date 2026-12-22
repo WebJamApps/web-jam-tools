@@ -14,6 +14,7 @@ import { ConfirmedSource } from "./confirmed_source.ts";
 import { type RepairTarget, verifyRepairAssignment } from "./repair_authority.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
+import { verifyLinkedAction } from "./issue_pr_links.ts";
 import { invocationDigest, invocationMatchesScope } from "./invocation.ts";
 
 export interface RepairContextOptions extends StoreOptions, CoordinatorCheckOptions {
@@ -180,6 +181,7 @@ export async function verifyDirectorRepair(
       }
     }
   }
+  await verifyLinkedAction(read.record, assignment);
   const workerAuthor = await verifiedWorkerAuthor(
     { ...assignment.worker, sessionRef: workerSession },
     options,

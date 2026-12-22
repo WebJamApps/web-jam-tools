@@ -30,6 +30,7 @@ import type { Capacity } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 import { listRuns } from "./store.ts";
 import type { PendingReservationRef } from "./terminal_capacity.ts";
+import { matchesLink, savedLink } from "./issue_pr_links.ts";
 import { discoveryScopeFor, restrictionAllows, splitTrackedWork } from "./urgent_selection.ts";
 
 export function liveRecoveryPlan(
@@ -241,7 +242,9 @@ export function liveObsoletePrRecoveryPlan(
         item.targetKind !== "pr" && item.repository.toLowerCase() === repository.toLowerCase() &&
         item.pullRequest?.number === number
       );
-      if (!owners.length || owners.some(isActive)) return false;
+      if ((!owners.length && !savedLink(record, repository, number)) || owners.some(isActive)) {
+        return false;
+      }
     }
     const queued = queue.items.find((item) =>
       item.repository.toLowerCase() === repository.toLowerCase() && item.number === number
@@ -373,11 +376,12 @@ export function livePrRecoveryPlan(
         tracked.pullRequest.baseBranch !== action.baseBranch || tracked.baseTip !== action.baseTip
       ) return false;
     } else {
-      const linked = record.assignments.some((item) =>
-        item.targetKind !== "pr" &&
-        item.repository.toLowerCase() === repository.toLowerCase() &&
-        item.pullRequest?.number === number
-      );
+      const linked = matchesLink(record, repository, number, action) ||
+        record.assignments.some((item) =>
+          item.targetKind !== "pr" &&
+          item.repository.toLowerCase() === repository.toLowerCase() &&
+          item.pullRequest?.number === number
+        );
       const activeIssueOwner = record.assignments.some((item) =>
         item.targetKind !== "pr" && isActive(item) &&
         item.repository.toLowerCase() === repository.toLowerCase() &&

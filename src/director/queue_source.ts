@@ -4,6 +4,9 @@ import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts
 import { BranchCheckError, isBranchName, ReportedBaseRefreshError } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
+import { createPrHistoryReader } from "./pr_history.ts";
+import { issueKey } from "./discovery.ts";
+import { matchesLink, savedLink, verifyIssueLink } from "./issue_pr_links.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
@@ -44,7 +47,8 @@ export function githubQueueSource(
 ): QueueSource {
   return {
     pullRequests,
-    async inspect(repository, number) {
+    issueHistory: () => createPrHistoryReader(),
+    async inspect(repository, number, issues) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const [saved, allRuns, pullRequest] = await Promise.all([
           readRun(runId, options),
@@ -61,6 +65,22 @@ export function githubQueueSource(
         ) {
           throw new Error("Pull request evidence names another target");
         }
+        const link = savedLink(saved.record, repository, number);
+        if (link && issues === undefined) {
+          await verifyIssueLink(saved.record, link, createPrHistoryReader());
+        }
+        const linkedIssues = new Set((issues ?? link?.issues ?? []).map(issueKey));
+        const issueOwners = allRuns.flatMap((item) =>
+          "record" in item &&
+            item.record.assignments.some((assignment) =>
+              assignment.targetKind !== "pr" &&
+              isActive(assignment) && linkedIssues.has(assignment.key.toLowerCase()) &&
+              (!assignment.pullRequest || assignment.pullRequest.number !== number ||
+                assignment.repository.toLowerCase() !== repository.toLowerCase())
+            )
+            ? [item.runId]
+            : []
+        );
         const owners = allRuns.flatMap((item) =>
           "record" in item
             ? item.record.assignments.filter((assignment) =>
@@ -223,7 +243,7 @@ export function githubQueueSource(
             }
           }
         }
-        const owned = owners.length > 0 && !ownClaim ||
+        const owned = issueOwners.length > 0 || owners.length > 0 && !ownClaim ||
           checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating &&
             !ownStaleCheckout;
         let stoppedCheckout: string | undefined;
@@ -357,6 +377,16 @@ export function githubQueueSource(
           !(ownCheckout && checkout!.claim.id === staleCheckoutId)
         ) {
           throw new BranchCheckError("repairCheckoutBaseChanged");
+        }
+        if (
+          link && issues === undefined && (pullRequest.state !== "open" ||
+            !matchesLink(saved.record, repository, number, {
+              ...pullRequest,
+              baseTip: baseTip ?? "",
+            }) ||
+            pullRequest.draft !== link.draft || pullRequest.headRepository !== link.headRepository)
+        ) {
+          throw new Error("The linked PR changed. Refresh the review queue");
         }
         // A repair may supersede the head, but the original checkout must still be at
         // the released revision. The receipt can only exempt that checkout.
@@ -506,6 +536,17 @@ export function githubQueueSource(
           pullRequest,
           ...(standaloneAuthor ? { draftAuthor: standaloneAuthor } : {}),
           ...(baseTip ? { currentBaseTip: baseTip } : {}),
+          ...(linkedIssues.size
+            ? {
+              ownerRuns: [
+                ...new Set([
+                  ...issueOwners,
+                  ...owners.map((o) => o.runId),
+                  ...checkoutClaims.map((o) => o.runId),
+                ]),
+              ],
+            }
+            : {}),
           activeAuthor: owned ? true : null,
           repairInProgress: owned ? true : null,
           repairAccess: "unknown" as const,

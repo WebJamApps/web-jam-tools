@@ -43,6 +43,7 @@ import {
   type AllowanceReservation,
   answerQuestion,
   type ApprovalRef,
+  type Assignment,
   assignmentAllowances,
   assignmentKey,
   type AssignmentProgress,
@@ -117,6 +118,8 @@ import {
   type StoreOptions,
   withFileLock,
 } from "./store.ts";
+import { issueKey } from "./discovery.ts";
+import { matchesLink, savedLink } from "./issue_pr_links.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { replyToQuestion } from "./question_reply.ts";
@@ -1330,6 +1333,7 @@ export function recordQueueSnapshot(
     runId,
     (record) => {
       const current = JSON.stringify({
+        selectedIssueRefs: record.selectedIssueRefs,
         pullRequests: record.pullRequests,
         reviewReceipts: record.reviewReceipts,
         repairCheckouts: record.repairCheckouts,
@@ -2125,6 +2129,33 @@ export function releaseUnusedRepairCheckout(
   });
 }
 
+/** Recheck issue ownership while holding the same lock used to claim the PR. */
+function mayClaimIssuePr(
+  record: RunRecord,
+  records: RunRecord[],
+  repository: string,
+  number: number,
+  evidence: RepairCheckout | NonNullable<Assignment["prAction"]>,
+) {
+  const link = savedLink(record, repository, number);
+  if (!link) {
+    return !("linkedIssues" in evidence) &&
+      record.assignments.some((item) =>
+        item.targetKind !== "pr" && item.repository.toLowerCase() === repository.toLowerCase() &&
+        item.pullRequest?.number === number
+      );
+  }
+  if (!matchesLink(record, repository, number, evidence)) return false;
+  if ("path" in evidence ? link.draft !== !!evidence.draft : !evidence.linkedIssues) return false;
+  const issues = new Set(link.issues.map(issueKey));
+  return !records.some((run) =>
+    run.assignments.some((item) =>
+      item.targetKind !== "pr" && ACTIVE_STATUSES.includes(item.status) &&
+      issues.has(item.key.toLowerCase())
+    )
+  );
+}
+
 /** Claim an exact PR before any worktree creation, under the same lock as PR handoffs. */
 export function reserveRepairCheckout(
   runId: string,
@@ -2138,10 +2169,12 @@ export function reserveRepairCheckout(
     }
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
+      const records: RunRecord[] = [];
       for (const entry of await listRuns(options)) {
         if (!("record" in entry)) {
           throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
         }
+        records.push(entry.record);
         if (holdsRepair(entry.record, claim)) {
           throw new DirectorRefusal("conflict", "The pull request already has active work");
         }
@@ -2170,10 +2203,7 @@ export function reserveRepairCheckout(
             throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
           }
         } else if (
-          !record.assignments.some((item) =>
-            item.repository.toLowerCase() === claim.repository.toLowerCase() &&
-            item.pullRequest?.number === claim.number
-          )
+          !mayClaimIssuePr(record, records, claim.repository, claim.number, claim)
         ) {
           throw new DirectorRefusal("conflict", "The pull request is outside the run");
         }
@@ -2309,9 +2339,12 @@ export function claimPullRequestAction(
             throw new DirectorRefusal("conflict", "The PR has moved or is outside the run");
           }
         } else if (
-          !record.assignments.some((item) =>
-            item.repository.toLowerCase() === request.repository.toLowerCase() &&
-            item.pullRequest?.number === request.number
+          !mayClaimIssuePr(
+            record,
+            runRecords,
+            request.repository,
+            request.number,
+            request.prAction!,
           )
         ) {
           throw new DirectorRefusal("conflict", "The PR is not tracked by this run");

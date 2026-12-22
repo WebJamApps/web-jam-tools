@@ -36,6 +36,7 @@ import {
 import {
   classifyIssuePullRequests,
   createPrHistoryReader,
+  historyRepositories,
   type PrHistoryReader,
   type PrHistorySummary,
   safeHistoryError,
@@ -75,7 +76,7 @@ export interface PlanSource {
   /** A positive clean result means no existing branch, open work or historical related PR. */
   inspect(issue: DirectorIssue): Promise<"clean" | "active" | "history">;
   /** Rich inspection preserving PR repository, number, state, branch and head commit, and isolating read failures. */
-  inspectWork?(issue: DirectorIssue): Promise<IssueWorkEvidence>;
+  inspectWork?(issue: DirectorIssue, repositories?: string[]): Promise<IssueWorkEvidence>;
   nativeWorkers?(sessionId: string, options: DirectorOptions): Promise<string[]>;
   nativeListing?(sessionId: string, options: DirectorOptions): Promise<NativeListing>;
   capacities?(runId: string, options: DirectorOptions): Promise<PlanningCapacities>;
@@ -183,6 +184,7 @@ export function githubPlanSource(
   }
   async function inspectRaw(
     issue: DirectorIssue,
+    repositories = [issue.ref.repo],
   ): Promise<{ state: "clean" | "active" | "history"; pulls: PrHistorySummary[] }> {
     const home = env("HOME");
     if (!home || issue.ref.repo.split("/")[0].toLowerCase() !== "webjamapps") {
@@ -190,19 +192,27 @@ export function githubPlanSource(
     }
     const repoDir = join(home, "WebJamApps", issue.ref.repo.split("/")[1]);
     const [entries, hasBranch] = await Promise.all([
-      reader.read(issue.ref.repo),
+      Promise.all(repositories.map(async (repo) => {
+        try {
+          return await reader.read(repo);
+        } catch (error) {
+          // A failed repository holds its own issues without blocking independent work.
+          if (repo.toLowerCase() === issue.ref.repo.toLowerCase()) throw error;
+          return [];
+        }
+      })),
       checkBranch(repoDir, issue.ref.repo, issue.ref.number),
     ]);
-    const classified = classifyIssuePullRequests(entries, issue.ref.repo, issue.ref.number);
+    const classified = classifyIssuePullRequests(entries.flat(), issue.ref.repo, issue.ref.number);
     return hasBranch ? { state: "active", pulls: classified.pulls } : classified;
   }
   return {
     async inspect(issue) {
       return (await inspectRaw(issue)).state;
     },
-    async inspectWork(issue) {
+    async inspectWork(issue, repositories) {
       try {
-        const result = await inspectRaw(issue);
+        const result = await inspectRaw(issue, repositories);
         return result.pulls.length ? result : { state: result.state };
       } catch (error) {
         return { state: "unreadable", failure: safeHistoryError(issue.ref.repo, error) };
@@ -356,6 +366,10 @@ export async function challengePlan(
     !(issue.labels.some((label) => label.toLowerCase() === "josh") &&
       !hasPostMergeManualStep(issue.body))
   );
+  const repositories = historyRepositories(
+    record.scope.repository,
+    relevant.map((issue) => issue.ref),
+  );
   const work: Array<{
     key: string;
     state: "clean" | "active" | "history" | "unreadable";
@@ -368,7 +382,7 @@ export async function challengePlan(
         relevant.slice(index, index + 4).map(async (issue) => {
           const key = issueKey(issue.ref);
           if (source.inspectWork) {
-            const inspected = await source.inspectWork(issue);
+            const inspected = await source.inspectWork(issue, repositories);
             return {
               key,
               state: inspected.state,

@@ -1,0 +1,457 @@
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
+import { savedLinks, verifyLinkedAction } from "../src/director/issue_pr_links.ts";
+import { type PrHistoryEntry, referencesIssue } from "../src/director/pr_history.ts";
+import {
+  type DiscoveryProducer,
+  refreshDirectorDiscovery,
+} from "../src/director/discovery_seam.ts";
+import {
+  attestSmallFix,
+  challengeSmallFix,
+  smallFixWorkers,
+} from "../src/director/small_fix_assessment.ts";
+import { preparePrHandoff } from "../src/director/pr_handoff.ts";
+import { claimAssignment, reserveRepairCheckout, startRun } from "../src/director/run.ts";
+import { readRun } from "../src/director/store.ts";
+import { resumeAndReconcile } from "../src/director/recovery.ts";
+import {
+  assessedPrContributors,
+  attestPrAttribution,
+  challengePrAttribution,
+} from "../src/director/pr_attribution.ts";
+import { githubQueueSource } from "../src/director/queue_source.ts";
+import { githubPlanSource } from "../src/director/plan_assessment.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+import { discoverFixture } from "./support/director_discovery_fixture.ts";
+
+const repo = EPIC_SCOPE.repository, other = "WebJamApps/CollegeLutheran";
+const local = { repo, number: 2355 }, remote = { repo: other, number: 2355 };
+const head = "a".repeat(40), base = "b".repeat(40);
+const body = "Closes #2355\nPart of CollegeLutheran#2355\n\n🤖 Work by Codex — GPT-6.1 Terra";
+const discover: DiscoveryProducer = async (scope) => {
+  const snapshot = await discoverFixture(scope);
+  const dependency = { ...snapshot.issues[1], ref: remote };
+  return {
+    ...snapshot,
+    issues: [...snapshot.issues, dependency],
+    dependencies: [{ issue: local, blockedBy: remote }],
+    dependencyClear: [dependency],
+  };
+};
+function entry(number = 11, text = body): PrHistoryEntry {
+  return {
+    number,
+    repository: repo,
+    headRepository: repo,
+    state: "open",
+    merged: false,
+    body: text,
+    headRefName: "codex/shared",
+    headSha: head,
+    baseRefName: "dev",
+  };
+}
+function pull() {
+  return {
+    repository: repo,
+    number: 11,
+    title: "Existing work",
+    state: "open" as "open" | "closed" | "merged",
+    draft: false,
+    owner: "author",
+    headRepository: repo,
+    headBranch: "codex/shared",
+    head,
+    base,
+    baseBranch: "dev",
+  };
+}
+function repairClaim() {
+  return {
+    id: crypto.randomUUID(),
+    repository: repo,
+    number: 11,
+    head,
+    headBranch: pull().headBranch,
+    baseBranch: "dev",
+    baseTip: base,
+    path: "/tmp/fix-pr-11",
+    status: "reserved" as const,
+  };
+}
+
+function fixture() {
+  const data = {
+    pr: pull(),
+    tip: base,
+    history: [entry(), entry(12, "Closes #23550")],
+    reads: 0,
+    checks: 0,
+  };
+  const issueHistory = () => ({
+    read: (repository: string) => {
+      data.reads++;
+      return Promise.resolve(repository === repo ? data.history : []);
+    },
+  });
+  const queue: QueueSource = {
+    issueHistory,
+    inspect: (repository, number) => {
+      data.checks++;
+      assertEquals([repository, number], [repo, 11]);
+      const { pr, tip } = data;
+      return Promise.resolve({
+        pullRequest: { ...pr },
+        currentBaseTip: tip,
+        activeAuthor: false,
+        repairInProgress: false,
+        repairAccess: "allowed",
+        branch: {
+          head: pr.head,
+          baseTip: tip,
+          state: "current",
+          reportedBase: pr.base,
+          reportedBaseState: tip === pr.base ? "current" : "ancestor",
+        },
+        version: { head: pr.head, baseTip: tip, state: "not-applicable" },
+        review: {
+          findings: { reviews: [], comments: [] },
+          head: pr.head,
+          baseTip: tip,
+          checks: "passed",
+          mergeable: "clean",
+          independent: true,
+          reviewer: "Astra",
+          reviewedHead: pr.head,
+          reviewedBaseTip: tip,
+        },
+      });
+    },
+  };
+  const attribution = {
+    issueHistory,
+    read: () =>
+      Promise.resolve({
+        ref: { repo, number: 11 },
+        head: data.pr.head,
+        baseTip: data.tip,
+        baseBranch: data.pr.baseBranch,
+        body,
+        commits: [data.pr.head],
+        comments: [],
+      }),
+    label: () => Promise.resolve("Terra"),
+  };
+  return { data, queue, attribution };
+}
+
+Deno.test("qualified issue links respect repository boundaries and ignore examples", async () => {
+  assert(referencesIssue("Closes #2355", repo, local));
+  assert(!referencesIssue("Closes #2355", repo, remote));
+  assert(!referencesIssue("Closes #2355suffix", repo, local));
+  assert(!referencesIssue("Fixes #2355", repo, local));
+  assert(!referencesIssue("Part of Another/CollegeLutheran#2355", repo, remote));
+  assert(referencesIssue("Part of WebJamApps/CollegeLutheran#2355", repo, remote));
+  assert(
+    !referencesIssue(
+      "`Closes #2355`\n> Closes #2355\n<!-- Closes #2355 -->\n```\nCloses #2355\n```",
+      repo,
+      local,
+    ),
+  );
+  const source = githubPlanSource(() => "/tmp", {
+    read: (r) => Promise.resolve(r === repo ? [entry()] : []),
+  }, () => Promise.resolve(false));
+  const graph = await discover({ kind: "epic", ref: { repo, number: EPIC_SCOPE.epic } });
+  assertEquals(
+    (await source.inspectWork!(graph.dependencyClear[0], [repo, other])).state,
+    "active",
+  );
+});
+
+Deno.test("issue graph adopts one shared PR across restart without an implementation assignment", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    const { data, queue, attribution } = fixture();
+    await refreshDirectorDiscovery(runId, discover, options);
+    const result = await refreshReviewQueue(runId, queue, undefined, options);
+    assertEquals(result.items.map((i) => [i.number, i.action]), [[11, "review"]]);
+    assertEquals([data.reads, data.checks], [2, 1]);
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments, []);
+    assertEquals(savedLinks(saved.record)[0].issues, [local, remote]);
+    assertEquals(saved.record.dependencies.length, 1);
+    const ref = { repo, number: 11 };
+    const { digest } = await challengePrAttribution(runId, ref, options, attribution);
+    await attestPrAttribution(
+      runId,
+      ref,
+      { digest, contributors: [{ commit: head, source: "body", model: "Terra" }] },
+      options,
+      attribution,
+    );
+    assertEquals(await assessedPrContributors(runId, ref, options, attribution), ["Terra"]);
+    await assertRejects(() =>
+      challengePrAttribution(runId, { repo: other, number: 11 }, options, attribution)
+    );
+    data.history.push(entry(13));
+    await assertRejects(() => assessedPrContributors(runId, ref, options, attribution));
+    data.history.pop();
+    data.tip = "c".repeat(40);
+    await assertRejects(() => assessedPrContributors(runId, ref, options, attribution));
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, `resume ${runId}`);
+    const next = fx.options(SESSION_B);
+    const recovery = await resumeAndReconcile(runId, {
+      queue,
+      discover,
+      plan: () =>
+        Promise.resolve({
+          active: [],
+          manual: [],
+          places: 1,
+          choices: {},
+          contributors: {},
+          reviewerSlots: {},
+        }),
+      inspect: () => Promise.reject(new Error("no worker")),
+    }, next);
+    assert(recovery.kind === "reconciled");
+    assertEquals(recovery.record.assignments, []);
+    assertEquals(savedLinks(recovery.record).map((l) => l.baseTip), [data.tip]);
+    data.pr.head = "d".repeat(40);
+    const refresh = () => refreshReviewQueue(runId, queue, undefined, next);
+    assertEquals((await refresh()).items[0].action, "blocked");
+    data.history[0].headSha = data.pr.head;
+    assertEquals((await refresh()).items[0].action, "review");
+    data.history = [];
+    data.pr.state = "closed";
+    assertEquals((await refresh()).items[0].reason, "closed");
+    assertEquals((await refresh()).items, []);
+    const current = await readRun(runId, next);
+    assert("record" in current);
+    assertEquals(current.record.dependencies.length, 1);
+  }));
+
+Deno.test("ambiguous references, unreadable history, branch hints and unknown drafts cannot authorize review", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    await refreshDirectorDiscovery(runId, discoverFixture, options);
+    const { data, queue } = fixture();
+    const refresh = () => refreshReviewQueue(runId, queue, undefined, options);
+    data.history = [entry(), entry(13)];
+    assertEquals((await refresh()).uncertain, 1);
+    data.history = [{ ...entry(11, "Closes #23550"), headRefName: "agy/2355-work" }];
+    assertEquals((await refresh()).uncertain, 1);
+    assertEquals(data.checks, 0);
+    const failed = await refreshReviewQueue(
+      runId,
+      { ...queue, issueHistory: () => ({ read: () => Promise.reject(new Error("private")) }) },
+      undefined,
+      options,
+    );
+    assertEquals(failed.uncertain, 1);
+    assert(!JSON.stringify(failed).includes("private"));
+    data.history = [entry()];
+    data.pr.draft = true;
+    const live = githubQueueSource(runId, options, {
+      read: () => Promise.resolve(data.pr),
+      open: () => Promise.resolve([data.pr]),
+      baseTip: () => Promise.resolve(base),
+    });
+    const draft = await refreshReviewQueue(
+      runId,
+      { ...live, issueHistory: queue.issueHistory },
+      undefined,
+      options,
+    );
+    assertEquals(draft.items[0].action, "blocked");
+  }));
+
+Deno.test("a shared PR with conflicting links stays pending even via a unique prerequisite", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    await refreshDirectorDiscovery(runId, discover, options);
+    const { data, queue } = fixture();
+    data.history.push(entry(13, "Closes #2355"));
+    const result = await refreshReviewQueue(runId, queue, undefined, options);
+    assertEquals(result.items, []);
+    assertEquals(result.uncertain, 1);
+    assertEquals(data.checks, 0);
+  }));
+
+Deno.test("a draft with a linked issue worker in another run stays with that owner", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "urgent issues web-jam-tools");
+    const options = fx.options(SESSION_A), outside = fx.options(SESSION_B);
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    const owner = await startRun(
+      { kind: "urgent", repository: repo, goal: "Urgent work" },
+      outside,
+    );
+    await claimAssignment(owner.runId, {
+      repository: repo,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, outside);
+    await refreshDirectorDiscovery(runId, discover, options);
+    const { data, queue } = fixture();
+    data.pr.draft = true;
+    const live = githubQueueSource(runId, options, {
+      read: () => Promise.resolve(data.pr),
+      open: () => Promise.resolve([data.pr]),
+      baseTip: () => Promise.resolve(base),
+    });
+    const result = await refreshReviewQueue(
+      runId,
+      { ...live, issueHistory: queue.issueHistory },
+      undefined,
+      options,
+    );
+    assertEquals(result.items[0].action, "active");
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    assertEquals(savedLinks(saved.record)[0].owners, [owner.runId]);
+    await assertRejects(() =>
+      reserveRepairCheckout(runId, { ...repairClaim(), draft: true }, options)
+    );
+    assertEquals(saved.record.assignments, []);
+  }));
+
+Deno.test("a linked review reserves the current head once and fails closed after a body edit", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    await refreshDirectorDiscovery(runId, discover, options);
+    const { data, queue } = fixture();
+    await refreshReviewQueue(runId, queue, undefined, options);
+    const source = {
+      inspect: queue.inspect,
+      select: () =>
+        Promise.resolve({
+          eligible: true,
+          workerSettingsVerified: true,
+          contributors: ["Terra"],
+          model: "gpt-6.3-astra",
+          skill: "pr-review" as const,
+          action: "review" as const,
+          reviewer: "Astra",
+          reason: "Independent reviewer",
+        }),
+      checkout: () => Promise.resolve("c".repeat(64)),
+      stopped: () => Promise.resolve(true),
+    };
+    const prepare = () =>
+      preparePrHandoff(
+        runId,
+        {
+          repository: repo,
+          number: 11,
+          skill: "pr-review",
+          worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+          worktree: "/tmp/fixture",
+          instructions: "Review independently.",
+        },
+        source,
+        options,
+      );
+    await prepare();
+    await assertRejects(prepare);
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments.length, 1);
+    const assignment = saved.record.assignments[0];
+    assertEquals(assignment.prAction?.head, head);
+    assertEquals(assignment.prAction?.linkedIssues?.length, 2);
+    const verify = () => verifyLinkedAction(saved.record, assignment, queue.issueHistory!());
+    await verify();
+    data.history = [entry(11, "Closes #123")];
+    await assertRejects(verify);
+    await refreshReviewQueue(runId, queue, undefined, options);
+    assertEquals((await refreshReviewQueue(runId, queue, undefined, options)).items, []);
+  }));
+
+Deno.test("the linked repair checkout must match the assessed head, target and draft state", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    await refreshDirectorDiscovery(runId, discover, options);
+    await refreshReviewQueue(runId, fixture().queue, undefined, options);
+    for (
+      const change of [{ head: base }, { baseTip: head }, { draft: true as const }, { number: 12 }]
+    ) {
+      await assertRejects(() =>
+        reserveRepairCheckout(runId, { ...repairClaim(), ...change }, options)
+      );
+    }
+    const claim = repairClaim();
+    const saved = await reserveRepairCheckout(runId, claim, options);
+    assertEquals(saved.repairCheckouts, [claim]);
+    assertEquals(saved.assignments, []);
+    await assertRejects(() => reserveRepairCheckout(runId, repairClaim(), options));
+  }));
+
+Deno.test("an Urgent run binds small repair judgments to the linked issue and current refs", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-tools");
+    const options = fx.options(SESSION_A);
+    const { runId } = await startRun(
+      { kind: "urgent", repository: repo, goal: "Urgent work" },
+      options,
+    );
+    const graph = await discoverFixture({ kind: "epic", ref: { repo, number: EPIC_SCOPE.epic } });
+    const task = { ...graph.issues[1], priority: "Urgent" };
+    await refreshDirectorDiscovery(runId, () =>
+      Promise.resolve({
+        ...graph,
+        selected: [task],
+        issues: [task],
+        children: [],
+        dependencyClear: [task],
+      }), options);
+    const { queue, data } = fixture();
+    const findings = {
+      reviews: [{
+        body:
+          "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### 🟡 Suggestions\n- 🟡 Improve wording.\n\n### Checklist Verification\n- **Tests**: 🟡 Minor change.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra",
+        submittedAt: "2026-12-19T00:00:00Z",
+      }],
+      comments: [],
+    };
+    const source = {
+      ...queue,
+      inspect: async () => {
+        const item = await queue.inspect(repo, 11);
+        return {
+          ...item,
+          review: { ...item.review!, reviewer: "Codex — GPT-6.3 Astra", findings },
+        };
+      },
+    };
+    const ref = { repo, number: 11 };
+    await refreshReviewQueue(runId, source, undefined, options);
+    const { digest, review } = await challengeSmallFix(runId, ref, source, options);
+    await attestSmallFix(runId, ref, { digest, small: true, workers: ["Terra"] }, source, options);
+    assertEquals(await smallFixWorkers(runId, ref, review, options), ["Terra"]);
+    data.tip = "f".repeat(40);
+    await assertRejects(() => challengeSmallFix(runId, ref, source, options));
+  }));
