@@ -2,6 +2,8 @@
 export const INSTALLED_TIER_ORDER =
   "## The tier order\n\n**Luna → Haiku → Terra = Sonnet → Hydrogen → Sol = Opus → Astra = Neon = Carbon → Fable**\n\n## Next\n";
 
+export const OPUS_56_ROW = "| 6 | `Opus` | Claude Opus 5.6 | Claude Code | high |";
+
 /** Literal cases from "Model-label cases" in the tier-order design. */
 export const MODEL_LABEL_NAMES = [
   "Astra",
@@ -60,6 +62,8 @@ export const MODEL_LABEL_CASES: Array<{
   { labels: ["Sonnet", "Sol"], reason: "x", error: "forbidden model-label combination" },
   { labels: ["Terra", "Hydrogen"], reason: "x", error: "forbidden model-label combination" },
   { labels: ["Sol", "Opus"] },
+  { labels: ["Astra", "Sol"], error: "forbidden model-label combination" },
+  { labels: ["Astra", "Opus"], error: "forbidden model-label combination" },
   { labels: ["Hydrogen", "Astra"], reason: "x", error: "forbidden model-label combination" },
   { labels: ["Sonnet", "Sol", "Opus"], reason: "x", error: "forbidden model-label combination" },
   { labels: [], error: "no model label" },

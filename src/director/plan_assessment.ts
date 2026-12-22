@@ -1,5 +1,6 @@
 /** Bind planning judgments to freshly inspected issue and existing-work evidence. */
 import { codexOverride, launchReservations } from "./codex_reservation_override.ts";
+import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { join } from "@std/path";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
@@ -276,12 +277,6 @@ async function nativeListingDigest(listing: NativeListing): Promise<string> {
     .filter(([name, status]) => name !== "/root" && (status === "running" || status === "idle"))
     .sort(([a], [b]) => a.localeCompare(b));
   return await invocationDigest(JSON.stringify(entries));
-}
-
-function reviewerAllowanceFor(reviewer: string | undefined): Allowance | undefined {
-  if (!reviewer) return undefined;
-  if (Object.values(CODEX_LABELS).some((label) => label.toLowerCase() === reviewer)) return "codex";
-  return undefined;
 }
 
 function computeReviewerSlots(
@@ -762,10 +757,11 @@ export async function readAssessedPlan(
       effort: choice.effort,
     });
     if (!allowance) continue;
-    const reviewer = modelIdentity(choice.reviewer);
-    const reviewerAllowance = reviewerAllowanceFor(reviewer);
+    const reviewerAllowance = reviewerAllowanceFor(choice.reviewer);
+    // Only native Codex handoffs carry a Claude Code review reservation.
+    const reviewer = reviewerAllowance === "claude-code" ? "Opus" : choice.reviewer;
     contributors[choice.key] = [];
-    reviewerSlots[choice.reviewer] = reviewerAllowance
+    reviewerSlots[reviewer] = reviewerAllowance
       ? computeReviewerSlots(
         reviewerAllowance,
         current.capacities,
@@ -776,6 +772,7 @@ export async function readAssessedPlan(
       : 0;
     (choices[choice.key] ??= []).push({
       ...choice,
+      reviewer,
       allowance,
       eligible: true,
       reviewerEligible: true,
@@ -783,14 +780,16 @@ export async function readAssessedPlan(
         ? { missingEstimate: true }
         : {}),
       workerAvailable: fits(allowance),
-      reviewerAvailable: !!reviewerAllowance && fits(reviewerAllowance),
+      reviewerAvailable: !!reviewerAllowance && fits(reviewerAllowance) &&
+        (reviewerAllowance !== "claude-code" ||
+          (choice.tool === "codex" && !!saved.minimums[reviewerAllowance])),
     });
   }
   for (const [key, list] of Object.entries(choices)) {
     if (
       !list.some(pairAvailable) && list.some((choice) =>
         windowsUnread(choice.allowance) ||
-        windowsUnread(reviewerAllowanceFor(modelIdentity(choice.reviewer)))
+        windowsUnread(reviewerAllowanceFor(choice.reviewer))
       )
     ) pendingReasons[key] ??= CLAUDE_WINDOWS_REQUIRED;
   }

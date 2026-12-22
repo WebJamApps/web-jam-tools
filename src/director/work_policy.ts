@@ -1,5 +1,6 @@
 /** Recheck the whole plan and merge queue immediately before a new issue handoff. */
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
+import { modelIdentity } from "./model_identity.ts";
 import { planDiscovery, type PlanEvidence } from "./plan.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
 import { allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
@@ -19,7 +20,7 @@ export async function verifyNewWorkPolicy(
     reviewRanks?: () => Promise<ReviewRanks>;
   },
   options: DirectorOptions = {},
-): Promise<void> {
+): Promise<string> {
   const snapshot = await refreshDirectorDiscovery(runId, source.discover, options);
   const run = await readRun(runId, options);
   if (!("record" in run)) throw new DirectorRefusal("unreadable", "The active run cannot be read");
@@ -65,4 +66,5 @@ export async function verifyNewWorkPolicy(
   if (!queue.mayAssignNewIssues) {
     throw new DirectorRefusal("conflict", "The review queue is at its limit or unreadable");
   }
+  return modelIdentity(candidate.choice.reviewer)!;
 }

@@ -17,7 +17,7 @@ if [ "$1 $2" = "issue view" ]; then
   if [ -f "$TEST_EDITED" ] && [ "\${TEST_FAILURE:-}" = "unreadable" ]; then echo null; else cat "$TEST_ISSUE"; fi
 elif [ "$1 $2" = "issue edit" ]; then
   if [ "\${TEST_FAILURE:-}" = "edit" ]; then echo "fixture edit failed" >&2; exit 1; fi
-  touch "$TEST_EDITED"
+  echo edit >> "$TEST_EDITED"
   shift 3
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -108,6 +108,13 @@ async function setupFixture(
     }).output();
     return {
       code: result.code,
+      edits: await Deno.readTextFile(`${home}/edited`).then(
+        (log) => log.trim().split("\n").length,
+        (error) => {
+          if (error instanceof Deno.errors.NotFound) return 0;
+          throw error;
+        },
+      ),
       stdout: new TextDecoder().decode(result.stdout),
       stderr: new TextDecoder().decode(result.stderr),
       labels: JSON.parse(await Deno.readTextFile(issuePath)).labels.map((l: { name: string }) =>
@@ -133,13 +140,14 @@ async function withModel(
   model: string,
   test: (env: Record<string, string>, author?: string) => Promise<void>,
 ) {
-  if (model === "Sol" || model === "Terra") {
+  if (model === "Sol" || model === "Terra" || model === "Astra") {
+    const slug = { Sol: "gpt-6.2-sol", Terra: "gpt-6.1-terra", Astra: "gpt-6.3-astra" }[model];
     await withSigningFixture(async (_options, env, path) => {
       await Deno.writeTextFile(
         path,
         JSON.stringify({
           type: "turn_context",
-          payload: { model: model === "Sol" ? "gpt-6.2-sol" : "gpt-6.1-terra" },
+          payload: { model: slug },
         }) + "\n",
       );
       // A contradictory typed author must never replace the recorded Codex model.
@@ -162,6 +170,46 @@ async function withModel(
       await test(env, "agy — Gemini Hydrogen");
     }, identity);
   }
+}
+
+for (
+  const labels of [["Sol"], ["Opus"], ["Sol", "Opus"], ["Opus", "Sol"], ["Astra"], ["Astra", "Sol"]]
+) {
+  Deno.test(`recorded Astra claims ${labels.join("/")} and preserves unrelated labels`, async () => {
+    await withModel("Astra", async (env, author) => {
+      const result = await setupFixture([...labels, "bug"], env, author);
+      assertEquals(result.code, 0, result.stderr);
+      assertEquals(result.edits, labels.length === 1 && labels[0] === "Astra" ? 0 : 1);
+      assertEquals(result.labels.sort(), ["Astra", "bug"]);
+      assertStringIncludes(result.stdout, "Setup verified the author as Codex — GPT-6.3 Astra");
+      assertStringIncludes(result.branches, "agy/1468-");
+    });
+  });
+}
+
+for (const model of ["gpt-6.2-astra", undefined]) {
+  Deno.test(`Astra setup rejects ${model ?? "missing session evidence"} before an edit`, async () => {
+    await withSigningFixture(async (_options, env, path) => {
+      await Deno.writeTextFile(
+        path,
+        model ? JSON.stringify({ type: "turn_context", payload: { model } }) + "\n" : "",
+      );
+      const result = await setupFixture(["Sol"], env, "Codex — GPT-6.3 Astra");
+      assertEquals(result.code, 1);
+      assertEquals(result.edits, 0);
+      assertEquals(result.branches, "");
+    });
+  });
+}
+
+for (const failure of ["edit", "unreadable", "mismatch", "drop"]) {
+  Deno.test(`Astra refuses unverified top-lane setup on ${failure}`, async () => {
+    await withModel("Astra", async (env, author) => {
+      const result = await setupFixture(["Sol", "bug"], env, author, failure);
+      assertEquals(result.code, 1);
+      assertEquals(result.branches, "");
+    });
+  });
 }
 
 for (const lane of [["Sol", "Opus"], ["Hydrogen"], ["Terra", "Sonnet"], ["Neon"], ["Carbon"]]) {
@@ -228,6 +276,10 @@ for (const failure of ["edit", "unreadable", "mismatch"]) {
 
 for (
   const [model, labels, message] of [
+    ["Astra", ["Sol", "Fable"], "ask Josh"],
+    ["Astra", ["Sol", "Helium"], "ask Josh"],
+    ["Opus", ["Astra"], "ask Josh"],
+    ["Sol", ["Astra"], "ask Josh"],
     ["Sol", ["Terra"], "ask Josh"],
     ["Sol", ["Hydrogen"], "ask Josh"],
     ["Sol", ["Fable"], "ask Josh"],

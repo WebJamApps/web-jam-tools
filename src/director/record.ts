@@ -208,6 +208,8 @@ export interface Assignment {
   /** The allowance used by this tool/model pair, retained through restarts and handoffs. */
   allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
   selectionReason?: string;
+  /** Selected when the issue handoff was reserved. Older records default to Codex. */
+  issueReviewer?: string;
   status: AssignmentStatus;
   handoffs: Handoff[];
   continuation?: {
@@ -1169,6 +1171,7 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     fail(where, "worktree turn requires a fingerprint and a valid turn identifier");
   }
   optionalText(value.selectionReason, `${where}.selectionReason`);
+  optionalText(value.issueReviewer, `${where}.issueReviewer`);
   optionalText(value.endedReason, `${where}.endedReason`);
   if (value.pullRequest !== undefined) {
     if (!isObj(value.pullRequest)) fail(`${where}.pullRequest`, "must be an object");
@@ -1747,6 +1750,7 @@ export interface HandoffRequest {
   skill: WorkerSkill;
   worker: WorkerRef;
   selectionReason?: string;
+  issueReviewer?: string;
   coordinatorGeneration?: number;
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
@@ -1826,6 +1830,7 @@ export function addHandoffIntent(
       ? { allowance: allowanceForWorker(request.worker) }
       : {}),
     ...(request.selectionReason ? { selectionReason: request.selectionReason } : {}),
+    ...(request.issueReviewer ? { issueReviewer: request.issueReviewer } : {}),
     status: "intended",
     handoffs: [{
       id: handoffId,
@@ -2499,7 +2504,7 @@ function reviewerAllowances(
  * be identified so callers fail closed against allowance-scoped capacity questions.
  */
 export function assignmentAllowances(
-  assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction">,
+  assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction" | "issueReviewer">,
   reviewerOverride?: string,
 ): NonNullable<Assignment["allowance"]>[] | undefined {
   const worker = assignment.allowance ?? allowanceForWorker(assignment.worker);
@@ -2516,7 +2521,9 @@ export function assignmentAllowances(
       result.add("codex");
     }
   } else if (assignment.skill === "work-issue" && !reviewerOverride) {
-    result.add("codex");
+    const reviewer = reviewerAllowances(assignment.issueReviewer);
+    if (!reviewer.length) result.add("codex");
+    for (const allowance of reviewer) result.add(allowance);
   }
   return [...result];
 }

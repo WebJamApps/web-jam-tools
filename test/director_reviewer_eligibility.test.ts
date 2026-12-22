@@ -2,7 +2,43 @@ import { assertEquals, assertThrows } from "@std/assert";
 import { parseReviewRanks, reviewerEligible } from "../src/director/reviewer_eligibility.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 
-import { INSTALLED_TIER_ORDER as installed } from "./support/model_label_cases.ts";
+import {
+  INSTALLED_TIER_ORDER as installed,
+  OPUS_56_ROW as row,
+} from "./support/model_label_cases.ts";
+
+Deno.test("Opus 5.6 and Astra can review independent peers across both rollout orders", () => {
+  const labels = loadModelLabels();
+  for (const name of ["Hydrogen", "Helium"]) {
+    const old = installed.replace("Hydrogen", name);
+    assertEquals(reviewerEligible("Astra", "Opus", [], parseReviewRanks(old, labels)), false);
+    const previous = old.replace("## Next", "| 5 | `Opus` | Claude Opus 5.5 | Claude Code |");
+    assertEquals(parseReviewRanks(previous, labels), parseReviewRanks(old, labels));
+    for (const order of [old, old.replace("Sol = Opus → Astra", "Sol → Opus = Astra")]) {
+      const document = order.replace(
+        "## Next",
+        row + "\n### History\n| 5 | `Opus` | Claude Opus 5.5 | Claude Code or agy |",
+      );
+      const ranks = parseReviewRanks(document, labels);
+      assertEquals(reviewerEligible("gpt-6.3-astra", "claude-opus-5-6", [], ranks), true);
+      assertEquals(reviewerEligible("Opus", "Astra", [], ranks), true);
+      assertEquals(reviewerEligible("Astra", "claude-opus-5-5", [], ranks), false);
+      assertEquals(reviewerEligible("Astra", "Opus", ["claude-opus-5-5"], ranks), false);
+      assertEquals(reviewerEligible("Astra", "Opus", ["unknown"], ranks), false);
+      assertEquals(reviewerEligible("Astra", "Opus", ["Fable"], ranks), false);
+      assertEquals(reviewerEligible("Astra", "Sol", [], ranks), false);
+    }
+  }
+  for (
+    const invalid of [
+      row + "\n" + row,
+      row.replace("6 | `Opus`", "7 | `Opus`"),
+      row.replace("Claude Code", "agy"),
+    ]
+  ) {
+    assertThrows(() => parseReviewRanks(installed.replace("## Next", invalid), labels));
+  }
+});
 
 Deno.test("either installed shared name preserves rank and independent review during migration", () => {
   const labels = loadModelLabels();
