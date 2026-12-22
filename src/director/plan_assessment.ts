@@ -9,7 +9,7 @@ import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
-import { readClaudeCapacity } from "./claude_capacity.ts";
+import { CLAUDE_WINDOWS_REQUIRED, readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
 import {
   type Allowance,
@@ -19,7 +19,7 @@ import {
 import { type Capacity, readAgyBalances } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
-import type { PlanChoice, PlanEvidence } from "./plan.ts";
+import { pairAvailable, type PlanChoice, type PlanEvidence } from "./plan.ts";
 import {
   activeAllowanceReservations,
   allowanceFitsWithReservations,
@@ -723,10 +723,15 @@ export async function readAssessedPlan(
   const choices: Record<string, PlanChoice[]> = {},
     contributors: Record<string, string[]> = {},
     reviewerSlots: Record<string, number> = {};
+  // An operator report alone gives no windows to size an estimate against; launch refuses that.
+  const windowsUnread = (allowance: Allowance | undefined) =>
+    allowance === "claude-code" && !!saved.minimums[allowance] &&
+    current.capacities[allowance].status === "available" &&
+    current.capacities[allowance].remaining.length === 0;
   const fits = (allowance: Allowance) => {
     const capacity = current.capacities[allowance], required = saved.minimums[allowance];
     if (capacity.status !== "available") return false;
-    if (capacity.remaining.length === 0) return true;
+    if (capacity.remaining.length === 0) return !windowsUnread(allowance);
     if (typeof required !== "number") return false;
     return allowanceFitsWithReservations({
       remaining: capacity.remaining,
@@ -778,6 +783,14 @@ export async function readAssessedPlan(
       workerAvailable: fits(allowance),
       reviewerAvailable: !!reviewerAllowance && fits(reviewerAllowance),
     });
+  }
+  for (const [key, list] of Object.entries(choices)) {
+    if (
+      !list.some(pairAvailable) && list.some((choice) =>
+        windowsUnread(choice.allowance) ||
+        windowsUnread(reviewerAllowanceFor(modelIdentity(choice.reviewer)))
+      )
+    ) pendingReasons[key] ??= CLAUDE_WINDOWS_REQUIRED;
   }
   return {
     places: terminalReport.remaining,

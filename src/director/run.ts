@@ -79,7 +79,11 @@ import {
   type TmuxPaneInfo,
 } from "./terminal_capacity.ts";
 import type { NativeListing } from "./native_capacity.ts";
-import { type ClaudeCapacityCache, readClaudeCapacity } from "./claude_capacity.ts";
+import {
+  CLAUDE_WINDOWS_REQUIRED,
+  type ClaudeCapacityCache,
+  readClaudeCapacity,
+} from "./claude_capacity.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
 import { readAgyBalances } from "./quota.ts";
 import {
@@ -399,7 +403,7 @@ async function reserveTerminalAndAllowance(input: {
       if (allowance === "claude-code" && required && !remaining?.length) {
         throw new DirectorRefusal(
           "unreadable",
-          "Fresh Claude Code windows are required for the estimate",
+          CLAUDE_WINDOWS_REQUIRED,
         );
       }
       if (remaining?.some((amount) => !Number.isFinite(amount) || amount <= 0 || amount > 1)) {

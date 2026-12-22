@@ -133,6 +133,10 @@ async function probe(env: Env): Promise<ClaudeCapacity> {
 export interface ClaudeCapacityCache {
   reading?: { started: number; result: Promise<ClaudeCapacity> };
 }
+
+/** Planning and the locked launch check hold an estimated Claude Code assignment for one reason. */
+export const CLAUDE_WINDOWS_REQUIRED = "Fresh Claude Code windows are required for the estimate";
+
 export function readClaudeCapacity(
   options: { env?: Env; claudeCapacityCache?: ClaudeCapacityCache } = {},
 ): Promise<ClaudeCapacity> {
