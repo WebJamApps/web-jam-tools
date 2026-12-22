@@ -3,7 +3,12 @@ import { fromFileUrl, join } from "@std/path";
 import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/store.ts";
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
-import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  SESSION_A,
+  SESSION_B,
+  stubDirectorServices,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 
 Deno.test("scoped installed command starts a local PR run with no provider", () =>
@@ -168,9 +173,7 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/${repo}.git' ;;\n  "worktree list --porcelain -z") printf 'worktree %s\\000HEAD ${base}\\000branch refs/heads/dev\\000\\000' "$PWD" ;;\n  "rev-parse HEAD") printf '%s\\n' '${base}' ;;\n  "status "*|"diff "*|"ls-files "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
       { mode: 0o755 },
     );
-    for (const name of ["gdbus", "notify-send"]) {
-      await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    }
+    await stubDirectorServices(bin);
     const fake = join(bin, "codex");
     await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
     const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
@@ -514,10 +517,7 @@ for (const scope of ["urgent", "epic"] as const) {
         `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "worktree list --porcelain -z") printf 'worktree ${fx.root}\\000HEAD ${head}\\000branch refs/heads/agy/17-task\\000\\000' ;;\n  "rev-parse --show-toplevel") printf '%s\\n' "$PWD" ;;\n  "branch --show-current"|"symbolic-ref --quiet --short HEAD") printf '%s\\n' 'agy/17-task' ;;\n  "rev-parse --verify HEAD^{commit}"|"rev-parse HEAD") printf '%s\\n' '${head}' ;;\n  "check-ref-format "*|"status "*|"diff "*|"ls-files "*) exit 0 ;;\n  "ls-remote --heads origin refs/heads/agy/17-task") printf '${head}\\trefs/heads/agy/17-task\\n' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
         { mode: 0o755 },
       );
-      for (const name of ["gdbus", "notify-send"]) {
-        await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      }
-      await Deno.writeTextFile(join(bin, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      await stubDirectorServices(bin);
       const fake = join(bin, "codex");
       await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
       const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
