@@ -1,8 +1,20 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
+import { publishedHere } from "../src/director/draft_publication.ts";
+import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
+import { reviewQueue } from "../src/director/review_queue.ts";
+import {
+  advanceRepairCheckout,
+  claimPullRequestAction,
+  finishVerifiedPrAssignment,
+  recordOutcome,
+  recordVerifiedPrWorktree,
+  refreshPullRequestRun,
+  reserveRepairCheckout,
+  startRun,
+} from "../src/director/run.ts";
 import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
-import { refreshPullRequestRun, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -243,10 +255,192 @@ esac
     await held();
     await Deno.remove(extra);
     assertEquals((await inspect()).activeAuthor, false);
+    const proof = (await inspect()).draftAuthor;
+    if (!proof) throw new Error("Missing standalone author");
+    const id = crypto.randomUUID(), worktree = "/tmp/fix-pr-7", worktreeDigest = "c".repeat(64);
+    await reserveRepairCheckout(runId, {
+      id,
+      repository,
+      number: 7,
+      head,
+      headBranch,
+      baseBranch: "dev",
+      baseTip: base,
+      draft: true,
+      draftAuthor: proof,
+      path: worktree,
+      status: "reserved",
+    }, director);
+    await advanceRepairCheckout(runId, id, "reserved", "created", worktreeDigest, director);
+    const handoffId = crypto.randomUUID();
+    const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+    const claim = await claimPullRequestAction(
+      runId,
+      {
+        repository,
+        number: 7,
+        targetKind: "pr",
+        pullRequest: { number: 7 },
+        skill: "fix-pr",
+        worker,
+        prAction: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          worktree,
+          worktreeDigest,
+          promptDigest: "a".repeat(64),
+          action: "fix-implementer",
+          reviewer: "Astra",
+        },
+      },
+      handoffId,
+      director,
+    );
+    await recordOutcome(runId, claim.key, handoffId, {
+      sessionRef: "repairworker",
+      reportedModel: worker.model,
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, director);
+    const active = await readRun(runId, director);
+    if (!("record" in active)) throw new Error("Missing repair");
+    const verified = await recordVerifiedPrWorktree(
+      runId,
+      active.record.assignments[0],
+      "b".repeat(64),
+      director,
+    );
+    pr.head = "e".repeat(40);
+    const read: QueueRead = async (command, args, cwd) => {
+      if (command === "git") {
+        if (args[0] === "worktree") {
+          return {
+            code: 0,
+            stdout:
+              `worktree ${checkout}\0HEAD ${head}\0branch refs/heads/${headBranch}\0\0worktree ${worktree}\0HEAD ${pr.head}\0branch refs/heads/fix-pr/7\0\0`,
+          };
+        }
+        if (args[0] === "remote") return { code: 0, stdout: origin };
+        if (args[0] === "status" && (cwd === checkout || cwd === worktree)) {
+          return { code: 0, stdout: cwd === checkout ? await git("-C", checkout, ...args) : "" };
+        }
+        throw new Error("Unexpected ownership call");
+      }
+      const value = args[0] === "pr"
+        ? {
+          number: 7,
+          state: "OPEN",
+          headRefOid: pr.head,
+          headRefName: headBranch,
+          baseRefName: "dev",
+          baseRefOid: base,
+          headRepository: { nameWithOwner: repository },
+          mergeable: "MERGEABLE",
+          reviews: [],
+          comments: [],
+          statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+        }
+        : args[1].includes("/compare/")
+        ? { base_commit: { sha: base }, merge_base_commit: { sha: base }, status: "ahead" }
+        : { permissions: { push: true } };
+      return { code: 0, stdout: JSON.stringify(value) };
+    };
+    const repaired = githubQueueSource(
+      runId,
+      director,
+      pulls,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      false,
+      (p, b, r, h, _run, stopped, claimed, repair) =>
+        githubQueueFacts(p, b, r, h, read, stopped, claimed, repair),
+      (path) => Promise.resolve(String(path)),
+    );
+    await finishVerifiedPrAssignment(
+      runId,
+      verified.assignments[0],
+      handoffId,
+      "completed",
+      "Verified PR action result",
+      director,
+      undefined,
+      pr.head,
+    );
+    const next = await repaired.inspect(repository, 7);
+    assertEquals(next.draftAuthor, proof);
+    assertEquals(reviewQueue([next]).items[0].action, "review");
+    await Deno.writeTextFile(extra, "new local work");
+    await assertRejects(() => repaired.inspect(repository, 7));
+    await Deno.remove(extra);
     await Deno.writeTextFile(
       path,
       JSON.stringify({ ...started, payload: { type: "task_started", turn_id: "next" } }) + "\n",
       { append: true },
     );
-    await held();
+    await assertRejects(() => repaired.inspect(repository, 7));
   }));
+
+Deno.test("draft publication follows only the matching read-only Codex shell polls", () => {
+  const marker = "Director handoff example", model = "gpt-6.2-sol";
+  const call = (input: string, id: string) => ({
+    type: "custom_tool_call",
+    name: "exec",
+    input,
+    call_id: id,
+  });
+  const reply = (text: string, id: string) => ({
+    type: "custom_tool_call_output",
+    call_id: id,
+    output: [{ type: "input_text", text }],
+  });
+  const verify = (...events: unknown[]) =>
+    publishedHere(
+      [
+        { type: "event_msg", payload: { type: "task_started", turn_id: "t" } },
+        { type: "turn_context", payload: { model } },
+        ...events.map((payload) => ({ type: "response_item", payload })),
+        { type: "event_msg", payload: { type: "task_complete", turn_id: "t" } },
+      ].map((r) => JSON.stringify(r)).join("\n"),
+      marker,
+      model,
+    );
+  const start = call("scripts/create-draft-pr.sh --director-handoff", "a");
+  const pending = reply(JSON.stringify({ session_id: 123, output: "starting" }), "a");
+  const poll = call('text(await tools.write_stdin({session_id:123,chars:""}))', "b");
+  const wrapped = JSON.stringify({ output: "opened\n" + marker + "\n", exit_code: 0 });
+  assertEquals(verify(start, reply(marker, "a"), reply(marker, "a")), false);
+  for (const text of [marker, wrapped]) {
+    assertEquals(verify(start, reply(text, "a")), true);
+    assertEquals(verify(start, pending, poll, reply(text, "b")), true);
+    assertEquals(
+      verify(start, pending, call('tools.write_stdin({"session_id":456})', "b"), reply(text, "b")),
+      false,
+    );
+    assertEquals(verify(start, pending, poll, reply(text, "other")), false);
+    assertEquals(
+      verify(
+        start,
+        pending,
+        call('tools.write_stdin({session_id:123,chars:"data"})', "b"),
+        reply(text, "b"),
+      ),
+      false,
+    );
+  }
+  assertEquals(
+    verify(
+      start,
+      pending,
+      poll,
+      reply(JSON.stringify({ session_id: 123, output: "" }), "b"),
+      call('tools.write_stdin({"session_id":123})', "c"),
+      reply(wrapped, "c"),
+    ),
+    true,
+  );
+  assertEquals(
+    verify(start, pending, poll, reply(JSON.stringify({ output: marker, exit_code: 1 }), "b")),
+    false,
+  );
+  assertEquals(verify(start, pending, call(poll.input + marker, "b"), reply(marker, "b")), false);
+});

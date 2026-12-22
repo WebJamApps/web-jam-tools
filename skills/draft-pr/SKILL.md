@@ -57,7 +57,9 @@ Only Josh merges.
 
 When handing a new standalone Codex draft to Director, include `--director-handoff` on the
 creation command after the guarded push. Run the script directly from the registered worktree
-and return its stdout intact to the Codex tool. This mode checks the published branch and saves
+and return its stdout intact to the Codex tool. If the command is still running, poll that same
+numeric session with `write_stdin` and empty input. Director accepts the raw output or its JSON
+wrapper. Keep the command and results in one turn. This mode checks the published branch and saves
 a private receipt in the worktree's Git directory. Leave the checkout clean and stop after
 reporting the draft. Director checks the completed author turn before pickup. If the author
 continues working, the handoff expires. Existing drafts and Director-assigned workers retain

@@ -3,6 +3,7 @@ import { join } from "@std/path";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import { readCodexIdentity, readCodexSession } from "../shared/codex_running_model.ts";
 import { codexTurnEvidence } from "./codex_turn.ts";
+import { publishedHere } from "./draft_publication.ts";
 import { invocationDigest } from "./invocation.ts";
 import type { PullRequest } from "./pull_requests.ts";
 import { isActive } from "./record.ts";
@@ -11,8 +12,8 @@ import { listRuns } from "./store.ts";
 import { worktreeFingerprint } from "./progress.ts";
 
 export interface DraftAuthorProof {
-  session: string;
-  turn: string;
+  author: string;
+  head: string;
   checkout: string;
   digest: string;
 }
@@ -83,38 +84,6 @@ async function readReceipt(checkout: string, pr: PullRequest) {
   return { session, marker };
 }
 
-/** Match the script's fresh marker to one native tool result in the final turn. */
-function publishedHere(text: string, marker: string, model: string) {
-  let currentModel: unknown;
-  const calls = new Set<string>();
-  let publications = 0;
-  for (const line of text.split("\n").filter(Boolean)) {
-    const { type, payload } = JSON.parse(line);
-    if (type === "event_msg" && payload?.type === "task_started") {
-      calls.clear();
-      publications = 0;
-    }
-    if (type === "turn_context") currentModel = payload.model;
-    if (type !== "response_item" || typeof payload?.call_id !== "string") continue;
-    if (
-      payload.type === "custom_tool_call" && currentModel === model &&
-      payload.name === "exec" && typeof payload.input === "string" &&
-      payload.input.includes("create-draft-pr.sh") &&
-      payload.input.includes("--director-handoff") &&
-      !payload.input.includes(marker)
-    ) calls.add(payload.call_id);
-    if (
-      payload.type === "custom_tool_call_output" && calls.delete(payload.call_id) &&
-      Array.isArray(payload.output) && payload.output.some((part: { text?: string }) =>
-        typeof part?.text === "string" && part.text.split(/\r?\n/).includes(marker)
-      )
-    ) {
-      publications++;
-    }
-  }
-  return publications === 1;
-}
-
 export async function verifyDraftAuthor(
   pr: PullRequest,
   author: string,
@@ -170,11 +139,20 @@ export async function verifyDraftAuthor(
     (await readReceipt(checkout, pr)).marker !== marker
   ) throw new Error("Draft evidence changed");
   return {
-    session,
-    turn: terminal.turnId,
+    author,
+    head: pr.head,
     checkout,
     digest: await invocationDigest(
-      JSON.stringify([pr, author, fingerprint, await invocationDigest(before.text)]),
+      JSON.stringify([
+        pr.repository,
+        pr.number,
+        pr.headBranch,
+        pr.head,
+        author,
+        checkout,
+        fingerprint,
+        await invocationDigest(before.text),
+      ]),
     ),
   };
 }
