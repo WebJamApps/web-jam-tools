@@ -5,6 +5,9 @@ import {
   hasRemoteActivitySinceAttempt,
   livePrRecoveryPlan,
 } from "../src/director/recovery_plan.ts";
+import { initRealRepairFixtureRepo, runRealGit } from "./support/director_repair_git.ts";
+import { verifyRepairCheckout } from "../src/director/repair_checkout.ts";
+import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
@@ -1773,23 +1776,33 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
       await fixture.invocation(SESSION_A, "prs web-jam-tools");
       const director = fixture.options(SESSION_A, {
         now: () => t0,
+        readAgyProcesses: () => Promise.resolve([]),
         readAllowanceBalances: () =>
           Promise.resolve({ codex: [0.9], "claude-code": [0.9], "agy-gemini": [0.9] }),
         allowanceMinimums: { codex: 0.1, "claude-code": 0.1, "agy-gemini": 0.1 },
       });
-      const oldHead = "a".repeat(40), newHead = "e".repeat(40);
-      const oldTip = "b".repeat(40), newTip = "c".repeat(40);
-      const digest = "d".repeat(64);
-      const pr10 = { ...pr(10), head: newHead, base: newTip, headBranch: "pr-10" };
-      const pr11Old = { ...pr(11), head: oldHead, base: oldTip, headBranch: "pr-11" };
-      const pr11New = { ...pr(11), head: newHead, base: newTip, headBranch: "pr-11" };
-      const pr12 = { ...pr(12), head: newHead, base: newTip, headBranch: "pr-12" };
-      let livePr11 = pr11Old;
+      const number = 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0];
+      const path = `/tmp/fix-pr-${number}`;
+      const root = await initRealRepairFixtureRepo(fixture.env(SESSION_A).HOME, repo);
+      await runRealGit(root, ["commit", "--allow-empty", "-m", "reserved"]);
+      const oldHead = await runRealGit(root, ["rev-parse", "HEAD"]);
+      await Deno.mkdir(path);
+      await using _cleanup = {
+        [Symbol.asyncDispose]: () => Deno.remove(path, { recursive: true }),
+      };
+      await runRealGit(root, ["worktree", "add", "-b", `fix-pr/${number}`, path, oldHead]);
+      const digest = await verifyRepairCheckout(repo, number, path, oldHead, director);
+      const oldTip = "b".repeat(40), newTip = "c".repeat(40), newHead = "e".repeat(40);
+      const older = { ...pr(number - 1), head: newHead, base: newTip, headBranch: "older" };
+      const original = { ...pr(number), head: oldHead, base: oldTip, headBranch: "feature" };
+      const advanced = { ...original, head: newHead, base: newTip };
+      const newer = { ...pr(number + 1), head: newHead, base: newTip, headBranch: "newer" };
+      let live = original;
       let liveTip = oldTip;
       const pullRequests = {
-        open: () => Promise.resolve([pr10, livePr11, pr12]),
+        open: () => Promise.resolve([older, live, newer]),
         read: (_r: string, n: number) =>
-          Promise.resolve(n === 10 ? pr10 : n === 11 ? livePr11 : pr12),
+          Promise.resolve(n === older.number ? older : n === number ? live : newer),
         baseTip: () => Promise.resolve(liveTip),
       };
       const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
@@ -1800,12 +1813,12 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
       await reserveRepairCheckout(run.runId, {
         id: checkoutId,
         repository: repo,
-        number: 11,
+        number,
         head: oldHead,
-        headBranch: "pr-11",
+        headBranch: original.headBranch,
         baseBranch: "dev",
         baseTip: oldTip,
-        path: "/tmp/fix-pr-11",
+        path,
         status: "reserved",
       }, director);
       await advanceRepairCheckout(run.runId, checkoutId, "reserved", "created", digest, director);
@@ -1819,9 +1832,9 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
         run.runId,
         {
           repository: repo,
-          number: 11,
+          number,
           targetKind: "pr",
-          pullRequest: { number: 11 },
+          pullRequest: { number },
           skill: "fix-pr",
           worker,
           prAction: {
@@ -1829,7 +1842,7 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
             baseBranch: "dev",
             baseTip: oldTip,
             promptDigest: "f".repeat(64),
-            worktree: "/tmp/fix-pr-11",
+            worktree: path,
             worktreeDigest: digest,
             action: "repair-base",
             reviewer: "Astra",
@@ -1845,7 +1858,7 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
       await saveRecord(held.record, director);
 
       // Advance source branch on GitHub.
-      livePr11 = pr11New;
+      live = advanced;
       liveTip = newTip;
 
       const tryReconcile = (
@@ -1866,7 +1879,7 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
               (() => Promise.resolve({ worker: "stopped", worktree: "unchanged" })),
             checkPlan: () => Promise.resolve(false),
             checkUnusedRepairRelease: opts.unusedCheck ??
-              (() => Promise.resolve({ live: livePr11, baseTip: liveTip })),
+              (() => Promise.resolve({ live, baseTip: liveTip })),
           },
           opts.dir ?? director,
         );
@@ -1902,6 +1915,27 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
       assert("record" in afterRefusal);
       afterRefusal.record.recoveryHolds = [claim.key.toLowerCase(), unrelatedHold];
       await saveRecord(afterRefusal.record, director);
+
+      if (tool === "codex") {
+        const inspect = localRecoverySource(director);
+        const attempt = afterRefusal.record.assignments[0];
+        assertEquals((await inspect(attempt)).worker, "stopped");
+        const missing = structuredClone(attempt);
+        delete missing.handoffs[0].outcome;
+        assertEquals((await inspect(missing)).worker, "unknown");
+        const exited = structuredClone(attempt);
+        exited.handoffs[0].outcome!.exitCode = 0;
+        assertEquals((await inspect(exited)).worker, "unknown");
+        const ambiguous = structuredClone(attempt);
+        ambiguous.handoffs[0].outcome!.reason = "Unknown launch";
+        assertEquals((await inspect(ambiguous)).worker, "unknown");
+        const consumed = structuredClone(attempt);
+        consumed.prAction!.launchConsumed = true;
+        assertEquals((await inspect(consumed)).worker, "unknown");
+        const started = structuredClone(attempt);
+        started.handoffs[0].outcome!.sessionRef = SESSION_B;
+        assertEquals((await inspect(started)).worker, "unknown");
+      }
 
       // 3. Denied: changed worktree, running/unknown worker, unreadable remote response.
       await assertRejects(
@@ -1982,7 +2016,7 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
         run.runId,
         director,
         pullRequests,
-        () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+        undefined,
         false,
         (itemPr, baseSha, _rec, _home, _run, _stoppedAuthor, _claimed, stoppedRepair) => {
           observedStopped[itemPr.number] = stoppedRepair;
@@ -2016,36 +2050,16 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
             },
           });
         },
-        (p) => Promise.resolve(String(p)),
-        undefined,
-        undefined,
-        () => Promise.resolve(digest),
       );
       const installed = () =>
         directorCommand(["reconcile-held", run.runId, claim.key], {
-          director: { ...director, readAgyProcesses: () => Promise.resolve([]) },
-          prHandoffSource: {
-            pullRequests,
-            inspect: queueSource.inspect,
-            checkout: () => Promise.resolve(digest),
-            stopped: () => Promise.resolve(true),
-            select: () => {
-              throw new Error("Unexpected worker selection");
-            },
-          },
-          recoveryInspect: () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
-          repairCheckoutDependencies: {
-            inspectLocalWork: () =>
-              Promise.resolve({
-                indexClean: true,
-                separatePatches: [],
-                pendingWrites: [],
-              }),
-          },
+          director,
+          queueSource,
+          pullRequests,
         });
-      livePr11 = { ...pr11New, headBranch: "different" };
+      live = { ...advanced, headBranch: "different" };
       await assertRejects(installed, Error, "does not authorize");
-      livePr11 = pr11New;
+      live = advanced;
       // 7. Permitted retry releases ONCE, records outcome on original attempt, preserves unrelated hold.
       await installed();
       const released = await readRun(run.runId, director);
@@ -2063,7 +2077,7 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
       assertEquals(released.record.prRecoveryDecisions?.[0].observedBaseTip, newTip);
       assertEquals(
         released.record.pullRequests?.map((item) => item.pullRequest.number),
-        [10, 11, 12],
+        [older.number, number, newer.number],
       );
 
       // 8. Second reconcile fails cleanly (released exactly once).
@@ -2071,9 +2085,9 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
 
       // 9. Queue reassessment after release verifies preserved checkout and returns PR to review in order.
       const queue = await refreshReviewQueue(run.runId, queueSource, undefined, director);
-      assertEquals(observedStopped[11], "/tmp/fix-pr-11");
+      assertEquals(observedStopped[number], path);
       assertEquals(
-        queue.items.find((item) => item.number === 11)?.action,
+        queue.items.find((item) => item.number === number)?.action,
         "review",
       );
       assertEquals(
@@ -2081,7 +2095,7 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
           item.number,
           item.action,
         ]),
-        [[10, "review"], [11, "review"], [12, "review"]],
+        [[older.number, "review"], [number, "review"], [newer.number, "review"]],
       );
     }));
 }
