@@ -196,6 +196,14 @@ on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
 PR.
 
+For a standalone Codex draft in a repository PR run, check whether the author used
+`--director-handoff` in the draft-pr skill. Complete the contributor assessment above and refresh
+the queue. Director verifies the signed author, the published head and branch, the private receipt
+in the registered checkout and the matching result in the author's completed turn. It repeats
+these checks when reading the queue. A resumed author, changed checkout, competing owner or missing
+evidence keeps the draft held. Never reconstruct a receipt, reopen the PR or mark it ready to clear
+this hold. A handoff supplies no review or approval.
+
 When Director verifies that the coordinator is eligible to review directly in this session, use
 `prepare-direct-review <run-id> <repo> <pr>
 <repo-dir> <instructions>`. Perform the review against
