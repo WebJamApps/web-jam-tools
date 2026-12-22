@@ -28,7 +28,7 @@ import {
   readClaudeRecord,
 } from "./claude_session.ts";
 
-import { CodexTurns, turnConflicts } from "./codex_turns.ts";
+import { CodexTurns } from "./codex_turns.ts";
 import type { CoordinatorTool } from "./record.ts";
 
 /** Roster entries that may coordinate a Director run. A later model is added here, by name. */
@@ -358,10 +358,11 @@ export async function verifyCoordinator(
   for (const line of identity.sessionText.split("\n")) {
     if (line.trim()) turns.observe(JSON.parse(line));
   }
-  if (turns.open && turnConflicts(turns.open)) {
+  // The newest model in the record is this turn's only when the turn itself shows that.
+  if (turns.marked && turns.modelOf(turns.open) !== identity.model) {
     throw new DirectorRefusal(
       "ambiguous",
-      "The current Codex turn names two different models; ask again in a new turn",
+      "The Codex record does not show one model for the turn in progress; send the request again, and start a new session if that is refused too",
     );
   }
   return {

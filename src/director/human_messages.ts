@@ -16,7 +16,7 @@ import {
   type ListedCall,
   readClaudeRecord,
 } from "./claude_session.ts";
-import { type CodexTurn, CodexTurns, turnModel } from "./codex_turns.ts";
+import { type CodexTurn, CodexTurns } from "./codex_turns.ts";
 import {
   type CoordinatorTool,
   PERMITTED_CLAUDE_MODELS,
@@ -149,13 +149,14 @@ function codexConversation(rollout: string, acting = false): ConversationMessage
       }
     }
   }
-  if (acting && !isCoordinatorModel(turnModel(turns.open))) {
+  if (acting && !isCoordinatorModel(turns.modelOf(turns.open))) {
     throw new Error("The current Codex turn does not name one coordinator model");
   }
   return messages.map((message) => {
     if ("josh" in message) return message;
     const { turn, ...shown } = message;
-    return { ...shown, coordinator: shown.coordinator && isCoordinatorModel(turnModel(turn)) };
+    const coordinator = shown.coordinator && isCoordinatorModel(turns.modelOf(turn));
+    return { ...shown, coordinator };
   });
 }
 
@@ -268,8 +269,8 @@ export function hasValidHumanSessionMeta(text: string, sessionId: string): boole
 }
 
 /**
- * Read one coordinator session's conversation from the tool that held it. With `acting`, an open
- * Codex turn must also name one coordinator model.
+ * Read one coordinator session's conversation from the tool that held it. With `acting`, the
+ * Codex turn in progress must also name one coordinator model.
  */
 export async function readConversation(
   session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },

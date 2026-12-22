@@ -1,68 +1,82 @@
 /** Which model ran each turn of a Codex rollout. */
 
+/** One turn, or in an older rollout without turns, everything since the last model was named. */
 export interface CodexTurn {
-  id?: unknown;
-  /** The models named while this turn was open. */
+  id?: string;
+  /** The models named for this turn, wherever the rollout names them. */
   models: Set<unknown>;
-  /** The models named for this turn before it started or after it ended. */
-  elsewhere: Set<unknown>;
-  /** False when the turn has no ID, started twice or overlapped another. */
+  /** Whether one of them was named while the turn was open. */
+  named: boolean;
+  /** False once anything about the turn is missing, repeated or contradicted. */
   clear: boolean;
 }
 
 /**
- * Follows a rollout one entry at a time. Judge a turn only after the last entry, because a
- * contradiction can come later. Older rollouts mark no turns, so there the newest model counts.
+ * Follows a rollout one entry at a time. Ask for a turn's model only after the last entry, because
+ * a contradiction can come later.
  */
 export class CodexTurns {
-  #turns = new Map<unknown, CodexTurn>();
-  #elsewhere = new Map<unknown, Set<unknown>>();
+  #turns = new Map<string, CodexTurn>();
+  #open = new Set<CodexTurn>();
+  #started = new Set<CodexTurn>();
+  #unmarked: CodexTurn | undefined;
+  /** Whether the rollout marks where turns start or end. Older ones do not. */
   marked = false;
-  open: CodexTurn | undefined;
+
+  /** The turn in progress. When several are open, none of them is clear. */
+  get open(): CodexTurn | undefined {
+    return [...this.#open].at(-1) ?? this.#unmarked;
+  }
 
   observe(entry: Record<string, unknown>): void {
     const payload = entry.payload as Record<string, unknown> | undefined;
-    const id = payload?.turn_id, type = entry.type === "event_msg" ? payload?.type : entry.type;
-    if (type === "task_started") {
-      this.marked = true;
-      const known = this.#turns.get(id), previous = this.open;
-      this.open = known ?? {
-        id,
-        models: new Set(),
-        elsewhere: this.#outside(id),
-        clear: typeof id === "string" && id.trim() !== "",
-      };
-      this.#turns.set(id, this.open);
-      if (known) known.clear = false;
-      if (previous) previous.clear = this.open.clear = false;
-    } else if (type === "task_complete" || type === "turn_aborted") {
-      this.marked = true;
-      if (this.open && this.open.id !== id) this.open.clear = false;
-      else this.open = undefined;
-    } else if (type === "turn_context") {
-      if (!this.marked) {
-        this.open = {
-          models: new Set([payload?.model]),
-          elsewhere: new Set(),
-          clear: id === undefined,
-        };
-      } else if (this.open && (id === undefined || id === this.open.id)) {
-        this.open.models.add(payload?.model);
-      } else this.#outside(id).add(payload?.model);
+    const type = entry.type === "event_msg" ? payload?.type : entry.type;
+    const starts = type === "task_started",
+      ends = type === "task_complete" ||
+        type === "turn_aborted";
+    if (!starts && !ends && type !== "turn_context") return;
+    const id = payload?.turn_id;
+    const turn = typeof id === "string" && id.trim() ? this.#turn(id) : undefined;
+    if (starts) this.#start(turn ?? { models: new Set(), named: false, clear: false });
+    else if (ends) {
+      if (!turn || !this.#open.delete(turn)) {
+        if (turn) turn.clear = false;
+        this.#doubt();
+      }
+    } else {
+      // Codex can leave out the marker for a session's first turn, but still names that turn.
+      if (turn && !this.marked && !this.#started.has(turn)) this.#start(turn);
+      if (!turn && !this.marked && this.#open.size === 0) {
+        this.#unmarked = { models: new Set(), named: true, clear: true };
+      }
+      (turn ?? this.#unmarked)?.models.add(payload?.model);
+      if (turn && this.#open.has(turn)) turn.named = true;
+      if (!turn || [...this.#open].some((other) => other !== turn)) this.#doubt();
     }
+    if (starts || ends) this.marked = true;
   }
 
-  #outside(id: unknown): Set<unknown> {
-    const found = this.#elsewhere.get(id) ?? new Set();
-    this.#elsewhere.set(id, found);
-    return found;
+  /** The one model that ran this turn, or undefined when the rollout does not show that. */
+  modelOf(turn: CodexTurn | undefined): unknown {
+    if (!turn?.clear || !turn.named || turn.models.size !== 1) return undefined;
+    return turn.id === undefined && this.marked ? undefined : [...turn.models][0];
+  }
+
+  #turn(id: string): CodexTurn {
+    const turn = this.#turns.get(id) ?? { id, models: new Set(), named: false, clear: true };
+    this.#turns.set(id, turn);
+    return turn;
+  }
+
+  #start(turn: CodexTurn): void {
+    if (this.#started.has(turn)) turn.clear = false;
+    this.#started.add(turn);
+    this.#open.add(turn);
+    if (this.#open.size > 1) this.#doubt();
+  }
+
+  /** Something happened that no open turn accounts for, so none of them can be trusted. */
+  #doubt(): void {
+    for (const turn of this.#open) turn.clear = false;
   }
 }
-
-/** Whether a turn's record names two different models. */
-export const turnConflicts = ({ models, elsewhere }: CodexTurn): boolean =>
-  models.union(elsewhere).size > 1;
-
-/** The one model that ran a turn, or undefined when its record does not show that. */
-export const turnModel = (turn: CodexTurn | undefined): unknown =>
-  turn?.clear && turn.models.size === 1 && !turnConflicts(turn) ? [...turn.models][0] : undefined;

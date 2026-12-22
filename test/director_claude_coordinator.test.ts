@@ -1379,8 +1379,9 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
     Deno.writeTextFile(fx.sessionPath(SESSION_A), JSON.stringify({ type, payload }) + "\n", {
       append: true,
     });
-  const context = (turn_id: string, model: string = ASTRA_MODEL) =>
+  const context = (turn_id: string | undefined, model: string = ASTRA_MODEL) =>
     append("turn_context", { turn_id, model });
+  const event = (type: string, turn_id: string) => append("event_msg", { type, turn_id });
   type Evidence = (turn: string) => Promise<void>;
   const cases: [string, Evidence, boolean, Evidence?, Evidence?][] = [
     ["another model named afterwards", context, false, (turn) => context(turn, "gpt-6.2-sol")],
@@ -1389,7 +1390,6 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
       await append("event_msg", { type: "task_started", turn_id: turn });
       await context(turn);
     }, false],
-    ["", context, false],
     ["its model named only after it", () => Promise.resolve(), false, async (turn) => {
       await append("event_msg", { type: "task_complete", turn_id: turn });
       await context(turn);
@@ -1414,6 +1414,16 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
       false,
       (turn) => append("event_msg", { type: "task_started", turn_id: `${turn} 1` }),
     ],
+    ["an earlier turn left open behind a finished one", context, false, undefined, async () => {
+      await event("task_started", "left open 2");
+      await event("task_started", "finished");
+      await event("task_complete", "finished");
+    }],
+    ["a context without a turn", () => context(undefined), false],
+    ["another turn's context inside it", async (turn) => {
+      await context(turn);
+      await context("somewhere else", "gpt-6.2-sol");
+    }, false],
     ["no context", () => Promise.resolve(), false],
     ["the previous turn's context", () => context("earlier"), false],
     ["a context for a turn that never started", async () => {
@@ -1426,18 +1436,23 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
     }, false],
     ["its own context", context, true],
   ];
-  for (const [turn, evidence, expected, afterwards, before] of cases) {
-    const name = turn || "an empty turn ID";
-    const text = `Proceed with ${name.replace("'", "")}?`;
+  const wording = (name: string) => `Proceed with ${name.replace("'", "")}?`;
+  for (const [id] of cases) {
     const askedAt = new Date().toISOString();
-    await recordQuestion(run.runId, { id: name, text, from: "worker", askedAt }, options);
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    await recordQuestion(run.runId, { id, text: wording(id), from: "worker", askedAt }, options);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  const base = await Deno.readTextFile(fx.sessionPath(SESSION_A));
+  for (const [turn, evidence, expected, afterwards, before] of cases) {
+    const name = turn, text = wording(turn);
+    await Deno.writeTextFile(fx.sessionPath(SESSION_A), base);
     await before?.(turn);
     await append("event_msg", { type: "task_started", turn_id: turn });
     await evidence(turn);
     await fx.shown(SESSION_A, text);
     await afterwards?.(turn);
     await append("event_msg", { type: "task_complete", turn_id: turn });
+    for (const id of ["left open", "left open 2", `${name} 1`]) await event("task_complete", id);
     // Josh replies in a later turn, which Astra also runs.
     await append("event_msg", { type: "task_started", turn_id: `${name} 2` });
     await context(`${name} 2`);
@@ -1445,35 +1460,96 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
     const answer = recordAnswer(run.runId, name, reply, options);
     if (expected) await answer;
     else await assertRejects(() => answer, DirectorRefusal, "cannot be verified", name);
-    await append("event_msg", { type: "task_complete", turn_id: `${name} 2` });
-    await context("later");
-    for (const turn_id of ["left open", `${name} 1`]) {
-      await append("event_msg", { type: "task_complete", turn_id });
-    }
   }
-  // The turn that saves the answer must be clear as well.
+});
+
+opus("Codex must show one permitted model for the turn that changes a run", async (_, fx) => {
+  await fx.session(SESSION_A);
+  await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+  const options = fx.options(SESSION_A), path = fx.sessionPath(SESSION_A);
+  const run = await startRun(URGENT_SCOPE, options);
+  const row = (type: string, payload: Record<string, unknown>) =>
+    JSON.stringify({ type, payload }) + "\n";
+  const event = (type: string, turn_id: string) => row("event_msg", { type, turn_id });
+  const context = (turn_id: string | undefined, model: string = ASTRA_MODEL) =>
+    row("turn_context", { turn_id, model });
+  const SOL = "gpt-6.2-sol", start = event("task_started", "R");
   const askedAt = new Date().toISOString();
   await recordQuestion(run.runId, { id: "q", text: "Push it?", from: "worker", askedAt }, options);
   await new Promise((resolve) => setTimeout(resolve, 2));
-  await append("event_msg", { type: "task_started", turn_id: "shows" });
-  await context("shows");
+  const append = (text: string) => Deno.writeTextFile(path, text, { append: true });
+  await append(event("task_started", "shows") + context("shows"));
   await fx.shown(SESSION_A, "Push it?");
-  await append("event_msg", { type: "task_complete", turn_id: "shows" });
-  await append("event_msg", { type: "task_started", turn_id: "saves" });
+  await append(event("task_complete", "shows"));
+  const base = await Deno.readTextFile(path);
   const reply = await fx.human(SESSION_A, "Yes");
+  const said = (await Deno.readTextFile(path)).slice(base.length);
   const before = await snapshot(fx.stateDir);
-  const save = () => recordAnswer(run.runId, "q", reply, options);
-  await assertRejects(save, DirectorRefusal, "cannot be verified");
-  await context("saves", "gpt-6.2-sol");
-  await context("saves");
-  await assertRejects(save, DirectorRefusal, "names two different models");
-  await assertRejects(
-    () => useApproval(run.runId, "any", options),
-    DirectorRefusal,
-    "names two different models",
-  );
-  assertEquals(await snapshot(fx.stateDir), before);
+  for (
+    const [name, first, turn] of [
+      ["no turn is open", "", ""],
+      ["the turn names no model", "", start],
+      ["another turn names the newest model", "", start + context("R", SOL) + context("Z")],
+      ["the turn names two models", "", start + context("R", SOL) + context("R")],
+      ["the turn has no ID", "", event("task_started", "") + context("")],
+      ["the turn starts twice", "", start + context("R") + start],
+      ["the context names no turn", "", start + context(undefined)],
+      ["the turn was used before", "", start + event("task_complete", "R") + start + context("R")],
+      ["another turn is open", "", event("task_started", "X") + start + context("R")],
+      [
+        "another turn is open behind a finished one",
+        "",
+        event("task_started", "X") + event("task_started", "B") + event("task_complete", "B") +
+        start + context("R"),
+      ],
+      ["the first rows name another model for it", context("R", SOL), start + context("R")],
+    ]
+  ) {
+    await Deno.writeTextFile(path, base.replace("\n", () => "\n" + first) + turn + said);
+    for (
+      const write of [
+        () => recordAnswer(run.runId, "q", reply, options),
+        () => useApproval(run.runId, "any", options),
+      ]
+    ) await assertRejects(write, DirectorRefusal, "does not show one model", name);
+    assertEquals(await snapshot(fx.stateDir), before, name);
+  }
+  await Deno.writeTextFile(path, base + start + context("R") + said);
+  await recordAnswer(run.runId, "q", reply, options);
 });
+
+opus(
+  "a Codex session whose first turn has no start marker can still be answered",
+  async (_, fx) => {
+    await fx.session(SESSION_A);
+    const path = fx.sessionPath(SESSION_A),
+      append = (rows: unknown[]) =>
+        Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row) + "\n").join(""), {
+          append: true,
+        });
+    const context = (turn_id: string) => ({
+      type: "turn_context",
+      payload: { turn_id, model: ASTRA_MODEL },
+    });
+    const event = (type: string, turn_id: string) => ({
+      type: "event_msg",
+      payload: { type, turn_id },
+    });
+    await append([context("one")]);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+    const options = fx.options(SESSION_A);
+    const run = await startRun(URGENT_SCOPE, options), askedAt = new Date().toISOString();
+    await recordQuestion(
+      run.runId,
+      { id: "q", text: "Push it?", from: "worker", askedAt },
+      options,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await fx.shown(SESSION_A, "Push it?");
+    await append([event("task_complete", "one"), event("task_started", "two"), context("two")]);
+    await recordAnswer(run.runId, "q", await fx.human(SESSION_A, "Yes"), options);
+  },
+);
 
 opus("a reply copied from another conversation cannot show a question", async (claude) => {
   await claude.start("work Epic 2352");
