@@ -1,12 +1,12 @@
 // web-jam-tools#2475: which Claude release signs work, read through the real roster and readers.
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
-import { join } from "@std/path";
 import { rewriteSigningLines } from "../scripts/gh-write/guard.ts";
 import { type Deps as CommentDeps, run as postComment } from "../scripts/post-pr-comment.ts";
 import { type Deps as ReviewDeps, run as postReview } from "../scripts/post-pr-review.ts";
 import { type Deps as EditDeps, run as editIssue } from "../scripts/edit-issue.ts";
 import { claudeRecordedAuthor, resolveRunningModel } from "../scripts/running-model.ts";
 import { selectCurrentReviewFindings } from "../src/fix-pr/review_findings.ts";
+import { realProbeRunner } from "../hooks/lib/authored_by_footer.ts";
 import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { verifiedWorkerAuthor } from "../src/director/repair_worker.ts";
 import {
@@ -14,7 +14,14 @@ import {
   resolveSetupAuthor,
   resolveSigningAuthor,
 } from "../src/shared/codex_running_model.ts";
-import { CLAUDE_SESSION, withClaudeSigningFixture } from "./support/claude_signing_fixture.ts";
+import {
+  call,
+  CLAUDE_SESSION,
+  helperRecord,
+  type Recorded,
+  withClaudeSigningFixture,
+  writeHelper,
+} from "./support/claude_signing_fixture.ts";
 import { withAgySigningFixture } from "./support/agy_signing_fixture.ts";
 import { withSigningFixture } from "./support/codex_signing_fixture.ts";
 
@@ -105,8 +112,10 @@ for (
     [["claude-sonnet-5-6"], "Claude Code — Claude Sonnet 5.6 (High)", true],
     [["claude-sonnet-5-5"], "Claude Code — Claude Sonnet 5.5", true],
     [["claude-sonnet-5-6-20261215"], "Claude Code — Sonnet 5.6", true],
-    // The session did the work on 5.5 before the operator switched it.
-    [["claude-sonnet-5-5", "claude-sonnet-5-6"], "Claude Code — Sonnet 5.5", true],
+    [["claude-sonnet-5-5", "claude-sonnet-5-6"], "Claude Code — Sonnet 5.5", false],
+    [["claude-sonnet-5-6"], "Claude Code — Sonnet 5.6-extra", false],
+    [["claude-sonnet-5-6"], "Claude Code — Sonnet 5.6 extra", false],
+    [["claude-sonnet-5-6"], "agy — Claude Sonnet 5.6", false],
     [["claude-opus-5-6"], "Claude Code — Claude Opus", true],
     [["claude-sonnet-5-6"], "Claude Code — Sonnet 5.5", false],
     [["claude-sonnet-5-5"], "Claude Code — Sonnet 5.6", false],
@@ -124,23 +133,97 @@ for (
     }));
 }
 
+const S55 = "claude-sonnet-5-5", S56 = "claude-sonnet-5-6", OPUS = "claude-opus-5-6";
+const SONNET55 = "Claude Code — Claude Sonnet 5.5", SONNET56 = "Claude Code — Claude Sonnet 5.6";
+const BODY = "/work/body.md", CHECKOUT = "/tmp/checkout";
+const wrote = (model: string, file = BODY, options = {}) =>
+  call(model, "Write", { file_path: file }, options);
+const running = (model: string, command: string) =>
+  call(model, "Bash", { command }, { failed: null });
+
 for (const helper of ["agent-one.jsonl", "workflows/wf_one/agent-one.jsonl"]) {
   Deno.test(`a Sonnet helper recorded at ${helper} signs under its Opus parent`, () =>
-    withClaudeSigningFixture(
-      ["claude-opus-5-6"],
-      async (options, env) => {
-        const typed = "Claude Code — Claude Sonnet 5.6";
-        assertEquals(await resolveSigningAuthor(typed, options), typed);
-        await assertRejects(
-          () => resolveSigningAuthor("Claude Code — Sonnet 5.5", options),
-          Error,
-          "records claude-opus-5-6, claude-sonnet-5-6",
-        );
-        const path = join(env.HOME, ".claude/projects/one", CLAUDE_SESSION, "subagents", helper);
-        assertEquals(await claudeRecordedAuthor(path, options, true), "Claude Sonnet 5.6");
-      },
-      { [helper]: "claude-sonnet-5-6" },
-    ));
+    withClaudeSigningFixture([OPUS], async (options, env) => {
+      assertEquals(await resolveSetupAuthor(SONNET56, options), SONNET56);
+      await assertRejects(() => resolveSetupAuthor(SONNET55, options), Error, "Refusing to sign");
+      const recorded = await claudeRecordedAuthor(helperRecord(env.HOME, helper), options, true);
+      assertEquals(recorded, "Claude Sonnet 5.6");
+    }, { [helper]: running(S56, `handle-agy-tasks.sh --setup-only --author "${SONNET56}"`) }));
+}
+
+Deno.test("a helper's running call is found once its turn reaches the transcript", () =>
+  withClaudeSigningFixture([OPUS], async (options, env) => {
+    const signed = resolveSetupAuthor(SONNET56, { ...options, callWaitMs: 5_000 });
+    await new Promise((done) => setTimeout(done, 300));
+    await writeHelper(env.HOME, "late.jsonl", running(S56, `setup --author "${SONNET56}"`));
+    assertEquals(await signed, SONNET56);
+  }, { "late.jsonl": ["claude-haiku-5-5"] }));
+
+type Work = NonNullable<Parameters<typeof resolveSigningAuthor>[1]>["work"];
+const commit = (model: string, options = {}) =>
+  call(model, "Bash", { command: `cd ${CHECKOUT} && git commit -qm x` }, options);
+const later = { at: "2026-12-21T11:00:00Z" };
+const FILE: Work = { files: [BODY] }, DIR: Work = { dir: CHECKOUT };
+
+for (
+  const [name, main, helpers, work, signs] of [
+    ["the writer before a model switch", [...wrote(S55), S56], [], FILE, [SONNET55]],
+    ["the last writer of the file", [...wrote(S55), ...wrote(S56, BODY, later)], [], FILE, [
+      SONNET56,
+    ]],
+    ["a shell writer", call(S55, "Bash", { command: "cat > body.md" }), [S56], FILE, [SONNET55]],
+    ["the session, never an unrelated helper", wrote(S56), [S55], FILE, [SONNET56]],
+    ["the session running the command", running(S56, `post ${BODY}`), [S55], FILE, [SONNET56]],
+    ["nobody after a failed write", [...wrote(S55, BODY, { failed: true }), OPUS], [], FILE, []],
+    ["nobody without a responsible turn", [S56], [S55], FILE, []],
+    ["the committer before a switch", [...commit(S55), S56], [], DIR, [SONNET55]],
+    ["the helper that committed", [OPUS], commit(S56), DIR, [SONNET56]],
+    ["the helper that edited", [OPUS], wrote(S55, `${CHECKOUT}/a.ts`), DIR, [SONNET55]],
+    ["a sibling checkout's own helper only", commit(S56), wrote(S55, `${CHECKOUT}-2/a.ts`), DIR, [
+      SONNET56,
+    ]],
+    [
+      "a fix by its worker or publisher",
+      [
+        OPUS,
+        ...running(S56, `push ${BODY}`),
+      ],
+      commit(S55),
+      { ...FILE, ...DIR, fix: true },
+      [SONNET55, SONNET56],
+    ],
+  ] as [string, Recorded[], Recorded[], Work, string[]][]
+) {
+  Deno.test(`Sonnet work is signed by ${name}`, () =>
+    withClaudeSigningFixture(main, async (options) => {
+      for (const typed of [SONNET55, SONNET56]) {
+        const sign = () => resolveSigningAuthor(typed, { ...options, work });
+        if (signs.includes(typed)) assertEquals(await sign(), typed);
+        else await assertRejects(sign, Error, "Refusing to sign");
+      }
+    }, helpers.length ? { "one.jsonl": helpers } : {}));
+}
+
+Deno.test("mixed-version sibling helpers each sign only the file they wrote", () =>
+  withClaudeSigningFixture([OPUS], async (options) => {
+    for (
+      const [file, own, other] of [["/a.md", SONNET55, SONNET56], ["/b.md", SONNET56, SONNET55]]
+    ) {
+      const signing = { ...options, work: { files: [file] } };
+      assertEquals(await resolveSigningAuthor(own, signing), own);
+      await assertRejects(() => resolveSigningAuthor(other, signing), Error, "did this work ran");
+    }
+  }, { "a.jsonl": wrote(S55, "/a.md"), "b.jsonl": wrote(S56, "/b.md") }));
+
+for (const id of [undefined, ""]) {
+  Deno.test(`a new Sonnet footer is refused when the session id is ${id === "" ? "empty" : "absent"}`, () =>
+    withClaudeSigningFixture([S56], async (options, env) => {
+      if (id === undefined) delete env.CLAUDE_CODE_SESSION_ID;
+      else env.CLAUDE_CODE_SESSION_ID = id;
+      for (const sign of [resolveSigningAuthor, resolveSetupAuthor]) {
+        await assertRejects(() => sign(SONNET56, options), Error, "names no Claude Code session");
+      }
+    }));
 }
 
 Deno.test("a Sonnet signature is refused when its session record is missing", () =>
@@ -239,6 +322,74 @@ for (const [version, accepted] of [["5.6", true], ["5.5", false]] as const) {
       }
     }));
 }
+
+/** Runs a posting command against recorded GitHub calls and the real author roster check. */
+async function posts(
+  run: typeof postComment | typeof postReview,
+  body: string,
+  signing: Parameters<typeof resolveSigningAuthor>[1],
+  extra: string[] = [],
+): Promise<{ posted: boolean; error: string }> {
+  const writes: string[][] = [], errors: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => errors.push(args.join(" "));
+  try {
+    const code = await run([...TARGET, "--pr", "7", "--body-file", BODY, ...extra], {
+      signing,
+      readFileText: () => Promise.resolve(body),
+      sleep: () => Promise.resolve(),
+      runCmd: (cmd: string[]) => {
+        if (cmd.includes("--check-author")) return realProbeRunner(cmd);
+        if (cmd[2] !== "view") writes.push(cmd);
+        return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+      },
+    });
+    assertEquals(code === 0, writes.length === 1, errors.join("\n"));
+    return { posted: writes.length === 1, error: errors.join("\n") };
+  } finally {
+    console.error = original;
+  }
+}
+
+const review = (author: string) => `## PR Review Summary\n\n🤖 Reviewed by ${author}\n`;
+
+for (
+  const [author, posted] of [
+    [SONNET56, true],
+    ["Claude Code — Sonnet 5.6", true],
+    ["Claude Code — Claude Opus 5.6", true],
+    ["agy — Claude Sonnet 5.6", false],
+    ["Claude Code — Sonnet 5.6-extra", false],
+    ["Claude Code — Bogus 9", false],
+    [SONNET55, false],
+  ] as const
+) {
+  Deno.test(`a review and its follow-up signed '${author}' are ${posted ? "posted" : "refused"}`, () =>
+    withClaudeSigningFixture(wrote(S56), async (signing) => {
+      for (const run of [postReview, postComment]) {
+        assertEquals((await posts(run, review(author), signing)).posted, posted);
+      }
+    }, { "unrelated.jsonl": [S55] }));
+}
+
+Deno.test("every signature in a comment is verified", () =>
+  withClaudeSigningFixture(wrote(S56), async (signing) => {
+    const body = (work: string, fixed: string) => `🤖 Work by ${work}\n\n🤖 Fixed by ${fixed}\n`;
+    assertEquals((await posts(postComment, body(SONNET56, SONNET56), signing)).posted, true);
+    for (const [work, fixed] of [[SONNET56, SONNET55], [SONNET55, SONNET56]]) {
+      const result = await posts(postComment, body(work, fixed), signing);
+      assertEquals(result.posted, false);
+      assertStringIncludes(result.error, `Refusing to sign as '${SONNET55}'`);
+    }
+  }));
+
+Deno.test("a helper's fix comment posts on the evidence of its commits", () =>
+  withClaudeSigningFixture([OPUS, ...wrote(OPUS)], async (signing) => {
+    const body = `Fixed it.\n\n🤖 Fixed by ${SONNET56}\n`;
+    const dir = ["--work-dir", CHECKOUT];
+    assertEquals((await posts(postComment, body, signing, dir)).posted, true);
+    assertEquals((await posts(postComment, body, signing)).posted, false);
+  }, { "fixer.jsonl": commit(S56) }));
 
 Deno.test("reviews signed by either Sonnet release or an older Opus keep their signatures", () => {
   for (

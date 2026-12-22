@@ -608,7 +608,9 @@ export async function filePlan(
   options: FilePlanOptions,
 ): Promise<FilePlanResult> {
   const plan = await parsePlanFile(options.planPath);
-  const deps = options.deps || defaultExecDeps;
+  const given = options.deps || defaultExecDeps;
+  // Each issue body comes from the plan file, so the plan's writer is the author of them all.
+  const deps = { ...given, signing: { work: { files: [options.planPath] }, ...given.signing } };
   options = { ...options, author: await resolveSigningAuthor(options.author, deps.signing) };
   const approvalCheck = options.approvalCheck ||
     ((repoFull, title) =>

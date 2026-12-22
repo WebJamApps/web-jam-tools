@@ -363,7 +363,7 @@ export async function getCurrentBranch(
 }
 
 /** Use the shared guarded comment command, including its retries and form checks. */
-async function postFixComment(pr: PullRequestRef, path: string): Promise<number> {
+async function postFixComment(pr: PullRequestRef, path: string, workDir: string): Promise<number> {
   const status = await new Deno.Command(Deno.execPath(), {
     args: [
       "task",
@@ -376,6 +376,8 @@ async function postFixComment(pr: PullRequestRef, path: string): Promise<number>
       String(pr.number),
       "--body-file",
       path,
+      "--work-dir",
+      workDir,
     ],
     stdout: "inherit",
     stderr: "inherit",
@@ -401,7 +403,7 @@ export async function runPush(
     confirmForce?: (branch: string) => boolean;
     signing?: RunningModelOptions;
     prepareComment?: (path: string, call: CodexSkillCall | null) => Promise<void>;
-    postComment?: (pr: PullRequestRef, path: string) => Promise<number>;
+    postComment?: (pr: PullRequestRef, path: string, workDir: string) => Promise<number>;
     director?: DirectorPushDeps;
   },
 ): Promise<number> {
@@ -433,13 +435,17 @@ export async function runPush(
     return 1;
   }
 
-  const commentPath = decision.fixComment ? resolve(cwd ?? Deno.cwd(), decision.fixComment) : null;
+  const workDir = resolve(cwd ?? Deno.cwd());
+  const commentPath = decision.fixComment ? resolve(workDir, decision.fixComment) : null;
   if (commentPath) {
     try {
       if (options?.prepareComment) await options.prepareComment(commentPath, call);
       else {
         const body = await Deno.readTextFile(commentPath);
-        const signed = await signedFixComment(body, call, options?.signing);
+        const signed = await signedFixComment(body, call, {
+          ...options?.signing,
+          work: { files: [commentPath], dir: workDir, fix: true },
+        });
         await Deno.writeTextFile(commentPath, signed);
       }
     } catch (error) {
@@ -477,9 +483,8 @@ export async function runPush(
     });
     if (pushed !== 0 || !commentPath || fixRun.kind !== "active") return pushed;
     try {
-      if (await (options?.postComment ?? postFixComment)(fixRun.pullRequest, commentPath) === 0) {
-        return 0;
-      }
+      const post = options?.postComment ?? postFixComment;
+      if (await post(fixRun.pullRequest, commentPath, workDir) === 0) return 0;
     } catch (error) {
       console.error(
         `Comment posting failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -493,7 +498,9 @@ export async function runPush(
         shellQuote(new URL("../deno.json", import.meta.url).pathname)
       } post-pr-comment --repo ${
         shellQuote(fixRun.pullRequest.repo)
-      } --pr ${fixRun.pullRequest.number} --body-file ${shellQuote(commentPath)}`,
+      } --pr ${fixRun.pullRequest.number} --body-file ${shellQuote(commentPath)} --work-dir ${
+        shellQuote(workDir)
+      }`,
     );
     return 1;
   } catch (err) {

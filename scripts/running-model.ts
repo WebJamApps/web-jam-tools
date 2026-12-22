@@ -1,7 +1,6 @@
 import { join } from "@std/path";
 import {
   codexRunningModel,
-  findSessionFiles,
   readAuthorRoster,
   type RunningModelOptions,
 } from "../src/shared/codex_running_model.ts";
@@ -18,7 +17,7 @@ function uniqueRosterModel(model: string, matches: string[]): string {
   return matches[0];
 }
 
-function matchesClaudeModel(model: string, entry: string): boolean {
+export function matchesClaudeModel(model: string, entry: string): boolean {
   if (!entry.startsWith("Claude ")) return false;
   const slug = entry.toLowerCase().replaceAll(" ", "-").replaceAll(".", "-");
   if (model === slug) return true;
@@ -73,42 +72,6 @@ export async function claudeRecordedAuthor(
   }
   const roster = await (options.readRoster ?? readAuthorRoster)();
   return uniqueRosterModel(model, roster.filter((entry) => matchesClaudeModel(model, entry)));
-}
-
-/**
- * Check a typed Sonnet version against the models this Claude Code session recorded, its own turns
- * or a helper's. Sonnet's releases rank differently, so its version is evidence, never a claim.
- */
-export async function verifyClaudeSonnetAuthor(
-  typed: string,
-  sessionId: string,
-  options: RunningModelOptions = {},
-): Promise<void> {
-  const version = typed.match(/\bSonnet \d+(?:\.\d+)*/u)?.[0];
-  if (!version) return;
-  const env = options.env ?? ((name: string) => Deno.env.get(name));
-  const path = await claudeSessionRecord(sessionId, env("HOME"));
-  let helpers: string[] = [];
-  try {
-    // Workflow helpers are recorded in folders below the directly started ones.
-    helpers = await findSessionFiles(join(path.slice(0, -".jsonl".length), "subagents"), ".jsonl");
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
-  const models = new Set<string>();
-  for (const file of [path, ...helpers]) {
-    for (const entry of parseTranscriptJsonl(await Deno.readTextFile(file))) {
-      const assistant = entry.type === "assistant" || entry.message?.role === "assistant";
-      if (assistant && entry.isApiErrorMessage !== true) models.add(extractEntryModel(entry));
-    }
-  }
-  models.delete("");
-  if ([...models].some((model) => matchesClaudeModel(model, `Claude ${version}`))) return;
-  throw new Error(
-    `Refusing to sign as '${typed}': this Claude Code session records ${
-      [...models].join(", ") || "no model"
-    }`,
-  );
 }
 
 const AGY_ROSTER_ALIASES: Record<string, readonly string[]> = {

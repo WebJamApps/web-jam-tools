@@ -5,8 +5,9 @@
  * Guarded CLI over `gh pr comment`. hooks/block-raw-gh-write.sh denies the
  * raw form on both agent surfaces; this is the only route to it.
  */
-import { probeRoster } from "../hooks/lib/authored_by_footer.ts";
 import {
+  checkSignersOnRoster,
+  closingReviewer,
   extractFooterEntries,
   REVIEW_SUMMARY_HEADER,
   rewriteSigningLines,
@@ -19,6 +20,8 @@ export interface Options {
   repo?: string;
   pr?: number;
   bodyFile?: string;
+  /** The checkout whose commits a fix comment describes, as evidence of who made them. */
+  workDir?: string;
   dryRun: boolean;
 }
 
@@ -29,6 +32,7 @@ export function parseArgs(args: string[]): Options {
     if (arg === "--repo") opts.repo = args[++i];
     else if (arg === "--pr") opts.pr = Number(args[++i]);
     else if (arg === "--body-file") opts.bodyFile = args[++i];
+    else if (arg === "--work-dir") opts.workDir = args[++i];
     else if (arg === "--dry-run") opts.dryRun = true;
   }
   return opts;
@@ -42,7 +46,8 @@ export interface Deps {
   createPrScriptPath?: string;
 }
 
-const USAGE = "usage: post-pr-comment --repo <owner/repo> --pr <n> --body-file <path> [--dry-run]";
+const USAGE =
+  "usage: post-pr-comment --repo <owner/repo> --pr <n> --body-file <path> [--work-dir <path>] [--dry-run]";
 
 export async function run(args: string[], deps: Deps): Promise<number> {
   const opts = parseArgs(args);
@@ -54,7 +59,10 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   const originalBody = await deps.readFileText(opts.bodyFile);
   let body: string;
   try {
-    body = await rewriteSigningLines(originalBody, deps.signing);
+    body = await rewriteSigningLines(originalBody, {
+      ...deps.signing,
+      work: { files: [opts.bodyFile], dir: opts.workDir },
+    });
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;
@@ -69,24 +77,13 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 1;
   }
 
-  // --- Author roster check for Work-by footers (web-jam-tools#1200) ---
-  const footers = extractFooterEntries(body);
-  if (footers.length > 0) {
-    for (const footer of footers) {
-      // The probe call and its three-outcome classification live in one place.
-      const probe = await probeRoster(footer.author, deps.runCmd, deps.createPrScriptPath);
-      if (probe.outcome === "not-on-roster") {
-        console.error(
-          `refusing to post: footer line '${footer.line}' names a model not on the author roster.`,
-        );
-        console.error(probe.rosterMessage);
-        return 1;
-      }
-      if (probe.outcome === "could-not-run") {
-        console.error(`refusing to post: ${probe.message}`);
-        return 1;
-      }
-    }
+  // --- Author roster check for Work-by footers and a follow-up review's reviewer line ---
+  const signers = extractFooterEntries(body);
+  if (body.includes(REVIEW_SUMMARY_HEADER)) signers.push(closingReviewer(body));
+  const roster = await checkSignersOnRoster(signers, deps.runCmd, deps.createPrScriptPath);
+  if (!roster.ok) {
+    console.error(roster.error);
+    return 1;
   }
 
   const ghArgs = [

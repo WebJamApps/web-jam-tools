@@ -7,7 +7,20 @@ export interface InvocationContext {
   transcriptPath?: string;
 }
 
+/** What a signature covers, so its author can be matched to the turn that did that work. */
+export interface SignedWork {
+  /** Files holding the signed text. */
+  files?: string[];
+  /** The checkout holding the signed commits. */
+  dir?: string;
+  /** A fix comment, which the publishing session may sign as well as the worker. */
+  fix?: boolean;
+}
+
 export interface RunningModelOptions {
+  work?: SignedWork;
+  /** How long to wait for a running call to reach the transcript; shortened only by tests. */
+  callWaitMs?: number;
   env?: (name: string) => string | undefined;
   readRoster?: () => Promise<string[]>;
   invocationContext?: InvocationContext | null;
@@ -30,7 +43,7 @@ export function isAgySession(options: RunningModelOptions = {}): boolean {
 
 /**
  * Resolve recorded Codex/agy signatures. Claude Code keeps its typed author, whose Sonnet version
- * must be one the session recorded.
+ * must be the one recorded by the turn responsible for the work.
  */
 export async function resolveSigningAuthor(
   typedAuthor: string | undefined,
@@ -55,8 +68,8 @@ export async function resolveSigningAuthor(
     const { resolveRunningModel } = await import("../../scripts/running-model.ts");
     return `agy — ${await resolveRunningModel({ ...options, env })}`;
   }
-  if (claudeId && typedAuthor) {
-    const { verifyClaudeSonnetAuthor } = await import("../../scripts/running-model.ts");
+  if (typedAuthor && (claude || /^Claude\b/u.test(typedAuthor))) {
+    const { verifyClaudeSonnetAuthor } = await import("./claude_sonnet_author.ts");
     await verifyClaudeSonnetAuthor(typedAuthor, claudeId, { ...options, env });
   }
   return typedAuthor;

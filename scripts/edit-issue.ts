@@ -867,7 +867,10 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     }
     // Authored-by footer (web-jam-tools#1205): the replacement body names the editing model.
     try {
-      opts.author = await resolveSigningAuthor(opts.author, deps.signing);
+      opts.author = await resolveSigningAuthor(opts.author, {
+        ...deps.signing,
+        work: { files: bodyFlag.kind === "file" && bodyFlag.value ? [bodyFlag.value] : [] },
+      });
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       return 1;

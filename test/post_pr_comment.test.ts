@@ -4,6 +4,7 @@ import { assertEquals, assertMatch, assertNotMatch } from "@std/assert";
 import { type Deps, run } from "../scripts/post-pr-comment.ts";
 import { REVIEW_SUMMARY_HEADER } from "../scripts/gh-write/guard.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
+import { withClaudeSigningFixture } from "./support/claude_signing_fixture.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
 import {
   AGY_IDENTITIES,
@@ -415,22 +416,24 @@ Deno.test("post-pr-comment: exits 0 and posts for a body with Sol or Sonnet 5.5 
   // Test Sonnet 5.5
   probeCheckedAuthor = "";
   ghCommentPosted = false;
-  const codeSonnet = await run(
-    ARGS,
-    fakeDeps({
-      readFileText: () => Promise.resolve("Done.\n\n🤖 Work by Claude Code — Sonnet 5.5\n"),
-      runCmd: (cmd) => {
-        if (cmd.includes("--check-author")) {
-          probeCheckedAuthor = cmd[cmd.length - 1];
-          return Promise.resolve({ code: 0, stdout: "OK", stderr: "" });
-        }
-        if (cmd.includes("comment")) {
-          ghCommentPosted = true;
-        }
-        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
-      },
-    }),
-  );
+  const codeSonnet = await withClaudeSigningFixture(["claude-sonnet-5-5"], (signing) =>
+    run(
+      ARGS,
+      fakeDeps({
+        signing,
+        readFileText: () => Promise.resolve("Done.\n\n🤖 Work by Claude Code — Sonnet 5.5\n"),
+        runCmd: (cmd) => {
+          if (cmd.includes("--check-author")) {
+            probeCheckedAuthor = cmd[cmd.length - 1];
+            return Promise.resolve({ code: 0, stdout: "OK", stderr: "" });
+          }
+          if (cmd.includes("comment")) {
+            ghCommentPosted = true;
+          }
+          return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+        },
+      }),
+    ));
   assertEquals(codeSonnet, 0);
   assertEquals(probeCheckedAuthor, "Claude Code — Sonnet 5.5");
   assertEquals(ghCommentPosted, true);
@@ -492,12 +495,12 @@ Deno.test("post-pr-comment: a body with two footer lines, one on the roster and 
     fakeDeps({
       readFileText: () =>
         Promise.resolve(
-          "Initial:\n🤖 Work by Claude Code — Sonnet 5.5\nFollow-up:\n🤖 Work by Codex — GPT-6\n",
+          "Initial:\n🤖 Work by Claude Code — Opus\nFollow-up:\n🤖 Work by Codex — GPT-6\n",
         ),
       runCmd: (cmd) => {
         if (cmd.includes("--check-author")) {
           const author = cmd[cmd.length - 1];
-          if (author.includes("Sonnet 5.5")) {
+          if (author.includes("Opus")) {
             return Promise.resolve({ code: 0, stdout: "OK", stderr: "" });
           }
           return Promise.resolve({
@@ -530,7 +533,7 @@ Deno.test("post-pr-comment: when probe cannot be started (runCmd rejects), refus
     const code = await run(
       ARGS,
       fakeDeps({
-        readFileText: () => Promise.resolve("All done.\n\n🤖 Work by Claude Code — Sonnet 5.5\n"),
+        readFileText: () => Promise.resolve("All done.\n\n🤖 Work by Claude Code — Opus\n"),
         runCmd: (cmd) => {
           if (cmd.includes("--check-author")) {
             return Promise.reject(new Error("spawn failed: binary not executable"));
@@ -564,7 +567,7 @@ Deno.test("post-pr-comment: when probe exits non-zero without roster message (fa
     const code = await run(
       ARGS,
       fakeDeps({
-        readFileText: () => Promise.resolve("All done.\n\n🤖 Work by Claude Code — Sonnet 5.5\n"),
+        readFileText: () => Promise.resolve("All done.\n\n🤖 Work by Claude Code — Opus\n"),
         runCmd: (cmd) => {
           if (cmd.includes("--check-author")) {
             return Promise.resolve({
