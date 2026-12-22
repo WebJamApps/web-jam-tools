@@ -170,6 +170,15 @@ export function prestartRefusalReason(assignment: Assignment): string | undefine
     : undefined;
 }
 
+export interface RepairCheckoutRelease {
+  reason: "source-head-changed";
+  observedHead: string;
+  observedBaseTip: string;
+  coordinatorSessionId: string;
+  coordinatorGeneration: number;
+  releasedAt: string;
+}
+
 export interface PrRecoveryDecision {
   id: string;
   key: string;
@@ -178,11 +187,13 @@ export interface PrRecoveryDecision {
   handoffId: string;
   coordinatorSessionId: string;
   coordinatorGeneration: number;
-  decision: "failed-launch-cleared";
+  decision: "failed-launch-cleared" | "unused-repair-released";
   reason: string;
   head: string;
+  observedHead?: string;
   baseBranch: string;
   baseTip: string;
+  observedBaseTip?: string;
   recordedAt: string;
 }
 
@@ -398,6 +409,8 @@ export interface RunRecord {
     path: string;
     status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
     digest?: string;
+    /** Recorded outcome when an unused reservation is released after the source head changed. */
+    release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
   reviewReceipts?: Array<
@@ -1287,15 +1300,35 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       const handoffId = text(item.handoffId, "prRecoveryDecisions.handoffId");
       text(item.coordinatorSessionId, "prRecoveryDecisions.coordinatorSessionId");
       positiveInt(item.coordinatorGeneration, "prRecoveryDecisions.coordinatorGeneration");
-      oneOf(item.decision, ["failed-launch-cleared"], "prRecoveryDecisions.decision");
+      const decision = oneOf(
+        item.decision,
+        ["failed-launch-cleared", "unused-repair-released"],
+        "prRecoveryDecisions.decision",
+      );
       if (text(item.reason, "prRecoveryDecisions.reason").trim().length === 0) {
         fail("prRecoveryDecisions.reason", "must not be blank");
       }
+      const headSha = text(item.head, "prRecoveryDecisions.head");
+      const baseTipSha = text(item.baseTip, "prRecoveryDecisions.baseTip");
       if (
-        !/^[0-9a-f]{40}$/i.test(text(item.head, "prRecoveryDecisions.head")) ||
-        !/^[0-9a-f]{40}$/i.test(text(item.baseTip, "prRecoveryDecisions.baseTip"))
+        !/^[0-9a-f]{40}$/i.test(headSha) ||
+        !/^[0-9a-f]{40}$/i.test(baseTipSha)
       ) {
         fail("prRecoveryDecisions", "must carry valid commit SHAs");
+      }
+      if (decision === "unused-repair-released") {
+        const observedHead = text(item.observedHead, "prRecoveryDecisions.observedHead");
+        const observedBaseTip = text(item.observedBaseTip, "prRecoveryDecisions.observedBaseTip");
+        if (
+          !/^[0-9a-f]{40}$/i.test(observedHead) || observedHead === headSha ||
+          !/^[0-9a-f]{40}$/i.test(observedBaseTip)
+        ) {
+          fail("prRecoveryDecisions", "unused-repair-released requires distinct observed commits");
+        }
+      } else {
+        if (item.observedHead !== undefined || item.observedBaseTip !== undefined) {
+          fail("prRecoveryDecisions", "observed commits apply only to unused-repair-released");
+        }
       }
       text(item.baseBranch, "prRecoveryDecisions.baseBranch");
       const stamp = text(item.recordedAt, "prRecoveryDecisions.recordedAt");
@@ -1361,6 +1394,38 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           (typeof claim.digest !== "string" || !/^[0-9a-f]{64}$/i.test(claim.digest)))
       ) {
         fail("repairCheckouts", "invalid or duplicate claim");
+      }
+      if (claim.release !== undefined) {
+        if (status !== "cancelled" || !isObj(claim.release)) {
+          fail("repairCheckouts.release", "applies only to a cancelled unused reservation");
+        }
+        oneOf(claim.release.reason, ["source-head-changed"], "repairCheckouts.release.reason");
+        const observedHead = text(
+          claim.release.observedHead,
+          "repairCheckouts.release.observedHead",
+        );
+        const observedBaseTip = text(
+          claim.release.observedBaseTip,
+          "repairCheckouts.release.observedBaseTip",
+        );
+        if (
+          !/^[0-9a-f]{40}$/i.test(observedHead) || observedHead === claim.head ||
+          !/^[0-9a-f]{40}$/i.test(observedBaseTip)
+        ) {
+          fail("repairCheckouts.release", "must carry a changed observed head and valid base tip");
+        }
+        text(
+          claim.release.coordinatorSessionId,
+          "repairCheckouts.release.coordinatorSessionId",
+        );
+        positiveInt(
+          claim.release.coordinatorGeneration,
+          "repairCheckouts.release.coordinatorGeneration",
+        );
+        const releasedAt = text(claim.release.releasedAt, "repairCheckouts.release.releasedAt");
+        if (!Number.isFinite(Date.parse(releasedAt))) {
+          fail("repairCheckouts.release.releasedAt", "must be a valid timestamp");
+        }
       }
       ids.add(id);
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
@@ -1922,12 +1987,53 @@ export function recordLaunchRefusal(
 }
 
 /**
+ * Fail closed when the run record shows any pending or outstanding remote write for this PR.
+ */
+export function hasPendingWriteForPr(
+  record: RunRecord,
+  repository: string,
+  number: number,
+  reservedHead?: string,
+): boolean {
+  const key = assignmentKey(repository, number, "pr").toLowerCase();
+  const repoPrPrefix = `${repository}#${number}`.toLowerCase();
+  if (
+    record.reviewPosts?.some((post) => post.key.toLowerCase() === key && post.status === "posting")
+  ) {
+    return true;
+  }
+  if (
+    record.approvals.some((approval) => {
+      if (approval.scope !== "force-push") return false;
+      const target = approval.target.toLowerCase();
+      const targetsPr = target === repoPrPrefix || target.startsWith(`${repoPrPrefix} `);
+      if (!targetsPr) return false;
+      if (!approval.consumedAt) return true;
+      // A later claim at the pushed commit proves this write landed.
+      const [, , local, remote, base, extra] = target.split(" ");
+      if (extra || ![local, remote, base].every((oid) => /^[0-9a-f]{40}$/.test(oid))) return true;
+      return !reservedHead ||
+        (reservedHead.toLowerCase() !== local && reservedHead.toLowerCase() === remote);
+    })
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * In one pure transition, record a proven pre-start failed PR launch (when still active),
  * record the PR recovery decision, and clear only that PR's recovery hold.
  */
 export function recordPrFailedLaunchRecovery(
   record: RunRecord,
-  input: { key: string; handoffId: string; reason: string; now: string },
+  input: {
+    key: string;
+    handoffId: string;
+    reason: string;
+    now: string;
+    unusedRepairRelease?: { observedHead: string; observedBaseTip: string };
+  },
 ): RunRecord {
   if (
     record.recoveryPending !== undefined ||
@@ -1949,6 +2055,15 @@ export function recordPrFailedLaunchRecovery(
     throw new RecordRuleError("The pull request lacks durable pre-start refusal proof");
   }
   if (
+    input.unusedRepairRelease &&
+    (latest.skill !== "fix-pr" ||
+      !/^[0-9a-f]{40}$/i.test(input.unusedRepairRelease.observedHead) ||
+      input.unusedRepairRelease.observedHead === action.head ||
+      !/^[0-9a-f]{40}$/i.test(input.unusedRepairRelease.observedBaseTip))
+  ) {
+    throw new RecordRuleError("Unused repair release requires a fix-pr attempt and changed head");
+  }
+  if (
     next.reviewPosts?.some((post) =>
       post.handoffId === handoff.id ||
       (post.key.toLowerCase() === input.key.toLowerCase() && post.head === action.head &&
@@ -1957,6 +2072,9 @@ export function recordPrFailedLaunchRecovery(
     )
   ) {
     throw new RecordRuleError("A guarded review post already exists for this pull request attempt");
+  }
+  if (hasPendingWriteForPr(next, latest.repository, latest.number, action.head)) {
+    throw new RecordRuleError("An outstanding write blocks releasing this pull request hold");
   }
   if (next.prRecoveryDecisions?.some((item) => item.handoffId === handoff.id)) {
     throw new RecordRuleError("A recovery decision was already recorded for this handoff");
@@ -1993,11 +2111,15 @@ export function recordPrFailedLaunchRecovery(
     handoffId: handoff.id,
     coordinatorSessionId: next.coordinator.sessionId,
     coordinatorGeneration: next.coordinator.generation,
-    decision: "failed-launch-cleared",
+    decision: input.unusedRepairRelease ? "unused-repair-released" : "failed-launch-cleared",
     reason: input.reason.trim() || prestartRefusalReason(latest)!,
     head: action.head,
+    ...(input.unusedRepairRelease ? { observedHead: input.unusedRepairRelease.observedHead } : {}),
     baseBranch: action.baseBranch,
     baseTip: action.baseTip,
+    ...(input.unusedRepairRelease
+      ? { observedBaseTip: input.unusedRepairRelease.observedBaseTip }
+      : {}),
     recordedAt: input.now,
   });
   return next;

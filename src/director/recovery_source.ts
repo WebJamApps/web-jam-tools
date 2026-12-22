@@ -48,6 +48,15 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
 
 async function prestartIdle(assignment: Assignment, options: DirectorOptions): Promise<boolean> {
   const handoff = assignment.handoffs.at(-1);
+  // Before returning a native handoff, preparePrHandoff records notStarted if its
+  // final check fails. prestartRefusalReason has already ruled out any start,
+  // consumption, worker session or continuation. A missing session alone proves nothing.
+  if (
+    assignment.worker.tool === "codex" && assignment.skill === "fix-pr" &&
+    assignment.status === "failed" && handoff?.outcome?.status === "failed" &&
+    handoff.outcome.exitCode === undefined && !handoff.verifiedTarget &&
+    !handoff.previousVerifiedTargets?.length
+  ) return true;
   if (assignment.worker.tool === "agy") {
     if (!handoff || !/^[A-Za-z0-9_-]{1,128}$/.test(handoff.id)) {
       throw new Error("Attempt identity is unavailable");

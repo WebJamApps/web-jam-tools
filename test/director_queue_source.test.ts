@@ -1,13 +1,17 @@
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { directorCommand } from "../scripts/director.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import {
+  advanceRepairCheckout,
   claimAssignment,
   recordAssignmentProgress,
   recordOutcome,
+  refreshPullRequestRun,
+  reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import {
   SESSION_A,
   SESSION_B,
@@ -214,3 +218,222 @@ for (const tool of ["agy", "codex"] as const) {
       );
     }));
 }
+
+Deno.test("queue source scopes stale-head checkout inspection to reconciliation and reassesses released checkouts in queue order", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fx.options(SESSION_A), repository = "WebJamApps/web-jam-tools";
+    const oldHead = "a".repeat(40), newHead = "e".repeat(40);
+    const oldTip = "b".repeat(40), newTip = "c".repeat(40);
+    const digest = "d".repeat(64);
+    const pr6 = {
+      repository,
+      number: 6,
+      title: "Older PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repository,
+      headBranch: "older",
+      head: newHead,
+      base: newTip,
+      baseBranch: "dev",
+    };
+    const pr7 = {
+      repository,
+      number: 7,
+      title: "Target PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repository,
+      headBranch: "feature",
+      head: oldHead,
+      base: oldTip,
+      baseBranch: "dev",
+    };
+    const pr8 = {
+      repository,
+      number: 8,
+      title: "Newer PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repository,
+      headBranch: "newer",
+      head: newHead,
+      base: newTip,
+      baseBranch: "dev",
+    };
+    let livePr7 = pr7;
+    let liveTip = oldTip;
+    const pulls = {
+      open: () => Promise.resolve([pr6, livePr7, pr8]),
+      read: (_r: string, n: number) => Promise.resolve(n === 6 ? pr6 : n === 7 ? livePr7 : pr8),
+      baseTip: () => Promise.resolve(liveTip),
+    };
+    const run = await startRun({ kind: "prs", repository, goal: "PR queue" }, options);
+    await refreshPullRequestRun(run.runId, pulls, options);
+    const claimId = crypto.randomUUID();
+    await reserveRepairCheckout(run.runId, {
+      id: claimId,
+      repository,
+      number: 7,
+      head: oldHead,
+      headBranch: "feature",
+      baseBranch: "dev",
+      baseTip: oldTip,
+      path: "/tmp/fix-pr-7",
+      status: "reserved",
+    }, options);
+    await advanceRepairCheckout(run.runId, claimId, "reserved", "created", digest, options);
+
+    // Advance source head and target tip.
+    livePr7 = { ...pr7, head: newHead, base: newTip };
+    liveTip = newTip;
+
+    // 1. Without staleCheckoutId, normal queue inspection keeps the PR owned (fails closed).
+    let factCalls = 0;
+    const normalBeforeRelease = githubQueueSource(
+      run.runId,
+      options,
+      pulls,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      false,
+      () => {
+        factCalls++;
+        return Promise.resolve({ activeAuthor: false, repairInProgress: false });
+      },
+      (p) => Promise.resolve(String(p)),
+      undefined,
+      undefined,
+      () => Promise.resolve(digest),
+    );
+    const held = await normalBeforeRelease.inspect(repository, 7);
+    assertEquals(held.activeAuthor, true);
+    assertEquals(held.repairInProgress, true);
+    assertEquals(factCalls, 0);
+
+    // 2. With staleCheckoutId and clean verified checkout, reconciliation inspects newHead while
+    //    exempting only the reserved checkout at oldHead.
+    let observedClaimed: string | undefined;
+    let observedClaimedHead: string | undefined;
+    const reconcileClean = githubQueueSource(
+      run.runId,
+      options,
+      pulls,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      true,
+      (_pr, _base, _record, _home, _run, _stopped, claimed, _stoppedRepair, claimedHead) => {
+        observedClaimed = claimed;
+        observedClaimedHead = claimedHead;
+        return Promise.resolve({
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+        });
+      },
+      (p) => Promise.resolve(String(p)),
+      claimId,
+      undefined,
+      () => Promise.resolve(digest),
+    );
+    const inspectedClean = await reconcileClean.inspect(repository, 7);
+    assertEquals(inspectedClean.activeAuthor, false);
+    assertEquals(observedClaimed, "/tmp/fix-pr-7");
+    assertEquals(observedClaimedHead, oldHead);
+
+    // 3. With staleCheckoutId and dirty/unreadable checkout, fails closed (stays owned).
+    const reconcileDirty = githubQueueSource(
+      run.runId,
+      options,
+      pulls,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      true,
+      () => Promise.reject(new Error("readFacts must not run for dirty checkout")),
+      (p) => Promise.resolve(String(p)),
+      claimId,
+      undefined,
+      () => Promise.reject(new Error("checkout dirty")),
+    );
+    assertEquals((await reconcileDirty.inspect(repository, 7)).activeAuthor, true);
+
+    // 4. After release (claim cancelled with source-head-changed release record), preserved clean
+    //    checkout is passed as stoppedRepairCheckout and PR returns to assessment in queue order.
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    saved.record.repairCheckouts![0].status = "cancelled";
+    saved.record.repairCheckouts![0].release = {
+      reason: "source-head-changed",
+      observedHead: newHead,
+      observedBaseTip: newTip,
+      coordinatorSessionId: SESSION_A,
+      coordinatorGeneration: 1,
+      releasedAt: new Date("2026-12-21T16:00:00.000Z").toISOString(),
+    };
+    await saveRecord(saved.record, options);
+
+    let checkoutDigestValid = true;
+    const observedStoppedRepairs: Record<number, string | undefined> = {};
+    const postRelease = githubQueueSource(
+      run.runId,
+      options,
+      pulls,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      false,
+      (pr, base, _record, _home, _run, _stopped, _claimed, stoppedRepair) => {
+        observedStoppedRepairs[pr.number] = stoppedRepair;
+        return Promise.resolve({
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head: pr.head, baseBranch: "dev", baseTip: base, state: "current" as const },
+          version: {
+            head: pr.head,
+            baseBranch: "dev",
+            baseTip: base,
+            state: "not-applicable" as const,
+          },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head: pr.head,
+            baseBranch: "dev",
+            baseTip: base,
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        });
+      },
+      (p) => Promise.resolve(String(p)),
+      undefined,
+      undefined,
+      () =>
+        checkoutDigestValid
+          ? Promise.resolve(digest)
+          : Promise.reject(new Error("preserved checkout modified")),
+    );
+    const queue = await refreshReviewQueue(run.runId, postRelease, undefined, options);
+    assertEquals(observedStoppedRepairs[7], "/tmp/fix-pr-7");
+    assertEquals(
+      queue.items.map((item) => [item.number, item.action]),
+      [[6, "review"], [7, "review"], [8, "review"]],
+    );
+
+    // 5. If the preserved checkout is later modified on disk, stoppedRepairCheckout is NOT set.
+    checkoutDigestValid = false;
+    observedStoppedRepairs[7] = "sentinel";
+    await postRelease.inspect(repository, 7);
+    assertEquals(observedStoppedRepairs[7], undefined);
+
+    // 6. A draft PR with a new head after release stays held (never auto-verifies the draft head).
+    checkoutDigestValid = true;
+    livePr7 = { ...livePr7, draft: true };
+    const draftAfterRelease = await postRelease.inspect(repository, 7);
+    assertEquals(draftAfterRelease.activeAuthor, null);
+    assert(draftAfterRelease.obstacle?.includes("Draft"));
+  }));

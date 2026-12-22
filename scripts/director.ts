@@ -94,6 +94,7 @@ import {
   liveRecoveryPlan,
 } from "../src/director/recovery_plan.ts";
 import {
+  liveUnusedRepairRelease,
   prepareRepairCheckout,
   reconcileRepairCheckout,
   type RepairCheckoutDependencies,
@@ -917,7 +918,14 @@ export async function directorCommand(
           checkPlan: options.checkRecoveryPlan ??
             livePrRecoveryPlan(rest[0], prSource, queue!, dir),
           ...(!options.checkRecoveryPlan
-            ? { checkObsoletePlan: liveObsoletePrRecoveryPlan(prSource, queue!) }
+            ? {
+              checkObsoletePlan: liveObsoletePrRecoveryPlan(prSource, queue!),
+              checkUnusedRepairRelease: liveUnusedRepairRelease(
+                prSource,
+                dir,
+                options.repairCheckoutDependencies,
+              ),
+            }
             : {}),
         }, dir);
       });
