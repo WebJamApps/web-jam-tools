@@ -11,6 +11,7 @@
 import {
   isAgySession,
   readCodexIdentity,
+  readCodexWorkerTurnIdentity,
   type RunningModelOptions,
 } from "../shared/codex_running_model.ts";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
@@ -36,6 +37,9 @@ export const PERMITTED_CLAUDE_MODELS: readonly string[] = ["claude-opus-5-6"];
 /** The tools whose sessions can coordinate a run. */
 export type CoordinatorTool = "codex" | "claude-code";
 
+const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const WORKER_AGENT_PATH_RE = /^\/root\/director_[a-f0-9]{32}$/;
+
 export type RefusalKind = "missing" | "ambiguous" | "ineligible" | "conflict" | "unreadable";
 
 /** A refused Director action. Nothing was written when one is thrown. */
@@ -52,6 +56,21 @@ export interface CoordinatorIdentity {
   sessionId: string;
   author: string;
   rosterName: string;
+}
+
+/** The verified Codex native worker: session, parent, agent path, model, effort and active turn. */
+export interface CodexWorkerIdentity {
+  sessionId: string;
+  parentSessionId: string;
+  agentPath: string;
+  model: string;
+  rosterName: string;
+  author: string;
+  effort: string;
+  turnId: string;
+  completedTurns: string[];
+  sessionPath: string;
+  sessionText: string;
 }
 
 export interface CoordinatorCheckOptions extends RunningModelOptions {
@@ -238,15 +257,45 @@ async function verifyClaudeCoordinator(
   };
 }
 
-function classify(error: unknown): DirectorRefusal {
+function classify(error: unknown, role: "coordinator" | "worker" = "coordinator"): DirectorRefusal {
   const message = error instanceof Error ? error.message : String(error);
-  if (/Two author roster entries|Multiple session files/.test(message)) {
-    return new DirectorRefusal("ambiguous", `The coordinator's identity is ambiguous: ${message}`);
+  if (
+    /Two author roster entries|Multiple session files|Multiple active turns|Duplicate turn_id|Conflicting turn_context/
+      .test(message)
+  ) {
+    return new DirectorRefusal("ambiguous", `The ${role}'s identity is ambiguous: ${message}`);
   }
   if (/has no author roster entry/.test(message)) {
-    return new DirectorRefusal("ineligible", `The coordinator is not on the roster: ${message}`);
+    return new DirectorRefusal("ineligible", `The ${role} is not on the roster: ${message}`);
   }
-  return new DirectorRefusal("missing", `The coordinator's identity cannot be read: ${message}`);
+  return new DirectorRefusal("missing", `The ${role}'s identity cannot be read: ${message}`);
+}
+
+async function verifyCodexSurface(
+  options: CoordinatorCheckOptions,
+  otherToolSuffix: string,
+): Promise<(name: string) => string | undefined> {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  if (!env("CODEX_THREAD_ID")) {
+    throw new DirectorRefusal(
+      "missing",
+      "Director runs only in a Codex session; CODEX_THREAD_ID is unset",
+    );
+  }
+  // A worker started from the coordinator's shell inherits CODEX_THREAD_ID, so another tool's
+  // own markers mean the Codex id is not this session's.
+  const otherTools = [
+    env("CLAUDECODE") || env("CLAUDE_CODE_SESSION_ID") ? "Claude Code" : "",
+    isAgySession({ ...options, env }) ? "Antigravity" : "",
+  ].filter(Boolean);
+  if (otherTools.length > 0) {
+    throw new DirectorRefusal(
+      "ambiguous",
+      `Codex and ${otherTools.join(" and ")} both claim this session; ${otherToolSuffix}`,
+    );
+  }
+  await verifyCaller("codex", options);
+  return env;
 }
 
 /**
@@ -256,34 +305,29 @@ function classify(error: unknown): DirectorRefusal {
 export async function verifyCoordinator(
   options: CoordinatorCheckOptions = {},
 ): Promise<CoordinatorIdentity> {
-  const env = options.env ?? ((name: string) => Deno.env.get(name));
-  // A worker started from the coordinator's shell inherits its session ID, so a second tool's
-  // markers mean that the ID may not be this session's.
-  const tools = [
-    env("CODEX_THREAD_ID") ? "Codex" : "",
-    env("CLAUDECODE") || env("CLAUDE_CODE_SESSION_ID") ? "Claude Code" : "",
-    isAgySession({ ...options, env }) ? "Antigravity" : "",
-  ].filter(Boolean);
-  if (tools.length > 1) {
-    throw new DirectorRefusal(
-      "ambiguous",
-      `${tools.join(" and ")} both claim this session; a worker cannot coordinate`,
-    );
+  const read = options.env ?? ((name: string) => Deno.env.get(name));
+  if (!read("CODEX_THREAD_ID")) {
+    const claudeSession = read("CLAUDE_CODE_SESSION_ID");
+    if (!claudeSession) {
+      throw new DirectorRefusal(
+        "missing",
+        "Director runs only in a Codex or Claude Code session; CODEX_THREAD_ID and CLAUDE_CODE_SESSION_ID are unset",
+      );
+    }
+    if (isAgySession({ ...options, env: read })) {
+      throw new DirectorRefusal(
+        "ambiguous",
+        "Claude Code and Antigravity both claim this session; a worker cannot coordinate",
+      );
+    }
+    return await verifyClaudeCoordinator(claudeSession, options, read);
   }
-  const claudeSession = env("CLAUDE_CODE_SESSION_ID");
-  if (claudeSession) return await verifyClaudeCoordinator(claudeSession, options, env);
-  if (!env("CODEX_THREAD_ID")) {
-    throw new DirectorRefusal(
-      "missing",
-      "Director runs only in a Codex or Claude Code session; CODEX_THREAD_ID and CLAUDE_CODE_SESSION_ID are unset",
-    );
-  }
-  await verifyCaller("codex", options);
+  const env = await verifyCodexSurface(options, "a worker cannot coordinate");
   let identity;
   try {
     identity = await readCodexIdentity({ ...options, env });
   } catch (error) {
-    throw classify(error);
+    throw classify(error, "coordinator");
   }
   if (!isHumanStartedCodexMeta(identity.sessionMeta)) {
     throw new DirectorRefusal(
@@ -303,5 +347,75 @@ export async function verifyCoordinator(
     sessionId: identity.threadId,
     author: identity.author,
     rosterName: identity.rosterName,
+  };
+}
+
+/**
+ * Verify that this session is a depth-1 Codex native subagent worker in an active turn.
+ * Grants no coordinator privileges; human-started sessions and non-Codex surfaces are refused.
+ */
+export async function verifyCodexWorker(
+  options: CoordinatorCheckOptions = {},
+): Promise<CodexWorkerIdentity> {
+  const env = await verifyCodexSurface(options, "worker identity is ambiguous");
+  let identity;
+  try {
+    identity = await readCodexWorkerTurnIdentity({ ...options, env });
+  } catch (error) {
+    throw classify(error, "worker");
+  }
+  const meta = identity.sessionMeta;
+  if (isHumanStartedCodexMeta(meta)) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `Session ${identity.threadId} is a human-started coordinator session; only a Codex worker may read worker instructions`,
+    );
+  }
+  if (
+    (meta.originator !== undefined && meta.originator !== "codex-tui") ||
+    (meta.thread_source !== undefined && meta.thread_source !== "subagent")
+  ) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `Session ${identity.threadId} is not a supported Codex subagent worker`,
+    );
+  }
+  const source = meta.source as {
+    subagent?: {
+      thread_spawn?: {
+        parent_thread_id?: unknown;
+        agent_path?: unknown;
+        depth?: unknown;
+      };
+    };
+  } | undefined;
+  const spawn = source?.subagent?.thread_spawn;
+  const parentSessionId = spawn?.parent_thread_id;
+  const agentPath = spawn?.agent_path;
+  if (
+    !spawn || typeof parentSessionId !== "string" || !CODEX_UUID_RE.test(parentSessionId) ||
+    parentSessionId === identity.threadId ||
+    typeof agentPath !== "string" || !WORKER_AGENT_PATH_RE.test(agentPath) ||
+    (spawn.depth !== undefined && spawn.depth !== 1) ||
+    (meta.parent_thread_id !== undefined && meta.parent_thread_id !== null &&
+      meta.parent_thread_id !== parentSessionId)
+  ) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `Session ${identity.threadId} lacks valid Codex worker spawn metadata`,
+    );
+  }
+  return {
+    sessionId: identity.threadId,
+    parentSessionId,
+    agentPath,
+    model: identity.model,
+    rosterName: identity.rosterName,
+    author: identity.author,
+    effort: identity.effort,
+    turnId: identity.turnId,
+    completedTurns: identity.completedTurns,
+    sessionPath: identity.sessionPath,
+    sessionText: identity.sessionText,
   };
 }

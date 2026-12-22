@@ -6,6 +6,7 @@ import {
   DirectorRefusal,
   PERMITTED_CLAUDE_MODELS,
   type RefusalKind,
+  verifyCodexWorker,
   verifyCoordinator,
 } from "../src/director/identity.ts";
 import { invocationDigest, readDirectorInvocation } from "../src/director/invocation.ts";
@@ -467,6 +468,15 @@ for (const [name, arrange, message, kind] of REFUSED) {
     await refusesEverywhere(fx, claude.options(extra, env), message, kind);
   });
 }
+
+opus("a Claude Code coordinator is not a Codex worker", async (claude) => {
+  await claude.start();
+  await assertRejects(
+    () => verifyCodexWorker(claude.options()),
+    DirectorRefusal,
+    "Director runs only in a Codex session",
+  );
+});
 
 opus("a Codex caller cannot borrow a Claude Code request", async (claude, fx) => {
   await claude.start("urgent issues web-jam-back");

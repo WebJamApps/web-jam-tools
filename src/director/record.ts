@@ -197,6 +197,20 @@ export interface PrRecoveryDecision {
   recordedAt: string;
 }
 
+/** References and fingerprints recorded before returning an instruction to a Codex worker. */
+export interface NativeContinuationRead {
+  turnId: string;
+  recordedAt: string;
+  preparationRef: string;
+  preparationDigest: string;
+  followupCallId: string;
+  followupMessageDigest: string;
+  promptDigest: string;
+  noticeDigest?: string;
+  worktreeDigest: string;
+  repairRefsDigest?: string;
+}
+
 export interface Assignment {
   /** Issue keys are `Owner/Repo#number`; pull request keys have the `pr:` prefix. */
   key: string;
@@ -229,7 +243,9 @@ export interface Assignment {
       priorTurnId: string;
       worktreeDigest: string;
       promptDigest: string;
+      noticeDigest?: string;
       repairRefsDigest?: string;
+      read?: NativeContinuationRead;
     };
     external?: import("./external_receipt.ts").ExternalReceipt & {
       coordinatorSessionId: string;
@@ -1039,6 +1055,20 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
         fail(`${where}.continuation.native`, "must be an object");
       }
       const native = value.continuation.native;
+      const allowedNativeKeys = new Set([
+        "path",
+        "coordinatorSessionId",
+        "sessionId",
+        "priorTurnId",
+        "worktreeDigest",
+        "promptDigest",
+        "noticeDigest",
+        "repairRefsDigest",
+        "read",
+      ]);
+      if (Object.keys(native).some((key) => !allowedNativeKeys.has(key))) {
+        fail(`${where}.continuation.native`, "unexpected native field");
+      }
       for (
         const key of [
           "path",
@@ -1054,11 +1084,64 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
         typeof native.worktreeDigest !== "string" ||
         !/^[a-f0-9]{64}$/.test(native.worktreeDigest) ||
         typeof native.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.promptDigest) ||
+        (native.noticeDigest !== undefined &&
+          (typeof native.noticeDigest !== "string" ||
+            !/^[a-f0-9]{64}$/.test(native.noticeDigest) ||
+            native.noticeDigest === native.promptDigest)) ||
         (native.repairRefsDigest !== undefined &&
           (typeof native.repairRefsDigest !== "string" ||
             !/^[a-f0-9]{64}$/.test(native.repairRefsDigest)))
       ) {
         fail(`${where}.continuation.native`, "invalid native evidence");
+      }
+      if (native.read !== undefined) {
+        if (!isObj(native.read)) fail(`${where}.continuation.native.read`, "must be an object");
+        const read = native.read;
+        const allowedReadKeys = new Set([
+          "turnId",
+          "recordedAt",
+          "preparationRef",
+          "preparationDigest",
+          "followupCallId",
+          "followupMessageDigest",
+          "promptDigest",
+          "noticeDigest",
+          "worktreeDigest",
+          "repairRefsDigest",
+        ]);
+        if (Object.keys(read).some((key) => !allowedReadKeys.has(key))) {
+          fail(`${where}.continuation.native.read`, "unexpected native read field");
+        }
+        for (
+          const key of [
+            "turnId",
+            "recordedAt",
+            "preparationRef",
+            "preparationDigest",
+            "followupCallId",
+            "followupMessageDigest",
+            "promptDigest",
+            "worktreeDigest",
+          ]
+        ) text(read[key], `${where}.continuation.native.read.${key}`);
+        if (
+          read.turnId === native.priorTurnId ||
+          typeof read.preparationRef !== "string" || read.preparationRef.length > 128 ||
+          /\s/.test(read.preparationRef) ||
+          typeof read.followupCallId !== "string" || read.followupCallId.length > 128 ||
+          /\s/.test(read.followupCallId) ||
+          typeof read.preparationDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(read.preparationDigest) ||
+          typeof read.followupMessageDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(read.followupMessageDigest) ||
+          read.followupMessageDigest === native.promptDigest ||
+          read.promptDigest !== native.promptDigest ||
+          read.worktreeDigest !== native.worktreeDigest ||
+          read.noticeDigest !== native.noticeDigest ||
+          read.repairRefsDigest !== native.repairRefsDigest
+        ) {
+          fail(`${where}.continuation.native.read`, "invalid native read evidence");
+        }
       }
     }
     if (value.continuation.external !== undefined) {
@@ -2273,6 +2356,52 @@ export function beginContinuation(
     askObstacle: decision.action === "ask-obstacle",
   };
   return next;
+}
+
+/** Record a verified worker read once before returning the instruction to that worker. */
+export function recordNativeRead(
+  record: RunRecord,
+  key: string,
+  id: string,
+  read: Omit<NativeContinuationRead, "recordedAt">,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  const continuation = assignment?.continuation;
+  const native = continuation?.native;
+  if (
+    !assignment || assignment.status !== "dispatched" || assignment.worker.tool !== "codex" ||
+    !continuation || continuation.id !== id || continuation.outcome || !native
+  ) {
+    throw new RecordRuleError(`${key} has no active prepared Codex continuation ${id}`);
+  }
+  if (native.read) {
+    throw new RecordRuleError(`${key} continuation ${id} was already read`);
+  }
+  if (
+    native.coordinatorSessionId !== next.coordinator.sessionId ||
+    continuation.coordinatorGeneration !== next.coordinator.generation
+  ) {
+    throw new RecordRuleError(`${key} continuation ${id} belongs to a stale coordinator`);
+  }
+  if (continuation.allowanceReservation?.releasedAt) {
+    throw new RecordRuleError(`${key} continuation ${id} reservation is no longer active`);
+  }
+  native.read = {
+    turnId: read.turnId,
+    recordedAt: now,
+    preparationRef: read.preparationRef,
+    preparationDigest: read.preparationDigest,
+    followupCallId: read.followupCallId,
+    followupMessageDigest: read.followupMessageDigest,
+    promptDigest: read.promptDigest,
+    ...(read.noticeDigest !== undefined ? { noticeDigest: read.noticeDigest } : {}),
+    worktreeDigest: read.worktreeDigest,
+    ...(read.repairRefsDigest !== undefined ? { repairRefsDigest: read.repairRefsDigest } : {}),
+  };
+  next.updatedAt = now;
+  return parseRunRecord(next, next.runId);
 }
 
 /** A missing or conflicting identity leaves the continuation held for reconciliation. */
