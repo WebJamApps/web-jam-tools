@@ -138,6 +138,7 @@ for (
 
 const S55 = "claude-sonnet-5-5", S56 = "claude-sonnet-5-6", OPUS = "claude-opus-5-6";
 const SONNET55 = "Claude Code — Claude Sonnet 5.5", SONNET56 = "Claude Code — Claude Sonnet 5.6";
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 
 for (const helper of ["agent-one.jsonl", "workflows/wf_one/agent-one.jsonl"]) {
@@ -154,8 +155,8 @@ for (
   const [name, main, helpers] of [
     ["the main session and a helper", [S55], { "one.jsonl": [S56] }],
     ["two helpers", [OPUS], { "one.jsonl": [S55], "two.jsonl": [S56] }],
-    ["a finished helper", [S55], { "workflows/wf_one/one.jsonl": [{ ended: S56 }] }],
-    ["one helper", [OPUS], { "one.jsonl": [{ ended: S55 }, S56] }],
+    ["a workflow helper", [S55], { "workflows/wf_one/one.jsonl": [S56] }],
+    ["one helper", [OPUS], { "one.jsonl": [S55, S56] }],
   ] as const
 ) {
   Deno.test(`a session signs as neither Sonnet version when ${name} ran both`, () =>
@@ -166,33 +167,72 @@ for (
     }, helpers));
 }
 
-Deno.test("signing waits for its own command and judges what is recorded by then", async () => {
+Deno.test("a version recorded during the wait counts, whatever else is running", async () => {
+  const busy = {
+    type: "assistant",
+    message: { model: OPUS, content: [{ type: "tool_use", id: "busy", name: "Bash", input: {} }] },
+  };
   for (const [late, accepted] of [[S55, true], [S56, false]] as const) {
-    await withClaudeSigningFixture([{ ended: S55 }], async (options, env) => {
-      const signed = Promise.allSettled([
-        resolveSigningAuthor(SONNET55, { ...options, callWaitMs: 5_000 }),
-      ]);
-      await new Promise((done) => setTimeout(done, 300));
+    await withClaudeSigningFixture([S55, busy], async (options, env) => {
+      // The wait is measured from the start of this process.
+      const waiting = { ...options, recordWaitMs: performance.now() + 1_000 };
+      const signed = Promise.allSettled([resolveSigningAuthor(SONNET55, waiting)]);
+      await pause(300);
       await writeHelper(env.HOME, "late.jsonl", [late]);
       assertEquals((await signed)[0].status, accepted ? "fulfilled" : "rejected");
     });
   }
 });
 
-Deno.test("a command that is never recorded signs once the wait is over", () =>
-  withClaudeSigningFixture([{ ended: S56 }], async (options) => {
-    const waiting = { ...options, callWaitMs: 300 };
-    assertEquals(await resolveSigningAuthor(SONNET56, waiting), SONNET56);
-    await assertRejects(() => resolveSigningAuthor(SONNET55, waiting), Error, "Refusing to sign");
-  }));
+Deno.test("a synthetic API error is not a Sonnet version that ran", async () => {
+  const error = (model: string) => ({
+    type: "assistant",
+    isApiErrorMessage: true,
+    message: { model, content: [] },
+  });
+  await withClaudeSigningFixture([OPUS], async (options) => {
+    await assertRejects(() => resolveSigningAuthor(SONNET56, options), Error, "no Sonnet turn");
+  }, { "one.jsonl": [error(S56)] });
+  await withClaudeSigningFixture([S55], async (options) => {
+    assertEquals(await resolveSigningAuthor(SONNET55, options), SONNET55);
+  }, { "one.jsonl": [error(S56)] });
+});
 
-Deno.test("a Sonnet signature is refused when a helper's record cannot be read", () =>
-  withClaudeSigningFixture([S56], async (options, env) => {
-    await Deno.chmod(helperRecord(env.HOME, "one.jsonl"), 0);
-    await assertRejects(
-      () => resolveSigningAuthor(SONNET56, options),
-      Deno.errors.PermissionDenied,
-    );
+Deno.test("a helper turn marked only by its role counts as a turn", () =>
+  withClaudeSigningFixture([S55], async (options, env) => {
+    const path = helperRecord(env.HOME, "one.jsonl");
+    assertEquals(await claudeRecordedAuthor(path, options, true), "Claude Sonnet 5.6");
+    for (const typed of [SONNET55, SONNET56]) {
+      await assertRejects(() => resolveSigningAuthor(typed, options), Error, "session also ran");
+    }
+  }, { "one.jsonl": [{ message: { role: "assistant", model: S56, content: [] } }] }));
+
+Deno.test("a session record that cannot be read in full refuses the signature", async () => {
+  const whole = JSON.stringify({ type: "assistant", message: { model: S56, content: [] } });
+  for (
+    const [spoil, reason] of [
+      [(path: string) => Deno.chmod(path, 0), "Permission denied"],
+      [(path: string) => Deno.writeTextFile(path, whole.slice(0, -1)), "complete transcript"],
+      [(path: string) => Deno.writeTextFile(path, `${whole.slice(0, -1)}\n${whole}\n`), "complete"],
+    ] as const
+  ) {
+    await withClaudeSigningFixture([S55], async (options, env) => {
+      await spoil(helperRecord(env.HOME, "one.jsonl"));
+      const sign = () => resolveSigningAuthor(SONNET55, options);
+      const error = await assertRejects(sign, Error, "session record cannot be read");
+      assertStringIncludes(error.message, reason);
+    }, { "one.jsonl": [S55] });
+  }
+});
+
+Deno.test("a line still being written is read again once it is complete", () =>
+  withClaudeSigningFixture([S55], async (options, env) => {
+    const path = helperRecord(env.HOME, "one.jsonl"), whole = await Deno.readTextFile(path);
+    await Deno.writeTextFile(path, whole.slice(0, -9));
+    const signed = resolveSigningAuthor(SONNET55, options);
+    await pause(300);
+    await Deno.writeTextFile(path, whole);
+    assertEquals(await signed, SONNET55);
   }, { "one.jsonl": [S55] }));
 
 for (

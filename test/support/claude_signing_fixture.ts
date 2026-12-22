@@ -6,24 +6,17 @@ import {
 
 export const CLAUDE_SESSION = "claude-signing-fixture";
 
-/** One recorded turn: a model whose command is still running, or one whose command has `ended`. */
-export type Recorded = string | { ended: string };
-
-let commands = 0;
+/** One recorded turn: the model that ran it, or a complete transcript entry. */
+export type Recorded = string | Record<string, unknown>;
 
 const lines = (records: readonly Recorded[], isSidechain: boolean): string =>
-  records.flatMap((record) => {
-    const id = `command-${++commands}`;
-    const model = typeof record === "string" ? record : record.ended;
-    const use = { type: "tool_use", id, name: "Bash", input: { command: "true" } };
-    const result = { type: "tool_result", tool_use_id: id };
-    return [
-      { type: "assistant", isSidechain, message: { model, content: [use] } },
-      ...(typeof record === "string"
-        ? []
-        : [{ type: "user", isSidechain, message: { role: "user", content: [result] } }]),
-    ];
-  }).map((entry) => JSON.stringify(entry) + "\n").join("");
+  records.map((record) =>
+    JSON.stringify(
+      typeof record === "string"
+        ? { type: "assistant", isSidechain, message: { model: record, content: [] } }
+        : { isSidechain, ...record },
+    ) + "\n"
+  ).join("");
 
 export const helperRecord = (home: string, name: string): string =>
   join(home, ".claude", "projects", "one", CLAUDE_SESSION, "subagents", name);
@@ -54,7 +47,7 @@ export async function withClaudeSigningFixture<T>(
     await Deno.writeTextFile(join(project, `${CLAUDE_SESSION}.jsonl`), lines(main, false));
     for (const [name, records] of Object.entries(helpers)) await writeHelper(home, name, records);
     return await test(
-      { env: (name) => env[name], readRoster: readAuthorRoster, callWaitMs: 0 },
+      { env: (name) => env[name], readRoster: readAuthorRoster, recordWaitMs: 0 },
       env,
     );
   } finally {

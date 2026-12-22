@@ -8,8 +8,8 @@ export interface InvocationContext {
 }
 
 export interface RunningModelOptions {
-  /** How long to wait for the signing command to reach the transcript; shortened only by tests. */
-  callWaitMs?: number;
+  /** How long after this process starts a Claude Code record is read; changed only by tests. */
+  recordWaitMs?: number;
   env?: (name: string) => string | undefined;
   readRoster?: () => Promise<string[]>;
   invocationContext?: InvocationContext | null;

@@ -6,23 +6,31 @@
  * Sonnet version, itself or through a helper, therefore signs as none of them (web-jam-tools#2475).
  */
 import { join } from "@std/path";
+import { parseTranscriptJsonl } from "../../hooks/lib/select_transcript_entry.ts";
 import {
-  parseTranscriptJsonl,
-  type TranscriptContentBlock,
-} from "../../hooks/lib/select_transcript_entry.ts";
-import { claudeSessionRecord, matchesClaudeModel } from "../../scripts/running-model.ts";
+  claudeSessionRecord,
+  claudeTurnModel,
+  matchesClaudeModel,
+} from "../../scripts/running-model.ts";
 import {
   findSessionFiles,
   readAuthorRoster,
   type RunningModelOptions,
 } from "./codex_running_model.ts";
 
-/** A turn reaches its transcript a few seconds after the command it runs has started. */
-const CALL_WAIT_MS = 10_000;
-const POLL_MS = 250;
+/**
+ * How long after this process starts its session is read. The turn that runs the signing command can
+ * reach the record later than the command starts, and no command can tell which call is its own.
+ */
+const RECORD_WAIT_MS = 5_000;
+/** A line that is still being written is read again after this long, a few times at most. */
+const RETRY_MS = 250;
+const READS = 5;
 
-/** The Sonnet models one session and its helpers ran, and whether a command is still running. */
-async function sessionSonnets(main: string): Promise<{ models: string[]; running: boolean }> {
+const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/** Every Sonnet model that one session and its helpers ran. A record with a broken line throws. */
+async function sessionSonnets(main: string): Promise<string[]> {
   let helpers: string[] = [];
   try {
     // Workflow helpers are recorded in folders below the directly started ones.
@@ -30,20 +38,13 @@ async function sessionSonnets(main: string): Promise<{ models: string[]; running
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
-  const models = new Set<string>(), commands = new Set<unknown>();
+  const models = new Set<string>();
   for (const path of [main, ...helpers]) {
-    for (const { type, message } of parseTranscriptJsonl(await Deno.readTextFile(path))) {
-      if (type === "assistant" && /sonnet/i.test(message?.model ?? "")) models.add(message!.model!);
-      const blocks: TranscriptContentBlock[] = Array.isArray(message?.content)
-        ? message.content
-        : [];
-      for (const block of blocks) {
-        if (block.type === "tool_use" && block.name === "Bash") commands.add(block.id);
-        if (block.type === "tool_result") commands.delete(block.tool_use_id);
-      }
+    for (const entry of parseTranscriptJsonl(await Deno.readTextFile(path), true)) {
+      models.add(claudeTurnModel(entry));
     }
   }
-  return { models: [...models], running: commands.size > 0 };
+  return [...models].filter((model) => /sonnet/i.test(model));
 }
 
 export async function verifyClaudeSonnetAuthor(
@@ -63,21 +64,25 @@ export async function verifyClaudeSonnetAuthor(
 
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const main = await claudeSessionRecord(sessionId, env("HOME"));
-  const deadline = Date.now() + (options.callWaitMs ?? CALL_WAIT_MS);
-  while (true) {
-    const expired = Date.now() >= deadline;
-    const { models, running } = await sessionSonnets(main);
-    const others = models.filter((model) => !matchesClaudeModel(model, entry));
-    if (others.length && others.length < models.length) {
-      throw refuse(
-        `this session also ran ${others.join(", ")}, so it cannot show which version did the ` +
-          "work. Do the work and sign it in a session that runs one Sonnet version",
-      );
+  await pause(Math.max(0, (options.recordWaitMs ?? RECORD_WAIT_MS) - performance.now()));
+  let models: string[] | undefined;
+  for (let read = 1; !models; read++) {
+    try {
+      models = await sessionSonnets(main);
+    } catch (error) {
+      if (read === READS) {
+        throw refuse(`its session record cannot be read: ${(error as Error).message}`);
+      }
+      await pause(RETRY_MS);
     }
-    if (others.length) throw refuse(`the Sonnet version this session ran is ${others.join(", ")}`);
-    // Until the signing command itself is on record, the turn that runs it may be missing too.
-    if (models.length && (running || expired)) return;
-    if (expired) throw refuse("this session recorded no Sonnet turn");
-    await new Promise((done) => setTimeout(done, POLL_MS));
   }
+  if (!models.length) throw refuse("this session recorded no Sonnet turn");
+  const others = models.filter((model) => !matchesClaudeModel(model, entry)).join(", ");
+  if (!others) return;
+  throw refuse(
+    models.some((model) => matchesClaudeModel(model, entry))
+      ? `this session also ran ${others}, so it cannot show which version did the work. Do the ` +
+        "work and sign it in a session that runs one Sonnet version"
+      : `the Sonnet version this session ran is ${others}`,
+  );
 }

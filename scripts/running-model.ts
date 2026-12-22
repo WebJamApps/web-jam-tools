@@ -8,6 +8,7 @@ import {
   extractEntryModel,
   parseTranscriptJsonl,
   selectSessionModel,
+  type TranscriptEntry,
 } from "../hooks/lib/select_transcript_entry.ts";
 import { agyModelLabel } from "../hooks/lib/check_agy_model.ts";
 
@@ -54,6 +55,13 @@ export async function claudeSessionRecord(
   return files[0];
 }
 
+/** The model of a turn that really ran, or "" for any other entry, such as a synthetic API error. */
+export const claudeTurnModel = (entry: TranscriptEntry): string =>
+  (entry.type === "assistant" || entry.message?.role === "assistant") &&
+    entry.isApiErrorMessage !== true
+    ? extractEntryModel(entry)
+    : "";
+
 /** Resolve a main or helper Claude record through the same sole author roster. */
 export async function claudeRecordedAuthor(
   path: string,
@@ -62,9 +70,7 @@ export async function claudeRecordedAuthor(
 ): Promise<string> {
   const entries = parseTranscriptJsonl(await Deno.readTextFile(path));
   const latest = entries.findLast((entry) =>
-    (entry.type === "assistant" || entry.message?.role === "assistant") &&
-    (helper || entry.isSidechain !== true) && entry.isApiErrorMessage !== true &&
-    extractEntryModel(entry).length > 0
+    (helper || entry.isSidechain !== true) && claudeTurnModel(entry) !== ""
   );
   const model = selectSessionModel(latest ? [{ ...latest, isSidechain: false }] : []);
   if (!model) {
