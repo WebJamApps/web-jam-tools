@@ -25,7 +25,10 @@ Deno.test("standalone draft requires a published, stopped author and unchanged l
       return new TextDecoder().decode(out.stdout).trim();
     }
     await git("init", "-b", "dev");
-    await git("remote", "add", "origin", "https://github.com/" + repository + ".git");
+    const origin = "https://github.com/" + repository + ".git";
+    await git("remote", "add", "origin", origin);
+    // Keep the fixture's origin stable when the host rewrites GitHub HTTPS remotes.
+    await git("config", `url.${origin}.insteadOf`, origin);
     await git(
       "-c",
       "user.name=Fixture",
@@ -222,6 +225,9 @@ esac
     await held();
     await Deno.chmod(receipt, 0o600);
     assertEquals((await inspect()).activeAuthor, false);
+    await git("remote", "set-url", "origin", "https://example.invalid/other.git");
+    await held();
+    await git("remote", "set-url", "origin", origin);
     const saved = await readRun(runId, director);
     if (!("record" in saved)) throw new Error("Run missing");
     assertEquals(saved.record.assignments, []);
