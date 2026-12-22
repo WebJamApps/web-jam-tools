@@ -67,10 +67,20 @@ export function humanMessages(rollout: string): HumanMessage[] {
   return sentByJosh(codexConversation(rollout));
 }
 
+/** What a Codex rollout says about one turn. */
+interface CodexTurn {
+  id?: unknown;
+  models: Set<unknown>;
+  /** False once the evidence for this turn is missing or contradicts itself. */
+  clear: boolean;
+}
+
 function codexConversation(rollout: string): ConversationMessage[] {
-  const messages: ConversationMessage[] = [];
-  // Codex marks where each turn starts and ends, and names the turn that a model belongs to.
-  let marksTurns = false, turn: unknown, models = new Set<unknown>();
+  const messages: ({ josh: HumanMessage } | (ShownText & { turn?: CodexTurn }))[] = [];
+  // Codex marks where each turn starts and ends, and names the turn that a model belongs to. A turn
+  // is judged only after the whole rollout is read, because a contradiction can follow its text.
+  const turns = new Map<unknown, CodexTurn>();
+  let marksTurns = false, turn: CodexTurn | undefined;
   for (const line of rollout.split("\n")) {
     if (!line.trim()) continue;
     let value: unknown;
@@ -85,14 +95,24 @@ function codexConversation(rollout: string): ConversationMessage[] {
     const entry = value as Record<string, unknown>;
     const p = entry.payload;
     const reply = p as Record<string, unknown> | undefined;
+    const id = reply?.turn_id;
     if (entry.type === "event_msg" && reply?.type === "task_started") {
-      [marksTurns, turn, models] = [true, reply.turn_id, new Set()];
+      const known = turns.get(id);
+      turn = known ?? { id, models: new Set(), clear: typeof id === "string" && id.trim() !== "" };
+      if (known) known.clear = false;
+      turns.set(id, turn);
+      marksTurns = true;
     } else if (
       entry.type === "event_msg" && ["task_complete", "turn_aborted"].includes(String(reply?.type))
-    ) [marksTurns, turn, models] = [true, undefined, new Set()];
-    if (entry.type === "turn_context") {
-      if (!marksTurns) models = new Set(reply?.turn_id === undefined ? [reply?.model] : []);
-      else if (reply?.turn_id === turn) models.add(reply?.model);
+    ) {
+      if (turn && turn.id !== id) turn.clear = false;
+      turn = undefined;
+      marksTurns = true;
+    } else if (entry.type === "turn_context" && !marksTurns) {
+      turn = { models: new Set([reply?.model]), clear: id === undefined };
+    } else if (entry.type === "turn_context") {
+      turns.get(id)?.models.add(reply?.model);
+      if (turn && turn.id !== id) turn.clear = false;
     }
     if (
       entry.type === "response_item" && reply?.type === "message" && reply.role === "assistant"
@@ -103,9 +123,8 @@ function codexConversation(rollout: string): ConversationMessage[] {
       messages.push({
         shown: shownText(reply.content, "output_text"),
         sentAt: Date.parse(String(entry.timestamp)),
-        coordinator: models.size === 1 && isCoordinatorModel([...models][0]) &&
-          (!marksTurns || typeof turn === "string") &&
-          (own?.turn_id === undefined || own.turn_id === turn),
+        coordinator: own?.turn_id === undefined || own.turn_id === turn?.id,
+        turn,
       });
     }
     if (
@@ -158,7 +177,14 @@ function codexConversation(rollout: string): ConversationMessage[] {
       }
     }
   }
-  return messages;
+  return messages.map((message) => {
+    if ("josh" in message) return message;
+    const { turn, ...shown } = message;
+    const coordinator = shown.coordinator && turn?.clear === true &&
+      (!marksTurns || turn.id !== undefined) && turn.models.size === 1 &&
+      isCoordinatorModel([...turn.models][0]);
+    return { ...shown, coordinator };
+  });
 }
 
 /** How Claude Code stores a typed skill command. The skill's own text is a separate row. */

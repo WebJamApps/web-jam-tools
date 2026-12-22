@@ -944,6 +944,8 @@ interface Host {
   show(text: string): Promise<unknown>;
   /** Another model shows the text. */
   showAs(model: string, text: string): Promise<unknown>;
+  /** The coordinator shows the text at another time. */
+  showAt(time: number, text: string): Promise<unknown>;
 }
 
 async function urgentHost(
@@ -959,6 +961,7 @@ async function urgentHost(
       options: fx.options(SESSION_A),
       say: (text) => fx.human(SESSION_A, text),
       show,
+      showAt: (time, text) => fx.shown(SESSION_A, text, new Date(time)),
       showAs: async (_, text) => {
         await fx.switchModel(SESSION_A, "gpt-6.2-sol");
         await show(text);
@@ -976,6 +979,8 @@ async function urgentHost(
       return id;
     },
     show,
+    showAt: (time, text) =>
+      claude.reply([{ type: "text", text }], { timestamp: new Date(time).toISOString() }),
     showAs: async (model, text) => {
       claude.model = model;
       await show(text);
@@ -1017,7 +1022,7 @@ for (const tool of ["claude-code", "codex"] as const) {
       const both = await say("Yes, but only the first");
       await refused(both, "first");
       await refused(both, "second");
-      await show("**Force-push the repaired\n branch?**");
+      await show("Force-push the repaired branch?");
       const push = await say("Yes");
       await refused(push, "first");
       // A later message replaces an earlier answer, until another question is shown.
@@ -1076,7 +1081,7 @@ for (const tool of ["claude-code", "codex"] as const) {
   );
 
   opus(`an answer needs a clear match to its question (${tool})`, async (claude, fx) => {
-    const { options, say, show, showAs } = await urgentHost(tool, claude, fx);
+    const { options, say, show, showAs, showAt } = await urgentHost(tool, claude, fx);
     const run = await startRun(URGENT_SCOPE, options);
     const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
     let count = 0;
@@ -1170,6 +1175,50 @@ for (const tool of ["claude-code", "codex"] as const) {
         await say("No");
         return id;
       },
+      "an instruction to type yes": async (question) => {
+        await show("Type yes for a summary instead.");
+        await show(question);
+        return await say("Yes");
+      },
+      "words that answered another question": async (question) => {
+        await show("Review PR 7 now?");
+        const id = await say("Only after tests");
+        await show(confirmAnswer(question, "Only after tests"));
+        await say("Yes");
+        return id;
+      },
+      "a confirmation dated before the words": async (question) => {
+        await show(question);
+        await tick();
+        const sent = Date.now();
+        await tick();
+        const id = await say("Only after tests");
+        await showAt(sent, confirmAnswer(question, "Only after tests"));
+        await say("Yes");
+        return id;
+      },
+      "a confirmation shown with other text": async (question) => {
+        await show(question);
+        const id = await say("Only after tests");
+        await show("CI passed.");
+        await show(confirmAnswer(question, "Only after tests"));
+        await say("Yes");
+        return id;
+      },
+      "a confirmation with different spacing": async (question) => {
+        await show(question);
+        const id = await say("a:\n  b: 1");
+        await show(confirmAnswer(question, "a:\nb: 1"));
+        await say("Yes");
+        return id;
+      },
+      "an instruction in place of a confirmation": async (question) => {
+        await show(question);
+        const id = await say("Only after tests");
+        await show(confirmAnswer(question, "Only after tests"));
+        await say("do it");
+        return id;
+      },
       "a confirmation for another question": async (question) => {
         await show(question);
         const id = await say("Yes, but tomorrow");
@@ -1184,7 +1233,7 @@ for (const tool of ["claude-code", "codex"] as const) {
     const answer = (text: string) =>
       after(async (question) => {
         await show("CI passed on the repaired branch.");
-        await show(`**${question}**`);
+        await show(question);
         return await say(text);
       });
     for (
@@ -1223,6 +1272,17 @@ for (const tool of ["claude-code", "codex"] as const) {
       ),
       false,
     );
+    assertEquals(
+      await saves(after(async (question) => {
+        await show("Tests passed, so I need your decision.");
+        await show(question);
+        const id = await say("Yes");
+        await show(confirmAnswer(question, "Yes"));
+        await say("yes please");
+        return id;
+      })),
+      true,
+    );
     // Josh can use any words once he has confirmed them.
     assertEquals(
       await saves(
@@ -1240,6 +1300,30 @@ for (const tool of ["claude-code", "codex"] as const) {
   });
 }
 
+opus("both messages behind a confirmed answer must be unique in Codex", async (_, fx) => {
+  await fx.session(SESSION_A);
+  await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+  const options = fx.options(SESSION_A);
+  const run = await startRun(URGENT_SCOPE, options);
+  const early = await fx.human(SESSION_A, "No");
+  const text = "Push the branch?", askedAt = new Date().toISOString();
+  await recordQuestion(run.runId, { id: "q", text, from: "worker", askedAt }, options);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  await fx.shown(SESSION_A, text);
+  const reply = await fx.human(SESSION_A, "Only after tests");
+  await fx.shown(SESSION_A, confirmAnswer(text, "Only after tests"));
+  const yes = await fx.human(SESSION_A, "Yes");
+  const path = fx.sessionPath(SESSION_A), rollout = await Deno.readTextFile(path);
+  await Deno.writeTextFile(path, rollout.replace(yes, early));
+  await assertRejects(
+    () => recordAnswer(run.runId, "q", reply, options),
+    DirectorRefusal,
+    "cannot be verified",
+  );
+  await Deno.writeTextFile(path, rollout);
+  await recordAnswer(run.runId, "q", reply, options);
+});
+
 opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
   await fx.session(SESSION_A);
   await fx.invocation(SESSION_A, "urgent issues web-jam-back");
@@ -1249,9 +1333,21 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
     Deno.writeTextFile(fx.sessionPath(SESSION_A), JSON.stringify({ type, payload }) + "\n", {
       append: true,
     });
-  const context = (turn_id: string, model = ASTRA_MODEL) =>
+  const context = (turn_id: string, model: string = ASTRA_MODEL) =>
     append("turn_context", { turn_id, model });
-  const cases: [string, (turn: string) => Promise<void>, boolean][] = [
+  type Evidence = (turn: string) => Promise<void>;
+  const cases: [string, Evidence, boolean, Evidence?][] = [
+    ["another model named afterwards", context, false, (turn) => context(turn, "gpt-6.2-sol")],
+    ["a repeated start", async (turn) => {
+      await context(turn, "gpt-6.2-sol");
+      await append("event_msg", { type: "task_started", turn_id: turn });
+      await context(turn);
+    }, false],
+    ["", context, false],
+    ["another turn's model named inside it", async (turn) => {
+      await context(turn);
+      await context("earlier", "gpt-6.2-sol");
+    }, false],
     ["no context", () => Promise.resolve(), false],
     ["the previous turn's context", () => context("earlier"), false],
     ["a context for a turn that never started", async () => {
@@ -1262,16 +1358,19 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
       await context(turn, "gpt-6.2-sol");
       await context(turn);
     }, false],
-    ["its own context", (turn) => context(turn), true],
+    ["its own context", context, true],
   ];
-  for (const [name, evidence, expected] of cases) {
-    const text = `Proceed with ${name}?`;
+  for (const [turn, evidence, expected, afterwards] of cases) {
+    const name = turn || "an empty turn ID";
+    const text = `Proceed with ${name.replace("'", "")}?`;
     const askedAt = new Date().toISOString();
     await recordQuestion(run.runId, { id: name, text, from: "worker", askedAt }, options);
-    await append("event_msg", { type: "task_started", turn_id: name });
-    await evidence(name);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await append("event_msg", { type: "task_started", turn_id: turn });
+    await evidence(turn);
     await fx.shown(SESSION_A, text);
-    await append("event_msg", { type: "task_complete", turn_id: name });
+    await afterwards?.(turn);
+    await append("event_msg", { type: "task_complete", turn_id: turn });
     // Josh replies in a later turn, which Astra also runs.
     await append("event_msg", { type: "task_started", turn_id: `${name} 2` });
     await context(`${name} 2`);
