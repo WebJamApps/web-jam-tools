@@ -1,4 +1,5 @@
 import { assertEquals, assertRejects } from "@std/assert";
+import { challengeCodexOverride } from "../src/director/codex_reservation_override.ts";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
 import { prepareDirectReview } from "../src/director/direct_review.ts";
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
@@ -9,6 +10,7 @@ import {
 } from "../src/director/pr_handoff_source.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
 import {
+  attestCodexOverride,
   claimAssignment,
   consumeAgyPrLaunch,
   recordOutcome,
@@ -276,7 +278,7 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
         model_provider: "openai",
       },
     });
-    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    await fixture.invocation(SESSION_A, "prs web-jam-tools", new Date(now.getTime() - 3000));
     await Deno.writeTextFile(
       fixture.sessionPath(SESSION_A),
       JSON.stringify({
@@ -469,6 +471,33 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
         },
       },
     };
+    // The live weekly reading is valid, but a different run already reserved 44%.
+    await fixture.session(SESSION_B);
+    const elsewhere = fixture.options(SESSION_B, {
+      now: () => new Date(now.getTime() - 2000),
+      allowanceMinimums: { codex: 0.44 },
+      readAllowanceBalances: () => Promise.resolve({ codex: [1] }),
+    });
+    const epic = await startRun(EPIC_SCOPE, elsewhere);
+    await claimAssignment(epic.runId, {
+      repository: repo,
+      number: 12,
+      skill: "work-issue",
+      worker: reviewRequest.worker,
+    }, elsewhere);
+    director.allowanceMinimums = { codex: 0.08 };
+    director.readAllowanceBalances = () => Promise.resolve({ codex: [0.25] });
+    await assertRejects(() => preparePrHandoff(run.runId, reviewRequest, makeSource(), director));
+    await fixture.human(
+      SESSION_A,
+      "Proceed despite the earlier Codex reservations",
+      new Date(now.getTime() - 1000),
+    );
+    const override = await challengeCodexOverride(run.runId, director);
+    await attestCodexOverride(run.runId, {
+      digest: override.digest,
+      acceptExistingCodexReservations: true,
+    }, director);
     const prepared = await preparePrHandoff(run.runId, reviewRequest, makeSource(), director);
     assertEquals(prepared.key, `pr:${repo}#11`);
     saved = await readRun(run.runId, director);

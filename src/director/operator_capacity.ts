@@ -315,7 +315,7 @@ function isSuperseded(
   return false;
 }
 
-async function readCoordinatorMessages(
+export async function readCoordinatorMessages(
   sessionId: string,
   options: DirectorOptions,
 ): Promise<HumanMessage[]> {

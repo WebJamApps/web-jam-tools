@@ -414,6 +414,13 @@ export interface RunRecord {
   decisions: Array<{ id: string; summary: string; decidedAt: string }>;
   approvals: ApprovalRef[];
   usageLimits?: UsageLimit[];
+  /** Scoped operator consent. Never persist message text or amend the original commitments. */
+  codexReservationOverride?: {
+    digest: string;
+    messageId: string;
+    observedAt: string;
+    expiresAt: string;
+  };
   routingIntents?: RoutingIntent[];
   transferIntents?: TransferIntent[];
   staleIntents?: StaleIntent[];

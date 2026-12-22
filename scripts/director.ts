@@ -1,5 +1,6 @@
 /** Laptop Director entry point. Codex handoffs are returned to the coordinator's native agent tool. */
 import { fromFileUrl } from "@std/path";
+import { challengeCodexOverride } from "../src/director/codex_reservation_override.ts";
 import {
   dispatchAgy,
   dispatchClaude,
@@ -25,6 +26,7 @@ import { githubDiscovery } from "../src/director/discovery_github.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import {
+  attestCodexOverride,
   completeIssueRun,
   completePrRun,
   type DirectorOptions,
@@ -324,6 +326,12 @@ export async function directorCommand(
     if (!runs.some((item) => "unreadable" in item) && candidates.length === 1) {
       runId = candidates[0].runId;
     }
+  }
+  if (command === "challenge-codex-override" && rest.length === 1) {
+    return await challengeCodexOverride(runId, options.director);
+  }
+  if (command === "attest-codex-override" && rest.length === 1) {
+    return await attestCodexOverride(runId, options.assessmentInput, options.director);
   }
   if (command === "challenge-limit" && (rest.length === 2 || rest.length === 3)) {
     return await challengeOperatorLimit(
@@ -1714,6 +1722,8 @@ export async function directorCommand(
     'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
     "challenge-small-fix <run-id> <repo> <pr>",
     'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
+    "challenge-codex-override <run-id>",
+    'attest-codex-override <run-id> (stdin: {"digest":"...","acceptExistingCodexReservations":true})',
     "challenge-limit <run-id> <allowance> [<message-id>]",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true[,"resetUntil":"...","timeZone":"...","messageId":"...","interveningDigest":"...","noSupersedingCorrection":true]})',
     'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
@@ -1812,6 +1822,7 @@ if (import.meta.main) {
       [
         "attest-epic",
         "attest-limit",
+        "attest-codex-override",
         "correct-limit",
         "attest-availability",
         "attest-closed",

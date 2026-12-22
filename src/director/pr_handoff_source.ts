@@ -1,4 +1,5 @@
 /** Production evidence for a guarded, independent PR review handoff. */
+import { readLaunchReservations } from "./codex_reservation_override.ts";
 import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
@@ -15,7 +16,6 @@ import {
   nativeWorkersToListing,
   readExternalLocalJobs,
   readLaunchBalances,
-  readReservedAllowances,
   resolveTerminalOrigin,
 } from "./terminal_capacity.ts";
 import { inspectToolCapacity, toolCapacity } from "./tool_capacity.ts";
@@ -275,7 +275,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           ...(reviewerAvailable && needsSeparateCodexReview ? ["codex" as const] : []),
         ];
         if (needed.length) {
-          const reserved = await readReservedAllowances({
+          const reserved = await readLaunchReservations(record, options, {
             coordinatorSessionId: identity.sessionId,
             runs: runRecords,
             nativeListing,

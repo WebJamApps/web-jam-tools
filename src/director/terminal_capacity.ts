@@ -1145,13 +1145,17 @@ export function activeAllowanceReservations(
 
 /**
  * The one reservation reading used by planning, review selection, fallback, continuation and the
- * final locked launch check. Activity in any terminal can keep a released amount in use.
+ * final locked launch check. Activity in any terminal can keep a released amount in use. `total`
+ * sums the outstanding commitments; a launch check passes one that honors operator consent.
  */
 export async function readReservedAllowances(
   input: ReservationReading,
+  total: (
+    ...args: Parameters<typeof activeAllowanceReservations>
+  ) => ReservedAllowances | Promise<ReservedAllowances> = activeAllowanceReservations,
 ): Promise<ReservedAllowances> {
   const { observed } = await surveyTerminalJobs(input);
-  return activeAllowanceReservations(input.runs, input.exclude, observed);
+  return await total(input.runs, input.exclude, observed);
 }
 
 /** Current balances for `allowances`; an empty list means the provider reports no fraction. */

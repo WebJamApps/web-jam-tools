@@ -1,4 +1,5 @@
 /** Bind planning judgments to freshly inspected issue and existing-work evidence. */
+import { codexOverride, readLaunchReservations } from "./codex_reservation_override.ts";
 import { join } from "@std/path";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
@@ -452,6 +453,7 @@ export async function challengePlan(
     nativeDigest,
     capacities,
     activeReservations,
+    codexOverrideUntil: (await codexOverride(record, options))?.expiresAt,
     terminalCapacity: {
       limit: terminalCapacity.limit,
       occupied: terminalCapacity.occupied,
@@ -740,7 +742,7 @@ export async function readAssessedPlan(
     budget: saved.places,
     exclude,
   });
-  const reserved = await readReservedAllowances({
+  const reserved = await readLaunchReservations(record, options, {
     coordinatorSessionId: record.coordinator.sessionId,
     runs: runRecords,
     nativeListing,
