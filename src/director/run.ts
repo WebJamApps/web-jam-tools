@@ -414,6 +414,7 @@ async function reserveTerminalAndAllowance(input: {
       input.exclude,
       observedLive,
     );
+    const unsized: DirectorAllowance[] = [];
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
       const required = allowanceReservation.minimums?.[allowance];
@@ -429,7 +430,17 @@ async function reserveTerminalAndAllowance(input: {
       if (
         active.counts[allowance] > 0 && !required && !active.unsized[allowance] &&
         remaining?.length
-      ) throw new UnsizedLaunch(allowance);
+      ) {
+        // Without an estimate, only a balance that is already committed settles the question.
+        if (remaining.every((amount) => amount - active.minimums[allowance] > 1e-9)) {
+          unsized.push(allowance);
+          continue;
+        }
+        throw new DirectorRefusal(
+          "conflict",
+          `Active reservations already commit the remaining ${allowance} allowance`,
+        );
+      }
       if (
         active.counts[allowance] > 0 &&
         (!required || active.unsized[allowance] > 0 || !remaining?.length)
@@ -453,6 +464,7 @@ async function reserveTerminalAndAllowance(input: {
         );
       }
     }
+    if (unsized.length) throw new UnsizedLaunch(unsized);
   }
   return {
     ...(currentTerminal ? { terminalOrigin: currentTerminal } : {}),
@@ -1527,66 +1539,68 @@ export function orderedQueueDigest(record: RunRecord): Promise<string> {
 type QueueItem = import("./review_queue.ts").QueueItemDecision;
 type LiveStarts = import("./queue_run.ts").LiveStarts;
 
-type StartTarget = Pick<
-  NonNullable<RunRecord["startEstimates"]>[number],
-  "repository" | "number" | "skill"
->;
-const sameStart = (target: StartTarget) => (item: StartTarget) =>
-  item.repository.toLowerCase() === target.repository.toLowerCase() &&
-  item.number === target.number && item.skill === target.skill;
+/** The commits, action and worker with its possible reviewers that an estimate was made for. */
+export type EstimateBasis = Omit<NonNullable<RunRecord["startEstimates"]>[number], "minimums">;
+const samePr = (a: EstimateBasis, b: EstimateBasis) =>
+  a.number === b.number && a.repository.toLowerCase() === b.repository.toLowerCase();
+const sameBasis = (basis: EstimateBasis) => (item: EstimateBasis) =>
+  samePr(item, basis) && item.work === basis.work && item.pair === basis.pair;
 
-/** Save what this pull request's own review or repair is estimated to need. */
+/** Save an estimate, dropping those of this pull request that were made for other work. */
 export function recordStartEstimate(
   runId: string,
-  target: StartTarget,
+  basis: EstimateBasis,
   minimums: Partial<Record<DirectorAllowance, number>>,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  const same = sameStart(target);
   return changeRun(
     runId,
-    (record) => ({
-      ...record,
-      startEstimates: [
-        ...(record.startEstimates ?? []).filter((item) => !same(item)),
-        {
-          repository: target.repository,
-          number: target.number,
-          skill: target.skill,
-          minimums: { ...record.startEstimates?.find(same)?.minimums, ...minimums },
-        },
-      ],
-    }),
+    (record) => {
+      const saved = record.startEstimates ?? [], same = sameBasis(basis);
+      return {
+        ...record,
+        startEstimates: [
+          ...saved.filter((item) =>
+            !samePr(item, basis) || item.work === basis.work && !same(item)
+          ),
+          { ...basis, minimums: { ...saved.find(same)?.minimums, ...minimums } },
+        ],
+      };
+    },
     true,
     options,
   );
 }
 
-/** The pull request's own estimate, over the saved plan's; never another request's. */
+/** The estimate made for exactly this work and pair, over the saved plan's. */
 export function startEstimate(
   record: RunRecord,
-  target: StartTarget,
-): Partial<Record<DirectorAllowance, number>> | undefined {
-  const own = record.startEstimates?.find(sameStart(target))?.minimums;
-  return own ? { ...savedPlanMinimums(record), ...own } : savedPlanMinimums(record);
+  basis: EstimateBasis,
+): Partial<Record<DirectorAllowance, number>> {
+  return {
+    ...savedPlanMinimums(record),
+    ...record.startEstimates?.find(sameBasis(basis))?.minimums,
+  };
 }
 
-/** The launch overlaps other reservations and only its own estimate is missing. */
+/** The launch overlaps other reservations and could fit; only its own estimates are missing. */
 export class UnsizedLaunch extends DirectorRefusal {
-  constructor(readonly allowance: DirectorAllowance) {
+  constructor(readonly allowances: readonly DirectorAllowance[]) {
     super(
       "unreadable",
-      `Cannot size overlapping ${allowance} reservations against a current balance`,
+      `Cannot size overlapping ${allowances.join(" and ")} reservations against a current balance`,
     );
   }
 }
 
-/** The queue items that need work nobody owns and no hold or question blocks, in queue order. */
-export function availableQueueItems(record: RunRecord, items: readonly QueueItem[]): QueueItem[] {
+/** Whether the queue asks for a review or repair of this item. */
+export const needsWork = (item: Pick<QueueItem, "action">): boolean =>
+  ["review", "repair-base", "fix-small", "fix-implementer"].includes(item.action);
+
+/** The open queue items that nobody owns and no hold or question blocks, in queue order. */
+export function unheldQueueItems(record: RunRecord, items: readonly QueueItem[]): QueueItem[] {
   return items.filter((item) => {
-    if (!["review", "repair-base", "fix-small", "fix-implementer"].includes(item.action)) {
-      return false;
-    }
+    if (item.action === "closed") return false;
     const key = assignmentKey(item.repository, item.number, "pr");
     if (
       hasBlockingQuestion(record, key, []) ||
@@ -1603,10 +1617,14 @@ export function availableQueueItems(record: RunRecord, items: readonly QueueItem
   });
 }
 
+/** The unheld queue items that need work, in queue order. */
+export const availableQueueItems = (record: RunRecord, items: readonly QueueItem[]): QueueItem[] =>
+  unheldQueueItems(record, items).filter(needsWork);
+
 /**
  * An ordered run may start only the oldest available item in its refreshed queue. A newer one may
- * pass an older one only when `live`, from the refresh this start made, finds again under the lock
- * that the older one cannot start. `mustStart` applies the same check to the target.
+ * pass an older one only when `live`, read again just before this claim, still finds under the
+ * lock that the older one cannot start. `mustStart` applies the same check to the target.
  */
 async function requireOldestQueued(
   record: RunRecord,
@@ -1633,12 +1651,14 @@ async function requireOldestQueued(
       "The ordered PR queue must be refreshed before starting work",
     );
   }
-  for (const item of availableQueueItems(record, queue.items)) {
+  for (const item of unheldQueueItems(record, queue.items)) {
     const target = item.repository.toLowerCase() === repository.toLowerCase() &&
       item.number === number;
+    if (target && !needsWork(item)) break;
     if (target && !mustStart) return;
-    const check = target || item.cannotStart
-      ? await live?.(item.repository, item.number)
+    const maybePassed = item.cannotStart || !needsWork(item);
+    const check = target || maybePassed
+      ? await live?.check(item.repository, item.number)
       : undefined;
     if (target) {
       if (check?.status === "startable") return;
@@ -1649,7 +1669,7 @@ async function requireOldestQueued(
         }`,
       );
     }
-    if (check?.status !== "cannot-start") {
+    if (check ? check.status !== "cannot-start" : needsWork(item)) {
       const reason = check?.status === "startable" ? "it can start now" : check?.reason;
       throw new DirectorRefusal(
         "conflict",
@@ -2046,12 +2066,7 @@ export function claimPullRequestAction(
           runs: runRecords.map((item) => item.runId === runId ? record : item),
           assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
           directReview: request.prAction?.directReview === true,
-          requestMinimums: request.allowanceReservation?.minimums ?? options.allowanceMinimums ??
-            startEstimate(record, {
-              repository: request.repository,
-              number: request.number,
-              skill: request.skill as StartTarget["skill"],
-            }),
+          requestMinimums: request.allowanceReservation?.minimums ?? options.allowanceMinimums,
           options,
         });
         const next = addHandoffIntent(

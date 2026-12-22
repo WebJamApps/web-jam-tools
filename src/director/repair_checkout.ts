@@ -22,6 +22,7 @@ import {
   assignmentAllowances,
   hasBlockingQuestion,
   type RunRecord,
+  type WorkerRef,
 } from "./record.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { readRun, runPaths } from "./store.ts";
@@ -188,8 +189,13 @@ export async function prepareRepairCheckout(
   source: QueueSource,
   options: DirectorOptions = {},
   dependencies: RepairCheckoutDependencies = {},
+  /** The worker that `options.allowanceMinimums` were estimated for. */
+  worker?: WorkerRef,
 ) {
   const { record } = await requireOwnedRun(runId, options);
+  if (!options.allowanceMinimums !== !worker) {
+    throw new DirectorRefusal("conflict", "A repair estimate must name the worker it is for");
+  }
   if (
     !source.pullRequests || !Number.isSafeInteger(number) || number < 1 ||
     repository.split("/")[0].toLowerCase() !== "webjamapps"
@@ -197,10 +203,13 @@ export async function prepareRepairCheckout(
   let live: LiveStarts | undefined;
   if (record.scope.kind === "prs") {
     if (record.scope.order === "oldest-first") {
-      live = await refreshForStart(runId, source, { repository, number, skill: "fix-pr" }, options);
+      live = await refreshForStart(runId, source, options);
     } else await refreshPullRequestRun(runId, source.pullRequests, options);
   }
-  const initial = await source.inspect(repository, number);
+  // The claim's live check uses this same evidence, so it judges exactly this repair.
+  const initial = live
+    ? await live.reread(repository, number, true)
+    : await source.inspect(repository, number);
   const pr = initial.pullRequest, action = reviewQueue([initial]).items[0]?.action;
   if (
     pr.repository.toLowerCase() !== repository.toLowerCase() || pr.number !== number ||
@@ -214,6 +223,7 @@ export async function prepareRepairCheckout(
   ) {
     throw new Error("The PR does not have a verified unowned repair to prepare");
   }
+  if (worker) await source.saveEstimate?.(initial, worker);
   const home = (options.env ?? ((name: string) => Deno.env.get(name)))("HOME"),
     repo = repository.split("/")[1];
   if (!home || !repo) throw new Error("The local repository is unavailable");

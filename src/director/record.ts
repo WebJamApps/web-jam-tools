@@ -431,11 +431,14 @@ export interface RunRecord {
     release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
-  /** Each pull request's own estimate of the allowance its next review or repair needs. */
+  /** What one worker and its reviewer are estimated to need for a pull request's current action. */
   startEstimates?: Array<{
     repository: string;
     number: number;
-    skill: "fix-pr" | "pr-review";
+    /** The action and the commits it was assessed at. */
+    work: string;
+    /** The worker's model and effort, and the reviewers that could check its work. */
+    pair: string;
     minimums: Partial<Record<NonNullable<Assignment["allowance"]>, number>>;
   }>;
   reviewReceipts?: Array<
@@ -1532,17 +1535,21 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     for (const estimate of objects(value.startEstimates, "startEstimates")) {
       const repository = text(estimate.repository, "startEstimates.repository");
       const number = positiveInt(estimate.number, "startEstimates.number");
-      const skill = oneOf(estimate.skill, ["fix-pr", "pr-review"], "startEstimates.skill");
       const key = `${repository.toLowerCase()}#${number}`, minimums = estimate.minimums;
+      const basis = JSON.stringify([
+        key,
+        text(estimate.work, "startEstimates.work"),
+        text(estimate.pair, "startEstimates.pair"),
+      ]);
       if (
-        !KEY_RE.test(key) || seen.has(`${key} ${skill}`) || !minimums ||
+        !KEY_RE.test(key) || seen.has(basis) || !minimums ||
         typeof minimums !== "object" || Array.isArray(minimums) ||
         Object.entries(minimums).some(([name, share]) =>
           !["codex", "claude-code", "agy-gemini", "agy-claude-gpt"].includes(name) ||
           typeof share !== "number" || !(share > 0 && share <= 1)
         )
       ) fail("startEstimates", "invalid or duplicate estimate");
-      seen.add(`${key} ${skill}`);
+      seen.add(basis);
     }
   }
   if (value.reviewReceipts !== undefined) {

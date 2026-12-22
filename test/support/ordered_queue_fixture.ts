@@ -26,6 +26,8 @@ export function orderedQueueSource() {
   const row = (number: number) => rows.find((item) => item.number === number)!;
   /** Pull requests whose branch is behind, so the queue asks for a repair and not a review. */
   const behind = new Set<number>();
+  /** Pull requests whose checks failed, so their implementer must repair them. */
+  const failing = new Set<number>();
   /** Change what the reviewer selection answers for one pull request. */
   const selection = new Map<number, Partial<PrSelection>>();
   /** What the live start check answers for one pull request; the others can start. */
@@ -58,7 +60,7 @@ export function orderedQueueSource() {
           reviewedBaseTip: base,
           reviewer: "Astra",
           independent: true,
-          checks: "passed" as const,
+          checks: failing.has(number) ? "failed" as const : "passed" as const,
           mergeable: "clean" as const,
         },
       });
@@ -82,7 +84,7 @@ export function orderedQueueSource() {
     checkout: () => Promise.resolve("c".repeat(64)),
     stopped: () => Promise.resolve(true),
   };
-  return { source, row, behind, selection, checks };
+  return { source, row, behind, failing, selection, checks };
 }
 
 export const reviewTarget = (number: number) => ({

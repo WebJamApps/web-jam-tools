@@ -55,6 +55,8 @@ export interface PrSelection {
   contributors: string[];
   /** Named implementing model, required for Must Fix and substantial repairs. */
   implementer?: string;
+  /** The one estimate for this worker and reviewer, used from selection to the reservation. */
+  minimums?: DirectorOptions["allowanceMinimums"];
   reason: string;
 }
 
@@ -64,6 +66,7 @@ export interface PrHandoffSource {
   baseAdvanced?: (repository: string, oldTip: string, newTip: string) => Promise<void>;
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
   startCheck?: import("./queue_run.ts").QueueSource["startCheck"];
+  saveEstimate?: import("./queue_run.ts").QueueSource["saveEstimate"];
   select(
     repository: string,
     number: number,
@@ -323,7 +326,7 @@ export async function preparePrHandoff(
       throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
     }
     if (run.record.scope.order === "oldest-first") {
-      live = await refreshForStart(runId, source, target, options);
+      live = await refreshForStart(runId, source, options);
     } else await refreshPullRequestRun(runId, source.pullRequests, options);
   }
   if (!target.worktree.startsWith("/") || !target.instructions.trim() || target.worker.sessionRef) {
@@ -422,6 +425,8 @@ export async function preparePrHandoff(
     promptDigest: await invocationDigest(prompt),
     ...(target.directReview ? { directReview: true as const } : {}),
   };
+  // Selecting took time: what holds an older pull request back must still be true now.
+  await live?.reread(target.repository, target.number);
   const claim = await claimPullRequestAction(
     runId,
     {
@@ -435,7 +440,7 @@ export async function preparePrHandoff(
       selectionReason: initial.selection.reason,
     },
     handoffId,
-    options,
+    { ...options, allowanceMinimums: initial.selection.minimums ?? options.allowanceMinimums },
     live,
   );
   try {

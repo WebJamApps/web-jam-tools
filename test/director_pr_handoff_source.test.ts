@@ -926,7 +926,7 @@ Deno.test("production PR handoff source permits unrelated feedback on head", () 
 
 const astraWorker = { tool: "codex" as const, model: "gpt-6.3-astra", effort: "high" };
 
-Deno.test("Must Fix and failed checks return to Astra with independent Opus 5.6 review", () =>
+Deno.test("Must Fix and failed checks return to Astra, with Opus 5.6 review when Neon is unavailable", () =>
   withDirectorFixture(async (fixture) => {
     const { director, repo, run, head, base, review, dependencies } = await astraPr(fixture);
     const reviewer = "Claude Code — Claude Opus 5.6";
@@ -958,20 +958,31 @@ Deno.test("Must Fix and failed checks return to Astra with independent Opus 5.6 
       comments: [],
     };
     const probes: string[] = [];
-    let opusAvailable = true;
+    let neonAvailable = true, opusAvailable = true;
     const source = githubPrHandoffSource(run.runId, director, {
       ...dependencies,
       capacity: (worker) => {
         probes.push(worker.model);
-        return Promise.resolve(worker.tool === "codex" || opusAvailable);
+        return Promise.resolve(
+          worker.tool === "codex" ||
+            (worker.model === "claude-opus-5-6" && opusAvailable) ||
+            (worker.model === "gemini-4-neon-high" && neonAvailable),
+        );
       },
     });
     const select = () => source.select(repo, 15, astraWorker, "fix-pr");
+    assertEquals((await select()).reviewer, "neon");
+    neonAvailable = false;
+    probes.length = 0;
     const repair = await select();
     assertEquals(repair.action, "fix-implementer");
     assertEquals(repair.eligible, true);
     assertEquals(repair.reviewer, "opus");
-    assertEquals([...new Set(probes)], [astraWorker.model, "claude-opus-5-6"]);
+    assertEquals([...new Set(probes)], [
+      astraWorker.model,
+      "gemini-4-neon-high",
+      "claude-opus-5-6",
+    ]);
     review.checks = "failed";
     review.findings = { reviews: [], comments: [] };
     assertEquals((await select()).eligible, true);
@@ -1048,6 +1059,8 @@ Deno.test("Astra repairs check both Claude windows against other Opus reservatio
           result: Promise.resolve({ status: "available", remaining }),
         },
       };
+      director.readAllowanceBalances = () =>
+        Promise.resolve({ "claude-code": remaining, codex: [0.9] });
       return (await source.select(repo, 15, astraWorker, "fix-pr")).eligible;
     };
     assertEquals(await eligible([0.3199, 0.8]), false);

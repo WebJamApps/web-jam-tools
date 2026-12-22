@@ -6,15 +6,16 @@ import {
   availableQueueItems,
   type DirectorOptions,
   holdingQuestions,
+  needsWork,
   orderedQueueDigest,
   queueLimitAuthorized,
   recordQueueSnapshot,
-  recordStartEstimate,
   refreshPullRequestRun,
+  unheldQueueItems,
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { hasBlockingQuestion, type RunRecord } from "./record.ts";
+import { hasBlockingQuestion, type RunRecord, type WorkerRef } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
@@ -25,10 +26,9 @@ export interface QueueSource {
    * can run again for the same evidence. Without it an ordered run starts only its oldest item.
    */
   startCheck?(item: QueueItemEvidence): () => Promise<StartCheck>;
+  /** Save the options' minimums as this worker's estimate for the item's current action. */
+  saveEstimate?(item: QueueItemEvidence, worker: WorkerRef): Promise<void>;
 }
-
-/** Repeat the check that a refresh made of one item; nothing when it made none. */
-export type LiveStarts = (repository: string, number: number) => Promise<StartCheck | undefined>;
 
 export type StartCheck =
   | { status: "startable" }
@@ -37,16 +37,28 @@ export type StartCheck =
   /** The coordinator must finish this step before newer items may start. */
   | { status: "needs-step"; reason: string };
 
-type StartChecks = Map<string, () => Promise<StartCheck>>;
 const itemKey = (repository: string, number: number) => `${repository.toLowerCase()}#${number}`;
+
+/** Run one check, keeping any failure's details out of its reason. */
+async function safely(check: () => Promise<StartCheck>): Promise<StartCheck> {
+  try {
+    return await check();
+  } catch (error) {
+    return {
+      status: "cannot-start",
+      reason: error instanceof DirectorRefusal
+        ? error.message
+        : "The evidence needed to start it is unreadable",
+    };
+  }
+}
 
 /** Mark, oldest first, each available item that cannot start now, up to the first that can. */
 async function markUnstartable(
   record: RunRecord,
   items: QueueItemDecision[],
   evidence: readonly QueueItemEvidence[],
-  source: Required<Pick<QueueSource, "startCheck">>,
-  checks: StartChecks,
+  startCheck: NonNullable<QueueSource["startCheck"]>,
 ): Promise<void> {
   for (const item of availableQueueItems(record, items)) {
     const key = itemKey(item.repository, item.number);
@@ -54,21 +66,7 @@ async function markUnstartable(
       itemKey(pullRequest.repository, pullRequest.number) === key
     );
     if (!facts) return;
-    const run = source.startCheck(facts);
-    const check = async (): Promise<StartCheck> => {
-      try {
-        return await run();
-      } catch (error) {
-        return {
-          status: "cannot-start",
-          reason: error instanceof DirectorRefusal
-            ? error.message
-            : "The evidence needed to start it is unreadable",
-        };
-      }
-    };
-    checks.set(key, check);
-    const result = await check();
+    const result = await safely(startCheck(facts));
     if (result.status === "startable") return;
     item.reason = `${
       result.status === "needs-step" ? "Before this or a newer one starts" : "Cannot start now"
@@ -78,20 +76,104 @@ async function markUnstartable(
   }
 }
 
-/** Refresh an ordered run for one start, keeping its live checks for the claim to repeat. */
+/** The live checks of one start: read the evidence just before the claim, repeat under its lock. */
+export interface LiveStarts {
+  /** Read this item and every older one nobody holds again; return this item's evidence. */
+  reread(repository: string, number: number, checkTarget?: boolean): Promise<QueueItemEvidence>;
+  /** Check an item against that evidence and the current places, allowances and owners. */
+  check(repository: string, number: number): Promise<StartCheck | undefined>;
+}
+
+/** Refresh an ordered run for one start and give the live checks that its claim needs. */
 export async function refreshForStart(
   runId: string,
   source: QueueSource,
-  target: { repository: string; number: number; skill: "fix-pr" | "pr-review" },
   options: DirectorOptions = {},
 ): Promise<LiveStarts> {
-  if (options.allowanceMinimums) {
-    await recordStartEstimate(runId, target, options.allowanceMinimums, options);
-  }
-  const checks: StartChecks = new Map();
-  await refreshReviewQueue(runId, source, undefined, options, checks);
-  return async (repository, number) => await checks.get(itemKey(repository, number))?.();
+  const { items } = await refreshReviewQueue(runId, source, undefined, options);
+  const checks = new Map<string, () => Promise<StartCheck>>();
+  return {
+    async reread(repository, number, checkTarget = false) {
+      checks.clear();
+      const saved = await readRun(runId, options);
+      if (!("record" in saved)) {
+        throw new DirectorRefusal("unreadable", "The refreshed run cannot be read");
+      }
+      const last = items.findIndex((item) =>
+        itemKey(item.repository, item.number) === itemKey(repository, number)
+      );
+      const older = unheldQueueItems(saved.record, items.slice(0, Math.max(last, 0)));
+      const targets = [...older, { repository, number }];
+      const reads = await inspectAll(source, targets);
+      for (const [index, target] of targets.entries()) {
+        const key = itemKey(target.repository, target.number);
+        const check = itemCheck(source, saved.record, key, reads[index]);
+        checks.set(key, () => safely(check));
+        // Read what the check needs from GitHub now, so that the claim holds its lock briefly.
+        if (index < older.length || checkTarget) await checks.get(key)!();
+      }
+      const own = reads[reads.length - 1];
+      if (own.status === "rejected") throw own.reason;
+      return own.value;
+    },
+    async check(repository, number) {
+      return await checks.get(itemKey(repository, number))?.();
+    },
+  };
 }
+
+/** The check of one item for the evidence just read, whatever the queue decided earlier. */
+function itemCheck(
+  source: QueueSource,
+  record: RunRecord,
+  key: string,
+  read: PromiseSettledResult<QueueItemEvidence>,
+): () => Promise<StartCheck> {
+  if (read.status === "rejected") return () => Promise.reject(read.reason);
+  const tracked = record.pullRequests?.find(({ pullRequest }) =>
+    itemKey(pullRequest.repository, pullRequest.number) === key
+  );
+  if (!tracked || !matchesTracked(tracked, read.value)) {
+    const reason = "it changed during this start; refresh the queue again";
+    return () => Promise.resolve({ status: "needs-step", reason });
+  }
+  const decision = reviewQueue([read.value]).items[0];
+  if (!needsWork(decision)) {
+    return () => Promise.resolve({ status: "cannot-start", reason: decision.reason });
+  }
+  return source.startCheck?.(read.value) ??
+    (() => Promise.resolve({ status: "needs-step", reason: "no live check can pass over it" }));
+}
+
+type Target = { repository: string; number: number };
+
+/** Read the evidence of several pull requests, four at a time. */
+async function inspectAll(
+  source: QueueSource,
+  targets: readonly Target[],
+): Promise<PromiseSettledResult<QueueItemEvidence>[]> {
+  const reads: PromiseSettledResult<QueueItemEvidence>[] = new Array(targets.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(4, targets.length) }, async () => {
+    while (cursor < targets.length) {
+      const index = cursor++, { repository, number } = targets[index];
+      try {
+        reads[index] = { status: "fulfilled", value: await source.inspect(repository, number) };
+      } catch (reason) {
+        reads[index] = { status: "rejected", reason };
+      }
+    }
+  }));
+  return reads;
+}
+
+/** Whether evidence describes the state and commits that the run tracks for its pull request. */
+const matchesTracked = (
+  { pullRequest, baseTip }: NonNullable<RunRecord["pullRequests"]>[number],
+  item: QueueItemEvidence,
+) =>
+  pullRequest.state === item.pullRequest.state && pullRequest.head === item.pullRequest.head &&
+  pullRequest.baseBranch === item.pullRequest.baseBranch && baseTip === item.currentBaseTip;
 
 function safeFailureReason(reason: unknown): string {
   if (
@@ -108,7 +190,6 @@ export async function refreshReviewQueue(
   source: QueueSource,
   limit: number | null | undefined = undefined,
   options: DirectorOptions = {},
-  checks: StartChecks = new Map(),
 ): Promise<
   { items: QueueItemDecision[]; ready: number; uncertain: number; mayAssignNewIssues: boolean }
 > {
@@ -171,23 +252,13 @@ export async function refreshReviewQueue(
     if (pr.state !== "open") knownClosed.set(key, pr.state);
   }
   const references = [...targets.values()];
-  const reads: PromiseSettledResult<QueueItemEvidence | undefined>[] = new Array(references.length);
-  let cursor = 0;
-  await Promise.all(Array.from({ length: Math.min(4, references.length) }, async () => {
-    while (cursor < references.length) {
-      const index = cursor++;
-      const target = references[index];
-      const closed = knownClosed.get(`${target.repository.toLowerCase()}#${target.number}`);
-      try {
-        reads[index] = {
-          status: "fulfilled",
-          value: closed ? undefined : await source.inspect(target.repository, target.number),
-        };
-      } catch (reason) {
-        reads[index] = { status: "rejected", reason };
-      }
-    }
-  }));
+  const open = references.filter((target) =>
+    !knownClosed.has(itemKey(target.repository, target.number))
+  );
+  const openReads = await inspectAll(source, open);
+  const reads = references.map((target) =>
+    openReads[open.indexOf(target)] as typeof openReads[number] | undefined
+  );
   const evidence: QueueItemEvidence[] = [];
   const unreadable: QueueItemDecision[] = [];
   reads.forEach((read, index) => {
@@ -199,13 +270,10 @@ export async function refreshReviewQueue(
     if (closed) {
       unreadable.push({ ...target, url, action: "closed", reason: closed });
     } else if (
-      read.status === "fulfilled" && read.value?.pullRequest?.number === target.number &&
+      read?.status === "fulfilled" && read.value?.pullRequest?.number === target.number &&
       read.value.pullRequest.repository?.toLowerCase() === target.repository.toLowerCase() &&
       (!prior ||
-        (prior.pullRequest.state === read.value.pullRequest.state &&
-          prior.pullRequest.head === read.value.pullRequest.head &&
-          prior.pullRequest.baseBranch === read.value.pullRequest.baseBranch &&
-          prior.baseTip === read.value.currentBaseTip))
+        matchesTracked(prior, read.value))
     ) {
       evidence.push(read.value);
     } else {
@@ -213,7 +281,7 @@ export async function refreshReviewQueue(
         ...target,
         url,
         action: "blocked",
-        reason: read.status === "rejected"
+        reason: read?.status === "rejected"
           ? safeFailureReason(read.reason)
           : "Pull request references changed during queue refresh",
       });
@@ -259,8 +327,7 @@ export async function refreshReviewQueue(
         saved.record,
         result.items,
         evidence,
-        { startCheck: (item) => source.startCheck!(item) },
-        checks,
+        (item) => source.startCheck!(item),
       );
     }
   }
@@ -271,7 +338,7 @@ export async function refreshReviewQueue(
     );
     if (index < 0) return false;
     const read = reads[index];
-    if (read.status !== "fulfilled" || !read.value) return false;
+    if (read?.status !== "fulfilled" || !read.value) return false;
     const pr = read.value.pullRequest;
     if (
       !pr || typeof pr.repository !== "string" ||
