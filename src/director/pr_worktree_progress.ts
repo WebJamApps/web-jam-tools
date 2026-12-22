@@ -1,5 +1,7 @@
 /** Capture a stopped PR repair worker's new checkout without trusting its report. */
 import { requireOwnedRun } from "./authority.ts";
+import type { WorkDestination } from "./inventory_record.ts";
+import type { RunRecord } from "./record.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { localRecoverySource } from "./recovery_source.ts";
@@ -42,6 +44,46 @@ export function localPrWorktreeSource(options: DirectorOptions = {}): PrWorktree
     },
     verify: (repository, number, path, head) =>
       verifyRepairCheckout(repository, number, path, head, options),
+  };
+}
+
+/** A repair's temporary fix-pr branch is never the publication destination. */
+export async function repairDestination(
+  record: RunRecord,
+  a: Assignment,
+  source: PrWorktreeSource,
+): Promise<WorkDestination> {
+  const action = a.prAction;
+  const matches = record.repairCheckouts?.filter((c) =>
+    c.status === "consumed" && c.path === a.worktree &&
+    c.repository.toLowerCase() === a.repository.toLowerCase() && c.number === a.number &&
+    c.head === action?.head && c.baseBranch === action.baseBranch && c.baseTip === action.baseTip
+  );
+  const branch = a.handoffs.at(-1)?.verifiedTarget?.branch ?? matches?.[0]?.headBranch;
+  if (
+    !action || !a.worktree || action.worktree !== a.worktree || matches?.length !== 1 || !branch ||
+    (matches[0].headBranch && matches[0].headBranch !== branch)
+  ) throw new Error("Unverified repair destination");
+  const head = await source.head(a.worktree);
+  const verified = await source.verify(a.repository, a.number, a.worktree, head);
+  const pr = await source.pullRequests.read(a.repository, a.number);
+  const tip = await source.pullRequests.baseTip(a.repository, action.baseBranch);
+  if (
+    verified !== a.worktreeDigest || pr.number !== a.number || pr.state !== "open" ||
+    pr.repository.toLowerCase() !== a.repository.toLowerCase() ||
+    pr.headRepository?.toLowerCase() !== a.repository.toLowerCase() || pr.headBranch !== branch ||
+    ![action.head, head].includes(pr.head) || pr.baseBranch !== action.baseBranch ||
+    tip !== action.baseTip
+  ) {
+    throw new Error("Repair destination changed");
+  }
+  return {
+    repository: a.repository,
+    branch,
+    target: action.baseBranch,
+    targetTip: tip,
+    remote: pr.head,
+    pr: a.number,
   };
 }
 

@@ -165,6 +165,13 @@ turn ends, refresh the unfiltered agent listing again and run
 `observe-codex-continuation <run-id> <assignment-key> <continuation-id>`. The command verifies the
 exact follow-up and new terminal turn before recording progress; an uncertain result stays held.
 
+For “Publishing work in progress”, record each worker-reported patch with
+`register-patch <run-id> <assignment-key> <handoff-id> <path>`. After observing the stopped issue or
+repair checkout, run `inventory-work <run-id> <assignment-key> <handoff-id>` with the worker’s
+scoped paths on stdin, for example `{"files":["src/example.ts"],"patches":["review.patch"]}`.
+Use checkout-relative names or an absolute patch path inside `<checkout>.patches/`.
+Keep the checkout if evidence is unavailable. An inventory grants no publication or cleanup rights.
+
 When a stopped issue worker needs its checkout recorded or its post-turn fingerprint refreshed, run
 `observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
 worktree, verifies its repository, branch, worker identity and stopped state, and records its

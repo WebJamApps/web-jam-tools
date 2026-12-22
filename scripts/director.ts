@@ -96,6 +96,7 @@ import {
   reconcileRepairCheckout,
   type RepairCheckoutDependencies,
 } from "../src/director/repair_checkout.ts";
+import { type InventorySource, inventoryWork, registerPatch } from "../src/director/inventory.ts";
 import { observePrWorktree, type PrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
@@ -198,6 +199,7 @@ interface CommandOptions {
   readPlanEvidence?: () => Promise<PlanEvidence>;
   planSource?: PlanSource;
   issuePrSource?: IssuePrSource;
+  inventorySource?: InventorySource;
   issueWorktreeSource?: IssueWorktreeSource;
   prAttributionSource?: PrAttributionSource;
   queueSource?: QueueSource;
@@ -1130,6 +1132,19 @@ export async function directorCommand(
       options.issuePrSource,
     );
   }
+  if (command === "register-patch" && rest.length === 4) {
+    return await registerPatch(rest[0], rest[1], rest[2], rest[3], options.director);
+  }
+  if (command === "inventory-work" && rest.length === 3) {
+    return await inventoryWork(
+      rest[0],
+      rest[1],
+      rest[2],
+      options.assessmentInput,
+      options.director,
+      options.inventorySource,
+    );
+  }
   if (command === "observe-issue-worktree" && rest.length === 2) {
     return await observeIssueWorktree(
       rest[0],
@@ -1715,6 +1730,8 @@ export async function directorCommand(
     "prepare-repair-checkout <run-id> <repo> <pr>",
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
+    "register-patch <run-id> <assignment> <handoff-id> <patch-path>",
+    'inventory-work <run-id> <assignment> <handoff-id> (stdin: {"files":["src/example.ts"],"patches":["review.patch"]})',
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions>",
     "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
@@ -1800,6 +1817,7 @@ if (import.meta.main) {
     let assessmentInput: unknown;
     if (
       [
+        "inventory-work",
         "attest-epic",
         "attest-limit",
         "correct-limit",

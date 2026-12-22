@@ -1,6 +1,7 @@
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { decideReview } from "./review_decision.ts";
+import { REPORT_WORK } from "./inventory_record.ts";
 import {
   claimPullRequestAction,
   consumePrLaunch,
@@ -397,7 +398,8 @@ export async function preparePrHandoff(
     ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}, PR ${target.repository}#${target.number}, reserved checkout ${target.worktree}. Wait for the coordinator to observe your actual session and model, verify this assignment with director:resolve-repair, and return the verified target before making any edits. Do not edit files, start another worker, ask Josh for a standalone command, or fall back to a standalone target call while waiting. The assigned worktree is already claimed and verified for this repair. Reuse it; do not remove, reset, recreate, or clean up the worktree or branch. After the coordinator returns the verified target for this handoff, prepare and check the repair and its signed fix comment there. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
     : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review. When posting through the guarded post-pr-review command, include --director-run ${runId} --director-handoff ${handoffId} --head-sha ${initial.item.pullRequest.head}. For a native worker, wait for the coordinator to observe your session before posting. Do not mark ready or merge.`;
   const prompt =
-    `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
+    `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}` +
+    (target.skill === "fix-pr" ? "\n\n" + REPORT_WORK : "");
   const action = {
     head: initial.item.pullRequest.head,
     baseBranch: initial.item.pullRequest.baseBranch,

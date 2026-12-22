@@ -2,7 +2,9 @@
 import { join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
 import { verifyAgyWorktree } from "./dispatch.ts";
-import { worktreeFingerprint } from "./progress.ts";
+import { readGitEvidence, worktreeFingerprint } from "./progress.ts";
+import type { WorkDestination } from "./inventory_record.ts";
+import { githubPullRequests } from "./pull_requests.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { activeAssignment, type Assignment } from "./record.ts";
 import { associateVerifiedIssueWorktree, type DirectorOptions } from "./run.ts";
@@ -77,6 +79,61 @@ export function localIssueWorktreeSource(options: DirectorOptions = {}, deps: {
       return { path, digest: await (deps.fingerprint ?? worktreeFingerprint)(path) };
     },
   };
+}
+
+/** A successful listing with the target present distinguishes a new branch
+ * from missing access. Never treat a failed Git read as an absent branch. */
+export async function issueDestination(
+  a: Assignment,
+  options: DirectorOptions = {},
+  source: {
+    inspect: IssueWorktreeSource["inspect"];
+    git: typeof readGitEvidence;
+    read: ReturnType<typeof githubPullRequests>["read"];
+  } = {
+    inspect: localIssueWorktreeSource(options).inspect,
+    git: readGitEvidence,
+    read: githubPullRequests().read,
+  },
+): Promise<WorkDestination> {
+  const observed = await source.inspect(a);
+  if (observed.path !== a.worktree || observed.digest !== a.worktreeDigest) {
+    throw new Error("Issue checkout changed");
+  }
+  const git = async (...args: string[]) =>
+    new TextDecoder("utf-8", { fatal: true }).decode(await source.git(observed.path, args))
+      .trimEnd();
+  const branch = await git("symbolic-ref", "--short", "HEAD");
+  if (!branch.startsWith("agy/" + a.number + "-")) throw new Error("Unexpected issue branch");
+  const repository = a.repository;
+  const pr = a.pullRequest ? await source.read(repository, a.pullRequest.number) : undefined;
+  if (
+    pr &&
+    (pr.number !== a.pullRequest?.number ||
+      pr.repository.toLowerCase() !== repository.toLowerCase() || pr.state !== "open" ||
+      pr.headBranch !== branch ||
+      pr.headRepository?.toLowerCase() !== repository.toLowerCase() ||
+      pr.head !== a.pullRequest?.verifiedHead || pr.baseBranch !== a.pullRequest?.baseBranch)
+  ) throw new Error("Issue PR changed");
+  const target = pr?.baseBranch ?? "dev";
+  const refs = new Map<string, string>();
+  const listing = await git(
+    "ls-remote",
+    "--heads",
+    "origin",
+    "refs/heads/" + target,
+    "refs/heads/" + branch,
+  );
+  for (const row of listing.split("\n")) {
+    const m = /^([a-f0-9]{40})\trefs\/heads\/(.+)$/.exec(row);
+    if (!m || ![branch, target].includes(m[2]) || refs.has(m[2])) {
+      throw new Error("Unreadable issue destination");
+    }
+    refs.set(m[2], m[1]);
+  }
+  const targetTip = refs.get(target), remote = refs.get(branch) ?? null;
+  if (!targetTip || (pr && pr.head !== remote)) throw new Error("Unverified issue destination");
+  return { repository, branch, target, targetTip, remote, ...(pr ? { pr: pr.number } : {}) };
 }
 
 export async function observeIssueWorktree(

@@ -2701,6 +2701,74 @@ export function recordAssignmentProgress(
   );
 }
 
+export async function checkInventoryOwnership(
+  expected: RunRecord,
+  key: string,
+  options: DirectorOptions,
+) {
+  const prior = activeAssignment(expected, key);
+  if (!prior || prior.skill === "pr-review") {
+    throw new DirectorRefusal("conflict", "Worker checkout is missing");
+  }
+  for (const item of await listRuns(options)) {
+    if (!("record" in item)) {
+      throw new DirectorRefusal("unreadable", "Work ownership is unreadable");
+    }
+    if (
+      item.record.assignments.some((a) =>
+        ACTIVE_STATUSES.includes(a.status) &&
+        !(item.runId === expected.runId && a.key === prior.key) &&
+        (a.key.toLowerCase() === key.toLowerCase() ||
+          (prior.worktree && a.worktree === prior.worktree) ||
+          (prior.pullRequest && isActiveForPr(a, prior.repository, prior.pullRequest.number)))
+      )
+    ) {
+      throw new DirectorRefusal("conflict", "Competing assignment owns this work");
+    }
+  }
+  return prior;
+}
+
+/** Read outside the locks, then compare the owner, assignment and checkout
+ * claims again under the same lock order used to reserve them. */
+export async function recordWorkInventory(
+  expected: RunRecord,
+  key: string,
+  inventory:
+    | { handoffId: string; register: string }
+    | NonNullable<RunRecord["assignments"][number]["inventory"]>,
+  options: DirectorOptions = {},
+) {
+  return await withFileLock(ownershipLockPath(options), async () => {
+    const prior = await checkInventoryOwnership(expected, key, options);
+    return await changeRun(
+      expected.runId,
+      (r) => {
+        requireRecovered(r, key);
+        const a = activeAssignment(r, key);
+        if (
+          !a || a.status !== "dispatched" ||
+          JSON.stringify(r.coordinator) !== JSON.stringify(expected.coordinator) ||
+          JSON.stringify(a) !== JSON.stringify(prior) ||
+          JSON.stringify(r.repairCheckouts) !== JSON.stringify(expected.repairCheckouts) ||
+          a.handoffs.at(-1)?.id !== inventory.handoffId ||
+          (!("register" in inventory) &&
+            (verifiedWorktreeTurn(a) !== inventory.turn ||
+              a.worktreeObservedTurn !== inventory.turn))
+        ) throw new DirectorRefusal("conflict", "Worker changed during inventory");
+        if ("register" in inventory) {
+          const handoff = a.handoffs.at(-1)!;
+          const paths = handoff.registeredPatches ??= [];
+          if (!paths.includes(inventory.register)) paths.push(inventory.register);
+        } else a.inventory = inventory;
+        return r;
+      },
+      true,
+      options,
+    );
+  }, options);
+}
+
 /** Publish the post-turn fingerprint only for the exact still-owned PR worker. */
 export function recordVerifiedPrWorktree(
   runId: string,
