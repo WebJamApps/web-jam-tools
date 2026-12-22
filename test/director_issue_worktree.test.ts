@@ -1,6 +1,6 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import { localIssueWorktreeSource } from "../src/director/issue_worktree.ts";
+import { issueDestination, localIssueWorktreeSource } from "../src/director/issue_worktree.ts";
 import type { Assignment } from "../src/director/record.ts";
 import {
   claimAssignment,
@@ -131,3 +131,55 @@ Deno.test("only a stable stopped guarded worker can associate its checkout", () 
       "changed",
     );
   }));
+
+Deno.test("the issue destination distinguishes a new feature branch from incomplete GitHub evidence", async () => {
+  const repository = EPIC_SCOPE.repository,
+    branch = "agy/2355-work",
+    target = "dev",
+    head = "a".repeat(40),
+    tip = "b".repeat(40);
+  const checkout = { path: "/tmp/agy-worktrees/example", digest: "d".repeat(64) };
+  const a = {
+    repository,
+    number: 2355,
+    worktree: checkout.path,
+    worktreeDigest: checkout.digest,
+  } as Assignment;
+  const baseRow = tip + "\trefs/heads/dev";
+  const featureRow = head + "\trefs/heads/" + branch;
+  let refs = baseRow;
+  const read = () =>
+    issueDestination(a, {}, {
+      inspect: () => Promise.resolve(checkout),
+      git: (_cwd, args) =>
+        Promise.resolve(new TextEncoder().encode(args[0] === "ls-remote" ? refs : branch)),
+      read: () =>
+        Promise.resolve({
+          number: 19,
+          title: "Example",
+          state: "open",
+          owner: "fixture",
+          draft: true,
+          repository,
+          headRepository: repository,
+          headBranch: branch,
+          head,
+          base: tip,
+          baseBranch: target,
+        }),
+    });
+  assertEquals(await read(), { repository, branch, target, targetTip: tip, remote: null });
+  for (const invalid of ["", featureRow, baseRow + "\n" + baseRow, baseRow + "\ninvalid"]) {
+    refs = invalid;
+    await assertRejects(read);
+  }
+  refs = baseRow + "\n" + featureRow;
+  a.pullRequest = { number: 19, verifiedHead: head, baseBranch: target };
+  assertEquals((await read()).remote, head);
+  refs = baseRow;
+  await assertRejects(read, Error, "destination");
+  a.pullRequest.verifiedHead = tip;
+  await assertRejects(read, Error, "PR changed");
+  a.worktreeDigest = "b".repeat(64);
+  await assertRejects(read, Error, "checkout changed");
+});
