@@ -2603,8 +2603,21 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
     "For a standalone call, in the session Josh typed into, before any worktree, helper or edit:",
   ],
   [
-    "dirty worktree guard",
-    "if it prints anything or cannot be read, stop and name that worktree.",
+    "worktree check",
+    'deno task --config ~/WebJamApps/web-jam-tools/deno.json fix-pr:check-worktrees --repo-dir "$HOME/WebJamApps/<Repo>" --branch "<branch>" --pr <number>',
+  ],
+  [
+    "worktree refusal",
+    "If `fix-pr:check-worktrees` fails, stop and report the conflicting path or failed operation.",
+  ],
+  [
+    "local skip report",
+    "each skipped path and reason to Josh locally only, including when the run stops early.",
+  ],
+  ["worktree protection", "prunes or forces past a registration, ignores a lock"],
+  [
+    "all tools check worktrees",
+    "| Worktree records | `fix-pr:check-worktrees` after fetch, report skips locally | the same | the same |",
   ],
   [
     "throwaway fix branch",
@@ -2722,13 +2735,16 @@ Deno.test("fix-pr rule check fails when the helper rule is dropped (web-jam-tool
   assertThrows(() => assertFixPrSkillRules(unasked), Error, "helper he did not ask for");
 });
 
-Deno.test("fix-pr rule check fails when the dirty worktree guard is dropped (web-jam-tools#1998)", () => {
-  const unguarded = FIX_PR_TEXT.replace(
-    /if it prints anything or cannot be read,\s+stop and name that\s+worktree\./,
-    "",
-  );
-  assert(unguarded !== FIX_PR_TEXT, "fixture must actually drop the guard");
-  assertThrows(() => assertFixPrSkillRules(unguarded), Error, "dirty worktree guard");
+Deno.test("fix-pr checks registrations after fetch and before protecting unpushed commits", () => {
+  const fetch = FIX_PR_TEXT.indexOf("fetch origin dev <branch>");
+  const check = FIX_PR_TEXT.indexOf("fix-pr:check-worktrees");
+  const commits = FIX_PR_TEXT.indexOf("rev-list origin/<branch>..fix-pr/<number>");
+  assert(fetch >= 0 && fetch < check && check < commits);
+  for (const [rule, phrase] of FIX_PR_RULES) {
+    if (!/worktree|local skip/.test(rule)) continue;
+    const unguarded = FIX_PR_TEXT.replace(/\s+/g, " ").replace(phrase, "");
+    assertThrows(() => assertFixPrSkillRules(unguarded), Error, rule);
+  }
 });
 
 Deno.test("fix-pr rule check fails when the unpushed commits guard is dropped (web-jam-tools#1998)", () => {
