@@ -144,6 +144,11 @@ const BODY = "/work/body.md", CHECKOUT = `${PARENT}/checkout`;
 for (const dir of [PARENT, CHECKOUT, `${CHECKOUT}-2`]) {
   await Deno.mkdir(`${dir}/.git`, { recursive: true });
 }
+await Deno.mkdir(`${CHECKOUT}-2/src`);
+await Deno.symlink(`${CHECKOUT}-2/src`, `${CHECKOUT}/link`);
+const REAL = `${PARENT}/real.md`, LINKED = `${PARENT}/linked.md`;
+await Deno.writeTextFile(REAL, "text");
+await Deno.symlink(REAL, LINKED);
 globalThis.addEventListener("unload", () => Deno.removeSync(PARENT, { recursive: true }));
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const TASK = `deno task --config ${ROOT}/deno.json`, SCRIPTS = `${ROOT}/scripts`;
@@ -241,6 +246,30 @@ const shell = (model: string, command: string, options = {}) =>
 const commit = (model: string, options = {}, dir = CHECKOUT) =>
   shell(model, `cd ${dir} && git commit -qm x`, options);
 const later = { at: "2026-12-21T11:00:00Z" };
+/** A command that Claude Code moved to the background, with the notice of its end if it has one. */
+const background = (model: string, command: string, ending?: string, asked = true) => {
+  const [use, result] = call(
+    model,
+    "Bash",
+    { command, ...(asked ? { run_in_background: true } : {}) },
+    later,
+  );
+  const id = (use.message as { content: { id: string }[] }).content[0].id;
+  const content = `<task-notification>\n<tool-use-id>${id}</tool-use-id>\n` +
+    `<summary>Background command "x" ${ending}</summary>\n</task-notification>`;
+  return [
+    use,
+    { ...result, toolUseResult: { backgroundTaskId: "b1" } },
+    ...(ending
+      ? [{
+        type: "user",
+        origin: { kind: "task-notification" },
+        timestamp: "2026-12-21T11:30:00Z",
+        message: { role: "user", content },
+      }]
+      : []),
+  ];
+};
 const unfinished = { ...later, failed: null };
 /** A call that starts and finishes at these seconds. */
 const span = (start: number, finish: number) => ({
@@ -308,6 +337,15 @@ for (
       `${TASK} push --fix-comment=${BODY}`,
       `${TASK} push --fix-comment ${BODY} --repo-dir /work`,
       `${TASK} push --director-run 1 --fix-comment ${BODY}`,
+      // These cannot be running a signer, or nothing shows that they are.
+      `command -v ${POST}`,
+      `false && ${POST}`,
+      `date && ${POST}`,
+      `cd /missing && ${POST}`,
+      `true || ${POST}`,
+      `if true; then bash -c "${POST}"; fi`,
+      `OUT=$(${POST}); echo "$OUT"`,
+      `env -C /work deno run -A ${SCRIPTS}/post-pr-review.ts --body-file body.md`,
       // Only a script or task that exists in this checkout can have asked for the signature.
       `${TASK} design:post-pr-review --body-file ${BODY}`,
       `bash /tmp/post-pr-review.sh --body-file ${BODY}`,
@@ -325,14 +363,9 @@ for (
     ) => [`nobody while a helper only runs: ${command}`, [OPUS], running(S55, command), FILE, []]),
     ...[
       `timeout 60 ${POST} 2>&1 | tail -3`,
-      `cd ${ROOT} && OUT=$(deno task post-pr-review --body-file ${
-        relative(ROOT, BODY)
-      }); echo "$OUT"`,
-      `if true; then bash -c "${POST}"; fi`,
+      `cd ${ROOT} && deno task post-pr-review --body-file ${relative(ROOT, BODY)} && date`,
       `${TASK} post-pr-review --body-file=/other.md --body-file ${BODY}`,
       `cd ${ROOT}/src && deno run -A ../scripts/post-pr-comment.ts --repo x --body-file ${BODY}`,
-      `cd /work && deno run -A ${SCRIPTS}/post-pr-comment.ts --body-file body.md`,
-      `env -C /work deno run -A ${SCRIPTS}/post-pr-review.ts --body-file body.md`,
       `deno task -q -c ${ROOT}/deno.json edit-issue --issue 7 -F ${BODY}`,
       `${TASK} edit-issue --issue 7 -F${BODY}`,
       `${TASK} create-issue --title x --body-file=${BODY}`,
@@ -384,6 +417,88 @@ for (
       [SONNET55],
     ],
     ["a shell writer", call(S55, "Bash", { command: "cat > body.md" }), [S56], FILE, [SONNET55]],
+    ...[
+      [DIR, `git -C ${CHECKOUT} commit -m x`, commit(S55)],
+      [FILE, "date > body.md", wrote(S55)],
+    ].flatMap(([work, command, before]) =>
+      ([
+        ["nobody while a background command may still do the work", undefined, true, []],
+        ["nobody while a command moved to the background may do it", undefined, false, []],
+        ["nobody after a background command failed", "failed with exit code 1", true, []],
+        ["the background command that finished", "completed (exit code 0)", true, [SONNET56]],
+      ] as const).map(([name, ending, asked, signs]) => [
+        `${name}: ${command}`,
+        before,
+        background(S56, command as string, ending, asked),
+        work,
+        signs,
+      ])
+    ),
+    [
+      "nobody when only a started background command ran",
+      [OPUS],
+      background(S56, "date > body.md"),
+      FILE,
+      [],
+    ],
+    ...[
+      ["the writer who quotes part of the name", 'echo x > "body".md'],
+      ["the writer who adds text", "echo x >> body.md"],
+    ].map(([name, command]) => [name, wrote(S55), shell(S56, command, later), FILE, [SONNET56]]),
+    ...[
+      "cat /dev/null >> body.md",
+      'echo x > "body".md; date',
+      "date; echo x > bod\\\ny.md",
+      "ls body.md; echo x > b*.md",
+    ].map((command) => [
+      `nobody after another version may have changed the file: ${command}`,
+      wrote(S55),
+      shell(S56, command, later),
+      FILE,
+      [],
+    ]),
+    ...["git -C link commit -m x", "cd link && git commit -m x"].map((command) => [
+      `the earlier committer, never one in the checkout a link leads to: ${command}`,
+      commit(S55),
+      shell(S56, command, { ...later, cwd: CHECKOUT }),
+      DIR,
+      [SONNET55],
+    ]),
+    ["the writer through a link", wrote(S55, REAL), shell(S56, `date > ${LINKED}`, later), {
+      files: [REAL],
+    }, [SONNET56]],
+    ["the editor through a link", wrote(S55, REAL), wrote(S56, LINKED, later), { files: [REAL] }, [
+      SONNET56,
+    ]],
+    ...[
+      `${TASK} post-pr-review --body-file ${LINKED}`,
+      `cd ${PARENT} && deno run -A ${SCRIPTS}/post-pr-comment.ts --body-file linked.md`,
+    ].map((command) => [
+      `the helper signing a file through a link: ${command}`,
+      [OPUS],
+      running(S55, command),
+      { files: [REAL] },
+      [SONNET55],
+    ]),
+    // Claude Code does not mark these results as errors, although the command did not exit with 0.
+    ...[
+      { returnCodeInterpretation: "No matches found" },
+      { interrupted: true },
+    ].flatMap((toolUseResult) =>
+      ([
+        [DIR, `git -C ${CHECKOUT} commit -m x && grep -q x y`, commit(S55)],
+        [FILE, "date > body.md && grep -q x y", wrote(S55)],
+      ] as const).map(([work, command, before]) => {
+        const [use, result] = shell(S56, command, later);
+        return [
+          `nobody after a command with ${Object.keys(toolUseResult)[0]}: ${command}`,
+          before,
+          [use, { ...result, toolUseResult }],
+          work,
+          [],
+        ] as const;
+      })
+    ),
     ["the session, never an unrelated helper", wrote(S56), [S55], FILE, [SONNET56]],
     ["the session running the command", running(S56, POST), [S55], FILE, [SONNET56]],
     ["nobody after a failed write", [...wrote(S55, BODY, { failed: true }), OPUS], [], FILE, []],
@@ -402,11 +517,11 @@ for (
       [SONNET56],
     ],
     [
-      "the writer whose one command also posts",
+      "nobody while one command still writes the text and posts it",
       [OPUS],
       shell(S55, `date > body.md; ${POST}`, unfinished),
       FILE,
-      [SONNET55],
+      [],
     ],
     [
       "nobody when another model's posting command may rewrite it",
@@ -435,6 +550,8 @@ for (
       "true && cd /work/src; cp a.md ../body.md",
       "if cp a.md body.md; then date; fi",
       "! cp a.md body.md || date",
+      'if echo "a"\nthen cp a.md body.md\nfi',
+      "date | exit 0\ncp a.md body.md",
       "bash -c '! time cp a.md body.md; date'",
       'F=$(basename /work/body.md); date > "$F"',
       "bash -c 'echo x' > body.md || true",
@@ -637,6 +754,8 @@ for (
       `bash <<'EOF'\ngit -C ${CHECKOUT} commit -m x\nEOF`,
       `python3 - <<'EOF'\nrun(["git", "commit"], cwd="${CHECKOUT}")\nEOF`,
       `git submodule foreach "git commit -m x"`,
+      `git -C ${CHECKOUT} com\\\nmit -m x`,
+      `C=com; git -C ${CHECKOUT} "$C"mit -m x`,
       `ssh host "git -C ${CHECKOUT} commit -m x"`,
     ].map((
       command,

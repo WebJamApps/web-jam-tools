@@ -1,6 +1,6 @@
 // web-jam-tools#2475: a plain command's success proves exactly what it did; nothing else is read.
 import { assertEquals } from "@std/assert";
-import { commitFolder, plainSteps } from "../src/shared/plain_command.ts";
+import { commitFolder, mayCommit, plainSteps } from "../src/shared/plain_command.ts";
 
 const read = (command: string) => plainSteps(command, "/w", "/h");
 
@@ -8,6 +8,7 @@ Deno.test("a plain command is read as Bash runs it", () => {
   const cases: [string, string[], string?, string?][] = [
     ["  git add -A\n", ["git", "add", "-A"]],
     ['echo \'a $b\' "c \\"d\\$" e\'f\'"g"', ["echo", "a $b", 'c "d$', "efg"]],
+    ["a b#1 c", ["a", "b#1", "c"]],
     ["ls ~ ~/x a~", ["ls", "/h", "/h/x"]],
     ["echo 2 > f", ["echo", "2"], "/w/f"],
     ["git status \\\n  -s 2>&1", ["git", "status", "-s"]],
@@ -16,12 +17,17 @@ Deno.test("a plain command is read as Bash runs it", () => {
   ];
   for (const [command, argv, output, input] of cases) {
     if (command.includes("a~")) assertEquals(read(command), undefined, command);
-    else assertEquals(read(command), [{ argv, cwd: "/w", output, input }], command);
+    else {assertEquals(
+        read(command),
+        [{ argv, cwd: "/w", output, opened: undefined, input }],
+        command,
+      );}
   }
   assertEquals(read("cd a && cd ../b &&\n ls > c")?.at(-1), {
     argv: ["ls"],
     cwd: "/w/b",
     output: "/w/b/c",
+    opened: undefined,
     input: undefined,
   });
 });
@@ -81,6 +87,34 @@ for (
     assertEquals(read(command), undefined));
 }
 
+Deno.test("an append is a sure write only when it surely adds text", () => {
+  const cases: [string, "output" | "opened"][] = [
+    ["cat /dev/null > f", "output"],
+    ["echo >> f", "output"],
+    ["cat <<'E' >> f\nx\nE", "output"],
+    ["cat <<'E' >> f\nE", "opened"],
+    ["cat a <<'E' >> f\nx\nE", "opened"],
+    ["cat /dev/null >> f", "opened"],
+    ["echo -n '' >> f", "opened"],
+    ["date >> f", "opened"],
+  ];
+  for (const [command, kind] of cases) assertEquals(read(command)![0][kind], "/w/f", command);
+});
+
+Deno.test("a git command that is not spelled out may be a commit", () => {
+  for (
+    const [text, may] of [
+      ["git com\\\nmit -m x", true],
+      ['g""it com\\mit', true],
+      ["git -C a com$X", true],
+      ["git $X; date", true],
+      ["git {commit,-m,x}", true],
+      ["git -C $D status; date", false],
+      ['git -C "$D" -c a=$B log | head', false],
+    ] as const
+  ) assertEquals(mayCommit(text), may, text);
+});
+
 Deno.test("a step commits only with options known to leave it committing", () => {
   const cases: [string, string | false | null][] = [
     ["git commit -m x", "/w"],
@@ -111,6 +145,8 @@ Deno.test("a folder above a link is the one git and a redirection really use", a
     await Deno.mkdir(`${root}/w`);
     await Deno.symlink(`${root}/real/inner`, `${root}/w/link`);
     const last = (command: string) => plainSteps(command, `${root}/w`, "/h")!.at(-1)!;
+    assertEquals(commitFolder(last("git -C link commit -m x")), `${root}/real/inner`);
+    assertEquals(commitFolder(last("cd link && git commit -m x")), `${root}/real/inner`);
     assertEquals(commitFolder(last("git -C link/.. commit -m x")), `${root}/real`);
     assertEquals(commitFolder(last("cd link && git -C .. commit -m x")), `${root}/real`);
     assertEquals(last("date > link/../f").output, `${root}/real/f`);

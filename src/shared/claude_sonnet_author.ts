@@ -6,15 +6,8 @@
  * in the session therefore proves nothing about this work (web-jam-tools#2475).
  */
 import { basename, dirname, join, resolve } from "@std/path";
-import { analyzeBashWrites, withoutRedirections } from "../../hooks/lib/bash_write_targets.ts";
-import {
-  ASSIGN_RE,
-  commandPartsInFolders,
-  readInterpreterScript,
-  resolveCommandPath,
-  resolveWrapperLayer,
-  splitShellTokens,
-} from "../../hooks/lib/normalize_command.ts";
+import { analyzeBashWrites } from "../../hooks/lib/bash_write_targets.ts";
+import { readInterpreterScript, resolveCommandPath } from "../../hooks/lib/normalize_command.ts";
 import {
   parseTranscriptJsonl,
   type TranscriptContentBlock,
@@ -40,7 +33,14 @@ import {
   parseReviewArgs,
   takeRepoDir,
 } from "./signing_args.ts";
-import { commitFolder, MAY_COMMIT, plainSteps } from "./plain_command.ts";
+import {
+  commitFolder,
+  mayCommit,
+  physicalPath,
+  type PlainStep,
+  plainSteps,
+  unquoted,
+} from "./plain_command.ts";
 import denoConfig from "../../deno.json" with { type: "json" };
 
 /** A call's own turn reaches the transcript a few seconds after its command starts. */
@@ -58,7 +58,8 @@ interface Call {
   cwd: string;
   name: string;
   input: Record<string, unknown>;
-  state: "running" | "done" | "failed";
+  /** A background call has only been started; the record of its end says how it finished. */
+  state: "running" | "background" | "done" | "failed";
 }
 interface SessionRecord {
   calls: Call[];
@@ -69,14 +70,47 @@ interface SessionRecord {
 const blocks = (entry: TranscriptEntry): TranscriptContentBlock[] =>
   Array.isArray(entry.message?.content) ? entry.message.content : [];
 
+/** The record of a background command's end, which names the call that started it. */
+const ENDED = /<tool-use-id>([^<]+)<\/tool-use-id>[^]*?<\/task-notification>/g;
+
 function readRecord(text: string, transcript: string, helper: boolean): SessionRecord {
   const calls = new Map<string, Call>();
   let newest: string | undefined;
   for (const [line, entry] of parseTranscriptJsonl(text).entries()) {
+    const { origin, toolUseResult } = entry as {
+      origin?: { kind?: string };
+      toolUseResult?: {
+        backgroundTaskId?: string;
+        interrupted?: boolean;
+        returnCodeInterpretation?: string;
+        hiddenRunFailure?: unknown;
+      };
+    };
+    const note = origin?.kind === "task-notification" ? entry.message?.content : undefined;
+    for (const [ended, id] of typeof note === "string" ? note.matchAll(ENDED) : []) {
+      const call = calls.get(id);
+      if (call?.state !== "background") continue;
+      call.state = / completed \(exit code 0\)<\/summary>/.test(ended) ? "done" : "failed";
+      call.end = Date.parse(String(entry.timestamp)) || Infinity;
+      call.lines.end = line;
+    }
     for (const block of blocks(entry)) {
       const call = block.type === "tool_result" && calls.get(String(block.tool_use_id));
       if (!call) continue;
-      call.state = block.is_error === true ? "failed" : "done";
+      // A command that ends in `grep` or `test` is not marked as an error when it exits with 1, even
+      // when an earlier step is what failed; only this note says that it did not exit with 0.
+      const { interrupted, returnCodeInterpretation, hiddenRunFailure } = toolUseResult ?? {};
+      call.state = block.is_error === true || interrupted || returnCodeInterpretation ||
+          hiddenRunFailure
+        ? "failed"
+        : "done";
+      // Its result says only that it started, whether it was asked for or happened after a while.
+      if (
+        call.state === "done" && (call.input.run_in_background || toolUseResult?.backgroundTaskId)
+      ) {
+        call.state = "background";
+        continue;
+      }
       call.end = Date.parse(String(entry.timestamp)) || Infinity;
       call.lines.end = line;
     }
@@ -134,15 +168,13 @@ const SIGNERS: Record<string, (args: string[]) => Signature | undefined> = {
       ? { file: filePlanPath(parseFilePlanFlags(args)) }
       : undefined,
 };
-const SHELL_KEYWORD = /^(?:if|then|elif|else|while|until|do|time|!|\{)$/;
-/** The same words in front of a command, wherever one can start. */
+/** Shell keywords in front of a command, wherever one can start. */
 const LEADING_KEYWORDS =
-  /(^|[;&|(\n'"])((?:\s*(?:if|then|elif|else|while|until|do|time|!|\{)(?=\s))+)/g;
-const SHELL = /^(?:ba|da|a|k|z)?sh$/;
+  /(^|[;&|(\n'"])(\s*)(?:(?:if|then|elif|else|while|until|do|time|!|\{)\s+)+/g;
 
 /** The checkout holding `path`, or undefined when none is on disk. */
 function checkoutOf(path: string): string | undefined {
-  for (let dir = path;; dir = dirname(dir)) {
+  for (let dir = physicalPath("/", path);; dir = dirname(dir)) {
     try {
       Deno.statSync(join(dir, ".git"));
       return Deno.realPathSync(dir);
@@ -154,7 +186,9 @@ function checkoutOf(path: string): string | undefined {
 /** Compare whole checkouts, so neither a sibling nor a worktree nested inside one counts. */
 function inCheckout(path: string, dir: string): boolean {
   const [own, signed] = [checkoutOf(path), checkoutOf(dir)];
-  return own && signed ? own === signed : path === dir || path.startsWith(`${dir}/`);
+  return own && signed
+    ? own === signed
+    : `${physicalPath("/", path)}/`.startsWith(`${physicalPath("/", dir)}/`);
 }
 
 /** The Bash command with its variables that hold one literal value written out. */
@@ -174,53 +208,6 @@ function bashCommand(call: Call): string | undefined {
     /\$(?:\{(\w+)\}|(\w+))/g,
     (whole, braced, plain) => values.get(braced ?? plain) ?? whole,
   );
-}
-
-interface SimpleCommand {
-  argv: string[];
-  /** The folder it runs in, or null when that is not known. */
-  cwd: string | null;
-}
-
-/**
- * Each command a Bash call names on this computer, whether or not it runs. This finds the running
- * call that asked for a signature; it is never evidence of finished work.
- */
-function commandsIn(
-  command: string,
-  cwd: string | null,
-  home: string,
-  depth = 0,
-): SimpleCommand[] {
-  if (depth > 6) return [];
-  return commandPartsInFolders(command, cwd, home).flatMap((part) => {
-    if (part.script) return [];
-    const words = withoutRedirections(splitShellTokens(part.text));
-    const first = words.findIndex((word) => !SHELL_KEYWORD.test(word));
-    let rest = first < 0 ? [] : words.slice(first), folder = part.cwd;
-    while (true) {
-      const at = rest.findIndex((token) => !ASSIGN_RE.test(token));
-      if (at < 0) return [];
-      const layer = resolveWrapperLayer(rest), name = basename(rest[at]);
-      if (!layer) return [{ argv: rest.slice(at), cwd: folder }];
-      if (layer.kind === "nested") {
-        if (name === "ssh") return [];
-        // The shared parser joins a shell's script and the arguments after it.
-        const script = SHELL.test(name) ? rest[at + 2] : layer.command;
-        return commandsIn(script, folder, home, depth + 1);
-      }
-      if (name === "env") {
-        // One `env` uses its last folder; the next one starts from there.
-        const options = rest.slice(at + 1, rest.length - layer.argv.length);
-        const move = options.findLastIndex((token) => /^(?:-C|--chdir)/.test(token));
-        if (move >= 0) {
-          const attached = options[move].match(/^(?:-C|--chdir=)([^]+)/)?.[1];
-          folder = resolveCommandPath(attached ?? options[move + 1] ?? "", folder, home);
-        }
-      }
-      rest = layer.argv;
-    }
-  });
 }
 
 const realPath = (path: string | null): string | undefined => {
@@ -246,7 +233,7 @@ function nearestConfig(cwd: string | null): string | undefined {
  * and tasks count: the signature being checked was asked for by one of them.
  */
 function signature(
-  { argv, cwd }: SimpleCommand,
+  { argv, cwd }: { argv: string[]; cwd: string | null },
   home: string,
 ): Signature & { cwd: string | null } | undefined {
   const root = realPath(new URL("../../", import.meta.url).pathname)!;
@@ -265,9 +252,11 @@ function signature(
     const task = (denoConfig.tasks as Record<string, string>)[argv[i]];
     if (path !== join(root, "deno.json") || !task) return undefined;
     // A task runs in the folder of its configuration, with the given arguments added at its end.
-    const [command, ...others] = commandsIn(task, root, home);
-    if (!command || others.length || command.argv[1] === "task") return undefined;
-    return signature({ argv: [...command.argv, ...argv.slice(i + 1)], cwd: root }, home);
+    const [, runner, file, fixed] =
+      task.match(/^(deno run|bash) (?:.*? )??((?:src|scripts)\/\S+)((?: [\w-]+)*)$/) ?? [];
+    if (!file) return undefined;
+    const given = [...fixed.split(" ").filter(Boolean), ...argv.slice(i + 1)];
+    return signature({ argv: [...runner.split(" "), file, ...given], cwd: root }, home);
   }
   let script: string | undefined, args = argv.slice(1), extension: string | undefined;
   if (["bash", "sh"].includes(tool)) [script, extension] = [args.shift(), ".sh"];
@@ -286,7 +275,7 @@ function signature(
 function editedFile(call: Call): string | undefined {
   const target = call.input.file_path ?? call.input.notebook_path;
   return EDIT_TOOLS.includes(call.name) && typeof target === "string"
-    ? resolve(call.cwd, target)
+    ? physicalPath(call.cwd, target)
     : undefined;
 }
 
@@ -298,27 +287,34 @@ function wroteFile(call: Call, files: string[], home: string): boolean | null {
   const edited = editedFile(call);
   if (edited) return files.includes(edited);
   const command = bashCommand(call);
-  const names = files.map((file) => basename(file));
-  if (!command || !names.some((name) => command.includes(name))) return false;
+  if (!command) return false;
   const steps = plainSteps(String(call.input.command), call.cwd, home);
-  if (steps?.some((step) => step.output !== undefined && files.includes(step.output))) {
+  if (steps?.some(({ output }) => output !== undefined && files.includes(output))) {
     return call.state === "done" || null;
   }
-  // What a command redirects to is read from its text alone, where a name still in a variable, or
-  // the same name in another folder, may be this file.
-  const redirected = [...command.matchAll(/>[|&]?\s*((?:"[^"]*"|'[^']*'|[^\s"';|&()<>])+)/g)];
-  if (!steps && redirected.some(([, to]) => /[$`]/.test(to) || names.some((n) => to.includes(n)))) {
+  if (steps?.some(({ opened }) => opened !== undefined && files.includes(opened))) return null;
+  // Any other command can only be known to write this file when it names it.
+  const names = files.map((file) => basename(file)), text = unquoted(command);
+  if (!names.some((name) => text.includes(name))) return false;
+  // What a command redirects to is read from its text alone, where a name the shell still has to
+  // fill in, or the same name in another folder, may be this file.
+  const redirected = [
+    ...command.matchAll(/>[|&]?\s*((?:"[^"]*"|'[^']*'|\\[^]|[^\s"'\\;|&()<>])+)/g),
+  ].map(([, target]) => unquoted(target));
+  if (!steps && redirected.some((to) => /[$`*?[{]/.test(to) || names.some((n) => to.includes(n)))) {
     return null;
   }
-  // The shared reader looks for a write only at the start of a command.
-  const writes = [command, command.replace(LEADING_KEYWORDS, "$1")]
+  // The shared reader looks for a write only at the start of a command, and not after an `exit`. In
+  // a command that is not plain, that may have ended only a part of it, so each piece is read alone.
+  const started = command.replace(LEADING_KEYWORDS, "$1$2");
+  const writes = [command, started, ...(steps ? [] : started.split(/[;&|\n(){}]+/))]
     .map((text) => analyzeBashWrites(text, { cwd: call.cwd, home }));
   // The folder a command changes to may be misread, so there only the file's name tells it apart.
   const moves = !steps && /\b(?:cd|pushd|popd)\b|\s(?:-C|--chdir)/.test(command);
   const wrote = writes.some(({ targets, replacedEntries, unknownDirectory }) =>
     !steps && unknownDirectory ||
     [...targets, ...replacedEntries].some((path) =>
-      files.includes(resolve(path)) || moves && names.includes(basename(path))
+      files.includes(physicalPath(call.cwd, path)) || moves && names.includes(basename(path))
     )
   );
   return wrote ? null : false;
@@ -334,7 +330,7 @@ function changedCheckout(call: Call, dir: string, home: string): boolean | null 
   const { command } = call.input;
   if (call.name !== "Bash" || typeof command !== "string") return false;
   const steps = plainSteps(command, call.cwd, home);
-  if (!steps) return MAY_COMMIT.test(command.replace(/[\\'"]/g, "")) ? null : false;
+  if (!steps) return mayCommit(command) ? null : false;
   const changed = steps.map((step) => {
     const folder = commitFolder(step);
     return typeof folder === "string" ? inCheckout(folder, dir) : folder;
@@ -343,25 +339,50 @@ function changedCheckout(call: Call, dir: string, home: string): boolean | null 
   return changed.includes(null) ? null : false;
 }
 
+/** Shortens what a command prints, and leaves everything else about it alone. */
+const SHOWN_IN_PART = /\s*\|\s*(?:tail|head)(?:\s+-\w+)*(?:\s+\d+)?\s*$/;
+/** The scripts that sign, and the tasks that run them. */
+const SIGNER_FILES = Object.keys(SIGNERS).map((path) => basename(path));
+const SIGNER_TASKS = Object.entries(denoConfig.tasks as Record<string, string>)
+  .filter(([, task]) => Object.keys(SIGNERS).some((path) => task.includes(path)))
+  .map(([name]) => name);
+
 /**
- * Whether this call is still running the command that asked for the signature: a signing command
- * given a signed file or, when no file holds the text, given this author in the signed checkout.
+ * Whether this call is running the command that asked for the signature: a signing command given a
+ * signed file or, when no file holds the text, given this author in the signed checkout. That is
+ * certain only for a plain command that does nothing before it but change folder. For any other
+ * command that names a signer, and so may be running it, this is null.
  */
-function signing(call: Call, typed: string, work: SignedWork, home: string): boolean {
-  const command = call.state === "running" ? bashCommand(call) : undefined;
-  if (!command) return false;
-  const files = (work.files ?? []).map((file) => resolve(file));
-  return commandsIn(command, call.cwd, home).some((item) => {
-    const signed = signature(item, home);
+function signing(call: Call, typed: string, work: SignedWork, home: string): boolean | null {
+  const { command } = call.input;
+  if (call.state !== "running" || call.name !== "Bash" || typeof command !== "string") return false;
+  const files = (work.files ?? []).map((file) => physicalPath(Deno.cwd(), file));
+  const names = (text: string) =>
+    (SIGNER_FILES.some((name) => text.includes(name)) ||
+      /\bdeno\b/.test(text) && SIGNER_TASKS.some((name) => text.includes(name))) &&
+    (!files.length || files.some((file) => text.includes(basename(file))));
+  const steps = plainSteps(command.replace(SHOWN_IN_PART, ""), call.cwd, home);
+  if (!steps) return names(unquoted(command)) ? null : false;
+  const asks = ({ argv, cwd }: PlainStep): boolean => {
+    const limited = argv[0] === "timeout" && /^\d+[smh]?$/.test(argv[1]) && argv[2];
+    const signed = signature({ argv: limited ? argv.slice(2) : argv, cwd }, home);
     if (!signed) return false;
     if (files.length) {
-      const { file, from, cwd } = signed;
-      const folder = from === undefined ? cwd : resolveCommandPath(from, cwd, home);
-      return files.includes(resolveCommandPath(file ?? "", folder, home) ?? "");
+      const from = signed.from === undefined
+        ? signed.cwd
+        : resolveCommandPath(signed.from, signed.cwd, home, true);
+      const file = resolveCommandPath(signed.file ?? "", from, home, true);
+      return file !== null && files.includes(physicalPath("/", file));
     }
     return !signed.file && signed.author === typed &&
-      (!work.dir || item.cwd !== null && inCheckout(item.cwd, resolve(work.dir)));
-  });
+      (!work.dir || inCheckout(cwd, resolve(work.dir)));
+  };
+  const first = steps.findIndex(({ argv }) => argv[0] !== "cd");
+  if (first < 0 || first > 0 && !realPath(steps[first].cwd)) return false;
+  if (asks(steps[first])) return true;
+  const passesOn = ({ argv }: PlainStep) =>
+    /^(?:env|nohup|nice|timeout|xargs|(?:ba|da)?sh)$/.test(argv[0]) && names(argv.join(" "));
+  return steps.some((step) => asks(step) || passesOn(step)) ? null : false;
 }
 
 const REDO =
@@ -441,7 +462,7 @@ export async function verifyClaudeSonnetAuthor(
   };
 
   const deadline = Date.now() + (options.callWaitMs ?? CALL_WAIT_MS);
-  const files = (work.files ?? []).map((file) => resolve(file));
+  const files = (work.files ?? []).map((file) => physicalPath(Deno.cwd(), file));
   const dir = work.dir && resolve(work.dir);
   const matches = ({ call }: Evidence) => matchesClaudeModel(call.model, entry);
   // Every pass decides from one reading of the records, so new evidence is never half used.
@@ -449,7 +470,8 @@ export async function verifyClaudeSonnetAuthor(
     const expired = Date.now() >= deadline;
     const records = await load();
     const calls = records.flatMap((record) => record.calls);
-    const signers = new Set(calls.filter((call) => signing(call, typed, work, home)));
+    const signs = new Map(calls.map((call) => [call, signing(call, typed, work, home)]));
+    const signers = new Set(calls.filter((call) => signs.get(call) !== false));
     const writes = calls.flatMap((call) => {
       const wrote = wroteFile(call, files, home);
       return wrote === false ? [] : [{ call, certain: wrote === true && call.state === "done" }];
@@ -463,7 +485,7 @@ export async function verifyClaudeSonnetAuthor(
     const written = possiblyLast(
       writes.filter(({ call }) =>
         call.state === "done" ||
-        call.name === "Bash" && (call.state === "failed" || signers.has(call))
+        call.name === "Bash" && (call.state !== "running" || signers.has(call))
       ),
     );
     if (!work.fix && written.some((item) => !item.certain && !matches(item))) {
@@ -508,11 +530,14 @@ export async function verifyClaudeSonnetAuthor(
     }
     const models = new Set([...signers].map((call) => call.model));
     if (models.size > 1) throw refuse("two running turns on different models could be signing");
-    if (models.size === 1) return check([...models], "the turn signing this work", hint);
+    if ([...signs.values()].includes(true)) {
+      return check([...models], "the turn signing this work", hint);
+    }
     if (expired) {
       throw refuse(
         "no recorded turn wrote this work or is running this command. Write the body to a file " +
-          "first, then sign from the session or helper that did the work, naming that file directly",
+          "first, then sign from the session or helper that did the work, in a plain command that " +
+          "names that file directly",
       );
     }
     await new Promise((done) => setTimeout(done, POLL_MS));

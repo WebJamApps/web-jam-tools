@@ -10,8 +10,10 @@ export interface PlainStep {
   argv: string[];
   /** The folder the step runs in. */
   cwd: string;
-  /** The file that receives the step's output. */
+  /** The file the step surely wrote: one it emptied first, or added text to. */
   output?: string;
+  /** A file it opened to add to, although it may have added nothing. */
+  opened?: string;
   /** The text the step is given to read. */
   input?: string;
 }
@@ -36,7 +38,8 @@ const OUTPUT = />>?[ \t]*(?![&|(>])/y;
 const ERRORS = /2>(?:&1|[ \t]*\/dev\/null)(?=\s|$)/y;
 const HOME = /~(?=[/\s]|$)/y;
 const FRAGMENTS: [RegExp, (text: string) => string][] = [
-  [/[\w@%+=:,./^-]+/y, (text) => text],
+  // A `#` starts a comment only at the start of a word.
+  [/[\w@%+=:,./^-][\w@%+=:,./^#-]*/y, (text) => text],
   [/'[^']*'/y, (text) => text.slice(1, -1)],
   [
     /"(?:[^"$`\\]|\\["$`\\])*"/y,
@@ -44,17 +47,21 @@ const FRAGMENTS: [RegExp, (text: string) => string][] = [
   ],
 ];
 
-/** The folder a program opens: unlike `cd`, it follows a link before going up from it. */
-function openedFolder(from: string, path: string): string {
-  if (!path.split("/").includes("..")) return resolve(from, path);
-  return path.split("/").reduce((folder, name) => {
-    if (name !== "..") return join(folder, name);
+/** Where a program that opens `path` really gets to: every link is followed, before any `..`. */
+export function physicalPath(from: string, path: string): string {
+  const real = (at: string): string => {
     try {
-      return dirname(Deno.realPathSync(folder));
-    } catch {
-      return dirname(folder); // It is gone, so only its name is left to go by.
+      return Deno.realPathSync(at);
+    } catch { // Nothing is there now, so only its name is left to go by.
+      return at === dirname(at) ? at : join(real(dirname(at)), basename(at));
     }
-  }, path.startsWith("/") ? "/" : from);
+  };
+  return real(
+    path.split("/").reduce(
+      (at, name) => name === ".." ? dirname(real(at)) : join(at, name),
+      path.startsWith("/") ? "/" : from,
+    ),
+  );
 }
 
 /** The steps of a plain command, or undefined for any other command. */
@@ -93,7 +100,7 @@ export function plainSteps(command: string, cwd: string, home: string): PlainSte
   take(/\s*/y);
   while (true) {
     const argv: string[] = [];
-    let output: string | undefined, delimiter: string | undefined, spaced = true;
+    let target: string | undefined, append = false, delimiter: string | undefined, spaced = true;
     let input: string | undefined;
     let more = false, marker = 0;
     while (true) {
@@ -116,9 +123,11 @@ export function plainSteps(command: string, cwd: string, home: string): PlainSte
       }
       const redirected = take(OUTPUT);
       const text = word();
-      if (text === undefined || redirected && (output !== undefined || !text)) return undefined;
-      if (redirected) output = join(openedFolder(folder, dirname(text)), basename(text));
-      else argv.push(text);
+      if (text === undefined || redirected && (target !== undefined || !text)) return undefined;
+      if (redirected) {
+        target = physicalPath(folder, text);
+        append = redirected[0].startsWith(">>");
+      } else argv.push(text);
     }
     if (delimiter !== undefined) {
       // The text starts on the next line and ends the command.
@@ -132,9 +141,17 @@ export function plainSteps(command: string, cwd: string, home: string): PlainSte
     if (!name || !/^[\w./+-]+$/.test(name) || SHELL_WORDS.has(name)) return undefined;
     // `printf -v` sets a variable, such as the one that says where commands are found.
     if (name === "printf" && argv[1]?.startsWith("-")) return undefined;
-    steps.push({ argv, cwd: folder, output, input });
+    const unsure = append && !(name === "echo" && !argv[1]?.startsWith("-")) &&
+      !(name === "cat" && argv.length === 1 && input);
+    steps.push({
+      argv,
+      cwd: folder,
+      input,
+      output: unsure ? undefined : target,
+      opened: unsure ? target : undefined,
+    });
     if (name === "cd") {
-      if (argv.length !== 2 || !argv[1] || argv[1].startsWith("-") || output) return undefined;
+      if (argv.length !== 2 || !argv[1] || argv[1].startsWith("-") || target) return undefined;
       folder = resolve(folder, argv[1]);
     }
     if (!more) return take(END) ? steps : undefined;
@@ -147,20 +164,30 @@ const COMMIT_OPTION =
 const COMMIT_VALUE = /^(?:-[aqvsn]*m|-F|--(?:message|file|author|date|trailer))$/;
 /** Options with which it only shows what it would do. */
 const SHOWS_ONLY = /^(?:--dry-run|--short|--porcelain(?:=.*)?|--long|--null|-z)$/;
-/** Text that can run a commit, or name one, in a way that is not read here. */
-export const MAY_COMMIT = /\bgit\b[^]*\bcommit\b|\bcommit\b[^]*\bgit\b/;
+/** A command's text with its continued lines joined and its quoting removed. */
+export const unquoted = (text: string): string => text.replace(/\\\n/g, "").replace(/[\\'"]/g, "");
+
+/** Git's subcommand, after the options in front of it. */
+const SUBCOMMAND = /\bgit(?=((?:\s+(?:-[Cc]\s+\S+|-\S+))*))\1\s+(\S+)/g;
+
+/** Whether text that is not read here can run a commit, or a git command it does not spell out. */
+export function mayCommit(text: string): boolean {
+  const plain = unquoted(text);
+  return /\bgit\b[^]*\bcommit\b|\bcommit\b[^]*\bgit\b/.test(plain) ||
+    [...plain.matchAll(SUBCOMMAND)].some(([, , name]) => /[$`*?[{]/.test(name));
+}
 
 /** The folder a step commits in: false when it does not commit, null when that is not known. */
 export function commitFolder({ argv, cwd, input = "" }: PlainStep): string | false | null {
   // Another program may run what it is given.
-  const unread = () => MAY_COMMIT.test(`${argv.join(" ")} ${input}`) ? null : false;
+  const unread = () => mayCommit(`${argv.join(" ")} ${input}`) ? null : false;
   if (/^(?:echo|printf|test|cd|cat)$/.test(argv[0])) return false;
   if (argv[0] !== "git") return unread();
-  let i = 1, folder = cwd;
-  for (; argv[i] === "-C"; i += 2) folder = openedFolder(folder, argv[i + 1] ?? "");
+  let i = 1, folder = physicalPath(cwd, ".");
+  for (; argv[i] === "-C"; i += 2) folder = physicalPath(folder, argv[i + 1] ?? "");
   if (argv[i] !== "commit") {
     // `git log --grep commit` only reads; `git submodule foreach "git commit"` does not.
-    return argv[i]?.startsWith("-") || MAY_COMMIT.test(argv.slice(i).join(" ")) ? unread() : false;
+    return argv[i]?.startsWith("-") || mayCommit(argv.slice(i).join(" ")) ? unread() : false;
   }
   let shows = false;
   for (i++; i < argv.length && argv[i] !== "--"; i++) {
