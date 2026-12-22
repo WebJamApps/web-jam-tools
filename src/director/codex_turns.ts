@@ -17,15 +17,16 @@ export interface CodexTurn {
  */
 export class CodexTurns {
   #turns = new Map<string, CodexTurn>();
-  #open = new Set<CodexTurn>();
+  /** Each start that has not ended. A turn that starts twice is here twice. */
+  #open: CodexTurn[] = [];
   #started = new Set<CodexTurn>();
   #unmarked: CodexTurn | undefined;
-  /** Whether the rollout marks where turns start or end. Older ones do not. */
+  /** Whether the rollout marks turns. Older ones do not, and leave out the turn ID as well. */
   marked = false;
 
   /** The turn in progress. When several are open, none of them is clear. */
   get open(): CodexTurn | undefined {
-    return [...this.#open].at(-1) ?? this.#unmarked;
+    return this.#open.at(-1) ?? this.#unmarked;
   }
 
   observe(entry: Record<string, unknown>): void {
@@ -39,19 +40,22 @@ export class CodexTurns {
     const turn = typeof id === "string" && id.trim() ? this.#turn(id) : undefined;
     if (starts) this.#start(turn ?? { models: new Set(), named: false, clear: false });
     else if (ends) {
-      if (!turn || !this.#open.delete(turn)) {
+      const at = turn ? this.#open.lastIndexOf(turn) : -1;
+      if (at >= 0) this.#open.splice(at, 1);
+      else {
         if (turn) turn.clear = false;
         this.#doubt();
       }
     } else {
       // Codex can leave out the marker for a session's first turn, but still names that turn.
       if (turn && !this.marked && !this.#started.has(turn)) this.#start(turn);
-      if (!turn && !this.marked && this.#open.size === 0) {
+      if (!turn && id !== undefined) this.marked = true;
+      if (!turn && !this.marked && this.#open.length === 0) {
         this.#unmarked = { models: new Set(), named: true, clear: true };
       }
       (turn ?? this.#unmarked)?.models.add(payload?.model);
-      if (turn && this.#open.has(turn)) turn.named = true;
-      if (!turn || [...this.#open].some((other) => other !== turn)) this.#doubt();
+      if (turn && this.#open.includes(turn)) turn.named = true;
+      if (!turn || this.#open.some((other) => other !== turn)) this.#doubt();
     }
     if (starts || ends) this.marked = true;
   }
@@ -71,8 +75,8 @@ export class CodexTurns {
   #start(turn: CodexTurn): void {
     if (this.#started.has(turn)) turn.clear = false;
     this.#started.add(turn);
-    this.#open.add(turn);
-    if (this.#open.size > 1) this.#doubt();
+    this.#open.push(turn);
+    if (this.#open.length > 1) this.#doubt();
   }
 
   /** Something happened that no open turn accounts for, so none of them can be trusted. */
