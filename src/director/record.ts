@@ -286,6 +286,8 @@ export interface Assignment {
     worktreeDigest: string;
     action: "review" | "fix-small" | "fix-implementer" | "repair-base";
     reviewer: string;
+    /** The tool the reviewer was selected on, which decides the allowance it draws on. */
+    reviewerTool?: WorkerRef["tool"];
     launchConsumed?: boolean;
     /** True when Astra performs the review directly inside the coordinator session (0 background places). */
     directReview?: true;
@@ -437,7 +439,7 @@ export interface RunRecord {
     number: number;
     /** The action and the commits it was assessed at. */
     work: string;
-    /** The worker's model and effort, and the reviewers that could check its work. */
+    /** The worker's model and effort, and for a repair the exact reviewer of its work. */
     pair: string;
     minimums: Partial<Record<NonNullable<Assignment["allowance"]>, number>>;
   }>;
@@ -1310,6 +1312,9 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       "repair-base",
     ], `${where}.prAction.action`);
     text(value.prAction.reviewer, `${where}.prAction.reviewer`);
+    if (value.prAction.reviewerTool !== undefined) {
+      oneOf(value.prAction.reviewerTool, TOOLS, `${where}.prAction.reviewerTool`);
+    }
     if ((value.skill === "pr-review") !== (action === "review")) {
       fail(`${where}.prAction.action`, "does not match the skill");
     }
@@ -1529,6 +1534,15 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       ids.add(id);
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
     }
+  }
+  if (Array.isArray(value.startEstimates)) {
+    // Estimates saved before they were tied to exact work cannot be matched to any, so drop them.
+    const bound = value.startEstimates.filter((item: unknown) =>
+      !isObj(item) || Object.keys(item).sort().join(",") !== "minimums,number,repository,skill" ||
+      !["fix-pr", "pr-review"].includes(item.skill as string)
+    );
+    if (bound.length) value.startEstimates = bound;
+    else delete value.startEstimates;
   }
   if (value.startEstimates !== undefined) {
     const seen = new Set<string>();
@@ -2615,9 +2629,12 @@ export function endAssignment(
 
 function reviewerAllowances(
   reviewer: string | undefined,
+  tool?: WorkerRef["tool"],
 ): NonNullable<Assignment["allowance"]>[] {
   const id = reviewer?.trim().toLowerCase();
   if (!id) return [];
+  if (tool === "codex" || tool === "claude-code") return [tool];
+  if (tool === "agy") return [id === "sonnet" || id === "opus" ? "agy-claude-gpt" : "agy-gemini"];
   if (["astra", "terra", "sol", "luna"].includes(id)) return ["codex"];
   if (["opus", "haiku"].includes(id)) return ["claude-code"];
   if (id === "sonnet") return ["claude-code", "agy-claude-gpt"];
@@ -2632,17 +2649,22 @@ function reviewerAllowances(
 export function assignmentAllowances(
   assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction" | "issueReviewer">,
   reviewerOverride?: string,
+  reviewerTool?: WorkerRef["tool"],
 ): NonNullable<Assignment["allowance"]>[] | undefined {
   const worker = assignment.allowance ?? allowanceForWorker(assignment.worker);
   if (!worker) return undefined;
   const result = new Set<NonNullable<Assignment["allowance"]>>([worker]);
   if (reviewerOverride) {
-    for (const allowance of reviewerAllowances(reviewerOverride)) result.add(allowance);
+    for (const allowance of reviewerAllowances(reviewerOverride, reviewerTool)) {
+      result.add(allowance);
+    }
   }
   if (assignment.skill === "fix-pr") {
     const reviewer = assignment.prAction?.reviewer;
     if (reviewer) {
-      for (const allowance of reviewerAllowances(reviewer)) result.add(allowance);
+      for (const allowance of reviewerAllowances(reviewer, assignment.prAction?.reviewerTool)) {
+        result.add(allowance);
+      }
     } else if (!reviewerOverride) {
       result.add("codex");
     }

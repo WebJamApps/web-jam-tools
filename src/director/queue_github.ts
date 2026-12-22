@@ -238,6 +238,15 @@ export async function githubQueueFacts(
     : typeof headRepo === "string" && pr.headRepository !== null &&
       headRepo.toLowerCase() === pr.headRepository.toLowerCase();
   if (
+    details.number === pr.number &&
+    (["CLOSED", "MERGED"].includes(details.state as string) ||
+      isCommitSha(details.headRefOid) && details.headRefOid !== pr.head ||
+      typeof details.baseRefName === "string" && !!details.baseRefName &&
+        details.baseRefName !== pr.baseBranch)
+  ) {
+    throw new BranchCheckError("prRefsChanged");
+  }
+  if (
     details.number !== pr.number || details.state !== "OPEN" ||
     details.headRefOid !== pr.head || details.baseRefName !== pr.baseBranch ||
     typeof details.headRefName !== "string" || !details.headRefName ||

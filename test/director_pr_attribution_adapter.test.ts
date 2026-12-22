@@ -1,4 +1,5 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { evidenceChanged } from "../src/director/branch_target.ts";
 import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -109,9 +110,15 @@ esac
           head: { ...pr.head, repo: { full_name: "other/fork" } },
         }),
       );
-      await assertRejects(() => source.read(ref), Error, "closed or forked");
+      assert(!evidenceChanged(await assertRejects(() => source.read(ref), Error, "forked")));
+      // Closing it, or moving it between the two reads, is a change that a new read resolves.
       await Deno.writeTextFile(`${root}/pr`, JSON.stringify({ ...pr, state: "closed" }));
-      await assertRejects(() => source.read(ref), Error, "closed or forked");
+      assert(evidenceChanged(await assertRejects(() => source.read(ref), Error, "closed")));
+      await Deno.writeTextFile(`${root}/pr`, JSON.stringify(pr));
+      for (const moved of [{ headRefOid: first }, { baseRefName: "main" }, { state: "MERGED" }]) {
+        await Deno.writeTextFile(`${root}/details`, JSON.stringify({ ...details, ...moved }));
+        assert(evidenceChanged(await assertRejects(() => source.read(ref), Error, "refs changed")));
+      }
     } finally {
       if (oldPath === undefined) Deno.env.delete("PATH");
       else Deno.env.set("PATH", oldPath);

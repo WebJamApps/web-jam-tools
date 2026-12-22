@@ -154,6 +154,8 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   readAllowanceBalances?: () => Promise<Partial<Record<DirectorAllowance, number[]>>>;
   /** Minimum remaining fraction required per allowance for the launch being reserved. */
   allowanceMinimums?: Partial<Record<DirectorAllowance, number>>;
+  /** The later reviewer those minimums were estimated with; a repair's usual one when absent. */
+  allowanceReviewer?: string;
 }
 
 async function invocation(
@@ -303,6 +305,7 @@ async function reserveTerminalAndAllowance(input: {
   directReview?: boolean;
   usePlanBudget?: boolean;
   reviewerOverride?: string;
+  reviewerTool?: import("./record.ts").WorkerRef["tool"];
   requestMinimums?: Partial<Record<DirectorAllowance, number>>;
   exclude?: {
     runId: string;
@@ -358,6 +361,7 @@ async function reserveTerminalAndAllowance(input: {
     nowIso(input.options),
     minimums,
     input.reviewerOverride,
+    input.reviewerTool,
   );
   if (allowanceReservation) {
     let balances: Partial<Record<DirectorAllowance, number[]>>;
@@ -1539,7 +1543,7 @@ export function orderedQueueDigest(record: RunRecord): Promise<string> {
 type QueueItem = import("./review_queue.ts").QueueItemDecision;
 type LiveStarts = import("./queue_run.ts").LiveStarts;
 
-/** The commits, action and worker with its possible reviewers that an estimate was made for. */
+/** The commits, action, worker and exact reviewer that an estimate was made for. */
 export type EstimateBasis = Omit<NonNullable<RunRecord["startEstimates"]>[number], "minimums">;
 const samePr = (a: EstimateBasis, b: EstimateBasis) =>
   a.number === b.number && a.repository.toLowerCase() === b.repository.toLowerCase();
@@ -1693,6 +1697,7 @@ export async function checkPrLaunch(
     skill: "fix-pr" | "pr-review";
     worker: import("./record.ts").WorkerRef;
     reviewer: string;
+    reviewerTool: import("./record.ts").WorkerRef["tool"];
     directReview: boolean;
     exclude?: { runId: string; key: string; onlyIntended?: boolean };
   },
@@ -1703,7 +1708,9 @@ export async function checkPrLaunch(
     record,
     runs,
     assignment: { skill: request.skill, worker: request.worker },
-    ...(request.skill === "fix-pr" ? { reviewerOverride: request.reviewer } : {}),
+    ...(request.skill === "fix-pr"
+      ? { reviewerOverride: request.reviewer, reviewerTool: request.reviewerTool }
+      : {}),
     directReview: request.directReview,
     exclude: request.exclude,
     options,

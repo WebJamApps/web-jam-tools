@@ -2,6 +2,7 @@
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import {
+  ChangedEvidenceError,
   compareBaseToTip,
   compareTipToHead,
   extractCompareCommits,
@@ -10,7 +11,7 @@ import {
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
-import { modelIdentity } from "./model_identity.ts";
+import { modelIdentity, signedSonnet } from "./model_identity.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
@@ -67,10 +68,10 @@ export function githubPrAttributionSource(): PrAttributionSource {
       issueKey(ref);
       for (let attempt = 0; attempt < 2; attempt++) {
         const before = await prs.read(ref.repo, ref.number);
+        if (before.state !== "open") throw new ChangedEvidenceError("The PR closed");
         if (
-          before.state !== "open" ||
           before.headRepository?.toLowerCase() !== ref.repo.toLowerCase()
-        ) throw new Error("The PR is closed or forked");
+        ) throw new Error("The PR is forked");
         if (!isCommitSha(before.head) || !isCommitSha(before.base) || !before.baseBranch?.trim()) {
           throw new Error("PR attribution commit evidence is malformed");
         }
@@ -85,6 +86,13 @@ export function githubPrAttributionSource(): PrAttributionSource {
           "--json",
           "number,state,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body,commits,comments",
         ], "PR attribution evidence is unavailable");
+        if (
+          details.number === ref.number &&
+          (["CLOSED", "MERGED"].includes(details.state as string) ||
+            isCommitSha(details.headRefOid) && details.headRefOid !== before.head ||
+            typeof details.baseRefName === "string" && !!details.baseRefName &&
+              details.baseRefName !== before.baseBranch)
+        ) throw new ChangedEvidenceError("PR refs changed during attribution");
         const headRepo = details.headRepository && typeof details.headRepository === "object" &&
             !Array.isArray(details.headRepository)
           ? (details.headRepository as Record<string, unknown>).nameWithOwner
@@ -114,7 +122,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
           return (raw as { oid: string }).oid;
         });
         if (new Set(prCommits).size !== prCommits.length || prCommits.at(-1) !== before.head) {
-          throw new Error("PR commit range changed");
+          throw new ChangedEvidenceError("PR commit range changed");
         }
         if (before.base !== baseTip) {
           const baseCompare = await ghJson([
@@ -154,10 +162,10 @@ export function githubPrAttributionSource(): PrAttributionSource {
           after.owner !== before.owner || after.headRepository !== before.headRepository ||
           after.headBranch !== before.headBranch || after.head !== before.head ||
           after.baseBranch !== before.baseBranch || afterTip !== baseTip
-        ) throw new Error("PR refs changed during attribution");
+        ) throw new ChangedEvidenceError("PR refs changed during attribution");
         if (after.base !== before.base) {
           if (attempt === 0) continue;
-          throw new Error("PR refs changed during attribution");
+          throw new ChangedEvidenceError("PR refs changed during attribution");
         }
         return {
           ref,
@@ -169,7 +177,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
           comments,
         };
       }
-      throw new Error("PR refs changed during attribution");
+      throw new ChangedEvidenceError("PR refs changed during attribution");
     },
     async label(author) {
       if (!/^(?:Codex|Claude Code|agy) — [^\r\n\0]+$/.test(author)) {
@@ -318,6 +326,10 @@ export async function assessedPrContributors(
   return (await assessedPrDetails(runId, ref, options, source)).contributors;
 }
 
+/** The judged model at the version its signature shows, where versions differ in rank. */
+const exactModel = ({ author }: { author: string }, model: string): string =>
+  modelIdentity(model) === "sonnet" ? signedSonnet(author) ?? model : model;
+
 export async function assessedPrDetails(
   runId: string,
   ref: IssueRef,
@@ -352,12 +364,16 @@ export async function assessedPrDetails(
     );
   }
   const contributors = [
-    ...new Set(verifyJudgments(entries[0].contributors, current).map((item) => item.model)),
+    ...new Set(
+      verifyJudgments(entries[0].contributors, current).map((item) =>
+        exactModel(current.signed.find(({ source }) => source === item.source)!, item.model)
+      ),
+    ),
   ];
   const original = current.signed.filter((item) => item.source === "body");
   return {
     contributors,
-    ...(original.length === 1 ? { implementer: original[0].label } : {}),
+    ...(original.length === 1 ? { implementer: exactModel(original[0], original[0].label) } : {}),
     head: current.facts.head,
     ...(current.facts.baseBranch !== undefined ? { baseBranch: current.facts.baseBranch } : {}),
     baseTip: current.facts.baseTip,

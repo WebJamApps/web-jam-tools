@@ -36,6 +36,21 @@ export class BranchCheckError extends Error {
   }
 }
 
+/** The pull request moved between two reads of it, so the reads must start again. */
+export class ChangedEvidenceError extends Error {}
+
+const CHANGES: ReadonlySet<BranchCheckFailureCode> = new Set([
+  "commitRangeChanged",
+  "prEvidenceChanged",
+  "prRefsChanged",
+  "prReportedBaseChanged",
+]);
+
+/** Whether an error reports a change during the reads, which a new read resolves. */
+export const evidenceChanged = (error: unknown): boolean =>
+  error instanceof ChangedEvidenceError || error instanceof ReportedBaseRefreshError ||
+  error instanceof BranchCheckError && CHANGES.has(error.code);
+
 export class ReportedBaseRefreshError extends BranchCheckError {
   constructor(code: "prMetadataIncomplete" | "prEvidenceChanged" = "prMetadataIncomplete") {
     super(code);

@@ -1,5 +1,5 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
-import { BRANCH_CHECK_REASONS, BranchCheckError } from "./branch_target.ts";
+import { BRANCH_CHECK_REASONS, BranchCheckError, evidenceChanged } from "./branch_target.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
@@ -23,9 +23,10 @@ export interface QueueSource {
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
   /**
    * Give a check, changing nothing, of whether any worker could start this item's action now. It
-   * can run again for the same evidence. Without it an ordered run starts only its oldest item.
+   * can run again for the same evidence. Name a worker to ask about that one only. Without this
+   * check an ordered run starts only its oldest item.
    */
-  startCheck?(item: QueueItemEvidence): () => Promise<StartCheck>;
+  startCheck?(item: QueueItemEvidence, worker?: WorkerRef): () => Promise<StartCheck>;
   /** Save the options' minimums as this worker's estimate for the item's current action. */
   saveEstimate?(item: QueueItemEvidence, worker: WorkerRef): Promise<void>;
 }
@@ -37,6 +38,11 @@ export type StartCheck =
   /** The coordinator must finish this step before newer items may start. */
   | { status: "needs-step"; reason: string };
 
+const CHANGED = {
+  status: "needs-step",
+  reason: "it changed during this start; refresh the queue again",
+} satisfies StartCheck;
+
 const itemKey = (repository: string, number: number) => `${repository.toLowerCase()}#${number}`;
 
 /** Run one check, keeping any failure's details out of its reason. */
@@ -44,6 +50,7 @@ async function safely(check: () => Promise<StartCheck>): Promise<StartCheck> {
   try {
     return await check();
   } catch (error) {
+    if (evidenceChanged(error)) return CHANGED;
     return {
       status: "cannot-start",
       reason: error instanceof DirectorRefusal
@@ -78,8 +85,15 @@ async function markUnstartable(
 
 /** The live checks of one start: read the evidence just before the claim, repeat under its lock. */
 export interface LiveStarts {
-  /** Read this item and every older one nobody holds again; return this item's evidence. */
-  reread(repository: string, number: number, checkTarget?: boolean): Promise<QueueItemEvidence>;
+  /**
+   * Read this item and every older one nobody holds again; return this item's evidence. A repair
+   * also has its own start checked, for its named worker when there is one.
+   */
+  reread(
+    repository: string,
+    number: number,
+    repair?: { worker?: WorkerRef },
+  ): Promise<QueueItemEvidence>;
   /** Check an item against that evidence and the current places, allowances and owners. */
   check(repository: string, number: number): Promise<StartCheck | undefined>;
 }
@@ -93,7 +107,7 @@ export async function refreshForStart(
   const { items } = await refreshReviewQueue(runId, source, undefined, options);
   const checks = new Map<string, () => Promise<StartCheck>>();
   return {
-    async reread(repository, number, checkTarget = false) {
+    async reread(repository, number, repair) {
       checks.clear();
       const saved = await readRun(runId, options);
       if (!("record" in saved)) {
@@ -107,13 +121,18 @@ export async function refreshForStart(
       const reads = await inspectAll(source, targets);
       for (const [index, target] of targets.entries()) {
         const key = itemKey(target.repository, target.number);
-        const check = itemCheck(source, saved.record, key, reads[index]);
+        const own = index === older.length ? repair?.worker : undefined;
+        const check = itemCheck(source, saved.record, key, reads[index], own);
         checks.set(key, () => safely(check));
         // Read what the check needs from GitHub now, so that the claim holds its lock briefly.
-        if (index < older.length || checkTarget) await checks.get(key)!();
+        if (index < older.length || repair) await checks.get(key)!();
       }
       const own = reads[reads.length - 1];
-      if (own.status === "rejected") throw own.reason;
+      if (own.status === "rejected") {
+        throw evidenceChanged(own.reason)
+          ? new DirectorRefusal("conflict", `The pull request cannot start: ${CHANGED.reason}`)
+          : own.reason;
+      }
       return own.value;
     },
     async check(repository, number) {
@@ -128,20 +147,20 @@ function itemCheck(
   record: RunRecord,
   key: string,
   read: PromiseSettledResult<QueueItemEvidence>,
+  worker?: WorkerRef,
 ): () => Promise<StartCheck> {
   if (read.status === "rejected") return () => Promise.reject(read.reason);
   const tracked = record.pullRequests?.find(({ pullRequest }) =>
     itemKey(pullRequest.repository, pullRequest.number) === key
   );
   if (!tracked || !matchesTracked(tracked, read.value)) {
-    const reason = "it changed during this start; refresh the queue again";
-    return () => Promise.resolve({ status: "needs-step", reason });
+    return () => Promise.resolve(CHANGED);
   }
   const decision = reviewQueue([read.value]).items[0];
   if (!needsWork(decision)) {
     return () => Promise.resolve({ status: "cannot-start", reason: decision.reason });
   }
-  return source.startCheck?.(read.value) ??
+  return source.startCheck?.(read.value, worker) ??
     (() => Promise.resolve({ status: "needs-step", reason: "no live check can pass over it" }));
 }
 

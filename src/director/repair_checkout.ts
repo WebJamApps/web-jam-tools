@@ -208,7 +208,7 @@ export async function prepareRepairCheckout(
   }
   // The claim's live check uses this same evidence, so it judges exactly this repair.
   const initial = live
-    ? await live.reread(repository, number, true)
+    ? await live.reread(repository, number, { worker })
     : await source.inspect(repository, number);
   const pr = initial.pullRequest, action = reviewQueue([initial]).items[0]?.action;
   if (

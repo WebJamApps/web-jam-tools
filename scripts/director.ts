@@ -310,6 +310,13 @@ export async function directorCommand(
       }
       options = { ...options, director: { ...options.director, allowanceMinimums: parsed } };
       rest.splice(marker, 2);
+      if (
+        rest.at(-2) === "--reviewer" && ["prepare-pr", "prepare-repair-checkout"].includes(command)
+      ) {
+        const allowanceReviewer = rest.at(-1);
+        options = { ...options, director: { ...options.director, allowanceReviewer } };
+        rest.splice(-2);
+      }
     }
   }
   if (command === "watch-limit" && rest.length === 1) {
@@ -1773,8 +1780,8 @@ export async function directorCommand(
     "claude-usage",
     "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
-    "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off] [--minimums JSON]",
-    "prepare-repair-checkout <run-id> <repo> <pr> [<codex|claude-code|agy> <model> <effort> [on|off] --minimums JSON]",
+    "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off] [[--reviewer <model>] --minimums JSON]",
+    "prepare-repair-checkout <run-id> <repo> <pr> [<codex|claude-code|agy> <model> <effort> [on|off] [--reviewer <model>] --minimums JSON]",
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions> [--minimums JSON]",

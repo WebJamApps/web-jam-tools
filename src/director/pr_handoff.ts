@@ -52,6 +52,8 @@ export interface PrSelection {
   skill: "fix-pr" | "pr-review";
   action: "review" | "fix-small" | "fix-implementer" | "repair-base";
   reviewer: string;
+  /** The tool that reviewer runs on, which decides the allowance it draws on. */
+  reviewerTool?: WorkerRef["tool"];
   contributors: string[];
   /** Named implementing model, required for Must Fix and substantial repairs. */
   implementer?: string;
@@ -67,12 +69,17 @@ export interface PrHandoffSource {
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
   startCheck?: import("./queue_run.ts").QueueSource["startCheck"];
   saveEstimate?: import("./queue_run.ts").QueueSource["saveEstimate"];
+  /**
+   * Choose the reviewer and check the pair. Only the call that gives the evidence being `assessed`
+   * takes the options' estimate; later rechecks read, and never save, whatever has changed.
+   */
   select(
     repository: string,
     number: number,
     worker: WorkerRef,
     skill: PrSelection["skill"],
     directReview?: boolean,
+    assessed?: QueueItemEvidence,
   ): Promise<PrSelection>;
   /** Verify repository identity and worktree safety, returning a current SHA-256 fingerprint. */
   checkout(
@@ -352,7 +359,7 @@ export async function preparePrHandoff(
   const prefix = target.worker.tool === "codex" ? "$" : "/";
   const handoffId = crypto.randomUUID();
   const key = `pr:${target.repository}#${target.number}`;
-  const inspect = async () => {
+  const inspect = async (first = false) => {
     const item = await source.inspect(target.repository, target.number);
     if (
       item.pullRequest.repository.toLowerCase() !== target.repository.toLowerCase() ||
@@ -367,6 +374,7 @@ export async function preparePrHandoff(
       target.worker,
       target.skill,
       target.directReview,
+      first ? item : undefined,
     );
     if (selection?.eligible === false) {
       throw new DirectorRefusal(
@@ -404,7 +412,7 @@ export async function preparePrHandoff(
   };
   let initial: Awaited<ReturnType<typeof inspect>>;
   try {
-    initial = await inspect();
+    initial = await inspect(true);
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;
     throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
@@ -422,11 +430,18 @@ export async function preparePrHandoff(
     worktreeDigest: initial.digest,
     action: initial.selection.action,
     reviewer: initial.selection.reviewer,
+    ...(initial.selection.reviewerTool ? { reviewerTool: initial.selection.reviewerTool } : {}),
     promptDigest: await invocationDigest(prompt),
     ...(target.directReview ? { directReview: true as const } : {}),
   };
   // Selecting took time: what holds an older pull request back must still be true now.
-  await live?.reread(target.repository, target.number);
+  const latest = await live?.reread(target.repository, target.number);
+  if (latest && JSON.stringify(latest) !== JSON.stringify(initial.item)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The pull request changed during this start; refresh the queue again",
+    );
+  }
   const claim = await claimPullRequestAction(
     runId,
     {
@@ -519,7 +534,8 @@ export async function launchPrHandoff(
     selection.workerSettingsVerified !== true ||
     !independentSelection(assignment.worker, selection) ||
     selection.model !== assignment.worker.model || selection.skill !== skill ||
-    selection.action !== action.action || selection.reviewer !== action.reviewer
+    selection.action !== action.action || selection.reviewer !== action.reviewer ||
+    action.reviewerTool !== undefined && selection.reviewerTool !== action.reviewerTool
   ) {
     throw new DirectorRefusal("conflict", "The PR, findings, checkout or worker selection changed");
   }

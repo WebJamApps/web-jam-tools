@@ -154,12 +154,14 @@ For PR-only work and continuations, pass a final `--minimums` JSON argument with
 remaining fraction for each measured worker and reviewer allowance, for example
 `--minimums '{"agy-gemini":0.1,"codex":0.1}'`. When concurrent reservations lack usable estimates,
 Director holds the competing launch until the missing evidence is available. In an oldest-first run
-each estimate is kept for that pull request's current commits, action and worker, so give a new one
-when any of them changes. `prepare-direct-review` accepts it too, and `prepare-repair-checkout`
-accepts it after the worker it is for. When the queue says an older pull request needs a step first,
+each estimate is kept for that pull request's current commits, action, worker and effort, so give a
+new one when any of them changes. A repair's estimate also belongs to the one model that reviews it
+afterwards: put `--reviewer <model>` before `--minimums` when Director names that reviewer, and
+estimate the worker and that review together. `prepare-direct-review` accepts an estimate too, and
+`prepare-repair-checkout` accepts it after the worker it is for. When the queue says an older pull request needs a step first,
 do that step before starting a newer one. Carbon reviews a pull request only after Josh sends a
 message that says exactly that, for example `use Carbon to review web-jam-tools#12`. A later message
-about Carbon that says anything else withdraws it.
+that says anything else about Carbon, names another reviewer or cancels it withdraws the choice.
 Invoke the command with `--help` for exact argument forms. A missing, stale
 or ambiguous evidence result is a hold, never permission to substitute an assumed value. For a
 native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after
