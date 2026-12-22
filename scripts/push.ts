@@ -7,10 +7,9 @@
  *   2. deno task push --force-with-lease
  * From a repo without this task, load the shared config and pass --repo-dir
  * before the push flags to select that repo explicitly.
- * Inside a verified fix-pr run, --fix-comment <file> is required and force-with-lease
- * uses the typed authorization. The comment is validated and signed before pushing,
+ * Inside a verified fix-pr run, --fix-comment <file> is required. The comment is validated and signed before pushing,
  * then posted through the shared post-pr-comment command only after a successful push.
- * Outside that run, force-with-lease still requires affirmative terminal confirmation.
+ * Standalone pushes follow "The push" in fix-pr-design-2026-10-10.md.
  * The typed call's target is found anywhere in its arguments by the shared parser in
  * `hooks/lib/fix_pr_target.ts`; a CircleCI build or job link is resolved to its open pull request
  * through CircleCI's API (`--allow-net=circleci.com`, optional `CIRCLECI_TOKEN`). A link the command
@@ -330,12 +329,11 @@ const defaultPushSpawner: PushSpawner = async (args, cwd, stdio) => {
 
 /** Require a terminal and affirmative confirmation before any force-with-lease push. */
 export function confirmForcePush(
-  branch: string,
+  target: string,
   isTerminal: () => boolean = () => Deno.stdin.isTerminal(),
   ask: (message: string) => boolean = globalThis.confirm,
 ): boolean {
-  return isTerminal() &&
-    ask(`Force-push feature branch '${branch}' to origin with --force-with-lease?`);
+  return isTerminal() === true && ask(`Force-push ${target} with --force-with-lease?`) === true;
 }
 
 /**
@@ -398,14 +396,27 @@ export async function runPush(
     stdout?: "inherit" | "piped";
     stderr?: "inherit" | "piped";
     spawnPush?: PushSpawner;
-    confirmForce?: (branch: string) => boolean;
+    confirmForce?: (target: string) => boolean;
     signing?: RunningModelOptions;
     prepareComment?: (path: string, call: CodexSkillCall | null) => Promise<void>;
     postComment?: (pr: PullRequestRef, path: string) => Promise<number>;
     director?: DirectorPushDeps;
   },
 ): Promise<number> {
-  if (args.includes("--director-run")) {
+  if (
+    args.some((arg) =>
+      [
+        "--director-run",
+        "--assignment",
+        "--handoff",
+        "--target",
+        "--checks-file",
+        "--expected-base",
+        "--expected-remote",
+        "--expected-local",
+      ].includes(arg)
+    )
+  ) {
     return await runDirectorRepairPush(args, cwd, options?.director);
   }
   const branch = options?.branch !== undefined
@@ -462,14 +473,22 @@ export async function runPush(
   gitArgs.push(refspec);
 
   try {
-    if (
-      decision.forceWithLease && fixRun.kind !== "active" &&
-      !(options?.confirmForce ?? confirmForcePush)(decision.branch!)
-    ) {
-      console.error(
-        "Refused (force-with-lease-confirmation): --force-with-lease requires affirmative confirmation in an interactive terminal",
-      );
-      return 1;
+    if (decision.forceWithLease) {
+      const target = fixRun.kind === "active"
+        ? `${fixRun.pullRequest.repo} PR #${fixRun.pullRequest.number} from local '${decision.branch}' to 'origin/${targetBranch}'`
+        : `feature branch '${decision.branch}' to 'origin/${targetBranch}'`;
+      let confirmed = false;
+      try {
+        confirmed = (options?.confirmForce ?? confirmForcePush)(target) === true;
+      } catch {
+        // An unavailable prompt cannot authorize a write.
+      }
+      if (!confirmed) {
+        console.error(
+          "Refused (force-with-lease-confirmation): affirmative confirmation in an interactive terminal is required. Nothing was pushed.",
+        );
+        return 1;
+      }
     }
     const pushed = await (options?.spawnPush ?? defaultPushSpawner)(gitArgs, cwd, {
       stdout: options?.stdout ?? "inherit",

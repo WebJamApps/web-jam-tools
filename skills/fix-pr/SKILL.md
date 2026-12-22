@@ -162,12 +162,8 @@ Code and Codex have no equivalent.
 
 ## Pushing
 
-Design section: "The push". The push command recognises a fix run from Josh's typed call, sends
-`fix-pr/<number>` to the pull request's own branch, and then needs no terminal confirmation for
-`--force-with-lease`. It refuses a fix-run push with no `--fix-comment`, and refuses a `fix-pr/*`
-branch outside a fix run. A merged or closed pull request ends the fix run. If it cannot read the
-session, the typed call or the pull request, it treats the run as an ordinary push. Never push by any
-other route.
+Follow “The push” in the requirements document above for standalone confirmation and the
+Director delegation path. Never push by another route.
 
 ## The comment
 
