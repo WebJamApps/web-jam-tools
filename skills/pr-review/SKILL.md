@@ -131,9 +131,22 @@ lockfile engine alignment, a concrete test plan, API callers, compatibility, sec
 instructions and architectural judgment. If Snyk details are inaccessible, ask the author or Josh
 for the failure details and vulnerability IDs. CI owns mechanical lint, duplication, formatting,
 coverage and version checks; do not repeat them in review prose. A second version bump without a
-moving base is a Suggestion. `web-jam-tools` has no per-PR `deno.json` version bump. When Node
+moving base is a Suggestion. `web-jam-tools` has no per-PR `deno.json` version bump, and a PR there that changes `deno.json`'s
+`"version"` gets a Suggestion to leave it untouched. When Node
 engine changes, verify the root lockfile engine was updated using
 `npm install --package-lock-only --ignore-scripts` or `npm install --ignore-scripts`.
+
+Repository guardrails to check in the diff. A required-field asterisk never wraps alone: the last
+word and the `*` share one `white-space: nowrap` container (a nowrap span around `required-star`, or
+`.no-wrap-text`). On mobile (<= 600px) floating admin and utility buttons are tiny (about 24px), low
+opacity (0.25) and pinned in the side margin (`right: 0.25rem`), and a login button calls
+`loginWithGoogle()` directly on first click, with no intermediate modal. The footer logo SVG and brand
+heading sit in a flex container (`display: flex; align-items: flex-start; gap: 0.75rem;`) with
+`margin-top: -1px; flex-shrink: 0;` on `.footer-logo-icon`. Vite SPA projects keep `public/_headers`
+with `Cache-Control: no-cache, no-store, must-revalidate` for `/*` and
+`Cache-Control: public, max-age=31536000, immutable` for `/assets/*`. The Setlist API strips `sort`
+from `req.query` before passing the filter to Mongoose `Schema.find(filter)`. A violation is a normal
+finding in the diff.
 
 Test evidence is optional; never require pasted logs or invent evidence. If present it must not be
 fabricated. The test plan should exercise the change, not merely name a suite. Suggest appropriate

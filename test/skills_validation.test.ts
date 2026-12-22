@@ -898,6 +898,24 @@ Deno.test("pr-review scope exemption still reviews rules on their merits", async
   assertStringIncludes(text, "never flag them as out of scope or require a `/learn` invocation");
 });
 
+Deno.test("pr-review keeps the repository guardrails and the deno.json version suggestion", async () => {
+  const text = await Deno.readTextFile(`${SKILLS_DIR}pr-review/SKILL.md`);
+  for (
+    const rule of [
+      "A required-field asterisk never wraps alone",
+      "`white-space: nowrap`",
+      "floating admin and utility buttons are tiny",
+      "`right: 0.25rem`",
+      "`loginWithGoogle()` directly on first click",
+      "`.footer-logo-icon`",
+      "`public/_headers`",
+      "`Cache-Control: public, max-age=31536000, immutable`",
+      "strips `sort`\nfrom `req.query`",
+      "gets a Suggestion to leave it untouched",
+    ]
+  ) assertStringIncludes(text, rule);
+});
+
 Deno.test("skills/design-issue/SKILL.md contains absolute standing rule that skill never dispatches", async () => {
   const designIssuePath = `${SKILLS_DIR}design-issue/SKILL.md`;
   const text = await Deno.readTextFile(designIssuePath);
