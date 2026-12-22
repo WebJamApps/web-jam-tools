@@ -4,6 +4,15 @@ Index of utilities in `scripts/`. Run from the repo root unless noted.
 
 ## Workspace utilities
 
+### Director and overlapping Codex reservations
+
+The Director coordinator can record an explicit instruction to accept overlapping Codex estimates
+for the current run. Use `deno task director challenge-codex-override <run-id>` after checking
+the latest direct human message. For an authorized override only, pass the returned digest and
+`acceptExistingCodexReservations` set to `true` as a JSON object on stdin to
+`deno task director attest-codex-override <run-id>`. Follow the [Director skill](../skills/director/SKILL.md)
+for timing and reassessment. The commands never apply a reset or release another worker's allowance.
+
 ### `running-model`
 
 Prints exactly one model name from the author roster using the tool's session record.
