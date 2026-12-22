@@ -36,7 +36,10 @@ async function checkout(root: string) {
   await git("init", "-b", "dev");
   await git("config", "user.name", "Fixture");
   await git("config", "user.email", "fixture@example.test");
-  await git("remote", "add", "origin", "https://github.com/" + repository + ".git");
+  const origin = "https://github.com/" + repository + ".git";
+  await git("remote", "add", "origin", origin);
+  // A host-wide GitHub URL rewrite must not change the simulated checkout's identity.
+  await git("config", `url.${origin}.insteadOf`, origin);
   await write(file, "original\n");
   await git("add", "--", file);
   await git("commit", "-m", "base");
