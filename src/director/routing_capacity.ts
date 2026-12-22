@@ -6,17 +6,20 @@ import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { CapacityReport } from "./routing.ts";
 import type { DirectorOptions } from "./run.ts";
+import type { PendingReservationRef } from "./terminal_capacity.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
 
 export async function routingCapacity(
   runId: string,
   key: string,
-  readPlan: () => Promise<PlanEvidence>,
+  readPlan: (pending?: PendingReservationRef) => Promise<PlanEvidence>,
   capacity: (allowance: Allowance) => Promise<Capacity>,
   options: DirectorOptions = {},
+  /** A claimed handoff being rechecked; its saved reservation is this request's own cost. */
+  pending?: PendingReservationRef,
 ): Promise<CapacityReport> {
   const { record, identity } = await requireOwnedRun(runId, options);
-  const evidence = await readPlan();
+  const evidence = await readPlan(pending);
   const choices = evidence.choices[key.toLowerCase()] ?? [];
   const contributors = evidence.contributors[key.toLowerCase()];
   const [opus, gemini, codex] = await Promise.all([
@@ -32,6 +35,8 @@ export async function routingCapacity(
       choice.eligible && choice.reviewerEligible &&
       modelIdentity(choice.reviewer) === "astra"
     );
+  const waiting = (model: string) =>
+    choices.find((choice) => modelIdentity(choice.worker) === model)?.workerWait;
   const allowedModels = ["Opus", ...["Neon", "Terra"].filter(has)].filter((model) =>
     restrictionAllows(record.scope, model)
   );
@@ -43,6 +48,13 @@ export async function routingCapacity(
       )
       ? { model: "Astra", capacity: "available" as const, eligible: true }
       : undefined;
+  const waits = {
+    ...(gemini === "available" ? { neon: waiting("neon") } : {}),
+    ...(codex === "available" ? { codex: waiting("terra") } : {}),
+    ...(reviewer ? {} : {
+      reviewer: choices.find((choice) => modelIdentity(choice.reviewer) === "astra")?.reviewerWait,
+    }),
+  };
   const now = options.now?.() ?? new Date();
   const saved = record.planJudgments as { digest?: unknown } | undefined;
   if (
@@ -57,6 +69,7 @@ export async function routingCapacity(
       reviewer,
       contributors,
       allowedModels,
+      waits,
     },
     sourceRef: `plan:${identity.sessionId}:${saved.digest}`,
     observedAt: now.toISOString(),

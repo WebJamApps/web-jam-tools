@@ -1,6 +1,10 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import { codexOverride, launchReservations } from "../src/director/codex_reservation_override.ts";
+import {
+  codexOverride,
+  launchReservations,
+  readLaunchReservations,
+} from "../src/director/codex_reservation_override.ts";
 import { claimAssignment, startRun, updateRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { activeAllowanceReservations } from "../src/director/terminal_capacity.ts";
@@ -13,6 +17,14 @@ import {
   URGENT_SCOPE,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+import {
+  endOriginal,
+  heldRun,
+  proceed,
+  release,
+  reservation,
+  TERRA,
+} from "./support/director_reservation_fixture.ts";
 
 const repository = "WebJamApps/web-jam-tools";
 const issue = (number: number) => ({
@@ -275,4 +287,35 @@ Deno.test("an instruction older than the invocation grants nothing and unsized w
     assertEquals(total.unsized.codex, 1);
     assertEquals(total.minimums.codex, 0.44);
     assertEquals(then > invokedAt, true);
+  }));
+
+Deno.test("consent covers an earlier worker seen running until a later attempt joins it", () =>
+  withDirectorFixture(async (fx) => {
+    const { director, read, authorize, then } = await setup(fx);
+    const released = endOriginal(
+      release(heldRun(reservation({ codex: 0.15 }), TERRA), ["codex"]),
+    );
+    const codex = async (earlier: typeof released, live: boolean) => {
+      const reserved = await readLaunchReservations(await read(), director, {
+        coordinatorSessionId: SESSION_A,
+        runs: [earlier],
+        nativeListing: {},
+        externalJobs: live ? [{ id: "pid:9999", tool: "codex", handoffId: "handoff-1" }] : [],
+      });
+      return [reserved.counts.codex, Number(reserved.minimums.codex.toFixed(6))];
+    };
+    assertEquals(await codex(released, false), [0, 0]);
+    assertEquals(await codex(released, true), [1, 0.15]);
+    await authorize();
+    // The commitment stays visible; only the amount compared with the windows is discounted.
+    assertEquals(await codex(released, true), [1, 0]);
+    const at = new Date(then + 1).toISOString();
+    const later = proceed(
+      released,
+      "continuation-1",
+      { ...reservation({ codex: 0.1 }), reservedAt: at },
+      at,
+    );
+    assertEquals(await codex(later, false), [1, 0.1]);
+    assertEquals(await codex(later, true), [2, 0.25]);
   }));

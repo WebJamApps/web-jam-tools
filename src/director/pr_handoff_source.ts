@@ -1,5 +1,5 @@
 /** Production evidence for a guarded, independent PR review handoff. */
-import { launchReservations } from "./codex_reservation_override.ts";
+import { readLaunchReservations } from "./codex_reservation_override.ts";
 import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
@@ -10,11 +10,12 @@ import {
   type readNativeWorkers,
 } from "./native_capacity.ts";
 import {
-  allowanceFitsWithReservations,
+  allowanceFit,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
   nativeWorkersToListing,
   readExternalLocalJobs,
+  readLaunchBalances,
   resolveTerminalOrigin,
 } from "./terminal_capacity.ts";
 import { inspectToolCapacity, toolCapacity } from "./tool_capacity.ts";
@@ -32,7 +33,7 @@ import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
-import type { DirectorOptions } from "./run.ts";
+import { type DirectorOptions, savedPlanMinimums } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { invocationDigest } from "./invocation.ts";
 import { listRuns, readRun } from "./store.ts";
@@ -156,8 +157,10 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         key: assignmentKey(repository, number, "pr"),
         onlyIntended: true,
       };
+      const currentTerminal = await resolveTerminalOrigin(options);
+      const externalJobs = await readExternalLocalJobs(currentTerminal, options);
+      let nativeListing: NativeListing = { "/root": "running" };
       if (!directReview) {
-        let nativeListing: NativeListing;
         if (dependencies.nativeListing) {
           nativeListing = await dependencies.nativeListing(identity.sessionId, options);
         } else if (dependencies.native) {
@@ -169,8 +172,6 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         } else {
           nativeListing = await readNativeListing(identity.sessionId, options);
         }
-        const currentTerminal = await resolveTerminalOrigin(options);
-        const externalJobs = await readExternalLocalJobs(currentTerminal, options);
         const terminalReport = await countTerminalLiveJobs({
           currentTerminal,
           coordinatorSessionId: identity.sessionId,
@@ -268,23 +269,30 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           : { status: "available" as const };
         available = workerCheck.status === "available";
         reviewerAvailable = skill === "pr-review" || reviewCheck.status === "available";
-        if (options.readAllowanceBalances && (available || reviewerAvailable)) {
-          const balances = await options.readAllowanceBalances();
-          const reserved = await launchReservations(record, options, runRecords, exclude);
-          if (available && workerAllowance && balances[workerAllowance]?.length) {
-            available = allowanceFitsWithReservations({
-              remaining: balances[workerAllowance]!,
-              activeReserved: reserved.minimums[workerAllowance],
-              required: options.allowanceMinimums?.[workerAllowance],
-            });
-          }
-          if (reviewerAvailable && needsSeparateCodexReview && balances.codex?.length) {
-            reviewerAvailable = allowanceFitsWithReservations({
-              remaining: balances.codex,
-              activeReserved: reserved.minimums.codex,
-              required: options.allowanceMinimums?.codex,
-            });
-          }
+        // The final launch check repeats this under the ownership lock.
+        const needed: Allowance[] = [
+          ...(available && workerAllowance ? [workerAllowance] : []),
+          ...(reviewerAvailable && needsSeparateCodexReview ? ["codex" as const] : []),
+        ];
+        if (needed.length) {
+          const reserved = await readLaunchReservations(record, options, {
+            coordinatorSessionId: identity.sessionId,
+            runs: runRecords,
+            nativeListing,
+            externalJobs,
+            exclude,
+          });
+          const balances = await readLaunchBalances(needed, options);
+          const minimums = options.allowanceMinimums ?? savedPlanMinimums(record);
+          const fits = (allowance: Allowance) =>
+            allowanceFit({
+              allowance,
+              reserved,
+              remaining: balances[allowance],
+              required: minimums?.[allowance],
+            }) === "fits";
+          if (available && workerAllowance) available = fits(workerAllowance);
+          if (reviewerAvailable && needsSeparateCodexReview) reviewerAvailable = fits("codex");
         }
         const resolvedAllowances: Allowance[] = [];
         if (workerAllowance && workerCheck.status !== "unknown") {

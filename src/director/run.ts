@@ -10,7 +10,7 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
-import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
+import { readLaunchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CoordinatorCheckOptions,
   type CoordinatorIdentity,
@@ -31,6 +31,7 @@ import {
   type AllowanceReservation,
   answerQuestion,
   type ApprovalRef,
+  type Assignment,
   assignmentAllowances,
   assignmentKey,
   type AssignmentProgress,
@@ -49,6 +50,8 @@ import {
   recordLaunchRefusal,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
+  releaseEndedReservation,
+  reservationReleased,
   resolveUsageLimit,
   reviewObstacle,
   type RoutingIntent,
@@ -67,25 +70,24 @@ import {
 } from "./record.ts";
 import {
   type AgyProcessInfo,
-  allowanceFitsWithReservations,
+  allowanceFit,
+  allowanceWait,
   buildAllowanceReservation,
+  continuationNeeds,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
   type DirectorAllowance,
   type ExternalLocalJob,
   readCoordinatorNativeListing,
   readExternalLocalJobs,
+  readLaunchBalances,
+  requirePendingReservation,
+  type ReservationExclusion,
   resolveTerminalOrigin,
   type TmuxPaneInfo,
 } from "./terminal_capacity.ts";
 import type { NativeListing } from "./native_capacity.ts";
-import {
-  CLAUDE_WINDOWS_REQUIRED,
-  type ClaudeCapacityCache,
-  readClaudeCapacity,
-} from "./claude_capacity.ts";
-import { readCodexBalances } from "./codex_capacity.ts";
-import { readAgyBalances } from "./quota.ts";
+import { CLAUDE_WINDOWS_REQUIRED, type ClaudeCapacityCache } from "./claude_capacity.ts";
 import {
   listRuns,
   newRunId,
@@ -276,7 +278,7 @@ function savedPlanBudget(record: RunRecord): number {
   return DIRECTOR_TERMINAL_LIMIT;
 }
 
-function savedPlanMinimums(
+export function savedPlanMinimums(
   record: RunRecord,
 ): Partial<Record<DirectorAllowance, number>> | undefined {
   const raw = (record.planJudgments as { minimums?: unknown } | undefined)?.minimums;
@@ -293,15 +295,20 @@ async function reserveTerminalAndAllowance(input: {
   usePlanBudget?: boolean;
   reviewerOverride?: string;
   requestMinimums?: Partial<Record<DirectorAllowance, number>>;
-  exclude?: {
-    runId: string;
-    key: string;
-    handoffId?: string;
-    continuationId?: string;
-    onlyIntended?: boolean;
-  };
+  /** The assignment being continued, which may already hold a share, such as a pending review. */
+  continuing?: Assignment;
+  exclude?: ReservationExclusion;
+  /** `exclude` names a claim made earlier, so its saved reservation must still be the approved one. */
+  verifyClaim?: { choices?: unknown };
   options: DirectorOptions;
 }): Promise<{ terminalOrigin?: TerminalOrigin; allowanceReservation?: AllowanceReservation }> {
+  if (
+    input.exclude?.onlyIntended && reservationReleased(
+      activeAssignment(input.record, input.exclude.key)?.handoffs.at(-1)?.allowanceReservation,
+    )
+  ) {
+    throw new DirectorRefusal("conflict", "The saved allowance reservation was already released");
+  }
   const currentTerminal = await resolveTerminalOrigin(input.options);
   let externalJobs: ExternalLocalJob[];
   try {
@@ -342,6 +349,15 @@ async function reserveTerminalAndAllowance(input: {
   }
   const minimums = input.requestMinimums ?? input.options.allowanceMinimums ??
     savedPlanMinimums(input.record);
+  if (input.verifyClaim) {
+    await requirePendingReservation(
+      input.record,
+      input.exclude!,
+      minimums,
+      input.reviewerOverride,
+      input.verifyClaim.choices,
+    );
+  }
   const allowanceReservation = buildAllowanceReservation(
     input.assignment,
     nowIso(input.options),
@@ -351,61 +367,30 @@ async function reserveTerminalAndAllowance(input: {
   if (allowanceReservation) {
     let balances: Partial<Record<DirectorAllowance, number[]>>;
     try {
-      if (input.options.readAllowanceBalances) {
-        balances = await input.options.readAllowanceBalances();
-      } else {
-        const [claude, codex, agy] = await Promise.all([
-          allowanceReservation.allowances.includes("claude-code")
-            ? readClaudeCapacity({ env: input.options.env })
-            : Promise.resolve(undefined),
-          allowanceReservation.allowances.includes("codex")
-            ? readCodexBalances({ ...input.options, codexCapacityCache: undefined })
-            : Promise.resolve(undefined),
-          allowanceReservation.allowances.some((name) =>
-              name === "agy-gemini" || name === "agy-claude-gpt"
-            )
-            ? readAgyBalances(input.options.now?.(), input.options.env)
-            : Promise.resolve(undefined),
-        ]);
-        const windows = (v: { status: string; weekly?: number; fiveHour?: number }) =>
-          v.status === "exhausted"
-            ? [0]
-            : v.weekly === undefined || v.fiveHour === undefined
-            ? []
-            : [v.weekly, v.fiveHour];
-        balances = {
-          ...(claude ? { "claude-code": claude.remaining } : {}),
-          ...(codex ? { codex: codex.status === "exhausted" ? [0] : codex.remaining } : {}),
-          ...(agy
-            ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) }
-            : {}),
-        };
-      }
+      balances = await readLaunchBalances(allowanceReservation.allowances, input.options);
     } catch {
       throw new DirectorRefusal("unreadable", "Shared allowance balances cannot be verified");
     }
-    const activity = await countTerminalLiveJobs({
+    const reading = {
       coordinatorSessionId: input.identity.sessionId,
       runs: input.runs,
       nativeListing,
       externalJobs,
       exclude: input.exclude,
-    });
-    const observedLive = new Set(
-      activity.jobs.flatMap((job) =>
-        job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
-      ),
-    );
-    const active = await launchReservations(
-      input.record,
-      input.options,
-      input.runs,
-      input.exclude,
-      observedLive,
-    );
+    };
+    const reserved = await readLaunchReservations(input.record, input.options, reading);
+    const needs = input.continuing
+      ? await continuationNeeds(reading, input.record, input.continuing, allowanceReservation)
+      : undefined;
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
-      const required = allowanceReservation.minimums?.[allowance];
+      const required = needs ? needs.get(allowance) : allowanceReservation.minimums?.[allowance];
+      if (required === "unknown") {
+        throw new DirectorRefusal(
+          "unreadable",
+          `Cannot size this assignment's own outstanding ${allowance} reservation`,
+        );
+      }
       if (allowance === "claude-code" && required && !remaining?.length) {
         throw new DirectorRefusal(
           "unreadable",
@@ -415,26 +400,19 @@ async function reserveTerminalAndAllowance(input: {
       if (remaining?.some((amount) => !Number.isFinite(amount) || amount <= 0 || amount > 1)) {
         throw new DirectorRefusal("conflict", `The ${allowance} allowance is unavailable`);
       }
-      if (
-        active.counts[allowance] > 0 &&
-        (!required || active.unsized[allowance] > 0 || !remaining?.length)
-      ) {
+      const fit = allowanceFit({ allowance, reserved, remaining, required });
+      if (fit === "unknown") {
         throw new DirectorRefusal(
           "unreadable",
           `Cannot size overlapping ${allowance} reservations against a current balance`,
         );
       }
-      if (!remaining || remaining.length === 0) continue;
-      if (
-        !allowanceFitsWithReservations({
-          remaining,
-          activeReserved: active.minimums[allowance],
-          required,
-        })
-      ) {
+      if (fit === "short") {
         throw new DirectorRefusal(
           "conflict",
-          `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
+          `Remaining ${allowance} allowance cannot fit this launch alongside active reservations. ${
+            allowanceWait({ allowance, reserved, remaining, required })
+          }`,
         );
       }
     }
@@ -2010,6 +1988,7 @@ function recordWorkerStart(
             (assignment.targetKind !== "pr" || assignment.prAction?.launchConsumed !== true)) ||
           !handoff || handoff.id !== handoffId ||
           handoff.outcome || handoff.started || handoff.launchRefusal ||
+          reservationReleased(handoff.allowanceReservation) ||
           (worktree !== undefined && !worktree.startsWith("/"))
         ) throw new DirectorRefusal("conflict", "The worker start is not current");
         handoff.started = {
@@ -2065,9 +2044,7 @@ export function recordCodexTerminal(
         );
       }
       handoff.outcome.turnStatus = turnStatus;
-      if (handoff.allowanceReservation && !handoff.allowanceReservation.releasedAt) {
-        handoff.allowanceReservation.releasedAt = nowIso(options);
-      }
+      releaseEndedReservation(handoff.allowanceReservation, nowIso(options));
       return record;
     },
     true,
@@ -2245,6 +2222,7 @@ export function claimContinuation(
           assignment,
           usePlanBudget: record.scope.kind !== "prs",
           exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id },
+          continuing: assignment,
           options,
         });
         const next = beginContinuation(record, key, continuationId, nowIso(options), reserved);
@@ -2272,6 +2250,7 @@ export function recordExternalContinuation(
       if (
         !assignment || !["claude-code", "agy"].includes(assignment.worker.tool) ||
         !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
+        reservationReleased(continuation.allowanceReservation) ||
         assignment.worker.sessionRef !== evidence.sessionId ||
         assignment.worktreeDigest !== digest ||
         !/^[a-f0-9]{64}$/.test(repairRefsDigest)
@@ -2309,6 +2288,7 @@ export function recordNativeContinuation(
       if (
         !assignment || assignment.worker.tool !== "codex" || !continuation ||
         continuation.id !== id || continuation.outcome || continuation.native ||
+        reservationReleased(continuation.allowanceReservation) ||
         assignment.worker.sessionRef !== evidence.sessionId ||
         assignment.worktreeDigest !== evidence.worktreeDigest ||
         record.coordinator.sessionId !== evidence.coordinatorSessionId
@@ -2495,6 +2475,7 @@ export function recordStaleTransition(
             handoffId: intent.handoffId,
             onlyIntended: true,
           },
+          verifyClaim: {},
           options,
         });
         const next = transitionStale(record, intent, from);
@@ -2556,6 +2537,9 @@ export function claimRoutingLaunch(
               key: intent.assignment,
               handoffId: intent.handoffId,
               onlyIntended: true,
+            },
+            verifyClaim: {
+              choices: (record.planJudgments as { choices?: unknown } | undefined)?.choices ?? [],
             },
             options,
           });
@@ -2671,6 +2655,7 @@ export function advanceTransferIntent(
               handoffId: intent.nextHandoffId,
               onlyIntended: true,
             },
+            verifyClaim: {},
             options,
           });
           const next = advanceTransfer(record, id, from, to);

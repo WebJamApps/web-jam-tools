@@ -16,6 +16,7 @@ import {
   isActive,
   prestartRefusalReason,
   type RunRecord,
+  type WorkerRef,
 } from "./record.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { independentSelection, type PrHandoffSource, type PrSelection } from "./pr_handoff.ts";
@@ -29,7 +30,7 @@ import { discoveryScopeFor, restrictionAllows, splitTrackedWork } from "./urgent
 export function liveRecoveryPlan(
   runId: string,
   discover: DiscoveryProducer,
-  plan: () => Promise<PlanEvidence>,
+  plan: (excludeOwnIntended?: { key: string; worker: WorkerRef }) => Promise<PlanEvidence>,
   queue: { items: unknown[]; uncertain: number },
   capacity: (allowance: Allowance) => Promise<Capacity>,
   options: DirectorOptions = {},
@@ -45,9 +46,11 @@ export function liveRecoveryPlan(
         JSON.stringify(queue.items)
     ) return false;
     const scope = discoveryScopeFor(record.scope, record.approvals);
+    const held = activeAssignment(record, key);
     const [snapshot, evidence, runs] = await Promise.all([
       discover(scope),
-      plan(),
+      // The held attempt's own reservation must not count against retrying it.
+      plan(held && { key, worker: held.worker }),
       listRuns(options),
     ]);
     if (

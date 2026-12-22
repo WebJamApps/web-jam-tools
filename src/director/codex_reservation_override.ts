@@ -4,7 +4,11 @@ import { invocationDigest } from "./invocation.ts";
 import { readCoordinatorMessages } from "./operator_capacity.ts";
 import type { RunRecord } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
-import { activeAllowanceReservations } from "./terminal_capacity.ts";
+import {
+  activeAllowanceReservations,
+  readReservedAllowances,
+  type ReservationReading,
+} from "./terminal_capacity.ts";
 
 const HOUR = 60 * 60_000;
 const APPROVAL_WINDOW = 5 * 60_000;
@@ -84,7 +88,7 @@ export async function launchReservations(
   const approval = await codexOverride(record, options);
   if (!approval) return total;
   const cutoff = Date.parse(approval.observedAt);
-  const [runs, exclude, live] = args;
+  const [runs, exclude, observed] = args;
   const later = runs.map((run) => ({
     ...run,
     assignments: run.assignments.filter((assignment) => {
@@ -94,6 +98,18 @@ export async function launchReservations(
         Date.parse(reserved.reservedAt) < cutoff);
     }),
   }));
-  total.minimums.codex = activeAllowanceReservations(later, exclude, live).minimums.codex;
+  total.minimums.codex = activeAllowanceReservations(later, exclude, observed).minimums.codex;
   return total;
+}
+
+/** The shared reservation reading, with this run's operator consent applied, for launch checks. */
+export function readLaunchReservations(
+  record: RunRecord,
+  options: DirectorOptions,
+  reading: ReservationReading,
+) {
+  return readReservedAllowances(
+    reading,
+    (...args) => launchReservations(record, options, ...args),
+  );
 }
