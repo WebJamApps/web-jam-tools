@@ -241,6 +241,8 @@ const span = (start: number, finish: number) => ({
   at: `2026-12-21T12:00:0${start}Z`,
   until: `2026-12-21T12:00:0${finish}Z`,
 });
+/** Point git at the sibling checkout for the rest of the shell. */
+const OTHER = `export GIT_DIR=${CHECKOUT}-2/.git`;
 const FILE: Work = { files: [BODY] }, DIR: Work = { dir: CHECKOUT };
 
 for (
@@ -312,7 +314,7 @@ for (
       `deno task --config /other/deno.json post-pr-review --body-file ${BODY}`,
       `cd /work && ${TASK} post-pr-review --body-file body.md`,
       `cd /work && ${TASK} push --repo-dir /other --fix-comment body.md`,
-      `env -C /work deno run -A ${SCRIPTS}/post-pr-review.ts --body-file body.md`,
+      `env -C /other deno run -A ${SCRIPTS}/post-pr-review.ts --body-file body.md`,
       `ssh host "${POST}"`,
     ].map((
       command,
@@ -326,6 +328,7 @@ for (
       `${TASK} post-pr-review --body-file=/other.md --body-file ${BODY}`,
       `cd ${ROOT}/src && deno run -A ../scripts/post-pr-comment.ts --repo x --body-file ${BODY}`,
       `cd /work && deno run -A ${SCRIPTS}/post-pr-comment.ts --body-file body.md`,
+      `env -C /work deno run -A ${SCRIPTS}/post-pr-review.ts --body-file body.md`,
       `deno task -q -c ${ROOT}/deno.json edit-issue --issue 7 -F ${BODY}`,
       `${TASK} edit-issue --issue 7 -F${BODY}`,
       `${TASK} create-issue --title x --body-file=${BODY}`,
@@ -531,6 +534,15 @@ for (
       `export GIT_DIR=${CHECKOUT}-2/.git; (unset GIT_DIR; git status); git -C ${CHECKOUT} commit -m x`,
       `cd ${CHECKOUT}; declare -x GIT_DIR=${CHECKOUT}-2/.git; git status; git commit -m x`,
       `cd ${CHECKOUT} && env -C ${CHECKOUT}-2 git commit -m x`,
+      // A pipeline stage or background job clears a setting only for itself.
+      `${OTHER}; unset GIT_DIR | cat; git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; true | unset GIT_DIR; git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; unset GIT_DIR & git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; (unset GIT_DIR; git status) | cat; git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; (unset GIT_DIR | cat; git -C ${CHECKOUT} commit -m x)`,
+      `cd ${CHECKOUT} && ${OTHER} && git commit -m x`,
+      `${OTHER}; unset GIT_DIR |& cat; git -C ${CHECKOUT} commit -m x`,
+      `echo a\\;b "("; ${OTHER}; git -C ${CHECKOUT} commit -m x >& /dev/null`,
       `ssh host "cd ${CHECKOUT} && git commit -m x"`,
     ].map((
       command,
@@ -545,6 +557,7 @@ for (
       `git -C ${CHECKOUT} -c user.name=x commit -qm x`,
       `W=${CHECKOUT}; cd "$W" && git add -A && git commit -qm x | tail -1`,
       `cd ${CHECKOUT}/src && git commit -qm x`,
+      `for f in a b; do git add $f; done; git -C ${CHECKOUT} commit -m ok || exit 1`,
       `cd ${CHECKOUT} && GIT_AUTHOR_DATE=now timeout 9 git commit -qm x`,
       // A setting reaches only the commands it applies to.
       `git -C ${CHECKOUT} commit -m ok && GIT_DIR=${CHECKOUT}-2/.git git status`,
@@ -557,11 +570,104 @@ for (
       `git -C ${CHECKOUT} commit -m GIT_DIR=${CHECKOUT}-2/.git`,
       `(export GIT_DIR=${CHECKOUT}-2/.git; git status); git -C ${CHECKOUT} commit -m ok`,
       `X="$(export GIT_DIR=${CHECKOUT}-2/.git; git status)"; git -C ${CHECKOUT} commit -m ok`,
+      `${OTHER}; (unset GIT_DIR; git -C ${CHECKOUT} commit -m ok)`,
+      `${OTHER}; (unset GIT_DIR; (git -C ${CHECKOUT} commit -m ok)) | cat`,
+      `${OTHER}; unset GIT_DIR && git -C ${CHECKOUT} commit -m ok | tail -1`,
+      `${OTHER} | cat; git -C ${CHECKOUT} commit -m ok`,
+      `${OTHER}; command unset -v GIT_DIR; git -C ${CHECKOUT} commit -m ok`,
+      // Git is not given a variable that was never exported, and its own option comes first.
+      `GIT_DIR=${CHECKOUT}-2/.git; git -C ${CHECKOUT} commit -m ok`,
+      `${OTHER}; git --git-dir=${CHECKOUT}/.git commit -m ok`,
+      `export GIT_DIR=${CHECKOUT}/.git; git commit -m ok`,
+      `export GIT_DIR=.git; git -C ${CHECKOUT} commit -m ok`,
+      `GIT_WORK_TREE=${CHECKOUT}-2 git -C ${CHECKOUT} commit -m ok`,
+      `${OTHER} # don't\n# it's (cleared\nunset GIT_DIR\ngit -C ${CHECKOUT} commit -m ok 2>&1`,
+      `${OTHER} &&\n  unset GIT_DIR &&\n  git -C ${CHECKOUT} commit -m ok &> /dev/null`,
+      `bash <<'EOF'\ngit -C ${CHECKOUT} commit -m x\nEOF`,
     ].map((
       command,
     ) => [`the last committer by: ${command}`, commit(S55), shell(S56, command, later), DIR, [
       SONNET56,
     ]]),
+    ...[
+      `${OTHER}; false && unset GIT_DIR; git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; true || unset GIT_DIR && git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; if false; then unset GIT_DIR; fi; git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; clear() { unset GIT_DIR; }; git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; { unset GIT_DIR; } | cat; git -C ${CHECKOUT} commit -m x`,
+      `for i in 1 2; do git -C ${CHECKOUT} commit -m x; ${OTHER}; done`,
+      `${OTHER}; eval "unset GIT_DIR"; git -C ${CHECKOUT} commit -m x`,
+      `set -a; GIT_DIR=${CHECKOUT}-2/.git; git -C ${CHECKOUT} commit -m x`,
+      `${OTHER}; env -u GIT_DIR git -C ${CHECKOUT} commit -m x`,
+      `export GIT_DIR="$(pwd)/.git"; git -C ${CHECKOUT} commit -m x`,
+      `GIT_COMMON_DIR=${CHECKOUT}-2/.git git -C ${CHECKOUT} commit -m x`,
+      `cd "$(git rev-parse --show-toplevel)" && git commit -m x`,
+      `echo "$(git -C ${CHECKOUT} commit -m x)"`,
+      `git diff --cached --quiet || git -C ${CHECKOUT} commit -m x`,
+      `if test -f a; then bash -c "git -C ${CHECKOUT} commit -m x"; fi`,
+      `${OTHER}; echo "\`date\`"; unset GIT_DIR; git -C ${CHECKOUT} commit -m x`,
+      `python3 - <<'EOF'\nrun(["git", "commit"], cwd="${CHECKOUT}")\nEOF`,
+    ].map((
+      command,
+    ) => [
+      `nobody when a later command may have committed: ${command}`,
+      commit(S55),
+      shell(S56, command, later),
+      DIR,
+      [],
+    ]),
+    [
+      "nobody when a later failed command may have committed",
+      commit(S55),
+      shell(S56, `git -C ${CHECKOUT} commit -m x && false`, { ...later, failed: true }),
+      DIR,
+      [],
+    ],
+    [
+      "the committer after one that may have committed",
+      [
+        ...commit(S55),
+        ...shell(S56, 'cd "$X" && git commit -m x', later),
+        ...commit(S55, span(1, 2)),
+      ],
+      [],
+      DIR,
+      [SONNET55],
+    ],
+    // Which of two transcripts is read first says nothing about which call came last.
+    ...[[S55, S56], [S56, S55]].flatMap(([own, helper]) => [
+      [
+        `nobody when ${own} and helper ${helper} write in one millisecond`,
+        wrote(own),
+        wrote(helper),
+        FILE,
+        [],
+      ],
+      [
+        `nobody when ${own} and helper ${helper} commit in one millisecond`,
+        commit(own),
+        commit(helper),
+        DIR,
+        [],
+      ],
+      [
+        `nobody when the write by ${own} ends as helper ${helper} starts`,
+        wrote(own, BODY, span(1, 2)),
+        wrote(helper, BODY, span(2, 3)),
+        FILE,
+        [],
+      ],
+    ]),
+    ["one version whose transcripts tie", wrote(S56), wrote(S56), FILE, [SONNET56]],
+    [
+      "the later line of one transcript within a millisecond",
+      [...wrote(S55), ...wrote(S56)],
+      [],
+      FILE,
+      [
+        SONNET56,
+      ],
+    ],
     ["the Sonnet helper whose parent committed later", commit(OPUS, later), commit(S56), DIR, [
       SONNET56,
     ]],

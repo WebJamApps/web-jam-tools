@@ -41,6 +41,7 @@ import {
   parseReviewArgs,
   takeRepoDir,
 } from "./signing_args.ts";
+import { reaches, type Scope, scopesAt } from "./shell_scopes.ts";
 import denoConfig from "../../deno.json" with { type: "json" };
 
 /** A call's own turn reaches the transcript a few seconds after its command starts. */
@@ -53,6 +54,8 @@ interface Call {
   /** When the call started and when its result was recorded; it may have acted at any time between. */
   at: number;
   end: number;
+  /** Where its two lines are in the one transcript that recorded it. */
+  lines: { transcript: string; start: number; end: number };
   cwd: string;
   name: string;
   input: Record<string, unknown>;
@@ -67,15 +70,16 @@ interface SessionRecord {
 const blocks = (entry: TranscriptEntry): TranscriptContentBlock[] =>
   Array.isArray(entry.message?.content) ? entry.message.content : [];
 
-function readRecord(text: string, helper: boolean): SessionRecord {
+function readRecord(text: string, transcript: string, helper: boolean): SessionRecord {
   const calls = new Map<string, Call>();
   let newest: string | undefined;
-  for (const entry of parseTranscriptJsonl(text)) {
+  for (const [line, entry] of parseTranscriptJsonl(text).entries()) {
     for (const block of blocks(entry)) {
       const call = block.type === "tool_result" && calls.get(String(block.tool_use_id));
       if (!call) continue;
       call.state = block.is_error === true ? "failed" : "done";
       call.end = Date.parse(String(entry.timestamp)) || Infinity;
+      call.lines.end = line;
     }
     const model = entry.message?.model;
     if (entry.type !== "assistant" || entry.isApiErrorMessage === true || !model) continue;
@@ -88,6 +92,7 @@ function readRecord(text: string, helper: boolean): SessionRecord {
         helper: sidechain,
         at: Date.parse(String(entry.timestamp)) || 0,
         end: Infinity,
+        lines: { transcript, start: line, end: Infinity },
         cwd: typeof entry.cwd === "string" ? entry.cwd : "/",
         name: String(block.name),
         input: (block.input ?? {}) as Record<string, unknown>,
@@ -130,9 +135,18 @@ const SIGNERS: Record<string, (args: string[]) => Signature | undefined> = {
       ? { file: filePlanPath(parseFilePlanFlags(args)) }
       : undefined,
 };
-/** Settings that make git act on another repository than the folder it runs in. */
-const GIT_REPOSITORY_SETTING = /^GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG\w*)=/;
+/** A variable that can make git act on another repository than the folder it runs in. */
+const GIT_REPOSITORY = /\bGIT_(?:DIR|COMMON_DIR|CONFIG\w*)\b/g;
+const GIT_REPOSITORY_SETTING = /^(GIT_(?:DIR|COMMON_DIR|CONFIG\w*))(\+?=([^]*))?$/;
 const EXPORT = /^(?:export|declare|typeset|readonly)$/;
+/** Other commands that can change a variable of the shell they run in. */
+const SETS_VARIABLES =
+  /^(?:eval|source|\.|trap|alias|read|printf|mapfile|readarray|local|let|getopts)$/;
+/** Commands whose parts may run several times, later or never. */
+const COMPOUND =
+  /^(?:for|case|select|function|if|then|elif|else|fi|while|until|do|done|esac|\{|\})$/;
+/** A commit in text that is only read as a shell command later. */
+const HIDDEN_COMMIT = /\bgit\b[^\n;|&]*\bcommit\b/;
 const SHELL_KEYWORD = /^(?:if|then|elif|else|while|until|do|time|!|\{)$/;
 
 /** The checkout holding `path`, or undefined when none is on disk. */
@@ -175,89 +189,161 @@ interface SimpleCommand {
   argv: string[];
   /** The folder it runs in, or null when that is not known. */
   cwd: string | null;
-  /** A setting in effect here can point git at another repository. */
-  otherRepository: boolean;
+  /** The settings in effect that choose git's repository; null where the value is not known. */
+  git: Map<string, string | null>;
+  /** It stands after `||` or inside an `if`, loop or `case`, so it may not have run. */
+  optional: boolean;
 }
 
-/** The subshells open at each character, so what one of them sets ends where it does. */
-function subshellsAt(command: string): number[][] {
-  const at: number[][] = [];
-  let open: { start: number; quote: string }[] = [], quote = "";
-  for (let i = 0; i < command.length; i++) {
-    const char = command[i];
-    if (char === "\\" && quote !== "'") at[i++] = open.map((shell) => shell.start);
-    else if (char === "(" && (!quote || quote === '"' && command[i - 1] === "$")) {
-      open = [...open, { start: i, quote }];
-      quote = "";
-    } else if (char === ")" && !quote) {
-      quote = open.at(-1)?.quote ?? "";
-      open = open.slice(0, -1);
-    } else if (quote) quote = char === quote ? "" : quote;
-    else if (char === "'" || char === '"') quote = char;
-    at[i] = open.map((shell) => shell.start);
-  }
-  return at;
+/** A shell variable: its value, or null when that is not known, and whether git is given it. */
+type Variable = { value?: string; exported: boolean } | null;
+interface Change {
+  name: string;
+  scopes: Scope[];
+  apply: (before: Variable) => Variable;
+}
+const UNSET: Variable = { exported: false };
+
+/** What a command that sets or clears variables does to those choosing git's repository. */
+function changesBy(tokens: string[], scopes: Scope[]): Change[] {
+  const at = tokens.findIndex((token) => !ASSIGN_RE.test(token));
+  const [builtin, ...args] = at < 0 ? [""] : tokens.slice(at);
+  const flags = args.filter((token) => /^[-+]/.test(token)).join(" ");
+  const known = builtin === "unset" ? /^(?:-v)?$/ : builtin === "export" ? /^$/ : /^(?:-x)?$/;
+  const exports = builtin === "export" || flags === "-x";
+  return (builtin ? args : tokens).flatMap((token) => {
+    const [, name, assigned, value] = token.match(GIT_REPOSITORY_SETTING) ?? [];
+    if (!name) return [];
+    const apply = (before: Variable): Variable => {
+      if (!known.test(flags) || assigned?.startsWith("+")) return null;
+      if (builtin === "unset") return UNSET;
+      if (exports) {
+        return assigned ? { value, exported: true } : before && { ...before, exported: true };
+      }
+      return assigned ? before && { ...before, value } : before;
+    };
+    return [{ name, scopes, apply }];
+  });
 }
 
 /**
- * Each simple command a Bash call runs on this computer, in order. `elsewhere` names the settings
- * already in effect that can point git at another repository.
+ * Each simple command a Bash call runs on this computer, in order. `given` holds the settings it
+ * starts with. A setting whose effect here is uncertain is null, never guessed.
  */
 function simpleCommands(
   command: string,
   cwd: string | null,
   home: string,
-  elsewhere: readonly string[] = [],
+  given: ReadonlyMap<string, string | null> = new Map(),
   depth = 0,
 ): SimpleCommand[] {
   if (depth > 6) return [];
-  const lasting = elsewhere.map((setting) => ({ setting, shell: [] as number[] }));
-  const subshells = subshellsAt(command);
-  let position = 0;
-  return commandPartsInFolders(command, cwd, home).flatMap((part) => {
+  const scopes = scopesAt(command);
+  let position = 0, compounds = 0;
+  const parts = commandPartsInFolders(command, cwd, home).map((part) => {
     const from = Math.max(command.indexOf(part.text, position), position);
-    const shell = subshells[from + part.text.search(/\S|$/)] ?? [];
     position = from + part.text.length;
-    if (part.script) return [];
     const words = withoutRedirections(splitShellTokens(part.text));
     const first = words.findIndex((word) => !SHELL_KEYWORD.test(word));
     const tokens = first < 0 ? [] : words.slice(first);
-    const found = resolveThroughWrappers(tokens);
-    if (found.kind === "cap-exceeded") return [];
-    const settings = (from: string[]) =>
-      from.filter((token) => GIT_REPOSITORY_SETTING.test(token)).map((token) =>
-        token.split("=")[0]
-      );
+    const wrapped = /^(?:command|builtin)$/.test(tokens[0]) &&
+      (tokens[1] === "unset" || EXPORT.test(tokens[1]));
+    if (/^(?:if|for|while|until|case|select)$/.test(words[0])) compounds++;
+    if (/^(?:fi|done|esac)$/.test(words[0])) compounds = Math.max(compounds - 1, 0);
+    const own = scopes.at[from + part.text.search(/\S|$/)] ?? [];
+    return {
+      ...part,
+      optional: compounds > 0 || own.some((scope) => scope.fallback),
+      words,
+      tokens: wrapped ? tokens.slice(1) : tokens,
+      scopes: own,
+    };
+  });
+  // Where the order or number of runs is not known, neither is the effect of any change.
+  const clear = scopes.clear &&
+    !parts.some(({ words, tokens }) =>
+      COMPOUND.test(words[0]) || COMPOUND.test(tokens[0]) || tokens[0] === "shopt" ||
+      tokens[0] === "set" && tokens.some((token) => /^-\w*a|^allexport$/.test(token))
+    );
+  const changes = parts.map(({ script, text, tokens, scopes }): Change[] => {
+    if (script) return [];
+    const name = tokens.find((token) => !ASSIGN_RE.test(token));
+    if (name === undefined || name === "unset" || EXPORT.test(name)) {
+      return changesBy(tokens, scopes);
+    }
+    if (!SETS_VARIABLES.test(name)) return [];
+    return [...text.matchAll(GIT_REPOSITORY)].map(([name]) => ({
+      name,
+      scopes,
+      apply: () => null,
+    }));
+  });
+  /** The settings git is given by the shell that runs part `index`. */
+  const settingsAt = (index: number): Map<string, string | null> => {
+    const shell = new Map<string, Variable>(
+      [...given].map(([name, value]) => [name, value === null ? null : { value, exported: true }]),
+    );
+    for (const { name, scopes, apply } of (clear ? changes.slice(0, index) : changes).flat()) {
+      const reached = clear ? reaches(scopes, parts[index].scopes) : null;
+      if (reached === false) continue;
+      const before = shell.has(name) ? shell.get(name)! : UNSET;
+      shell.set(name, reached ? apply(before) : null);
+    }
+    const exported = new Map<string, string | null>();
+    for (const [name, item] of shell) {
+      if (item === null) exported.set(name, null);
+      else if (item.exported && item.value !== undefined) exported.set(name, item.value);
+    }
+    return exported;
+  };
+  return parts.flatMap((part, index) => {
+    // A script's own text, or one held in quotes, says neither where nor whether it commits.
+    const hidden: SimpleCommand[] = part.script && HIDDEN_COMMIT.test(part.text) ||
+        part.words.some((word) => /\$\(|`/.test(word) && HIDDEN_COMMIT.test(word))
+      ? [{ argv: ["git", "commit"], cwd: null, git: new Map(), optional: true }]
+      : [];
+    const { tokens } = part;
     const name = tokens.findIndex((token) => !ASSIGN_RE.test(token));
-    // On its own or exported, a setting lasts for the later commands of this shell.
-    if (name < 0 || EXPORT.test(tokens[name])) {
-      for (const setting of settings(tokens)) lasting.push({ setting, shell });
-      return [];
+    if (part.script || name < 0 || tokens[name] === "unset" || EXPORT.test(tokens[name])) {
+      return hidden;
     }
-    const active = lasting.filter((item) => item.shell.every((start, i) => start === shell[i]));
-    if (tokens[name] === "unset") {
-      for (const item of active) {
-        if (tokens.includes(item.setting) && item.shell.length === shell.length) {
-          lasting.splice(lasting.indexOf(item), 1);
-        }
-      }
-      return [];
-    }
-    // Before a command, or given to `env`, it holds for that command and whatever it starts.
+    const found = resolveThroughWrappers(tokens);
+    if (found.kind === "cap-exceeded") return hidden;
+    // Before a command, or given to `env`, a setting holds for that command and what it starts.
     const program = found.kind === "argv"
       ? found.argv.slice(Math.max(found.argv.findIndex((token) => !ASSIGN_RE.test(token)), 0))
       : [];
     const prefix = found.kind === "argv"
       ? tokens.slice(0, tokens.length - program.length)
       : tokens.filter((token) => token !== found.command);
-    const here = [...active.map((item) => item.setting), ...settings(prefix)];
-    // A wrapper such as `env -C` changes the folder in a way the shared parser drops.
-    const folder = prefix.some((token) => /^(?:-C|--chdir)/.test(token)) ? null : part.cwd;
+    const git = settingsAt(index);
+    for (const token of prefix) {
+      const [, setting, assigned, value] = token.match(GIT_REPOSITORY_SETTING) ?? [];
+      if (assigned) git.set(setting, assigned.startsWith("+") ? null : value);
+    }
+    // `env -u`, `env -i` and `sudo` can each drop what the shell exported.
+    if (prefix.some((token) => /^(?:-|-i|-u.*|--unset.*|--ignore-env.*|sudo|doas)$/.test(token))) {
+      for (const setting of git.keys()) git.set(setting, null);
+    }
+    // The shared parser drops the folder that a wrapper such as `env -C` changes to.
+    const env = prefix.findIndex((token) => basename(token) === "env");
+    const moved = prefix.findIndex((token, i) =>
+      env >= 0 && i > env && /^(?:-C|--chdir)/.test(token)
+    );
+    const folder = moved < 0 ? part.cwd : resolveCommandPath(
+      prefix[moved].match(/^(?:-C|--chdir=)([^]+)/)?.[1] ?? prefix[moved + 1] ?? "",
+      part.cwd,
+      home,
+    );
     if (found.kind === "nested") {
       if (tokens.some((token) => basename(token) === "ssh")) return [];
-      return simpleCommands(found.command, folder, home, here, depth + 1);
+      const nested = simpleCommands(found.command, folder, home, git, depth + 1)
+        .map((item) => ({ ...item, optional: item.optional || part.optional }));
+      return [...hidden, ...nested];
     }
-    return program.length ? [{ argv: program, cwd: folder, otherRepository: here.length > 0 }] : [];
+    return program.length
+      ? [...hidden, { argv: program, cwd: folder, git, optional: part.optional }]
+      : hidden;
   });
 }
 
@@ -320,11 +406,17 @@ function signature(
   return signed && { ...signed, cwd };
 }
 
-/** The folder whose repository this `git commit` changes, or null for any other command. */
-function commitFolder(argv: string[], cwd: string | null, home: string): string | null {
+/**
+ * The folder whose repository this `git commit` changes: null when that is not known, undefined for
+ * any other command.
+ */
+function commitFolder(
+  { argv, cwd, git }: SimpleCommand,
+  home: string,
+): string | null | undefined {
   const plain = stripGitGlobalOptions(argv).argv;
-  if (basename(argv[0]) !== "git" || plain[1] !== "commit") return null;
-  let folder = cwd, gitDir: string | undefined;
+  if (basename(argv[0]) !== "git" || plain[1] !== "commit") return undefined;
+  let folder = cwd, gitDir = git.get("GIT_DIR");
   const options = argv.slice(1, argv.length - plain.length + 1);
   for (let i = 0; i < options.length; i++) {
     if (options[i] === "-C") folder = resolveCommandPath(options[++i], folder, home);
@@ -332,8 +424,9 @@ function commitFolder(argv: string[], cwd: string | null, home: string): string 
     else if (options[i].startsWith("--git-dir=")) gitDir = options[i].slice("--git-dir=".length);
     else if (options[i] === "-c") i++;
   }
+  if ([...git.keys()].some((name) => name !== "GIT_DIR")) return null;
   if (gitDir === undefined) return folder;
-  const path = resolveCommandPath(gitDir, folder, home);
+  const path = gitDir === null ? null : resolveCommandPath(gitDir, folder, home);
   return path && basename(path) === ".git" ? dirname(path) : null;
 }
 
@@ -355,16 +448,22 @@ function wroteFile(call: Call, files: string[], home: string): boolean {
   return [...targets, ...replacedEntries].some((path) => files.includes(resolve(path)));
 }
 
-/** Whether this call is one that edits a file or commits in the signed checkout. */
-function changedCheckout(call: Call, dir: string, home: string): boolean {
+/**
+ * Whether this call edited a file or committed in the signed checkout, or null when it may have. A
+ * failed command counts as one that may have: its commit can land before a later part fails.
+ */
+function changedCheckout(call: Call, dir: string, home: string): boolean | null {
   const edited = editedFile(call);
-  if (edited) return inCheckout(edited, dir);
+  if (edited) return call.state === "done" && inCheckout(edited, dir);
   const command = bashCommand(call);
   if (!command || !/\bcommit\b/.test(command)) return false;
-  return simpleCommands(command, call.cwd, home).some(({ argv, cwd, otherRepository }) => {
-    const folder = otherRepository ? null : commitFolder(argv, cwd, home);
-    return folder !== null && inCheckout(folder, dir);
+  const changed = simpleCommands(command, call.cwd, home).map((item) => {
+    const folder = commitFolder(item, home);
+    if (typeof folder !== "string") return folder;
+    return inCheckout(folder, dir) && (item.optional ? null : true);
   });
+  if (changed.includes(true)) return call.state === "done" || null;
+  return changed.includes(null) ? null : false;
 }
 
 /**
@@ -388,15 +487,27 @@ function signing(call: Call, typed: string, work: SignedWork, home: string): boo
   });
 }
 
+/** A call and whether it is known, rather than only possible, that it did the work. */
+interface Evidence {
+  call: Call;
+  certain: boolean;
+}
+
+/** Whether `call` is known to have started only after `earlier` had ended. */
+function startedAfter(call: Call, earlier: Call): boolean {
+  if (call.at !== earlier.end) return call.at > earlier.end;
+  // Within one millisecond only a transcript's own order tells; two transcripts share none.
+  return call.lines.transcript === earlier.lines.transcript &&
+    call.lines.start > earlier.lines.end;
+}
+
 /**
- * The calls that may have acted last. A call acts at some time between its start and its result, so
- * only a finished call that started after another one ended is known to have come later.
+ * The evidence that may be the last. A call acts at some time between its start and its result, so
+ * only certain work by a call that started after another one ended is known to have come later.
  */
-function possiblyLast(calls: Call[]): Call[] {
-  return calls.filter((call, i) =>
-    !calls.some((other, j) =>
-      other.state === "done" && (other.at > call.end || other.at === call.end && j > i)
-    )
+function possiblyLast(evidence: Evidence[]): Evidence[] {
+  return evidence.filter(({ call }) =>
+    !evidence.some((other) => other.certain && startedAfter(other.call, call))
   );
 }
 
@@ -436,7 +547,10 @@ export async function verifyClaudeSonnetAuthor(
       const { size, mtime } = await Deno.stat(path);
       const stamp = `${size}:${mtime?.getTime()}`;
       if (cache.get(path)?.stamp === stamp) continue;
-      cache.set(path, { stamp, record: readRecord(await Deno.readTextFile(path), path !== main) });
+      cache.set(path, {
+        stamp,
+        record: readRecord(await Deno.readTextFile(path), path, path !== main),
+      });
     }
     return [...cache.values()].map((item) => item.record);
   };
@@ -448,12 +562,12 @@ export async function verifyClaudeSonnetAuthor(
   const deadline = Date.now() + (options.callWaitMs ?? CALL_WAIT_MS);
   const files = (work.files ?? []).map((file) => resolve(file));
   const dir = work.dir && resolve(work.dir);
-  const matches = (call: Call) => matchesClaudeModel(call.model, entry);
+  const matches = ({ call }: Evidence) => matchesClaudeModel(call.model, entry);
   // Every pass decides from one reading of the records, so new evidence is never half used.
   while (true) {
     const expired = Date.now() >= deadline;
     const records = await load();
-    const calls = records.flatMap((record) => record.calls).sort((a, b) => a.at - b.at);
+    const calls = records.flatMap((record) => record.calls);
     const signers = new Set(calls.filter((call) => signing(call, typed, work, home)));
     const writes = calls.filter((call) => wroteFile(call, files, home));
     // A write still in progress can finish while this waits; only a finished one is evidence.
@@ -462,11 +576,13 @@ export async function verifyClaudeSonnetAuthor(
       continue;
     }
     // A command that failed, or that also signs, may have rewritten the file before that point.
-    const written = possiblyLast(writes.filter((call) =>
-      call.state === "done" ||
-      call.name === "Bash" && (call.state === "failed" || signers.has(call))
-    ));
-    if (!work.fix && written.some((call) => call.state !== "done" && !matches(call))) {
+    const written = possiblyLast(
+      writes.filter((call) =>
+        call.state === "done" ||
+        call.name === "Bash" && (call.state === "failed" || signers.has(call))
+      ).map((call) => ({ call, certain: call.state === "done" })),
+    );
+    if (!work.fix && written.some((item) => !item.certain && !matches(item))) {
       throw refuse(
         "an unfinished or failed command on another model may have rewritten this file. Write it " +
           "again in a command of its own, then sign",
@@ -474,28 +590,28 @@ export async function verifyClaudeSonnetAuthor(
     }
     // One text has one last writer, whatever model that was. A checkout holds many turns' work, so
     // another model's later change there does not take a Sonnet turn's own work away from it.
-    const writers = written.filter((call) => call.state === "done");
+    const writers = written.filter((item) => item.certain);
     const workers = dir
-      ? possiblyLast(
-        calls.filter((call) =>
-          call.state === "done" && call.model.startsWith("claude-sonnet-") &&
-          changedCheckout(call, dir, home)
-        ),
-      )
+      ? possiblyLast(calls.flatMap((call) => {
+        if (call.state === "running" || !call.model.startsWith("claude-sonnet-")) return [];
+        const changed = changedCheckout(call, dir, home);
+        return changed === false ? [] : [{ call, certain: changed === true }];
+      }))
       : [];
     // A fix comment credits the work in the checkout; any other signature credits its own text.
     const [own, other] = work.fix ? [workers, writers] : [writers, workers];
     const producers = own.length ? own : other;
-    if (producers.length && producers.every(matches)) return;
+    const agreed = producers.every(matches);
+    if (agreed && producers.some((item) => item.certain)) return;
     // The session that publishes a fix may sign it, so there the publishing turn counts as well.
-    if (producers.length && !work.fix) {
+    if (!agreed && !work.fix) {
       if (producers.some(matches)) {
         throw refuse(
-          "turns on different models did this work at the same time, so the last one is not known. " +
-            "Write or commit it again in a turn of its own, then sign",
+          "turns on different models may each have done this work last. Write or commit it again in " +
+            "a command of its own that names its folder directly, then sign",
         );
       }
-      return check(producers.map((call) => call.model), "the turn that did this work");
+      return check(producers.map(({ call }) => call.model), "the turn that did this work");
     }
 
     // Without helpers only the main session can be signing, so its newest turn is the signer.
