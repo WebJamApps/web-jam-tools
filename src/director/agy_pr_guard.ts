@@ -146,6 +146,7 @@ export async function verifyAndConsumeAgyPr(
   cwd: string,
   options: AgyPrGuardOptions = {},
 ): Promise<boolean> {
+  if (model.startsWith("claude-")) return false;
   const coordinator = await verifyCoordinator(options);
   const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options);
   const saved = await readRun(runId, options);

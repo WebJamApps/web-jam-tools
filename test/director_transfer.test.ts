@@ -41,7 +41,7 @@ const request: HandoffRequest = {
   repository: repo,
   number: 2355,
   skill: "work-issue",
-  worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+  worker: { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
 };
 const readiness = {
   issue: () =>
@@ -692,6 +692,7 @@ for (const interrupt of [false, true]) {
       assertEquals(activeAssignment(saved.record, prior.key)?.worktree, fx.root);
       assertEquals(activeAssignment(saved.record, prior.key)?.pullRequest?.number, 50);
       assertEquals(saved.record.transferIntents?.[0].status, "verified");
+      assertEquals(saved.record.transferIntents?.[0].originalModel, "claude-opus-5-6");
       assertEquals(issue.labels.sort(), ["Neon", "Urgent"]);
       await assertRejects(() =>
         launchOpusTransfer(run.runId, prepared.transferId, {
@@ -766,6 +767,7 @@ for (const interrupt of [false, true]) {
       const pending = await readRun(run.runId, director);
       assert("record" in pending);
       assertEquals(pending.record.transferIntents?.at(-1)?.status, "launching");
+      assertEquals(pending.record.transferIntents?.at(-1)?.originalModel, "claude-opus-5-6");
       assertEquals(activeAssignment(pending.record, prior.key)?.worker.sessionRef, undefined);
       const childPath = `/root/${native.taskName}`;
       assertEquals(

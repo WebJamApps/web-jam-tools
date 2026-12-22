@@ -340,8 +340,11 @@ export async function preparePrHandoff(
   if (
     (worker.tool === "codex" && !CODEX_LABELS[worker.model]) ||
     (worker.tool === "claude-code" && !CLAUDE_LABELS[worker.model]) ||
+    (worker.tool === "claude-code" &&
+      ["claude-opus-5-5", "claude-sonnet-5-5"].includes(worker.model)) ||
     (worker.tool === "agy" &&
-      (!ALLOWED_SESSION_SLUGS.includes(worker.model) || worker.effort !== "high"))
+      (!ALLOWED_SESSION_SLUGS.includes(worker.model) || worker.effort !== "high" ||
+        worker.model.startsWith("claude-")))
   ) {
     throw new DirectorRefusal("conflict", "The worker model or effort is unsupported");
   }
@@ -509,6 +512,15 @@ export async function launchPrHandoff(
     throw new DirectorRefusal("conflict", "The PR, findings, checkout or worker selection changed");
   }
   const worker = assignment.worker;
+  if (worker.tool === "agy" && worker.model.startsWith("claude-")) {
+    throw new DirectorRefusal("conflict", "Claude on agy is on hold");
+  }
+  if (
+    worker.tool === "claude-code" &&
+    ["claude-opus-5-5", "claude-sonnet-5-5"].includes(worker.model)
+  ) {
+    throw new DirectorRefusal("conflict", "The prepared Claude selection is outdated");
+  }
   if (worker.tool === "codex") {
     throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
   }

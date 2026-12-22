@@ -63,10 +63,13 @@ function validTool(choice: PlanChoice): boolean {
     return Object.values(CODEX_LABELS).some((name) => name.toLowerCase() === model);
   }
   if (choice.tool === "claude-code") {
-    return Object.values(CLAUDE_LABELS).some((name) => name.toLowerCase() === model);
+    return !!CLAUDE_LABELS[choice.worker] &&
+      !["claude-opus-5-5", "claude-sonnet-5-5"].includes(choice.worker);
   }
   return choice.tool === "agy" && choice.effort === "high" &&
-    AGY_MODEL_FAMILIES.some((family) => `${family.slugStem}-high` === choice.worker);
+    AGY_MODEL_FAMILIES.some((family) =>
+      !["Sonnet", "Opus"].includes(family.label) && `${family.slugStem}-high` === choice.worker
+    );
 }
 
 /** Prioritize shared prerequisites and long remaining paths without treating the plan as authority. */

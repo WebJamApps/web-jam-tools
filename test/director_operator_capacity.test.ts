@@ -692,7 +692,7 @@ Deno.test("availability report is session-bound, never hides fresh provider read
       },
       {
         key: `${EPIC_SCOPE.repository.toLowerCase()}#2356`,
-        worker: "claude-opus-5-5",
+        worker: "claude-opus-5-6",
         tool: "claude-code",
         effort: "high",
         reviewer: "Astra",
@@ -1273,7 +1273,7 @@ Deno.test("plan confirmation refreshes expired availability at attestation, hold
       },
       {
         key: `${EPIC_SCOPE.repository.toLowerCase()}#2356`,
-        worker: "claude-opus-5-5",
+        worker: "claude-opus-5-6",
         tool: "claude-code",
         effort: "high",
         reviewer: "Astra",

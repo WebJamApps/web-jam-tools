@@ -9,7 +9,7 @@ import { activeAssignment, type Assignment } from "./record.ts";
 import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_eligibility.ts";
 import { digest, normalized, type PickupSource, validateIssue } from "./routing.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
-import { githubTransferSource, type TransferSource } from "./transfer.ts";
+import { githubTransferSource, opusOrigin, type TransferSource } from "./transfer.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
 
 interface Receipt {
@@ -59,10 +59,8 @@ export async function challengeTransfer(
       currentOwner.handoffs.at(-1)?.id !== intent.nextHandoffId ||
       currentOwner.worktree !== intent.worktree)) ||
     !previous.worker.sessionRef || !previous.worktree || !previous.worktreeDigest ||
-    !["claude-opus-5-5", "gemini-4-neon-high"].includes(previous.worker.model) ||
-    !record.assignments.some((item) =>
-      item.key.toLowerCase() === key.toLowerCase() && item.worker.model === "claude-opus-5-5"
-    ) ||
+    !["claude-opus-5-5", "claude-opus-5-6", "gemini-4-neon-high"].includes(previous.worker.model) ||
+    !opusOrigin(record, previous) ||
     !await (sources.stopped ?? ((item) => verifyStoppedWorker(item, options, !!intent)))(previous)
   ) {
     throw new Error("A verified stopped Opus-chain worker and saved checkout are required");
@@ -124,7 +122,7 @@ export async function challengeTransfer(
   if (previous.skill === "work-issue") {
     const issue = await pickup.readIssue(previous.repository, previous.number);
     validateIssue(issue, previous.repository, previous.number);
-    const label = previous.worker.model === "claude-opus-5-5" ? "Opus" : "Neon";
+    const label = previous.worker.model.startsWith("claude-opus-") ? "Opus" : "Neon";
     const labels = intent && issue.labels.includes(intent.workerLabel)
       ? [...issue.labels.filter((item) => item !== intent.workerLabel), label]
       : issue.labels;

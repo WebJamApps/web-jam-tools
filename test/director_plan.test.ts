@@ -130,7 +130,7 @@ Deno.test("planning retains the selected Sonnet tool, allowance and effort", () 
   };
   const claude: PlanChoice = {
     ...choice,
-    worker: "claude-sonnet-5-5",
+    worker: "claude-sonnet-5-6",
     tool: "claude-code",
     effort: "high",
     allowance: "claude-code",
@@ -143,7 +143,7 @@ Deno.test("planning retains the selected Sonnet tool, allowance and effort", () 
     reviewerSlots: { Astra: 1 },
     choices: { [key(2)]: [agy, { ...claude, workerAvailable: false }] },
   };
-  assertEquals(planDiscovery(snapshot, input)[0].choice, agy);
+  assertEquals(planDiscovery(snapshot, input)[0].choice, { ...claude, workerAvailable: false });
   input.choices[key(2)] = [{ ...agy, workerAvailable: false }, claude];
   assertEquals(planDiscovery(snapshot, input)[0].choice, claude);
   input.choices[key(2)] = [{ ...agy, allowance: "claude-code" }];

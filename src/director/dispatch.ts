@@ -249,7 +249,9 @@ export function requireMatchingLabels(discovered: string[], live: string[]): voi
 export const CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-haiku-5-5": "Haiku",
   "claude-sonnet-5-5": "Sonnet",
+  "claude-sonnet-5-6": "Sonnet",
   "claude-opus-5-5": "Opus",
+  "claude-opus-5-6": "Opus",
   "claude-fable-5-2": "Fable",
 };
 
@@ -303,6 +305,7 @@ export async function dispatchClaude(
   if (
     request.repository.split("/")[0].toLowerCase() !== "webjamapps" ||
     request.skill !== "work-issue" || request.worker.tool !== "claude-code" || !label ||
+    ["claude-sonnet-5-5", "claude-opus-5-5"].includes(request.worker.model) ||
     request.worker.model !== turn.model || request.worker.effort !== turn.effort ||
     request.worker.ultracode !== turn.ultracode || turn.sessionRef !== undefined
   ) {
@@ -981,7 +984,7 @@ export async function dispatchAgy(
   if (
     request.repository.split("/")[0].toLowerCase() !== "webjamapps" ||
     request.skill !== "work-issue" ||
-    request.worker.tool !== "agy" || !family || family.label === "Opus" ||
+    request.worker.tool !== "agy" || !family || ["Opus", "Sonnet"].includes(family.label) ||
     request.worker.effort !== "high" ||
     !ALLOWED_SESSION_SLUGS.includes(request.worker.model) || request.worker.sessionRef !== undefined
   ) {
@@ -1270,6 +1273,14 @@ export async function resumeAgy(
   } = {},
 ): Promise<import("./agy.ts").AgyOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
+  const { readRun } = await import("./store.ts");
+  const heldRun = await readRun(runId, options.director);
+  const heldWorker = "record" in heldRun
+    ? activeAssignment(heldRun.record, key)?.worker
+    : undefined;
+  if (heldWorker?.tool === "agy" && heldWorker.model.startsWith("claude-")) {
+    throw new DirectorRefusal("conflict", "Claude on agy is on hold");
+  }
   const repair = options.repairTarget
     ? undefined
     : await repairResumeEvidence(runId, key, options.director, options.repair);

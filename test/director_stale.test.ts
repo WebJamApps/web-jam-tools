@@ -101,7 +101,7 @@ for (const resume of ["none", "after", "before"] as const) {
       ) as { digest: string };
       const triage = {
         digest: challenge.digest,
-        worker: "claude-opus-5-5",
+        worker: "claude-opus-5-6",
         tool: "claude-code",
         effort: "high",
         reviewer: "Astra",
@@ -282,7 +282,7 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
           skill: "work-issue",
           worker: {
             tool: "claude-code",
-            model: "claude-opus-5-5",
+            model: "claude-opus-5-6",
             effort: "high",
             ultracode,
           },
@@ -305,7 +305,7 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
             reviewerSlots: { Astra: 1 },
             choices: {
               "webjamapps/web-jam-tools#2355": [{
-                worker: "claude-opus-5-5",
+                worker: "claude-opus-5-6",
                 tool: "claude-code" as const,
                 effort: "high",
                 allowance: "claude-code" as const,
@@ -395,7 +395,7 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
         launched++;
         return Promise.resolve({
           evidence: {
-            reportedModel: "claude-opus-5-5",
+            reportedModel: "claude-opus-5-6",
             observedEffort: "high",
             observedUltracode: "unknown" as const,
             sessionRef: "session",

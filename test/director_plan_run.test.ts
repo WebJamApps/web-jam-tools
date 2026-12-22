@@ -19,7 +19,7 @@ Deno.test("whole-run plan uses discovery and saves the next assignment and reaso
       reviewerSlots: { Astra: 1 },
       choices: {
         [key]: [{
-          worker: "Opus",
+          worker: "claude-opus-5-6",
           tool: "claude-code" as const,
           effort: "high",
           allowance: "claude-code" as const,

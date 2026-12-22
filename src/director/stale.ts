@@ -64,7 +64,9 @@ const codex: Record<string, string> = {
 const claude: Record<string, string> = {
   "claude-haiku-5-5": "Haiku",
   "claude-sonnet-5-5": "Sonnet",
+  "claude-sonnet-5-6": "Sonnet",
   "claude-opus-5-5": "Opus",
+  "claude-opus-5-6": "Opus",
 };
 function workerLabel(request: HandoffRequest): string | undefined {
   const worker = request.worker;

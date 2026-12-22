@@ -15,6 +15,7 @@ export async function verifyAgyResume(
   cwd: string,
   options: DirectorOptions = {},
 ): Promise<boolean> {
+  if (model.startsWith("claude-")) return false;
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
   if (!("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId) {

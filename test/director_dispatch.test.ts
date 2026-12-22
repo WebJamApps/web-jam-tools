@@ -50,12 +50,12 @@ const request: HandoffRequest = {
   repository: "WebJamApps/web-jam-tools",
   number: 2355,
   skill: "work-issue",
-  worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "xhigh", ultracode: false },
+  worker: { tool: "claude-code", model: "claude-opus-5-6", effort: "xhigh", ultracode: false },
 };
 const turn = {
   cwd: "/tmp",
   prompt: "Preserve permissions.",
-  model: "claude-opus-5-5",
+  model: "claude-opus-5-6",
   effort: "xhigh",
   ultracode: false,
 };
@@ -1125,7 +1125,7 @@ Deno.test("shared Director dispatch exercises Claude Code worker separately agai
         claudeLaunches++;
         return Promise.resolve({
           evidence: {
-            reportedModel: "claude-opus-5-5",
+            reportedModel: "claude-opus-5-6",
             observedEffort: "xhigh",
             observedUltracode: "unknown" as const,
             sessionRef: "claude-session-1",
@@ -1146,7 +1146,7 @@ Deno.test("shared Director dispatch exercises Claude Code worker separately agai
         minimums: { codex: 0.1 },
         choices: [{
           key: `${EPIC_SCOPE.repository.toLowerCase()}#2355`,
-          worker: "claude-opus-5-5",
+          worker: "claude-opus-5-6",
           tool: "claude-code",
           effort: "xhigh",
           reviewer: "Astra",
@@ -1166,7 +1166,7 @@ Deno.test("shared Director dispatch exercises Claude Code worker separately agai
           EPIC_SCOPE.repository,
           "2355",
           fx.root,
-          "claude-opus-5-5",
+          "claude-opus-5-6",
           "xhigh",
           "Implement with Codex review check.",
         ], claudeCmdOpts)
@@ -1185,7 +1185,7 @@ Deno.test("shared Director dispatch exercises Claude Code worker separately agai
       EPIC_SCOPE.repository,
       "2355",
       fx.root,
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "xhigh",
       "Implement with Codex review check.",
     ], claudeCmdOpts);
@@ -1455,7 +1455,7 @@ Deno.test("shared Director commands exercise Claude Code and agy workers separat
         claudeLaunches++;
         return Promise.resolve({
           evidence: {
-            reportedModel: "claude-opus-5-5",
+            reportedModel: "claude-opus-5-6",
             observedEffort: "high",
             observedUltracode: "off" as const,
             sessionRef: "claude-sess-3rd",
@@ -1476,7 +1476,7 @@ Deno.test("shared Director commands exercise Claude Code and agy workers separat
         minimums: { codex: 0.1 },
         choices: [{
           key: key2355,
-          worker: "claude-opus-5-5",
+          worker: "claude-opus-5-6",
           tool: "claude-code",
           effort: "high",
           reviewer: "Astra",
@@ -1492,7 +1492,7 @@ Deno.test("shared Director commands exercise Claude Code and agy workers separat
       EPIC_SCOPE.repository,
       "2355",
       fx.root,
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "high",
       "Implement with Claude in 3rd place",
       "off",
@@ -1870,7 +1870,7 @@ Deno.test("fix-pr repair dispatch observes Codex arrival and verifies Claude and
       const worker = surface === "claude-code"
         ? {
           tool: "claude-code" as const,
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           effort: "high",
           ultracode: false,
         }

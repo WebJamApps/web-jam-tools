@@ -39,7 +39,7 @@ Deno.test("review findings lead to repair, verification and independent repeat r
     });
     const worker = {
       tool: "claude-code" as const,
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       effort: "high",
       ultracode: false,
     };
