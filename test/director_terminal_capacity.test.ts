@@ -401,6 +401,11 @@ Deno.test("a worker seen running keeps a released amount in use", async () => {
   const live = await read("conversation-1");
   assertEquals([live.counts["agy-gemini"], live.minimums["agy-gemini"]], [1, 0.15]);
   assertEquals(live.counts.codex, 0);
+  // The roles saved with the release decide this, not the ones the record implies now.
+  const codex = released.assignments[0].handoffs[0].allowanceReservation!.releases![1];
+  codex.roles = ["worker", "reviewer"];
+  assertEquals((await read("conversation-1")).minimums.codex, 0.12);
+  codex.roles = ["reviewer"];
   // A result saved after the release also shows that the worker did start.
   const started = structuredClone(released);
   started.assignments[0].status = "dispatched";

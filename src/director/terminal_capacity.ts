@@ -921,8 +921,10 @@ function attemptCommitments(
     (state.startedAt !== undefined && Date.parse(state.startedAt) > Date.parse(releasedAt));
   const result: Commitment[] = [];
   for (const allowance of new Set(reservation.allowances)) {
-    const roles = reservationRoles(run, assignment, handoffId, reservation, allowance);
     const release = reservation.releases?.find((item) => item.allowance === allowance);
+    // The decision saved whose cost it covered; a reviewer chosen later does not change that.
+    const roles = release?.roles ??
+      reservationRoles(run, assignment, handoffId, reservation, allowance);
     let outstanding: boolean;
     if (reservation.releasedAt !== undefined) outstanding = contradicts(reservation.releasedAt);
     else if (release) outstanding = roles.includes("worker") && contradicts(release.releasedAt);
