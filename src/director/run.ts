@@ -10,6 +10,7 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
+import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CoordinatorCheckOptions,
   type CoordinatorIdentity,
@@ -65,7 +66,6 @@ import {
   verifyRoutingIntent,
 } from "./record.ts";
 import {
-  activeAllowanceReservations,
   type AgyProcessInfo,
   allowanceFitsWithReservations,
   buildAllowanceReservation,
@@ -396,7 +396,13 @@ async function reserveTerminalAndAllowance(input: {
         job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
       ),
     );
-    const active = activeAllowanceReservations(input.runs, input.exclude, observedLive);
+    const active = await launchReservations(
+      input.record,
+      input.options,
+      input.runs,
+      input.exclude,
+      observedLive,
+    );
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
       const required = allowanceReservation.minimums?.[allowance];
@@ -665,7 +671,7 @@ function activeKeys(record: RunRecord): Set<string> {
  */
 function changeRun(
   runId: string,
-  change: (record: RunRecord) => RunRecord,
+  change: (record: RunRecord) => RunRecord | Promise<RunRecord>,
   protectedChange: boolean,
   options: DirectorOptions = {},
   verifiedCompletion = false,
@@ -683,7 +689,7 @@ function changeRun(
         );
       }
       const record = await readOwned(runId, identity, options, call);
-      const next = change(structuredClone(record));
+      const next = await change(structuredClone(record));
       if (
         next.runId !== record.runId || next.schema !== record.schema ||
         next.createdAt !== record.createdAt || next.updatedAt !== record.updatedAt ||
@@ -699,6 +705,7 @@ function changeRun(
         !protectedChange &&
         [
           "assignments",
+          "codexReservationOverride",
           "pendingQuestions",
           "approvals",
           "usageLimits",
@@ -890,6 +897,34 @@ export async function completeIssueRun(
     options,
     true,
   );
+}
+
+/** Accept only an explicit coordinator assessment of the current operator instruction. */
+export async function attestCodexOverride(
+  runId: string,
+  input: unknown,
+  options: DirectorOptions = {},
+) {
+  if (
+    !input || typeof input !== "object" || Array.isArray(input) ||
+    Object.keys(input).sort().join(",") !== "acceptExistingCodexReservations,digest" ||
+    !("acceptExistingCodexReservations" in input) ||
+    input.acceptExistingCodexReservations !== true ||
+    !("digest" in input) || typeof input.digest !== "string"
+  ) {
+    throw new Error("An explicit Codex reservation override judgment is required");
+  }
+  const digest = input.digest;
+  const saved = await changeRun(
+    runId,
+    async (record) => ({
+      ...record,
+      codexReservationOverride: await verifyCodexOverride(record, options, digest),
+    }),
+    true,
+    options,
+  );
+  return { recorded: true, expiresAt: saved.codexReservationOverride!.expiresAt };
 }
 
 export function updateRun(
