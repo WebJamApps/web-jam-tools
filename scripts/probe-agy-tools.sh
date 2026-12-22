@@ -45,13 +45,17 @@ if [ -n "$LOG_PATH" ]; then
 fi
 
 # JSON arrays preserve literal commas without granting the containing directory.
-permission_config="$(mktemp -t probe-permissions-XXXXXX.json)"
-trap 'rm -f "$permission_config"' EXIT
+# Deno resolves the frozen lock's npm overrides beside the generated config.
+config_dir="$(mktemp -d -t probe-permissions-XXXXXX)"
+trap 'rm -rf "$config_dir"' EXIT
+permission_config="$config_dir/deno.json"
+ln -s "$REPO_DIR/package.json" "$config_dir/package.json"
 "$DENO_BIN" run --no-config - "$(cat "$REPO_DIR/deno.json")" "${read_paths[@]}" > "$permission_config" <<'JS'
 import { resolve } from "node:path";
-const { imports } = JSON.parse(Deno.args.shift());
+const { imports, nodeModulesDir } = JSON.parse(Deno.args.shift());
 console.log(JSON.stringify({
   imports,
+  nodeModulesDir,
   permissions: { launcher: { read: [...new Set(Deno.args.map((p) => resolve(p)))] } },
 }));
 JS

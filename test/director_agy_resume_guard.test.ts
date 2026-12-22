@@ -2,12 +2,26 @@ import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { verifyAgyResume } from "../src/director/agy_resume_guard.ts";
+import { verifyAndConsumeAgyPr } from "../src/director/agy_pr_guard.ts";
 import { dispatchAgy, resumeAgy } from "../src/director/dispatch.ts";
-import { claimContinuation, startRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  claimContinuation,
+  recordOutcome,
+  startRun,
+} from "../src/director/run.ts";
+import { readRun } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
-Deno.test("Sonnet on agy checks its own allowance on launch and continuation", () =>
+Deno.test("agy wrapper launch guards reject held Claude models before consuming authority", async () => {
+  for (const model of ["claude-sonnet-5-5-high", "claude-opus-5-5-high"]) {
+    assertEquals(await verifyAgyResume("run", "key", "continuation", "session", model, "/"), false);
+    assertEquals(await verifyAndConsumeAgyPr("run", "key", "handoff", model, "prompt", "/"), false);
+  }
+});
+
+Deno.test("Sonnet on agy stays on hold even when quota is available", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
     const director = fx.options(SESSION_A);
@@ -59,36 +73,18 @@ Deno.test("Sonnet on agy checks its own allowance on launch and continuation", (
     await assertRejects(() => dispatchAgy(run.runId, request, options));
     assertEquals(launches, 0);
     status = "available";
-    const result = await dispatchAgy(run.runId, request, options);
-    assertEquals(launches, 1);
-    status = "exhausted";
-    await assertRejects(() =>
-      resumeAgy(run.runId, result.key, "Continue", {
-        director,
-        agyClaudeUsage: options.agyClaudeUsage,
-        launch: () => {
-          throw new Error("must not launch");
-        },
-      })
-    );
-    status = "available";
-    await resumeAgy(run.runId, result.key, "Continue", {
-      director,
-      agyClaudeUsage: options.agyClaudeUsage,
-      verifyWorktree: () => Promise.resolve(true),
-      verifySession: () => Promise.resolve(true),
-      isIdle: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve("a".repeat(64)),
-      launch: (input) => {
-        assertEquals(input.model, request.worker.model);
-        assertEquals(input.session, "conversation-1");
-        return Promise.resolve({
-          evidence: { reportedModel: request.worker.model, sessionRef: input.session, exitCode: 0 },
-          turn: "finished" as const,
-          worktree: fx.root,
-        });
-      },
-    });
+    await assertRejects(() => dispatchAgy(run.runId, request, options));
+    assertEquals(launches, 0);
+    // Simulate a historical assignment without starting a provider.
+    const claim = await claimAssignment(run.runId, request, director);
+    await recordOutcome(run.runId, claim.key, claim.handoffId, {
+      reportedModel: request.worker.model,
+      sessionRef: "old-session",
+      exitCode: 0,
+    }, director);
+    const before = await readRun(run.runId, director);
+    await assertRejects(() => resumeAgy(run.runId, claim.key, "Continue", { director }));
+    assertEquals(await readRun(run.runId, director), before);
   }));
 
 Deno.test("agy resume guard binds coordinator, reservation, session, model and worktree", () =>

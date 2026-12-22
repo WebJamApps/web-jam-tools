@@ -4,7 +4,7 @@ import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/sto
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
-import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 
 Deno.test("scoped installed command starts a local PR run with no provider", () =>
   withDirectorFixture(async (fx) => {
@@ -97,10 +97,9 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
     );
     const tierDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
     await Deno.mkdir(tierDir, { recursive: true });
-    const labels = [...loadModelLabels()].filter((name) => name !== "Astra");
     await Deno.writeTextFile(
       join(tierDir, "model-tier-order-design-2026-10-02.md"),
-      `## The tier order\n\n**${labels.join(" → ")} → Astra**\n`,
+      INSTALLED_TIER_ORDER,
     );
     const bin = join(fx.root, "bin");
     await Deno.mkdir(bin);
@@ -373,28 +372,6 @@ for (const scope of ["urgent", "epic"] as const) {
         const event of [
           { type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "high" } },
           {
-            type: "response_item",
-            payload: {
-              type: "function_call",
-              namespace: "collaboration",
-              name: "list_agents",
-              status: "completed",
-              call_id: "list",
-              arguments: "{}",
-            },
-          },
-          {
-            type: "response_item",
-            timestamp: now.toISOString(),
-            payload: {
-              type: "function_call_output",
-              call_id: "list",
-              output: JSON.stringify({
-                agents: [{ agent_name: "/root", agent_status: "running" }],
-              }),
-            },
-          },
-          {
             type: "event_msg",
             timestamp: now.toISOString(),
             payload: {
@@ -422,8 +399,7 @@ for (const scope of ["urgent", "epic"] as const) {
         "Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md",
       );
       await Deno.mkdir(join(home, "Dropbox/web-jam-llms/Token_Savings"), { recursive: true });
-      const labels = [...loadModelLabels()].filter((name) => name !== "Astra");
-      await Deno.writeTextFile(tier, `## The tier order\n\n**${labels.join(" → ")} → Astra**\n`);
+      await Deno.writeTextFile(tier, INSTALLED_TIER_ORDER);
       const design = join(home, "Dropbox/web-jam-llms/director-fixture.md");
       await Deno.writeTextFile(design, "Offline Epic fixture");
       const issue = {
@@ -561,8 +537,51 @@ for (const scope of ["urgent", "epic"] as const) {
         stderr: "null",
       }).output();
       assertEquals(started.code, 0);
+      // Each installed command may wait behind other coverage workers. Capture
+      // a new listing at the point of use, with the same production freshness checks.
+      const listWorkers = async (completed?: string) => {
+        const call_id = crypto.randomUUID();
+        const events = [
+          {
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              namespace: "collaboration",
+              name: "list_agents",
+              status: "completed",
+              call_id,
+              arguments: "{}",
+            },
+          },
+          {
+            type: "response_item",
+            timestamp: new Date().toISOString(),
+            payload: {
+              type: "function_call_output",
+              call_id,
+              output: JSON.stringify({
+                agents: [
+                  { agent_name: "/root", agent_status: "running" },
+                  ...(completed
+                    ? [{ agent_name: completed, agent_status: { completed: "finished" } }]
+                    : []),
+                ],
+              }),
+            },
+          },
+        ];
+        await Deno.writeTextFile(
+          transcript,
+          events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+          { append: true },
+        );
+      };
+      await listWorkers();
       let counter = 0;
       async function execute(args: string[], input?: unknown) {
+        if (["challenge-plan", "attest-plan", "plan", "handoff-codex"].includes(args[0])) {
+          await listWorkers();
+        }
         const number = counter++, resultPath = join(fx.root, `result-${number}.json`);
         await Deno.writeTextFile(
           join(fx.root, `request-${number}.json`),
@@ -676,37 +695,7 @@ for (const scope of ["urgent", "epic"] as const) {
           { append: true },
         );
         await execute(["observe-codex", run.runId, handoff.key, handoff.handoffId, SESSION_B]);
-        await Deno.writeTextFile(
-          transcript,
-          [
-            {
-              type: "response_item",
-              payload: {
-                type: "function_call",
-                namespace: "collaboration",
-                name: "list_agents",
-                status: "completed",
-                call_id: "fresh-list",
-                arguments: "{}",
-              },
-            },
-            {
-              type: "response_item",
-              timestamp: new Date().toISOString(),
-              payload: {
-                type: "function_call_output",
-                call_id: "fresh-list",
-                output: JSON.stringify({
-                  agents: [
-                    { agent_name: "/root", agent_status: "running" },
-                    { agent_name: childPath, agent_status: { completed: "finished" } },
-                  ],
-                }),
-              },
-            },
-          ].map((event) => JSON.stringify(event)).join("\n") + "\n",
-          { append: true },
-        );
+        await listWorkers(childPath);
         const resumed = await execute(["resume", run.runId]);
         assertEquals(resumed.kind, "reconciled");
         assertEquals(resumed.record.recoveryHolds, []);

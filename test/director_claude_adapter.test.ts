@@ -66,3 +66,36 @@ Deno.test("Claude adapter corroborates a simulated turn against the worker trans
       else Deno.env.set("HOME", oldHome);
     }
   }));
+
+Deno.test("Claude 5.6 subprocess receives the exact model and effort", () =>
+  withDirectorFixture(async ({ root }) => {
+    const bin = `${root}/bin`;
+    await Deno.mkdir(bin, { recursive: true });
+    await Deno.writeTextFile(`${bin}/claude`, `#!/bin/sh\nprintf '%s\\n' "$@" > '${root}/args'\n`);
+    await Deno.chmod(`${bin}/claude`, 0o700);
+    const oldPath = Deno.env.get("PATH");
+    Deno.env.set("PATH", `${bin}:${oldPath ?? ""}`);
+    try {
+      for (const model of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+        await runClaudeTurn({
+          cwd: root,
+          prompt: "fixture",
+          model,
+          effort: "high",
+          ultracode: false,
+        });
+        const args = (await Deno.readTextFile(`${root}/args`)).trimEnd().split("\n");
+        assertEquals(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2), [
+          "--model",
+          model,
+        ]);
+        assertEquals(args.slice(args.indexOf("--effort"), args.indexOf("--effort") + 2), [
+          "--effort",
+          "high",
+        ]);
+      }
+    } finally {
+      if (oldPath === undefined) Deno.env.delete("PATH");
+      else Deno.env.set("PATH", oldPath);
+    }
+  }));

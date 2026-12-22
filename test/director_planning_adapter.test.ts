@@ -2,6 +2,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { githubPlanSource } from "../src/director/plan_assessment.ts";
 import { readReviewRanks } from "../src/director/reviewer_eligibility.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
 Deno.test("planning adapter reads current paginated history and the maintained reviewer roster", () =>
@@ -99,11 +100,14 @@ cat '${root}/history'
       const design = `${root}/Dropbox/web-jam-llms/Token_Savings`;
       await Deno.mkdir(design, { recursive: true });
       const path = `${design}/model-tier-order-design-2026-10-02.md`;
-      const labels = [...loadModelLabels()];
-      await Deno.writeTextFile(path, `## The tier order\n\n**${labels.join(" → ")}**\n`);
+      await Deno.writeTextFile(path, INSTALLED_TIER_ORDER.replace("Hydrogen", "Helium"));
       const ranks = await readReviewRanks((name) => name === "HOME" ? root : undefined);
-      assertEquals(Object.keys(ranks).length, labels.length);
-      assertEquals(ranks[labels[0].toLowerCase()], 0);
+      assertEquals(
+        Object.keys(ranks).sort(),
+        [...loadModelLabels()].map((s) => s.toLowerCase()).sort(),
+      );
+      assertEquals(ranks.luna, 0);
+      assertEquals(ranks.helium, ranks.hydrogen);
       await Deno.writeTextFile(path, "## The tier order\n\n**Unknown → Unknown**\n");
       await assertRejects(() => readReviewRanks((name) => name === "HOME" ? root : undefined));
     } finally {

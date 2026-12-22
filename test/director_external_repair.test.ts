@@ -85,7 +85,7 @@ for (const tool of ["claude-code", "agy"] as const) {
           options,
         );
         const worker = tool === "claude-code"
-          ? { tool, model: "claude-sonnet-5-5", effort: "high", ultracode: false }
+          ? { tool, model: "claude-sonnet-5-6", effort: "high", ultracode: false }
           : { tool, model: "gemini-4-hydrogen-high", effort: "high" };
         const handoffId = crypto.randomUUID();
         const handoff = await claimPullRequestAction(

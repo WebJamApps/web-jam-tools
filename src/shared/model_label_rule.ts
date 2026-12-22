@@ -5,8 +5,8 @@ export const DEFAULT_MODEL_LABELS_PATH = new URL(
   import.meta.url,
 );
 
-/** The shared lane has one label, Hydrogen. */
-export const SHARED_MODEL_LABELS = ["Hydrogen"] as const;
+/** New shared assignments use Helium. Existing Hydrogen assignments stay distinct. */
+export const SHARED_MODEL_LABELS = ["Helium"] as const;
 
 /** Labels of models that left the team. A set holding one is refused, even beside a known label. */
 export const RETIRED_MODEL_LABELS = ["Argon", "Flash"] as const;

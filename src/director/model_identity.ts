@@ -6,10 +6,13 @@ const names = new Set([
   ...Object.values(CLAUDE_LABELS),
   ...Object.values(CODEX_LABELS),
   ...AGY_MODEL_FAMILIES.map((item) => item.label),
+  "Helium",
   "Josh",
 ].map((item) => item.toLowerCase()));
 
 export function modelIdentity(value: string): string | undefined {
+  // Recognize review contributors independently of the agy launch allowlist.
+  if (/^gemini-helium(?:-(?:low|medium|high|xhigh))?$/.test(value)) return "helium";
   const named = CODEX_LABELS[value] ?? CLAUDE_LABELS[value] ??
     AGY_MODEL_FAMILIES.find((item) => value === `${item.slugStem}-high`)?.label;
   if (named) return named.toLowerCase();

@@ -1,0 +1,24 @@
+/** Current launch policy; historical model identity remains independently readable. */
+import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
+
+export const CURRENT_CLAUDE_LABELS: Readonly<Record<string, string>> = {
+  "claude-haiku-5-5": "Haiku",
+  "claude-sonnet-5-6": "Sonnet",
+  "claude-opus-5-6": "Opus",
+};
+
+/** The hold also applies when continuing previously recorded agy work. */
+export function heldAgyClaude(model: string): boolean {
+  return model.startsWith("claude-");
+}
+
+export function supportedNewLaunch(tool: string, model: string): boolean {
+  if (tool === "claude-code") return Object.hasOwn(CURRENT_CLAUDE_LABELS, model);
+  if (tool === "agy") {
+    return !heldAgyClaude(model) &&
+      AGY_MODEL_FAMILIES.some((family) =>
+        !["Sonnet", "Opus"].includes(family.label) && model === `${family.slugStem}-high`
+      );
+  }
+  return false;
+}

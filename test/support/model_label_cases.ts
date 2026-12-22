@@ -1,9 +1,14 @@
+/** Machine-readable tier order installed before the Helium switch. */
+export const INSTALLED_TIER_ORDER =
+  "## The tier order\n\n**Luna → Haiku → Terra = Sonnet → Hydrogen → Sol = Opus → Astra = Neon = Carbon → Fable**\n\n## Next\n";
+
 /** Literal cases from "Model-label cases" in the tier-order design. */
 export const MODEL_LABEL_NAMES = [
   "Astra",
   "Carbon",
   "Fable",
   "Haiku",
+  "Helium",
   "Hydrogen",
   "Luna",
   "Neon",
@@ -23,6 +28,9 @@ export const MODEL_LABEL_CASES: Array<{
   { labels: ["Sonnet"] },
   { labels: ["Argon"], error: "retired model label" },
   { labels: ["Hydrogen"] },
+  { labels: ["Helium"] },
+  { labels: ["Helium", "Hydrogen"], error: "forbidden model-label combination" },
+  { labels: ["Helium", "Sol"], error: "forbidden model-label combination" },
   { labels: ["Terra", "Sonnet"] },
   { labels: ["Sonnet", "Terra"] },
   { labels: ["Sol", "Argon"], error: "retired model label" },

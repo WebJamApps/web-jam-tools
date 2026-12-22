@@ -407,7 +407,8 @@ When an issue's deliverables are strictly external documents (such as manual ver
    `--test-plan`, and `--test-evidence` are required. By default the PR closes the issue
    on merge (`Closes #N`); pass `--part-of` ONLY when the issue must stay open (`Part of #N`
    for a partial PR, or a standing run-log/epic issue). (`--closes` is a deprecated no-op,
-   still accepted.) Never run `gh pr create` directly. Josh reviews the diff and flips the draft → ready on GitHub.
+   still accepted.) Never run `gh pr create` directly. Leave the PR in draft and follow
+   [draft-pr](../draft-pr/SKILL.md) for who handles readiness.
 
 ## Unattended Codex launches
 

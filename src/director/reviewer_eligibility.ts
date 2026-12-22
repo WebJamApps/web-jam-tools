@@ -15,13 +15,26 @@ export function parseReviewRanks(document: string, labels: ReadonlySet<string>):
   const rows = section?.match(/^\*\*([^\n]+→[^\n]+)\*\*$/gm) ?? [];
   if (rows.length !== 1) throw new Error("The model tier order is unreadable");
   const ranks: ReviewRanks = {};
-  for (const [index, rung] of rows[0].slice(2, -2).split("→").entries()) {
+  const rungs = rows[0].slice(2, -2).split("→");
+  for (const [index, rung] of rungs.entries()) {
     for (const raw of rung.split("=")) {
       const name = raw.trim();
       if (!labels.has(name) || Object.hasOwn(ranks, name.toLowerCase())) {
         throw new Error("The model tier order is ambiguous");
       }
       ranks[name.toLowerCase()] = index;
+    }
+  }
+  // The GitHub labels coexist during migration. Only the single installed
+  // name on rung four can supply its counterpart's rank. Identities stay distinct.
+  if (labels.has("Hydrogen") && labels.has("Helium")) {
+    const shared = rungs[3]?.trim();
+    if (shared === "Hydrogen" && !Object.hasOwn(ranks, "helium")) {
+      ranks.helium = ranks.hydrogen;
+    } else if (shared === "Helium" && !Object.hasOwn(ranks, "hydrogen")) {
+      ranks.hydrogen = ranks.helium;
+    } else {
+      throw new Error("Expected one shared model on the fourth review rung");
     }
   }
   if (Object.keys(ranks).length !== labels.size) {

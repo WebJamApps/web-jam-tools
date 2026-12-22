@@ -26,7 +26,9 @@ one-time local step after merge is acceptance criteria on the agent's issue, pas
 names it `Part of #N (local step after merge)` and sets Workflow Status to `Merged, needs local step` on merge.
 
 It **refuses to open a PR with an empty or placeholder description** (web-jam-tools#77).
-Josh alone reviews and flips draft → ready on GitHub.
+Leave the PR in draft. Josh controls readiness outside Director runs. For PRs in a Director run,
+the coordinator follows [the Director skill](../director/SKILL.md) after full approval.
+Only Josh merges.
 
 ## Before you run it
 

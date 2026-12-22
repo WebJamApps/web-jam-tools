@@ -171,7 +171,7 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
           eligible: true,
           workerSettingsVerified: true,
           contributors: ["Terra"],
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-5-6",
           skill: "pr-review" as const,
           action: "review" as const,
           reviewer: "Sonnet",
@@ -186,7 +186,7 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
       skill: "pr-review" as const,
       worker: {
         tool: "claude-code" as const,
-        model: "claude-sonnet-5-5",
+        model: "claude-sonnet-5-6",
         effort: "high",
         ultracode: false,
       },
@@ -294,7 +294,7 @@ Deno.test("Claude PR launch records pre-start busy refusal without consuming and
           eligible: true,
           workerSettingsVerified: true,
           contributors: ["Terra"],
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-5-6",
           skill: "pr-review" as const,
           action: "review" as const,
           reviewer: "Sonnet",
@@ -305,7 +305,7 @@ Deno.test("Claude PR launch records pre-start busy refusal without consuming and
     };
     const worker = {
       tool: "claude-code" as const,
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       effort: "high",
       ultracode: false,
     };
@@ -614,7 +614,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         : surface === "claude-code"
         ? {
           tool: "claude-code" as const,
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           effort: "high",
           ultracode: false,
         }
@@ -808,7 +808,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
               sessionId: workerSession,
               effort: "high",
               perTurnEffort: "high",
-              message: { role: "assistant", model: "claude-opus-5-5" },
+              message: { role: "assistant", model: "claude-opus-5-6" },
             }),
           ].join("\n") + "\n",
         );
@@ -832,7 +832,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
                 worktree,
               ], { ...resolveDeps, directorOptions: options });
               assertEquals(pre.ok, false);
-              await turn.onStart?.({ sessionRef: workerSession, model: "claude-opus-5-5" });
+              await turn.onStart?.({ sessionRef: workerSession, model: "claude-opus-5-6" });
               // After onStart -> director:resolve-repair succeeds even while arrival turn is active.
               const live = await resolveTargetCli([
                 "--director-run",
@@ -850,7 +850,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
               verifiedWhileStarted = true;
               return {
                 evidence: {
-                  reportedModel: "claude-opus-5-5",
+                  reportedModel: "claude-opus-5-6",
                   sessionRef: workerSession,
                   observedEffort: "high",
                   observedUltracode: "unknown" as const,
@@ -1041,7 +1041,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
             editsStarted.push(turn.sessionRef!);
             return Promise.resolve({
               evidence: {
-                reportedModel: "claude-opus-5-5",
+                reportedModel: "claude-opus-5-6",
                 sessionRef: workerSession,
                 observedEffort: "high",
                 observedUltracode: "unknown" as const,

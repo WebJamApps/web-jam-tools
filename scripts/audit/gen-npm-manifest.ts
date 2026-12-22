@@ -17,6 +17,8 @@ const outDir = Deno.args[1] ?? ".";
 
 const lock = JSON.parse(await Deno.readTextFile(lockPath)) as {
   specifiers?: Record<string, string>;
+  npm?: Record<string, unknown>;
+  workspace?: { packageJson?: { overrides?: Record<string, unknown> } };
 };
 
 const deps: Record<string, string> = {};
@@ -29,11 +31,23 @@ for (const [spec, version] of Object.entries(lock.specifiers ?? {})) {
   deps[name] = version; // exact resolved version from the lock
 }
 
+// Scan the version Deno actually resolved for each global override. Passing the
+// range to npm could silently audit a newer release than the one we run.
+const overrides: Record<string, string> = {};
+for (const [name, range] of Object.entries(lock.workspace?.packageJson?.overrides ?? {})) {
+  const matches = Object.keys(lock.npm ?? {}).filter((key) => key.startsWith(name + "@"));
+  if (typeof range !== "string" || matches.length !== 1) {
+    throw new Error(`Cannot identify a single locked version for npm override ${name}`);
+  }
+  overrides[name] = matches[0].slice(name.length + 1);
+}
+
 const pkg = {
   name: "web-jam-tools-audit",
   version: "0.0.0",
   private: true,
   dependencies: Object.fromEntries(Object.entries(deps).sort()),
+  overrides,
 };
 
 await Deno.writeTextFile(`${outDir}/package.json`, JSON.stringify(pkg, null, 2) + "\n");
