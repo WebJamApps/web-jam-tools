@@ -1,10 +1,14 @@
 /** Record a current human report without saving the human message itself. */
-import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexCapacity } from "./codex_capacity.ts";
-import { type HumanMessage, humanMessages, readHumanMessages } from "./human_messages.ts";
+import {
+  hasValidHumanSessionMeta,
+  type HumanMessage,
+  humanMessages,
+  readHumanMessages,
+} from "./human_messages.ts";
 import { type CoordinatorTool, DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
@@ -210,28 +214,6 @@ function validWatermarks(value: unknown): value is Watermarks | undefined {
     ) return false;
   }
   return true;
-}
-
-function hasValidHumanSessionMeta(text: string, sessionId: string): boolean {
-  const metas: Record<string, unknown>[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return false;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    const row = parsed as Record<string, unknown>;
-    if (row.type === "session_meta") {
-      if (!row.payload || typeof row.payload !== "object" || Array.isArray(row.payload)) {
-        return false;
-      }
-      metas.push(row.payload as Record<string, unknown>);
-    }
-  }
-  return metas.length === 1 && metas[0].id === sessionId && isHumanStartedCodexMeta(metas[0]);
 }
 
 /** Read a coordinator session's human messages. Each one must come from Josh's own terminal. */

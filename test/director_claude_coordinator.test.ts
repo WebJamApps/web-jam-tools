@@ -38,6 +38,7 @@ import {
   storedCommand,
 } from "./support/claude_fixture.ts";
 import {
+  ASTRA_MODEL,
   type DirectorFixture,
   EPIC_SCOPE,
   FIXTURE_ROSTER,
@@ -362,6 +363,22 @@ const REFUSED: Refusal[] = [
     "missing",
   ],
   [
+    "a call that is listed with two different commands",
+    async (claude) => {
+      await claude.command("work");
+      await claude.callStarted("t", "git status");
+      await claude.callStarted("t");
+      await claude.reply([{
+        type: "tool_use",
+        id: "t",
+        name: "Bash",
+        input: { command: DIRECTOR_TASK },
+      }]);
+    },
+    "lists this call more than once",
+    "missing",
+  ],
+  [
     "a call that one reply makes twice",
     async (claude) => {
       await claude.command("work");
@@ -445,6 +462,17 @@ const REFUSED: Refusal[] = [
       timestamp: new Date(claude.shells[0].launchedAt).toISOString(),
     });
     await claude.reply();
+  }, "started before the current Director request"],
+  ["an earlier call whose reply is saved after the request", async (claude) => {
+    await claude.command("work Epic 2352");
+    await claude.callStarted("t");
+    await claude.command("urgent issues web-jam-back");
+    await claude.reply([{
+      type: "tool_use",
+      id: "t",
+      name: "Bash",
+      input: { command: DIRECTOR_TASK },
+    }]);
   }, "started before the current Director request"],
   ...["/director", "$director"].map((name): Refusal => [
     `${name} in ordinary text`,
@@ -908,37 +936,58 @@ opus("two requests sent at the same moment cannot take a run from each other", a
   assertEquals(repeated.record.coordinator.generation, 2);
 });
 
-/** The same conversation in either tool. */
+/** An Urgent run's conversation, the same in either tool. */
 interface Host {
   options: DirectorOptions;
   say(text: string): Promise<string>;
   show(text: string): Promise<unknown>;
+  /** Another model shows the text. */
+  showAs(model: string, text: string): Promise<unknown>;
+}
+
+async function urgentHost(
+  tool: "claude-code" | "codex",
+  claude: ClaudeSession,
+  fx: DirectorFixture,
+): Promise<Host> {
+  if (tool === "codex") {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+    const show = (text: string) => fx.shown(SESSION_A, text);
+    return {
+      options: fx.options(SESSION_A),
+      say: (text) => fx.human(SESSION_A, text),
+      show,
+      showAs: async (_, text) => {
+        await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+        await show(text);
+        await fx.switchModel(SESSION_A, ASTRA_MODEL);
+      },
+    };
+  }
+  await claude.start("urgent issues web-jam-back");
+  const show = (text: string) => claude.reply([{ type: "text", text }]);
+  return {
+    options: claude.options(),
+    say: async (text) => {
+      const id = await claude.sayMidTurn(text);
+      await claude.call();
+      return id;
+    },
+    show,
+    showAs: async (model, text) => {
+      claude.model = model;
+      await show(text);
+      claude.model = OPUS_MODEL;
+    },
+  };
 }
 
 for (const tool of ["claude-code", "codex"] as const) {
   opus(
     `an answer is Josh's latest reply to the question he was shown (${tool})`,
     async (claude, fx) => {
-      const host: Host = tool === "codex"
-        ? {
-          options: fx.options(SESSION_A),
-          say: (text) => fx.human(SESSION_A, text),
-          show: (text) => fx.shown(SESSION_A, text),
-        }
-        : {
-          options: claude.options(),
-          say: async (text) => {
-            const id = await claude.sayMidTurn(text);
-            await claude.call();
-            return id;
-          },
-          show: (text) => claude.reply([{ type: "text", text }]),
-        };
-      const { options, say, show } = host;
-      if (tool === "codex") {
-        await fx.session(SESSION_A);
-        await fx.invocation(SESSION_A, "urgent issues web-jam-back");
-      } else await claude.start("urgent issues web-jam-back");
+      const { options, say, show } = await urgentHost(tool, claude, fx);
       const run = await startRun(URGENT_SCOPE, options);
       const ask = async (id: string, text: string) => {
         await recordQuestion(run.runId, {
@@ -984,6 +1033,7 @@ for (const tool of ["claude-code", "codex"] as const) {
           " ",
         ]
       ) await refused(await say(other), "first");
+      await show("Move web-jam-back#7 to Ready for review?");
       const ready = await say("Yes, move PR 7");
 
       // The queue wait survives a retry, and a new owner can repeat an answer that is still on record.
@@ -1005,13 +1055,156 @@ for (const tool of ["claude-code", "codex"] as const) {
       const taken = await snapshot(fx.stateDir);
       await recordAnswer(run.runId, "second", denial, owner);
       assertEquals(await snapshot(fx.stateDir), taken);
-      // Without the original message, the saved reference proves nothing.
-      await Deno.remove(tool === "codex" ? fx.sessionPath(SESSION_A) : claude.path);
-      await assertRejects(() => recordAnswer(run.runId, "second", denial, owner), DirectorRefusal);
-      assertEquals(await snapshot(fx.stateDir), taken);
+      // Without exactly the original message, the saved reference proves nothing.
+      const path = tool === "codex" ? fx.sessionPath(SESSION_A) : claude.path;
+      const original = await Deno.readTextFile(path);
+      const row = original.split("\n").find((line) =>
+        line.includes(denial) && line.includes("No, do not push it")
+      )!;
+      for (
+        const changed of [
+          original + row.replace("No, do not push it", "Yes") + "\n",
+          original.replaceAll(SESSION_A, SESSION_C),
+          "",
+        ]
+      ) {
+        await Deno.writeTextFile(path, changed);
+        await assertRejects(
+          () => recordAnswer(run.runId, "second", denial, owner),
+          DirectorRefusal,
+          "cannot be verified",
+        );
+        assertEquals(await snapshot(fx.stateDir), taken);
+      }
     },
   );
+
+  opus(`an answer needs a clear match to its question (${tool})`, async (claude, fx) => {
+    const host = await urgentHost(tool, claude, fx);
+    const { options, say, show, showAs } = host;
+    await show("Push case 0?");
+    const run = await startRun(URGENT_SCOPE, options);
+    let count = 0;
+    /** Ask a new question, let `reply` answer it, and return whether the answer was saved. */
+    const saves = async (
+      reply: (question: string) => Promise<string>,
+      text = `Push case ${count}?`,
+    ): Promise<boolean> => {
+      const id = `q${count++}`;
+      await recordQuestion(run.runId, {
+        id,
+        text,
+        from: "worker",
+        askedAt: new Date().toISOString(),
+      }, options);
+      const messageId = await reply(text);
+      const before = await snapshot(fx.stateDir);
+      try {
+        await recordAnswer(run.runId, id, messageId, options);
+        return true;
+      } catch (error) {
+        assert(error instanceof DirectorRefusal, String(error));
+        assertEquals(await snapshot(fx.stateDir), before);
+        return false;
+      }
+    };
+    const answer = (text: string) => async (question: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      await show(`CI passed.\n\n**${question}**`);
+      return await say(text);
+    };
+    // Shown only before the question was saved.
+    assertEquals(await saves(() => say("Yes")), false);
+    // Each of these follows a question that Josh was properly shown.
+    assertEquals(
+      await saves(async (question) => {
+        await answer("No")(question);
+        await show("Can I give you a summary instead?");
+        return await say("Yes");
+      }),
+      false,
+    );
+    assertEquals(
+      await saves(async (question) => {
+        await show(question);
+        await show("Do you also want a summary?");
+        return await say("Yes");
+      }),
+      false,
+    );
+    assertEquals(
+      await saves(async (question) => {
+        await show(`Do you want a summary? ${question}`);
+        return await say("Yes");
+      }),
+      false,
+    );
+    assertEquals(
+      await saves(async (question) => {
+        await showAs("claude-sonnet-5-6", question);
+        return await say("Yes");
+      }),
+      false,
+    );
+    for (
+      const text of [
+        "Yes, but only move PR 7 to Ready for review",
+        "Yes, merge it",
+        "No problem, merge it",
+        "No, move it to Ready for review instead",
+        "Yes, but only the first",
+        "Yes, both",
+        "Yes, https://github.com/SomeoneElse/web-jam-back/pull/7",
+        "Yes, SomeoneElse/web-jam-back#7",
+      ]
+    ) {
+      assertEquals(await saves(answer(text), `Force-push web-jam-back#7 (${count})?`), false, text);
+    }
+    for (
+      const text of [
+        "Yes",
+        "yes, push it",
+        "No, don't push it",
+        "Yes, https://github.com/WebJamApps/web-jam-back/pull/7",
+      ]
+    ) {
+      assertEquals(await saves(answer(text), `Force-push web-jam-back#7 (${count})?`), true, text);
+    }
+    assertEquals(
+      await saves(answer("The first one"), "Which worker?\n1. Sol\n2. Sonnet"),
+      true,
+    );
+  });
 }
+
+opus("a reply copied from another conversation cannot show a question", async (claude, fx) => {
+  await claude.start("work Epic 2352");
+  const options = claude.options();
+  const run = await startRun(EPIC_SCOPE, options);
+  for (
+    const [id, extra] of Object.entries({
+      foreign: { sessionId: SESSION_B },
+      copied: { forkedFrom: { sessionId: SESSION_B, messageUuid: "m" } },
+    })
+  ) {
+    const text = `Proceed with the ${id} one?`;
+    await recordQuestion(run.runId, {
+      id,
+      text,
+      from: "worker",
+      askedAt: new Date().toISOString(),
+    }, options);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await claude.reply([{ type: "text", text }], extra);
+    const reply = await claude.sayMidTurn("Yes");
+    await claude.call();
+    await assertRejects(
+      () => recordAnswer(run.runId, id, reply, options),
+      DirectorRefusal,
+      "cannot be verified",
+    );
+  }
+});
 
 opus("one reply cannot answer the questions of two runs", async (claude, fx) => {
   await fx.session(SESSION_B);

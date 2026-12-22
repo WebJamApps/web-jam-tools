@@ -1287,13 +1287,12 @@ export function recordAnswer(
       const saved = record.pendingQuestions.find((question) => question.id === id)?.answer;
       if (saved?.reply?.messageId === messageId) {
         const { reply } = saved;
-        const original = (await readHumanMessages(reply, options).catch(() => [])).filter((
-          message,
-        ) =>
-          message.messageId === messageId && message.timestamp === reply.timestamp &&
-          message.text === saved.text
-        );
-        if (original.length !== 1) throw unverified();
+        const [original, ...copies] = (await readHumanMessages(reply, options).catch(() => []))
+          .filter((message) => message.messageId === messageId);
+        if (
+          !original || copies.length > 0 || original.timestamp !== reply.timestamp ||
+          original.text !== saved.text
+        ) throw unverified();
         return undefined;
       }
       const others = (await listRuns(options)).filter((run) => run.runId !== runId);
@@ -1308,16 +1307,18 @@ export function recordAnswer(
         "record" in run && run.record.status !== "complete" ? [run.record] : []
       );
       const { tool = "codex", sessionId, invocation: request } = record.coordinator;
+      if (!request) throw unverified();
+      const since = Date.parse(request.timestamp);
       const reply = replyToQuestion(
         await readConversation({ tool, sessionId }, options),
         [record, ...open],
         record,
         id,
         messageId,
+        since,
       );
       if (
-        !reply || latestHumanSkillCall([reply]) || !request ||
-        !(Date.parse(reply.timestamp) >= Date.parse(request.timestamp))
+        !reply || latestHumanSkillCall([reply]) || !(Date.parse(reply.timestamp) >= since)
       ) throw unverified();
       return answerQuestion(record, id, reply.text, nowIso(options), {
         tool,

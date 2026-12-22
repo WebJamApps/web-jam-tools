@@ -23,6 +23,7 @@ import {
   type CallShell,
   callShells,
   currentBranch,
+  type ListedCall,
   newestReply,
   readClaudeRecord,
 } from "./claude_session.ts";
@@ -59,8 +60,8 @@ export interface CoordinatorIdentity {
   sessionId: string;
   author: string;
   rosterName: string;
-  /** Claude Code only: the row of the reply that ran this command. */
-  calledFrom?: string;
+  /** Claude Code only: the main conversation's call that is running this command. */
+  call?: ListedCall;
 }
 
 /** The verified Codex native worker: session, parent, agent path, model, effort and active turn. */
@@ -160,7 +161,7 @@ const CLAUDE_RECORD_WAIT_MS = 5_000;
 const CLAUDE_REREAD_MS = 200;
 
 /**
- * Return the reply that made this command's call in the main conversation, and its model. A
+ * Return this command's call in the main conversation, and the model of the reply that made it. A
  * command with no entry of its own there, such as a helper's, is refused.
  */
 async function claudeCaller(
@@ -168,7 +169,7 @@ async function claudeCaller(
   shells: readonly CallShell[],
   env: (name: string) => string | undefined,
   wait: number,
-): Promise<{ model: unknown; calledFrom: string }> {
+): Promise<{ model: unknown; call: ListedCall }> {
   const began = performance.now();
   for (;;) {
     const record = await readClaudeRecord(sessionId, env);
@@ -181,7 +182,7 @@ async function claudeCaller(
     }
     const branch = currentBranch(record.rows);
     const caller = call && callingReply(record, branch, call);
-    if (caller) {
+    if (call && caller) {
       const newest = newestReply(branch);
       if ([caller.reply, newest].some((reply) => reply?.entrypoint !== "cli")) {
         throw new DirectorRefusal(
@@ -196,7 +197,7 @@ async function claudeCaller(
           "The model changed after this command started; run it again",
         );
       }
-      return { model, calledFrom: caller.row };
+      return { model, call };
     }
     // The call is listed at once, but the reply that names its model follows when it is complete.
     if (performance.now() - began >= (call ? 6 * wait : wait)) {
@@ -217,9 +218,9 @@ async function verifyClaudeCoordinator(
   env: (name: string) => string | undefined,
 ): Promise<CoordinatorIdentity> {
   await verifyCaller("claude-code", options);
-  let model: unknown, calledFrom: string;
+  let model: unknown, call: ListedCall;
   try {
-    ({ model, calledFrom } = await claudeCaller(
+    ({ model, call } = await claudeCaller(
       sessionId,
       await (options.readCallShells ?? callShells)(),
       env,
@@ -263,7 +264,7 @@ async function verifyClaudeCoordinator(
     sessionId,
     author: `Claude Code — ${entries[0]}`,
     rosterName: entries[0],
-    calledFrom,
+    call,
   };
 }
 

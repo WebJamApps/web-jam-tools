@@ -1,12 +1,26 @@
 /** Provenance-checked direct human messages from the coordinator's own session. */
-import { type CodexSkillCall, codexSkillCall } from "../../hooks/lib/codex_session_reader.ts";
+import {
+  type CodexSkillCall,
+  codexSkillCall,
+  isHumanStartedCodexMeta,
+} from "../../hooks/lib/codex_session_reader.ts";
 import {
   isUserTurnBoundary,
   type TranscriptEntry,
 } from "../../hooks/lib/select_transcript_entry.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
-import { type ClaudeRecord, currentBranch, readClaudeRecord } from "./claude_session.ts";
-import type { CoordinatorTool } from "./identity.ts";
+import {
+  callingReply,
+  type ClaudeRecord,
+  currentBranch,
+  type ListedCall,
+  readClaudeRecord,
+} from "./claude_session.ts";
+import {
+  type CoordinatorTool,
+  PERMITTED_CLAUDE_MODELS,
+  PERMITTED_COORDINATORS,
+} from "./identity.ts";
 
 export interface HumanMessage {
   text: string;
@@ -14,12 +28,22 @@ export interface HumanMessage {
   timestamp: string;
   /** Claude Code only: whether the tool itself recorded this as a skill command that Josh ran. */
   command?: boolean;
-  /** Claude Code only: whether Josh sent this before the reply that ran the current command. */
+  /** Claude Code only: whether Josh sent this before the current command was called. */
   beforeCall?: boolean;
 }
 
 /** One message of a coordinator's conversation: what Josh sent, or what he was shown. */
-export type ConversationMessage = { josh: HumanMessage } | { shown: string };
+export type ConversationMessage = { josh: HumanMessage } | ShownText;
+
+export interface ShownText {
+  shown: string;
+  sentAt: number;
+  /** Whether a model that may coordinate wrote it in this very session. */
+  coordinator: boolean;
+}
+
+const isCoordinatorModel = (model: unknown) =>
+  PERMITTED_COORDINATORS.some((entry) => entry.toLowerCase().replaceAll(" ", "-") === model);
 
 const sentByJosh = (messages: ConversationMessage[]): HumanMessage[] =>
   messages.flatMap((message) => "josh" in message ? [message.josh] : []);
@@ -45,6 +69,7 @@ export function humanMessages(rollout: string): HumanMessage[] {
 
 function codexConversation(rollout: string): ConversationMessage[] {
   const messages: ConversationMessage[] = [];
+  let model: unknown;
   for (const line of rollout.split("\n")) {
     if (!line.trim()) continue;
     let value: unknown;
@@ -59,10 +84,15 @@ function codexConversation(rollout: string): ConversationMessage[] {
     const entry = value as Record<string, unknown>;
     const p = entry.payload;
     const reply = p as Record<string, unknown> | undefined;
+    if (entry.type === "turn_context") model = reply?.model;
     if (
       entry.type === "response_item" && reply?.type === "message" && reply.role === "assistant"
     ) {
-      messages.push({ shown: shownText(reply.content, "output_text") });
+      messages.push({
+        shown: shownText(reply.content, "output_text"),
+        sentAt: Date.parse(String(entry.timestamp)),
+        coordinator: isCoordinatorModel(model),
+      });
     }
     if (
       entry.type === "response_item" && p && typeof p === "object" && !Array.isArray(p) &&
@@ -168,11 +198,24 @@ export function claudeHumanMessages(record: ClaudeRecord): HumanMessage[] {
   return sentByJosh(claudeConversation(record));
 }
 
-function claudeConversation(record: ClaudeRecord, calledFrom?: string): ConversationMessage[] {
+function claudeConversation(record: ClaudeRecord, call?: ListedCall): ConversationMessage[] {
   const branch = currentBranch(record.rows);
-  const call = branch.findIndex((row) => row.uuid === calledFrom);
+  // Claude Code lists a call before it runs, but can save the reply that made it later.
+  const listed = record.rows.findIndex((row) =>
+    row.type === "call-started" && row.toolUseId === call?.id
+  );
+  const caller = call && callingReply(record, branch, call)?.row;
+  const called = branch.findIndex((row) => row.uuid === caller);
   return branch.flatMap((row, index): ConversationMessage[] => {
-    if (row.type === "assistant") return [{ shown: shownText(row.message?.content, "text") }];
+    if (row.type === "assistant") {
+      return [{
+        shown: shownText(row.message?.content, "text"),
+        sentAt: Date.parse(String(row.timestamp)),
+        coordinator: row.entrypoint === "cli" && row.sessionId === record.sessionId &&
+          row.forkedFrom === undefined && row.isApiErrorMessage !== true &&
+          PERMITTED_CLAUDE_MODELS.includes(String(row.message?.model)),
+      }];
+    }
     const sent = claudeHumanText(row, record.sessionId);
     if (sent === null) return [];
     if (typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp))) {
@@ -183,30 +226,56 @@ function claudeConversation(record: ClaudeRecord, calledFrom?: string): Conversa
         ...sent,
         messageId: row.uuid as string,
         timestamp: row.timestamp,
-        beforeCall: index < call,
+        beforeCall: index < called && record.rows.indexOf(row) < listed,
       },
     }];
   });
 }
 
+/** Whether a Codex record holds exactly this session, started by Josh. */
+export function hasValidHumanSessionMeta(text: string, sessionId: string): boolean {
+  const metas: Record<string, unknown>[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const row = parsed as Record<string, unknown>;
+    if (row.type === "session_meta") {
+      if (!row.payload || typeof row.payload !== "object" || Array.isArray(row.payload)) {
+        return false;
+      }
+      metas.push(row.payload as Record<string, unknown>);
+    }
+  }
+  return metas.length === 1 && metas[0].id === sessionId && isHumanStartedCodexMeta(metas[0]);
+}
+
 /** Read one coordinator session's conversation from the tool that held it. */
 export async function readConversation(
-  session: { tool: CoordinatorTool; sessionId: string; calledFrom?: string },
+  session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
   options: { env?: (name: string) => string | undefined } = {},
 ): Promise<ConversationMessage[]> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   if (session.tool === "claude-code") {
-    return claudeConversation(await readClaudeRecord(session.sessionId, env), session.calledFrom);
+    return claudeConversation(await readClaudeRecord(session.sessionId, env), session.call);
   }
   const { text } = await readCodexSession({
     env: (name) => name === "CODEX_THREAD_ID" ? session.sessionId : env(name),
   });
+  if (!hasValidHumanSessionMeta(text, session.sessionId)) {
+    throw new Error("The Codex session's own record cannot be verified");
+  }
   return codexConversation(text);
 }
 
 /** Read only what Josh sent to one coordinator session. */
 export async function readHumanMessages(
-  session: { tool: CoordinatorTool; sessionId: string; calledFrom?: string },
+  session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
   options: { env?: (name: string) => string | undefined } = {},
 ): Promise<HumanMessage[]> {
   return sentByJosh(await readConversation(session, options));

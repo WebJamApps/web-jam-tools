@@ -213,7 +213,11 @@ export function callByShell(
   const matches = calls.filter((call) => runs(own, call));
   if (matches.length === 0) return undefined;
   if (matches.length > 1 || others.some((shell) => runs(shell, matches[0]))) return "ambiguous";
-  return { id: matches[0].id, command: matches[0].command };
+  const [{ id, command }] = matches;
+  if (record.rows.filter((row) => row.type === "call-started" && row.toolUseId === id).length > 1) {
+    throw new Error("The session record lists this call more than once");
+  }
+  return { id, command };
 }
 
 /**
