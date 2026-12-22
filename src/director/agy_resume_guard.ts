@@ -5,6 +5,7 @@ import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyAgySession } from "./agy.ts";
 import { agyWorkerIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
+import { heldAgyClaude } from "./launch_models.ts";
 
 export async function verifyAgyResume(
   runId: string,
@@ -15,6 +16,7 @@ export async function verifyAgyResume(
   cwd: string,
   options: DirectorOptions = {},
 ): Promise<boolean> {
+  if (heldAgyClaude(model)) return false;
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
   if (!("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId) {

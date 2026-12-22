@@ -5,6 +5,7 @@ import {
   assignmentAllowances,
   type HandoffRequest,
   hasBlockingQuestion,
+  type RunRecord,
   type TransferIntent,
 } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
@@ -21,6 +22,25 @@ import { verifyStoppedWorker } from "./dispatch.ts";
 import { digest, freshRoute, normalized, type PickupSource, validateIssue } from "./routing.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { githubOriginMatches } from "./origin.ts";
+
+/** Recover the original version from this chain, never from an unrelated older assignment. */
+export function opusOrigin(record: RunRecord, previous: Assignment): string | undefined {
+  if (
+    previous.worker.tool === "claude-code" &&
+    ["claude-opus-5-5", "claude-opus-5-6"].includes(previous.worker.model)
+  ) {
+    return previous.worker.model;
+  }
+  if (previous.worker.tool !== "agy" || previous.worker.model !== "gemini-4-neon-high") {
+    return undefined;
+  }
+  const origins = (record.transferIntents ?? []).filter((intent) =>
+    intent.assignment.toLowerCase() === previous.key.toLowerCase() &&
+    intent.nextHandoffId === previous.handoffs[0]?.id && intent.status === "completed" &&
+    ["claude-opus-5-5", "claude-opus-5-6"].includes(intent.originalModel)
+  );
+  return origins.length === 1 ? origins[0].originalModel : undefined;
+}
 
 /** The separately owned repair verifier supplies fresh, read-only evidence of every artifact. */
 export interface TransferSnapshot {
@@ -302,17 +322,16 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     saved.record.status !== "active"
   ) throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   const previous = activeAssignment(saved.record, key);
+  const origin = previous && opusOrigin(saved.record, previous);
   if (
     !previous || previous.status !== "dispatched" || !previous.worker.sessionRef ||
     !["work-issue", "fix-pr"].includes(previous.skill) ||
     !previous.worktree ||
-    !saved.record.assignments.some((item) =>
-      item.key.toLowerCase() === key.toLowerCase() && item.worker.model === "claude-opus-5-5"
-    )
+    !origin
   ) {
     throw new DirectorRefusal("conflict", "No verified Opus-chain assignment is active");
   }
-  const previousLabel = previous.worker.model === "claude-opus-5-5"
+  const previousLabel = ["claude-opus-5-5", "claude-opus-5-6"].includes(previous.worker.model)
     ? "Opus"
     : previous.worker.model === "gemini-4-neon-high"
     ? "Neon"
@@ -376,7 +395,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     previousHandoffId: previous.handoffs.at(-1)!.id,
     nextHandoffId: handoffId,
     previousSession: previous.worker.sessionRef,
-    originalModel: "claude-opus-5-5",
+    originalModel: origin,
     previousLabel,
     workerLabel: label,
     worktree: snapshot.worktree,

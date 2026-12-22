@@ -31,14 +31,9 @@ import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invo
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
 import { type AgyOutcome, runAgyPrAction } from "./agy.ts";
 import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check_agy_model.ts";
-import {
-  CLAUDE_LABELS,
-  CODEX_LABELS,
-  resumeAgy,
-  resumeClaude,
-  verifyReservedRepairCheckout,
-} from "./dispatch.ts";
+import { CODEX_LABELS, resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
+import { supportedNewLaunch } from "./launch_models.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
@@ -339,9 +334,10 @@ export async function preparePrHandoff(
   const worker = target.worker;
   if (
     (worker.tool === "codex" && !CODEX_LABELS[worker.model]) ||
-    (worker.tool === "claude-code" && !CLAUDE_LABELS[worker.model]) ||
+    (worker.tool === "claude-code" && !supportedNewLaunch(worker.tool, worker.model)) ||
     (worker.tool === "agy" &&
-      (!ALLOWED_SESSION_SLUGS.includes(worker.model) || worker.effort !== "high"))
+      (!ALLOWED_SESSION_SLUGS.includes(worker.model) || worker.effort !== "high" ||
+        !supportedNewLaunch(worker.tool, worker.model)))
   ) {
     throw new DirectorRefusal("conflict", "The worker model or effort is unsupported");
   }
@@ -509,6 +505,12 @@ export async function launchPrHandoff(
     throw new DirectorRefusal("conflict", "The PR, findings, checkout or worker selection changed");
   }
   const worker = assignment.worker;
+  if (
+    (worker.tool === "agy" || worker.tool === "claude-code") &&
+    !supportedNewLaunch(worker.tool, worker.model)
+  ) {
+    throw new DirectorRefusal("conflict", "The prepared worker selection is unavailable");
+  }
   if (worker.tool === "codex") {
     throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
   }

@@ -100,7 +100,7 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       "WebJamApps/web-jam-tools",
       "2355",
       fx.root,
-      "claude-opus-5-5",
+      "claude-opus-5-6",
       "xhigh",
       "Respect guards.",
     ];
@@ -119,7 +119,7 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
       reviewerSlots: { Astra: 1 },
       choices: {
         [key]: [{
-          worker: "claude-opus-5-5",
+          worker: "claude-opus-5-6",
           tool: "claude-code" as const,
           effort: "xhigh",
           allowance: "claude-code" as const,
@@ -157,7 +157,7 @@ Deno.test("CLI starts a run and performs a simulated Claude handoff", () =>
         assertEquals(input.ultracode, false);
         return Promise.resolve({
           evidence: {
-            reportedModel: "claude-opus-5-5",
+            reportedModel: "claude-opus-5-6",
             sessionRef: "worker",
             observedEffort: "xhigh",
             observedUltracode: "unknown" as const,
