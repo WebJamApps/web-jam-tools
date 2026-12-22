@@ -1,6 +1,6 @@
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
-import { refreshReviewQueue } from "./queue_run.ts";
+import { type LiveStarts, refreshForStart } from "./queue_run.ts";
 import { decideReview } from "./review_decision.ts";
 import {
   claimPullRequestAction,
@@ -63,7 +63,7 @@ export interface PrHandoffSource {
   /** Verify that the earlier target tip is an ancestor of the current target tip. */
   baseAdvanced?: (repository: string, oldTip: string, newTip: string) => Promise<void>;
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
-  startable?: import("./queue_run.ts").QueueSource["startable"];
+  startCheck?: import("./queue_run.ts").QueueSource["startCheck"];
   select(
     repository: string,
     number: number,
@@ -317,12 +317,13 @@ export async function preparePrHandoff(
 ): Promise<{ key: string; handoffId: string; taskName: string; prompt: string }> {
   const run = await readRun(runId, options);
   if (!("record" in run)) throw new DirectorRefusal("unreadable", "The run cannot be read");
+  let live: LiveStarts | undefined;
   if (run.record.scope.kind === "prs") {
     if (!source.pullRequests) {
       throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
     }
     if (run.record.scope.order === "oldest-first") {
-      await refreshReviewQueue(runId, source, undefined, options);
+      live = await refreshForStart(runId, source, target, options);
     } else await refreshPullRequestRun(runId, source.pullRequests, options);
   }
   if (!target.worktree.startsWith("/") || !target.instructions.trim() || target.worker.sessionRef) {
@@ -435,6 +436,7 @@ export async function preparePrHandoff(
     },
     handoffId,
     options,
+    live,
   );
   try {
     const current = await inspect();

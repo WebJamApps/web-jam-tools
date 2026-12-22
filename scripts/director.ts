@@ -280,7 +280,14 @@ export async function directorCommand(
 ): Promise<unknown> {
   const [command, ...rest] = args;
   if (
-    ["prepare-pr", "resume-claude", "resume-agy", "prepare-codex-continuation"].includes(command)
+    [
+      "prepare-pr",
+      "prepare-direct-review",
+      "prepare-repair-checkout",
+      "resume-claude",
+      "resume-agy",
+      "prepare-codex-continuation",
+    ].includes(command)
   ) {
     const marker = rest.indexOf("--minimums");
     if (marker !== -1) {
@@ -1748,7 +1755,7 @@ export async function directorCommand(
     "prepare-opus-fallback <run-id> <repo> <issue> <repo-dir> | launch-opus-fallback|reconcile-opus-fallback <run-id> <route-id> <repo-dir>",
     "prepare-opus-transfer <run-id> <assignment> | launch-opus-transfer|reconcile-opus-transfer <run-id> <transfer-id>",
     "challenge-pr-authors <run-id> <repo> <pr>",
-    'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
+    'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]} or {"digest":"...","unknownCommits":[...]})',
     "challenge-small-fix <run-id> <repo> <pr>",
     'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
     "challenge-codex-override <run-id>",
@@ -1761,10 +1768,10 @@ export async function directorCommand(
     "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
     "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off] [--minimums JSON]",
-    "prepare-repair-checkout <run-id> <repo> <pr>",
+    "prepare-repair-checkout <run-id> <repo> <pr> [--minimums JSON]",
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
-    "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions>",
+    "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions> [--minimums JSON]",
     "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "approve-urgent-epic <run-id> <repo> <issue>",

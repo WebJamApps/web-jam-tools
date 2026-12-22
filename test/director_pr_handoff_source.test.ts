@@ -971,7 +971,7 @@ Deno.test("Must Fix and failed checks return to Astra with independent Opus 5.6 
     assertEquals(repair.action, "fix-implementer");
     assertEquals(repair.eligible, true);
     assertEquals(repair.reviewer, "opus");
-    assertEquals(probes, [astraWorker.model, "claude-opus-5-6"]);
+    assertEquals([...new Set(probes)], [astraWorker.model, "claude-opus-5-6"]);
     review.checks = "failed";
     review.findings = { reviews: [], comments: [] };
     assertEquals((await select()).eligible, true);

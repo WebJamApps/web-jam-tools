@@ -8,6 +8,7 @@ import {
   isCommitSha,
 } from "./branch_target.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
+import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { githubPullRequests } from "./pull_requests.ts";
@@ -39,6 +40,8 @@ interface PrAssessment {
   digest: string;
   sessionId: string;
   contributors: ContributorJudgment[];
+  /** Commits whose author cannot be verified; the pull request stays held while they are listed. */
+  unknownCommits?: string[];
 }
 
 export function githubPrAttributionSource(): PrAttributionSource {
@@ -269,23 +272,27 @@ export async function attestPrAttribution(
 ) {
   if (
     !input || typeof input !== "object" || Array.isArray(input) ||
-    Object.keys(input).sort().join(",") !== "contributors,digest"
+    !["contributors,digest", "digest,unknownCommits"].includes(Object.keys(input).sort().join(","))
   ) throw new Error("A structured contributor judgment is required");
-  const value = input as { digest?: unknown; contributors?: unknown };
-  if (typeof value.digest !== "string" || !Array.isArray(value.contributors)) {
+  const value = input as { digest?: unknown; contributors?: unknown; unknownCommits?: unknown };
+  const unknown = value.unknownCommits;
+  if (typeof value.digest !== "string" || !Array.isArray(unknown ?? value.contributors)) {
     throw new Error("A structured contributor judgment is required");
   }
   const challenge = await challengePrAttribution(runId, ref, options, source);
   if (
     challenge.digest !== value.digest ||
-    value.contributors.length !== challenge.facts.commits.length
+    (Array.isArray(unknown)
+      ? !unknown.length || unknown.some((commit) => !challenge.facts.commits.includes(commit))
+      : (value.contributors as unknown[]).length !== challenge.facts.commits.length)
   ) throw new Error("PR attribution evidence changed or is incomplete");
-  const contributors = verifyJudgments(value.contributors, challenge);
+  const contributors = Array.isArray(unknown) ? [] : verifyJudgments(value.contributors, challenge);
   const assessment: PrAssessment = {
     key: issueKey(ref),
     digest: challenge.digest,
     sessionId: challenge.provenance.sessionId,
     contributors,
+    ...(Array.isArray(unknown) ? { unknownCommits: unknown as string[] } : {}),
   };
   await updateRun(
     runId,
@@ -335,6 +342,14 @@ export async function assessedPrDetails(
   const current = await challengePrAttribution(runId, ref, options, source);
   if (current.digest !== entries[0].digest || !Array.isArray(entries[0].contributors)) {
     throw new ContributorJudgmentError("PR attribution evidence changed");
+  }
+  if (entries[0].unknownCommits?.length) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Nobody can verify who wrote commit ${
+        entries[0].unknownCommits.map((commit) => commit.slice(0, 8)).join(", ")
+      }`,
+    );
   }
   const contributors = [
     ...new Set(verifyJudgments(entries[0].contributors, current).map((item) => item.model)),

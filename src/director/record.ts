@@ -415,6 +415,13 @@ export interface RunRecord {
     release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
+  /** Each pull request's own estimate of the allowance its next review or repair needs. */
+  startEstimates?: Array<{
+    repository: string;
+    number: number;
+    skill: "fix-pr" | "pr-review";
+    minimums: Partial<Record<NonNullable<Assignment["allowance"]>, number>>;
+  }>;
   reviewReceipts?: Array<
     {
       repository: string;
@@ -1435,6 +1442,24 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       }
       ids.add(id);
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
+    }
+  }
+  if (value.startEstimates !== undefined) {
+    const seen = new Set<string>();
+    for (const estimate of objects(value.startEstimates, "startEstimates")) {
+      const repository = text(estimate.repository, "startEstimates.repository");
+      const number = positiveInt(estimate.number, "startEstimates.number");
+      const skill = oneOf(estimate.skill, ["fix-pr", "pr-review"], "startEstimates.skill");
+      const key = `${repository.toLowerCase()}#${number}`, minimums = estimate.minimums;
+      if (
+        !KEY_RE.test(key) || seen.has(`${key} ${skill}`) || !minimums ||
+        typeof minimums !== "object" || Array.isArray(minimums) ||
+        Object.entries(minimums).some(([name, share]) =>
+          !["codex", "claude-code", "agy-gemini", "agy-claude-gpt"].includes(name) ||
+          typeof share !== "number" || !(share > 0 && share <= 1)
+        )
+      ) fail("startEstimates", "invalid or duplicate estimate");
+      seen.add(`${key} ${skill}`);
     }
   }
   if (value.reviewReceipts !== undefined) {

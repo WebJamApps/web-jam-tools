@@ -63,7 +63,7 @@ export function orderedQueueSource() {
         },
       });
     },
-    startable: ({ pullRequest }: QueueItemEvidence): Promise<StartCheck> => {
+    startCheck: ({ pullRequest }: QueueItemEvidence) => (): Promise<StartCheck> => {
       const check = checks.get(pullRequest.number) ?? { status: "startable" };
       return check instanceof Error ? Promise.reject(check) : Promise.resolve(check);
     },
@@ -101,6 +101,7 @@ export const withOrderedRun = (
       id: string;
       options: DirectorOptions;
       sessionPath: string;
+      human: (text: string) => Promise<void>;
     },
   ) => Promise<void>,
 ): Promise<void> =>
@@ -123,5 +124,6 @@ export const withOrderedRun = (
       id,
       options,
       sessionPath: fixture.sessionPath(SESSION_A),
+      human: (text) => fixture.human(SESSION_A, text),
     });
   });

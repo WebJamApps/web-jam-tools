@@ -2,12 +2,13 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
 import { preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { withStartCheck } from "../src/director/pr_handoff_source.ts";
+import { githubPrHandoffSource, withStartCheck } from "../src/director/pr_handoff_source.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { prepareRepairCheckout } from "../src/director/repair_checkout.ts";
 import {
   type DirectorOptions,
   recordQuestion,
+  recordStartEstimate,
   refreshPullRequestRun,
 } from "../src/director/run.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
@@ -84,7 +85,7 @@ Deno.test("a step the coordinator still owes holds newer pull requests", () =>
 Deno.test("without a live check only the oldest starts, and a failed check hides its details", () =>
   withOrderedRun(async ({ id, options, source, checks }) => {
     checks.set(1, noReviewer);
-    const { startable: _, ...unchecked } = source;
+    const { startCheck: _, ...unchecked } = source;
     await assertRejects(
       () => preparePrHandoff(id, reviewTarget(2), unchecked, options),
       Error,
@@ -187,19 +188,29 @@ async function production(
       attribution,
     );
   };
-  const checked = () =>
-    withStartCheck(id, { pullRequests: source.pullRequests, inspect: source.inspect }, options, {
-      attribution,
-      ranks: () => Promise.resolve(state.ranks),
-      effort: () => Promise.resolve(["high"]),
-      repairPlace: repairPlace(taken),
-      ...(state.capacity
-        ? { capacity: (worker) => Promise.resolve(state.capacity!.has(worker.model)) }
-        : {}),
-    });
+  const queue = { pullRequests: source.pullRequests, inspect: source.inspect };
+  const dependencies = () => ({
+    attribution,
+    ranks: () => Promise.resolve(state.ranks),
+    effort: () => Promise.resolve(["high"]),
+    repairPlace: repairPlace(taken),
+    ...(state.capacity
+      ? {
+        capacity: (worker: { model: string }) => Promise.resolve(state.capacity!.has(worker.model)),
+      }
+      : {}),
+  });
+  const checked = () => withStartCheck(id, queue, options, dependencies());
+  const select = (number: number, model: string) =>
+    githubPrHandoffSource(id, options, { ...dependencies(), queue }).select(
+      ORDERED_REPO,
+      number,
+      { tool: "claude-code", model, effort: "high", ultracode: false },
+      "fix-pr",
+    );
   const check = async (number: number) =>
-    await checked().startable!(await source.inspect(ORDERED_REPO, number));
-  return { state, confirm, check, source: checked };
+    await checked().startCheck!(await source.inspect(ORDERED_REPO, number))();
+  return { state, attribution, confirm, check, select, source: checked };
 }
 
 Deno.test("the production check asks for contributors first and finds any worker that can start", () =>
@@ -211,9 +222,23 @@ Deno.test("the production check asks for contributors first and finds any worker
     assertEquals(await check(1), { status: "startable" });
 
     // One worker without allowance does not decide for the others.
-    state.ranks = { opus: 4, astra: 5, sol: 5 };
-    state.capacity = new Set(["gpt-6.2-sol"]);
+    state.ranks = { opus: 4, astra: 5, neon: 5, sol: 5, carbon: 5 };
+    state.capacity = new Set(["gemini-4-neon-high"]);
     assertEquals(await check(1), { status: "startable" });
+    // A held model never counts, and Carbon only when Josh chooses it.
+    state.capacity = new Set(["gpt-6.2-sol", "gemini-4-carbon-high"]);
+    for (
+      const [words, status] of [
+        ["Continue.", "cannot-start"],
+        ["Should we use Carbon?", "cannot-start"],
+        ["Use Carbon to review it.", "startable"],
+        ["Don't use Carbon after all.", "cannot-start"],
+      ]
+    ) {
+      await run.human(words);
+      assertEquals((await check(1)).status, status, words);
+    }
+    state.ranks = { opus: 4, astra: 5 };
     state.capacity = new Set();
     assertEquals(await check(1), {
       status: "cannot-start",
@@ -252,6 +277,12 @@ Deno.test("the production check uses the claim's own place and allowance rules, 
     };
     const { state, confirm, check } = await production(run, options);
     await confirm(1);
+    await recordStartEstimate(
+      run.id,
+      { repository: ORDERED_REPO, number: 1, skill: "pr-review" },
+      { codex: 0.1 },
+      options,
+    );
     const before = await readRun(run.id, options);
     const refused = async (text: string) => {
       const result = await check(1);
@@ -283,6 +314,120 @@ Deno.test("the production check uses the claim's own place and allowance rules, 
     );
     assertEquals(await check(1), { status: "startable" });
     assertEquals(await readRun(run.id, options), before);
+    // It may not review at an effort that this Codex installation does not offer.
+    await Deno.writeTextFile(
+      run.sessionPath,
+      JSON.stringify({
+        type: "turn_context",
+        payload: { model: "gpt-6.3-astra", effort: "xhigh" },
+      }) + "\n",
+      { append: true },
+    );
+    await refused("No workstream place");
+  }));
+
+Deno.test("an older pull request that becomes startable during a newer start keeps its turn", () =>
+  withOrderedRun(async ({ id, options, source, checks }) => {
+    checks.set(1, noReviewer);
+    const freed = {
+      ...source,
+      select: (repository: string, number: number) => {
+        checks.delete(1);
+        return source.select(repository, number);
+      },
+    };
+    await assertRejects(
+      () => preparePrHandoff(id, reviewTarget(2), freed, options),
+      Error,
+      `${ORDERED_REPO}#1 comes first: it can start now`,
+    );
+    checks.set(1, noReviewer);
+    assertEquals(
+      (await preparePrHandoff(id, reviewTarget(2), source, options)).key,
+      `pr:${ORDERED_REPO}#2`,
+    );
+  }));
+
+Deno.test("a newer pull request's estimate never stands in for an older one's", () =>
+  withOrderedRun(async (run) => {
+    const { id, source } = run;
+    await preparePrHandoff(id, reviewTarget(1), source, run.options);
+    const options = { ...run.options, allowanceMinimums: { "claude-code": 0.1 } };
+    const { state, confirm, check, source: checked } = await production(run, options);
+    state.capacity = new Set(["gpt-6.3-astra"]);
+    await confirm(2);
+    const result = await check(2);
+    assertEquals(result.status, "needs-step");
+    assertStringIncludes(JSON.stringify(result), "estimate its codex use");
+    await assertRejects(
+      () => preparePrHandoff(id, reviewTarget(3), { ...source, ...checked() }, options),
+      Error,
+      `${ORDERED_REPO}#2 comes first`,
+    );
+    const target = { repository: ORDERED_REPO, number: 2, skill: "pr-review" as const };
+    await recordStartEstimate(id, target, { codex: 0.1 }, options);
+    assertEquals(await check(2), { status: "startable" });
+  }));
+
+Deno.test("a repair is reserved only when its own live check can start it", () =>
+  withOrderedRun(async ({ id, options, source, behind, checks }) => {
+    behind.add(1);
+    const prepare = () =>
+      prepareRepairCheckout(id, ORDERED_REPO, 1, source, options, repairPlace(new Set()));
+    checks.set(1, { status: "needs-step", reason: "confirm its contributors" });
+    await assertRejects(prepare, Error, "cannot be prepared now: confirm its contributors");
+    checks.set(1, noReviewer);
+    await assertRejects(prepare, Error, "cannot be prepared now: No independent reviewer");
+    checks.delete(1);
+    assertEquals((await prepare()).path, "/tmp/fix-pr-1");
+  }));
+
+Deno.test("a pull request nobody can start is passed without waiting for its contributors", () =>
+  withOrderedRun(async (run) => {
+    const taken = new Set([1]);
+    run.behind.add(1);
+    const { state, attribution, check } = await production(run, run.options, taken);
+    state.capacity = new Set(["gpt-6-luna", "gpt-6.3-astra"]);
+    state.ranks = { luna: 1, opus: 4, astra: 5 };
+    await assertRejects(() => check(1), DirectorRefusal, "branch already exists");
+    taken.clear();
+    assertEquals((await check(1)).status, "needs-step");
+
+    // Its body is signed, but nobody can say who wrote the current commit.
+    const ref = { repo: ORDERED_REPO, number: 1 };
+    const { digest } = await challengePrAttribution(run.id, ref, run.options, attribution);
+    const hold = (unknownCommits: string[]) =>
+      attestPrAttribution(run.id, ref, { digest, unknownCommits }, run.options, attribution);
+    await assertRejects(() => hold([]), Error, "incomplete");
+    await assertRejects(() => hold(["f".repeat(40)]), Error, "incomplete");
+    await hold([HEAD]);
+    await assertRejects(
+      () => check(1),
+      DirectorRefusal,
+      "Nobody can verify who wrote commit aaaaaaaa",
+    );
+    run.row(1).head = "e".repeat(40);
+    assertEquals((await check(1)).status, "needs-step");
+  }));
+
+Deno.test("a repair uses the next independent reviewer when the first has no allowance", () =>
+  withOrderedRun(async (run) => {
+    run.behind.add(1);
+    const { state, confirm, check, select } = await production(run, {
+      ...run.options,
+      readNativeListing: () => Promise.resolve({ "/root": "running" }),
+    });
+    state.ranks = { haiku: 1, sonnet: 2, opus: 4, astra: 5, neon: 5 };
+    await confirm(1);
+    state.capacity = new Set(["claude-haiku-5-5", "gemini-4-neon-high"]);
+    assertEquals(await check(1), { status: "startable" });
+    const chosen = await select(1, "claude-haiku-5-5");
+    assertEquals([chosen.eligible, chosen.reviewer], [true, "neon"]);
+    state.capacity.add("gpt-6.3-astra");
+    assertEquals((await select(1, "claude-haiku-5-5")).reviewer, "astra");
+    state.capacity = new Set(["claude-haiku-5-5", "claude-sonnet-5-6"]);
+    assertEquals((await check(1)).status, "cannot-start");
+    assertEquals((await select(1, "claude-haiku-5-5")).eligible, false);
   }));
 
 Deno.test("a repair whose local branch exists lets the next repair start until it is gone", () =>

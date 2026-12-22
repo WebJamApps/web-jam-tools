@@ -22,6 +22,7 @@ import { inspectToolCapacity } from "./tool_capacity.ts";
 import { capacityQuestionText } from "./capacity_plan.ts";
 import {
   type Allowance,
+  readCoordinatorMessages,
   recordCapacityQuestion,
   retireCapacityQuestions,
 } from "./operator_capacity.ts";
@@ -39,13 +40,20 @@ import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
 import { DirectorRefusal } from "./identity.ts";
-import { checkPrLaunch, type DirectorOptions, holdsRepair, savedPlanMinimums } from "./run.ts";
+import {
+  checkPrLaunch,
+  type DirectorOptions,
+  holdsRepair,
+  startEstimate,
+  UnsizedLaunch,
+} from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { invocationDigest } from "./invocation.ts";
 import { listRuns, readRun } from "./store.ts";
 import {
   allowanceForWorker,
   type Assignment,
+  assignmentAllowances,
   assignmentKey,
   type RunRecord,
   type WorkerRef,
@@ -61,17 +69,28 @@ import {
 import { ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check_agy_model.ts";
 import { directReviewWorker } from "./direct_review.ts";
 import { CODEX_LABELS } from "./dispatch.ts";
-import { CURRENT_CLAUDE_LABELS, supportedNewLaunch } from "./launch_models.ts";
+import {
+  CURRENT_CLAUDE_LABELS,
+  HELD_CODEX_MODELS,
+  heldAgyClaude,
+  supportedNewLaunch,
+} from "./launch_models.ts";
 import type { QueueSource, StartCheck } from "./queue_run.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
 
-/** The repair worker joins the contributors before the next independent review. */
-function repairReviewer(contributors: string[], worker: WorkerRef): WorkerRef {
-  return [...contributors, worker.model].some((model) => modelIdentity(model) === "astra")
-    ? { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false }
-    : { tool: "codex", model: "gpt-6.3-astra", effort: "high" };
-}
+/** Reviewers Director may pick by itself, in order; held models and Carbon are never among them. */
+const REVIEWERS: readonly WorkerRef[] = [
+  { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+  { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
+  { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+  { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+  { tool: "claude-code", model: "claude-sonnet-5-6", effort: "high", ultracode: false },
+  { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+];
+
+/** The queue evidence and the contributor evidence were read at different commits. */
+class ChangedRefsError extends Error {}
 
 /** Find signed reviews or guarded posts for the same PR and refs. */
 export async function hasPostedReviewForHead(
@@ -200,6 +219,23 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       );
     }
   };
+  /** Whether Josh's latest words about Carbon in this request choose it; Director never does. */
+  const choosesCarbon = async (): Promise<boolean> => {
+    try {
+      const { identity, record } = await requireOwnedRun(runId, options);
+      const since = Date.parse(record.coordinator.invocation?.timestamp ?? "");
+      const latest = (await readCoordinatorMessages(identity.sessionId, options))
+        .filter((message) => Date.parse(message.timestamp) >= since)
+        .flatMap((message) => message.text.match(/[^.!?\n]+[.!?\n]?/g) ?? [])
+        .filter((sentence) => /\bcarbon\b/i.test(sentence)).at(-1);
+      return !!latest && !latest.endsWith("?") &&
+        /\b(?:use|using|with|on|via|have|let|ask|pick|choose|select|assign)\s+(?:gemini\s+(?:4\s+)?)?carbon\b/i
+          .test(latest) &&
+        !/\b(?:no|not|never|without|avoid|skip|stop|except|\w+n['’]?t)\b/i.test(latest);
+    } catch {
+      return false;
+    }
+  };
   /** What decides who may take the pull request's current action, whichever worker is asked. */
   const readAction = async (
     repository: string,
@@ -208,69 +244,73 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     runs: RunRecord[],
     seen?: QueueItemEvidence,
   ) => {
+    const item = seen ?? await queue.inspect(repository, number);
+    if (
+      skill === "pr-review" && item.review && item.currentBaseTip &&
+      await hasPostedReviewForHead(
+        item.review.findings,
+        item.pullRequest.head,
+        repository,
+        number,
+        item.currentBaseTip,
+        runs,
+      )
+    ) throw new DirectorRefusal("conflict", "A review for the current head already reached GitHub");
     const { contributors, implementer, head, baseBranch, baseTip } = await assessedPrDetails(
       runId,
       { repo: repository, number },
       options,
       dependencies.attribution,
     );
-    const item = seen ?? await queue.inspect(repository, number);
     if (
       head !== item.pullRequest.head || baseTip !== item.currentBaseTip ||
       (baseBranch !== undefined && baseBranch !== item.pullRequest.baseBranch)
     ) {
-      throw new ContributorJudgmentError("Contributor assessment does not match current PR refs");
+      throw new ChangedRefsError("Contributor assessment does not match current PR refs");
     }
     const action = reviewQueue([item]).items[0].action;
     if (
       skill === "pr-review" && action !== "review" ||
       skill === "fix-pr" && !["fix-small", "fix-implementer", "repair-base"].includes(action)
     ) throw new Error("The current PR does not need this action");
-    if (
-      skill === "pr-review" && item.review &&
-      await hasPostedReviewForHead(
-        item.review.findings,
-        head,
-        repository,
-        number,
-        baseTip,
-        runs,
-      )
-    ) throw new DirectorRefusal("conflict", "A review for the current head already reached GitHub");
     const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);
     const smallWorkers = action === "fix-small" && item.review
       ? await smallFixWorkers(runId, { repo: repository, number }, item.review, options)
       : [];
-    return { contributors, implementer, action, ranks, smallWorkers };
+    const carbonChosen = await choosesCarbon();
+    return { contributors, implementer, action, ranks, smallWorkers, carbonChosen };
   };
-  const judgeWorker = (
-    { contributors, implementer, action, ranks, smallWorkers }: Awaited<
-      ReturnType<typeof readAction>
-    >,
+  type Facts = Awaited<ReturnType<typeof readAction>>;
+  const heldWorker = (worker: WorkerRef) =>
+    worker.tool === "codex"
+      ? HELD_CODEX_MODELS.has(worker.model)
+      : worker.tool === "agy" && heldAgyClaude(worker.model);
+  /** The independent reviewers for this worker's action, preferred first; none when ineligible. */
+  const eligibleReviewers = (
+    { contributors, implementer, action, ranks, smallWorkers, carbonChosen }: Facts,
     worker: WorkerRef,
     skill: PrSelection["skill"],
-  ) => {
-    const reviewWorker = skill === "pr-review" ? worker : repairReviewer(contributors, worker);
-    const reviewer = modelIdentity(reviewWorker.model);
-    const workerIdentity = modelIdentity(worker.model),
-      originalIdentity = implementer && modelIdentity(implementer);
-    const eligible = !!reviewer && contributors.length > 0 &&
+  ): WorkerRef[] => {
+    const identity = modelIdentity(worker.model);
+    const original = implementer && modelIdentity(implementer);
+    if (!identity || !contributors.length || heldWorker(worker)) return [];
+    if (identity === "carbon" && action !== "fix-implementer" && !carbonChosen) return [];
+    if (action === "fix-implementer" && original !== identity) return [];
+    if (
+      action === "fix-small" &&
+      !(!!original && Number.isSafeInteger(ranks[identity]) &&
+        Number.isSafeInteger(ranks[original]) && ranks[identity] < ranks[original] &&
+        smallWorkers.some((candidate) => modelIdentity(candidate) === identity))
+    ) return [];
+    if (action === "repair-base" && !["luna", "haiku", "hydrogen"].includes(identity)) return [];
+    return (skill === "pr-review" ? [worker] : REVIEWERS).filter((reviewer) =>
       reviewerEligible(
         contributors[0],
-        reviewWorker.model,
+        reviewer.model,
         skill === "fix-pr" ? [...contributors.slice(1), worker.model] : contributors.slice(1),
         ranks,
-      ) &&
-      (action !== "fix-implementer" ||
-        (!!implementer && modelIdentity(implementer) === modelIdentity(worker.model))) &&
-      (action !== "fix-small" ||
-        (!!workerIdentity && !!originalIdentity && Number.isSafeInteger(ranks[workerIdentity]) &&
-          Number.isSafeInteger(ranks[originalIdentity]) &&
-          ranks[workerIdentity] < ranks[originalIdentity] &&
-          smallWorkers.some((candidate) => modelIdentity(candidate) === workerIdentity))) &&
-      (action !== "repair-base" ||
-        ["luna", "haiku", "hydrogen"].includes(modelIdentity(worker.model) ?? ""));
-    return { eligible, reviewWorker, reviewer };
+      )
+    );
   };
   const supportsSettings = async (worker: WorkerRef): Promise<boolean> => {
     if (worker.tool === "codex") {
@@ -291,6 +331,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     record: RunRecord,
     runs: RunRecord[],
     exclude: ReturnType<typeof ownClaim>,
+    minimums: DirectorOptions["allowanceMinimums"],
   ) => {
     const workerAllowance = allowanceForWorker(worker);
     const workerCheck = workerAllowance
@@ -314,7 +355,6 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     if ((options.readAllowanceBalances || claude) && (available || reviewerAvailable)) {
       const balances = await options.readAllowanceBalances?.();
       const reserved = await launchReservations(record, options, runs, exclude);
-      const minimums = options.allowanceMinimums ?? savedPlanMinimums(record);
       const fits = (allowance: Allowance, remaining: number[]) => {
         const required = minimums?.[allowance];
         if (
@@ -356,6 +396,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     const codexHome = env("CODEX_HOME") ?? (env("HOME") ? `${env("HOME")}/.codex` : "");
     const workers: WorkerRef[] = [];
     for (const model of Object.keys(CODEX_LABELS)) {
+      if (HELD_CODEX_MODELS.has(model)) continue;
       try {
         const efforts = await (dependencies.effort ?? codexEfforts)(model, codexHome);
         workers.push({
@@ -374,13 +415,44 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     const launches = workers.map((worker) => ({ worker, directReview: false }));
     if (skill === "pr-review") {
       try {
-        launches.push({
-          worker: await directReviewWorker(sessionId, options),
-          directReview: true,
-        });
+        const worker = await directReviewWorker(sessionId, options);
+        if (await supportsSettings(worker)) launches.push({ worker, directReview: true });
       } catch { /* This coordinator cannot review directly. */ }
     }
     return launches;
+  };
+  /** Why this pair could not be reserved now, by the claim's own rules, or nothing if it could. */
+  const pairObstacle = async (
+    launch: { worker: WorkerRef; directReview: boolean },
+    reviewWorker: WorkerRef,
+    skill: PrSelection["skill"],
+    record: RunRecord,
+    runs: RunRecord[],
+    given: DirectorOptions,
+    exclude?: ReturnType<typeof ownClaim>,
+  ): Promise<DirectorRefusal | undefined> => {
+    const { worker, directReview } = launch;
+    try {
+      for (const role of [worker, reviewWorker]) {
+        const allowance = allowanceForWorker(role);
+        const available = dependencies.capacity ? await dependencies.capacity(role) : !!allowance &&
+          (await inspectToolCapacity(runId, allowance, given)).status === "available";
+        if (!available) {
+          return new DirectorRefusal("conflict", `No verified ${allowance} allowance is available`);
+        }
+      }
+      const reviewer = modelIdentity(reviewWorker.model)!;
+      await checkPrLaunch(
+        record,
+        runs,
+        { skill, worker, reviewer, directReview, exclude },
+        given,
+      );
+    } catch (error) {
+      return error instanceof DirectorRefusal
+        ? error
+        : new DirectorRefusal("unreadable", "The capacity to start it is unreadable");
+    }
   };
   return {
     pullRequests: prs,
@@ -396,94 +468,79 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       compareBaseToTip(comparison, oldTip, newTip);
     },
     inspect: queue.inspect,
-    async startable(item): Promise<StartCheck> {
+    startCheck(item) {
       const { repository, number, head } = item.pullRequest;
       const skill = reviewQueue([item]).items[0].action === "review" ? "pr-review" : "fix-pr";
-      const { identity, record } = await requireOwnedRun(runId, options);
-      const runs = await readRuns();
-      let facts: Awaited<ReturnType<typeof readAction>>;
-      try {
-        facts = await readAction(repository, number, skill, runs, item);
-      } catch (error) {
-        if (!(error instanceof ContributorJudgmentError)) throw error;
-        const { signed } = await challengePrAttribution(
-          runId,
-          { repo: repository, number },
-          options,
-          dependencies.attribution,
-        );
-        return signed.length
-          ? { status: "needs-step", reason: "confirm who contributed to its current commits" }
-          : { status: "cannot-start", reason: "No signature shows which model wrote it" };
-      }
-      if (skill === "fix-pr") {
-        const path = `/tmp/fix-pr-${number}`;
-        if (runs.some((run) => holdsRepair(run, { repository, number, path }))) {
-          return { status: "cannot-start", reason: `Other work holds ${path}` };
-        }
-        await inspectRepairPlace(
-          runId,
-          repository,
-          number,
-          head,
-          options,
-          dependencies.repairPlace,
-        );
-      }
-      const reasons = new Set<string>(), tried = new Set<string>();
-      for (const { worker, directReview } of await launchableWorkers(skill, identity.sessionId)) {
-        const { eligible, reviewWorker, reviewer } = judgeWorker(facts, worker, skill);
-        if (!eligible) continue;
-        // Workers that draw on the same allowances find the same capacity.
-        const draws = JSON.stringify([
-          directReview,
-          ...(dependencies.capacity
-            ? [worker.model]
-            : [allowanceForWorker(worker), allowanceForWorker(reviewWorker)]),
-        ]);
-        if (tried.has(draws)) continue;
-        tried.add(draws);
-        try {
-          const { available, reviewerAvailable } = dependencies.capacity
-            ? {
-              available: await dependencies.capacity(worker),
-              reviewerAvailable: await dependencies.capacity(reviewWorker),
-            }
-            : await readAllowances(
-              worker,
-              reviewWorker,
-              skill,
-              record,
-              runs,
-              ownClaim(repository, number),
-            );
-          if (!available || !reviewerAvailable) {
-            reasons.add(
-              `No verified ${
-                allowanceForWorker(available ? reviewWorker : worker)
-              } allowance is available`,
-            );
-            continue;
+      // The evidence belongs to these commits, so only what can change without them is read again.
+      let facts: Facts | undefined;
+      return async (): Promise<StartCheck> => {
+        const { identity, record } = await requireOwnedRun(runId, options);
+        const runs = await readRuns();
+        if (skill === "fix-pr") {
+          const path = `/tmp/fix-pr-${number}`;
+          if (runs.some((run) => holdsRepair(run, { repository, number, path }))) {
+            return { status: "cannot-start", reason: `Other work holds ${path}` };
           }
-          await checkPrLaunch(
-            record,
-            runs,
-            { skill, worker, reviewer: reviewer!, directReview },
+          await inspectRepairPlace(
+            runId,
+            repository,
+            number,
+            head,
             options,
-          );
-          return { status: "startable" };
-        } catch (error) {
-          reasons.add(
-            error instanceof DirectorRefusal
-              ? error.message
-              : "The capacity to start it is unreadable",
+            dependencies.repairPlace,
           );
         }
-      }
-      return {
-        status: "cannot-start",
-        reason: [...reasons].join("; ") ||
-          "No worker that can be launched is independent of its contributors",
+        try {
+          facts ??= await readAction(repository, number, skill, runs, item);
+        } catch (error) {
+          if (error instanceof ChangedRefsError) {
+            return { status: "needs-step", reason: "it changed during this check; refresh again" };
+          }
+          if (!(error instanceof ContributorJudgmentError)) throw error;
+          const { signed } = await challengePrAttribution(
+            runId,
+            { repo: repository, number },
+            options,
+            dependencies.attribution,
+          );
+          return signed.length
+            ? { status: "needs-step", reason: "confirm who contributed to its current commits" }
+            : { status: "cannot-start", reason: "No signature shows which model wrote it" };
+        }
+        const estimate = startEstimate(record, { repository, number, skill });
+        const given = { ...options, allowanceMinimums: estimate };
+        const reasons = new Set<string>(), unsized = new Set<string>(), tried = new Set<string>();
+        for (const launch of await launchableWorkers(skill, identity.sessionId)) {
+          for (const reviewWorker of eligibleReviewers(facts, launch.worker, skill)) {
+            // Pairs that draw on the same allowances find the same capacity.
+            const draws = JSON.stringify([
+              launch.directReview,
+              ...(dependencies.capacity
+                ? [launch.worker.model, reviewWorker.model]
+                : assignmentAllowances(
+                  { skill, worker: launch.worker },
+                  skill === "fix-pr" ? modelIdentity(reviewWorker.model) : undefined,
+                ) ?? []),
+            ]);
+            if (tried.has(draws)) continue;
+            tried.add(draws);
+            const obstacle = await pairObstacle(launch, reviewWorker, skill, record, runs, given);
+            if (!obstacle) return { status: "startable" };
+            if (obstacle instanceof UnsizedLaunch) unsized.add(obstacle.allowance);
+            else reasons.add(obstacle.message);
+          }
+        }
+        if (unsized.size) {
+          return {
+            status: "needs-step",
+            reason: `start it with --minimums that estimate its ${[...unsized].join(" and ")} use`,
+          };
+        }
+        return {
+          status: "cannot-start",
+          reason: [...reasons].join("; ") ||
+            "No worker that may be launched is independent of its contributors",
+        };
       };
     },
     async select(repository, number, worker, skill, directReview): Promise<PrSelection> {
@@ -492,8 +549,31 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const exclude = ownClaim(repository, number);
       if (!directReview) await requirePlace(identity.sessionId, runs, exclude);
       const facts = await readAction(repository, number, skill, runs);
-      const { eligible, reviewWorker, reviewer } = judgeWorker(facts, worker, skill);
+      const reviewers = eligibleReviewers(facts, worker, skill);
+      const eligible = reviewers.length > 0;
       const supported = await supportsSettings(worker);
+      const given = {
+        ...options,
+        allowanceMinimums: options.allowanceMinimums ??
+          startEstimate(record, { repository, number, skill }),
+      };
+      // A prepared repair keeps the reviewer whose allowance it reserved.
+      const reserved = record.assignments.find((item) =>
+        item.status === "intended" && item.skill === skill &&
+        assignmentKey(item.repository, item.number, "pr").toLowerCase() ===
+          exclude.key.toLowerCase()
+      )?.prAction?.reviewer;
+      let reviewWorker = reviewers.find((item) => modelIdentity(item.model) === reserved) ??
+        reviewers[0] ?? (skill === "pr-review" ? worker : REVIEWERS[0]);
+      if (skill === "fix-pr" && supported && !reserved && reviewers.length > 1) {
+        const launch = { worker, directReview: false };
+        for (const candidate of reviewers) {
+          if (await pairObstacle(launch, candidate, skill, record, runs, given, exclude)) continue;
+          reviewWorker = candidate;
+          break;
+        }
+      }
+      const reviewer = modelIdentity(reviewWorker.model);
       let available: boolean;
       let reviewerAvailable: boolean;
       if (dependencies.capacity) {
@@ -508,6 +588,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           record,
           runs,
           exclude,
+          given.allowanceMinimums,
         );
         ({ available, reviewerAvailable } = allowances);
         const { workerAllowance, workerCheck, separateReview, reviewCheck } = allowances;
@@ -564,7 +645,9 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         reviewer: reviewer ?? "",
         contributors: facts.contributors,
         ...(facts.implementer ? { implementer: facts.implementer } : {}),
-        reason: !eligible
+        reason: heldWorker(worker)
+          ? "This model is on hold for new work"
+          : !eligible
           ? "This worker cannot take the action independently of the contributors"
           : !available
           ? "The worker's allowance is unavailable"
@@ -780,6 +863,6 @@ export function withStartCheck(
   options: DirectorOptions = {},
   dependencies: Omit<Parameters<typeof githubPrHandoffSource>[2] & object, "queue"> = {},
 ): QueueSource {
-  const { startable } = githubPrHandoffSource(runId, options, { ...dependencies, queue });
-  return { ...queue, startable };
+  const { startCheck } = githubPrHandoffSource(runId, options, { ...dependencies, queue });
+  return { ...queue, startCheck };
 }

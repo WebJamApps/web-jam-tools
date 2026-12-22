@@ -16,6 +16,9 @@ export function heldAgyClaude(model: string): boolean {
   return model.startsWith("claude-");
 }
 
+/** Codex models that "Models on hold" keeps out of new work; their past work stays recognized. */
+export const HELD_CODEX_MODELS: ReadonlySet<string> = new Set(["gpt-6.2-sol"]);
+
 export function supportedNewLaunch(tool: string, model: string): boolean {
   if (tool === "claude-code") return Object.hasOwn(CURRENT_CLAUDE_LABELS, model);
   if (tool === "agy") {

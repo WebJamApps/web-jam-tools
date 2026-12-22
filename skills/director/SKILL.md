@@ -153,7 +153,10 @@ review and repair work.
 For PR-only work and continuations, pass a final `--minimums` JSON argument with the estimated
 remaining fraction for each measured worker and reviewer allowance, for example
 `--minimums '{"agy-gemini":0.1,"codex":0.1}'`. When concurrent reservations lack usable estimates,
-Director holds the competing launch until the missing evidence is available.
+Director holds the competing launch until the missing evidence is available. In an oldest-first run
+each estimate is kept for that pull request, and `prepare-direct-review` and
+`prepare-repair-checkout` accept it too. When the queue says an older pull request needs a step
+first, do that step before starting a newer one.
 Invoke the command with `--help` for exact argument forms. A missing, stale
 or ambiguous evidence result is a hold, never permission to substitute an assumed value. For a
 native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after
@@ -195,7 +198,7 @@ verified conversation evidence. Do not infer all contributors from the original 
 `{"digest":"<challenge digest>","contributors":[{"commit":"<full commit SHA>","source":"body","model":"Terra"}]}`
 on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment id>` as the source
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
-PR.
+PR by sending `{"digest":"<challenge digest>","unknownCommits":["<full commit SHA>"]}` instead.
 
 When Director verifies that the coordinator is eligible to review directly in this session, use
 `prepare-direct-review <run-id> <repo> <pr>

@@ -4,9 +4,8 @@ import { requireOwnedRun } from "./authority.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
 import { compareBaseToTip } from "./branch_target.ts";
 import { githubOriginMatches } from "./origin.ts";
-import type { QueueSource } from "./queue_run.ts";
 import { reviewQueue } from "./review_queue.ts";
-import { refreshReviewQueue } from "./queue_run.ts";
+import { type LiveStarts, type QueueSource, refreshForStart } from "./queue_run.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import type { RecoverySources } from "./recovery.ts";
 import {
@@ -195,9 +194,10 @@ export async function prepareRepairCheckout(
     !source.pullRequests || !Number.isSafeInteger(number) || number < 1 ||
     repository.split("/")[0].toLowerCase() !== "webjamapps"
   ) throw new Error("A current PR source and supported repository are required");
+  let live: LiveStarts | undefined;
   if (record.scope.kind === "prs") {
     if (record.scope.order === "oldest-first") {
-      await refreshReviewQueue(runId, source, undefined, options);
+      live = await refreshForStart(runId, source, { repository, number, skill: "fix-pr" }, options);
     } else await refreshPullRequestRun(runId, source.pullRequests, options);
   }
   const initial = await source.inspect(repository, number);
@@ -230,7 +230,7 @@ export async function prepareRepairCheckout(
     path,
     status: "reserved" as const,
   };
-  await reserveRepairCheckout(runId, claim, options);
+  await reserveRepairCheckout(runId, claim, options, live);
   let phase: "reserved" | "fetching" | "creating" = "reserved";
   try {
     const current = await source.inspect(repository, number);
