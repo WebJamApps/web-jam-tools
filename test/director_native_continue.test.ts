@@ -283,6 +283,7 @@ interface RepairReadFixture {
   >;
   workerOptions: ReturnType<Parameters<Parameters<typeof withDirectorFixture>[0]>[0]["options"]>;
   prepared: Awaited<ReturnType<typeof prepareNativeContinuation>>;
+  banner: string;
   opaqueNotice: string;
   counts: { prReads: number; tipReads: number; checkoutChecks: number };
   setPr: (
@@ -538,10 +539,12 @@ async function setupRepairWorkerRead(
     },
     author: () => Promise.resolve("Codex — GPT-6.2 Sol"),
   };
+  const instructions = "Rebase onto the current dev tip without pushing.\n" +
+    'Check the PR\'s settings.\n{"dryRun":true}\nRun the focused tests.';
   const prepared = await prepareNativeContinuation(
     run.runId,
     claim.key,
-    "Rebase onto the current dev tip without pushing.",
+    instructions,
     coordinatorOptions,
     {
       verifyWorktree: () => Promise.resolve(true),
@@ -556,6 +559,9 @@ async function setupRepairWorkerRead(
   counts.checkoutChecks = 0;
 
   const opaqueNotice = mode === "opaque" ? "gAAAAABr" + "a".repeat(90) + "==" : prepared.notice;
+  const quotedInstructions = instructions.replaceAll("'", `'"'"'`);
+  const banner = "Task director bash -c 'exec deno run scripts/director.ts' director " +
+    `'prepare-codex-continuation' '${run.runId}' '${claim.key}' '${quotedInstructions}'\n`;
   await append(SESSION_A, [
     {
       type: "event_msg",
@@ -568,9 +574,8 @@ async function setupRepairWorkerRead(
           id: "exec-prep-1",
           status: "completed",
           exit_code: 0,
-          aggregated_output: (mode === "opaque"
-            ? "Task director bash -c 'exec deno run scripts/director.ts' director prepare-codex-continuation\n"
-            : "") + JSON.stringify(prepared, null, 2) + "\n",
+          aggregated_output: (mode === "opaque" ? banner : "") +
+            JSON.stringify(prepared, null, 2) + "\n",
         },
       },
     },
@@ -632,6 +637,7 @@ async function setupRepairWorkerRead(
     coordinatorOptions,
     workerOptions,
     prepared,
+    banner,
     opaqueNotice,
     counts,
     setPr: (patch) => {
@@ -796,6 +802,8 @@ for (
     "reworded-notice",
     "fake-envelope",
     "second-json",
+    "extra-output-before-json",
+    "unterminated-banner",
     "mismatched-notification",
     "two-identical-preparations",
     "two-conflicting-preparations",
@@ -1095,6 +1103,14 @@ for (
         wRows.findLast((row) => row.payload?.type === "agent_message").payload.content[1]
           .encrypted_content = env.prepared.prompt;
         await writeRows(SESSION_B, wRows);
+      } else if (variant === "extra-output-before-json" || variant === "unterminated-banner") {
+        const rows = await readRows(SESSION_A);
+        const item = rows.find((row) => row.payload?.item?.id === "exec-prep-1").payload.item;
+        const prefix = variant === "unterminated-banner"
+          ? env.banner.slice(0, -2) + "\n"
+          : env.banner + "Unexpected output\n";
+        item.aggregated_output = prefix + JSON.stringify(env.prepared);
+        await writeRows(SESSION_A, rows);
       } else if (variant === "second-json") {
         const rows = await readRows(SESSION_A);
         rows.find((row) => row.payload?.item?.id === "exec-prep-1").payload.item
@@ -1124,22 +1140,21 @@ for (
         wRows.findLast((row) => row.payload?.type === "agent_message").payload.content[1]
           .encrypted_content = "gAAAAABrDifferentEnvelope==";
         await writeRows(SESSION_B, wRows);
-      } else if (variant === "two-identical-preparations") {
+      } else if (
+        variant === "two-identical-preparations" || variant === "two-conflicting-preparations"
+      ) {
         const rows = await readRows(SESSION_A);
         const idx = rows.findIndex((row) => row.payload?.item?.id === "exec-prep-1");
         const dup = structuredClone(rows[idx]);
         dup.payload.item.id = "exec-prep-2";
-        rows.splice(idx + 1, 0, dup);
-        await writeRows(SESSION_A, rows);
-      } else if (variant === "two-conflicting-preparations") {
-        const rows = await readRows(SESSION_A);
-        const idx = rows.findIndex((row) => row.payload?.item?.id === "exec-prep-1");
-        const dup = structuredClone(rows[idx]);
-        dup.payload.item.id = "exec-prep-2";
-        dup.payload.item.aggregated_output = JSON.stringify({
-          ...env.prepared,
-          prompt: "Different instruction",
-        });
+        // Keep the first result bare so skipping the bannered duplicate would allow the read.
+        rows[idx].payload.item.aggregated_output = JSON.stringify(env.prepared);
+        if (variant === "two-conflicting-preparations") {
+          dup.payload.item.aggregated_output = env.banner + JSON.stringify({
+            ...env.prepared,
+            prompt: "Different instruction",
+          });
+        }
         rows.splice(idx + 1, 0, dup);
         await writeRows(SESSION_A, rows);
       } else if (variant === "intervening-preparation") {
@@ -1239,6 +1254,9 @@ for (
             callDeps,
           ),
         DirectorRefusal,
+        variant === "two-identical-preparations" || variant === "two-conflicting-preparations"
+          ? "Multiple preparation results"
+          : undefined,
       );
       assertEquals(await snapshot(fx.stateDir), beforeState);
     }));

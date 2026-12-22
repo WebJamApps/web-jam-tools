@@ -290,6 +290,27 @@ function verifyReservation(
   };
 }
 
+function preparationOutput(output: string): string {
+  const text = output.trim();
+  const prefix = "Task director bash -c ";
+  if (!text.startsWith(prefix)) return text;
+
+  // Deno echoes quoted arguments verbatim, including newlines. Only a newline
+  // outside those quotes ends the banner. Leave the entire result for JSON.parse.
+  let quote = "";
+  for (let i = prefix.length; i < text.length; i++) {
+    const char = text[i];
+    if (quote) {
+      if (char === quote) quote = "";
+    } else if (char === "'" || char === '"') {
+      quote = char;
+    } else if (char === "\n") {
+      return text.slice(i + 1).trimStart();
+    }
+  }
+  return "";
+}
+
 async function verifyParentHistory(
   assignment: Assignment,
   continuationId: string,
@@ -369,11 +390,7 @@ async function verifyParentHistory(
       !item || item.type !== "CommandExecution" || item.status !== "completed" ||
       item.exit_code !== 0 || typeof item.aggregated_output !== "string"
     ) continue;
-    // Deno prints its task banner on the same stream as the JSON result.
-    const trimmed = item.aggregated_output.trim().replace(
-      /^Task director bash -c [^\r\n]+\r?\n\s*/,
-      "",
-    );
+    const trimmed = preparationOutput(item.aggregated_output);
     if (!trimmed.startsWith("{")) continue;
     let parsed: unknown;
     try {
