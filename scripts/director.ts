@@ -105,6 +105,7 @@ import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/
 import {
   observeNativeContinuation,
   prepareNativeContinuation,
+  readNativeContinuationInstruction,
 } from "../src/director/native_continue.ts";
 import {
   type ExternalObservationDependencies,
@@ -306,6 +307,14 @@ export async function directorCommand(
   }
   if (command === "watch-limit" && rest.length === 1) {
     return await watchCoordinatorLimit(rest[0], { ...options.director, ready: options.watchReady });
+  }
+  if (command === "read-codex-continuation" && rest.length === 3) {
+    return await readNativeContinuationInstruction(rest[0], rest[1], rest[2], options.director, {
+      verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
+      pullRequests: options.pullRequests,
+      checkout: options.stoppedRepairDependencies?.checkout,
+    });
   }
   if (command === "find-epics" && rest.length === 0) {
     const identity = await verifyCoordinator(options.director);
@@ -1750,7 +1759,7 @@ export async function directorCommand(
     "approve-urgent-epic <run-id> <repo> <issue>",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
-    "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | observe-codex-continuation <run-id> <assignment> <continuation-id>",
+    "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | read-codex-continuation <run-id> <assignment> <continuation-id> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
     "observe-external-continuation <run-id> <assignment> <continuation-id>",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
