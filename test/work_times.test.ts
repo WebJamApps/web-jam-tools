@@ -1,6 +1,6 @@
 // web-jam-tools#2475: when work was done, read from a real file and from a log that Git wrote.
-import { assertEquals } from "@std/assert";
-import { commitTimes, fileChanges, inCheckout, physicalPath } from "../src/shared/work_times.ts";
+import { assertEquals, assertThrows } from "@std/assert";
+import { commitTimes, fileState, inCheckout, physicalPath } from "../src/shared/work_times.ts";
 
 async function inFolder(test: (root: string) => Promise<void>): Promise<void> {
   const root = await Deno.realPath(await Deno.makeTempDir());
@@ -32,16 +32,17 @@ Deno.test("a file tells when its text changed, and when it was touched after tha
   inFolder(async (root) => {
     const file = `${root}/a.md`, before = Date.now();
     await Deno.writeTextFile(file, "text");
-    const { written, touched } = fileChanges(file);
+    const { text, written, touched } = fileState(file)!;
+    assertEquals(text, "text");
     // The kernel's clock can be a tick behind, which is what the range allows for.
-    assertEquals(written!.to >= before && written!.from <= Date.now(), true);
+    assertEquals(written.to >= before && written.from <= Date.now(), true);
     assertEquals(touched, undefined);
     // An older time given to the file hides the change, and the second time gives it away.
     await Deno.utime(file, new Date(1000), new Date(1000));
-    const aged = fileChanges(file);
-    assertEquals(aged.written?.from, 1000);
+    const aged = fileState(file)!;
+    assertEquals(aged.written.from, 1000);
     assertEquals(aged.touched!.to >= before && aged.touched!.from <= Date.now(), true);
-    assertEquals(fileChanges(`${root}/missing.md`), {});
+    assertEquals(fileState(`${root}/missing.md`), undefined);
   }));
 
 Deno.test("a checkout tells when each of its own commits was made", () =>
@@ -77,6 +78,14 @@ Deno.test("a checkout tells when each of its own commits was made", () =>
     assertEquals(seconds(`${root}/main/src`), [100, 200]);
     assertEquals(seconds(`${root}/tree`), [700]);
     assertEquals(seconds(root), []);
+    // Commits that left no time are not the same as no commits.
+    await Deno.remove(`${root}/main/.git/logs`, { recursive: true });
+    for (const dir of ["main", "tree"]) {
+      await Deno.remove(`${root}/main/.git/worktrees/tree/logs`, { recursive: true }).catch(
+        () => {},
+      );
+      assertThrows(() => commitTimes(`${root}/${dir}`), Error, "keeps no log");
+    }
     assertEquals(inCheckout(`${root}/main/src/a.ts`, `${root}/main`), true);
     assertEquals(inCheckout(`${root}/tree/a.ts`, `${root}/main`), false);
   }));

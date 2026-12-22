@@ -15,6 +15,9 @@ export interface Moment {
 /** A file's time comes from the kernel's last clock tick, so the change can be this much later. */
 const TICK_MS = 11;
 
+const isMissing = (error: unknown): boolean =>
+  error instanceof Deno.errors.NotFound || error instanceof Deno.errors.NotADirectory;
+
 /** Where a program that opens `path` really gets to: every link is followed, before any `..`. */
 export function physicalPath(from: string, path: string): string {
   const real = (at: string): string => {
@@ -32,13 +35,18 @@ export function physicalPath(from: string, path: string): string {
   );
 }
 
-/** The checkout holding `path`, or undefined when none is on disk. */
-function checkoutOf(path: string): string | undefined {
+/**
+ * The checkout holding `path`, or undefined when none is on disk. For the signed work itself,
+ * `strict` refuses to guess about a folder that cannot be looked into.
+ */
+function checkoutOf(path: string, strict = false): string | undefined {
   for (let dir = physicalPath("/", path);; dir = dirname(dir)) {
     try {
       Deno.statSync(join(dir, ".git"));
       return dir;
-    } catch { /* Not a checkout's top folder; try the folder above it. */ }
+    } catch (error) {
+      if (strict && !isMissing(error)) throw error;
+    }
     if (dir === dirname(dir)) return undefined;
   }
 }
@@ -51,25 +59,54 @@ export function inCheckout(path: string, dir: string): boolean {
     : `${physicalPath("/", path)}/`.startsWith(`${physicalPath("/", dir)}/`);
 }
 
-/**
- * When a file's text last changed and, if the file itself was touched after that, when. A copy or a
- * command can give a file an older time than its own, and only the second time shows that.
- */
-export function fileChanges(path: string): { written?: Moment; touched?: Moment } {
-  let info: Deno.FileInfo;
+/** What a signed file holds now, and when it changed. */
+export interface FileState {
+  text: string;
+  /** When the file last changed, by its own account. */
+  written: Moment;
+  /**
+   * When the file itself was touched after that. A copy or a command can give a file an older time
+   * than its own, and only this second time shows that.
+   */
+  touched?: Moment;
+}
+
+/** The state of a file, or undefined when there is no such file. One that cannot be read throws. */
+export function fileState(path: string): FileState | undefined {
+  let info: Deno.FileInfo, text: string;
   try {
     info = Deno.statSync(path);
-  } catch {
-    return {}; // There is no such file, so nothing is known about its text.
+    text = Deno.readTextFileSync(path);
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw error;
   }
-  const written = info.mtime?.getTime(), touched = info.ctime?.getTime();
+  const written = info.mtime?.getTime() ?? 0, touched = info.ctime?.getTime() ?? 0;
   return {
-    ...(written === undefined ? {} : { written: { from: written, to: written + TICK_MS } }),
+    text,
+    written: { from: written, to: written + TICK_MS },
     // Deno gives this time in whole seconds, so within the same second it says nothing new.
-    ...(written === undefined || touched === undefined || touched <= written
-      ? {}
-      : { touched: { from: touched, to: touched + 999 } }),
+    ...(touched <= written ? {} : { touched: { from: touched, to: touched + 999 } }),
   };
+}
+
+/** Whether a repository without a log of its HEAD holds a branch, and so commits nobody logged. */
+function hasBranch(git: string): boolean {
+  let shared = git;
+  try {
+    shared = resolve(git, Deno.readTextFileSync(join(git, "commondir")).trim());
+  } catch (error) {
+    if (!isMissing(error)) throw error; // Only a worktree shares another repository's branches.
+  }
+  try {
+    if (![...Deno.readDirSync(join(shared, "refs", "heads"))].length) {
+      Deno.statSync(join(shared, "packed-refs"));
+    }
+    return true;
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+    return false;
+  }
 }
 
 /**
@@ -77,18 +114,19 @@ export function fileChanges(path: string): { written?: Moment; touched?: Moment 
  * takes that time from the clock unless a command sets `GIT_COMMITTER_DATE`.
  */
 export function commitTimes(dir: string): Moment[] {
-  const top = checkoutOf(dir);
+  const top = checkoutOf(dir, true);
   if (!top) return [];
-  let log: string;
+  let git = join(top, ".git"), log: string;
+  if (!Deno.statSync(git).isDirectory) {
+    // A worktree's `.git` is a file that names its folder in the main clone.
+    git = resolve(top, Deno.readTextFileSync(git).replace(/^gitdir:\s*/, "").trim());
+  }
   try {
-    let git = join(top, ".git");
-    if (!Deno.statSync(git).isDirectory) {
-      // A worktree's `.git` is a file that names its folder in the main clone.
-      git = resolve(top, Deno.readTextFileSync(git).replace(/^gitdir:\s*/, "").trim());
-    }
     log = Deno.readTextFileSync(join(git, "logs", "HEAD"));
-  } catch {
-    return []; // A checkout without a log has recorded no commit.
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+    if (!hasBranch(git)) return [];
+    throw new Error(`${top} keeps no log of when its commits were made`);
   }
   return [...log.matchAll(/^[^\t\n]*> (\d+) [+-]\d{4}\tcommit\b/gm)].map(([, seconds]) => {
     const from = Number(seconds) * 1000;

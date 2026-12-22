@@ -150,6 +150,9 @@ await Deno.mkdir(`${CHECKOUT}-2/src`);
 await Deno.symlink(`${CHECKOUT}-2/src`, `${CHECKOUT}/link`);
 await Deno.writeTextFile(BODY, "text");
 await Deno.symlink(BODY, LINKED);
+/** A folder that nobody can enter. */
+const SHUT = `${PARENT}/shut`;
+await Deno.mkdir(SHUT, { mode: 0o600 });
 globalThis.addEventListener("unload", () => Deno.removeSync(PARENT, { recursive: true }));
 /** Sets when the signed file last changed; by default, before anything the session recorded. */
 const changed = (seconds = -100, file = BODY) => Deno.utime(file, clock(seconds), clock(seconds));
@@ -197,7 +200,7 @@ Deno.test("signing waits for an edit still in progress and credits it once it fi
   await withClaudeSigningFixture(wrote(S56), async (options, env) => {
     const [use, result] = wrote(S55, BODY, { at: 10 });
     await writeHelper(env.HOME, "one.jsonl", [use]);
-    const waiting = { ...options, callWaitMs: 5_000, work: FILE };
+    const waiting = { ...options, callWaitMs: 1_500, work: FILE };
     const signed = Promise.allSettled(
       [SONNET55, SONNET56].map((typed) => resolveSigningAuthor(typed, waiting)),
     );
@@ -211,7 +214,7 @@ Deno.test("signing waits for an edit still in progress and credits it once it fi
 Deno.test("evidence that arrives while signing waits is judged as a whole", async () => {
   await changed(0.5);
   await withClaudeSigningFixture([OPUS], async (options, env) => {
-    const waiting = { ...options, callWaitMs: 5_000, work: FILE };
+    const waiting = { ...options, callWaitMs: 1_500, work: FILE };
     const signed = Promise.allSettled(
       [SONNET55, SONNET56].map((typed) => resolveSigningAuthor(typed, waiting)),
     );
@@ -238,6 +241,39 @@ for (const [work, what] of [["file", "write"], ["dir", "commit"]] as const) {
     }, { "one.jsonl": running(S55, "sleep 60", 0) });
   });
 }
+
+Deno.test("a fresh write waits for the first record of a helper that may have done it", async () => {
+  await changed(5);
+  await withClaudeSigningFixture([S55], async (options, env) => {
+    const waiting = { ...options, callWaitMs: 1_000, work: FILE };
+    const signed = Promise.allSettled(
+      [SONNET55, SONNET56].map((typed) => resolveSigningAuthor(typed, waiting)),
+    );
+    await new Promise((done) => setTimeout(done, 300));
+    await writeHelper(env.HOME, "first.jsonl", shell(S56, "date > body.md", { at: 4.5 }));
+    assertEquals((await signed).map((item) => item.status), ["rejected", "fulfilled"]);
+  });
+});
+
+Deno.test("signed work that cannot be read is never credited to the newest model", async () => {
+  await changed();
+  await committed([0]);
+  const log = `${CHECKOUT}/.git/logs/HEAD`;
+  await withClaudeSigningFixture([...shell(S55, "make"), S56], async (options) => {
+    for (const [path, work] of [[log, DIR], [`${CHECKOUT}/.git`, DIR], [BODY, FILE]] as const) {
+      const mode = (await Deno.stat(path)).mode!;
+      await Deno.chmod(path, 0);
+      try {
+        for (const typed of [SONNET55, SONNET56]) {
+          await assertRejects(() => resolveSigningAuthor(typed, { ...options, work }), Error);
+        }
+      } finally {
+        await Deno.chmod(path, mode);
+      }
+    }
+    assertEquals(await resolveSigningAuthor(SONNET55, { ...options, work: DIR }), SONNET55);
+  });
+});
 
 Deno.test("every flag the two shell commands accept is one the signature check reads", async () => {
   // These print something and stop, so nothing is signed.
@@ -318,7 +354,107 @@ const OPAQUE = [
   "python3 - <<'EOF'\nwork()\nEOF",
 ];
 
+/** A `Write` of the text the signed file holds now, or of another one. */
+const writes = (model: string, content: string, options = {}) =>
+  call(model, "Write", { file_path: BODY, content }, options);
+/** An `Edit` with the result Claude Code records for it. */
+const edits = (model: string, from: string, to: string, original: string, options = {}) => {
+  const [use, result] = call(model, "Edit", { file_path: BODY }, options);
+  const toolUseResult = { originalFile: original, oldString: from, newString: to };
+  return [use, { ...result, toolUseResult }];
+};
+/** A Bash call whose recorded result lists the files it changed. */
+const listed = (model: string, file: string, options = {}) => {
+  const [use, result] = shell(model, "bash save.sh", options);
+  return [use, { ...result, toolUseResult: { bashEditDiff: { changedFiles: [file] } } }];
+};
+
 const files: Case[] = [
+  // The file holds "text". Whoever is on record as having written that keeps the credit.
+  ...["touch body.md", "bash save.sh", "mv body.md x && mv x body.md"].map((command): Case => [
+    `the writer whose text is still there after another version ran: ${command}`,
+    writes(S55, "text"),
+    shell(S56, command, { at: 10 }),
+    FILE,
+    { file: 10.5 },
+    [SONNET55],
+  ]),
+  [
+    "the editor whose text is still there after a touch",
+    edits(S55, "old$&", "text", "old$&"),
+    shell(S56, "touch body.md", { at: 10 }),
+    FILE,
+    { file: 10.5 },
+    [SONNET55],
+  ],
+  [
+    "the last writer of the same text",
+    writes(S55, "text"),
+    writes(S56, "text", { at: 10 }),
+    FILE,
+    { file: 10.5 },
+    [SONNET56],
+  ],
+  [
+    "nobody when overlapping writes left the same text",
+    writes(S55, "text", { at: 1, until: 4 }),
+    writes(S56, "text", { at: 2, until: 3 }),
+    FILE,
+    { file: 2.5 },
+    [],
+  ],
+  ...[{ until: 4 }, { failed: null }].map((end): Case => [
+    `the command that replaced the text of an overlapping write ${JSON.stringify(end)}`,
+    [OPUS],
+    [...writes(S55, "first", { at: 1, ...end }), ...shell(S56, "echo text > b*.md", { at: 2 })],
+    FILE,
+    { file: 2.5 },
+    [SONNET56],
+  ]),
+  [
+    "the writer whose text outlived an overlapping command",
+    [OPUS],
+    [...writes(S55, "text", { at: 1, until: 4 }), ...shell(S56, "echo x > b*.md", { at: 2 })],
+    FILE,
+    { file: 2.5 },
+    [SONNET55],
+  ],
+  // Without the text on record, a command that may only have touched the file proves nothing.
+  ...([
+    ["an edit whose text is not on record", wrote(S55)],
+    ["a command that is on record as changing it", listed(S55, BODY)],
+  ] as const).map(([name, before]): Case => [
+    `nobody when another version's command may only have touched the file after ${name}`,
+    [...before],
+    shell(S56, "bash save.sh", { at: 10 }),
+    FILE,
+    { file: 10.5 },
+    [],
+  ]),
+  [
+    "nobody who only touched a file from outside the session",
+    [OPUS],
+    shell(S56, "touch body.md"),
+    FILE,
+    { file: 0.5 },
+    [],
+  ],
+  [
+    "nobody when a touch follows another version's command",
+    shell(S55, "date > body.md"),
+    shell(S56, "touch body.md", { at: 10 }),
+    FILE,
+    { file: 10.5 },
+    [],
+  ],
+  [
+    "the command that is on record as changing the file",
+    wrote(S55),
+    listed(S56, LINKED, { at: 10 }),
+    FILE,
+    { file: 10.5 },
+    [SONNET56],
+  ],
   ["the writer before a model switch", [...wrote(S55), S56], [], FILE, { file: 0.5 }, [SONNET55]],
   [
     "the last writer of the file",
@@ -338,7 +474,7 @@ const files: Case[] = [
   ],
   [
     "nobody after another model's shell overwrites it",
-    [...wrote(S55), ...shell(OPUS, "bash save.sh", { at: 10 })],
+    [...writes(S55, "first"), ...shell(OPUS, "bash save.sh", { at: 10 })],
     [],
     FILE,
     { file: 10.5 },
@@ -349,7 +485,7 @@ const files: Case[] = [
       [file, author, name],
     ) => [
       `the turn running when the file changed, ${name}: ${command}`,
-      wrote(S55),
+      file < 1 ? wrote(S55) : writes(S55, "first"),
       shell(S56, command, { at: 10 }),
       FILE,
       { file },
@@ -358,7 +494,7 @@ const files: Case[] = [
   ),
   [
     "the writer whose command failed afterwards",
-    wrote(S55),
+    writes(S55, "first"),
     shell(S56, "date > body.md && false", { at: 10, failed: true }),
     FILE,
     { file: 10.5 },
@@ -491,7 +627,7 @@ const files: Case[] = [
   [
     "the editor while another model's background command was running",
     background(OPUS, 0),
-    wrote(S56, BODY, { at: 10 }),
+    writes(S56, "text", { at: 10 }),
     FILE,
     { file: 10.5 },
     [SONNET56],
@@ -687,6 +823,9 @@ const signers: Case[] = [
     `cd /dev/null && ${POST}`,
     `cd /missing && ${POST}`,
     `cd /missing && cd /tmp && ${POST}`,
+    `cd /dev/null/.. && ${POST}`,
+    `cd /missing/../tmp && ${POST}`,
+    `cd ${SHUT} && ${POST}`,
     `true || ${POST}`,
     `if true; then bash -c "${POST}"; fi`,
     `OUT=$(${POST}); echo "$OUT"`,
@@ -702,6 +841,7 @@ const signers: Case[] = [
   ...[
     `timeout 60 ${POST} 2>&1 | tail -3`,
     `cd ${ROOT} && deno task post-pr-review --body-file ${RELATIVE} && date`,
+    `cd ${SHUT}/.. && ${POST}`,
     `cd /tmp && cd ${ROOT}/src && deno run -A ../scripts/post-pr-comment.ts --body-file ${BODY}`,
     `${TASK} post-pr-review --body-file=/other.md --body-file ${BODY}`,
     `${TASK} post-pr-review --body-file ${LINKED}`,
@@ -730,6 +870,24 @@ const signers: Case[] = [
     {},
     [],
   ]),
+  [
+    "nobody while two versions may be signing one file through a link",
+    [OPUS],
+    [LINKED, BODY].flatMap((file, i) =>
+      running([S55, S56][i], `${["/usr/bin/env ", ""][i]}${POST.replace(BODY, file)}`)
+    ),
+    { files: [LINKED] },
+    {},
+    [],
+  ],
+  [
+    "the helper signing while another version posts another file",
+    [OPUS],
+    [...running(S55, POST.replace(BODY, "/other.md")), ...running(S56, POST)],
+    FILE,
+    {},
+    [SONNET56],
+  ],
   [
     "the helper signing while another version only prints the command",
     [OPUS],

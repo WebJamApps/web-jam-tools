@@ -33,7 +33,7 @@ import {
   takeRepoDir,
 } from "./signing_args.ts";
 import { type PlainStep, plainSteps, unquoted } from "./plain_command.ts";
-import { commitTimes, fileChanges, inCheckout, type Moment, physicalPath } from "./work_times.ts";
+import { commitTimes, fileState, inCheckout, type Moment, physicalPath } from "./work_times.ts";
 import denoConfig from "../../deno.json" with { type: "json" };
 
 /** A call's own turn reaches the transcript a few seconds after its command starts. */
@@ -52,6 +52,20 @@ interface Call {
   name: string;
   input: Record<string, unknown>;
   state: "running" | "done" | "failed";
+  result?: ToolResult;
+}
+/** The parts of a recorded result that say what the call did. */
+interface ToolResult {
+  backgroundTaskId?: string;
+  /** What `Write` wrote. */
+  content?: string;
+  /** What `Edit` changed. */
+  originalFile?: string | null;
+  oldString?: string;
+  newString?: string;
+  replaceAll?: boolean;
+  /** Files in a repository that a Bash command changed; others are not listed. */
+  bashEditDiff?: { changedFiles?: string[] };
 }
 interface SessionRecord {
   calls: Call[];
@@ -77,7 +91,7 @@ function readRecord(text: string, transcript: string, helper: boolean): SessionR
   for (const [line, entry] of parseTranscriptJsonl(text).entries()) {
     const { origin, toolUseResult } = entry as {
       origin?: { kind?: string };
-      toolUseResult?: { backgroundTaskId?: string };
+      toolUseResult?: ToolResult;
     };
     const note = origin?.kind === "task-notification" ? entry.message?.content : undefined;
     for (const [, id] of typeof note === "string" ? note.matchAll(ENDED) : []) {
@@ -88,6 +102,7 @@ function readRecord(text: string, transcript: string, helper: boolean): SessionR
       const call = block.type === "tool_result" && calls.get(String(block.tool_use_id));
       if (!call) continue;
       const failed = block.is_error === true;
+      if (toolUseResult && typeof toolUseResult === "object") call.result = toolUseResult;
       const stopped = !failed && /^(?:TaskStop|KillShell|KillBash)$/.test(call.name) &&
         background.get(String(call.input.task_id ?? call.input.shell_id));
       if (stopped) finish(stopped, false, entry.timestamp, line);
@@ -167,6 +182,23 @@ const isFolder = (path: string): boolean => {
   }
 };
 
+/** Whether `cd` succeeds: it looks at every folder it goes up from, and must enter the last one. */
+function canEnter(cwd: string, path: string): boolean {
+  let at = path.startsWith("/") ? "/" : cwd;
+  for (const name of path.split("/")) {
+    if (name !== "..") at = join(at, name);
+    else if (isFolder(at)) at = dirname(at);
+    else return false;
+  }
+  try {
+    Deno.statSync(join(at, "any-name"));
+    return true;
+  } catch (error) {
+    // Only a folder that can be entered can say that it holds no such name.
+    return error instanceof Deno.errors.NotFound && isFolder(at);
+  }
+}
+
 /** The `deno.json` that `deno task` finds from `cwd`: the nearest one above it. */
 function nearestConfig(cwd: string | null): string | undefined {
   for (let dir = cwd; dir !== null; dir = dir === dirname(dir) ? null : dirname(dir)) {
@@ -240,22 +272,22 @@ const SIGNER_TASKS = Object.entries(denoConfig.tasks as Record<string, string>)
  * Whether this call is running the command that asked for the signature: a signing command given a
  * signed file or, when no file holds the text, given this author in the signed checkout. That is
  * certain only for a plain command that does nothing before it but change folder. For any other
- * command that names a signer, and so may be running it, this is null.
+ * command that names a signer, and so may be running it on this file by any name, this is null.
  */
 function signing(call: Call, typed: string, work: SignedWork, home: string): boolean | null {
   const { command } = call.input;
   if (call.state !== "running" || call.name !== "Bash" || typeof command !== "string") return false;
   const files = (work.files ?? []).map((file) => physicalPath(Deno.cwd(), file));
   const names = (text: string) =>
-    (SIGNER_FILES.some((name) => text.includes(name)) ||
-      /\bdeno\b/.test(text) && SIGNER_TASKS.some((name) => text.includes(name))) &&
-    (!files.length || files.some((file) => text.includes(basename(file))));
+    SIGNER_FILES.some((name) => text.includes(name)) ||
+    /\bdeno\b/.test(text) && SIGNER_TASKS.some((name) => text.includes(name));
   const steps = plainSteps(command.replace(SHOWN_IN_PART, ""), call.cwd, home);
   if (!steps) return names(unquoted(command)) ? null : false;
-  const asks = ({ argv, cwd }: PlainStep): boolean => {
+  /** Whether a step asks for this signature, or undefined when it is not read as a signer. */
+  const asks = ({ argv, cwd }: PlainStep): boolean | undefined => {
     const limited = argv[0] === "timeout" && /^\d+[smh]?$/.test(argv[1]) && argv[2];
     const signed = signature({ argv: limited ? argv.slice(2) : argv, cwd }, home);
-    if (!signed) return false;
+    if (!signed) return undefined;
     if (files.length) {
       const from = signed.from === undefined
         ? signed.cwd
@@ -268,11 +300,13 @@ function signing(call: Call, typed: string, work: SignedWork, home: string): boo
   };
   const first = steps.findIndex(({ argv }) => argv[0] !== "cd");
   // The shell stops at the first folder it cannot enter, so then nothing after it is running.
-  if (first < 0 || !steps.slice(1, first + 1).every(({ cwd }) => isFolder(cwd))) return false;
+  if (first < 0 || !steps.slice(0, first).every(({ argv, cwd }) => canEnter(cwd, argv[1]))) {
+    return false;
+  }
   if (asks(steps[first])) return true;
   const readsOnly = /^(?:echo|printf|cat|grep|rg|ls|head|tail|wc|test)$/;
   return steps.some((step) =>
-      asks(step) || !readsOnly.test(basename(step.argv[0])) && names(step.argv.join(" "))
+      asks(step) ?? (!readsOnly.test(basename(step.argv[0])) && names(step.argv.join(" ")))
     )
     ? null
     : false;
@@ -293,24 +327,62 @@ interface Evidence extends Moment {
 const commandsAt = (calls: Call[], { from, to }: Moment): Call[] =>
   calls.filter((call) => call.name === "Bash" && call.at <= to && call.end >= from);
 
-/** Whoever may have last changed this file. An edit tool names its file, so it needs no guess. */
+/** The whole text an edit tool left in its file, or undefined when the record does not say. */
+function editedText({ name, input, result }: Call): string | undefined {
+  const text = result?.content ?? input.content;
+  if (name === "Write") return typeof text === "string" ? text : undefined;
+  const { originalFile, oldString, newString, replaceAll } = result ?? {};
+  if (name !== "Edit" || typeof originalFile !== "string") return undefined;
+  if (typeof oldString !== "string" || typeof newString !== "string") return undefined;
+  return replaceAll
+    ? originalFile.replaceAll(oldString, () => newString)
+    : originalFile.replace(oldString, () => newString);
+}
+
+/** Whoever may have last changed this file's text. */
 function fileWriters(calls: Call[], file: string): { found: Evidence[]; guessed?: Moment } {
-  const { written, touched } = fileChanges(file);
-  if (!written) return { found: [] };
+  const now = fileState(file);
+  if (!now) return { found: [] };
+  const as = (certain: boolean) => (call: Call): Evidence => ({
+    call,
+    certain,
+    from: call.at,
+    to: call.end,
+  });
   const edits = calls.filter((call) => call.state !== "failed" && editedFile(call) === file);
-  const at = (moment: Moment) => {
-    const editors = edits.filter((call) => call.at <= moment.to && call.end >= moment.from);
-    return editors.length ? editors : commandsAt(calls, moment);
-  };
-  const writers = at(written), touchers = touched ? at(touched) : [];
-  const found = [...writers, ...touchers];
-  const certain = writers.length > 0 && found.every((call) => call.model === found[0].model);
-  return {
-    found: found.map((call) => ({ call, certain, ...written })),
-    ...(found.some((call) => call.name === "Bash") || !found.length
-      ? { guessed: touched ?? written }
-      : {}),
-  };
+  // The text an edit wrote is that edit's work, whatever touched the file since.
+  const exact = edits.filter((call) => editedText(call) === now.text);
+  if (exact.length) return { found: possiblyLast(exact.map(as(true))) };
+
+  // An edit that is known to have left another text is not what made this one.
+  const unread = edits.filter((call) => editedText(call) === undefined);
+  const at = ({ from, to }: Moment) => [
+    ...commandsAt(calls, { from, to }),
+    ...unread.filter((call) => call.at <= to && call.end >= from),
+  ];
+  const writers = at(now.written), touchers = now.touched ? at(now.touched) : [];
+  const found = [...new Set([...writers, ...touchers])];
+  const changed = (call: Call) =>
+    (call.result?.bashEditDiff?.changedFiles ?? []).some((path) =>
+      physicalPath(call.cwd, path) === file
+    );
+  // A command can give a file a new time and leave its text alone. Unless this one is on record as
+  // changing the file, an earlier writer on another model is then still in question.
+  const unproven = found.every((call) => call.name === "Bash") && !found.some(changed);
+  const mayOnlyTouch = unproven &&
+    found.some((call) => /\btouch\b/.test(unquoted(String(call.input.command))));
+  if (unproven && found.length) {
+    const [first] = found;
+    found.push(
+      ...calls.filter((call) =>
+        call.end < first.at && call.model !== first.model &&
+        (unread.includes(call) || changed(call) || mayOnlyTouch && call.name === "Bash")
+      ),
+    );
+  }
+  const certain = writers.length > 0 && !mayOnlyTouch &&
+    found.every((call) => call.model === found[0].model);
+  return { found: found.map(as(certain)), guessed: now.touched ?? now.written };
 }
 
 /** The Sonnet turns that edited or committed in this checkout. */
@@ -409,20 +481,15 @@ export async function verifyClaudeSonnetAuthor(
     // another model's later change there does not take a Sonnet turn's own work away from it.
     const texts = files.map((file) => fileWriters(calls, file));
     const checkout = dir ? checkoutWorkers(calls, dir) : { found: [] };
-    // With one model in the whole session, nothing recorded later can change the answer.
-    const single = records.length === 1 &&
-      [records[0].newest, ...calls.map((call) => call.model)].every((model) =>
-        model === records[0].newest
-      );
-    // The call that did fresh work may not have reached the transcript yet, or may be an edit that
-    // is still in progress.
+    // The call that did fresh work may not have reached the transcript yet, even as the first record
+    // of its helper, or may be an edit that is still in progress.
     const fresh = [...texts, checkout].some(({ guessed }) =>
       guessed && guessed.to + wait > Date.now()
     );
     const editing = calls.some((call) =>
       call.state === "running" && files.includes(editedFile(call) ?? "")
     );
-    if (!expired && !single && (fresh || editing)) {
+    if (!expired && (fresh || editing)) {
       await new Promise((done) => setTimeout(done, POLL_MS));
       continue;
     }
