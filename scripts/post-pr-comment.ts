@@ -6,9 +6,27 @@
  * raw form on both agent surfaces; this is the only route to it.
  */
 import { checkedComment } from "./gh-write/guard.ts";
-import { parseCommentArgs } from "../src/shared/signing_args.ts";
 import type { RunningModelOptions } from "../src/shared/codex_running_model.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
+
+export interface Options {
+  repo?: string;
+  pr?: number;
+  bodyFile?: string;
+  dryRun: boolean;
+}
+
+export function parseArgs(args: string[]): Options {
+  const opts: Options = { dryRun: false };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--repo") opts.repo = args[++i];
+    else if (arg === "--pr") opts.pr = Number(args[++i]);
+    else if (arg === "--body-file") opts.bodyFile = args[++i];
+    else if (arg === "--dry-run") opts.dryRun = true;
+  }
+  return opts;
+}
 
 export interface Deps {
   signing?: RunningModelOptions;
@@ -18,11 +36,10 @@ export interface Deps {
   createPrScriptPath?: string;
 }
 
-const USAGE =
-  "usage: post-pr-comment --repo <owner/repo> --pr <n> --body-file <path> [--work-dir <path>] [--dry-run]";
+const USAGE = "usage: post-pr-comment --repo <owner/repo> --pr <n> --body-file <path> [--dry-run]";
 
 export async function run(args: string[], deps: Deps): Promise<number> {
-  const opts = parseCommentArgs(args);
+  const opts = parseArgs(args);
   if (!opts.repo || !opts.pr || !opts.bodyFile) {
     console.error(USAGE);
     return 1;
@@ -31,9 +48,12 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   const originalBody = await deps.readFileText(opts.bodyFile);
   let body: string;
   try {
-    const work = { files: [opts.bodyFile], dir: opts.workDir };
-    const signing = { ...deps.signing, work };
-    body = await checkedComment(originalBody, signing, deps.runCmd, deps.createPrScriptPath);
+    body = await checkedComment(
+      originalBody,
+      deps.signing ?? {},
+      deps.runCmd,
+      deps.createPrScriptPath,
+    );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;

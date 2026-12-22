@@ -809,8 +809,7 @@ export async function createIssueAndVerify(
     options.escalationReason,
   );
   if (labelViolation) throw new Error(`Refused to file issue — ${labelViolation}`);
-  const signing = { work: { files: [options.bodyFile] }, ...deps.signing };
-  options = { ...options, author: await resolveSigningAuthor(options.author, signing) };
+  options = { ...options, author: await resolveSigningAuthor(options.author, deps.signing) };
 
   // Body checks (web-jam-tools#1167) — the hook can't read a body file whose
   // path the shell has yet to expand, and agy has no hooks at all, so this

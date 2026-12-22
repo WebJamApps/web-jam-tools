@@ -16,7 +16,7 @@ export async function runWhoami(
 ): Promise<number> {
   try {
     const signature = options.signing
-      ? await resolveSigningAuthor(options.author, { work: { dir: Deno.cwd() }, ...options })
+      ? await resolveSigningAuthor(options.author, options)
       : await codexRunningModel(options);
     stdout(signature ?? "");
     return 0;

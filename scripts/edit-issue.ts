@@ -42,11 +42,6 @@ import {
   resolveSigningAuthor,
   type RunningModelOptions,
 } from "../src/shared/codex_running_model.ts";
-import {
-  type EditIssueArgs,
-  findBodyFlags,
-  parseEditIssueArgs,
-} from "../src/shared/signing_args.ts";
 import { verifyReadBack } from "../src/shared/github_readback.ts";
 import { checkIssueCitations, checkNoCredentialLiteral, checkNotEmpty } from "./gh-write/guard.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
@@ -54,6 +49,131 @@ import { resolveStepAfterMergeLabelFlags } from "../hooks/lib/check_model_label_
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { datedRunbookMessage, newDatedRunbookNames } from "../src/shared/dated_runbook_names.ts";
 import { checkIssueTestCommands, testCommandsChecked } from "../src/shared/test_commands.ts";
+
+export interface Options {
+  repo?: string;
+  issue?: number;
+  dryRun: boolean;
+  author?: string;
+  priority?: string;
+  priorityError?: string;
+  type?: string;
+  typeError?: string;
+  parent?: string;
+  parentError?: string;
+  replaceParent: boolean;
+  replaceParentError?: string;
+  removeParent: boolean;
+  removeParentError?: string;
+  rest: string[];
+}
+
+function consumeFlagValue(
+  args: string[],
+  index: number,
+  flag: string,
+): { matched: boolean; value?: string; nextIndex: number } {
+  const arg = args[index];
+  if (arg === flag) return { matched: true, value: args[index + 1] ?? "", nextIndex: index + 1 };
+  if (arg.startsWith(`${flag}=`)) {
+    return { matched: true, value: arg.slice(flag.length + 1), nextIndex: index };
+  }
+  return { matched: false, nextIndex: index };
+}
+
+export function parseArgs(args: string[]): Options {
+  const opts: Options = { dryRun: false, replaceParent: false, removeParent: false, rest: [] };
+  const bodyValues = new Set(
+    findBodyFlags(args).filter((flag) => flag.span === 2)
+      .map((flag) => flag.index + 1),
+  );
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--repo") opts.repo = args[++i];
+    else if (arg === "--issue") opts.issue = Number(args[++i]);
+    else if (arg === "--dry-run") opts.dryRun = true;
+    else if (!bodyValues.has(i) && (arg === "--priority" || arg.startsWith("--priority="))) {
+      const parsed = consumeFlagValue(args, i, "--priority");
+      i = parsed.nextIndex;
+      if (opts.priority !== undefined) opts.priorityError = "--priority is given more than once.";
+      else opts.priority = parsed.value;
+    } else if (!bodyValues.has(i) && (arg === "--type" || arg.startsWith("--type="))) {
+      const parsed = consumeFlagValue(args, i, "--type");
+      i = parsed.nextIndex;
+      if (opts.type !== undefined) opts.typeError = "--type is given more than once.";
+      else opts.type = parsed.value;
+    } else if (!bodyValues.has(i) && (arg === "--parent" || arg.startsWith("--parent="))) {
+      const parsed = consumeFlagValue(args, i, "--parent");
+      i = parsed.nextIndex;
+      if (opts.parent !== undefined) opts.parentError = "--parent is given more than once.";
+      else opts.parent = parsed.value;
+    } else if (
+      !bodyValues.has(i) && (arg === "--replace-parent" || arg.startsWith("--replace-parent="))
+    ) {
+      if (arg.startsWith("--replace-parent=")) {
+        opts.replaceParentError = "--replace-parent takes no value.";
+      } else if (opts.replaceParent) {
+        opts.replaceParentError = "--replace-parent is given more than once.";
+      } else {
+        opts.replaceParent = true;
+      }
+    } else if (
+      !bodyValues.has(i) && (arg === "--remove-parent" || arg.startsWith("--remove-parent="))
+    ) {
+      if (arg.startsWith("--remove-parent=")) {
+        opts.removeParentError = "--remove-parent takes no value.";
+      } else if (opts.removeParent) {
+        opts.removeParentError = "--remove-parent is given more than once.";
+      } else {
+        opts.removeParent = true;
+      }
+    } else if (arg === "--author") opts.author = args[++i] ?? "";
+    else if (arg.startsWith("--author=")) opts.author = arg.slice("--author=".length);
+    else opts.rest.push(arg);
+  }
+  return opts;
+}
+
+export interface BodyFlag {
+  kind: "text" | "file";
+  /** Position of the flag in the argument list. */
+  index: number;
+  /** How many arguments the flag and its value take up (1 or 2). */
+  span: number;
+  /** The body text or the file path; undefined when the flag is last with no value. */
+  value: string | undefined;
+}
+
+/**
+ * Every body-replacing flag in `rest`, in every form `gh issue edit` accepts:
+ * `--body <t>`, `--body=<t>`, `-b <t>`, `-b=<t>`, `-b<t>`, and the same five
+ * for `--body-file` / `-F`. A value that follows a spaced flag is skipped, so
+ * a body whose text is itself `-b` is not read as a second flag.
+ */
+export function findBodyFlags(rest: string[]): BodyFlag[] {
+  const found: BodyFlag[] = [];
+  const attached = (arg: string, short: string) =>
+    arg.startsWith(`${short}=`) ? arg.slice(short.length + 1) : arg.slice(short.length);
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === "--body" || arg === "-b") {
+      found.push({ kind: "text", index: i, span: 2, value: rest[i + 1] });
+      i++;
+    } else if (arg === "--body-file" || arg === "-F") {
+      found.push({ kind: "file", index: i, span: 2, value: rest[i + 1] });
+      i++;
+    } else if (arg.startsWith("--body=")) {
+      found.push({ kind: "text", index: i, span: 1, value: arg.slice("--body=".length) });
+    } else if (arg.startsWith("--body-file=")) {
+      found.push({ kind: "file", index: i, span: 1, value: arg.slice("--body-file=".length) });
+    } else if (arg.startsWith("-b") && !arg.startsWith("--")) {
+      found.push({ kind: "text", index: i, span: 1, value: attached(arg, "-b") });
+    } else if (arg.startsWith("-F") && !arg.startsWith("--")) {
+      found.push({ kind: "file", index: i, span: 1, value: attached(arg, "-F") });
+    }
+  }
+  return found;
+}
 
 export interface Deps {
   signing?: RunningModelOptions;
@@ -106,7 +226,7 @@ async function runGraphql(
 }
 
 /** Set the native Priority field and refuse success until REST confirms the requested level. */
-async function setPriority(opts: EditIssueArgs, deps: Deps): Promise<void> {
+async function setPriority(opts: Options, deps: Deps): Promise<void> {
   const target = `${opts.repo}#${opts.issue}`;
   const context = `Priority ${opts.priority} for ${target}`;
   const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
@@ -152,7 +272,7 @@ async function setPriority(opts: EditIssueArgs, deps: Deps): Promise<void> {
 }
 
 /** Set the native issue type via `updateIssue` and refuse success until REST confirms it. */
-async function setType(opts: EditIssueArgs, deps: Deps): Promise<void> {
+async function setType(opts: Options, deps: Deps): Promise<void> {
   const target = `${opts.repo}#${opts.issue}`;
   const context = `Type ${opts.type} for ${target}`;
   const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
@@ -281,11 +401,7 @@ async function readParentOnce(call: CmdCall, endpoint: string): Promise<ParentIs
 }
 
 /** Link `opts.issue` under `parentRef` via `addSubIssue` and refuse success until REST confirms it. */
-async function setParent(
-  opts: EditIssueArgs,
-  parentRef: ParsedIssueRef,
-  deps: Deps,
-): Promise<void> {
+async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): Promise<void> {
   const target = `${opts.repo}#${opts.issue}`;
   const parentFull = `${parentRef.owner}/${parentRef.repo}`;
   const parentDisplay = `${parentFull}#${parentRef.number}`;
@@ -359,7 +475,7 @@ async function setParent(
 }
 
 /** Detach `opts.issue` from its current parent via `removeSubIssue` and verify read-back `null`. */
-async function removeParent(opts: EditIssueArgs, deps: Deps): Promise<void> {
+async function removeParent(opts: Options, deps: Deps): Promise<void> {
   const target = `${opts.repo}#${opts.issue}`;
   const context = `Parent removal for ${target}`;
   const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
@@ -592,7 +708,7 @@ export function editedTitleAndLabels(
  * when the body goes unchecked under labels or a type this same call sets: those must then be in
  * place before the body is written. */
 async function checkEditedTestCommands(
-  opts: EditIssueArgs,
+  opts: Options,
   bodyText: string,
   current: { body: string; title?: unknown; labels?: unknown },
   deps: Deps,
@@ -644,7 +760,7 @@ async function checkEditedTestCommands(
 }
 
 export async function run(args: string[], deps: Deps): Promise<number> {
-  const opts = parseEditIssueArgs(args);
+  const opts = parseArgs(args);
   if (opts.priorityError) {
     console.error(`refusing to edit: ${opts.priorityError}`);
     return 1;
@@ -751,10 +867,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     }
     // Authored-by footer (web-jam-tools#1205): the replacement body names the editing model.
     try {
-      opts.author = await resolveSigningAuthor(opts.author, {
-        ...deps.signing,
-        work: { files: bodyFlag.kind === "file" && bodyFlag.value ? [bodyFlag.value] : [] },
-      });
+      opts.author = await resolveSigningAuthor(opts.author, deps.signing);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       return 1;

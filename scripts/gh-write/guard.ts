@@ -183,8 +183,7 @@ export async function rewriteSigningLines(
   const resolveLine = async (line: string) => {
     const typed = (line.match(WORK_BY_LINE) ?? line.match(REVIEWED_BY_LINE) ??
       line.match(FIXED_BY_LINE))?.[1]?.trim();
-    const work = { ...options.work, fix: FIXED_BY_LINE.test(line) };
-    return { typed, author: await resolveSigningAuthor(typed, { ...options, work }) };
+    return { typed, author: await resolveSigningAuthor(typed, options) };
   };
   const { typed, author } = await resolveLine(lines[indices[0]]);
   const codex = isCodexSession(options);

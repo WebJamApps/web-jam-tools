@@ -6,50 +6,24 @@ import {
 
 export const CLAUDE_SESSION = "claude-signing-fixture";
 
-/** One recorded line: a model that answered without tools, or a complete transcript entry. */
-export type Recorded = string | Record<string, unknown>;
+/** One recorded turn: a model whose command is still running, or one whose command has `ended`. */
+export type Recorded = string | { ended: string };
+
+let commands = 0;
 
 const lines = (records: readonly Recorded[], isSidechain: boolean): string =>
-  records.map((record) =>
-    JSON.stringify(
-      typeof record === "string"
-        ? { type: "assistant", isSidechain, message: { model: record, content: [] } }
-        : { isSidechain, ...record },
-    )
-  ).join("\n") + "\n";
-
-/**
- * The fixtures' clock, in seconds. It starts after every test has run, so the time at which a test
- * really creates a file never falls inside a recorded call.
- */
-const START = Math.ceil(Date.now() / 1000) * 1000 + 86_400_000;
-export const clock = (seconds: number): Date => new Date(START + seconds * 1000);
-
-let calls = 0;
-
-/**
- * A tool call by `model` that starts at `at` and has its result a second later or at `until`. A null
- * `failed` leaves the call still running.
- */
-export function call(
-  model: string,
-  name: string,
-  input: Record<string, unknown>,
-  options: { at?: number; until?: number; cwd?: string; failed?: boolean | null } = {},
-): Record<string, unknown>[] {
-  const { at = 0, cwd = "/work", failed = false } = options;
-  const id = `call-${++calls}`;
-  const use = { type: "tool_use", id, name, input };
-  const result = { type: "tool_result", tool_use_id: id, is_error: failed };
-  return [
-    { type: "assistant", timestamp: clock(at), cwd, message: { model, content: [use] } },
-    ...(failed === null ? [] : [{
-      type: "user",
-      timestamp: clock(options.until ?? at + 1),
-      message: { role: "user", content: [result] },
-    }]),
-  ];
-}
+  records.flatMap((record) => {
+    const id = `command-${++commands}`;
+    const model = typeof record === "string" ? record : record.ended;
+    const use = { type: "tool_use", id, name: "Bash", input: { command: "true" } };
+    const result = { type: "tool_result", tool_use_id: id };
+    return [
+      { type: "assistant", isSidechain, message: { model, content: [use] } },
+      ...(typeof record === "string"
+        ? []
+        : [{ type: "user", isSidechain, message: { role: "user", content: [result] } }]),
+    ];
+  }).map((entry) => JSON.stringify(entry) + "\n").join("");
 
 export const helperRecord = (home: string, name: string): string =>
   join(home, ".claude", "projects", "one", CLAUDE_SESSION, "subagents", name);

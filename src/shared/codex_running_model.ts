@@ -7,19 +7,8 @@ export interface InvocationContext {
   transcriptPath?: string;
 }
 
-/** What a signature covers, so its author can be matched to the turn that did that work. */
-export interface SignedWork {
-  /** Files holding the signed text. */
-  files?: string[];
-  /** The checkout holding the signed commits. */
-  dir?: string;
-  /** A fix comment, which the publishing session may sign as well as the worker. */
-  fix?: boolean;
-}
-
 export interface RunningModelOptions {
-  work?: SignedWork;
-  /** How long to wait for a running call to reach the transcript; shortened only by tests. */
+  /** How long to wait for the signing command to reach the transcript; shortened only by tests. */
   callWaitMs?: number;
   env?: (name: string) => string | undefined;
   readRoster?: () => Promise<string[]>;
@@ -43,7 +32,7 @@ export function isAgySession(options: RunningModelOptions = {}): boolean {
 
 /**
  * Resolve recorded Codex/agy signatures. Claude Code keeps its typed author, whose Sonnet version
- * must be the one recorded by the turn responsible for the work.
+ * must be the only one its session ran.
  */
 export async function resolveSigningAuthor(
   typedAuthor: string | undefined,

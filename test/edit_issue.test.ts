@@ -40,8 +40,7 @@ Deno.test("agy body replacement missing record refuses before any subprocess cal
     );
     assertEquals(calls, []);
   }));
-import { csvLabelNames, type Deps, run } from "../scripts/edit-issue.ts";
-import { findBodyFlags } from "../src/shared/signing_args.ts";
+import { csvLabelNames, type Deps, findBodyFlags, run } from "../scripts/edit-issue.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { DESIGN_EDIT_CASES } from "./support/design_body_cases.ts";
 

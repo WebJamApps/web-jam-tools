@@ -6,7 +6,7 @@
 // Inherits Gate 2 approval-token enforcement by filing through `src/create-issue/lib.ts`
 // (`createIssueAndVerify`).
 
-import { filePlanPath, parseFilePlanFlags } from "../shared/signing_args.ts";
+import { parseArgs } from "@std/cli/parse-args";
 import { checkDesignBody, designPathsInBody, isDesignDocFilename } from "../shared/design_body.ts";
 import { checkAuthorOnRoster, withFooter } from "../../hooks/lib/authored_by_footer.ts";
 import {
@@ -608,9 +608,7 @@ export async function filePlan(
   options: FilePlanOptions,
 ): Promise<FilePlanResult> {
   const plan = await parsePlanFile(options.planPath);
-  const given = options.deps || defaultExecDeps;
-  // Each issue body comes from the plan file, so the plan's writer is the author of them all.
-  const deps = { ...given, signing: { work: { files: [options.planPath] }, ...given.signing } };
+  const deps = options.deps || defaultExecDeps;
   options = { ...options, author: await resolveSigningAuthor(options.author, deps.signing) };
   const approvalCheck = options.approvalCheck ||
     ((repoFull, title) =>
@@ -1307,7 +1305,19 @@ function validatePlanStepsAfterMergeBodies(
 }
 
 export async function runFilePlanCli(args: string[]): Promise<number> {
-  const flags = parseFilePlanFlags(args);
+  const flags = parseArgs(args, {
+    boolean: ["dry-run", "help"],
+    string: ["plan", "plan-doc", "plan_doc", "author"],
+    alias: {
+      h: "help",
+      d: "dry-run",
+      p: "plan",
+    },
+    default: {
+      "dry-run": false,
+      help: false,
+    },
+  });
 
   if (flags.help) {
     console.log(`Usage: deno task design:file-plan <plan.json> [options]
@@ -1342,7 +1352,7 @@ Options:
     return 0;
   }
 
-  const planPath = filePlanPath(flags);
+  const planPath = flags.plan || (flags._.length > 0 ? String(flags._[0]) : "");
   if (!planPath) {
     console.error("Error: Missing required plan JSON file path.");
     console.error("Usage: deno task design:file-plan <plan.json>");
