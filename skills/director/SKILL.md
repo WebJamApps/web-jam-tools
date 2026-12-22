@@ -130,11 +130,11 @@ minimum remaining fraction for each measured allowance in `minimums`. The comman
 any current window falls below its minimum. A positive balance alone does not prove the work fits.
 
 Director applies one Codex capacity check across planning, fallback, review, dispatch, recovery and
-expiry checks: it validates the coordinator's fresh session snapshot and, when that cannot establish
-capacity, runs a bounded read-only `account/rateLimits/read` query through the local Codex app
-server in the coordinator's provider context before asking Josh. A valid weekly-only window
-establishes capacity when the verified account permits ordinary use and the second window is
-explicitly null; two windows require room in both; explicit denial, exhaustion, missing fields,
+expiry checks. It validates a fresh snapshot for the Codex account used for the assignment. When
+that cannot establish capacity, it runs a bounded read-only `account/rateLimits/read` query through
+the local Codex app server in that account's provider context before asking Josh. A valid weekly-only
+window establishes capacity when the verified account permits ordinary use and the second window is
+explicitly null. Two windows require room in both. Explicit denial, exhaustion, missing fields,
 account changes or timeouts block pickup. Director checks that an assignment could otherwise start
 before asking Josh, retains the pairing and wait reason during a wait, refreshes automatically when
 the wait clears, shares one unanswered question per allowance across retries in the run and retires
@@ -194,7 +194,7 @@ on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
 PR.
 
-For Astra to review directly in this session, use
+When Director verifies that the coordinator is eligible to review directly in this session, use
 `prepare-direct-review <run-id> <repo> <pr>
 <repo-dir> <instructions>`. Perform the review against
 the returned captured head, then post it through `deno task post-pr-review` with the returned

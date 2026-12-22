@@ -119,6 +119,40 @@ for (const [repo, command, names] of REFUSED) {
   });
 }
 
+const overridesOnly = { private: true, overrides: { parse5: "^8.1.1" } };
+
+Deno.test("test commands: npm and npx fall back across repos for an override-only manifest", async () => {
+  const repo = "web-jam-tools";
+  const files = { ...appendixFiles(), "web-jam-tools/package.json": overridesOnly };
+  for (const command of ["npm run test:lint", "npx vitest run"]) {
+    assertEquals(await runIssue({ repo, files, body: issueBody(span(command)) }), null);
+  }
+  assertRefused(
+    await runIssue({ repo, files, body: issueBody(span("npm run test:nowhere")) }),
+    "web-jam-back's `package.json`",
+    "`test:nowhere`",
+  );
+});
+
+Deno.test("test commands: npm metadata alongside overrides keeps validation local", async () => {
+  const repo = "web-jam-tools";
+  const files = appendixFiles();
+  const body = issueBody(span("npm run test:lint"));
+  for (const field of ["scripts", "dependencies", "devDependencies"]) {
+    files["web-jam-tools/package.json"] = { ...overridesOnly, [field]: {} };
+    assertRefused(await runIssue({ repo, files, body }), "web-jam-tools' `package.json`");
+  }
+  files["web-jam-tools/package.json"] = overridesOnly;
+  files["web-jam-tools/package-lock.json"] = { packages: {} };
+  assertRefused(await runIssue({ repo, files, body }), "web-jam-tools' `package.json`");
+  assertRefused(
+    await runIssue({ repo, files, body: issueBody(span("npx vitest run")) }),
+    "web-jam-tools' `package-lock.json`",
+  );
+  files["web-jam-tools/package-lock.json"] = { error: "gh: HTTP 502" };
+  assertRefused(await runIssue({ repo, files, body }), "package-lock.json", "HTTP 502");
+});
+
 Deno.test("test commands: a refusal names the issue and says what to do", async () => {
   const result = await runIssue({ repo: "web-jam-back", body: issueBody(span("npm run lint")) });
   assertRefused(result, 'Issue "lib/x: a change"', "## What this builds");
