@@ -9,6 +9,7 @@ import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
+import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
 import {
   type Allowance,
@@ -117,7 +118,8 @@ export async function planningCapacities(
   runId: string,
   options: DirectorOptions,
 ): Promise<PlanningCapacities> {
-  const [codex, agy, reports] = await Promise.all([
+  const [claude, codex, agy, reports] = await Promise.all([
+    readClaudeCapacity(options),
     readCodexBalances(options),
     readAgyBalances(options.now?.(), options.env),
     Promise.all(
@@ -144,7 +146,7 @@ export async function planningCapacities(
       : [value.weekly, value.fiveHour];
   return {
     codex: merge(codex.status, reports[0], codex.remaining),
-    "claude-code": merge("unknown", reports[1], []),
+    "claude-code": merge(claude.status, reports[1], claude.remaining),
     "agy-gemini": merge(agy.gemini.status, reports[2], windows(agy.gemini)),
     "agy-claude-gpt": merge(agy.claude.status, reports[3], windows(agy.claude)),
   };
@@ -770,8 +772,11 @@ export async function readAssessedPlan(
       allowance,
       eligible: true,
       reviewerEligible: true,
-      workerAvailable: choice.fitsCapacity && fits(allowance),
-      reviewerAvailable: choice.fitsCapacity && !!reviewerAllowance && fits(reviewerAllowance),
+      ...(current.capacities[allowance].remaining.length && !saved.minimums[allowance]
+        ? { missingEstimate: true }
+        : {}),
+      workerAvailable: fits(allowance),
+      reviewerAvailable: !!reviewerAllowance && fits(reviewerAllowance),
     });
   }
   return {

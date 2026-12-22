@@ -6,7 +6,7 @@ import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { type DirectorIssue, issueKey } from "./discovery.ts";
 import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
-import { planDiscovery, type PlanEvidence } from "./plan.ts";
+import { pairAvailable, planDiscovery, type PlanEvidence } from "./plan.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
 import {
   activeAssignment,
@@ -97,7 +97,7 @@ export function liveRecoveryPlan(
       (evidence.choices[key.toLowerCase()] ?? []).some((choice) =>
         choice.worker === assignment.worker.model && choice.tool === assignment.worker.tool &&
         choice.effort === assignment.worker.effort && choice.eligible && choice.reviewerEligible &&
-        choice.workerAvailable && choice.reviewerAvailable
+        pairAvailable(choice)
       ) && await stale(assignment);
     return !!label && !!allowance && (eligible || triaged) &&
       await capacity(allowance) === "available";

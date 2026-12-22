@@ -15,11 +15,20 @@ export interface PlanChoice {
   reviewer: string;
   eligible: boolean;
   reviewerEligible: boolean;
+  /** A negative through-review estimate holds the pair independently of provider readings. */
+  fitsCapacity?: boolean;
+  /** A saved plan can predate measurement of this allowance. */
+  missingEstimate?: boolean;
   workerAvailable: boolean;
   reviewerAvailable: boolean;
   /** Estimated total effort to approval, with uncertainty retained for the coordinator. */
   minutes: number;
   uncertain: boolean;
+}
+
+export function pairAvailable(choice: PlanChoice): boolean {
+  return choice.fitsCapacity !== false && choice.workerAvailable === true &&
+    choice.reviewerAvailable === true;
 }
 
 export interface PlanEvidence {
@@ -142,9 +151,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     );
     eligiblePairs.sort((a, b) => a.minutes - b.minutes || a.worker.localeCompare(b.worker));
     if (eligiblePairs[0]) retained.set(key, eligiblePairs[0]);
-    const viable = eligiblePairs.filter((choice) =>
-      choice.workerAvailable === true && choice.reviewerAvailable === true
-    );
+    const viable = eligiblePairs.filter(pairAvailable);
     feasible.set(key, viable);
     if (viable[0]) best.set(key, viable[0]);
   }
@@ -177,7 +184,9 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
         ? "Waiting for verified worker and reviewer capacity"
         : !heldPair.reviewerAvailable
         ? "Waiting for verified reviewer capacity"
-        : "Waiting for verified worker capacity")
+        : !heldPair.workerAvailable
+        ? "Waiting for verified worker capacity"
+        : "Waiting for sufficient capacity through review")
       : "No verified available worker and independent reviewer";
     const reason = status === "active"
       ? "Existing work remains owned"

@@ -1,5 +1,5 @@
 /** Apply live tool allowances and reconcile missing-capacity questions without premature prompts. */
-import type { PlanChoice, PlanEvidence, PlannedIssue } from "./plan.ts";
+import { pairAvailable, type PlanChoice, type PlanEvidence, type PlannedIssue } from "./plan.ts";
 import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { CODEX_LABELS } from "./dispatch.ts";
@@ -28,7 +28,7 @@ function waitReasonForChoices(
 ): string | undefined {
   const eligible = choices.filter((choice) => choice.eligible && choice.reviewerEligible);
   if (!eligible.length) return undefined;
-  if (eligible.some((choice) => choice.workerAvailable && choice.reviewerAvailable)) {
+  if (eligible.some(pairAvailable)) {
     return undefined;
   }
   const preferred =
@@ -43,6 +43,12 @@ function waitReasonForChoices(
     if (workerStatus === "unknown") {
       return `Waiting for verified ${preferred.allowance} capacity`;
     }
+    if (preferred.missingEstimate) {
+      const review = reviewerCodex && !preferred.reviewerAvailable
+        ? " and Codex review capacity"
+        : "";
+      return `Waiting for a ${preferred.allowance} estimate${review}`;
+    }
     return `Waiting for sufficient ${preferred.allowance} capacity`;
   }
   if (!preferred.reviewerAvailable && reviewerCodex) {
@@ -54,7 +60,9 @@ function waitReasonForChoices(
     }
     return "Waiting for sufficient codex review capacity";
   }
-  return undefined;
+  return preferred.fitsCapacity === false
+    ? "Waiting for sufficient capacity through review"
+    : undefined;
 }
 
 /** Recheck each selected allowance, including the independent Codex reviewer. */
