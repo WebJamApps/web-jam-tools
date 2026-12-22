@@ -287,9 +287,15 @@ are `codex`, `claude-code`, `agy-gemini` and `agy-claude-gpt`; each allowance is
 independently. Use `correct-limit <run-id> <allowance>` with
 `{"digest":"<challenge digest>","corrected":true}` (and optional `"available":true`, or updated
 `"resetUntil"` and confirmed `"timeZone"`) for a newer explicit correction that clears, marks
-available, or shortens an active outage. For `codex`, `agy-gemini` and `agy-claude-gpt`,
+available, or shortens an active outage. For all four allowances,
 `reconcile-limit <run-id> <allowance>` clears an expired limit once a fresh provider check proves
 capacity. If another allowance lacks a verified balance, keep its dependent work on hold.
+
+Use `claude-usage` for a read-only check of Claude Code. Director reads the built-in `/usage`
+display in a private tmux session and returns remaining fractions in session and weekly order.
+Include a `claude-code` estimate in `minimums` when those windows are measured. Director refreshes
+the reading on the next planning pass and before reserving capacity. A missing or incomplete
+display leaves the provider reading unknown. Check the independent reviewer separately.
 
 If Josh directly reports usable capacity for a named allowance, use
 `challenge-limit <run-id> <allowance>` and send `{"digest":"<challenge digest>","available":true}`

@@ -331,14 +331,24 @@ Deno.test("dated outage honors reset across five minutes and restarts; same-tool
       await operatorCapacity(run.runId, "agy-claude-gpt", optsAt(SESSION_C, tMinAfterReset)),
       "none",
     );
-    // Claude Code has no verified availability reader, so reconcile still refuses.
+    // Claude Code also requires a fresh verified reading to clear the expired outage.
     await assertRejects(() =>
       reconcileOperatorLimit(
         run.runId,
         "claude-code",
         optsAt(SESSION_C, tMinAfterReset),
-        () => Promise.resolve({ status: "available" }),
+        () => Promise.resolve({ status: "unknown" }),
       )
+    );
+    await reconcileOperatorLimit(
+      run.runId,
+      "claude-code",
+      optsAt(SESSION_C, tMinAfterReset),
+      () => Promise.resolve({ status: "available" }),
+    );
+    assertEquals(
+      await operatorCapacity(run.runId, "claude-code", optsAt(SESSION_C, tMinAfterReset)),
+      "none",
     );
     // agy-gemini has a verified provider reader and reconciles independently after expiry.
     await fx.human(SESSION_C, "Gemini is out until Wednesday at 7 p.m. Eastern.", tMinAfterReset);
@@ -583,7 +593,7 @@ Deno.test("availability report is session-bound, never hides fresh provider read
     await fx.session(SESSION_A);
     const run = await startRun(EPIC_SCOPE, optsA(t0));
 
-    // Record availability reports for claude-code (no provider reader) and agy-gemini (has provider).
+    // Record availability reports for two separate allowances.
     await fx.human(SESSION_A, "Claude Code and Gemini both have capacity right now.", t0);
     const cClaude = await challengeOperatorLimit(run.runId, "claude-code", optsA(t0));
     await attestOperatorAvailability(run.runId, "claude-code", cClaude.digest, true, optsA(t0));

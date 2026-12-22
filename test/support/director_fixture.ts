@@ -46,6 +46,14 @@ export interface DirectorFixture {
   options(id: string, extra?: Partial<DirectorOptions>): DirectorOptions;
 }
 
+/** Keep installed-command tests offline even on a laptop with live subscription tools. */
+export async function stubDirectorServices(bin: string): Promise<void> {
+  for (const tool of ["tmux", "claude", "agy", "notify-send", "gdbus"]) {
+    const exit = tool === "notify-send" || tool === "gdbus" ? 0 : 1;
+    await Deno.writeTextFile(join(bin, tool), `#!/bin/sh\nexit ${exit}\n`, { mode: 0o755 });
+  }
+}
+
 export async function withDirectorFixture(
   test: (fixture: DirectorFixture) => Promise<void>,
   directory?: string,
