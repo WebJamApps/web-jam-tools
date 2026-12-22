@@ -28,14 +28,18 @@ export function isAgySession(options: RunningModelOptions = {}): boolean {
     );
 }
 
-/** Resolve recorded Codex/agy signatures; preserve Claude Code's existing author checks. */
+/**
+ * Resolve recorded Codex/agy signatures. Claude Code keeps its typed author, whose Sonnet version
+ * must be one the session recorded.
+ */
 export async function resolveSigningAuthor(
   typedAuthor: string | undefined,
   options: RunningModelOptions = {},
 ): Promise<string | undefined> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const codex = isCodexSession({ env });
-  const claude = Boolean(env("CLAUDE_CODE_SESSION_ID"));
+  const claudeId = env("CLAUDE_CODE_SESSION_ID");
+  const claude = Boolean(claudeId);
   const agy = isAgySession({ ...options, env });
   if (codex && env("FORCED_PR_AUTHOR")) {
     throw new Error("Refusing to sign: CODEX_THREAD_ID and FORCED_PR_AUTHOR are both set");
@@ -50,6 +54,10 @@ export async function resolveSigningAuthor(
     // Reuse the conversation-bound resolver and its sole-roster mapping.
     const { resolveRunningModel } = await import("../../scripts/running-model.ts");
     return `agy — ${await resolveRunningModel({ ...options, env })}`;
+  }
+  if (claudeId && typedAuthor) {
+    const { verifyClaudeSonnetAuthor } = await import("../../scripts/running-model.ts");
+    await verifyClaudeSonnetAuthor(typedAuthor, claudeId, { ...options, env });
   }
   return typedAuthor;
 }

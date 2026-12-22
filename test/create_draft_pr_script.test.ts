@@ -1558,6 +1558,7 @@ const MODEL_LABEL_CASES = [
   ["Codex — GPT-6.2 Sol", "Sol"],
   ["Codex — GPT-6.3 Astra", "Astra"],
   ["Claude Code — Claude Sonnet 5.5", "Sonnet"],
+  ["Claude Code — Claude Sonnet 5.6", "Sonnet"],
   ["Claude Code — Claude Opus", "Opus"],
   ["agy — Claude Opus", "Opus"],
 ] as const;
