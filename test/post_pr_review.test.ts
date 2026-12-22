@@ -559,6 +559,19 @@ for (const control of AGY_NEGATIVE_CONTROLS) {
       assertEquals(calls, []);
     }, NEON_XHIGH));
 }
+
+/** F1 of the case list, with one piece of it replaced. */
+const F1_BODY =
+  "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon";
+function changedF1(from: string, to: string): string {
+  assert(F1_BODY.includes(from), from);
+  return F1_BODY.replace(from, () => to);
+}
+const F1_MUST_FIX = "### Must Fix Items\n✅ None";
+const F1_ROW = "- **Mergeability**: ✅ Clean.";
+const F1_REVIEWER = "🤖 Reviewed by agy — Gemini Neon";
+const BAD_ROW = "**Scope**: Clean without icon.";
+
 // web-jam-tools#2153: the post-pr-review rows of "Review form case list" in
 // pr-review-self-posting-design-2026-08-22.md, as literal inputs. A refused row
 // names the structural element that is missing or malformed, and nothing
@@ -614,6 +627,112 @@ const REVIEW_FORM_CASES: ReadonlyArray<readonly [string, string, string | null]>
     "Changes Since Last Review before the Must Fix section",
     "## PR Review Summary\n**✅ Approved**\n\n### Changes Since Last Review\n- ✅ Fixed prior issue.\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by agy — Gemini Neon",
     '"### Changes Since Last Review" must come after the Must Fix section',
+  ],
+  [
+    "the Must Fix section only inside a longer fence holding a shorter one",
+    changedF1(F1_MUST_FIX, `\`\`\`\`md\n\`\`\`\n${F1_MUST_FIX}\n\`\`\`\n\`\`\`\``),
+    'missing "### Must Fix Items"',
+  ],
+  [
+    "the Must Fix section only inside a tilde fence",
+    changedF1(F1_MUST_FIX, `~~~md\n\`\`\`\n${F1_MUST_FIX}\n~~~`),
+    'missing "### Must Fix Items"',
+  ],
+  [
+    "the Must Fix section only inside a quotation",
+    changedF1(F1_MUST_FIX, "> ### Must Fix Items\n> ✅ None"),
+    'missing "### Must Fix Items"',
+  ],
+  [
+    "the Must Fix section only inside an indented code block",
+    changedF1(F1_MUST_FIX, "    ### Must Fix Items\n    ✅ None"),
+    'missing "### Must Fix Items"',
+  ],
+  [
+    "an unclosed fence before the reviewer line",
+    changedF1(F1_REVIEWER, `\`\`\`\n${F1_REVIEWER}`),
+    'missing the "🤖 Reviewed by <tool> — <model>" line',
+  ],
+  [
+    "a shorter fence that does not close a longer one before the reviewer line",
+    changedF1(F1_REVIEWER, `\`\`\`\`\nexample\n\`\`\`\n${F1_REVIEWER}`),
+    'missing the "🤖 Reviewed by <tool> — <model>" line',
+  ],
+  [
+    "a verdict indented as code",
+    changedF1("**✅ Approved**", "    **✅ Approved**"),
+    'must be exactly "**✅ Approved**" or "**🛑 Changes Requested**"',
+  ],
+  [
+    "a red Must Fix heading with leading spaces on Approved",
+    changedF1("\n\n### Suggestions", "\n\n  ### 🛑 Must Fix Items\n- 🛑 Bug.\n\n### Suggestions"),
+    '"### 🛑 Must Fix Items" is not allowed with "**✅ Approved**"',
+  ],
+  [
+    "a red Must Fix heading with closing marks on Approved",
+    changedF1(
+      "\n\n### Suggestions",
+      "\n\n###  🛑 Must Fix Items ###\n- 🛑 Bug.\n\n### Suggestions",
+    ),
+    '"### 🛑 Must Fix Items" is not allowed with "**✅ Approved**"',
+  ],
+  [
+    "a red Must Fix heading above the summary on Approved",
+    `### 🛑 Must Fix Items\n- 🛑 Bug.\n\n${F1_BODY}`,
+    '"### 🛑 Must Fix Items" must come after "## PR Review Summary"',
+  ],
+  ...["* ", "+ ", "  - ", "   * "].map((marker) =>
+    [
+      `an iconless checklist row starting "${marker}"`,
+      changedF1(F1_ROW, `${marker}${BAD_ROW}`),
+      `checklist row "${(marker + BAD_ROW).trim()}" needs ✅, 🛑 or 🟡`,
+    ] as const
+  ),
+  [
+    "an iconless row nested under a good one",
+    changedF1(F1_ROW, `${F1_ROW}\n  - ${BAD_ROW}`),
+    `checklist row "- ${BAD_ROW}" needs ✅, 🛑 or 🟡`,
+  ],
+  [
+    "a finding only nested under a bullet with no icon",
+    changedF1(
+      "**✅ Approved**\n\n### Must Fix Items\n✅ None",
+      "**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- Bugs:\n  - 🛑 Bug.",
+    ),
+    '"### 🛑 Must Fix Items" needs at least one "- 🛑 " bullet line',
+  ],
+  [
+    "plain detail nested under a checklist row",
+    changedF1(F1_ROW, `${F1_ROW}\n  - The branch is level with \`dev\`.\n  * No conflicts.`),
+    null,
+  ],
+  [
+    "a second checklist section",
+    changedF1("### Suggestions", `### Checklist Verification\n- ${BAD_ROW}\n\n### Suggestions`),
+    '"### Checklist Verification" must appear only once',
+  ],
+  [
+    "both kinds of Suggestions section",
+    changedF1("### Suggestions", "### 🟡 Suggestions\n- 🟡 Extract helper.\n\n### Suggestions"),
+    '"### Suggestions" cannot appear with "### 🟡 Suggestions"',
+  ],
+  [
+    "a second review summary",
+    changedF1("### Nits", "## PR Review Summary\n**🛑 Changes Requested**\n\n### Nits"),
+    '"## PR Review Summary" must appear only once',
+  ],
+  [
+    "headings and a row with up to three leading spaces",
+    changedF1(F1_MUST_FIX, `   ${F1_MUST_FIX}`).replace(F1_ROW, `  ${F1_ROW}`),
+    null,
+  ],
+  [
+    "a longer fence quoting the whole form, with a shorter fence inside it",
+    changedF1(
+      "### Nits",
+      `\`\`\`\`md\n## PR Review Summary\n\`\`\`\n### 🛑 Must Fix Items\n- ${BAD_ROW}\n\`\`\`\n🤖 Reviewed by <tool> — <model>\n\`\`\`\`\n\n### Nits`,
+    ),
+    null,
   ],
   [
     "a heading inside a fenced code block is not read as form",

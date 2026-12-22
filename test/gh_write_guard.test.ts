@@ -50,6 +50,13 @@ Deno.test("checkReviewSummaryHeader allows a body carrying the header", () => {
   assertEquals(res.ok, true);
 });
 
+Deno.test("checkReviewSummaryHeader refuses a header shown only in a code example", () => {
+  const res = checkReviewSummaryHeader(
+    `Example:\n\n\`\`\`\n${REVIEW_SUMMARY_HEADER}\n\`\`\`\n`,
+  );
+  assertEquals(res.ok, false);
+});
+
 Deno.test("runFormGuards without requireReviewHeader allows a headerless body", () => {
   const res = runFormGuards("looks fine, no findings.");
   assertEquals(res.ok, true);

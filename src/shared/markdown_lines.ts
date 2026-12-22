@@ -83,10 +83,16 @@ function parseOpeningFence(text: string): { char: "`" | "~"; length: number } | 
   return { char: fenceChar, length: fenceRun.length };
 }
 
-/** Walks Markdown content while tracking fences inside list items and blockquotes. */
+/**
+ * Walks Markdown content while tracking fences inside list items and blockquotes. `inListItem`
+ * says whether an earlier line's list item holds the line, and `indent` is the line's indentation
+ * within that item. At four or more columns the line is an indented code block or a paragraph's
+ * continuation, never a heading or a list item.
+ */
 export function* markdownContentLines(lines: readonly string[]) {
   let openFence: OpenFenceState | null = null;
-  const listIndentByDepth = new Map<number, number>();
+  // The content indents of the open list items, outermost first, at each quotation depth.
+  const listIndentsByDepth = new Map<number, number[]>();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const lineNum = i + 1;
@@ -113,7 +119,15 @@ export function* markdownContentLines(lines: readonly string[]) {
           ) {
             openFence = null;
           } else {
-            yield { lineNum, line, content: inner, quoteDepth: peeled.quoteDepth, fenced: true };
+            yield {
+              lineNum,
+              line,
+              content: inner,
+              quoteDepth: peeled.quoteDepth,
+              fenced: true,
+              inListItem: openFence.listIndent > 0,
+              indent: leadingIndentWidth(inner),
+            };
           }
           continue;
         }
@@ -123,23 +137,21 @@ export function* markdownContentLines(lines: readonly string[]) {
     const { quoteDepth, content } = peelBlockQuotes(line);
     const isBlank = !/\S/.test(content);
     const indent = leadingIndentWidth(content);
-    const activeListIndent = listIndentByDepth.get(quoteDepth) ?? 0;
-
-    if (!isBlank && indent < activeListIndent) {
-      listIndentByDepth.delete(quoteDepth);
-    }
+    const listIndents = listIndentsByDepth.get(quoteDepth) ?? [];
+    listIndentsByDepth.set(quoteDepth, listIndents);
+    while (!isBlank && indent < (listIndents.at(-1) ?? 0)) listIndents.pop();
+    const containerIndent = listIndents.at(-1) ?? 0;
 
     const listMarkerMatch = content.match(/^(\s{0,3}(?:[-+*]|\d{1,9}[.)])\s+)(.*)$/);
     if (listMarkerMatch) {
       const markerIndent = columnWidth(listMarkerMatch[1]);
-      listIndentByDepth.set(quoteDepth, markerIndent);
+      listIndents.push(markerIndent);
       const markerFence = parseOpeningFence(listMarkerMatch[2]);
       if (markerFence) {
         openFence = { ...markerFence, quoteDepth, listIndent: markerIndent };
         continue;
       }
     } else {
-      const containerIndent = listIndentByDepth.get(quoteDepth) ?? 0;
       const fenceCandidate = containerIndent > 0 && indent >= containerIndent
         ? stripIndentColumns(content, containerIndent)
         : content;
@@ -154,6 +166,15 @@ export function* markdownContentLines(lines: readonly string[]) {
       }
     }
 
-    yield { lineNum, line, content, quoteDepth, fenced: false };
+    const inListItem = containerIndent > 0 && indent >= containerIndent;
+    yield {
+      lineNum,
+      line,
+      content,
+      quoteDepth,
+      fenced: false,
+      inListItem,
+      indent: inListItem ? indent - containerIndent : indent,
+    };
   }
 }

@@ -8,7 +8,11 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { type Deps, run } from "../scripts/post-pr-comment.ts";
-import { REVIEW_SUMMARY_HEADER, runFormGuards } from "../scripts/gh-write/guard.ts";
+import {
+  carriesReviewHeading,
+  REVIEW_SUMMARY_HEADER,
+  runFormGuards,
+} from "../scripts/gh-write/guard.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { withClaudeSigningFixture } from "./support/claude_signing_fixture.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
@@ -780,6 +784,36 @@ const FOLLOW_UP_FORM_CASES: ReadonlyArray<readonly [string, string, string | nul
     "## PR Fix Summary\n\nFixed both items.\n\n🤖 Fixed by Claude Code — Claude Opus",
     null,
   ],
+  // A comment that only quotes the review heading is not a review.
+  ...[
+    ["in a fenced example", "```md\n## PR Review Summary\n**Approved**\n```"],
+    ["in a longer fence", "````md\n```\n## PR Review Summary\n```\n````"],
+    ["in an indented code block", "    ## PR Review Summary"],
+    ["in a quotation", "> ## PR Review Summary"],
+    ["in a sentence", "The `## PR Review Summary` heading is now checked."],
+  ].map(([where, quoted]) =>
+    [
+      `F14 quoting the review heading ${where}`,
+      `## PR Fix Summary\n\nFixed both items.\n\n${quoted}\n\n🤖 Fixed by Claude Code — Claude Opus`,
+      null,
+    ] as const
+  ),
+  // A real review heading is one however it is spaced or capitalized.
+  [
+    "a follow-up whose heading has leading spaces and no finding",
+    "  ## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon",
+    'missing "### 🟡 Suggestions"',
+  ],
+  [
+    "a follow-up whose heading is in other letters",
+    "## PR review summary\n**✅ Approved**\n\n### 🟡 Suggestions\n- 🟡 Bump.\n\n🤖 Reviewed by agy — Gemini Neon",
+    'missing a standalone "## PR Review Summary" heading',
+  ],
+  [
+    "a follow-up with an indented checklist heading",
+    "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Failing: Format check.\n\n  ### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n🤖 Reviewed by agy — Gemini Neon",
+    'a CircleCI follow-up must not carry "### Checklist Verification"',
+  ],
 ];
 
 const NEON_REVIEWER = "🤖 Reviewed by agy — Gemini Neon";
@@ -788,7 +822,7 @@ const CLAUDE_REVIEWER = "🤖 Reviewed by Claude Code — Claude Opus";
 for (const [name, body, refusal] of FOLLOW_UP_FORM_CASES) {
   Deno.test(`post-pr-comment form ${name}: ${refusal ? "REFUSED before gh" : "posts"}`, async () => {
     // The literal row, through the same guards post-pr-comment runs.
-    const isReview = body.includes(REVIEW_SUMMARY_HEADER);
+    const isReview = carriesReviewHeading(body);
     const guard = runFormGuards(body, {
       requireReviewerLine: isReview,
       ...(isReview ? { reviewForm: "follow-up" as const } : {}),

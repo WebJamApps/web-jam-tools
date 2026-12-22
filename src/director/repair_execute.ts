@@ -2,7 +2,7 @@
 import { resolve } from "@std/path";
 import { readHumanMessages } from "./human_messages.ts";
 import { verifyCoordinator } from "./identity.ts";
-import { REVIEW_SUMMARY_HEADER, runFormGuards } from "../../scripts/gh-write/guard.ts";
+import { carriesReviewHeading, runFormGuards } from "../../scripts/gh-write/guard.ts";
 import { findCredentialLiteral } from "../../hooks/lib/detect_credential_literal.ts";
 import { parseDirectorPushArgs, repairTargetFromArgs } from "./repair_args.ts";
 import { guardedDirectorPush, type RepairPushSnapshot } from "./repair_gate.ts";
@@ -76,7 +76,7 @@ function validComment(body: string, author: string): void {
       "The fix comment must end with the verified worker's single Fixed by signature",
     );
   }
-  const form = runFormGuards(body, { requireReviewerLine: body.includes(REVIEW_SUMMARY_HEADER) });
+  const form = runFormGuards(body, { requireReviewerLine: carriesReviewHeading(body) });
   if (!form.ok) throw new Error(form.error);
   if (findCredentialLiteral(body, { strict: true })) {
     throw new Error("The fix comment contains credential-shaped data");
