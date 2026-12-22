@@ -4,6 +4,8 @@ import {
   addApprovalRef,
   addHandoffIntent,
   addPendingQuestion,
+  type AllowanceReleaseRequest,
+  type AllowanceRole,
   answerQuestion,
   approvalApplies,
   type ApprovalRef,
@@ -20,12 +22,23 @@ import {
   recordLaunchRefusal,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
+  releaseAllowanceShares,
+  reservationRoles,
   type RunRecord,
   takeOver,
   unansweredQuestions,
   type WorkerRef,
 } from "../src/director/record.ts";
 import { ASTRA_AUTHOR, EPIC_SCOPE, SESSION_A, SESSION_B } from "./support/director_fixture.ts";
+import {
+  continuedRun,
+  heldRun,
+  NEON,
+  OTHER_KEY,
+  OTHER_RUN,
+  reservation,
+  TERRA,
+} from "./support/director_reservation_fixture.ts";
 
 const RUN_ID = "20261218T090000Z-0123abcd";
 const NOW = "2026-12-18T09:00:00.000Z";
@@ -957,4 +970,227 @@ Deno.test("PR launch refusals and failed-launch recovery decisions validate stri
       }),
     "review post already exists",
   );
+});
+
+const SPLIT = () => reservation({ "agy-gemini": 0.15, codex: 0.12 });
+const held = () => heldRun(SPLIT());
+
+function releaseRequest(overrides: Partial<AllowanceReleaseRequest> = {}): AllowanceReleaseRequest {
+  return {
+    runId: OTHER_RUN,
+    coordinatorSessionId: SESSION_B,
+    coordinatorGeneration: 1,
+    key: OTHER_KEY,
+    handoffId: "handoff-1",
+    worker: NEON,
+    shares: [{ allowance: "agy-gemini", roles: ["worker"], amount: 0.15 }],
+    basis: "launch-refused",
+    reason: "The launcher refused before it started a worker",
+    evidence: "launch-receipt:1",
+    ...overrides,
+  };
+}
+
+Deno.test("releasing one share saves the decision, keeps the original evidence and leaves the rest", () => {
+  const before = held();
+  const after = releaseAllowanceShares(before, releaseRequest(), LATER);
+  const saved = after.assignments[0].handoffs[0].allowanceReservation;
+  assertEquals(saved, {
+    ...SPLIT(),
+    releases: [{
+      allowance: "agy-gemini",
+      roles: ["worker"],
+      amount: 0.15,
+      releasedAt: LATER,
+      basis: "launch-refused",
+      reason: "The launcher refused before it started a worker",
+      evidence: "launch-receipt:1",
+      decidedBy: { sessionId: SESSION_B, coordinatorGeneration: 1 },
+    }],
+  });
+  // Only the reservation changes: the work stays with its owner and stays uncertain.
+  const restored = structuredClone(after);
+  delete restored.assignments[0].handoffs[0].allowanceReservation!.releases;
+  assertEquals(restored, before);
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(after)), OTHER_RUN), after);
+  rule(() => releaseAllowanceShares(after, releaseRequest(), LATER), "already released");
+  const rest = releaseAllowanceShares(
+    after,
+    releaseRequest({ shares: [{ allowance: "codex", roles: ["reviewer"], amount: 0.12 }] }),
+    LATER,
+  );
+  assertEquals(
+    rest.assignments[0].handoffs[0].allowanceReservation?.releases?.map((item) => item.allowance),
+    ["agy-gemini", "codex"],
+  );
+});
+
+Deno.test("a release that does not match the current owner, attempt or amount changes nothing", () => {
+  const share = { allowance: "agy-gemini" as const, roles: ["worker" as const], amount: 0.15 };
+  const refused: Array<[string, Partial<AllowanceReleaseRequest>, string]> = [
+    ["another run", { runId: RUN_ID }, "current coordinator"],
+    ["another session", { coordinatorSessionId: SESSION_A }, "current coordinator"],
+    ["an earlier generation", { coordinatorGeneration: 2 }, "current coordinator"],
+    ["another assignment", { key: KEY }, "no longer holds"],
+    ["a replaced handoff", { handoffId: "handoff-0" }, "no longer holds"],
+    ["a missing continuation", { continuationId: "continuation-1" }, "continuation"],
+    ["another model", { worker: { ...NEON, model: "gemini-4-hydrogen-high" } }, "worker"],
+    ["another conversation", { worker: { ...NEON, sessionRef: "other" } }, "worker"],
+    ["another checkout", { worktree: "/tmp/other" }, "worker"],
+    ["no share", { shares: [] }, "selected share"],
+    ["a repeated share", { shares: [share, share] }, "already released"],
+    [
+      "an unreserved share",
+      { shares: [{ ...share, allowance: "claude-code" }] },
+      "not reserved",
+    ],
+    ["another amount", { shares: [{ ...share, amount: 0.14 }] }, "amount differs"],
+    ["an omitted amount", { shares: [{ allowance: "agy-gemini", roles: ["worker"] }] }, "amount"],
+    ["the wrong role", { shares: [{ ...share, roles: ["reviewer"] }] }, "covers the worker"],
+    ["a turn that never started", { basis: "turn-ended" }, "worker session"],
+    ["no operator authorization", { basis: "operator-accepted" }, "authorization"],
+    ["a borrowed authorization", { authorization: "approval:1" }, "authorization"],
+    ["no reason", { reason: " " }, "reason"],
+    ["no evidence", { evidence: "" }, "evidence"],
+  ];
+  for (const [name, change, message] of refused) {
+    const before = held(), copy = structuredClone(before);
+    assertThrows(
+      () => releaseAllowanceShares(before, releaseRequest(change), LATER),
+      RecordRuleError,
+      message,
+      name,
+    );
+    assertEquals(before, copy, name);
+  }
+  const taken = takeOver(held(), { sessionId: SESSION_A, author: ASTRA_AUTHOR }, LATER);
+  rule(() => releaseAllowanceShares(taken, releaseRequest(), LATER), "current coordinator");
+});
+
+Deno.test("a worker and reviewer on one allowance are released together or not at all", () => {
+  const shared = heldRun(reservation({ codex: 0.27 }), TERRA);
+  const ask = (roles: AllowanceRole[]) =>
+    releaseAllowanceShares(
+      shared,
+      releaseRequest({ worker: TERRA, shares: [{ allowance: "codex", roles, amount: 0.27 }] }),
+      LATER,
+    );
+  rule(() => ask(["worker"]), "worker and reviewer");
+  assertEquals(
+    ask(["reviewer", "worker"]).assignments[0].handoffs[0].allowanceReservation?.releases?.[0]
+      .roles,
+    ["worker", "reviewer"],
+  );
+  // A direct review has no later reviewer to keep.
+  const review = heldRun(reservation({ codex: 0.2 }), TERRA, "pr-review");
+  assertEquals(
+    reservationRoles(
+      review,
+      review.assignments[0],
+      "handoff-1",
+      reservation({ codex: 0.2 }),
+      "codex",
+    ),
+    ["worker"],
+  );
+});
+
+Deno.test("an original turn and its continuation are released separately", () => {
+  const session = { ...NEON, sessionRef: "conversation-1" };
+  const own = continuedRun(SPLIT(), reservation({ "agy-gemini": 0.1, codex: 0.05 }));
+  rule(
+    () =>
+      releaseAllowanceShares(
+        own,
+        releaseRequest({ worker: session, basis: "turn-ended" }),
+        LATER,
+      ),
+    "already released",
+  );
+  const after = releaseAllowanceShares(
+    own,
+    releaseRequest({
+      worker: session,
+      continuationId: "continuation-1",
+      shares: [{ allowance: "agy-gemini", roles: ["worker"], amount: 0.1 }],
+    }),
+    LATER,
+  );
+  assertEquals(after.assignments[0].handoffs, own.assignments[0].handoffs);
+  assertEquals(
+    after.assignments[0].continuation?.allowanceReservation?.releases?.[0].amount,
+    0.1,
+  );
+  // An older follow-up without its own reservation still spends the original's.
+  const inherited = continuedRun(SPLIT(), undefined);
+  delete inherited.assignments[0].handoffs[0].allowanceReservation!.releasedAt;
+  rule(
+    () =>
+      releaseAllowanceShares(
+        inherited,
+        releaseRequest({ worker: session, basis: "turn-ended" }),
+        LATER,
+      ),
+    "still depends",
+  );
+});
+
+Deno.test("a released reservation cannot start, continue or be copied to another attempt", () => {
+  const spent = releaseAllowanceShares(held(), releaseRequest(), LATER)
+    .assignments[0].handoffs[0].allowanceReservation!;
+  for (const used of [spent, { ...SPLIT(), releasedAt: LATER }]) {
+    rule(() => heldRun(used), "fresh allowance reservation");
+    rule(() => continuedRun(SPLIT(), used), "fresh allowance reservation");
+  }
+});
+
+Deno.test("a later end keeps the share an earlier release left reserved", () => {
+  const partly = releaseAllowanceShares(held(), releaseRequest(), LATER);
+  const ended = recordHandoffOutcome(partly, OTHER_KEY, "handoff-1", {
+    reportedModel: NEON.model,
+    sessionRef: "conversation-1",
+    turnStatus: "finished",
+  }, LATER);
+  const saved = ended.assignments[0].handoffs[0].allowanceReservation;
+  assertEquals([saved?.releasedAt, saved?.releases?.length], [undefined, 1]);
+});
+
+Deno.test("an unreadable release makes the whole record unreadable", () => {
+  const valid = releaseAllowanceShares(
+    held(),
+    releaseRequest({ basis: "operator-accepted", authorization: "approval:1" }),
+    LATER,
+  );
+  const changes: Array<(release: Record<string, unknown>) => void> = [
+    (item) => item.allowance = "claude-code",
+    (item) => item.amount = 0.1,
+    (item) => delete item.amount,
+    (item) => item.roles = [],
+    (item) => item.roles = ["worker", "worker"],
+    (item) => item.roles = ["owner"],
+    (item) => item.releasedAt = "yesterday",
+    (item) => item.basis = "guess",
+    (item) => item.reason = " ",
+    (item) => delete item.evidence,
+    (item) => delete item.decidedBy,
+    (item) => item.decidedBy = { sessionId: SESSION_B, coordinatorGeneration: 0 },
+    (item) => delete item.authorization,
+  ];
+  for (const change of changes) {
+    const forged = structuredClone(valid);
+    change(
+      forged.assignments[0].handoffs[0].allowanceReservation!.releases![0] as unknown as Record<
+        string,
+        unknown
+      >,
+    );
+    assertThrows(() => parseRunRecord(forged, OTHER_RUN), Error, "releases", change.toString());
+  }
+  for (const releases of [[], {}, "all"]) {
+    const forged = structuredClone(valid) as unknown as {
+      assignments: Array<{ handoffs: Array<{ allowanceReservation: Record<string, unknown> }> }>;
+    };
+    forged.assignments[0].handoffs[0].allowanceReservation.releases = releases;
+    assertThrows(() => parseRunRecord(forged, OTHER_RUN));
+  }
 });

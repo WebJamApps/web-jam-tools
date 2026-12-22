@@ -1,17 +1,39 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import {
+  activeAllowanceReservations,
   agyCheckoutIdle,
   agyWorkerIdle,
+  allowanceFit,
   countTerminalLiveJobs,
   readAgyProcesses,
   readCoordinatorNativeListing,
+  readReservedAllowances,
   resolveTerminalOrigin,
 } from "../src/director/terminal_capacity.ts";
-import { claimAssignment, recordOutcome, startRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  claimContinuation,
+  recordAgyWorkerStart,
+  recordOutcome,
+  startRun,
+} from "../src/director/run.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  balance,
+  expectedTotals,
+  heldRun,
+  NEON,
+  OTHER_KEY,
+  OTHER_RUN,
+  release,
+  REQUEST,
+  reservation,
+  RESERVATION_CASES,
+  sized,
+} from "./support/director_reservation_fixture.ts";
 
 Deno.test("terminal origin verifies a real tmux command and caller ancestry", async () => {
   const dir = await Deno.makeTempDir();
@@ -336,5 +358,174 @@ Deno.test("terminal count refuses two native paths claiming the same handoff", (
         }),
       Error,
       "Native worker ownership is ambiguous",
+    );
+  }));
+
+Deno.test("released amounts contribute nothing while every other commitment stays counted", async () => {
+  for (const item of RESERVATION_CASES) {
+    const runs = [item.run()];
+    assertEquals(activeAllowanceReservations(runs), expectedTotals(item), item.name);
+    const shared = { coordinatorSessionId: SESSION_A, runs, nativeListing: {}, externalJobs: [] };
+    assertEquals(await readReservedAllowances(shared), expectedTotals(item), item.name);
+  }
+});
+
+Deno.test("an estimate for Claude Code needs its windows even with nothing else reserved", () => {
+  const reserved = activeAllowanceReservations([]);
+  const fit = (
+    allowance: "claude-code" | "codex",
+    remaining: number[] | undefined,
+    required?: number,
+  ) => allowanceFit({ allowance, reserved, remaining, required });
+  assertEquals(fit("claude-code", [], 0.1), "unknown");
+  assertEquals(fit("claude-code", undefined, 0.1), "unknown");
+  assertEquals(fit("claude-code", []), "fits");
+  assertEquals(fit("claude-code", [0.5, 0.1], 0.1), "fits");
+  assertEquals(fit("claude-code", [0.5, 0.09], 0.1), "short");
+  // The other tools keep their rule: with nothing reserved, no reading does not stop the work.
+  assertEquals(fit("codex", [], 0.1), "fits");
+});
+
+Deno.test("a worker seen running keeps a released amount in use", async () => {
+  const run = heldRun(reservation({ "agy-gemini": 0.15, codex: 0.12 }));
+  run.assignments[0].worker.sessionRef = "conversation-1";
+  const released = release(run, ["agy-gemini", "codex"]);
+  const read = (sessionRef: string) =>
+    readReservedAllowances({
+      coordinatorSessionId: SESSION_A,
+      runs: [released],
+      nativeListing: {},
+      externalJobs: [{ id: "pid:9999", tool: "agy", sessionRef }],
+    });
+  assertEquals((await read("unrelated")).counts["agy-gemini"], 0);
+  const live = await read("conversation-1");
+  assertEquals([live.counts["agy-gemini"], live.minimums["agy-gemini"]], [1, 0.15]);
+  assertEquals(live.counts.codex, 0);
+  // A result saved after the release also shows that the worker did start.
+  const started = structuredClone(released);
+  started.assignments[0].status = "dispatched";
+  started.assignments[0].handoffs[0].outcome!.recordedAt = "2026-12-20T09:20:00.000Z";
+  assertEquals(activeAllowanceReservations([started]).minimums["agy-gemini"], 0.15);
+});
+
+Deno.test("the locked launch and continuation checks read another Director's reservations the same way", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    for (const item of RESERVATION_CASES) {
+      let spare = REQUEST;
+      const options = fixture.options(SESSION_A, {
+        stateDir: join(fixture.root, crypto.randomUUID(), "director"),
+        readAllowanceBalances: () =>
+          Promise.resolve({
+            "agy-gemini": [balance(item, "agy-gemini", spare)],
+            codex: [balance(item, "codex", spare)],
+          }),
+        allowanceMinimums: { "agy-gemini": REQUEST, codex: REQUEST },
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const claim = (number: number) =>
+        claimAssignment(run.runId, {
+          repository: EPIC_SCOPE.repository,
+          number,
+          skill: "work-issue",
+          worker: NEON,
+        }, options);
+      // A finished turn of our own that the same conversation could continue.
+      const own = await claim(9101);
+      await recordOutcome(run.runId, own.key, own.handoffId, {
+        reportedModel: NEON.model,
+        observedEffort: "high",
+        sessionRef: "conversation-9101",
+        turnStatus: "finished",
+      }, options);
+      await Deno.mkdir(runPaths(OTHER_RUN, options).dir, { recursive: true });
+      await saveRecord(item.run(), options);
+      const proceed = () => claimContinuation(run.runId, own.key, options);
+      if (sized(item, "agy-gemini") && sized(item, "codex")) {
+        spare = REQUEST - 0.001;
+        await assertRejects(proceed, Error, "cannot fit", item.name);
+        await assertRejects(() => claim(9102), Error, "cannot fit", item.name);
+        spare = REQUEST;
+        await proceed();
+        // The accepted continuation now holds that amount against the next claim.
+        await assertRejects(() => claim(9102), Error, "cannot fit", item.name);
+        spare = 2 * REQUEST;
+        await claim(9102);
+      } else {
+        spare = 0.5;
+        await assertRejects(proceed, Error, "Cannot size", item.name);
+        await assertRejects(() => claim(9102), Error, "Cannot size", item.name);
+      }
+    }
+  }));
+
+Deno.test("a verified release frees only its share for one of two racing claims", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.2], codex: [0.5] }),
+      allowanceMinimums: { "agy-gemini": REQUEST, codex: REQUEST },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const claim = (number: number) =>
+      claimAssignment(run.runId, {
+        repository: EPIC_SCOPE.repository,
+        number,
+        skill: "work-issue",
+        worker: NEON,
+      }, options);
+    // Two Neon attempts hold 15% and 10%: nothing fits in the last 20%.
+    const other = heldRun(reservation({ "agy-gemini": 0.15, codex: 0.12 }));
+    const second = structuredClone(other.assignments[0]);
+    second.key = `${EPIC_SCOPE.repository}#9002`;
+    second.number = 9002;
+    second.handoffs[0].id = "handoff-2";
+    second.handoffs[0].allowanceReservation!.minimums!["agy-gemini"] = REQUEST;
+    other.assignments.push(second);
+    await Deno.mkdir(runPaths(OTHER_RUN, options).dir, { recursive: true });
+    await saveRecord(other, options);
+    await assertRejects(() => claim(9101), Error, "cannot fit");
+    // Releasing the first leaves exactly one place beside the second.
+    await saveRecord(release(other, ["agy-gemini"]), options);
+    const race = await Promise.allSettled([claim(9101), claim(9102)]);
+    assertEquals(race.map((item) => item.status).sort(), ["fulfilled", "rejected"]);
+    const saved = await readRun(OTHER_RUN, options);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments.map((item) => item.key), [OTHER_KEY, second.key]);
+    assertEquals(saved.record.assignments.map((item) => item.status), ["uncertain", "uncertain"]);
+  }));
+
+Deno.test("a released reservation refuses the launch it was saved for", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9], codex: [0.9] }),
+      allowanceMinimums: { "agy-gemini": REQUEST, codex: REQUEST },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const claim = await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 9101,
+      skill: "work-issue",
+      worker: NEON,
+    }, options);
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const handoff = saved.record.assignments[0].handoffs[0];
+    handoff.allowanceReservation!.releasedAt = new Date().toISOString();
+    await saveRecord(saved.record, options);
+    await assertRejects(
+      () =>
+        recordAgyWorkerStart(
+          run.runId,
+          claim.key,
+          claim.handoffId,
+          "conversation-1",
+          NEON.model,
+          undefined,
+          options,
+        ),
+      Error,
+      "not current",
     );
   }));

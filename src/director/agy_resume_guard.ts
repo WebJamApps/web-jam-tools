@@ -1,6 +1,11 @@
 /** The shell wrapper may resume only an already reserved, owned Director continuation. */
 import { verifyCoordinator } from "./identity.ts";
-import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
+import {
+  activeAssignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
+  reservationReleased,
+} from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyAgySession } from "./agy.ts";
@@ -31,6 +36,7 @@ export async function verifyAgyResume(
     !assignment.worktree || !continuation ||
     continuation.id !== continuationId ||
     continuation.outcome !== undefined ||
+    reservationReleased(continuation.allowanceReservation) ||
     (continuation.coordinatorGeneration !== undefined &&
       continuation.coordinatorGeneration !== saved.record.coordinator.generation) ||
     hasBlockingQuestion(saved.record, key, assignmentAllowances(assignment))

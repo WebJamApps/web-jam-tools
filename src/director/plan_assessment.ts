@@ -21,12 +21,13 @@ import { modelIdentity } from "./model_identity.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { pairAvailable, type PlanChoice, type PlanEvidence } from "./plan.ts";
 import {
-  activeAllowanceReservations,
-  allowanceFitsWithReservations,
+  allowanceFit,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
   nativeWorkersToListing,
   readExternalLocalJobs,
+  readReservedAllowances,
+  type ReservedAllowances,
   resolveTerminalOrigin,
 } from "./terminal_capacity.ts";
 import {
@@ -287,17 +288,20 @@ function computeReviewerSlots(
   allowance: Allowance,
   capacities: PlanningCapacities,
   minimums: Partial<Record<Allowance, number>>,
-  reserved: Record<Allowance, number>,
+  reserved: ReservedAllowances,
   maxPlaces: number,
 ): number {
   const cap = capacities[allowance];
   if (cap.status === "exhausted") return 0;
   const req = minimums[allowance];
   if (
+    allowanceFit({ allowance, reserved, remaining: cap.remaining, required: req }) !== "fits"
+  ) return 0;
+  if (
     cap.status === "available" && cap.remaining.length > 0 && typeof req === "number" && req > 0
   ) {
     const minAvail = Math.min(
-      ...cap.remaining.map((amount) => amount - (reserved[allowance] ?? 0)),
+      ...cap.remaining.map((amount) => amount - reserved.minimums[allowance]),
     );
     return Math.max(0, Math.min(maxPlaces, Math.floor((minAvail + 1e-9) / req)));
   }
@@ -414,7 +418,6 @@ export async function challengePlan(
     throw new Error("A Director run is unreadable");
   }
   const runRecords = allRuns.flatMap((item) => "record" in item ? [item.record] : []);
-  const activeReservations = activeAllowanceReservations(runRecords).counts;
   const currentTerminal = await resolveTerminalOrigin(options);
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
   const terminalCapacity = await countTerminalLiveJobs({
@@ -425,6 +428,12 @@ export async function challengePlan(
     externalJobs,
     budget: DIRECTOR_TERMINAL_LIMIT,
   });
+  const activeReservations = (await readReservedAllowances({
+    coordinatorSessionId: identity.sessionId,
+    runs: runRecords,
+    nativeListing,
+    externalJobs,
+  })).counts;
   const liveNativeCount =
     Object.entries(nativeListing).filter(([name, status]) =>
       name !== "/root" && (status === "running" || status === "idle")
@@ -712,7 +721,13 @@ export async function readAssessedPlan(
     budget: saved.places,
     exclude,
   });
-  const reserved = activeAllowanceReservations(runRecords, exclude);
+  const reserved = await readReservedAllowances({
+    coordinatorSessionId: record.coordinator.sessionId,
+    runs: runRecords,
+    nativeListing,
+    externalJobs,
+    exclude,
+  });
   const pendingReasons: Record<string, string> = {};
   for (const [key, item] of work) {
     if (item.state === "active") active.push(key);
@@ -731,13 +746,9 @@ export async function readAssessedPlan(
   const fits = (allowance: Allowance) => {
     const capacity = current.capacities[allowance], required = saved.minimums[allowance];
     if (capacity.status !== "available") return false;
-    if (capacity.remaining.length === 0) return !windowsUnread(allowance);
-    if (typeof required !== "number") return false;
-    return allowanceFitsWithReservations({
-      remaining: capacity.remaining,
-      activeReserved: reserved.minimums[allowance],
-      required,
-    });
+    if (capacity.remaining.length > 0 && typeof required !== "number") return false;
+    return allowanceFit({ allowance, reserved, remaining: capacity.remaining, required }) ===
+      "fits";
   };
   for (const choice of saved.choices) {
     const issue = issues.get(choice.key), label = modelLabel(choice);
@@ -768,7 +779,7 @@ export async function readAssessedPlan(
         reviewerAllowance,
         current.capacities,
         saved.minimums,
-        reserved.minimums,
+        reserved,
         saved.places,
       )
       : 0;

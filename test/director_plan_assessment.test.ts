@@ -21,6 +21,7 @@ import {
 } from "../src/director/run.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
+import { routingCapacity } from "../src/director/routing_capacity.ts";
 import {
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
@@ -35,6 +36,14 @@ import {
   SESSION_C,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+import {
+  balance,
+  expectedTotals,
+  OTHER_RUN,
+  REQUEST,
+  RESERVATION_CASES,
+  sized,
+} from "./support/director_reservation_fixture.ts";
 
 const capacities = () =>
   Promise.resolve({
@@ -1694,4 +1703,89 @@ Deno.test("an estimated Claude Code assignment with unreadable windows waits dur
     ]);
     // Without an estimate there is nothing to size, so the report still allows the work.
     assertEquals((await planned({ codex: 0.1 }))[0], "candidate");
+  }));
+
+Deno.test("planning and fallback read another Director's reservations the same way", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    for (const item of RESERVATION_CASES) {
+      const director = fixture.options(SESSION_A, {
+        stateDir: `${fixture.root}/${crypto.randomUUID()}/director`,
+      });
+      const run = await startRun(EPIC_SCOPE, director);
+      await Deno.mkdir(runPaths(OTHER_RUN, director).dir, { recursive: true });
+      await saveRecord(item.run(), director);
+      let spare = REQUEST;
+      const discover = discoverWithLabels(["Opus"]);
+      const planSource = {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities: async () => ({
+          ...await capacities(),
+          codex: { status: "available" as const, remaining: [balance(item, "codex", spare)] },
+          "claude-code": { status: "exhausted" as const, remaining: [] },
+          "agy-gemini": {
+            status: "available" as const,
+            remaining: [balance(item, "agy-gemini", spare)],
+          },
+        }),
+      };
+      const options = {
+        director,
+        discover,
+        planSource,
+        toolCapacity: (name: string) =>
+          Promise.resolve(name === "claude-code" ? "exhausted" as const : "available" as const),
+        reviewRanks: () => Promise.resolve({ neon: 2, astra: 2 }),
+      };
+      const key = `${EPIC_SCOPE.repository.toLowerCase()}#2355`;
+      const read = async () => {
+        const challenge = await directorCommand(["challenge-plan", run.runId], options) as {
+          digest: string;
+          activeReservations: Record<string, number>;
+        };
+        assertEquals(challenge.activeReservations, expectedTotals(item).counts, item.name);
+        await directorCommand(["attest-plan", run.runId], {
+          ...options,
+          assessmentInput: {
+            digest: challenge.digest,
+            places: 2,
+            minimums: { codex: REQUEST, "agy-gemini": REQUEST },
+            choices: [{
+              key,
+              worker: "gemini-4-neon-high",
+              tool: "agy",
+              effort: "high",
+              reviewer: "Astra",
+              minutes: 60,
+              uncertain: true,
+              fitsCapacity: true,
+            }],
+          },
+        });
+        const plan = () => readAssessedPlan(run.runId, discover, director, planSource);
+        const [choice] = (await plan()).choices[key];
+        const route = await routingCapacity(
+          run.runId,
+          key,
+          plan,
+          (name) => Promise.resolve(name === "claude-code" ? "exhausted" : "available"),
+          director,
+        );
+        return [
+          choice.workerAvailable,
+          choice.reviewerAvailable,
+          (await plan()).reviewerSlots.Astra,
+          route.evidence.neon,
+        ];
+      };
+      const worker = sized(item, "agy-gemini"), reviewer = sized(item, "codex");
+      assertEquals(
+        await read(),
+        [worker, reviewer, reviewer ? 1 : 0, worker && reviewer ? "available" : "unknown"],
+        item.name,
+      );
+      spare = REQUEST - 0.001;
+      assertEquals(await read(), [false, false, 0, "unknown"], item.name);
+    }
   }));
