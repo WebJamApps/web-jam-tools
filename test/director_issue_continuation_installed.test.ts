@@ -147,6 +147,10 @@ Deno.test("installed Director task traces nested resume-agy through wrapper and 
         (await git(mainRepo, ["worktree", "add", "-b", "agy/2438-fixture", worktree])).success,
       );
 
+      const branchRef = "refs/heads/agy/2438-fixture";
+      assert((await git(bare, ["update-ref", branchRef, "refs/heads/dev"])).success);
+      assert((await git(worktree, ["commit", "--allow-empty", "-m", "Unpublished work"])).success);
+
       // Route `git ls-remote origin ...` offline to the local bare repo while keeping `git remote get-url origin` intact.
       const realGit = new TextDecoder().decode(
         (await new Deno.Command("which", { args: ["git"], stdout: "piped" }).output()).stdout,
@@ -175,6 +179,7 @@ exec '${realGit}' "$@"
             source: "MODEL",
             status: "DONE",
             step_index: 2,
+            created_at: "2026-12-21T00:09:00Z",
             content: "Initial pause",
           }) + "\n",
         );
@@ -408,17 +413,69 @@ exit 1
       const providerCallCount = async () =>
         (await Deno.readTextFile(agyCallsLog)).split("\n").filter(Boolean).length;
 
-      // 1. Eligible nested invocation through REAL `deno task director resume-agy` -> REAL `handle-agy-tasks.sh` -> REAL `agy_resume_guard.ts` -> fake `agy`!
+      const attestCurrentPlan = async () => {
+        const challenge = await runInstalled(["challenge-plan", run.runId]);
+        assertEquals(challenge.code, 0, challenge.stderr);
+        const planFile = join(fx.root, "plan.json");
+        await Deno.writeTextFile(
+          planFile,
+          JSON.stringify({
+            digest: JSON.parse(challenge.stdout).digest,
+            places: 2,
+            minimums: { "agy-gemini": 0.1, codex: 0.1 },
+            choices: [],
+          }),
+        );
+        const attest = await runInstalled(["attest-plan", run.runId], SESSION_A, {
+          DIRECTOR_TEST_INPUT: planFile,
+        });
+        assertEquals(attest.code, 0, attest.stderr);
+      };
+
+      // Insert an extra process only for the nested guard. The real guard rejects
+      // the unexpected ancestry before it can write a receipt or enter agy.
+      await Deno.writeTextFile(
+        join(bin, "deno"),
+        `#!/usr/bin/env bash
+if [[ "$*" == *"/agy_resume_guard.ts"* && "$TEST_BREAK_ROUTE" == "1" ]]; then
+  '${Deno.execPath()}' "$@"
+  exit $?
+fi
+exec '${Deno.execPath()}' "$@"
+`,
+        { mode: 0o755 },
+      );
+      const firstPrompt = "Run step 1 through installed route";
+      const failed = await runInstalled(
+        [
+          "resume-agy",
+          run.runId,
+          claim.key,
+          firstPrompt,
+          "--minimums",
+          '{"agy-gemini":0.1,"codex":0.1}',
+        ],
+        SESSION_A,
+        { TEST_BREAK_ROUTE: "1" },
+      );
+      assertEquals(failed.code, 0, failed.stderr);
+      assertEquals(await providerCallCount(), 0);
+      const refused = await readRun(run.runId, localOpts);
+      assert("record" in refused);
+      const first = refused.record.assignments[0].continuation!;
+      assertEquals(first.launch?.state, "refused");
+      assertEquals(first.launch?.refusalCode, "wrapper-refused");
+      await attestCurrentPlan();
       const ok1 = await runInstalled([
-        "resume-agy",
+        "recover-issue-continuation",
         run.runId,
         claim.key,
-        "Run step 1 through installed route",
-        "--minimums",
-        '{"agy-gemini":0.1,"codex":0.1}',
+        first.id,
+        "--retry",
+        firstPrompt,
       ]);
-      assertEquals(ok1.code, 0, `Nested resume-agy failed: ${ok1.stderr}`);
-      assertEquals(JSON.parse(ok1.stdout).turn, "finished");
+      assertEquals(ok1.code, 0, ok1.stderr);
+      assertEquals(JSON.parse(ok1.stdout).kind, "retried", ok1.stdout);
       assertEquals(await providerCallCount(), 1);
       let state = await readRun(run.runId, localOpts);
       assert("record" in state);
@@ -655,7 +712,7 @@ exit 1
       const bareRefs = new TextDecoder().decode(
         (await git(bare, ["for-each-ref", "--format=%(refname)"])).stdout,
       ).trim().split("\n").filter(Boolean);
-      assertEquals(bareRefs, ["refs/heads/dev"]);
+      assertEquals(bareRefs, [branchRef, "refs/heads/dev"]);
     } finally {
       if (unrelatedProc) {
         try {

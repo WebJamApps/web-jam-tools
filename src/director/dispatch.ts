@@ -38,6 +38,7 @@ import {
   recordOutcome,
   recordOutcomeAndQuestion,
   recordTransferOutcome,
+  transitionContinuationLaunch,
 } from "./run.ts";
 import {
   type ExternalReceipt,
@@ -1620,6 +1621,25 @@ async function deliverAgyContinuation(
     outcome = await (options.launch ?? (await import("./agy.ts")).runAgyContinuation)(input);
   } catch {
     outcome = { evidence: {}, turn: "unknown" };
+  }
+  // The wrapper persists "delivering" before entering agy. Its verified parent
+  // can close a still-reserved attempt after the child exits unsuccessfully.
+  if (
+    !options.launch && input.launchToken && outcome.evidence.exitCode !== undefined &&
+    outcome.evidence.exitCode !== 0
+  ) {
+    const { readRun } = await import("./store.ts");
+    const saved = await readRun(runId, options.director);
+    if (!("record" in saved)) throw new DirectorRefusal("unreadable", "Cannot verify wrapper exit");
+    const current = activeAssignment(saved.record, key)?.continuation;
+    if (current?.id === continuationId && current.launch?.state === "reserved") {
+      await transitionContinuationLaunch(runId, key, continuationId, {
+        state: "refused",
+        refusalCode: "wrapper-refused",
+        refusalReason: "The continuation wrapper exited before authorizing delivery",
+        expectedTokenDigest: await invocationDigest(input.launchToken),
+      }, options.director);
+    }
   }
   const { ALLOWED_AGY_MODELS } = await import("../../hooks/lib/check_agy_model.ts");
   const spec = ALLOWED_AGY_MODELS.find((item) => item.slug === input.model);
