@@ -23,6 +23,29 @@ import {
 import { toolCapacity } from "./tool_capacity.ts";
 import { type StoppedRepairDependencies, verifyStoppedRepair } from "./stopped_repair.ts";
 
+export {
+  readNativeContinuationInstruction,
+  type WorkerReadDependencies,
+  type WorkerReadResult,
+} from "./native_worker_read.ts";
+
+export const NATIVE_NOTICE_PREFIX = "Director continuation notice:";
+
+/** Build a distinct notification identifying the attempt and worker read command without instructions. */
+export function nativeContinuationNotice(
+  runId: string,
+  key: string,
+  continuationId: string,
+): string {
+  return [
+    `${NATIVE_NOTICE_PREFIX} ${continuationId}`,
+    `Run: ${runId}`,
+    `Assignment: ${key}`,
+    `Read your assigned instructions before editing by running: deno task --quiet --config ~/WebJamApps/web-jam-tools/deno.json director read-codex-continuation ${runId} ${key} ${continuationId}`,
+    "This notice carries no authority to edit. Stop if the read command fails.",
+  ].join("\n");
+}
+
 type Dependencies = {
   verifyWorktree?: typeof verifyAgyWorktree;
   fingerprint?: typeof worktreeFingerprint;
@@ -30,7 +53,7 @@ type Dependencies = {
   repair?: StoppedRepairDependencies;
 };
 
-function parseEvidence(text: string): unknown {
+export function parseEvidence(text: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
@@ -38,10 +61,11 @@ function parseEvidence(text: string): unknown {
   }
 }
 
-interface NativeEvent {
+export interface NativeEvent {
   type?: string;
   payload: {
     type?: string;
+    thread_id?: string;
     namespace?: string;
     name?: string;
     arguments?: string;
@@ -54,10 +78,17 @@ interface NativeEvent {
     turn_id?: string;
     content?: Array<{ type?: string; encrypted_content?: string }>;
     internal_chat_message_metadata_passthrough?: { turn_id?: string };
+    item?: {
+      type?: string;
+      id?: string;
+      status?: string;
+      exit_code?: number;
+      aggregated_output?: string;
+    };
   };
 }
 
-function sessionEvents(text: string): NativeEvent[] {
+export function sessionEvents(text: string): NativeEvent[] {
   return text.split("\n").filter(Boolean).map((line) => {
     const event = parseEvidence(line);
     if (
@@ -333,6 +364,7 @@ export async function prepareNativeContinuation(
         ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
         : instructions
     }`;
+    const notice = nativeContinuationNotice(runId, assignment.key, claimed.continuationId);
     await recordNativeContinuation(runId, key, claimed.continuationId, {
       path: evidence.path,
       coordinatorSessionId: identity.sessionId,
@@ -340,9 +372,10 @@ export async function prepareNativeContinuation(
       priorTurnId: evidence.turnId,
       worktreeDigest: before,
       promptDigest: await invocationDigest(prompt),
+      noticeDigest: await invocationDigest(notice),
       ...(repairRefsDigest ? { repairRefsDigest } : {}),
     }, options);
-    return { key, continuationId: claimed.continuationId, target: evidence.path, prompt };
+    return { key, continuationId: claimed.continuationId, target: evidence.path, prompt, notice };
   } catch (error) {
     await recordContinuation(
       runId,
