@@ -120,6 +120,14 @@ export interface AllowanceReservation {
   inferred?: true;
 }
 
+/** What a finished or refused continuation reserved, with any release decision made about it. */
+export interface SettledContinuation {
+  id: string;
+  /** False when the worker verifiably never started. */
+  attempted: boolean;
+  allowanceReservation: AllowanceReservation;
+}
+
 export interface LaunchRefusal {
   recordedAt: string;
   tool: WorkerTool;
@@ -263,6 +271,8 @@ export interface Assignment {
       observedUltracode?: "on" | "off" | "unknown";
     };
   };
+  /** Earlier continuations' reservations, kept when the next one replaces their attempt. */
+  settledContinuations?: SettledContinuation[];
   worktree?: string;
   /** Fingerprint observed after the latest verified worker turn. */
   worktreeDigest?: string;
@@ -748,7 +758,16 @@ function checkAllowanceReservation(value: unknown, where: string): void {
     }
   }
   text(value.reservedAt, `${where}.reservedAt`);
-  optionalText(value.releasedAt, `${where}.releasedAt`);
+  if (value.releasedAt !== undefined) {
+    if (!Number.isFinite(Date.parse(text(value.releasedAt, `${where}.releasedAt`)))) {
+      fail(`${where}.releasedAt`, "must be a valid timestamp");
+    }
+    // Either the whole reservation ended or named shares were released; both at once would hide
+    // the shares that the separate decision kept.
+    if (value.releases !== undefined) {
+      fail(`${where}.releasedAt`, "contradicts the separately released shares");
+    }
+  }
   if (value.inferred !== undefined && value.inferred !== true) {
     fail(`${where}.inferred`, "must be true when present");
   }
@@ -1063,6 +1082,16 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       prAction,
     })
   );
+  if (value.settledContinuations !== undefined) {
+    const ids = new Set<unknown>([(value.continuation as Obj | undefined)?.id]);
+    objects(value.settledContinuations, `${where}.settledContinuations`).forEach((item, index) => {
+      const at = `${where}.settledContinuations[${index}]`;
+      if (ids.has(text(item.id, `${at}.id`))) fail(`${at}.id`, "must name one continuation once");
+      ids.add(item.id);
+      if (typeof item.attempted !== "boolean") fail(`${at}.attempted`, "must be true or false");
+      checkAllowanceReservation(item.allowanceReservation, `${at}.allowanceReservation`);
+    });
+  }
   if (value.continuation !== undefined) {
     if (!isObj(value.continuation)) fail(`${where}.continuation`, "must be an object");
     text(value.continuation.id, `${where}.continuation.id`);
@@ -2132,6 +2161,21 @@ export function setVerifiedRepairTarget(
   return parseRunRecord(next, next.runId);
 }
 
+/** Every continuation the next one would replace, so its reservation evidence is never lost. */
+export function settledContinuations(assignment: Assignment): SettledContinuation[] {
+  const previous = assignment.continuation;
+  return [
+    ...(assignment.settledContinuations ?? []),
+    ...(previous?.allowanceReservation
+      ? [{
+        id: previous.id,
+        attempted: previous.outcome?.attempted !== false,
+        allowanceReservation: previous.allowanceReservation,
+      }]
+      : []),
+  ];
+}
+
 /** Record a continuation intent before resuming the already verified session. */
 export function beginContinuation(
   record: RunRecord,
@@ -2174,6 +2218,10 @@ export function beginContinuation(
     throw new RecordRuleError(`${key} has an unresolved usage limit`);
   }
   if (!id.trim()) throw new RecordRuleError("A continuation needs an id");
+  const settled = settledContinuations(assignment);
+  if (settled.some((item) => item.id === id)) {
+    throw new RecordRuleError("A continuation needs a new id");
+  }
   const priorPrompted = previous?.outcome?.obstacleReviewed
     ? false
     : previous?.outcome?.attempted
@@ -2195,6 +2243,7 @@ export function beginContinuation(
   if (decision.action !== "continue" && decision.action !== "ask-obstacle") {
     throw new RecordRuleError(`${key} cannot continue`);
   }
+  if (settled.length) assignment.settledContinuations = settled;
   assignment.continuation = {
     id,
     intendedAt: now,
@@ -2511,7 +2560,10 @@ export interface AllowanceReleaseRequest {
   coordinatorGeneration: number;
   key: string;
   handoffId: string;
-  /** Names the continuation when its own reservation is released; absent for the original turn. */
+  /**
+   * Names the current or an earlier continuation when its own reservation is released; absent for
+   * the original turn.
+   */
   continuationId?: string;
   worker: Pick<WorkerRef, "tool" | "model" | "sessionRef">;
   worktree?: string;
@@ -2582,10 +2634,13 @@ export function releaseAllowanceShares(
     throw new RecordRuleError("The release does not match the assigned worker and checkout");
   }
   const continuation = assignment.continuation;
-  if (request.continuationId !== undefined && continuation?.id !== request.continuationId) {
+  const original = request.continuationId === undefined;
+  const settled = original
+    ? undefined
+    : assignment.settledContinuations?.find((item) => item.id === request.continuationId);
+  if (!original && !settled && continuation?.id !== request.continuationId) {
     throw new RecordRuleError("The release does not match the current continuation");
   }
-  const original = request.continuationId === undefined;
   if (
     original && continuation && continuation.outcome?.status !== "observed" &&
     !continuation.allowanceReservation
@@ -2595,14 +2650,15 @@ export function releaseAllowanceShares(
   const mayHaveStarted = original
     ? !!session || !!handoff.outcome?.turnStatus || !!handoff.outcome?.reportedModel ||
       assignment.prAction?.launchConsumed === true
-    : continuation!.outcome?.attempted === true;
+    : (settled?.attempted ?? continuation!.outcome?.attempted) === true;
   if (request.basis === "launch-refused" && mayHaveStarted) {
     throw new RecordRuleError("A launch that may have started was not refused");
   }
   if (request.basis === "turn-ended" && !session) {
     throw new RecordRuleError("An ended turn needs its worker session");
   }
-  const reservation = attemptReservation(assignment, original ? "original" : "continuation");
+  const reservation = settled?.allowanceReservation ??
+    attemptReservation(assignment, original ? "original" : "continuation");
   if (reservation.releasedAt !== undefined) {
     throw new RecordRuleError("The reservation was already released");
   }
@@ -2639,7 +2695,10 @@ export function releaseAllowanceShares(
       ...(request.authorization !== undefined ? { authorization: request.authorization } : {}),
     });
   }
-  (original ? handoff : continuation!).allowanceReservation = { ...reservation, releases };
+  (original ? handoff : settled ?? continuation!).allowanceReservation = {
+    ...reservation,
+    releases,
+  };
   try {
     return parseRunRecord(next, next.runId);
   } catch (error) {

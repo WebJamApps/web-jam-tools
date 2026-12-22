@@ -1,4 +1,5 @@
 /** Guarded pickup for Josh's standing Opus quota fallback. */
+import type { PendingReservationRef } from "./terminal_capacity.ts";
 import { requireMatchingLabels, verifyAgyWorktree, verifyRunCandidate } from "./dispatch.ts";
 import { verifyCoordinator } from "./identity.ts";
 import { activeAssignment } from "./record.ts";
@@ -109,7 +110,11 @@ export async function launchOpusFallback(
     ) {
       throw new DirectorRefusal("unreadable", "The verified label or issue metadata changed");
     }
-    const { route } = await freshRoute(options.pickup, options.director);
+    const { route } = await freshRoute(options.pickup, options.director, {
+      runId,
+      key: intent.assignment,
+      handoffId: intent.handoffId,
+    });
     if (
       route.kind !== "worker" || route.model !== intent.workerLabel ||
       route.reviewer !== intent.reviewer
@@ -217,7 +222,8 @@ export async function launchOpusFallback(
 }
 export interface PickupSource {
   readIssue(repo: string, number: number): Promise<IssueMetadata>;
-  capacity(): Promise<CapacityReport>;
+  /** `pending` names the caller's own claimed handoff when this rechecks it. */
+  capacity(pending?: PendingReservationRef): Promise<CapacityReport>;
   /** Must use the guarded issue-edit task. */
   editLabels(repo: string, number: number, remove: string, add: string): Promise<void>;
 }
@@ -230,8 +236,12 @@ export interface CapacityReport {
   validUntil: string;
 }
 
-export async function freshRoute(source: PickupSource, options?: DirectorOptions) {
-  const report = await source.capacity();
+export async function freshRoute(
+  source: PickupSource,
+  options?: DirectorOptions,
+  pending?: PendingReservationRef,
+) {
+  const report = await source.capacity(pending);
   const now = (options?.now?.() ?? new Date()).getTime();
   const observed = Date.parse(report?.observedAt), expiry = Date.parse(report?.validUntil);
   if (
@@ -294,7 +304,7 @@ export async function prepareOpusFallback(
   if (repo.split("/")[0].toLowerCase() !== "webjamapps") {
     throw new DirectorRefusal("conflict", "Unsupported repository owner");
   }
-  const check = async () => {
+  const check = async (pending?: PendingReservationRef) => {
     const labels = await verifyRunCandidate(
       runId,
       repo,
@@ -319,7 +329,7 @@ export async function prepareOpusFallback(
     ) {
       throw new DirectorRefusal("conflict", "The current model assignment is not solely Opus");
     }
-    const { route, report } = await freshRoute(options.pickup, options.director);
+    const { route, report } = await freshRoute(options.pickup, options.director, pending);
     if (route.kind !== "worker" || route.model === "Opus") {
       throw new DirectorRefusal(
         "conflict",
@@ -339,7 +349,7 @@ export async function prepareOpusFallback(
     return { issue, route: { ...route, model: route.model as "Neon" | "Terra" }, report };
   };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  const initial = await runPass(check);
+  const initial = await runPass(() => check());
   const worker = initial.route.model === "Neon"
     ? { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" }
     : { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" };
@@ -354,7 +364,9 @@ export async function prepareOpusFallback(
   const routeId = crypto.randomUUID();
   let editAttempted = false;
   try {
-    const current = await runPass(check);
+    const current = await runPass(() =>
+      check({ runId, key: claim.key, handoffId: claim.handoffId })
+    );
     if (
       normalized(current.issue) !== normalized(initial.issue) ||
       current.route.model !== initial.route.model ||
@@ -539,7 +551,11 @@ export async function reconcileOpusFallback(
   });
   if (!readiness.eligible) throw new DirectorRefusal("conflict", readiness.reason);
   requireMatchingLabels(labels, readiness.labels);
-  const { route } = await freshRoute(options.pickup, options.director);
+  const { route } = await freshRoute(options.pickup, options.director, {
+    runId,
+    key: intent.assignment,
+    handoffId: intent.handoffId,
+  });
   if (
     route.kind !== "worker" || route.model !== intent.workerLabel ||
     route.reviewer !== intent.reviewer

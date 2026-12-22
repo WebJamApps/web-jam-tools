@@ -79,6 +79,7 @@ import {
 } from "../src/director/closed_assessment.ts";
 import { isRunId, listRuns, readRun } from "../src/director/store.ts";
 import { routingCapacity } from "../src/director/routing_capacity.ts";
+import type { PendingReservationRef } from "../src/director/terminal_capacity.ts";
 import {
   assessedTransferCapacity,
   attestTransfer,
@@ -841,7 +842,9 @@ export async function directorCommand(
     ? async () => await applyCapacity(await options.readPlanEvidence!())
     : discovery && isRunId(runId ?? "")
     ? async (
-      excludeOwnIntended?: { key: string; worker: import("../src/director/record.ts").WorkerRef },
+      excludeOwnIntended?:
+        | { key: string; worker: import("../src/director/record.ts").WorkerRef }
+        | PendingReservationRef,
     ) =>
       await applyCapacity(
         await readAssessedPlan(
@@ -1519,7 +1522,7 @@ export async function directorCommand(
     const repoDir = command === "prepare-opus-fallback" ? fourth : third;
     const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
     const home = env("HOME");
-    const derivedCapacity = async () => {
+    const derivedCapacity = async (pending?: PendingReservationRef) => {
       if (!readPlan) throw new Error("A current assessed plan is required");
       let key = command === "prepare-opus-fallback" ? `${subject}#${issueNumber(third)}` : "";
       if (!key) {
@@ -1529,7 +1532,14 @@ export async function directorCommand(
         if (!intent) throw new Error("The fallback route is unavailable");
         key = intent.assignment;
       }
-      return await routingCapacity(runId, key, readPlan, liveCapacity, passDirectorOptions());
+      return await routingCapacity(
+        runId,
+        key,
+        readPlan,
+        liveCapacity,
+        passDirectorOptions(),
+        pending,
+      );
     };
     const pickup = options.pickup ??
       (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);

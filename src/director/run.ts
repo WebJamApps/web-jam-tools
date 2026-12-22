@@ -30,6 +30,7 @@ import {
   type AllowanceReservation,
   answerQuestion,
   type ApprovalRef,
+  type Assignment,
   assignmentAllowances,
   assignmentKey,
   type AssignmentProgress,
@@ -70,6 +71,7 @@ import {
   type AgyProcessInfo,
   allowanceFit,
   buildAllowanceReservation,
+  continuationNeeds,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
   type DirectorAllowance,
@@ -291,6 +293,8 @@ async function reserveTerminalAndAllowance(input: {
   usePlanBudget?: boolean;
   reviewerOverride?: string;
   requestMinimums?: Partial<Record<DirectorAllowance, number>>;
+  /** The assignment being continued, which may already hold a share, such as a pending review. */
+  continuing?: Assignment;
   exclude?: ReservationExclusion;
   options: DirectorOptions;
 }): Promise<{ terminalOrigin?: TerminalOrigin; allowanceReservation?: AllowanceReservation }> {
@@ -361,9 +365,18 @@ async function reserveTerminalAndAllowance(input: {
       externalJobs,
       exclude: input.exclude,
     });
+    const needs = input.continuing
+      ? continuationNeeds(input.record, input.continuing, allowanceReservation)
+      : undefined;
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
-      const required = allowanceReservation.minimums?.[allowance];
+      const required = needs ? needs.get(allowance) : allowanceReservation.minimums?.[allowance];
+      if (required === "unknown") {
+        throw new DirectorRefusal(
+          "unreadable",
+          `Cannot size this assignment's own outstanding ${allowance} reservation`,
+        );
+      }
       if (allowance === "claude-code" && required && !remaining?.length) {
         throw new DirectorRefusal(
           "unreadable",
@@ -2164,6 +2177,7 @@ export function claimContinuation(
           assignment,
           usePlanBudget: record.scope.kind !== "prs",
           exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id },
+          continuing: assignment,
           options,
         });
         const next = beginContinuation(record, key, continuationId, nowIso(options), reserved);

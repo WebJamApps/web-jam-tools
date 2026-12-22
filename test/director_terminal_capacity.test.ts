@@ -22,13 +22,17 @@ import { nativeTaskName } from "../src/director/native_handoff.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 import {
+  AFTER,
   balance,
+  continuedRun,
+  endOriginal,
   expectedTotals,
   heldRun,
   NEON,
   OTHER_KEY,
   OTHER_RUN,
   release,
+  replacedContinuation,
   REQUEST,
   reservation,
   RESERVATION_CASES,
@@ -412,6 +416,80 @@ Deno.test("a worker seen running keeps a released amount in use", async () => {
   started.assignments[0].handoffs[0].outcome!.recordedAt = "2026-12-20T09:20:00.000Z";
   assertEquals(activeAllowanceReservations([started]).minimums["agy-gemini"], 0.15);
 });
+
+Deno.test("activity restores the amount of the exact attempt it names", async () => {
+  const both = ["agy-gemini", "codex"] as const;
+  const live = continuedRun(
+    reservation({ "agy-gemini": 0.15, codex: 0.12 }),
+    reservation({ "agy-gemini": 0.05, codex: 0.05 }),
+  );
+  const released = release(live, [...both], "continuation");
+  const gemini = async (
+    run: typeof live,
+    ...externalJobs: Parameters<typeof readReservedAllowances>[0]["externalJobs"]
+  ) => {
+    const read = await readReservedAllowances({
+      coordinatorSessionId: SESSION_A,
+      runs: [run],
+      nativeListing: {},
+      externalJobs,
+    });
+    return [read.counts["agy-gemini"], read.minimums["agy-gemini"]];
+  };
+  const job = { id: "pid:9999", tool: "agy" as const };
+  const session = { ...job, sessionRef: "conversation-1" };
+  assertEquals(await gemini(released), [0, 0]);
+  assertEquals(await gemini(released, { ...job, handoffId: "handoff-1" }), [1, 0.15]);
+  assertEquals(await gemini(released, { ...job, continuationId: "continuation-1" }), [1, 0.05]);
+  assertEquals(await gemini(released, { ...job, continuationId: "unrelated" }), [0, 0]);
+  // Naming the original decides it even when the continuation reserved more.
+  const larger = structuredClone(released);
+  const saved = larger.assignments[0].continuation!.allowanceReservation!;
+  saved.minimums!["agy-gemini"] = 0.2;
+  assertEquals(await gemini(larger, { ...job, handoffId: "handoff-1" }), [1, 0.15]);
+  assertEquals(await gemini(larger, session), [1, 0.2]);
+  // Both turns share the conversation, so the larger amount stays, and only once.
+  assertEquals(await gemini(released, session), [1, 0.15]);
+  assertEquals(await gemini(released, session, { ...session, id: "pid:9998" }), [1, 0.15]);
+  released.assignments[0].worktree = "/tmp/director-attempt-checkout";
+  const anonymous = { ...job, worktree: "/tmp/director-attempt-checkout" };
+  assertEquals(await gemini(released, anonymous), [1, 0.15]);
+  assertEquals(await gemini(released, { ...anonymous, worktree: "/tmp/elsewhere" }), [0, 0]);
+  // While the continuation still holds its amount, that activity is its own.
+  assertEquals(await gemini(live, session), [1, 0.05]);
+  // A continuation that a later one replaced can still be named.
+  assertEquals(
+    await gemini(replacedContinuation(), { ...job, continuationId: "continuation-1" }),
+    [2, 0.2],
+  );
+});
+
+Deno.test("a continuation needs room for the review its assignment still holds", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const attempt = async (codex: number, estimated: boolean) => {
+      const options = fixture.options(SESSION_A, {
+        stateDir: join(fixture.root, crypto.randomUUID(), "director"),
+        readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9], codex: [codex] }),
+        allowanceMinimums: { "agy-gemini": 0.1, codex: 0.05 },
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const saved = await readRun(run.runId, options);
+      assert("record" in saved);
+      const held = heldRun(
+        estimated ? reservation({ "agy-gemini": 0.15, codex: 0.12 }) : undefined,
+      );
+      const { assignments } = endOriginal(release(held, ["agy-gemini"]), AFTER);
+      await saveRecord({ ...saved.record, assignments }, options);
+      await claimContinuation(run.runId, OTHER_KEY, options);
+      const after = await readRun(run.runId, options);
+      assert("record" in after);
+      return activeAllowanceReservations([after.record]).minimums.codex;
+    };
+    await assertRejects(() => attempt(0.119, true), Error, "cannot fit");
+    assertEquals(await attempt(0.12, true), 0.12);
+    await assertRejects(() => attempt(0.9, false), Error, "own outstanding codex");
+  }));
 
 Deno.test("the locked launch and continuation checks read another Director's reservations the same way", () =>
   withDirectorFixture(async (fixture) => {

@@ -6,17 +6,20 @@ import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { CapacityReport } from "./routing.ts";
 import type { DirectorOptions } from "./run.ts";
+import type { PendingReservationRef } from "./terminal_capacity.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
 
 export async function routingCapacity(
   runId: string,
   key: string,
-  readPlan: () => Promise<PlanEvidence>,
+  readPlan: (pending?: PendingReservationRef) => Promise<PlanEvidence>,
   capacity: (allowance: Allowance) => Promise<Capacity>,
   options: DirectorOptions = {},
+  /** A claimed handoff being rechecked; its saved reservation is this request's own cost. */
+  pending?: PendingReservationRef,
 ): Promise<CapacityReport> {
   const { record, identity } = await requireOwnedRun(runId, options);
-  const evidence = await readPlan();
+  const evidence = await readPlan(pending);
   const choices = evidence.choices[key.toLowerCase()] ?? [];
   const contributors = evidence.contributors[key.toLowerCase()];
   const [opus, gemini, codex] = await Promise.all([

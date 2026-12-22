@@ -5,6 +5,7 @@ import {
   attemptReservation,
   beginContinuation,
   newRunRecord,
+  observeContinuation,
   recordHandoffOutcome,
   releaseAllowanceShares,
   type ReservationAllowance,
@@ -20,6 +21,8 @@ const REPO = EPIC_SCOPE.repository;
 export const OTHER_KEY = `${REPO}#9001`;
 const AT = "2026-12-20T09:00:00.000Z";
 export const RELEASED = "2026-12-20T09:10:00.000Z";
+/** After {@link RELEASED}: anything recorded here is newer than the release decision. */
+export const AFTER = "2026-12-20T09:20:00.000Z";
 export const NEON: WorkerRef = { tool: "agy", model: "gemini-4-neon-high", effort: "high" };
 export const TERRA: WorkerRef = { tool: "codex", model: "gpt-6.1-terra", effort: "high" };
 
@@ -55,24 +58,45 @@ export function heldRun(
   return recordHandoffOutcome(intended, OTHER_KEY, "handoff-1", { exitCode: 1 }, AT);
 }
 
+/** The original turn's verified end. */
+export const endOriginal = (run: RunRecord, at = AT): RunRecord =>
+  recordHandoffOutcome(run, OTHER_KEY, "handoff-1", {
+    reportedModel: run.assignments[0].worker.model,
+    sessionRef: "conversation-1",
+    turnStatus: "finished",
+  }, at);
+
+export const proceed = (
+  run: RunRecord,
+  id: string,
+  saved: AllowanceReservation | undefined,
+  at = AT,
+): RunRecord =>
+  beginContinuation(run, OTHER_KEY, id, at, saved ? { allowanceReservation: saved } : undefined);
+
 /** The original turn finished and a follow-up in the same conversation may be running. */
-export function continuedRun(
+export const continuedRun = (
   original: AllowanceReservation,
   continuation: AllowanceReservation | undefined,
   worker = NEON,
-): RunRecord {
-  const ended = recordHandoffOutcome(heldRun(original, worker), OTHER_KEY, "handoff-1", {
-    reportedModel: worker.model,
-    sessionRef: "conversation-1",
-    turnStatus: "finished",
-  }, AT);
-  return beginContinuation(
-    ended,
+): RunRecord => proceed(endOriginal(heldRun(original, worker)), "continuation-1", continuation);
+
+/** The first follow-up released its worker share and never started; a second one is pending. */
+export function replacedContinuation(): RunRecord {
+  const refused = observeContinuation(
+    release(
+      continuedRun(both(), reservation({ "agy-gemini": 0.1, codex: 0.12 })),
+      ["agy-gemini"],
+      "continuation",
+    ),
     OTHER_KEY,
     "continuation-1",
-    AT,
-    continuation ? { allowanceReservation: continuation } : undefined,
+    { notStarted: true },
+    true,
+    undefined,
+    AFTER,
   );
+  return proceed(refused, "continuation-2", followUp(), AFTER);
 }
 
 /** Release the named allowances through the real record operation. */
@@ -130,6 +154,7 @@ export interface ReservationCase {
 }
 
 const both = () => reservation({ "agy-gemini": 0.15, codex: 0.12 });
+const followUp = () => reservation({ "agy-gemini": 0.1, codex: 0.05 });
 
 export const RESERVATION_CASES: ReservationCase[] = [
   {
@@ -165,6 +190,69 @@ export const RESERVATION_CASES: ReservationCase[] = [
     run: releasedContinuation,
     counts: { "agy-gemini": 1, codex: 1 },
     minimums: { "agy-gemini": 0.15, codex: 0.12 },
+    unsized: {},
+  },
+  {
+    name: "a pending review that a smaller continuation estimate follows",
+    run: () =>
+      proceed(
+        endOriginal(release(heldRun(both()), ["agy-gemini"]), AFTER),
+        "continuation-1",
+        followUp(),
+        AFTER,
+      ),
+    counts: { "agy-gemini": 1, codex: 1 },
+    minimums: { "agy-gemini": 0.1, codex: 0.12 },
+    unsized: {},
+  },
+  {
+    name: "a pending review of unknown cost that a continuation follows",
+    run: () =>
+      proceed(
+        endOriginal(release(heldRun(undefined), ["agy-gemini"]), AFTER),
+        "continuation-1",
+        followUp(),
+        AFTER,
+      ),
+    counts: { "agy-gemini": 1, codex: 1 },
+    minimums: { "agy-gemini": 0.1 },
+    unsized: { codex: 1 },
+  },
+  {
+    name: "a pending review from a continuation that was replaced",
+    run: replacedContinuation,
+    counts: { "agy-gemini": 1, codex: 1 },
+    minimums: { "agy-gemini": 0.1, codex: 0.12 },
+    unsized: {},
+  },
+  {
+    name: "a released original that later reports a session without its model",
+    run: () =>
+      recordHandoffOutcome(
+        release(heldRun(both()), ["agy-gemini"]),
+        OTHER_KEY,
+        "handoff-1",
+        { sessionRef: "conversation-1", turnStatus: "finished" },
+        AFTER,
+      ),
+    counts: { "agy-gemini": 1, codex: 1 },
+    minimums: { "agy-gemini": 0.15, codex: 0.12 },
+    unsized: {},
+  },
+  {
+    name: "a released continuation that may have started after all",
+    run: () =>
+      observeContinuation(
+        release(continuedRun(both(), followUp()), ["agy-gemini"], "continuation"),
+        OTHER_KEY,
+        "continuation-1",
+        { exitCode: 1 },
+        false,
+        undefined,
+        AFTER,
+      ),
+    counts: { "agy-gemini": 1, codex: 1 },
+    minimums: { "agy-gemini": 0.1, codex: 0.05 },
     unsized: {},
   },
   {

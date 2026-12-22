@@ -661,7 +661,7 @@ export async function readAssessedPlan(
   discover: DiscoveryProducer,
   options: DirectorOptions = {},
   source: PlanSource = githubPlanSource(options.env),
-  excludeOwnIntended?: { key: string; worker?: WorkerRef },
+  excludeOwnIntended?: { key: string; worker?: WorkerRef; handoffId?: string },
 ): Promise<PlanEvidence> {
   const { record } = await requireOwnedRun(runId, options);
   const saved = record.planJudgments as SavedJudgments | undefined;
@@ -710,7 +710,12 @@ export async function readAssessedPlan(
   const currentTerminal = await resolveTerminalOrigin(options);
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
   const exclude = excludeOwnIntended
-    ? { runId, key: excludeOwnIntended.key, onlyIntended: true }
+    ? {
+      runId,
+      key: excludeOwnIntended.key,
+      ...(excludeOwnIntended.handoffId ? { handoffId: excludeOwnIntended.handoffId } : {}),
+      onlyIntended: true,
+    }
     : undefined;
   const terminalReport = await countTerminalLiveJobs({
     currentTerminal,

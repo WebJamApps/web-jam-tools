@@ -36,6 +36,7 @@ import {
   NEON,
   OTHER_KEY,
   OTHER_RUN,
+  replacedContinuation,
   reservation,
   TERRA,
 } from "./support/director_reservation_fixture.ts";
@@ -1133,6 +1134,62 @@ Deno.test("an original turn and its continuation are released separately", () =>
       ),
     "still depends",
   );
+});
+
+Deno.test("the next continuation keeps the replaced one's release evidence", () => {
+  const saved = parseRunRecord(
+    JSON.parse(JSON.stringify(replacedContinuation())),
+    OTHER_RUN,
+  );
+  const assignment = saved.assignments[0];
+  assertEquals(assignment.continuation?.id, "continuation-2");
+  const [earlier] = assignment.settledContinuations!;
+  assertEquals([earlier.id, earlier.attempted], ["continuation-1", false]);
+  assertEquals(earlier.allowanceReservation.minimums, { "agy-gemini": 0.1, codex: 0.12 });
+  assertEquals(
+    earlier.allowanceReservation.releases?.map((item) => [item.allowance, item.amount]),
+    [
+      ["agy-gemini", 0.1],
+    ],
+  );
+  // Its pending review can still be settled, by naming that continuation.
+  const request = releaseRequest({
+    worker: { ...NEON, sessionRef: "conversation-1" },
+    continuationId: "continuation-1",
+    shares: [{ allowance: "codex", roles: ["reviewer"], amount: 0.12 }],
+  });
+  const after = releaseAllowanceShares(saved, request, LATER);
+  assertEquals(
+    after.assignments[0].settledContinuations![0].allowanceReservation.releases?.length,
+    2,
+  );
+  assertEquals(after.assignments[0].continuation, assignment.continuation);
+  rule(
+    () => releaseAllowanceShares(saved, { ...request, continuationId: "unknown" }, LATER),
+    "current continuation",
+  );
+  for (
+    const change of [
+      { id: "continuation-2" },
+      { attempted: "no" },
+      { allowanceReservation: undefined },
+    ]
+  ) {
+    const forged = structuredClone(saved);
+    Object.assign(forged.assignments[0].settledContinuations![0], change);
+    assertThrows(() => parseRunRecord(forged, OTHER_RUN), Error, "settledContinuations");
+  }
+});
+
+Deno.test("a whole release needs a real time and cannot join separate releases", () => {
+  const partly = releaseAllowanceShares(held(), releaseRequest(), LATER);
+  for (
+    const [run, releasedAt] of [[held(), "invalid"], [partly, "invalid"], [partly, LATER]] as const
+  ) {
+    const forged = structuredClone(run);
+    forged.assignments[0].handoffs[0].allowanceReservation!.releasedAt = releasedAt;
+    assertThrows(() => parseRunRecord(forged, OTHER_RUN), Error, "releasedAt");
+  }
 });
 
 Deno.test("a released reservation cannot start, continue or be copied to another attempt", () => {
