@@ -64,10 +64,10 @@ export function checkNoCredentialLiteral(body: string): GuardResult {
   return { ok: true };
 }
 
-/** A non-blank line a reader sees outside a fenced code block. */
+/** A non-blank line a reader sees outside fenced code blocks and HTML comments. */
 interface VisibleLine {
   lineNum: number;
-  /** The line as written, without trailing spaces. */
+  /** The line as written, without comments or trailing spaces. */
   text: string;
   /** False inside a quotation, and when indented far enough to be code. */
   canBeForm: boolean;
@@ -78,8 +78,8 @@ interface VisibleLine {
 function visibleLines(body: string): VisibleLine[] {
   const visible: VisibleLine[] = [];
   for (const line of markdownContentLines(body.split(/\r?\n/))) {
-    const text = line.line.trimEnd();
-    if (line.fenced || !text) continue;
+    const text = line.line.replace(/<!--.*?-->/g, "").trimEnd();
+    if (line.fenced || line.commented || !text) continue;
     const canBeForm = line.quoteDepth === 0 && line.indent < 4;
     visible.push({ lineNum: line.lineNum, text, canBeForm, nested: line.inListItem });
   }
@@ -415,7 +415,9 @@ function needBullet(form: ParsedForm, heading: string, bullet: string): string |
 function needNone(form: ParsedForm, heading: string): string | undefined {
   const index = findSection(form, heading);
   if (index < 0) return `missing "${heading}" with "✅ None"`;
-  return form.sections[index].lines.some((line) => line.text.includes("✅ None"))
+  // A comment inside a paragraph can run over several of its lines.
+  const text = form.sections[index].lines.map((line) => line.text).join("\n");
+  return text.replace(/<!--[\s\S]*?-->/g, "").includes("✅ None")
     ? undefined
     : `"${heading}" must contain "✅ None"`;
 }

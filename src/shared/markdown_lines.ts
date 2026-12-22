@@ -1,170 +1,133 @@
-interface OpenFenceState {
-  char: "`" | "~";
-  length: number;
+/** A fenced code block or an HTML comment whose closing line has not been read yet. */
+interface OpenBlock {
+  /** The fence that opened a code block, or undefined for a comment. */
+  fence?: string;
   quoteDepth: number;
   listIndent: number;
 }
 
+/**
+ * Writes the tabs before a line's text as the spaces they stand for, so that indentation can be
+ * counted in columns. A tab reaches the next multiple of four columns, and may follow a quotation
+ * or list marker as well as start the line.
+ */
+function expandLeadingTabs(line: string): string {
+  let expanded = "";
+  let rest = line;
+  while (true) {
+    const token = rest.match(/^(?: +|\t|>|(?:[-+*]|\d{1,9}[.)])(?=[ \t]))/)?.[0];
+    if (!token) return expanded + rest;
+    expanded += token === "\t" ? " ".repeat(4 - expanded.length % 4) : token;
+    rest = rest.slice(token.length);
+  }
+}
+
 function peelBlockQuotes(
   line: string,
-  maxQuotes?: number,
+  maxQuotes = Infinity,
 ): { quoteDepth: number; content: string } {
-  let rest = line;
+  let content = line;
   let quoteDepth = 0;
-  while (maxQuotes === undefined || quoteDepth < maxQuotes) {
-    const match = rest.match(/^\s{0,3}>(?: ?)(.*)$/);
-    if (!match) break;
+  while (quoteDepth < maxQuotes) {
+    const marker = content.match(/^ {0,3}> ?/)?.[0];
+    if (!marker) break;
     quoteDepth++;
-    rest = match[1];
+    content = content.slice(marker.length);
   }
-  return { quoteDepth, content: rest };
+  return { quoteDepth, content };
 }
 
-function columnWidth(text: string): number {
-  let cols = 0;
-  for (const ch of text) {
-    if (ch === "\t") {
-      cols += 4 - (cols % 4);
-    } else {
-      cols++;
-    }
-  }
-  return cols;
+const isBlank = (text: string): boolean => !/\S/.test(text);
+const indentOf = (text: string): number => text.length - text.replace(/^ +/, "").length;
+
+function openingFence(text: string): string | undefined {
+  return text.match(/^ {0,3}(`{3,}(?!.*`)|~{3,})/)?.[1];
 }
 
-function leadingIndentWidth(text: string): number {
-  let indent = 0;
-  for (const ch of text) {
-    if (ch === " ") {
-      indent++;
-    } else if (ch === "\t") {
-      indent += 4 - (indent % 4);
-    } else {
-      break;
-    }
-  }
-  return indent;
+function closesFence(text: string, fence: string): boolean {
+  const run = text.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/)?.[1];
+  return run !== undefined && run[0] === fence[0] && run.length >= fence.length;
 }
 
-function stripIndentColumns(text: string, maxCols: number): string {
-  if (maxCols <= 0) return text;
-  let cols = 0;
-  let idx = 0;
-  while (idx < text.length && cols < maxCols) {
-    const ch = text[idx];
-    if (ch === " ") {
-      cols++;
-      idx++;
-    } else if (ch === "\t") {
-      const step = 4 - (cols % 4);
-      if (cols + step <= maxCols) {
-        cols += step;
-        idx++;
-      } else {
-        const remainSpaces = " ".repeat(cols + step - maxCols);
-        return remainSpaces + text.slice(idx + 1);
-      }
-    } else {
-      break;
-    }
-  }
-  return text.slice(idx);
-}
-
-function parseOpeningFence(text: string): { char: "`" | "~"; length: number } | null {
-  const match = text.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
-  if (!match) return null;
-  const fenceRun = match[1];
-  const infoString = match[2];
-  const fenceChar = fenceRun[0] as "`" | "~";
-  if (fenceChar === "`" && infoString.includes("`")) {
-    return null;
-  }
-  return { char: fenceChar, length: fenceRun.length };
+/** The columns a list marker and the space after it take, or 0 when the text starts no item. */
+function listMarkerWidth(text: string): number {
+  const match = text.match(/^( {0,3}(?:[-+*]|\d{1,9}[.)]))( +|$)/);
+  const divider = /^ {0,3}([-*])(?: *\1){2,} *$/.test(text);
+  if (!match || divider) return 0;
+  const [whole, marker, space] = match;
+  // An item that starts blank or with indented code keeps only one of the spaces.
+  return space.length > 4 || isBlank(text.slice(whole.length)) ? marker.length + 1 : whole.length;
 }
 
 /**
- * Walks Markdown content while tracking fences inside list items and blockquotes. `inListItem`
- * says whether an earlier line's list item holds the line, and `indent` is the line's indentation
- * within that item. At four or more columns the line is an indented code block or a paragraph's
- * continuation, never a heading or a list item.
+ * Walks Markdown content while tracking fences and HTML comments inside list items and blockquotes.
+ * `commented` marks the lines of a comment that starts its own line, which a reader never sees.
+ * `inListItem` says whether an earlier line's list item holds the line, and `indent` is the line's
+ * indentation within that item. At four or more columns the line is an indented code block or a
+ * paragraph's continuation, never a heading or a list item. In `content` the indentation is spaces.
  */
 export function* markdownContentLines(lines: readonly string[]) {
-  let openFence: OpenFenceState | null = null;
+  let open: OpenBlock | null = null;
   // The content indents of the open list items, outermost first, at each quotation depth.
   const listIndentsByDepth = new Map<number, number[]>();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const lineNum = i + 1;
+    const expanded = expandLeadingTabs(line);
 
-    if (openFence !== null) {
-      const peeled = peelBlockQuotes(line, openFence.quoteDepth);
-      if (peeled.quoteDepth < openFence.quoteDepth) {
-        openFence = null;
-      } else {
-        const isBlank = !/\S/.test(peeled.content);
-        if (
-          !isBlank &&
-          openFence.listIndent > 0 &&
-          leadingIndentWidth(peeled.content) < openFence.listIndent
-        ) {
-          openFence = null;
-        } else {
-          const inner = stripIndentColumns(peeled.content, openFence.listIndent);
-          const closeMatch = inner.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
-          if (
-            closeMatch &&
-            closeMatch[1][0] === openFence.char &&
-            closeMatch[1].length >= openFence.length
-          ) {
-            openFence = null;
-          } else {
-            yield {
-              lineNum,
-              line,
-              content: inner,
-              quoteDepth: peeled.quoteDepth,
-              fenced: true,
-              inListItem: openFence.listIndent > 0,
-              indent: leadingIndentWidth(inner),
-            };
-          }
-          continue;
-        }
-      }
-    }
-
-    const { quoteDepth, content } = peelBlockQuotes(line);
-    const isBlank = !/\S/.test(content);
-    const indent = leadingIndentWidth(content);
-    const listIndents = listIndentsByDepth.get(quoteDepth) ?? [];
-    listIndentsByDepth.set(quoteDepth, listIndents);
-    while (!isBlank && indent < (listIndents.at(-1) ?? 0)) listIndents.pop();
-    const containerIndent = listIndents.at(-1) ?? 0;
-
-    const listMarkerMatch = content.match(/^(\s{0,3}(?:[-+*]|\d{1,9}[.)])\s+)(.*)$/);
-    if (listMarkerMatch) {
-      const markerIndent = columnWidth(listMarkerMatch[1]);
-      listIndents.push(markerIndent);
-      const markerFence = parseOpeningFence(listMarkerMatch[2]);
-      if (markerFence) {
-        openFence = { ...markerFence, quoteDepth, listIndent: markerIndent };
-        continue;
-      }
-    } else {
-      const fenceCandidate = containerIndent > 0 && indent >= containerIndent
-        ? stripIndentColumns(content, containerIndent)
-        : content;
-      const fence = parseOpeningFence(fenceCandidate);
-      if (fence) {
-        openFence = {
-          ...fence,
+    if (open !== null) {
+      const { fence, quoteDepth, listIndent }: OpenBlock = open;
+      const peeled = peelBlockQuotes(expanded, quoteDepth);
+      // The block also ends where the quotation or list item holding it ends.
+      if (
+        peeled.quoteDepth === quoteDepth &&
+        (isBlank(peeled.content) || indentOf(peeled.content) >= listIndent)
+      ) {
+        const inner = peeled.content.slice(listIndent);
+        const fenced = fence !== undefined;
+        if (fenced ? closesFence(inner, fence) : inner.includes("-->")) open = null;
+        if (fenced && open === null) continue;
+        yield {
+          lineNum,
+          line,
+          content: inner,
           quoteDepth,
-          listIndent: indent >= containerIndent ? containerIndent : 0,
+          fenced,
+          commented: !fenced,
+          inListItem: listIndent > 0,
+          indent: indentOf(inner),
         };
         continue;
       }
+      open = null;
     }
+
+    const { quoteDepth, content } = peelBlockQuotes(expanded);
+    const indent = indentOf(content);
+    // A line ends the deeper quotations, and the list items it is not indented far enough for.
+    for (const [depth, indents] of listIndentsByDepth) {
+      const outer = depth === quoteDepth ? content : peelBlockQuotes(expanded, depth).content;
+      if (depth > quoteDepth) listIndentsByDepth.delete(depth);
+      else while (!isBlank(outer) && indentOf(outer) < (indents.at(-1) ?? 0)) indents.pop();
+    }
+    const listIndents = listIndentsByDepth.get(quoteDepth) ?? [];
+    listIndentsByDepth.set(quoteDepth, listIndents);
+    const containerIndent = listIndents.at(-1) ?? 0;
+
+    let listIndent = containerIndent;
+    let width: number;
+    while ((width = listMarkerWidth(content.slice(listIndent))) > 0) {
+      listIndent += width;
+      listIndents.push(listIndent);
+    }
+    const inner = content.slice(listIndent);
+    const fence = openingFence(inner);
+    if (fence) {
+      open = { fence, quoteDepth, listIndent };
+      continue;
+    }
+    const commented = /^ {0,3}<!--/.test(inner);
+    if (commented && !inner.includes("-->")) open = { quoteDepth, listIndent };
 
     const inListItem = containerIndent > 0 && indent >= containerIndent;
     yield {
@@ -173,6 +136,7 @@ export function* markdownContentLines(lines: readonly string[]) {
       content,
       quoteDepth,
       fenced: false,
+      commented,
       inListItem,
       indent: inListItem ? indent - containerIndent : indent,
     };

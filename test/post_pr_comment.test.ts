@@ -789,6 +789,8 @@ const FOLLOW_UP_FORM_CASES: ReadonlyArray<readonly [string, string, string | nul
     ["in a fenced example", "```md\n## PR Review Summary\n**Approved**\n```"],
     ["in a longer fence", "````md\n```\n## PR Review Summary\n```\n````"],
     ["in an indented code block", "    ## PR Review Summary"],
+    ["in a fence holding a tabbed fence", "```\n\t```\n## PR Review Summary\n```"],
+    ["in an HTML comment", "<!--\n## PR Review Summary\n-->"],
     ["in a quotation", "> ## PR Review Summary"],
     ["in a sentence", "The `## PR Review Summary` heading is now checked."],
   ].map(([where, quoted]) =>
@@ -796,6 +798,14 @@ const FOLLOW_UP_FORM_CASES: ReadonlyArray<readonly [string, string, string | nul
       `F14 quoting the review heading ${where}`,
       `## PR Fix Summary\n\nFixed both items.\n\n${quoted}\n\n🤖 Fixed by Claude Code — Claude Opus`,
       null,
+    ] as const
+  ),
+  // Text that only looks like the start of a fence or a comment hides nothing after it.
+  ...["\t```", "-     ```", "    <!--", "```\n<!--\n```", "- <!--"].map((before) =>
+    [
+      `a follow-up with no finding after ${JSON.stringify(before)}`,
+      `${before}\n## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon`,
+      'missing "### 🟡 Suggestions"',
     ] as const
   ),
   // A real review heading is one however it is spaced or capitalized.

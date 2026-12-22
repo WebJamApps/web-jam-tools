@@ -648,6 +648,61 @@ const REVIEW_FORM_CASES: ReadonlyArray<readonly [string, string, string | null]>
     changedF1(F1_MUST_FIX, "    ### Must Fix Items\n    ✅ None"),
     'missing "### Must Fix Items"',
   ],
+  // A tab reaches column four, so these lines neither close nor open a fence.
+  ...["\t```", " \t```", "  \t```"].map((tabbed) =>
+    [
+      `the Must Fix section only inside a fence holding ${JSON.stringify(tabbed)}`,
+      changedF1(F1_MUST_FIX, `\`\`\`\n${tabbed}\n${F1_MUST_FIX}\n\`\`\``),
+      'missing "### Must Fix Items"',
+    ] as const
+  ),
+  [
+    "the reviewer line inside a fence holding a tabbed fence",
+    changedF1(F1_REVIEWER, `\`\`\`\n\t\`\`\`\n${F1_REVIEWER}`),
+    'missing the "🤖 Reviewed by <tool> — <model>" line',
+  ],
+  [
+    "a tabbed fence that is only indented code",
+    changedF1("### Nits", "\t```\n\n### Nits"),
+    null,
+  ],
+  [
+    "the Must Fix section only inside an HTML comment",
+    changedF1(F1_MUST_FIX, `<!--\n${F1_MUST_FIX}\n-->`),
+    'missing "### Must Fix Items"',
+  ],
+  [
+    "a fence inside an HTML comment that hides the Must Fix section",
+    changedF1(F1_MUST_FIX, `<!--\n\`\`\`\n-->\n<!--\n${F1_MUST_FIX}\n-->`),
+    'missing "### Must Fix Items"',
+  ],
+  ...["<!-- ✅ None -->", "Nothing. <!-- ✅ None -->", "Nothing. <!--\n✅ None\n-->"].map((none) =>
+    [
+      `a Must Fix section saying ${JSON.stringify(none)}`,
+      changedF1(F1_MUST_FIX, `### Must Fix Items\n${none}`),
+      '"### Must Fix Items" must contain "✅ None"',
+    ] as const
+  ),
+  [
+    "a finding whose text is only a comment",
+    changedF1("### Suggestions\n✅ None", "### 🟡 Suggestions\n- 🟡 <!-- text -->"),
+    '"### 🟡 Suggestions" needs at least one "- 🟡 " bullet line',
+  ],
+  [
+    "the reviewer line inside an unclosed HTML comment",
+    changedF1(F1_REVIEWER, `<!--\n${F1_REVIEWER}`),
+    'missing the "🤖 Reviewed by <tool> — <model>" line',
+  ],
+  [
+    "commented template text beside a whole form",
+    changedF1("### Nits", `<!-- keep Nits last -->\n<!--\n### Nits\n- ${BAD_ROW}\n-->\n\n### Nits`),
+    null,
+  ],
+  [
+    "a comment marker shown inside a fence",
+    changedF1("### Nits", "```html\n<!--\n```\n\n### Nits"),
+    null,
+  ],
   [
     "an unclosed fence before the reviewer line",
     changedF1(F1_REVIEWER, `\`\`\`\n${F1_REVIEWER}`),
