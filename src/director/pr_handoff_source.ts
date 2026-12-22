@@ -1,4 +1,5 @@
 /** Production evidence for a guarded, independent PR review handoff. */
+import { launchReservations } from "./codex_reservation_override.ts";
 import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
@@ -9,7 +10,6 @@ import {
   type readNativeWorkers,
 } from "./native_capacity.ts";
 import {
-  activeAllowanceReservations,
   allowanceFitsWithReservations,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
@@ -145,7 +145,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     },
     inspect: queue.inspect,
     async select(repository, number, worker, skill, directReview): Promise<PrSelection> {
-      const { identity } = await requireOwnedRun(runId, options);
+      const { identity, record } = await requireOwnedRun(runId, options);
       const runs = await listRuns(options);
       if (runs.some((entry) => "unreadable" in entry)) {
         throw new Error("Workstream ownership is unreadable");
@@ -270,7 +270,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         reviewerAvailable = skill === "pr-review" || reviewCheck.status === "available";
         if (options.readAllowanceBalances && (available || reviewerAvailable)) {
           const balances = await options.readAllowanceBalances();
-          const reserved = activeAllowanceReservations(runRecords, exclude);
+          const reserved = await launchReservations(record, options, runRecords, exclude);
           if (available && workerAllowance && balances[workerAllowance]?.length) {
             available = allowanceFitsWithReservations({
               remaining: balances[workerAllowance]!,
