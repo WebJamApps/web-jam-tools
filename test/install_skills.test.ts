@@ -502,11 +502,15 @@ Deno.test("installSkills installs all skills, migrates legacy backups, and prune
 
   const expectedSkills: string[] = [];
   for await (const entry of Deno.readDir(join(REPO_DIR, "skills"))) {
-    if (entry.isDirectory) expectedSkills.push(entry.name);
+    if (entry.isDirectory && entry.name !== "director") expectedSkills.push(entry.name);
   }
   assertEquals(result.success, true);
   assertEquals(result.skillsCount, expectedSkills.length);
   assertEquals(expectedSkills.includes("clc"), true);
+  assertEquals((await Deno.stat(join(REPO_DIR, "skills", "director"))).isDirectory, true);
+  for (const dest of [claudeDest, agyDest]) {
+    await assertRejects(() => Deno.lstat(join(dest, "director")), Deno.errors.NotFound);
+  }
 
   // Check legacy backups were migrated OUT of claudeDest
   let legacyExistsInClaude = false;
@@ -551,7 +555,7 @@ Deno.test("installSkills installs all skills, migrates legacy backups, and prune
   }
   assertFalse(expiredExists, "Expired backup must be pruned");
 
-  // Verify all skills are symlinked in both destinations
+  // Verify all applicable skills are symlinked in both destinations
   for (const skill of expectedSkills) {
     const claudeLink = join(claudeDest, skill);
     const claudeStat = await Deno.lstat(claudeLink);
