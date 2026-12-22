@@ -5,12 +5,7 @@ import { readCodexIdentity, readCodexSession } from "../shared/codex_running_mod
 import { matchesNativeSpawn, verifyAgyWorktree, verifyRepairWorktree } from "./dispatch.ts";
 import { type CodexWorkerIdentity, DirectorRefusal, verifyCodexWorker } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
-import {
-  NATIVE_NOTICE_PREFIX,
-  type NativeEvent,
-  parseEvidence,
-  sessionEvents,
-} from "./native_continue.ts";
+import { type NativeEvent, parseEvidence, sessionEvents } from "./native_continue.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubPullRequests } from "./pull_requests.ts";
@@ -374,7 +369,11 @@ async function verifyParentHistory(
       !item || item.type !== "CommandExecution" || item.status !== "completed" ||
       item.exit_code !== 0 || typeof item.aggregated_output !== "string"
     ) continue;
-    const trimmed = item.aggregated_output.trim();
+    // Deno prints its task banner on the same stream as the JSON result.
+    const trimmed = item.aggregated_output.trim().replace(
+      /^Task director bash -c [^\r\n]+\r?\n\s*/,
+      "",
+    );
     if (!trimmed.startsWith("{")) continue;
     let parsed: unknown;
     try {
@@ -516,8 +515,9 @@ async function verifyParentHistory(
     );
   }
   if (
-    followup.message.startsWith(NATIVE_NOTICE_PREFIX) &&
-    followupMessageDigest !== native.noticeDigest
+    followup.message !== notice &&
+    (followup.message.length % 4 !== 0 ||
+      !/^gAAAAA[A-Za-z0-9_-]{92,}={0,2}$/.test(followup.message))
   ) {
     throw new DirectorRefusal(
       "conflict",
