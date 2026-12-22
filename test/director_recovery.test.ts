@@ -1812,7 +1812,7 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
       const worker: WorkerRef = tool === "codex"
         ? { tool, model: "gpt-6.1-terra", effort: "high" }
         : tool === "claude-code"
-        ? { tool, model: "claude-sonnet-5-5", effort: "high", ultracode: false }
+        ? { tool, model: "claude-sonnet-5-6", effort: "high", ultracode: false }
         : { tool, model: "gemini-4-hydrogen-high", effort: "high" };
       const handoffId = crypto.randomUUID();
       const claim = await claimPullRequestAction(
@@ -1977,30 +1977,6 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
       assertEquals(afterCrash.record.recoveryHolds, [claim.key.toLowerCase(), unrelatedHold]);
       assertEquals(afterCrash.record.prRecoveryDecisions ?? [], []);
 
-      // 7. Permitted retry releases ONCE, records outcome on original attempt, preserves unrelated hold.
-      await tryReconcile();
-      const released = await readRun(run.runId, director);
-      assert("record" in released);
-      assertEquals(released.record.recoveryHolds, [unrelatedHold]);
-      assertEquals(released.record.assignments[0].status, "failed");
-      assertEquals(
-        released.record.assignments[0].handoffs[0].outcome?.reason,
-        "The worker never started",
-      );
-      assertEquals(released.record.prRecoveryDecisions?.length, 1);
-      assertEquals(released.record.prRecoveryDecisions?.[0].decision, "unused-repair-released");
-      assertEquals(released.record.prRecoveryDecisions?.[0].head, oldHead);
-      assertEquals(released.record.prRecoveryDecisions?.[0].observedHead, newHead);
-      assertEquals(released.record.prRecoveryDecisions?.[0].observedBaseTip, newTip);
-      assertEquals(
-        released.record.pullRequests?.map((item) => item.pullRequest.number),
-        [10, 11, 12],
-      );
-
-      // 8. Second reconcile fails cleanly (released exactly once).
-      await assertRejects(() => tryReconcile(), Error, "no recovery hold");
-
-      // 9. Queue reassessment after release verifies preserved checkout and returns PR to review in order.
       const observedStopped: Record<number, string | undefined> = {};
       const queueSource = githubQueueSource(
         run.runId,
@@ -2045,6 +2021,55 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
         undefined,
         () => Promise.resolve(digest),
       );
+      const installed = () =>
+        directorCommand(["reconcile-held", run.runId, claim.key], {
+          director: { ...director, readAgyProcesses: () => Promise.resolve([]) },
+          prHandoffSource: {
+            pullRequests,
+            inspect: queueSource.inspect,
+            checkout: () => Promise.resolve(digest),
+            stopped: () => Promise.resolve(true),
+            select: () => {
+              throw new Error("Unexpected worker selection");
+            },
+          },
+          recoveryInspect: () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+          repairCheckoutDependencies: {
+            inspectLocalWork: () =>
+              Promise.resolve({
+                indexClean: true,
+                separatePatches: [],
+                pendingWrites: [],
+              }),
+          },
+        });
+      livePr11 = { ...pr11New, headBranch: "different" };
+      await assertRejects(installed, Error, "does not authorize");
+      livePr11 = pr11New;
+      // 7. Permitted retry releases ONCE, records outcome on original attempt, preserves unrelated hold.
+      await installed();
+      const released = await readRun(run.runId, director);
+      assert("record" in released);
+      assertEquals(released.record.recoveryHolds, [unrelatedHold]);
+      assertEquals(released.record.assignments[0].status, "failed");
+      assertEquals(
+        released.record.assignments[0].handoffs[0].outcome?.reason,
+        "The worker never started",
+      );
+      assertEquals(released.record.prRecoveryDecisions?.length, 1);
+      assertEquals(released.record.prRecoveryDecisions?.[0].decision, "unused-repair-released");
+      assertEquals(released.record.prRecoveryDecisions?.[0].head, oldHead);
+      assertEquals(released.record.prRecoveryDecisions?.[0].observedHead, newHead);
+      assertEquals(released.record.prRecoveryDecisions?.[0].observedBaseTip, newTip);
+      assertEquals(
+        released.record.pullRequests?.map((item) => item.pullRequest.number),
+        [10, 11, 12],
+      );
+
+      // 8. Second reconcile fails cleanly (released exactly once).
+      await assertRejects(() => tryReconcile(), Error, "no recovery hold");
+
+      // 9. Queue reassessment after release verifies preserved checkout and returns PR to review in order.
       const queue = await refreshReviewQueue(run.runId, queueSource, undefined, director);
       assertEquals(observedStopped[11], "/tmp/fix-pr-11");
       assertEquals(
@@ -2105,7 +2130,7 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
           perTurnEffort: "high",
           message: {
             role: "assistant",
-            model: "claude-sonnet-5-5",
+            model: "claude-sonnet-5-6",
             stop_reason: "end_turn",
             content: [{ type: "text", text: "Paused for continuation." }],
           },
@@ -2116,10 +2141,10 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
       repository: repo,
       number: 2355,
       skill: "work-issue",
-      worker: { tool: "claude-code", model: "claude-sonnet-5-5", effort: "high", ultracode: false },
+      worker: { tool: "claude-code", model: "claude-sonnet-5-6", effort: "high", ultracode: false },
     }, director);
     await recordOutcome(run.runId, claudeClaim.key, claudeClaim.handoffId, {
-      reportedModel: "claude-sonnet-5-5",
+      reportedModel: "claude-sonnet-5-6",
       sessionRef: claudeSession,
       observedEffort: "high",
       observedUltracode: "off",
@@ -2163,7 +2188,7 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
               perTurnEffort: "high",
               message: {
                 role: "assistant",
-                model: "claude-sonnet-5-5",
+                model: "claude-sonnet-5-6",
                 stop_reason: "end_turn",
                 content: [{ type: "text", text: "Completed issue continuation." }],
               },
@@ -2173,7 +2198,7 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
         );
         return {
           evidence: {
-            reportedModel: "claude-sonnet-5-5",
+            reportedModel: "claude-sonnet-5-6",
             sessionRef: claudeSession,
             observedEffort: "high",
             observedUltracode: "off" as const,

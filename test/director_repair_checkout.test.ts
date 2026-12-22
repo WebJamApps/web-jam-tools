@@ -905,6 +905,36 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       Deno.realPath,
       claimId,
     );
+    // Exercise the installed process reader with a harmless local stand-in.
+    const stub = join(fx.root, "agy");
+    await Deno.writeTextFile(stub, "#!/bin/bash\nread -r -t 60 line\n", { mode: 0o700 });
+    const child = new Deno.Command(stub, { cwd: checkoutPath, stdin: "piped" }).spawn();
+    try {
+      await assertRejects(
+        () =>
+          directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+            director: fx.options(SESSION_A, { now: () => clock }),
+            queueSource: reconcileSource,
+          }),
+        Error,
+        "worker process is active",
+      );
+    } finally {
+      await child.stdin.close();
+      await child.status;
+    }
+    const approved = await readRun(run.runId, director);
+    assert("record" in approved);
+    approved.record.approvals.push({
+      id: crypto.randomUUID(),
+      action: "force-push",
+      scope: "force-push",
+      target: [repo + "#" + number, "feature", oldHead, "f".repeat(40), oldTip].join(" "),
+      sessionId: SESSION_A,
+      recordedAt: clock.toISOString(),
+      consumedAt: clock.toISOString(),
+    });
+    await saveRecord(approved.record, director);
     await assertRejects(
       () =>
         directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
@@ -1003,7 +1033,6 @@ for (
     "possible-launch-process",
     "consumed-claim",
     "changed-index",
-    "separate-patch-record",
     "separate-patch-sibling",
     "separate-patch-checkpoint",
     "local-edits-unstaged",
@@ -1012,7 +1041,6 @@ for (
     "pending-write-review-post",
     "pending-write-force-push",
     "pending-write-comment-file",
-    "pending-write-record",
     "unreadable-checkout",
     "unreadable-remote-read",
     "unreadable-remote-basetip",
@@ -1200,9 +1228,6 @@ for (
         await Deno.writeTextFile(join(checkoutPath, "b.ts"), "export const b = 99;\n");
         await runRealGit(checkoutPath, ["add", "b.ts"]);
         await Deno.writeTextFile(join(checkoutPath, "b.ts"), "export const b = 1;\n");
-      } else if (deniedCase === "separate-patch-record") {
-        stored.record.repairCheckouts![0].patches = ["/tmp/neon-2461-separate.patch"];
-        await saveRecord(stored.record, director);
       } else if (deniedCase === "separate-patch-sibling") {
         await Deno.writeTextFile(siblingPatch, "diff --git a/b.ts b/b.ts\n");
       } else if (deniedCase === "separate-patch-checkpoint") {
@@ -1242,13 +1267,6 @@ for (
         await saveRecord(stored.record, director);
       } else if (deniedCase === "pending-write-comment-file") {
         await Deno.writeTextFile(siblingComment, "Prepared comment\n");
-      } else if (deniedCase === "pending-write-record") {
-        stored.record.pendingWrites = [{
-          repository: repo,
-          number,
-          status: "pushing",
-        }];
-        await saveRecord(stored.record, director);
       } else if (deniedCase === "unreadable-checkout") {
         await Deno.remove(checkoutPath, { recursive: true });
       }

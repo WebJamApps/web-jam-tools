@@ -409,8 +409,6 @@ export interface RunRecord {
     path: string;
     status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
     digest?: string;
-    /** Separate patch files registered with this repair checkout, if any. */
-    patches?: string[];
     /** Recorded outcome when an unused reservation is released after the source head changed. */
     release?: RepairCheckoutRelease;
   }>;
@@ -1397,14 +1395,6 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       ) {
         fail("repairCheckouts", "invalid or duplicate claim");
       }
-      if (claim.patches !== undefined) {
-        for (const patch of list(claim.patches, "repairCheckouts.patches")) {
-          const patchPath = text(patch, "repairCheckouts.patches[]");
-          if (patchPath.trim().length === 0 || /[\r\n\0]/.test(patchPath)) {
-            fail("repairCheckouts.patches", "must contain clean non-empty paths");
-          }
-        }
-      }
       if (claim.release !== undefined) {
         if (status !== "cancelled" || !isObj(claim.release)) {
           fail("repairCheckouts.release", "applies only to a cancelled unused reservation");
@@ -2019,59 +2009,14 @@ export function hasPendingWriteForPr(
       const targetsPr = target === repoPrPrefix || target.startsWith(`${repoPrPrefix} `);
       if (!targetsPr) return false;
       if (!approval.consumedAt) return true;
-      return !!reservedHead && target.includes(reservedHead.toLowerCase());
+      // A later claim at the pushed commit proves this write landed.
+      const [, , local, remote, base, extra] = target.split(" ");
+      if (extra || ![local, remote, base].every((oid) => /^[0-9a-f]{40}$/.test(oid))) return true;
+      return !reservedHead ||
+        (reservedHead.toLowerCase() !== local && reservedHead.toLowerCase() === remote);
     })
   ) {
     return true;
-  }
-  const terminalWriteStatuses = new Set(["completed", "cancelled", "failed", "posted", "pushed"]);
-  for (const field of ["pendingWrites", "repairPushes", "draftTransitions"] as const) {
-    const raw = record[field];
-    if (raw === undefined) continue;
-    if (!Array.isArray(raw)) return true;
-    for (const entry of raw) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return true;
-      const item = entry as Record<string, unknown>;
-      const entryKey = typeof item.key === "string" ? item.key.toLowerCase() : undefined;
-      const entryRepo = typeof item.repository === "string"
-        ? item.repository.toLowerCase()
-        : undefined;
-      const entryNum = item.number;
-      const matchesPr = entryKey === key || entryKey === repoPrPrefix ||
-        (entryRepo === repository.toLowerCase() && entryNum === number);
-      if (!matchesPr) continue;
-      if (typeof item.status !== "string" || !terminalWriteStatuses.has(item.status)) {
-        return true;
-      }
-    }
-  }
-  if (record.checkpoints !== undefined) {
-    const raw = record.checkpoints;
-    if (!Array.isArray(raw)) return true;
-    for (const entry of raw) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return true;
-      const item = entry as Record<string, unknown>;
-      const entryKey = typeof item.key === "string" ? item.key.toLowerCase() : undefined;
-      const entryAssignment = typeof item.assignment === "string"
-        ? item.assignment.toLowerCase()
-        : undefined;
-      const entryRepo = typeof item.repository === "string"
-        ? item.repository.toLowerCase()
-        : undefined;
-      const entryNum = item.number;
-      const entryPath = typeof item.worktree === "string"
-        ? item.worktree
-        : typeof item.path === "string"
-        ? item.path
-        : undefined;
-      if (
-        entryKey === key || entryAssignment === key ||
-        (entryRepo === repository.toLowerCase() && entryNum === number) ||
-        entryPath === `/tmp/fix-pr-${number}`
-      ) {
-        return true;
-      }
-    }
   }
   return false;
 }

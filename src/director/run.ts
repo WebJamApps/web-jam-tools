@@ -1505,7 +1505,6 @@ export function releaseUnusedRepairCheckout(
       if (
         !original || !["reserved", "fetching", "creating", "created"].includes(original.status) ||
         (original.status === "created" && !original.digest) ||
-        (original.patches?.length ?? 0) > 0 ||
         live.state !== "open" ||
         live.repository.toLowerCase() !== original.repository.toLowerCase() ||
         live.number !== original.number ||

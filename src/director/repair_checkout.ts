@@ -17,7 +17,7 @@ import {
   releaseUnusedRepairCheckout,
   reserveRepairCheckout,
 } from "./run.ts";
-import { hasBlockingQuestion } from "./record.ts";
+import { assignmentAllowances, hasBlockingQuestion, type RunRecord } from "./record.ts";
 import { readRun, runPaths } from "./store.ts";
 import { agyCheckoutIdle } from "./terminal_capacity.ts";
 
@@ -42,7 +42,6 @@ export interface RepairCheckoutDependencies {
     number: number;
     path: string;
     head: string;
-    patches?: string[];
   }) => Promise<LocalRepairState>;
   possibleLaunch?: (claim: {
     runId: string;
@@ -314,13 +313,12 @@ async function defaultInspectLocalWork(
     number: number;
     path: string;
     head: string;
-    patches?: string[];
   },
   checkoutPresent: boolean,
   options: DirectorOptions,
   dependencies: RepairCheckoutDependencies,
 ): Promise<LocalRepairState> {
-  const separatePatches = [...(claim.patches ?? [])];
+  const separatePatches: string[] = [];
   const pendingWrites: string[] = [];
   let indexClean = true;
   if (checkoutPresent) {
@@ -372,6 +370,51 @@ async function defaultInspectLocalWork(
   return { indexClean, separatePatches, pendingWrites };
 }
 
+/** Recheck the consumed claim against its original checkout and a fresh same-branch PR. */
+export function liveUnusedRepairRelease(
+  source: import("./pr_handoff.ts").PrHandoffSource,
+  options: DirectorOptions,
+  dependencies: RepairCheckoutDependencies = {},
+) {
+  return async (record: RunRecord, key: string) => {
+    const attempt = record.assignments.findLast((a) => a.key.toLowerCase() === key.toLowerCase());
+    const action = attempt?.prAction;
+    if (
+      !attempt || attempt.skill !== "fix-pr" || !action ||
+      hasBlockingQuestion(record, key, assignmentAllowances(attempt))
+    ) return false;
+    const { repository, number } = attempt;
+    const claims = record.repairCheckouts?.filter((c) =>
+      c.status === "consumed" && c.repository.toLowerCase() === repository.toLowerCase() &&
+      c.number === number && c.path === action.worktree && c.head === action.head &&
+      c.digest === action.worktreeDigest && c.baseBranch === action.baseBranch &&
+      c.baseTip === action.baseTip
+    );
+    if (!source.pullRequests || claims?.length !== 1 || !claims[0].headBranch) return false;
+    const claim = claims[0];
+    const live = await source.pullRequests.read(repository, number);
+    if (
+      live.state !== "open" || live.repository.toLowerCase() !== repository.toLowerCase() ||
+      live.number !== number || live.headRepository?.toLowerCase() !== repository.toLowerCase() ||
+      live.headBranch !== claim.headBranch || live.baseBranch !== claim.baseBranch ||
+      live.draft !== !!claim.draft || live.head === claim.head
+    ) return false;
+    const baseTip = await source.pullRequests.baseTip(repository, live.baseBranch);
+    if (
+      !await agyCheckoutIdle(claim.path, undefined, options) ||
+      await source.checkout(repository, claim.path, claim.head, "fix-pr") !== claim.digest
+    ) return false;
+    const target = { ...claim, runId: record.runId };
+    const local = dependencies.inspectLocalWork
+      ? await dependencies.inspectLocalWork(target)
+      : await defaultInspectLocalWork(target, true, options, dependencies);
+    if (!local.indexClean || local.pendingWrites.length || local.separatePatches.length) {
+      return false;
+    }
+    return { live, baseTip };
+  };
+}
+
 /** Reconcile an interrupted claim without overwriting or deleting a branch or checkout. */
 export async function reconcileRepairCheckout(
   runId: string,
@@ -388,6 +431,8 @@ export async function reconcileRepairCheckout(
   if (claim.status === "cancelled" && claim.release) {
     return {
       status: "released" as const,
+      nextStep:
+        "Before preparing another repair, reconcile any preserved checkout and local branch with the operator.",
       claimId: claim.id,
       path: claim.path,
       head: claim.release.observedHead,
@@ -487,9 +532,6 @@ export async function reconcileRepairCheckout(
       return { live, liveTip, item };
     };
     const verifyUnusedLocalState = async () => {
-      if ((claim.patches?.length ?? 0) > 0) {
-        throw new Error("Registered separate repair patches require reconciliation");
-      }
       if (dependencies.possibleLaunch) {
         if (
           await dependencies.possibleLaunch({
@@ -502,10 +544,9 @@ export async function reconcileRepairCheckout(
         ) {
           throw new Error("A worker launch remains possible for this repair reservation");
         }
-      } else if (options.readAgyProcesses) {
-        if (!await agyCheckoutIdle(claim.path, undefined, options)) {
-          throw new Error("An Antigravity worker process is active in this repair checkout");
-        }
+      }
+      if (!await agyCheckoutIdle(claim.path, undefined, options)) {
+        throw new Error("An Antigravity worker process is active in this repair checkout");
       }
       const unstarted = claim.status === "reserved" || claim.status === "fetching";
       let checkoutPresent = !unstarted;
@@ -549,7 +590,6 @@ export async function reconcileRepairCheckout(
           number: claim.number,
           path: claim.path,
           head: claim.head,
-          patches: claim.patches,
         })
         : await defaultInspectLocalWork(
           {
@@ -559,7 +599,6 @@ export async function reconcileRepairCheckout(
             number: claim.number,
             path: claim.path,
             head: claim.head,
-            patches: claim.patches,
           },
           checkoutPresent,
           options,
@@ -603,6 +642,8 @@ export async function reconcileRepairCheckout(
     }
     return {
       status: "released" as const,
+      nextStep:
+        "Before preparing another repair, reconcile any preserved checkout and local branch with the operator.",
       claimId: id,
       path: claim.path,
       head: initial.live.head,
