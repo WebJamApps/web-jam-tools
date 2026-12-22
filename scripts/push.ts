@@ -31,6 +31,7 @@ import {
   type TargetResolverDeps,
 } from "../hooks/lib/fix_run.ts";
 import { resolve } from "@std/path";
+import { parsePushFlags, takeRepoDir } from "../src/shared/signing_args.ts";
 import { signedFixComment } from "../src/shared/fix_comment.ts";
 import {
   isAgySession,
@@ -134,30 +135,8 @@ export function evaluatePush(
     };
   }
 
-  let forceWithLease = false;
-  let fixComment: string | undefined;
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--force-with-lease" && !forceWithLease) {
-      forceWithLease = true;
-    } else if (args[i] === "--fix-comment" && fixComment === undefined) {
-      const file = args[++i];
-      if (!file?.trim() || file.startsWith("-")) {
-        return {
-          outcome: "refused",
-          rule: "missing-fix-comment",
-          reason: "--fix-comment needs a file",
-        };
-      }
-      fixComment = file;
-    } else {
-      return {
-        outcome: "refused",
-        rule: "unaccepted-arguments",
-        reason:
-          "deno task push accepts --force-with-lease and, inside a fix run, --fix-comment <file>",
-      };
-    }
-  }
+  const { forceWithLease, fixComment, refusal } = parsePushFlags(args);
+  if (refusal) return { outcome: "refused", ...refusal };
   if (fixRun.kind === "refused") {
     return { outcome: "refused", rule: "fix-run-mismatch", reason: fixRun.reason };
   }
@@ -531,15 +510,10 @@ export async function runPush(
 }
 
 if (import.meta.main) {
-  const args = [...Deno.args];
-  let cwd: string | undefined;
-  if (args[0] === "--repo-dir") {
-    args.shift();
-    cwd = args.shift();
-    if (!cwd || cwd.startsWith("--")) {
-      console.error("Refused (missing-repo-dir): --repo-dir requires a repository directory");
-      Deno.exit(1);
-    }
+  const { repoDir: cwd, args } = takeRepoDir(Deno.args);
+  if (cwd === null) {
+    console.error("Refused (missing-repo-dir): --repo-dir requires a repository directory");
+    Deno.exit(1);
   }
   if (args.length === 1 && args[0] === "--help") {
     console.log(

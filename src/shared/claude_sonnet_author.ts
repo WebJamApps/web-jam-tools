@@ -28,6 +28,20 @@ import {
   type RunningModelOptions,
   type SignedWork,
 } from "./codex_running_model.ts";
+import { parseArgs as parseCreateIssueArgs } from "../create-issue/lib.ts";
+import {
+  agySetupAuthor,
+  draftPrAuthor,
+  filePlanPath,
+  findBodyFlags,
+  parseCommentArgs,
+  parseEditIssueArgs,
+  parseFilePlanFlags,
+  parsePushFlags,
+  parseReviewArgs,
+  takeRepoDir,
+} from "./signing_args.ts";
+import denoConfig from "../../deno.json" with { type: "json" };
 
 /** A call's own turn reaches the transcript a few seconds after its command starts. */
 const CALL_WAIT_MS = 10_000;
@@ -36,7 +50,9 @@ const POLL_MS = 250;
 interface Call {
   model: string;
   helper: boolean;
+  /** When the call started and when its result was recorded; it may have acted at any time between. */
   at: number;
+  end: number;
   cwd: string;
   name: string;
   input: Record<string, unknown>;
@@ -57,7 +73,9 @@ function readRecord(text: string, helper: boolean): SessionRecord {
   for (const entry of parseTranscriptJsonl(text)) {
     for (const block of blocks(entry)) {
       const call = block.type === "tool_result" && calls.get(String(block.tool_use_id));
-      if (call) call.state = block.is_error === true ? "failed" : "done";
+      if (!call) continue;
+      call.state = block.is_error === true ? "failed" : "done";
+      call.end = Date.parse(String(entry.timestamp)) || Infinity;
     }
     const model = entry.message?.model;
     if (entry.type !== "assistant" || entry.isApiErrorMessage === true || !model) continue;
@@ -69,6 +87,7 @@ function readRecord(text: string, helper: boolean): SessionRecord {
         model,
         helper: sidechain,
         at: Date.parse(String(entry.timestamp)) || 0,
+        end: Infinity,
         cwd: typeof entry.cwd === "string" ? entry.cwd : "/",
         name: String(block.name),
         input: (block.input ?? {}) as Record<string, unknown>,
@@ -80,19 +99,40 @@ function readRecord(text: string, helper: boolean): SessionRecord {
 }
 
 const EDIT_TOOLS = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
-/** Each command that signs, with the flags that name the file it signs. */
-const SIGNERS = new Map([
-  ["create-draft-pr", []],
-  ["create-issue", ["--body-file", "-F"]],
-  ["edit-issue", ["--body-file", "-F"]],
-  ["file-plan", ["--plan", "-p"]],
-  ["handle-agy-tasks", []],
-  ["post-pr-comment", ["--body-file"]],
-  ["post-pr-review", ["--body-file"]],
-  ["push", ["--fix-comment"]],
-]);
+/** What one signing command signs: a file, or for text no file holds, the author it was given. */
+interface Signature {
+  file?: string;
+  /** The folder a relative `file` is read from, when the command does not run there. */
+  from?: string;
+  author?: string;
+}
+
+/** Every script that signs, by its path in this checkout, with its own argument parser. */
+const SIGNERS: Record<string, (args: string[]) => Signature | undefined> = {
+  "scripts/create-draft-pr.sh": (args) => ({ author: draftPrAuthor(args) }),
+  "scripts/create-issue.ts": (args) => ({ file: parseCreateIssueArgs(args).bodyFile }),
+  "scripts/edit-issue.ts": (args) => {
+    const { author, rest } = parseEditIssueArgs(args);
+    const [body, second] = findBodyFlags(rest);
+    if (!body?.value || second) return undefined;
+    return { author, file: body.kind === "file" ? body.value : undefined };
+  },
+  "scripts/handle-agy-tasks.sh": (args) => ({ author: agySetupAuthor(args) }),
+  "scripts/post-pr-comment.ts": (args) => ({ file: parseCommentArgs(args).bodyFile }),
+  "scripts/post-pr-review.ts": (args) => ({ file: parseReviewArgs(args).bodyFile }),
+  "scripts/push.ts": (given) => {
+    const { repoDir, args } = takeRepoDir(given);
+    const { fixComment, refusal } = parsePushFlags(args);
+    return repoDir === null || refusal ? undefined : { file: fixComment, from: repoDir };
+  },
+  "src/design-issue/cli.ts": ([command, ...args]) =>
+    /^file[-_]plan$/.test(command ?? "")
+      ? { file: filePlanPath(parseFilePlanFlags(args)) }
+      : undefined,
+};
 /** Settings that make git act on another repository than the folder it runs in. */
 const GIT_REPOSITORY_SETTING = /^GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG\w*)=/;
+const EXPORT = /^(?:export|declare|typeset|readonly)$/;
 const SHELL_KEYWORD = /^(?:if|then|elif|else|while|until|do|time|!|\{)$/;
 
 /** The checkout holding `path`, or undefined when none is on disk. */
@@ -135,75 +175,149 @@ interface SimpleCommand {
   argv: string[];
   /** The folder it runs in, or null when that is not known. */
   cwd: string | null;
-  /** The call sets a variable that can point git at another repository. */
+  /** A setting in effect here can point git at another repository. */
   otherRepository: boolean;
 }
 
-/** Each simple command a Bash call runs on this computer. */
+/** The subshells open at each character, so what one of them sets ends where it does. */
+function subshellsAt(command: string): number[][] {
+  const at: number[][] = [];
+  let open: { start: number; quote: string }[] = [], quote = "";
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i];
+    if (char === "\\" && quote !== "'") at[i++] = open.map((shell) => shell.start);
+    else if (char === "(" && (!quote || quote === '"' && command[i - 1] === "$")) {
+      open = [...open, { start: i, quote }];
+      quote = "";
+    } else if (char === ")" && !quote) {
+      quote = open.at(-1)?.quote ?? "";
+      open = open.slice(0, -1);
+    } else if (quote) quote = char === quote ? "" : quote;
+    else if (char === "'" || char === '"') quote = char;
+    at[i] = open.map((shell) => shell.start);
+  }
+  return at;
+}
+
+/**
+ * Each simple command a Bash call runs on this computer, in order. `elsewhere` names the settings
+ * already in effect that can point git at another repository.
+ */
 function simpleCommands(
   command: string,
   cwd: string | null,
   home: string,
+  elsewhere: readonly string[] = [],
   depth = 0,
 ): SimpleCommand[] {
   if (depth > 6) return [];
+  const lasting = elsewhere.map((setting) => ({ setting, shell: [] as number[] }));
+  const subshells = subshellsAt(command);
+  let position = 0;
   return commandPartsInFolders(command, cwd, home).flatMap((part) => {
+    const from = Math.max(command.indexOf(part.text, position), position);
+    const shell = subshells[from + part.text.search(/\S|$/)] ?? [];
+    position = from + part.text.length;
     if (part.script) return [];
     const words = withoutRedirections(splitShellTokens(part.text));
     const first = words.findIndex((word) => !SHELL_KEYWORD.test(word));
     const tokens = first < 0 ? [] : words.slice(first);
     const found = resolveThroughWrappers(tokens);
     if (found.kind === "cap-exceeded") return [];
-    const otherRepository = tokens.some((token) => GIT_REPOSITORY_SETTING.test(token));
+    const settings = (from: string[]) =>
+      from.filter((token) => GIT_REPOSITORY_SETTING.test(token)).map((token) =>
+        token.split("=")[0]
+      );
+    const name = tokens.findIndex((token) => !ASSIGN_RE.test(token));
+    // On its own or exported, a setting lasts for the later commands of this shell.
+    if (name < 0 || EXPORT.test(tokens[name])) {
+      for (const setting of settings(tokens)) lasting.push({ setting, shell });
+      return [];
+    }
+    const active = lasting.filter((item) => item.shell.every((start, i) => start === shell[i]));
+    if (tokens[name] === "unset") {
+      for (const item of active) {
+        if (tokens.includes(item.setting) && item.shell.length === shell.length) {
+          lasting.splice(lasting.indexOf(item), 1);
+        }
+      }
+      return [];
+    }
+    // Before a command, or given to `env`, it holds for that command and whatever it starts.
+    const program = found.kind === "argv"
+      ? found.argv.slice(Math.max(found.argv.findIndex((token) => !ASSIGN_RE.test(token)), 0))
+      : [];
+    const prefix = found.kind === "argv"
+      ? tokens.slice(0, tokens.length - program.length)
+      : tokens.filter((token) => token !== found.command);
+    const here = [...active.map((item) => item.setting), ...settings(prefix)];
     // A wrapper such as `env -C` changes the folder in a way the shared parser drops.
-    const wrapper = found.kind === "argv"
-      ? tokens.slice(0, tokens.length - found.argv.length)
-      : tokens;
-    const folder = wrapper.some((token) => /^(?:-C|--chdir)/.test(token)) ? null : part.cwd;
+    const folder = prefix.some((token) => /^(?:-C|--chdir)/.test(token)) ? null : part.cwd;
     if (found.kind === "nested") {
       if (tokens.some((token) => basename(token) === "ssh")) return [];
-      return simpleCommands(found.command, folder, home, depth + 1)
-        .map((inner) => ({ ...inner, otherRepository: inner.otherRepository || otherRepository }));
+      return simpleCommands(found.command, folder, home, here, depth + 1);
     }
-    const name = found.argv.findIndex((token) => !ASSIGN_RE.test(token));
-    const argv = found.argv.slice(Math.max(name, 0));
-    return argv.length ? [{ argv, cwd: folder, otherRepository }] : [];
+    return program.length ? [{ argv: program, cwd: folder, otherRepository: here.length > 0 }] : [];
   });
 }
 
-/** The signing command this really runs, with its own arguments and the folder it reads from. */
-function signingCommand(
-  { argv, cwd }: SimpleCommand,
+const realPath = (path: string | null): string | undefined => {
+  try {
+    return path === null ? undefined : Deno.realPathSync(path);
+  } catch {
+    return undefined; // Nothing is there, so it is none of this checkout's own files.
+  }
+};
+
+/** The `deno.json` that `deno task` finds from `cwd`: the nearest one above it. */
+function nearestConfig(cwd: string | null): string | undefined {
+  for (let dir = cwd; dir !== null; dir = dir === dirname(dir) ? null : dirname(dir)) {
+    for (const name of ["deno.json", "deno.jsonc"]) {
+      const path = realPath(join(dir, name));
+      if (path) return path;
+    }
+  }
+}
+
+/**
+ * What this command signs, read as the command itself reads it. Only this checkout's own scripts
+ * and tasks count: the signature being checked was asked for by one of them.
+ */
+function signature(
+  { argv, cwd }: Pick<SimpleCommand, "argv" | "cwd">,
   home: string,
-): { name: string; args: string[]; cwd: string | null } | undefined {
+): Signature & { cwd: string | null } | undefined {
+  const root = realPath(new URL("../../", import.meta.url).pathname)!;
   const tool = basename(argv[0]);
-  let name: string | undefined, args: string[], folder = cwd;
   if (tool === "deno" && argv[1] === "task") {
-    let i = 2;
+    let i = 2, config: string | undefined;
     for (; argv[i]?.startsWith("-"); i++) {
       if (["-q", "--quiet"].includes(argv[i])) continue;
-      const config = argv[i].match(/^(?:-c|--config)(?:=(.*))?$/);
-      if (!config) return undefined; // Another option can change which task runs, or where.
-      // A task runs in the folder of its configuration.
-      const path = resolveCommandPath(config[1] ?? argv[++i] ?? "", cwd, home);
-      folder = path && dirname(path);
+      const option = argv[i].match(/^(?:-c|--config)(?:=(.*))?$/);
+      if (!option) return undefined; // Another option can change which task runs, or where.
+      config = option[1] ?? argv[++i] ?? "";
     }
-    name = argv[i]?.replace(/^design:/, "");
-    args = argv.slice(i + 1);
-  } else {
-    let script: string | undefined = argv[0];
-    args = argv.slice(1);
-    if (["bash", "sh"].includes(tool)) script = args.shift();
-    else if (tool === "deno") {
-      const run = readInterpreterScript(argv);
-      script = run?.script?.kind === "file" ? run.script.path : undefined;
-      args = run?.args ?? [];
-    }
-    name = script && basename(script).match(/^([\w-]+)\.(?:ts|sh)$/)?.[1];
+    const path = config === undefined
+      ? nearestConfig(cwd)
+      : realPath(resolveCommandPath(config, cwd, home));
+    const task = (denoConfig.tasks as Record<string, string>)[argv[i]];
+    if (path !== join(root, "deno.json") || !task) return undefined;
+    // A task runs in the folder of its configuration, with the given arguments added at its end.
+    const [command, ...others] = simpleCommands(task, root, home);
+    if (!command || others.length || command.argv[1] === "task") return undefined;
+    return signature({ argv: [...command.argv, ...argv.slice(i + 1)], cwd: root }, home);
   }
-  // The design commands share one script and take the command name as their first argument.
-  if (name === "cli") name = args.shift();
-  return name && SIGNERS.has(name) ? { name, args, cwd: folder } : undefined;
+  let script: string | undefined, args = argv.slice(1), extension: string | undefined;
+  if (["bash", "sh"].includes(tool)) [script, extension] = [args.shift(), ".sh"];
+  else if (tool === "deno") {
+    const run = readInterpreterScript(argv);
+    if (run?.script?.kind !== "file") return undefined;
+    [script, args, extension] = [run.script.path, run.args ?? [], ".ts"];
+  } else if (argv[0].includes("/")) script = argv[0];
+  const path = script && realPath(resolveCommandPath(script, cwd, home));
+  if (!path || !path.startsWith(`${root}/`) || !path.endsWith(extension ?? "")) return undefined;
+  const signed = SIGNERS[path.slice(root.length + 1)]?.(args);
+  return signed && { ...signed, cwd };
 }
 
 /** The folder whose repository this `git commit` changes, or null for any other command. */
@@ -247,10 +361,8 @@ function changedCheckout(call: Call, dir: string, home: string): boolean {
   if (edited) return inCheckout(edited, dir);
   const command = bashCommand(call);
   if (!command || !/\bcommit\b/.test(command)) return false;
-  const commands = simpleCommands(command, call.cwd, home);
-  if (commands.some((item) => item.otherRepository)) return false;
-  return commands.some(({ argv, cwd }) => {
-    const folder = commitFolder(argv, cwd, home);
+  return simpleCommands(command, call.cwd, home).some(({ argv, cwd, otherRepository }) => {
+    const folder = otherRepository ? null : commitFolder(argv, cwd, home);
     return folder !== null && inCheckout(folder, dir);
   });
 }
@@ -264,25 +376,28 @@ function signing(call: Call, typed: string, work: SignedWork, home: string): boo
   if (!command) return false;
   const files = (work.files ?? []).map((file) => resolve(file));
   return simpleCommands(command, call.cwd, home).some((item) => {
-    const signer = signingCommand(item, home);
-    if (!signer) return false;
-    const { name, args, cwd } = signer;
-    // The commands keep the last value when a flag is repeated.
-    const given = (...flags: string[]) =>
-      args.flatMap((arg, i) => {
-        const [, flag, value] = arg.match(/^(--[\w-]+)=(.*)$/s) ?? [, arg, args[i + 1]];
-        return flags.includes(flag!) && value ? [value] : [];
-      }).at(-1);
+    const signed = signature(item, home);
+    if (!signed) return false;
     if (files.length) {
-      // A plan may also be given as the first argument.
-      const path = given(...SIGNERS.get(name)!) ?? (name === "file-plan" ? args[0] : undefined);
-      const from = given("--repo-dir");
-      const base = from === undefined ? cwd : resolveCommandPath(from, cwd, home);
-      return files.includes(resolveCommandPath(path ?? "", base, home) ?? "");
+      const { file, from, cwd } = signed;
+      const folder = from === undefined ? cwd : resolveCommandPath(from, cwd, home);
+      return files.includes(resolveCommandPath(file ?? "", folder, home) ?? "");
     }
-    return given("--author") === typed &&
+    return !signed.file && signed.author === typed &&
       (!work.dir || item.cwd !== null && inCheckout(item.cwd, resolve(work.dir)));
   });
+}
+
+/**
+ * The calls that may have acted last. A call acts at some time between its start and its result, so
+ * only a finished call that started after another one ended is known to have come later.
+ */
+function possiblyLast(calls: Call[]): Call[] {
+  return calls.filter((call, i) =>
+    !calls.some((other, j) =>
+      other.state === "done" && (other.at > call.end || other.at === call.end && j > i)
+    )
+  );
 }
 
 /** Refuse a Sonnet signature whose tool, spelling, version or responsible turn does not match. */
@@ -330,66 +445,73 @@ export async function verifyClaudeSonnetAuthor(
     throw refuse(`${source} ran ${[...new Set(models)].join(", ")}`);
   };
 
-  let records = await load();
   const deadline = Date.now() + (options.callWaitMs ?? CALL_WAIT_MS);
-  const again = async () => {
-    await new Promise((done) => setTimeout(done, POLL_MS));
-    records = await load();
-  };
   const files = (work.files ?? []).map((file) => resolve(file));
   const dir = work.dir && resolve(work.dir);
-  const inOrder = () => records.flatMap((record) => record.calls).sort((a, b) => a.at - b.at);
-  const writes = (call: Call) => wroteFile(call, files, home);
-  const signs = (call: Call) => signing(call, typed, work, home);
-  // A write still in progress can finish while this waits; only a finished one is evidence.
-  while (
-    Date.now() < deadline &&
-    inOrder().some((call) => call.state === "running" && writes(call) && !signs(call))
-  ) await again();
-  const calls = inOrder();
-  // One text has one last writer, whatever model that was. A checkout holds many turns' work, so
-  // another model's later change there does not take a Sonnet turn's own work away from it.
-  const writer = calls.findLast((call) => call.state === "done" && writes(call));
-  const worker = dir
-    ? calls.findLast((call) =>
-      call.state === "done" && call.model.startsWith("claude-sonnet-") &&
-      changedCheckout(call, dir, home)
-    )
-    : undefined;
-  // A command that failed, or that also signs, may have rewritten the file before that point.
-  const unsure = calls.slice(writer ? calls.indexOf(writer) + 1 : 0).filter((call) =>
-    call.name === "Bash" && writes(call) && (call.state === "failed" || signs(call))
-  );
-  if (!work.fix && unsure.some((call) => !matchesClaudeModel(call.model, entry))) {
-    throw refuse(
-      "an unfinished or failed command on another model may have rewritten this file. Write it " +
-        "again in a command of its own, then sign",
-    );
-  }
-  // A fix comment credits the work in the checkout; any other signature credits its own text.
-  const producer = work.fix ? worker ?? writer : writer ?? worker;
-  // The session that publishes a fix may sign it, so there the publishing turn counts as well.
-  if (producer && (!work.fix || matchesClaudeModel(producer.model, entry))) {
-    return check([producer.model], "the turn that did this work");
-  }
-
-  // Without helpers only the main session can be signing, so its newest turn is the signer.
+  const matches = (call: Call) => matchesClaudeModel(call.model, entry);
+  // Every pass decides from one reading of the records, so new evidence is never half used.
   while (true) {
+    const expired = Date.now() >= deadline;
+    const records = await load();
+    const calls = records.flatMap((record) => record.calls).sort((a, b) => a.at - b.at);
+    const signers = new Set(calls.filter((call) => signing(call, typed, work, home)));
+    const writes = calls.filter((call) => wroteFile(call, files, home));
+    // A write still in progress can finish while this waits; only a finished one is evidence.
+    if (!expired && writes.some((call) => call.state === "running" && !signers.has(call))) {
+      await new Promise((done) => setTimeout(done, POLL_MS));
+      continue;
+    }
+    // A command that failed, or that also signs, may have rewritten the file before that point.
+    const written = possiblyLast(writes.filter((call) =>
+      call.state === "done" ||
+      call.name === "Bash" && (call.state === "failed" || signers.has(call))
+    ));
+    if (!work.fix && written.some((call) => call.state !== "done" && !matches(call))) {
+      throw refuse(
+        "an unfinished or failed command on another model may have rewritten this file. Write it " +
+          "again in a command of its own, then sign",
+      );
+    }
+    // One text has one last writer, whatever model that was. A checkout holds many turns' work, so
+    // another model's later change there does not take a Sonnet turn's own work away from it.
+    const writers = written.filter((call) => call.state === "done");
+    const workers = dir
+      ? possiblyLast(
+        calls.filter((call) =>
+          call.state === "done" && call.model.startsWith("claude-sonnet-") &&
+          changedCheckout(call, dir, home)
+        ),
+      )
+      : [];
+    // A fix comment credits the work in the checkout; any other signature credits its own text.
+    const [own, other] = work.fix ? [workers, writers] : [writers, workers];
+    const producers = own.length ? own : other;
+    if (producers.length && producers.every(matches)) return;
+    // The session that publishes a fix may sign it, so there the publishing turn counts as well.
+    if (producers.length && !work.fix) {
+      if (producers.some(matches)) {
+        throw refuse(
+          "turns on different models did this work at the same time, so the last one is not known. " +
+            "Write or commit it again in a turn of its own, then sign",
+        );
+      }
+      return check(producers.map((call) => call.model), "the turn that did this work");
+    }
+
+    // Without helpers only the main session can be signing, so its newest turn is the signer.
     if (records.length === 1 && !records[0].calls.some((call) => call.helper)) {
       if (!records[0].newest) throw refuse("this Claude Code session records no model");
       return check([records[0].newest], "this Claude Code session");
     }
-    const callers = records.flatMap((record) => record.calls)
-      .filter(signs);
-    const models = new Set(callers.map((call) => call.model));
+    const models = new Set([...signers].map((call) => call.model));
     if (models.size > 1) throw refuse("two running turns on different models could be signing");
     if (models.size === 1) return check([...models], "the turn signing this work");
-    if (Date.now() >= deadline) {
+    if (expired) {
       throw refuse(
         "no recorded turn wrote this work or is running this command. Write the body to a file " +
           "first, then sign from the session or helper that did the work, naming that file directly",
       );
     }
-    await again();
+    await new Promise((done) => setTimeout(done, POLL_MS));
   }
 }

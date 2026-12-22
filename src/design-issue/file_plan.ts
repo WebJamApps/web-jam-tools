@@ -6,7 +6,7 @@
 // Inherits Gate 2 approval-token enforcement by filing through `src/create-issue/lib.ts`
 // (`createIssueAndVerify`).
 
-import { parseArgs } from "@std/cli/parse-args";
+import { filePlanPath, parseFilePlanFlags } from "../shared/signing_args.ts";
 import { checkDesignBody, designPathsInBody, isDesignDocFilename } from "../shared/design_body.ts";
 import { checkAuthorOnRoster, withFooter } from "../../hooks/lib/authored_by_footer.ts";
 import {
@@ -1307,19 +1307,7 @@ function validatePlanStepsAfterMergeBodies(
 }
 
 export async function runFilePlanCli(args: string[]): Promise<number> {
-  const flags = parseArgs(args, {
-    boolean: ["dry-run", "help"],
-    string: ["plan", "plan-doc", "plan_doc", "author"],
-    alias: {
-      h: "help",
-      d: "dry-run",
-      p: "plan",
-    },
-    default: {
-      "dry-run": false,
-      help: false,
-    },
-  });
+  const flags = parseFilePlanFlags(args);
 
   if (flags.help) {
     console.log(`Usage: deno task design:file-plan <plan.json> [options]
@@ -1354,7 +1342,7 @@ Options:
     return 0;
   }
 
-  const planPath = flags.plan || (flags._.length > 0 ? String(flags._[0]) : "");
+  const planPath = filePlanPath(flags);
   if (!planPath) {
     console.error("Error: Missing required plan JSON file path.");
     console.error("Usage: deno task design:file-plan <plan.json>");

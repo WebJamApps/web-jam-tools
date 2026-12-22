@@ -20,19 +20,27 @@ const lines = (records: readonly Recorded[], isSidechain: boolean): string =>
 
 let calls = 0;
 
-/** A tool call by `model` with its result. A null `failed` leaves the call still running. */
+/**
+ * A tool call by `model` with its result, recorded at `until`. A null `failed` leaves the call still
+ * running.
+ */
 export function call(
   model: string,
   name: string,
   input: Record<string, unknown>,
-  { at = "2026-12-21T10:00:00Z", cwd = "/work", failed = false as boolean | null } = {},
+  options: { at?: string; until?: string; cwd?: string; failed?: boolean | null } = {},
 ): Record<string, unknown>[] {
+  const { at = "2026-12-21T10:00:00Z", cwd = "/work", failed = false } = options;
   const id = `call-${++calls}`;
   const use = { type: "tool_use", id, name, input };
   const result = { type: "tool_result", tool_use_id: id, is_error: failed };
   return [
     { type: "assistant", timestamp: at, cwd, message: { model, content: [use] } },
-    ...(failed === null ? [] : [{ type: "user", message: { role: "user", content: [result] } }]),
+    ...(failed === null ? [] : [{
+      type: "user",
+      timestamp: options.until ?? at,
+      message: { role: "user", content: [result] },
+    }]),
   ];
 }
 

@@ -20,45 +20,9 @@ import {
   rewriteSigningLines,
   runFormGuards,
 } from "./gh-write/guard.ts";
+import { parseReviewArgs } from "../src/shared/signing_args.ts";
 import type { RunningModelOptions } from "../src/shared/codex_running_model.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
-
-export interface Options {
-  repo?: string;
-  pr?: number;
-  bodyFile?: string;
-  dryRun: boolean;
-  headSha?: string;
-  directorRun?: string;
-  directorHandoff?: string;
-  /**
-   * True when `--head-sha` was supplied on the command line at all, regardless
-   * of its value. Distinguishes "flag omitted" (headSha undefined, a
-   * legitimate opt-out — see web-jam-tools#825) from "flag supplied with an
-   * empty value" (a caller bug: the skill always passes this flag now, so an
-   * empty value means the upstream SHA-capture command failed). `headSha`
-   * alone can't tell those apart, since both leave it falsy.
-   */
-  headShaFlagPresent: boolean;
-}
-
-export function parseArgs(args: string[]): Options {
-  const opts: Options = { dryRun: false, headShaFlagPresent: false };
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--repo") opts.repo = args[++i];
-    else if (arg === "--pr") opts.pr = Number(args[++i]);
-    else if (arg === "--body-file") opts.bodyFile = args[++i];
-    else if (arg === "--dry-run") opts.dryRun = true;
-    else if (arg === "--director-run") opts.directorRun = args[++i];
-    else if (arg === "--director-handoff") opts.directorHandoff = args[++i];
-    else if (arg === "--head-sha") {
-      opts.headShaFlagPresent = true;
-      opts.headSha = args[++i];
-    }
-  }
-  return opts;
-}
 
 export interface Deps {
   signing?: RunningModelOptions;
@@ -76,7 +40,7 @@ const USAGE =
   "usage: post-pr-review --repo <owner/repo> --pr <n> --body-file <path> [--dry-run] [--head-sha <oid>] [--director-run <id> --director-handoff <id>]";
 
 export async function run(args: string[], deps: Deps): Promise<number> {
-  const opts = parseArgs(args);
+  const opts = parseReviewArgs(args);
   if (!opts.repo || !opts.pr || !opts.bodyFile) {
     console.error(USAGE);
     return 1;

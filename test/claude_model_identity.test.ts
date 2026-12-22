@@ -1,5 +1,6 @@
 // web-jam-tools#2475: which Claude release signs work, read through the real roster and readers.
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { relative } from "@std/path";
 import { rewriteSigningLines } from "../scripts/gh-write/guard.ts";
 import { type Deps as CommentDeps, run as postComment } from "../scripts/post-pr-comment.ts";
 import { type Deps as ReviewDeps, run as postReview } from "../scripts/post-pr-review.ts";
@@ -10,6 +11,7 @@ import { selectCurrentReviewFindings } from "../src/fix-pr/review_findings.ts";
 import { realProbeRunner } from "../hooks/lib/authored_by_footer.ts";
 import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { verifiedWorkerAuthor } from "../src/director/repair_worker.ts";
+import { agySetupAuthor, draftPrAuthor } from "../src/shared/signing_args.ts";
 import {
   readAuthorRoster,
   resolveSetupAuthor,
@@ -137,6 +139,10 @@ for (
 const S55 = "claude-sonnet-5-5", S56 = "claude-sonnet-5-6", OPUS = "claude-opus-5-6";
 const SONNET55 = "Claude Code — Claude Sonnet 5.5", SONNET56 = "Claude Code — Claude Sonnet 5.6";
 const BODY = "/work/body.md", CHECKOUT = "/tmp/checkout";
+const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
+const TASK = `deno task --config ${ROOT}/deno.json`, SCRIPTS = `${ROOT}/scripts`;
+const setup = (author: string) =>
+  `${SCRIPTS}/handle-agy-tasks.sh --setup-only --author "${author}" web-jam-tools#1`;
 const wrote = (model: string, file = BODY, options = {}) =>
   call(model, "Write", { file_path: file }, options);
 const running = (model: string, command: string) =>
@@ -149,7 +155,7 @@ for (const helper of ["agent-one.jsonl", "workflows/wf_one/agent-one.jsonl"]) {
       await assertRejects(() => resolveSetupAuthor(SONNET55, options), Error, "Refusing to sign");
       const recorded = await claudeRecordedAuthor(helperRecord(env.HOME, helper), options, true);
       assertEquals(recorded, "Claude Sonnet 5.6");
-    }, { [helper]: running(S56, `handle-agy-tasks.sh --setup-only --author "${SONNET56}"`) }));
+    }, { [helper]: running(S56, setup(SONNET56)) }));
 }
 
 Deno.test("a helper's running call is found once its turn reaches the transcript", () =>
@@ -159,7 +165,7 @@ Deno.test("a helper's running call is found once its turn reaches the transcript
     await writeHelper(
       env.HOME,
       "late.jsonl",
-      running(S56, `handle-agy-tasks.sh --setup-only --author "${SONNET56}"`),
+      running(S56, setup(SONNET56)),
     );
     assertEquals(await signed, SONNET56);
   }, { "late.jsonl": ["claude-haiku-5-5"] }));
@@ -177,14 +183,64 @@ Deno.test("signing waits for an edit still in progress and credits it once it fi
     assertEquals((await signed).map((item) => item.status), ["fulfilled", "rejected"]);
   }));
 
+Deno.test("evidence that arrives while signing waits is judged as a whole", () =>
+  withClaudeSigningFixture([OPUS], async (options, env) => {
+    const waiting = { ...options, callWaitMs: 5_000, work: FILE };
+    const signed = Promise.allSettled(
+      [SONNET55, SONNET56].map((typed) => resolveSigningAuthor(typed, waiting)),
+    );
+    await new Promise((done) => setTimeout(done, 300));
+    await writeHelper(env.HOME, "one.jsonl", [...wrote(S56), ...running(S55, POST)]);
+    assertEquals((await signed).map((item) => item.status), ["rejected", "fulfilled"]);
+  }, { "one.jsonl": ["claude-haiku-5-5"] }));
+
+Deno.test("a failed write that arrives while signing waits still stops another version", () =>
+  withClaudeSigningFixture([OPUS], async (options, env) => {
+    const signed = resolveSigningAuthor(SONNET55, { ...options, callWaitMs: 5_000, work: FILE });
+    const refused = assertRejects(() => signed, Error, "may have rewritten this file");
+    await new Promise((done) => setTimeout(done, 300));
+    await writeHelper(env.HOME, "one.jsonl", [
+      ...shell(S56, "date > body.md", { failed: true }),
+      ...running(S55, POST),
+    ]);
+    await refused;
+  }, { "one.jsonl": ["claude-haiku-5-5"] }));
+
+Deno.test("every flag the two shell commands accept is one the signature check reads", async () => {
+  // These print something and stop, so nothing is signed.
+  const stops = ["-h", "--help", "--check-author", "--list-roster", "--author-label"];
+  for (
+    const [script, read] of [
+      ["create-draft-pr.sh", draftPrAuthor],
+      ["handle-agy-tasks.sh", (args: string[]) => agySetupAuthor(["--setup-only", ...args])],
+    ] as const
+  ) {
+    const text = await Deno.readTextFile(`${SCRIPTS}/${script}`);
+    const parser = text.slice(text.indexOf("\nwhile [ $# -gt 0 ]; do\n"), text.indexOf("\ndone\n"));
+    const flags = [...parser.matchAll(/^ {4}(-[\w|-]+)\)/gm)].flatMap((found) =>
+      found[1].split("|")
+    );
+    assertEquals(flags.includes("--author"), true, script);
+    for (const flag of flags) {
+      const authors = [read([flag, "--author", "me"]), read([flag, "x", "--author", "me"])];
+      assertEquals(authors.includes("me"), !stops.includes(flag), `${script} ${flag}`);
+    }
+  }
+});
+
 type Work = NonNullable<Parameters<typeof resolveSigningAuthor>[1]>["work"];
-const POST = `deno task post-pr-review --body-file ${BODY}`;
+const POST = `${TASK} post-pr-review --body-file ${BODY}`;
 const shell = (model: string, command: string, options = {}) =>
   call(model, "Bash", { command }, options);
 const commit = (model: string, options = {}, dir = CHECKOUT) =>
   shell(model, `cd ${dir} && git commit -qm x`, options);
 const later = { at: "2026-12-21T11:00:00Z" };
 const unfinished = { ...later, failed: null };
+/** A call that starts and finishes at these seconds. */
+const span = (start: number, finish: number) => ({
+  at: `2026-12-21T12:00:0${start}Z`,
+  until: `2026-12-21T12:00:0${finish}Z`,
+});
 const FILE: Work = { files: [BODY] }, DIR: Work = { dir: CHECKOUT };
 
 for (
@@ -224,47 +280,101 @@ for (
     ...[
       "cat /other/body.md",
       `cat ${BODY}`,
-      "deno task post-pr-review --body-file /other/body.md",
+      `${TASK} post-pr-review --body-file /other/body.md`,
       `echo post-pr-review ${BODY}`,
       `grep "${SONNET55}" ${BODY}`,
-      `bash /tmp/check.sh scripts/post-pr-review.ts ${BODY}`,
-      `deno task test --filter post-pr-review ${BODY}`,
-      `deno task --filter post-pr-review ${BODY}`,
-      `deno test scripts/post-pr-review.ts --body-file ${BODY}`,
-      `deno task post-pr-review --body-file /other/body.md --repo ${BODY}`,
-      `deno task post-pr-review --fix-comment ${BODY}`,
+      `bash /tmp/check.sh ${SCRIPTS}/post-pr-review.ts --body-file ${BODY}`,
+      `${TASK} test --filter post-pr-review ${BODY}`,
+      `${TASK} --filter post-pr-review ${BODY}`,
+      `deno test ${SCRIPTS}/post-pr-review.ts --body-file ${BODY}`,
+      `${TASK} post-pr-review --body-file /other/body.md --repo ${BODY}`,
+      `${TASK} post-pr-review --fix-comment ${BODY}`,
       `${POST} --body-file /other/body.md`,
-      "cd /work && deno task --config /other/deno.json post-pr-review --body-file body.md",
-      "deno task push --repo-dir /other --fix-comment body.md",
-      "env -C /other deno task post-pr-review --body-file body.md",
+      // The review and comment commands do not read `--body-file=`.
+      `${TASK} post-pr-review --repo x --pr 8 --body-file /other.md --body-file=${BODY}`,
+      `${TASK} post-pr-review --body-file=${BODY}`,
+      `${TASK} post-pr-comment --body-file=${BODY}`,
+      `${TASK} post-pr-review --head-sha --body-file ${BODY}`,
+      `${TASK} edit-issue --issue 7 --body-file ${BODY} --body text`,
+      `${TASK} edit-issue --issue 7 --title --body-file ${BODY} --body-file /other.md`,
+      `${TASK} design:lint-plan --plan ${BODY}`,
+      `${TASK} design:file-plan /other.json ${BODY}`,
+      `${TASK} push --fix-comment=${BODY}`,
+      `${TASK} push --fix-comment ${BODY} --repo-dir /work`,
+      `${TASK} push --director-run 1 --fix-comment ${BODY}`,
+      // Only a script or task that exists in this checkout can have asked for the signature.
+      `${TASK} design:post-pr-review --body-file ${BODY}`,
+      `bash /tmp/post-pr-review.sh --body-file ${BODY}`,
+      `bash ${SCRIPTS}/post-pr-review.ts --body-file ${BODY}`,
+      `deno run -A /tmp/scripts/post-pr-review.ts --body-file ${BODY}`,
+      `deno run -A scripts/post-pr-review.ts --body-file ${BODY}`,
+      `deno task post-pr-review --body-file ${BODY}`,
+      `deno task --config /other/deno.json post-pr-review --body-file ${BODY}`,
+      `cd /work && ${TASK} post-pr-review --body-file body.md`,
+      `cd /work && ${TASK} push --repo-dir /other --fix-comment body.md`,
+      `env -C /work deno run -A ${SCRIPTS}/post-pr-review.ts --body-file body.md`,
       `ssh host "${POST}"`,
     ].map((
       command,
     ) => [`nobody while a helper only runs: ${command}`, [OPUS], running(S55, command), FILE, []]),
     ...[
       `timeout 60 ${POST} 2>&1 | tail -3`,
-      `cd /work && OUT=$(deno task --config /work/deno.json post-pr-review --body-file=body.md); echo "$OUT"`,
+      `cd ${ROOT} && OUT=$(deno task post-pr-review --body-file ${
+        relative(ROOT, BODY)
+      }); echo "$OUT"`,
       `if true; then bash -c "${POST}"; fi`,
-      `deno run -A scripts/post-pr-comment.ts --repo x --body-file ${BODY}`,
-      `deno task -q -c /x/deno.json edit-issue --issue 7 -F ${BODY}`,
-      `deno task design:file-plan ${BODY} --author x`,
-      `deno run -A src/design-issue/cli.ts file-plan --plan ${BODY}`,
+      `${TASK} post-pr-review --body-file=/other.md --body-file ${BODY}`,
+      `cd ${ROOT}/src && deno run -A ../scripts/post-pr-comment.ts --repo x --body-file ${BODY}`,
+      `cd /work && deno run -A ${SCRIPTS}/post-pr-comment.ts --body-file body.md`,
+      `deno task -q -c ${ROOT}/deno.json edit-issue --issue 7 -F ${BODY}`,
+      `${TASK} edit-issue --issue 7 -F${BODY}`,
+      `${TASK} create-issue --title x --body-file=${BODY}`,
+      `${TASK} issue:create --title x -F ${BODY}`,
+      `${TASK} design:file-plan ${BODY} --author x`,
+      `${TASK} design:cli file-plan --plan=${BODY}`,
+      `deno run -A ${ROOT}/src/design-issue/cli.ts file_plan -p ${BODY}`,
+      `${TASK} push --repo-dir /work --force-with-lease --fix-comment body.md`,
     ].map((
       command,
     ) => [`the helper running: ${command}`, [OPUS], running(S55, command), FILE, [SONNET55]]),
     [
       "the helper naming itself in the checkout",
       [OPUS],
-      running(S55, `cd ${CHECKOUT} && create-draft-pr.sh --author "${SONNET55}"`),
+      running(S55, `cd ${CHECKOUT} && ${SCRIPTS}/create-draft-pr.sh --author "${SONNET55}"`),
       DIR,
       [SONNET55],
     ],
     [
       "nobody while a helper signs in a sibling",
       [OPUS],
-      running(S55, `cd ${CHECKOUT}-2 && create-draft-pr.sh --author "${SONNET55}"`),
+      running(S55, `cd ${CHECKOUT}-2 && ${SCRIPTS}/create-draft-pr.sh --author "${SONNET55}"`),
       DIR,
       [],
+    ],
+    ...[
+      `${SCRIPTS}/create-draft-pr.sh --title --author --author "${SONNET56}"`,
+      `${SCRIPTS}/create-draft-pr.sh --author="${SONNET55}"`,
+      `${SCRIPTS}/create-draft-pr.sh --check-author "${SONNET55}" --author "${SONNET55}"`,
+      `create-draft-pr.sh --author "${SONNET55}"`,
+      `${SCRIPTS}/handle-agy-tasks.sh --author "${SONNET55}" web-jam-tools#1`,
+      `${TASK} edit-issue --issue 7 --body x --author "${SONNET56}"`,
+    ].map((
+      command,
+    ) => [
+      `nobody while a helper names no usable author: ${command}`,
+      [OPUS],
+      running(S55, `cd ${CHECKOUT} && ${command}`),
+      DIR,
+      [],
+    ]),
+    [
+      "the helper giving an issue's text in its command",
+      [OPUS],
+      [
+        ...running(S55, `${TASK} edit-issue --issue 7 -b "some text" --author="${SONNET55}"`),
+      ],
+      { files: [] },
+      [SONNET55],
     ],
     ["a shell writer", call(S55, "Bash", { command: "cat > body.md" }), [S56], FILE, [SONNET55]],
     ["the session, never an unrelated helper", wrote(S56), [S55], FILE, [SONNET56]],
@@ -312,6 +422,79 @@ for (
       FILE,
       [SONNET56],
     ],
+    // A call acts at some time between its start and its result.
+    [
+      "nobody when another version's write overlaps the last one",
+      [OPUS],
+      [
+        ...wrote(S55, BODY, span(1, 4)),
+        ...wrote(S56, BODY, span(2, 3)),
+      ],
+      FILE,
+      [],
+    ],
+    [
+      "nobody when the last writes overlap at their edges",
+      [OPUS],
+      [
+        ...wrote(S56, BODY, span(1, 3)),
+        ...wrote(S55, BODY, span(2, 4)),
+      ],
+      FILE,
+      [],
+    ],
+    [
+      "the writer of a separate write after an overlap",
+      [OPUS],
+      [
+        ...wrote(S55, BODY, span(1, 4)),
+        ...wrote(S56, BODY, span(2, 3)),
+        ...wrote(S56, BODY, span(5, 6)),
+      ],
+      FILE,
+      [SONNET56],
+    ],
+    [
+      "the one version whose own writes overlap",
+      [OPUS],
+      [
+        ...wrote(S56, BODY, span(1, 4)),
+        ...wrote(S56, BODY, span(2, 3)),
+      ],
+      FILE,
+      [SONNET56],
+    ],
+    [
+      "nobody when another model's failed command outlasts the last write",
+      [OPUS],
+      [
+        ...shell(OPUS, "sleep 3; date > body.md", { ...span(1, 4), failed: true }),
+        ...wrote(S56, BODY, span(2, 3)),
+      ],
+      FILE,
+      [],
+    ],
+    [
+      "nobody when commits by two versions overlap",
+      [OPUS],
+      [
+        ...commit(S55, span(1, 4)),
+        ...commit(S56, span(2, 3)),
+      ],
+      DIR,
+      [],
+    ],
+    [
+      "the committer after an overlap",
+      [OPUS],
+      [
+        ...commit(S55, span(1, 4)),
+        ...commit(S56, span(2, 3)),
+        ...commit(S55, span(4, 5)),
+      ],
+      DIR,
+      [SONNET55],
+    ],
     ["the committer, never a later unfinished commit", commit(S55), commit(S56, unfinished), DIR, [
       SONNET55,
     ]],
@@ -340,6 +523,13 @@ for (
       `cd ${CHECKOUT} && env GIT_DIR=${CHECKOUT}-2/.git git commit -m x`,
       `cd ${CHECKOUT}; export GIT_DIR=${CHECKOUT}-2/.git; git commit -m x`,
       `cd ${CHECKOUT}; GIT_DIR=${CHECKOUT}-2/.git bash -c "git commit -m x"`,
+      `cd ${CHECKOUT}; export GIT_DIR=${CHECKOUT}-2/.git; bash -c "git commit -m x"`,
+      `cd ${CHECKOUT}; GIT_DIR=${CHECKOUT}-2/.git; export GIT_DIR; git commit -m x`,
+      `(export GIT_DIR=${CHECKOUT}-2/.git; cd ${CHECKOUT}; git commit -m x)`,
+      `cd ${CHECKOUT}; (git status; git status); export GIT_DIR=${CHECKOUT}-2/.git; git commit -m x`,
+      `export GIT_DIR=${CHECKOUT}-2/.git; (cd ${CHECKOUT} && git commit -m "a (b)")`,
+      `export GIT_DIR=${CHECKOUT}-2/.git; (unset GIT_DIR; git status); git -C ${CHECKOUT} commit -m x`,
+      `cd ${CHECKOUT}; declare -x GIT_DIR=${CHECKOUT}-2/.git; git status; git commit -m x`,
       `cd ${CHECKOUT} && env -C ${CHECKOUT}-2 git commit -m x`,
       `ssh host "cd ${CHECKOUT} && git commit -m x"`,
     ].map((
@@ -356,6 +546,17 @@ for (
       `W=${CHECKOUT}; cd "$W" && git add -A && git commit -qm x | tail -1`,
       `cd ${CHECKOUT}/src && git commit -qm x`,
       `cd ${CHECKOUT} && GIT_AUTHOR_DATE=now timeout 9 git commit -qm x`,
+      // A setting reaches only the commands it applies to.
+      `git -C ${CHECKOUT} commit -m ok && GIT_DIR=${CHECKOUT}-2/.git git status`,
+      `GIT_DIR=${CHECKOUT}-2/.git git status; git -C ${CHECKOUT} commit -m ok`,
+      `env GIT_DIR=${CHECKOUT}-2/.git git status; git -C ${CHECKOUT} commit -m ok`,
+      `git -C ${CHECKOUT} commit -m ok; export GIT_DIR=${CHECKOUT}-2/.git; git status`,
+      `bash -c "export GIT_DIR=${CHECKOUT}-2/.git; git status"; git -C ${CHECKOUT} commit -m ok`,
+      `bash -c "GIT_DIR=${CHECKOUT}-2/.git git status; git -C ${CHECKOUT} commit -m ok"`,
+      `export GIT_DIR=${CHECKOUT}-2/.git; unset GIT_DIR; git -C ${CHECKOUT} commit -m ok`,
+      `git -C ${CHECKOUT} commit -m GIT_DIR=${CHECKOUT}-2/.git`,
+      `(export GIT_DIR=${CHECKOUT}-2/.git; git status); git -C ${CHECKOUT} commit -m ok`,
+      `X="$(export GIT_DIR=${CHECKOUT}-2/.git; git status)"; git -C ${CHECKOUT} commit -m ok`,
     ].map((
       command,
     ) => [`the last committer by: ${command}`, commit(S55), shell(S56, command, later), DIR, [
@@ -368,7 +569,7 @@ for (
       "a fix by its worker or publisher",
       [
         OPUS,
-        ...running(S56, `deno task push --fix-comment ${BODY}`),
+        ...running(S56, `${TASK} push --fix-comment ${BODY}`),
       ],
       commit(S55),
       { ...FILE, ...DIR, fix: true },
@@ -626,6 +827,29 @@ Deno.test("every signature in a comment is verified", () =>
       assertStringIncludes(result.error, `Refusing to sign as '${SONNET55}'`);
     }
   }));
+
+Deno.test("the real comment command finds its own running call", async () => {
+  const file = await Deno.makeTempFile({ suffix: ".md" });
+  try {
+    await Deno.writeTextFile(file, `Fixed it.\n\n🤖 Fixed by ${SONNET55}\n`);
+    const args = ["--repo", "WebJamApps/fixture", "--pr", "7", "--body-file", file, "--dry-run"];
+    const cache = await new Deno.Command("deno", { args: ["info", "--json"] }).output();
+    const DENO_DIR = JSON.parse(new TextDecoder().decode(cache.stdout)).denoDir;
+    for (const [helper, code] of [[S55, 0], [S56, 1]] as const) {
+      await withClaudeSigningFixture([OPUS], async (_options, env) => {
+        const { CODEX_THREAD_ID: _codex, ...inherited } = Deno.env.toObject();
+        const result = await new Deno.Command("deno", {
+          args: ["task", "--config", `${ROOT}/deno.json`, "post-pr-comment", ...args],
+          env: { ...inherited, ...env, DENO_DIR },
+          clearEnv: true,
+        }).output();
+        assertEquals(result.code, code, new TextDecoder().decode(result.stderr));
+      }, { "one.jsonl": running(helper, `${TASK} post-pr-comment ${args.join(" ")}`) });
+    }
+  } finally {
+    await Deno.remove(file);
+  }
+});
 
 Deno.test("a helper's fix comment posts on the evidence of its commits", () =>
   withClaudeSigningFixture([OPUS, ...wrote(OPUS)], async (signing) => {
