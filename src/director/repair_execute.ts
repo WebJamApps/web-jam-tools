@@ -1,6 +1,7 @@
 /** Execute only a verified Director repair; the standalone push flow remains separate. */
 import { resolve } from "@std/path";
-import { readCodexSession } from "../shared/codex_running_model.ts";
+import { readHumanMessages } from "./human_messages.ts";
+import { verifyCoordinator } from "./identity.ts";
 import { REVIEW_SUMMARY_HEADER, runFormGuards } from "../../scripts/gh-write/guard.ts";
 import { findCredentialLiteral } from "../../hooks/lib/detect_credential_literal.ts";
 import { parseDirectorPushArgs, repairTargetFromArgs } from "./repair_args.ts";
@@ -26,8 +27,8 @@ export interface DirectorPushDeps {
 }
 
 async function directRequest(snapshot: RepairPushSnapshot): Promise<HumanImperative> {
-  const session = await readCodexSession();
-  if (session.threadId !== snapshot.coordinatorSession) {
+  const coordinator = await verifyCoordinator();
+  if (coordinator.sessionId !== snapshot.coordinatorSession) {
     throw new Error("The human request belongs to another session");
   }
   const runs = await listRuns();
@@ -46,7 +47,8 @@ async function directRequest(snapshot: RepairPushSnapshot): Promise<HumanImperat
   );
   const unknown = other.some(({ assignment }) => !assignment.pullRequest);
   const shortRepo = snapshot.repository.split("/")[1].toLowerCase();
-  const event = latestForceImperative(session.text, session.threadId, {
+  const messages = await readHumanMessages(coordinator);
+  const event = latestForceImperative(messages, coordinator.sessionId, {
     repository: snapshot.repository,
     number: snapshot.pullRequest,
     branch: snapshot.targetBranch,

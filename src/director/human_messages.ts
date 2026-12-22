@@ -1,5 +1,13 @@
-/** Provenance-checked direct human messages from the coordinator rollout. */
+/** Provenance-checked direct human messages from the coordinator's own session. */
 import { type CodexSkillCall, codexSkillCall } from "../../hooks/lib/codex_session_reader.ts";
+import {
+  isUserTurnBoundary,
+  type TranscriptEntry,
+} from "../../hooks/lib/select_transcript_entry.ts";
+import { readCodexSession } from "../shared/codex_running_model.ts";
+import { type ClaudeRecord, currentBranch, readClaudeRecord } from "./claude_session.ts";
+import type { CoordinatorTool } from "./identity.ts";
+
 export interface HumanMessage {
   text: string;
   messageId: string;
@@ -79,10 +87,78 @@ export function humanMessages(rollout: string): HumanMessage[] {
   return messages;
 }
 
+/** How Claude Code stores a typed skill command. The skill's own text is a separate row. */
+const CLAUDE_COMMAND =
+  /^<command-message>[^<]*<\/command-message>\s*<command-name>\/([^<\s]+)<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?\s*$/;
+
+function claudeText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (
+    !Array.isArray(content) || !content.length ||
+    content.some((part) =>
+      !part || typeof part !== "object" ||
+      !(part.type === "image" || (part.type === "text" && typeof part.text === "string"))
+    )
+  ) throw new Error("The human request cannot be read");
+  return content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+}
+
+/** What Josh sent in one row, or null for a row that carries no human authority. */
+function claudeHumanText(row: TranscriptEntry, sessionId: string): string | null {
+  const attachment = row.attachment as Record<string, unknown> | undefined;
+  // A message sent while Claude is working is stored as an attachment.
+  const queued = row.type === "attachment" && attachment?.type === "queued_command" &&
+      attachment.commandMode === "prompt"
+    ? attachment
+    : undefined;
+  if (!queued && (row.type !== "user" || !isUserTurnBoundary(row))) return null;
+  const origin = (queued ?? row).origin as { kind?: unknown } | null | undefined;
+  if (
+    origin?.kind !== "human" || row.isMeta === true || row.isSidechain === true ||
+    row.entrypoint !== "cli" ||
+    // Branching or replaying a session copies messages that were sent to a different one.
+    row.sessionId !== sessionId || row.forkedFrom !== undefined
+  ) return null;
+  const text = claudeText(queued ? queued.prompt : row.message?.content);
+  // Only Claude Code's own rows leave out how the text was entered. Typed or pasted text that
+  // looks like a stored command stays ordinary text.
+  if (queued || row.promptSource !== undefined || !text.startsWith("<command-")) return text;
+  const command = CLAUDE_COMMAND.exec(text);
+  if (!command) throw new Error("The human request cannot be read");
+  return `/${command[1]} ${command[2] ?? ""}`.trim();
+}
+
+/** Read what Josh sent to the main conversation. A withdrawn message carries no authority. */
+export function claudeHumanMessages(record: ClaudeRecord): HumanMessage[] {
+  return currentBranch(record.rows).flatMap((row) => {
+    const text = claudeHumanText(row, record.sessionId);
+    if (text === null) return [];
+    if (typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp))) {
+      throw new Error("The human request cannot be read");
+    }
+    return [{ text, messageId: row.uuid as string, timestamp: row.timestamp }];
+  });
+}
+
+/** Read one coordinator session's human messages from the tool that received them. */
+export async function readHumanMessages(
+  session: { tool: CoordinatorTool; sessionId: string },
+  options: { env?: (name: string) => string | undefined } = {},
+): Promise<HumanMessage[]> {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  if (session.tool === "claude-code") {
+    return claudeHumanMessages(await readClaudeRecord(session.sessionId, env));
+  }
+  const { text } = await readCodexSession({
+    env: (name) => name === "CODEX_THREAD_ID" ? session.sessionId : env(name),
+  });
+  return humanMessages(text);
+}
+
 /** Latest typed human skill call; later ordinary human messages do not replace it. */
-export function latestHumanSkillCall(rollout: string): HumanSkillCall | null {
+export function latestHumanSkillCall(messages: string | HumanMessage[]): HumanSkillCall | null {
   let latest: HumanSkillCall | null = null;
-  for (const message of humanMessages(rollout)) {
+  for (const message of typeof messages === "string" ? humanMessages(messages) : messages) {
     const call = codexSkillCall(message.text);
     if (call) {
       latest = {

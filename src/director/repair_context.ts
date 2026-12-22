@@ -9,10 +9,10 @@ import {
 } from "./record.ts";
 import { listRuns, readRun, type StoreOptions } from "./store.ts";
 import { type CoordinatorCheckOptions, verifyCoordinator } from "./identity.ts";
-import { readCodexSession } from "../shared/codex_running_model.ts";
+import type { readCodexSession } from "../shared/codex_running_model.ts";
 import { type RepairTarget, verifyRepairAssignment } from "./repair_authority.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
-import { latestHumanSkillCall } from "./human_messages.ts";
+import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
 import { invocationDigest, invocationMatchesScope } from "./invocation.ts";
 
 export interface RepairContextOptions extends StoreOptions, CoordinatorCheckOptions {
@@ -60,10 +60,10 @@ export async function verifyDirectorRepair(
   if (env("WJT_UNATTENDED") === "1") {
     throw new Error("An unattended session cannot authorize a Director repair");
   }
-  const session = await (options.readSession ?? readCodexSession)({ env: options.env });
-  const call = latestHumanSkillCall(session.text);
+  const injected = await options.readSession?.({ env: options.env });
+  const call = latestHumanSkillCall(injected?.text ?? await readHumanMessages(identity, options));
   if (
-    session.threadId !== identity.sessionId || !call || call.cancelled ||
+    (injected && injected.threadId !== identity.sessionId) || !call || call.cancelled ||
     call.name.split(":").at(-1) !== "director"
   ) {
     throw new Error("The initiating human session has no active Director call");

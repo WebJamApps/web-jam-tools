@@ -1,0 +1,666 @@
+/** Claude Code coordinators: "Starting Director with Astra or Opus" and "Questions and approvals". */
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import {
+  type CoordinatorIdentity,
+  DirectorRefusal,
+  PERMITTED_CLAUDE_MODELS,
+  type RefusalKind,
+  verifyCoordinator,
+} from "../src/director/identity.ts";
+import { invocationDigest, readDirectorInvocation } from "../src/director/invocation.ts";
+import {
+  claudeHumanMessages,
+  latestHumanSkillCall,
+  readHumanMessages,
+} from "../src/director/human_messages.ts";
+import { readClaudeRecord } from "../src/director/claude_session.ts";
+import { latestForceImperative } from "../src/director/repair_imperative.ts";
+import {
+  attestOperatorLimit,
+  challengeOperatorLimit,
+  operatorCapacity,
+} from "../src/director/operator_capacity.ts";
+import { recordAnswer, recordQuestion, resumeRun, startRun } from "../src/director/run.ts";
+import type { RunScope } from "../src/director/record.ts";
+import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
+import { urgentScopeFor } from "../src/director/urgent_selection.ts";
+import { readAuthorRoster } from "../src/shared/codex_running_model.ts";
+import {
+  ClaudeSession,
+  DIRECTOR_TASK,
+  OPUS_AUTHOR,
+  OPUS_MODEL,
+  storedCommand,
+} from "./support/claude_fixture.ts";
+import {
+  type DirectorFixture,
+  EPIC_SCOPE,
+  FIXTURE_ROSTER,
+  SESSION_A,
+  SESSION_B,
+  snapshot,
+  URGENT_SCOPE,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+
+const OPUS: CoordinatorIdentity = {
+  tool: "claude-code",
+  sessionId: SESSION_A,
+  author: OPUS_AUTHOR,
+  rosterName: "Claude Opus",
+};
+
+function opus(
+  name: string,
+  test: (claude: ClaudeSession, fx: DirectorFixture) => Promise<void>,
+): void {
+  Deno.test(
+    name,
+    () => withDirectorFixture((fx) => test(new ClaudeSession(fx, SESSION_A), fx)),
+  );
+}
+
+/** Refuse at entry, on resume and on a protected change, with the saved runs left untouched. */
+async function refusesEverywhere(
+  fx: DirectorFixture,
+  options: Parameters<typeof startRun>[1],
+  message: string,
+  kind?: RefusalKind,
+): Promise<void> {
+  await fx.session(SESSION_B);
+  const saved = await startRun(EPIC_SCOPE, fx.options(SESSION_B));
+  await recordQuestion(saved.runId, {
+    id: "q",
+    text: "Proceed?",
+    from: "worker",
+    askedAt: "2026-12-22T09:00:00Z",
+  }, fx.options(SESSION_B));
+  const before = await snapshot(fx.stateDir);
+  for (
+    const action of [
+      () => startRun(URGENT_SCOPE, options),
+      () => resumeRun(saved.runId, options),
+      () => recordAnswer(saved.runId, "q", "Yes", options),
+    ]
+  ) {
+    const error = await assertRejects(action, DirectorRefusal, message);
+    if (kind) assertEquals(error.kind, kind);
+  }
+  assertEquals(await snapshot(fx.stateDir), before);
+}
+
+opus("permitted: Opus 5.6 in Josh's terminal coordinates", async (claude) => {
+  await claude.start();
+  assertEquals(await verifyCoordinator(claude.options()), OPUS);
+  assertEquals(PERMITTED_CLAUDE_MODELS, [OPUS_MODEL]);
+  assertEquals(await verifyCoordinator(claude.options({ readRoster: readAuthorRoster })), OPUS);
+});
+
+for (
+  const [args, scope] of [
+    ["urgent issues web-jam-back", URGENT_SCOPE],
+    ["work Epic 2352", EPIC_SCOPE],
+    ["prs web-jam-tools", {
+      kind: "prs",
+      repository: "WebJamApps/web-jam-tools",
+      goal: "Pull requests",
+    }],
+  ] as [string, RunScope][]
+) {
+  opus(`permitted: /director ${args} starts one run and resumes it`, async (claude, fx) => {
+    await claude.start(args);
+    const options = claude.options();
+    const run = await startRun(scope, options);
+    assertEquals(run.coordinator.sessionId, SESSION_A);
+    assertEquals(run.coordinator.author, OPUS_AUTHOR);
+    // The same request cannot start a second run.
+    const before = await snapshot(fx.stateDir);
+    await assertRejects(() => startRun(scope, options), DirectorRefusal, "resume it instead");
+    assertEquals(await snapshot(fx.stateDir), before);
+    await claude.command(`resume ${run.runId}`);
+    const resumed = await resumeRun(run.runId, options);
+    assert(resumed.kind === "resumed");
+    assertEquals(resumed.record.coordinator.generation, 2);
+  });
+}
+
+opus("a request is read with its exact arguments and original message", async (claude) => {
+  for (
+    const args of [
+      "urgent issues web-jam-tools",
+      "work Epic 42",
+      "review all PRs in web-jam-tools",
+      "work on <this> & that\nsecond line",
+      "",
+    ]
+  ) {
+    const messageId = await claude.command(args);
+    await claude.call();
+    const call = await readDirectorInvocation(OPUS, claude.options());
+    assertEquals([call.arguments, call.messageId], [args, messageId]);
+    assertEquals(call.digest, await invocationDigest(`/director ${args}`.trim()));
+  }
+});
+
+const REFUSED: [
+  string,
+  (claude: ClaudeSession) => Promise<Parameters<ClaudeSession["options"]> | void>,
+  string,
+  RefusalKind?,
+][] = [
+  [
+    "an older Opus",
+    async (claude) => {
+      claude.model = "claude-opus-5-5";
+      await claude.start();
+    },
+    "claude-opus-5-5 may not coordinate",
+    "ineligible",
+  ],
+  [
+    "Sonnet",
+    async (claude) => {
+      claude.model = "claude-sonnet-5-6";
+      await claude.start();
+    },
+    "claude-sonnet-5-6 may not coordinate",
+    "ineligible",
+  ],
+  [
+    "an Opus version that only shares the family name",
+    async (claude) => {
+      claude.model = "claude-opus-5-6-20261201";
+      await claude.start();
+    },
+    "may not coordinate",
+    "ineligible",
+  ],
+  [
+    "a turn with no recorded model",
+    async (claude) => {
+      await claude.command("work");
+      await claude.reply(
+        [{ type: "tool_use", id: "t", name: "Bash", input: { command: DIRECTOR_TASK } }],
+        {
+          message: {
+            role: "assistant",
+            content: [{
+              type: "tool_use",
+              id: "t",
+              name: "Bash",
+              input: { command: DIRECTOR_TASK },
+            }],
+          },
+        },
+      );
+    },
+    "An unnamed model may not coordinate",
+    "ineligible",
+  ],
+  [
+    "a model that changed while a watcher ran",
+    async (claude) => {
+      const id = await claude.start();
+      await claude.result(id, { backgroundTaskId: "b1" });
+      claude.model = "claude-sonnet-5-6";
+      await claude.reply();
+    },
+    "The model changed",
+    "conflict",
+  ],
+  [
+    "an unattended Opus worker with its own session",
+    async (claude) => {
+      claude.entrypoint = "sdk-cli";
+      await claude.command("work", { origin: undefined });
+      await claude.call();
+    },
+    "not running in Josh's terminal",
+    "ineligible",
+  ],
+  [
+    "Josh's own session continued unattended",
+    async (claude) => {
+      await claude.command("work");
+      claude.entrypoint = "sdk-cli";
+      await claude.call();
+    },
+    "not running in Josh's terminal",
+    "ineligible",
+  ],
+  [
+    "a helper under the coordinator's process and session ID",
+    async (claude) => {
+      await claude.command("work");
+      await claude.reply();
+      await claude.helperCall();
+    },
+    "helpers cannot coordinate",
+    "ineligible",
+  ],
+  [
+    "a workflow helper while the main conversation runs a watcher",
+    async (claude) => {
+      await claude.result(await claude.start(), { backgroundTaskId: "b1" });
+      await claude.helperCall(DIRECTOR_TASK, "subagents/workflows/wf_1");
+    },
+    "helpers cannot coordinate",
+    "ineligible",
+  ],
+  [
+    "a command that the main conversation did not run",
+    async (claude) => {
+      await claude.command("work");
+      await claude.call("git status src/director/");
+    },
+    "no record of this Director command",
+    "missing",
+  ],
+  [
+    "a command that already finished",
+    async (claude) => {
+      await claude.result(await claude.start());
+      await claude.reply();
+    },
+    "no record of this Director command",
+    "missing",
+  ],
+  [
+    "a watcher that already ended",
+    async (claude) => {
+      const id = await claude.start();
+      await claude.result(id, { backgroundTaskId: "b1" });
+      await claude.ended(id);
+      await claude.reply();
+    },
+    "no record of this Director command",
+    "missing",
+  ],
+  ["a quoted request", async (claude) => {
+    await claude.say('The guide says to type "/director urgent issues web-jam-back"');
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a stored command that Josh pasted", async (claude) => {
+    await claude.say(storedCommand("urgent issues web-jam-back"));
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["the expanded skill text without a typed command", async (claude) => {
+    await claude.skillBody();
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a command from another agent", async (claude) => {
+    await claude.command("urgent issues web-jam-back", { origin: { kind: "peer" } });
+    await claude.sayMidTurn("/director urgent issues web-jam-back", { kind: "unclassified" });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a turn replayed from another session", async (claude) => {
+    await claude.command("urgent issues web-jam-back", {
+      forkedFrom: { sessionId: SESSION_B, messageUuid: "m" },
+    });
+    await claude.command("urgent issues web-jam-back", { sessionId: SESSION_B });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a request Josh rewound", async (claude) => {
+    const first = await claude.say("hello");
+    await claude.command("urgent issues web-jam-back");
+    claude.rewind(first);
+    await claude.say("something else");
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a request Josh stopped while Claude was working", async (claude) => {
+    await claude.command("urgent issues web-jam-back");
+    await claude.sayMidTurn("stop");
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a stored command that cannot be read", async (claude) => {
+    await claude.row({
+      type: "user",
+      origin: { kind: "human" },
+      message: { role: "user", content: "<command-name>/director</command-name> extra" },
+    });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a request without a timestamp", async (claude) => {
+    await claude.command("urgent issues web-jam-back", { timestamp: "later" });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["an unattended marker", async (claude) => {
+    await claude.start("urgent issues web-jam-back");
+    return [{}, { WJT_UNATTENDED: "1" }];
+  }, "invocation cannot be verified"],
+  [
+    "an inherited Codex session",
+    async (claude) => {
+      await claude.start();
+      return [{}, { CODEX_THREAD_ID: SESSION_B }];
+    },
+    "Codex and Claude Code both claim this session",
+    "ambiguous",
+  ],
+  [
+    "an Antigravity marker",
+    async (claude) => {
+      await claude.start();
+      return [{}, { AGY_CONVERSATION_ID: "c" }];
+    },
+    "Claude Code and Antigravity both claim this session",
+    "ambiguous",
+  ],
+  [
+    "a missing session ID",
+    async (claude) => {
+      await claude.start();
+      return [{}, { CLAUDE_CODE_SESSION_ID: "" }];
+    },
+    "are unset",
+    "missing",
+  ],
+  [
+    "a mismatched session ID",
+    async (claude) => {
+      await claude.start();
+      return [{}, { CLAUDE_CODE_SESSION_ID: SESSION_B }];
+    },
+    "found 0",
+    "missing",
+  ],
+  [
+    "an unsafe session ID",
+    async (claude) => {
+      await claude.start();
+      return [{}, { CLAUDE_CODE_SESSION_ID: "../x" }];
+    },
+    "not a safe session id",
+    "missing",
+  ],
+  [
+    "a duplicated record",
+    async (claude) => {
+      await claude.start();
+      const copy = join(claude.path, "..", "..", "-other", `${SESSION_A}.jsonl`);
+      await claude.raw(await Deno.readTextFile(claude.path), copy);
+    },
+    "found 2",
+    "ambiguous",
+  ],
+  [
+    "a damaged record",
+    async (claude) => {
+      await claude.start();
+      await claude.raw('{"type":"user"');
+    },
+    "Cannot read complete transcript records",
+    "missing",
+  ],
+  [
+    "a repeated row",
+    async (claude) => {
+      await claude.start();
+      await claude.raw((await Deno.readTextFile(claude.path)).split("\n")[0] + "\n");
+    },
+    "repeats a row",
+    "missing",
+  ],
+  [
+    "a broken message order",
+    async (claude) => {
+      claude.rewind("missing-row");
+      await claude.start();
+    },
+    "message order cannot be read",
+    "missing",
+  ],
+  [
+    "a roster with no Opus",
+    async (claude) => {
+      await claude.start();
+      return [{ readRoster: () => Promise.resolve(["GPT-6.3 Astra"]) }];
+    },
+    "0 author roster entries",
+    "ineligible",
+  ],
+  [
+    "a roster with two Opus entries",
+    async (claude) => {
+      await claude.start();
+      return [{ readRoster: () => Promise.resolve([...FIXTURE_ROSTER, "Claude Opus"]) }];
+    },
+    "2 author roster entries",
+    "ambiguous",
+  ],
+  [
+    "an unreadable roster",
+    async (claude) => {
+      await claude.start();
+      return [{ readRoster: () => Promise.reject(new Error("probe failed")) }];
+    },
+    "probe failed",
+    "missing",
+  ],
+];
+for (
+  const names of [
+    ["bash", "claude", "bash", "codex"],
+    ["bash", "claude", "node", "claude"],
+    ["bash", "claude", "bash", "agy"],
+    ["bash", "worker", "claude"],
+    ["bash", "bash", "claude"],
+    ["bash", "codex"],
+    ["bash", "init"],
+  ]
+) {
+  REFUSED.push([
+    `the caller chain ${names.join(" < ")}`,
+    async (claude) => {
+      await claude.start();
+      return [{ readCallerAncestry: () => Promise.resolve(names) }];
+    },
+    "not a direct Claude Code invocation",
+    "ineligible",
+  ]);
+}
+
+for (const [name, arrange, message, kind] of REFUSED) {
+  opus(`refused without a write: ${name}`, async (claude, fx) => {
+    const [extra, env] = await arrange(claude) ?? [];
+    await refusesEverywhere(fx, claude.options(extra, env), message, kind);
+  });
+}
+
+opus("a Codex caller cannot borrow a Claude Code request", async (claude, fx) => {
+  await claude.start("urgent issues web-jam-back");
+  await fx.session(SESSION_A);
+  await fx.human(SESSION_A, 'Quote: "$director urgent issues web-jam-back"');
+  const codex: CoordinatorIdentity = { ...OPUS, tool: "codex" };
+  assertEquals(
+    (await readDirectorInvocation(codex, fx.options(SESSION_A))).arguments,
+    "work",
+  );
+  await assertRejects(
+    () => readDirectorInvocation({ ...OPUS, sessionId: SESSION_B }, claude.options()),
+    Error,
+  );
+});
+
+opus("the check waits for the reply that names the calling model", async (claude) => {
+  claude.model = "claude-sonnet-5-6";
+  await claude.command("work");
+  await claude.reply();
+  claude.model = OPUS_MODEL;
+  // Until the calling reply is recorded, the newest one still names the earlier model.
+  await claude.callStarted("toolu_slow");
+  const checked = verifyCoordinator(claude.options({ recordWaitMs: 5_000 }));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await claude.call(DIRECTOR_TASK, "toolu_slow");
+  assertEquals(await checked, OPUS);
+});
+
+opus("a helper's call that is recorded late is still refused", async (claude) => {
+  await claude.start();
+  await claude.helperCall("git status");
+  // Longer than this test process has been running, so the check cannot settle at once.
+  const checked = assertRejects(
+    () => verifyCoordinator(claude.options({ recordWaitMs: performance.now() + 2_000 })),
+    DirectorRefusal,
+    "helpers cannot coordinate",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await claude.helperCall();
+  await checked;
+});
+
+opus("a watcher and other helpers leave the coordinator verified", async (claude) => {
+  await claude.result(await claude.start(), { backgroundTaskId: "b1" });
+  await claude.helperCall("git log -- src/director/identity.ts");
+  assertEquals(await verifyCoordinator(claude.options()), OPUS);
+  await claude.reply([], { isApiErrorMessage: true, message: { model: "<synthetic>" } });
+  await claude.call("deno task director:resolve-repair --repo-dir /tmp/x");
+  assertEquals(await verifyCoordinator(claude.options()), OPUS);
+});
+
+opus("a request stays valid across compaction", async (claude) => {
+  const messageId = await claude.command("work Epic 2352");
+  await claude.reply();
+  await claude.row({ type: "system", subtype: "compact_boundary", parentUuid: null });
+  await claude.row({ type: "user", isCompactSummary: true, message: { content: "Summary" } });
+  await claude.call();
+  assertEquals((await readDirectorInvocation(OPUS, claude.options())).messageId, messageId);
+});
+
+opus("only what Josh sent to this session is read as his", async (claude) => {
+  await claude.say("one");
+  await claude.sayMidTurn("two");
+  await claude.say("with a picture", {
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "with a picture" }, { type: "image", source: {} }],
+    },
+  });
+  await claude.ended("t");
+  await claude.sayMidTurn("a notice", { kind: "task-notification" });
+  await claude.say("a helper's prompt", { isSidechain: true });
+  await claude.result("t");
+  await claude.reply();
+  const messages = claudeHumanMessages(
+    await readClaudeRecord(SESSION_A, (name) => claude.env()[name]),
+  );
+  assertEquals(messages.map((message) => message.text), ["one", "two", "with a picture"]);
+  assertEquals(latestHumanSkillCall(messages), null);
+  await claude.say("x", { message: { role: "user", content: [{ type: "file" }] } });
+  await assertRejects(
+    () => readHumanMessages(OPUS, claude.options()),
+    Error,
+    "human request cannot be read",
+  );
+});
+
+opus("ownership moves between the tools and the earlier owner cannot act", async (claude, fx) => {
+  const question = (id: string) => ({
+    id,
+    text: "Proceed?",
+    from: "worker",
+    askedAt: "2026-12-22T09:00:00Z",
+  });
+  await fx.session(SESSION_B);
+  const codex = fx.options(SESSION_B), options = claude.options();
+  const run = await startRun(EPIC_SCOPE, codex);
+  await recordQuestion(run.runId, question("q"), codex);
+  await claude.start(`resume ${run.runId}`);
+  assertEquals((await resumeRun(run.runId, options)).kind, "resumed");
+  const before = await snapshot(fx.stateDir);
+  await assertRejects(() => recordAnswer(run.runId, "q", "No", codex), DirectorRefusal);
+  assertEquals(await snapshot(fx.stateDir), before);
+  await recordAnswer(run.runId, "q", "Yes", options);
+
+  await fx.invocation(SESSION_B, `resume ${run.runId}`);
+  const back = await resumeRun(run.runId, codex);
+  assert(back.kind === "resumed");
+  assertEquals(back.record.coordinator.generation, 3);
+  await assertRejects(
+    () => recordQuestion(run.runId, question("late"), options),
+    DirectorRefusal,
+  );
+});
+
+opus("losing the request while waiting for the lock changes nothing", async (claude, fx) => {
+  await claude.start("work Epic 2352");
+  let checks = 0;
+  await assertRejects(
+    () =>
+      startRun(
+        EPIC_SCOPE,
+        claude.options({
+          readCallerAncestry: async () => {
+            if (++checks === 2) await claude.sayMidTurn("stop");
+            return ["bash", "claude"];
+          },
+        }),
+      ),
+    DirectorRefusal,
+  );
+  assertEquals(checks, 2);
+  assertEquals(
+    Object.keys(await snapshot(fx.stateDir)).filter((path) => path.endsWith(".json")),
+    [],
+  );
+});
+
+opus("an approval counts only for the run Josh named", async (claude, fx) => {
+  const repo = "WebJamApps/web-jam-tools";
+  const url =
+    `https://github.com/${repo}/issues?q=is%3Aissue+state%3Aopen+field.priority%3AUrgent+label%3ATerra`;
+  await claude.start(url);
+  const options = claude.options();
+  const run = await startRun(urgentScopeFor(repo, "filtered", url), options);
+  const discover = () =>
+    Promise.resolve({ heldEpics: [{ ref: { repo, number: 1 } }] }) as unknown as ReturnType<
+      Parameters<typeof approveUrgentEpic>[3]
+    >;
+  const approve = () => approveUrgentEpic(run.runId, repo, 1, discover, options);
+  const before = await snapshot(fx.stateDir);
+  await claude.sayMidTurn(`expand epic ${repo}#1 for run another-run`);
+  await assertRejects(approve, DirectorRefusal, "direct human approval");
+  await claude.sayMidTurn(`expand epic ${repo}#1 for run ${run.runId}`, { kind: "peer" });
+  await assertRejects(approve, DirectorRefusal, "direct human approval");
+  assertEquals(await snapshot(fx.stateDir), before);
+  await claude.sayMidTurn(`expand epic ${repo}#1 for run ${run.runId}`);
+  await approve();
+});
+
+opus("a force push needs Josh's own final message", async (claude) => {
+  const target = {
+    repository: "WebJamApps/tools",
+    number: 123,
+    branch: "fix/branch",
+    uniquePrNumber: true,
+    uniqueShortRepository: true,
+    uniqueBranch: true,
+  };
+  await claude.start();
+  const messageId = await claude.say("force push PR 123");
+  const latest = async () =>
+    latestForceImperative(await readHumanMessages(OPUS, claude.options()), SESSION_A, target);
+  assertEquals((await latest()).messageId, messageId);
+  await claude.sayMidTurn("do not push");
+  await assertRejects(latest, Error, "does not authorize");
+});
+
+opus("a usage report is read from the session that received it", async (claude, fx) => {
+  await claude.start();
+  const options = claude.options();
+  const run = await startRun(EPIC_SCOPE, options);
+  await claude.say("Claude Code is out of usage.");
+  const challenge = await challengeOperatorLimit(run.runId, "claude-code", options);
+  await attestOperatorLimit(run.runId, "claude-code", challenge.digest, true, options);
+  assertEquals(await operatorCapacity(run.runId, "claude-code", options), "exhausted");
+
+  // A Codex coordinator that takes over still checks the report in the Claude Code session.
+  await fx.session(SESSION_B);
+  await fx.invocation(SESSION_B, `resume ${run.runId}`);
+  await resumeRun(run.runId, fx.options(SESSION_B));
+  const codex = fx.options(SESSION_B);
+  assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "exhausted");
+  await Deno.remove(claude.path);
+  assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "unknown");
+});

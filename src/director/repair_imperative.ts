@@ -1,5 +1,5 @@
 /** Direct human force-push authorization, read from a verified coordinator rollout. */
-import { humanMessages } from "./human_messages.ts";
+import { type HumanMessage, humanMessages } from "./human_messages.ts";
 import { addApprovalRef, consumeApproval, type RunRecord } from "./record.ts";
 import { readRun, saveRecord, type StoreOptions } from "./store.ts";
 export interface ForceTarget {
@@ -58,11 +58,11 @@ export function authorizesForcePush(text: string, target: ForceTarget): boolean 
 
 /** Read only the final direct user message; other turns never supply authority. */
 export function latestForceImperative(
-  rollout: string,
+  messages: string | HumanMessage[],
   sessionId: string,
   target: ForceTarget,
 ): HumanImperative {
-  const last = humanMessages(rollout).at(-1);
+  const last = (typeof messages === "string" ? humanMessages(messages) : messages).at(-1);
   if (!last) throw new Error("No direct human force-push request");
   if (!authorizesForcePush(last.text, target)) {
     throw new Error("The human request does not authorize this force push");

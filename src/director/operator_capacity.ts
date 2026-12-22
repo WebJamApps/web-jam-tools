@@ -4,8 +4,8 @@ import { readCodexSession } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexCapacity } from "./codex_capacity.ts";
-import { type HumanMessage, humanMessages } from "./human_messages.ts";
-import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { type HumanMessage, humanMessages, readHumanMessages } from "./human_messages.ts";
+import { type CoordinatorTool, DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
 import type { PendingQuestion, WorkerTool } from "./record.ts";
@@ -228,20 +228,33 @@ function hasValidHumanSessionMeta(text: string, sessionId: string): boolean {
   return metas.length === 1 && metas[0].id === sessionId && isHumanStartedCodexMeta(metas[0]);
 }
 
-async function readReportMessage(
+/** Read a coordinator session's human messages. Each one must come from Josh's own terminal. */
+async function sessionMessages(
+  tool: CoordinatorTool,
   sessionId: string,
-  messageId: string,
-  observedAt: string,
   options: DirectorOptions,
-) {
+): Promise<HumanMessage[] | null> {
+  if (tool === "claude-code") return await readHumanMessages({ tool, sessionId }, options);
   const parent = options.env ?? ((name: string) => Deno.env.get(name));
   const session = await readCodexSession({
     env: (name) => name === "CODEX_THREAD_ID" ? sessionId : parent(name),
   });
   if (session.threadId !== sessionId || !hasValidHumanSessionMeta(session.text, sessionId)) {
-    throw new Error("The reporting session cannot be verified");
+    return null;
   }
-  const messages = humanMessages(session.text).filter((message) => message.messageId === messageId);
+  return humanMessages(session.text);
+}
+
+async function readReportMessage(
+  tool: CoordinatorTool,
+  sessionId: string,
+  messageId: string,
+  observedAt: string,
+  options: DirectorOptions,
+) {
+  const all = await sessionMessages(tool, sessionId, options);
+  if (!all) throw new Error("The reporting session cannot be verified");
+  const messages = all.filter((message) => message.messageId === messageId);
   if (messages.length !== 1 || messages[0].timestamp !== observedAt) {
     throw new Error("The original human report message cannot be verified");
   }
@@ -319,11 +332,15 @@ export async function readCoordinatorMessages(
   sessionId: string,
   options: DirectorOptions,
 ): Promise<HumanMessage[]> {
-  const session = await readCodexSession(options);
-  if (session.threadId !== sessionId || !hasValidHumanSessionMeta(session.text, sessionId)) {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  const claude = env("CLAUDE_CODE_SESSION_ID");
+  const messages = (claude || env("CODEX_THREAD_ID")) === sessionId
+    ? await sessionMessages(claude ? "claude-code" : "codex", sessionId, options)
+    : null;
+  if (!messages) {
     throw new DirectorRefusal("unreadable", "The coordinator session cannot be verified");
   }
-  return humanMessages(session.text);
+  return messages;
 }
 
 async function challenge(
@@ -1065,11 +1082,10 @@ export async function inspectOperatorCapacity(
   const report = reports[0];
   const kind = report.status ?? "exhausted";
   const tool = allowanceTool(allowance);
-  const allowedSessions = new Set([
-    saved.record.coordinator.sessionId,
-    ...saved.record.previousCoordinators.map((coordinator) => coordinator.sessionId),
-  ]);
-  if (!allowedSessions.has(report.sessionId)) return { status: "unknown", invalid: true };
+  const reporter = [saved.record.coordinator, ...saved.record.previousCoordinators].find((item) =>
+    item.sessionId === report.sessionId
+  );
+  if (!reporter) return { status: "unknown", invalid: true };
   try {
     const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
     if (
@@ -1078,6 +1094,7 @@ export async function inspectOperatorCapacity(
       saved.record.coordinator.invocation.digest !== call.digest
     ) return { status: "unknown", invalid: true };
     const message = await readReportMessage(
+      reporter.author.startsWith("Claude Code — ") ? "claude-code" : "codex",
       report.sessionId,
       report.messageId,
       report.observedAt,
