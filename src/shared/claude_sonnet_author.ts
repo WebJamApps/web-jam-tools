@@ -10,6 +10,7 @@ import { analyzeBashWrites, withoutRedirections } from "../../hooks/lib/bash_wri
 import {
   ASSIGN_RE,
   commandPartsInFolders,
+  readInterpreterScript,
   resolveCommandPath,
   resolveThroughWrappers,
   splitShellTokens,
@@ -79,19 +80,19 @@ function readRecord(text: string, helper: boolean): SessionRecord {
 }
 
 const EDIT_TOOLS = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
-/** The commands that sign text, by script name, task name or design-issue subcommand. */
-const SIGNERS = new Set([
-  "create-draft-pr",
-  "create-issue",
-  "design:file-plan",
-  "edit-issue",
-  "file-plan",
-  "handle-agy-tasks",
-  "post-pr-comment",
-  "post-pr-review",
-  "push",
-  "work-issue-setup",
+/** Each command that signs, with the flags that name the file it signs. */
+const SIGNERS = new Map([
+  ["create-draft-pr", []],
+  ["create-issue", ["--body-file", "-F"]],
+  ["edit-issue", ["--body-file", "-F"]],
+  ["file-plan", ["--plan", "-p"]],
+  ["handle-agy-tasks", []],
+  ["post-pr-comment", ["--body-file"]],
+  ["post-pr-review", ["--body-file"]],
+  ["push", ["--fix-comment"]],
 ]);
+/** Settings that make git act on another repository than the folder it runs in. */
+const GIT_REPOSITORY_SETTING = /^GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG\w*)=/;
 const SHELL_KEYWORD = /^(?:if|then|elif|else|while|until|do|time|!|\{)$/;
 
 /** The checkout holding `path`, or undefined when none is on disk. */
@@ -130,24 +131,79 @@ function bashCommand(call: Call): string | undefined {
   );
 }
 
-/** Each simple command a Bash call runs, with the folder it runs in when that is known. */
+interface SimpleCommand {
+  argv: string[];
+  /** The folder it runs in, or null when that is not known. */
+  cwd: string | null;
+  /** The call sets a variable that can point git at another repository. */
+  otherRepository: boolean;
+}
+
+/** Each simple command a Bash call runs on this computer. */
 function simpleCommands(
   command: string,
   cwd: string | null,
   home: string,
   depth = 0,
-): { argv: string[]; cwd: string | null }[] {
+): SimpleCommand[] {
   if (depth > 6) return [];
   return commandPartsInFolders(command, cwd, home).flatMap((part) => {
     if (part.script) return [];
-    const tokens = withoutRedirections(splitShellTokens(part.text));
-    const first = tokens.findIndex((token) => !SHELL_KEYWORD.test(token));
-    const found = resolveThroughWrappers(first < 0 ? [] : tokens.slice(first));
-    if (found.kind === "nested") return simpleCommands(found.command, part.cwd, home, depth + 1);
-    if (found.kind !== "argv") return [];
+    const words = withoutRedirections(splitShellTokens(part.text));
+    const first = words.findIndex((word) => !SHELL_KEYWORD.test(word));
+    const tokens = first < 0 ? [] : words.slice(first);
+    const found = resolveThroughWrappers(tokens);
+    if (found.kind === "cap-exceeded") return [];
+    const otherRepository = tokens.some((token) => GIT_REPOSITORY_SETTING.test(token));
+    // A wrapper such as `env -C` changes the folder in a way the shared parser drops.
+    const wrapper = found.kind === "argv"
+      ? tokens.slice(0, tokens.length - found.argv.length)
+      : tokens;
+    const folder = wrapper.some((token) => /^(?:-C|--chdir)/.test(token)) ? null : part.cwd;
+    if (found.kind === "nested") {
+      if (tokens.some((token) => basename(token) === "ssh")) return [];
+      return simpleCommands(found.command, folder, home, depth + 1)
+        .map((inner) => ({ ...inner, otherRepository: inner.otherRepository || otherRepository }));
+    }
     const name = found.argv.findIndex((token) => !ASSIGN_RE.test(token));
-    return name < 0 ? [] : [{ argv: found.argv.slice(name), cwd: part.cwd }];
+    const argv = found.argv.slice(Math.max(name, 0));
+    return argv.length ? [{ argv, cwd: folder, otherRepository }] : [];
   });
+}
+
+/** The signing command this really runs, with its own arguments and the folder it reads from. */
+function signingCommand(
+  { argv, cwd }: SimpleCommand,
+  home: string,
+): { name: string; args: string[]; cwd: string | null } | undefined {
+  const tool = basename(argv[0]);
+  let name: string | undefined, args: string[], folder = cwd;
+  if (tool === "deno" && argv[1] === "task") {
+    let i = 2;
+    for (; argv[i]?.startsWith("-"); i++) {
+      if (["-q", "--quiet"].includes(argv[i])) continue;
+      const config = argv[i].match(/^(?:-c|--config)(?:=(.*))?$/);
+      if (!config) return undefined; // Another option can change which task runs, or where.
+      // A task runs in the folder of its configuration.
+      const path = resolveCommandPath(config[1] ?? argv[++i] ?? "", cwd, home);
+      folder = path && dirname(path);
+    }
+    name = argv[i]?.replace(/^design:/, "");
+    args = argv.slice(i + 1);
+  } else {
+    let script: string | undefined = argv[0];
+    args = argv.slice(1);
+    if (["bash", "sh"].includes(tool)) script = args.shift();
+    else if (tool === "deno") {
+      const run = readInterpreterScript(argv);
+      script = run?.script?.kind === "file" ? run.script.path : undefined;
+      args = run?.args ?? [];
+    }
+    name = script && basename(script).match(/^([\w-]+)\.(?:ts|sh)$/)?.[1];
+  }
+  // The design commands share one script and take the command name as their first argument.
+  if (name === "cli") name = args.shift();
+  return name && SIGNERS.has(name) ? { name, args, cwd: folder } : undefined;
 }
 
 /** The folder whose repository this `git commit` changes, or null for any other command. */
@@ -175,9 +231,8 @@ function editedFile(call: Call): string | undefined {
     : undefined;
 }
 
-/** Whether this call wrote one of the signed files. */
+/** Whether this call is one that writes a signed file. */
 function wroteFile(call: Call, files: string[], home: string): boolean {
-  if (call.state === "failed") return false;
   const edited = editedFile(call);
   if (edited) return files.includes(edited);
   const command = bashCommand(call);
@@ -186,14 +241,15 @@ function wroteFile(call: Call, files: string[], home: string): boolean {
   return [...targets, ...replacedEntries].some((path) => files.includes(resolve(path)));
 }
 
-/** Whether this call edited a file or committed in the signed checkout. */
+/** Whether this call is one that edits a file or commits in the signed checkout. */
 function changedCheckout(call: Call, dir: string, home: string): boolean {
-  if (call.state === "failed") return false;
   const edited = editedFile(call);
   if (edited) return inCheckout(edited, dir);
   const command = bashCommand(call);
   if (!command || !/\bcommit\b/.test(command)) return false;
-  return simpleCommands(command, call.cwd, home).some(({ argv, cwd }) => {
+  const commands = simpleCommands(command, call.cwd, home);
+  if (commands.some((item) => item.otherRepository)) return false;
+  return commands.some(({ argv, cwd }) => {
     const folder = commitFolder(argv, cwd, home);
     return folder !== null && inCheckout(folder, dir);
   });
@@ -207,23 +263,25 @@ function signing(call: Call, typed: string, work: SignedWork, home: string): boo
   const command = call.state === "running" ? bashCommand(call) : undefined;
   if (!command) return false;
   const files = (work.files ?? []).map((file) => resolve(file));
-  return simpleCommands(command, call.cwd, home).some(({ argv, cwd }) => {
-    const tool = basename(argv[0]);
-    const launched = ["bash", "sh"].includes(tool) ||
-      tool === "deno" && ["task", "run"].includes(argv[1]);
-    const names = launched ? argv.slice(1) : argv.slice(0, 1);
-    if (!names.some((name) => SIGNERS.has(basename(name).replace(/\.(?:ts|sh)$/, "")))) {
-      return false;
-    }
+  return simpleCommands(command, call.cwd, home).some((item) => {
+    const signer = signingCommand(item, home);
+    if (!signer) return false;
+    const { name, args, cwd } = signer;
+    // The commands keep the last value when a flag is repeated.
+    const given = (...flags: string[]) =>
+      args.flatMap((arg, i) => {
+        const [, flag, value] = arg.match(/^(--[\w-]+)=(.*)$/s) ?? [, arg, args[i + 1]];
+        return flags.includes(flag!) && value ? [value] : [];
+      }).at(-1);
     if (files.length) {
-      return argv.some((arg) => {
-        const path = resolveCommandPath(arg.replace(/^--[\w-]+=/, ""), cwd, home);
-        return path !== null && files.includes(path);
-      });
+      // A plan may also be given as the first argument.
+      const path = given(...SIGNERS.get(name)!) ?? (name === "file-plan" ? args[0] : undefined);
+      const from = given("--repo-dir");
+      const base = from === undefined ? cwd : resolveCommandPath(from, cwd, home);
+      return files.includes(resolveCommandPath(path ?? "", base, home) ?? "");
     }
-    return argv.some((arg, i) =>
-      arg === `--author=${typed}` || arg === "--author" && argv[i + 1] === typed
-    ) && (!work.dir || cwd !== null && inCheckout(cwd, resolve(work.dir)));
+    return given("--author") === typed &&
+      (!work.dir || item.cwd !== null && inCheckout(item.cwd, resolve(work.dir)));
   });
 }
 
@@ -273,17 +331,41 @@ export async function verifyClaudeSonnetAuthor(
   };
 
   let records = await load();
-  const calls = records.flatMap((record) => record.calls).sort((a, b) => a.at - b.at);
+  const deadline = Date.now() + (options.callWaitMs ?? CALL_WAIT_MS);
+  const again = async () => {
+    await new Promise((done) => setTimeout(done, POLL_MS));
+    records = await load();
+  };
   const files = (work.files ?? []).map((file) => resolve(file));
   const dir = work.dir && resolve(work.dir);
+  const inOrder = () => records.flatMap((record) => record.calls).sort((a, b) => a.at - b.at);
+  const writes = (call: Call) => wroteFile(call, files, home);
+  const signs = (call: Call) => signing(call, typed, work, home);
+  // A write still in progress can finish while this waits; only a finished one is evidence.
+  while (
+    Date.now() < deadline &&
+    inOrder().some((call) => call.state === "running" && writes(call) && !signs(call))
+  ) await again();
+  const calls = inOrder();
   // One text has one last writer, whatever model that was. A checkout holds many turns' work, so
   // another model's later change there does not take a Sonnet turn's own work away from it.
-  const writer = calls.findLast((call) => wroteFile(call, files, home));
+  const writer = calls.findLast((call) => call.state === "done" && writes(call));
   const worker = dir
     ? calls.findLast((call) =>
-      call.model.startsWith("claude-sonnet-") && changedCheckout(call, dir, home)
+      call.state === "done" && call.model.startsWith("claude-sonnet-") &&
+      changedCheckout(call, dir, home)
     )
     : undefined;
+  // A command that failed, or that also signs, may have rewritten the file before that point.
+  const unsure = calls.slice(writer ? calls.indexOf(writer) + 1 : 0).filter((call) =>
+    call.name === "Bash" && writes(call) && (call.state === "failed" || signs(call))
+  );
+  if (!work.fix && unsure.some((call) => !matchesClaudeModel(call.model, entry))) {
+    throw refuse(
+      "an unfinished or failed command on another model may have rewritten this file. Write it " +
+        "again in a command of its own, then sign",
+    );
+  }
   // A fix comment credits the work in the checkout; any other signature credits its own text.
   const producer = work.fix ? worker ?? writer : writer ?? worker;
   // The session that publishes a fix may sign it, so there the publishing turn counts as well.
@@ -292,14 +374,13 @@ export async function verifyClaudeSonnetAuthor(
   }
 
   // Without helpers only the main session can be signing, so its newest turn is the signer.
-  const deadline = Date.now() + (options.callWaitMs ?? CALL_WAIT_MS);
   while (true) {
     if (records.length === 1 && !records[0].calls.some((call) => call.helper)) {
       if (!records[0].newest) throw refuse("this Claude Code session records no model");
       return check([records[0].newest], "this Claude Code session");
     }
     const callers = records.flatMap((record) => record.calls)
-      .filter((call) => signing(call, typed, work, home));
+      .filter(signs);
     const models = new Set(callers.map((call) => call.model));
     if (models.size > 1) throw refuse("two running turns on different models could be signing");
     if (models.size === 1) return check([...models], "the turn signing this work");
@@ -309,7 +390,6 @@ export async function verifyClaudeSonnetAuthor(
           "first, then sign from the session or helper that did the work, naming that file directly",
       );
     }
-    await new Promise((done) => setTimeout(done, POLL_MS));
-    records = await load();
+    await again();
   }
 }

@@ -164,6 +164,19 @@ Deno.test("a helper's running call is found once its turn reaches the transcript
     assertEquals(await signed, SONNET56);
   }, { "late.jsonl": ["claude-haiku-5-5"] }));
 
+Deno.test("signing waits for an edit still in progress and credits it once it finishes", () =>
+  withClaudeSigningFixture(wrote(S56), async (options, env) => {
+    const [use, result] = wrote(S55, BODY, later);
+    await writeHelper(env.HOME, "one.jsonl", [use]);
+    const waiting = { ...options, callWaitMs: 5_000, work: FILE };
+    const signed = Promise.allSettled(
+      [SONNET55, SONNET56].map((typed) => resolveSigningAuthor(typed, waiting)),
+    );
+    await new Promise((done) => setTimeout(done, 300));
+    await writeHelper(env.HOME, "one.jsonl", [use, result]);
+    assertEquals((await signed).map((item) => item.status), ["fulfilled", "rejected"]);
+  }));
+
 type Work = NonNullable<Parameters<typeof resolveSigningAuthor>[1]>["work"];
 const POST = `deno task post-pr-review --body-file ${BODY}`;
 const shell = (model: string, command: string, options = {}) =>
@@ -171,6 +184,7 @@ const shell = (model: string, command: string, options = {}) =>
 const commit = (model: string, options = {}, dir = CHECKOUT) =>
   shell(model, `cd ${dir} && git commit -qm x`, options);
 const later = { at: "2026-12-21T11:00:00Z" };
+const unfinished = { ...later, failed: null };
 const FILE: Work = { files: [BODY] }, DIR: Work = { dir: CHECKOUT };
 
 for (
@@ -213,13 +227,28 @@ for (
       "deno task post-pr-review --body-file /other/body.md",
       `echo post-pr-review ${BODY}`,
       `grep "${SONNET55}" ${BODY}`,
+      `bash /tmp/check.sh scripts/post-pr-review.ts ${BODY}`,
+      `deno task test --filter post-pr-review ${BODY}`,
+      `deno task --filter post-pr-review ${BODY}`,
+      `deno test scripts/post-pr-review.ts --body-file ${BODY}`,
+      `deno task post-pr-review --body-file /other/body.md --repo ${BODY}`,
+      `deno task post-pr-review --fix-comment ${BODY}`,
+      `${POST} --body-file /other/body.md`,
+      "cd /work && deno task --config /other/deno.json post-pr-review --body-file body.md",
+      "deno task push --repo-dir /other --fix-comment body.md",
+      "env -C /other deno task post-pr-review --body-file body.md",
+      `ssh host "${POST}"`,
     ].map((
       command,
     ) => [`nobody while a helper only runs: ${command}`, [OPUS], running(S55, command), FILE, []]),
     ...[
       `timeout 60 ${POST} 2>&1 | tail -3`,
-      `cd /work && OUT=$(deno task --config /x/deno.json post-pr-review --body-file=body.md); echo "$OUT"`,
+      `cd /work && OUT=$(deno task --config /work/deno.json post-pr-review --body-file=body.md); echo "$OUT"`,
       `if true; then bash -c "${POST}"; fi`,
+      `deno run -A scripts/post-pr-comment.ts --repo x --body-file ${BODY}`,
+      `deno task -q -c /x/deno.json edit-issue --issue 7 -F ${BODY}`,
+      `deno task design:file-plan ${BODY} --author x`,
+      `deno run -A src/design-issue/cli.ts file-plan --plan ${BODY}`,
     ].map((
       command,
     ) => [`the helper running: ${command}`, [OPUS], running(S55, command), FILE, [SONNET55]]),
@@ -241,6 +270,58 @@ for (
     ["the session, never an unrelated helper", wrote(S56), [S55], FILE, [SONNET56]],
     ["the session running the command", running(S56, POST), [S55], FILE, [SONNET56]],
     ["nobody after a failed write", [...wrote(S55, BODY, { failed: true }), OPUS], [], FILE, []],
+    [
+      "the finished writer, never a later unfinished edit",
+      wrote(S56),
+      wrote(S55, BODY, unfinished),
+      FILE,
+      [SONNET56],
+    ],
+    [
+      "the finished writer, never a later unfinished command",
+      wrote(S56),
+      shell(S55, "date > body.md", unfinished),
+      FILE,
+      [SONNET56],
+    ],
+    [
+      "the writer whose one command also posts",
+      [OPUS],
+      shell(S55, `date > body.md; ${POST}`, unfinished),
+      FILE,
+      [SONNET55],
+    ],
+    [
+      "nobody when another model's posting command may rewrite it",
+      wrote(S56),
+      shell(S55, `date > body.md; ${POST}`, unfinished),
+      FILE,
+      [],
+    ],
+    [
+      "nobody when another model's failed command may have rewritten it",
+      wrote(S56),
+      shell(OPUS, `date > body.md; ${POST}`, { ...later, failed: true }),
+      FILE,
+      [],
+    ],
+    [
+      "the writer who replaced a failed command's text",
+      shell(S55, "date > body.md", { failed: true }),
+      wrote(S56, BODY, later),
+      FILE,
+      [SONNET56],
+    ],
+    ["the committer, never a later unfinished commit", commit(S55), commit(S56, unfinished), DIR, [
+      SONNET55,
+    ]],
+    [
+      "the committer, never a later unfinished edit",
+      commit(S55),
+      wrote(S56, `${CHECKOUT}/a.ts`, unfinished),
+      DIR,
+      [SONNET55],
+    ],
     ["nobody without a responsible turn", [S56], [S55], FILE, []],
     ["the committer before a switch", [...commit(S55), S56], [], DIR, [SONNET55]],
     ["the helper that committed", [OPUS], commit(S56), DIR, [SONNET56]],
@@ -255,6 +336,12 @@ for (
       `git --git-dir=${CHECKOUT}-2/.git commit -qm x`,
       `cd ${CHECKOUT}-2 && git commit -qm "same as ${CHECKOUT}"`,
       `echo git commit ${CHECKOUT}`,
+      `cd ${CHECKOUT} && GIT_DIR=${CHECKOUT}-2/.git GIT_WORK_TREE=${CHECKOUT}-2 git commit -m x`,
+      `cd ${CHECKOUT} && env GIT_DIR=${CHECKOUT}-2/.git git commit -m x`,
+      `cd ${CHECKOUT}; export GIT_DIR=${CHECKOUT}-2/.git; git commit -m x`,
+      `cd ${CHECKOUT}; GIT_DIR=${CHECKOUT}-2/.git bash -c "git commit -m x"`,
+      `cd ${CHECKOUT} && env -C ${CHECKOUT}-2 git commit -m x`,
+      `ssh host "cd ${CHECKOUT} && git commit -m x"`,
     ].map((
       command,
     ) => [
@@ -268,6 +355,7 @@ for (
       `git -C ${CHECKOUT} -c user.name=x commit -qm x`,
       `W=${CHECKOUT}; cd "$W" && git add -A && git commit -qm x | tail -1`,
       `cd ${CHECKOUT}/src && git commit -qm x`,
+      `cd ${CHECKOUT} && GIT_AUTHOR_DATE=now timeout 9 git commit -qm x`,
     ].map((
       command,
     ) => [`the last committer by: ${command}`, commit(S55), shell(S56, command, later), DIR, [
