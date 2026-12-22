@@ -73,6 +73,27 @@ const ready: ReadinessSource = {
   modelLabels: loadModelLabels,
 };
 
+for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]) {
+  Deno.test(`saved ${model} evidence remains intact when continuation is held`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const director = fx.options(SESSION_A);
+      const run = await startRun(EPIC_SCOPE, director);
+      const worker = { tool: "claude-code" as const, model, effort: "high", ultracode: false };
+      const claim = await claimAssignment(run.runId, { ...request, worker }, director);
+      await recordOutcome(run.runId, claim.key, claim.handoffId, {
+        reportedModel: model,
+        sessionRef: "historical-session",
+        observedEffort: "high",
+        observedUltracode: "unknown",
+        exitCode: 0,
+      }, director);
+      const before = await readRun(run.runId, director);
+      await assertRejects(() => resumeClaude(run.runId, claim.key, "Continue", { director }));
+      assertEquals(await readRun(run.runId, director), before);
+    }));
+}
+
 Deno.test("Ultracode requires current helper capacity and an authorized independent selection", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);

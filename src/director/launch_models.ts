@@ -5,7 +5,6 @@ export const CURRENT_CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-haiku-5-5": "Haiku",
   "claude-sonnet-5-6": "Sonnet",
   "claude-opus-5-6": "Opus",
-  "claude-fable-5-2": "Fable",
 };
 
 /** The hold also applies when continuing previously recorded agy work. */

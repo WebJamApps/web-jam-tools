@@ -251,6 +251,7 @@ export const CLAUDE_LABELS: Readonly<Record<string, string>> = {
   ...CURRENT_CLAUDE_LABELS,
   "claude-sonnet-5-5": "Sonnet",
   "claude-opus-5-5": "Opus",
+  "claude-fable-5-2": "Fable",
 };
 
 export interface ClaudeDispatchOptions {
@@ -560,6 +561,17 @@ export async function resumeClaude(
   } = {},
 ): Promise<ClaudeOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
+  const { readRun } = await import("./store.ts");
+  const heldRun = await readRun(runId, options.director);
+  const heldWorker = "record" in heldRun
+    ? activeAssignment(heldRun.record, key)?.worker
+    : undefined;
+  if (
+    heldWorker?.tool === "claude-code" &&
+    !supportedNewLaunch(heldWorker.tool, heldWorker.model)
+  ) {
+    throw new DirectorRefusal("conflict", "The saved Claude model is unavailable for continuation");
+  }
   const repair = options.repairTarget
     ? undefined
     : await repairResumeEvidence(runId, key, options.director, options.repair);
@@ -579,6 +591,7 @@ export async function resumeClaude(
   try {
     if (
       !assignment || worker?.tool !== "claude-code" || !worker.sessionRef || !worker.effort ||
+      !supportedNewLaunch(worker.tool, worker.model) ||
       typeof worker.ultracode !== "boolean" || !assignment.worktree
     ) {
       throw new DirectorRefusal(

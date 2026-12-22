@@ -148,6 +148,10 @@ Deno.test("planning retains the selected Sonnet tool, allowance and effort", () 
   assertEquals(planDiscovery(snapshot, input)[0].choice, claude);
   input.choices[key(2)] = [{ ...agy, allowance: "claude-code" }];
   assertEquals(planDiscovery(snapshot, input)[0].status, "waiting");
+  for (const worker of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]) {
+    input.choices[key(2)] = [{ ...claude, worker }];
+    assertEquals(planDiscovery(snapshot, input)[0].status, "waiting");
+  }
 });
 
 Deno.test("a post-merge Josh step does not prevent its coding work from being planned", () => {
