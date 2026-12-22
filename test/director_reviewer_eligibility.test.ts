@@ -55,6 +55,10 @@ Deno.test("review eligibility follows the tier design and all contributors", () 
   const ranks = parseReviewRanks(document, labels);
   assertEquals(reviewerEligible("claude-opus-5-5", "Astra", [], ranks), true);
   assertEquals(reviewerEligible("claude-opus-5-5", "Sonnet", [], ranks), false);
+  assertEquals(reviewerEligible("claude-opus-5-6", "claude-opus-5-5", [], ranks), false);
+  assertEquals(reviewerEligible("claude-sonnet-5-6", "Sonnet", [], ranks), false);
+  assertEquals(reviewerEligible("claude-opus-5-6", "Astra", ["claude-opus-5-5"], ranks), true);
+  assertEquals(reviewerEligible("claude-opus-5-6-extra", "Astra", [], ranks), false);
   assertEquals(reviewerEligible("gpt-6.1-terra", "Astra", ["gpt-6.3-astra"], ranks), false);
   assertEquals(reviewerEligible("gpt-6.1-terra", "Astra", ["unknown"], ranks), false);
   assertThrows(() => parseReviewRanks(document.replace(" = Carbon", ""), labels));

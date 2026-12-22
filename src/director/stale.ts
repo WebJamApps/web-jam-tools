@@ -23,6 +23,7 @@ import {
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import { agyModelLabel, ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
+import { CURRENT_CLAUDE_LABELS, supportedNewLaunch } from "./launch_models.ts";
 
 /** A coordinator's current, evidenced triage decision, never a worker-supplied assertion. */
 export interface StaleAssessment {
@@ -61,19 +62,20 @@ const codex: Record<string, string> = {
   "gpt-6.2-sol": "Sol",
   "gpt-6.3-astra": "Astra",
 };
-const claude: Record<string, string> = {
-  "claude-haiku-5-5": "Haiku",
-  "claude-sonnet-5-5": "Sonnet",
-  "claude-opus-5-5": "Opus",
-};
 function workerLabel(request: HandoffRequest): string | undefined {
   const worker = request.worker;
   if (request.skill !== "work-issue" || worker.sessionRef || !worker.effort) return undefined;
+  if (
+    (worker.tool === "claude-code" || worker.tool === "agy") &&
+    !supportedNewLaunch(worker.tool, worker.model)
+  ) return undefined;
   if (worker.tool === "codex") {
     return worker.ultracode === undefined ? codex[worker.model] : undefined;
   }
   if (worker.tool === "claude-code") {
-    return typeof worker.ultracode === "boolean" ? claude[worker.model] : undefined;
+    return typeof worker.ultracode === "boolean" && worker.model !== "claude-fable-5-2"
+      ? CURRENT_CLAUDE_LABELS[worker.model]
+      : undefined;
   }
   if (
     worker.tool === "agy" && worker.effort === "high" && worker.ultracode === undefined &&

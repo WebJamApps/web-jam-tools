@@ -1264,7 +1264,7 @@ Deno.test("issue-linked PR recovers a busy Claude Code launch without an issue p
 
     const claudeWorker = {
       tool: "claude-code" as const,
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       effort: "high",
       ultracode: false,
     };

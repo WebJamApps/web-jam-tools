@@ -189,10 +189,10 @@ else
   passthrough_args+=("--temp-dir" "$TEMP_DIR")
 fi
 
-permission_config=""
+config_dir=""
 cleanup() {
-  if [ -n "$permission_config" ]; then
-    rm -f "$permission_config"
+  if [ -n "$config_dir" ]; then
+    rm -rf "$config_dir"
   fi
   if [ "$created_temp" = true ] && [ -d "$TEMP_DIR" ]; then
     rm -rf "$TEMP_DIR"
@@ -220,17 +220,20 @@ for target in "${read_targets[@]}"; do
   fi
 done
 
-permission_config="$(mktemp -t lyric-permissions-XXXXXX.json)"
+# Keep the frozen lock's npm overrides beside the generated config.
+config_dir="$(mktemp -d -t lyric-permissions-XXXXXX)"
+permission_config="$config_dir/deno.json"
+ln -s "$REPO_DIR/package.json" "$config_dir/package.json"
 "$DENO_BIN" run --no-config - "$(cat "$CONFIG_FILE")" "$TEMP_DIR" "${read_paths[@]}" > "$permission_config" <<'JS'
 import { resolve } from "node:path";
-const { imports } = JSON.parse(Deno.args.shift());
+const { imports, nodeModulesDir } = JSON.parse(Deno.args.shift());
 const [output, ...inputs] = Deno.args;
 const launcher = { read: [...new Set(inputs.map((p) => resolve(p)))] };
 if (output) {
   launcher.write = [resolve(output)];
   launcher.run = ["pdftoppm", "tesseract"];
 }
-console.log(JSON.stringify({ imports, permissions: { launcher } }));
+console.log(JSON.stringify({ imports, nodeModulesDir, permissions: { launcher } }));
 JS
 
 set +e

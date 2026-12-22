@@ -2507,7 +2507,15 @@ export function addTransferIntent(
     }
   }
   if (
-    intent.originalModel !== "claude-opus-5-5" ||
+    !["claude-opus-5-5", "claude-opus-5-6"].includes(intent.originalModel) ||
+    !(previous.worker.tool === "claude-code"
+      ? previous.worker.model === intent.originalModel
+      : previous.worker.tool === "agy" && previous.worker.model === "gemini-4-neon-high" &&
+        record.transferIntents?.filter((prior) =>
+            prior.assignment.toLowerCase() === intent.assignment.toLowerCase() &&
+            prior.nextHandoffId === previous.handoffs[0]?.id && prior.status === "completed" &&
+            prior.originalModel === intent.originalModel
+          ).length === 1) ||
     previous.worker.model === request.worker.model ||
     !((request.worker.tool === "agy" && request.worker.model === "gemini-4-neon-high" &&
       request.worker.effort === "high") ||
