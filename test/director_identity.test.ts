@@ -9,7 +9,9 @@ import {
   type RefusalKind,
   verifyCoordinator,
   verifyDirectorPrProcessChain,
+  verifyDirectorRepairProcessChain,
 } from "../src/director/identity.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import {
   codexRunningModel,
   readAuthorRoster,
@@ -109,6 +111,81 @@ Deno.test("nested PR route binds its live launcher, exact programs and reserved 
   processes.get(1235)!.arguments[2] = "--director-pr-action";
   processes.get(1235)!.parent = 1236;
   assertEquals(await verifyDirectorPrProcessChain(route, read), false);
+});
+
+Deno.test("nested repair route binds the delivery prompt, worker and original command", async () => {
+  const cwd = await Deno.realPath(new URL("../", import.meta.url));
+  const deno = await Deno.realPath(Deno.execPath()), bash = await Deno.realPath("/bin/bash");
+  const launcher = { pid: 1234, parent: 99, startTick: "101" };
+  const outer = ["deliver-repair-target", "run", "assignment", "handoff"];
+  const route = {
+    launcher,
+    runId: "run",
+    key: "assignment",
+    handoffId: "handoff",
+    continuationId: "continuation",
+    session: "worker",
+    model: "gemini-4-neon-high",
+    promptDigest: await invocationDigest("target"),
+    outerArgsDigest: await invocationDigest(JSON.stringify(outer)),
+    worktree: cwd,
+  };
+  const args = [route.runId, route.key, route.continuationId, route.session, route.model];
+  const processes = new Map([
+    [Deno.pid, {
+      pid: Deno.pid,
+      parent: 1235,
+      startTick: "103",
+      executable: deno,
+      cwd,
+      arguments: ["deno", "run", `${cwd}/src/director/agy_resume_guard.ts`, ...args],
+    }],
+    [1235, {
+      pid: 1235,
+      parent: 1234,
+      startTick: "102",
+      executable: bash,
+      cwd,
+      arguments: [
+        "bash",
+        `${cwd}/scripts/handle-agy-tasks.sh`,
+        "--director-resume",
+        ...args,
+        "target",
+      ],
+    }],
+    [1234, {
+      ...launcher,
+      executable: deno,
+      cwd,
+      arguments: ["deno", "run", "scripts/director.ts", ...outer],
+    }],
+  ]);
+  const read = (pid: number) => {
+    const process = processes.get(pid);
+    if (!process) throw new Error("missing process");
+    return Promise.resolve(process);
+  };
+  assertEquals(await verifyDirectorRepairProcessChain(route, read), true);
+  assertEquals(await verifyDirectorRepairProcessChain({ ...route, session: "other" }, read), false);
+  assertEquals(
+    await verifyDirectorRepairProcessChain({ ...route, handoffId: "other" }, read),
+    false,
+  );
+  assertEquals(
+    await verifyDirectorRepairProcessChain({
+      ...route,
+      promptDigest: await invocationDigest("changed"),
+    }, read),
+    false,
+  );
+  assertEquals(
+    await verifyDirectorRepairProcessChain({
+      ...route,
+      launcher: { ...launcher, startTick: "999" },
+    }, read),
+    false,
+  );
 });
 
 async function refusedAs(

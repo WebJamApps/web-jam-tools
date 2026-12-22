@@ -295,11 +295,12 @@ if [ "${1:-}" = "--director-resume" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_continuation="$4" director_session="$5" director_model="$6" director_prompt="$7"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
     "$director_run" "$director_key" "$director_continuation" "$director_session" "$director_model"; then
     echo "ERROR: Director continuation evidence could not be verified." >&2
     exit 1
   fi
+  unset DIRECTOR_AGY_REPAIR_NONCE
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
   agy_env_args

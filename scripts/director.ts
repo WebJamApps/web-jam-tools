@@ -1476,6 +1476,7 @@ export async function directorCommand(
         fingerprint: options.fingerprint,
         ultracodeEvidence: options.ultracodeEvidence,
         capacity: () => liveCapacity("claude-code"),
+        repair: options.stoppedRepairDependencies,
       },
       agy: {
         agyClaudeUsage: options.agyClaudeUsage,
@@ -1485,6 +1486,7 @@ export async function directorCommand(
         verifyWorktree: options.verifyAgyWorktree,
         launch: options.continueAgy,
         fingerprint: options.fingerprint,
+        repair: options.stoppedRepairDependencies,
       },
     });
   }

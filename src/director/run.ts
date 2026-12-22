@@ -2269,7 +2269,7 @@ export function recordExternalContinuation(
         !assignment || !["claude-code", "agy"].includes(assignment.worker.tool) ||
         !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
         assignment.worker.sessionRef !== evidence.sessionId ||
-        assignment.worktreeDigest !== digest ||
+        (assignment.worktreeDigest ?? assignment.prAction?.worktreeDigest) !== digest ||
         !/^[a-f0-9]{64}$/.test(repairRefsDigest)
       ) {
         throw new DirectorRefusal(
@@ -2282,11 +2282,118 @@ export function recordExternalContinuation(
         coordinatorSessionId: record.coordinator.sessionId,
         repairRefsDigest,
       };
+      assignment.worktreeDigest ??= digest;
       return record;
     },
     true,
     options,
   );
+}
+
+/** Save the live Director route before an Antigravity repair delivery can enter its wrapper. */
+export async function registerAgyRepairRoute(
+  runId: string,
+  key: string,
+  continuationId: string,
+  nonceDigest: string,
+  promptDigest: string,
+  outerArgsDigest: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  if ([nonceDigest, promptDigest, outerArgsDigest].some((value) => !/^[a-f0-9]{64}$/.test(value))) {
+    throw new DirectorRefusal("conflict", "The repair launcher proof is malformed");
+  }
+  const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+  const process = await readDirectorProcessIdentity(Deno.pid);
+  return await withFileLock(ownershipLockPath(options), async () => {
+    if ((await listRuns(options)).some((entry) => "unreadable" in entry)) {
+      throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+    }
+    return await withFileLock(runPaths(runId, options).lock, async () => {
+      await recheckIdentity(identity, options);
+      if (
+        !sameInvocation(call, await invocation(identity, options)) ||
+        JSON.stringify(await readDirectorProcessIdentity(Deno.pid)) !== JSON.stringify(process)
+      ) {
+        throw new DirectorRefusal("conflict", "The Director invocation changed before delivery");
+      }
+      const record = await readOwned(runId, identity, options, call);
+      requireRecovered(record, key);
+      const item = activeAssignment(record, key), continuation = item?.continuation;
+      if (
+        !item || item.skill !== "fix-pr" || item.worker.tool !== "agy" ||
+        item.status !== "dispatched" || !item.prAction || !continuation ||
+        continuation.id !== continuationId || continuation.outcome || continuation.launchRoute ||
+        continuation.external?.promptDigest !== promptDigest
+      ) {
+        throw new DirectorRefusal("conflict", "The repair delivery is unavailable");
+      }
+      continuation.launchRoute = {
+        ...process,
+        nonceDigest,
+        promptDigest,
+        outerArgsDigest,
+        coordinatorGeneration: record.coordinator.generation,
+      };
+      return await save(record, options);
+    }, options);
+  }, options);
+}
+
+/** Durably mark a reserved repair delivery as possible before the provider can receive it. */
+export async function consumeAgyRepairRoute(
+  runId: string,
+  key: string,
+  continuationId: string,
+  options: DirectorOptions = {},
+  revalidate?: (assignment: RunRecord["assignments"][number]) => Promise<boolean>,
+): Promise<RunRecord> {
+  const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+  return await withFileLock(ownershipLockPath(options), async () => {
+    const runs = await listRuns(options);
+    if (runs.some((entry) => "unreadable" in entry)) {
+      throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+    }
+    return await withFileLock(runPaths(runId, options).lock, async () => {
+      await recheckIdentity(identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal("conflict", "The Director invocation changed before delivery");
+      }
+      const record = await readOwned(runId, identity, options, call);
+      requireRecovered(record, key);
+      const item = activeAssignment(record, key), continuation = item?.continuation;
+      if (
+        !item || item.skill !== "fix-pr" || item.worker.tool !== "agy" ||
+        item.status !== "dispatched" || !item.pullRequest || !continuation ||
+        continuation.id !== continuationId || continuation.outcome || !continuation.external ||
+        !continuation.launchRoute || continuation.launchRoute.started ||
+        hasBlockingQuestion(record, key, assignmentAllowances(item))
+      ) {
+        throw new DirectorRefusal("conflict", "The repair delivery is stale or consumed");
+      }
+      for (const entry of runs) {
+        if (!("record" in entry) || entry.runId === runId) continue;
+        if (
+          entry.record.assignments.some((other) =>
+            ACTIVE_STATUSES.includes(other.status) &&
+            other.repository.toLowerCase() === item.repository.toLowerCase() &&
+            other.pullRequest?.number === item.pullRequest!.number
+          )
+        ) {
+          throw new DirectorRefusal("conflict", "Another Director owns the repair");
+        }
+      }
+      if (!revalidate || !await revalidate(structuredClone(item))) {
+        throw new DirectorRefusal("conflict", "The repair delivery evidence changed");
+      }
+      await recheckIdentity(identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal("conflict", "The Director invocation changed before delivery");
+      }
+      continuation.launchRoute.started = true;
+      return await save(record, options);
+    }, options);
+  }, options);
 }
 
 /** Attach a single native follow-up to its already reserved continuation. */

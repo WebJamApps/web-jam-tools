@@ -745,6 +745,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         ? "claude-repair-session-22"
         : "agy-repair-conv-23";
       let verifiedWhileStarted = false;
+      let workerTranscript = "";
 
       if (surface === "codex") {
         const childPath = `/root/${prepared.taskName}`;
@@ -795,8 +796,9 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
       } else if (surface === "claude-code") {
         const projectDir = join(fixture.root, "home", ".claude", "projects", "fixture");
         await Deno.mkdir(projectDir, { recursive: true });
+        workerTranscript = join(projectDir, `${workerSession}.jsonl`);
         await Deno.writeTextFile(
-          join(projectDir, `${workerSession}.jsonl`),
+          workerTranscript,
           [
             JSON.stringify({
               type: "user",
@@ -808,7 +810,8 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
               sessionId: workerSession,
               effort: "high",
               perTurnEffort: "high",
-              message: { role: "assistant", model: "claude-opus-5-5" },
+              uuid: "prior-turn",
+              message: { role: "assistant", model: "claude-opus-5-5", stop_reason: "end_turn" },
             }),
           ].join("\n") + "\n",
         );
@@ -863,7 +866,17 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         assertEquals(verifiedWhileStarted, true);
       } else {
         const transcriptPath = join(fixture.root, "agy-transcript.jsonl");
-        await Deno.writeTextFile(transcriptPath, "{}\n");
+        workerTranscript = transcriptPath;
+        await Deno.writeTextFile(
+          transcriptPath,
+          JSON.stringify({
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            step_index: 1,
+            content: "Waiting for the target.",
+          }) + "\n",
+        );
         await Deno.writeTextFile(
           agyRecordPath,
           JSON.stringify({
@@ -936,6 +949,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         directorCommand(["deliver-repair-target", run.runId, prepared.key, "wrong-handoff"], {
           director: options,
           resolveRepairDeps: resolveDeps,
+          stoppedRepairDependencies: { source },
           toolCapacity: () => Promise.resolve("available"),
           isIdle: () => Promise.resolve(true),
           isAgyIdle: () => Promise.resolve(true),
@@ -1027,19 +1041,39 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         {
           director: options,
           resolveRepairDeps: resolveDeps,
+          stoppedRepairDependencies: { source },
           toolCapacity: () => Promise.resolve("available"),
           isIdle: () => Promise.resolve(true),
           isAgyIdle: () => Promise.resolve(true),
           verifyAgySession: (session, model) =>
             Promise.resolve(session === workerSession && model === workerSpec.model),
-          launch: (turn) => {
+          launch: async (turn) => {
             assertEquals(turn.sessionRef, workerSession);
             assertEquals(turn.cwd, worktree);
             assertStringIncludes(turn.prompt, `"workerSession":"${workerSession}"`);
             assertStringIncludes(turn.prompt, `"head":"${headSha}"`);
             receivedBy.push(turn.sessionRef!);
             editsStarted.push(turn.sessionRef!);
-            return Promise.resolve({
+            await Deno.writeTextFile(
+              workerTranscript,
+              [
+                {
+                  type: "user",
+                  sessionId: workerSession,
+                  message: { role: "user", content: turn.prompt },
+                },
+                {
+                  type: "assistant",
+                  sessionId: workerSession,
+                  uuid: "delivered-turn",
+                  effort: "high",
+                  perTurnEffort: "high",
+                  message: { role: "assistant", model: "claude-opus-5-5", stop_reason: "end_turn" },
+                },
+              ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+              { append: true },
+            );
+            return {
               evidence: {
                 reportedModel: "claude-opus-5-5",
                 sessionRef: workerSession,
@@ -1047,16 +1081,35 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
                 observedUltracode: "unknown" as const,
               },
               turn: "finished" as const,
-            });
+            };
           },
-          continueAgy: (input) => {
+          continueAgy: async (input) => {
             assertEquals(input.session, workerSession);
             assertEquals(input.cwd, worktree);
             assertStringIncludes(input.prompt, `"workerSession":"${workerSession}"`);
             assertStringIncludes(input.prompt, `"head":"${headSha}"`);
             receivedBy.push(input.session);
             editsStarted.push(input.session);
-            return Promise.resolve({
+            await Deno.writeTextFile(
+              workerTranscript,
+              [
+                {
+                  source: "USER_EXPLICIT",
+                  type: "USER_INPUT",
+                  step_index: 2,
+                  content: input.prompt,
+                },
+                {
+                  source: "MODEL",
+                  type: "PLANNER_RESPONSE",
+                  status: "DONE",
+                  step_index: 3,
+                  content: "Target received.",
+                },
+              ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+              { append: true },
+            );
+            return {
               evidence: {
                 reportedModel: "Gemini 4 Hydrogen (High)",
                 sessionRef: workerSession,
@@ -1065,7 +1118,7 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
               },
               worktree,
               turn: "finished" as const,
-            });
+            };
           },
         },
       ) as {

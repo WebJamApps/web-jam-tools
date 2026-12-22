@@ -15,6 +15,7 @@ import {
 } from "../shared/codex_running_model.ts";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import { isAbsolute, resolve } from "@std/path";
+import { invocationDigest } from "./invocation.ts";
 
 /** Roster entries that may coordinate a Director run. A later model is added here, by name. */
 export const PERMITTED_COORDINATORS: readonly string[] = ["GPT-6.3 Astra"];
@@ -149,6 +150,90 @@ async function scriptMatches(
   try {
     return await Deno.realPath(isAbsolute(arg) ? arg : resolve(process.cwd, arg)) ===
       await Deno.realPath(script);
+  } catch {
+    return false;
+  }
+}
+
+async function scriptArguments(
+  process: DirectorProcessSnapshot,
+  script: URL,
+  suffix: string,
+): Promise<string[] | undefined> {
+  const candidates = process.arguments.map((arg, index) => ({ arg, index })).filter(({ arg }) =>
+    arg.endsWith(suffix)
+  );
+  if (candidates.length !== 1) return undefined;
+  const { arg, index } = candidates[0];
+  try {
+    if (
+      await Deno.realPath(isAbsolute(arg) ? arg : resolve(process.cwd, arg)) !==
+        await Deno.realPath(script)
+    ) return undefined;
+    return process.arguments.slice(index + 1);
+  } catch {
+    return undefined;
+  }
+}
+
+export interface DirectorRepairRoute {
+  launcher: DirectorProcessIdentity;
+  runId: string;
+  key: string;
+  handoffId: string;
+  continuationId: string;
+  session: string;
+  model: string;
+  promptDigest: string;
+  outerArgsDigest: string;
+  worktree: string;
+}
+
+/** Bind a repair delivery to the reserved conversation and the original Director command. */
+export async function verifyDirectorRepairProcessChain(
+  route: DirectorRepairRoute,
+  read: typeof readDirectorProcessSnapshot = readDirectorProcessSnapshot,
+): Promise<boolean> {
+  try {
+    const guard = await read(Deno.pid), wrapper = await read(guard.parent);
+    const launcher = await read(wrapper.parent);
+    const deno = await Deno.realPath(Deno.execPath()), bash = await Deno.realPath("/bin/bash");
+    if (
+      guard.executable !== deno || wrapper.executable !== bash || launcher.executable !== deno ||
+      launcher.pid !== route.launcher.pid || launcher.parent !== route.launcher.parent ||
+      launcher.startTick !== route.launcher.startTick ||
+      guard.cwd !== await Deno.realPath(route.worktree) || wrapper.cwd !== guard.cwd
+    ) return false;
+    const args = [route.runId, route.key, route.continuationId, route.session, route.model];
+    if (
+      !await scriptMatches(
+        guard,
+        new URL("./agy_resume_guard.ts", import.meta.url),
+        "/agy_resume_guard.ts",
+        args,
+      )
+    ) return false;
+    const wrapperArgs = await scriptArguments(
+      wrapper,
+      new URL("../../scripts/handle-agy-tasks.sh", import.meta.url),
+      "/handle-agy-tasks.sh",
+    );
+    if (
+      !wrapperArgs || wrapperArgs.length !== 7 ||
+      JSON.stringify(wrapperArgs.slice(0, 6)) !== JSON.stringify(["--director-resume", ...args]) ||
+      await invocationDigest(wrapperArgs[6]) !== route.promptDigest
+    ) return false;
+    const outer = await scriptArguments(
+      launcher,
+      new URL("../../scripts/director.ts", import.meta.url),
+      "/director.ts",
+    );
+    if (
+      !outer || await invocationDigest(JSON.stringify(outer)) !== route.outerArgsDigest ||
+      outer[1] !== route.runId || outer[2] !== route.key
+    ) return false;
+    return outer[0] === "resume-agy" ||
+      (outer[0] === "deliver-repair-target" && outer[3] === route.handoffId);
   } catch {
     return false;
   }

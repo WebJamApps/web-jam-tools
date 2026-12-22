@@ -217,6 +217,16 @@ export interface Assignment {
     priorPrompted: boolean;
     priorObservableChange?: boolean;
     askObstacle: boolean;
+    launchRoute?: {
+      pid: number;
+      parent: number;
+      startTick: string;
+      nonceDigest: string;
+      outerArgsDigest: string;
+      promptDigest: string;
+      coordinatorGeneration: number;
+      started?: true;
+    };
     native?: {
       path: string;
       coordinatorSessionId: string;
@@ -1074,6 +1084,29 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       ) {
         fail(`${where}.continuation.native`, "invalid native evidence");
       }
+    }
+    if (value.continuation.launchRoute !== undefined) {
+      const route = value.continuation.launchRoute;
+      if (
+        !isObj(route) || !isObj(value.worker) || value.worker.tool !== "agy" ||
+        value.skill !== "fix-pr"
+      ) {
+        fail(`${where}.continuation.launchRoute`, "requires an Antigravity PR repair");
+      }
+      positiveInt(route.pid, `${where}.continuation.launchRoute.pid`);
+      if (
+        !Number.isSafeInteger(route.parent) || (route.parent as number) < 0 ||
+        typeof route.startTick !== "string" || !/^\d+$/.test(route.startTick) ||
+        [route.nonceDigest, route.outerArgsDigest, route.promptDigest].some((digest) =>
+          typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)
+        ) || (route.started !== undefined && route.started !== true)
+      ) {
+        fail(`${where}.continuation.launchRoute`, "invalid launcher evidence");
+      }
+      positiveInt(
+        route.coordinatorGeneration,
+        `${where}.continuation.launchRoute.coordinatorGeneration`,
+      );
     }
     if (value.continuation.external !== undefined) {
       const external = value.continuation.external;

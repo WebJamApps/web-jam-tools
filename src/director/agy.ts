@@ -233,6 +233,7 @@ export async function runAgyContinuation(input: {
   model: string;
   cwd: string;
   prompt: string;
+  routeNonce?: string;
 }): Promise<AgyOutcome> {
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
@@ -249,6 +250,7 @@ export async function runAgyContinuation(input: {
         input.prompt,
       ],
       cwd: input.cwd,
+      ...(input.routeNonce ? { env: { DIRECTOR_AGY_REPAIR_NONCE: input.routeNonce } } : {}),
       stdin: "null",
       stdout: "piped",
       stderr: "piped",
