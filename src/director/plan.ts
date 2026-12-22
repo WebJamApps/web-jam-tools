@@ -2,8 +2,8 @@
 import { type DiscoverySnapshot, issueKey } from "./discovery.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { allowanceForWorker, type Assignment, type WorkerTool } from "./record.ts";
-import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
-import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
+import { CODEX_LABELS } from "./dispatch.ts";
+import { supportedNewLaunch } from "./launch_models.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
 import { DIRECTOR_TERMINAL_LIMIT } from "./terminal_capacity.ts";
 
@@ -63,13 +63,10 @@ function validTool(choice: PlanChoice): boolean {
     return Object.values(CODEX_LABELS).some((name) => name.toLowerCase() === model);
   }
   if (choice.tool === "claude-code") {
-    return !!CLAUDE_LABELS[choice.worker] &&
-      !["claude-opus-5-5", "claude-sonnet-5-5"].includes(choice.worker);
+    return supportedNewLaunch(choice.tool, choice.worker);
   }
   return choice.tool === "agy" && choice.effort === "high" &&
-    AGY_MODEL_FAMILIES.some((family) =>
-      !["Sonnet", "Opus"].includes(family.label) && `${family.slugStem}-high` === choice.worker
-    );
+    supportedNewLaunch(choice.tool, choice.worker);
 }
 
 /** Prioritize shared prerequisites and long remaining paths without treating the plan as authority. */

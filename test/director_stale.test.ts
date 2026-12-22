@@ -8,7 +8,7 @@ import {
 import type { IssueMetadata, PickupSource } from "../src/director/routing.ts";
 import { activeAssignment } from "../src/director/record.ts";
 import { startRun } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
@@ -340,6 +340,25 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
       await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
       current = { ...assessment, evidenceRef: "" };
       await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+      for (
+        const worker of [
+          {
+            tool: "claude-code" as const,
+            model: "claude-opus-5-5",
+            effort: "high",
+            ultracode: false,
+          },
+          { tool: "agy" as const, model: "claude-sonnet-5-5-high", effort: "high" },
+        ]
+      ) {
+        current = {
+          ...assessment,
+          workerLabel: worker.tool === "agy" ? "Sonnet" : "Opus",
+          request: { ...assessment.request, worker },
+        };
+        await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
+        assertEquals(edits, 0);
+      }
       current = assessment;
       existing = true;
       await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));
@@ -378,6 +397,23 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
           inspect: sources.inspect,
           checkPlan: () => Promise.resolve(true),
         }, director);
+        const held = await readRun(run.runId, director);
+        assert("record" in held);
+        const legacy = structuredClone(held.record);
+        const oldAssignment = activeAssignment(legacy, intent.assignment)!;
+        oldAssignment.worker.model = "claude-opus-5-5";
+        await saveRecord(legacy, director);
+        current = {
+          ...assessment,
+          request: {
+            ...assessment.request,
+            worker: { ...assessment.request.worker, model: "claude-opus-5-5" },
+          },
+        };
+        await assertRejects(() => reconcileStaleCorrection(run.runId, intent.id, options));
+        assertEquals(edits, 1);
+        await saveRecord(held.record, director);
+        current = assessment;
         await reconcileStaleCorrection(run.runId, intent.id, options);
         correction = { id: intent.id, key: intent.assignment, handoffId: intent.handoffId };
       } else {correction = await directorCommand([

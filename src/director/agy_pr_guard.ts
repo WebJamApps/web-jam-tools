@@ -10,6 +10,7 @@ import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
+import { heldAgyClaude } from "./launch_models.ts";
 
 export interface AgyPrGuardOptions extends DirectorOptions {
   source?: PullRequestSource;
@@ -146,7 +147,7 @@ export async function verifyAndConsumeAgyPr(
   cwd: string,
   options: AgyPrGuardOptions = {},
 ): Promise<boolean> {
-  if (model.startsWith("claude-")) return false;
+  if (heldAgyClaude(model)) return false;
   const coordinator = await verifyCoordinator(options);
   const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options);
   const saved = await readRun(runId, options);

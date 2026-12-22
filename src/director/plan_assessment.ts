@@ -6,6 +6,7 @@ import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import { type DirectorIssue, issueKey } from "./discovery.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
+import { supportedNewLaunch } from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
@@ -202,10 +203,9 @@ export function githubPlanSource(
 }
 
 export function modelLabel(choice: Judgment): string | undefined {
-  if (choice.tool === "agy" && choice.worker.startsWith("claude-")) return undefined;
   if (
-    choice.tool === "claude-code" &&
-    ["claude-sonnet-5-5", "claude-opus-5-5"].includes(choice.worker)
+    (choice.tool === "agy" || choice.tool === "claude-code") &&
+    !supportedNewLaunch(choice.tool, choice.worker)
   ) return undefined;
   return choice.tool === "codex"
     ? CODEX_LABELS[choice.worker]

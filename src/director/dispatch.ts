@@ -40,6 +40,7 @@ import {
   verifyExternalReceipt,
 } from "./external_receipt.ts";
 import { invocationDigest } from "./invocation.ts";
+import { CURRENT_CLAUDE_LABELS, heldAgyClaude, supportedNewLaunch } from "./launch_models.ts";
 
 type RepairResumeDependencies = import("./stopped_repair.ts").StoppedRepairDependencies;
 type RepairResume = Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>;
@@ -247,12 +248,9 @@ export function requireMatchingLabels(discovered: string[], live: string[]): voi
 
 // Exact model identifiers; an unknown version never silently inherits a known model's authority.
 export const CLAUDE_LABELS: Readonly<Record<string, string>> = {
-  "claude-haiku-5-5": "Haiku",
+  ...CURRENT_CLAUDE_LABELS,
   "claude-sonnet-5-5": "Sonnet",
-  "claude-sonnet-5-6": "Sonnet",
   "claude-opus-5-5": "Opus",
-  "claude-opus-5-6": "Opus",
-  "claude-fable-5-2": "Fable",
 };
 
 export interface ClaudeDispatchOptions {
@@ -305,7 +303,7 @@ export async function dispatchClaude(
   if (
     request.repository.split("/")[0].toLowerCase() !== "webjamapps" ||
     request.skill !== "work-issue" || request.worker.tool !== "claude-code" || !label ||
-    ["claude-sonnet-5-5", "claude-opus-5-5"].includes(request.worker.model) ||
+    !supportedNewLaunch(request.worker.tool, request.worker.model) ||
     request.worker.model !== turn.model || request.worker.effort !== turn.effort ||
     request.worker.ultracode !== turn.ultracode || turn.sessionRef !== undefined
   ) {
@@ -984,7 +982,8 @@ export async function dispatchAgy(
   if (
     request.repository.split("/")[0].toLowerCase() !== "webjamapps" ||
     request.skill !== "work-issue" ||
-    request.worker.tool !== "agy" || !family || ["Opus", "Sonnet"].includes(family.label) ||
+    request.worker.tool !== "agy" || !family ||
+    !supportedNewLaunch(request.worker.tool, request.worker.model) ||
     request.worker.effort !== "high" ||
     !ALLOWED_SESSION_SLUGS.includes(request.worker.model) || request.worker.sessionRef !== undefined
   ) {
@@ -1278,7 +1277,7 @@ export async function resumeAgy(
   const heldWorker = "record" in heldRun
     ? activeAssignment(heldRun.record, key)?.worker
     : undefined;
-  if (heldWorker?.tool === "agy" && heldWorker.model.startsWith("claude-")) {
+  if (heldWorker?.tool === "agy" && heldAgyClaude(heldWorker.model)) {
     throw new DirectorRefusal("conflict", "Claude on agy is on hold");
   }
   const repair = options.repairTarget
