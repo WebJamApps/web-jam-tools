@@ -2726,6 +2726,99 @@ for (const tool of ["agy", "claude-code"] as const) {
         const contId = saved.record.assignments[0].continuation!.id;
         assertEquals(saved.record.assignments[0].continuation?.launch?.state, "refused");
 
+        // A malformed launch receipt must not authorize any retry.
+        for (
+          const value of [
+            { tool: "claude-code" },
+            { state: "bad" },
+            { worktree: "relative" },
+            { updatedAt: "bad" },
+            { launcherPid: 0 },
+            { launcherStartTime: "bad" },
+            { tokenDigest: "bad" },
+            { refusalCode: "" },
+          ]
+        ) {
+          const copy = structuredClone(saved.record);
+          Object.assign(copy.assignments[0].continuation!.launch!, value);
+          assertThrows(() => parseRunRecord(copy, runId));
+        }
+        for (
+          const failure of [
+            { isIdle: () => Promise.resolve(false) },
+            { verifySession: () => Promise.resolve(false) },
+            { fingerprint: () => Promise.resolve(afterDigest) },
+            { checkRemoteWork: () => Promise.resolve("unknown" as const) },
+          ]
+        ) {
+          const held = await recoverIssueContinuation(runId, key, contId, {
+            ...baseRecoveryOpts(),
+            ...failure,
+          });
+          assertEquals(held.kind, "indeterminate");
+        }
+        await assertRejects(
+          () =>
+            recoverIssueContinuation(runId, key, contId, {
+              ...baseRecoveryOpts(),
+              retryPrompt: "Retry",
+              checkPlan: () => Promise.resolve(false),
+            }),
+          Error,
+          "current plan",
+        );
+        // Exercise the production Git and GitHub probes against isolated commands only.
+        const bin = join(fx.root, "probe-bin");
+        await Deno.mkdir(bin);
+        const path = Deno.env.get("PATH")!;
+        const command = (name: string, body: string) =>
+          Deno.writeTextFile(join(bin, name), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
+        const sha = "a".repeat(40);
+        const remote = (head: string) =>
+          command(
+            "git",
+            `case "$1" in
+ branch) echo feature ;;
+ rev-parse) echo ${sha} ;;
+ ls-remote) printf '%s\\trefs/heads/feature\\n' '${head}' ;;
+ --no-replace-objects) test "$2 $3 $4 $5" = "merge-base --is-ancestor ${head} ${sha}" || exit 2; exit 1 ;;
+ *) exit 2 ;;
+esac`,
+          );
+        try {
+          Deno.env.set("PATH", bin + ":" + path);
+          await command("gh", "echo '[]'");
+          await remote("b".repeat(40));
+          const diverged = await recoverIssueContinuation(runId, key, contId, {
+            ...baseRecoveryOpts(),
+            checkRemoteWork: undefined,
+          });
+          assertEquals(diverged.kind, "indeterminate");
+          assert(diverged.decision.reason.includes("Unexpected remote branch"));
+          await remote(sha);
+          for (const output of ["exit 1", "echo malformed", "echo '{}'", "echo '[{}]'"]) {
+            await command("gh", output);
+            const probe = await recoverIssueContinuation(runId, key, contId, {
+              ...baseRecoveryOpts(),
+              checkRemoteWork: undefined,
+            });
+            assertEquals(probe.kind, "indeterminate");
+          }
+          await command("gh", "echo '[]'");
+          await assertRejects(
+            () =>
+              recoverIssueContinuation(runId, key, contId, {
+                ...baseRecoveryOpts(),
+                checkRemoteWork: undefined,
+                retryPrompt: "Retry",
+                checkPlan: undefined,
+              }),
+            Error,
+            "current plan",
+          );
+        } finally {
+          Deno.env.set("PATH", path);
+        }
         // Conflict check: unexpected remote work blocks refusal recovery.
         const remoteConflict = await recoverIssueContinuation(runId, key, contId, {
           ...baseRecoveryOpts(),
@@ -2803,6 +2896,7 @@ Deno.test("older issue continuation records accept only conclusive trusted launc
         source: "MODEL",
         status: "DONE",
         step_index: 7,
+        created_at: "2026-12-20T20:59:00Z",
         content: "Paused before interruption",
       }) + "\n",
     );
@@ -2920,6 +3014,81 @@ Deno.test("older issue continuation records accept only conclusive trusted launc
       assertEquals(res.kind, "indeterminate");
     }
 
+    const unsupported = await recoverIssueContinuation(run.runId, claim.key, contId, {
+      ...common,
+      trace: validTrace,
+    });
+    assertEquals(unsupported.kind, "indeterminate");
+    const path = fx.sessionPath(SESSION_A);
+    const originalRollout = await Deno.readTextFile(path);
+    for (
+      const invalid of [
+        {
+          aggregated_output: '{"evidence":{"exitCode":1},"turn":"unknown"}',
+          status: "completed",
+          exit_code: 0,
+        },
+        { aggregated_output: "The caller is not a direct Codex invocation\nOther output" },
+        {
+          command: [
+            "/bin/bash",
+            "-lc",
+            `deno task director resume-agy ${run.runId} ${claim.key} Continue; echo refused`,
+          ],
+        },
+        { command: ["deno", "task", "director", "resume-agy", run.runId, "other", "Continue"] },
+      ]
+    ) {
+      await recordFixtureRefusal(path, validTrace, invalid);
+      const held = await recoverIssueContinuation(run.runId, claim.key, contId, {
+        ...common,
+        trace: validTrace,
+      });
+      assertEquals(held.kind, "indeterminate");
+      await Deno.writeTextFile(path, originalRollout);
+    }
+    // A second invocation in the same window makes attribution ambiguous.
+    await recordFixtureRefusal(path, validTrace);
+    await recordFixtureRefusal(path, validTrace);
+    const duplicate = await recoverIssueContinuation(run.runId, claim.key, contId, {
+      ...common,
+      trace: validTrace,
+    });
+    assertEquals(duplicate.kind, "indeterminate");
+    await Deno.writeTextFile(path, originalRollout);
+    await recordFixtureRefusal(path, validTrace);
+    const originalText = await Deno.readTextFile(transcript);
+    const advanced = [{
+      type: "USER_INPUT",
+      source: "USER_EXPLICIT",
+      step_index: 8,
+      content: "Next",
+    }, {
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      step_index: 9,
+      created_at: "2026-12-20T21:01:00Z",
+      content: "Done",
+    }];
+    await Deno.writeTextFile(
+      transcript,
+      advanced.map((row) => JSON.stringify(row)).join("\n") + "\n",
+      { append: true },
+    );
+    for (
+      const trace of [validTrace, { ...validTrace, priorTurn: undefined }, {
+        ...validTrace,
+        priorTurn: "9",
+      }]
+    ) {
+      const newer = await recoverIssueContinuation(run.runId, claim.key, contId, {
+        ...common,
+        trace,
+      });
+      assertEquals(newer.kind, "indeterminate");
+    }
+    await Deno.writeTextFile(transcript, originalText);
     // 3. Conclusive trusted launch trace restores the prior stopped turn and keeps the original attempt & finding!
     const ok = await recoverIssueContinuation(run.runId, claim.key, contId, {
       ...common,

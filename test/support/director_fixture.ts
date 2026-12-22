@@ -213,3 +213,37 @@ export async function snapshot(dir: string): Promise<Record<string, string>> {
   await walk(dir);
   return files;
 }
+/** Persist fixture launcher evidence independently of the file selected for recovery. */
+export async function recordFixtureRefusal(
+  path: string,
+  trace: import("../../src/director/recovery.ts").TrustedLaunchTrace,
+  overrides: {
+    aggregated_output?: string;
+    command?: string[];
+    status?: string;
+    exit_code?: number;
+  } = {},
+) {
+  const event = {
+    type: "event_msg",
+    timestamp: trace.stoppedAt,
+    payload: {
+      type: "item_completed",
+      item: {
+        type: "CommandExecution",
+        id: crypto.randomUUID(),
+        status: "failed",
+        exit_code: 1,
+        command: [
+          "/bin/bash",
+          "-lc",
+          `deno task --config ~/WebJamApps/web-jam-tools/deno.json director resume-agy ${trace.runId} ${trace.key} 'Continue work'`,
+        ],
+        aggregated_output:
+          "Task director bash -c 'exec deno run scripts/director.ts' director\nThe caller is not a direct Codex invocation\n",
+        ...overrides,
+      },
+    },
+  };
+  await Deno.writeTextFile(path, JSON.stringify(event) + "\n", { append: true });
+}
