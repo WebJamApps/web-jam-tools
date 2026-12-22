@@ -1,5 +1,5 @@
 import { remoteCommit } from "../src/director/git_output.ts";
-import { verifyRebaseRange } from "../src/director/rebase_evidence.ts";
+import { ReplayConflict, verifyRebaseRange } from "../src/director/rebase_evidence.ts";
 import { repairSnapshot } from "../src/director/repair_snapshot.ts";
 import { assertRejects } from "@std/assert";
 import {
@@ -482,6 +482,47 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       const verified = await repairSnapshot(captured, replayDeps);
       eq(verified.commentDigest, await invocationDigest(body));
       eq(verified.workerTool, tool);
+      await repairSnapshot(captured, {
+        ...replayDeps,
+        readPr: () => Promise.resolve({ ...pr, baseRefOid: fork }),
+      });
+      await assertRejects(
+        () =>
+          repairSnapshot(captured, {
+            ...replayDeps,
+            readPr: () => Promise.resolve({ ...pr, baseRefOid: b }),
+            runGit: (args) =>
+              args[1] === "merge-base" && args[3] === b
+                ? Promise.resolve({ code: 1, stdout: "" })
+                : replayDeps.runGit(args),
+          }),
+        Error,
+        "verify merge-base",
+      );
+      handoff.verifiedTarget!.localHead = a;
+      await saveRecord(rec, { stateDir });
+      await assertRejects(() => repairSnapshot(captured, replayDeps), Error, "commit evidence");
+      job.continuation = {
+        id: "cafe",
+        intendedAt: now,
+        priorTurnStatus: "finished",
+        priorPrompted: false,
+        askObstacle: false,
+        outcome: {
+          status: "observed",
+          attempted: true,
+          recordedAt: now,
+          turnStatus: "finished",
+          reason: "resumed",
+        },
+      };
+      job.worktreeObservedTurn = "continuation:cafe";
+      await saveRecord(rec, { stateDir });
+      await repairSnapshot(captured, replayDeps);
+      delete job.continuation;
+      job.worktreeObservedTurn = "handoff:aa11bb22";
+      handoff.verifiedTarget!.localHead = b;
+      await saveRecord(rec, { stateDir });
       await Deno.writeTextFile(fixComment, "Changed. " + body);
       eq(
         (await repairSnapshot(captured, replayDeps)).commentDigest === verified.commentDigest,
@@ -535,6 +576,8 @@ async function withHistory(
           GIT_COMMITTER_EMAIL: "test@example.invalid",
         },
       }).output();
+      if (r.code === 1 && args[1] === "merge-tree") throw new ReplayConflict();
+      if (args[1] === "cat-file" && r.code === 0) return new TextDecoder().decode(r.stdout);
       if (r.code !== 0) throw new Error("Git fixture could not " + args[0]);
       return new TextDecoder().decode(r.stdout).trim();
     };
@@ -559,7 +602,7 @@ Deno.test("rebase verifies every tree in order, including conflict resolutions, 
     const first = await commit({ text: "incoming\n" });
     const remoteCommit = await commit({ second: "second" });
     await git("switch", "target");
-    const baseCommit = await commit({ text: "upstream\n", unrelated: "preserve" });
+    const baseCommit = await commit({ text: "upstream\nbefore\n", unrelated: "preserve" });
     const check = (
       localCommit: string,
       original = remoteCommit,
@@ -573,7 +616,12 @@ Deno.test("rebase verifies every tree in order, including conflict resolutions, 
         remoteCommit: original,
         reportedBase: reported,
       }, git);
-    const dropped = await commit({ text: "incoming\n" });
+    await git("switch", "-c", "lost", baseCommit);
+    await commit({ text: "incoming\n" });
+    const lost = await commit({ second: "second" });
+    await assertRejects(() => check(lost), Error, "conflict");
+    await git("switch", "target");
+    const dropped = await commit({ text: "upstream\nincoming\n" });
     const replay = await commit({ second: "second" });
     await check(replay);
     await check(replay, remoteCommit, baseCommit, baseCommit);
@@ -586,15 +634,15 @@ Deno.test("rebase verifies every tree in order, including conflict resolutions, 
     eq(await git("rev-parse", "HEAD"), replay);
     await git("switch", "-c", "wrong", baseCommit);
     await commit({ text: "edited outside original" });
-    const wrong = await commit({ text: "incoming\n", second: "second" });
+    const wrong = await commit({ text: "upstream\nincoming\n", second: "second" });
     eq(await git("rev-parse", wrong + "^{tree}"), await git("rev-parse", replay + "^{tree}"));
-    await assertRejects(() => check(wrong), Error, "differs");
+    await assertRejects(() => check(wrong), Error, "conflict");
     await git("switch", "-c", "extra", baseCommit);
     await commit({ text: "incoming\n", unrelated: "overwritten" });
     const altered = await commit({ second: "second" });
-    await assertRejects(() => check(altered), Error, "differs");
+    await assertRejects(() => check(altered), Error, "conflict");
     const extra = await commit({ extra: "unrelated" });
-    await assertRejects(() => check(extra), Error, "Missing or extra");
+    await assertRejects(() => check(extra), Error, "conflict");
   }));
 
 Deno.test("rebase permits a needed Node patch adjustment, never unrelated manifest edits", () =>
@@ -612,6 +660,10 @@ Deno.test("rebase permits a needed Node patch adjustment, never unrelated manife
       verifyRebaseRange({ repository, baseCommit, localCommit, remoteCommit, reportedBase }, git);
     const needsBump = await commit({ feature: "change" });
     await assertRejects(() => check(needsBump), Error, "not current");
+    await git("switch", "-c", "stale-lock");
+    const stale = await commit({ "package.json": manifests("1.0.2")["package.json"] });
+    await assertRejects(() => check(stale), Error, "lockfile");
+    await git("switch", "target");
     const bumped = await commit(manifests("1.0.2"));
     await check(bumped);
     await assertRejects(() => check(bumped, "WebJamApps/web-jam-tools"));
@@ -627,4 +679,30 @@ Deno.test("rebase permits a needed Node patch adjustment, never unrelated manife
     await git("switch", "-c", "other", baseCommit);
     const files = await commit({ feature: "change", ...manifests("1.0.2"), unrelated: "extra" });
     await assertRejects(() => check(files), Error, "Unrelated");
+  }));
+
+Deno.test("replay skips only changes already on target and checks the remaining attribution", () =>
+  withHistory(async (git, commit) => {
+    const reportedBase = await commit({ base: "initial" });
+    await git("switch", "-c", "pr");
+    await commit({ common: "shared" });
+    const remoteCommit = await commit({ work: "keep" });
+    await git("switch", "target");
+    const baseCommit = await commit({ common: "shared", other: "upstream" });
+    const check = (localCommit: string) =>
+      verifyRebaseRange({
+        repository: "WebJamApps/web-jam-tools",
+        reportedBase,
+        baseCommit,
+        remoteCommit,
+        localCommit,
+      }, git);
+    const replay = await commit({ work: "keep" });
+    await check(replay);
+    await git("commit", "--amend", "-qm", "different message");
+    const edited = await git("rev-parse", "HEAD");
+    await assertRejects(() => check(edited), Error, "attribution");
+    await git("commit", "--amend", "-qm", "test change", "--author=Other <other@example.invalid>");
+    const renamed = await git("rev-parse", "HEAD");
+    await assertRejects(() => check(renamed), Error, "attribution");
   }));
