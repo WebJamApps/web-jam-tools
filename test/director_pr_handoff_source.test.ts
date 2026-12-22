@@ -17,8 +17,10 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
+import type { ReviewEvidence } from "../src/director/review_decision.ts";
 import { readRun } from "../src/director/store.ts";
 import {
+  type DirectorFixture,
   EPIC_SCOPE,
   HUMAN_META,
   SESSION_A,
@@ -777,95 +779,109 @@ Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review
     assertEquals(prepared9.key, `pr:${repo}#9`);
   }));
 
+async function astraPr(fixture: DirectorFixture) {
+  await fixture.session(SESSION_A);
+  await fixture.invocation(SESSION_A, "prs web-jam-tools");
+  const director = fixture.options(SESSION_A);
+  const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+  const pr = {
+    repository: repo,
+    number: 15,
+    title: "Reviewed PR",
+    state: "open" as const,
+    draft: false,
+    owner: "author",
+    headRepository: repo,
+    head,
+    base,
+    baseBranch: "dev",
+  };
+  const prs = {
+    open: () => Promise.resolve([pr]),
+    read: () => Promise.resolve(pr),
+    baseTip: () => Promise.resolve(base),
+  };
+  const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+  await refreshPullRequestRun(run.runId, prs, director);
+  const attribution = {
+    read: () =>
+      Promise.resolve({
+        ref: { repo, number: 15 },
+        head,
+        baseTip: base,
+        body: "Work\n\n🤖 Work by Codex — GPT-6.3 Astra",
+        commits: [head],
+        comments: [],
+      }),
+    label: () => Promise.resolve("Astra"),
+  };
+  const challenge = await challengePrAttribution(
+    run.runId,
+    { repo, number: 15 },
+    director,
+    attribution,
+  );
+  await attestPrAttribution(
+    run.runId,
+    { repo, number: 15 },
+    {
+      digest: challenge.digest,
+      contributors: [{ commit: head, source: "body", model: "Astra" }],
+    },
+    director,
+    attribution,
+  );
+  const review: ReviewEvidence = {
+    findings: { reviews: [], comments: [] },
+    head,
+    baseTip: base,
+    reviewedHead: "",
+    reviewedBaseTip: "",
+    reviewer: "",
+    independent: null,
+    checks: "passed",
+    mergeable: "clean",
+  };
+  const dependencies = {
+    attribution,
+    pullRequests: prs,
+    queue: {
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: pr,
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review,
+        }),
+    },
+    native: () => Promise.resolve([]),
+    effort: () => Promise.resolve(["high"]),
+    ranks: () => Promise.resolve({ astra: 2, opus: 2, neon: 2, sonnet: 2 }),
+    fingerprint: () => Promise.resolve("c".repeat(64)),
+    command: (_name: string, args: string[]) =>
+      Promise.resolve(args[0] === "rev-parse" ? head : `https://github.com/${repo}.git`),
+  };
+  return { director, repo, run, head, base, review, dependencies };
+}
+
 Deno.test("production PR handoff source permits unrelated feedback on head", () =>
   withDirectorFixture(async (fixture) => {
-    await fixture.session(SESSION_A);
-    await fixture.invocation(SESSION_A, "prs web-jam-tools");
-    const director = fixture.options(SESSION_A);
-    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
-    const pr = {
-      repository: repo,
-      number: 15,
-      title: "Reviewed PR",
-      state: "open" as const,
-      draft: false,
-      owner: "author",
-      headRepository: repo,
-      head,
-      base,
-      baseBranch: "dev",
+    const { director, repo, run, head, review: evidence, dependencies } = await astraPr(fixture);
+    evidence.findings = {
+      reviews: [{
+        body: "Please check this line.",
+        submittedAt: "2026-12-20T12:00:00.000Z",
+        commit: { oid: head },
+      }],
+      comments: [],
     };
-    const prs = {
-      open: () => Promise.resolve([pr]),
-      read: () => Promise.resolve(pr),
-      baseTip: () => Promise.resolve(base),
-    };
-    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
-    await refreshPullRequestRun(run.runId, prs, director);
-    const attribution = {
-      read: () =>
-        Promise.resolve({
-          ref: { repo, number: 15 },
-          head,
-          baseTip: base,
-          body: "Work\n\n🤖 Work by Codex — GPT-6.3 Astra",
-          commits: [head],
-          comments: [],
-        }),
-      label: () => Promise.resolve("Astra"),
-    };
-    const challenge = await challengePrAttribution(
-      run.runId,
-      { repo, number: 15 },
-      director,
-      attribution,
-    );
-    await attestPrAttribution(
-      run.runId,
-      { repo, number: 15 },
-      {
-        digest: challenge.digest,
-        contributors: [{ commit: head, source: "body", model: "Astra" }],
-      },
-      director,
-      attribution,
-    );
-    let reviews: unknown[] = [{
-      body: "Please check this line.",
-      submittedAt: "2026-12-20T12:00:00.000Z",
-      commit: { oid: head },
-    }];
     const source = githubPrHandoffSource(run.runId, director, {
-      attribution,
-      pullRequests: prs,
-      queue: {
-        inspect: () =>
-          Promise.resolve({
-            pullRequest: pr,
-            currentBaseTip: base,
-            activeAuthor: false,
-            repairInProgress: false,
-            repairAccess: "allowed" as const,
-            branch: { head, baseTip: base, state: "current" as const },
-            version: { head, baseTip: base, state: "not-applicable" as const },
-            review: {
-              findings: { reviews, comments: [] },
-              head,
-              baseTip: base,
-              reviewedHead: "",
-              reviewedBaseTip: "",
-              reviewer: "",
-              independent: null,
-              checks: "passed" as const,
-              mergeable: "clean" as const,
-            },
-          }),
-      },
-      native: () => Promise.resolve([]),
+      ...dependencies,
       capacity: () => Promise.resolve(true),
-      ranks: () => Promise.resolve({ astra: 2, opus: 2, neon: 2, sonnet: 2 }),
-      fingerprint: () => Promise.resolve("c".repeat(64)),
-      command: () => Promise.resolve(`https://github.com/${repo}.git`),
     });
     const opus = {
       tool: "claude-code" as const,
@@ -881,23 +897,160 @@ Deno.test("production PR handoff source permits unrelated feedback on head", () 
     assertEquals((await source.select(repo, 15, legacy, "pr-review")).eligible, false);
     const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
     assertEquals((await source.select(repo, 15, worker, "pr-review")).eligible, true);
-    reviews = [{
-      body: "## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon",
-      submittedAt: "2026-12-20T12:00:00.000Z",
-      commit: { oid: head },
-    }];
+    evidence.findings = {
+      reviews: [{
+        body: "## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon",
+        submittedAt: "2026-12-20T12:00:00.000Z",
+        commit: { oid: head },
+      }],
+      comments: [],
+    };
     await assertRejects(
       () => source.select(repo, 15, worker, "pr-review"),
       Error,
       "already reached GitHub",
     );
     // An older review on a prior commit does not block reviewing the new head.
-    reviews = [{
-      body: "## PR Review Summary\n**🛑 Changes Requested**",
-      submittedAt: "2026-12-20T10:00:00.000Z",
-      commit: { oid: "9".repeat(40) },
-    }];
+    evidence.findings = {
+      reviews: [{
+        body: "## PR Review Summary\n**🛑 Changes Requested**",
+        submittedAt: "2026-12-20T10:00:00.000Z",
+        commit: { oid: "9".repeat(40) },
+      }],
+      comments: [],
+    };
     const selected = await source.select(repo, 15, worker, "pr-review");
     assertEquals(selected.eligible, true);
     assertEquals(selected.action, "review");
+  }));
+
+const astraWorker = { tool: "codex" as const, model: "gpt-6.3-astra", effort: "high" };
+
+Deno.test("Must Fix and failed checks return to Astra with independent Opus 5.6 review", () =>
+  withDirectorFixture(async (fixture) => {
+    const { director, repo, run, head, base, review, dependencies } = await astraPr(fixture);
+    const reviewer = "Claude Code — Claude Opus 5.6";
+    review.reviewedHead = head;
+    review.reviewedBaseTip = base;
+    review.independent = true;
+    review.reviewer = reviewer;
+    review.findings = {
+      reviews: [{
+        body: `## PR Review Summary
+**🛑 Changes Requested**
+
+### 🛑 Must Fix Items
+- 🛑 Correct the repair route.
+
+### Checklist Verification
+- **Scope**: ✅ In scope.
+
+### Suggestions
+✅ None
+
+### Nits
+✅ None
+
+🤖 Reviewed by ${reviewer}`,
+        submittedAt: "2026-12-20T12:00:00.000Z",
+        commit: { oid: head },
+      }],
+      comments: [],
+    };
+    const probes: string[] = [];
+    let opusAvailable = true;
+    const source = githubPrHandoffSource(run.runId, director, {
+      ...dependencies,
+      capacity: (worker) => {
+        probes.push(worker.model);
+        return Promise.resolve(worker.tool === "codex" || opusAvailable);
+      },
+    });
+    const select = () => source.select(repo, 15, astraWorker, "fix-pr");
+    const repair = await select();
+    assertEquals(repair.action, "fix-implementer");
+    assertEquals(repair.eligible, true);
+    assertEquals(repair.reviewer, "opus");
+    assertEquals(probes, [astraWorker.model, "claude-opus-5-6"]);
+    review.checks = "failed";
+    review.findings = { reviews: [], comments: [] };
+    assertEquals((await select()).eligible, true);
+    opusAvailable = false;
+    assertEquals((await select()).eligible, false);
+    opusAvailable = true;
+    const terra = { ...astraWorker, model: "gpt-6.1-terra" };
+    assertEquals((await source.select(repo, 15, terra, "fix-pr")).eligible, false);
+
+    const minimums = { codex: 0.08, "claude-code": 0.12 };
+    director.allowanceMinimums = minimums;
+    director.readAllowanceBalances = () =>
+      Promise.resolve({ codex: [0.5], "claude-code": [0.12, 0.5] });
+    await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 15,
+        skill: "fix-pr",
+        worker: astraWorker,
+        worktree: fixture.root,
+        instructions: "Repair the failing checks",
+      },
+      source,
+      director,
+    );
+    const saved = await readRun(run.runId, director);
+    if (!("record" in saved)) throw new Error("missing run");
+    const [assignment] = saved.record.assignments;
+    assertEquals(assignment.prAction?.reviewer, "opus");
+    const reservation = assignment.handoffs[0].allowanceReservation;
+    assertEquals(reservation?.allowances, ["codex", "claude-code"]);
+    assertEquals(reservation?.minimums, minimums);
+  }));
+
+Deno.test("Astra repairs check both Claude windows against other Opus reservations", () =>
+  withDirectorFixture(async (fixture) => {
+    const { director, repo, run, review, dependencies } = await astraPr(fixture);
+    review.checks = "failed";
+    await fixture.session(SESSION_B);
+    const other = fixture.options(SESSION_B, {
+      allowanceMinimums: { "claude-code": 0.2, codex: 0.1 },
+      readAllowanceBalances: () => Promise.resolve({ "claude-code": [1, 1], codex: [1] }),
+    });
+    const epic = await startRun(EPIC_SCOPE, other);
+    await claimAssignment(epic.runId, {
+      repository: repo,
+      number: 19,
+      skill: "work-issue",
+      worker: { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
+    }, other);
+    director.allowanceMinimums = { codex: 0.08, "claude-code": 0.12 };
+    director.readCodexAccount = () =>
+      Promise.resolve({
+        ordinaryUsageAllowed: true,
+        accountId: "fixture",
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            primary: {
+              usedPercent: 10,
+              windowDurationMins: WEEKLY_WINDOW_MINUTES,
+              resetsAt: Math.floor(Date.now() / 1000) + 3600,
+            },
+            secondary: null,
+          },
+        },
+      });
+    const source = githubPrHandoffSource(run.runId, director, dependencies);
+    const eligible = async (remaining: number[]) => {
+      director.claudeCapacityCache = {
+        reading: {
+          started: performance.now(),
+          result: Promise.resolve({ status: "available", remaining }),
+        },
+      };
+      return (await source.select(repo, 15, astraWorker, "fix-pr")).eligible;
+    };
+    assertEquals(await eligible([0.3199, 0.8]), false);
+    assertEquals(await eligible([0.8, 0.3199]), false);
+    assertEquals(await eligible([0.32, 0.8]), true);
   }));

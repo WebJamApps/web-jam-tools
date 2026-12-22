@@ -277,7 +277,7 @@ function savedPlanBudget(record: RunRecord): number {
   return DIRECTOR_TERMINAL_LIMIT;
 }
 
-function savedPlanMinimums(
+export function savedPlanMinimums(
   record: RunRecord,
 ): Partial<Record<DirectorAllowance, number>> | undefined {
   const raw = (record.planJudgments as { minimums?: unknown } | undefined)?.minimums;
