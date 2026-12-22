@@ -329,9 +329,10 @@ without hiding later provider checks.
 
 Show pending questions as they arise, one at a time. Explain first, then send the question's saved
 wording, unchanged, as a message of its own and ask nothing else until Josh replies. A plain yes, no
-or listed number is his answer. If he says anything else, or the match is refused, send only the
-saved wording, a blank line and `Save this answer: "<his exact words>"?`. Save his words after he
-replies "yes". Otherwise ask again. Continue unrelated work, and keep guarded confirmation and merge
+or listed number is his answer when the question was all he was shown since his last message. After
+any other text or reply, send only the saved wording, a blank line and
+`Save this answer: "<his exact words>"?`. Save his words after he replies with just "yes". Otherwise
+ask again. Continue unrelated work, and keep guarded confirmation and merge
 decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
 the queue and plan after changes. Preserve the recorded worker, tool, allowance and effort on
 resume. Starting a run also starts a local observer of the coordinator's usage; if it cannot attach

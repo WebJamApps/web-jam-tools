@@ -22,7 +22,13 @@ import {
   challengeOperatorLimit,
   operatorCapacity,
 } from "../src/director/operator_capacity.ts";
-import { recordAnswer, recordQuestion, resumeRun, startRun } from "../src/director/run.ts";
+import {
+  recordAnswer,
+  recordQuestion,
+  resumeRun,
+  startRun,
+  useApproval,
+} from "../src/director/run.ts";
 import type { DirectorOptions } from "../src/director/run.ts";
 import type { RunScope } from "../src/director/record.ts";
 import { runPaths } from "../src/director/store.ts";
@@ -1032,7 +1038,7 @@ for (const tool of ["claude-code", "codex"] as const) {
       const denial = await say("No, do not push it");
       await refused(denial, "second");
       await show(confirmAnswer("Force-push the repaired branch?", "No, do not push it"));
-      const confirmation = await say("yes, thanks");
+      const confirmation = await say("yeah");
       await refused(confirmation, "second");
       await show("Move web-jam-back#7 to Ready for review?");
       const ready = await say("Yes please");
@@ -1175,11 +1181,41 @@ for (const tool of ["claude-code", "codex"] as const) {
         await say("No");
         return id;
       },
-      "an instruction to type yes": async (question) => {
-        await show("Type yes for a summary instead.");
-        await show(question);
-        return await say("Yes");
-      },
+      ...Object.fromEntries(
+        [
+          "Type yes for a summary instead.",
+          "Josh, give me a decision on the review first.",
+          "CI passed.",
+        ].map((text): [string, Steps] => [`after "${text}"`, async (question) => {
+          await show(text);
+          await show(question);
+          return await say("Yes");
+        }]),
+      ),
+      ...Object.fromEntries(
+        ["yes please", "ok yeah thanks", "y'e's", "yes yes"].map((text): [string, Steps] => [
+          `confirmed with "${text}"`,
+          async (question) => {
+            await show(question);
+            const id = await say("Only after tests");
+            await show(confirmAnswer(question, "Only after tests"));
+            await say(text);
+            return id;
+          },
+        ]),
+      ),
+      ...Object.fromEntries(
+        [["    ", ""], ["", "\n"]].map(([before, after]): [string, Steps] => [
+          `confirmation inside ${JSON.stringify([before, after])}`,
+          async (question) => {
+            await show(question);
+            const id = await say("Only after tests");
+            await show(before + confirmAnswer(question, "Only after tests") + after);
+            await say("yes");
+            return id;
+          },
+        ]),
+      ),
       "words that answered another question": async (question) => {
         await show("Review PR 7 now?");
         const id = await say("Only after tests");
@@ -1232,7 +1268,6 @@ for (const tool of ["claude-code", "codex"] as const) {
     }
     const answer = (text: string) =>
       after(async (question) => {
-        await show("CI passed on the repaired branch.");
         await show(question);
         return await say(text);
       });
@@ -1256,6 +1291,17 @@ for (const tool of ["claude-code", "codex"] as const) {
     }
     const choices = () => `Which worker (${count})?\n1. Sol\n2. Sonnet`;
     assertEquals(await saves(answer("option 2"), choices()), true);
+    assertEquals(
+      await saves(
+        after(async (question) => {
+          await show("Use 1 to cancel the run.");
+          await show(question);
+          return await say("1");
+        }),
+        choices(),
+      ),
+      false,
+    );
     for (const text of ["3", "yes"]) {
       assertEquals(await saves(answer(text), choices()), false, text);
     }
@@ -1278,7 +1324,7 @@ for (const tool of ["claude-code", "codex"] as const) {
         await show(question);
         const id = await say("Yes");
         await show(confirmAnswer(question, "Yes"));
-        await say("yes please");
+        await say("yep");
         return id;
       })),
       true,
@@ -1336,7 +1382,7 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
   const context = (turn_id: string, model: string = ASTRA_MODEL) =>
     append("turn_context", { turn_id, model });
   type Evidence = (turn: string) => Promise<void>;
-  const cases: [string, Evidence, boolean, Evidence?][] = [
+  const cases: [string, Evidence, boolean, Evidence?, Evidence?][] = [
     ["another model named afterwards", context, false, (turn) => context(turn, "gpt-6.2-sol")],
     ["a repeated start", async (turn) => {
       await context(turn, "gpt-6.2-sol");
@@ -1344,10 +1390,30 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
       await context(turn);
     }, false],
     ["", context, false],
-    ["another turn's model named inside it", async (turn) => {
+    ["its model named only after it", () => Promise.resolve(), false, async (turn) => {
+      await append("event_msg", { type: "task_complete", turn_id: turn });
       await context(turn);
-      await context("earlier", "gpt-6.2-sol");
-    }, false],
+    }],
+    [
+      "another model named before it",
+      context,
+      false,
+      undefined,
+      (turn) => context(turn, "gpt-6.2-sol"),
+    ],
+    [
+      "an earlier turn left open",
+      context,
+      false,
+      undefined,
+      () => append("event_msg", { type: "task_started", turn_id: "left open" }),
+    ],
+    [
+      "a later turn that starts before it ends",
+      context,
+      false,
+      (turn) => append("event_msg", { type: "task_started", turn_id: `${turn} 1` }),
+    ],
     ["no context", () => Promise.resolve(), false],
     ["the previous turn's context", () => context("earlier"), false],
     ["a context for a turn that never started", async () => {
@@ -1360,12 +1426,13 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
     }, false],
     ["its own context", context, true],
   ];
-  for (const [turn, evidence, expected, afterwards] of cases) {
+  for (const [turn, evidence, expected, afterwards, before] of cases) {
     const name = turn || "an empty turn ID";
     const text = `Proceed with ${name.replace("'", "")}?`;
     const askedAt = new Date().toISOString();
     await recordQuestion(run.runId, { id: name, text, from: "worker", askedAt }, options);
     await new Promise((resolve) => setTimeout(resolve, 2));
+    await before?.(turn);
     await append("event_msg", { type: "task_started", turn_id: turn });
     await evidence(turn);
     await fx.shown(SESSION_A, text);
@@ -1380,7 +1447,32 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
     else await assertRejects(() => answer, DirectorRefusal, "cannot be verified", name);
     await append("event_msg", { type: "task_complete", turn_id: `${name} 2` });
     await context("later");
+    for (const turn_id of ["left open", `${name} 1`]) {
+      await append("event_msg", { type: "task_complete", turn_id });
+    }
   }
+  // The turn that saves the answer must be clear as well.
+  const askedAt = new Date().toISOString();
+  await recordQuestion(run.runId, { id: "q", text: "Push it?", from: "worker", askedAt }, options);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  await append("event_msg", { type: "task_started", turn_id: "shows" });
+  await context("shows");
+  await fx.shown(SESSION_A, "Push it?");
+  await append("event_msg", { type: "task_complete", turn_id: "shows" });
+  await append("event_msg", { type: "task_started", turn_id: "saves" });
+  const reply = await fx.human(SESSION_A, "Yes");
+  const before = await snapshot(fx.stateDir);
+  const save = () => recordAnswer(run.runId, "q", reply, options);
+  await assertRejects(save, DirectorRefusal, "cannot be verified");
+  await context("saves", "gpt-6.2-sol");
+  await context("saves");
+  await assertRejects(save, DirectorRefusal, "names two different models");
+  await assertRejects(
+    () => useApproval(run.runId, "any", options),
+    DirectorRefusal,
+    "names two different models",
+  );
+  assertEquals(await snapshot(fx.stateDir), before);
 });
 
 opus("a reply copied from another conversation cannot show a question", async (claude) => {

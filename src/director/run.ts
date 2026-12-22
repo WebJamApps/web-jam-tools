@@ -1315,8 +1315,14 @@ export function recordAnswer(
       const { tool = "codex", sessionId, invocation: request } = record.coordinator;
       if (!request) throw unverified();
       const since = Date.parse(request.timestamp);
+      const conversation = await readConversation({ tool, sessionId }, {
+        env: options.env,
+        acting: true,
+      }).catch(() => {
+        throw unverified();
+      });
       const reply = replyToQuestion(
-        await readConversation({ tool, sessionId }, options),
+        conversation,
         [record, ...open],
         { runId, id },
         messageId,

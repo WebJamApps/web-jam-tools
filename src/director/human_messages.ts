@@ -16,6 +16,7 @@ import {
   type ListedCall,
   readClaudeRecord,
 } from "./claude_session.ts";
+import { type CodexTurn, CodexTurns, turnModel } from "./codex_turns.ts";
 import {
   type CoordinatorTool,
   PERMITTED_CLAUDE_MODELS,
@@ -67,20 +68,9 @@ export function humanMessages(rollout: string): HumanMessage[] {
   return sentByJosh(codexConversation(rollout));
 }
 
-/** What a Codex rollout says about one turn. */
-interface CodexTurn {
-  id?: unknown;
-  models: Set<unknown>;
-  /** False once the evidence for this turn is missing or contradicts itself. */
-  clear: boolean;
-}
-
-function codexConversation(rollout: string): ConversationMessage[] {
+function codexConversation(rollout: string, acting = false): ConversationMessage[] {
   const messages: ({ josh: HumanMessage } | (ShownText & { turn?: CodexTurn }))[] = [];
-  // Codex marks where each turn starts and ends, and names the turn that a model belongs to. A turn
-  // is judged only after the whole rollout is read, because a contradiction can follow its text.
-  const turns = new Map<unknown, CodexTurn>();
-  let marksTurns = false, turn: CodexTurn | undefined;
+  const turns = new CodexTurns();
   for (const line of rollout.split("\n")) {
     if (!line.trim()) continue;
     let value: unknown;
@@ -95,25 +85,7 @@ function codexConversation(rollout: string): ConversationMessage[] {
     const entry = value as Record<string, unknown>;
     const p = entry.payload;
     const reply = p as Record<string, unknown> | undefined;
-    const id = reply?.turn_id;
-    if (entry.type === "event_msg" && reply?.type === "task_started") {
-      const known = turns.get(id);
-      turn = known ?? { id, models: new Set(), clear: typeof id === "string" && id.trim() !== "" };
-      if (known) known.clear = false;
-      turns.set(id, turn);
-      marksTurns = true;
-    } else if (
-      entry.type === "event_msg" && ["task_complete", "turn_aborted"].includes(String(reply?.type))
-    ) {
-      if (turn && turn.id !== id) turn.clear = false;
-      turn = undefined;
-      marksTurns = true;
-    } else if (entry.type === "turn_context" && !marksTurns) {
-      turn = { models: new Set([reply?.model]), clear: id === undefined };
-    } else if (entry.type === "turn_context") {
-      turns.get(id)?.models.add(reply?.model);
-      if (turn && turn.id !== id) turn.clear = false;
-    }
+    turns.observe(entry);
     if (
       entry.type === "response_item" && reply?.type === "message" && reply.role === "assistant"
     ) {
@@ -123,8 +95,8 @@ function codexConversation(rollout: string): ConversationMessage[] {
       messages.push({
         shown: shownText(reply.content, "output_text"),
         sentAt: Date.parse(String(entry.timestamp)),
-        coordinator: own?.turn_id === undefined || own.turn_id === turn?.id,
-        turn,
+        coordinator: own?.turn_id === undefined || own.turn_id === turns.open?.id,
+        turn: turns.open,
       });
     }
     if (
@@ -177,13 +149,13 @@ function codexConversation(rollout: string): ConversationMessage[] {
       }
     }
   }
+  if (acting && !isCoordinatorModel(turnModel(turns.open))) {
+    throw new Error("The current Codex turn does not name one coordinator model");
+  }
   return messages.map((message) => {
     if ("josh" in message) return message;
     const { turn, ...shown } = message;
-    const coordinator = shown.coordinator && turn?.clear === true &&
-      (!marksTurns || turn.id !== undefined) && turn.models.size === 1 &&
-      isCoordinatorModel([...turn.models][0]);
-    return { ...shown, coordinator };
+    return { ...shown, coordinator: shown.coordinator && isCoordinatorModel(turnModel(turn)) };
   });
 }
 
@@ -295,10 +267,13 @@ export function hasValidHumanSessionMeta(text: string, sessionId: string): boole
   return metas.length === 1 && metas[0].id === sessionId && isHumanStartedCodexMeta(metas[0]);
 }
 
-/** Read one coordinator session's conversation from the tool that held it. */
+/**
+ * Read one coordinator session's conversation from the tool that held it. With `acting`, an open
+ * Codex turn must also name one coordinator model.
+ */
 export async function readConversation(
   session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
-  options: { env?: (name: string) => string | undefined } = {},
+  options: { env?: (name: string) => string | undefined; acting?: boolean } = {},
 ): Promise<ConversationMessage[]> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   if (session.tool === "claude-code") {
@@ -310,7 +285,7 @@ export async function readConversation(
   if (!hasValidHumanSessionMeta(text, session.sessionId)) {
     throw new Error("The Codex session's own record cannot be verified");
   }
-  return codexConversation(text);
+  return codexConversation(text, options.acting);
 }
 
 /** Read only what Josh sent to one coordinator session. */

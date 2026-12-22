@@ -1,8 +1,8 @@
 /**
- * Match a message from Josh to the one question that it answers. Director never interprets free
- * text. A plain yes, no or listed number answers a question that was shown as a message of its own.
- * Any other reply, or one given while something else might have been asked, is saved only after
- * Director shows those exact words with the question and Josh replies "yes".
+ * Match a message from Josh to the one question that it answers. Director never interprets text.
+ * A plain yes, no or listed number answers a question when the question was all that Josh was shown
+ * since his last message. Any other reply, or one that follows other text, is saved only after
+ * Director shows those exact words with the question, and nothing else, and Josh replies "yes".
  */
 import type { ConversationMessage, HumanMessage, ShownText } from "./human_messages.ts";
 import type { RunRecord } from "./record.ts";
@@ -13,8 +13,8 @@ const plain = (text: string) => text.replace(/[*_`\\"“”]/g, "").replace(/\s+
 const COURTESY = /\b(?:please|thanks|thank you|ok|okay)\b/g;
 const YES = /^(?:(?:yes|yeah|yep|approved|proceed|go ahead|do it)(?: |$))+$/;
 const NO = /^(?:(?:no|nope|dont do it|do not do it|dont proceed|do not proceed)(?: |$))+$/;
-/** Only this confirms a saved wording. "Do it" could mean the action itself. */
-const CONFIRMED = /^(?:yes|yeah|yep)$/;
+/** Only one of these words, by itself, confirms a wording. "Do it" could mean the action. */
+const CONFIRMED = /^(?:yes|yeah|yep)$/i;
 
 /** A reply without its punctuation and courtesies. */
 const bare = (reply: string) =>
@@ -35,10 +35,6 @@ function decides(reply: string, question: string): boolean {
 /** What Director shows, as a message of its own, to have Josh confirm his words. */
 export const confirmAnswer = (question: string, reply: string) =>
   `${question}\n\nSave this answer: "${reply}"?`;
-
-/** Text that may ask Josh for something, or give his next reply another meaning. */
-const ADDRESSES_JOSH =
-  /\?|\b(?:yes|yep|yeah|no|nope|ok|okay|you|your|if|whether|instead|ignore|should|want|let me know|repl(?:y|ies)|respond|answer|type|enter|press|say|tell|send|write|agree|approve|confirm|choose|pick|select|decide)\b/i;
 
 const time = (message: HumanMessage) => Date.parse(message.timestamp);
 
@@ -76,7 +72,7 @@ export function replyToQuestion(
       if (item.shown.trim()) texts.push(item);
       continue;
     }
-    const message = item.josh, last = texts.at(-1), earlier = texts.slice(0, -1);
+    const message = item.josh, last = texts.at(-1), alone = texts.length === 1;
     const shown = plain(texts.map((text) => text.shown).join("\n"));
     const others = shown.replaceAll(plain(question.text), " ");
     const asked = questions.filter(({ question: { text, answer } }) =>
@@ -91,13 +87,12 @@ export function replyToQuestion(
     const valid = last !== undefined && asked.length === 1 && asked[0].wanted &&
       texts.every((text) => text.coordinator) && last.sentAt >= from &&
       last.sentAt <= time(message) && !(previous && last.sentAt < time(previous));
-    if (valid && last.shown.trim() === question.text.trim()) {
-      const direct = !earlier.some((text) => ADDRESSES_JOSH.test(text.shown));
-      if (direct && decides(message.text, question.text)) settled = [message];
+    if (valid && last.shown === question.text) {
+      if (alone && decides(message.text, question.text)) settled = [message];
       else unconfirmed = message;
     } else if (
-      valid && waiting && earlier.length === 0 && CONFIRMED.test(bare(message.text)) &&
-      last.shown.trim() === confirmAnswer(question.text, waiting.text).trim()
+      valid && waiting && alone && CONFIRMED.test(message.text.trim()) &&
+      last.shown === confirmAnswer(question.text, waiting.text)
     ) settled = [waiting, message];
     copies.set(message.messageId, (copies.get(message.messageId) ?? 0) + 1);
     previous = message;

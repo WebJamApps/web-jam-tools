@@ -28,6 +28,7 @@ import {
   readClaudeRecord,
 } from "./claude_session.ts";
 
+import { CodexTurns, turnConflicts } from "./codex_turns.ts";
 import type { CoordinatorTool } from "./record.ts";
 
 /** Roster entries that may coordinate a Director run. A later model is added here, by name. */
@@ -351,6 +352,16 @@ export async function verifyCoordinator(
     throw new DirectorRefusal(
       "ineligible",
       `${identity.author} may not coordinate a Director run; permitted: ${permitted.join(", ")}`,
+    );
+  }
+  const turns = new CodexTurns();
+  for (const line of identity.sessionText.split("\n")) {
+    if (line.trim()) turns.observe(JSON.parse(line));
+  }
+  if (turns.open && turnConflicts(turns.open)) {
+    throw new DirectorRefusal(
+      "ambiguous",
+      "The current Codex turn names two different models; ask again in a new turn",
     );
   }
   return {
