@@ -14,6 +14,7 @@ import {
   type CoordinatorCheckOptions,
   type CoordinatorIdentity,
   DirectorRefusal,
+  readDirectorProcessIdentity,
   verifyCoordinator,
 } from "./identity.ts";
 import { restrictionAllows, sameSelection, workerRestriction } from "./urgent_selection.ts";
@@ -1664,6 +1665,52 @@ function isActiveForPr(
 }
 
 /** Atomically consume the exact prepared Antigravity PR handoff immediately before launch. */
+export async function registerAgyPrRoute(
+  runId: string,
+  key: string,
+  handoffId: string,
+  nonceDigest: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  if (!/^[0-9a-f]{64}$/.test(nonceDigest)) {
+    throw new DirectorRefusal("conflict", "The PR launcher proof is malformed");
+  }
+  const identity = await verifyCoordinator(options);
+  const call = await invocation(identity, options);
+  const process = await readDirectorProcessIdentity(Deno.pid);
+  return await withFileLock(ownershipLockPath(options), async () => {
+    const entries = await listRuns(options);
+    if (entries.some((entry) => "unreadable" in entry)) {
+      throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+    }
+    return await withFileLock(runPaths(runId, options).lock, async () => {
+      await recheckIdentity(identity, options);
+      if (
+        !sameInvocation(call, await invocation(identity, options)) ||
+        JSON.stringify(await readDirectorProcessIdentity(Deno.pid)) !== JSON.stringify(process)
+      ) {
+        throw new DirectorRefusal("conflict", "The Director invocation changed before launch");
+      }
+      const record = await readOwned(runId, identity, options, call);
+      requireRecovered(record, key);
+      const item = activeAssignment(record, key), handoff = item?.handoffs.at(-1);
+      if (
+        !item || item.targetKind !== "pr" || item.status !== "intended" ||
+        item.worker.tool !== "agy" || !item.prAction || item.prAction.launchConsumed ||
+        !handoff || handoff.id !== handoffId || handoff.launchRefusal || handoff.launchRoute
+      ) {
+        throw new DirectorRefusal("conflict", "The prepared PR launch is unavailable");
+      }
+      handoff.launchRoute = {
+        ...process,
+        nonceDigest,
+        coordinatorGeneration: record.coordinator.generation,
+      };
+      return await save(record, options);
+    }, options);
+  }, options);
+}
+
 export function consumeAgyPrLaunch(
   runId: string,
   key: string,

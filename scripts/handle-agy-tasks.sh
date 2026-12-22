@@ -260,6 +260,7 @@ if [ "${1:-}" = "--director-pr-action" ]; then
     echo "ERROR: Director PR handoff evidence could not be verified." >&2
     exit 1
   fi
+  unset DIRECTOR_AGY_PR_NONCE
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
   agy_env_args

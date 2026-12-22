@@ -1,5 +1,5 @@
 /** Consume a reserved PR handoff only after rereading its target and checkout. */
-import { verifyCoordinator } from "./identity.ts";
+import { verifyCoordinator, verifyDirectorPrProcessChain } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import { consumeAgyPrLaunch, type DirectorOptions, recordPrLaunchRefusal } from "./run.ts";
@@ -21,6 +21,52 @@ export interface AgyPrGuardOptions extends DirectorOptions {
   clean?: (path: string) => Promise<boolean>;
   busy?: () => Promise<boolean>;
   recordRefusal?: boolean;
+}
+
+/** Revalidate the saved launcher binding on every identity check, including under locks. */
+function nestedPrOptions(
+  runId: string,
+  key: string,
+  handoffId: string,
+  model: string,
+  prompt: string,
+  cwd: string,
+  options: AgyPrGuardOptions,
+): AgyPrGuardOptions {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  const nonce = env("DIRECTOR_AGY_PR_NONCE");
+  if (!nonce) return options;
+  return {
+    ...options,
+    verifyNestedCaller: async () => {
+      try {
+        const saved = await readRun(runId, options);
+        if (!("record" in saved) || saved.record.status !== "active") return false;
+        const item = activeAssignment(saved.record, key);
+        const handoff = item?.handoffs.at(-1), route = handoff?.launchRoute;
+        if (
+          !item || item.targetKind !== "pr" || item.status !== "intended" ||
+          item.worker.tool !== "agy" || item.worker.model !== model || !item.prAction ||
+          item.prAction.launchConsumed || !handoff || handoff.id !== handoffId ||
+          !route || route.coordinatorGeneration !== saved.record.coordinator.generation ||
+          route.nonceDigest !== await invocationDigest(nonce) ||
+          item.prAction.promptDigest !== await invocationDigest(prompt) ||
+          await Deno.realPath(cwd) !== await Deno.realPath(item.prAction.worktree)
+        ) return false;
+        return await verifyDirectorPrProcessChain({
+          launcher: { pid: route.pid, parent: route.parent, startTick: route.startTick },
+          runId,
+          key,
+          handoffId,
+          model,
+          prompt,
+          worktree: item.prAction.worktree,
+        });
+      } catch {
+        return false;
+      }
+    },
+  };
 }
 
 async function origin(path: string): Promise<string> {
@@ -101,6 +147,7 @@ export async function recordAgyPrRefusal(
   options: AgyPrGuardOptions = {},
 ): Promise<boolean> {
   if (!reason.trim()) return false;
+  options = nestedPrOptions(runId, key, handoffId, model, prompt, cwd, options);
   const coordinator = await verifyCoordinator(options);
   const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options);
   const saved = await readRun(runId, options);
@@ -146,6 +193,7 @@ export async function verifyAndConsumeAgyPr(
   cwd: string,
   options: AgyPrGuardOptions = {},
 ): Promise<boolean> {
+  options = nestedPrOptions(runId, key, handoffId, model, prompt, cwd, options);
   const coordinator = await verifyCoordinator(options);
   const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options);
   const saved = await readRun(runId, options);
@@ -244,6 +292,9 @@ export async function verifyAndConsumeAgyPr(
 
 if (import.meta.main) {
   try {
+    // Only the live Director launcher receives this one-use value. A rejected caller cannot
+    // create its own refusal evidence, even when it inherited a coordinator's session ID.
+    if (!Deno.env.get("DIRECTOR_AGY_PR_NONCE")) Deno.exit(1);
     if (Deno.args.length === 7 && Deno.args[0] === "--refuse") {
       if (
         !await recordAgyPrRefusal(

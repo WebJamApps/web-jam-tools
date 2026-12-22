@@ -12,6 +12,7 @@ import {
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
   refreshPullRequestRun,
+  registerAgyPrRoute,
 } from "./run.ts";
 import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
@@ -571,6 +572,14 @@ export async function launchPrHandoff(
   } else {
     const home = (options.director?.env ?? ((name) => Deno.env.get(name)))("HOME");
     if (!home) throw new DirectorRefusal("unreadable", "HOME is unavailable");
+    const routeNonce = crypto.randomUUID() + crypto.randomUUID();
+    await registerAgyPrRoute(
+      runId,
+      key,
+      handoffId,
+      await invocationDigest(routeNonce),
+      options.director,
+    );
     try {
       outcome = await (options.launchAgy ?? runAgyPrAction)({
         home,
@@ -580,6 +589,7 @@ export async function launchPrHandoff(
         model: worker.model,
         cwd: action.worktree,
         prompt,
+        routeNonce,
         onStart: async (started) => {
           const family = AGY_MODEL_FAMILIES.find((entry) =>
             worker.model === `${entry.slugStem}-high`

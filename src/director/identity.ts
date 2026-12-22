@@ -14,6 +14,7 @@ import {
   type RunningModelOptions,
 } from "../shared/codex_running_model.ts";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
+import { isAbsolute, resolve } from "@std/path";
 
 /** Roster entries that may coordinate a Director run. A later model is added here, by name. */
 export const PERMITTED_COORDINATORS: readonly string[] = ["GPT-6.3 Astra"];
@@ -39,6 +40,8 @@ export interface CoordinatorCheckOptions extends RunningModelOptions {
   permitted?: readonly string[];
   /** Supplies process names nearest first; used by isolated process fixtures. */
   readCallerAncestry?: () => Promise<string[]>;
+  /** Internal guard callback: rechecks a saved, one-use nested route before each locked change. */
+  verifyNestedCaller?: () => Promise<boolean>;
 }
 
 export function parseCallerStatus(status: string): { name: string; parent: number } {
@@ -46,6 +49,148 @@ export function parseCallerStatus(status: string): { name: string; parent: numbe
   const parent = /^PPid:[ \t]*(\d+)[ \t]*$/m.exec(status)?.[1];
   if (!name || !parent) throw new Error("Incomplete process ancestry");
   return { name, parent: Number(parent) };
+}
+
+/** Linux process identity includes the kernel start tick, so a reused PID is not the same caller. */
+export interface DirectorProcessIdentity {
+  pid: number;
+  parent: number;
+  startTick: string;
+}
+
+/** Read only process identity fields; never return command arguments or environment values. */
+export async function readDirectorProcessIdentity(pid: number): Promise<DirectorProcessIdentity> {
+  if (!Number.isSafeInteger(pid) || pid < 1) throw new Error("Invalid process identity");
+  // Deno restricts procfs even with scoped read permission. Bash reads only stat fields 4 and 22.
+  const script = `IFS= read -r line < "/proc/$1/stat" || exit 1
+line=\${line##*) }
+set -- $line
+[ "$#" -ge 20 ] || exit 1
+printf '%s %s\\n' "$2" "\${20}"`;
+  const result = await new Deno.Command("/bin/bash", {
+    args: ["-c", script, "director-process", String(pid)],
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!result.success || result.stdout.length > 128) {
+    throw new Error("Process identity cannot be read");
+  }
+  const match = /^(\d+) (\d+)\n$/.exec(new TextDecoder().decode(result.stdout));
+  const parent = match ? Number(match[1]) : NaN;
+  if (!match || !Number.isSafeInteger(parent) || parent < 0) {
+    throw new Error("Process identity is malformed");
+  }
+  return { pid, parent, startTick: match[2] };
+}
+
+export interface DirectorProcessSnapshot extends DirectorProcessIdentity {
+  executable: string;
+  cwd: string;
+  arguments: string[];
+}
+
+/** Capture one live process without exposing its arguments in errors or logs. */
+export async function readDirectorProcessSnapshot(pid: number): Promise<DirectorProcessSnapshot> {
+  const before = await readDirectorProcessIdentity(pid);
+  const read = async (script: string, max: number): Promise<Uint8Array> => {
+    const result = await new Deno.Command("/bin/bash", {
+      args: ["-c", script, "director-process", String(pid)],
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!result.success || result.stdout.length > max) {
+      throw new Error("Process evidence cannot be read");
+    }
+    return result.stdout;
+  };
+  const [paths, command] = await Promise.all([
+    read('readlink -f "/proc/$1/exe" && readlink -f "/proc/$1/cwd"', 8192),
+    read('cat "/proc/$1/cmdline"', 1024 * 1024),
+  ]);
+  const after = await readDirectorProcessIdentity(pid);
+  if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error("Process identity changed");
+  const fields = new TextDecoder().decode(paths).split("\n");
+  if (fields.length !== 3 || !fields[0].startsWith("/") || !fields[1].startsWith("/")) {
+    throw new Error("Process paths are malformed");
+  }
+  if (!command.length || command.at(-1) !== 0) throw new Error("Process arguments are incomplete");
+  const args = new TextDecoder().decode(command.subarray(0, -1)).split("\0");
+  if (!args[0]) throw new Error("Process arguments are incomplete");
+  return { ...before, executable: fields[0], cwd: fields[1], arguments: args };
+}
+
+/** The already-verified Director process and the exact PR handoff it launched. */
+export interface DirectorPrRoute {
+  launcher: DirectorProcessIdentity;
+  runId: string;
+  key: string;
+  handoffId: string;
+  model: string;
+  prompt: string;
+  worktree: string;
+}
+
+async function scriptMatches(
+  process: DirectorProcessSnapshot,
+  script: URL,
+  suffix: string,
+  argumentsAfterScript: string[],
+): Promise<boolean> {
+  const candidates = process.arguments.map((arg, index) => ({ arg, index })).filter(({ arg }) =>
+    arg.endsWith(suffix)
+  );
+  if (candidates.length !== 1) return false;
+  const { arg, index } = candidates[0];
+  if (JSON.stringify(process.arguments.slice(index + 1)) !== JSON.stringify(argumentsAfterScript)) {
+    return false;
+  }
+  try {
+    return await Deno.realPath(isAbsolute(arg) ? arg : resolve(process.cwd, arg)) ===
+      await Deno.realPath(script);
+  } catch {
+    return false;
+  }
+}
+
+/** Verify the exact live PR launch route, including the original launcher's PID and start tick. */
+export async function verifyDirectorPrProcessChain(
+  route: DirectorPrRoute,
+  read: typeof readDirectorProcessSnapshot = readDirectorProcessSnapshot,
+): Promise<boolean> {
+  try {
+    const guard = await read(Deno.pid);
+    const wrapper = await read(guard.parent);
+    const launcher = await read(wrapper.parent);
+    const deno = await Deno.realPath(Deno.execPath());
+    const bash = await Deno.realPath("/bin/bash");
+    const handoff = [route.runId, route.key, route.handoffId, route.model, route.prompt];
+    if (
+      guard.executable !== deno || wrapper.executable !== bash || launcher.executable !== deno ||
+      launcher.pid !== route.launcher.pid || launcher.startTick !== route.launcher.startTick ||
+      launcher.parent !== route.launcher.parent ||
+      guard.cwd !== await Deno.realPath(route.worktree) || wrapper.cwd !== guard.cwd
+    ) return false;
+    return await scriptMatches(
+      guard,
+      new URL("./agy_pr_guard.ts", import.meta.url),
+      "/agy_pr_guard.ts",
+      handoff,
+    ) && await scriptMatches(
+      wrapper,
+      new URL("../../scripts/handle-agy-tasks.sh", import.meta.url),
+      "/handle-agy-tasks.sh",
+      ["--director-pr-action", ...handoff],
+    ) && await scriptMatches(
+      launcher,
+      new URL("../../scripts/director.ts", import.meta.url),
+      "/director.ts",
+      ["launch-pr", route.runId, route.key, route.handoffId, route.prompt],
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Read process names only, without command arguments or environment values. */
@@ -137,7 +282,13 @@ export async function verifyCoordinator(
       `Codex and ${otherTools.join(" and ")} both claim this session; a worker cannot coordinate`,
     );
   }
-  await verifyCaller(options);
+  if (options.verifyNestedCaller) {
+    if (!await options.verifyNestedCaller()) {
+      throw new DirectorRefusal("ineligible", "The reserved nested caller cannot be verified");
+    }
+  } else {
+    await verifyCaller(options);
+  }
   let identity;
   try {
     identity = await readCodexIdentity({ ...options, env });

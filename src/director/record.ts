@@ -127,6 +127,14 @@ export interface Handoff {
   coordinatorGeneration?: number;
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
+  /** Binds the installed PR wrapper to the one live Director invocation that launched it. */
+  launchRoute?: {
+    pid: number;
+    parent: number;
+    startTick: string;
+    nonceDigest: string;
+    coordinatorGeneration: number;
+  };
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
@@ -833,6 +841,34 @@ function checkHandoff(
   }
   if (value.allowanceReservation !== undefined) {
     checkAllowanceReservation(value.allowanceReservation, `${where}.allowanceReservation`);
+  }
+  if (value.launchRoute !== undefined) {
+    if (
+      !isObj(value.launchRoute) || !context || context.worker.tool !== "agy" ||
+      !["fix-pr", "pr-review"].includes(context.skill)
+    ) {
+      fail(`${where}.launchRoute`, "requires an Antigravity PR handoff");
+    }
+    positiveInt(value.launchRoute.pid, `${where}.launchRoute.pid`);
+    if (
+      !Number.isSafeInteger(value.launchRoute.parent) || (value.launchRoute.parent as number) < 0
+    ) {
+      fail(`${where}.launchRoute.parent`, "must be a process ID");
+    }
+    if (!/^\d+$/.test(text(value.launchRoute.startTick, `${where}.launchRoute.startTick`))) {
+      fail(`${where}.launchRoute.startTick`, "must be a kernel start tick");
+    }
+    if (
+      !/^[0-9a-f]{64}$/.test(
+        text(value.launchRoute.nonceDigest, `${where}.launchRoute.nonceDigest`),
+      )
+    ) {
+      fail(`${where}.launchRoute.nonceDigest`, "must be a SHA-256 digest");
+    }
+    positiveInt(
+      value.launchRoute.coordinatorGeneration,
+      `${where}.launchRoute.coordinatorGeneration`,
+    );
   }
   let startedSession: string | undefined;
   if (value.started !== undefined) {

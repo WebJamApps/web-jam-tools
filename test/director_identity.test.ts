@@ -4,8 +4,11 @@ import {
   DirectorRefusal,
   parseCallerStatus,
   PERMITTED_COORDINATORS,
+  readDirectorProcessIdentity,
+  readDirectorProcessSnapshot,
   type RefusalKind,
   verifyCoordinator,
+  verifyDirectorPrProcessChain,
 } from "../src/director/identity.ts";
 import {
   codexRunningModel,
@@ -20,6 +23,93 @@ import {
   SESSION_B,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+
+Deno.test("process identity binds the live PID to its parent and kernel start tick", async () => {
+  const self = await readDirectorProcessIdentity(Deno.pid);
+  assertEquals(self.pid, Deno.pid);
+  assertEquals(self.parent, Deno.ppid);
+  assertEquals(/^\d+$/.test(self.startTick), true);
+  assertEquals(await readDirectorProcessIdentity(Deno.pid), self);
+  const snapshot = await readDirectorProcessSnapshot(Deno.pid);
+  assertEquals(snapshot.pid, self.pid);
+  assertEquals(snapshot.parent, self.parent);
+  assertEquals(snapshot.startTick, self.startTick);
+  assertEquals(snapshot.executable, await Deno.realPath(Deno.execPath()));
+  assertEquals(snapshot.cwd, await Deno.realPath(Deno.cwd()));
+  assertEquals(snapshot.arguments.length > 0, true);
+  await assertRejects(() => readDirectorProcessIdentity(0), Error, "Invalid process identity");
+  await assertRejects(() => readDirectorProcessIdentity(2_147_483_647), Error, "cannot be read");
+});
+
+Deno.test("nested PR route binds its live launcher, exact programs and reserved handoff", async () => {
+  const cwd = await Deno.realPath(new URL("../", import.meta.url));
+  const deno = await Deno.realPath(Deno.execPath());
+  const bash = await Deno.realPath("/bin/bash");
+  const launcher = { pid: 1234, parent: 99, startTick: "101" };
+  const route = {
+    launcher,
+    runId: "run",
+    key: "pr:WebJamApps/web-jam-tools#12",
+    handoffId: "handoff",
+    model: "gemini-4-neon-high",
+    prompt: "fixture prompt",
+    worktree: cwd,
+  };
+  const handoff = [route.runId, route.key, route.handoffId, route.model, route.prompt];
+  const processes = new Map([
+    [Deno.pid, {
+      pid: Deno.pid,
+      parent: 1235,
+      startTick: "103",
+      executable: deno,
+      cwd,
+      arguments: ["deno", "run", `${cwd}/src/director/agy_pr_guard.ts`, ...handoff],
+    }],
+    [1235, {
+      pid: 1235,
+      parent: 1234,
+      startTick: "102",
+      executable: bash,
+      cwd,
+      arguments: ["bash", `${cwd}/scripts/handle-agy-tasks.sh`, "--director-pr-action", ...handoff],
+    }],
+    [1234, {
+      ...launcher,
+      executable: deno,
+      cwd,
+      arguments: [
+        "deno",
+        "run",
+        "scripts/director.ts",
+        "launch-pr",
+        route.runId,
+        route.key,
+        route.handoffId,
+        route.prompt,
+      ],
+    }],
+  ]);
+  const read = (pid: number) => {
+    const process = processes.get(pid);
+    if (!process) throw new Error("missing process");
+    return Promise.resolve(process);
+  };
+  assertEquals(await verifyDirectorPrProcessChain(route, read), true);
+  assertEquals(
+    await verifyDirectorPrProcessChain(
+      { ...route, launcher: { ...launcher, startTick: "999" } },
+      read,
+    ),
+    false,
+  );
+  assertEquals(await verifyDirectorPrProcessChain({ ...route, handoffId: "other" }, read), false);
+  assertEquals(await verifyDirectorPrProcessChain({ ...route, prompt: "changed" }, read), false);
+  processes.get(1235)!.arguments[2] = "--director-resume";
+  assertEquals(await verifyDirectorPrProcessChain(route, read), false);
+  processes.get(1235)!.arguments[2] = "--director-pr-action";
+  processes.get(1235)!.parent = 1236;
+  assertEquals(await verifyDirectorPrProcessChain(route, read), false);
+});
 
 async function refusedAs(
   promise: () => Promise<unknown>,

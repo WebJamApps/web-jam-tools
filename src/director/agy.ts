@@ -141,6 +141,7 @@ export async function runAgyPrAction(input: {
   model: string;
   cwd: string;
   prompt: string;
+  routeNonce?: string;
   onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>;
 }): Promise<AgyOutcome> {
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
@@ -157,6 +158,7 @@ export async function runAgyPrAction(input: {
         input.prompt,
       ],
       cwd: input.cwd,
+      ...(input.routeNonce ? { env: { DIRECTOR_AGY_PR_NONCE: input.routeNonce } } : {}),
       stdin: "null",
       stdout: "piped",
       stderr: "piped",

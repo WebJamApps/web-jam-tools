@@ -296,7 +296,7 @@ for (const refusal of ["busy", "capacity"] as const) {
     }));
 }
 
-Deno.test("handle-agy-tasks.sh records a durable refusal for a worker in the same checkout", () =>
+Deno.test("an unreserved wrapper caller cannot record its own launch refusal", () =>
   withDirectorFixture(async (fixture) => {
     const home = join(fixture.root, "home");
     const stateDir = join(home, ".local", "state", "web-jam-tools", "director");
@@ -562,11 +562,8 @@ await Deno.writeTextFile(resultFile, JSON.stringify({
       assert("record" in saved);
       assertEquals(saved.record.assignments[0].status, "intended");
       assertEquals(saved.record.assignments[0].prAction?.launchConsumed, undefined);
-      assertEquals(saved.record.assignments[0].handoffs[0].launchRefusal?.tool, "agy");
-      assert(
-        saved.record.assignments[0].handoffs[0].launchRefusal?.reason.includes("already running"),
-      );
-      assertEquals(saved.record.recoveryHolds, [handoff.key.toLowerCase()]);
+      assertEquals(saved.record.assignments[0].handoffs[0].launchRefusal, undefined);
+      assertEquals(saved.record.recoveryHolds, undefined);
     } finally {
       try {
         busyWorker.kill("SIGTERM");
