@@ -308,6 +308,21 @@ Deno.test("refuse incomplete or ambiguous records, wrong repository, status erro
   assertThrows(() => simulated(list, { branch: fixBranch }), Error, "PR branch");
 });
 
+Deno.test("fix-pr:check-worktrees only grants filesystem reads and Git execution", async () => {
+  const config = JSON.parse(await Deno.readTextFile(new URL("../deno.json", import.meta.url)));
+  assertEquals(
+    config.tasks["fix-pr:check-worktrees"],
+    "deno run --no-prompt --allow-run=git --allow-read scripts/fix-pr-check-worktrees.ts",
+  );
+});
+
+Deno.test("CLI rejects an invalid Git branch before listing worktrees", () => {
+  const messages: string[] = [];
+  const args = ["--repo-dir", repoDir, "--branch", "x..y", "--pr", String(pr)];
+  assertEquals(main(args, (message) => messages.push(message)), 1);
+  assertStringIncludes(messages[0], "Invalid PR branch");
+});
+
 Deno.test("CLI refuses missing, repeated or invalid options before inspecting a checkout", () => {
   const repo = ["--repo-dir", repoDir];
   const head = ["--branch", "feature"];
