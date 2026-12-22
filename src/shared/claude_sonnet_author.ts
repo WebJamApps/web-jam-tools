@@ -9,10 +9,12 @@ import { basename, dirname, join, resolve } from "@std/path";
 import { analyzeBashWrites, withoutRedirections } from "../../hooks/lib/bash_write_targets.ts";
 import {
   ASSIGN_RE,
+  type CommandPart,
   commandPartsInFolders,
   readInterpreterScript,
   resolveCommandPath,
   resolveThroughWrappers,
+  resolveWrapperLayer,
   splitShellTokens,
   stripGitGlobalOptions,
 } from "../../hooks/lib/normalize_command.ts";
@@ -148,6 +150,28 @@ const COMPOUND =
 /** A commit in text that is only read as a shell command later. */
 const HIDDEN_COMMIT = /\bgit\b[^\n;|&]*\bcommit\b/;
 const SHELL_KEYWORD = /^(?:if|then|elif|else|while|until|do|time|!|\{)$/;
+/** Commands that can end the shell, or stop it running, while it still reports success. */
+const ENDS_SHELL = /^(?:exit|exec|return|trap|eval|source|\.)$/;
+/** Commands that start another one given to them in a way the shared parser does not read. */
+const RUNS_OTHERS = /^(?:(?:ba|da|a|k|z)?sh|exec|find|parallel|flock|doas|su|script|watch)$/;
+/**
+ * The wrappers that report their command's own result, each with the options that keep its folder
+ * and still run it. `xargs` and `setsid` are missing because they can succeed without it.
+ */
+const WRAPPER_OPTIONS: Record<string, RegExp> = {
+  env: /^(?:-|-i|-[uC].*|--(?:unset|chdir)(?:=.*)?|--ignore-environment)$/,
+  timeout: /^(?:-v|-[sk].*|--(?:signal|kill-after|preserve-status|foreground|verbose)(?:=.*)?)$/,
+  nice: /^(?:-n.*|-\d+|--adjustment(?:=.*)?)$/,
+  nohup: /^$/,
+  stdbuf: /^(?:-[ioe].*|--(?:input|output|error)(?:=.*)?)$/,
+  command: /^-p$/,
+  ionice: /^(?:-[cnt].*|--(?:class|classdata|ignore)(?:=.*)?)$/,
+  sudo: /^(?:-[nEHS]+|-u.*|--user(?:=.*)?)$/,
+};
+/** Options with which `git commit` only shows something. Git accepts any clear abbreviation. */
+const SHOWS_ONLY = ["dry-run", "short", "porcelain", "long", "null", "help"];
+const COMMIT_VALUE_OPTION =
+  /^--(?:message|file|author|date|re(?:use|edit)-message|fixup|squash|template|trailer|cleanup|pathspec-from-file)$/;
 
 /** The checkout holding `path`, or undefined when none is on disk. */
 function checkoutOf(path: string): string | undefined {
@@ -191,8 +215,92 @@ interface SimpleCommand {
   cwd: string | null;
   /** The settings in effect that choose git's repository; null where the value is not known. */
   git: Map<string, string | null>;
-  /** It stands after `||` or inside an `if`, loop or `case`, so it may not have run. */
-  optional: boolean;
+  /** The whole call could only have succeeded if this ran and succeeded. */
+  proven: boolean;
+}
+
+interface Part extends CommandPart {
+  words: string[];
+  /** The words after any shell keyword, and after a `command` before a builtin. */
+  tokens: string[];
+  scopes: Scope[];
+  proven: boolean;
+  /** It ran whenever the whole call succeeded, whether or not it did so itself. */
+  ran: boolean;
+}
+
+/** The parts of a command in order, and whether the scopes of all of them are known. */
+function shellParts(
+  command: string,
+  cwd: string | null,
+  home: string,
+): { parts: Part[]; clear: boolean } {
+  const scopes = scopesAt(command);
+  let position = 0, compounds = 0, ended = false;
+  const parts = commandPartsInFolders(command, cwd, home).map((part) => {
+    const from = Math.max(command.indexOf(part.text, position), position);
+    position = from + part.text.length;
+    const words = withoutRedirections(splitShellTokens(part.text));
+    const first = words.findIndex((word) => !SHELL_KEYWORD.test(word));
+    const tokens = first < 0 ? [] : words.slice(first);
+    const wrapped = /^(?:command|builtin)$/.test(tokens[0]) &&
+      (tokens[1] === "unset" || EXPORT.test(tokens[1]));
+    const lead = first < 0 ? words : words.slice(0, first + 1);
+    if (lead.some((word) => /^(?:if|for|while|until|case|select|function)$/.test(word))) {
+      compounds++;
+    }
+    if (lead.some((word) => /^(?:fi|done|esac)$/.test(word))) {
+      compounds = Math.max(compounds - 1, 0);
+    }
+    const start = from + part.text.search(/\S|$/);
+    const own = scopes.at[start] ?? [];
+    const reached = scopes.ordered && !compounds && !ended;
+    const proven = reached && scopes.proven[start] === true;
+    const [name, value] = tokens;
+    ended ||= ENDS_SHELL.test(name) && !(name === "exit" && /^[1-9]\d?$/.test(value)) ||
+      name === "set" && tokens.some((token) => /^-\w*n|^noexec$/.test(token));
+    return {
+      ...part,
+      words,
+      tokens: wrapped ? tokens.slice(1) : tokens,
+      scopes: own,
+      proven,
+      ran: proven || reached && !own.some((scope) => scope.kind === "branch"),
+    };
+  });
+  return { parts, clear: scopes.clear };
+}
+
+/**
+ * The folder a command's wrappers, such as `env -C`, leave it in: null when that is not known. A
+ * wrapper used in a way that may not run the command, or may hide its result, is not `faithful`.
+ */
+function throughWrappers(
+  tokens: string[],
+  cwd: string | null,
+  home: string,
+): { folder: string | null; faithful: boolean } {
+  let folder = cwd, rest = tokens;
+  while (true) {
+    const layer = resolveWrapperLayer(rest);
+    if (layer?.kind !== "argv") return { folder, faithful: true };
+    const own = rest.slice(0, rest.length - layer.argv.length);
+    const at = own.findIndex((token) => !ASSIGN_RE.test(token));
+    const name = basename(own[at]), options = own.slice(at + 1);
+    const allowed = WRAPPER_OPTIONS[name];
+    if (!allowed || options.some((token) => token.startsWith("-") && !allowed.test(token))) {
+      return { folder: null, faithful: false };
+    }
+    if (name === "env") {
+      // One `env` uses its last folder; the next one starts from there.
+      const move = options.findLastIndex((token) => /^(?:-C|--chdir)/.test(token));
+      if (move >= 0) {
+        const attached = options[move].match(/^(?:-C|--chdir=)([^]+)/)?.[1];
+        folder = resolveCommandPath(attached ?? options[move + 1] ?? "", folder, home);
+      }
+    }
+    rest = layer.argv;
+  }
 }
 
 /** A shell variable: its value, or null when that is not known, and whether git is given it. */
@@ -238,29 +346,9 @@ function simpleCommands(
   depth = 0,
 ): SimpleCommand[] {
   if (depth > 6) return [];
-  const scopes = scopesAt(command);
-  let position = 0, compounds = 0;
-  const parts = commandPartsInFolders(command, cwd, home).map((part) => {
-    const from = Math.max(command.indexOf(part.text, position), position);
-    position = from + part.text.length;
-    const words = withoutRedirections(splitShellTokens(part.text));
-    const first = words.findIndex((word) => !SHELL_KEYWORD.test(word));
-    const tokens = first < 0 ? [] : words.slice(first);
-    const wrapped = /^(?:command|builtin)$/.test(tokens[0]) &&
-      (tokens[1] === "unset" || EXPORT.test(tokens[1]));
-    if (/^(?:if|for|while|until|case|select)$/.test(words[0])) compounds++;
-    if (/^(?:fi|done|esac)$/.test(words[0])) compounds = Math.max(compounds - 1, 0);
-    const own = scopes.at[from + part.text.search(/\S|$/)] ?? [];
-    return {
-      ...part,
-      optional: compounds > 0 || own.some((scope) => scope.fallback),
-      words,
-      tokens: wrapped ? tokens.slice(1) : tokens,
-      scopes: own,
-    };
-  });
+  const { parts, clear: followed } = shellParts(command, cwd, home);
   // Where the order or number of runs is not known, neither is the effect of any change.
-  const clear = scopes.clear &&
+  const clear = followed &&
     !parts.some(({ words, tokens }) =>
       COMPOUND.test(words[0]) || COMPOUND.test(tokens[0]) || tokens[0] === "shopt" ||
       tokens[0] === "set" && tokens.some((token) => /^-\w*a|^allexport$/.test(token))
@@ -297,17 +385,21 @@ function simpleCommands(
     return exported;
   };
   return parts.flatMap((part, index) => {
-    // A script's own text, or one held in quotes, says neither where nor whether it commits.
-    const hidden: SimpleCommand[] = part.script && HIDDEN_COMMIT.test(part.text) ||
-        part.words.some((word) => /\$\(|`/.test(word) && HIDDEN_COMMIT.test(word))
-      ? [{ argv: ["git", "commit"], cwd: null, git: new Map(), optional: true }]
-      : [];
     const { tokens } = part;
     const name = tokens.findIndex((token) => !ASSIGN_RE.test(token));
+    const { folder, faithful } = throughWrappers(tokens, part.cwd, home);
+    const found = resolveThroughWrappers(tokens);
+    // Text run by a script, a substitution or a program that is not read here says neither where nor
+    // whether it commits.
+    const unread = part.script || !faithful ||
+      found.kind === "argv" && RUNS_OTHERS.test(basename(found.argv[0] ?? ""));
+    const hidden: SimpleCommand[] = unread && HIDDEN_COMMIT.test(part.text) ||
+        part.words.some((word) => /\$\(|`/.test(word) && HIDDEN_COMMIT.test(word))
+      ? [{ argv: ["git", "commit"], cwd: null, git: new Map(), proven: false }]
+      : [];
     if (part.script || name < 0 || tokens[name] === "unset" || EXPORT.test(tokens[name])) {
       return hidden;
     }
-    const found = resolveThroughWrappers(tokens);
     if (found.kind === "cap-exceeded") return hidden;
     // Before a command, or given to `env`, a setting holds for that command and what it starts.
     const program = found.kind === "argv"
@@ -325,25 +417,14 @@ function simpleCommands(
     if (prefix.some((token) => /^(?:-|-i|-u.*|--unset.*|--ignore-env.*|sudo|doas)$/.test(token))) {
       for (const setting of git.keys()) git.set(setting, null);
     }
-    // The shared parser drops the folder that a wrapper such as `env -C` changes to.
-    const env = prefix.findIndex((token) => basename(token) === "env");
-    const moved = prefix.findIndex((token, i) =>
-      env >= 0 && i > env && /^(?:-C|--chdir)/.test(token)
-    );
-    const folder = moved < 0 ? part.cwd : resolveCommandPath(
-      prefix[moved].match(/^(?:-C|--chdir=)([^]+)/)?.[1] ?? prefix[moved + 1] ?? "",
-      part.cwd,
-      home,
-    );
+    const proven = part.proven && faithful;
     if (found.kind === "nested") {
       if (tokens.some((token) => basename(token) === "ssh")) return [];
       const nested = simpleCommands(found.command, folder, home, git, depth + 1)
-        .map((item) => ({ ...item, optional: item.optional || part.optional }));
+        .map((item) => ({ ...item, proven: item.proven && proven }));
       return [...hidden, ...nested];
     }
-    return program.length
-      ? [...hidden, { argv: program, cwd: folder, git, optional: part.optional }]
-      : hidden;
+    return program.length ? [...hidden, { argv: program, cwd: folder, git, proven }] : hidden;
   });
 }
 
@@ -406,6 +487,25 @@ function signature(
   return signed && { ...signed, cwd };
 }
 
+/** Whether `git commit` with these arguments commits, or null when that cannot be known. */
+function commits(args: string[]): boolean | null {
+  let shows = false, unknown = false;
+  for (let i = 0; i < args.length && args[i] !== "--"; i++) {
+    const [, name] = args[i].match(/^--([^=]+)/) ?? [];
+    if (name) {
+      if (SHOWS_ONLY.some((option) => option.startsWith(name))) shows = true;
+      else if (SHOWS_ONLY.some((option) => `no-${option}`.startsWith(name))) unknown = true;
+      else if (COMMIT_VALUE_OPTION.test(args[i])) i++;
+    } else if (/^-./.test(args[i])) {
+      // Letters can share one dash until one takes the rest, or the next word, as its value.
+      const [, flags, taker, value] = args[i].match(/^-([^mFCctuS]*)([mFCctuS]?)([^]*)$/)!;
+      if (/[zh]/.test(flags)) shows = true;
+      if (/[mFCct]/.test(taker) && !value) i++;
+    } else if (/[$`]/.test(args[i])) unknown = true; // It may expand to an option.
+  }
+  return unknown ? null : !shows;
+}
+
 /**
  * The folder whose repository this `git commit` changes: null when that is not known, undefined for
  * any other command.
@@ -416,6 +516,8 @@ function commitFolder(
 ): string | null | undefined {
   const plain = stripGitGlobalOptions(argv).argv;
   if (basename(argv[0]) !== "git" || plain[1] !== "commit") return undefined;
+  const commit = commits(plain.slice(2));
+  if (!commit) return commit === null ? null : undefined;
   let folder = cwd, gitDir = git.get("GIT_DIR");
   const options = argv.slice(1, argv.length - plain.length + 1);
   for (let i = 0; i < options.length; i++) {
@@ -438,19 +540,46 @@ function editedFile(call: Call): string | undefined {
     : undefined;
 }
 
-/** Whether this call is one that writes a signed file. */
-function wroteFile(call: Call, files: string[], home: string): boolean {
+/** Whether this command writes one of the files when all of it runs. */
+function writesFile(command: string, cwd: string, files: string[], home: string): boolean {
+  const { targets, replacedEntries } = analyzeBashWrites(command, { cwd, home });
+  return [...targets, ...replacedEntries].some((path) => files.includes(resolve(path)));
+}
+
+/** Whether a command that succeeded must have reached a part that writes one of the files. */
+function surelyWrites(
+  command: string,
+  cwd: string,
+  files: string[],
+  home: string,
+  depth = 0,
+): boolean {
+  const { parts } = shellParts(command, cwd, home);
+  const writers = parts.filter((part) => writesFile(part.text, part.cwd ?? cwd, files, home));
+  // Where no one part is seen to write it, every part has to have run.
+  if (!writers.length) return parts.every((part) => part.ran || !part.text.trim());
+  return writers.some((part) => {
+    if (!part.ran) return false;
+    const found = resolveThroughWrappers(part.tokens);
+    return found.kind !== "nested" ||
+      depth < 6 && surelyWrites(found.command, part.cwd ?? cwd, files, home, depth + 1);
+  });
+}
+
+/** Whether this call is one that writes a signed file, or null when it may have skipped that. */
+function wroteFile(call: Call, files: string[], home: string): boolean | null {
   const edited = editedFile(call);
   if (edited) return files.includes(edited);
   const command = bashCommand(call);
   if (!command || !files.some((file) => command.includes(basename(file)))) return false;
-  const { targets, replacedEntries } = analyzeBashWrites(command, { cwd: call.cwd, home });
-  return [...targets, ...replacedEntries].some((path) => files.includes(resolve(path)));
+  if (!writesFile(command, call.cwd, files, home)) return false;
+  return surelyWrites(command, call.cwd, files, home) || null;
 }
 
 /**
  * Whether this call edited a file or committed in the signed checkout, or null when it may have. A
- * failed command counts as one that may have: its commit can land before a later part fails.
+ * failed command counts as one that may have: its commit can land before a later part fails. So does
+ * one that could succeed although its commit was skipped or failed.
  */
 function changedCheckout(call: Call, dir: string, home: string): boolean | null {
   const edited = editedFile(call);
@@ -460,7 +589,7 @@ function changedCheckout(call: Call, dir: string, home: string): boolean | null 
   const changed = simpleCommands(command, call.cwd, home).map((item) => {
     const folder = commitFolder(item, home);
     if (typeof folder !== "string") return folder;
-    return inCheckout(folder, dir) && (item.optional ? null : true);
+    return inCheckout(folder, dir) && (item.proven || null);
   });
   if (changed.includes(true)) return call.state === "done" || null;
   return changed.includes(null) ? null : false;
@@ -569,23 +698,26 @@ export async function verifyClaudeSonnetAuthor(
     const records = await load();
     const calls = records.flatMap((record) => record.calls);
     const signers = new Set(calls.filter((call) => signing(call, typed, work, home)));
-    const writes = calls.filter((call) => wroteFile(call, files, home));
+    const writes = calls.flatMap((call) => {
+      const wrote = wroteFile(call, files, home);
+      return wrote === false ? [] : [{ call, certain: wrote === true && call.state === "done" }];
+    });
     // A write still in progress can finish while this waits; only a finished one is evidence.
-    if (!expired && writes.some((call) => call.state === "running" && !signers.has(call))) {
+    if (!expired && writes.some(({ call }) => call.state === "running" && !signers.has(call))) {
       await new Promise((done) => setTimeout(done, POLL_MS));
       continue;
     }
     // A command that failed, or that also signs, may have rewritten the file before that point.
     const written = possiblyLast(
-      writes.filter((call) =>
+      writes.filter(({ call }) =>
         call.state === "done" ||
         call.name === "Bash" && (call.state === "failed" || signers.has(call))
-      ).map((call) => ({ call, certain: call.state === "done" })),
+      ),
     );
     if (!work.fix && written.some((item) => !item.certain && !matches(item))) {
       throw refuse(
-        "an unfinished or failed command on another model may have rewritten this file. Write it " +
-          "again in a command of its own, then sign",
+        "an unfinished, failed or conditional command on another model may have rewritten this file. " +
+          "Write it again in a command of its own, then sign",
       );
     }
     // One text has one last writer, whatever model that was. A checkout holds many turns' work, so

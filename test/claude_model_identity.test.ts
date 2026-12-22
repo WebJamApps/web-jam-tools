@@ -138,7 +138,13 @@ for (
 
 const S55 = "claude-sonnet-5-5", S56 = "claude-sonnet-5-6", OPUS = "claude-opus-5-6";
 const SONNET55 = "Claude Code — Claude Sonnet 5.5", SONNET56 = "Claude Code — Claude Sonnet 5.6";
-const BODY = "/work/body.md", CHECKOUT = "/tmp/checkout";
+/** Two sibling checkouts on disk, inside another one so that no case depends on what is above them. */
+const PARENT = await Deno.makeTempDir({ prefix: "sibling-checkouts-" });
+const BODY = "/work/body.md", CHECKOUT = `${PARENT}/checkout`;
+for (const dir of [PARENT, CHECKOUT, `${CHECKOUT}-2`]) {
+  await Deno.mkdir(`${dir}/.git`, { recursive: true });
+}
+globalThis.addEventListener("unload", () => Deno.removeSync(PARENT, { recursive: true }));
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const TASK = `deno task --config ${ROOT}/deno.json`, SCRIPTS = `${ROOT}/scripts`;
 const setup = (author: string) =>
@@ -418,6 +424,34 @@ for (
       FILE,
       [],
     ],
+    ...[
+      "false && date > body.md || true",
+      "test -f x && date > body.md; true",
+      "exit 0; date > body.md",
+      "if false; then date > body.md; fi",
+      "save() { date > body.md; }",
+      'bash -c "false && date > body.md || true"',
+    ].map((command) => [
+      `nobody when another model's command may have skipped the write: ${command}`,
+      wrote(S56),
+      shell(S55, command, later),
+      FILE,
+      [],
+    ]),
+    ...[
+      "date > body.md; true",
+      "mkdir -p x && date > body.md",
+      "test -f x || echo no; cat > body.md <<'EOF'\na || b; it's\nEOF\necho saved",
+      "date | tee body.md | tail -1",
+      'cd /work && bash -c "date > body.md"',
+      "(date > body.md) || exit 1",
+    ].map((command) => [
+      `the later writer by: ${command}`,
+      wrote(S56),
+      shell(S55, command, later),
+      FILE,
+      [SONNET55],
+    ]),
     [
       "the writer who replaced a failed command's text",
       shell(S55, "date > body.md", { failed: true }),
@@ -544,6 +578,23 @@ for (
       `${OTHER}; unset GIT_DIR |& cat; git -C ${CHECKOUT} commit -m x`,
       `echo a\\;b "("; ${OTHER}; git -C ${CHECKOUT} commit -m x >& /dev/null`,
       `ssh host "cd ${CHECKOUT} && git commit -m x"`,
+      // Each folder change starts from the one before it.
+      `env -C ${CHECKOUT} env -C ${CHECKOUT}-2 git commit -m x`,
+      `env -C ${CHECKOUT} timeout 9 env --chdir ../checkout-2 git commit -m x`,
+      `env -C ${CHECKOUT} env -C ${CHECKOUT}-2 bash -c "git commit -m x"`,
+      // Git only shows what it would commit.
+      ...[
+        "--dry-run",
+        "--dry",
+        "--short",
+        "--porcelain=v2",
+        "--long",
+        "-z",
+        "-amsg -qz",
+        "--help",
+        "-m x --null",
+      ].map((option) => `env -C ${CHECKOUT} git commit ${option}`),
+      `F=--dry-run; git -C ${CHECKOUT} commit $F`,
     ].map((
       command,
     ) => [
@@ -555,7 +606,7 @@ for (
     ]),
     ...[
       `git -C ${CHECKOUT} -c user.name=x commit -qm x`,
-      `W=${CHECKOUT}; cd "$W" && git add -A && git commit -qm x | tail -1`,
+      `W=${CHECKOUT}; cd "$W" && git add -A && git commit -qm x`,
       `cd ${CHECKOUT}/src && git commit -qm x`,
       `for f in a b; do git add $f; done; git -C ${CHECKOUT} commit -m ok || exit 1`,
       `cd ${CHECKOUT} && GIT_AUTHOR_DATE=now timeout 9 git commit -qm x`,
@@ -563,7 +614,7 @@ for (
       `git -C ${CHECKOUT} commit -m ok && GIT_DIR=${CHECKOUT}-2/.git git status`,
       `GIT_DIR=${CHECKOUT}-2/.git git status; git -C ${CHECKOUT} commit -m ok`,
       `env GIT_DIR=${CHECKOUT}-2/.git git status; git -C ${CHECKOUT} commit -m ok`,
-      `git -C ${CHECKOUT} commit -m ok; export GIT_DIR=${CHECKOUT}-2/.git; git status`,
+      `git -C ${CHECKOUT} commit -m ok && export GIT_DIR=${CHECKOUT}-2/.git && git status`,
       `bash -c "export GIT_DIR=${CHECKOUT}-2/.git; git status"; git -C ${CHECKOUT} commit -m ok`,
       `bash -c "GIT_DIR=${CHECKOUT}-2/.git git status; git -C ${CHECKOUT} commit -m ok"`,
       `export GIT_DIR=${CHECKOUT}-2/.git; unset GIT_DIR; git -C ${CHECKOUT} commit -m ok`,
@@ -571,8 +622,8 @@ for (
       `(export GIT_DIR=${CHECKOUT}-2/.git; git status); git -C ${CHECKOUT} commit -m ok`,
       `X="$(export GIT_DIR=${CHECKOUT}-2/.git; git status)"; git -C ${CHECKOUT} commit -m ok`,
       `${OTHER}; (unset GIT_DIR; git -C ${CHECKOUT} commit -m ok)`,
-      `${OTHER}; (unset GIT_DIR; (git -C ${CHECKOUT} commit -m ok)) | cat`,
-      `${OTHER}; unset GIT_DIR && git -C ${CHECKOUT} commit -m ok | tail -1`,
+      `${OTHER}; true | (unset GIT_DIR; (git -C ${CHECKOUT} commit -m ok))`,
+      `${OTHER}; unset GIT_DIR && git -C ${CHECKOUT} commit -m ok`,
       `${OTHER} | cat; git -C ${CHECKOUT} commit -m ok`,
       `${OTHER}; command unset -v GIT_DIR; git -C ${CHECKOUT} commit -m ok`,
       // Git is not given a variable that was never exported, and its own option comes first.
@@ -583,7 +634,18 @@ for (
       `GIT_WORK_TREE=${CHECKOUT}-2 git -C ${CHECKOUT} commit -m ok`,
       `${OTHER} # don't\n# it's (cleared\nunset GIT_DIR\ngit -C ${CHECKOUT} commit -m ok 2>&1`,
       `${OTHER} &&\n  unset GIT_DIR &&\n  git -C ${CHECKOUT} commit -m ok &> /dev/null`,
-      `bash <<'EOF'\ngit -C ${CHECKOUT} commit -m x\nEOF`,
+      // Success proves these commits: nothing after them can hide that one failed or was skipped.
+      `cd ${CHECKOUT} && git commit -m "$(cat <<'EOF'\nfix: it's (a); b || c\n\nBy: me\nEOF\n)"`,
+      `git -C ${CHECKOUT} commit -F - <<'EOF'\nfix: it's | (a)\nEOF`,
+      `git status; true || false && git -C ${CHECKOUT} commit -m x || exit 1`,
+      `test -f a || exit 1; bash -c "git -C ${CHECKOUT} commit -m x && git status"`,
+      `(cd ${CHECKOUT} && git commit -m x) # done; exit 0`,
+      `git -C ${CHECKOUT} commit -m --dry-run --author "$A" -- "$F"`,
+      `git -C ${CHECKOUT} commit -amz --fixup=short`,
+      `cd ${CHECKOUT}-2 && env -C ${CHECKOUT}-2 X=1 env -C ${CHECKOUT} git commit -m x`,
+      `env -C ${CHECKOUT} nice -n 5 env -C src git commit -m x`,
+      `env -C ${CHECKOUT}-2 -C ${CHECKOUT} timeout -k 1 9 git commit -m x`,
+      `env --chdir=${CHECKOUT} bash -c "git commit -m x"`,
     ].map((
       command,
     ) => [`the last committer by: ${command}`, commit(S55), shell(S56, command, later), DIR, [
@@ -606,6 +668,31 @@ for (
       `git diff --cached --quiet || git -C ${CHECKOUT} commit -m x`,
       `if test -f a; then bash -c "git -C ${CHECKOUT} commit -m x"; fi`,
       `${OTHER}; echo "\`date\`"; unset GIT_DIR; git -C ${CHECKOUT} commit -m x`,
+      // These succeed even when the commit was skipped or failed.
+      `${OTHER}; false && unset GIT_DIR && git -C ${CHECKOUT} commit -m x || true`,
+      `false && git -C ${CHECKOUT} commit -m x; git status`,
+      `git -C ${CHECKOUT} commit -m x || echo failed`,
+      `git -C ${CHECKOUT} commit -m x | tail -1`,
+      `(git -C ${CHECKOUT} commit -m x)\ngit status`,
+      `git -C ${CHECKOUT} commit -m x & wait`,
+      `! git -C ${CHECKOUT} commit -m x`,
+      `! (git -C ${CHECKOUT} commit -m x)`,
+      `false && { true; git -C ${CHECKOUT} commit -m x; } || true`,
+      `exit 0; git -C ${CHECKOUT} commit -m x`,
+      `trap "exit 0" EXIT; git -C ${CHECKOUT} commit -m x`,
+      `git() { true; }; git -C ${CHECKOUT} commit -m x`,
+      `bash -c "git -C ${CHECKOUT} commit -m x; true"`,
+      `bash -lc "git -C ${CHECKOUT} commit -m x"`,
+      `bash -c "git -C ${CHECKOUT} commit -m x" | cat`,
+      `bash <<'EOF'\ngit -C ${CHECKOUT} commit -m x\nEOF`,
+      `xargs -r git -C ${CHECKOUT} commit -m x`,
+      `setsid git -C ${CHECKOUT} commit -m x`,
+      `command -v git -C ${CHECKOUT} commit`,
+      `sudo -D ${CHECKOUT} git commit -m x`,
+      `env -iC ${CHECKOUT} git commit -m x`,
+      `env -S "git -C ${CHECKOUT} commit -m x"`,
+      `git -C ${CHECKOUT} commit $FLAGS`,
+      `git -C ${CHECKOUT} commit --dry-run --no-dry-run -m x`,
       `python3 - <<'EOF'\nrun(["git", "commit"], cwd="${CHECKOUT}")\nEOF`,
     ].map((
       command,
@@ -683,7 +770,7 @@ for (
     ],
   ] as [string, Recorded[], Recorded[], Work, string[]][]
 ) {
-  Deno.test(`Sonnet work is signed by ${name}`, () =>
+  Deno.test(`Sonnet work is signed by ${name.replaceAll(PARENT, "")}`, () =>
     withClaudeSigningFixture(main, async (options) => {
       for (const typed of [SONNET55, SONNET56]) {
         const sign = () => resolveSigningAuthor(typed, { ...options, work });
