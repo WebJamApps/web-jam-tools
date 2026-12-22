@@ -8,6 +8,7 @@
  * Everything here is pure: reading and writing the files is `store.ts`, ownership across runs is
  * `run.ts`. A record that fails validation is unreadable, and an unreadable record decides nothing.
  */
+import { safePatchPath, validInventory, type WorkInventory } from "./inventory_record.ts";
 import { decideContinuation } from "./continuation.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
@@ -122,6 +123,8 @@ export interface VerifiedRepairTarget {
 }
 
 export interface Handoff {
+  /** Worker-reported paths only. Registration grants no permission to copy. */
+  registeredPatches?: string[];
   id: string;
   intendedAt: string;
   coordinatorGeneration?: number;
@@ -235,6 +238,8 @@ export interface Assignment {
     };
   };
   worktree?: string;
+  /** Last verified unpublished work, including registered patches outside Git. */
+  inventory?: WorkInventory;
   /** Fingerprint observed after the latest verified worker turn. */
   worktreeDigest?: string;
   /** Verified worker turn that produced the saved fingerprint. */
@@ -977,6 +982,17 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       prAction,
     })
   );
+  for (const h of handoffs) {
+    if (h.registeredPatches === undefined) continue;
+    const paths = h.registeredPatches;
+    const root = typeof value.worktree === "string" ? value.worktree : "";
+    if (
+      skill === "pr-review" || !Array.isArray(paths) || paths.length > 4096 ||
+      new Set(paths).size !== paths.length || !paths.every((p) =>
+        typeof p === "string" && safePatchPath(p, root)
+      )
+    ) fail(where, "invalid handoff patch paths");
+  }
   if (value.continuation !== undefined) {
     if (!isObj(value.continuation)) fail(`${where}.continuation`, "must be an object");
     text(value.continuation.id, `${where}.continuation.id`);
@@ -1116,6 +1132,9 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     }
   }
   optionalText(value.worktree, `${where}.worktree`);
+  if (value.inventory !== undefined && !validInventory(value as unknown as Assignment)) {
+    fail(where, "invalid assignment work inventory");
+  }
   if (
     value.worktreeDigest !== undefined &&
     (!value.worktree ||
