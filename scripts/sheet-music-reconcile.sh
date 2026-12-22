@@ -152,11 +152,11 @@ if [ "$is_help" = false ] && [ -z "$workspace_base" ]; then
   passthrough_args+=("--workspace-base" "$workspace_base")
 fi
 
-permission_config=""
+config_dir=""
 reader_permission_config=""
 cleanup() {
-  if [ -n "$permission_config" ]; then
-    rm -f "$permission_config"
+  if [ -n "$config_dir" ]; then
+    rm -rf "$config_dir"
   fi
   if [ -n "$reader_permission_config" ]; then
     rm -f "$reader_permission_config"
@@ -350,18 +350,21 @@ if [ "$probe_audio" = true ]; then
   probe_flag="1"
 fi
 
-permission_config="$(mktemp -t reconcile-permissions-XXXXXX.json)"
+# Keep the frozen lock's npm overrides beside the generated config.
+config_dir="$(mktemp -d -t reconcile-permissions-XXXXXX)"
+permission_config="$config_dir/deno.json"
+ln -s "$REPO_DIR/package.json" "$config_dir/package.json"
 "$DENO_BIN" run --no-config - "$(cat "$CONFIG_FILE")" "$probe_flag" "${perm_args[@]}" > "$permission_config" <<'JS'
 import { resolve } from "node:path";
 const [configJson, probeFlag, ...rest] = Deno.args;
-const { imports } = JSON.parse(configJson);
+const { imports, nodeModulesDir } = JSON.parse(configJson);
 const sep = rest.indexOf("--WRITE--");
 const reads = (sep === -1 ? rest : rest.slice(0, sep)).filter(Boolean).map((p) => resolve(p));
 const writes = (sep === -1 ? [] : rest.slice(sep + 1)).filter(Boolean).map((p) => resolve(p));
 const launcher = { read: [...new Set(reads)] };
 if (writes.length > 0) launcher.write = [...new Set(writes)];
 if (probeFlag === "1") launcher.run = ["ffprobe"];
-console.log(JSON.stringify({ imports, permissions: { launcher } }));
+console.log(JSON.stringify({ imports, nodeModulesDir, permissions: { launcher } }));
 JS
 
 set +e

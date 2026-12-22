@@ -1,6 +1,6 @@
 ---
 name: director
-description: Coordinate an Epic, a repository's Urgent issues, or its open pull requests from an eligible Codex session.
+description: Coordinate an Epic, a repository's Urgent issues, or its open pull requests from a verified coordinator session.
 ---
 
 # Director
@@ -10,9 +10,12 @@ linked model tier design too. If a design cannot be read or the instructions con
 report the missing file or discrepancy.
 
 Coordinate the scope Josh requested, preserve work in progress and bring questions, approvals and
-ready pull requests to him locally. The Director entry is available only in Codex; Claude Code and
-agy are worker surfaces. The verified coordinator must be Astra, and workers do not start Director
-runs. Never merge, answer Josh's prompts, or manufacture approval evidence.
+ready pull requests to him locally. Follow “Starting Director with Astra or Opus” in the design for
+coordinator eligibility, caller verification and ownership. Use `$director` in Codex or `/director`
+in Claude Code. The examples below use Codex syntax. Only proceed when the installed Director
+command verifies the direct human invocation and the coordinator on that host. If it cannot, report
+the unsupported entry and leave the run and GitHub unchanged. Workers never start runs. Never merge,
+answer Josh's prompts, or manufacture approval evidence.
 
 Use `deno task --config ~/WebJamApps/web-jam-tools/deno.json director` followed by the command
 below. The repository argument is the full `WebJamApps/<repository>` name. The command checks the
@@ -55,13 +58,15 @@ and send `{"digest":"<challenge digest>","complete":true}` on stdin to the corre
 `attest-closed` or `attest-human-closed` command with the same arguments only when it establishes
 completion. Closure alone is not proof; changed supporting evidence requires a fresh assessment.
 
-Before planning, call the native `collaboration.list_agents` tool with an empty argument object. The
+Before planning, verify live work on the coordinator's host under “Starting Director with Astra or
+Opus”. In Codex, call the native `collaboration.list_agents` tool with an empty argument object. The
 command requires an unfiltered listing from the current coordinator session less than a minute old;
 refresh it before assessment, planning and dispatch when needed. If the tool or its listing is
-unavailable, keep new work on hold. Then run `challenge-plan <run-id>` and inspect its issue graph,
-existing-work results, and the current human invocation. Estimate each feasible assignment through
-approval using the linked tier design. Submit the judgments to `attest-plan <run-id>` on stdin, for
-example:
+unavailable in Codex, keep new work on hold. In Claude Code, require verified Claude Code activity
+and shared launcher records. Hold new work if the command cannot verify them. Then run
+`challenge-plan <run-id>` and inspect its issue graph, existing-work results, and the current human
+invocation. Estimate each feasible assignment through approval using the linked tier design. Submit
+the judgments to `attest-plan <run-id>` on stdin, for example:
 
 ```json
 {
@@ -86,14 +91,14 @@ example:
 `places` is the Director terminal budget before accounting for live local work — at most three per
 "Counting live work in a terminal" in the design (the Director exception to the general team cap).
 Include only choices within Josh's request, and set it to zero when any other activity in this
-terminal is unknown. A lower budget is respected on resume until a fresh assessment changes it.
-Live background jobs are counted per verified terminal; finished workers release their place while
-preserving ownership, and a direct review Astra performs in the coordinator session takes no
-background place. The command independently checks the live model lane, recorded ownership,
-review eligibility and known provider capacity; unknown capacity stays on hold. Reassess after the
-challenge changes or a new session takes ownership. An issue with historical related work stays on
-hold until its contributors can be verified. During resume, if fresh planning judgments are
-required, use these same commands and then retry `resume <run-id>`.
+terminal is unknown. A lower budget is respected on resume until a fresh assessment changes it. Live
+background jobs are counted per verified terminal; finished workers release their place while
+preserving ownership, and an eligible direct review in the coordinator session takes no background
+place. The command independently checks the live model lane, recorded ownership, review eligibility
+and known provider capacity; unknown capacity stays on hold. Reassess after the challenge changes or
+a new session takes ownership. An issue with historical related work stays on hold until its
+contributors can be verified. During resume, if fresh planning judgments are required, use these
+same commands and then retry `resume <run-id>`.
 
 Stay with the run Josh selected and follow "When another Director owns the work" in the design
 when reporting progress, checking dependencies, or handling ownership across runs.
@@ -125,11 +130,11 @@ minimum remaining fraction for each measured allowance in `minimums`. The comman
 any current window falls below its minimum. A positive balance alone does not prove the work fits.
 
 Director applies one Codex capacity check across planning, fallback, review, dispatch, recovery and
-expiry checks: it validates the coordinator's fresh session snapshot and, when that cannot establish
-capacity, runs a bounded read-only `account/rateLimits/read` query through the local Codex app
-server in the coordinator's provider context before asking Josh. A valid weekly-only window
-establishes capacity when the verified account permits ordinary use and the second window is
-explicitly null; two windows require room in both; explicit denial, exhaustion, missing fields,
+expiry checks. It validates a fresh snapshot for the Codex account used for the assignment. When
+that cannot establish capacity, it runs a bounded read-only `account/rateLimits/read` query through
+the local Codex app server in that account's provider context before asking Josh. A valid weekly-only
+window establishes capacity when the verified account permits ordinary use and the second window is
+explicitly null. Two windows require room in both. Explicit denial, exhaustion, missing fields,
 account changes or timeouts block pickup. Director checks that an assignment could otherwise start
 before asking Josh, retains the pairing and wait reason during a wait, refreshes automatically when
 the wait clears, shares one unanswered question per allowance across retries in the run and retires
@@ -172,8 +177,14 @@ When a stopped implementation worker reports a pull request, run
 <assignment-key> <pull-request-number>`. Director checks the saved worker
 identity and checkout against the signed, linked live PR twice. A verified finished worker releases
 the exact observed draft head for independent review; a blocked or uncertain draft stays with its
-worker. A changed or unreadable checkout holds. Director leaves the draft flag unchanged; Josh
-decides when to mark it ready and merge.
+worker. A changed or unreadable checkout holds. Observing a draft never marks it ready.
+
+For every scope, follow “Review and notification” and “Moving a draft to Ready for review” in the
+design. After full approval, the coordinator marks a draft ready without another prompt. Use the
+guarded transition with the run locks, saved intent and GitHub readback required there. If the
+installed command lacks that transition or the outcome is uncertain, preserve the hold, report the
+blocker and continue independent work. Never bypass the checks with a standalone write. Notify Josh
+only after verifying readiness for the approved head and target. Only Josh merges.
 
 Before a review, run `challenge-pr-authors <run-id> <repo> <pr>` and establish the named model
 responsible for every commit in the review range using the PR, signed fix comments and any other
@@ -183,7 +194,7 @@ on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
 PR.
 
-For Astra to review directly in this session, use
+When Director verifies that the coordinator is eligible to review directly in this session, use
 `prepare-direct-review <run-id> <repo> <pr>
 <repo-dir> <instructions>`. Perform the review against
 the returned captured head, then post it through `deno task post-pr-review` with the returned

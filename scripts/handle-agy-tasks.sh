@@ -923,15 +923,14 @@ $TASK_TEXT
 
 Rules:
 - Commit your work incrementally with clear, conventional messages as you go.
-- If this repo has a package.json at its root, bump its "version" field exactly
-  ONCE for this whole PR, on the FIRST commit (patch bump for a fix, minor bump
-  for a feature) — every commit after that keeps the same version, do not bump
-  again (web-jam-tools#181: a missing bump here was only caught by manual PR
-  review last time). Repos with no root package.json don't need this from you.
+- If the repo root has deno.json, skip the package.json version bump even when
+  package.json supplies npm overrides. Otherwise, if the root has package.json,
+  bump its "version" exactly ONCE for this whole PR, on the FIRST commit
+  (patch for a fix, minor for a feature). Keep that version on later commits.
 - Before declaring done, run this repo's lint and test commands and fix issues
   until both pass. Find the exact script names in this repo's AGENTS.md/GEMINI.md
-  and its package.json "scripts" (commonly "npm run lint" and "npm test"; some
-  repos use "npm run test:lint" / "npm run test:unit").
+  and its deno.json "tasks" or package.json "scripts". Common npm commands are
+  "npm run lint" and "npm test" or "npm run test:lint" and "npm run test:unit".
 - Do not switch branches and do not add new dependencies.
 - $LOCAL_TESTING_INSTRUCTIONS
 - Before opening the PR (web-jam-tools#239, web-jam-tools#867, web-jam-tools#1610): on Antigravity (agy) sessions, run
@@ -1102,11 +1101,10 @@ elif [ "$HEADLESS" -eq 1 ]; then
 
   # web-jam-tools#181 — "PR exists" alone isn't real completion for Node target
   # repos: agy finished JaMmusic#1204 -> PR JaMmusic#1205 with NO package.json
-  # version bump, and it was only caught by manual review. Repos without a root
-  # package.json (or web-jam-tools itself, which is deno.json + pre-push-hook
-  # enforced) trivially pass — this only gates Node targets.
+  # version bump, and it was only caught by manual review. Match create-draft-pr.sh
+  # since Deno repos can carry a package.json solely for npm overrides.
   version_bump_present() {
-    if [ ! -f package.json ]; then
+    if [ -f deno.json ] || [ ! -f package.json ]; then
       return 0
     fi
     git diff origin/dev..HEAD -- package.json | grep -q '^[+-].*"version"'
@@ -1216,7 +1214,7 @@ elif [ "$HEADLESS" -eq 1 ]; then
         elif version_bump_present; then
           AGY_OK=1
           ACTIVE_MODEL="$m"
-          echo ">>> agy finished on model: $m — draft PR #$PR_NUM confirmed for branch $BRANCH (package.json version bump verified this run)"
+          echo ">>> agy finished on model: $m — draft PR #$PR_NUM confirmed for branch $BRANCH"
           break 2
         else
           echo "!!! draft PR #$PR_NUM exists but no package.json version bump found in git diff origin/dev..HEAD -- package.json — task incomplete." >&2

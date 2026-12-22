@@ -52,7 +52,11 @@ interface RunResult {
   mainCloneBranch: string;
 }
 
-async function setupFakeRepo(webjamRoot: string, repoName: string): Promise<string> {
+async function setupFakeRepo(
+  webjamRoot: string,
+  repoName: string,
+  manifests: Record<string, object>,
+): Promise<string> {
   const repoDir = `${webjamRoot}/${repoName}`;
   await Deno.mkdir(repoDir, { recursive: true });
 
@@ -71,6 +75,9 @@ async function setupFakeRepo(webjamRoot: string, repoName: string): Promise<stri
   }).output();
 
   await Deno.writeTextFile(`${repoDir}/README.md`, `# ${repoName}`);
+  for (const [name, manifest] of Object.entries(manifests)) {
+    await Deno.writeTextFile(`${repoDir}/${name}`, JSON.stringify(manifest));
+  }
   await new Deno.Command("git", { args: ["add", "."], cwd: repoDir }).output();
   await new Deno.Command("git", { args: ["commit", "-m", "initial commit"], cwd: repoDir })
     .output();
@@ -82,7 +89,11 @@ async function setupFakeRepo(webjamRoot: string, repoName: string): Promise<stri
   return repoDir;
 }
 
-async function runScript(args: string[], repoName = "web-jam-tools"): Promise<RunResult> {
+async function runScript(
+  args: string[],
+  repoName = "web-jam-tools",
+  manifests: Record<string, object> = {},
+): Promise<RunResult> {
   const binDir = await Deno.makeTempDir({ prefix: "wjt686-bin-" });
 
   const fakeGhPath = `${binDir}/gh`;
@@ -94,7 +105,7 @@ async function runScript(args: string[], repoName = "web-jam-tools"): Promise<Ru
   await Deno.chmod(fakeAgyPath, 0o755);
 
   const webjamRoot = await Deno.makeTempDir({ prefix: "wjt686-webjam-" });
-  const repoDir = await setupFakeRepo(webjamRoot, repoName);
+  const repoDir = await setupFakeRepo(webjamRoot, repoName, manifests);
 
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH, ...args],
@@ -103,6 +114,7 @@ async function runScript(args: string[], repoName = "web-jam-tools"): Promise<Ru
       PATH: `${binDir}:${Deno.env.get("PATH") ?? ""}`,
       AGY_WEBJAM_ROOT: webjamRoot,
       AGY_MODELS: "Gemini 4 Hydrogen (High)",
+      AGY_MAX_ROUNDS: "1",
     },
     stdout: "piped",
     stderr: "piped",
@@ -126,6 +138,23 @@ async function runScript(args: string[], repoName = "web-jam-tools"): Promise<Ru
     mainCloneBranch,
   };
 }
+
+Deno.test("headless Deno run accepts an unchanged override-only package.json on the first turn", async () => {
+  const res = await runScript(["--headless", "web-jam-tools#686"], "web-jam-tools", {
+    "deno.json": {},
+    "package.json": { private: true, overrides: { parse5: "^8.1.1" } },
+  });
+  assertEquals(res.code, 0, res.stderr);
+  assertStringIncludes(res.stdout, "draft PR #123 open");
+});
+
+Deno.test("headless Node run still requires a package.json version bump", async () => {
+  const res = await runScript(["--headless", "--no-land", "JaMmusic#686"], "JaMmusic", {
+    "package.json": { version: "1.0.0" },
+  });
+  assertEquals(res.code, 1, res.stderr);
+  assertStringIncludes(res.stderr, "no package.json version bump found");
+});
 
 Deno.test("headless run targeting non-UI repo without flags skips main clone branch checkout", async () => {
   const res = await runScript(["--headless", "web-jam-tools#686"], "web-jam-tools");
