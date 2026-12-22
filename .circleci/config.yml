@@ -120,8 +120,20 @@ jobs:
             rm -f "/tmp/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "/tmp/trivy_${TRIVY_VERSION}_checksums.txt"
             trivy --version
             # Semgrep (via pipx) + pdftotext (poppler-utils), which the personal-numbers read guard
-            # runs on a PDF (web-jam-tools#1860), + ffmpeg/ffprobe for release download prep (web-jam-tools#2244)
-            sudo apt-get update -y && sudo apt-get install -y pipx xz-utils tmux poppler-utils ffmpeg
+            # runs on a PDF (web-jam-tools#1860), + ffmpeg/ffprobe for release download prep
+            # (web-jam-tools#2244). Up to three tries: some security.ubuntu.com
+            # addresses have answered 404 for packages their own index lists, and each try looks the
+            # mirror up again.
+            for attempt in 1 2 3; do
+              if sudo apt-get update -y && sudo apt-get install -y pipx xz-utils tmux poppler-utils ffmpeg; then
+                break
+              fi
+              if [ "$attempt" = 3 ]; then
+                echo "ERROR: apt-get install failed after 3 tries" >&2
+                exit 1
+              fi
+              sleep 10
+            done
             pdftotext -v
             ffmpeg -version | head -n 1 && ffprobe -version | head -n 1
             pipx install semgrep

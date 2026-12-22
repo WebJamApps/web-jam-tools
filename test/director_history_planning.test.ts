@@ -9,7 +9,12 @@ import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
 import type { IssueMetadata, PickupSource } from "../src/director/routing.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  stubDirectorServices,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 const REPO = "WebJamApps/web-jam-tools";
 
@@ -370,9 +375,7 @@ esac
 `,
         { mode: 0o755 },
       );
-      for (const name of ["gdbus", "notify-send"]) {
-        await Deno.writeTextFile(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      }
+      await stubDirectorServices(bin);
       const fake = join(bin, "codex");
       await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
       const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));

@@ -79,6 +79,11 @@ import {
   type TmuxPaneInfo,
 } from "./terminal_capacity.ts";
 import type { NativeListing } from "./native_capacity.ts";
+import {
+  CLAUDE_WINDOWS_REQUIRED,
+  type ClaudeCapacityCache,
+  readClaudeCapacity,
+} from "./claude_capacity.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
 import { readAgyBalances } from "./quota.ts";
 import {
@@ -122,7 +127,8 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   }) => Promise<unknown>;
   /** Bounded wait for the local Codex app-server rate-limit query. */
   codexAppServerTimeoutMs?: number;
-  /** In-memory per-planning-pass cache for Codex capacity readings; never persisted. */
+  /** In-memory per-planning-pass caches for provider readings; never persisted. */
+  claudeCapacityCache?: ClaudeCapacityCache;
   codexCapacityCache?: import("./codex_capacity.ts").CodexCapacityCache;
   /** Test or adapter seam to supply a verified terminal origin directly. */
   readTerminalOrigin?: () => Promise<TerminalOrigin | undefined>;
@@ -348,7 +354,10 @@ async function reserveTerminalAndAllowance(input: {
       if (input.options.readAllowanceBalances) {
         balances = await input.options.readAllowanceBalances();
       } else {
-        const [codex, agy] = await Promise.all([
+        const [claude, codex, agy] = await Promise.all([
+          allowanceReservation.allowances.includes("claude-code")
+            ? readClaudeCapacity({ env: input.options.env })
+            : Promise.resolve(undefined),
           allowanceReservation.allowances.includes("codex")
             ? readCodexBalances({ ...input.options, codexCapacityCache: undefined })
             : Promise.resolve(undefined),
@@ -365,6 +374,7 @@ async function reserveTerminalAndAllowance(input: {
             ? []
             : [v.weekly, v.fiveHour];
         balances = {
+          ...(claude ? { "claude-code": claude.remaining } : {}),
           ...(codex ? { codex: codex.status === "exhausted" ? [0] : codex.remaining } : {}),
           ...(agy
             ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) }
@@ -390,6 +400,12 @@ async function reserveTerminalAndAllowance(input: {
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
       const required = allowanceReservation.minimums?.[allowance];
+      if (allowance === "claude-code" && required && !remaining?.length) {
+        throw new DirectorRefusal(
+          "unreadable",
+          CLAUDE_WINDOWS_REQUIRED,
+        );
+      }
       if (remaining?.some((amount) => !Number.isFinite(amount) || amount <= 0 || amount > 1)) {
         throw new DirectorRefusal("conflict", `The ${allowance} allowance is unavailable`);
       }
