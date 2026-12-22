@@ -311,6 +311,13 @@ The override discounts only earlier, measured Codex commitments when deciding wh
 start more work. It leaves actual reservations and other runs intact. Unknown costs, missing readings,
 provider limits, terminal places, ownership and independent review still apply.
 
+The override covers only the start of work made under it. It does not carry over to that work's later
+review. Once the hour passes or Josh sends any direct message, even an unrelated reply, the earlier
+Codex reservations count again in full. A reviewer on Codex can then face the same shortfall the
+override had cleared. When work started under an override finishes, report that the override has
+ended and that the finished work now waits for review capacity or fresh consent from Josh, so it does
+not look stalled.
+
 If Josh directly reports usable capacity for a named allowance, use
 `challenge-limit <run-id> <allowance>` and send `{"digest":"<challenge digest>","available":true}`
 on stdin to `attest-availability <run-id> <allowance>`. Active exhaustion or an exhausted provider

@@ -214,3 +214,65 @@ Deno.test("missing estimates, stale approvals and later attempts cannot receive 
       "recent direct instruction",
     );
   }));
+
+Deno.test("later attempts on an earlier assignment count in full", () =>
+  withDirectorFixture(async (fx) => {
+    const { director, prior, read, authorize, then } = await setup(fx);
+    await authorize();
+    const active = await read(), earlier = await read(prior.runId);
+    const assignment = earlier.assignments[0];
+    const handoff = assignment.handoffs[0];
+    const effective = async () => await launchReservations(active, director, [earlier]);
+    // Everything still predates consent, so the earlier reservation is discounted.
+    assertEquals((await effective()).minimums.codex, 0);
+    // A continuation intended after consent reserves its own, full amount.
+    assignment.continuation = {
+      id: "continuation-after-consent",
+      intendedAt: new Date(then + 1).toISOString(),
+      allowanceReservation: {
+        allowances: ["codex"],
+        minimums: { codex: 0.44 },
+        reservedAt: new Date(then + 1).toISOString(),
+      },
+      priorTurnStatus: "finished",
+      priorPrompted: false,
+      askObstacle: false,
+    };
+    assertEquals((await effective()).minimums.codex, 0.44);
+    delete assignment.continuation;
+    // A reservation refreshed at launch counts in full even though its intent is old.
+    handoff.intendedAt = new Date(then - 1).toISOString();
+    handoff.allowanceReservation!.reservedAt = new Date(then + 1).toISOString();
+    assertEquals((await effective()).minimums.codex, 0.44);
+    // Once neither the intent nor the reservation postdates consent, it is discounted.
+    handoff.allowanceReservation!.reservedAt = new Date(then - 1).toISOString();
+    assertEquals((await effective()).minimums.codex, 0);
+  }));
+
+Deno.test("an instruction older than the invocation grants nothing and unsized work keeps the total", () =>
+  withDirectorFixture(async (fx) => {
+    const { director, run, prior, read, authorize, challenge, then } = await setup(fx);
+    const invokedAt = Date.parse((await read()).coordinator.invocation!.timestamp);
+    await fx.human(
+      SESSION_A,
+      "Ignore existing Codex reservations for this run.",
+      new Date(invokedAt - 1),
+    );
+    await assertRejects(challenge, Error, "recent direct instruction");
+    await assertRejects(
+      () =>
+        directorCommand(["attest-codex-override", run.runId], {
+          director,
+          assessmentInput: { digest: "0".repeat(64), acceptExistingCodexReservations: true },
+        }),
+      Error,
+    );
+    await authorize();
+    const active = await read(), earlier = await read(prior.runId);
+    const unsized = structuredClone(earlier);
+    delete unsized.assignments[0].handoffs[0].allowanceReservation!.minimums!.codex;
+    const total = await launchReservations(active, director, [earlier, unsized]);
+    assertEquals(total.unsized.codex, 1);
+    assertEquals(total.minimums.codex, 0.44);
+    assertEquals(then > invokedAt, true);
+  }));
