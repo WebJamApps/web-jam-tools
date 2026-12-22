@@ -35,7 +35,6 @@ import {
   assignmentKey,
   type AssignmentProgress,
   beginContinuation,
-  capacityHolders,
   consumeApproval,
   type CoordinatorRecord,
   endAssignment,
@@ -58,7 +57,6 @@ import {
   type RunScope,
   setAssignmentProgress,
   type StaleIntent,
-  standingRefusal,
   takeOver,
   type TerminalOrigin,
   type TransferIntent,
@@ -725,7 +723,6 @@ function changeRun(
           "repairCheckouts",
           "recoveryReceiptHolds",
           "pullRequests",
-          "startRefusals",
           "reviewReceipts",
           "reviewPosts",
           "reviewQueue",
@@ -1096,7 +1093,10 @@ export function recordQueueSnapshot(
         reviewReceipts: record.reviewReceipts,
         repairCheckouts: record.repairCheckouts,
         ...(record.scope.kind === "prs" && record.scope.order === "oldest-first"
-          ? { pendingQuestions: record.pendingQuestions, recoveryHolds: record.recoveryHolds }
+          ? {
+            pendingQuestions: holdingQuestions(record),
+            recoveryHolds: record.recoveryHolds,
+          }
           : {}),
         assignments: record.assignments.map((item) => ({
           key: item.key,
@@ -1168,17 +1168,11 @@ export async function refreshPullRequestRun(
           item.baseTip === receipt.baseTip
         )
       );
-      const next = {
+      return {
         ...record,
         pullRequests: tracked,
         ...(retained ? { reviewReceipts: retained } : {}),
       };
-      if (next.startRefusals) {
-        next.startRefusals = next.startRefusals.filter((item) =>
-          standingRefusal(next, { repository: item.repository, number: item.number })
-        );
-      }
-      return next;
     },
     true,
     options,
@@ -1508,42 +1502,24 @@ export function refreshCreatedRepairCheckout(
   });
 }
 
+/** The decisions that can hold a pull request; allowance questions never do. */
+export function holdingQuestions(record: RunRecord): RunRecord["pendingQuestions"] {
+  return record.pendingQuestions.filter((question) => !question.allowance);
+}
+
 export function orderedQueueDigest(record: RunRecord): Promise<string> {
   return invocationDigest(JSON.stringify({
     pullRequests: record.pullRequests,
-    pendingQuestions: record.pendingQuestions,
+    pendingQuestions: holdingQuestions(record),
     recoveryHolds: record.recoveryHolds,
   }));
 }
 
-/**
- * An ordered run may start only the first eligible, unowned item in its refreshed queue. An item
- * whose start was refused lets newer ones proceed, and may itself be tried again at any time.
- */
-async function requireOldestQueued(
-  record: RunRecord,
-  repository: string,
-  number: number,
-): Promise<import("./review_queue.ts").QueueItemDecision | undefined> {
-  if (record.scope.kind !== "prs" || record.scope.order !== "oldest-first") return undefined;
-  const queue = record.reviewQueue as
-    | { items?: import("./review_queue.ts").QueueItemDecision[]; orderedPullRequests?: string }
-    | undefined;
-  const open = (record.pullRequests ?? []).filter((item) => item.pullRequest.state === "open");
-  if (
-    !queue || !Array.isArray(queue.items) || !open.length ||
-    queue.orderedPullRequests !== await orderedQueueDigest(record) ||
-    open.some((item, index) =>
-      queue.items![index]?.number !== item.pullRequest.number ||
-      queue.items![index]?.repository.toLowerCase() !== item.pullRequest.repository.toLowerCase()
-    )
-  ) {
-    throw new DirectorRefusal(
-      "unreadable",
-      "The ordered PR queue must be refreshed before starting work",
-    );
-  }
-  const available = queue.items.filter((item) => {
+type QueueItem = import("./review_queue.ts").QueueItemDecision;
+
+/** The queue items that need work nobody owns and no hold or question blocks, in queue order. */
+export function availableQueueItems(record: RunRecord, items: readonly QueueItem[]): QueueItem[] {
+  return items.filter((item) => {
     if (!["review", "repair-base", "fix-small", "fix-implementer"].includes(item.action)) {
       return false;
     }
@@ -1561,64 +1537,90 @@ async function requireOldestQueued(
         checkout.number === item.number
       );
   });
-  const index = available.findIndex((item) =>
-    item.repository.toLowerCase() === repository.toLowerCase() && item.number === number
-  );
-  if (index < 0 || available.slice(0, index).some((item) => !standingRefusal(record, item))) {
-    throw new DirectorRefusal("conflict", "The target is not the oldest eligible pull request");
-  }
-  return available[index];
 }
 
-const withoutRefusal = (record: RunRecord, repository: string, number: number) =>
-  record.startRefusals?.filter((item) =>
-    item.repository.toLowerCase() !== repository.toLowerCase() || item.number !== number
-  );
-
 /**
- * Save why the pull request whose turn it was could not start, so that an ordered run shows the
- * reason and moves on. A target out of turn, or a skill its queue action does not call for, says
- * nothing about the pull request and is not saved. The caller still reports its own refusal.
+ * An ordered run may start only the oldest available item in its refreshed queue. The refresh that
+ * every start makes first marks each older item that cannot start now, and newer ones may pass it.
  */
-export async function recordStartRefusal(
-  runId: string,
-  target: { repository: string; number: number; skill: "fix-pr" | "pr-review" },
-  refusal: unknown,
+async function requireOldestQueued(
+  record: RunRecord,
+  repository: string,
+  number: number,
+): Promise<void> {
+  if (record.scope.kind !== "prs" || record.scope.order !== "oldest-first") return;
+  const queue = record.reviewQueue as
+    | { items?: QueueItem[]; orderedPullRequests?: string }
+    | undefined;
+  const open = (record.pullRequests ?? []).filter((item) => item.pullRequest.state === "open");
+  if (
+    !queue || !Array.isArray(queue.items) || !open.length ||
+    queue.orderedPullRequests !== await orderedQueueDigest(record) ||
+    open.some((item, index) =>
+      queue.items![index]?.number !== item.pullRequest.number ||
+      queue.items![index]?.repository.toLowerCase() !== item.pullRequest.repository.toLowerCase()
+    )
+  ) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The ordered PR queue must be refreshed before starting work",
+    );
+  }
+  for (const item of availableQueueItems(record, queue.items)) {
+    if (item.repository.toLowerCase() === repository.toLowerCase() && item.number === number) {
+      return;
+    }
+    if (item.cannotStart !== true) {
+      throw new DirectorRefusal(
+        "conflict",
+        `The target is not the oldest eligible pull request; ${item.repository}#${item.number} comes first: ${item.reason}`,
+      );
+    }
+  }
+  throw new DirectorRefusal(
+    "conflict",
+    "The target is not the oldest eligible pull request; it needs no new work",
+  );
+}
+
+/** Refuse, reserving nothing, when a claim of this PR action would find no place or allowance. */
+export async function checkPrLaunch(
+  record: RunRecord,
+  runs: RunRecord[],
+  request: {
+    skill: "fix-pr" | "pr-review";
+    worker: import("./record.ts").WorkerRef;
+    reviewer: string;
+    directReview: boolean;
+  },
   options: DirectorOptions = {},
 ): Promise<void> {
-  try {
-    await changeRun(
-      runId,
-      async (record) => {
-        const item = await requireOldestQueued(record, target.repository, target.number);
-        const tracked = record.pullRequests?.find(({ pullRequest }) =>
-          pullRequest.repository.toLowerCase() === target.repository.toLowerCase() &&
-          pullRequest.number === target.number
-        );
-        if (
-          !item || !tracked?.baseTip ||
-          (item.action === "review") !== (target.skill === "pr-review")
-        ) return record;
-        const message = refusal instanceof Error ? refusal.message : String(refusal);
-        return {
-          ...record,
-          startRefusals: [...withoutRefusal(record, target.repository, target.number) ?? [], {
-            repository: tracked.pullRequest.repository,
-            number: target.number,
-            action: item.action,
-            head: tracked.pullRequest.head,
-            baseBranch: tracked.pullRequest.baseBranch,
-            baseTip: tracked.baseTip,
-            reason: message.replace(/\s+/g, " ").trim().slice(0, 300) || "The start was refused",
-            refusedAt: nowIso(options),
-            waitingOn: capacityHolders(record),
-          }],
-        };
-      },
-      true,
-      options,
+  await reserveTerminalAndAllowance({
+    identity: await verifyCoordinator(options),
+    record,
+    runs,
+    assignment: { skill: request.skill, worker: request.worker },
+    ...(request.skill === "fix-pr" ? { reviewerOverride: request.reviewer } : {}),
+    directReview: request.directReview,
+    options,
+  });
+}
+
+/** Whether a run already works on this pull request or holds its repair checkout path. */
+export function holdsRepair(
+  record: RunRecord,
+  claim: Pick<RepairCheckout, "repository" | "number" | "path">,
+): boolean {
+  return record.assignments.some((item) =>
+    isActiveForPr(item, claim.repository, claim.number) ||
+    ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" && item.worktree === claim.path
+  ) ||
+    !!record.repairCheckouts?.some((item) =>
+      !["consumed", "cancelled"].includes(item.status) &&
+      (item.path === claim.path ||
+        item.repository.toLowerCase() === claim.repository.toLowerCase() &&
+          item.number === claim.number)
     );
-  } catch { /* Out of turn, or the run changed owner: the pull request itself was not refused. */ }
 }
 
 /**
@@ -1779,19 +1781,7 @@ export function reserveRepairCheckout(
         if (!("record" in entry)) {
           throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
         }
-        if (
-          entry.record.assignments.some((item) =>
-            isActiveForPr(item, claim.repository, claim.number) ||
-            ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
-              item.worktree === claim.path
-          ) ||
-          entry.record.repairCheckouts?.some((item) =>
-            !["consumed", "cancelled"].includes(item.status) &&
-            (item.path === claim.path ||
-              item.repository.toLowerCase() === claim.repository.toLowerCase() &&
-                item.number === claim.number)
-          )
-        ) {
+        if (holdsRepair(entry.record, claim)) {
           throw new DirectorRefusal("conflict", "The pull request already has active work");
         }
       }
@@ -1828,13 +1818,7 @@ export function reserveRepairCheckout(
           throw new DirectorRefusal("conflict", "The pull request is outside the run");
         }
         return await save(
-          {
-            ...record,
-            repairCheckouts: [...record.repairCheckouts ?? [], claim],
-            ...(record.startRefusals
-              ? { startRefusals: withoutRefusal(record, claim.repository, claim.number) }
-              : {}),
-          },
+          { ...record, repairCheckouts: [...record.repairCheckouts ?? [], claim] },
           options,
         );
       }, options);
@@ -1997,9 +1981,6 @@ export function claimPullRequestAction(
           item.number === request.number && item.status === "created"
         );
         if (checkout) checkout.status = "consumed";
-        if (next.startRefusals) {
-          next.startRefusals = withoutRefusal(next, request.repository, request.number);
-        }
         return { record: await save(next, options), key, handoffId };
       }, options);
     }, options);

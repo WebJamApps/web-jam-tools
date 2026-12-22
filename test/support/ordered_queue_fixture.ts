@@ -1,7 +1,8 @@
 /** Three pull requests awaiting review, listed newest first, for runs ordered oldest first. */
 import type { PrSelection } from "../../src/director/pr_handoff.ts";
+import type { StartCheck } from "../../src/director/queue_run.ts";
+import type { QueueItemEvidence } from "../../src/director/review_queue.ts";
 import { type DirectorOptions, startRun } from "../../src/director/run.ts";
-import { readRun } from "../../src/director/store.ts";
 import { SESSION_A, withDirectorFixture } from "./director_fixture.ts";
 
 export const ORDERED_REPO = "WebJamApps/web-jam-tools";
@@ -25,10 +26,10 @@ export function orderedQueueSource() {
   const row = (number: number) => rows.find((item) => item.number === number)!;
   /** Pull requests whose branch is behind, so the queue asks for a repair and not a review. */
   const behind = new Set<number>();
-  /** Change what the reviewer selection or the checkout answers for one pull request. */
+  /** Change what the reviewer selection answers for one pull request. */
   const selection = new Map<number, Partial<PrSelection>>();
-  const brokenCheckout = new Set<number>();
-  let selected = 0;
+  /** What the live start check answers for one pull request; the others can start. */
+  const checks = new Map<number, StartCheck | Error>();
   const source = {
     pullRequests: {
       open: () => Promise.resolve(structuredClone(rows)),
@@ -62,9 +63,12 @@ export function orderedQueueSource() {
         },
       });
     },
-    select: (_repo: string, number: number) => {
-      selected = number;
-      return Promise.resolve({
+    startable: ({ pullRequest }: QueueItemEvidence): Promise<StartCheck> => {
+      const check = checks.get(pullRequest.number) ?? { status: "startable" };
+      return check instanceof Error ? Promise.reject(check) : Promise.resolve(check);
+    },
+    select: (_repo: string, number: number) =>
+      Promise.resolve({
         eligible: true,
         workerSettingsVerified: true,
         contributors: ["Terra"],
@@ -74,15 +78,11 @@ export function orderedQueueSource() {
         reviewer: "Astra",
         reason: "Independent reviewer",
         ...selection.get(number),
-      });
-    },
-    checkout: () =>
-      brokenCheckout.has(selected)
-        ? Promise.reject(new Error("dirty checkout"))
-        : Promise.resolve("c".repeat(64)),
+      }),
+    checkout: () => Promise.resolve("c".repeat(64)),
     stopped: () => Promise.resolve(true),
   };
-  return { source, row, behind, selection, brokenCheckout };
+  return { source, row, behind, selection, checks };
 }
 
 export const reviewTarget = (number: number) => ({
@@ -100,7 +100,7 @@ export const withOrderedRun = (
     run: ReturnType<typeof orderedQueueSource> & {
       id: string;
       options: DirectorOptions;
-      refusals: () => Promise<Record<string, unknown>[]>;
+      sessionPath: string;
     },
   ) => Promise<void>,
 ): Promise<void> =>
@@ -118,10 +118,10 @@ export const withOrderedRun = (
       goal: "PRs",
       order: "oldest-first",
     }, options);
-    const refusals = async () => {
-      const saved = await readRun(id, options);
-      if (!("record" in saved)) throw new Error("The run cannot be read");
-      return saved.record.startRefusals ?? [];
-    };
-    await test({ ...orderedQueueSource(), id, options, refusals });
+    await test({
+      ...orderedQueueSource(),
+      id,
+      options,
+      sessionPath: fixture.sessionPath(SESSION_A),
+    });
   });

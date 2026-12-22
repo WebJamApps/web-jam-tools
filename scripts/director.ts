@@ -115,7 +115,7 @@ import {
   challengePrAttribution,
   type PrAttributionSource,
 } from "../src/director/pr_attribution.ts";
-import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
+import { githubPrHandoffSource, withStartCheck } from "../src/director/pr_handoff_source.ts";
 import { prepareDirectReview } from "../src/director/direct_review.ts";
 import { attestSmallFix, challengeSmallFix } from "../src/director/small_fix_assessment.ts";
 import {
@@ -588,9 +588,16 @@ export async function directorCommand(
       ? (issue: DirectorIssue) =>
         closedVerified(runId, issue, options.director, options.closedSource)
       : () => Promise.resolve(false));
+  const startChecked = (id: string, queue: QueueSource) =>
+    withStartCheck(id, queue, options.director, {
+      attribution: options.prAttributionSource,
+      pullRequests: options.pullRequests,
+      recoveryInspect: options.recoveryInspect,
+      repairPlace: options.repairCheckoutDependencies,
+    });
   const queueSource = options.queueSource ??
     (isRunId(runId ?? "")
-      ? githubQueueSource(runId, options.director, options.pullRequests)
+      ? startChecked(runId, githubQueueSource(runId, options.director, options.pullRequests))
       : undefined);
   interface PlanningPass {
     history: PrHistoryReader;
@@ -1090,7 +1097,7 @@ export async function directorCommand(
           discover: runDiscover,
           plan: readPlan,
           queue: options.queueSource ??
-            githubQueueSource(id, options.director, options.pullRequests),
+            startChecked(id, githubQueueSource(id, options.director, options.pullRequests)),
           inspect: options.recoveryInspect ?? localRecoverySource(options.director),
         };
       }, options.director)
@@ -1471,14 +1478,16 @@ export async function directorCommand(
     );
   }
   if (command === "prepare-repair-checkout" && rest.length === 3) {
-    const source = options.queueSource ??
+    const source = options.queueSource ?? startChecked(
+      runId,
       githubQueueSource(
         runId,
         options.director,
         options.pullRequests,
         localRecoverySource(options.director),
         true,
-      );
+      ),
+    );
     return await prepareRepairCheckout(
       runId,
       rest[1],

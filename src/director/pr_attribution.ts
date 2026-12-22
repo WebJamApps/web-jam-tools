@@ -26,6 +26,9 @@ export interface PrAttributionSource {
   read(ref: IssueRef): Promise<PrAttributionFacts>;
   label(author: string): Promise<string>;
 }
+/** The coordinator has not yet judged who wrote the pull request as it stands now. */
+export class ContributorJudgmentError extends Error {}
+
 interface ContributorJudgment {
   commit: string;
   source: string;
@@ -327,11 +330,11 @@ export async function assessedPrDetails(
     ) as PrAssessment[]
     : [];
   if (entries.length !== 1 || entries[0].sessionId !== record.coordinator.sessionId) {
-    throw new Error("A current contributor judgment is required");
+    throw new ContributorJudgmentError("A current contributor judgment is required");
   }
   const current = await challengePrAttribution(runId, ref, options, source);
   if (current.digest !== entries[0].digest || !Array.isArray(entries[0].contributors)) {
-    throw new Error("PR attribution evidence changed");
+    throw new ContributorJudgmentError("PR attribution evidence changed");
   }
   const contributors = [
     ...new Set(verifyJudgments(entries[0].contributors, current).map((item) => item.model)),

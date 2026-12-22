@@ -12,14 +12,19 @@ import type { RecoverySources } from "./recovery.ts";
 import {
   advanceRepairCheckout,
   type DirectorOptions,
-  recordStartRefusal,
   refreshCreatedRepairCheckout,
   refreshPullRequestRun,
   releaseRecoveryHold,
   releaseUnusedRepairCheckout,
   reserveRepairCheckout,
 } from "./run.ts";
-import { assignmentAllowances, hasBlockingQuestion, type RunRecord } from "./record.ts";
+import {
+  type Assignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
+  type RunRecord,
+} from "./record.ts";
+import { DirectorRefusal } from "./identity.ts";
 import { readRun, runPaths } from "./store.ts";
 import { agyCheckoutIdle } from "./terminal_capacity.ts";
 
@@ -107,21 +112,77 @@ export async function verifyRepairCheckout(
   return digest;
 }
 
-/** Prepare the checkout, saving why when an ordered run's oldest repair cannot start. */
-export async function prepareRepairCheckout(
-  ...given: Parameters<typeof createRepairCheckout>
-): ReturnType<typeof createRepairCheckout> {
-  try {
-    return await createRepairCheckout(...given);
-  } catch (error) {
-    const [runId, repository, number, , options] = given;
-    // A claim that got as far as local creation stays active, so it is not saved as a refusal.
-    await recordStartRefusal(runId, { repository, number, skill: "fix-pr" }, error, options);
-    throw error;
+/**
+ * Check, changing nothing, that the local clone can hold this repair. Return the stopped worker's
+ * checkout to reuse, or nothing when a new one can be created; refuse with the reason otherwise.
+ */
+export async function inspectRepairPlace(
+  runId: string,
+  repository: string,
+  number: number,
+  head: string,
+  options: DirectorOptions = {},
+  dependencies: RepairCheckoutDependencies = {},
+): Promise<{ assignment: Assignment; digest: string } | undefined> {
+  const home = (options.env ?? ((name: string) => Deno.env.get(name)))("HOME"),
+    repo = repository.split("/")[1];
+  if (!home || !repo) {
+    throw new DirectorRefusal("unreadable", "The local repository is unavailable");
   }
+  const directory = join(home, "WebJamApps", repo), path = `/tmp/fix-pr-${number}`;
+  const runGit = dependencies.git ?? git;
+  const origin = await runGit(directory, ["remote", "get-url", "origin"]);
+  if (origin.code !== 0 || !githubOriginMatches(origin.stdout, repository)) {
+    throw new DirectorRefusal("unreadable", "Repository origin is unverified");
+  }
+  if (await (dependencies.absent ?? absent)(path)) {
+    const ref = await runGit(directory, [
+      "show-ref",
+      "--verify",
+      "--quiet",
+      `refs/heads/fix-pr/${number}`,
+    ]);
+    if (ref.code !== 1) {
+      throw new DirectorRefusal("conflict", "The repair branch already exists or is unreadable");
+    }
+    return undefined;
+  }
+  const current = await readRun(runId, options);
+  if (!("record" in current)) throw new DirectorRefusal("unreadable", "The run cannot be read");
+  const prior = current.record.assignments.filter((assignment) =>
+    assignment.status === "completed" &&
+    assignment.skill === "fix-pr" &&
+    assignment.repository.toLowerCase() === repository.toLowerCase() &&
+    assignment.pullRequest?.number === number && assignment.worktree === path &&
+    !!assignment.worktreeDigest &&
+    assignment.endedReason === "Verified PR action result"
+  );
+  const verified = [];
+  for (const assignment of prior) {
+    const state = await (dependencies.inspectWorker ?? localRecoverySource(options))(assignment);
+    if (state.worker === "stopped" && state.worktree === "unchanged") verified.push(assignment);
+  }
+  if (verified.length !== 1) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The existing repair checkout has no unique verified stopped owner",
+    );
+  }
+  const digest = await verifyRepairCheckout(
+    repository,
+    number,
+    path,
+    head,
+    options,
+    dependencies,
+  );
+  if (digest !== verified[0].worktreeDigest) {
+    throw new DirectorRefusal("conflict", "The existing repair checkout changed");
+  }
+  return { assignment: verified[0], digest };
 }
 
-async function createRepairCheckout(
+export async function prepareRepairCheckout(
   runId: string,
   repository: string,
   number: number,
@@ -176,12 +237,15 @@ async function createRepairCheckout(
     if (JSON.stringify(current) !== JSON.stringify(initial)) {
       throw new Error("The PR changed before checkout");
     }
-    const runGit = dependencies.git ?? git;
-    const origin = await runGit(directory, ["remote", "get-url", "origin"]);
-    if (origin.code !== 0 || !githubOriginMatches(origin.stdout, repository)) {
-      throw new Error("Repository origin is unverified");
-    }
-    const branch = `fix-pr/${number}`;
+    const runGit = dependencies.git ?? git, branch = `fix-pr/${number}`;
+    const prior = await inspectRepairPlace(
+      runId,
+      repository,
+      number,
+      claim.head,
+      options,
+      dependencies,
+    );
     const check = async () => {
       const live = await source.pullRequests!.read(repository, number);
       if (
@@ -196,40 +260,10 @@ async function createRepairCheckout(
         throw new Error("The PR references changed");
       }
     };
-    if (!await (dependencies.absent ?? absent)(path)) {
-      const current = await readRun(runId, options);
-      if (!("record" in current)) throw new Error("The run cannot be read");
-      const prior = current.record.assignments.filter((assignment) =>
-        assignment.status === "completed" &&
-        assignment.skill === "fix-pr" &&
-        assignment.repository.toLowerCase() === repository.toLowerCase() &&
-        assignment.pullRequest?.number === number && assignment.worktree === path &&
-        !!assignment.worktreeDigest &&
-        assignment.endedReason === "Verified PR action result"
-      );
-      const verified = [];
-      for (const assignment of prior) {
-        const state = await (dependencies.inspectWorker ?? localRecoverySource(options))(
-          assignment,
-        );
-        if (state.worker === "stopped" && state.worktree === "unchanged") verified.push(assignment);
-      }
-      if (verified.length !== 1) {
-        throw new Error("The existing repair checkout has no unique verified stopped owner");
-      }
-      const digest = await verifyRepairCheckout(
-        repository,
-        number,
-        path,
-        claim.head,
-        options,
-        dependencies,
-      );
-      if (digest !== verified[0].worktreeDigest) {
-        throw new Error("The existing repair checkout changed");
-      }
+    if (prior) {
+      const { assignment, digest } = prior;
       await check();
-      const state = await (dependencies.inspectWorker ?? localRecoverySource(options))(verified[0]);
+      const state = await (dependencies.inspectWorker ?? localRecoverySource(options))(assignment);
       if (
         state.worker !== "stopped" || state.worktree !== "unchanged" ||
         await verifyRepairCheckout(repository, number, path, claim.head, options, dependencies) !==
@@ -241,13 +275,6 @@ async function createRepairCheckout(
       await advanceRepairCheckout(runId, claim.id, "reserved", "created", digest, options);
       return { claimId: claim.id, path, head: claim.head, baseTip: claim.baseTip };
     }
-    const ref = await runGit(directory, [
-      "show-ref",
-      "--verify",
-      "--quiet",
-      `refs/heads/${branch}`,
-    ]);
-    if (ref.code !== 1) throw new Error("The repair branch already exists or is unreadable");
     await check();
     await advanceRepairCheckout(runId, claim.id, "reserved", "fetching", undefined, options);
     phase = "fetching";

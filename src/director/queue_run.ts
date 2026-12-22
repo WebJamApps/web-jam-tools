@@ -3,7 +3,9 @@ import { BRANCH_CHECK_REASONS, BranchCheckError } from "./branch_target.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
+  availableQueueItems,
   type DirectorOptions,
+  holdingQuestions,
   orderedQueueDigest,
   queueLimitAuthorized,
   recordQueueSnapshot,
@@ -11,12 +13,57 @@ import {
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { hasBlockingQuestion, standingRefusal } from "./record.ts";
+import { hasBlockingQuestion, type RunRecord } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
   /** Read current refs, ancestry, repository version rules, checks, signed findings and ownership. */
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
+  /**
+   * Check, changing nothing, whether any worker could start this item's action now. Without this
+   * check an ordered run starts only its oldest available item.
+   */
+  startable?(item: QueueItemEvidence): Promise<StartCheck>;
+}
+
+export type StartCheck =
+  | { status: "startable" }
+  /** Nothing the coordinator does by itself would start it now, so the next item may start. */
+  | { status: "cannot-start"; reason: string }
+  /** The coordinator must finish this step before newer items may start. */
+  | { status: "needs-step"; reason: string };
+
+/** Mark, oldest first, each available item that cannot start now, up to the first that can. */
+async function markUnstartable(
+  record: RunRecord,
+  items: QueueItemDecision[],
+  evidence: readonly QueueItemEvidence[],
+  startable: NonNullable<QueueSource["startable"]>,
+): Promise<void> {
+  for (const item of availableQueueItems(record, items)) {
+    const facts = evidence.find(({ pullRequest }) =>
+      pullRequest.number === item.number &&
+      pullRequest.repository.toLowerCase() === item.repository.toLowerCase()
+    );
+    if (!facts) return;
+    let check: StartCheck;
+    try {
+      check = await startable(facts);
+    } catch (error) {
+      check = {
+        status: "cannot-start",
+        reason: error instanceof DirectorRefusal
+          ? error.message
+          : "The evidence needed to start it is unreadable",
+      };
+    }
+    if (check.status === "startable") return;
+    item.reason = `${
+      check.status === "needs-step" ? "Before this or a newer one starts" : "Cannot start now"
+    }: ${check.reason}`;
+    if (check.status === "needs-step") return;
+    item.cannotStart = true;
+  }
 }
 
 function safeFailureReason(reason: unknown): string {
@@ -160,8 +207,6 @@ export async function refreshReviewQueue(
           ? "Restart reconciliation holds this pull request"
           : "A pending decision blocks this pull request";
       }
-      const refusal = standingRefusal(saved.record, item);
-      if (refusal) item.reason = `Passed over after a refused start: ${refusal.reason}`;
     }
   }
   const uncertain = evaluated.uncertain +
@@ -181,6 +226,14 @@ export async function refreshReviewQueue(
       (rank.get(`${a.repository.toLowerCase()}#${a.number}`) ?? Infinity) -
       (rank.get(`${b.repository.toLowerCase()}#${b.number}`) ?? Infinity)
     );
+    if (source.startable) {
+      await markUnstartable(
+        saved.record,
+        result.items,
+        evidence,
+        (item) => source.startable!(item),
+      );
+    }
   }
   const invalidReceipts = (saved.record.reviewReceipts ?? []).filter((receipt) => {
     const index = references.findIndex((target) =>
@@ -210,7 +263,7 @@ export async function refreshReviewQueue(
     repairCheckouts: saved.record.repairCheckouts,
     ...(saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first"
       ? {
-        pendingQuestions: saved.record.pendingQuestions,
+        pendingQuestions: holdingQuestions(saved.record),
         recoveryHolds: saved.record.recoveryHolds,
       }
       : {}),

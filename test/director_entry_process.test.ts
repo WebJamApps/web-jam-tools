@@ -370,24 +370,21 @@ for (const scope of ["urgent", "epic"] as const) {
       await Deno.mkdir(sessions, { recursive: true });
       const transcript = join(sessions, `rollout-${SESSION_A}.jsonl`);
       await Deno.copyFile(fx.sessionPath(SESSION_A), transcript);
-      const now = new Date(), reset = Math.floor(now.getTime() / 1000) + 3600;
-      for (
-        const event of [
-          { type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "high" } },
-          {
-            type: "event_msg",
-            timestamp: now.toISOString(),
-            payload: {
-              type: "token_count",
-              rate_limits: {
-                limit_id: "codex",
-                primary: { used_percent: 10, window_minutes: 300, resets_at: reset },
-                secondary: { used_percent: 10, window_minutes: 10080, resets_at: reset },
-              },
-            },
+      const reset = Math.floor(Date.now() / 1000) + 3600;
+      const usage = () => ({
+        type: "event_msg",
+        timestamp: new Date().toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            primary: { used_percent: 10, window_minutes: 300, resets_at: reset },
+            secondary: { used_percent: 10, window_minutes: 10080, resets_at: reset },
           },
-        ]
-      ) await Deno.writeTextFile(transcript, JSON.stringify(event) + "\n", { append: true });
+        },
+      });
+      const turn = { type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "high" } };
+      await Deno.writeTextFile(transcript, JSON.stringify(turn) + "\n", { append: true });
       await Deno.writeTextFile(
         join(codexHome, "models_cache.json"),
         JSON.stringify({
@@ -537,11 +534,12 @@ for (const scope of ["urgent", "epic"] as const) {
         stderr: "null",
       }).output();
       assertEquals(started.code, 0);
-      // Each installed command may wait behind other coverage workers. Capture
-      // a new listing at the point of use, with the same production freshness checks.
+      // Each installed command may wait behind other coverage workers. Capture a new listing and
+      // usage reading at the point of use, with the same production freshness checks.
       const listWorkers = async (completed?: string) => {
         const call_id = crypto.randomUUID();
         const events = [
+          usage(),
           {
             type: "response_item",
             payload: {

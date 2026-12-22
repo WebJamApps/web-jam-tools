@@ -12,7 +12,6 @@ import {
   recordOutcome,
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
-  recordStartRefusal,
   refreshPullRequestRun,
 } from "./run.ts";
 import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
@@ -64,6 +63,7 @@ export interface PrHandoffSource {
   /** Verify that the earlier target tip is an ancestor of the current target tip. */
   baseAdvanced?: (repository: string, oldTip: string, newTip: string) => Promise<void>;
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
+  startable?: import("./queue_run.ts").QueueSource["startable"];
   select(
     repository: string,
     number: number,
@@ -348,7 +348,6 @@ export async function preparePrHandoff(
   const prefix = target.worker.tool === "codex" ? "$" : "/";
   const handoffId = crypto.randomUUID();
   const key = `pr:${target.repository}#${target.number}`;
-  let requestFault = false;
   const inspect = async () => {
     const item = await source.inspect(target.repository, target.number);
     if (
@@ -383,8 +382,6 @@ export async function preparePrHandoff(
       (target.skill === "fix-pr" &&
         !["fix-small", "fix-implementer", "repair-base"].includes(decision.action))
     ) {
-      // The request itself is wrong, which says nothing about whether this pull request can start.
-      requestFault = true;
       throw new DirectorRefusal(
         "conflict",
         "The current finding, worker or independent reviewer is ineligible",
@@ -405,11 +402,8 @@ export async function preparePrHandoff(
   try {
     initial = await inspect();
   } catch (error) {
-    const refusal = error instanceof DirectorRefusal
-      ? error
-      : new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
-    if (!requestFault) await recordStartRefusal(runId, target, refusal, options);
-    throw refusal;
+    if (error instanceof DirectorRefusal) throw error;
+    throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
   }
   const handoff = target.skill === "fix-pr"
     ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}, PR ${target.repository}#${target.number}, reserved checkout ${target.worktree}. Wait for the coordinator to observe your actual session and model, verify this assignment with director:resolve-repair, and return the verified target before making any edits. Do not edit files, start another worker, ask Josh for a standalone command, or fall back to a standalone target call while waiting. The assigned worktree is already claimed and verified for this repair. Reuse it; do not remove, reset, recreate, or clean up the worktree or branch. After the coordinator returns the verified target for this handoff, prepare and check the repair and its signed fix comment there. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
@@ -441,10 +435,7 @@ export async function preparePrHandoff(
     },
     handoffId,
     options,
-  ).catch(async (error) => {
-    await recordStartRefusal(runId, target, error, options);
-    throw error;
-  });
+  );
   try {
     const current = await inspect();
     if (JSON.stringify(current) !== JSON.stringify(initial)) throw new Error("PR evidence changed");

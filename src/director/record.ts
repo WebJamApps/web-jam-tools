@@ -415,20 +415,6 @@ export interface RunRecord {
     release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
-  /** The latest refused start of each pull request in an ordered run, so newer ones can proceed. */
-  startRefusals?: Array<{
-    repository: string;
-    number: number;
-    /** The queue action and references that were refused; the refusal ends when one changes. */
-    action: string;
-    head: string;
-    baseBranch: string;
-    baseTip: string;
-    reason: string;
-    refusedAt: string;
-    /** What could free a place, allowance or reviewer: the refusal ends when one of these does. */
-    waitingOn: string[];
-  }>;
   reviewReceipts?: Array<
     {
       repository: string;
@@ -1449,27 +1435,6 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       }
       ids.add(id);
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
-    }
-  }
-  if (value.startRefusals !== undefined) {
-    const seen = new Set<string>();
-    for (const refusal of objects(value.startRefusals, "startRefusals")) {
-      const repository = text(refusal.repository, "startRefusals.repository");
-      const number = positiveInt(refusal.number, "startRefusals.number");
-      const key = `${repository.toLowerCase()}#${number}`;
-      if (
-        !KEY_RE.test(key) || seen.has(key) ||
-        !/^[0-9a-f]{40}$/i.test(text(refusal.head, "startRefusals.head")) ||
-        !/^[0-9a-f]{40}$/i.test(text(refusal.baseTip, "startRefusals.baseTip")) ||
-        !Array.isArray(refusal.waitingOn) ||
-        refusal.waitingOn.some((holder: unknown) => typeof holder !== "string" || !holder)
-      ) {
-        fail("startRefusals", "invalid or duplicate refusal");
-      }
-      for (const name of ["action", "baseBranch", "reason", "refusedAt"]) {
-        text(refusal[name], `startRefusals.${name}`);
-      }
-      seen.add(key);
     }
   }
   if (value.reviewReceipts !== undefined) {
@@ -2552,39 +2517,6 @@ export function hasBlockingQuestion(
 ): boolean {
   return record.pendingQuestions.some((question) =>
     blocksAssignmentQuestion(question, key, allowance)
-  );
-}
-
-/** Running work, unanswered allowance questions and usage limits, each of which holds capacity. */
-export function capacityHolders(
-  record: Pick<RunRecord, "assignments" | "pendingQuestions" | "usageLimits">,
-): string[] {
-  return [
-    ...record.assignments.filter((item) => ACTIVE_STATUSES.includes(item.status))
-      .map((item) => `handoff:${item.handoffs.at(-1)?.id ?? item.key}`),
-    ...record.pendingQuestions.filter((item) => item.allowance && !item.answer)
-      .map((item) => `question:${item.id}`),
-    ...(record.usageLimits ?? []).filter((item) => !item.resolvedAt)
-      .map((item) => `limit:${item.id}`),
-  ];
-}
-
-/** The refusal that still applies to a pull request; omit `action` where the queue is not read. */
-export function standingRefusal(
-  record: RunRecord,
-  target: { repository: string; number: number; action?: string },
-): NonNullable<RunRecord["startRefusals"]>[number] | undefined {
-  const same = (item: { repository: string; number: number }) =>
-    item.repository.toLowerCase() === target.repository.toLowerCase() &&
-    item.number === target.number;
-  const tracked = record.pullRequests?.find((item) => same(item.pullRequest));
-  const holders = capacityHolders(record);
-  return record.startRefusals?.find((item) =>
-    same(item) && tracked?.pullRequest.state === "open" &&
-    tracked.pullRequest.head === item.head &&
-    tracked.pullRequest.baseBranch === item.baseBranch && tracked.baseTip === item.baseTip &&
-    (target.action === undefined || target.action === item.action) &&
-    item.waitingOn.every((holder) => holders.includes(holder))
   );
 }
 
