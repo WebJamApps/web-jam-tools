@@ -161,7 +161,7 @@ Options:
   --from <label>             Source label to replace (default: Hydrogen)
   --to <label>               Target canonical label in labels.yaml (default: Helium)
   --repo <name>              Restrict to one schema repo (repeatable; default: all 8 schema repos)
-  --state <path>             JSON state ledger for resumable transfer and retire verification
+  --state <path>             Progress file for resumable transfer, required for retire
   --coordinate <repo#num>    Allow transferring a specific active-owner or mixed-model issue (repeatable)
   --schema <path>            Path to labels.yaml (default: skills/fix-labels/labels.yaml)
   --json                     Print machine-readable JSON output
@@ -188,7 +188,7 @@ complete-set readback verification. Rechecks state, labels, and active owners im
 before each edit, preserves unrelated labels including Josh, skips closed issues and
 already-verified changes on restart, and rescans moving queues.`,
   retire:
-    `Usage: deno task fix-labels:migrate retire [--from <label>] [--to <label>] [--repo <name>] [--state <path>] [--schema <path>] [--json]
+    `Usage: deno task fix-labels:migrate retire --state <path> [--from <label>] [--to <label>] [--repo <name>] [--schema <path>] [--json]
 
 Performs a fresh paginated rescan of every target repository and deletes --from only when
 zero open issues remain and all tracked records are reconciled. Verifies --from absence
@@ -505,14 +505,18 @@ export async function loadMigrationState(
   from: string,
   to: string,
   deps: MigrateDeps,
+  requireExisting = false,
 ): Promise<MigrationState> {
+  if (requireExisting && !statePath) {
+    throw new Error("retire requires --state with an existing transfer ledger");
+  }
   if (!statePath) return emptyState(from, to);
   const readTextFile = deps.readTextFile ?? Deno.readTextFile;
   let raw: string;
   try {
     raw = await readTextFile(statePath);
   } catch (err) {
-    if (err instanceof Deno.errors.NotFound) {
+    if (!requireExisting && err instanceof Deno.errors.NotFound) {
       return emptyState(from, to);
     }
     throw new Error(
@@ -531,6 +535,12 @@ export async function loadMigrationState(
   const state = parsed as Partial<MigrationState>;
   if (state.version !== 1 || typeof state.from !== "string" || typeof state.to !== "string") {
     throw new Error(`state file ${statePath} has unsupported format`);
+  }
+  if (
+    requireExisting &&
+    (!state.issues || typeof state.issues !== "object" || Array.isArray(state.issues))
+  ) {
+    throw new Error("retire requires an intact issue ledger");
   }
   if (state.from !== from || state.to !== to) {
     throw new Error(
@@ -880,10 +890,13 @@ export async function runTransfer(
               computeExpectedLabels(live.labels, replacements[0], opts.to),
               prior.expectedLabels,
             );
-          const observed = sourcePresent
-            ? computeExpectedLabels(live.labels, opts.from, opts.to)
-            : live.labels;
-          if (!reassigned && !sameLabelSet(observed, prior.expectedLabels)) {
+          // A retry may include new labels, but must never overlook a lost label.
+          const intact = sourcePresent &&
+            prior.beforeLabels.every((label) => hasLabel(live.labels, label));
+          if (
+            !reassigned &&
+            (sourcePresent ? !intact : !sameLabelSet(live.labels, prior.expectedLabels))
+          ) {
             const reason =
               "Live labels do not match the pending transfer. Reconcile the full label set before retrying.";
             state.issues[key] = {
@@ -1119,7 +1132,7 @@ export async function runRetire(
   const toCanonical = resolveTargetCanonicalLabel(schema, opts, targetRepos);
   const runner = deps.runner ?? runGhCommand;
   const now = deps.now ?? (() => new Date());
-  const state = await loadMigrationState(opts.statePath, opts.from, opts.to, deps);
+  const state = await loadMigrationState(opts.statePath, opts.from, opts.to, deps, true);
   const results: RepoRetireResult[] = [];
   let ok = true;
 

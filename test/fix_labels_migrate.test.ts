@@ -537,6 +537,16 @@ Deno.test("eight repositories end-to-end: preview, create, paginated transfer, m
     assertEquals(service.labelCreateCalls.length, 8);
 
     // Retire before transfer MUST refuse repos with open Hydrogen issues!
+    await Deno.writeTextFile(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        from: "Hydrogen",
+        to: "Helium",
+        issues: {},
+        retiredRepos: {},
+      }),
+    );
     const earlyRetire = await runRetire(
       schema,
       parseMigrateArgs(["retire", "--repo", "web-jam-tools", "--state", statePath]),
@@ -952,6 +962,7 @@ Deno.test("interrupted write, missing readback, half-migrated label, changed ass
     await Deno.writeTextFile(statePath, JSON.stringify(rawState, null, 2));
 
     // Recover readback for #72 and run second transfer execution!
+    service.getIssue("web-jam-tools", 70)!.labels.push("Urgent");
     failReadback72 = false;
     const editsBeforeRun2 = service.editCalls.length;
     const t2 = await runTransfer(
@@ -963,6 +974,10 @@ Deno.test("interrupted write, missing readback, half-migrated label, changed ass
     // #70 retried and verified; #71 and #72 reconciled as alreadyMigrated with ZERO duplicate writes;
     // #75 reconciled as skippedChanged (kept Opus, never given Helium); #73 and #74 skipped cleanly!
     assertEquals(t2.repos[0].verified, [70]);
+    assertEquals(
+      sameLabelSet(service.getIssue("web-jam-tools", 70)!.labels, ["Helium", "Josh", "Urgent"]),
+      true,
+    );
     assertEquals(t2.repos[0].alreadyMigrated.sort((a, b) => a - b), [71, 72]);
     assertEquals(t2.repos[0].skippedChanged, [75]);
     assertEquals(service.editCalls.length - editsBeforeRun2, 1); // ONLY #70 was edited in Run 2!
@@ -1286,7 +1301,7 @@ Deno.test("create updates drifted target label, --json emits clean JSON, and ret
     // Retire refuses when target Helium label is missing (TimShermanMusic never ran create).
     const rMissing = await runRetire(
       schema,
-      parseMigrateArgs(["retire", "--repo", "TimShermanMusic"]),
+      parseMigrateArgs(["retire", "--repo", "TimShermanMusic", "--state", statePath]),
       deps,
     );
     assertEquals(rMissing.ok, false);
@@ -1314,6 +1329,15 @@ Deno.test("create updates drifted target label, --json emits clean JSON, and ret
     assertEquals(rUnreconciled.ok, false);
     assertEquals(rUnreconciled.repos[0].status, "blocked-unreconciled");
 
+    await Deno.remove(statePath);
+    for (const args of [[], ["--state", statePath]]) {
+      const result = await withConsole(() =>
+        main(["retire", "--repo", "TimShermanMusic", ...args], deps)
+      );
+      assertEquals(result.code, 1);
+      assertEquals(service.labelsByRepo.TimShermanMusic.some((l) => l.name === "Hydrogen"), true);
+    }
+    await Deno.writeTextFile(statePath, JSON.stringify(stateObj));
     const issue = service.getIssue("TimShermanMusic", 81)!;
     const scoped = ["--repo", "TimShermanMusic", "--state", statePath];
     const transfer = () => runTransfer(schema, parseMigrateArgs(["transfer", ...scoped]), deps);
@@ -1496,7 +1520,22 @@ Deno.test("human-readable reports and error paths: create failure, retire readba
   assertStringIncludes(trText, "held #91: conflicting model labels");
 
   // Retire on AppersonAuto fails post-delete readback loudly because Hydrogen was not actually removed.
-  const ret = await withConsole(() => main(["retire", "--repo", "AppersonAuto"], deps));
+  const ret = await withConsole(() =>
+    main(["retire", "--repo", "AppersonAuto", "--state", "fixture.json"], {
+      ...deps,
+      writeTextFile: () => Promise.resolve(),
+      readTextFile: () =>
+        Promise.resolve(
+          JSON.stringify({
+            version: 1,
+            from: "Hydrogen",
+            to: "Helium",
+            issues: {},
+            retiredRepos: {},
+          }),
+        ),
+    })
+  );
   assertEquals(ret.code, 1);
   assertStringIncludes(ret.logs.join("\n"), "AppersonAuto: failed");
 
