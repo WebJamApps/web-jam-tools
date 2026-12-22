@@ -17,7 +17,6 @@ function signature(items: readonly TrackedPullRequest[]): string {
       repository: pullRequest.repository.toLowerCase(),
       number: pullRequest.number,
       title: pullRequest.title,
-      createdAt: pullRequest.createdAt,
       state: pullRequest.state,
       draft: pullRequest.draft,
       owner: pullRequest.owner,

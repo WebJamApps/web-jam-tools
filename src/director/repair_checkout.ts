@@ -12,6 +12,7 @@ import type { RecoverySources } from "./recovery.ts";
 import {
   advanceRepairCheckout,
   type DirectorOptions,
+  recordStartRefusal,
   refreshCreatedRepairCheckout,
   refreshPullRequestRun,
   releaseRecoveryHold,
@@ -83,7 +84,21 @@ export async function verifyRepairCheckout(
   return digest;
 }
 
+/** Prepare the checkout, saving why when an ordered run's oldest repair cannot start. */
 export async function prepareRepairCheckout(
+  ...given: Parameters<typeof createRepairCheckout>
+): ReturnType<typeof createRepairCheckout> {
+  try {
+    return await createRepairCheckout(...given);
+  } catch (error) {
+    const [runId, repository, number, , options] = given;
+    // A claim that got as far as local creation stays active, so it is not saved as a refusal.
+    await recordStartRefusal(runId, { repository, number, skill: "fix-pr" }, error, options);
+    throw error;
+  }
+}
+
+async function createRepairCheckout(
   runId: string,
   repository: string,
   number: number,

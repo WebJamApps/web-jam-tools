@@ -35,6 +35,7 @@ import {
   assignmentKey,
   type AssignmentProgress,
   beginContinuation,
+  capacityHolders,
   consumeApproval,
   type CoordinatorRecord,
   endAssignment,
@@ -56,6 +57,7 @@ import {
   type RunScope,
   setAssignmentProgress,
   type StaleIntent,
+  standingRefusal,
   takeOver,
   type TerminalOrigin,
   type TransferIntent,
@@ -719,6 +721,7 @@ function changeRun(
           "repairCheckouts",
           "recoveryReceiptHolds",
           "pullRequests",
+          "startRefusals",
           "reviewReceipts",
           "reviewPosts",
           "reviewQueue",
@@ -1161,11 +1164,17 @@ export async function refreshPullRequestRun(
           item.baseTip === receipt.baseTip
         )
       );
-      return {
+      const next = {
         ...record,
         pullRequests: tracked,
         ...(retained ? { reviewReceipts: retained } : {}),
       };
+      if (next.startRefusals) {
+        next.startRefusals = next.startRefusals.filter((item) =>
+          standingRefusal(next, { repository: item.repository, number: item.number })
+        );
+      }
+      return next;
     },
     true,
     options,
@@ -1498,13 +1507,16 @@ export function orderedQueueDigest(record: RunRecord): Promise<string> {
   }));
 }
 
-/** An ordered run may start only the first eligible, unowned item in its refreshed queue. */
+/**
+ * An ordered run may start only the first eligible, unowned item in its refreshed queue. An item
+ * whose start was refused lets newer ones proceed, and may itself be tried again at any time.
+ */
 async function requireOldestQueued(
   record: RunRecord,
   repository: string,
   number: number,
-): Promise<void> {
-  if (record.scope.kind !== "prs" || record.scope.order !== "oldest-first") return;
+): Promise<import("./review_queue.ts").QueueItemDecision | undefined> {
+  if (record.scope.kind !== "prs" || record.scope.order !== "oldest-first") return undefined;
   const queue = record.reviewQueue as
     | { items?: import("./review_queue.ts").QueueItemDecision[]; orderedPullRequests?: string }
     | undefined;
@@ -1522,7 +1534,7 @@ async function requireOldestQueued(
       "The ordered PR queue must be refreshed before starting work",
     );
   }
-  const available = queue.items.find((item) => {
+  const available = queue.items.filter((item) => {
     if (!["review", "repair-base", "fix-small", "fix-implementer"].includes(item.action)) {
       return false;
     }
@@ -1540,12 +1552,64 @@ async function requireOldestQueued(
         checkout.number === item.number
       );
   });
-  if (
-    !available || available.repository.toLowerCase() !== repository.toLowerCase() ||
-    available.number !== number
-  ) {
+  const index = available.findIndex((item) =>
+    item.repository.toLowerCase() === repository.toLowerCase() && item.number === number
+  );
+  if (index < 0 || available.slice(0, index).some((item) => !standingRefusal(record, item))) {
     throw new DirectorRefusal("conflict", "The target is not the oldest eligible pull request");
   }
+  return available[index];
+}
+
+const withoutRefusal = (record: RunRecord, repository: string, number: number) =>
+  record.startRefusals?.filter((item) =>
+    item.repository.toLowerCase() !== repository.toLowerCase() || item.number !== number
+  );
+
+/**
+ * Save why the pull request whose turn it was could not start, so that an ordered run shows the
+ * reason and moves on. A target out of turn, or a skill its queue action does not call for, says
+ * nothing about the pull request and is not saved. The caller still reports its own refusal.
+ */
+export async function recordStartRefusal(
+  runId: string,
+  target: { repository: string; number: number; skill: "fix-pr" | "pr-review" },
+  refusal: unknown,
+  options: DirectorOptions = {},
+): Promise<void> {
+  try {
+    await changeRun(
+      runId,
+      async (record) => {
+        const item = await requireOldestQueued(record, target.repository, target.number);
+        const tracked = record.pullRequests?.find(({ pullRequest }) =>
+          pullRequest.repository.toLowerCase() === target.repository.toLowerCase() &&
+          pullRequest.number === target.number
+        );
+        if (
+          !item || !tracked?.baseTip ||
+          (item.action === "review") !== (target.skill === "pr-review")
+        ) return record;
+        const message = refusal instanceof Error ? refusal.message : String(refusal);
+        return {
+          ...record,
+          startRefusals: [...withoutRefusal(record, target.repository, target.number) ?? [], {
+            repository: tracked.pullRequest.repository,
+            number: target.number,
+            action: item.action,
+            head: tracked.pullRequest.head,
+            baseBranch: tracked.pullRequest.baseBranch,
+            baseTip: tracked.baseTip,
+            reason: message.replace(/\s+/g, " ").trim().slice(0, 300) || "The start was refused",
+            refusedAt: nowIso(options),
+            waitingOn: capacityHolders(record),
+          }],
+        };
+      },
+      true,
+      options,
+    );
+  } catch { /* Out of turn, or the run changed owner: the pull request itself was not refused. */ }
 }
 
 /** Claim an exact PR before any worktree creation, under the same lock as PR handoffs. */
@@ -1613,7 +1677,13 @@ export function reserveRepairCheckout(
           throw new DirectorRefusal("conflict", "The pull request is outside the run");
         }
         return await save(
-          { ...record, repairCheckouts: [...record.repairCheckouts ?? [], claim] },
+          {
+            ...record,
+            repairCheckouts: [...record.repairCheckouts ?? [], claim],
+            ...(record.startRefusals
+              ? { startRefusals: withoutRefusal(record, claim.repository, claim.number) }
+              : {}),
+          },
           options,
         );
       }, options);
@@ -1776,6 +1846,9 @@ export function claimPullRequestAction(
           item.number === request.number && item.status === "created"
         );
         if (checkout) checkout.status = "consumed";
+        if (next.startRefusals) {
+          next.startRefusals = withoutRefusal(next, request.repository, request.number);
+        }
         return { record: await save(next, options), key, handoffId };
       }, options);
     }, options);

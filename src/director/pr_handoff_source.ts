@@ -32,6 +32,7 @@ import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
+import { DirectorRefusal } from "./identity.ts";
 import type { DirectorOptions } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { invocationDigest } from "./invocation.ts";
@@ -181,7 +182,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           exclude,
         });
         if (terminalReport.remaining < 1) {
-          throw new Error(
+          throw new DirectorRefusal(
+            "conflict",
             terminalReport.waitReason
               ? `No workstream place is available: ${terminalReport.waitReason}`
               : "No workstream place is available",
@@ -339,7 +341,13 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         reviewer: reviewer ?? "",
         contributors,
         ...(implementer ? { implementer } : {}),
-        reason: "Current signed contributor assessment and independent reviewer",
+        reason: !eligible
+          ? "This worker cannot take the action independently of the contributors"
+          : !available
+          ? "The worker's allowance is unavailable"
+          : !reviewerAvailable
+          ? "The later reviewer's allowance is unavailable"
+          : "Current signed contributor assessment and independent reviewer",
       };
     },
     async checkout(repository, worktree, expectedHead, skill) {

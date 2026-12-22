@@ -22,68 +22,15 @@ import {
 } from "../scripts/resolve-fix-pr-target.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import { ORDERED_REPO, orderedQueueSource, reviewTarget } from "./support/ordered_queue_fixture.ts";
 
 Deno.test("ordered queue skips a pending decision and hands off the oldest eligible PR", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools oldest first");
     let options = fixture.options(SESSION_A);
-    const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
-    const rows = [3, 2, 1].map((number) => ({
-      repository: repo,
-      number,
-      title: `PR ${number}`,
-      state: "open" as const,
-      draft: false,
-      owner: "author",
-      headRepository: repo,
-      head,
-      base,
-      baseBranch: "dev",
-      createdAt: `2020-01-0${number}T00:00:00Z`,
-    }));
-    const source = {
-      pullRequests: {
-        open: () => Promise.resolve(rows),
-        read: (_repo: string, number: number) =>
-          Promise.resolve(rows.find((p) => p.number === number)!),
-        baseTip: () => Promise.resolve(base),
-      },
-      inspect: (_repo: string, number: number) =>
-        Promise.resolve({
-          pullRequest: rows.find((p) => p.number === number)!,
-          currentBaseTip: base,
-          activeAuthor: false,
-          repairInProgress: false,
-          repairAccess: "allowed" as const,
-          branch: { head, baseTip: base, state: "current" as const },
-          version: { head, baseTip: base, state: "not-applicable" as const },
-          review: {
-            findings: { reviews: [], comments: [] },
-            head,
-            reviewedHead: head,
-            baseTip: base,
-            reviewedBaseTip: base,
-            reviewer: "Astra",
-            independent: true,
-            checks: "passed" as const,
-            mergeable: "clean" as const,
-          },
-        }),
-      select: () =>
-        Promise.resolve({
-          eligible: true,
-          workerSettingsVerified: true,
-          contributors: ["Terra"],
-          model: "gpt-6.3-astra",
-          skill: "pr-review" as const,
-          action: "review" as const,
-          reviewer: "Astra",
-          reason: "Independent reviewer",
-        }),
-      checkout: () => Promise.resolve("c".repeat(64)),
-      stopped: () => Promise.resolve(true),
-    };
+    const repo = ORDERED_REPO;
+    const { source } = orderedQueueSource();
     const run = await startRun({
       kind: "prs",
       repository: repo,
@@ -121,14 +68,7 @@ Deno.test("ordered queue skips a pending decision and hands off the oldest eligi
     const queue = await refreshReviewQueue(run.runId, source, undefined, options);
     assertEquals(queue.items.map((item) => item.number), [1, 2, 3]);
     assertEquals(queue.items[0].action, "blocked");
-    const target = {
-      repository: repo,
-      number: 3,
-      skill: "pr-review" as const,
-      worker: { tool: "codex" as const, model: "gpt-6.3-astra", effort: "high" },
-      worktree: "/tmp/fixture",
-      instructions: "Review independently.",
-    };
+    const target = reviewTarget(3);
     await assertRejects(
       () => preparePrHandoff(run.runId, target, source, options),
       Error,

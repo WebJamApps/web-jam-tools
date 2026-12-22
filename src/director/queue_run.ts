@@ -11,7 +11,7 @@ import {
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { hasBlockingQuestion } from "./record.ts";
+import { hasBlockingQuestion, standingRefusal } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
@@ -160,6 +160,8 @@ export async function refreshReviewQueue(
           ? "Restart reconciliation holds this pull request"
           : "A pending decision blocks this pull request";
       }
+      const refusal = standingRefusal(saved.record, item);
+      if (refusal) item.reason = `Passed over after a refused start: ${refusal.reason}`;
     }
   }
   const uncertain = evaluated.uncertain +
