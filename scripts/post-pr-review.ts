@@ -14,6 +14,8 @@
  * at all, by construction (§4 of the design document).
  */
 import {
+  checkSignersOnRoster,
+  closingReviewer,
   isAlreadyReviewedAtHeadSha,
   rewriteSigningLines,
   runFormGuards,
@@ -63,6 +65,7 @@ export interface Deps {
   readFileText: (path: string) => Promise<string>;
   runCmd: RunCmd;
   sleep?: (ms: number) => Promise<void>;
+  createPrScriptPath?: string;
   directorPost?: {
     capture: typeof import("../src/director/review_post.ts").captureReviewPost;
     save: typeof import("../src/director/review_post.ts").saveReviewPost;
@@ -104,6 +107,12 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   const formResult = runFormGuards(body, { requireReviewHeader: true, requireReviewerLine: true });
   if (!formResult.ok) {
     console.error(formResult.error);
+    return 1;
+  }
+  const signer = [closingReviewer(body)];
+  const roster = await checkSignersOnRoster(signer, deps.runCmd, deps.createPrScriptPath);
+  if (!roster.ok) {
+    console.error(roster.error);
     return 1;
   }
 

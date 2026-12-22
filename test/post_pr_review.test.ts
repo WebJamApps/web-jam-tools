@@ -61,7 +61,7 @@ Deno.test("agy review refuses missing identity before any GitHub call", () =>
     assertEquals(calls, []);
   }));
 
-const REVIEWER_LINE = "🤖 Reviewed by Claude Code — Claude Sonnet 5.5";
+const REVIEWER_LINE = "🤖 Reviewed by Claude Code — Claude Opus";
 
 function fakeDeps(overrides: Partial<Deps> = {}): Deps {
   return {
@@ -264,6 +264,9 @@ Deno.test("post-pr-review: a transient failure is retried and succeeds", async (
             stdout: JSON.stringify({ last_review_sha: null, head_sha: "abc" }),
             stderr: "",
           });
+        }
+        if (cmd.includes("--check-author")) {
+          return Promise.resolve({ code: 0, stdout: "", stderr: "" });
         }
         reviewAttempts++;
         if (reviewAttempts < 2) {
