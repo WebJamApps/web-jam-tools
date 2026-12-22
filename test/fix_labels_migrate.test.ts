@@ -996,6 +996,108 @@ Deno.test("interrupted write, missing readback, half-migrated label, changed ass
   }
 });
 
+Deno.test("a repository with nothing to move still writes the ledger retire needs", async () => {
+  const schema = await loadSchema(LABELS_YAML_PATH);
+  const service = new FakeGitHubService(allRepos(schema));
+  const deps = { runner: service.runner, sleep: NO_SLEEP };
+  const dir = await Deno.makeTempDir();
+  const scoped = ["--repo", "JaMmusic", "--state", `${dir}/state.json`];
+  try {
+    await runCreate(schema, parseMigrateArgs(["create", "--repo", "JaMmusic"]), deps);
+    const transfer = await runTransfer(schema, parseMigrateArgs(["transfer", ...scoped]), deps);
+    assertEquals(transfer.ok, true);
+    const retire = await runRetire(schema, parseMigrateArgs(["retire", ...scoped]), deps);
+    assertEquals(retire.repos[0].status, "retired");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("labels added after an unconfirmed write do not strand the issue", async () => {
+  const schema = await loadSchema(LABELS_YAML_PATH);
+  let readbackDown = true;
+  const service = new FakeGitHubService(allRepos(schema), {
+    onReadBack: (_repo, _num, readCount) =>
+      readbackDown && readCount >= 2 ? { code: 1, stdout: "", stderr: "HTTP 503" } : undefined,
+  });
+  for (const number of [5, 6]) {
+    service.addIssue("JaMmusic", {
+      number,
+      state: "open",
+      labels: ["Hydrogen", "Josh"],
+      body: "",
+    });
+  }
+  const deps = { runner: service.runner, sleep: NO_SLEEP };
+  const dir = await Deno.makeTempDir();
+  const scoped = ["--repo", "JaMmusic", "--state", `${dir}/state.json`];
+  const transfer = () => runTransfer(schema, parseMigrateArgs(["transfer", ...scoped]), deps);
+  const retire = () => runRetire(schema, parseMigrateArgs(["retire", ...scoped]), deps);
+  try {
+    await runCreate(schema, parseMigrateArgs(["create", "--repo", "JaMmusic"]), deps);
+    assertEquals((await transfer()).ok, false);
+    readbackDown = false;
+    service.getIssue("JaMmusic", 5)!.labels.push("Urgent");
+    // #6 gained a label but lost Josh, so it stays held.
+    service.getIssue("JaMmusic", 6)!.labels = ["Helium", "Urgent"];
+
+    const retry = await transfer();
+    assertEquals(retry.repos[0].alreadyMigrated, [5]);
+    assertEquals(retry.repos[0].failed.map((f) => f.number), [6]);
+    assertEquals((await retire()).repos[0].status, "blocked-unreconciled");
+
+    service.getIssue("JaMmusic", 6)!.labels.push("Josh");
+    assertEquals((await retire()).repos[0].status, "retired");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("a reassigned issue with an added label is still recognized", async () => {
+  const schema = await loadSchema(LABELS_YAML_PATH);
+  const service = new FakeGitHubService(allRepos(schema));
+  service.addIssue("JaMmusic", {
+    number: 7,
+    state: "open",
+    labels: ["Josh", "Opus", "Urgent"],
+    body: "",
+  });
+  const deps = { runner: service.runner, sleep: NO_SLEEP };
+  const dir = await Deno.makeTempDir();
+  const statePath = `${dir}/state.json`;
+  try {
+    await runCreate(schema, parseMigrateArgs(["create", "--repo", "JaMmusic"]), deps);
+    await Deno.writeTextFile(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        from: "Hydrogen",
+        to: "Helium",
+        retiredRepos: {},
+        issues: {
+          "JaMmusic#7": {
+            repo: "JaMmusic",
+            number: 7,
+            status: "in-progress",
+            beforeLabels: ["Hydrogen", "Josh"],
+            expectedLabels: ["Josh", "Helium"],
+            updatedAt: "2026-12-20T00:00:00.000Z",
+          },
+        },
+      }),
+    );
+    const result = await runTransfer(
+      schema,
+      parseMigrateArgs(["transfer", "--repo", "JaMmusic", "--state", statePath]),
+      deps,
+    );
+    assertEquals(result.repos[0].skippedChanged, [7]);
+    assertEquals(service.editCalls.length, 0);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("saved filter for retired label never broadens into an unfiltered queue", async () => {
   const schema = await loadSchema(LABELS_YAML_PATH);
   const service = new FakeGitHubService(allRepos(schema), {

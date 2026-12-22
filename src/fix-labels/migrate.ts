@@ -310,6 +310,11 @@ function hasLabel(labels: readonly string[], target: string): boolean {
   return labels.some((label) => label.toLowerCase() === key);
 }
 
+/** True when no required label was lost. Labels added since are allowed. */
+function hasEveryLabel(labels: readonly string[], required: readonly string[]): boolean {
+  return required.every((label) => hasLabel(labels, label));
+}
+
 function extractLabelNames(rawLabels: unknown): string[] {
   if (!Array.isArray(rawLabels)) throw new Error("malformed labels array");
   const out: string[] = [];
@@ -886,17 +891,16 @@ export async function runTransfer(
           );
           const reassigned = !sourcePresent && !hasLabel(live.labels, opts.to) &&
             replacements.length === 1 &&
-            sameLabelSet(
+            hasEveryLabel(
               computeExpectedLabels(live.labels, replacements[0], opts.to),
               prior.expectedLabels,
             );
           // A retry may include new labels, but must never overlook a lost label.
-          const intact = sourcePresent &&
-            prior.beforeLabels.every((label) => hasLabel(live.labels, label));
-          if (
-            !reassigned &&
-            (sourcePresent ? !intact : !sameLabelSet(live.labels, prior.expectedLabels))
-          ) {
+          const intact = hasEveryLabel(
+            live.labels,
+            sourcePresent ? prior.beforeLabels : prior.expectedLabels,
+          );
+          if (!reassigned && !intact) {
             const reason =
               "Live labels do not match the pending transfer. Reconcile the full label set before retrying.";
             state.issues[key] = {
@@ -915,7 +919,7 @@ export async function runTransfer(
 
         if (!hasLabel(live.labels, opts.from)) {
           const matchesPriorExpected = prior?.expectedLabels
-            ? sameLabelSet(live.labels, prior.expectedLabels)
+            ? hasEveryLabel(live.labels, prior.expectedLabels)
             : hasLabel(live.labels, opts.to);
           if (matchesPriorExpected && hasLabel(live.labels, opts.to)) {
             state.issues[key] = {
@@ -1120,6 +1124,9 @@ export async function runTransfer(
     results.push(repoResult);
   }
 
+  // retire requires the ledger, so write it even when no issue needed moving.
+  if (ok) await saveMigrationState(opts.statePath, state, deps);
+
   return { ok, repos: results };
 }
 
@@ -1184,7 +1191,7 @@ export async function runRetire(
             rec.updatedAt = now().toISOString();
           } else if (hasLabel(live.labels, opts.from)) {
             unreconciled.push(`#${rec.number} still carries "${opts.from}"`);
-          } else if (rec.expectedLabels && sameLabelSet(live.labels, rec.expectedLabels)) {
+          } else if (rec.expectedLabels && hasEveryLabel(live.labels, rec.expectedLabels)) {
             rec.status = "verified";
             rec.observedLabels = live.labels;
             rec.updatedAt = now().toISOString();
