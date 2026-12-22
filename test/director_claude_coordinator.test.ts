@@ -1479,6 +1479,7 @@ opus("Codex must show one permitted model for the turn that changes a run", asyn
   const context = (turn_id: string | undefined, model: string = ASTRA_MODEL) =>
     row("turn_context", { turn_id, model });
   const SOL = "gpt-6.2-sol", start = event("task_started", "R");
+  const malformed = row("turn_context", { turn_id: null, model: ASTRA_MODEL });
   const askedAt = new Date().toISOString();
   await recordQuestion(run.runId, { id: "q", text: "Push it?", from: "worker", askedAt }, options);
   await new Promise((resolve) => setTimeout(resolve, 2));
@@ -1514,6 +1515,16 @@ opus("Codex must show one permitted model for the turn that changes a run", asyn
         start + context("R"),
       ],
       ["the first rows name another model for it", context("R", SOL), start + context("R")],
+      [
+        "a malformed first row hides an open turn",
+        malformed + context("X", SOL),
+        start + context("R"),
+      ],
+      [
+        "a malformed first row hides an earlier start",
+        malformed + context("R"),
+        start + context("R"),
+      ],
     ]
   ) {
     await Deno.writeTextFile(path, base.replace("\n", () => "\n" + first) + turn + said);

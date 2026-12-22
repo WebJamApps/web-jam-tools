@@ -359,7 +359,7 @@ export async function verifyCoordinator(
     if (line.trim()) turns.observe(JSON.parse(line));
   }
   // The newest model in the record is this turn's only when the turn itself shows that.
-  if (turns.marked && turns.modelOf(turns.open) !== identity.model) {
+  if (!turns.legacy && turns.modelOf(turns.open) !== identity.model) {
     throw new DirectorRefusal(
       "ambiguous",
       "The Codex record does not show one model for the turn in progress; send the request again, and start a new session if that is refused too",
