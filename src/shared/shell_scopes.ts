@@ -10,6 +10,8 @@
  */
 export interface Scope {
   kind: "shell" | "branch";
+  /** A shell that runs in the background. */
+  job?: boolean;
 }
 
 interface Frame {
@@ -18,6 +20,8 @@ interface Frame {
   branches: Scope[];
   /** Whether this level's own success is lost, as in `$(…)`. */
   hidden: boolean;
+  /** Opened by `{`, so it runs in the shell around it. */
+  brace: boolean;
   /** Where this level began, and where its last finished list ended. */
   start: number;
   ended?: number;
@@ -33,6 +37,9 @@ interface Frame {
 
 /** An alternative that always fails, so the list succeeds only when what came before it did. */
 const FAILS = /^\s*(?:exit\s+[1-9]\d?|false)\s*(?:$|[;\n)]|&&)/;
+
+/** What can stand before a command, or before a `{` that opens a group. */
+export const COMMAND_LEAD = /^\s*(?:(?:if|then|elif|else|while|until|do|time|!|\{)\s+)*/;
 
 /** The command with each here-document's text blanked, so every position stays the same. */
 function withoutHereDocuments(command: string): string {
@@ -57,6 +64,8 @@ export interface CommandScopes {
   at: Scope[][];
   /** Whether the whole command could only have succeeded if what stands here ran and succeeded. */
   proven: boolean[];
+  /** The same, but only that it ran: its own result may be lost, as in `it | tail -1`. */
+  ran: boolean[];
   /** False when text may be out of order, as in a function, which runs later or never. */
   ordered: boolean;
   /** Also false for syntax whose scopes are not followed: braces, backquotes, here-documents. */
@@ -69,7 +78,19 @@ export function scopesAt(text: string): CommandScopes {
   const at: Scope[][] = [];
   // A here-document's own text is data, or a script whose result this does not follow.
   const proven = command.split("").map((char, i) => char === text[i]);
-  const disprove = (from: number, to: number) => proven.fill(false, from, to);
+  const ran = [...proven];
+  const disprove = (from: number, to: number) => {
+    proven.fill(false, from, to);
+    ran.fill(false, from, to);
+  };
+  /** The current stage's own result is lost, and with it what that showed about conditions inside. */
+  const hideResult = (from: number, to: number) => {
+    proven.fill(false, from, to);
+    const depth = now.base.length + now.branches.length;
+    for (let i = from; i < to; i++) {
+      if (at[i].slice(depth).some((scope) => scope.kind === "branch")) ran[i] = false;
+    }
+  };
   let ordered = true;
   const outer: Frame[] = [];
   let clear = !command.includes("<<");
@@ -78,6 +99,7 @@ export function scopesAt(text: string): CommandScopes {
     base,
     branches: [],
     hidden,
+    brace: false,
     start,
     list: start,
     stage: start,
@@ -87,26 +109,36 @@ export function scopesAt(text: string): CommandScopes {
   });
   let now = open([], 0);
   /** A pipe or `&` shows only at its end that what came before it ran in a shell of its own. */
-  const wrap = (from: number, to: number, depth: number) => {
-    const shell: Scope = { kind: "shell" };
+  const wrap = (from: number, to: number, depth: number, job = false) => {
+    const shell: Scope = { kind: "shell", job };
     for (let i = from; i < to; i++) {
       at[i] = [...at[i].slice(0, depth), shell, ...at[i].slice(depth)];
     }
   };
   const endStage = (end: number) => {
     if (now.piped) wrap(now.stage, end, now.base.length + now.branches.length);
-    if (now.or || now.negated) disprove(now.stage, end);
+    if (now.or) disprove(now.stage, end);
+    if (now.negated) hideResult(now.stage, end);
   };
   const endList = (next: number) => {
-    const { base, hidden, start, quote } = now;
-    now = { ...open(base, next, hidden), start, quote, ended: next - 1 };
+    const { base, hidden, brace, start, quote } = now;
+    now = { ...open(base, next, hidden), brace, start, quote, ended: next - 1 };
+  };
+  const close = (end: number, brace: boolean) => {
+    endStage(end);
+    if (now.hidden) disprove(now.start, end);
+    if (now.brace !== brace) ordered = false;
+    const parent = outer.pop();
+    if (parent) now = parent;
+    else ordered = false;
   };
   for (let i = 0; i < command.length; i++) {
     const char = command[i], next = command[i + 1], before = command[i - 1];
     const wordStart = i === 0 || /[\s;&|(]/.test(before);
     at[i] = [...now.base, ...now.branches];
+    const closes = char === "}" && wordStart && /(?:^|[)}])\s*$/.test(command.slice(now.stage, i));
     // Only the last list's result is seen, so one that follows hides what the earlier ones did.
-    if (now.ended !== undefined && !/[\s)]/.test(char) && !(char === "#" && wordStart)) {
+    if (now.ended !== undefined && !/[\s)]/.test(char) && !closes && !(char === "#" && wordStart)) {
       disprove(now.start, now.ended);
       now.ended = undefined;
     }
@@ -121,14 +153,16 @@ export function scopesAt(text: string): CommandScopes {
       if (char === "`" && now.quote === '"') clear = false;
       if (char === now.quote) now.quote = "";
     } else if (char === "'" || char === '"') now.quote = char;
-    else if (char === "`" || char === "{" && wordStart) clear = false;
-    else if (char === ")") {
-      endStage(i);
-      if (now.hidden) disprove(now.start, i);
-      const parent = outer.pop();
-      if (parent) now = parent;
-      else clear = ordered = false;
-    } else if (char === "#" && wordStart) {
+    else if (char === "`") clear = false;
+    else if (char === "{" && wordStart) {
+      clear = false;
+      const lead = command.slice(now.stage, i);
+      if (/^\s$/.test(next ?? "") && lead.match(COMMAND_LEAD)![0] === lead) {
+        outer.push(now);
+        now = { ...open(at[i], i + 1), brace: true };
+      }
+    } else if (char === ")" || closes) close(i, closes);
+    else if (char === "#" && wordStart) {
       const fresh = !command.slice(now.stage, i).trim();
       for (; i + 1 < command.length && command[i + 1] !== "\n"; i++) at[i + 1] = at[i];
       if (fresh) now.stage = i + 1;
@@ -148,14 +182,14 @@ export function scopesAt(text: string): CommandScopes {
       } else {
         if (!now.piped) wrap(now.stage, i, now.base.length + now.branches.length);
         now.piped = true;
-        disprove(now.stage, i); // A pipeline reports only its last command.
+        hideResult(now.stage, i); // A pipeline reports only its last command.
         if (next === "&") at[++i] = at[i - 1];
       }
       now.stage = i + 1;
     } else if (char === "&" && before !== ">" && before !== "<" && next !== ">") {
       endStage(i);
       disprove(now.list, i);
-      wrap(now.list, i, now.base.length);
+      wrap(now.list, i, now.base.length, true);
       endList(i + 1);
     } else if (char === ";" || char === "\n") {
       // A line that ends in an operator continues on the next one.
@@ -170,7 +204,7 @@ export function scopesAt(text: string): CommandScopes {
   endStage(command.length);
   ordered &&= !outer.length && !now.quote;
   if (!ordered) disprove(0, command.length);
-  return { at, proven, ordered, clear: clear && ordered };
+  return { at, proven, ran, ordered, clear: clear && ordered };
 }
 
 /**
