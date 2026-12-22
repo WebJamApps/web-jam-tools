@@ -18,6 +18,7 @@ import {
   parseRunRecord,
   recordHandoffOutcome,
   recordLaunchRefusal,
+  recordNativeRead,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
   type RunRecord,
@@ -957,4 +958,107 @@ Deno.test("PR launch refusals and failed-launch recovery decisions validate stri
       }),
     "review post already exists",
   );
+});
+
+Deno.test("recordNativeRead stores only references and fingerprints once and rejects replay or stale owners", () => {
+  const codexWorker: WorkerRef = { tool: "codex", model: "gpt-6.2-sol", effort: "high" };
+  let record = intended(codexWorker);
+  record = recordHandoffOutcome(
+    record,
+    KEY,
+    "handoff-1",
+    {
+      reportedModel: "gpt-6.2-sol",
+      sessionRef: SESSION_B,
+      observedEffort: "high",
+      turnStatus: "finished",
+    },
+    NOW,
+  );
+  record = beginContinuation(record, KEY, "cont-1", NOW, {
+    allowanceReservation: { allowances: ["codex"], reservedAt: NOW },
+  });
+  const native = {
+    path: `/root/director_${"a".repeat(32)}`,
+    coordinatorSessionId: SESSION_A,
+    sessionId: SESSION_B,
+    priorTurnId: "turn-1",
+    worktreeDigest: "1".repeat(64),
+    promptDigest: "2".repeat(64),
+    noticeDigest: "3".repeat(64),
+    repairRefsDigest: "4".repeat(64),
+  };
+  record.assignments[0].continuation!.native = structuredClone(native);
+  record = parseRunRecord(record, RUN_ID);
+
+  const readInput = {
+    turnId: "turn-2",
+    preparationRef: "exec-prep-1",
+    preparationDigest: "5".repeat(64),
+    followupCallId: "call_follow_1",
+    followupMessageDigest: "6".repeat(64),
+    promptDigest: native.promptDigest,
+    noticeDigest: native.noticeDigest,
+    worktreeDigest: native.worktreeDigest,
+    repairRefsDigest: native.repairRefsDigest,
+  };
+  const withRead = recordNativeRead(record, KEY, "cont-1", readInput, LATER);
+  assertEquals(withRead.assignments[0].continuation?.native?.read, {
+    ...readInput,
+    recordedAt: LATER,
+  });
+  assertEquals(
+    parseRunRecord(JSON.parse(JSON.stringify(withRead)), RUN_ID),
+    JSON.parse(JSON.stringify(withRead)),
+  );
+
+  // Replay is refused.
+  rule(() => recordNativeRead(withRead, KEY, "cont-1", readInput, LATER), "already read");
+
+  // Stale coordinator after takeover is refused.
+  const takenOver = takeOver(record, { sessionId: SESSION_B, author: ASTRA_AUTHOR }, LATER);
+  rule(() => recordNativeRead(takenOver, KEY, "cont-1", readInput, LATER), "stale coordinator");
+
+  // Released reservation is refused.
+  const released = structuredClone(record);
+  released.assignments[0].continuation!.allowanceReservation!.releasedAt = LATER;
+  rule(
+    () => recordNativeRead(released, KEY, "cont-1", readInput, LATER),
+    "no longer active",
+  );
+
+  // Schema rejects raw text fields, equal prompt/notice digests, same turnId, or digest mismatches.
+  for (
+    const mutate of [
+      (copy: RunRecord) => {
+        (copy.assignments[0].continuation!.native as Record<string, unknown>).prompt = "raw text";
+      },
+      (copy: RunRecord) => {
+        (copy.assignments[0].continuation!.native!.read as unknown as Record<string, unknown>)
+          .instructions = "raw text";
+      },
+      (copy: RunRecord) => {
+        copy.assignments[0].continuation!.native!.noticeDigest = native.promptDigest;
+      },
+      (copy: RunRecord) => {
+        copy.assignments[0].continuation!.native!.read!.turnId = native.priorTurnId;
+      },
+      (copy: RunRecord) => {
+        copy.assignments[0].continuation!.native!.read!.followupMessageDigest = native.promptDigest;
+      },
+      (copy: RunRecord) => {
+        copy.assignments[0].continuation!.native!.read!.promptDigest = "9".repeat(64);
+      },
+      (copy: RunRecord) => {
+        copy.assignments[0].continuation!.native!.read!.preparationRef = "has space";
+      },
+      (copy: RunRecord) => {
+        copy.assignments[0].continuation!.native!.read!.repairRefsDigest = undefined;
+      },
+    ]
+  ) {
+    const bad = structuredClone(withRead);
+    mutate(bad);
+    assertThrows(() => parseRunRecord(bad, RUN_ID));
+  }
 });

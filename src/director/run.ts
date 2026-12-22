@@ -12,9 +12,11 @@
  */
 import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
+  type CodexWorkerIdentity,
   type CoordinatorCheckOptions,
   type CoordinatorIdentity,
   DirectorRefusal,
+  verifyCodexWorker,
   verifyCoordinator,
 } from "./identity.ts";
 import { restrictionAllows, sameSelection, workerRestriction } from "./urgent_selection.ts";
@@ -43,11 +45,13 @@ import {
   hasBlockingQuestion,
   hasPendingWriteForPr,
   launchRoutingIntent,
+  type NativeContinuationRead,
   newRunRecord,
   observeContinuation,
   type PendingQuestion,
   recordHandoffOutcome,
   recordLaunchRefusal,
+  recordNativeRead,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
   resolveUsageLimit,
@@ -2717,6 +2721,7 @@ export function recordNativeContinuation(
       if (
         !assignment || assignment.worker.tool !== "codex" || !continuation ||
         continuation.id !== id || continuation.outcome || continuation.native ||
+        evidence.read !== undefined ||
         assignment.worker.sessionRef !== evidence.sessionId ||
         assignment.worktreeDigest !== evidence.worktreeDigest ||
         record.coordinator.sessionId !== evidence.coordinatorSessionId
@@ -2728,6 +2733,76 @@ export function recordNativeContinuation(
     },
     true,
     options,
+  );
+}
+
+/** Atomically record a Codex worker's verified read under the ownership and run locks. */
+export function recordNativeContinuationRead(
+  runId: string,
+  key: string,
+  id: string,
+  worker: CodexWorkerIdentity,
+  recheck: (
+    record: RunRecord,
+    currentWorker: CodexWorkerIdentity,
+    allRuns: RunRecord[],
+  ) => Promise<Omit<NativeContinuationRead, "recordedAt">>,
+  options: DirectorOptions = {},
+): Promise<{ record: RunRecord; read: NativeContinuationRead }> {
+  return refusing(() =>
+    withFileLock(ownershipLockPath(options), async () => {
+      const entries = await listRuns(options);
+      const allRuns: RunRecord[] = [];
+      for (const entry of entries) {
+        if (!("record" in entry)) {
+          throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+        }
+        allRuns.push(entry.record);
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        const currentWorker = await verifyCodexWorker(options);
+        if (
+          currentWorker.sessionId !== worker.sessionId ||
+          currentWorker.parentSessionId !== worker.parentSessionId ||
+          currentWorker.agentPath !== worker.agentPath ||
+          currentWorker.model !== worker.model ||
+          currentWorker.effort !== worker.effort ||
+          currentWorker.turnId !== worker.turnId
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The worker identity or active turn changed while waiting for the lock",
+          );
+        }
+        const saved = await readRun(runId, options);
+        if (!("record" in saved)) {
+          throw new DirectorRefusal(
+            "missing" in saved ? "missing" : "unreadable",
+            "missing" in saved
+              ? `Run ${runId} does not exist`
+              : `Run ${runId} cannot be read: ${saved.unreadable}`,
+          );
+        }
+        if (saved.record.status !== "active") {
+          throw new DirectorRefusal("conflict", `Run ${runId} is not active`);
+        }
+        requireRecovered(saved.record, key);
+        const readEvidence = await recheck(saved.record, currentWorker, allRuns);
+        const next = recordNativeRead(
+          saved.record,
+          key,
+          id,
+          readEvidence,
+          nowIso(options),
+        );
+        const persisted = await save(next, options);
+        const read = activeAssignment(persisted, key)?.continuation?.native?.read;
+        if (!read) {
+          throw new DirectorRefusal("conflict", "The worker read could not be verified after save");
+        }
+        return { record: persisted, read };
+      }, options);
+    }, options)
   );
 }
 
