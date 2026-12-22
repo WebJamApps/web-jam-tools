@@ -18,6 +18,13 @@ import { githubQueueSource } from "../src/director/queue_source.ts";
 import { readRun } from "../src/director/store.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
+function codexOutput(...results: string[]) {
+  return ["Script completed\nWall time 0.4 seconds\nOutput:\n", ...results].map((text) => ({
+    type: "input_text",
+    text,
+  }));
+}
+
 Deno.test("standalone draft requires a published, stopped author and unchanged local and remote evidence", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
@@ -215,7 +222,7 @@ esac
         payload: {
           type: "custom_tool_call_output",
           call_id,
-          output: [{ type: "input_text", text: "Draft PR opened: " + url + "\n" + message }],
+          output: codexOutput("Draft PR opened: " + url + "\n" + message),
         },
       }, {
         type: "event_msg",
@@ -388,10 +395,10 @@ Deno.test("draft publication follows only the matching read-only Codex shell pol
     input,
     call_id: id,
   });
-  const reply = (text: string, id: string) => ({
+  const reply = (text: string, id: string, ...extra: string[]) => ({
     type: "custom_tool_call_output",
     call_id: id,
-    output: [{ type: "input_text", text }],
+    output: codexOutput(text, ...extra),
   });
   const verify = (...events: unknown[]) =>
     publishedHere(
@@ -404,11 +411,25 @@ Deno.test("draft publication follows only the matching read-only Codex shell pol
       marker,
       model,
     );
-  const start = call("scripts/create-draft-pr.sh --director-handoff", "a");
+  const start = call(
+    'text(await tools.exec_command({cmd:"scripts/create-draft-pr.sh --director-handoff"}))',
+    "a",
+  );
   const pending = reply(JSON.stringify({ session_id: 123, output: "starting" }), "a");
   const poll = call('text(await tools.write_stdin({session_id:123,chars:""}))', "b");
   const wrapped = JSON.stringify({ output: "opened\n" + marker + "\n", exit_code: 0 });
   assertEquals(verify(start, reply(marker, "a"), reply(marker, "a")), false);
+  assertEquals(verify(start, reply("unrelated", "a", marker)), false);
+  assertEquals(verify(start, pending, poll, reply(marker, "b", "unrelated")), false);
+  assertEquals(
+    verify(call(start.input + "; tools.exec_command({})", "a"), reply(marker, "a")),
+    false,
+  );
+  assertEquals(verify(start, { ...reply(marker, "a"), output: codexOutput() }), false);
+  assertEquals(
+    verify(start, { ...reply(marker, "a"), output: codexOutput(marker).slice(1) }),
+    true,
+  );
   for (const text of [marker, wrapped]) {
     assertEquals(verify(start, reply(text, "a")), true);
     assertEquals(verify(start, pending, poll, reply(text, "b")), true);

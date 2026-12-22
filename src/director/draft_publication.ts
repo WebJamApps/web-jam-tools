@@ -17,6 +17,19 @@ function result(text: string): { stdout: string; session?: number; failed?: bool
   }
 }
 
+function commandOutput(parts: unknown): string | undefined {
+  if (!Array.isArray(parts)) return;
+  // Codex prepends execution metadata. Only one command result may follow it.
+  const header = parts[0]?.text;
+  const offset = typeof header === "string" &&
+      /^Script completed\r?\nWall time:? \d+(?:\.\d+)? seconds?\r?\nOutput:\s*$/.test(header)
+    ? 1
+    : 0;
+  if (parts.length !== offset + 1) return;
+  const part = parts[offset];
+  if (part?.type === "input_text" && typeof part.text === "string") return part.text;
+}
+
 function poll(input: string, session: number) {
   const matches = [...input.matchAll(/\bwrite_stdin\s*\(\s*\{([^{}]*)\}/g)];
   if (matches.length !== 1 || /\bexec_command\b/.test(input)) return false;
@@ -59,7 +72,8 @@ export function publishedHere(text: string, marker: string, model: string): bool
       const follows = running !== undefined && poll(input, running);
       if ((starts || follows) && currentModel === model) {
         if (
-          finished || call || observed.has(payload.call_id) || (starts && running !== undefined)
+          finished || call || observed.has(payload.call_id) || (starts && running !== undefined) ||
+          (input.match(/\bexec_command\s*\(/g)?.length ?? 0) > 1
         ) invalid = true;
         call = payload.call_id;
       }
@@ -69,14 +83,12 @@ export function publishedHere(text: string, marker: string, model: string): bool
     if (!call || call !== payload.call_id) continue;
     observed.add(call);
     call = undefined;
-    if (
-      !Array.isArray(payload.output) || payload.output.length !== 1 ||
-      typeof payload.output[0]?.text !== "string" || finished
-    ) {
+    const output = commandOutput(payload.output);
+    if (output === undefined || finished) {
       invalid = true;
       continue;
     }
-    const { session, stdout, failed } = result(payload.output[0].text);
+    const { session, stdout, failed } = result(output);
     if (failed || (running !== undefined && session !== undefined && session !== running)) {
       invalid = true;
     }
