@@ -11,9 +11,11 @@ import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
 import { activeAssignment } from "../src/director/record.ts";
 import {
   claimRoutingLaunch,
+  type DirectorOptions,
   finishAssignment,
   recordOutcome,
   startRun,
+  updateRun,
 } from "../src/director/run.ts";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
 import { readRun } from "../src/director/store.ts";
@@ -54,6 +56,20 @@ const report = (value: OpusCapacityEvidence = evidence) => ({
   observedAt: new Date(Date.now() - 1_000).toISOString(),
   validUntil: new Date(Date.now() + 60_000).toISOString(),
 });
+/** The approved plan a pickup is launched from; these tests simulate only its capacity reading. */
+const approveNeon = (runId: string, director: DirectorOptions) =>
+  updateRun(runId, (record) => ({
+    ...record,
+    planJudgments: {
+      choices: [{
+        key: `${repo.toLowerCase()}#2355`,
+        worker: "gemini-4-neon-high",
+        tool: "agy",
+        effort: "high",
+        reviewer: "Astra",
+      }],
+    },
+  }), director);
 const readiness = {
   issue: () =>
     Promise.resolve({
@@ -287,6 +303,7 @@ Deno.test("a verified Neon pickup reaches one simulated setup and launch without
     await fx.session(SESSION_A);
     const director = fx.options(SESSION_A);
     const run = await startRun(EPIC_SCOPE, director);
+    await approveNeon(run.runId, director);
     let issue = structuredClone(original);
     const pickup: PickupSource = {
       capacity: () => Promise.resolve(report()),
@@ -350,6 +367,7 @@ Deno.test("an interrupted label readback is reconciled without a second edit", (
     await fx.session(SESSION_A);
     const director = fx.options(SESSION_A);
     const run = await startRun(EPIC_SCOPE, director);
+    await approveNeon(run.runId, director);
     let issue = structuredClone(original), edits = 0, failNextRead = false;
     const pickup: PickupSource = {
       capacity: () => Promise.resolve(report()),

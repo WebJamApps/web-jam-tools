@@ -8,6 +8,8 @@ export interface OpusCapacityEvidence {
   contributors: string[] | undefined;
   allowedModels: string[] | undefined;
   explicitChoice?: string;
+  /** Why a model whose provider reports room still has to wait, when that is known. */
+  waits?: { neon?: string; codex?: string; reviewer?: string };
 }
 export type OpusRoute =
   | { kind: "worker"; model: "Opus" | "Neon" | "Terra"; effort: "high" | "xhigh"; reviewer: string }
@@ -26,7 +28,12 @@ export function chooseOpusRoute(evidence: OpusCapacityEvidence): OpusRoute {
     evidence.contributors.some((model) => typeof model !== "string") ||
     evidence.allowedModels.some((model) => typeof model !== "string")
   ) {
-    return { kind: "hold", reason: "Capacity or independent-review evidence is missing" };
+    return {
+      kind: "hold",
+      reason: evidence?.waits?.reviewer
+        ? `The independent review must wait. ${evidence.waits.reviewer}`
+        : "Capacity or independent-review evidence is missing",
+    };
   }
   let model: "Opus" | "Neon" | "Terra";
   if (evidence.opus === "available") model = "Opus";
@@ -34,9 +41,14 @@ export function chooseOpusRoute(evidence: OpusCapacityEvidence): OpusRoute {
     return { kind: "hold", reason: "Opus capacity is unknown" };
   } else if (evidence.neon === "available") model = "Neon";
   else if (evidence.neon !== "exhausted") {
-    return { kind: "hold", reason: "Neon capacity is unknown" };
+    return { kind: "hold", reason: evidence.waits?.neon ?? "Neon capacity is unknown" };
   } else if (evidence.codex === "available") model = "Terra";
-  else return { kind: "hold", reason: "Codex capacity is unavailable or unknown" };
+  else {
+    return {
+      kind: "hold",
+      reason: evidence.waits?.codex ?? "Codex capacity is unavailable or unknown",
+    };
+  }
   if (evidence.explicitChoice && evidence.explicitChoice !== model) {
     return { kind: "hold", reason: "A task-specific operator choice conflicts with the route" };
   }

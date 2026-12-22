@@ -7,7 +7,7 @@ import { readRun } from "./store.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { DirectorRefusal } from "./identity.ts";
-import { chooseOpusRoute, type OpusCapacityEvidence } from "./quota.ts";
+import { chooseOpusRoute, type OpusCapacityEvidence, type OpusRoute } from "./quota.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import {
   claimAssignment,
@@ -115,12 +115,7 @@ export async function launchOpusFallback(
       key: intent.assignment,
       handoffId: intent.handoffId,
     });
-    if (
-      route.kind !== "worker" || route.model !== intent.workerLabel ||
-      route.reviewer !== intent.reviewer
-    ) {
-      throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before launch");
-    }
+    requireSameRoute(route, intent, "launch");
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
@@ -252,6 +247,21 @@ export async function freshRoute(
     throw new DirectorRefusal("unreadable", "Capacity evidence is missing or stale");
   }
   return { route: chooseOpusRoute(report.evidence), report };
+}
+
+/** A pending claim proceeds only on the route it was made for; a wait keeps its own reason. */
+function requireSameRoute(
+  route: OpusRoute,
+  intent: { workerLabel: string; reviewer: string },
+  step: "launch" | "retry",
+): void {
+  if (route.kind === "hold") throw new DirectorRefusal("conflict", route.reason);
+  if (route.model !== intent.workerLabel || route.reviewer !== intent.reviewer) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Capacity or reviewer evidence changed before ${step}`,
+    );
+  }
 }
 
 export function normalized(issue: IssueMetadata, labels = issue.labels): string {
@@ -556,12 +566,7 @@ export async function reconcileOpusFallback(
     key: intent.assignment,
     handoffId: intent.handoffId,
   });
-  if (
-    route.kind !== "worker" || route.model !== intent.workerLabel ||
-    route.reviewer !== intent.reviewer
-  ) {
-    throw new DirectorRefusal("conflict", "Capacity or reviewer evidence changed before retry");
-  }
+  requireSameRoute(route, intent, "retry");
   await options.pickup.editLabels(
     assignment.repository,
     assignment.number,

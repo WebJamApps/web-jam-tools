@@ -9,7 +9,9 @@ import { nativeTaskName } from "./native_handoff.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
 import { readAgyBalances } from "./quota.ts";
+import { DirectorRefusal } from "./identity.ts";
 import {
+  activeAssignment,
   type AllowanceReservation,
   type Assignment,
   assignmentAllowances,
@@ -18,10 +20,10 @@ import {
   reservationReleased,
   reservationRoles,
   type RunRecord,
-  settledContinuations,
   type TerminalOrigin,
   type WorkerTool,
 } from "./record.ts";
+import type { PlanChoice } from "./plan.ts";
 import type { DirectorOptions } from "./run.ts";
 
 /** Maximum simultaneous live background jobs Director may run in one terminal. */
@@ -921,6 +923,15 @@ export interface ReservationExclusion {
   onlyIntended?: boolean;
 }
 
+/** Everything one reading of the reservations and current activity depends on. */
+export interface ReservationReading {
+  coordinatorSessionId: string;
+  runs: RunRecord[];
+  nativeListing: NativeListing;
+  externalJobs: ExternalLocalJob[];
+  exclude?: ReservationExclusion;
+}
+
 export interface ReservedAllowances {
   /** Outstanding commitments per allowance. */
   counts: Record<DirectorAllowance, number>;
@@ -1038,8 +1049,8 @@ function largestPerAllowance(items: Commitment[]): Commitment[] {
   return [...result.values()];
 }
 
-/** Every outstanding commitment of an assignment, checking each attempt apart from the others. */
-function assignmentCommitments(
+/** Each attempt's outstanding commitments, before the shared review is counted once. */
+function attemptsCommitments(
   run: RunRecord,
   assignment: Assignment,
   observed: ReadonlySet<string> = new Set(),
@@ -1055,36 +1066,37 @@ function assignmentCommitments(
       attempts.flatMap((attempt) => attemptCommitments(run, assignment, attempt, true)),
     ));
   }
-  // One review follows every turn, so its share is counted once and never shrinks.
-  return [
-    ...all.filter((item) => !item.reviewerOnly),
-    ...largestPerAllowance(all.filter((item) => item.reviewerOnly)),
-  ];
+  return all;
 }
+
+/** One review follows every turn, so its share is counted once and never shrinks. */
+const withOneReview = (items: Commitment[]): Commitment[] => [
+  ...items.filter((item) => !item.reviewerOnly),
+  ...largestPerAllowance(items.filter((item) => item.reviewerOnly)),
+];
 
 /**
  * What a continuation needs from each allowance it reserves: its own estimate together with
- * anything the assignment already holds there, such as a review that is still pending. `unknown`
- * means that held part has no established total.
+ * anything the assignment already holds there, such as a review that is still pending or an earlier
+ * attempt that is seen running. `unknown` means that held part has no established total.
  */
-export function continuationNeeds(
+export async function continuationNeeds(
+  input: ReservationReading,
   run: RunRecord,
   assignment: Assignment,
   reservation: AllowanceReservation,
-): Map<DirectorAllowance, number | "unknown" | undefined> {
-  const held = assignmentCommitments(run, assignment);
-  const next = assignmentCommitments(run, {
-    ...assignment,
-    settledContinuations: settledContinuations(assignment),
-    continuation: {
-      id: "proposed continuation",
-      intendedAt: reservation.reservedAt,
-      allowanceReservation: reservation,
-      priorTurnStatus: "finished",
-      priorPrompted: false,
-      askObstacle: false,
-    },
-  });
+): Promise<Map<DirectorAllowance, number | "unknown" | undefined>> {
+  const { observed } = await surveyTerminalJobs({ ...input, exclude: undefined });
+  const held = attemptsCommitments(run, assignment, observed.get(activityKey(run, assignment)));
+  const next = withOneReview([
+    ...held,
+    ...attemptCommitments(
+      run,
+      assignment,
+      { id: "proposed continuation", reservation, ended: false },
+      false,
+    ),
+  ]);
   return new Map(reservation.allowances.map((allowance) => {
     const amounts = next.filter((item) => item.allowance === allowance).map((item) => item.amount);
     const total = amounts.reduce<number | undefined>(
@@ -1119,7 +1131,9 @@ export function activeAllowanceReservations(
     for (const assignment of run.assignments.filter(isActive)) {
       if (excludedReservation(run, assignment, exclude)) continue;
       const seen = observed.get(activityKey(run, assignment));
-      for (const { allowance, amount } of assignmentCommitments(run, assignment, seen)) {
+      for (
+        const { allowance, amount } of withOneReview(attemptsCommitments(run, assignment, seen))
+      ) {
         counts[allowance]++;
         if (amount === undefined) unsized[allowance]++;
         else minimums[allowance] += amount;
@@ -1133,13 +1147,9 @@ export function activeAllowanceReservations(
  * The one reservation reading used by planning, review selection, fallback, continuation and the
  * final locked launch check. Activity in any terminal can keep a released amount in use.
  */
-export async function readReservedAllowances(input: {
-  coordinatorSessionId: string;
-  runs: RunRecord[];
-  nativeListing: NativeListing;
-  externalJobs: ExternalLocalJob[];
-  exclude?: ReservationExclusion;
-}): Promise<ReservedAllowances> {
+export async function readReservedAllowances(
+  input: ReservationReading,
+): Promise<ReservedAllowances> {
   const { observed } = await surveyTerminalJobs(input);
   return activeAllowanceReservations(input.runs, input.exclude, observed);
 }
@@ -1198,6 +1208,38 @@ export function allowanceFit(input: {
     : "short";
 }
 
+/** The provider's name for one window, in the order each balance reader returns them. */
+function windowName(allowance: DirectorAllowance, index: number, count: number): string {
+  if (count === 1 && allowance === "codex") return "weekly ";
+  if (count !== 2) return "";
+  if (allowance === "codex") return ["primary ", "secondary "][index];
+  const names = ["weekly ", "five-hour "];
+  return (allowance === "claude-code" ? names.reverse() : names)[index];
+}
+
+const percent = (amount: number) => `${Number((amount * 100).toFixed(2))}%`;
+
+/** Why {@link allowanceFit} refuses this cost, or `undefined` when it fits. */
+export function allowanceWait(input: Parameters<typeof allowanceFit>[0]): string | undefined {
+  const fit = allowanceFit(input);
+  if (fit === "fits") return undefined;
+  const { allowance, reserved, required } = input, remaining = input.remaining ?? [];
+  if (fit === "unknown") {
+    const missing = !required
+      ? "this work has no saved estimate"
+      : remaining.length === 0
+      ? "its current balance cannot be read"
+      : "other reserved work has no saved estimate";
+    return `The ${allowance} allowance cannot be checked: ${missing}`;
+  }
+  const lowest = Math.min(...remaining);
+  const window = windowName(allowance, remaining.indexOf(lowest), remaining.length);
+  return `The ${allowance} allowance is short: its ${window}window has ${percent(lowest)} left, ` +
+    `${percent(reserved.minimums[allowance])} is reserved for other work and this needs ${
+      percent(required ?? 0)
+    }`;
+}
+
 /** Build an AllowanceReservation for a handoff or continuation from its allowances and optional minimums. */
 export function buildAllowanceReservation(
   assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction">,
@@ -1221,4 +1263,58 @@ export function buildAllowanceReservation(
     ...(Object.keys(filteredMinimums).length ? { minimums: filteredMinimums } : {}),
     reservedAt: now,
   };
+}
+
+/**
+ * Refuse to recheck a claimed handoff unless its saved reservation is exactly what the current plan
+ * approves for that worker and reviewer. Only then may a check count the claim's own cost once; a
+ * claim that was changed, released or used stays as it is and needs a fresh assessment. `choices` are
+ * the plan's approved pairs, for a claim that was selected from them.
+ */
+export async function requirePendingReservation(
+  record: RunRecord,
+  pending: Pick<ReservationExclusion, "runId" | "key" | "handoffId">,
+  minimums: Partial<Record<DirectorAllowance, number>> | undefined,
+  reviewer?: string,
+  choices?: unknown,
+): Promise<void> {
+  const refuse = (reason: string) =>
+    new DirectorRefusal("conflict", `The pending claim on ${pending.key} cannot launch: ${reason}`);
+  const assignment = activeAssignment(record, pending.key);
+  const handoff = assignment?.handoffs.at(-1);
+  if (
+    record.runId !== pending.runId || !assignment || !handoff ||
+    handoff.id !== pending.handoffId || assignment.status !== "intended" || handoff.outcome ||
+    handoff.started || handoff.launchRefusal
+  ) throw refuse("another assignment or attempt has replaced it, or it was already used");
+  const saved = handoff.allowanceReservation;
+  if (!saved || saved.inferred) throw refuse("its allowance reservation is missing");
+  if (reservationReleased(saved)) throw refuse("its allowance reservation was already released");
+  const approved = buildAllowanceReservation(assignment, saved.reservedAt, minimums, reviewer);
+  const shares = (item: AllowanceReservation | undefined) =>
+    [...new Set(item?.allowances)].sort().map((allowance) => {
+      const amount = item!.minimums?.[allowance];
+      return `${allowance} ${amount === undefined ? "without an estimate" : percent(amount)}`;
+    }).join(" and ") || "nothing";
+  const amounts = (item: AllowanceReservation | undefined) =>
+    JSON.stringify(
+      [...new Set(item?.allowances)].sort().map((name) => [name, item!.minimums?.[name]]),
+    );
+  if (amounts(saved) !== amounts(approved)) {
+    throw refuse(`it reserved ${shares(saved)}, but the current plan approves ${shares(approved)}`);
+  }
+  const { tool, model, effort } = assignment.worker;
+  // Loaded here because the launch modules it reads depend on this one.
+  const { modelIdentity } = await import("./model_identity.ts");
+  if (
+    choices !== undefined &&
+    !(Array.isArray(choices) &&
+      choices.some((choice: Partial<PlanChoice> & { key?: string }) =>
+        choice?.key === assignment.key.toLowerCase() && choice.tool === tool &&
+        choice.effort === effort && typeof choice.worker === "string" &&
+        modelIdentity(choice.worker) === modelIdentity(model) &&
+        typeof choice.reviewer === "string" &&
+        (!reviewer || modelIdentity(choice.reviewer) === modelIdentity(reviewer))
+      ))
+  ) throw refuse("the current plan no longer approves its worker and reviewer");
 }

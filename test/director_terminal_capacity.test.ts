@@ -5,7 +5,9 @@ import {
   agyCheckoutIdle,
   agyWorkerIdle,
   allowanceFit,
+  allowanceWait,
   countTerminalLiveJobs,
+  type ExternalLocalJob,
   readAgyProcesses,
   readCoordinatorNativeListing,
   readReservedAllowances,
@@ -19,6 +21,7 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
+import { observeContinuation, parseRunRecord, type RunRecord } from "../src/director/record.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 import {
@@ -31,12 +34,14 @@ import {
   NEON,
   OTHER_KEY,
   OTHER_RUN,
+  proceed,
   release,
   replacedContinuation,
   REQUEST,
   reservation,
   RESERVATION_CASES,
   sized,
+  TERRA,
 } from "./support/director_reservation_fixture.ts";
 
 Deno.test("terminal origin verifies a real tmux command and caller ancestry", async () => {
@@ -490,6 +495,134 @@ Deno.test("a continuation needs room for the review its assignment still holds",
     assertEquals(await attempt(0.12, true), 0.12);
     await assertRejects(() => attempt(0.9, false), Error, "own outstanding codex");
   }));
+
+Deno.test("a continuation needs room for an earlier attempt that is still running", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const both = reservation({ "agy-gemini": 0.15, codex: 0.12 });
+    const original = endOriginal(heldRun(both));
+    const followed = (saved: typeof both | undefined) =>
+      observeContinuation(
+        continuedRun(both, saved),
+        OTHER_KEY,
+        "continuation-1",
+        {
+          reportedModel: NEON.model,
+          sessionRef: "conversation-1",
+          turnStatus: "finished",
+        },
+        true,
+        true,
+        AFTER,
+      );
+    const job = { id: "pid:9999", tool: "agy" as const };
+    const attempt = async (
+      held: RunRecord,
+      gemini: number,
+      ...externalJobs: ExternalLocalJob[]
+    ) => {
+      const options = fixture.options(SESSION_A, {
+        stateDir: join(fixture.root, crypto.randomUUID(), "director"),
+        readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [gemini], codex: [0.9] }),
+        allowanceMinimums: { "agy-gemini": REQUEST, codex: 0.05 },
+        readExternalJobs: () => Promise.resolve(externalJobs),
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const load = async () => {
+        const saved = await readRun(run.runId, options);
+        assert("record" in saved);
+        return saved.record;
+      };
+      const read = async () => {
+        const { minimums, unsized } = await readReservedAllowances({
+          coordinatorSessionId: SESSION_A,
+          runs: [await load()],
+          nativeListing: {},
+          externalJobs,
+        });
+        return [Number(minimums["agy-gemini"].toFixed(6)), unsized["agy-gemini"]];
+      };
+      await saveRecord({ ...await load(), assignments: held.assignments }, options);
+      const before = await read();
+      await claimContinuation(run.runId, OTHER_KEY, options);
+      return [before, await read()];
+    };
+    const live = { ...job, handoffId: "handoff-1" };
+    assertEquals(await attempt(original, REQUEST), [[0, 0], [0.1, 0]]);
+    await assertRejects(() => attempt(original, 0.2, live), Error, "this needs 25%");
+    await assertRejects(() => attempt(original, 0.249, live), Error, "this needs 25%");
+    assertEquals(await attempt(original, 0.25, live), [[0.15, 0], [0.25, 0]]);
+    // A process known only by its conversation started before this continuation did.
+    const session = { ...job, sessionRef: "conversation-1" };
+    await assertRejects(() => attempt(original, 0.249, session), Error, "this needs 25%");
+    // The same holds for an earlier continuation, and one without an estimate cannot be sized.
+    const named = { ...job, continuationId: "continuation-1" };
+    const explicit = followed(reservation({ "agy-gemini": 0.05, codex: 0.05 }));
+    await assertRejects(() => attempt(explicit, 0.149, named), Error, "this needs 15%");
+    assertEquals(await attempt(explicit, 0.15, named), [[0.05, 0], [0.15, 0]]);
+    const older = followed(undefined);
+    await assertRejects(() => attempt(older, 0.9, named), Error, "own outstanding agy-gemini");
+    assertEquals(await attempt(older, REQUEST), [[0, 0], [0.1, 0]]);
+  }));
+
+Deno.test("a replaced continuation keeps the reservation inferred for it", async () => {
+  const older = observeContinuation(
+    continuedRun(reservation({ "agy-gemini": 0.15, codex: 0.12 }), undefined),
+    OTHER_KEY,
+    "continuation-1",
+    { reportedModel: NEON.model, sessionRef: "conversation-1", turnStatus: "finished" },
+    true,
+    true,
+    AFTER,
+  );
+  const read = async (run: RunRecord) => {
+    const { counts, minimums, unsized } = await readReservedAllowances({
+      coordinatorSessionId: SESSION_A,
+      runs: [parseRunRecord(JSON.parse(JSON.stringify(run)), run.runId)],
+      nativeListing: {},
+      externalJobs: [{ id: "pid:9999", tool: "agy", continuationId: "continuation-1" }],
+    });
+    return [counts["agy-gemini"], minimums["agy-gemini"], unsized["agy-gemini"]];
+  };
+  assertEquals(await read(older), [1, 0, 1]);
+  const next = proceed(older, "continuation-2", reservation({ "agy-gemini": 0.1, codex: 0.05 }));
+  assertEquals(await read(next), [2, 0.1, 1]);
+  assertEquals(activeAllowanceReservations([next]).counts["agy-gemini"], 1);
+});
+
+Deno.test("a refused launch names the allowance, its limiting window and every amount", () => {
+  const reserved = activeAllowanceReservations([heldRun(reservation({ codex: 0.3 }), TERRA)]);
+  const wait = (
+    allowance: Parameters<typeof allowanceWait>[0]["allowance"],
+    remaining: number[],
+    required?: number,
+  ) => allowanceWait({ allowance, reserved, remaining, required });
+  assertEquals(wait("codex", [0.42, 0.9], 0.12), undefined);
+  for (
+    const [allowance, remaining, window] of [
+      ["codex", [0.4199, 0.9], "primary window has 41.99%"],
+      ["codex", [0.4199], "weekly window has 41.99%"],
+      ["agy-gemini", [0.05, 0.9], "weekly window has 5%"],
+      ["agy-gemini", [0.9, 0.05], "five-hour window has 5%"],
+      ["claude-code", [0.05, 0.9], "five-hour window has 5%"],
+      ["claude-code", [0.9, 0.05], "weekly window has 5%"],
+      ["agy-claude-gpt", [0], "its window has 0%"],
+    ] as const
+  ) {
+    const held = allowance === "codex" ? "30%" : "0%";
+    const message = wait(allowance, [...remaining], 0.12)!;
+    assertStringIncludes(message, `The ${allowance} allowance is short`);
+    assertStringIncludes(message, window);
+    assertStringIncludes(message, `${held} is reserved for other work and this needs 12%`);
+  }
+  assertStringIncludes(wait("codex", [0.9])!, "this work has no saved estimate");
+  assertStringIncludes(wait("codex", [], 0.1)!, "current balance cannot be read");
+  const unknown = activeAllowanceReservations([heldRun(undefined, TERRA)]);
+  assertStringIncludes(
+    allowanceWait({ allowance: "codex", reserved: unknown, remaining: [0.9], required: 0.1 })!,
+    "other reserved work has no saved estimate",
+  );
+});
 
 Deno.test("the locked launch and continuation checks read another Director's reservations the same way", () =>
   withDirectorFixture(async (fixture) => {

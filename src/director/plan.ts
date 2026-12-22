@@ -21,6 +21,9 @@ export interface PlanChoice {
   missingEstimate?: boolean;
   workerAvailable: boolean;
   reviewerAvailable: boolean;
+  /** Why the worker's or reviewer's allowance cannot take this work beside other reservations. */
+  workerWait?: string;
+  reviewerWait?: string;
   /** Estimated total effort to approval, with uncertainty retained for the coordinator. */
   minutes: number;
   uncertain: boolean;

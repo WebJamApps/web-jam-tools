@@ -2161,16 +2161,19 @@ export function setVerifiedRepairTarget(
   return parseRunRecord(next, next.runId);
 }
 
-/** Every continuation the next one would replace, so its reservation evidence is never lost. */
-export function settledContinuations(assignment: Assignment): SettledContinuation[] {
+/**
+ * Every continuation the next one would replace, so its reservation evidence is never lost. An
+ * older one that saved no reservation keeps the one inferred for it.
+ */
+function settledContinuations(assignment: Assignment): SettledContinuation[] {
   const previous = assignment.continuation;
   return [
     ...(assignment.settledContinuations ?? []),
-    ...(previous?.allowanceReservation
+    ...(previous
       ? [{
         id: previous.id,
         attempted: previous.outcome?.attempted !== false,
-        allowanceReservation: previous.allowanceReservation,
+        allowanceReservation: attemptReservation(assignment, "continuation"),
       }]
       : []),
   ];

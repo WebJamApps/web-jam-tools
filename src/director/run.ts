@@ -70,6 +70,7 @@ import {
 import {
   type AgyProcessInfo,
   allowanceFit,
+  allowanceWait,
   buildAllowanceReservation,
   continuationNeeds,
   countTerminalLiveJobs,
@@ -80,6 +81,7 @@ import {
   readExternalLocalJobs,
   readLaunchBalances,
   readReservedAllowances,
+  requirePendingReservation,
   type ReservationExclusion,
   resolveTerminalOrigin,
   type TmuxPaneInfo,
@@ -296,6 +298,8 @@ async function reserveTerminalAndAllowance(input: {
   /** The assignment being continued, which may already hold a share, such as a pending review. */
   continuing?: Assignment;
   exclude?: ReservationExclusion;
+  /** `exclude` names a claim made earlier, so its saved reservation must still be the approved one. */
+  verifyClaim?: { choices?: unknown };
   options: DirectorOptions;
 }): Promise<{ terminalOrigin?: TerminalOrigin; allowanceReservation?: AllowanceReservation }> {
   if (
@@ -345,6 +349,15 @@ async function reserveTerminalAndAllowance(input: {
   }
   const minimums = input.requestMinimums ?? input.options.allowanceMinimums ??
     savedPlanMinimums(input.record);
+  if (input.verifyClaim) {
+    await requirePendingReservation(
+      input.record,
+      input.exclude!,
+      minimums,
+      input.reviewerOverride,
+      input.verifyClaim.choices,
+    );
+  }
   const allowanceReservation = buildAllowanceReservation(
     input.assignment,
     nowIso(input.options),
@@ -358,15 +371,16 @@ async function reserveTerminalAndAllowance(input: {
     } catch {
       throw new DirectorRefusal("unreadable", "Shared allowance balances cannot be verified");
     }
-    const reserved = await readReservedAllowances({
+    const reading = {
       coordinatorSessionId: input.identity.sessionId,
       runs: input.runs,
       nativeListing,
       externalJobs,
       exclude: input.exclude,
-    });
+    };
+    const reserved = await readReservedAllowances(reading);
     const needs = input.continuing
-      ? continuationNeeds(input.record, input.continuing, allowanceReservation)
+      ? await continuationNeeds(reading, input.record, input.continuing, allowanceReservation)
       : undefined;
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
@@ -396,7 +410,9 @@ async function reserveTerminalAndAllowance(input: {
       if (fit === "short") {
         throw new DirectorRefusal(
           "conflict",
-          `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
+          `Remaining ${allowance} allowance cannot fit this launch alongside active reservations. ${
+            allowanceWait({ allowance, reserved, remaining, required })
+          }`,
         );
       }
     }
@@ -2430,6 +2446,7 @@ export function recordStaleTransition(
             handoffId: intent.handoffId,
             onlyIntended: true,
           },
+          verifyClaim: {},
           options,
         });
         const next = transitionStale(record, intent, from);
@@ -2491,6 +2508,9 @@ export function claimRoutingLaunch(
               key: intent.assignment,
               handoffId: intent.handoffId,
               onlyIntended: true,
+            },
+            verifyClaim: {
+              choices: (record.planJudgments as { choices?: unknown } | undefined)?.choices ?? [],
             },
             options,
           });
@@ -2606,6 +2626,7 @@ export function advanceTransferIntent(
               handoffId: intent.nextHandoffId,
               onlyIntended: true,
             },
+            verifyClaim: {},
             options,
           });
           const next = advanceTransfer(record, id, from, to);

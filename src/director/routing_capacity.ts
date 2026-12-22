@@ -35,6 +35,8 @@ export async function routingCapacity(
       choice.eligible && choice.reviewerEligible &&
       modelIdentity(choice.reviewer) === "astra"
     );
+  const waiting = (model: string) =>
+    choices.find((choice) => modelIdentity(choice.worker) === model)?.workerWait;
   const allowedModels = ["Opus", ...["Neon", "Terra"].filter(has)].filter((model) =>
     restrictionAllows(record.scope, model)
   );
@@ -46,6 +48,13 @@ export async function routingCapacity(
       )
       ? { model: "Astra", capacity: "available" as const, eligible: true }
       : undefined;
+  const waits = {
+    ...(gemini === "available" ? { neon: waiting("neon") } : {}),
+    ...(codex === "available" ? { codex: waiting("terra") } : {}),
+    ...(reviewer ? {} : {
+      reviewer: choices.find((choice) => modelIdentity(choice.reviewer) === "astra")?.reviewerWait,
+    }),
+  };
   const now = options.now?.() ?? new Date();
   const saved = record.planJudgments as { digest?: unknown } | undefined;
   if (
@@ -60,6 +69,7 @@ export async function routingCapacity(
       reviewer,
       contributors,
       allowedModels,
+      waits,
     },
     sourceRef: `plan:${identity.sessionId}:${saved.digest}`,
     observedAt: now.toISOString(),
