@@ -436,7 +436,8 @@ export async function runPush(
           ...options?.signing,
           work: { files: [commentPath], dir: workDir, fix: true },
         });
-        await Deno.writeTextFile(commentPath, signed);
+        // Rewriting the same text would make this session look like its writer.
+        if (signed !== body) await Deno.writeTextFile(commentPath, signed);
       }
     } catch (error) {
       console.error(

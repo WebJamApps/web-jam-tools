@@ -6,7 +6,6 @@
  * in the session therefore proves nothing about this work (web-jam-tools#2475).
  */
 import { basename, dirname, join, resolve } from "@std/path";
-import { analyzeBashWrites } from "../../hooks/lib/bash_write_targets.ts";
 import { readInterpreterScript, resolveCommandPath } from "../../hooks/lib/normalize_command.ts";
 import {
   parseTranscriptJsonl,
@@ -33,14 +32,8 @@ import {
   parseReviewArgs,
   takeRepoDir,
 } from "./signing_args.ts";
-import {
-  commitFolder,
-  mayCommit,
-  physicalPath,
-  type PlainStep,
-  plainSteps,
-  unquoted,
-} from "./plain_command.ts";
+import { type PlainStep, plainSteps, unquoted } from "./plain_command.ts";
+import { commitTimes, fileChanges, inCheckout, type Moment, physicalPath } from "./work_times.ts";
 import denoConfig from "../../deno.json" with { type: "json" };
 
 /** A call's own turn reaches the transcript a few seconds after its command starts. */
@@ -50,7 +43,7 @@ const POLL_MS = 250;
 interface Call {
   model: string;
   helper: boolean;
-  /** When the call started and when its result was recorded; it may have acted at any time between. */
+  /** When the call started and ended; it may have acted at any time between. */
   at: number;
   end: number;
   /** Where its two lines are in the one transcript that recorded it. */
@@ -58,8 +51,7 @@ interface Call {
   cwd: string;
   name: string;
   input: Record<string, unknown>;
-  /** A background call has only been started; the record of its end says how it finished. */
-  state: "running" | "background" | "done" | "failed";
+  state: "running" | "done" | "failed";
 }
 interface SessionRecord {
   calls: Call[];
@@ -70,49 +62,40 @@ interface SessionRecord {
 const blocks = (entry: TranscriptEntry): TranscriptContentBlock[] =>
   Array.isArray(entry.message?.content) ? entry.message.content : [];
 
-/** The record of a background command's end, which names the call that started it. */
+/** The notice of a background command's end, which names the call that started it. */
 const ENDED = /<tool-use-id>([^<]+)<\/tool-use-id>[^]*?<\/task-notification>/g;
 
 function readRecord(text: string, transcript: string, helper: boolean): SessionRecord {
-  const calls = new Map<string, Call>();
+  // Background calls are kept under their own id and under the id of the task they started.
+  const calls = new Map<string, Call>(), background = new Map<string, Call>();
+  const finish = (call: Call, failed: boolean, at: unknown, line: number) => {
+    call.state = failed ? "failed" : "done";
+    call.end = Date.parse(String(at)) || Infinity;
+    call.lines.end = line;
+  };
   let newest: string | undefined;
   for (const [line, entry] of parseTranscriptJsonl(text).entries()) {
     const { origin, toolUseResult } = entry as {
       origin?: { kind?: string };
-      toolUseResult?: {
-        backgroundTaskId?: string;
-        interrupted?: boolean;
-        returnCodeInterpretation?: string;
-        hiddenRunFailure?: unknown;
-      };
+      toolUseResult?: { backgroundTaskId?: string };
     };
     const note = origin?.kind === "task-notification" ? entry.message?.content : undefined;
-    for (const [ended, id] of typeof note === "string" ? note.matchAll(ENDED) : []) {
+    for (const [, id] of typeof note === "string" ? note.matchAll(ENDED) : []) {
       const call = calls.get(id);
-      if (call?.state !== "background") continue;
-      call.state = / completed \(exit code 0\)<\/summary>/.test(ended) ? "done" : "failed";
-      call.end = Date.parse(String(entry.timestamp)) || Infinity;
-      call.lines.end = line;
+      if (call && background.has(id)) finish(call, false, entry.timestamp, line);
     }
     for (const block of blocks(entry)) {
       const call = block.type === "tool_result" && calls.get(String(block.tool_use_id));
       if (!call) continue;
-      // A command that ends in `grep` or `test` is not marked as an error when it exits with 1, even
-      // when an earlier step is what failed; only this note says that it did not exit with 0.
-      const { interrupted, returnCodeInterpretation, hiddenRunFailure } = toolUseResult ?? {};
-      call.state = block.is_error === true || interrupted || returnCodeInterpretation ||
-          hiddenRunFailure
-        ? "failed"
-        : "done";
-      // Its result says only that it started, whether it was asked for or happened after a while.
-      if (
-        call.state === "done" && (call.input.run_in_background || toolUseResult?.backgroundTaskId)
-      ) {
-        call.state = "background";
-        continue;
-      }
-      call.end = Date.parse(String(entry.timestamp)) || Infinity;
-      call.lines.end = line;
+      const failed = block.is_error === true;
+      const stopped = !failed && /^(?:TaskStop|KillShell|KillBash)$/.test(call.name) &&
+        background.get(String(call.input.task_id ?? call.input.shell_id));
+      if (stopped) finish(stopped, false, entry.timestamp, line);
+      const task = toolUseResult?.backgroundTaskId;
+      if (!failed && (task || call.input.run_in_background)) {
+        // This result says only that the command was started. It runs on until a notice of its end.
+        for (const id of [String(block.tool_use_id), task]) if (id) background.set(id, call);
+      } else finish(call, failed, entry.timestamp, line);
     }
     const model = entry.message?.model;
     if (entry.type !== "assistant" || entry.isApiErrorMessage === true || !model) continue;
@@ -168,53 +151,19 @@ const SIGNERS: Record<string, (args: string[]) => Signature | undefined> = {
       ? { file: filePlanPath(parseFilePlanFlags(args)) }
       : undefined,
 };
-/** Shell keywords in front of a command, wherever one can start. */
-const LEADING_KEYWORDS =
-  /(^|[;&|(\n'"])(\s*)(?:(?:if|then|elif|else|while|until|do|time|!|\{)\s+)+/g;
-
-/** The checkout holding `path`, or undefined when none is on disk. */
-function checkoutOf(path: string): string | undefined {
-  for (let dir = physicalPath("/", path);; dir = dirname(dir)) {
-    try {
-      Deno.statSync(join(dir, ".git"));
-      return Deno.realPathSync(dir);
-    } catch { /* Not a checkout's top folder; try the folder above it. */ }
-    if (dir === dirname(dir)) return undefined;
-  }
-}
-
-/** Compare whole checkouts, so neither a sibling nor a worktree nested inside one counts. */
-function inCheckout(path: string, dir: string): boolean {
-  const [own, signed] = [checkoutOf(path), checkoutOf(dir)];
-  return own && signed
-    ? own === signed
-    : `${physicalPath("/", path)}/`.startsWith(`${physicalPath("/", dir)}/`);
-}
-
-/** The Bash command with its variables that hold one literal value written out. */
-function bashCommand(call: Call): string | undefined {
-  const command = call.input.command;
-  if (call.name !== "Bash" || typeof command !== "string") return undefined;
-  const values = new Map<string, string | undefined>();
-  for (
-    const [, name, double, single, bare] of command.matchAll(
-      /(?:^|[;&|\n(]|\bexport\s)\s*([A-Za-z_]\w*)=(?:"([^"$`\\]*)"|'([^']*)'|([^\s"'$`;&|()]+))(?=[\s;&|)]|$)/g,
-    )
-  ) {
-    const value = double ?? single ?? bare;
-    values.set(name, values.has(name) && values.get(name) !== value ? undefined : value);
-  }
-  return command.replace(
-    /\$(?:\{(\w+)\}|(\w+))/g,
-    (whole, braced, plain) => values.get(braced ?? plain) ?? whole,
-  );
-}
-
 const realPath = (path: string | null): string | undefined => {
   try {
     return path === null ? undefined : Deno.realPathSync(path);
   } catch {
     return undefined; // Nothing is there, so it is none of this checkout's own files.
+  }
+};
+
+const isFolder = (path: string): boolean => {
+  try {
+    return Deno.statSync(path).isDirectory;
+  } catch {
+    return false;
   }
 };
 
@@ -279,66 +228,6 @@ function editedFile(call: Call): string | undefined {
     : undefined;
 }
 
-/**
- * Whether this call wrote a signed file: true or false when that is certain, otherwise null. Only an
- * edit tool or a plain command that sends its output to the file is certain to have written it.
- */
-function wroteFile(call: Call, files: string[], home: string): boolean | null {
-  const edited = editedFile(call);
-  if (edited) return files.includes(edited);
-  const command = bashCommand(call);
-  if (!command) return false;
-  const steps = plainSteps(String(call.input.command), call.cwd, home);
-  if (steps?.some(({ output }) => output !== undefined && files.includes(output))) {
-    return call.state === "done" || null;
-  }
-  if (steps?.some(({ opened }) => opened !== undefined && files.includes(opened))) return null;
-  // Any other command can only be known to write this file when it names it.
-  const names = files.map((file) => basename(file)), text = unquoted(command);
-  if (!names.some((name) => text.includes(name))) return false;
-  // What a command redirects to is read from its text alone, where a name the shell still has to
-  // fill in, or the same name in another folder, may be this file.
-  const redirected = [
-    ...command.matchAll(/>[|&]?\s*((?:"[^"]*"|'[^']*'|\\[^]|[^\s"'\\;|&()<>])+)/g),
-  ].map(([, target]) => unquoted(target));
-  if (!steps && redirected.some((to) => /[$`*?[{]/.test(to) || names.some((n) => to.includes(n)))) {
-    return null;
-  }
-  // The shared reader looks for a write only at the start of a command, and not after an `exit`. In
-  // a command that is not plain, that may have ended only a part of it, so each piece is read alone.
-  const started = command.replace(LEADING_KEYWORDS, "$1$2");
-  const writes = [command, started, ...(steps ? [] : started.split(/[;&|\n(){}]+/))]
-    .map((text) => analyzeBashWrites(text, { cwd: call.cwd, home }));
-  // The folder a command changes to may be misread, so there only the file's name tells it apart.
-  const moves = !steps && /\b(?:cd|pushd|popd)\b|\s(?:-C|--chdir)/.test(command);
-  const wrote = writes.some(({ targets, replacedEntries, unknownDirectory }) =>
-    !steps && unknownDirectory ||
-    [...targets, ...replacedEntries].some((path) =>
-      files.includes(physicalPath(call.cwd, path)) || moves && names.includes(basename(path))
-    )
-  );
-  return wrote ? null : false;
-}
-
-/**
- * Whether this call edited a file or committed in the signed checkout: true or false when that is
- * certain, otherwise null. Only an edit tool or a plain command is certain to have done so.
- */
-function changedCheckout(call: Call, dir: string, home: string): boolean | null {
-  const edited = editedFile(call);
-  if (edited) return call.state === "done" && inCheckout(edited, dir);
-  const { command } = call.input;
-  if (call.name !== "Bash" || typeof command !== "string") return false;
-  const steps = plainSteps(command, call.cwd, home);
-  if (!steps) return mayCommit(command) ? null : false;
-  const changed = steps.map((step) => {
-    const folder = commitFolder(step);
-    return typeof folder === "string" ? inCheckout(folder, dir) : folder;
-  });
-  if (changed.includes(true)) return call.state === "done" || null;
-  return changed.includes(null) ? null : false;
-}
-
 /** Shortens what a command prints, and leaves everything else about it alone. */
 const SHOWN_IN_PART = /\s*\|\s*(?:tail|head)(?:\s+-\w+)*(?:\s+\d+)?\s*$/;
 /** The scripts that sign, and the tasks that run them. */
@@ -378,40 +267,86 @@ function signing(call: Call, typed: string, work: SignedWork, home: string): boo
       (!work.dir || inCheckout(cwd, resolve(work.dir)));
   };
   const first = steps.findIndex(({ argv }) => argv[0] !== "cd");
-  if (first < 0 || first > 0 && !realPath(steps[first].cwd)) return false;
+  // The shell stops at the first folder it cannot enter, so then nothing after it is running.
+  if (first < 0 || !steps.slice(1, first + 1).every(({ cwd }) => isFolder(cwd))) return false;
   if (asks(steps[first])) return true;
-  const passesOn = ({ argv }: PlainStep) =>
-    /^(?:env|nohup|nice|timeout|xargs|(?:ba|da)?sh)$/.test(argv[0]) && names(argv.join(" "));
-  return steps.some((step) => asks(step) || passesOn(step)) ? null : false;
+  const readsOnly = /^(?:echo|printf|cat|grep|rg|ls|head|tail|wc|test)$/;
+  return steps.some((step) =>
+      asks(step) || !readsOnly.test(basename(step.argv[0])) && names(step.argv.join(" "))
+    )
+    ? null
+    : false;
 }
 
 const REDO =
-  "Write it again with an edit tool, or commit or amend it again in a plain command such as " +
-  "`git -C <folder> commit -m <message>`";
+  "Write the text again with an edit tool, or commit or amend the work again while no other " +
+  "model is running a command";
 
-/** A call and whether it is certain, rather than only possible, that it did the work. */
-interface Evidence {
+/** A call that may have done the work, and when. */
+interface Evidence extends Moment {
   call: Call;
+  /** Whether nothing on another model was running then that could have done it instead. */
   certain: boolean;
 }
 
-/** Whether `call` is known to have started only after `earlier` had ended. */
-function startedAfter(call: Call, earlier: Call): boolean {
-  if (call.at !== earlier.end) return call.at > earlier.end;
-  // Within one millisecond only a transcript's own order tells; two transcripts share none.
-  return call.lines.transcript === earlier.lines.transcript &&
-    call.lines.start > earlier.lines.end;
+/** The commands that were running at this moment; any of them may have done what happened then. */
+const commandsAt = (calls: Call[], { from, to }: Moment): Call[] =>
+  calls.filter((call) => call.name === "Bash" && call.at <= to && call.end >= from);
+
+/** Whoever may have last changed this file. An edit tool names its file, so it needs no guess. */
+function fileWriters(calls: Call[], file: string): { found: Evidence[]; guessed?: Moment } {
+  const { written, touched } = fileChanges(file);
+  if (!written) return { found: [] };
+  const edits = calls.filter((call) => call.state !== "failed" && editedFile(call) === file);
+  const at = (moment: Moment) => {
+    const editors = edits.filter((call) => call.at <= moment.to && call.end >= moment.from);
+    return editors.length ? editors : commandsAt(calls, moment);
+  };
+  const writers = at(written), touchers = touched ? at(touched) : [];
+  const found = [...writers, ...touchers];
+  const certain = writers.length > 0 && found.every((call) => call.model === found[0].model);
+  return {
+    found: found.map((call) => ({ call, certain, ...written })),
+    ...(found.some((call) => call.name === "Bash") || !found.length
+      ? { guessed: touched ?? written }
+      : {}),
+  };
 }
 
-/**
- * The evidence that may be the last. A call acts at some time between its start and its result, so
- * only certain work by a call that started after another one ended is known to have come later.
- */
-function possiblyLast(evidence: Evidence[]): Evidence[] {
-  return evidence.filter(({ call }) =>
-    !evidence.some((other) => other.certain && startedAfter(other.call, call))
-  );
+/** The Sonnet turns that edited or committed in this checkout. */
+function checkoutWorkers(calls: Call[], dir: string): { found: Evidence[]; guessed?: Moment } {
+  const sonnet = (call: Call) => call.model.startsWith("claude-sonnet-");
+  const edits = calls.flatMap((call) => {
+    const file = call.state === "done" && sonnet(call) ? editedFile(call) : undefined;
+    return file && inCheckout(file, dir)
+      ? [{ call, certain: true, from: call.at, to: call.end }]
+      : [];
+  });
+  const commits = commitTimes(dir);
+  const found = commits.flatMap((moment) => {
+    const running = commandsAt(calls, moment);
+    const certain = running.every((call) => call.model === running[0].model);
+    return running.filter(sonnet).map((call) => ({
+      call,
+      certain,
+      from: Math.max(moment.from, call.at),
+      to: Math.min(moment.to, call.end),
+    }));
+  });
+  return { found: [...edits, ...found], guessed: commits.at(-1) };
 }
+
+/** Whether `item` is known to have happened only after `earlier`. */
+function after(item: Evidence, earlier: Evidence): boolean {
+  if (item.from !== earlier.to) return item.from > earlier.to;
+  // Within one millisecond only a transcript's own order tells; two transcripts share none.
+  return item.call.lines.transcript === earlier.call.lines.transcript &&
+    item.call.lines.start > earlier.call.lines.end;
+}
+
+/** The evidence that may be the last: only certain work is known to have replaced earlier work. */
+const possiblyLast = (evidence: Evidence[]): Evidence[] =>
+  evidence.filter((item) => !evidence.some((other) => other.certain && after(other, item)));
 
 /** Refuse a Sonnet signature whose tool, spelling, version or responsible turn does not match. */
 export async function verifyClaudeSonnetAuthor(
@@ -461,7 +396,7 @@ export async function verifyClaudeSonnetAuthor(
     throw refuse(`${source} ran ${[...new Set(models)].join(", ")}${hint}`);
   };
 
-  const deadline = Date.now() + (options.callWaitMs ?? CALL_WAIT_MS);
+  const wait = options.callWaitMs ?? CALL_WAIT_MS, deadline = Date.now() + wait;
   const files = (work.files ?? []).map((file) => physicalPath(Deno.cwd(), file));
   const dir = work.dir && resolve(work.dir);
   const matches = ({ call }: Evidence) => matchesClaudeModel(call.model, entry);
@@ -470,40 +405,28 @@ export async function verifyClaudeSonnetAuthor(
     const expired = Date.now() >= deadline;
     const records = await load();
     const calls = records.flatMap((record) => record.calls);
-    const signs = new Map(calls.map((call) => [call, signing(call, typed, work, home)]));
-    const signers = new Set(calls.filter((call) => signs.get(call) !== false));
-    const writes = calls.flatMap((call) => {
-      const wrote = wroteFile(call, files, home);
-      return wrote === false ? [] : [{ call, certain: wrote === true && call.state === "done" }];
-    });
-    // A write still in progress can finish while this waits; only a finished one is evidence.
-    if (!expired && writes.some(({ call }) => call.state === "running" && !signers.has(call))) {
+    // One text has one last writer, whatever model that was. A checkout holds many turns' work, so
+    // another model's later change there does not take a Sonnet turn's own work away from it.
+    const texts = files.map((file) => fileWriters(calls, file));
+    const checkout = dir ? checkoutWorkers(calls, dir) : { found: [] };
+    // With one model in the whole session, nothing recorded later can change the answer.
+    const single = records.length === 1 &&
+      [records[0].newest, ...calls.map((call) => call.model)].every((model) =>
+        model === records[0].newest
+      );
+    // The call that did fresh work may not have reached the transcript yet, or may be an edit that
+    // is still in progress.
+    const fresh = [...texts, checkout].some(({ guessed }) =>
+      guessed && guessed.to + wait > Date.now()
+    );
+    const editing = calls.some((call) =>
+      call.state === "running" && files.includes(editedFile(call) ?? "")
+    );
+    if (!expired && !single && (fresh || editing)) {
       await new Promise((done) => setTimeout(done, POLL_MS));
       continue;
     }
-    // A command that failed, or that also signs, may have rewritten the file before that point.
-    const written = possiblyLast(
-      writes.filter(({ call }) =>
-        call.state === "done" ||
-        call.name === "Bash" && (call.state !== "running" || signers.has(call))
-      ),
-    );
-    if (!work.fix && written.some((item) => !item.certain && !matches(item))) {
-      throw refuse(
-        "a command on another model may have rewritten this file. Write it again with an edit tool " +
-          "or a plain command such as `cat > <file> <<'EOF'`, then sign",
-      );
-    }
-    // One text has one last writer, whatever model that was. A checkout holds many turns' work, so
-    // another model's later change there does not take a Sonnet turn's own work away from it.
-    const writers = written.filter((item) => item.certain);
-    const workers = dir
-      ? possiblyLast(calls.flatMap((call) => {
-        if (call.state === "running" || !call.model.startsWith("claude-sonnet-")) return [];
-        const changed = changedCheckout(call, dir, home);
-        return changed === false ? [] : [{ call, certain: changed === true }];
-      }))
-      : [];
+    const writers = texts.flatMap(({ found }) => found), workers = possiblyLast(checkout.found);
     // A fix comment credits the work in the checkout; any other signature credits its own text.
     const [own, other] = work.fix ? [workers, writers] : [writers, workers];
     const producers = own.length ? own : other;
@@ -513,7 +436,7 @@ export async function verifyClaudeSonnetAuthor(
     if (!agreed && !work.fix) {
       if (producers.some(matches)) {
         throw refuse(
-          `turns on different models may each have done this work last. ${REDO}, then sign`,
+          `turns on different models were running when this work was last done. ${REDO}, then sign`,
         );
       }
       return check(producers.map(({ call }) => call.model), "the turn that did this work");
@@ -521,14 +444,17 @@ export async function verifyClaudeSonnetAuthor(
 
     // Nothing shows who did the work, so what remains is who is signing it.
     const hint = producers.length
-      ? `, and a ${version} turn may have done the work but not in a way that shows it. ${REDO}`
+      ? `, and another command was running when a ${version} turn may have done this work. ${REDO}`
       : "";
     // Without helpers only the main session can be signing, so its newest turn is the signer.
     if (records.length === 1 && !records[0].calls.some((call) => call.helper)) {
       if (!records[0].newest) throw refuse("this Claude Code session records no model");
       return check([records[0].newest], "this Claude Code session", hint);
     }
-    const models = new Set([...signers].map((call) => call.model));
+    const signs = new Map(calls.map((call) => [call, signing(call, typed, work, home)]));
+    const models = new Set(
+      calls.filter((call) => signs.get(call) !== false).map((call) => call.model),
+    );
     if (models.size > 1) throw refuse("two running turns on different models could be signing");
     if ([...signs.values()].includes(true)) {
       return check([...models], "the turn signing this work", hint);

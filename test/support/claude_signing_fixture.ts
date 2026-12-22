@@ -18,27 +18,34 @@ const lines = (records: readonly Recorded[], isSidechain: boolean): string =>
     )
   ).join("\n") + "\n";
 
+/**
+ * The fixtures' clock, in seconds. It starts after every test has run, so the time at which a test
+ * really creates a file never falls inside a recorded call.
+ */
+const START = Math.ceil(Date.now() / 1000) * 1000 + 86_400_000;
+export const clock = (seconds: number): Date => new Date(START + seconds * 1000);
+
 let calls = 0;
 
 /**
- * A tool call by `model` with its result, recorded at `until`. A null `failed` leaves the call still
- * running.
+ * A tool call by `model` that starts at `at` and has its result a second later or at `until`. A null
+ * `failed` leaves the call still running.
  */
 export function call(
   model: string,
   name: string,
   input: Record<string, unknown>,
-  options: { at?: string; until?: string; cwd?: string; failed?: boolean | null } = {},
+  options: { at?: number; until?: number; cwd?: string; failed?: boolean | null } = {},
 ): Record<string, unknown>[] {
-  const { at = "2026-12-21T10:00:00Z", cwd = "/work", failed = false } = options;
+  const { at = 0, cwd = "/work", failed = false } = options;
   const id = `call-${++calls}`;
   const use = { type: "tool_use", id, name, input };
   const result = { type: "tool_result", tool_use_id: id, is_error: failed };
   return [
-    { type: "assistant", timestamp: at, cwd, message: { model, content: [use] } },
+    { type: "assistant", timestamp: clock(at), cwd, message: { model, content: [use] } },
     ...(failed === null ? [] : [{
       type: "user",
-      timestamp: options.until ?? at,
+      timestamp: clock(options.until ?? at + 1),
       message: { role: "user", content: [result] },
     }]),
   ];
