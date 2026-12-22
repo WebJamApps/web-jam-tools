@@ -5,13 +5,7 @@
  * Guarded CLI over `gh pr comment`. hooks/block-raw-gh-write.sh denies the
  * raw form on both agent surfaces; this is the only route to it.
  */
-import { probeRoster } from "../hooks/lib/authored_by_footer.ts";
-import {
-  extractFooterEntries,
-  REVIEW_SUMMARY_HEADER,
-  rewriteSigningLines,
-  runFormGuards,
-} from "./gh-write/guard.ts";
+import { checkedComment } from "./gh-write/guard.ts";
 import type { RunningModelOptions } from "../src/shared/codex_running_model.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
 
@@ -54,39 +48,15 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   const originalBody = await deps.readFileText(opts.bodyFile);
   let body: string;
   try {
-    body = await rewriteSigningLines(originalBody, deps.signing);
+    body = await checkedComment(
+      originalBody,
+      deps.signing ?? {},
+      deps.runCmd,
+      deps.createPrScriptPath,
+    );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;
-  }
-  const formResult = runFormGuards(body, {
-    // A body carrying the review header is a Step 4 follow-up review; any other
-    // comment (e.g. a "Fixed by" note) is posted exactly as before.
-    requireReviewerLine: body.includes(REVIEW_SUMMARY_HEADER),
-  });
-  if (!formResult.ok) {
-    console.error(formResult.error);
-    return 1;
-  }
-
-  // --- Author roster check for Work-by footers (web-jam-tools#1200) ---
-  const footers = extractFooterEntries(body);
-  if (footers.length > 0) {
-    for (const footer of footers) {
-      // The probe call and its three-outcome classification live in one place.
-      const probe = await probeRoster(footer.author, deps.runCmd, deps.createPrScriptPath);
-      if (probe.outcome === "not-on-roster") {
-        console.error(
-          `refusing to post: footer line '${footer.line}' names a model not on the author roster.`,
-        );
-        console.error(probe.rosterMessage);
-        return 1;
-      }
-      if (probe.outcome === "could-not-run") {
-        console.error(`refusing to post: ${probe.message}`);
-        return 1;
-      }
-    }
   }
 
   const ghArgs = [

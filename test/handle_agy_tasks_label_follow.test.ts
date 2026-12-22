@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { createIssueAndVerify, type ExecDeps } from "../src/create-issue/lib.ts";
+import { withClaudeSigningFixture } from "./support/claude_signing_fixture.ts";
 import { withSigningFixture } from "./support/codex_signing_fixture.ts";
 import {
   AGY_IDENTITIES,
@@ -145,8 +146,15 @@ async function withModel(
       await test(env, "Claude Code — Claude Haiku 5.5");
     });
   } else if (model === "Opus" || model === "Sonnet" || model === "Fable") {
-    const author = { Opus: "Opus", Sonnet: "Sonnet 5.5", Fable: "Fable 5.2" }[model];
-    await test({ CLAUDE_CODE_SESSION_ID: "fixture" }, `Claude Code — ${author}`);
+    const [author, recorded] = {
+      Opus: ["Opus", "claude-opus-5-6"],
+      Sonnet: ["Sonnet 5.6", "claude-sonnet-5-6"],
+      Fable: ["Fable 5.2", "claude-fable-5-2"],
+    }[model];
+    await withClaudeSigningFixture(
+      [recorded],
+      (_options, env) => test(env, `Claude Code — ${author}`),
+    );
   } else {
     const identity = AGY_IDENTITIES.find((value) => value.author.endsWith(model));
     if (!identity) throw new Error(`missing fixture ${model}`);

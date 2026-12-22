@@ -10,6 +10,7 @@
 // resolves an issue number and never calls `gh` — the guards under test here
 // all fire before any gh call, so this keeps the suite network-free.
 
+import { withClaudeSigningFixture } from "./support/claude_signing_fixture.ts";
 import { assertEquals, assertMatch, assertNotMatch, assertStringIncludes } from "@std/assert";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
 import {
@@ -211,7 +212,7 @@ const RUN_ON_SUMMARY =
   "First I updated the guard logic and then I updated the docs and finally I ran the tests.";
 const PARAPHRASE_EVIDENCE = "All unit tests, lints, and typechecks passed successfully";
 const OFF_ROSTER_AUTHOR = "Gemini 1.5 Pro";
-const VALID_AUTHOR = "Claude Code — Sonnet 5.5";
+const VALID_AUTHOR = "Claude Code — Opus";
 // web-jam-back#918: this exact "How to test locally" section shipped — running
 // the suite is not exercising the change (web-jam-tools#152).
 const SUITE_ONLY_TEST_PLAN =
@@ -398,7 +399,7 @@ Deno.test("well-formed call (web-jam-back#967-shaped) passes validation unchange
   const res = await runScript(repoDir, baseArgs());
   assertEquals(res.code, 0, res.stderr);
   assertMatch(res.stdout, /=== DRY RUN/);
-  assertMatch(res.stdout, /🤖 Work by Claude Code — Sonnet 5.5/);
+  assertMatch(res.stdout, /🤖 Work by Claude Code — Opus/);
   assertMatch(res.stdout, /## Test evidence/);
 });
 
@@ -413,7 +414,7 @@ Deno.test("creates/dry-runs a PR cleanly with only --author, --summary, and --te
   ]);
   assertEquals(res.code, 0, res.stderr);
   assertMatch(res.stdout, /=== DRY RUN/);
-  assertMatch(res.stdout, /🤖 Work by Claude Code — Sonnet 5.5/);
+  assertMatch(res.stdout, /🤖 Work by Claude Code — Opus/);
   assertNotMatch(res.stdout, /## Test evidence/);
 });
 
@@ -446,7 +447,14 @@ Deno.test("roster match is by substring: 'Claude Code — Haiku 5.5' passes", as
 });
 
 Deno.test("roster: 'Claude Code — Sonnet 5.5' passes", async () => {
-  const res = await runScript(repoDir, baseArgs({ author: "Claude Code — Sonnet 5.5" }));
+  const res = await withClaudeSigningFixture(
+    ["claude-sonnet-5-5"],
+    (_options, env) =>
+      runScript(repoDir, baseArgs({ author: "Claude Code — Sonnet 5.5" }), {
+        HOME: env.HOME,
+        CLAUDE_CODE_SESSION_ID: env.CLAUDE_CODE_SESSION_ID,
+      }),
+  );
   assertEquals(res.code, 0, res.stderr);
 });
 
@@ -571,7 +579,7 @@ Deno.test("--update: a well-formed call passes validation and dry-run labels it 
   const res = await runScript(repoDir, [...baseArgs(), "--update"]);
   assertEquals(res.code, 0, res.stderr);
   assertMatch(res.stdout, /=== DRY RUN \(UPDATE/);
-  assertMatch(res.stdout, /🤖 Work by Claude Code — Sonnet 5.5/);
+  assertMatch(res.stdout, /🤖 Work by Claude Code — Opus/);
 });
 
 Deno.test("create mode (no --update) still labels dry-run CREATE", async () => {
@@ -1539,8 +1547,14 @@ async function withModelLabelFixture(
       });
     const identity = options.identity ??
       AGY_IDENTITIES.find((entry) => entry.author === options.author);
+    const sonnet = options.author?.match(/^Claude Code — Claude Sonnet (\d+)\.(\d+)$/u);
     if (identity) await withAgySigningFixture((_options, env) => invoke(env), identity);
-    else await invoke();
+    else if (sonnet) {
+      await withClaudeSigningFixture(
+        [`claude-sonnet-${sonnet[1]}-${sonnet[2]}`],
+        (_options, env) => invoke(env),
+      );
+    } else await invoke();
   } finally {
     await Deno.remove(repo, { recursive: true });
     await Deno.remove(dir, { recursive: true });
@@ -1558,6 +1572,7 @@ const MODEL_LABEL_CASES = [
   ["Codex — GPT-6.2 Sol", "Sol"],
   ["Codex — GPT-6.3 Astra", "Astra"],
   ["Claude Code — Claude Sonnet 5.5", "Sonnet"],
+  ["Claude Code — Claude Sonnet 5.6", "Sonnet"],
   ["Claude Code — Claude Opus", "Opus"],
   ["agy — Claude Opus", "Opus"],
 ] as const;

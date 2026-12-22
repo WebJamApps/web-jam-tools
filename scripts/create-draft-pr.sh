@@ -28,7 +28,7 @@
 #       [--test-evidence TEXT | --test-evidence-file PATH] [--screenshots TEXT]
 #
 #   --author        Required on Claude Code. e.g. "Claude Code — Opus", "agy — Gemini Flash",
-#                   "Claude Code — Sonnet 5.5". Lands in the footer so Josh can track per-model
+#                   "Claude Code — Sonnet 5.6". Lands in the footer so Josh can track per-model
 #                   quality. MUST name a model on the ROSTER list maintained near
 #                   the top of this script (web-jam-tools#190) — models routinely
 #                   confabulate their own checkpoint name (JaMmusic#1212: a Gemini
@@ -170,13 +170,16 @@ usage() {
 # The actual, currently-running WebJamApps model roster. Easy to extend: add a
 # line. Entries print verbatim in refusal messages; matching against --author
 # strips a leading "Claude " (see author_roster_check) because the caller
-# format is "<tool> — <model>" (e.g. "Claude Code — Sonnet 5.5" — the tool name
+# format is "<tool> — <model>" (e.g. "Claude Code — Sonnet 5.6" — the tool name
 # already says "Claude", so the model half doesn't repeat it).
 ROSTER=(
   "Gemini Hydrogen"
   "Gemini Neon"
   "Gemini Carbon"
+  # Sonnet is versioned because the two releases rank differently: 5.5 signs agy work and
+  # earlier Claude Code work, 5.6 signs Claude Code work only (web-jam-tools#2475).
   "Claude Sonnet 5.5"
+  "Claude Sonnet 5.6"
   "Claude Haiku 5.5"
   # Unversioned on purpose (Josh, 2026-07-26): the roster exists to stop a
   # model confabulating its checkpoint, and Opus ships new checkpoints faster
@@ -199,7 +202,7 @@ MATCHED_AUTHOR_MODEL=""
 PR_MODEL_LABEL=""
 
 author_roster_check() {
-  local author="$1" entry needle
+  local author="$1" entry needle rest
   # Unversioned/substring roster entries ("Gemini Hydrogen", "Gemini Carbon", "Claude Sonnet 5.5")
   # would otherwise substring-match low or medium display names, so an author naming a low, medium
   # or xhigh effort level is refused before the match runs (web-jam-tools#1202, web-jam-tools#1465).
@@ -213,6 +216,11 @@ author_roster_check() {
   for entry in "${ROSTER[@]}"; do
     needle="${entry#Claude }"
     if printf '%s' "$author" | grep -qF "$needle"; then
+      # A versioned name must end where its version ends: "Sonnet 5.60" is not "Sonnet 5.6".
+      rest="${author#*"$needle"}"
+      [[ "$needle" =~ [0-9]$ && "$rest" =~ ^[[:alnum:].-] ]] && continue
+      # agy has no Sonnet 5.6, so only a Claude Code signature can carry it.
+      [[ "$entry" = "Claude Sonnet 5.6" && "$author" != "Claude Code — "* ]] && continue
       MATCHED_AUTHOR_MODEL="$entry"
       # Use the very roster entry that accepted the signing author, never the issue's label.
       case "$entry" in
@@ -225,7 +233,7 @@ author_roster_check() {
         "Gemini Carbon") PR_MODEL_LABEL="Carbon" ;;
         "GPT-6.2 Sol") PR_MODEL_LABEL="Sol" ;;
         "GPT-6.3 Astra") PR_MODEL_LABEL="Astra" ;;
-        "Claude Sonnet 5.5") PR_MODEL_LABEL="Sonnet" ;;
+        "Claude Sonnet 5.5" | "Claude Sonnet 5.6") PR_MODEL_LABEL="Sonnet" ;;
         "Claude Opus") PR_MODEL_LABEL="Opus" ;;
         *) PR_MODEL_LABEL="" ;;
       esac
