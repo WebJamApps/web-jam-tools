@@ -2600,7 +2600,7 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
   ["one push per call", "This run pushes a single time."],
   [
     "typed-call check before any work",
-    "In this session, before any worktree, helper or edit:",
+    "For a standalone call, in the session Josh typed into, before any worktree, helper or edit:",
   ],
   [
     "dirty worktree guard",
@@ -2662,6 +2662,39 @@ export function assertFixPrSkillRules(text: string): void {
 }
 
 const FIX_PR_TEXT = await Deno.readTextFile(`${SKILLS_DIR}fix-pr/SKILL.md`);
+
+Deno.test("fix-pr routes Director and standalone entries separately on each installed surface", async () => {
+  const temp = await Deno.makeTempDir();
+  try {
+    for (const surface of ["claude", "agy", "codex"]) {
+      const link = `${temp}/${surface}`;
+      await Deno.symlink(`${SKILLS_DIR}fix-pr`, link);
+      assertEquals(await Deno.realPath(link), await Deno.realPath(`${SKILLS_DIR}fix-pr`));
+      const skill = (await Deno.readTextFile(`${link}/SKILL.md`)).replace(/\s+/g, " ");
+      assertStringIncludes(skill, 'Start with "What it is" in the requirements document.');
+      assertStringIncludes(skill, 'to Director\'s "Continuing a delegated repair"');
+      assertStringIncludes(
+        skill,
+        "If the Director check fails, stop; never retry as a standalone call.",
+      );
+      assertStringIncludes(
+        skill,
+        "For a Director assignment, use the verified target from the Director procedure above.",
+      );
+      assertStringIncludes(
+        skill,
+        "For a standalone call, in the session Josh typed into, before any worktree, helper or edit:",
+      );
+      assertStringIncludes(skill, "fix-pr:resolve-target --from-session");
+      assertStringIncludes(
+        skill,
+        "A non-zero exit ends the run: show the refusal it printed, change nothing and start no helper.",
+      );
+    }
+  } finally {
+    await Deno.remove(temp, { recursive: true });
+  }
+});
 
 Deno.test("skills/fix-pr/SKILL.md keeps the selected fixer, push owner, signed comment, helper and /learn rules, and pushes once (web-jam-tools#1337)", () => {
   assertFixPrSkillRules(FIX_PR_TEXT);

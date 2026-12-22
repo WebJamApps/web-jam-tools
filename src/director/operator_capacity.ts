@@ -2,6 +2,7 @@
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
+import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexCapacity } from "./codex_capacity.ts";
 import { type HumanMessage, humanMessages } from "./human_messages.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
@@ -314,7 +315,7 @@ function isSuperseded(
   return false;
 }
 
-async function readCoordinatorMessages(
+export async function readCoordinatorMessages(
   sessionId: string,
   options: DirectorOptions,
 ): Promise<HumanMessage[]> {
@@ -503,6 +504,25 @@ export async function retireCapacityQuestions(
   return await retireAllowanceQuestions(runId, resolved, reason, options);
 }
 
+/** Share the same provider selection across planning, launch, and operator checks. */
+export async function readProviderCapacity(
+  allowance: Allowance,
+  options: DirectorOptions,
+): Promise<{ status: Capacity }> {
+  switch (allowance) {
+    case "claude-code":
+      return await readClaudeCapacity(options);
+    case "codex":
+      return await readCodexCapacity(options);
+    case "agy-claude-gpt":
+      return await readAgyClaudeUsage(options.now?.(), options.env);
+    case "agy-gemini":
+      return await readAgyGeminiCapacity(options.now?.(), options.env);
+    default:
+      return { status: "unknown" };
+  }
+}
+
 /** A current provider reading, not an elapsed timer, clears a saved operator limit. */
 export async function reconcileOperatorLimit(
   runId: string,
@@ -510,7 +530,7 @@ export async function reconcileOperatorLimit(
   options: DirectorOptions = {},
   read?: () => Promise<{ status: Capacity }>,
 ): Promise<void> {
-  if (allowance !== "codex" && allowance !== "agy-claude-gpt" && allowance !== "agy-gemini") {
+  if (!allowances.includes(allowance)) {
     throw new DirectorRefusal(
       "unreadable",
       "No verified availability reader exists for this allowance",
@@ -532,12 +552,7 @@ export async function reconcileOperatorLimit(
     throw new DirectorRefusal("conflict", "The operator report is still current or unreadable");
   }
   const fingerprint = JSON.stringify(matches[0]);
-  const capacity = await (read ??
-    (allowance === "codex"
-      ? () => readCodexCapacity(options)
-      : allowance === "agy-claude-gpt"
-      ? () => readAgyClaudeUsage(options.now?.(), options.env)
-      : () => readAgyGeminiCapacity(options.now?.(), options.env)))();
+  const capacity = await (read ? read() : readProviderCapacity(allowance, options));
   if (capacity.status !== "available") {
     throw new DirectorRefusal("conflict", "Fresh provider capacity is unavailable or unknown");
   }
@@ -817,14 +832,7 @@ export async function attestOperatorAvailability(
   if (await operatorCapacity(runId, allowance, options) === "exhausted") {
     throw new DirectorRefusal("conflict", "A current exhaustion report must be reconciled first");
   }
-  const provider = await (readProvider ??
-    (allowance === "codex"
-      ? () => readCodexCapacity(options)
-      : allowance === "agy-claude-gpt"
-      ? () => readAgyClaudeUsage(options.now?.(), options.env)
-      : allowance === "agy-gemini"
-      ? () => readAgyGeminiCapacity(options.now?.(), options.env)
-      : () => Promise.resolve({ status: "unknown" as const })))();
+  const provider = await (readProvider ? readProvider() : readProviderCapacity(allowance, options));
   if (provider.status === "exhausted") {
     throw new DirectorRefusal(
       "conflict",

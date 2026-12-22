@@ -15,10 +15,13 @@ its path.
 
 ## Starting a run
 
-Design sections: "What happens when Josh types it", "Parsing the pull request target anywhere in the
-call" and "Accepting CircleCI build and job links".
+Start with "What it is" in the requirements document. For a Director assignment, follow its link
+to Director's "Continuing a delegated repair" and wait for the verified target before work. If the
+Director check fails, stop; never retry as a standalone call. For a standalone call, follow "What
+happens when Josh types it", "Parsing the pull request target anywhere in the call" and "Accepting
+CircleCI build and job links".
 
-The call names exactly one pull request: its GitHub link, `<repo>#<number>`, a number or `#<number>`
+The standalone call names exactly one pull request: its GitHub link, `<repo>#<number>`, a number or `#<number>`
 for the repository checked out here, or a CircleCI build or job link of that pull request. On Codex
 the skill is spelled `$fix-pr`. Any other words in the call are directions to this run, for example a
 request for a helper, to wait for the build, to fix only the Must Fix items, or to continue from or
@@ -30,7 +33,7 @@ Design section: "Which model does the fix".
 
 - Whatever model runs this session does the work. Never compare it with the pull request's author,
   never sort the failure by kind, and never consult the tier order.
-- A helper exists only when the call asks for one by model. Run step 1's target check here before
+- A helper exists only when the call asks for one by model. For a standalone call, run step 1's target check here before
   starting it, then hand it the verified `{ repo, number, branch }`. It does the rest of steps 1 to
   5; this session keeps step 6, since only the session Josh typed into may push. The comment then
   names the helper.
@@ -47,7 +50,9 @@ Design section: "Which model does the fix".
 
 Design section: "What happens when Josh types it".
 
-1. **Check the typed call, then read.** In this session, before any worktree, helper or edit:
+1. **Check the target, then read.** For a Director assignment, use the verified target from the
+   Director procedure above. For a standalone call, in the session Josh typed into, before any
+   worktree, helper or edit:
 
    ```sh
    deno task --config ~/WebJamApps/web-jam-tools/deno.json fix-pr:resolve-target --from-session
@@ -162,12 +167,8 @@ Code and Codex have no equivalent.
 
 ## Pushing
 
-Design section: "The push". The push command recognises a fix run from Josh's typed call, sends
-`fix-pr/<number>` to the pull request's own branch, and then needs no terminal confirmation for
-`--force-with-lease`. It refuses a fix-run push with no `--fix-comment`, and refuses a `fix-pr/*`
-branch outside a fix run. A merged or closed pull request ends the fix run. If it cannot read the
-session, the typed call or the pull request, it treats the run as an ordinary push. Never push by any
-other route.
+Follow “The push” in the requirements document above for standalone confirmation and the
+Director delegation path. Never push by another route.
 
 ## The comment
 
@@ -212,7 +213,7 @@ Design section: "Both surfaces — Claude Code, agy and Codex".
 | Call              | `/fix-pr`                       | `/fix-pr`                                      | `$fix-pr`                   |
 | Linked at         | `~/.claude/skills`              | `~/.gemini/config/plugins/webjam-tasks/skills` | `~/.codex/skills`           |
 | Helper on request | On Claude Code, use the Agent tool with the model named | none; the run ends before edits | a helper on the model named |
-| Target check      | `fix-pr:resolve-target` first   | `fix-pr:resolve-target` first                  | `fix-pr:resolve-target` first |
+| Target check      | Director procedure for an assignment; `fix-pr:resolve-target --from-session` first for a standalone call | the same | the same |
 | Review & CI       | `fix-pr:review-findings` + `ci-failure-report` | the same                           | the same                    |
 | Fix worktree      | `/tmp/fix-pr-<number>` on `fix-pr/<number>` | the same                           | the same                    |
 | Unpushed commits  | stop and ask unless Josh said what to do    | the same                           | the same                    |

@@ -10,6 +10,7 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
+import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CoordinatorCheckOptions,
   type CoordinatorIdentity,
@@ -65,7 +66,6 @@ import {
   verifyRoutingIntent,
 } from "./record.ts";
 import {
-  activeAllowanceReservations,
   type AgyProcessInfo,
   allowanceFitsWithReservations,
   buildAllowanceReservation,
@@ -79,6 +79,11 @@ import {
   type TmuxPaneInfo,
 } from "./terminal_capacity.ts";
 import type { NativeListing } from "./native_capacity.ts";
+import {
+  CLAUDE_WINDOWS_REQUIRED,
+  type ClaudeCapacityCache,
+  readClaudeCapacity,
+} from "./claude_capacity.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
 import { readAgyBalances } from "./quota.ts";
 import {
@@ -123,7 +128,8 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   }) => Promise<unknown>;
   /** Bounded wait for the local Codex app-server rate-limit query. */
   codexAppServerTimeoutMs?: number;
-  /** In-memory per-planning-pass cache for Codex capacity readings; never persisted. */
+  /** In-memory per-planning-pass caches for provider readings; never persisted. */
+  claudeCapacityCache?: ClaudeCapacityCache;
   codexCapacityCache?: import("./codex_capacity.ts").CodexCapacityCache;
   /** Test or adapter seam to supply a verified terminal origin directly. */
   readTerminalOrigin?: () => Promise<TerminalOrigin | undefined>;
@@ -351,7 +357,10 @@ async function reserveTerminalAndAllowance(input: {
       if (input.options.readAllowanceBalances) {
         balances = await input.options.readAllowanceBalances();
       } else {
-        const [codex, agy] = await Promise.all([
+        const [claude, codex, agy] = await Promise.all([
+          allowanceReservation.allowances.includes("claude-code")
+            ? readClaudeCapacity({ env: input.options.env })
+            : Promise.resolve(undefined),
           allowanceReservation.allowances.includes("codex")
             ? readCodexBalances({ ...input.options, codexCapacityCache: undefined })
             : Promise.resolve(undefined),
@@ -368,6 +377,7 @@ async function reserveTerminalAndAllowance(input: {
             ? []
             : [v.weekly, v.fiveHour];
         balances = {
+          ...(claude ? { "claude-code": claude.remaining } : {}),
           ...(codex ? { codex: codex.status === "exhausted" ? [0] : codex.remaining } : {}),
           ...(agy
             ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) }
@@ -389,10 +399,22 @@ async function reserveTerminalAndAllowance(input: {
         job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
       ),
     );
-    const active = activeAllowanceReservations(input.runs, input.exclude, observedLive);
+    const active = await launchReservations(
+      input.record,
+      input.options,
+      input.runs,
+      input.exclude,
+      observedLive,
+    );
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
       const required = allowanceReservation.minimums?.[allowance];
+      if (allowance === "claude-code" && required && !remaining?.length) {
+        throw new DirectorRefusal(
+          "unreadable",
+          CLAUDE_WINDOWS_REQUIRED,
+        );
+      }
       if (remaining?.some((amount) => !Number.isFinite(amount) || amount <= 0 || amount > 1)) {
         throw new DirectorRefusal("conflict", `The ${allowance} allowance is unavailable`);
       }
@@ -653,7 +675,7 @@ function activeKeys(record: RunRecord): Set<string> {
  */
 function changeRun(
   runId: string,
-  change: (record: RunRecord) => RunRecord,
+  change: (record: RunRecord) => RunRecord | Promise<RunRecord>,
   protectedChange: boolean,
   options: DirectorOptions = {},
   verifiedCompletion = false,
@@ -671,7 +693,7 @@ function changeRun(
         );
       }
       const record = await readOwned(runId, identity, options, call);
-      const next = change(structuredClone(record));
+      const next = await change(structuredClone(record));
       if (
         next.runId !== record.runId || next.schema !== record.schema ||
         next.createdAt !== record.createdAt || next.updatedAt !== record.updatedAt ||
@@ -687,6 +709,7 @@ function changeRun(
         !protectedChange &&
         [
           "assignments",
+          "codexReservationOverride",
           "pendingQuestions",
           "approvals",
           "usageLimits",
@@ -878,6 +901,34 @@ export async function completeIssueRun(
     options,
     true,
   );
+}
+
+/** Accept only an explicit coordinator assessment of the current operator instruction. */
+export async function attestCodexOverride(
+  runId: string,
+  input: unknown,
+  options: DirectorOptions = {},
+) {
+  if (
+    !input || typeof input !== "object" || Array.isArray(input) ||
+    Object.keys(input).sort().join(",") !== "acceptExistingCodexReservations,digest" ||
+    !("acceptExistingCodexReservations" in input) ||
+    input.acceptExistingCodexReservations !== true ||
+    !("digest" in input) || typeof input.digest !== "string"
+  ) {
+    throw new Error("An explicit Codex reservation override judgment is required");
+  }
+  const digest = input.digest;
+  const saved = await changeRun(
+    runId,
+    async (record) => ({
+      ...record,
+      codexReservationOverride: await verifyCodexOverride(record, options, digest),
+    }),
+    true,
+    options,
+  );
+  return { recorded: true, expiresAt: saved.codexReservationOverride!.expiresAt };
 }
 
 export function updateRun(

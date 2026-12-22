@@ -7,6 +7,9 @@ These rules apply across all repositories and agent surfaces (including agy and 
 - Josh acts as the mandatory human-in-the-loop reviewer and is solely responsible for all merges.
 
 ## 2. No Deleting or Force-Pushing a Remote Branch
+
+For a loaded skill, follow “The push” in `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md` and its Director reference. Without a skill, the following rules apply.
+
 - No AI deletes or force-pushes a remote branch without an explicit imperative from Josh naming that branch or the pull request it belongs to.
 - Plain `--force` is banned outright. `--force-with-lease` is gated and requires explicit interactive confirmation.
 - The fact that a pull request is merged does not authorize deleting any branch.

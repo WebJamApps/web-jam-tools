@@ -1,12 +1,12 @@
 /** Merge fresh provider windows and direct operator reports without overriding exhaustion. */
-import { readCodexSnapshot } from "./codex_capacity.ts";
 import {
   type Allowance,
   inspectOperatorCapacity,
   type operatorCapacity,
   type OperatorCapacityState,
+  readProviderCapacity,
 } from "./operator_capacity.ts";
-import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
+import type { Capacity } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 
 export interface ToolCapacityInspection {
@@ -23,12 +23,7 @@ export async function inspectToolCapacity(
     provider?: (allowance: Allowance) => Promise<{ status: Capacity }>;
   } = {},
 ): Promise<ToolCapacityInspection> {
-  const readProvider = dependencies.provider ?? (async (name) => {
-    if (name === "codex") return await readCodexSnapshot(options);
-    if (name === "agy-claude-gpt") return await readAgyClaudeUsage(options.now?.(), options.env);
-    if (name === "agy-gemini") return await readAgyGeminiCapacity(options.now?.(), options.env);
-    return { status: "unknown" as const };
-  });
+  const readProvider = dependencies.provider ?? ((name) => readProviderCapacity(name, options));
   const human = await inspectOperatorCapacity(runId, allowance, options);
   const provider = await readProvider(allowance);
   if (human.status === "exhausted" || provider.status === "exhausted") {
@@ -64,12 +59,7 @@ export async function toolCapacity(
   } = {},
 ): Promise<Capacity> {
   if (dependencies.operator) {
-    const readProvider = dependencies.provider ?? (async (name) => {
-      if (name === "codex") return await readCodexSnapshot(options);
-      if (name === "agy-claude-gpt") return await readAgyClaudeUsage(options.now?.(), options.env);
-      if (name === "agy-gemini") return await readAgyGeminiCapacity(options.now?.(), options.env);
-      return { status: "unknown" as const };
-    });
+    const readProvider = dependencies.provider ?? ((name) => readProviderCapacity(name, options));
     const human = await dependencies.operator(runId, allowance, options);
     const provider = await readProvider(allowance);
     if (human === "exhausted" || provider.status === "exhausted") return "exhausted";

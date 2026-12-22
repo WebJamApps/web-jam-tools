@@ -287,9 +287,36 @@ are `codex`, `claude-code`, `agy-gemini` and `agy-claude-gpt`; each allowance is
 independently. Use `correct-limit <run-id> <allowance>` with
 `{"digest":"<challenge digest>","corrected":true}` (and optional `"available":true`, or updated
 `"resetUntil"` and confirmed `"timeZone"`) for a newer explicit correction that clears, marks
-available, or shortens an active outage. For `codex`, `agy-gemini` and `agy-claude-gpt`,
+available, or shortens an active outage. For all four allowances,
 `reconcile-limit <run-id> <allowance>` clears an expired limit once a fresh provider check proves
 capacity. If another allowance lacks a verified balance, keep its dependent work on hold.
+
+Use `claude-usage` for a read-only check of Claude Code. Director reads the built-in `/usage`
+display in a private tmux session and returns remaining fractions in session and weekly order.
+Include a `claude-code` estimate in `minimums` when those windows are measured. Director refreshes
+the reading on the next planning pass and before reserving capacity. A missing or incomplete
+display leaves the provider reading unknown. Check the independent reviewer separately.
+
+When Josh explicitly directs this run to proceed despite existing Codex reservations, run
+`challenge-codex-override <run-id>`. Verify that the latest direct message after this invocation
+authorizes that overlap. A balance report, a possible reset, a question or ordinary encouragement
+alone gives no permission. Only for an explicit instruction, send
+`{"digest":"<challenge digest>","acceptExistingCodexReservations":true}` on stdin to
+`attest-codex-override <run-id>` within five minutes of the message. Report the returned expiry.
+Refresh the plan and judge `fitsCapacity` using the measured windows, the proposed work and newer
+commitments. The override lasts up to one hour from the instruction and ends at the next direct
+human message or coordinator invocation. Never renew it by replaying an old message.
+
+The override discounts only earlier, measured Codex commitments when deciding whether this run can
+start more work. It leaves actual reservations and other runs intact. Unknown costs, missing readings,
+provider limits, terminal places, ownership and independent review still apply.
+
+The override covers only the start of work made under it. It does not carry over to that work's later
+review. Once the hour passes or Josh sends any direct message, even an unrelated reply, the earlier
+Codex reservations count again in full. A reviewer on Codex can then face the same shortfall the
+override had cleared. When work started under an override finishes, report that the override has
+ended and that the finished work now waits for review capacity or fresh consent from Josh, so it does
+not look stalled.
 
 If Josh directly reports usable capacity for a named allowance, use
 `challenge-limit <run-id> <allowance>` and send `{"digest":"<challenge digest>","available":true}`

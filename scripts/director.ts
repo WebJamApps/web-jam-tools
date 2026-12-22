@@ -1,5 +1,6 @@
 /** Laptop Director entry point. Codex handoffs are returned to the coordinator's native agent tool. */
 import { fromFileUrl } from "@std/path";
+import { challengeCodexOverride } from "../src/director/codex_reservation_override.ts";
 import {
   dispatchAgy,
   dispatchClaude,
@@ -25,6 +26,7 @@ import { githubDiscovery } from "../src/director/discovery_github.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import {
+  attestCodexOverride,
   completeIssueRun,
   completePrRun,
   type DirectorOptions,
@@ -38,7 +40,8 @@ import {
   type RecoverySources,
   resumeAndReconcile,
 } from "../src/director/recovery.ts";
-import { readAgyClaudeUsage, readAgyGeminiCapacity } from "../src/director/quota.ts";
+import { type ClaudeCapacityCache, readClaudeCapacity } from "../src/director/claude_capacity.ts";
+import { readAgyClaudeUsage } from "../src/director/quota.ts";
 import { toolCapacity } from "../src/director/tool_capacity.ts";
 import {
   captureCoordinatorLimit,
@@ -135,6 +138,7 @@ import {
   challengeOperatorLimit,
   correctOperatorLimit,
   inspectOperatorCapacity,
+  readProviderCapacity,
   reconcileOperatorLimit,
   type ResetInput,
 } from "../src/director/operator_capacity.ts";
@@ -321,6 +325,12 @@ export async function directorCommand(
     if (!runs.some((item) => "unreadable" in item) && candidates.length === 1) {
       runId = candidates[0].runId;
     }
+  }
+  if (command === "challenge-codex-override" && rest.length === 1) {
+    return await challengeCodexOverride(runId, options.director);
+  }
+  if (command === "attest-codex-override" && rest.length === 1) {
+    return await attestCodexOverride(runId, options.assessmentInput, options.director);
   }
   if (command === "challenge-limit" && (rest.length === 2 || rest.length === 3)) {
     return await challengeOperatorLimit(
@@ -588,26 +598,29 @@ export async function directorCommand(
     >;
     planSource: PlanSource;
     codexCache: CodexCapacityCache;
+    claudeCache: ClaudeCapacityCache;
   }
   let activePass: PlanningPass | undefined;
   const passDirectorOptions = (): DirectorOptions => ({
     ...options.director,
-    ...(activePass ? { codexCapacityCache: activePass.codexCache } : {}),
+    ...(activePass
+      ? { codexCapacityCache: activePass.codexCache, claudeCapacityCache: activePass.claudeCache }
+      : {}),
   });
   const liveCapacity = options.toolCapacity ??
     ((allowance: Allowance) => {
       const dir = passDirectorOptions();
       return toolCapacity(runId, allowance, dir, {
-        provider: async (name) =>
-          name === "codex"
-            ? await (options.codexCapacity ?? (() => readCodexCapacity(dir)))()
+        provider: (name) => {
+          const override = name === "codex"
+            ? options.codexCapacity
             : name === "agy-claude-gpt"
-            ? await (options.agyClaudeUsage ??
-              (() => readAgyClaudeUsage(dir.now?.(), dir.env)))()
+            ? options.agyClaudeUsage
             : name === "agy-gemini"
-            ? await (options.agyGeminiUsage ??
-              (() => readAgyGeminiCapacity(dir.now?.(), dir.env)))()
-            : { status: "unknown" as const },
+            ? options.agyGeminiUsage
+            : undefined;
+          return override ? override() : readProviderCapacity(name, dir);
+        },
       });
     });
   const applyCapacity = async (evidence: PlanEvidence) => {
@@ -676,7 +689,7 @@ export async function directorCommand(
     } else {
       planSource = githubPlanSource(options.director?.env, history);
     }
-    return { history, discoveries: new Map(), planSource, codexCache };
+    return { history, discoveries: new Map(), planSource, codexCache, claudeCache: {} };
   }
   async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
     const previous = activePass;
@@ -856,6 +869,9 @@ export async function directorCommand(
       throw new Error("Fresh Epic discovery is required");
     }
     return await approveUrgentEpic(rest[0], rest[1], Number(rest[2]), discovery, options.director);
+  }
+  if (command === "claude-usage" && rest.length === 0) {
+    return await readClaudeCapacity(options.director);
   }
   if (command === "agy-claude-usage" && rest.length === 0) return await readAgyClaudeUsage();
   if (command === "capture-coordinator-limit" && rest.length === 1) {
@@ -1707,11 +1723,14 @@ export async function directorCommand(
     'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
     "challenge-small-fix <run-id> <repo> <pr>",
     'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
+    "challenge-codex-override <run-id>",
+    'attest-codex-override <run-id> (stdin: {"digest":"...","acceptExistingCodexReservations":true})',
     "challenge-limit <run-id> <allowance> [<message-id>]",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true[,"resetUntil":"...","timeZone":"...","messageId":"...","interveningDigest":"...","noSupersedingCorrection":true]})',
     'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
     'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
-    "reconcile-limit <run-id> <codex|agy-gemini|agy-claude-gpt>",
+    "claude-usage",
+    "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
     "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off] [--minimums JSON]",
     "prepare-repair-checkout <run-id> <repo> <pr>",
@@ -1804,6 +1823,7 @@ if (import.meta.main) {
       [
         "attest-epic",
         "attest-limit",
+        "attest-codex-override",
         "correct-limit",
         "attest-availability",
         "attest-closed",

@@ -417,9 +417,7 @@ Deno.test("web-jam-tools#1845: all 12 agy strict conversation-binding cases in r
               signing: { env: () => undefined },
               prepareComment: () => Promise.resolve(),
               postComment: () => Promise.resolve(0),
-              confirmForce: () => {
-                throw new Error("active fix must never ask");
-              },
+              confirmForce: (target) => target.includes("origin/probe-branch"),
               spawnPush: () => {
                 pushed = true;
                 return Promise.resolve(0);
@@ -436,7 +434,8 @@ Deno.test("web-jam-tools#1845: all 12 agy strict conversation-binding cases in r
             ["--force-with-lease", "--fix-comment", "c.md"],
             childEnv,
           );
-          assertEquals(res.code, 0, `case ${c.id} (${c.name}) stderr: ${res.stderr}`);
+          assertEquals(res.code, 1, `case ${c.id} (${c.name}) stderr: ${res.stderr}`);
+          assertStringIncludes(res.stderr, "force-with-lease-confirmation");
         }
       } else {
         const before = await repo.git(["ls-remote", "origin"]);
@@ -530,6 +529,7 @@ Deno.test("web-jam-tools#1916: agy strict binding supports throwaway fix-pr/<num
     await Deno.writeTextFile(harness.recordPath, `${convARow}\n`);
 
     const siblingHead = await repo.git(["rev-parse", "HEAD"]);
+    const remoteBefore = await repo.git(["ls-remote", "origin"]);
     const wtDir = join(harness.root, "fix-pr-1318");
     await repo.git(["worktree", "add", "-B", "fix-pr/1318", wtDir, "origin/probe-branch"]);
     await Deno.writeTextFile(join(wtDir, "file.txt"), "agy throwaway fix\n");
@@ -548,11 +548,11 @@ Deno.test("web-jam-tools#1916: agy strict binding supports throwaway fix-pr/<num
       ["--force-with-lease", "--fix-comment", "c.md"],
       env,
     );
-    assertEquals(res.code, 0, res.stderr);
-    assertEquals(
-      (await repo.git(["ls-remote", "origin", "refs/heads/probe-branch"])).split(/\s+/)[0],
-      throwawayHead,
-    );
+    assertEquals(res.code, 1, res.stderr);
+    assertStringIncludes(res.stderr, "force-with-lease-confirmation");
+    assertEquals(await repo.git(["rev-parse", "HEAD"], wtDir), throwawayHead);
+    assertEquals(await repo.git(["ls-remote", "origin"]), remoteBefore);
+    assertStringIncludes(await Deno.readTextFile(join(wtDir, "c.md")), "Fixed.");
     assertEquals(await repo.git(["ls-remote", "origin", "refs/heads/fix-pr/1318"]), "");
     assertEquals(await repo.git(["rev-parse", "HEAD"]), siblingHead);
 
