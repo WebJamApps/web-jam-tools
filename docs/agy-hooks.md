@@ -131,13 +131,15 @@ Two hooks exist only on the agy surface (never wired into Claude Code's `setting
 depend on agy-native payload fields Claude Code's hook payload doesn't carry):
 
 - **`hooks/agy-model-guard.sh`** — matcher `.*` (every tool call). Checks the selected model
-  **in-session**, using the `modelName` field agy's own payload carries (finding 7). Shares its
-  allowed-slug list (`gemini-4-hydrogen-high`, `gemini-4-neon-high`, `gemini-4-carbon-high`,
-  `claude-sonnet-5-5-high` and `claude-opus-5-5-high`; retired Argon is refused in every form)
-  with `hooks/block-agy-non-flash-model.sh` (which sees an `agy --model ...` Bash invocation from
-  Claude Code, including one behind `timeout`, `sudo`, `bash -c` and the like, not a running
-  agy session's live model) via `hooks/lib/check_agy_model.ts`, so the two can't drift apart.
-  Fails OPEN when `modelName` is missing (cost guard, not a leak guard).
+  **in-session**, using the `modelName` field agy's own payload carries (finding 7), against the
+  shared table of approved models in `hooks/lib/check_agy_model.ts`. Which models and efforts
+  pass, and which inputs are refused, is set in
+  `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`, "The agy model
+  guard" and "Choosing reasoning effort"; this guide keeps no copy of that list.
+  `hooks/block-agy-non-flash-model.sh` reads the same table for an `agy --model ...` Bash
+  invocation from Claude Code, including one behind `timeout`, `sudo`, `bash -c` and the like,
+  not a running agy session's live model. Fails OPEN when `modelName` is missing (cost guard,
+  not a leak guard).
 
   Post-merge verification follows
   `~/Dropbox/web-jam-llms/Token_Savings/agy-model-guard-restore-manual-steps-2026-10-18.md`;
@@ -152,8 +154,8 @@ depend on agy-native payload fields Claude Code's hook payload doesn't carry):
 
 ## 5. Gmail model choice and the session guard
 
-The session guard permits Hydrogen, Neon, Carbon, Sonnet and Opus at high; it supplies no Gmail-specific cost
-confirmation or action approval. The chosen-model workflow and expensive-model question are specified
+The session guard permits the models the tier-order design's "The agy model guard" approves; it
+supplies no Gmail-specific cost confirmation or action approval. The chosen-model workflow and expensive-model question are specified
 in `~/Dropbox/web-jam-llms/AI_Misbehaves/gmail-design.md`, “Gmail model choice and connections”, and
 carried out by `skills/handle-gmails/SKILL.md`.
 The Gmail fence remains separate from model selection. This guard change adds no Gmail connection.
