@@ -980,7 +980,7 @@ export function allowanceFitsWithReservations(input: {
 
 /** Build an AllowanceReservation for a handoff or continuation from its allowances and optional minimums. */
 export function buildAllowanceReservation(
-  assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction">,
+  assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction" | "issueReviewer">,
   now: string,
   minimums?: Partial<Record<DirectorAllowance, number>>,
   reviewerOverride?: string,

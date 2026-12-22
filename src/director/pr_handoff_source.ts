@@ -225,7 +225,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const eligible = !!reviewer && contributors.length > 0 &&
         reviewerEligible(
           contributors[0],
-          reviewer,
+          skill === "pr-review" ? worker.model : reviewer,
           skill === "fix-pr" ? [...contributors.slice(1), worker.model] : contributors.slice(1),
           ranks,
         ) &&

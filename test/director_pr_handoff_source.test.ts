@@ -808,11 +808,11 @@ Deno.test("production PR handoff source permits unrelated feedback on head", () 
           ref: { repo, number: 15 },
           head,
           baseTip: base,
-          body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
+          body: "Work\n\n🤖 Work by Codex — GPT-6.3 Astra",
           commits: [head],
           comments: [],
         }),
-      label: () => Promise.resolve("Terra"),
+      label: () => Promise.resolve("Astra"),
     };
     const challenge = await challengePrAttribution(
       run.runId,
@@ -825,7 +825,7 @@ Deno.test("production PR handoff source permits unrelated feedback on head", () 
       { repo, number: 15 },
       {
         digest: challenge.digest,
-        contributors: [{ commit: head, source: "body", model: "Terra" }],
+        contributors: [{ commit: head, source: "body", model: "Astra" }],
       },
       director,
       attribution,
@@ -863,10 +863,22 @@ Deno.test("production PR handoff source permits unrelated feedback on head", () 
       },
       native: () => Promise.resolve([]),
       capacity: () => Promise.resolve(true),
-      ranks: () => Promise.resolve({ terra: 1, neon: 2, sonnet: 2 }),
+      ranks: () => Promise.resolve({ astra: 2, opus: 2, neon: 2, sonnet: 2 }),
       fingerprint: () => Promise.resolve("c".repeat(64)),
       command: () => Promise.resolve(`https://github.com/${repo}.git`),
     });
+    const opus = {
+      tool: "claude-code" as const,
+      model: "claude-opus-5-6",
+      effort: "high",
+      ultracode: false,
+    };
+    const review = await source.select(repo, 15, opus, "pr-review");
+    assertEquals(review.eligible, true);
+    assertEquals(review.workerSettingsVerified, true);
+    assertEquals(review.reviewer, "opus");
+    const legacy = { ...opus, model: "claude-opus-5-5" };
+    assertEquals((await source.select(repo, 15, legacy, "pr-review")).eligible, false);
     const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
     assertEquals((await source.select(repo, 15, worker, "pr-review")).eligible, true);
     reviews = [{

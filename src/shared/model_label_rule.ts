@@ -77,6 +77,11 @@ export function modelLabelViolation(
 
 /** Check eligibility after the issue’s label set has passed the label rule. */
 export function canWorkModelLabels(label: string, matched: readonly string[]): boolean {
+  // Astra can take top-lane work. Filing and the reverse direction stay unchanged.
+  if (
+    label === "Astra" && matched.length > 0 &&
+    matched.every((name) => TOP_MODEL_LABELS.some((top) => top === name))
+  ) return true;
   return matched.includes(label) ||
     CODING_LANES.some((lane) =>
       lane.includes(label) && matched.some((value) => lane.includes(value))

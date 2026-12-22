@@ -72,14 +72,14 @@ the judgments to `attest-plan <run-id>` on stdin, for example:
 {
   "digest": "<challenge digest>",
   "places": 3,
-  "minimums": { "codex": 0.1 },
+  "minimums": { "codex": 0.1, "claude-code": 0.1 },
   "choices": [
     {
       "key": "<owner/repo>#<number>",
-      "worker": "gpt-6.1-terra",
+      "worker": "gpt-6.3-astra",
       "tool": "codex",
       "effort": "high",
-      "reviewer": "Astra",
+      "reviewer": "Opus",
       "minutes": 30,
       "uncertain": true,
       "fitsCapacity": true
@@ -87,6 +87,9 @@ the judgments to `attest-plan <run-id>` on stdin, for example:
   ]
 }
 ```
+
+For this example, follow “Working a Sol or Opus issue on Astra” in the tier design. Estimate
+Astra's implementation on Codex and Opus's independent review on Claude Code separately.
 
 `places` is the Director terminal budget before accounting for live local work — at most three per
 "Counting live work in a terminal" in the design (the Director exception to the general team cap).
