@@ -94,10 +94,14 @@ export async function repairSnapshot(
       throw new ReplayConflict("Conflicting replay");
     }
     if (result.code !== 0) throw new Error(`Git could not verify ${command}`);
-    if (command === "cat-file" || command === "show") return result.stdout;
-    return result.stdout.trim();
+    return result.stdout;
   };
   const call = async (...args: string[]) => gitLine(await output(...args));
+  const readRebase = async (...args: string[]) => {
+    const command = args[0] === "--no-replace-objects" ? args[1] : args[0];
+    const result = await output(...args);
+    return command === "cat-file" || command === "show" ? result : gitLine(result);
+  };
   const origin = await call("remote", "get-url", "--push", "--all", "origin");
   const repo = githubRepository(origin);
   if (!repo || repo.toLowerCase() !== request.target.repository.toLowerCase()) {
@@ -154,7 +158,9 @@ export async function repairSnapshot(
   if (ancestry.code !== 0 && ancestry.code !== 1) {
     throw new Error("The remote ancestry cannot be verified");
   }
-  if (localCommit !== request.prepared.localCommit || remoteHead !== request.prepared.remoteCommit) {
+  if (
+    localCommit !== request.prepared.localCommit || remoteHead !== request.prepared.remoteCommit
+  ) {
     throw new Error("The prepared repair commits changed");
   }
   const report = await (deps.readChecks ?? Deno.readTextFile)(request.checksFile);
@@ -178,7 +184,7 @@ export async function repairSnapshot(
       "merge-base",
       "--is-ancestor",
       verifiedTarget.reportedBase,
-      baseRemote[0],
+      baseTip,
     );
     verifyBoundRepairTarget(
       record,
@@ -206,7 +212,7 @@ export async function repairSnapshot(
     );
     await verifyRebaseRange(
       { repository: repo, ...request.prepared, reportedBase: pr.baseRefOid },
-      call,
+      readRebase,
     );
     if (
       await checkout.verify(repo, request.target.pullRequest, worktree, localCommit) !==

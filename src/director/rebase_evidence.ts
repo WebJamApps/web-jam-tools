@@ -41,7 +41,13 @@ async function manifest(git: ReadGit, tree: string, file = "package.json"): Prom
 }
 
 /** Permit only a needed patch bump, including the matching root lockfile fields. */
-async function verifyBump(git: ReadGit, expected: string, actual: string, base: string) {
+async function verifyBump(
+  git: ReadGit,
+  expected: string,
+  actual: string,
+  base: string,
+  manifestsOnly = false,
+) {
   const files = (await git(
     "diff-tree",
     "-r",
@@ -50,6 +56,7 @@ async function verifyBump(git: ReadGit, expected: string, actual: string, base: 
     "--no-renames",
     expected,
     actual,
+    ...(manifestsOnly ? ["--", "package.json", "package-lock.json"] : []),
   )).split("\n");
   if (
     !files.includes("package.json") ||
@@ -87,58 +94,105 @@ async function verifyBump(git: ReadGit, expected: string, actual: string, base: 
 
 export class ReplayConflict extends Error {}
 
-/** A conflicting single-file edit can be proved when the target only added
- * surrounding lines and the replay kept those lines byte for byte. */
-async function singleEdit(git: ReadGit, from: string, to: string) {
-  const diff = await git(
-    "diff-tree",
-    "--no-commit-id",
-    "--no-renames",
-    "--no-abbrev",
-    "-r",
-    "--raw",
-    from,
-    to,
+/** Identify each original line in the target. Repeated lines are safe only
+ * when the edited region has the same boundaries in both alignments. */
+function preservedEdit(before: string[], after: string[], target: string[], actual: string[]) {
+  let start = 0, suffix = 0;
+  while (start < before.length && before[start] === after[start]) start++;
+  while (
+    suffix < Math.min(before.length, after.length) - start &&
+    before.at(-1 - suffix) === after.at(-1 - suffix)
+  ) suffix++;
+  const end = before.length - suffix;
+  if (start === end) return false;
+  let left = 0, right = target.length - 1;
+  for (let i = 0; i < start; i++) {
+    left = target.indexOf(before[i], left);
+    if (left < 0) return false;
+    left++;
+  }
+  for (let i = before.length - 1; i >= end; i--) {
+    if (right < 0) return false;
+    right = target.lastIndexOf(before[i], right);
+    if (right < 0) return false;
+    right--;
+  }
+  const first = target.indexOf(before[start], left);
+  if (
+    first < 0 || right < first ||
+    target.lastIndexOf(before[end - 1], right) !== first + end - start - 1 ||
+    !before.slice(start, end).every((line, i) => target[first + i] === line)
+  ) return false;
+  const expected = target.slice(0, first).concat(
+    after.slice(start, after.length - suffix),
+    target.slice(first + end - start),
   );
-  const match = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M\t([\w./-]+)$/.exec(diff);
-  if (!match) throw new Error("Unverified rebase conflict");
-  const blob = async (id: string) => {
+  return expected.length === actual.length && expected.every((line, i) => line === actual[i]);
+}
+
+async function verifyConflict(
+  git: ReadGit,
+  old: Change,
+  next: Change,
+  base: string,
+  canAdjust: boolean,
+) {
+  const changes = async (change: Change) =>
+    (await git(
+      "diff-tree",
+      "--no-commit-id",
+      "--no-renames",
+      "--no-abbrev",
+      "-r",
+      "--raw",
+      change.parent,
+      change.id,
+    )).split("\n");
+  const source = await changes(old), replay = await changes(next);
+  if (source.length !== replay.length) throw new Error("Unverified rebase conflict");
+  let adjust = false;
+  const lines = async (id: string) => {
     const text = await git("cat-file", "blob", id);
     if (!text.endsWith("\n") || /[\0\uFFFD]/u.test(text)) {
       throw new Error("Unverified conflict text");
     }
-    return text;
+    return text.slice(0, -1).split("\n");
   };
-  return { path: match[3], before: await blob(match[1]), after: await blob(match[2]) };
-}
-
-type Change = { parent: string; id: string };
-async function replayTree(git: ReadGit, old: Change, parent: string, next?: Change) {
-  try {
-    return oid(
-      await git(
-        "merge-tree",
-        "--write-tree",
-        "--no-messages",
-        "--merge-base=" + old.parent,
-        parent,
-        old.id,
-      ),
-    );
-  } catch (e) {
-    if (!(e instanceof ReplayConflict) || !next) throw e;
-    const source = await singleEdit(git, old.parent, old.id);
-    const replay = await singleEdit(git, parent, next.id);
-    const at = replay.before.indexOf(source.before);
+  const edit = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M\t([\w./-]+)$/;
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === replay[i]) continue;
+    const a = edit.exec(source[i]), b = edit.exec(replay[i]);
+    if (!a || !b || a[3] !== b[3]) throw new Error("Unverified rebase conflict");
+    if (canAdjust && (a[3] === "package.json" || a[3] === "package-lock.json")) {
+      adjust = true;
+      continue;
+    }
     if (
-      source.path !== replay.path || at < 0 || at !== replay.before.lastIndexOf(source.before) ||
-      (at > 0 && replay.before[at - 1] !== "\n") || replay.before.replace(source.before, () =>
-          source.after) !== replay.after
+      !preservedEdit(await lines(a[1]), await lines(a[2]), await lines(b[1]), await lines(b[2]))
     ) {
       throw new Error("Unverified rebase conflict");
     }
-    return oid(await git("rev-parse", next.id + "^{tree}"));
   }
+  if (adjust) {
+    // Both manifest changes must be version-only. Other paths were checked above.
+    await verifyBump(git, old.parent, old.id, old.parent, true);
+    await verifyBump(git, next.parent, next.id, base, true);
+  }
+  return adjust;
+}
+
+type Change = { parent: string; id: string };
+async function replayTree(git: ReadGit, old: Change, parent: string) {
+  return oid(
+    await git(
+      "merge-tree",
+      "--write-tree",
+      "--no-messages",
+      "--merge-base=" + old.parent,
+      parent,
+      old.id,
+    ),
+  );
 }
 
 async function attribution(git: ReadGit, id: string) {
@@ -160,7 +214,15 @@ export async function verifyRebaseRange(range: RebaseRange, read: ReadGit) {
   for (const old of original) {
     const next = replayed[index];
     const parent = next?.parent ?? local;
-    const tree = await replayTree(git, old, parent, next);
+    let tree: string;
+    try {
+      tree = await replayTree(git, old, parent);
+    } catch (e) {
+      if (!(e instanceof ReplayConflict) || !next) throw e;
+      const bumped = await verifyConflict(git, old, next, base, node && !adjusted);
+      adjusted ||= bumped;
+      tree = oid(await git("rev-parse", next.id + "^{tree}"));
+    }
     const unchanged = tree === oid(await git("rev-parse", parent + "^{tree}"));
     const matches = next && await attribution(git, old.id) === await attribution(git, next.id);
     if (unchanged && (!matches || tree !== oid(await git("rev-parse", next.id + "^{tree}")))) {
