@@ -638,6 +638,24 @@ async function runRealGit(cwd: string, args: string[]): Promise<string> {
   return new TextDecoder().decode(result.stdout).trim();
 }
 
+async function initRealRepairFixtureRepo(home: string, repo: string): Promise<string> {
+  const repoName = repo.split("/")[1];
+  assert(repoName, `expected owner/repo, got ${repo}`);
+  const repoPath = join(home, "WebJamApps", repoName);
+  await Deno.mkdir(repoPath, { recursive: true });
+  await runRealGit(repoPath, ["init", "-b", "dev"]);
+  await runRealGit(repoPath, ["config", "core.hooksPath", "/dev/null"]);
+  await runRealGit(repoPath, ["config", "commit.gpgsign", "false"]);
+  await runRealGit(repoPath, ["config", "user.name", "Fixture"]);
+  await runRealGit(repoPath, ["config", "user.email", "fixture@example.invalid"]);
+  const origin = `https://github.com/${repo}.git`;
+  await runRealGit(repoPath, ["remote", "add", "origin", origin]);
+  // A more specific fixture rule keeps host URL rewrites from changing its origin.
+  await runRealGit(repoPath, ["config", `url.${origin}.insteadOf`, origin]);
+  assertEquals(await runRealGit(repoPath, ["remote", "get-url", "origin"]), origin);
+  return repoPath;
+}
+
 Deno.test("unused repair checkout releases exactly once when source advances, preserves checkout and queue order, and recovers at save boundary", () =>
   withDirectorFixture(async (fx) => {
     const number = 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0];
@@ -658,13 +676,7 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       now: () => clock,
       readAgyProcesses: () => Promise.resolve([]),
     });
-    const repoPath = join(fx.env(SESSION_A).HOME, "WebJamApps", "web-jam-tools");
-    await Deno.mkdir(repoPath, { recursive: true });
-    await runRealGit(repoPath, ["init", "-b", "dev"]);
-    await runRealGit(repoPath, ["config", "core.hooksPath", "/dev/null"]);
-    await runRealGit(repoPath, ["config", "user.name", "Fixture"]);
-    await runRealGit(repoPath, ["config", "user.email", "fixture@example.invalid"]);
-    await runRealGit(repoPath, ["remote", "add", "origin", `https://github.com/${repo}.git`]);
+    const repoPath = await initRealRepairFixtureRepo(fx.env(SESSION_A).HOME, repo);
     await Deno.writeTextFile(join(repoPath, "README.md"), "base\n");
     await runRealGit(repoPath, ["add", "README.md"]);
     await runRealGit(repoPath, ["commit", "-m", "base"]);
@@ -1029,13 +1041,7 @@ for (
       const director = fx.options(SESSION_A, {
         readAgyProcesses: () => Promise.resolve(agyProcs),
       });
-      const repoPath = join(fx.env(SESSION_A).HOME, "WebJamApps", "web-jam-tools");
-      await Deno.mkdir(repoPath, { recursive: true });
-      await runRealGit(repoPath, ["init", "-b", "dev"]);
-      await runRealGit(repoPath, ["config", "core.hooksPath", "/dev/null"]);
-      await runRealGit(repoPath, ["config", "user.name", "Fixture"]);
-      await runRealGit(repoPath, ["config", "user.email", "fixture@example.invalid"]);
-      await runRealGit(repoPath, ["remote", "add", "origin", `https://github.com/${repo}.git`]);
+      const repoPath = await initRealRepairFixtureRepo(fx.env(SESSION_A).HOME, repo);
       await Deno.writeTextFile(join(repoPath, "a.ts"), "export const a = 1;\n");
       await runRealGit(repoPath, ["add", "a.ts"]);
       await runRealGit(repoPath, ["commit", "-m", "init"]);
