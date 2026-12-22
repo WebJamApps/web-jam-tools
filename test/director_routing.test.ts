@@ -6,6 +6,7 @@ import {
   prepareOpusFallback,
   reconcileOpusFallback,
 } from "../src/director/routing.ts";
+import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
 import { routingCapacity } from "../src/director/routing_capacity.ts";
 import type { OpusCapacityEvidence } from "../src/director/quota.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
@@ -420,6 +421,45 @@ Deno.test("an interrupted label readback is reconciled without a second edit", (
     assert("record" in before);
     const routeId = before.record.routingIntents![0].id;
     const intent = before.record.routingIntents![0];
+    // Before readback the original Opus label can still be present. Both
+    // allowances are available, but recovery still needs a positive estimate.
+    const worker = activeAssignment(before.record, intent.assignment)!.worker;
+    const queue = { items: [], uncertain: 0 };
+    for (const fitsCapacity of [false, true]) {
+      const recover = liveRecoveryPlan(
+        run.runId,
+        discoverWithLabels(original.labels),
+        () =>
+          Promise.resolve({
+            places: 1,
+            active: [],
+            manual: [],
+            contributors: {},
+            reviewerSlots: { Astra: 1 },
+            choices: {
+              [intent.assignment.toLowerCase()]: [{
+                worker: worker.model,
+                tool: worker.tool,
+                effort: "high",
+                reviewer: intent.reviewer,
+                allowance: "agy-gemini" as const,
+                eligible: true,
+                reviewerEligible: true,
+                workerAvailable: true,
+                reviewerAvailable: true,
+                minutes: 10,
+                uncertain: false,
+                fitsCapacity,
+              }],
+            },
+          }),
+        queue,
+        () => Promise.resolve("available"),
+        director,
+      );
+      const record = { ...before.record, reviewQueue: queue };
+      assertEquals(await recover(record, intent.assignment), fitsCapacity);
+    }
     await fx.invocation(SESSION_A, `resume ${run.runId}`);
     const sources = {
       discover,

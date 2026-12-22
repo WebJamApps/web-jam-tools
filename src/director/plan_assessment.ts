@@ -891,8 +891,10 @@ export async function readAssessedPlan(
       ...(current.capacities[allowance].remaining.length && !saved.minimums[allowance]
         ? { missingEstimate: true }
         : {}),
-      workerAvailable: choice.fitsCapacity && workerFit.fits,
-      reviewerAvailable: choice.fitsCapacity && !!reviewerFit?.fits &&
+      // pairAvailable checks the overall estimate separately. Preserve which
+      // individual allowance actually falls short for the wait reason.
+      workerAvailable: workerFit.fits,
+      reviewerAvailable: !!reviewerFit?.fits &&
         (reviewerAllowance !== "claude-code" ||
           (choice.tool === "codex" && !!saved.minimums[reviewerAllowance])),
     });

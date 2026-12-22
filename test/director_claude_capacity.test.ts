@@ -99,7 +99,7 @@ esac`,
     await assertRejects(
       () => claimAssignment(run.runId, request, director),
       Error,
-      "Remaining claude-code",
+      "Insufficient claude-code capacity in the secondary window: 4% remaining",
     );
     await Deno.writeTextFile(fx.root + "/screen", display.replace("17% used", "100% used"));
     assertEquals(

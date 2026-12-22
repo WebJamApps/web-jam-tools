@@ -135,7 +135,7 @@ export function liveRecoveryPlan(
         choice.worker === assignment.worker.model && choice.tool === assignment.worker.tool &&
         choice.effort === assignment.worker.effort && choice.reviewer === routingIntent.reviewer &&
         choice.eligible && choice.reviewerEligible &&
-        choice.workerAvailable && choice.reviewerAvailable
+        pairAvailable(choice)
       );
     const triaged = !eligible && !fallback && assignment.status === "intended" && !!stale &&
       (evidence.choices[key.toLowerCase()] ?? []).some((choice) =>
