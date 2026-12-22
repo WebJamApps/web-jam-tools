@@ -996,11 +996,11 @@ if [ "$DIRECTOR_TURN" -eq 1 ]; then
   require_agy_models --director "$ACTIVE_MODEL"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
   export FORCED_PR_AUTHOR
-  agy_env_args
   PROMPT="/work-issue $REPO#$ISSUE_NUM"$'\n\n'"$PROMPT"
   if [ -n "${DIRECTOR_WORK_REPORT:-}" ]; then
     PROMPT+=$'\n\n'"$DIRECTOR_WORK_REPORT"
   fi
+  agy_env_args
   env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$ACTIVE_MODEL" --mode default --output-format stream-json --print-timeout 60m -p "$PROMPT" >&3
 elif [ "$HEADLESS" -eq 1 ]; then
   # Headless (opt-in): auto-approve tools. agy's one-shot `-p` mode can END ITS
