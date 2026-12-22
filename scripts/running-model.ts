@@ -55,12 +55,13 @@ export async function claudeSessionRecord(
   return files[0];
 }
 
+/** Whether an entry came from the assistant. A synthetic API error does too, though no turn ran. */
+export const isClaudeReply = (entry: TranscriptEntry): boolean =>
+  entry.type === "assistant" || entry.message?.role === "assistant";
+
 /** The model of a turn that really ran, or "" for any other entry, such as a synthetic API error. */
-export const claudeTurnModel = (entry: TranscriptEntry): string =>
-  (entry.type === "assistant" || entry.message?.role === "assistant") &&
-    entry.isApiErrorMessage !== true
-    ? extractEntryModel(entry)
-    : "";
+const claudeTurnModel = (entry: TranscriptEntry): string =>
+  isClaudeReply(entry) && entry.isApiErrorMessage !== true ? extractEntryModel(entry) : "";
 
 /** Resolve a main or helper Claude record through the same sole author roster. */
 export async function claudeRecordedAuthor(
