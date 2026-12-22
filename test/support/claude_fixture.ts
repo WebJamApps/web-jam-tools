@@ -25,6 +25,7 @@ export const shellFor = (command: string, launchedAt = Date.now()): CallShell =>
 
 export class ClaudeSession {
   #last: string | null = null;
+  #running: string | undefined;
   entrypoint = "cli";
   model = OPUS_MODEL;
   /** The shell of the command being checked, then others started with it. */
@@ -130,14 +131,17 @@ export class ClaudeSession {
     this.shells = [shellFor(command)];
   }
 
-  /** The main conversation is running `command`. */
+  /** The main conversation is running `command`. Its previous foreground call has finished. */
   async call(command = DIRECTOR_TASK, id = `toolu_${crypto.randomUUID()}`): Promise<string> {
+    if (this.#running) await this.result(this.#running);
+    this.#running = id;
     await this.callStarted(id, command);
     await this.reply([{ type: "tool_use", id, name: "Bash", input: { command } }]);
     return id;
   }
 
   async result(id: string, toolUseResult: Row = { stdout: "" }): Promise<void> {
+    if (id === this.#running) this.#running = undefined;
     await this.row({
       type: "user",
       toolUseResult,

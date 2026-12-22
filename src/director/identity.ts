@@ -18,8 +18,8 @@ import {
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import { matchesClaudeModel } from "../../scripts/running-model.ts";
 import {
+  callByShell,
   callingReply,
-  callsByShell,
   type CallShell,
   callShells,
   currentBranch,
@@ -59,8 +59,8 @@ export interface CoordinatorIdentity {
   sessionId: string;
   author: string;
   rosterName: string;
-  /** Claude Code only: when this command's shell started. */
-  calledAt?: number;
+  /** Claude Code only: the row of the reply that ran this command. */
+  calledFrom?: string;
 }
 
 /** The verified Codex native worker: session, parent, agent path, model, effort and active turn. */
@@ -160,50 +160,49 @@ const CLAUDE_RECORD_WAIT_MS = 5_000;
 const CLAUDE_REREAD_MS = 200;
 
 /**
- * Return the model of the reply that made this command's call in the main conversation. A command
- * with no entry of its own there, such as a helper's, is refused.
+ * Return the reply that made this command's call in the main conversation, and its model. A
+ * command with no entry of its own there, such as a helper's, is refused.
  */
-async function claudeCallingModel(
+async function claudeCaller(
   sessionId: string,
   shells: readonly CallShell[],
   env: (name: string) => string | undefined,
   wait: number,
-): Promise<unknown> {
+): Promise<{ model: unknown; calledFrom: string }> {
   const began = performance.now();
   for (;;) {
     const record = await readClaudeRecord(sessionId, env);
-    const { ids, ambiguous } = callsByShell(record, shells);
-    if (ambiguous) {
+    const call = callByShell(record, shells);
+    if (call === "ambiguous") {
       throw new DirectorRefusal(
         "ambiguous",
-        "A helper started the same command at the same moment; run it again",
+        "The same command was started twice at the same moment; run it again",
       );
     }
     const branch = currentBranch(record.rows);
-    const replies = ids.map((call) => callingReply(record, branch, call)).filter((reply) =>
-      reply !== undefined
-    );
-    if (ids.length > 0 && replies.length === ids.length) {
+    const caller = call && callingReply(record, branch, call);
+    if (caller) {
       const newest = newestReply(branch);
-      if ([...replies, newest].some((reply) => reply?.entrypoint !== "cli")) {
+      if ([caller.reply, newest].some((reply) => reply?.entrypoint !== "cli")) {
         throw new DirectorRefusal(
           "ineligible",
           "The Claude Code session is not running in Josh's terminal",
         );
       }
-      if (replies.some((reply) => reply.message?.model !== newest?.message?.model)) {
+      const model = caller.reply.message?.model;
+      if (model !== newest?.message?.model) {
         throw new DirectorRefusal(
           "conflict",
           "The model changed after this command started; run it again",
         );
       }
-      return newest?.message?.model;
+      return { model, calledFrom: caller.row };
     }
     // The call is listed at once, but the reply that names its model follows when it is complete.
-    if (performance.now() - began >= (ids.length > 0 ? 6 * wait : wait)) {
+    if (performance.now() - began >= (call ? 6 * wait : wait)) {
       throw new DirectorRefusal(
         "missing",
-        ids.length > 0
+        call
           ? "The reply that ran this command is not recorded yet; run it again"
           : "The main Claude Code conversation did not run this command; helpers cannot coordinate",
       );
@@ -218,15 +217,14 @@ async function verifyClaudeCoordinator(
   env: (name: string) => string | undefined,
 ): Promise<CoordinatorIdentity> {
   await verifyCaller("claude-code", options);
-  let model: unknown, shells: CallShell[];
+  let model: unknown, calledFrom: string;
   try {
-    shells = await (options.readCallShells ?? callShells)();
-    model = await claudeCallingModel(
+    ({ model, calledFrom } = await claudeCaller(
       sessionId,
-      shells,
+      await (options.readCallShells ?? callShells)(),
       env,
       options.recordWaitMs ?? CLAUDE_RECORD_WAIT_MS,
-    );
+    ));
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;
     const message = error instanceof Error ? error.message : String(error);
@@ -265,7 +263,7 @@ async function verifyClaudeCoordinator(
     sessionId,
     author: `Claude Code — ${entries[0]}`,
     rosterName: entries[0],
-    calledAt: shells[0].launchedAt,
+    calledFrom,
   };
 }
 

@@ -105,7 +105,8 @@ import {
   withFileLock,
 } from "./store.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
-import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
+import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
+import { replyToQuestion } from "./question_reply.ts";
 import {
   type DirectorInvocation,
   invocationMatchesScope,
@@ -631,15 +632,15 @@ export function resumeRun(
             }, options),
           };
         }
-        // A request that already had its turn, or one older than the owner's, cannot take the run back.
+        // A request takes over only if it is new and was provably sent after the owner's.
         const owner = record.coordinator.invocation;
         if (
           invocationUsed(record, call) ||
-          (owner && Date.parse(call.timestamp) < Date.parse(owner.timestamp))
+          (owner && !(Date.parse(call.timestamp) > Date.parse(owner.timestamp)))
         ) {
           throw new DirectorRefusal(
             "conflict",
-            "A later Director request took over this run; ask to resume it again",
+            "This request is not newer than the one that controls the run; ask to resume it again",
           );
         }
         if (!namesResume(call, resumeId, unique)) {
@@ -697,7 +698,8 @@ function activeKeys(record: RunRecord): Set<string> {
  */
 function changeRun(
   runId: string,
-  change: (record: RunRecord) => RunRecord | Promise<RunRecord>,
+  /** Returns the changed record, or undefined to leave the saved one untouched. */
+  change: (record: RunRecord) => RunRecord | undefined | Promise<RunRecord | undefined>,
   protectedChange: boolean,
   options: DirectorOptions = {},
   verifiedCompletion = false,
@@ -716,6 +718,7 @@ function changeRun(
       }
       const record = await readOwned(runId, identity, options, call);
       const next = await change(structuredClone(record));
+      if (next === undefined) return record;
       if (
         next.runId !== record.runId || next.schema !== record.schema ||
         next.createdAt !== record.createdAt || next.updatedAt !== record.updatedAt ||
@@ -1264,8 +1267,8 @@ export async function retireAllowanceQuestions(
 }
 
 /**
- * Answer one question with a message that Josh sent the current coordinator. The message is read
- * under the run lock. Repeating it returns the saved answer.
+ * Answer one question with Josh's latest reply to it in the current coordinator's conversation. The
+ * reply is matched under the run lock. Repeating it returns the saved answer and changes nothing.
  */
 export function recordAnswer(
   runId: string,
@@ -1273,25 +1276,49 @@ export function recordAnswer(
   messageId: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
+  const unverified = () =>
+    new DirectorRefusal(
+      "conflict",
+      "Josh's reply to this question cannot be verified in the coordinator's session",
+    );
   return changeRun(
     runId,
     async (record) => {
-      const saved = record.pendingQuestions.find((question) => question.id === id)?.answer?.reply;
-      if (saved?.messageId === messageId) return record;
-      const { tool = "codex", sessionId, invocation: request } = record.coordinator;
-      const replies = (await readHumanMessages({ tool, sessionId }, options)).filter((message) =>
-        message.messageId === messageId
-      );
-      const [reply] = replies;
-      if (
-        replies.length !== 1 || !reply.text.trim() || latestHumanSkillCall([reply]) ||
-        !request || !(Date.parse(reply.timestamp) >= Date.parse(request.timestamp))
-      ) {
+      const saved = record.pendingQuestions.find((question) => question.id === id)?.answer;
+      if (saved?.reply?.messageId === messageId) {
+        const { reply } = saved;
+        const original = (await readHumanMessages(reply, options).catch(() => [])).filter((
+          message,
+        ) =>
+          message.messageId === messageId && message.timestamp === reply.timestamp &&
+          message.text === saved.text
+        );
+        if (original.length !== 1) throw unverified();
+        return undefined;
+      }
+      const others = (await listRuns(options)).filter((run) => run.runId !== runId);
+      const unreadable = others.find((run) => "unreadable" in run);
+      if (unreadable) {
         throw new DirectorRefusal(
-          "conflict",
-          "Josh's reply to this question cannot be verified in the coordinator's session",
+          "unreadable",
+          `Run ${unreadable.runId} cannot be read, so whether Josh answered its question is unknown`,
         );
       }
+      const open = others.flatMap((run) =>
+        "record" in run && run.record.status !== "complete" ? [run.record] : []
+      );
+      const { tool = "codex", sessionId, invocation: request } = record.coordinator;
+      const reply = replyToQuestion(
+        await readConversation({ tool, sessionId }, options),
+        [record, ...open],
+        record,
+        id,
+        messageId,
+      );
+      if (
+        !reply || latestHumanSkillCall([reply]) || !request ||
+        !(Date.parse(reply.timestamp) >= Date.parse(request.timestamp))
+      ) throw unverified();
       return answerQuestion(record, id, reply.text, nowIso(options), {
         tool,
         sessionId,

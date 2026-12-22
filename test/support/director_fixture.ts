@@ -41,6 +41,8 @@ export interface DirectorFixture {
   switchModel(id: string, model: string): Promise<void>;
   invocation(id: string, args: string, timestamp?: Date | string): Promise<void>;
   human(id: string, text: string, timestamp?: Date | string): Promise<string>;
+  /** The coordinator shows Josh some text. */
+  shown(id: string, text: string): Promise<void>;
   sessionPath(id: string): string;
   env(id: string): Record<string, string>;
   options(id: string, extra?: Partial<DirectorOptions>): DirectorOptions;
@@ -110,6 +112,23 @@ export async function withDirectorFixture(
         { append: true },
       );
       return messageId;
+    },
+    async shown(id, text) {
+      await Deno.writeTextFile(
+        sessionPath(id),
+        JSON.stringify({
+          type: "response_item",
+          timestamp: new Date().toISOString(),
+          payload: {
+            type: "message",
+            role: "assistant",
+            id: crypto.randomUUID(),
+            phase: "final_answer",
+            content: [{ type: "output_text", text }],
+          },
+        }) + "\n",
+        { append: true },
+      );
     },
     async switchModel(id, model) {
       await Deno.writeTextFile(

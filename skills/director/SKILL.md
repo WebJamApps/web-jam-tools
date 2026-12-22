@@ -327,8 +327,9 @@ on stdin to `attest-availability <run-id> <allowance>`. Active exhaustion or an 
 window wins. Availability entries stay scoped to the current session and expire after five minutes
 without hiding later provider checks.
 
-Show pending questions as they arise, continue unrelated work, and keep guarded confirmation and
-merge decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
+Show pending questions as they arise, one at a time and in their saved wording, so Josh's next reply
+can be matched to the right one. Continue unrelated work, and keep guarded confirmation and merge
+decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
 the queue and plan after changes. Preserve the recorded worker, tool, allowance and effort on
 resume. Starting a run also starts a local observer of the coordinator's usage; if it cannot attach
 to the session and a local alert channel, the command reports failure and the saved run needs

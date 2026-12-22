@@ -35,7 +35,7 @@ export async function readDirectorInvocation(
     throw new Error("The current human Director invocation is missing, changed or cancelled");
   }
   // A watcher left over from before Josh's latest request does not act for that request.
-  if (identity.calledAt !== undefined && Date.parse(call.timestamp) > identity.calledAt) {
+  if (identity.tool === "claude-code" && call.beforeCall !== true) {
     throw new Error("This command started before the current Director request");
   }
   const digest = await invocationDigest(call.text);

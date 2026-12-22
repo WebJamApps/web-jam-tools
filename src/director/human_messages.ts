@@ -14,17 +14,37 @@ export interface HumanMessage {
   timestamp: string;
   /** Claude Code only: whether the tool itself recorded this as a skill command that Josh ran. */
   command?: boolean;
+  /** Claude Code only: whether Josh sent this before the reply that ran the current command. */
+  beforeCall?: boolean;
 }
+
+/** One message of a coordinator's conversation: what Josh sent, or what he was shown. */
+export type ConversationMessage = { josh: HumanMessage } | { shown: string };
+
+const sentByJosh = (messages: ConversationMessage[]): HumanMessage[] =>
+  messages.flatMap((message) => "josh" in message ? [message.josh] : []);
+
+/** The text of a reply, without its tool calls or reasoning. */
+const shownText = (content: unknown, type: "text" | "output_text"): string =>
+  Array.isArray(content)
+    ? content.filter((part) => part?.type === type && typeof part.text === "string")
+      .map((part) => part.text).join("\n")
+    : "";
 
 export interface HumanSkillCall extends CodexSkillCall {
   messageId: string;
   timestamp: string;
+  beforeCall?: boolean;
   cancelled: boolean;
 }
 
 /** Read only user.text provenance; injected instructions and other turns carry no authority. */
 export function humanMessages(rollout: string): HumanMessage[] {
-  const messages: HumanMessage[] = [];
+  return sentByJosh(codexConversation(rollout));
+}
+
+function codexConversation(rollout: string): ConversationMessage[] {
+  const messages: ConversationMessage[] = [];
   for (const line of rollout.split("\n")) {
     if (!line.trim()) continue;
     let value: unknown;
@@ -38,6 +58,12 @@ export function humanMessages(rollout: string): HumanMessage[] {
     }
     const entry = value as Record<string, unknown>;
     const p = entry.payload;
+    const reply = p as Record<string, unknown> | undefined;
+    if (
+      entry.type === "response_item" && reply?.type === "message" && reply.role === "assistant"
+    ) {
+      messages.push({ shown: shownText(reply.content, "output_text") });
+    }
     if (
       entry.type === "response_item" && p && typeof p === "object" && !Array.isArray(p) &&
       (p as Record<string, unknown>).type === "message" &&
@@ -67,11 +93,13 @@ export function humanMessages(rollout: string): HumanMessage[] {
           throw new Error("The human request cannot be read");
         }
         messages.push({
-          text: content.map((part) =>
-            part.text
-          ).join("\n"),
-          messageId: payload.id,
-          timestamp: entry.timestamp,
+          josh: {
+            text: content.map((part) =>
+              part.text
+            ).join("\n"),
+            messageId: payload.id,
+            timestamp: entry.timestamp,
+          },
         });
       } else if (
         !kinds.every((kind) =>
@@ -137,29 +165,51 @@ function claudeHumanText(
 
 /** Read what Josh sent to the main conversation. A withdrawn message carries no authority. */
 export function claudeHumanMessages(record: ClaudeRecord): HumanMessage[] {
-  return currentBranch(record.rows).flatMap((row) => {
+  return sentByJosh(claudeConversation(record));
+}
+
+function claudeConversation(record: ClaudeRecord, calledFrom?: string): ConversationMessage[] {
+  const branch = currentBranch(record.rows);
+  const call = branch.findIndex((row) => row.uuid === calledFrom);
+  return branch.flatMap((row, index): ConversationMessage[] => {
+    if (row.type === "assistant") return [{ shown: shownText(row.message?.content, "text") }];
     const sent = claudeHumanText(row, record.sessionId);
     if (sent === null) return [];
     if (typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp))) {
       throw new Error("The human request cannot be read");
     }
-    return [{ ...sent, messageId: row.uuid as string, timestamp: row.timestamp }];
+    return [{
+      josh: {
+        ...sent,
+        messageId: row.uuid as string,
+        timestamp: row.timestamp,
+        beforeCall: index < call,
+      },
+    }];
   });
 }
 
-/** Read one coordinator session's human messages from the tool that received them. */
-export async function readHumanMessages(
-  session: { tool: CoordinatorTool; sessionId: string },
+/** Read one coordinator session's conversation from the tool that held it. */
+export async function readConversation(
+  session: { tool: CoordinatorTool; sessionId: string; calledFrom?: string },
   options: { env?: (name: string) => string | undefined } = {},
-): Promise<HumanMessage[]> {
+): Promise<ConversationMessage[]> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   if (session.tool === "claude-code") {
-    return claudeHumanMessages(await readClaudeRecord(session.sessionId, env));
+    return claudeConversation(await readClaudeRecord(session.sessionId, env), session.calledFrom);
   }
   const { text } = await readCodexSession({
     env: (name) => name === "CODEX_THREAD_ID" ? session.sessionId : env(name),
   });
-  return humanMessages(text);
+  return codexConversation(text);
+}
+
+/** Read only what Josh sent to one coordinator session. */
+export async function readHumanMessages(
+  session: { tool: CoordinatorTool; sessionId: string; calledFrom?: string },
+  options: { env?: (name: string) => string | undefined } = {},
+): Promise<HumanMessage[]> {
+  return sentByJosh(await readConversation(session, options));
 }
 
 /** Latest typed human skill call; later ordinary human messages do not replace it. */
@@ -172,6 +222,7 @@ export function latestHumanSkillCall(messages: string | HumanMessage[]): HumanSk
         ...call,
         messageId: message.messageId,
         timestamp: message.timestamp,
+        beforeCall: message.beforeCall,
         cancelled: false,
       };
     } else if (

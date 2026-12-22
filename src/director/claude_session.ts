@@ -161,52 +161,91 @@ function runsExactly(shell: CallShell, command: string): boolean {
     /^(?: < \/dev\/null)? && pwd -P >\| \S+ $/.test(shell.args.slice(at + given.length));
 }
 
-/**
- * The calls of the main conversation that the first of `shells` can belong to. More shells than
- * entries for one command means that a helper started the same command at the same moment.
- */
-export function callsByShell(
-  record: ClaudeRecord,
-  shells: readonly CallShell[],
-): { ids: string[]; ambiguous: boolean } {
-  const [own, ...others] = shells;
-  const runs = (shell: CallShell, row: TranscriptEntry) => {
-    const command = (row.input as { command?: unknown } | undefined)?.command;
-    const delay = shell.launchedAt - Date.parse(String(row.timestamp));
-    return typeof command === "string" && delay >= -LAUNCH_EARLY_MS && delay <= LAUNCH_LATE_MS &&
-      runsExactly(shell, command);
-  };
-  const calls = record.rows.filter((row) =>
-    row.type === "call-started" && row.sessionId === record.sessionId &&
-    typeof row.toolUseId === "string" && runs(own, row)
-  );
-  const rivals = others.filter((shell) => calls.some((row) => runs(shell, row)));
-  return {
-    ids: calls.map((row) => row.toolUseId as string),
-    ambiguous: calls.length > 0 && rivals.length >= calls.length,
-  };
+/** Calls whose commands have finished. A command moved to the background finishes with a notice. */
+function finishedCalls(rows: readonly TranscriptEntry[]): Set<string> {
+  const finished = new Set<string>();
+  for (const row of rows) {
+    const content = row.message?.content;
+    if (row.type === "user" && Array.isArray(content)) {
+      const result = row.toolUseResult as { backgroundTaskId?: unknown } | string | undefined;
+      if (typeof result === "object" && result?.backgroundTaskId) continue;
+      for (const block of content) {
+        if (block.type === "tool_result") finished.add(String(block.tool_use_id));
+      }
+    }
+    const notice = row.type === "attachment"
+      ? (row.attachment as { prompt?: unknown } | undefined)?.prompt
+      : content;
+    if (typeof notice !== "string" || !notice.startsWith("<task-notification>")) continue;
+    const id = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(notice)?.[1];
+    if (id && notice.includes("<status>")) finished.add(id);
+  }
+  return finished;
 }
 
-/** The reply that made a call, once it is recorded. One outside the current branch throws. */
+export interface ListedCall {
+  id: string;
+  command: string;
+}
+
+/**
+ * The running call of the main conversation that the first of `shells` belongs to. If the same
+ * command was started twice at the same moment, nothing shows which start this is.
+ */
+export function callByShell(
+  record: ClaudeRecord,
+  shells: readonly CallShell[],
+): ListedCall | "ambiguous" | undefined {
+  const [own, ...others] = shells;
+  const finished = finishedCalls(record.rows);
+  const calls = record.rows.flatMap((row) => {
+    const command = (row.input as { command?: unknown } | undefined)?.command;
+    return row.type === "call-started" && row.name === "Bash" &&
+        row.sessionId === record.sessionId && typeof row.toolUseId === "string" &&
+        typeof command === "string" && !finished.has(row.toolUseId)
+      ? [{ id: row.toolUseId, command, listedAt: Date.parse(String(row.timestamp)) }]
+      : [];
+  });
+  const runs = (shell: CallShell, call: typeof calls[number]) => {
+    const delay = shell.launchedAt - call.listedAt;
+    return delay >= -LAUNCH_EARLY_MS && delay <= LAUNCH_LATE_MS && runsExactly(shell, call.command);
+  };
+  const matches = calls.filter((call) => runs(own, call));
+  if (matches.length === 0) return undefined;
+  if (matches.length > 1 || others.some((shell) => runs(shell, matches[0]))) return "ambiguous";
+  return { id: matches[0].id, command: matches[0].command };
+}
+
+/**
+ * The reply that made a call, once it is recorded, and its row on the current branch. A reply
+ * outside the branch, or one that gives a different command, throws.
+ */
 export function callingReply(
   record: ClaudeRecord,
   branch: readonly TranscriptEntry[],
-  id: string,
-): TranscriptEntry | undefined {
-  const replies = record.rows.filter((row) =>
-    row.type === "assistant" && Array.isArray(row.message?.content) &&
-    row.message.content.some((block) => block.type === "tool_use" && block.id === id)
+  call: ListedCall,
+): { reply: TranscriptEntry; row: string } | undefined {
+  const made = record.rows.flatMap((reply) =>
+    reply.type === "assistant" && Array.isArray(reply.message?.content)
+      ? reply.message.content.filter((block) => block.type === "tool_use" && block.id === call.id)
+        .map((block) => ({ reply, block }))
+      : []
   );
-  if (replies.length === 0) return undefined;
-  const [reply] = replies;
+  if (made.length === 0) return undefined;
+  const [{ reply, block }] = made;
   const message = (row: TranscriptEntry) => (row.message as { id?: unknown } | undefined)?.id;
   // Parallel calls are saved as separate rows of one message, and each result continues from its
   // own call. Until the last result arrives, the branch can pass by the other calls.
-  const current = branch.includes(reply) ||
-    (typeof message(reply) === "string" && branch.some((row) => message(row) === message(reply)));
+  const row = branch.includes(reply)
+    ? reply
+    : branch.find((row) => typeof message(reply) === "string" && message(row) === message(reply));
   if (
-    replies.length > 1 || !current || reply.isSidechain === true ||
+    made.length > 1 || typeof row?.uuid !== "string" || reply.isSidechain === true ||
     reply.sessionId !== record.sessionId || reply.forkedFrom !== undefined
   ) throw new Error("The reply that ran this command is not in the current conversation");
-  return reply;
+  if (
+    block.name !== "Bash" ||
+    (block.input as { command?: unknown } | undefined)?.command !== call.command
+  ) throw new Error("The session record gives two different commands for this call");
+  return { reply, row: row.uuid };
 }
