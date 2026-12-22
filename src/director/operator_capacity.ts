@@ -8,7 +8,7 @@ import { type HumanMessage, humanMessages, readHumanMessages } from "./human_mes
 import { type CoordinatorTool, DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
-import type { PendingQuestion, WorkerTool } from "./record.ts";
+import { type PendingQuestion, sameCoordinator, type WorkerTool } from "./record.ts";
 import {
   formatResolvedReset,
   parseStrictResetInstant,
@@ -37,6 +37,7 @@ const FIVE_MINUTES_MS = 5 * 60_000;
 const REPORT_KEYS = new Set([
   "allowance",
   "tool",
+  "reporter",
   "sessionId",
   "messageId",
   "digest",
@@ -69,6 +70,8 @@ export interface ResetInput {
 export interface OperatorLimitChallenge {
   tool: WorkerTool;
   allowance: Allowance;
+  /** The tool that received the report, when it is not Codex. */
+  reporter?: "claude-code";
   sessionId: string;
   messageId: string;
   observedAt: string;
@@ -117,6 +120,8 @@ export interface RevalidatedOperatorLimit {
 interface Report {
   allowance: Allowance;
   tool?: WorkerTool;
+  /** The tool that received the report. Codex reports leave it out, as they always have. */
+  reporter?: "claude-code";
   sessionId: string;
   messageId: string;
   digest: string;
@@ -146,6 +151,7 @@ function validReports(value: unknown): value is Report[] {
     if (
       typeof record.allowance !== "string" ||
       !allowances.includes(record.allowance as Allowance) ||
+      (record.reporter !== undefined && record.reporter !== "claude-code") ||
       typeof record.sessionId !== "string" || !record.sessionId ||
       typeof record.messageId !== "string" || !record.messageId ||
       typeof record.digest !== "string" || !/^[a-f0-9]{64}$/.test(record.digest) ||
@@ -261,6 +267,10 @@ async function readReportMessage(
   return messages[0];
 }
 
+function reporterOf(tool: CoordinatorTool): { reporter?: "claude-code" } {
+  return tool === "claude-code" ? { reporter: tool } : {};
+}
+
 async function messageDigest(
   runId: string,
   allowance: Allowance,
@@ -365,6 +375,7 @@ async function challenge(
     return {
       tool: allowanceTool(allowance),
       allowance,
+      ...reporterOf(identity.tool),
       sessionId: identity.sessionId,
       messageId: latest.messageId,
       observedAt: latest.timestamp,
@@ -408,6 +419,7 @@ async function challenge(
     return {
       tool: allowanceTool(allowance),
       allowance,
+      ...reporterOf(identity.tool),
       sessionId: identity.sessionId,
       messageId: target.messageId,
       observedAt: target.timestamp,
@@ -425,6 +437,7 @@ async function challenge(
   return {
     tool: allowanceTool(allowance),
     allowance,
+    ...reporterOf(identity.tool),
     sessionId: identity.sessionId,
     messageId: target.messageId,
     observedAt: target.timestamp,
@@ -710,6 +723,7 @@ export async function attestOperatorLimit(
   const report = {
     tool: allowanceTool(allowance),
     allowance,
+    ...reporterOf(identity.tool),
     sessionId: identity.sessionId,
     messageId: target.messageId,
     observedAt: target.timestamp,
@@ -791,6 +805,7 @@ export async function attestOperatorLimit(
     const entry: Report = {
       tool: report.tool,
       allowance: report.allowance,
+      ...(report.reporter ? { reporter: report.reporter } : {}),
       sessionId: report.sessionId,
       messageId: report.messageId,
       observedAt: report.observedAt,
@@ -906,6 +921,7 @@ export async function attestOperatorAvailability(
       operatorLimits: [...reports.filter((item: Report) => item.allowance !== allowance), {
         tool: report.tool,
         allowance: report.allowance,
+        ...(report.reporter ? { reporter: report.reporter } : {}),
         sessionId: report.sessionId,
         messageId: report.messageId,
         observedAt: report.observedAt,
@@ -1003,6 +1019,7 @@ export async function correctOperatorLimit(
         {
           tool: report.tool,
           allowance: report.allowance,
+          ...(report.reporter ? { reporter: report.reporter } : {}),
           sessionId: report.sessionId,
           messageId: report.messageId,
           observedAt: report.observedAt,
@@ -1016,6 +1033,7 @@ export async function correctOperatorLimit(
         {
           tool: report.tool,
           allowance: report.allowance,
+          ...(report.reporter ? { reporter: report.reporter } : {}),
           sessionId: report.sessionId,
           messageId: report.messageId,
           observedAt: report.observedAt,
@@ -1066,7 +1084,7 @@ export async function inspectOperatorCapacity(
   if (!allowances.includes(allowance)) return { status: "unknown", invalid: true };
   const identity = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
-  if (!("record" in saved) || saved.record.coordinator.sessionId !== identity.sessionId) {
+  if (!("record" in saved) || !sameCoordinator(saved.record.coordinator, identity)) {
     return { status: "unknown", invalid: true };
   }
   if (!validWatermarks(saved.record.operatorLimitWatermarks)) {
@@ -1082,10 +1100,12 @@ export async function inspectOperatorCapacity(
   const report = reports[0];
   const kind = report.status ?? "exhausted";
   const tool = allowanceTool(allowance);
-  const reporter = [saved.record.coordinator, ...saved.record.previousCoordinators].find((item) =>
-    item.sessionId === report.sessionId
-  );
-  if (!reporter) return { status: "unknown", invalid: true };
+  const reporter = { tool: report.reporter ?? "codex" as const, sessionId: report.sessionId };
+  if (
+    ![saved.record.coordinator, ...saved.record.previousCoordinators].some((item) =>
+      sameCoordinator(item, reporter)
+    )
+  ) return { status: "unknown", invalid: true };
   try {
     const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
     if (
@@ -1094,7 +1114,7 @@ export async function inspectOperatorCapacity(
       saved.record.coordinator.invocation.digest !== call.digest
     ) return { status: "unknown", invalid: true };
     const message = await readReportMessage(
-      reporter.author.startsWith("Claude Code — ") ? "claude-code" : "codex",
+      reporter.tool,
       report.sessionId,
       report.messageId,
       report.observedAt,
@@ -1108,7 +1128,8 @@ export async function inspectOperatorCapacity(
       return { status: "unknown", invalid: true };
     }
     if (kind === "available") {
-      const current = report.sessionId === identity.sessionId && now - at <= FIVE_MINUTES_MS;
+      const current = reporter.tool === identity.tool && report.sessionId === identity.sessionId &&
+        now - at <= FIVE_MINUTES_MS;
       return {
         status: current ? "available" : "unknown",
         kind: "available",

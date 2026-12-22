@@ -35,12 +35,12 @@ export interface DirectorFixture {
   /** Write (or replace) a session's rollout with one session_meta and one turn_context. */
   session(
     id: string,
-    input?: { model?: string; meta?: Record<string, unknown> },
+    input?: { model?: string; meta?: Record<string, unknown>; at?: Date },
   ): Promise<string>;
   /** Append a newer turn, as a model switch inside the session would. */
   switchModel(id: string, model: string): Promise<void>;
   invocation(id: string, args: string, timestamp?: Date | string): Promise<void>;
-  human(id: string, text: string, timestamp?: Date | string): Promise<void>;
+  human(id: string, text: string, timestamp?: Date | string): Promise<string>;
   sessionPath(id: string): string;
   env(id: string): Record<string, string>;
   options(id: string, extra?: Partial<DirectorOptions>): DirectorOptions;
@@ -81,7 +81,7 @@ export async function withDirectorFixture(
         JSON.stringify({ type: "turn_context", payload: { model: input.model ?? ASTRA_MODEL } }),
       ];
       await Deno.writeTextFile(sessionPath(id), lines.join("\n") + "\n");
-      await fixture.invocation(id, "work");
+      await fixture.invocation(id, "work", input.at);
       return sessionPath(id);
     },
     async invocation(id, args, timestamp) {
@@ -93,6 +93,7 @@ export async function withDirectorFixture(
         : typeof timestamp === "string"
         ? timestamp
         : timestamp.toISOString();
+      const messageId = crypto.randomUUID();
       await Deno.writeTextFile(
         sessionPath(id),
         JSON.stringify({
@@ -101,13 +102,14 @@ export async function withDirectorFixture(
           payload: {
             type: "message",
             role: "user",
-            id: crypto.randomUUID(),
+            id: messageId,
             internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
             content: [{ type: "input_text", text }],
           },
         }) + "\n",
         { append: true },
       );
+      return messageId;
     },
     async switchModel(id, model) {
       await Deno.writeTextFile(

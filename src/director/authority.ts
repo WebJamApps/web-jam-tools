@@ -3,7 +3,7 @@ import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { readDirectorInvocation } from "./invocation.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
-import type { CoordinatorRecord, RunRecord } from "./record.ts";
+import { type CoordinatorRecord, type RunRecord, sameCoordinator } from "./record.ts";
 
 export interface AssessmentProvenance {
   sessionId: string;
@@ -36,7 +36,7 @@ export async function requireOwnedRun(runId: string, options: DirectorOptions = 
   const saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== identity.sessionId ||
+    !sameCoordinator(saved.record.coordinator, identity) ||
     saved.record.coordinator.invocation?.messageId !== call.messageId ||
     saved.record.coordinator.invocation.timestamp !== call.timestamp ||
     saved.record.coordinator.invocation.digest !== call.digest

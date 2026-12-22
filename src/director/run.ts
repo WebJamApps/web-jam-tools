@@ -59,6 +59,7 @@ import {
   type RoutingIntent,
   type RunRecord,
   type RunScope,
+  sameCoordinator,
   setAssignmentProgress,
   type StaleIntent,
   takeOver,
@@ -104,6 +105,7 @@ import {
   withFileLock,
 } from "./store.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
+import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
 import {
   type DirectorInvocation,
   invocationMatchesScope,
@@ -186,7 +188,10 @@ async function recheckIdentity(
   options: DirectorOptions,
 ): Promise<void> {
   const actual = await verifyCoordinator(options);
-  if (actual.sessionId !== expected.sessionId || actual.author !== expected.author) {
+  if (
+    actual.tool !== expected.tool || actual.sessionId !== expected.sessionId ||
+    actual.author !== expected.author
+  ) {
     throw new DirectorRefusal(
       "conflict",
       "The coordinator identity changed while waiting for a lock",
@@ -239,7 +244,7 @@ async function readOwned(
   }
   if ("unreadable" in read) throw new DirectorRefusal("unreadable", read.unreadable);
   const { coordinator, status } = read.record;
-  if (coordinator.sessionId !== identity.sessionId) {
+  if (!sameCoordinator(coordinator, identity)) {
     throw new DirectorRefusal(
       "conflict",
       `Run ${runId} is coordinated by session ${coordinator.sessionId} (${coordinator.author}); another session takes it over only through $director resume`,
@@ -505,6 +510,7 @@ export function startRun(scope: RunScope, options: DirectorOptions = {}): Promis
         runId,
         scope,
         coordinator: {
+          tool: identity.tool,
           sessionId: identity.sessionId,
           author: identity.author,
           invocation: { messageId: call.messageId, timestamp: call.timestamp, digest: call.digest },
@@ -603,7 +609,7 @@ export function resumeRun(
         if (record.status === "complete") {
           throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
         }
-        const same = record.coordinator.sessionId === identity.sessionId &&
+        const same = sameCoordinator(record.coordinator, identity) &&
           record.coordinator.invocation?.messageId === call.messageId &&
           record.coordinator.invocation.timestamp === call.timestamp &&
           record.coordinator.invocation.digest === call.digest;
@@ -625,6 +631,17 @@ export function resumeRun(
             }, options),
           };
         }
+        // A request that already had its turn, or one older than the owner's, cannot take the run back.
+        const owner = record.coordinator.invocation;
+        if (
+          invocationUsed(record, call) ||
+          (owner && Date.parse(call.timestamp) < Date.parse(owner.timestamp))
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "A later Director request took over this run; ask to resume it again",
+          );
+        }
         if (!namesResume(call, resumeId, unique)) {
           throw new DirectorRefusal(
             "conflict",
@@ -644,6 +661,7 @@ export function resumeRun(
         const next = takeOver(
           record,
           {
+            tool: identity.tool,
             sessionId: identity.sessionId,
             author: identity.author,
             invocation: {
@@ -1196,7 +1214,7 @@ export async function recordAllowanceQuestion(
       const created: PendingQuestion = {
         id: crypto.randomUUID(),
         text,
-        from: `codex ${record.coordinator.sessionId}`,
+        from: `${record.coordinator.tool ?? "codex"} ${record.coordinator.sessionId}`,
         allowance,
         askedAt: nowIso(options),
       };
@@ -1245,26 +1263,60 @@ export async function retireAllowanceQuestions(
   return retired;
 }
 
+/**
+ * Answer one question with a message that Josh sent the current coordinator. The message is read
+ * under the run lock. Repeating it returns the saved answer.
+ */
 export function recordAnswer(
   runId: string,
   id: string,
-  answer: string,
+  messageId: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return changeRun(
     runId,
-    (record) => answerQuestion(record, id, answer, nowIso(options)),
+    async (record) => {
+      const saved = record.pendingQuestions.find((question) => question.id === id)?.answer?.reply;
+      if (saved?.messageId === messageId) return record;
+      const { tool = "codex", sessionId, invocation: request } = record.coordinator;
+      const replies = (await readHumanMessages({ tool, sessionId }, options)).filter((message) =>
+        message.messageId === messageId
+      );
+      const [reply] = replies;
+      if (
+        replies.length !== 1 || !reply.text.trim() || latestHumanSkillCall([reply]) ||
+        !request || !(Date.parse(reply.timestamp) >= Date.parse(request.timestamp))
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "Josh's reply to this question cannot be verified in the coordinator's session",
+        );
+      }
+      return answerQuestion(record, id, reply.text, nowIso(options), {
+        tool,
+        sessionId,
+        messageId,
+        timestamp: reply.timestamp,
+      });
+    },
     true,
     options,
   );
 }
 
+/** Record an approval. A function is called under the run lock, to check its evidence there. */
 export function recordApproval(
   runId: string,
-  approval: ApprovalRef,
+  approval: ApprovalRef | ((record: RunRecord) => Promise<ApprovalRef>),
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => addApprovalRef(record, approval), true, options);
+  return changeRun(
+    runId,
+    async (record) =>
+      addApprovalRef(record, typeof approval === "function" ? await approval(record) : approval),
+    true,
+    options,
+  );
 }
 
 export function useApproval(

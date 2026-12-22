@@ -29,8 +29,13 @@ export type RunScope =
   }
   | { kind: "prs"; repository: string; goal: string };
 
+/** The tools whose sessions can coordinate a run. */
+export type CoordinatorTool = "codex" | "claude-code";
+
 export interface CoordinatorRecord {
-  /** The Codex session id that coordinates the run. */
+  /** The tool that holds the session. Records saved before Claude Code could coordinate omit it. */
+  tool?: CoordinatorTool;
+  /** The session id that coordinates the run. */
   sessionId: string;
   author: string;
   since: string;
@@ -39,6 +44,15 @@ export interface CoordinatorRecord {
   /** Exact human Director invocation that authorized this coordinator for this run. */
   invocation?: { messageId: string; timestamp: string; digest: string };
   endedAt?: string;
+}
+
+/** Whether a session is this coordinator's own. Records saved without a tool are from Codex. */
+export function sameCoordinator(
+  coordinator: CoordinatorRecord,
+  session: { tool: CoordinatorTool; sessionId: string },
+): boolean {
+  return coordinator.sessionId === session.sessionId &&
+    (coordinator.tool ?? "codex") === session.tool;
 }
 
 export type WorkerTool = "codex" | "claude-code" | "agy";
@@ -293,6 +307,14 @@ export interface Assignment {
   endedReason?: string;
 }
 
+/** One message from Josh, in the tool and session that received it. */
+export interface ReplyRef {
+  tool: CoordinatorTool;
+  sessionId: string;
+  messageId: string;
+  timestamp: string;
+}
+
 export interface PendingQuestion {
   id: string;
   text: string;
@@ -302,7 +324,8 @@ export interface PendingQuestion {
   /** When set, this capacity question is shared across retries for one allowance in the run. */
   allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
   askedAt: string;
-  answer?: { text: string; answeredAt: string };
+  /** `reply` is the message from Josh that supplied the text. */
+  answer?: { text: string; answeredAt: string; reply?: ReplyRef };
 }
 
 /**
@@ -662,6 +685,7 @@ function checkScope(value: unknown): void {
 
 function checkCoordinator(value: unknown, where: string): void {
   if (!isObj(value)) fail(where, "must be an object");
+  if (value.tool !== undefined) oneOf(value.tool, ["codex", "claude-code"], `${where}.tool`);
   text(value.sessionId, `${where}.sessionId`);
   text(value.author, `${where}.author`);
   text(value.since, `${where}.since`);
@@ -1598,6 +1622,14 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (!isObj(item.answer)) fail(`pendingQuestions[${index}].answer`, "must be an object");
       text(item.answer.text, `pendingQuestions[${index}].answer.text`);
       text(item.answer.answeredAt, `pendingQuestions[${index}].answer.answeredAt`);
+      const reply = item.answer.reply, where = `pendingQuestions[${index}].answer.reply`;
+      if (reply !== undefined) {
+        if (!isObj(reply)) fail(where, "must be an object");
+        oneOf(reply.tool, ["codex", "claude-code"], `${where}.tool`);
+        text(reply.sessionId, `${where}.sessionId`);
+        text(reply.messageId, `${where}.messageId`);
+        text(reply.timestamp, `${where}.timestamp`);
+      }
     }
   });
   objects(value.decisions, "decisions").forEach((item, index) => {
@@ -1743,7 +1775,7 @@ export function transitionStale(
 export function newRunRecord(input: {
   runId: string;
   scope: RunScope;
-  coordinator: { sessionId: string; author: string; invocation?: CoordinatorRecord["invocation"] };
+  coordinator: Pick<CoordinatorRecord, "tool" | "sessionId" | "author" | "invocation">;
   now: string;
 }): RunRecord {
   const record: RunRecord = {
@@ -1772,7 +1804,7 @@ export function newRunRecord(input: {
 /** Hand the run to a new coordinator session; the earlier one can no longer change it. */
 export function takeOver(
   record: RunRecord,
-  coordinator: { sessionId: string; author: string; invocation?: CoordinatorRecord["invocation"] },
+  coordinator: Pick<CoordinatorRecord, "tool" | "sessionId" | "author" | "invocation">,
   now: string,
 ): RunRecord {
   const next = copy(record);
@@ -2873,12 +2905,22 @@ export function answerQuestion(
   id: string,
   answer: string,
   now: string,
+  reply?: ReplyRef,
 ): RunRecord {
   const next = copy(record);
   const question = next.pendingQuestions.find((item) => item.id === id);
   if (!question) throw new RecordRuleError(`No pending question ${id}`);
   if (question.answer) throw new RecordRuleError(`Question ${id} is already answered`);
-  question.answer = { text: answer, answeredAt: now };
+  if (reply) {
+    const sent = Date.parse(reply.timestamp);
+    if (!(sent >= Date.parse(question.askedAt))) {
+      throw new RecordRuleError(`That reply was sent before question ${id} was asked`);
+    }
+    if (next.pendingQuestions.some((item) => item.answer?.reply?.messageId === reply.messageId)) {
+      throw new RecordRuleError("That reply already answered another question");
+    }
+  }
+  question.answer = { text: answer, answeredAt: now, ...(reply ? { reply } : {}) };
   return next;
 }
 

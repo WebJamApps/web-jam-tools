@@ -1,5 +1,5 @@
 /** Claude Code coordinators: "Starting Director with Astra or Opus" and "Questions and approvals". */
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertObjectMatch, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   type CoordinatorIdentity,
@@ -32,6 +32,7 @@ import {
   DIRECTOR_TASK,
   OPUS_AUTHOR,
   OPUS_MODEL,
+  shellFor,
   storedCommand,
 } from "./support/claude_fixture.ts";
 import {
@@ -62,6 +63,13 @@ function opus(
   );
 }
 
+async function coordinates(
+  claude: ClaudeSession,
+  extra?: Parameters<ClaudeSession["options"]>[0],
+): Promise<void> {
+  assertObjectMatch(await verifyCoordinator(claude.options(extra)), { ...OPUS });
+}
+
 /** Refuse at entry, on resume and on a protected change, with the saved runs left untouched. */
 async function refusesEverywhere(
   fx: DirectorFixture,
@@ -82,7 +90,7 @@ async function refusesEverywhere(
     const action of [
       () => startRun(URGENT_SCOPE, options),
       () => resumeRun(saved.runId, options),
-      () => recordAnswer(saved.runId, "q", "Yes", options),
+      () => recordAnswer(saved.runId, "q", "reply", options),
     ]
   ) {
     const error = await assertRejects(action, DirectorRefusal, message);
@@ -93,9 +101,9 @@ async function refusesEverywhere(
 
 opus("permitted: Opus 5.6 in Josh's terminal coordinates", async (claude) => {
   await claude.start();
-  assertEquals(await verifyCoordinator(claude.options()), OPUS);
+  await coordinates(claude);
   assertEquals(PERMITTED_CLAUDE_MODELS, [OPUS_MODEL]);
-  assertEquals(await verifyCoordinator(claude.options({ readRoster: readAuthorRoster })), OPUS);
+  await coordinates(claude, { readRoster: readAuthorRoster });
 });
 
 for (
@@ -113,13 +121,16 @@ for (
     await claude.start(args);
     const options = claude.options();
     const run = await startRun(scope, options);
-    assertEquals(run.coordinator.sessionId, SESSION_A);
-    assertEquals(run.coordinator.author, OPUS_AUTHOR);
+    assertObjectMatch(run.coordinator, {
+      tool: "claude-code",
+      sessionId: SESSION_A,
+      author: OPUS_AUTHOR,
+    });
     // The same request cannot start a second run.
     const before = await snapshot(fx.stateDir);
     await assertRejects(() => startRun(scope, options), DirectorRefusal, "resume it instead");
     assertEquals(await snapshot(fx.stateDir), before);
-    await claude.command(`resume ${run.runId}`);
+    await claude.start(`resume ${run.runId}`);
     const resumed = await resumeRun(run.runId, options);
     assert(resumed.kind === "resumed");
     assertEquals(resumed.record.coordinator.generation, 2);
@@ -144,12 +155,13 @@ opus("a request is read with its exact arguments and original message", async (c
   }
 });
 
-const REFUSED: [
+type Refusal = [
   string,
   (claude: ClaudeSession) => Promise<Parameters<ClaudeSession["options"]> | void>,
   string,
   RefusalKind?,
-][] = [
+];
+const REFUSED: Refusal[] = [
   [
     "an older Opus",
     async (claude) => {
@@ -181,6 +193,7 @@ const REFUSED: [
     "a turn with no recorded model",
     async (claude) => {
       await claude.command("work");
+      await claude.callStarted("t");
       await claude.reply(
         [{ type: "tool_use", id: "t", name: "Bash", input: { command: DIRECTOR_TASK } }],
         {
@@ -238,44 +251,174 @@ const REFUSED: [
       await claude.helperCall();
     },
     "helpers cannot coordinate",
-    "ineligible",
+    "missing",
   ],
   [
     "a workflow helper while the main conversation runs a watcher",
     async (claude) => {
       await claude.result(await claude.start(), { backgroundTaskId: "b1" });
-      await claude.helperCall(DIRECTOR_TASK, "subagents/workflows/wf_1");
+      await claude.helperCall(DIRECTOR_TASK, 1_000, "subagents/workflows/wf_1");
     },
     "helpers cannot coordinate",
-    "ineligible",
+    "missing",
   ],
+  [
+    "a helper that has no record yet",
+    async (claude) => {
+      await claude.start();
+      claude.shells = [shellFor(DIRECTOR_TASK, Date.now() + 300)];
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  [
+    "a helper that runs Director through a script",
+    async (claude) => {
+      await claude.start();
+      claude.shells = [shellFor("bash /tmp/run.sh"), ...claude.shells];
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  ...["director", "true", "status --json'", "eval 'x'"].map((part): Refusal => [
+    `a helper whose command contains the main conversation's ${part}`,
+    async (claude) => {
+      await claude.command("work");
+      await claude.call(part);
+      claude.shells = [shellFor(`deno task director status --json' && eval 'x' && ${part}`)];
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ]),
+  [
+    "a helper that starts the same command at the same moment",
+    async (claude) => {
+      await claude.start();
+      claude.shells = [shellFor(DIRECTOR_TASK), ...claude.shells];
+    },
+    "at the same moment",
+    "ambiguous",
+  ],
+  [
+    "a Sonnet call that is still running when Opus makes another",
+    async (claude) => {
+      await claude.command("urgent issues web-jam-back");
+      claude.model = "claude-sonnet-5-6";
+      await claude.call("deno task director start-urgent web-jam-back goal");
+      const { shells } = claude;
+      claude.model = OPUS_MODEL;
+      await claude.call();
+      claude.shells = shells;
+    },
+    "The model changed",
+    "conflict",
+  ],
+  [
+    "a call from a turn that Josh rewound",
+    async (claude) => {
+      const first = await claude.say("hello");
+      await claude.start("urgent issues web-jam-back");
+      claude.rewind(first);
+      await claude.command("urgent issues web-jam-back");
+      await claude.reply();
+    },
+    "not in the current conversation",
+    "missing",
+  ],
+  ...(["sidechain", "copied", "foreign"] as const).map((kind): Refusal => [
+    `a call recorded only in a ${kind} reply`,
+    async (claude) => {
+      await claude.command("urgent issues web-jam-back");
+      const before = await claude.reply();
+      await claude.callStarted("t");
+      await claude.reply(
+        [{ type: "tool_use", id: "t", name: "Bash", input: { command: DIRECTOR_TASK } }],
+        kind === "sidechain"
+          ? { isSidechain: true }
+          : kind === "copied"
+          ? { forkedFrom: { sessionId: SESSION_B, messageUuid: "m" } }
+          : { sessionId: SESSION_B },
+      );
+      if (kind === "sidechain") claude.rewind(before);
+    },
+    "not in the current conversation",
+    "missing",
+  ]),
   [
     "a command that the main conversation did not run",
     async (claude) => {
       await claude.command("work");
       await claude.call("git status src/director/");
+      claude.shells = [shellFor(DIRECTOR_TASK)];
     },
-    "no record of this Director command",
+    "helpers cannot coordinate",
     "missing",
   ],
   [
-    "a command that already finished",
+    "a call whose reply is not recorded yet",
     async (claude) => {
-      await claude.result(await claude.start());
-      await claude.reply();
+      await claude.command("work");
+      await claude.callStarted("t");
     },
-    "no record of this Director command",
+    "not recorded yet",
+    "missing",
+  ],
+  ["a watcher left over from an earlier request", async (claude) => {
+    await claude.result(await claude.start("work Epic 2352"), { backgroundTaskId: "b1" });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await claude.command("urgent issues web-jam-back");
+    await claude.reply();
+  }, "started before the current Director request"],
+  ...["/director", "$director"].map((name): Refusal => [
+    `${name} in ordinary text`,
+    async (claude) => {
+      const text = `${name} urgent issues web-jam-back`;
+      await claude.say(text, { promptSource: "pasted" });
+      await claude.say(text);
+      await claude.say(text, { promptSource: undefined });
+      await claude.call();
+    },
+    "invocation cannot be verified",
+  ]),
+  ["a stored command with two names", async (claude) => {
+    await claude.row({
+      type: "user",
+      origin: { kind: "human" },
+      message: {
+        role: "user",
+        content: storedCommand("urgent issues web-jam-back").replace(
+          ">director<",
+          ">pr-review<",
+        ),
+      },
+    });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a rewound request before compaction", async (claude) => {
+    const first = await claude.say("hello");
+    await claude.command("urgent issues web-jam-back");
+    await claude.compact({ logical: first });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  [
+    "a compaction that continues from an unknown row",
+    async (claude) => {
+      await claude.command("urgent issues web-jam-back");
+      await claude.compact({});
+      await claude.call();
+    },
+    "message order cannot be read",
     "missing",
   ],
   [
-    "a watcher that already ended",
+    "a compaction that names two different rows",
     async (claude) => {
-      const id = await claude.start();
-      await claude.result(id, { backgroundTaskId: "b1" });
-      await claude.ended(id);
-      await claude.reply();
+      const first = await claude.say("hello");
+      const last = await claude.command("urgent issues web-jam-back");
+      await claude.compact({ logical: first, tail: last });
+      await claude.call();
     },
-    "no record of this Director command",
+    "message order cannot be read",
     "missing",
   ],
   ["a quoted request", async (claude) => {
@@ -502,40 +645,86 @@ opus("the check waits for the reply that names the calling model", async (claude
   await claude.callStarted("toolu_slow");
   const checked = verifyCoordinator(claude.options({ recordWaitMs: 5_000 }));
   await new Promise((resolve) => setTimeout(resolve, 300));
-  await claude.call(DIRECTOR_TASK, "toolu_slow");
-  assertEquals(await checked, OPUS);
+  await claude.reply([{
+    type: "tool_use",
+    id: "toolu_slow",
+    name: "Bash",
+    input: { command: DIRECTOR_TASK },
+  }]);
+  assertObjectMatch(await checked, { ...OPUS });
 });
 
-opus("a helper's call that is recorded late is still refused", async (claude) => {
-  await claude.start();
-  await claude.helperCall("git status");
-  // Longer than this test process has been running, so the check cannot settle at once.
-  const checked = assertRejects(
-    () => verifyCoordinator(claude.options({ recordWaitMs: performance.now() + 2_000 })),
-    DirectorRefusal,
-    "helpers cannot coordinate",
-  );
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  await claude.helperCall();
-  await checked;
-});
-
-opus("a watcher and other helpers leave the coordinator verified", async (claude) => {
-  await claude.result(await claude.start(), { backgroundTaskId: "b1" });
-  await claude.helperCall("git log -- src/director/identity.ts");
-  assertEquals(await verifyCoordinator(claude.options()), OPUS);
+opus("a watcher stays verified while other work continues", async (claude) => {
+  const id = await claude.start();
+  const { shells } = claude;
+  await claude.result(id, { backgroundTaskId: "b1" });
+  await claude.call("git status");
   await claude.reply([], { isApiErrorMessage: true, message: { model: "<synthetic>" } });
-  await claude.call("deno task director:resolve-repair --repo-dir /tmp/x");
-  assertEquals(await verifyCoordinator(claude.options()), OPUS);
+  claude.shells = [...shells, shellFor("bash /tmp/helper.sh")];
+  await coordinates(claude);
+});
+
+opus("a call made beside others in one reply is verified", async (claude) => {
+  await claude.command("work");
+  const make = async (id: string, command: string) => {
+    await claude.callStarted(id, command);
+    return await claude.reply([{ type: "tool_use", id, name: "Bash", input: { command } }], {
+      message: {
+        id: "msg_1",
+        role: "assistant",
+        model: OPUS_MODEL,
+        content: [{ type: "tool_use", id, name: "Bash", input: { command } }],
+      },
+    });
+  };
+  const first = await make("t1", "git status");
+  await make("t2", "deno task director status --note 'it''s \"fine\"'");
+  claude.rewind(first);
+  await claude.result("t1");
+  await coordinates(claude);
 });
 
 opus("a request stays valid across compaction", async (claude) => {
   const messageId = await claude.command("work Epic 2352");
-  await claude.reply();
-  await claude.row({ type: "system", subtype: "compact_boundary", parentUuid: null });
+  const last = await claude.reply();
+  await claude.compact({ logical: last, tail: last });
   await claude.row({ type: "user", isCompactSummary: true, message: { content: "Summary" } });
+  const next = await claude.reply();
+  // Claude Code does not always save the row that a compaction says it continues from.
+  await claude.compact({ tail: next });
   await claude.call();
   assertEquals((await readDirectorInvocation(OPUS, claude.options())).messageId, messageId);
+});
+
+Deno.test("the installed process reader finds the shell that Claude Code started", async () => {
+  const directory = await Deno.makeTempDir();
+  try {
+    await Deno.copyFile("/bin/bash", join(directory, "claude"));
+    await Deno.chmod(join(directory, "claude"), 0o755);
+    const module = new URL("../src/director/claude_session.ts", import.meta.url).href;
+    const config = new URL("../deno.json", import.meta.url).pathname;
+    await Deno.writeTextFile(
+      join(directory, "read.ts"),
+      `import { callShells } from "${module}"; console.log(JSON.stringify(await callShells()));`,
+    );
+    await Deno.writeTextFile(
+      join(directory, "host.sh"),
+      `/bin/bash -c 'sleep 5 && : a helper' &
+/bin/bash -c '"${Deno.execPath()}" run --no-prompt --allow-run=/bin/bash --config "${config}" "${directory}/read.ts" && : "it is  mine"'
+kill %1`,
+    );
+    const before = Date.now();
+    const { stdout } = await new Deno.Command(join(directory, "claude"), {
+      args: [join(directory, "host.sh")],
+    }).output();
+    const [own, ...others] = JSON.parse(new TextDecoder().decode(stdout));
+    assert(own.args.includes(`: "it is  mine"`));
+    assert(own.launchedAt >= before - 30 && own.launchedAt <= Date.now());
+    assertEquals(others.length, 1);
+    assert(others[0].args.includes(": a helper"));
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
 });
 
 opus("only what Josh sent to this session is read as his", async (claude) => {
@@ -549,7 +738,9 @@ opus("only what Josh sent to this session is read as his", async (claude) => {
   });
   await claude.ended("t");
   await claude.sayMidTurn("a notice", { kind: "task-notification" });
+  const last = await claude.sayMidTurn("another notice", { kind: "task-notification" });
   await claude.say("a helper's prompt", { isSidechain: true });
+  claude.rewind(last);
   await claude.result("t");
   await claude.reply();
   const messages = claudeHumanMessages(
@@ -579,18 +770,82 @@ opus("ownership moves between the tools and the earlier owner cannot act", async
   await claude.start(`resume ${run.runId}`);
   assertEquals((await resumeRun(run.runId, options)).kind, "resumed");
   const before = await snapshot(fx.stateDir);
-  await assertRejects(() => recordAnswer(run.runId, "q", "No", codex), DirectorRefusal);
+  await assertRejects(() => recordQuestion(run.runId, question("late"), codex), DirectorRefusal);
   assertEquals(await snapshot(fx.stateDir), before);
-  await recordAnswer(run.runId, "q", "Yes", options);
 
   await fx.invocation(SESSION_B, `resume ${run.runId}`);
   const back = await resumeRun(run.runId, codex);
   assert(back.kind === "resumed");
-  assertEquals(back.record.coordinator.generation, 3);
+  assertObjectMatch(back.record.coordinator, { tool: "codex", generation: 3 });
+  // Repeating the earlier resume, with nothing new from Josh, cannot take the run back.
+  const owned = await snapshot(fx.stateDir);
+  await assertRejects(() => resumeRun(run.runId, options), DirectorRefusal, "A later Director");
+  await assertRejects(() => recordQuestion(run.runId, question("late"), options), DirectorRefusal);
+  assertEquals(await snapshot(fx.stateDir), owned);
+  // A new request can.
+  await claude.start(`resume ${run.runId}`);
+  const again = await resumeRun(run.runId, options);
+  assert(again.kind === "resumed");
+  assertEquals(again.record.coordinator.generation, 4);
+});
+
+opus("a delayed request cannot take over from a later one", async (claude, fx) => {
+  await fx.session(SESSION_B);
+  const codex = fx.options(SESSION_B);
+  const run = await startRun(EPIC_SCOPE, codex);
+  await claude.start(`resume ${run.runId}`);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await fx.invocation(SESSION_B, `resume ${run.runId}`);
+  await resumeRun(run.runId, codex);
+  const before = await snapshot(fx.stateDir);
   await assertRejects(
-    () => recordQuestion(run.runId, question("late"), options),
+    () => resumeRun(run.runId, claude.options()),
     DirectorRefusal,
+    "A later Director",
   );
+  assertEquals(await snapshot(fx.stateDir), before);
+});
+
+opus("an answer is Josh's own reply, saved once", async (claude, fx) => {
+  await claude.start("work Epic 2352");
+  const options = claude.options();
+  const early = await claude.say("Yes");
+  const run = await startRun(EPIC_SCOPE, options);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const ask = (id: string) =>
+    recordQuestion(run.runId, {
+      id,
+      text: "Proceed?",
+      from: "worker",
+      askedAt: new Date().toISOString(),
+    }, options);
+  await ask("first");
+  await ask("second");
+  const refused = async (messageId: string, id = "first") => {
+    const before = await snapshot(fx.stateDir);
+    await assertRejects(() => recordAnswer(run.runId, id, messageId, options), DirectorRefusal);
+    assertEquals(await snapshot(fx.stateDir), before);
+  };
+  await refused("Yes");
+  await refused(early);
+  await refused(await claude.sayMidTurn("Yes", { kind: "peer" }));
+  await refused(await claude.reply());
+  const withdrawn = await claude.say("Yes");
+  claude.rewind(early);
+  const reply = await claude.sayMidTurn("Yes, but only the first");
+  await claude.call();
+  await refused(withdrawn);
+
+  const answered = await recordAnswer(run.runId, "first", reply, options);
+  const { answer } = answered.pendingQuestions[0];
+  assertObjectMatch(answer!, {
+    text: "Yes, but only the first",
+    reply: { tool: "claude-code", sessionId: SESSION_A, messageId: reply },
+  });
+  const repeated = await recordAnswer(run.runId, "first", reply, options);
+  assertEquals(repeated.pendingQuestions, answered.pendingQuestions);
+  await refused(reply, "second");
+  await refused(await claude.sayMidTurn("No"));
 });
 
 opus("losing the request while waiting for the lock changes nothing", async (claude, fx) => {
@@ -634,6 +889,28 @@ opus("an approval counts only for the run Josh named", async (claude, fx) => {
   await claude.sayMidTurn(`expand epic ${repo}#1 for run ${run.runId}`, { kind: "peer" });
   await assertRejects(approve, DirectorRefusal, "direct human approval");
   assertEquals(await snapshot(fx.stateDir), before);
+  // Josh withdraws the approval while the command waits for the run lock.
+  const last = await claude.reply();
+  await claude.call();
+  await claude.sayMidTurn(`expand epic ${repo}#1 for run ${run.runId}`);
+  let checks = 0;
+  const withdrawing = claude.options({
+    readCallerAncestry: async () => {
+      if (++checks === 3) {
+        claude.rewind(last);
+        await claude.call("deno task director approve-urgent-epic");
+        await claude.sayMidTurn("Do not expand it");
+      }
+      return ["bash", "claude"];
+    },
+  });
+  await assertRejects(
+    () => approveUrgentEpic(run.runId, repo, 1, discover, withdrawing),
+    DirectorRefusal,
+    "direct human approval",
+  );
+  assertEquals(checks, 3);
+  assertEquals(await snapshot(fx.stateDir), before);
   await claude.sayMidTurn(`expand epic ${repo}#1 for run ${run.runId}`);
   await approve();
 });
@@ -673,4 +950,18 @@ opus("a usage report is read from the session that received it", async (claude, 
   assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "exhausted");
   await Deno.remove(claude.path);
   assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "unknown");
+});
+
+opus("a usage report keeps its tool when both tools share a session ID", async (claude, fx) => {
+  await fx.session(SESSION_A);
+  const codex = fx.options(SESSION_A), options = claude.options();
+  const run = await startRun(EPIC_SCOPE, codex);
+  await claude.start(`resume ${run.runId}`);
+  await resumeRun(run.runId, options);
+  await claude.say("Claude Code is out of usage.");
+  const challenge = await challengeOperatorLimit(run.runId, "claude-code", options);
+  await attestOperatorLimit(run.runId, "claude-code", challenge.digest, true, options);
+  await fx.invocation(SESSION_A, `resume ${run.runId}`);
+  await resumeRun(run.runId, codex);
+  assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "exhausted");
 });

@@ -30,24 +30,28 @@ export async function approveUrgentEpic(
   ) {
     throw new DirectorRefusal("conflict", "The Epic is not currently held for approval");
   }
-  const message = (await readHumanMessages(identity, options)).at(-1);
-  if (
-    !message ||
-    message.text.trim().toLowerCase() !== `expand epic ${target} for run ${runId}`.toLowerCase() ||
-    message.messageId === record.coordinator.invocation!.messageId ||
-    Date.parse(message.timestamp) < Date.parse(record.coordinator.invocation!.timestamp)
-  ) {
-    throw new DirectorRefusal(
-      "conflict",
-      "A direct human approval naming this Epic and run is required",
-    );
-  }
-  return await recordApproval(runId, {
-    id: `expand-epic:${message.messageId}`,
-    action: "expand-urgent-epic",
-    target,
-    scope: "run",
-    sessionId: identity.sessionId,
-    recordedAt: message.timestamp,
+  // Josh can withdraw the approval while this waits for the run lock, so it is read under the lock.
+  return await recordApproval(runId, async (current) => {
+    const message = (await readHumanMessages(identity, options)).at(-1);
+    if (
+      current.coordinator.generation !== record.coordinator.generation || !message ||
+      message.text.trim().toLowerCase() !==
+        `expand epic ${target} for run ${runId}`.toLowerCase() ||
+      message.messageId === current.coordinator.invocation!.messageId ||
+      Date.parse(message.timestamp) < Date.parse(current.coordinator.invocation!.timestamp)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A direct human approval naming this Epic and run is required",
+      );
+    }
+    return {
+      id: `expand-epic:${message.messageId}`,
+      action: "expand-urgent-epic",
+      target,
+      scope: "run",
+      sessionId: identity.sessionId,
+      recordedAt: message.timestamp,
+    };
   }, options);
 }

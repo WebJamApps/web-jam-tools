@@ -10,20 +10,24 @@
  */
 import {
   isAgySession,
+  readAuthorRoster,
   readCodexIdentity,
   readCodexWorkerTurnIdentity,
   type RunningModelOptions,
 } from "../shared/codex_running_model.ts";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import { matchesClaudeModel } from "../../scripts/running-model.ts";
-import { readAuthorRoster } from "../shared/codex_running_model.ts";
 import {
-  type ClaudeRecord,
-  helperActivity,
+  callingReply,
+  callsByShell,
+  type CallShell,
+  callShells,
+  currentBranch,
   newestReply,
   readClaudeRecord,
-  runningDirectorCalls,
 } from "./claude_session.ts";
+
+import type { CoordinatorTool } from "./record.ts";
 
 /** Roster entries that may coordinate a Director run. A later model is added here, by name. */
 export const PERMITTED_COORDINATORS: readonly string[] = ["GPT-6.3 Astra"];
@@ -34,8 +38,7 @@ export const PERMITTED_COORDINATORS: readonly string[] = ["GPT-6.3 Astra"];
  */
 export const PERMITTED_CLAUDE_MODELS: readonly string[] = ["claude-opus-5-6"];
 
-/** The tools whose sessions can coordinate a run. */
-export type CoordinatorTool = "codex" | "claude-code";
+export type { CoordinatorTool };
 
 const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WORKER_AGENT_PATH_RE = /^\/root\/director_[a-f0-9]{32}$/;
@@ -56,6 +59,8 @@ export interface CoordinatorIdentity {
   sessionId: string;
   author: string;
   rosterName: string;
+  /** Claude Code only: when this command's shell started. */
+  calledAt?: number;
 }
 
 /** The verified Codex native worker: session, parent, agent path, model, effort and active turn. */
@@ -77,6 +82,8 @@ export interface CoordinatorCheckOptions extends RunningModelOptions {
   permitted?: readonly string[];
   /** Supplies process names nearest first; used by isolated process fixtures. */
   readCallerAncestry?: () => Promise<string[]>;
+  /** Supplies this command's Claude Code shell, then others launched with it; used by fixtures. */
+  readCallShells?: () => Promise<CallShell[]>;
 }
 
 export function parseCallerStatus(status: string): { name: string; parent: number } {
@@ -153,51 +160,52 @@ const CLAUDE_RECORD_WAIT_MS = 5_000;
 const CLAUDE_REREAD_MS = 200;
 
 /**
- * Return the model of the reply that made this command's call in the main conversation. A helper's
- * command runs under the same process and session ID, so a helper running one refuses every caller.
+ * Return the model of the reply that made this command's call in the main conversation. A command
+ * with no entry of its own there, such as a helper's, is refused.
  */
 async function claudeCallingModel(
-  record: () => Promise<ClaudeRecord>,
+  sessionId: string,
+  shells: readonly CallShell[],
+  env: (name: string) => string | undefined,
   wait: number,
 ): Promise<unknown> {
   const began = performance.now();
   for (;;) {
-    const current = await record();
-    const helpers = await helperActivity(current);
-    if (helpers === "running-director") {
+    const record = await readClaudeRecord(sessionId, env);
+    const { ids, ambiguous } = callsByShell(record, shells);
+    if (ambiguous) {
       throw new DirectorRefusal(
-        "ineligible",
-        "A helper in this Claude Code session is running a Director command; helpers cannot coordinate",
+        "ambiguous",
+        "A helper started the same command at the same moment; run it again",
       );
     }
-    const calls = runningDirectorCalls(current.rows);
-    const foreground = calls.filter((call) => !call.background);
-    const { reply } = foreground.at(-1) ?? calls.at(-1) ?? {};
-    // The call found here could belong to another command, such as a watcher left running, while a
-    // helper started this one. This process must then be old enough for a helper's own call to have
-    // been recorded.
-    const certain = foreground.length > 0 && helpers === "none";
-    if (reply && (certain || performance.now() >= wait)) {
-      const newest = newestReply(current);
-      if (reply.entrypoint !== "cli" || newest?.entrypoint !== "cli") {
+    const branch = currentBranch(record.rows);
+    const replies = ids.map((call) => callingReply(record, branch, call)).filter((reply) =>
+      reply !== undefined
+    );
+    if (ids.length > 0 && replies.length === ids.length) {
+      const newest = newestReply(branch);
+      if ([...replies, newest].some((reply) => reply?.entrypoint !== "cli")) {
         throw new DirectorRefusal(
           "ineligible",
           "The Claude Code session is not running in Josh's terminal",
         );
       }
-      if (reply.message?.model !== newest.message?.model) {
+      if (replies.some((reply) => reply.message?.model !== newest?.message?.model)) {
         throw new DirectorRefusal(
           "conflict",
           "The model changed after this command started; run it again",
         );
       }
-      return newest.message?.model;
+      return newest?.message?.model;
     }
     // The call is listed at once, but the reply that names its model follows when it is complete.
-    if (performance.now() - began >= (foreground.length > 0 ? 6 * wait : wait)) {
+    if (performance.now() - began >= (ids.length > 0 ? 6 * wait : wait)) {
       throw new DirectorRefusal(
         "missing",
-        "The main Claude Code conversation has no record of this Director command",
+        ids.length > 0
+          ? "The reply that ran this command is not recorded yet; run it again"
+          : "The main Claude Code conversation did not run this command; helpers cannot coordinate",
       );
     }
     await new Promise((resolve) => setTimeout(resolve, CLAUDE_REREAD_MS));
@@ -210,10 +218,13 @@ async function verifyClaudeCoordinator(
   env: (name: string) => string | undefined,
 ): Promise<CoordinatorIdentity> {
   await verifyCaller("claude-code", options);
-  let model: unknown;
+  let model: unknown, shells: CallShell[];
   try {
+    shells = await (options.readCallShells ?? callShells)();
     model = await claudeCallingModel(
-      () => readClaudeRecord(sessionId, env),
+      sessionId,
+      shells,
+      env,
       options.recordWaitMs ?? CLAUDE_RECORD_WAIT_MS,
     );
   } catch (error) {
@@ -254,6 +265,7 @@ async function verifyClaudeCoordinator(
     sessionId,
     author: `Claude Code — ${entries[0]}`,
     rosterName: entries[0],
+    calledAt: shells[0].launchedAt,
   };
 }
 

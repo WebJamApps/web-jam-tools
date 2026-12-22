@@ -12,6 +12,8 @@ export interface HumanMessage {
   text: string;
   messageId: string;
   timestamp: string;
+  /** Claude Code only: whether the tool itself recorded this as a skill command that Josh ran. */
+  command?: boolean;
 }
 
 export interface HumanSkillCall extends CodexSkillCall {
@@ -89,7 +91,7 @@ export function humanMessages(rollout: string): HumanMessage[] {
 
 /** How Claude Code stores a typed skill command. The skill's own text is a separate row. */
 const CLAUDE_COMMAND =
-  /^<command-message>[^<]*<\/command-message>\s*<command-name>\/([^<\s]+)<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?\s*$/;
+  /^<command-message>([^<]*)<\/command-message>\s*<command-name>\/([^<\s]+)<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?\s*$/;
 
 function claudeText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -104,7 +106,10 @@ function claudeText(content: unknown): string {
 }
 
 /** What Josh sent in one row, or null for a row that carries no human authority. */
-function claudeHumanText(row: TranscriptEntry, sessionId: string): string | null {
+function claudeHumanText(
+  row: TranscriptEntry,
+  sessionId: string,
+): { text: string; command: boolean } | null {
   const attachment = row.attachment as Record<string, unknown> | undefined;
   // A message sent while Claude is working is stored as an attachment.
   const queued = row.type === "attachment" && attachment?.type === "queued_command" &&
@@ -121,22 +126,24 @@ function claudeHumanText(row: TranscriptEntry, sessionId: string): string | null
   ) return null;
   const text = claudeText(queued ? queued.prompt : row.message?.content);
   // Only Claude Code's own rows leave out how the text was entered. Typed or pasted text that
-  // looks like a stored command stays ordinary text.
-  if (queued || row.promptSource !== undefined || !text.startsWith("<command-")) return text;
+  // looks like a command, stored or not, stays ordinary text.
+  if (queued || row.promptSource !== undefined || !text.startsWith("<command-")) {
+    return { text, command: false };
+  }
   const command = CLAUDE_COMMAND.exec(text);
-  if (!command) throw new Error("The human request cannot be read");
-  return `/${command[1]} ${command[2] ?? ""}`.trim();
+  if (!command || command[1] !== command[2]) throw new Error("The human request cannot be read");
+  return { text: `/${command[2]} ${command[3] ?? ""}`.trim(), command: true };
 }
 
 /** Read what Josh sent to the main conversation. A withdrawn message carries no authority. */
 export function claudeHumanMessages(record: ClaudeRecord): HumanMessage[] {
   return currentBranch(record.rows).flatMap((row) => {
-    const text = claudeHumanText(row, record.sessionId);
-    if (text === null) return [];
+    const sent = claudeHumanText(row, record.sessionId);
+    if (sent === null) return [];
     if (typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp))) {
       throw new Error("The human request cannot be read");
     }
-    return [{ text, messageId: row.uuid as string, timestamp: row.timestamp }];
+    return [{ ...sent, messageId: row.uuid as string, timestamp: row.timestamp }];
   });
 }
 
@@ -159,7 +166,7 @@ export async function readHumanMessages(
 export function latestHumanSkillCall(messages: string | HumanMessage[]): HumanSkillCall | null {
   let latest: HumanSkillCall | null = null;
   for (const message of typeof messages === "string" ? humanMessages(messages) : messages) {
-    const call = codexSkillCall(message.text);
+    const call = message.command === false ? null : codexSkillCall(message.text);
     if (call) {
       latest = {
         ...call,

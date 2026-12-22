@@ -1,5 +1,6 @@
 /** Claude Code session records in the shapes that Claude Code 2.1.356 writes. */
 import { dirname, join } from "@std/path";
+import type { CallShell } from "../../src/director/claude_session.ts";
 import type { DirectorOptions } from "../../src/director/run.ts";
 import type { DirectorFixture } from "./director_fixture.ts";
 
@@ -15,10 +16,19 @@ export const storedCommand = (args: string, name = "director") =>
   `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>` +
   (args ? `\n<command-args>${args}</command-args>` : "");
 
+/** A shell as Claude Code starts it for `command`. */
+export const shellFor = (command: string, launchedAt = Date.now()): CallShell => ({
+  launchedAt,
+  args: "/bin/bash -c source /home/x/.claude/shell-snapshots/s.sh 2>/dev/null || true && eval '" +
+    command.replaceAll("'", `'"'"'`) + "' < /dev/null && pwd -P >| /tmp/claude-1a2b-cwd ",
+});
+
 export class ClaudeSession {
   #last: string | null = null;
   entrypoint = "cli";
   model = OPUS_MODEL;
+  /** The shell of the command being checked, then others started with it. */
+  shells: CallShell[] = [shellFor(DIRECTOR_TASK)];
 
   constructor(readonly fx: DirectorFixture, readonly id: string) {}
 
@@ -105,7 +115,7 @@ export class ClaudeSession {
     });
   }
 
-  /** The row that lists a call before its command starts. */
+  /** The row that lists a call, then the shell that runs its command. */
   async callStarted(id: string, command = DIRECTOR_TASK): Promise<void> {
     await this.raw(
       JSON.stringify({
@@ -117,6 +127,7 @@ export class ClaudeSession {
         input: { command },
       }) + "\n",
     );
+    this.shells = [shellFor(command)];
   }
 
   /** The main conversation is running `command`. */
@@ -134,6 +145,20 @@ export class ClaudeSession {
     });
   }
 
+  /** Compaction starts a new chain. `from` names the row that it continues from. */
+  async compact(from: { logical?: string; tail?: string }): Promise<string> {
+    return await this.row({
+      type: "system",
+      subtype: "compact_boundary",
+      parentUuid: null,
+      logicalParentUuid: from.logical ?? crypto.randomUUID(),
+      compactMetadata: {
+        trigger: "auto",
+        ...(from.tail ? { preservedSegment: { tailUuid: from.tail } } : {}),
+      },
+    });
+  }
+
   async ended(id: string): Promise<void> {
     await this.row({
       type: "user",
@@ -147,8 +172,9 @@ export class ClaudeSession {
     });
   }
 
-  /** A helper of this session runs `command` in its own record. */
-  async helperCall(command = DIRECTOR_TASK, folder = "subagents"): Promise<void> {
+  /** A helper of this session runs `command`, `delay` ms from now, in its own record. */
+  async helperCall(command = DIRECTOR_TASK, delay = 1_000, folder = "subagents"): Promise<void> {
+    this.shells = [shellFor(command, Date.now() + delay)];
     await this.raw(
       JSON.stringify({
         type: "assistant",
@@ -187,6 +213,7 @@ export class ClaudeSession {
     return this.fx.options(this.id, {
       env: (name) => vars[name],
       readCallerAncestry: () => Promise.resolve(["deno", "bash", "claude", "bash", "tmux: server"]),
+      readCallShells: () => Promise.resolve([...this.shells]),
       recordWaitMs: 0,
       ...extra,
     });
