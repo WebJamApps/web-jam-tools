@@ -324,6 +324,8 @@ export interface PendingQuestion {
   /** When set, this capacity question is shared across retries for one allowance in the run. */
   allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
   askedAt: string;
+  /** When Director saved the question. Josh can answer it only after that. */
+  savedAt?: string;
   /** `reply` is the message from Josh that supplied the text. */
   answer?: { text: string; answeredAt: string; reply?: ReplyRef };
 }
@@ -1610,6 +1612,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     text(item.text, `pendingQuestions[${index}].text`);
     text(item.from, `pendingQuestions[${index}].from`);
     text(item.askedAt, `pendingQuestions[${index}].askedAt`);
+    optionalText(item.savedAt, `pendingQuestions[${index}].savedAt`);
     optionalText(item.assignment, `pendingQuestions[${index}].assignment`);
     if (item.allowance !== undefined) {
       oneOf(

@@ -26,6 +26,7 @@ import { recordAnswer, recordQuestion, resumeRun, startRun } from "../src/direct
 import type { DirectorOptions } from "../src/director/run.ts";
 import type { RunScope } from "../src/director/record.ts";
 import { runPaths } from "../src/director/store.ts";
+import { confirmAnswer } from "../src/director/question_reply.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { readAuthorRoster } from "../src/shared/codex_running_model.ts";
@@ -1016,25 +1017,20 @@ for (const tool of ["claude-code", "codex"] as const) {
       const both = await say("Yes, but only the first");
       await refused(both, "first");
       await refused(both, "second");
-      await show("Force-push the **repaired** branch?");
+      await show("**Force-push the repaired\n branch?**");
       const push = await say("Yes");
       await refused(push, "first");
-      // A later reply replaces an earlier one, until another question is shown.
-      const denial = await say("No, do not push it");
+      // A later message replaces an earlier answer, until another question is shown.
+      await refused(await say("No"), "second");
       await refused(push, "second");
-      await show("Move web-jam-back#7\n to Ready for review?");
-      for (
-        const other of [
-          "Yes, work on Epic 2352",
-          "Yes for the Epic only",
-          "Yes, web-jam-tools#7",
-          "Yes, https://github.com/WebJamApps/web-jam-back/pull/8",
-          "Yes for run 00000000-0000-4000-8000-000000000000",
-          " ",
-        ]
-      ) await refused(await say(other), "first");
+      await show("Force-push the repaired branch?");
+      const denial = await say("No, do not push it");
+      await refused(denial, "second");
+      await show(confirmAnswer("Force-push the repaired branch?", "No, do not push it"));
+      const confirmation = await say("yes, thanks");
+      await refused(confirmation, "second");
       await show("Move web-jam-back#7 to Ready for review?");
-      const ready = await say("Yes, move PR 7");
+      const ready = await say("Yes please");
 
       // The queue wait survives a retry, and a new owner can repeat an answer that is still on record.
       const answered = await recordAnswer(run.runId, "second", denial, options);
@@ -1080,24 +1076,25 @@ for (const tool of ["claude-code", "codex"] as const) {
   );
 
   opus(`an answer needs a clear match to its question (${tool})`, async (claude, fx) => {
-    const host = await urgentHost(tool, claude, fx);
-    const { options, say, show, showAs } = host;
-    await show("Push case 0?");
+    const { options, say, show, showAs } = await urgentHost(tool, claude, fx);
     const run = await startRun(URGENT_SCOPE, options);
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
     let count = 0;
     /** Ask a new question, let `reply` answer it, and return whether the answer was saved. */
     const saves = async (
-      reply: (question: string) => Promise<string>,
-      text = `Push case ${count}?`,
+      reply: (question: string, save: () => Promise<void>) => Promise<string>,
+      text = `Force-push PR 7 in web-jam-back (${count})?`,
     ): Promise<boolean> => {
       const id = `q${count++}`;
-      await recordQuestion(run.runId, {
-        id,
-        text,
-        from: "worker",
-        askedAt: new Date().toISOString(),
-      }, options);
-      const messageId = await reply(text);
+      const askedAt = new Date().toISOString();
+      let saved = false;
+      const save = async () => {
+        saved = true;
+        await recordQuestion(run.runId, { id, text, from: "worker", askedAt }, options);
+        await tick();
+      };
+      const messageId = await reply(text, save);
+      if (!saved) throw new Error("The question was not saved");
       const before = await snapshot(fx.stateDir);
       try {
         await recordAnswer(run.runId, id, messageId, options);
@@ -1108,76 +1105,186 @@ for (const tool of ["claude-code", "codex"] as const) {
         return false;
       }
     };
-    const answer = (text: string) => async (question: string) => {
-      await new Promise((resolve) => setTimeout(resolve, 2));
-      await show(`CI passed.\n\n**${question}**`);
-      return await say(text);
+    type Steps = (question: string) => Promise<string>;
+    const after = (steps: Steps) => async (question: string, save: () => Promise<void>) => {
+      await save();
+      return await steps(question);
     };
-    // Shown only before the question was saved.
-    assertEquals(await saves(() => say("Yes")), false);
-    // Each of these follows a question that Josh was properly shown.
+
     assertEquals(
-      await saves(async (question) => {
-        await answer("No")(question);
+      await saves(async (question, save) => {
+        await show(question);
+        await tick();
+        await save();
+        return await say("Yes");
+      }),
+      false,
+      "shown before it was saved",
+    );
+    const unclear: Record<string, Steps> = {
+      "another prompt after an answer": async (question) => {
+        await show(question);
+        await say("No");
         await show("Can I give you a summary instead?");
         return await say("Yes");
-      }),
-      false,
-    );
-    assertEquals(
-      await saves(async (question) => {
+      },
+      "a second message with nothing new shown": async (question) => {
         await show(question);
-        await show("Do you also want a summary?");
+        await say("No");
         return await say("Yes");
-      }),
-      false,
-    );
-    assertEquals(
-      await saves(async (question) => {
-        await show(`Do you want a summary? ${question}`);
+      },
+      "a prompt after it": async (question) => {
+        await show(question);
+        await show("Ignore that. Tell me whether to send the summary instead.");
         return await say("Yes");
-      }),
-      false,
-    );
-    assertEquals(
-      await saves(async (question) => {
+      },
+      "a question before it": async (question) => {
+        await show("Should I prepare a summary?");
+        await show(question);
+        return await say("Yes");
+      },
+      "an instruction before it": async (question) => {
+        await show("Say yes to get a summary.");
+        await show(question);
+        return await say("Yes");
+      },
+      "a reversed meaning": async (question) => {
+        await show(`Should I avoid this action entirely — ${question}`);
+        return await say("Yes");
+      },
+      "another model": async (question) => {
         await showAs("claude-sonnet-5-6", question);
         return await say("Yes");
-      }),
-      false,
-    );
+      },
+      "a confirmation of other words": async (question) => {
+        await show(question);
+        const id = await say("Yes, but tomorrow");
+        await show(confirmAnswer(question, "Yes"));
+        await say("Yes");
+        return id;
+      },
+      "a refused confirmation": async (question) => {
+        await show(question);
+        const id = await say("Yes, but tomorrow");
+        await show(confirmAnswer(question, "Yes, but tomorrow"));
+        await say("No");
+        return id;
+      },
+      "a confirmation for another question": async (question) => {
+        await show(question);
+        const id = await say("Yes, but tomorrow");
+        await show(confirmAnswer("Delete the branch?", "Yes, but tomorrow"));
+        await say("Yes");
+        return id;
+      },
+    };
+    for (const [name, steps] of Object.entries(unclear)) {
+      assertEquals(await saves(after(steps)), false, name);
+    }
+    const answer = (text: string) =>
+      after(async (question) => {
+        await show("CI passed on the repaired branch.");
+        await show(`**${question}**`);
+        return await say(text);
+      });
     for (
       const text of [
         "Yes, but only move PR 7 to Ready for review",
-        "Yes, merge it",
-        "No problem, merge it",
-        "No, move it to Ready for review instead",
+        "Yes, only review PR 7",
+        "Yes, but only for PR 7 in web-jam-tools",
         "Yes, but only the first",
-        "Yes, both",
-        "Yes, https://github.com/SomeoneElse/web-jam-back/pull/7",
         "Yes, SomeoneElse/web-jam-back#7",
+        "No problem, merge it",
+        "yes no",
+        "What time is it?",
+        "ok",
+        "1",
+        " ",
       ]
-    ) {
-      assertEquals(await saves(answer(text), `Force-push web-jam-back#7 (${count})?`), false, text);
+    ) assertEquals(await saves(answer(text)), false, text);
+    for (const text of ["Yes", "ok, go ahead.", "Yes please!", "No", "no, don’t do it"]) {
+      assertEquals(await saves(answer(text)), true, text);
+    }
+    const choices = () => `Which worker (${count})?\n1. Sol\n2. Sonnet`;
+    assertEquals(await saves(answer("option 2"), choices()), true);
+    for (const text of ["3", "yes"]) {
+      assertEquals(await saves(answer(text), choices()), false, text);
     }
     for (
-      const text of [
-        "Yes",
-        "yes, push it",
-        "No, don't push it",
-        "Yes, https://github.com/WebJamApps/web-jam-back/pull/7",
-      ]
-    ) {
-      assertEquals(await saves(answer(text), `Force-push web-jam-back#7 (${count})?`), true, text);
-    }
+      const question of ["What should the venue be called", "Push or merge it", "Push it? Merge it"]
+    ) assertEquals(await saves(answer("Yes"), `${question} (${count})?`), false, question);
     assertEquals(
-      await saves(answer("The first one"), "Which worker?\n1. Sol\n2. Sonnet"),
+      await saves(
+        after(async (question) => {
+          await show(question.replace("a_b", "ab"));
+          return await say("Yes");
+        }),
+        "Rename it to a_b?",
+      ),
+      false,
+    );
+    // Josh can use any words once he has confirmed them.
+    assertEquals(
+      await saves(
+        after(async (question) => {
+          await show(question);
+          const id = await say('Call it "main hall", with two microphones');
+          await show(confirmAnswer(question, 'Call it "main hall", with two microphones'));
+          await say("yes");
+          return id;
+        }),
+        "What should the venue be called?",
+      ),
       true,
     );
   });
 }
 
-opus("a reply copied from another conversation cannot show a question", async (claude, fx) => {
+opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
+  await fx.session(SESSION_A);
+  await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+  const options = fx.options(SESSION_A);
+  const run = await startRun(URGENT_SCOPE, options);
+  const append = (type: string, payload: Record<string, unknown>) =>
+    Deno.writeTextFile(fx.sessionPath(SESSION_A), JSON.stringify({ type, payload }) + "\n", {
+      append: true,
+    });
+  const context = (turn_id: string, model = ASTRA_MODEL) =>
+    append("turn_context", { turn_id, model });
+  const cases: [string, (turn: string) => Promise<void>, boolean][] = [
+    ["no context", () => Promise.resolve(), false],
+    ["the previous turn's context", () => context("earlier"), false],
+    ["a context for a turn that never started", async () => {
+      await append("event_msg", { type: "task_complete", turn_id: "x" });
+      await context("x");
+    }, false],
+    ["two models", async (turn) => {
+      await context(turn, "gpt-6.2-sol");
+      await context(turn);
+    }, false],
+    ["its own context", (turn) => context(turn), true],
+  ];
+  for (const [name, evidence, expected] of cases) {
+    const text = `Proceed with ${name}?`;
+    const askedAt = new Date().toISOString();
+    await recordQuestion(run.runId, { id: name, text, from: "worker", askedAt }, options);
+    await append("event_msg", { type: "task_started", turn_id: name });
+    await evidence(name);
+    await fx.shown(SESSION_A, text);
+    await append("event_msg", { type: "task_complete", turn_id: name });
+    // Josh replies in a later turn, which Astra also runs.
+    await append("event_msg", { type: "task_started", turn_id: `${name} 2` });
+    await context(`${name} 2`);
+    const reply = await fx.human(SESSION_A, "Yes");
+    const answer = recordAnswer(run.runId, name, reply, options);
+    if (expected) await answer;
+    else await assertRejects(() => answer, DirectorRefusal, "cannot be verified", name);
+    await append("event_msg", { type: "task_complete", turn_id: `${name} 2` });
+    await context("later");
+  }
+});
+
+opus("a reply copied from another conversation cannot show a question", async (claude) => {
   await claude.start("work Epic 2352");
   const options = claude.options();
   const run = await startRun(EPIC_SCOPE, options);

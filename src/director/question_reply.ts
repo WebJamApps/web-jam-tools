@@ -1,87 +1,93 @@
-/** Match Josh's reply to the one question that he was shown. An unclear match is asked again. */
+/**
+ * Match a message from Josh to the one question that it answers. Director never interprets free
+ * text: a plain yes, no or listed number is an answer, and any other words need Josh's plain yes
+ * after Director has shown them next to the question.
+ */
 import type { ConversationMessage, HumanMessage, ShownText } from "./human_messages.ts";
-import type { PendingQuestion, RunRecord } from "./record.ts";
+import type { RunRecord } from "./record.ts";
 
-/** Wording without the Markdown, quotes and line breaks that can change when it is shown. */
+/** Wording as Josh reads it. Only line breaks and emphasis around the whole message may differ. */
+const wording = (text: string) =>
+  text.replace(/\s+/g, " ").trim().replace(/^(\*\*|\*|__|_)(.*)\1$/, "$2");
+
+/** Looser wording, used only to notice that some other question was shown as well. */
 const plain = (text: string) => text.replace(/[*_`\\"“”]/g, "").replace(/\s+/g, " ").trim();
 
-const ITEM =
-  /(?:github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/|(?:([\w.-]+)\/)?([\w.-]+)#|\b(?:epic|issue|pr|pull request)\s+#?)(\d+)/gi;
-const ACTION =
-  /\b(push|merg|ready|clos|reopen|delet|revert|rebas|releas|deploy|expand|draft)(?:e|es|ed|ing)?\b/gi;
-const POSITION =
-  /\b(?:the|only) (?:first|second|third|last|previous|former|latter|other)\b|\bboth\b/i;
+const COURTESY = /\b(?:please|thanks|thank you|ok|okay)\b/g;
+const YES = /^(?:(?:yes|yeah|yep|approved|proceed|go ahead|do it)(?: |$))+$/;
+const NO = /^(?:(?:no|nope|dont do it|do not do it|dont proceed|do not proceed)(?: |$))+$/;
 
-/** Whether a reply names a target, action, run or question other than the one that was asked. */
-function namesSomethingElse(reply: string, question: PendingQuestion, run: RunRecord): boolean {
-  const { scope } = run;
-  const about = [
-    question.text,
-    question.assignment ?? "",
-    scope.kind === "epic" ? `epic ${scope.repository}#${scope.epic}` : scope.kind,
-  ].join("\n");
-  const [owner, repository] = scope.repository.split("/");
-  const items = (text: string) =>
-    [...text.matchAll(ITEM)].map(([, linkOwner, linkRepo, refOwner, refRepo, number]) =>
-      `${linkOwner ?? refOwner ?? owner}/${linkRepo ?? refRepo ?? repository}#${number}`
-        .toLowerCase()
-    );
-  const actions = (text: string) =>
-    [...text.matchAll(ACTION)].map(([, action]) => action.toLowerCase());
-  const adds = (read: (text: string) => string[]) => {
-    const known = read(about);
-    return read(reply).some((item) => !known.includes(item));
-  };
-  return adds(items) || adds(actions) ||
-    [...reply.matchAll(/\brun\s+([0-9a-f]{8}-[0-9a-f-]{27})\b/gi)].some(([, id]) =>
-      id.toLowerCase() !== run.runId.toLowerCase()
-    ) ||
-    (/\bepics?\b/i.test(reply) && !/\bepics?\b/i.test(about)) ||
-    (/\burgent (?:issues?|queue|run)\b/i.test(reply) && !/\burgent\b/i.test(about)) ||
-    // "The first" is clear only when the question itself lists choices.
-    (POSITION.test(reply) && !POSITION.test(about) && !/(?:^|\s)1[.)]\s/.test(question.text));
+/** A reply without its punctuation and courtesies. */
+const bare = (reply: string) =>
+  reply.toLowerCase().replace(/['’]/g, "").replace(/[\s.,!]+/g, " ").replace(COURTESY, "")
+    .replace(/ +/g, " ").trim();
+
+/** Whether a plain yes or no leaves something open, as in "Which one?" or "Push or merge?". */
+const needsMore = (question: string) =>
+  /(?:^|[.!:;\n])\s*(?:what|which|who|whose|where|when|why|how)\b|\bor\b|\?[\s\S]*\?|^\s*\d+[.)]\s/im
+    .test(question);
+
+function decides(reply: string, question: string): boolean {
+  const choice = /^(?:option |number )?(\d+)$/.exec(bare(reply))?.[1];
+  if (choice) return [...question.matchAll(/^\s*(\d+)[.)]\s/gm)].some(([, n]) => n === choice);
+  return !needsMore(question) && (YES.test(bare(reply)) || NO.test(bare(reply)));
 }
 
-/**
- * Whether a coordinator's message ended with this question, in the current request, and nothing
- * else was asked with it or after it.
- */
-function askedClearly(texts: readonly ShownText[], question: PendingQuestion, since: number) {
-  const wording = plain(question.text);
-  const at = texts.findLastIndex(({ shown }) => plain(shown).endsWith(wording));
-  if (at < 0 || !wording || texts.some(({ coordinator }) => !coordinator)) return false;
-  const { shown, sentAt } = texts[at];
-  const rest = [
-    plain(shown).slice(0, -wording.length),
-    ...texts.slice(at + 1).map((text) => text.shown),
-  ].join("\n").replace(/https?:\/\/\S+/g, "");
-  return sentAt >= Math.max(since, Date.parse(question.askedAt)) && !rest.includes("?");
-}
+/** What Director shows when Josh answered in other words. His plain yes then saves them. */
+export const confirmAnswer = (question: string, reply: string) =>
+  `${question}\n\nSave this answer: "${reply}"?`;
+
+/** Text that asks Josh for something. Next to a question, it makes his reply unclear. */
+const PROMPT =
+  /\?|\b(?:tell me|let me know|say yes|say no|reply|respond|answer|confirm|choose|pick|whether)\b/i;
 
 /**
- * Return Josh's message if it directly answers this question and he has not sent a later one about
- * it. `runs` holds every unfinished run, because one conversation can show the questions of
+ * Return the message from Josh if it answers this question and he has sent nothing about the
+ * question since. His reply must directly follow a message in which the coordinator showed only the
+ * question. `runs` holds every unfinished run, because one conversation can show the questions of
  * several. `since` is when Josh sent the current Director request.
  */
 export function replyToQuestion(
   conversation: readonly ConversationMessage[],
   runs: readonly RunRecord[],
-  run: RunRecord,
-  id: string,
+  target: { runId: string; id: string },
   messageId: string,
   since: number,
 ): HumanMessage | undefined {
-  const questions = runs.flatMap((owner) =>
-    owner.pendingQuestions.map((question) => ({
+  const questions = runs.flatMap((run) =>
+    run.pendingQuestions.map((question) => ({
       question,
-      wanted: owner.runId === run.runId && question.id === id,
+      wanted: run.runId === target.runId && question.id === target.id,
     }))
   );
   const question = questions.find((item) => item.wanted)?.question;
-  if (!question) return undefined;
-  let texts: ShownText[] = [], inForce = false, direct = false;
-  let latest: { message: HumanMessage; direct: boolean } | undefined;
-  let copies = 0;
+  if (!question || !plain(question.text)) return undefined;
+  const from = Math.max(since, Date.parse(question.savedAt ?? ""));
+
+  /** The message that Josh's `reply` settles, given what he was shown since `previous`. */
+  const settles = (
+    texts: readonly ShownText[],
+    reply: HumanMessage,
+    previous: HumanMessage | undefined,
+  ): HumanMessage | undefined => {
+    const last = texts.at(-1);
+    if (
+      !last || !(last.sentAt >= from && last.sentAt <= Date.parse(reply.timestamp)) ||
+      texts.some(({ coordinator }) => !coordinator) ||
+      texts.slice(0, -1).some(({ shown }) => PROMPT.test(shown))
+    ) return undefined;
+    const shown = wording(last.shown);
+    if (shown === wording(question.text)) {
+      return decides(reply.text, question.text) ? reply : undefined;
+    }
+    return previous && Date.parse(previous.timestamp) >= from && YES.test(bare(reply.text)) &&
+        shown === wording(confirmAnswer(question.text, previous.text))
+      ? previous
+      : undefined;
+  };
+
+  let texts: ShownText[] = [], inForce = false, copies = 0;
+  let previous: HumanMessage | undefined, answer: HumanMessage | undefined;
   for (const item of conversation) {
     if ("shown" in item) {
       if (item.shown.trim()) texts.push(item);
@@ -89,20 +95,17 @@ export function replyToQuestion(
     }
     const message = item.josh, sent = Date.parse(message.timestamp);
     if (message.messageId === messageId) copies++;
-    if (texts.length > 0) {
-      const shown = plain(texts.map((text) => text.shown).join("\n"));
-      const asked = questions.filter(({ question: { text, answer } }) =>
-        shown.includes(plain(text)) && !(answer && Date.parse(answer.answeredAt) <= sent)
-      );
-      // A later message still concerns the question until Josh is shown another one.
-      if (asked.length > 0) inForce = asked.some((other) => other.wanted);
-      direct = asked.length === 1 && asked[0].wanted && askedClearly(texts, question, since);
-    }
-    if (inForce) latest = { message, direct };
+    const shown = plain(texts.map((text) => text.shown).join("\n"));
+    const others = shown.replaceAll(plain(question.text), " ");
+    const asked = questions.filter(({ question: { text, answer } }) =>
+      (plain(text) === plain(question.text) ? shown : others).includes(plain(text)) &&
+      !(answer && Date.parse(answer.answeredAt) <= sent)
+    );
+    // Whatever Josh sends concerns this question until he is shown another one.
+    if (asked.length > 0) inForce = asked.some((other) => other.wanted);
+    if (inForce) answer = asked.length === 1 ? settles(texts, message, previous) : undefined;
+    previous = message;
     texts = [];
   }
-  return copies === 1 && latest?.direct && latest.message.messageId === messageId &&
-      latest.message.text.trim() && !namesSomethingElse(latest.message.text, question, run)
-    ? latest.message
-    : undefined;
+  return copies === 1 && answer?.messageId === messageId && answer.text.trim() ? answer : undefined;
 }

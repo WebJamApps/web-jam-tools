@@ -270,7 +270,12 @@ async function save(
   options: DirectorOptions,
   preserveMonitor = false,
 ): Promise<RunRecord> {
-  const next: RunRecord = { ...record, updatedAt: nowIso(options) };
+  const savedAt = nowIso(options);
+  const next: RunRecord = {
+    ...record,
+    updatedAt: savedAt,
+    pendingQuestions: record.pendingQuestions.map((question) => ({ savedAt, ...question })),
+  };
   if (!preserveMonitor) delete next.monitorWait;
   await saveRecord(next, options);
   return next;
@@ -1267,8 +1272,9 @@ export async function retireAllowanceQuestions(
 }
 
 /**
- * Answer one question with Josh's latest reply to it in the current coordinator's conversation. The
- * reply is matched under the run lock. Repeating it returns the saved answer and changes nothing.
+ * Answer one question with a message from Josh in the current coordinator's conversation. The
+ * message is matched under the run lock by the rules in question_reply.ts. Repeating it returns the
+ * saved answer and changes nothing.
  */
 export function recordAnswer(
   runId: string,
@@ -1312,8 +1318,7 @@ export function recordAnswer(
       const reply = replyToQuestion(
         await readConversation({ tool, sessionId }, options),
         [record, ...open],
-        record,
-        id,
+        { runId, id },
         messageId,
         since,
       );

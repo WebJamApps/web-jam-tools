@@ -69,7 +69,8 @@ export function humanMessages(rollout: string): HumanMessage[] {
 
 function codexConversation(rollout: string): ConversationMessage[] {
   const messages: ConversationMessage[] = [];
-  let model: unknown;
+  // Codex marks where each turn starts and ends, and names the turn that a model belongs to.
+  let marksTurns = false, turn: unknown, models = new Set<unknown>();
   for (const line of rollout.split("\n")) {
     if (!line.trim()) continue;
     let value: unknown;
@@ -84,14 +85,27 @@ function codexConversation(rollout: string): ConversationMessage[] {
     const entry = value as Record<string, unknown>;
     const p = entry.payload;
     const reply = p as Record<string, unknown> | undefined;
-    if (entry.type === "turn_context") model = reply?.model;
+    if (entry.type === "event_msg" && reply?.type === "task_started") {
+      [marksTurns, turn, models] = [true, reply.turn_id, new Set()];
+    } else if (
+      entry.type === "event_msg" && ["task_complete", "turn_aborted"].includes(String(reply?.type))
+    ) [marksTurns, turn, models] = [true, undefined, new Set()];
+    if (entry.type === "turn_context") {
+      if (!marksTurns) models = new Set(reply?.turn_id === undefined ? [reply?.model] : []);
+      else if (reply?.turn_id === turn) models.add(reply?.model);
+    }
     if (
       entry.type === "response_item" && reply?.type === "message" && reply.role === "assistant"
     ) {
+      const own = reply.internal_chat_message_metadata_passthrough as
+        | { turn_id?: unknown }
+        | undefined;
       messages.push({
         shown: shownText(reply.content, "output_text"),
         sentAt: Date.parse(String(entry.timestamp)),
-        coordinator: isCoordinatorModel(model),
+        coordinator: models.size === 1 && isCoordinatorModel([...models][0]) &&
+          (!marksTurns || typeof turn === "string") &&
+          (own?.turn_id === undefined || own.turn_id === turn),
       });
     }
     if (
