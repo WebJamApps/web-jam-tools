@@ -415,7 +415,7 @@ export async function prepareCodexHandoff(
     discover?: DiscoveryProducer;
     director?: DirectorOptions;
     capacity?: () => Promise<Capacity>;
-    beforeLaunch: () => Promise<void>;
+    beforeLaunch: () => Promise<string | void>;
     withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   },
 ): Promise<
@@ -467,16 +467,21 @@ export async function prepareCodexHandoff(
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
-    await options.beforeLaunch();
+    return await options.beforeLaunch();
   };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  await runPass(preflight);
-  const claim = await claimAssignment(runId, request, {
+  const reviewer = await runPass(preflight);
+  const claim = await claimAssignment(runId, {
+    ...request,
+    ...(reviewer ? { issueReviewer: reviewer } : {}),
+  }, {
     ...options.director,
     requireCandidate: true,
   });
   try {
-    await runPass(preflight);
+    if (await runPass(preflight) !== reviewer) {
+      throw new DirectorRefusal("conflict", "The independent reviewer changed before launch");
+    }
   } catch (error) {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
     throw error;

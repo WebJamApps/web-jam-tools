@@ -7,6 +7,10 @@ export const CURRENT_CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-opus-5-6": "Opus",
 };
 
+export function currentOpusReviewer(name: string): boolean {
+  return name.toLowerCase() === "opus" || CURRENT_CLAUDE_LABELS[name] === "Opus";
+}
+
 /** The hold also applies when continuing previously recorded agy work. */
 export function heldAgyClaude(model: string): boolean {
   return model.startsWith("claude-");

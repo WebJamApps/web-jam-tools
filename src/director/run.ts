@@ -277,7 +277,7 @@ function savedPlanBudget(record: RunRecord): number {
   return DIRECTOR_TERMINAL_LIMIT;
 }
 
-function savedPlanMinimums(
+export function savedPlanMinimums(
   record: RunRecord,
 ): Partial<Record<DirectorAllowance, number>> | undefined {
   const raw = (record.planJudgments as { minimums?: unknown } | undefined)?.minimums;
@@ -289,7 +289,10 @@ async function reserveTerminalAndAllowance(input: {
   identity: CoordinatorIdentity;
   record: RunRecord;
   runs: RunRecord[];
-  assignment: Pick<RunRecord["assignments"][number], "skill" | "worker" | "allowance" | "prAction">;
+  assignment: Pick<
+    RunRecord["assignments"][number],
+    "skill" | "worker" | "allowance" | "prAction" | "issueReviewer"
+  >;
   directReview?: boolean;
   usePlanBudget?: boolean;
   reviewerOverride?: string;
@@ -1360,7 +1363,12 @@ export function claimAssignment(
           identity,
           record,
           runs: [...otherRunRecords, record],
-          assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
+          assignment: {
+            skill: request.skill,
+            worker: request.worker,
+            prAction: request.prAction,
+            issueReviewer: request.issueReviewer,
+          },
           usePlanBudget: true,
           requestMinimums: request.allowanceReservation?.minimums,
           options,

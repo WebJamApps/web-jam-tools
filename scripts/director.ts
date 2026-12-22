@@ -120,6 +120,7 @@ import { prepareDirectReview } from "../src/director/direct_review.ts";
 import { attestSmallFix, challengeSmallFix } from "../src/director/small_fix_assessment.ts";
 import {
   reconcilePlanCapacityQuestions,
+  reviewerAllowanceFor,
   withAgyClaudeCapacity,
   withCodexCapacity,
   withOperatorLimits,
@@ -1035,7 +1036,7 @@ export async function directorCommand(
       clock: options.monitorClock,
     });
   }
-  function policy(
+  async function checkPolicy(
     runId: string,
     repository: string,
     number: number,
@@ -1050,10 +1051,18 @@ export async function directorCommand(
       queue: queueSource,
       reviewRanks: options.reviewRanks,
     };
+    const own = { key: `${repository}#${number}`.toLowerCase(), worker };
+    await replanRun(runId, source.discover, await source.plan(own), options.director);
+    return await verifyNewWorkPolicy(
+      runId,
+      { repository, number, worker },
+      source,
+      options.director,
+    );
+  }
+  function policy(...args: Parameters<typeof checkPolicy>) {
     return async () => {
-      const own = { key: `${repository}#${number}`.toLowerCase(), worker };
-      await replanRun(runId, source.discover, await source.plan(own), options.director);
-      await verifyNewWorkPolicy(runId, { repository, number, worker }, source, options.director);
+      await checkPolicy(...args);
     };
   }
   if (command === "resume" && rest.length <= 1) {
@@ -1306,7 +1315,8 @@ export async function directorCommand(
       for (const choices of Object.values(evidence.choices)) {
         for (const choice of choices) {
           needed.add(choice.allowance);
-          needed.add("codex");
+          const reviewer = reviewerAllowanceFor(choice.reviewer);
+          if (reviewer) needed.add(reviewer);
         }
       }
       if (needed.size > 0) {
@@ -1691,7 +1701,8 @@ export async function directorCommand(
         discover: discovery,
         director: options.director,
         capacity: () => liveCapacity("codex"),
-        beforeLaunch: policy(runId, repository, number, { tool: "codex", model, effort }),
+        beforeLaunch: () =>
+          checkPolicy(runId, repository, number, { tool: "codex", model, effort }),
         withPass: withPlanningPass,
       },
     );

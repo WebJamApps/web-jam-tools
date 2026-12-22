@@ -2,6 +2,7 @@
 import { join } from "@std/path";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { modelIdentity } from "./model_identity.ts";
+import { currentOpusReviewer } from "./launch_models.ts";
 import type { PlanEvidence } from "./plan.ts";
 
 export type ReviewRanks = Record<string, number>;
@@ -40,6 +41,27 @@ export function parseReviewRanks(document: string, labels: ReadonlySet<string>):
   if (Object.keys(ranks).length !== labels.size) {
     throw new Error("The model tier order is incomplete");
   }
+  // During the 5.6 rollout the machine line still groups Opus with Sol.
+  // Accept the promotion only when the design explicitly places the current
+  // Claude Code version on Astra's rung. Older documents retain their ranks.
+  // Later subsections contain historical benchmark tables for earlier versions.
+  const [roster] = section.split(/^### /m, 1);
+  const opusRows = roster.split("\n").filter((line) => /^\|[^|]+\|\s*`Opus`\s*\|/.test(line));
+  if (opusRows.length) {
+    const [, rung, , model, tool] = opusRows[0].split("|").map((cell) => cell.trim());
+    if (
+      opusRows.length === 1 && model === "Claude Opus 5.5" &&
+      ranks.opus === ranks.sol && rung === String(ranks.sol + 1)
+    ) return ranks;
+    if (
+      opusRows.length !== 1 || tool !== "Claude Code" || model !== "Claude Opus 5.6" ||
+      rung !== String(ranks.astra + 1) ||
+      (ranks.opus !== ranks.sol && ranks.opus !== ranks.astra)
+    ) {
+      throw new Error("The Opus review tier is ambiguous");
+    }
+    ranks.opus = ranks.astra;
+  }
   return ranks;
 }
 
@@ -73,6 +95,8 @@ export function reviewerEligible(
   const names = [author, ...contributors.map(modelIdentity)];
   if (names.some((name) => !name || name === selected)) return false;
   if (selected === "josh") return true;
+  // Historical Opus is a contributor identity, never a 5.6 reviewer.
+  if (selected === "opus" && !currentOpusReviewer(reviewer)) return false;
   const reviewerRank = ranks[selected];
   return Number.isSafeInteger(reviewerRank) &&
     names.every((name) =>
