@@ -102,14 +102,6 @@ labels:
     description: "Shared-lane coding via agy: Gemini 4 Hydrogen (gemini-4-hydrogen-high), high effort"
     repos: all
     modelTier: true
-  - name: Helium
-    hex: "F59E0B"
-    description: "Shared-lane coding via agy: Gemini Helium, baseline high effort"
-    repos: all
-    # Staged canonical label for the Hydrogen -> Helium migration (web-jam-tools#2396).
-    # `modelTier: true` flips from Hydrogen to Helium together with model-labels.json
-    # and the tier-order rank line in web-jam-tools#2390. Never list Hydrogen under
-    # `aliases`: renaming Hydrogen in place would relabel closed issues and PRs.
   - name: Sol
     hex: "006B75"
     description: "Hardest coding work via Codex: GPT-6.2 Sol (gpt-6.2-sol), high effort"

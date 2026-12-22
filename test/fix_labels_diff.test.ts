@@ -902,10 +902,10 @@ Deno.test("Helium migration staging: Helium is proposed for create in all 8 repo
   const schema = await loadSchema(LABELS_YAML_PATH);
   const helium = findCanonicalLabel(schema, "Helium");
   assert(helium !== undefined, "expected Helium in labels.yaml");
-  assertEquals(helium.hex, "F59E0B");
+  assertEquals(schema.labels.filter((label) => label.name === "Helium").length, 1);
   assertEquals(helium.repos, "all");
   assertEquals(helium.aliases, undefined);
-  assertEquals(helium.modelTier, undefined);
+  assertEquals(helium.modelTier, true);
 
   const hydrogen = findCanonicalLabel(schema, "Hydrogen");
   assert(hydrogen !== undefined, "expected Hydrogen kept in labels.yaml until migration finishes");
@@ -917,7 +917,7 @@ Deno.test("Helium migration staging: Helium is proposed for create in all 8 repo
     const heliumDrift = findByName(drift, "Helium");
     assertEquals(heliumDrift?.kind, "missing", `expected Helium missing/create in ${repo}`);
     assertEquals(heliumDrift?.action, "create");
-    assertEquals(heliumDrift?.hex, "F59E0B");
+    assertEquals(heliumDrift?.hex, helium.hex);
     // Hydrogen is kept intact — neither renamed to Helium nor deleted prematurely.
     assertEquals(findByName(drift, "Hydrogen"), undefined);
     assertEquals(drift.some((item) => item.action === "rename"), false);
@@ -976,6 +976,10 @@ labels:
     aliases: [Hydrogen]
 keep: {}
 `;
+  const duplicate = collidingAlias.replace("name: Hydrogen", "name: Helium");
+  await withTempSchema(duplicate, async (path) => {
+    await assertRejects(() => loadSchema(path), Error, 'duplicate canonical label "Helium"');
+  });
   await withTempSchema(collidingAlias, async (schemaPath) => {
     await assertRejects(() => loadSchema(schemaPath), Error, 'alias "Hydrogen"');
   });

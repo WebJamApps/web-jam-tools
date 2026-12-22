@@ -864,6 +864,42 @@ export async function runTransfer(
           return;
         }
 
+        // Never silently adopt a partial write as the baseline for the next transfer.
+        // An independent reassignment is safe only when the other labels survived.
+        if (prior?.expectedLabels && isNonTerminalStatus(prior.status)) {
+          const sourcePresent = hasLabel(live.labels, opts.from);
+          const replacements = detectConflictingModelLabels(
+            live.labels,
+            schema,
+            opts.from,
+            opts.to,
+          );
+          const reassigned = !sourcePresent && !hasLabel(live.labels, opts.to) &&
+            replacements.length === 1 &&
+            sameLabelSet(
+              computeExpectedLabels(live.labels, replacements[0], opts.to),
+              prior.expectedLabels,
+            );
+          const observed = sourcePresent
+            ? computeExpectedLabels(live.labels, opts.from, opts.to)
+            : live.labels;
+          if (!reassigned && !sameLabelSet(observed, prior.expectedLabels)) {
+            const reason =
+              "Live labels do not match the pending transfer. Reconcile the full label set before retrying.";
+            state.issues[key] = {
+              ...prior,
+              status: "failed-readback",
+              observedLabels: live.labels,
+              reason,
+              updatedAt: now().toISOString(),
+            };
+            await saveMigrationState(opts.statePath, state, deps);
+            repoResult.failed.push({ number: issueNum, status: "failed-readback", error: reason });
+            terminalThisRun.add(issueNum);
+            return;
+          }
+        }
+
         if (!hasLabel(live.labels, opts.from)) {
           const matchesPriorExpected = prior?.expectedLabels
             ? sameLabelSet(live.labels, prior.expectedLabels)

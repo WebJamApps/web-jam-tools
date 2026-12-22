@@ -31,7 +31,7 @@ Think of it as a small scrum team: one Product Owner (Josh), several specialist 
 1. A task originates from Josh — either typed at the laptop, dropped via phone (Claude Mobile or Gemini Mobile), or surfaced by `/drive-cleanup` or `/memory-cleanup`.
 2. Josh (or an AI on Josh's behalf) writes it up as a GitHub issue and applies the model-tier label (`Haiku` / `Luna` / `Flash` / `Sol` / `Astra` / `Sonnet` / `Opus`) that should execute it.
 3. If it came from the phone, Claude Mobile drops a task file at Drive root (`for-opus-<name>.txt` or `for-agy-<name>.txt`). Next laptop session, `/drive-cleanup` picks it up, appends it to the Dropbox-resident canonical queue, then renames the Drive original to `processed-YYYY-MM-DD-<name>.txt`.
-4. The owning tier executes the issue. **Coding tasks always end with a draft PR** — base branch `dev`, `Closes #N` baked into the body, created as a draft so Josh controls when it's ready for review. Josh alone flips draft → ready and merges.
+4. The owning tier executes the issue and opens a draft PR. Follow [draft-pr](../skills/draft-pr/SKILL.md) for the base branch, issue links and who handles readiness. Only Josh merges.
 5. Josh approves at the checkpoints listed in the [Human-in-the-loop](#human-in-the-loop--where-josh-approves) section. Only then does the task close and the next one start.
 
 ### Standing rules
@@ -194,7 +194,7 @@ Several workflows are built around **Josh approving each step** before the next 
 | `/drive-cleanup` | Phase 2 (after the findings table, before any execution) | Which proposed file moves / merges / trashings actually happen. Reply `yes`, `no`, or specific numbers (e.g. `1,3`). |
 | `/memory-cleanup` | Phase 2 (after the findings table, before any execution) | Which stale memories / queue lines to update or remove. Reply `yes`, `no`, or specific numbers. |
 | Task-file workflow (Opus / agy queues) | After each task is reported back — before the AI moves to the next task or removes the task from the queue | Whether the result is correct and whether the task can be deleted from the queue. "Looks good" / "approve and remove" greenlights the next one. |
-| GitHub coding tasks | At the draft-PR checkpoint | Whether the PR body is correct and the branch is ready to flip from draft to ready. Josh merges; no AI self-merges. |
+| GitHub coding tasks | Before merge | Josh checks the PR and decides whether to merge. See [draft-pr](../skills/draft-pr/SKILL.md) for the separate readiness step. |
 | Multistep plans in Claude Code | At each logical checkpoint — not just at the end | Whether the next step should run. "Green light" means start the next step, not run the entire batch unattended. |
 | Pitch emails / venue outreach | Before any email is actually sent | The exact wording, recipient, and whether it goes out at all. AIs draft — you send. |
 | Risky git operations (push, force-push, `reset --hard`, branch deletes) | Before Claude Code runs the command | Whether the destructive / shared-state action proceeds. Approval for one push is not approval for all pushes. |

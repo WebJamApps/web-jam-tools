@@ -1314,6 +1314,27 @@ Deno.test("create updates drifted target label, --json emits clean JSON, and ret
     assertEquals(rUnreconciled.ok, false);
     assertEquals(rUnreconciled.repos[0].status, "blocked-unreconciled");
 
+    const issue = service.getIssue("TimShermanMusic", 81)!;
+    const scoped = ["--repo", "TimShermanMusic", "--state", statePath];
+    const transfer = () => runTransfer(schema, parseMigrateArgs(["transfer", ...scoped]), deps);
+    const retire = () => runRetire(schema, parseMigrateArgs(["retire", ...scoped]), deps);
+    const edits = service.editCalls.length;
+    for (const partial of [["Helium"], ["Helium"], ["Hydrogen"], ["Opus"], ["Josh"]]) {
+      issue.labels = partial;
+      const retry = await transfer();
+      assertEquals(retry.ok, false);
+      assertEquals(retry.repos[0].failed[0].status, "failed-readback");
+      assertEquals((await retire()).ok, false);
+      assertEquals(
+        JSON.parse(await Deno.readTextFile(statePath)).issues["TimShermanMusic#81"].expectedLabels,
+        ["Josh", "Helium"],
+      );
+    }
+    issue.labels = ["Helium", "Josh"];
+    assertEquals((await transfer()).repos[0].alreadyMigrated, [81]);
+    assertEquals(service.editCalls.length, edits);
+    assertEquals((await retire()).ok, true);
+
     // State file tracking a different migration pair fails closed.
     const wrongStatePath = await Deno.makeTempFile({ suffix: ".json" });
     try {

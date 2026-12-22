@@ -268,7 +268,11 @@ export async function loadSchema(path: string): Promise<Schema> {
   if (!Array.isArray(parsed.milestoneTopics)) {
     parsed.milestoneTopics = [];
   }
-  const canonicalNames = new Set(parsed.labels.map((label) => label.name));
+  const canonicalNames = new Set<string>();
+  for (const { name } of parsed.labels) {
+    if (canonicalNames.has(name)) throw new Error(`${path}: duplicate canonical label "${name}"`);
+    canonicalNames.add(name);
+  }
   for (const label of parsed.labels) {
     if (label.description && label.description.length > MAX_LABEL_DESCRIPTION_LENGTH) {
       throw new Error(

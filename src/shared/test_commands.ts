@@ -416,7 +416,7 @@ function lockBins(lock: Record<string, unknown>): Set<string> {
 }
 
 interface Provision {
-  /** Whether the repository provides the command, or null when it has no file to say. */
+  /** Whether the repository provides the command, or null when it has no applicable manifest. */
   provided: boolean | null;
   /** The file the answer came from. */
   file: string;
@@ -434,6 +434,14 @@ async function provides(
   }
   const pkg = await reader.read(repo, "package.json");
   if (pkg.kind === "missing") return { provided: null, file: "package.json" };
+  // Deno can use package.json solely to override transitive npm dependencies.
+  if (
+    keysOf(pkg.json.overrides).length > 0 &&
+    !["scripts", "dependencies", "devDependencies"].some((key) => Object.hasOwn(pkg.json, key)) &&
+    (await reader.read(repo, "package-lock.json")).kind === "missing"
+  ) {
+    return { provided: null, file: "package.json" };
+  }
   if (command.form === "npm-script") {
     return { provided: keysOf(pkg.json.scripts).includes(command.name), file: "package.json" };
   }
@@ -472,7 +480,7 @@ async function refusalFor(
   if (own.provided === false) {
     return `\`${command.text}\`: ${owner} \`${own.file}\` on dev has no ${describe(command)}`;
   }
-  // The repository has no such file, so the command runs in another one.
+  // The repository has no applicable manifest, so the command runs in another one.
   const read: string[] = [];
   for (const other of ACTIVE_REPOS) {
     if (other.toLowerCase() === repoName.toLowerCase()) continue;
@@ -484,8 +492,8 @@ async function refusalFor(
   const file = command.form === "deno-task" ? "deno.json" : "package.json";
   const where = read.length > 0
     ? `no file it read on dev (${read.join(", ")}) has a ${describe(command)}`
-    : `no active repository has a \`${file}\``;
-  return `\`${command.text}\`: ${repoName} has no \`${file}\`, and ${where}`;
+    : `no active repository has an applicable \`${file}\``;
+  return `\`${command.text}\`: ${repoName} has no applicable \`${file}\`, and ${where}`;
 }
 
 const ADVICE =
