@@ -1,7 +1,7 @@
 /** Independently snapshot live GitHub, Git and Director evidence for a prepared repair. */
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { gitLine, gitText, remoteCommit } from "./git_output.ts";
-import { verifyRebaseRange } from "./rebase_evidence.ts";
+import { ReplayConflict, verifyRebaseRange } from "./rebase_evidence.ts";
 import { invocationDigest } from "./invocation.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
 import { verifiedWorktreeTurn } from "./record.ts";
@@ -89,8 +89,13 @@ export async function repairSnapshot(
   const run = deps.runGit ?? git;
   const output = async (...args: string[]) => {
     const result = await run(args, request.repoDir);
-    if (result.code !== 0) throw new Error(`Git could not verify ${args[0]}`);
-    return result.stdout;
+    const command = args[0] === "--no-replace-objects" ? args[1] : args[0];
+    if (command === "merge-tree" && result.code === 1) {
+      throw new ReplayConflict("Conflicting replay");
+    }
+    if (result.code !== 0) throw new Error(`Git could not verify ${command}`);
+    if (command === "cat-file" || command === "show") return result.stdout;
+    return result.stdout.trim();
   };
   const call = async (...args: string[]) => gitLine(await output(...args));
   const origin = await call("remote", "get-url", "--push", "--all", "origin");
@@ -168,6 +173,13 @@ export async function repairSnapshot(
     ) {
       throw new Error("Missing stopped worker, observed rebase checkout or comment");
     }
+    await call(
+      "--no-replace-objects",
+      "merge-base",
+      "--is-ancestor",
+      verifiedTarget.reportedBase,
+      baseRemote[0],
+    );
     verifyBoundRepairTarget(
       record,
       request.target,
@@ -186,10 +198,10 @@ export async function repairSnapshot(
         pullRequest: request.target.pullRequest,
         head: remoteHead,
         baseBranch: pr.baseRefName,
-        reportedBase: pr.baseRefOid,
+        // Both reported bases must be ancestors of the same independently checked tip.
+        reportedBase: verifiedTarget.reportedBase,
         baseTip,
-        // This is the handoff's input, before the worker replayed the captured remote commits.
-        localHead: action.head,
+        localHead: turn.startsWith("continuation:") ? verifiedTarget.localHead : action.head,
       },
     );
     await verifyRebaseRange(

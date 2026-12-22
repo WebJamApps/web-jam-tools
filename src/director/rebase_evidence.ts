@@ -18,6 +18,7 @@ function oid(text: string): string {
 
 /** Reject merges, shallow boundaries and disconnected histories instead of flattening them. */
 async function linear(git: ReadGit, from: string, to: string) {
+  if (from === to) return [];
   const lines = await git("rev-list", "--reverse", "--parents", from + ".." + to);
   let parent = from;
   const commits = [];
@@ -56,6 +57,11 @@ async function verifyBump(git: ReadGit, expected: string, actual: string, base: 
   ) {
     throw new Error("Unrelated changes in version adjustment");
   }
+  if (
+    !files.includes("package-lock.json") && await git("ls-tree", actual, "--", "package-lock.json")
+  ) {
+    throw new Error("Missing matching lockfile version adjustment");
+  }
   const previous = await manifest(git, base);
   const before = await manifest(git, expected);
   if (versionState(previous, before) !== "needs-bump") {
@@ -79,6 +85,66 @@ async function verifyBump(git: ReadGit, expected: string, actual: string, base: 
   }
 }
 
+export class ReplayConflict extends Error {}
+
+/** A conflicting single-file edit can be proved when the target only added
+ * surrounding lines and the replay kept those lines byte for byte. */
+async function singleEdit(git: ReadGit, from: string, to: string) {
+  const diff = await git(
+    "diff-tree",
+    "--no-commit-id",
+    "--no-renames",
+    "--no-abbrev",
+    "-r",
+    "--raw",
+    from,
+    to,
+  );
+  const match = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M\t([\w./-]+)$/.exec(diff);
+  if (!match) throw new Error("Unverified rebase conflict");
+  const blob = async (id: string) => {
+    const text = await git("cat-file", "blob", id);
+    if (!text.endsWith("\n") || /[\0\uFFFD]/u.test(text)) {
+      throw new Error("Unverified conflict text");
+    }
+    return text;
+  };
+  return { path: match[3], before: await blob(match[1]), after: await blob(match[2]) };
+}
+
+type Change = { parent: string; id: string };
+async function replayTree(git: ReadGit, old: Change, parent: string, next?: Change) {
+  try {
+    return oid(
+      await git(
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--merge-base=" + old.parent,
+        parent,
+        old.id,
+      ),
+    );
+  } catch (e) {
+    if (!(e instanceof ReplayConflict) || !next) throw e;
+    const source = await singleEdit(git, old.parent, old.id);
+    const replay = await singleEdit(git, parent, next.id);
+    const at = replay.before.indexOf(source.before);
+    if (
+      source.path !== replay.path || at < 0 || at !== replay.before.lastIndexOf(source.before) ||
+      (at > 0 && replay.before[at - 1] !== "\n") || replay.before.replace(source.before, () =>
+          source.after) !== replay.after
+    ) {
+      throw new Error("Unverified rebase conflict");
+    }
+    return oid(await git("rev-parse", next.id + "^{tree}"));
+  }
+}
+
+async function attribution(git: ReadGit, id: string) {
+  return await git("show", "-s", "--format=%an%x00%ae%x00%B%x00", id);
+}
+
 /** Every original commit must survive as a separate, ordered replay on the captured tip. */
 export async function verifyRebaseRange(range: RebaseRange, read: ReadGit) {
   const git: ReadGit = (...args) => read("--no-replace-objects", ...args);
@@ -90,32 +156,30 @@ export async function verifyRebaseRange(range: RebaseRange, read: ReadGit) {
   if (fork === base || fork === remote) throw new Error("No divergent PR history to rebase");
   const original = await linear(git, fork, remote), replayed = await linear(git, base, local);
   const node = nodeVersionRequired(range.repository);
-  if (replayed.length < original.length || replayed.length > original.length + Number(node)) {
-    throw new Error("Missing or extra commits in rebase");
-  }
-  let adjusted = false;
-  for (const [index, commit] of replayed.entries()) {
-    const old = original[index];
-    // Use the PR side for overlapping hunks only. Never accept an arbitrary replacement
-    // of a conflicted file. Unresolved structural conflicts and novel edits stay held.
-    const tree = old
-      ? oid(
-        await git(
-          "merge-tree",
-          "--write-tree",
-          "--no-messages",
-          "-Xtheirs",
-          "--merge-base=" + old.parent,
-          commit.parent,
-          old.id,
-        ),
-      )
-      : oid(await git("rev-parse", commit.parent + "^{tree}"));
-    const actual = oid(await git("rev-parse", commit.id + "^{tree}"));
-    if (actual === tree && old) continue;
+  let index = 0, adjusted = false;
+  for (const old of original) {
+    const next = replayed[index];
+    const parent = next?.parent ?? local;
+    const tree = await replayTree(git, old, parent, next);
+    const unchanged = tree === oid(await git("rev-parse", parent + "^{tree}"));
+    const matches = next && await attribution(git, old.id) === await attribution(git, next.id);
+    if (unchanged && (!matches || tree !== oid(await git("rev-parse", next.id + "^{tree}")))) {
+      continue;
+    }
+    if (!next) throw new Error("Missing or extra commits in rebase");
+    if (!matches) throw new Error("Replayed commit attribution or message changed");
+    index++;
+    const actual = oid(await git("rev-parse", next.id + "^{tree}"));
+    if (actual === tree) continue;
     if (!node || adjusted) throw new Error("Replayed commit differs from the original changes");
     await verifyBump(git, tree, actual, base);
     adjusted = true;
+  }
+  if (index !== replayed.length) {
+    if (!node || adjusted || index + 1 !== replayed.length) {
+      throw new Error("Missing or extra commits in rebase");
+    }
+    await verifyBump(git, replayed[index].parent, local, base);
   }
   if (node && versionState(await manifest(git, base), await manifest(git, local)) !== "current") {
     throw new Error("Rebased package version is not current");
