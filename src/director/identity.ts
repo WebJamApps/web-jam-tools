@@ -108,10 +108,12 @@ async function callerAncestry(): Promise<{ names: string[]; verifiedPair?: strin
   // fixed script reads Name/PPid and compares file identities using Bash builtins; it never
   // reads process arguments or environments.
   const script = `read_status() {
+  local snapshot
   name=; parent=
+  snapshot=$(<"/proc/$1/status") || return 1
   while IFS= read -r line; do
     case "$line" in Name:*) name=\${line#Name:};; PPid:*) parent=\${line#PPid:};; esac
-  done < "/proc/$1/status" || return 1
+  done <<< "$snapshot"
   [[ -n "$name" && "$parent" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || return 1
   name=\${name#"\${name%%[![:space:]]*}"}
 }
