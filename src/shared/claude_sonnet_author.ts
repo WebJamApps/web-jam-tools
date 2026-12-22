@@ -55,13 +55,15 @@ interface Found {
 
 /** Add the record of every helper that a workflow's own log says was started, written yet or not. */
 function addStartedHelpers(log: string, entries: TranscriptEntry[], { records }: Found): void {
+  let unreadable = false;
   for (const { type, agentId } of entries) {
     if (type !== "started") continue;
-    if (typeof agentId !== "string" || !/^[\w-]+$/.test(agentId)) {
-      throw new Error("A workflow started a helper without a readable id");
-    }
-    records.add(join(dirname(log), `agent-${agentId}.jsonl`));
+    if (typeof agentId === "string" && /^[\w-]+$/.test(agentId)) {
+      records.add(join(dirname(log), `agent-${agentId}.jsonl`));
+    } else unreadable = true;
   }
+  // Every readable row counts first, so a damaged one never hides a helper named after it.
+  if (unreadable) throw new Error("A workflow started a helper without a readable id");
 }
 
 /**
@@ -72,7 +74,6 @@ async function readRecord(path: string, found: Found): Promise<void> {
   const text = await Deno.readTextFile(path);
   const entries = parseTranscriptJsonl(text);
   const isLog = basename(path) === WORKFLOW_LOG;
-  if (isLog) addStartedHelpers(path, entries, found);
   const replies = entries.filter((entry) =>
     // Claude Code also logs its requests, under this type and with no model.
     isClaudeReply(entry) &&
@@ -85,6 +86,7 @@ async function readRecord(path: string, found: Found): Promise<void> {
     if (typeof model === "string" && model.trim()) found.models.add(model);
     else unreadable = true;
   }
+  if (isLog) addStartedHelpers(path, entries, found);
   // The complete lines count even when another one is broken, so this check comes last.
   parseTranscriptJsonl(text, true);
   if (unreadable) throw new Error("A turn has no readable model");

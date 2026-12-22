@@ -293,6 +293,19 @@ for (const agentId of [undefined, 7, "../one"]) {
     }, { "workflows/wf_one/journal.jsonl": [{ type: "started", agentId }] }));
 }
 
+for (const damaged of ["before", "after"]) {
+  Deno.test(`a helper named in a workflow's log still counts once the log is cut short, with a damaged row ${damaged} it`, () => {
+    const rows = [{ type: "started" }, { type: "started", agentId: "one" }];
+    const log = "workflows/wf_one/journal.jsonl", launched = { type: "launched" };
+    return withClaudeSigningFixture([S55], async (options, env) => {
+      const signed = Promise.allSettled([resolveSigningAuthor(SONNET55, options)]);
+      await pause(120);
+      await writeHelper(env.HOME, log, [launched]);
+      assertEquals((await signed)[0].status, "rejected");
+    }, { [log]: [launched, ...(damaged === "before" ? rows : rows.toReversed())] });
+  });
+}
+
 for (const [name, tail] of [["whole", ""], ["followed by a broken line", "{"]] as const) {
   Deno.test(`a version read once still counts after its record is cut short, ${name}`, () =>
     withClaudeSigningFixture([S55], async (options, env) => {
