@@ -256,8 +256,8 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
       const saved = await Deno.readTextFile(runPaths(run.runId, store).state);
       const other = join(home, "other/codex");
       await Deno.mkdir(join(home, "other"), { recursive: true });
-      await Deno.rename(server, other);
-      const refusedPath = join(fx.root, "refused-result.json");
+      await Deno.copyFile(server, other);
+      await Deno.chmod(other, 0o755);
       const refusalBin = join(fx.root, "refusal-bin");
       await Deno.mkdir(refusalBin);
       for (const tool of ["gh", "git", "agy", "claude", "codex"]) {
@@ -267,14 +267,16 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
           { mode: 0o755 },
         );
       }
-      try {
+      let refusalIndex = 0;
+      const refusePair = async (far: string, near: string) => {
+        const refusedPath = join(fx.root, `refused-result-${refusalIndex++}.json`);
         const launched = await new Deno.Command("setsid", {
           args: [
             "-f",
-            client,
+            far,
             "eval",
             launcher,
-            other,
+            near,
             parent,
             root,
             refusedPath,
@@ -305,8 +307,30 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
         assert(refusal.stderr.includes("not a direct Codex invocation"));
         assertEquals(await Deno.readTextFile(runPaths(run.runId, store).state), saved);
         await assertRejects(() => Deno.stat(join(home, "refusal-tool-call")), Deno.errors.NotFound);
+      };
+      for (
+        const [far, near] of [
+          [client, client],
+          [server, server],
+          [server, client],
+          [client, other],
+        ]
+      ) {
+        await refusePair(far, near);
+      }
+      const backup = join(home, "backup/codex");
+      await Deno.mkdir(join(home, "backup"), { recursive: true });
+      await Deno.rename(server, backup);
+      try {
+        await refusePair(client, other);
+        await Deno.link(client, server);
+        try {
+          await refusePair(client, server);
+        } finally {
+          await Deno.remove(server);
+        }
       } finally {
-        await Deno.rename(other, server);
+        await Deno.rename(backup, server);
       }
     }
     let counter = 0;
