@@ -99,7 +99,13 @@ esac`,
     await assertRejects(
       () => claimAssignment(run.runId, request, director),
       Error,
-      "Insufficient claude-code capacity in the secondary window: 4% remaining",
+      "Insufficient claude-code capacity in the weekly window: 4% remaining",
+    );
+    await Deno.writeTextFile(fx.root + "/screen", display.replace("17% used", "95% used"));
+    await assertRejects(
+      () => claimAssignment(run.runId, request, director),
+      Error,
+      "Insufficient claude-code capacity in the 5h window: 5% remaining",
     );
     await Deno.writeTextFile(fx.root + "/screen", display.replace("17% used", "100% used"));
     assertEquals(
@@ -112,7 +118,7 @@ esac`,
       Error,
       "Fresh Claude Code",
     );
-    assertEquals(await Deno.readTextFile(fx.root + "/calls"), "start\nstop\n".repeat(4));
+    assertEquals(await Deno.readTextFile(fx.root + "/calls"), "start\nstop\n".repeat(5));
     assertEquals(await readClaudeCapacity({ env: () => undefined }), unknown);
   }));
 

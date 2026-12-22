@@ -1025,6 +1025,8 @@ function defaultWindowLabel(
   index: number,
   total: number,
 ): string {
+  // parseClaudeUsage returns the session first, then the all-models week.
+  if (allowance === "claude-code" && total === 2) return index === 0 ? "5h" : "weekly";
   if ((allowance === "agy-gemini" || allowance === "agy-claude-gpt") && total === 2) {
     return index === 0 ? "weekly" : "5h";
   }

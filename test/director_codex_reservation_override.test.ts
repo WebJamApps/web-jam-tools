@@ -78,14 +78,26 @@ Deno.test("the locked launch counts new claims and other allowances even with op
         ...director,
         readAllowanceBalances: () => Promise.resolve({ codex, "claude-code": claude }),
       });
-    await assertRejects(() => claim(2355), Error, "Remaining codex");
+    await assertRejects(
+      () => claim(2355),
+      Error,
+      "Insufficient codex capacity in the weekly window: 25% remaining",
+    );
     const before = await read(prior.runId);
     await authorize();
     await assertRejects(() => claim(2353), Error, "owned");
     await assertRejects(() => claim(2355, []), Error, "Cannot size");
     await assertRejects(() => claim(2355, [0]), Error, "unavailable");
-    await assertRejects(() => claim(2355, [0.9, 0.04]), Error, "Remaining codex");
-    await assertRejects(() => claim(2355, [0.25], [0.2, 0.9]), Error, "Remaining claude-code");
+    await assertRejects(
+      () => claim(2355, [0.9, 0.04]),
+      Error,
+      "Insufficient codex capacity in the secondary window: 4% remaining",
+    );
+    await assertRejects(
+      () => claim(2355, [0.25], [0.2, 0.9]),
+      Error,
+      "Insufficient claude-code capacity in the 5h window: 20% remaining",
+    );
     const race = await Promise.allSettled([claim(2355, [0.11]), claim(2356, [0.11])]);
     assertEquals(race.filter((r) => r.status === "fulfilled").length, 1);
     assertEquals(await read(prior.runId), before);
