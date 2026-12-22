@@ -1410,7 +1410,10 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           fail("repairCheckouts.release", "applies only to a cancelled unused reservation");
         }
         oneOf(claim.release.reason, ["source-head-changed"], "repairCheckouts.release.reason");
-        const observedHead = text(claim.release.observedHead, "repairCheckouts.release.observedHead");
+        const observedHead = text(
+          claim.release.observedHead,
+          "repairCheckouts.release.observedHead",
+        );
         const observedBaseTip = text(
           claim.release.observedBaseTip,
           "repairCheckouts.release.observedBaseTip",
@@ -2005,9 +2008,7 @@ export function hasPendingWriteForPr(
   const key = assignmentKey(repository, number, "pr").toLowerCase();
   const repoPrPrefix = `${repository}#${number}`.toLowerCase();
   if (
-    record.reviewPosts?.some((post) =>
-      post.key.toLowerCase() === key && post.status === "posting"
-    )
+    record.reviewPosts?.some((post) => post.key.toLowerCase() === key && post.status === "posting")
   ) {
     return true;
   }
