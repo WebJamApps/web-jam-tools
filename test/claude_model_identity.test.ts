@@ -237,6 +237,10 @@ for (
     ["names its model as a list after a good turn", [turn(S55), turn([S56])]],
     ["names no model", [turn(undefined)]],
     ["names an empty model", [turn("")]],
+    ["names a blank model", [turn("  ")]],
+    ["holds a reply with no type and no model", [turn(OPUS), {
+      message: { role: "assistant", content: [{ type: "text", text: "Done" }] },
+    }]],
   ] as const
 ) {
   Deno.test(`no Sonnet version signs while a helper's record ${name}`, () =>
@@ -263,12 +267,46 @@ Deno.test("a workflow's own log and a logged request do not hold up a signature"
     assertEquals(await resolveSigningAuthor(SONNET55, options), SONNET55);
   }, {
     "workflows/wf_one/journal.jsonl": [{ type: "launched" }, { type: "started", agentId: "one" }],
+    "workflows/wf_two/journal.jsonl": [{ type: "launched" }],
     "workflows/wf_one/agent-one.jsonl": [
       PROMPT,
       { type: "api-request-blob", message: { role: "assistant" } },
       S55,
     ],
   }));
+
+for (const [first, accepted] of [[S55, true], [S56, false], [undefined, false]] as const) {
+  Deno.test(`a started workflow helper ${first ? `that ran ${first}` : "with no record"} ${accepted ? "lets" : "stops"} 5.5 sign`, () =>
+    withClaudeSigningFixture([S55], async (options, env) => {
+      const signed = Promise.allSettled([resolveSigningAuthor(SONNET55, options)]);
+      await pause(300);
+      if (first) await writeHelper(env.HOME, "workflows/wf_one/agent-one.jsonl", [first]);
+      assertEquals((await signed)[0].status, accepted ? "fulfilled" : "rejected");
+    }, { "workflows/wf_one/journal.jsonl": [{ type: "started", agentId: "one" }] }));
+}
+
+for (const agentId of [undefined, 7, "../one"]) {
+  Deno.test(`a workflow that started a helper named ${agentId} stops a Sonnet signature`, () =>
+    withClaudeSigningFixture([S55], async (options) => {
+      const sign = () => resolveSigningAuthor(SONNET55, options);
+      await assertRejects(sign, Error, "without a readable id");
+    }, { "workflows/wf_one/journal.jsonl": [{ type: "started", agentId }] }));
+}
+
+for (const [name, tail] of [["whole", ""], ["followed by a broken line", "{"]] as const) {
+  Deno.test(`a version read once still counts after its record is cut short, ${name}`, () =>
+    withClaudeSigningFixture([S55], async (options, env) => {
+      const path = helperRecord(env.HOME, "one.jsonl"), whole = await Deno.readTextFile(path);
+      await Deno.writeTextFile(path, whole + tail);
+      const signed = Promise.allSettled([resolveSigningAuthor(SONNET55, options)]);
+      await pause(120);
+      await Deno.writeTextFile(path, whole.split("\n")[0] + "\n");
+      await writeHelper(env.HOME, "two.jsonl", [PROMPT, OPUS]);
+      const [result] = await signed;
+      assertEquals(result.status, "rejected");
+      if (result.status === "rejected") assertStringIncludes(`${result.reason}`, "also ran");
+    }, { "one.jsonl": [S55, S56], "two.jsonl": [PROMPT] }));
+}
 
 for (const gone of ["one.jsonl", "."]) {
   Deno.test(`a helper's record found once still counts after ${gone === "." ? "its folder" : "it"} is gone`, () =>

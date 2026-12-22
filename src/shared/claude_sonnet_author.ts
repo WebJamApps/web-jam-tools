@@ -5,8 +5,11 @@
  * in the record shows reliably which turn did a piece of work. A session that ran more than one
  * Sonnet version, itself or through a helper, therefore signs as none of them (web-jam-tools#2475).
  */
-import { basename, join } from "@std/path";
-import { parseTranscriptJsonl } from "../../hooks/lib/select_transcript_entry.ts";
+import { basename, dirname, join } from "@std/path";
+import {
+  parseTranscriptJsonl,
+  type TranscriptEntry,
+} from "../../hooks/lib/select_transcript_entry.ts";
 import {
   claudeSessionRecord,
   isClaudeReply,
@@ -42,42 +45,74 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /**
- * The models that one record's turns ran. A record that cannot show them all throws: one with a
- * broken line, a turn without a readable model, or no reply yet, as when a helper has just started.
+ * What the reads of one session have found so far. Both sets only grow, so neither a record nor a
+ * version is forgotten when a file is shortened or removed between two reads.
  */
-async function recordedModels(path: string): Promise<string[]> {
-  const models: string[] = [];
-  let replied = basename(path) === WORKFLOW_LOG;
-  for (const entry of parseTranscriptJsonl(await Deno.readTextFile(path), true)) {
-    if (!isClaudeReply(entry)) continue;
-    const model: unknown = entry.message?.model;
-    if (entry.isApiErrorMessage !== true) {
-      // Claude Code also logs its requests, under another type and with no model.
-      if (entry.type !== "assistant" && model === undefined) continue;
-      if (typeof model !== "string" || !model) throw new Error("A turn has no readable model");
-      models.push(model);
+interface Found {
+  records: Set<string>;
+  models: Set<string>;
+}
+
+/** Add the record of every helper that a workflow's own log says was started, written yet or not. */
+function addStartedHelpers(log: string, entries: TranscriptEntry[], { records }: Found): void {
+  for (const { type, agentId } of entries) {
+    if (type !== "started") continue;
+    if (typeof agentId !== "string" || !/^[\w-]+$/.test(agentId)) {
+      throw new Error("A workflow started a helper without a readable id");
     }
-    replied = true;
+    records.add(join(dirname(log), `agent-${agentId}.jsonl`));
   }
-  if (!replied) throw new Error("A helper or the session itself has no recorded reply yet");
-  return models;
 }
 
 /**
- * Every Sonnet model that one session and its helpers ran. `records` keeps each path found, so a
- * record that disappears between two reads makes the next one throw instead of being forgotten.
+ * Add the models that one record's turns ran. A record that cannot show them all throws: one with a
+ * broken line, a turn without a readable model, or no reply yet, as when a helper has just started.
  */
-async function sessionSonnets(main: string, records: Set<string>): Promise<string[]> {
+async function readRecord(path: string, found: Found): Promise<void> {
+  const text = await Deno.readTextFile(path);
+  const entries = parseTranscriptJsonl(text);
+  const isLog = basename(path) === WORKFLOW_LOG;
+  if (isLog) addStartedHelpers(path, entries, found);
+  const replies = entries.filter((entry) =>
+    // Claude Code also logs its requests, under this type and with no model.
+    isClaudeReply(entry) &&
+    !(entry.type === "api-request-blob" && entry.message?.model === undefined)
+  );
+  let unreadable = false;
+  for (const entry of replies) {
+    if (entry.isApiErrorMessage === true) continue;
+    const model: unknown = entry.message?.model;
+    if (typeof model === "string" && model.trim()) found.models.add(model);
+    else unreadable = true;
+  }
+  // The complete lines count even when another one is broken, so this check comes last.
+  parseTranscriptJsonl(text, true);
+  if (unreadable) throw new Error("A turn has no readable model");
+  if (!replies.length && !isLog) {
+    throw new Error("A helper or the session itself has no recorded reply yet");
+  }
+}
+
+/**
+ * Read one session and its helpers once. Every record is read before the first failure is thrown,
+ * so an unfinished one never hides what another shows.
+ */
+async function readSession(main: string, found: Found): Promise<void> {
+  const failures: unknown[] = [];
   const helpers = join(main.slice(0, -".jsonl".length), "subagents");
-  // Workflow helpers are recorded in folders below the directly started ones.
-  if (await exists(helpers)) {
-    for (const path of await findSessionFiles(helpers, ".jsonl")) records.add(path);
+  try {
+    // Workflow helpers are recorded in folders below the directly started ones.
+    if (await exists(helpers)) {
+      for (const path of await findSessionFiles(helpers, ".jsonl")) found.records.add(path);
+    }
+  } catch (error) {
+    failures.push(error);
   }
-  const models = new Set<string>();
-  for (const path of records) {
-    for (const model of await recordedModels(path)) models.add(model);
+  // A workflow's log can add records while this loop runs, and they are read too.
+  for (const path of found.records) {
+    await readRecord(path, found).catch((error) => failures.push(error));
   }
-  return [...models].filter((model) => /sonnet/i.test(model));
+  if (failures.length) throw failures[0];
 }
 
 export async function verifyClaudeSonnetAuthor(
@@ -98,11 +133,11 @@ export async function verifyClaudeSonnetAuthor(
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const main = await claudeSessionRecord(sessionId, env("HOME"));
   await pause(Math.max(0, (options.recordWaitMs ?? RECORD_WAIT_MS) - performance.now()));
-  const records = new Set([main]);
-  let models: string[] | undefined;
-  for (let read = 1; !models; read++) {
+  const found: Found = { records: new Set([main]), models: new Set() };
+  for (let read = 1;; read++) {
     try {
-      models = await sessionSonnets(main, records);
+      await readSession(main, found);
+      break;
     } catch (error) {
       if (read === READS) {
         throw refuse(`its session record cannot be read: ${(error as Error).message}`);
@@ -110,6 +145,7 @@ export async function verifyClaudeSonnetAuthor(
       await pause(RETRY_MS);
     }
   }
+  const models = [...found.models].filter((model) => /sonnet/i.test(model));
   if (!models.length) throw refuse("this session recorded no Sonnet turn");
   const others = models.filter((model) => !matchesClaudeModel(model, entry)).join(", ");
   if (!others) return;
