@@ -1,10 +1,14 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { ALLOWED_AGY_MODELS } from "../hooks/lib/check_agy_model.ts";
 import {
   availableReviewer,
   availableSetupAuthor,
+  CODEX_LABELS,
+  CURRENT_CLAUDE_LABELS,
   launchLabel,
 } from "../src/director/launch_models.ts";
 import { modelIdentity } from "../src/director/model_identity.ts";
+import { type Assignment, assignmentAllowances } from "../src/director/record.ts";
 import { claimAssignment, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
@@ -53,6 +57,84 @@ Deno.test("a setup author may carry one High suffix without widening availabilit
     ] as const
   ) assertEquals(availableSetupAuthor(name, label), available, name);
 });
+
+Deno.test("every accepted reviewer reserves its own allowance on every reservation path", () => {
+  const ids: Record<string, string[]> = {
+    "gpt-6-luna": ["codex"],
+    "gpt-6.1-terra": ["codex"],
+    "gpt-6.3-astra": ["codex"],
+    "claude-haiku-5-5": ["claude-code"],
+    "claude-sonnet-5-6": ["claude-code"],
+    "claude-opus-5-6": ["claude-code"],
+    "gemini-4-hydrogen-high": ["agy-gemini"],
+    "gemini-4-neon-high": ["agy-gemini"],
+    "gemini-4-carbon-high": ["agy-gemini"],
+    "claude-sonnet-5-5-high": ["agy-claude-gpt"],
+  };
+  const known = [
+    ...Object.keys(CODEX_LABELS),
+    ...Object.keys(CURRENT_CLAUDE_LABELS),
+    ...ALLOWED_AGY_MODELS.map(({ slug }) => slug),
+  ];
+  assertEquals(known.filter(availableReviewer).sort(), Object.keys(ids).sort());
+  const names: Record<string, string[]> = {
+    Luna: ["codex"],
+    Terra: ["codex"],
+    Astra: ["codex"],
+    Haiku: ["claude-code"],
+    Opus: ["claude-code"],
+    // A bare "Sonnet" names no tool, so both of its allowances are held.
+    Sonnet: ["agy-claude-gpt", "claude-code"],
+    Hydrogen: ["agy-gemini"],
+    Neon: ["agy-gemini"],
+    Carbon: ["agy-gemini"],
+    Helium: ["agy-gemini"],
+  };
+  for (const [reviewer, expected] of Object.entries({ ...ids, ...names })) {
+    assert(availableReviewer(reviewer), reviewer);
+    // The worker's allowance differs from the expected one, so a wrong default cannot hide.
+    const worker = expected.includes("agy-gemini")
+      ? { tool: "claude-code" as const, model: "claude-opus-5-6", effort: "high" }
+      : { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
+    const own = expected.includes("agy-gemini") ? "claude-code" : "agy-gemini";
+    const all = [own, ...expected].sort();
+    const paths = {
+      issue: assignmentAllowances({ skill: "work-issue", worker, issueReviewer: reviewer }),
+      override: assignmentAllowances({ skill: "pr-review", worker }, reviewer),
+      repair: assignmentAllowances({
+        skill: "fix-pr",
+        worker,
+        prAction: { reviewer } as Assignment["prAction"],
+      }),
+    };
+    for (const [path, allowances] of Object.entries(paths)) {
+      assertEquals([...allowances!].sort(), all, `${reviewer} (${path})`);
+    }
+  }
+});
+
+Deno.test("an exact-ID reviewer with an exhausted allowance cannot claim an issue", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "claude-code": [0] }),
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    for (const issueReviewer of ["opus", "claude-opus-5-6"]) {
+      await assertRejects(
+        () =>
+          claimAssignment(run.runId, {
+            repository: EPIC_SCOPE.repository,
+            number: 2355,
+            skill: "work-issue",
+            issueReviewer,
+            worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          }, options),
+        Error,
+        "claude-code allowance is unavailable",
+      );
+    }
+  }));
 
 Deno.test("a held worker or reviewer cannot reserve a terminal or allowance for any skill", () =>
   withDirectorFixture(async (fx) => {
