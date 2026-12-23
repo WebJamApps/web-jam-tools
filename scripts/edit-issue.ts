@@ -32,7 +32,6 @@ import {
   normalizeRepo,
   type ParsedIssueRef,
   parseIssueRef,
-  PRIORITY_FIELD_ID,
   PRIORITY_MAP,
   priorityMutation,
   removeSubIssueMutation,
@@ -43,6 +42,14 @@ import {
   type RunningModelOptions,
 } from "../src/shared/codex_running_model.ts";
 import { verifyReadBack } from "../src/shared/github_readback.ts";
+import {
+  checkPriorityChain,
+  nativePriority,
+  type ParentIssueInfo,
+  parseParentIssueUrl,
+  type PriorityChange,
+  readPriorityFacts,
+} from "../src/shared/priority_chain.ts";
 import { checkIssueCitations, checkNoCredentialLiteral, checkNotEmpty } from "./gh-write/guard.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
 import { resolveStepAfterMergeLabelFlags } from "../hooks/lib/check_model_label_on_issue_create.ts";
@@ -250,17 +257,7 @@ async function setPriority(opts: Options, deps: Deps): Promise<void> {
     read: async () => {
       const read = await call(["gh", "api", endpoint, "--jq", ".issue_field_values"]);
       if (read.code !== 0) throw new Error("read-back failed");
-      const fields = JSON.parse(read.stdout);
-      if (!Array.isArray(fields)) throw new Error("read-back is not an array of fields");
-      const field = fields.find((value) =>
-        value &&
-        (value.issue_field_id === PRIORITY_FIELD_ID || value.issue_field_name === "Priority")
-      );
-      const optionName = field?.single_select_option?.name;
-      if (optionName !== undefined && optionName !== null && typeof optionName !== "string") {
-        throw new Error("malformed priority option");
-      }
-      return optionName ?? "none";
+      return nativePriority(JSON.parse(read.stdout)) ?? "none";
     },
     matches: (observed) => observed === opts.priority,
     unreadableMessage: `${context} is unverified: could not read back the native Priority.`,
@@ -328,33 +325,6 @@ async function setType(opts: Options, deps: Deps): Promise<void> {
     sleep: deps.sleep,
   });
   console.log(`set ${target} Type to ${actual}; read-back verified`);
-}
-
-interface ParentIssueInfo {
-  repo: string;
-  number: number;
-  display: string;
-}
-
-const PARENT_ISSUE_URL_RE =
-  /^https:\/\/(?:api\.github\.com\/repos|github\.com)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+)\/?$/;
-
-/** Parse a GitHub `parent_issue_url` into repo + issue number, or return null for `null`. */
-function parseParentIssueUrl(rawParentUrl: unknown): ParentIssueInfo | null {
-  if (rawParentUrl === null) return null;
-  if (typeof rawParentUrl !== "string") {
-    throw new Error("malformed parent_issue_url");
-  }
-  const match = rawParentUrl.trim().match(PARENT_ISSUE_URL_RE);
-  if (!match) {
-    throw new Error("malformed parent_issue_url");
-  }
-  const repo = match[1];
-  const number = Number.parseInt(match[2], 10);
-  if (!Number.isSafeInteger(number) || number <= 0) {
-    throw new Error("malformed parent_issue_url");
-  }
-  return { repo, number, display: `${repo}#${number}` };
 }
 
 /** Resolve an issue's GraphQL node ID and live `parent_issue_url` on one REST fetch. */
@@ -919,85 +889,162 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     }
   }
 
-  const { labelArgs, otherArgs } = exemptionFirst
-    ? splitLabelArgs(opts.rest)
-    : { labelArgs: [], otherArgs: opts.rest };
-  const editArgs = (args: string[]) => [
-    "gh",
-    "issue",
-    "edit",
-    String(opts.issue),
-    "--repo",
-    opts.repo!,
-    ...args,
-  ];
-  const typeFirst = exemptionFirst && opts.type !== undefined;
-
-  if (opts.dryRun) {
-    const typeLine =
-      `dry run: would set ${opts.repo}#${opts.issue} Type to ${opts.type} and read it back`;
-    if (exemptionFirst) {
-      console.log(
-        "dry run: the body goes unchecked only under labels or a type this call sets, so those are set before the body",
-      );
+  const id = `${opts.repo}#${opts.issue}`;
+  const request: PriorityChange = { id };
+  if (opts.priority) request.priority = opts.priority;
+  if (opts.type) request.type = opts.type;
+  if (opts.removeParent) request.parent = null;
+  if (parentRef) request.parent = `${parentRef.owner}/${parentRef.repo}#${parentRef.number}`;
+  const call: CmdCall = (cmd) => runWithRetry(deps.runCmd, cmd, { sleep: deps.sleep });
+  const confirmed: string[] = [];
+  const steps: { description: string; write: () => Promise<void>; change?: PriorityChange }[] = [];
+  const addEdit = (args: string[], change?: PriorityChange) => {
+    if (!args.length) return;
+    const cmd = ["gh", "issue", "edit", String(opts.issue), "--repo", opts.repo!, ...args];
+    steps.push({
+      description: change ? `edit labels on ${id}` : `edit issue ${id}`,
+      change,
+      write: async () => {
+        if (opts.dryRun) return console.log(`dry run: would edit issue via: ${cmd.join(" ")}`);
+        const result = await call(cmd);
+        if (result.code !== 0) {
+          throw new Error(
+            `gh issue edit failed after ${result.attempts} attempt(s): ${result.stderr}`,
+          );
+        }
+        if (!change) console.log(`edited ${id} via gh issue edit`);
+      },
+    });
+  };
+  try {
+    const { labelArgs, otherArgs } = splitLabelArgs(opts.rest);
+    const checkLabels = editFlags(labelArgs).some(({ value }) =>
+      csvLabelNames(value).some((l) => ["blocked", "needs design"].includes(l.toLowerCase()))
+    );
+    const guard = checkLabels || opts.type || opts.priority || parentRef || opts.removeParent;
+    const readPlan = async () => {
+      const facts = await readPriorityFacts(call, [request]);
+      const target = facts[0];
+      if (checkLabels) {
+        const { labels, addedAndRemoved } = editedTitleAndLabels(labelArgs, {
+          title: "",
+          labels: target.labels,
+        });
+        if (addedAndRemoved.length) {
+          throw new Error(`Ambiguous label edit on ${id}: ${addedAndRemoved}`);
+        }
+        request.labels = labels;
+      }
+      if (request.parent && target.parent) {
+        if (request.parent.toLowerCase() === target.parent.toLowerCase()) {
+          request.parent = target.parent;
+        } else if (!opts.replaceParent) {
+          throw new Error(
+            `${id} already has parent ${target.parent}, pass --replace-parent to move it`,
+          );
+        }
+      }
+      const plan = checkPriorityChain(facts, [request], true);
+      if (plan.conflicts.length) throw new Error(plan.conflicts.join("\n"));
+      return { facts, pending: plan.steps };
+    };
+    const plan = guard ? await readPlan() : undefined;
+    if (exemptionFirst && opts.dryRun) {
+      console.log("dry run: set the labels or type that exempt the body before writing it");
     }
-    if (labelArgs.length) {
-      console.log(`dry run: would edit issue via: ${editArgs(labelArgs).join(" ")}`);
+    if (!checkLabels && exemptionFirst) addEdit(labelArgs);
+    const rest = exemptionFirst || checkLabels ? otherArgs : opts.rest;
+    if (!exemptionFirst) addEdit(rest);
+    for (const change of plan?.pending ?? []) {
+      if (change.labels) {
+        addEdit(labelArgs, change);
+        continue;
+      }
+      const [repo, number] = change.id.split("#");
+      let description: string;
+      let apply: () => Promise<void>;
+      if (change.priority) {
+        const update = { ...opts, repo, issue: Number(number), priority: change.priority };
+        description = `set ${change.id} Priority to ${change.priority}`;
+        apply = () => setPriority(update, deps);
+      } else if (change.type) {
+        description = `set ${id} Type to ${change.type}`;
+        apply = () => setType(opts, deps);
+      } else if (parentRef) {
+        const ref = parentRef;
+        description = `link ${id} under parent ${request.parent}`;
+        apply = () => setParent(opts, ref, deps);
+      } else {
+        description = `detach ${id} from its parent`;
+        apply = () => removeParent(opts, deps);
+      }
+      steps.push({
+        description,
+        change,
+        write: opts.dryRun
+          ? () => Promise.resolve(console.log(`dry run: would ${description} and read it back`))
+          : apply,
+      });
     }
-    if (typeFirst) console.log(typeLine);
-    if (otherArgs.length) {
-      console.log(`dry run: would edit issue via: ${editArgs(otherArgs).join(" ")}`);
+    if (exemptionFirst) addEdit(rest);
+    if (!steps.length) {
+      const reason = opts.removeParent
+        ? "issue has no parent"
+        : request.parent
+        ? `Parent is already linked to ${request.parent}`
+        : "requested values already set";
+      console.log(`${id}: ${reason}, no change`);
     }
-    if (opts.priority !== undefined) {
-      console.log(
-        `dry run: would set ${opts.repo}#${opts.issue} Priority to ${opts.priority} and read it back`,
-      );
-    }
-    if (opts.type !== undefined && !typeFirst) console.log(typeLine);
-    if (parentRef !== undefined) {
-      console.log(
-        `dry run: would link ${opts.repo}#${opts.issue} under parent ${parentRef.owner}/${parentRef.repo}#${parentRef.number}${
-          opts.replaceParent ? " (replacing existing parent if set)" : ""
-        } and read it back`,
-      );
-    }
-    if (opts.removeParent) {
-      console.log(
-        `dry run: would detach ${opts.repo}#${opts.issue} from its parent and read it back`,
-      );
+    // A fresh plan must still authorize exactly the remaining writes. This also
+    // verifies label edits and the relationships after the last native read-back.
+    const refresh = async () => {
+      if (!plan || opts.dryRun) return;
+      const fresh = await readPlan();
+      for (const actual of fresh.facts) {
+        const expected = plan.facts.find((i) => i.id === actual.id);
+        if (
+          expected && (actual.priority !== expected.priority || actual.open !== expected.open ||
+            actual.type !== expected.type || actual.parent !== expected.parent ||
+            checkLabels && actual.id === plan.facts[0].id &&
+              JSON.stringify(actual.labels.map((l) => l.toLowerCase()).sort()) !==
+                JSON.stringify(expected.labels.map((l) => l.toLowerCase()).sort()))
+        ) {
+          throw new Error(`Stale or unverified Priority facts for ${actual.id}`);
+        }
+      }
+      if (JSON.stringify(fresh.pending) !== JSON.stringify(plan.pending)) {
+        throw new Error(`Priority plan changed for ${id}, retry from fresh facts`);
+      }
+    };
+    if (steps.length) await refresh();
+    while (steps.length) {
+      const step = steps[0];
+      await step.write();
+      if (step.change && plan) {
+        const expected = plan.facts.find((i) => i.id === step.change!.id)!;
+        Object.assign(expected, step.change);
+        plan.pending.shift();
+      }
+      if (step.change || steps[1]?.change) await refresh();
+      if (step.change?.labels && !opts.dryRun) {
+        console.log(`edited labels for ${id}, read-back verified`);
+      }
+      confirmed.push(step.description);
+      steps.shift();
     }
     return 0;
-  }
-
-  const editStep = (args: string[]) => async () => {
-    const result = await runWithRetry(deps.runCmd, editArgs(args), { sleep: deps.sleep });
-    if (result.code !== 0) {
-      throw new Error(`gh issue edit failed after ${result.attempts} attempt(s): ${result.stderr}`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`refusing to edit ${id}: ${message}`);
+    if (steps.length) {
+      console.error(
+        `Confirmed: ${confirmed.join(", ") || "none"}. Failed or unverified: ${
+          steps[0].description
+        }. Untouched: ${steps.slice(1).map((s) => s.description).join(", ") || "none"}.`,
+      );
     }
-    console.log(`edited ${opts.repo}#${opts.issue} via gh issue edit`);
-  };
-  const steps: Array<() => Promise<void>> = [];
-  if (labelArgs.length) steps.push(editStep(labelArgs));
-  if (typeFirst) steps.push(() => setType(opts, deps));
-  if (otherArgs.length) steps.push(editStep(otherArgs));
-  if (opts.priority !== undefined) steps.push(() => setPriority(opts, deps));
-  if (opts.type !== undefined && !typeFirst) steps.push(() => setType(opts, deps));
-  if (parentRef !== undefined) {
-    const resolvedParent = parentRef;
-    steps.push(() => setParent(opts, resolvedParent, deps));
+    return 1;
   }
-  if (opts.removeParent) {
-    steps.push(() => removeParent(opts, deps));
-  }
-  for (const step of steps) {
-    try {
-      await step();
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      return 1;
-    }
-  }
-  return 0;
 }
 
 async function realRunCmd(cmd: string[]) {

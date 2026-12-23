@@ -1,0 +1,383 @@
+/** Native Priority facts and the proposed edits. IDs include the repository, e.g. owner/repo#42.
+ * A caller can include planned rows with temporary IDs and replace links in the proposal. */
+import { PRIORITY_FIELD_ID, PRIORITY_MAP } from "../create-issue/lib.ts";
+
+export interface PriorityIssue {
+  id: string;
+  open: boolean;
+  priority: string | null;
+  type: string | null;
+  parent: string | null;
+  labels: string[];
+  blockers: string[];
+}
+
+export type PriorityChange =
+  & Pick<PriorityIssue, "id">
+  & Partial<Omit<PriorityIssue, "id" | "open">>;
+type Graph = Map<string, PriorityIssue>;
+const key = (id: string) => id.toLowerCase();
+const repo = (id: string) => id.split("#")[0];
+const levels = Object.values(PRIORITY_MAP).map((p) => p.name).reverse();
+const rank = (level: string | null) => {
+  if (level === null) return 0;
+  const index = levels.indexOf(level);
+  if (index < 0) throw new Error(`Unknown Priority ${level}`);
+  return index + 1;
+};
+const labeled = (issue: PriorityIssue, label: string) => issue.labels.some((l) => key(l) === label);
+const counted = (i: PriorityIssue) =>
+  i.open && i.type === "Epic" && i.priority === "Urgent" && !labeled(i, "needs design");
+
+function get(graph: Graph, id: string) {
+  const issue = graph.get(key(id));
+  if (!issue) throw new Error(`Missing Priority facts for ${id}`);
+  return issue;
+}
+
+function project(graph: Graph, changes: PriorityChange[]) {
+  const result = new Map(graph);
+  for (const change of changes) {
+    const current = get(result, change.id);
+    result.set(key(change.id), { ...current, ...change, id: current.id });
+  }
+  return result;
+}
+
+interface Limit {
+  id: string;
+  minimum: string | null;
+  requiredBy?: string;
+  maximum: string | null;
+  limitedBy?: string;
+}
+
+/** Visit prerequisites first. Reverse order then passes the strongest demand through
+ * even a low or unassigned intermediate issue, without revisiting shared branches. */
+function inspect(graph: Graph) {
+  const limits = new Map<string, Limit>();
+  const order: PriorityIssue[] = [];
+  const visiting = new Set<string>();
+  const epics = new Map<string, PriorityIssue[]>();
+  for (const issue of graph.values()) {
+    if (counted(issue)) {
+      const name = key(repo(issue.id));
+      epics.set(name, [...(epics.get(name) ?? []), issue]);
+    }
+  }
+  function visit(issue: PriorityIssue) {
+    if (!issue.open || limits.has(issue.id)) return;
+    if (visiting.has(issue.id)) throw new Error(`Dependency cycle at ${issue.id}`);
+    visiting.add(issue.id);
+    const limit: Limit = { id: issue.id, minimum: null, maximum: "Urgent" };
+    const cap = (level: string | null, reason: string) => {
+      if (rank(level) < rank(limit.maximum)) {
+        limit.maximum = level;
+        limit.limitedBy = reason;
+      }
+    };
+    if (labeled(issue, "blocked")) cap("High", `Blocked label on ${issue.id}`);
+    for (const id of issue.blockers) {
+      const blocker = get(graph, id);
+      if (blocker.open) {
+        cap("High", `open prerequisite ${id}`);
+        visit(blocker);
+      }
+    }
+    const path = new Set([issue.id]);
+    for (let id = issue.parent; id;) {
+      const parent = get(graph, id);
+      if (path.has(parent.id)) throw new Error(`Parent cycle at ${id}`);
+      path.add(parent.id);
+      if (parent.type === "Epic") cap(parent.priority, `parent Epic ${id}`);
+      id = parent.parent;
+    }
+    if (issue.type === "Epic" && !labeled(issue, "needs design")) {
+      const rival = epics.get(key(repo(issue.id)))?.find((i) => i !== issue);
+      if (rival) cap("High", `Urgent Epic ${rival.id}`);
+    }
+    limits.set(issue.id, limit);
+    order.push(issue);
+    visiting.delete(issue.id);
+  }
+  for (const issue of graph.values()) visit(issue);
+  for (const issue of order.toReversed()) {
+    const demand = limits.get(issue.id)!;
+    const inherited = rank(demand.minimum) > rank(issue.priority);
+    const level = inherited ? demand.minimum : issue.priority;
+    for (const id of issue.blockers) {
+      const target = limits.get(get(graph, id).id);
+      if (target && rank(level) > rank(target.minimum)) {
+        target.minimum = level;
+        target.requiredBy = inherited ? demand.requiredBy : issue.id;
+      }
+    }
+  }
+  return { limits, order };
+}
+
+function conflicts(graph: Graph, limits: Map<string, Limit>) {
+  const errors = new Map<string, string>();
+  for (const { id, minimum, maximum, requiredBy, limitedBy } of limits.values()) {
+    const { priority } = get(graph, id);
+    const ceiling = `highest permitted is ${maximum ?? "unset"} because of ${limitedBy}`;
+    if (rank(minimum) > rank(maximum)) {
+      errors.set(id, `${id} needs ${minimum} for ${requiredBy}, but ${ceiling}`);
+    } else if (rank(priority) > rank(maximum)) {
+      errors.set(id, `${id} cannot be ${priority}, ${ceiling}`);
+    } else if (rank(priority) < rank(minimum)) {
+      errors.set(id, `${id} must be at least ${minimum} for waiting issue ${requiredBy}`);
+    }
+  }
+  return errors;
+}
+
+/** Pure projection. Automatic raises are restricted to prerequisites of standalone
+ * level or link changes. A plan caller supplies approved changes explicitly. */
+export function checkPriorityChain(
+  facts: PriorityIssue[],
+  changes: PriorityChange[],
+  autoRaise = false,
+) {
+  const before = new Map(facts.map((i) => [key(i.id), i]));
+  const proposed = project(before, changes);
+  const { limits, order } = inspect(proposed);
+  const selected = new Set(changes.map((c) => key(c.id)));
+  const reachable = new Set<string>();
+  for (const change of changes) {
+    const previous = get(before, change.id);
+    if (
+      change.priority !== undefined ||
+      change.blockers?.some((id) => !previous.blockers.map(key).includes(key(id)))
+    ) {
+      reachable.add(key(change.id));
+    }
+  }
+  for (const issue of order.toReversed()) {
+    if (reachable.has(key(issue.id))) {
+      for (const blocker of issue.blockers) reachable.add(key(blocker));
+    }
+  }
+  const raises: Array<{ id: string; priority: string; requiredBy: string }> = [];
+  for (const issue of order) {
+    const limit = limits.get(issue.id)!;
+    if (
+      limit.minimum && rank(limit.minimum) > rank(issue.priority) && reachable.has(key(issue.id))
+    ) {
+      raises.push({ id: issue.id, priority: limit.minimum, requiredBy: limit.requiredBy! });
+      if (autoRaise && !selected.has(key(issue.id))) {
+        proposed.set(key(issue.id), { ...issue, priority: limit.minimum });
+      }
+    }
+  }
+  const previous = conflicts(before, inspect(before).limits);
+  const final = inspect(proposed);
+  const errors: string[] = [];
+  for (const [id, error] of conflicts(proposed, final.limits)) {
+    if (selected.has(key(id)) || reachable.has(key(id)) || previous.get(id) !== error) {
+      errors.push(error);
+    }
+  }
+  const steps: PriorityChange[] = [];
+  if (!errors.length) {
+    // Each native operation is a separate write. Only take a step if every
+    // interim discrepancy already existed and the step does not make it worse.
+    const pending: PriorityChange[] = [];
+    for (const issue of [...final.order, ...facts.filter((i) => !i.open)]) {
+      const prior = get(before, issue.id);
+      const next = get(proposed, issue.id);
+      for (const field of ["priority", "type", "parent", "labels", "blockers"] as const) {
+        if (JSON.stringify(prior[field]) !== JSON.stringify(next[field])) {
+          pending.push({ id: issue.id, [field]: next[field] });
+        }
+      }
+    }
+    let current = before;
+    while (pending.length) {
+      const index = pending.findIndex((step) => {
+        const interim = project(current, [step]);
+        const interimErrors = conflicts(interim, inspect(interim).limits);
+        if ([...interimErrors].some(([id, error]) => previous.get(id) !== error)) return false;
+        current = interim;
+        previous.clear();
+        for (const pair of interimErrors) previous.set(...pair);
+        return true;
+      });
+      if (index === -1) {
+        errors.push(`No safe write order for ${pending.map((p) => p.id).join(", ")}`);
+        break;
+      }
+      steps.push(...pending.splice(index, 1));
+    }
+  }
+  return {
+    limits: [...final.limits.values()],
+    raises,
+    conflicts: errors,
+    steps: errors.length ? [] : steps,
+  };
+}
+export interface ParentIssueInfo {
+  repo: string;
+  number: number;
+  display: string;
+}
+
+const PARENT_ISSUE_URL_RE =
+  /^https:\/\/(?:api\.github\.com\/repos|github\.com)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+)\/?$/;
+
+/** Parse a GitHub `parent_issue_url` into repo + issue number, or return null for `null`. */
+export function parseParentIssueUrl(rawParentUrl: unknown): ParentIssueInfo | null {
+  if (rawParentUrl === null) return null;
+  if (typeof rawParentUrl !== "string") {
+    throw new Error("malformed parent_issue_url");
+  }
+  const match = rawParentUrl.trim().match(PARENT_ISSUE_URL_RE);
+  if (!match) {
+    throw new Error("malformed parent_issue_url");
+  }
+  const repo = match[1];
+  const number = Number.parseInt(match[2], 10);
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    throw new Error("malformed parent_issue_url");
+  }
+  return { repo, number, display: `${repo}#${number}` };
+}
+
+export function nativePriority(fields: unknown): string | null {
+  if (!Array.isArray(fields)) throw new Error("missing issue_field_values");
+  let priority: string | null = null;
+  for (const field of fields) {
+    if (
+      !Number.isSafeInteger(field?.issue_field_id) && typeof field?.issue_field_name !== "string"
+    ) {
+      throw new Error("malformed issue field");
+    }
+    if (field.issue_field_id !== PRIORITY_FIELD_ID && field.issue_field_name !== "Priority") {
+      continue;
+    }
+    if (priority !== null) throw new Error("duplicate Priority");
+    const option = field.single_select_option;
+    if (option === null) continue;
+    if (!levels.includes(option?.name)) throw new Error("malformed Priority option");
+    priority = option.name;
+  }
+  return priority;
+}
+
+type Read = (cmd: string[]) => Promise<{ code: number; stdout: string }>;
+
+// GitHub omits parent_issue_url on a root. Project it to JSON null, keeping
+// unavailable fields (notably issue_field_values) distinct from empty lists.
+const issueFields =
+  "{number,repository_url,state,type,parent_issue_url,labels,issue_field_values,pull_request}";
+
+function issueId(row: Record<string, unknown>): string {
+  const match = typeof row.repository_url === "string" &&
+    row.repository_url.match(/^https:\/\/api\.github\.com\/repos\/([\w.-]+\/[\w.-]+)$/);
+  if (!match || !Number.isSafeInteger(row.number) || Number(row.number) <= 0) {
+    throw new Error("invalid issue identity");
+  }
+  return `${match[1]}#${row.number}`;
+}
+
+function parseIssue(row: Record<string, unknown>): PriorityIssue {
+  const type = row.type === null ? null : (row.type as { name?: string })?.name;
+  if (
+    row.pull_request || !["open", "closed"].includes(String(row.state)) ||
+    (type !== null && (typeof type !== "string" || !type)) ||
+    !Array.isArray(row.labels) || row.labels.some((l) => typeof l?.name !== "string")
+  ) {
+    throw new Error("invalid issue state, type or labels");
+  }
+  return {
+    id: issueId(row),
+    open: row.state === "open",
+    priority: nativePriority(row.issue_field_values),
+    type,
+    labels: row.labels.map((l) => l.name),
+    parent: parseParentIssueUrl(row.parent_issue_url)?.display ?? null,
+    blockers: [],
+  };
+}
+
+/** Collect a fresh snapshot per check. Ancestors and competing Epics constrain
+ * the selection without bringing all their unrelated children into it. */
+export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
+  const graph: Graph = new Map();
+  const expanded = new Set<string>();
+  const scans = new Set<string>();
+  async function read<T>(path: string, args: string[], parse: (json: unknown) => T): Promise<T> {
+    try {
+      const result = await call(["gh", "api", path, ...args]);
+      if (result.code !== 0) throw new Error("GitHub read failed");
+      return parse(JSON.parse(result.stdout));
+    } catch (error) {
+      throw new Error(`Cannot establish Priority facts at ${path}: ${error}`);
+    }
+  }
+  function list(path: string) {
+    const url = path + (path.includes("?") ? "&" : "?") + "per_page=100";
+    return read(url, ["--paginate", "--slurp"], (pages) => {
+      if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) {
+        throw new Error("invalid GitHub pages");
+      }
+      const ids = new Set<string>();
+      for (const row of pages.flat()) {
+        if (row?.pull_request || row?.state === "closed") continue;
+        if (row?.state !== "open") throw new Error("invalid issue state");
+        ids.add(issueId(row));
+      }
+      return [...ids];
+    });
+  }
+  async function load(id: string, expand: boolean): Promise<PriorityIssue> {
+    if (!/^[\w.-]+\/[\w.-]+#[1-9]\d*$/.test(id)) throw new Error(`Invalid issue ${id}`);
+    const path = `repos/${id.replace("#", "/issues/")}`;
+    if (!graph.has(key(id))) {
+      const issue = await read(
+        path,
+        ["--jq", issueFields],
+        (data) => parseIssue(data as Record<string, unknown>),
+      );
+      if (key(issue.id) !== key(id)) throw new Error(`Wrong issue returned for ${id}`);
+      graph.set(key(id), issue);
+      if (issue.parent) await load(issue.parent, false);
+    }
+    const issue = get(graph, id);
+    if (!expand || !issue.open || expanded.has(key(id))) return issue;
+    expanded.add(key(id));
+    issue.blockers = await list(path + "/dependencies/blocked_by");
+    for (const blocker of issue.blockers) await load(blocker, true);
+    for (const waiter of await list(path + "/dependencies/blocking")) {
+      const waiting = await load(waiter, true);
+      if (!waiting.blockers.some((i) => key(i) === key(id))) {
+        throw new Error(`Inconsistent dependency between ${id} and ${waiter}`);
+      }
+    }
+    for (const child of await list(path + "/sub_issues")) {
+      const descendant = await load(child, true);
+      if (key(descendant.parent ?? "") !== key(id)) {
+        throw new Error(`Inconsistent parent between ${id} and ${child}`);
+      }
+    }
+    return issue;
+  }
+  for (const change of changes) {
+    const issue = await load(change.id, true);
+    if (change.parent) await load(change.parent, false);
+    for (const blocker of change.blockers ?? []) await load(blocker, true);
+    if (
+      issue.open && (issue.type === "Epic" || change.type === "Epic") &&
+      (issue.priority === "Urgent" || change.priority === "Urgent")
+    ) {
+      scans.add(repo(issue.id));
+    }
+  }
+  for (const name of scans) {
+    for (const epic of await list(`repos/${name}/issues?state=open&type=Epic`)) {
+      await load(epic, false);
+    }
+  }
+  return [...graph.values()];
+}

@@ -104,21 +104,52 @@ for (
   });
 }
 
-function fakeDeps(overrides: Partial<Deps> = {}): Deps {
+// The original native-field tests isolate mutation and bounded read-back calls.
+// Supply an otherwise unrelated graph whose values follow those reads.
+function flatFacts(inner: Deps["runCmd"], existingParent: string | null = null): Deps["runCmd"] {
+  let fields: unknown = [];
+  let type: unknown = null;
+  let parent = existingParent;
+  return async (cmd) => {
+    if (cmd.includes("--slurp")) return { code: 0, stdout: "[[]]", stderr: "" };
+    if (cmd.at(-1)?.startsWith("{number,repository_url")) {
+      const [, owner, repo, , n] = cmd[2].split("/");
+      const stdout = JSON.stringify({
+        number: Number(n),
+        repository_url: `https://api.github.com/repos/${owner}/${repo}`,
+        state: "open",
+        labels: [],
+        type,
+        issue_field_values: fields,
+        parent_issue_url: n === "10" ? parent : null,
+      });
+      return { code: 0, stdout, stderr: "" };
+    }
+    const result = await inner(cmd);
+    if (result.code === 0) {
+      if (cmd.at(-1) === ".issue_field_values") fields = JSON.parse(result.stdout);
+      if (cmd.at(-1) === ".type") type = JSON.parse(result.stdout);
+      if (cmd.at(-1) === ".parent_issue_url | tojson") parent = JSON.parse(result.stdout);
+    }
+    return result;
+  };
+}
+
+function fakeDeps(overrides: Partial<Deps> = {}, parent?: string | null): Deps {
   const inner = overrides.runCmd ?? (() => Promise.resolve({ code: 0, stdout: "", stderr: "" }));
   return {
     signing: { env: () => undefined },
     readFileText: () => Promise.resolve("some body text"),
     sleep: () => Promise.resolve(),
     ...overrides,
-    runCmd: (cmd) =>
+    runCmd: flatFacts((cmd) =>
       cmd[0] === "gh" && cmd[2] === "view"
         ? Promise.resolve({
           code: 0,
           stdout: JSON.stringify({ body: "Existing body" }),
           stderr: "",
         })
-        : inner(cmd),
+        : inner(cmd), parent),
   };
 }
 
@@ -130,7 +161,7 @@ Deno.test("edit-issue: missing required args prints usage and exits 1", async ()
 Deno.test("edit-issue: a label edit with no body passes through untouched", async () => {
   let seenArgs: string[] = [];
   const code = await run(
-    ["--repo", "WebJamApps/web-jam-tools", "--issue", "685", "--remove-label", "Blocked"],
+    ["--repo", "WebJamApps/web-jam-tools", "--issue", "685", "--remove-label", "bug"],
     fakeDeps({
       runCmd: (cmd) => {
         seenArgs = cmd;
@@ -147,7 +178,7 @@ Deno.test("edit-issue: a label edit with no body passes through untouched", asyn
     "--repo",
     "WebJamApps/web-jam-tools",
     "--remove-label",
-    "Blocked",
+    "bug",
   ]);
 });
 
@@ -476,6 +507,13 @@ Deno.test("edit-issue: the registered task sets and verifies Priority with a stu
       `${dir}/gh`,
       [
         "#!/bin/sh",
+        'case "$*" in',
+        '  *"--slurp") echo "[[]]"; exit ;;',
+        '  *"{number,repository_url"*)',
+        '    fields="[]"',
+        '    if grep -q "api graphql" "$EDIT_ISSUE_CALLS" 2>/dev/null; then fields=\'[{"issue_field_name":"Priority","single_select_option":{"name":"High"}}]\'; fi',
+        '    printf \'{"number":12,"repository_url":"https://api.github.com/repos/WebJamApps/web-jam-tools","state":"open","type":null,"labels":[],"parent_issue_url":null,"issue_field_values":%s}\\n\' "$fields"; exit ;;',
+        "esac",
         'printf "%s\\n" "$1 $2" >> "$EDIT_ISSUE_CALLS"',
         'case "$*" in',
         '  *".node_id") printf "%s\\n" "I_test12" ;;',
@@ -612,7 +650,7 @@ Deno.test("edit-issue: transient Priority failures retry and verify the native f
   const { calls, deps } = priorityDeps("High");
   const runner = deps.runCmd;
   let attempts = 0;
-  deps.runCmd = (cmd) => {
+  deps.runCmd = flatFacts((cmd) => {
     if (cmd[2] === "graphql" && ++attempts === 1) {
       return Promise.resolve({ code: 1, stdout: "", stderr: "i/o timeout" });
     }
@@ -624,7 +662,7 @@ Deno.test("edit-issue: transient Priority failures retry and verify the native f
       });
     }
     return runner(cmd);
-  };
+  });
   assertEquals((await capturedRun([...PRIORITY_BASE, "--priority", "High"], deps)).code, 0);
   assertEquals(attempts, 2);
   assertEquals(calls.length, 2);
@@ -707,7 +745,7 @@ Deno.test("edit-issue: a combined Priority and label edit reports both", async (
   assertStringIncludes(result.logs.join("\n"), "Priority to High; read-back verified");
 });
 
-Deno.test("edit-issue: Priority dry runs preview both edits without any call", async () => {
+Deno.test("edit-issue: Priority dry runs preview both edits without any mutation", async () => {
   for (const extra of [[], ["--add-label", "Sol"]]) {
     const { calls, deps } = priorityDeps("High");
     const result = await capturedRun([
@@ -736,7 +774,7 @@ Deno.test("edit-issue: field failure names the target and requested Priority", a
   };
   const result = await capturedRun([...PRIORITY_BASE, "--priority", "High"], deps);
   assertEquals(result.code, 1);
-  assertEquals(calls.length, 2);
+  assertEquals(calls.filter((cmd) => cmd[2] === "graphql" || cmd.at(-1) === ".node_id").length, 2);
   assertStringIncludes(result.errors.join("\n"), "Priority High for WebJamApps/web-jam-tools#12");
   assertStringIncludes(result.errors.join("\n"), "field call failed");
   assertEquals(result.logs, []);
@@ -800,7 +838,10 @@ Deno.test("edit-issue: combined edit failures stop or report partial success", a
       "Sol",
     ], deps);
     assertEquals(result.code, 1);
-    assertEquals(calls.length, failEdit ? 1 : 3);
+    assertEquals(
+      calls.filter((cmd) => cmd[2] === "graphql" || cmd[2] === "edit").length,
+      failEdit ? 1 : 2,
+    );
     assertEquals(result.logs.length, failEdit ? 0 : 1);
     assertEquals(result.logs.some((line) => line.includes("read-back verified")), false);
   }
@@ -989,7 +1030,7 @@ function nativeFieldDeps(options: {
       }
       return Promise.resolve({ code: 0, stdout, stderr: "" });
     },
-  });
+  }, options.existingParentUrl);
   return { calls, deps };
 }
 
@@ -1184,7 +1225,9 @@ Deno.test("edit-issue: --type and --parent work with --dry-run and literal body 
   assertStringIncludes(dry.logs.join("\n"), "Type to Feature");
   assertStringIncludes(dry.logs.join("\n"), "parent WebJamApps/web-jam-tools#20");
 
-  const { calls: removeDryCalls, deps: removeDryDeps } = nativeFieldDeps();
+  const { calls: removeDryCalls, deps: removeDryDeps } = nativeFieldDeps({
+    existingParentUrl: "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30",
+  });
   const removeDry = await capturedRun(
     [...TYPE_AND_PARENT_BASE, "--remove-parent", "--dry-run"],
     removeDryDeps,
@@ -1227,7 +1270,7 @@ Deno.test("edit-issue: --parent 20 is a no-op when live parent_issue_url is alre
   });
   const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--parent", "20"], deps);
   assertEquals(result.code, 0, result.errors.join("\n"));
-  assertEquals(calls.length, 1);
+  assertEquals(calls.length, 0);
   assertEquals(calls.some((cmd) => cmd[2] === "graphql"), false);
   assertStringIncludes(result.logs.join("\n"), "already linked");
 });
@@ -1238,7 +1281,7 @@ Deno.test("edit-issue: --parent 20 refuses without calling addSubIssue when link
   });
   const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--parent", "20"], deps);
   assertEquals(result.code, 1);
-  assertEquals(calls.length, 1);
+  assertEquals(calls.length, 0);
   assertEquals(calls.some((cmd) => cmd[2] === "graphql"), false);
   const stderr = result.errors.join("\n");
   assertStringIncludes(stderr, "30");
@@ -1320,7 +1363,12 @@ for (
 ) {
   Deno.test(`edit-issue: --parent and --remove-parent fail closed on target REST failure ${JSON.stringify(badPayload)}`, async () => {
     for (const flagArgs of [["--parent", "20"], ["--remove-parent"]]) {
-      const { calls, deps } = nativeFieldDeps({ initialIssueOverride: badPayload });
+      const { calls, deps } = nativeFieldDeps({
+        initialIssueOverride: badPayload,
+        existingParentUrl: flagArgs.includes("--remove-parent")
+          ? "https://api.github.com/repos/WebJamApps/web-jam-tools/issues/30"
+          : null,
+      });
       const result = await capturedRun([...TYPE_AND_PARENT_BASE, ...flagArgs], deps);
       assertEquals(result.code, 1);
       assertEquals(calls.length, 1);
@@ -1334,7 +1382,7 @@ Deno.test("edit-issue: --remove-parent is a no-op when live parent_issue_url is 
   const { calls, deps } = nativeFieldDeps({ existingParentUrl: null });
   const result = await capturedRun([...TYPE_AND_PARENT_BASE, "--remove-parent"], deps);
   assertEquals(result.code, 0, result.errors.join("\n"));
-  assertEquals(calls.length, 1);
+  assertEquals(calls.length, 0);
   assertEquals(calls.some((cmd) => cmd[2] === "graphql"), false);
   assertStringIncludes(result.logs.join("\n"), "no parent");
 });
@@ -1416,6 +1464,14 @@ Deno.test("edit-issue: the registered task handles --parent, --replace-parent, a
         "#!/bin/sh",
         'printf "%s\\n" "$*" >> "$EDIT_ISSUE_CALLS"',
         'case "$*" in',
+        '  *"--slurp") echo "[[]]" ;;',
+        '  *"{number,repository_url"*)',
+        "    parent=null",
+        '    if [ "${2##*/}" = 10 ]; then',
+        '      parent="$EDIT_ISSUE_EXISTING_PARENT"',
+        '      if grep -q "api graphql" "$EDIT_ISSUE_CALLS"; then parent="$EDIT_ISSUE_READBACK_PARENT"; fi',
+        "    fi",
+        '    printf \'{"number":%s,"repository_url":"https://api.github.com/repos/WebJamApps/web-jam-tools","state":"open","type":null,"labels":[],"parent_issue_url":%s,"issue_field_values":[]}\\n\' "${2##*/}" "$parent" ;;',
         '  *"{node_id, parent_issue_url}"*) printf \'{"node_id":"I_child10","parent_issue_url":%s}\\n\' "$EDIT_ISSUE_EXISTING_PARENT" ;;',
         '  *".node_id") printf "%s\\n" "I_parent" ;;',
         '  "api graphql "*)',
@@ -1578,7 +1634,7 @@ function boundedReadBackDeps(options: {
       }
       throw new Error(`Unexpected command: ${cmd.join(" ")}`);
     },
-  });
+  }, options.existingParentUrl);
 
   return { calls, sleeps, deps };
 }
@@ -1957,6 +2013,7 @@ function testCommandDeps(
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     },
   };
+  deps.runCmd = flatFacts(deps.runCmd);
   return { deps, calls };
 }
 
