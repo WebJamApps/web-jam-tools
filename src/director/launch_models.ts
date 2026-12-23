@@ -47,7 +47,8 @@ export function supportedNewLaunch(tool: string, model: string): boolean {
 export function availableSetupAuthor(author: string, label: string): boolean {
   if (author.startsWith("agy — ")) return !onHold("agy", label);
   if (author.startsWith("Codex — ")) return !onHold("codex", label);
-  const name = author.replace(/^Claude Code\s*—\s*(?:Claude )?/u, "");
+  // The signature check allows one "(High)" after the model, which is effort and not identity.
+  const name = author.replace(/^Claude Code\s*—\s*(?:Claude )?/u, "").replace(/ \(High\)$/u, "");
   if (name === "Opus") return !onHold("claude-code", label);
   const slug = `claude-${name.toLowerCase().replace(/[ .]/g, "-")}`;
   return launchLabel("claude-code", slug) === label;

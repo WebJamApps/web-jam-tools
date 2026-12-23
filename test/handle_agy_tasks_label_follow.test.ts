@@ -283,6 +283,24 @@ for (const model of ["Sol", "Fable", "agy Opus"]) {
   });
 }
 
+for (
+  const [author, recorded, label] of [
+    ["Claude Code — Claude Opus 5.6 (High)", "claude-opus-5-6", "Opus"],
+    ["Claude Code — Claude Sonnet 5.6 (High)", "claude-sonnet-5-6", "Sonnet"],
+    ["Claude Code — Claude Haiku 5.5 (High)", "claude-haiku-5-5", "Haiku"],
+  ]
+) {
+  Deno.test(`setup accepts the signed author ${author}`, async () => {
+    await withClaudeSigningFixture([recorded], async (_options, env) => {
+      const result = await setupFixture([label, "Josh"], env, author);
+      assertEquals(result.code, 0, result.stderr);
+      assertEquals(result.labels.sort(), [label, "Josh"].sort());
+      assertStringIncludes(result.stdout, `Setup verified the author as ${author}`);
+      assertStringIncludes(result.branches, "agy/1468-");
+    });
+  });
+}
+
 for (const failure of ["edit", "unreadable", "mismatch"]) {
   Deno.test(`setup ${failure} label update refuses before any branch exists`, async () => {
     await withModel("Opus", async (env, author) => {

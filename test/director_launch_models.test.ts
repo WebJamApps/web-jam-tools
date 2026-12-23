@@ -1,5 +1,9 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { availableReviewer, launchLabel } from "../src/director/launch_models.ts";
+import {
+  availableReviewer,
+  availableSetupAuthor,
+  launchLabel,
+} from "../src/director/launch_models.ts";
 import { modelIdentity } from "../src/director/model_identity.ts";
 import { claimAssignment, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
@@ -30,6 +34,24 @@ Deno.test("recorded model names are independent of current tool and review avail
       assertEquals(launchLabel(candidate, name), candidate === tool ? label : undefined, name);
     }
   }
+});
+
+Deno.test("a setup author may carry one High suffix without widening availability", () => {
+  for (
+    const [name, label, available] of [
+      ["Claude Code — Claude Opus 5.6 (High)", "Opus", true],
+      ["Claude Code — Opus 5.6 (High)", "Opus", true],
+      ["Claude Code — Claude Sonnet 5.6 (High)", "Sonnet", true],
+      ["Claude Code — Sonnet 5.6 (High)", "Sonnet", true],
+      ["Claude Code — Claude Haiku 5.5 (High)", "Haiku", true],
+      ["Claude Code — Claude Opus (High)", "Opus", true],
+      ["Claude Code — Claude Sonnet 5.6 (Low)", "Sonnet", false],
+      ["Claude Code — Claude Sonnet 5.6 (High) (High)", "Sonnet", false],
+      ["Claude Code — Claude Sonnet 5.6-extra (High)", "Sonnet", false],
+      ["Claude Code — Claude Sonnet 5.5 (High)", "Sonnet", false],
+      ["Claude Code — Claude Fable 5.2 (High)", "Fable", false],
+    ] as const
+  ) assertEquals(availableSetupAuthor(name, label), available, name);
 });
 
 Deno.test("a held worker or reviewer cannot reserve a terminal or allowance for any skill", () =>
