@@ -167,6 +167,8 @@ export interface CodexIdentity {
   rosterName: string;
   /** `Codex — <rosterName>`. */
   author: string;
+  /** The complete session record that the other fields come from. */
+  sessionText: string;
   /** The payload of the session's single `session_meta` record. */
   sessionMeta: Record<string, unknown>;
 }
@@ -184,7 +186,6 @@ export interface CodexWorkerTurnIdentity extends CodexIdentity {
   effort: string;
   turnId: string;
   completedTurns: string[];
-  sessionText: string;
 }
 
 function parseCompleteSessionRecords(text: string, path: string): Record<string, unknown>[] {
@@ -298,6 +299,7 @@ export async function readCodexIdentity(options: RunningModelOptions = {}): Prom
     rosterName,
     author: `Codex — ${rosterName}`,
     sessionMeta,
+    sessionText: text,
   };
 }
 

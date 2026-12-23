@@ -36,6 +36,7 @@ Deno.test("permitted: a human-started Astra session coordinates", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
     assertEquals(await verifyCoordinator(fx.options(SESSION_A)), {
+      tool: "codex",
       sessionId: SESSION_A,
       author: ASTRA_AUTHOR,
       rosterName: "GPT-6.3 Astra",

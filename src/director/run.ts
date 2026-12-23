@@ -59,6 +59,7 @@ import {
   type RoutingIntent,
   type RunRecord,
   type RunScope,
+  sameCoordinator,
   setAssignmentProgress,
   type StaleIntent,
   takeOver,
@@ -104,6 +105,8 @@ import {
   withFileLock,
 } from "./store.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
+import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
+import { replyToQuestion } from "./question_reply.ts";
 import {
   type DirectorInvocation,
   invocationMatchesScope,
@@ -186,7 +189,10 @@ async function recheckIdentity(
   options: DirectorOptions,
 ): Promise<void> {
   const actual = await verifyCoordinator(options);
-  if (actual.sessionId !== expected.sessionId || actual.author !== expected.author) {
+  if (
+    actual.tool !== expected.tool || actual.sessionId !== expected.sessionId ||
+    actual.author !== expected.author
+  ) {
     throw new DirectorRefusal(
       "conflict",
       "The coordinator identity changed while waiting for a lock",
@@ -239,7 +245,7 @@ async function readOwned(
   }
   if ("unreadable" in read) throw new DirectorRefusal("unreadable", read.unreadable);
   const { coordinator, status } = read.record;
-  if (coordinator.sessionId !== identity.sessionId) {
+  if (!sameCoordinator(coordinator, identity)) {
     throw new DirectorRefusal(
       "conflict",
       `Run ${runId} is coordinated by session ${coordinator.sessionId} (${coordinator.author}); another session takes it over only through $director resume`,
@@ -264,7 +270,12 @@ async function save(
   options: DirectorOptions,
   preserveMonitor = false,
 ): Promise<RunRecord> {
-  const next: RunRecord = { ...record, updatedAt: nowIso(options) };
+  const savedAt = nowIso(options);
+  const next: RunRecord = {
+    ...record,
+    updatedAt: savedAt,
+    pendingQuestions: record.pendingQuestions.map((question) => ({ savedAt, ...question })),
+  };
   if (!preserveMonitor) delete next.monitorWait;
   await saveRecord(next, options);
   return next;
@@ -505,6 +516,7 @@ export function startRun(scope: RunScope, options: DirectorOptions = {}): Promis
         runId,
         scope,
         coordinator: {
+          tool: identity.tool,
           sessionId: identity.sessionId,
           author: identity.author,
           invocation: { messageId: call.messageId, timestamp: call.timestamp, digest: call.digest },
@@ -603,7 +615,7 @@ export function resumeRun(
         if (record.status === "complete") {
           throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
         }
-        const same = record.coordinator.sessionId === identity.sessionId &&
+        const same = sameCoordinator(record.coordinator, identity) &&
           record.coordinator.invocation?.messageId === call.messageId &&
           record.coordinator.invocation.timestamp === call.timestamp &&
           record.coordinator.invocation.digest === call.digest;
@@ -625,6 +637,17 @@ export function resumeRun(
             }, options),
           };
         }
+        // A request takes over only if it is new and was provably sent after the owner's.
+        const owner = record.coordinator.invocation;
+        if (
+          invocationUsed(record, call) ||
+          (owner && !(Date.parse(call.timestamp) > Date.parse(owner.timestamp)))
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "This request is not newer than the one that controls the run; ask to resume it again",
+          );
+        }
         if (!namesResume(call, resumeId, unique)) {
           throw new DirectorRefusal(
             "conflict",
@@ -644,6 +667,7 @@ export function resumeRun(
         const next = takeOver(
           record,
           {
+            tool: identity.tool,
             sessionId: identity.sessionId,
             author: identity.author,
             invocation: {
@@ -679,7 +703,8 @@ function activeKeys(record: RunRecord): Set<string> {
  */
 function changeRun(
   runId: string,
-  change: (record: RunRecord) => RunRecord | Promise<RunRecord>,
+  /** Returns the changed record, or undefined to leave the saved one untouched. */
+  change: (record: RunRecord) => RunRecord | undefined | Promise<RunRecord | undefined>,
   protectedChange: boolean,
   options: DirectorOptions = {},
   verifiedCompletion = false,
@@ -698,6 +723,7 @@ function changeRun(
       }
       const record = await readOwned(runId, identity, options, call);
       const next = await change(structuredClone(record));
+      if (next === undefined) return record;
       if (
         next.runId !== record.runId || next.schema !== record.schema ||
         next.createdAt !== record.createdAt || next.updatedAt !== record.updatedAt ||
@@ -1196,7 +1222,7 @@ export async function recordAllowanceQuestion(
       const created: PendingQuestion = {
         id: crypto.randomUUID(),
         text,
-        from: `codex ${record.coordinator.sessionId}`,
+        from: `${record.coordinator.tool ?? "codex"} ${record.coordinator.sessionId}`,
         allowance,
         askedAt: nowIso(options),
       };
@@ -1245,26 +1271,91 @@ export async function retireAllowanceQuestions(
   return retired;
 }
 
+/**
+ * Answer one question with a message from Josh in the current coordinator's conversation. The
+ * message is matched under the run lock by the rules in question_reply.ts. Repeating it returns the
+ * saved answer and changes nothing.
+ */
 export function recordAnswer(
   runId: string,
   id: string,
-  answer: string,
+  messageId: string,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
+  const unverified = () =>
+    new DirectorRefusal(
+      "conflict",
+      "Josh's reply to this question cannot be verified in the coordinator's session",
+    );
   return changeRun(
     runId,
-    (record) => answerQuestion(record, id, answer, nowIso(options)),
+    async (record) => {
+      const saved = record.pendingQuestions.find((question) => question.id === id)?.answer;
+      if (saved?.reply?.messageId === messageId) {
+        const { reply } = saved;
+        const [original, ...copies] = (await readHumanMessages(reply, options).catch(() => []))
+          .filter((message) => message.messageId === messageId);
+        if (
+          !original || copies.length > 0 || original.timestamp !== reply.timestamp ||
+          original.text !== saved.text
+        ) throw unverified();
+        return undefined;
+      }
+      const others = (await listRuns(options)).filter((run) => run.runId !== runId);
+      const unreadable = others.find((run) => "unreadable" in run);
+      if (unreadable) {
+        throw new DirectorRefusal(
+          "unreadable",
+          `Run ${unreadable.runId} cannot be read, so whether Josh answered its question is unknown`,
+        );
+      }
+      const open = others.flatMap((run) =>
+        "record" in run && run.record.status !== "complete" ? [run.record] : []
+      );
+      const { tool = "codex", sessionId, invocation: request } = record.coordinator;
+      if (!request) throw unverified();
+      const since = Date.parse(request.timestamp);
+      const conversation = await readConversation({ tool, sessionId }, {
+        env: options.env,
+        acting: true,
+      }).catch(() => {
+        throw unverified();
+      });
+      const reply = replyToQuestion(
+        conversation,
+        [record, ...open],
+        { runId, id },
+        messageId,
+        since,
+      );
+      if (
+        !reply || latestHumanSkillCall([reply]) || !(Date.parse(reply.timestamp) >= since)
+      ) throw unverified();
+      return answerQuestion(record, id, reply.text, nowIso(options), {
+        tool,
+        sessionId,
+        messageId,
+        timestamp: reply.timestamp,
+      });
+    },
     true,
     options,
   );
 }
 
+/** Record an approval. A function is called under the run lock, to check its evidence there. */
 export function recordApproval(
   runId: string,
-  approval: ApprovalRef,
+  approval: ApprovalRef | ((record: RunRecord) => Promise<ApprovalRef>),
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => addApprovalRef(record, approval), true, options);
+  return changeRun(
+    runId,
+    async (record) =>
+      addApprovalRef(record, typeof approval === "function" ? await approval(record) : approval),
+    true,
+    options,
+  );
 }
 
 export function useApproval(

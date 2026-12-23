@@ -1,6 +1,5 @@
 /** Bind each run to the human Director invocation that created or explicitly resumed it. */
-import { readCodexSession } from "../shared/codex_running_model.ts";
-import { latestHumanSkillCall } from "./human_messages.ts";
+import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
 import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
 import type { RunScope } from "./record.ts";
 import { ACTIVE_REPOS } from "../../scripts/sweep_redundant_blocked_labels.ts";
@@ -27,17 +26,21 @@ export async function readDirectorInvocation(
   if (env("WJT_UNATTENDED") === "1") {
     throw new Error("An unattended session cannot authorize a Director run");
   }
-  const session = await readCodexSession({ env });
-  const call = latestHumanSkillCall(session.text);
+  const current = env(identity.tool === "codex" ? "CODEX_THREAD_ID" : "CLAUDE_CODE_SESSION_ID");
+  const call = latestHumanSkillCall(await readHumanMessages(identity, { env }));
   if (
-    session.threadId !== identity.sessionId || !call ||
+    current !== identity.sessionId || !call ||
     call.name.split(":").at(-1) !== "director" || call.cancelled
   ) {
     throw new Error("The current human Director invocation is missing, changed or cancelled");
   }
+  // A watcher left over from before Josh's latest request does not act for that request.
+  if (identity.tool === "claude-code" && call.beforeCall !== true) {
+    throw new Error("This command started before the current Director request");
+  }
   const digest = await invocationDigest(call.text);
   return {
-    sessionId: session.threadId,
+    sessionId: identity.sessionId,
     messageId: call.messageId,
     timestamp: call.timestamp,
     digest,
