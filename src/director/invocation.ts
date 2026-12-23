@@ -2,7 +2,12 @@
 import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
 import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
 import type { RunScope } from "./record.ts";
-import { ACTIVE_REPOS } from "../../scripts/sweep_redundant_blocked_labels.ts";
+import {
+  concernsPullRequests,
+  leadingRepository,
+  parsePullRequestInvocation,
+  quotesDirectorCommand,
+} from "./pull_request_invocation.ts";
 import { parseUrgentInvocation, sameRestriction, sameSelection } from "./urgent_selection.ts";
 
 export interface DirectorInvocation {
@@ -55,6 +60,18 @@ export function sameInvocation(a: DirectorInvocation, b: DirectorInvocation): bo
 
 /** Reject explicit contradictions without guessing what a free-text Epic description means. */
 export function invocationMatchesScope(args: string, scope: RunScope): boolean {
+  if (quotesDirectorCommand(args)) return false;
+  if (scope.kind === "prs") {
+    try {
+      const parsed = parsePullRequestInvocation(args);
+      return parsed.repository.toLowerCase() === scope.repository.toLowerCase() &&
+        parsed.order === scope.order;
+    } catch {
+      return false;
+    }
+  }
+  // A pull request list, even one that cannot be read, never starts an Epic or Urgent run.
+  if (concernsPullRequests(args)) return false;
   if (scope.kind === "urgent" && scope.selection) {
     // The saved filter and worker restriction must be exactly what the human typed.
     try {
@@ -74,10 +91,8 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   );
   const urgent = /^urgent(?:\s+issues?)?(?:\s|$)/.test(leading);
   const epic = /^epic(?:\s|$)/.test(leading);
-  const prs = /^prs(?:\s|$)/.test(leading);
   if (
     (urgent && scope.kind !== "urgent") || (epic && scope.kind !== "epic") ||
-    (prs && scope.kind !== "prs") || (scope.kind === "prs" && !prs) ||
     (scope.kind === "urgent" && !urgent) ||
     /https?:\/\/(?:www\.)?github\.com\/[^\s/]+\/[^\s/]+\/issues\/?(?:[?#\s]|$)/i.test(text)
   ) return false;
@@ -85,17 +100,11 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   const short = expected.split("/")[1];
   if (urgent) {
     // An unfiltered Urgent run must never silently widen a filtered URL or other qualifiers.
-    const selected = /^urgent(?:\s+issues?)?(?:\s+([^\s]+))?\s*$/.exec(leading);
-    if (!selected || (selected[1] && selected[1] !== expected && selected[1] !== short)) {
-      return false;
-    }
-  }
-  if (prs) {
-    const selected = /^prs\s+([^\s]+)(?:\s+(oldest first))?\s*$/.exec(leading);
+    const selected = leading.replace(/^urgent(?:\s+issues?)?\s*(?:(?:in|for)\s+)?/, "").trim();
+    const named = leadingRepository(selected);
     if (
-      !selected || (selected[1] !== expected && selected[1] !== short) ||
-      (scope.kind === "prs" &&
-        (selected[2] === "oldest first") !== (scope.order === "oldest-first"))
+      selected && selected !== expected && selected !== short &&
+      (named?.repository.toLowerCase() !== expected || named.rest.trim())
     ) return false;
   }
   const urls = text.matchAll(
@@ -116,23 +125,11 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
     if (named !== expected && named !== short) return false;
     if (scope.kind === "epic" && Number(ref[2]) !== scope.epic) return false;
   }
-  if (urgent || prs) {
-    const tokens = text.match(/[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?/g) ?? [];
-    const known = tokens.filter((token) =>
-      ACTIVE_REPOS.some((repo) =>
-        token === repo.toLowerCase() || token === `webjamapps/${repo.toLowerCase()}`
-      )
+  if (epic) {
+    const named = leadingRepository(
+      leading.replace(/^epic\s+(?:#?\d+[\s,]+)?(?:in\s+)?(?:the\s+)?/, ""),
     );
-    if (known.some((repo) => repo !== expected && repo !== short)) return false;
-  } else if (epic) {
-    const named = /^epic\s+(?:in\s+)?([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?)/.exec(leading)?.[1];
-    if (
-      named && ACTIVE_REPOS.some((repo) =>
-        named === repo.toLowerCase() || named === `webjamapps/${repo.toLowerCase()}`
-      ) && named !== expected && named !== short
-    ) {
-      return false;
-    }
+    if (named && named.repository.toLowerCase() !== expected) return false;
   }
   return true;
 }

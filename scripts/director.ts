@@ -23,6 +23,7 @@ import {
   issueKey,
 } from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
+import { pullRequestScopeFor } from "../src/director/pull_request_invocation.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import {
@@ -1322,13 +1323,10 @@ export async function directorCommand(
       identity,
       options.director ?? {},
     );
-    const order = /\boldest first\s*$/i.test(call.arguments) ? "oldest-first" as const : undefined;
-    return await startRun({
-      kind: "prs",
-      repository: rest[0],
-      goal: rest[1],
-      ...(order ? { order } : {}),
-    }, options.director);
+    return await startRun(
+      pullRequestScopeFor(rest[0], rest[1], call.arguments),
+      options.director,
+    );
   }
   if (command === "refresh-prs" && rest.length === 1) {
     return await refreshPullRequestRun(
