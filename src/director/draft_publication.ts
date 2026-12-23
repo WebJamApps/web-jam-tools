@@ -1,19 +1,19 @@
 /** Follow one Codex shell command through its returned process ID and read-only polls. */
-function result(text: string): { stdout: string; session?: number; failed?: boolean } {
+function result(text: string): { stdout: string; session?: number; failed?: boolean } | undefined {
   if (!text.trimStart().startsWith("{")) return { stdout: text };
   try {
     const data = JSON.parse(text);
     const session = data.session_id;
-    if (session != null && (!Number.isSafeInteger(session) || session < 1)) {
-      return { stdout: "", failed: true };
-    }
+    if (session != null && (!Number.isSafeInteger(session) || session < 1)) return;
+    if (typeof data.output !== "string") return;
+    if (data.exit_code != null && !Number.isSafeInteger(data.exit_code)) return;
     return {
-      stdout: typeof data.output === "string" ? data.output : "",
+      stdout: data.output,
       session: session ?? undefined,
       failed: data.exit_code != null && data.exit_code !== 0,
     };
   } catch {
-    return { stdout: "", failed: true };
+    return;
   }
 }
 
@@ -84,12 +84,18 @@ export function publishedHere(text: string, marker: string, model: string): bool
     observed.add(call);
     call = undefined;
     const output = commandOutput(payload.output);
-    if (output === undefined || finished) {
+    const parsed = output === undefined ? undefined : result(output);
+    if (!parsed || finished) {
       invalid = true;
       continue;
     }
-    const { session, stdout, failed } = result(output);
-    if (failed || (running !== undefined && session !== undefined && session !== running)) {
+    const { session, stdout, failed } = parsed;
+    // A completed failure before publication can be followed by a corrected command.
+    // A marker from an earlier poll still counts against the failed command.
+    if (failed && (session !== undefined || publications > 0 || stdout.includes(marker))) {
+      invalid = true;
+    }
+    if (running !== undefined && session !== undefined && session !== running) {
       invalid = true;
     }
     running = session;

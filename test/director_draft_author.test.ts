@@ -418,6 +418,29 @@ Deno.test("draft publication follows only the matching read-only Codex shell pol
   const pending = reply(JSON.stringify({ session_id: 123, output: "starting" }), "a");
   const poll = call('text(await tools.write_stdin({session_id:123,chars:""}))', "b");
   const wrapped = JSON.stringify({ output: "opened\n" + marker + "\n", exit_code: 0 });
+  const retry = [call(start.input, "retry"), reply(wrapped, "retry")];
+  const failed = JSON.stringify({ output: "missing summary", exit_code: 1 });
+  assertEquals(verify(start, reply(failed, "a")), false);
+  assertEquals(verify(start, reply(failed, "a"), ...retry), true);
+  assertEquals(verify(start, pending, poll, reply(failed, "b"), ...retry), true);
+  assertEquals(verify(start, pending, ...retry), false);
+  assertEquals(verify(start, reply(wrapped, "a"), ...retry), false);
+  for (
+    const ambiguous of [
+      "{",
+      { exit_code: 1 },
+      { output: "error", exit_code: "1" },
+      { output: "error", exit_code: 1, session_id: 0 },
+      { output: "error", exit_code: 1, session_id: 123 },
+      { output: marker, exit_code: 1 },
+    ]
+  ) {
+    const text = typeof ambiguous === "string" ? ambiguous : JSON.stringify(ambiguous);
+    assertEquals(verify(start, reply(text, "a"), ...retry), false);
+  }
+  const earlyMarker = reply(JSON.stringify({ session_id: 123, output: marker }), "a");
+  assertEquals(verify(start, earlyMarker, poll, reply(failed, "b")), false);
+  assertEquals(verify(start, earlyMarker, poll, reply(failed, "b"), ...retry), false);
   assertEquals(verify(start, reply(marker, "a"), reply(marker, "a")), false);
   assertEquals(verify(start, reply("unrelated", "a", marker)), false);
   assertEquals(verify(start, pending, poll, reply(marker, "b", "unrelated")), false);
