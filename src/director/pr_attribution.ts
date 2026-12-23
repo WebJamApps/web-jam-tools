@@ -111,7 +111,7 @@ export function signedClaudeModel(author: string): string | undefined {
   return modelIdentity(model) ? model : undefined;
 }
 
-export function githubPrAttributionSource(): PrAttributionSource {
+export function githubPrAttributionSource(requireMatchingRange = false): PrAttributionSource {
   const prs = githubPullRequests();
   const ghJson = async (args: string[], errorMessage: string): Promise<Record<string, unknown>> => {
     const output = await new Deno.Command("gh", {
@@ -199,7 +199,16 @@ export function githubPrAttributionSource(): PrAttributionSource {
             "GET",
           ], "Branch ancestry comparison is unavailable");
           compareTipToHead(headCompare, baseTip, before.head);
-          commits = extractCompareCommits(headCompare, before.head);
+          const comparedCommits = extractCompareCommits(headCompare, before.head);
+          // Recovery relies on both the worker publication and the full comparison.
+          // A normal attribution challenge can instead follow a refreshed target.
+          if (
+            requireMatchingRange && (comparedCommits.length !== prCommits.length ||
+              prCommits.some((sha, i) => sha !== comparedCommits[i]))
+          ) {
+            throw new Error("The draft and target comparison disagree on the commit range");
+          }
+          commits = comparedCommits;
         }
         const comments = details.comments.map((raw: unknown) => {
           if (!raw || typeof raw !== "object") throw new Error("PR comment is malformed");

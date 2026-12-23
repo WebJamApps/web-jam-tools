@@ -114,6 +114,39 @@ async function json(
   return object(JSON.parse(result.stdout));
 }
 
+export function checks(value: unknown): "passed" | "failed" | "pending" | "unknown" {
+  if (!Array.isArray(value) || !value.length || value.length >= 100) return "unknown";
+  let pending = false;
+  for (const raw of value) {
+    const item = object(raw);
+    if (item.__typename === "CheckRun") {
+      if (item.status !== "COMPLETED") {
+        if (
+          !["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"].includes(
+            String(item.status),
+          )
+        ) return "unknown";
+        pending = true;
+        continue;
+      }
+      if (
+        ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STALE"].includes(
+          String(item.conclusion),
+        )
+      ) return "failed";
+      if (!["SUCCESS", "NEUTRAL", "SKIPPED"].includes(String(item.conclusion))) return "unknown";
+    } else if (item.__typename === "StatusContext") {
+      if (item.state === "PENDING" || item.state === "EXPECTED") {
+        pending = true;
+        continue;
+      }
+      if (item.state === "FAILURE" || item.state === "ERROR") return "failed";
+      if (item.state !== "SUCCESS") return "unknown";
+    } else return "unknown";
+  }
+  return pending ? "pending" : "passed";
+}
+
 function version(value: unknown): number[] | undefined {
   if (typeof value !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)) {
     return undefined;
