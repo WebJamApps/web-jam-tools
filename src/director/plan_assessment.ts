@@ -12,7 +12,8 @@ import { supportedNewLaunch } from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { CLAUDE_WINDOWS_REQUIRED, readClaudeCapacity } from "./claude_capacity.ts";
-import { readCodexBalances } from "./codex_capacity.ts";
+import { readCodexBalances, readCodexSnapshot } from "./codex_capacity.ts";
+import { DirectorRefusal } from "./identity.ts";
 import {
   type Allowance,
   inspectOperatorCapacity,
@@ -24,12 +25,16 @@ import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { pairAvailable, type PlanChoice, type PlanEvidence } from "./plan.ts";
 import {
   activeAllowanceReservations,
-  allowanceFitsWithReservations,
+  type AllowanceFitEvaluation,
+  codexWindowLabel,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
+  evaluateAllowanceFit,
   nativeWorkersToListing,
+  type PendingReservationRef,
   readExternalLocalJobs,
   resolveTerminalOrigin,
+  verifyPendingReservation,
 } from "./terminal_capacity.ts";
 import {
   classifyIssuePullRequests,
@@ -39,7 +44,7 @@ import {
   safeHistoryError,
 } from "./pr_history.ts";
 import { githubExistingBranches, hasPostMergeManualStep } from "./readiness.ts";
-import { allowanceForWorker, isActive, type WorkerRef, type WorkerTool } from "./record.ts";
+import { allowanceForWorker, isActive, type WorkerTool } from "./record.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { listRuns } from "./store.ts";
 import { discoveryScopeFor, restrictionAllows, workerRestriction } from "./urgent_selection.ts";
@@ -79,7 +84,10 @@ export interface PlanSource {
   capacities?(runId: string, options: DirectorOptions): Promise<PlanningCapacities>;
 }
 
-export type PlanningCapacities = Record<Allowance, { status: Capacity; remaining: number[] }>;
+export type PlanningCapacities = Record<
+  Allowance,
+  { status: Capacity; remaining: number[]; windowLabels?: string[] }
+>;
 
 function canonicalSnapshot(snapshot: import("./discovery.ts").DiscoverySnapshot) {
   const issues = (items: DirectorIssue[]) =>
@@ -283,17 +291,35 @@ function computeReviewerSlots(
   allowance: Allowance,
   capacities: PlanningCapacities,
   minimums: Partial<Record<Allowance, number>>,
-  reserved: Record<Allowance, number>,
+  reserved: {
+    counts: Record<Allowance, number>;
+    minimums: Record<Allowance, number>;
+    unsized: Record<Allowance, number>;
+  },
   maxPlaces: number,
+  windowLabels?: string[],
 ): number {
   const cap = capacities[allowance];
   if (cap.status === "exhausted") return 0;
+  if (cap.status === "available") {
+    const fit = evaluateAllowanceFit({
+      allowance,
+      status: cap.status,
+      remaining: cap.remaining,
+      windowLabels: windowLabels ?? cap.windowLabels,
+      activeReserved: reserved.minimums[allowance],
+      activeCount: reserved.counts[allowance],
+      unsized: reserved.unsized[allowance],
+      required: minimums[allowance],
+    });
+    if (!fit.fits) return 0;
+  }
   const req = minimums[allowance];
   if (
     cap.status === "available" && cap.remaining.length > 0 && typeof req === "number" && req > 0
   ) {
     const minAvail = Math.min(
-      ...cap.remaining.map((amount) => amount - (reserved[allowance] ?? 0)),
+      ...cap.remaining.map((amount) => amount - (reserved.minimums[allowance] ?? 0)),
     );
     return Math.max(0, Math.min(maxPlaces, Math.floor((minAvail + 1e-9) / req)));
   }
@@ -465,6 +491,44 @@ export async function refreshRoutedPlan(
   const intent = kind === "fallback"
     ? record.routingIntents?.find((item) => item.id === routeId)
     : record.staleIntents?.find((item) => item.id === routeId);
+  if (kind === "fallback") {
+    if (!intent) {
+      throw new DirectorRefusal("conflict", "The fallback route does not belong to this run");
+    }
+    if (intent.status === "launching") {
+      throw new DirectorRefusal(
+        "conflict",
+        "The fallback route reservation has already been consumed for launch",
+      );
+    }
+    if (intent.status !== "verified") {
+      throw new DirectorRefusal(
+        "conflict",
+        "The fallback route has not verified its label readback",
+      );
+    }
+    const active = record.assignments.find((item) =>
+      isActive(item) && item.key.toLowerCase() === intent.assignment.toLowerCase()
+    );
+    if (!active) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The pending reservation is missing or no longer active",
+      );
+    }
+    if (active.status !== "intended") {
+      throw new DirectorRefusal(
+        "conflict",
+        `The reservation is no longer pending launch (assignment status is ${active.status})`,
+      );
+    }
+    if (active.handoffs.at(-1)?.id !== intent.handoffId) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The pending handoff was replaced and no longer matches the saved reservation",
+      );
+    }
+  }
   const assignment = intent &&
     record.assignments.find((item) =>
       item.key === intent.assignment && item.status === "intended" &&
@@ -649,7 +713,7 @@ export async function readAssessedPlan(
   discover: DiscoveryProducer,
   options: DirectorOptions = {},
   source: PlanSource = githubPlanSource(options.env),
-  excludeOwnIntended?: { key: string; worker?: WorkerRef },
+  pendingClaim?: PendingReservationRef,
 ): Promise<PlanEvidence> {
   const { record } = await requireOwnedRun(runId, options);
   const saved = record.planJudgments as SavedJudgments | undefined;
@@ -697,9 +761,31 @@ export async function readAssessedPlan(
   }
   const currentTerminal = await resolveTerminalOrigin(options);
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
-  const exclude = excludeOwnIntended
-    ? { runId, key: excludeOwnIntended.key, onlyIntended: true }
-    : undefined;
+  let exclude: ReturnType<typeof verifyPendingReservation> | undefined;
+  if (pendingClaim) {
+    exclude = verifyPendingReservation({
+      runs: runRecords,
+      runId,
+      coordinatorSessionId: record.coordinator.sessionId,
+      claim: pendingClaim,
+      expectedMinimums: options.allowanceMinimums ?? saved.minimums,
+    });
+    if (pendingClaim.worker) {
+      const matchesPlan = saved.choices.some((choice) =>
+        choice.key === pendingClaim.key.toLowerCase() &&
+        choice.worker === pendingClaim.worker!.model &&
+        choice.tool === pendingClaim.worker!.tool &&
+        choice.effort === pendingClaim.worker!.effort &&
+        (pendingClaim.reviewer === undefined || choice.reviewer === pendingClaim.reviewer)
+      );
+      if (!matchesPlan) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The current plan no longer matches the pending reservation",
+        );
+      }
+    }
+  }
   const terminalReport = await countTerminalLiveJobs({
     currentTerminal,
     coordinatorSessionId: record.coordinator.sessionId,
@@ -709,7 +795,23 @@ export async function readAssessedPlan(
     budget: saved.places,
     exclude,
   });
-  const reserved = await launchReservations(record, options, runRecords, exclude);
+  const observedLive = new Set(
+    terminalReport.jobs.flatMap((job) =>
+      job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
+    ),
+  );
+  const reserved = await launchReservations(record, options, runRecords, exclude, observedLive);
+  let codexLabels = current.capacities.codex.windowLabels;
+  if (!codexLabels && !source.capacities && current.capacities.codex.remaining.length > 0) {
+    try {
+      const snap = await readCodexSnapshot(options);
+      if (snap.windows.length === current.capacities.codex.remaining.length) {
+        codexLabels = snap.windows.map((window) => codexWindowLabel(window.durationMinutes));
+      }
+    } catch { /* use default window labels */ }
+  }
+  const windowLabelsFor = (allowance: Allowance): string[] | undefined =>
+    allowance === "codex" ? codexLabels : current.capacities[allowance].windowLabels;
   const pendingReasons: Record<string, string> = {};
   for (const [key, item] of work) {
     if (item.state === "active") active.push(key);
@@ -725,16 +827,23 @@ export async function readAssessedPlan(
     allowance === "claude-code" && !!saved.minimums[allowance] &&
     current.capacities[allowance].status === "available" &&
     current.capacities[allowance].remaining.length === 0;
-  const fits = (allowance: Allowance) => {
-    const capacity = current.capacities[allowance], required = saved.minimums[allowance];
-    if (capacity.status !== "available") return false;
-    if (capacity.remaining.length === 0) return !windowsUnread(allowance);
-    if (typeof required !== "number") return false;
-    return allowanceFitsWithReservations({
+  const allowanceDiagnostics: Partial<Record<Allowance, AllowanceFitEvaluation>> = {};
+  const evaluate = (allowance: Allowance): AllowanceFitEvaluation => {
+    const cached = allowanceDiagnostics[allowance];
+    if (cached) return cached;
+    const capacity = current.capacities[allowance];
+    const result = evaluateAllowanceFit({
+      allowance,
+      status: capacity.status,
       remaining: capacity.remaining,
+      windowLabels: windowLabelsFor(allowance),
       activeReserved: reserved.minimums[allowance],
-      required,
+      activeCount: reserved.counts[allowance],
+      unsized: reserved.unsized[allowance],
+      required: saved.minimums[allowance],
     });
+    allowanceDiagnostics[allowance] = result;
+    return result;
   };
   for (const choice of saved.choices) {
     const issue = issues.get(choice.key), label = modelLabel(choice);
@@ -766,10 +875,13 @@ export async function readAssessedPlan(
         reviewerAllowance,
         current.capacities,
         saved.minimums,
-        reserved.minimums,
+        reserved,
         saved.places,
+        windowLabelsFor(reviewerAllowance),
       )
       : 0;
+    const workerFit = evaluate(allowance);
+    const reviewerFit = reviewerAllowance ? evaluate(reviewerAllowance) : undefined;
     (choices[choice.key] ??= []).push({
       ...choice,
       reviewer,
@@ -779,8 +891,10 @@ export async function readAssessedPlan(
       ...(current.capacities[allowance].remaining.length && !saved.minimums[allowance]
         ? { missingEstimate: true }
         : {}),
-      workerAvailable: fits(allowance),
-      reviewerAvailable: !!reviewerAllowance && fits(reviewerAllowance) &&
+      // pairAvailable checks the overall estimate separately. Preserve which
+      // individual allowance actually falls short for the wait reason.
+      workerAvailable: workerFit.fits,
+      reviewerAvailable: !!reviewerFit?.fits &&
         (reviewerAllowance !== "claude-code" ||
           (choice.tool === "codex" && !!saved.minimums[reviewerAllowance])),
     });
@@ -802,6 +916,7 @@ export async function readAssessedPlan(
     reviewerSlots,
     ...(Object.keys(pendingReasons).length ? { pendingReasons } : {}),
     ...(terminalReport.waitReason ? { waitPlaceDetail: terminalReport.waitReason } : {}),
+    ...(Object.keys(allowanceDiagnostics).length ? { allowanceDiagnostics } : {}),
     ...(Object.keys(ownedByOtherRun).length ? { ownedByOtherRun } : {}),
   };
 }

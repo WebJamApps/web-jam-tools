@@ -22,6 +22,7 @@ import {
   requireRecovered,
 } from "./run.ts";
 import { readRun } from "./store.ts";
+import type { PendingReservationRef } from "./terminal_capacity.ts";
 import { agyModelLabel, ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 import { CURRENT_CLAUDE_LABELS, supportedNewLaunch } from "./launch_models.ts";
 
@@ -50,6 +51,7 @@ export interface StaleOptions {
     repository: string,
     number: number,
     worker: import("./record.ts").WorkerRef,
+    pending?: PendingReservationRef,
   ) => Promise<void>;
   withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   pickup: PickupSource;
@@ -141,7 +143,7 @@ export async function prepareStaleCorrection(
   if (repo.split("/")[0].toLowerCase() !== "webjamapps") {
     throw new DirectorRefusal("conflict", "Unsupported repository owner");
   }
-  const check = async () => {
+  const check = async (pending?: PendingReservationRef) => {
     const decision = await assess(
       options.triage,
       repo,
@@ -175,18 +177,25 @@ export async function prepareStaleCorrection(
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
-    await options.beforeLaunch(repo, number, decision.request.worker);
+    await options.beforeLaunch(repo, number, decision.request.worker, pending);
     return { decision, issue };
   };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  const first = await runPass(check);
+  const first = await runPass(() => check(undefined));
   const claim = await claimAssignment(runId, {
     ...first.decision.request,
     selectionReason: first.decision.reason,
   }, { ...options.director, requireCandidate: true });
   let attempted = false;
   try {
-    const current = await runPass(check);
+    const current = await runPass(() =>
+      check({
+        runId,
+        key: claim.key,
+        handoffId: claim.handoffId,
+        worker: first.decision.request.worker,
+      })
+    );
     if (
       JSON.stringify(current.decision) !== JSON.stringify(first.decision) ||
       normalized(current.issue) !== normalized(first.issue)
@@ -349,7 +358,14 @@ export async function launchStaleCorrection(
   }
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
   const { intent, request } = await runPass(async () => {
-    await options.beforeLaunch!(assignment.repository, assignment.number, worker);
+    await options.beforeLaunch!(
+      assignment.repository,
+      assignment.number,
+      worker,
+      pending
+        ? { runId, key: pending.assignment, handoffId: pending.handoffId, worker }
+        : undefined,
+    );
     return await consumeStaleCorrection(runId, id, options);
   });
   const target = `${request.repository.split("/")[1]}#${request.number}`;

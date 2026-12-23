@@ -1,8 +1,16 @@
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { attestPlan, challengePlan, readAssessedPlan } from "../src/director/plan_assessment.ts";
 import { chooseOpusRoute } from "../src/director/quota.ts";
 import { routingCapacity } from "../src/director/routing_capacity.ts";
-import { startRun, updateRun } from "../src/director/run.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { claimAssignment, startRun, updateRun } from "../src/director/run.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
+import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 Deno.test("fallback uses current assessed choices and separate allowance windows", () =>
   withDirectorFixture(async (fixture) => {
@@ -71,4 +79,226 @@ Deno.test("fallback uses current assessed choices and separate allowance windows
     gemini = "available";
     choices = [{ ...neon, workerAvailable: false }, terra];
     assertEquals((await route()).kind, "hold");
+  }));
+
+Deno.test("routingCapacity threads the pending handoff through readAssessedPlan for Neon and Terra", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, "work on urgent issues");
+
+    let geminiRemaining = [0.4392, 0.9498];
+    let codexRemaining = [0.9, 0.9];
+    let geminiStatus: "available" | "exhausted" = "available";
+
+    const dirB = fixture.options(SESSION_B, {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.9, 0.95] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.15 },
+    });
+    const runB = await startRun({
+      kind: "urgent",
+      repository: "WebJamApps/web-jam-back",
+      goal: "Competing Gemini claims",
+    }, dirB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 1,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, dirB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 2,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, dirB);
+
+    const dirA = fixture.options(SESSION_A, {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: codexRemaining, "agy-gemini": geminiRemaining }),
+    });
+    const runA = await startRun(EPIC_SCOPE, dirA);
+    const discover = discoverWithLabels(["Opus"]);
+    const key = `${EPIC_SCOPE.repository.toLowerCase()}#2355`;
+    const planSource = {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve([]),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: codexRemaining },
+          "claude-code": { status: "exhausted" as const, remaining: [0] },
+          "agy-gemini": { status: geminiStatus, remaining: geminiRemaining },
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+    };
+    const ch = await challengePlan(runA.runId, discover, dirA, planSource);
+    await attestPlan(
+      runA.runId,
+      {
+        digest: ch.digest,
+        places: 3,
+        minimums: { "agy-gemini": 0.12, codex: 0.1 },
+        choices: [{
+          key,
+          worker: "gemini-4-neon-high",
+          tool: "agy",
+          effort: "high",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: true,
+          fitsCapacity: true,
+        }],
+      },
+      discover,
+      dirA,
+      planSource,
+    );
+    const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
+    const claim = await claimAssignment(runA.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 2355,
+      skill: "work-issue",
+      worker,
+    }, dirA);
+
+    const readPlan = (pending?: Parameters<typeof readAssessedPlan>[4]) =>
+      readAssessedPlan(runA.runId, discover, dirA, planSource, pending);
+    const cap = (allowance: string) =>
+      Promise.resolve(
+        allowance === "claude-code"
+          ? "exhausted" as const
+          : allowance === "agy-gemini"
+          ? geminiStatus
+          : "available" as const,
+      );
+
+    // Without pending claim, the competing view sees all 42% reserved and holds at 43.92%.
+    const competingReport = await routingCapacity(runA.runId, key, readPlan, cap, dirA);
+    assertEquals(chooseOpusRoute(competingReport.evidence).kind, "hold");
+    assertStringIncludes(competingReport.holdReason ?? "", "42% reserved for other work");
+
+    // With verified pending claim, Neon fits at 43.92% and 42%, and holds with exact details at 41.99%.
+    const pending = {
+      runId: runA.runId,
+      key: claim.key,
+      handoffId: claim.handoffId,
+      worker,
+      reviewer: "Astra",
+    };
+    const ok4392 = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    assertEquals(chooseOpusRoute(ok4392.evidence), {
+      kind: "worker",
+      model: "Neon",
+      effort: "high",
+      reviewer: "Astra",
+    });
+
+    geminiRemaining = [0.42, 0.9498];
+    const ok42 = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    assertEquals(chooseOpusRoute(ok42.evidence).kind, "worker");
+
+    geminiRemaining = [0.4199, 0.9498];
+    const fail4199 = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    assertEquals(chooseOpusRoute(fail4199.evidence).kind, "hold");
+    assertStringIncludes(fail4199.holdReason ?? "", "agy-gemini");
+    assertStringIncludes(fail4199.holdReason ?? "", "weekly");
+    assertStringIncludes(fail4199.holdReason ?? "", "41.99% remaining");
+    assertStringIncludes(fail4199.holdReason ?? "", "30% reserved for other work");
+    assertStringIncludes(fail4199.holdReason ?? "", "12% needed");
+
+    // Lower only 5h window.
+    geminiRemaining = [0.4392, 0.4199];
+    const fail5h = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    assertEquals(chooseOpusRoute(fail5h.evidence).kind, "hold");
+    assertStringIncludes(fail5h.holdReason ?? "", "5h");
+
+    // Lower only Codex reviewer balance (other run holds 20% Codex; need 10%; drop to 29%).
+    geminiRemaining = [0.4392, 0.9498];
+    codexRemaining = [0.29, 0.9];
+    const failReviewer = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    assertEquals(chooseOpusRoute(failReviewer.evidence).kind, "hold");
+    assertStringIncludes(failReviewer.holdReason ?? "", "Reviewer Astra is unavailable");
+    assertStringIncludes(failReviewer.holdReason ?? "", "codex");
+
+    // Remove estimate from one competing reservation -> fails closed with missing-estimate reason.
+    codexRemaining = [0.9, 0.9];
+    const savedB = await readRun(runB.runId, dirB);
+    assert("record" in savedB);
+    delete savedB.record.assignments[0].handoffs[0].allowanceReservation!.minimums;
+    await saveRecord(savedB.record, dirB);
+    const unsizedReport = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    assertEquals(chooseOpusRoute(unsizedReport.evidence).kind, "hold");
+    assertStringIncludes(unsizedReport.holdReason ?? "", "Missing estimate");
+
+    // Terra fallback sharing Codex capacity with Astra reviewer (Gemini exhausted).
+    savedB.record.assignments[0].handoffs[0].allowanceReservation!.minimums = {
+      codex: 0.15,
+      "agy-gemini": 0.15,
+    };
+    savedB.record.assignments[1].handoffs[0].allowanceReservation!.minimums = {
+      codex: 0.15,
+      "agy-gemini": 0.15,
+    };
+    await saveRecord(savedB.record, dirB);
+    geminiStatus = "exhausted";
+    geminiRemaining = [0, 0];
+    codexRemaining = [0.4392, 0.9498];
+    const chTerra = await challengePlan(runA.runId, discover, dirA, planSource);
+    await attestPlan(
+      runA.runId,
+      {
+        digest: chTerra.digest,
+        places: 3,
+        minimums: { codex: 0.12 },
+        choices: [{
+          key,
+          worker: "gpt-6.1-terra",
+          tool: "codex",
+          effort: "xhigh",
+          reviewer: "Astra",
+          minutes: 30,
+          uncertain: true,
+          fitsCapacity: true,
+        }],
+      },
+      discover,
+      dirA,
+      planSource,
+    );
+    const savedA = await readRun(runA.runId, dirA);
+    assert("record" in savedA);
+    savedA.record.assignments[0].worker = {
+      tool: "codex",
+      model: "gpt-6.1-terra",
+      effort: "xhigh",
+    };
+    savedA.record.assignments[0].allowance = "codex";
+    savedA.record.assignments[0].handoffs[0].allowanceReservation = {
+      allowances: ["codex"],
+      minimums: { codex: 0.12 },
+      reservedAt: new Date().toISOString(),
+    };
+    await saveRecord(savedA.record, dirA);
+    const terraPending = {
+      runId: runA.runId,
+      key: claim.key,
+      handoffId: claim.handoffId,
+      worker: { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" },
+      reviewer: "Astra",
+    };
+    const terraOk = await routingCapacity(runA.runId, key, readPlan, cap, dirA, terraPending);
+    assertEquals(chooseOpusRoute(terraOk.evidence), {
+      kind: "worker",
+      model: "Terra",
+      effort: "xhigh",
+      reviewer: "Astra",
+    });
+    codexRemaining = [0.4199, 0.9498];
+    const terraShort = await routingCapacity(runA.runId, key, readPlan, cap, dirA, terraPending);
+    assertEquals(chooseOpusRoute(terraShort.evidence).kind, "hold");
+    assertStringIncludes(terraShort.holdReason ?? "", "codex");
+    assertStringIncludes(terraShort.holdReason ?? "", "41.99% remaining");
+    assertStringIncludes(terraShort.holdReason ?? "", "30% reserved for other work");
+    assertStringIncludes(terraShort.holdReason ?? "", "12% needed");
   }));

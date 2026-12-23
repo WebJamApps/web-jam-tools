@@ -103,7 +103,7 @@ export const withOrderedRun = (
       id: string;
       options: DirectorOptions;
       sessionPath: string;
-      human: (text: string) => Promise<void>;
+      human: (text: string) => Promise<string>;
     },
   ) => Promise<void>,
 ): Promise<void> =>

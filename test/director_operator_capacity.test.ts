@@ -124,7 +124,7 @@ Deno.test("dated outage honors reset across five minutes and restarts; same-tool
     const tAtReset = new Date("2026-12-23T00:00:00.000Z");
     const tMinAfterReset = new Date("2026-12-23T00:01:00.000Z");
 
-    await fx.session(SESSION_A);
+    await fx.session(SESSION_A, { at: t0 });
     const optsAt = (session: string, time: Date) => fx.options(session, { now: () => time });
     const run = await startRun(EPIC_SCOPE, optsAt(SESSION_A, t0));
 
@@ -518,7 +518,7 @@ Deno.test("older saved report without a reset time does not acquire one on resum
     const tPlus2m = new Date("2026-12-20T15:02:00.000Z");
     const tPlus6m = new Date("2026-12-20T15:06:00.000Z");
 
-    await fx.session(SESSION_A);
+    await fx.session(SESSION_A, { at: t0 });
     const optsA = (time: Date) => fx.options(SESSION_A, { now: () => time });
     const run = await startRun(EPIC_SCOPE, optsA(t0));
 
@@ -590,7 +590,7 @@ Deno.test("availability report is session-bound, never hides fresh provider read
     const tPlus6m = new Date("2026-12-20T15:06:00.000Z");
     const optsA = (time: Date) => fx.options(SESSION_A, { now: () => time });
 
-    await fx.session(SESSION_A);
+    await fx.session(SESSION_A, { at: t0 });
     const run = await startRun(EPIC_SCOPE, optsA(t0));
 
     // Record availability reports for two separate allowances.
@@ -802,7 +802,7 @@ Deno.test("recovery holds active work and fails closed if original report eviden
     const t0 = new Date("2026-12-20T15:00:00.000Z");
     const tPlus10m = new Date("2026-12-20T15:10:00.000Z");
 
-    await fx.session(SESSION_A);
+    await fx.session(SESSION_A, { at: t0 });
     const optsA = fx.options(SESSION_A, { now: () => t0 });
     const run = await startRun(EPIC_SCOPE, optsA);
     await claimAssignment(
