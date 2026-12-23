@@ -9,21 +9,22 @@
 # need Docker, not Trivy installed). Same scan either way.
 #
 # Fail policy:
-#   - vuln:   fail on HIGH + CRITICAL (warn-only below — they still print)
+#   - vuln:   fail on HIGH + CRITICAL (warn-only below — they still print), except the dated
+#             exceptions in scripts/audit/trivyignore.yaml
 #   - secret: fail on any finding
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TRIVY_IMAGE="aquasec/trivy:latest"
 
-# trivy_fs <host-path> <trivy fs flags...>
+# trivy_fs <host-path> <trivy fs flags...> — runs inside <host-path>, so flags can name its files
 trivy_fs() {
   local target="$1"
   shift
   if command -v trivy >/dev/null 2>&1; then
-    trivy fs "$@" "$target"
+    (cd "$target" && trivy fs "$@" .)
   else
-    docker run --rm -v "$target:/scan" "$TRIVY_IMAGE" fs "$@" /scan
+    docker run --rm -v "$target:/scan" -w /scan "$TRIVY_IMAGE" fs "$@" .
   fi
 }
 
@@ -38,7 +39,9 @@ echo "[audit] resolving package-lock.json…"
 ( cd "$TMP" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null )
 
 echo "[audit] Trivy vulnerability scan (npm deps) — fails on HIGH/CRITICAL…"
-trivy_fs "$TMP" --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --no-progress
+cp "$ROOT/scripts/audit/trivyignore.yaml" "$TMP/"
+trivy_fs "$TMP" --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --no-progress \
+  --ignorefile trivyignore.yaml --show-suppressed
 
 echo "[audit] Trivy secret scan (repo) — fails on any finding…"
 trivy_fs "$ROOT" --scanners secret --exit-code 1 --no-progress \
