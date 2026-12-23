@@ -24,8 +24,8 @@ CircleCI build and job links".
 The standalone call names exactly one pull request: its GitHub link, `<repo>#<number>`, a number or `#<number>`
 for the repository checked out here, or a CircleCI build or job link of that pull request. On Codex
 the skill is spelled `$fix-pr`. Any other words in the call are directions to this run, for example a
-request for a helper, to wait for the build, to fix only the Must Fix items, or to continue from or
-discard commits left unpushed on `fix-pr/<number>`.
+request for a helper, to wait for the build, or to fix only the Must Fix items. A new call for
+the same pull request resumes saved commits by default after the checks in step 2.
 
 ## Who fixes
 
@@ -100,18 +100,21 @@ Design section: "What happens when Josh types it".
       `git -C ~/WebJamApps/<Repo> show-ref --verify --quiet refs/heads/fix-pr/<number>` finds the
       branch, run `git -C ~/WebJamApps/<Repo> rev-list origin/<branch>..fix-pr/<number>`. If that
       command fails or its output cannot be read, stop and report the error.
-   5. When it lists commits, do what the call, or Josh's answer, says:
-      - Neither says: stop, leaving the worktree and the branch exactly as they are. Show the commits
-        with `git -C ~/WebJamApps/<Repo> log --oneline origin/<branch>..fix-pr/<number>` and ask
-        Josh whether to continue from them or discard them and start fresh.
-      - Continue: keep every commit and skip item 6. Reuse `/tmp/fix-pr-<number>` when it is a clean
-        worktree on `fix-pr/<number>`; when the path does not exist, attach the branch with
-        `git -C ~/WebJamApps/<Repo> worktree add /tmp/fix-pr-<number> fix-pr/<number>`. A worktree
-        there on another branch or a detached HEAD stops the run; name it.
-      - Discard: go on to item 6.
-   6. When `/tmp/fix-pr-<number>` is a clean registered worktree, remove it with
-      `git -C ~/WebJamApps/<Repo> worktree remove /tmp/fix-pr-<number>`, then create it on its own
-      branch:
+   5. If the branch is absent or the commit list is empty, go to item 6. Otherwise list the saved
+      commits with `git -C ~/WebJamApps/<Repo> log --oneline origin/<branch>..fix-pr/<number>`.
+      If the log fails or cannot be read, stop and report the error.
+      - Continue by default without asking again. Tell Josh which commits you are resuming.
+        Keep every commit and skip item 6. Reuse the clean registered `/tmp/fix-pr-<number>` on
+        `fix-pr/<number>`. If only the branch remains and the path is free, attach it with
+        `git -C ~/WebJamApps/<Repo> worktree add /tmp/fix-pr-<number> fix-pr/<number>`.
+        Stop and name any conflicting checkout, including a detached HEAD.
+        Recheck the saved changes against the current pull request, run the applicable checks
+        in step 3 and obtain any required confirmation for this push in step 6.
+      - Discard saved commits only if Josh explicitly asks to start fresh for this pull request.
+        In that case go to item 6.
+   6. If `/tmp/fix-pr-<number>` is a clean registered worktree, remove it with
+      `git -C ~/WebJamApps/<Repo> worktree remove /tmp/fix-pr-<number>`. With the path free,
+      create the worktree on its own branch.
 
       ```sh
       git -C ~/WebJamApps/<Repo> worktree add -B fix-pr/<number> /tmp/fix-pr-<number> origin/<branch>
@@ -201,8 +204,8 @@ Design section: "What it refuses to do". Obey every row of its table. This run n
   `main`, on a signed log link, or on a project page with no build or job;
 - takes over a dirty worktree or overwrites another worktree's local branch;
 - prunes or forces past a registration, ignores a lock or treats failed status as proof of absence;
-- removes `/tmp/fix-pr-<number>` or resets `fix-pr/<number>` while that branch holds commits the
-  remote lacks, or while that cannot be checked, unless Josh asks to discard them;
+- removes the fix worktree or resets the fix branch when the commit check is unreadable;
+- discards saved commits without Josh's explicit instruction for this pull request;
 - pushes without the comment, pushes `/learn` work separately, or signs with an unrecorded name;
 - force-pushes any other branch, pushes a `fix-pr/*` branch outside its own fix run, pushes from a
   detached HEAD, pushes `dev` or `main`, uses plain `--force`, or deletes a remote branch;
@@ -224,7 +227,7 @@ Design section: "Both surfaces — Claude Code, agy and Codex".
 | Review & CI       | `fix-pr:review-findings` + `ci-failure-report` | the same                           | the same                    |
 | Worktree records  | `fix-pr:check-worktrees` after fetch, report skips locally | the same | the same |
 | Fix worktree      | `/tmp/fix-pr-<number>` on `fix-pr/<number>` | the same                           | the same                    |
-| Unpushed commits  | stop and ask unless Josh said what to do    | the same                           | the same                    |
+| Unpushed commits  | resume by default under step 2              | the same                           | the same                    |
 | `/learn`          | skipped                         | step 4                                         | skipped                     |
 
 Step 3's choice of local checks and its push-now rule apply alike on all three tools.
