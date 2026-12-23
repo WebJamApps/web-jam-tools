@@ -70,7 +70,7 @@ async function json(
   return object(JSON.parse(result.stdout));
 }
 
-function checks(value: unknown): "passed" | "failed" | "pending" | "unknown" {
+export function checks(value: unknown): "passed" | "failed" | "pending" | "unknown" {
   if (!Array.isArray(value) || !value.length || value.length >= 100) return "unknown";
   let pending = false;
   for (const raw of value) {

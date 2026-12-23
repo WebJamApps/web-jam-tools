@@ -11,7 +11,13 @@ export async function worktreeFingerprint(cwd: string): Promise<string> {
     chunks.push(bytes);
   };
   const git = async (args: string[]) => {
-    const child = new Deno.Command("git", { args, cwd, stdout: "piped", stderr: "null" }).spawn();
+    const child = new Deno.Command("git", {
+      args,
+      cwd,
+      env: { GIT_OPTIONAL_LOCKS: "0" },
+      stdout: "piped",
+      stderr: "null",
+    }).spawn();
     const parts: Uint8Array[] = [];
     let total = 0;
     try {

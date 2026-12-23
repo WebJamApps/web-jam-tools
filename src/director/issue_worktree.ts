@@ -95,19 +95,7 @@ export async function observeIssueWorktree(
   ) {
     throw new Error("A stopped, guarded issue assignment is required");
   }
-  const runs = await listRuns(options);
-  if (
-    runs.some((item) => "unreadable" in item) ||
-    runs.some((item) =>
-      "record" in item && item.runId !== runId &&
-      item.record.assignments.some((other) =>
-        other.key.toLowerCase() === key.toLowerCase() &&
-        ["intended", "dispatched", "uncertain", "identity-mismatch"].includes(other.status)
-      )
-    )
-  ) {
-    throw new Error("Issue ownership is ambiguous");
-  }
+  await requireUniqueIssueOwner(runId, key, options);
   if (!await source.stopped(assignment)) {
     throw new Error("Worker identity or stopped state is unverified");
   }
@@ -123,4 +111,19 @@ export async function observeIssueWorktree(
     throw new Error("The worker checkout changed during inspection");
   }
   return await associateVerifiedIssueWorktree(runId, assignment, after, options);
+}
+
+export async function requireUniqueIssueOwner(
+  runId: string,
+  key: string,
+  options: DirectorOptions,
+) {
+  const runs = await listRuns(options);
+  if (
+    runs.some((item) => "unreadable" in item) ||
+    runs.some((item) =>
+      "record" in item && item.runId !== runId &&
+      activeAssignment(item.record, key)
+    )
+  ) throw new Error("Issue ownership is ambiguous");
 }

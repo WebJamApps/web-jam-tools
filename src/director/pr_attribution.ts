@@ -39,7 +39,7 @@ interface PrAssessment {
   contributors: ContributorJudgment[];
 }
 
-export function githubPrAttributionSource(): PrAttributionSource {
+export function githubPrAttributionSource(requireMatchingRange = false): PrAttributionSource {
   const prs = githubPullRequests();
   const ghJson = async (args: string[], errorMessage: string): Promise<Record<string, unknown>> => {
     const output = await new Deno.Command("gh", {
@@ -128,6 +128,14 @@ export function githubPrAttributionSource(): PrAttributionSource {
         ], "Branch ancestry comparison is unavailable");
         compareTipToHead(headCompare, baseTip, before.head);
         const commits = extractCompareCommits(headCompare, before.head);
+        // Recovery relies on both the worker publication and the full comparison.
+        // A normal attribution challenge can instead follow a refreshed target.
+        if (
+          requireMatchingRange && (commits.length !== prCommits.length ||
+            prCommits.some((sha, i) => sha !== commits[i]))
+        ) {
+          throw new Error("The draft and target comparison disagree on the commit range");
+        }
         const comments = details.comments.map((raw: unknown) => {
           if (!raw || typeof raw !== "object") throw new Error("PR comment is malformed");
           const comment = raw as Record<string, unknown>;
@@ -187,7 +195,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
   };
 }
 
-function signature(body: string, kind: "Work" | "Fixed"): string | undefined {
+export function signature(body: string, kind: "Work" | "Fixed"): string | undefined {
   const lines = stripFencedCodeBlocks(body).trim().split(/\r?\n/);
   const prefix = `🤖 ${kind} by `;
   const signatures = lines.filter((line) => line.startsWith(prefix));

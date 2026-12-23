@@ -264,3 +264,43 @@ Deno.test("restart inspection verifies refused pre-start PR launches for agy and
     await claudeWorker.status;
   }
 });
+
+Deno.test("a published issue draft never substitutes for external worker delivery", async () => {
+  for (const tool of ["agy", "claude-code"] as const) {
+    const a: Assignment = {
+      key: "WebJamApps/example#12",
+      repository: "WebJamApps/example",
+      number: 12,
+      skill: "work-issue",
+      status: "dispatched",
+      worker: {
+        tool,
+        model: tool === "agy" ? "gemini-4-neon-high" : "claude-opus-5-5",
+        sessionRef: "worker",
+      },
+      pullRequest: { number: 8, verifiedHead: "a".repeat(40) },
+      handoffs: [{
+        id: "handoff",
+        intendedAt: "2026-12-19T00:00:00.000Z",
+        outcome: {
+          status: "dispatched",
+          recordedAt: "2026-12-19T00:01:00.000Z",
+          reason: "observed",
+        },
+      }],
+    };
+    let calls = 0;
+    const read = localRecoverySource({}, {
+      author: () => Promise.resolve(tool === "agy" ? "agy — Gemini 4 Neon" : "Claude Code — Opus"),
+      idle: () => {
+        calls++;
+        return Promise.resolve(true);
+      },
+    });
+    assertEquals((await read(a)).worker, "unknown");
+    assertEquals(calls, 0);
+    a.handoffs[0].outcome!.turnStatus = "blocked";
+    assertEquals((await read(a)).worker, "stopped");
+    assertEquals(calls, 1);
+  }
+});
