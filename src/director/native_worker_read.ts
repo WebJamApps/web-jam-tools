@@ -5,6 +5,7 @@ import { readCodexIdentity, readCodexSession } from "../shared/codex_running_mod
 import { matchesNativeSpawn, verifyAgyWorktree, verifyRepairWorktree } from "./dispatch.ts";
 import { type CodexWorkerIdentity, DirectorRefusal, verifyCodexWorker } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
+import { supportedNewLaunch } from "./launch_models.ts";
 import { type NativeEvent, parseEvidence, sessionEvents } from "./native_continue.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
@@ -130,7 +131,8 @@ function verifyReservation(
   if (
     !assignment || assignment.status !== "dispatched" ||
     !["work-issue", "fix-pr"].includes(assignment.skill) ||
-    assignment.worker.tool !== "codex" || !continuation || continuation.id !== continuationId ||
+    assignment.worker.tool !== "codex" || !supportedNewLaunch("codex", assignment.worker.model) ||
+    !continuation || continuation.id !== continuationId ||
     continuation.outcome || !native || !native.noticeDigest
   ) {
     throw new DirectorRefusal("conflict", "No active prepared Codex continuation matches");

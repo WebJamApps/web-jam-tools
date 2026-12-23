@@ -11,6 +11,7 @@
 import { decideContinuation } from "./continuation.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
+import { CLAUDE_LABELS } from "./launch_models.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
 
 export const RECORD_SCHEMA = 1;
@@ -2618,6 +2619,8 @@ function reviewerAllowances(
 ): NonNullable<Assignment["allowance"]>[] {
   const id = reviewer?.trim().toLowerCase();
   if (!id) return [];
+  if (agyModelLabel(id) === "Sonnet") return ["agy-claude-gpt"];
+  if (CLAUDE_LABELS[id] === "Sonnet") return ["claude-code"];
   if (["astra", "terra", "sol", "luna"].includes(id)) return ["codex"];
   if (["opus", "haiku"].includes(id)) return ["claude-code"];
   if (id === "sonnet") return ["claude-code", "agy-claude-gpt"];

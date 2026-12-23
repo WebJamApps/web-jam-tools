@@ -2,13 +2,11 @@
 import { codexOverride, launchReservations } from "./codex_reservation_override.ts";
 import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { join } from "@std/path";
-import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import { type DirectorIssue, issueKey } from "./discovery.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
-import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
-import { supportedNewLaunch } from "./launch_models.ts";
+import { availableReviewer, launchLabel } from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { CLAUDE_WINDOWS_REQUIRED, readClaudeCapacity } from "./claude_capacity.ts";
@@ -20,7 +18,6 @@ import {
   type OperatorCapacityState,
 } from "./operator_capacity.ts";
 import { type Capacity, readAgyBalances } from "./quota.ts";
-import { modelIdentity } from "./model_identity.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { pairAvailable, type PlanChoice, type PlanEvidence } from "./plan.ts";
 import {
@@ -215,19 +212,8 @@ export function githubPlanSource(
 }
 
 export function modelLabel(choice: Judgment): string | undefined {
-  if (
-    (choice.tool === "agy" || choice.tool === "claude-code") &&
-    !supportedNewLaunch(choice.tool, choice.worker)
-  ) return undefined;
-  return choice.tool === "codex"
-    ? CODEX_LABELS[choice.worker]
-    : choice.tool === "claude-code"
-    ? CLAUDE_LABELS[choice.worker]
-    : choice.tool === "agy"
-    ? AGY_MODEL_FAMILIES.find((family) =>
-      `${family.slugStem}-high` === choice.worker && choice.effort === "high"
-    )?.label
-    : undefined;
+  if (choice.tool === "agy" && choice.effort !== "high") return undefined;
+  return launchLabel(choice.tool, choice.worker);
 }
 
 function eligibleChoice(
@@ -688,7 +674,8 @@ export async function attestPlan(
     const id =
       `${choice.key}\0${choice.tool}\0${choice.worker}\0${choice.effort}\0${choice.reviewer}`;
     if (
-      !issue || issue.state !== "open" || issue.epic || !label || !modelIdentity(choice.reviewer) ||
+      !issue || issue.state !== "open" || issue.epic || !label ||
+      !availableReviewer(choice.reviewer) ||
       !choice.effort || !restrictionAllows(record.scope, label) ||
       !eligibleChoice(
         issue,
@@ -865,7 +852,7 @@ export async function readAssessedPlan(
       tool: choice.tool,
       effort: choice.effort,
     });
-    if (!allowance) continue;
+    if (!allowance || !availableReviewer(choice.reviewer)) continue;
     const reviewerAllowance = reviewerAllowanceFor(choice.reviewer);
     // Only native Codex handoffs carry a Claude Code review reservation.
     const reviewer = reviewerAllowance === "claude-code" ? "Opus" : choice.reviewer;

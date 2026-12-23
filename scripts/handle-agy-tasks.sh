@@ -167,6 +167,15 @@ agy_env_args() {
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODELS=()
 
+# Recognition and signing include held models. Check the whole chain before setup
+# and check each actual probe, launch or retry against the current policy.
+require_agy_models() {
+  if ! deno run --no-config --no-lock "$SCRIPT_DIR/../src/director/launch_models.ts" "$@"; then
+    echo "ERROR: an agy model is unsupported or on hold." >&2
+    exit 1
+  fi
+}
+
 # --- PR author spelling for the running model (web-jam-tools#912) ----------
 # The model chain's display names are VERSION-QUALIFIED — they come from
 # hooks/lib/check_agy_model.ts's ALLOWED_AGY_MODELS, whose entries also have to
@@ -421,18 +430,20 @@ ISSUE_NUM="${BASH_REMATCH[2]}"
 # Setup runs in the caller's model, without launching agy or selecting its chain.
 if [ "$SETUP_ONLY" -eq 0 ]; then
   DEFAULT_MODELS=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --default-models 2>/dev/null || echo 'Gemini 4 Hydrogen (High)')
-  IFS='|' read -r -a MODELS <<< "${AGY_MODELS:-$DEFAULT_MODELS}"
+  chain="${AGY_MODELS-$DEFAULT_MODELS}"
+  if [[ -z "$chain" || "$chain" == *'|' || "$chain" == *$'\n'* ]]; then
+    echo "ERROR: an agy model is unsupported or on hold." >&2
+    exit 1
+  fi
+  IFS='|' read -r -a MODELS <<< "$chain"
   if [ "$DIRECTOR_TURN" -eq 1 ] && [ "${#MODELS[@]}" -ne 1 ]; then
     echo "ERROR: Director requires exactly one selected agy model." >&2
     exit 1
   fi
   if [ "$DIRECTOR_TURN" -eq 1 ]; then
-    allowed_slugs=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --allowed-slugs) || exit 1
-    allowed_slugs="${allowed_slugs// or / }"
-    if [[ " $allowed_slugs " != *" ${MODELS[0]} "* ]] || [[ "${MODELS[0]}" == claude-opus-* ]]; then
-      echo "ERROR: Director's agy model is unsupported by the existing launch guard." >&2
-      exit 1
-    fi
+    require_agy_models --director "${MODELS[@]}"
+  else
+    require_agy_models --agy "${MODELS[@]}"
   fi
   check_model_chain
 fi
@@ -1001,6 +1012,7 @@ if [ "$DIRECTOR_TURN" -eq 1 ]; then
 else
   for i in "${!MODELS[@]}"; do
     m="${MODELS[$i]}"
+    require_agy_models --agy "$m"
     printf '  probing: %-32s ... ' "$m"
     agy_env_args
     if timeout 90 env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$m" -p "reply with: ok" >/dev/null 2>&1; then
@@ -1031,6 +1043,7 @@ PRE_AGY_HEAD="$(git rev-parse HEAD)"
 
 # --- run agy ---
 if [ "$DIRECTOR_TURN" -eq 1 ]; then
+  require_agy_models --director "$ACTIVE_MODEL"
   export FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
   agy_env_args
   PROMPT="/work-issue $REPO#$ISSUE_NUM"$'\n\n'"$PROMPT"
@@ -1140,6 +1153,7 @@ elif [ "$HEADLESS" -eq 1 ]; then
     while [ "$ROUNDS" -lt "$AGY_MAX_ROUNDS" ]; do
       ROUNDS=$((ROUNDS + 1))
       echo ">>> round $ROUNDS/$AGY_MAX_ROUNDS — model: $m"
+      require_agy_models --agy "$m"
       # --print-timeout: agy's default 5m kills long silent work stretches in -p
       # mode (bit us on JaMmusic#1162 — Flash thinks slowly; run died twice).
       agy_env_args
@@ -1267,6 +1281,7 @@ else
   # switch models mid-session via /model, this stays pinned to the launch
   # model — re-run with AGY_MODELS set to the new model (or export
   # FORCED_PR_AUTHOR yourself) before finishing, if you do switch.
+  require_agy_models --agy "$ACTIVE_MODEL"
   export FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
   agy_env_args
   env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$ACTIVE_MODEL" -i "$PROMPT"

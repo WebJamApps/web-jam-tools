@@ -1223,7 +1223,7 @@ export function evaluateAllowanceFit(input: {
       detail: `The ${allowance} allowance is exhausted`,
     };
   }
-  if (status === "unknown") {
+  if (status === "unknown" || (allowance === "agy-claude-gpt" && remaining.length !== 2)) {
     return {
       fits: false,
       reason: "missing-evidence",

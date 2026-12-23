@@ -1,5 +1,5 @@
 /** Current launch policy; historical model identity remains independently readable. */
-import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
+import { agyModelLabel, ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 
 export const CURRENT_CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-haiku-5-5": "Haiku",
@@ -7,22 +7,80 @@ export const CURRENT_CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-opus-5-6": "Opus",
 };
 
-export function currentOpusReviewer(name: string): boolean {
-  return name.toLowerCase() === "opus" || CURRENT_CLAUDE_LABELS[name] === "Opus";
+/** These two lookups include historical contributors. */
+export const CLAUDE_LABELS: Readonly<Record<string, string>> = {
+  ...CURRENT_CLAUDE_LABELS,
+  "claude-sonnet-5-5": "Sonnet",
+  "claude-opus-5-5": "Opus",
+  "claude-fable-5-2": "Fable",
+};
+export const CODEX_LABELS: Readonly<Record<string, string>> = {
+  "gpt-6-luna": "Luna",
+  "gpt-6.1-terra": "Terra",
+  "gpt-6.2-sol": "Sol",
+  "gpt-6.3-astra": "Astra",
+};
+
+/** Apply holds only after the tool and model have been identified. */
+function onHold(tool: string, label: string): boolean {
+  return label === "Sol" || label === "Fable" || (tool === "agy" && label === "Opus");
 }
 
-/** The hold also applies when continuing previously recorded agy work. */
-export function heldAgyClaude(model: string): boolean {
-  return model.startsWith("claude-");
+/** Director starts and continuations require an exact current identifier on this tool. */
+export function launchLabel(tool: string, model: string): string | undefined {
+  let label: string | undefined;
+  if (tool === "agy") {
+    if (ALLOWED_AGY_MODELS.some((entry) => entry.slug === model)) label = agyModelLabel(model);
+  } else if (tool === "claude-code" && Object.hasOwn(CURRENT_CLAUDE_LABELS, model)) {
+    label = CURRENT_CLAUDE_LABELS[model];
+  } else if (tool === "codex" && Object.hasOwn(CODEX_LABELS, model)) {
+    label = CODEX_LABELS[model];
+  }
+  return label && !onHold(tool, label) ? label : undefined;
 }
 
 export function supportedNewLaunch(tool: string, model: string): boolean {
-  if (tool === "claude-code") return Object.hasOwn(CURRENT_CLAUDE_LABELS, model);
-  if (tool === "agy") {
-    return !heldAgyClaude(model) &&
-      AGY_MODEL_FAMILIES.some((family) =>
-        !["Sonnet", "Opus"].includes(family.label) && model === `${family.slugStem}-high`
+  return launchLabel(tool, model) !== undefined;
+}
+
+/** Setup receives a roster-verified author, including the unversioned Opus spelling. */
+export function availableSetupAuthor(author: string, label: string): boolean {
+  if (author.startsWith("agy — ")) return !onHold("agy", label);
+  if (author.startsWith("Codex — ")) return !onHold("codex", label);
+  const name = author.replace(/^Claude Code\s*—\s*(?:Claude )?/u, "");
+  if (name === "Opus") return !onHold("claude-code", label);
+  const slug = `claude-${name.toLowerCase().replace(/[ .]/g, "-")}`;
+  return launchLabel("claude-code", slug) === label;
+}
+
+/** A reviewer may be named by the coordinator or identified by a tool-specific slug. */
+export function availableReviewer(name: string): boolean {
+  if (typeof name !== "string" || !name) return false;
+  if (name.toLowerCase() === "josh") return true;
+  const named = (label: string) => label.toLowerCase() === name.toLowerCase();
+  return named("Helium") ||
+    Object.entries(CODEX_LABELS).some(([slug, label]) =>
+      (name === slug || named(label)) && supportedNewLaunch("codex", slug)
+    ) ||
+    Object.entries(CURRENT_CLAUDE_LABELS).some(([slug, label]) =>
+      (name === slug || named(label)) && supportedNewLaunch("claude-code", slug)
+    ) ||
+    ALLOWED_AGY_MODELS.some(({ slug }) => {
+      const label = launchLabel("agy", slug);
+      return label && (slug === name || named(label));
+    });
+}
+
+/** The general shell launcher also accepts the exact display spelling. */
+if (import.meta.main) {
+  const [mode, ...models] = Deno.args;
+  const allowed = mode === "--director"
+    ? models.length === 1 && supportedNewLaunch("agy", models[0])
+    : mode === "--agy" && models.length > 0 && models.every((model) => {
+      const entry = ALLOWED_AGY_MODELS.find((item) =>
+        item.slug === model || item.displayName === model
       );
-  }
-  return false;
+      return entry && supportedNewLaunch("agy", entry.slug);
+    });
+  if (!allowed) Deno.exit(1);
 }

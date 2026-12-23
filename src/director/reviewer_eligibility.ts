@@ -2,7 +2,7 @@
 import { join } from "@std/path";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { currentOpusReviewer } from "./launch_models.ts";
+import { availableReviewer } from "./launch_models.ts";
 import type { PlanEvidence } from "./plan.ts";
 
 export type ReviewRanks = Record<string, number>;
@@ -95,8 +95,7 @@ export function reviewerEligible(
   const names = [author, ...contributors.map(modelIdentity)];
   if (names.some((name) => !name || name === selected)) return false;
   if (selected === "josh") return true;
-  // Historical Opus is a contributor identity, never a 5.6 reviewer.
-  if (selected === "opus" && !currentOpusReviewer(reviewer)) return false;
+  if (!availableReviewer(reviewer)) return false;
   const reviewerRank = ranks[selected];
   return Number.isSafeInteger(reviewerRank) &&
     names.every((name) =>

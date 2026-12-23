@@ -30,10 +30,10 @@ import { nativeTaskName } from "./native_handoff.ts";
 import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
 import { type AgyOutcome, runAgyPrAction } from "./agy.ts";
-import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check_agy_model.ts";
-import { CODEX_LABELS, resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
+import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
+import { resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { supportedNewLaunch } from "./launch_models.ts";
+import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
@@ -90,7 +90,7 @@ export function independentSelection(worker: WorkerRef, selection: PrSelection):
   const label = modelIdentity(worker.model);
   if (
     !label || !selection.reviewer?.trim() || !Array.isArray(selection.contributors) ||
-    !modelIdentity(selection.reviewer) ||
+    !availableReviewer(selection.reviewer) ||
     selection.contributors.some((item) => typeof item !== "string" || !modelIdentity(item)) ||
     selection.contributors.some((item) => modelIdentity(item) === modelIdentity(selection.reviewer))
   ) return false;
@@ -333,11 +333,8 @@ export async function preparePrHandoff(
   }
   const worker = target.worker;
   if (
-    (worker.tool === "codex" && !CODEX_LABELS[worker.model]) ||
-    (worker.tool === "claude-code" && !supportedNewLaunch(worker.tool, worker.model)) ||
-    (worker.tool === "agy" &&
-      (!ALLOWED_SESSION_SLUGS.includes(worker.model) || worker.effort !== "high" ||
-        !supportedNewLaunch(worker.tool, worker.model)))
+    !supportedNewLaunch(worker.tool, worker.model) ||
+    (worker.tool === "agy" && worker.effort !== "high")
   ) {
     throw new DirectorRefusal("conflict", "The worker model or effort is unsupported");
   }
@@ -506,8 +503,8 @@ export async function launchPrHandoff(
   }
   const worker = assignment.worker;
   if (
-    (worker.tool === "agy" || worker.tool === "claude-code") &&
-    !supportedNewLaunch(worker.tool, worker.model)
+    !supportedNewLaunch(worker.tool, worker.model) ||
+    (worker.tool === "agy" && worker.effort !== "high")
   ) {
     throw new DirectorRefusal("conflict", "The prepared worker selection is unavailable");
   }

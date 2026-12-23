@@ -1,5 +1,6 @@
 /** Claude Code's stream is evidence of the main session, not proof that its task is complete. */
 import type { HandoffEvidence } from "./record.ts";
+import { supportedNewLaunch } from "./launch_models.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
 import {
   isUserTurnBoundary,
@@ -218,6 +219,9 @@ export class ClaudeEvidence {
 
 /** Launch without bypassing permissions or persisting the provider's raw stream. */
 export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
+  if (!supportedNewLaunch("claude-code", turn.model)) {
+    return { evidence: { notStarted: true }, turn: "failed" };
+  }
   const args = claudeArguments(turn);
   let child: Deno.ChildProcess;
   try {

@@ -4,6 +4,7 @@ import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/revie
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
+import { supportedNewLaunch } from "./launch_models.ts";
 import {
   type NativeListing,
   readNativeListing,
@@ -13,6 +14,7 @@ import {
   allowanceFitsWithReservations,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
+  evaluateAllowanceFit,
   nativeWorkersToListing,
   readExternalLocalJobs,
   resolveTerminalOrigin,
@@ -221,6 +223,18 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       ) throw new Error("A review for the current head already reached GitHub");
       const reviewWorker = skill === "pr-review" ? worker : repairReviewer(contributors, worker);
       const reviewer = modelIdentity(reviewWorker.model);
+      if (!supportedNewLaunch(worker.tool, worker.model)) {
+        return {
+          eligible: false,
+          workerSettingsVerified: false,
+          model: worker.model,
+          skill,
+          action: action as PrSelection["action"],
+          reviewer: reviewer ?? "",
+          contributors,
+          reason: "This model is unavailable for a new PR action",
+        };
+      }
       const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);
       const smallWorkers = action === "fix-small" && item.review
         ? await smallFixWorkers(runId, { repo: repository, number }, item.review, options)
@@ -288,6 +302,16 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           const minimums = options.allowanceMinimums ?? savedPlanMinimums(record);
           const fits = (allowance: Allowance, remaining: number[]) => {
             const required = minimums?.[allowance];
+            if (allowance === "agy-claude-gpt") {
+              return evaluateAllowanceFit({
+                allowance,
+                remaining,
+                activeReserved: reserved.minimums[allowance],
+                activeCount: reserved.counts[allowance],
+                unsized: reserved.unsized[allowance],
+                required: required ?? (reserved.counts[allowance] ? undefined : 0),
+              }).fits;
+            }
             if (
               reserved.counts[allowance] &&
               (!required || reserved.unsized[allowance] || !remaining.length)
@@ -299,8 +323,11 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
               required,
             });
           };
-          if (available && workerAllowance && balances?.[workerAllowance]) {
-            available = fits(workerAllowance, balances[workerAllowance]!);
+          if (
+            available && workerAllowance && balances &&
+            (balances[workerAllowance] || workerAllowance === "agy-claude-gpt")
+          ) {
+            available = fits(workerAllowance, balances[workerAllowance] ?? []);
           }
           if (reviewerAvailable && separateReview) {
             reviewerAvailable = fits(
