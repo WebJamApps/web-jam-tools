@@ -1,5 +1,5 @@
 /** Claude Code coordinators: "Starting Director with Astra or Opus" and "Questions and approvals". */
-import { assert, assertEquals, assertObjectMatch, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertObjectMatch, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   type CoordinatorIdentity,
@@ -811,7 +811,11 @@ opus("a request stays valid across compaction", async (claude) => {
   await assertRejects(() => readDirectorInvocation(OPUS, options), Error, "started before");
 });
 
-Deno.test("the installed process reader finds the shell that Claude Code started", async () => {
+/**
+ * Reads the calling shells below a stand-in for Claude Code that also runs a helper. `pauses` is
+ * how many times the reader is held up for 80 ms just before it begins its reference process.
+ */
+async function readInstalledShells(pauses: number) {
   const directory = await Deno.makeTempDir();
   try {
     await Deno.copyFile("/bin/bash", join(directory, "claude"));
@@ -824,22 +828,48 @@ Deno.test("the installed process reader finds the shell that Claude Code started
     );
     await Deno.writeTextFile(
       join(directory, "host.sh"),
-      `/bin/bash -c 'sleep 5 && : a helper' &
+      `/bin/bash -c 'sleep 5 && : a helper' > /dev/null 2>&1 &
 /bin/bash -c '"${Deno.execPath()}" run --no-prompt --allow-run=/bin/bash --config "${config}" "${directory}/read.ts" && : "it is  mine"'
 kill %1`,
     );
+    await Deno.writeTextFile(
+      join(directory, "pause.sh"),
+      `left=${pauses}
+pause() { [[ $BASH_COMMAND == begun=* ]] && (( left > 0 )) && (( left -= 1 )) ; }
+trap 'pause && sleep 0.08; :' DEBUG`,
+    );
     const before = Date.now();
-    const { stdout } = await new Deno.Command(join(directory, "claude"), {
+    const { stdout, stderr } = await new Deno.Command(join(directory, "claude"), {
       args: [join(directory, "host.sh")],
+      env: { BASH_ENV: join(directory, "pause.sh") },
     }).output();
-    const [own, ...others] = JSON.parse(new TextDecoder().decode(stdout));
-    assert(own.args.includes(`: "it is  mine"`));
-    assert(own.launchedAt >= before - 30 && own.launchedAt <= Date.now());
-    assertEquals(others.length, 1);
-    assert(others[0].args.includes(": a helper"));
+    const read = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+    return { before, after: Date.now(), stdout: read(stdout), stderr: read(stderr) };
   } finally {
     await Deno.remove(directory, { recursive: true });
   }
+}
+
+for (const pauses of [0, 3]) {
+  Deno.test(`the installed process reader finds the shell that Claude Code started, after ${pauses} pauses`, async () => {
+    const { before, after, stdout } = await readInstalledShells(pauses);
+    const [own, ...others] = JSON.parse(stdout);
+    assert(own.args.includes(`: "it is  mine"`));
+    assertEquals(others.length, 1);
+    assert(others[0].args.includes(": a helper"));
+    for (const { launchedAt } of [own, others[0]]) {
+      assert(
+        launchedAt >= before - 30 && launchedAt <= after,
+        `launched ${launchedAt - before} ms after the start, which ended at ${after - before} ms`,
+      );
+    }
+  });
+}
+
+Deno.test("the installed process reader refuses when every reading is held up", async () => {
+  const { stdout, stderr } = await readInstalledShells(1000);
+  assertEquals(stdout, "");
+  assertMatch(stderr, /The calling shell cannot be read/);
 });
 
 opus("only what Josh sent to this session is read as his", async (claude) => {
