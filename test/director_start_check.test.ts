@@ -24,9 +24,12 @@ import { readRun } from "../src/director/store.ts";
 import {
   ORDERED_BASE,
   ORDERED_REPO,
+  repairPlace,
   reviewTarget,
   withOrderedRun,
 } from "./support/ordered_queue_fixture.ts";
+
+const HEAD = "a".repeat(40);
 
 const NOT_NEXT = "not the oldest eligible";
 const noReviewer = { status: "cannot-start" as const, reason: "No independent reviewer" };
@@ -135,23 +138,6 @@ Deno.test("an allowance question asked during a start does not make the queue st
       `pr:${ORDERED_REPO}#1`,
     );
   }));
-
-const HEAD = "a".repeat(40);
-/** Answers for a clone that can hold every new repair except those whose branch already exists. */
-const repairPlace = (taken: ReadonlySet<number>) => ({
-  absent: () => Promise.resolve(true),
-  verify: () => Promise.resolve("d".repeat(64)),
-  realPath: (path: string | URL) => Promise.resolve(String(path)),
-  git: (cwd: string, args: string[]) => {
-    const answers: Record<string, string> = {
-      remote: `https://github.com/${ORDERED_REPO}.git`,
-      "rev-parse": args[1] === "--verify" ? HEAD : "/tmp/common-git",
-      "symbolic-ref": `fix-pr/${cwd.split("-").at(-1)}`,
-    };
-    const free = args[0] === "show-ref" && !taken.has(Number(args.at(-1)!.split("/").at(-1)));
-    return Promise.resolve({ code: free ? 1 : 0, stdout: answers[args[0]] ?? "" });
-  },
-});
 
 type Run = Parameters<Parameters<typeof withOrderedRun>[0]>[0];
 /** The production check over the ordered queue, with a chosen author, rank table and capacity. */

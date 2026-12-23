@@ -35,6 +35,8 @@ import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check
 import { CODEX_LABELS, resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
+import { sourceBranchMoved } from "./branch_target.ts";
+import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
@@ -239,10 +241,13 @@ export async function finishPrHandoff(
     );
     if (
       latest.state !== "open" || latest.head !== item.pullRequest.head ||
-      (assignment.handoffs.at(-1)?.verifiedTarget &&
-        latest.headBranch !== assignment.handoffs.at(-1)?.verifiedTarget?.branch) ||
+      sourceBranchMoved(
+        assignment.handoffs.at(-1)?.verifiedTarget?.branch,
+        latest.headBranch,
+      ) ||
       latest.baseBranch !== action.baseBranch || latestBase !== action.baseTip ||
-      JSON.stringify(after) !== JSON.stringify(latest) || afterBase !== latestBase ||
+      compareReadings(readPullRequest(latest), readPullRequest(after)) !== "same" ||
+      afterBase !== latestBase ||
       checkout !== assignment.worktreeDigest || afterCheckout !== checkout ||
       !await source.stopped(assignment)
     ) {
@@ -427,7 +432,7 @@ export async function preparePrHandoff(
   };
   // Selecting took time: what holds an older pull request back must still be true now.
   const latest = await live?.reread(target.repository, target.number);
-  if (latest && JSON.stringify(latest) !== JSON.stringify(initial.item)) {
+  if (latest && !sameInspection(initial.item, latest)) {
     throw new DirectorRefusal(
       "conflict",
       "The pull request changed during this start; refresh the queue again",
@@ -451,7 +456,10 @@ export async function preparePrHandoff(
   );
   try {
     const current = await inspect();
-    if (JSON.stringify(current) !== JSON.stringify(initial)) throw new Error("PR evidence changed");
+    if (
+      !sameInspection(initial.item, current.item) || current.digest !== initial.digest ||
+      JSON.stringify(current.selection) !== JSON.stringify(initial.selection)
+    ) throw new Error("PR evidence changed");
   } catch {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options);
     throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");

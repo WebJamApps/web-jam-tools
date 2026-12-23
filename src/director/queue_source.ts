@@ -1,7 +1,7 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
 import { gitLine, gitText } from "./git_output.ts";
 import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
-import { BranchCheckError, ReportedBaseRefreshError } from "./branch_target.ts";
+import { BranchCheckError, ReportedBaseRefreshError, sourceBranchMoved } from "./branch_target.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest } from "./pr_reading.ts";
@@ -147,14 +147,12 @@ export function githubQueueSource(
         const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
         const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
-          (checkout.claim.headBranch === undefined ||
-            checkout.claim.headBranch === pullRequest.headBranch) &&
+          !sourceBranchMoved(checkout.claim.headBranch, pullRequest.headBranch) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.baseBranch === pullRequest.baseBranch;
         const ownReservation = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           ["reserved", "fetching"].includes(checkout.claim.status) &&
-          (checkout.claim.headBranch === undefined ||
-            checkout.claim.headBranch === pullRequest.headBranch) &&
+          !sourceBranchMoved(checkout.claim.headBranch, pullRequest.headBranch) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.head === pullRequest.head &&
           checkout.claim.baseBranch === pullRequest.baseBranch;
@@ -182,8 +180,7 @@ export function githubQueueSource(
         if (
           allowOwnPrClaim && !owners.length && !!staleCheckoutId && checkout?.runId === runId &&
           checkout.claim.id === staleCheckoutId && checkout.claim.head !== pullRequest.head &&
-          (checkout.claim.headBranch === undefined ||
-            checkout.claim.headBranch === pullRequest.headBranch) &&
+          !sourceBranchMoved(checkout.claim.headBranch, pullRequest.headBranch) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.baseBranch === pullRequest.baseBranch
         ) {
@@ -406,7 +403,14 @@ export function githubQueueSource(
           const known = facts.pullRequest ?? pullRequest;
           const latest = await pullRequests.read(repository, number, known);
           const found = compareReadings(readPullRequest(known), readPullRequest(latest));
-          if (found === "changed") throw new BranchCheckError("prRefsChanged");
+          // The claim holds the pull request only while no answer names another source branch.
+          const claimed = ownCheckout || ownReservation || ownStaleCheckout
+            ? checkout!.claim.headBranch
+            : undefined;
+          if (
+            found === "changed" ||
+            sourceBranchMoved(claimed, known.headBranch ?? latest.headBranch)
+          ) throw new BranchCheckError("prRefsChanged");
           if (found === "unreadable") throw new BranchCheckError("prMetadataIncomplete");
           if (await pullRequests.baseTip(repository, pullRequest.baseBranch) !== baseTip) {
             throw new BranchCheckError("prRefsChanged");

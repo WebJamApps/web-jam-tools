@@ -18,18 +18,13 @@ export interface PullRequest {
   headRepository: string | null;
   headBranch?: string;
   head: string;
+  /** Empty when the answer named no target branch that can be read. */
   baseBranch: string;
   base: string;
 }
 
 function nonempty(value: unknown): string {
   if (typeof value !== "string" || !value.trim()) throw new Error("Missing pull request field");
-  return value;
-}
-
-/** Git allows names made of Unicode spaces, so a name is required here but never trimmed. */
-function branchName(value: unknown): string {
-  if (!isRecordedBranch(value)) throw new Error("Missing pull request field");
   return value;
 }
 
@@ -62,9 +57,10 @@ function parse(value: unknown, repository: string): PullRequest {
     draft: row.draft,
     owner: nonempty(object(row.user).login),
     headRepository: head.repo === null ? null : nonempty(object(head.repo).full_name),
-    ...(head.ref !== undefined ? { headBranch: branchName(head.ref) } : {}),
+    ...(isRecordedBranch(head.ref) ? { headBranch: head.ref } : {}),
     head: nonempty(head.sha),
-    baseBranch: branchName(base.ref),
+    // One unreadable name must not reject the whole list, so it blocks only its pull request.
+    baseBranch: isRecordedBranch(base.ref) ? base.ref : "",
     base: nonempty(base.sha),
   };
   issueKey({ repo: repository, number: result.number });

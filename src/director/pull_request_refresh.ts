@@ -38,7 +38,7 @@ function validate(pr: PullRequest, repository: string): void {
     !["open", "closed", "merged"].includes(pr.state) || typeof pr.draft !== "boolean" ||
     !pr.title?.trim() || !pr.owner?.trim() || !/^[0-9a-f]{40}$/i.test(pr.head) ||
     !/^[0-9a-f]{40}$/i.test(pr.base) ||
-    !isRecordedBranch(pr.baseBranch) ||
+    (pr.baseBranch !== "" && !isRecordedBranch(pr.baseBranch)) ||
     (pr.headBranch !== undefined && !isRecordedBranch(pr.headBranch)) ||
     (pr.headRepository !== null && !pr.headRepository?.trim())
   ) throw new Error("Incomplete pull request evidence");
@@ -92,6 +92,17 @@ export function validateTrackedPullRequests(
   }
 }
 
+/** Read a pull request whose target the list left unreadable. Without a better answer it blocks. */
+async function namedDirectly(source: PullRequestSource, listed: PullRequest): Promise<PullRequest> {
+  try {
+    const direct = await source.read(listed.repository, listed.number);
+    validate(direct, listed.repository);
+    return direct.number === listed.number && direct.state === "open" ? direct : listed;
+  } catch {
+    return listed;
+  }
+}
+
 /** A failed list or direct read rejects the refresh, preserving the previous record. */
 export async function refreshPullRequests(
   source: PullRequestSource,
@@ -124,11 +135,12 @@ export async function refreshPullRequests(
   }
   const result: TrackedPullRequest[] = [];
   const tips = new Map<string, Promise<string>>();
-  for (const [number, pr] of current) {
-    if (pr.state !== "open") {
-      result.push({ pullRequest: pr });
+  for (const [number, listed] of current) {
+    if (listed.state !== "open") {
+      result.push({ pullRequest: listed });
       continue;
     }
+    const pr = isBranchName(listed.baseBranch) ? listed : await namedDirectly(source, listed);
     let baseTip: string;
     try {
       if (!isBranchName(pr.baseBranch)) throw new Error("Invalid target branch");

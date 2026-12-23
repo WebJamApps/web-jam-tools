@@ -77,11 +77,12 @@ export async function repairSnapshot(
 ): Promise<RepairPushSnapshot> {
   const verified = await verifyDirectorRepair(request.runId, request.target, request.repoDir, deps);
   const run = deps.runGit ?? git;
-  const call = async (...args: string[]) => {
+  const output = async (...args: string[]) => {
     const result = await run(args, request.repoDir);
     if (result.code !== 0) throw new Error(`Git could not verify ${args[0]}`);
-    return gitLine(result.stdout);
+    return result.stdout;
   };
+  const call = async (...args: string[]) => gitLine(await output(...args));
   const origin = await call("remote", "get-url", "--push", "--all", "origin");
   const repo = githubRepository(origin);
   if (!repo || repo.toLowerCase() !== request.target.repository.toLowerCase()) {
@@ -118,7 +119,7 @@ export async function repairSnapshot(
   const localCommit = await call("rev-parse", "--verify", "HEAD^{commit}");
   if (!oid(localCommit)) throw new Error("The local commit cannot be verified");
   const baseRef = `refs/heads/${pr.baseRefName}`;
-  const baseTip = remoteCommit(await call("ls-remote", "--heads", "origin", baseRef), baseRef);
+  const baseTip = remoteCommit(await output("ls-remote", "--heads", "origin", baseRef), baseRef);
   if (!oid(baseTip) || baseTip !== request.prepared.baseCommit) {
     throw new Error("The live target branch cannot be verified");
   }
@@ -127,7 +128,7 @@ export async function repairSnapshot(
   }
   await call("merge-base", "--is-ancestor", baseTip, localCommit);
   const ref = `refs/heads/${pr.headRefName}`;
-  const remoteHead = remoteCommit(await call("ls-remote", "--heads", "origin", ref), ref);
+  const remoteHead = remoteCommit(await output("ls-remote", "--heads", "origin", ref), ref);
   if (!oid(remoteHead) || remoteHead !== pr.headRefOid) {
     throw new Error("The remote ref and live pull request head do not agree");
   }

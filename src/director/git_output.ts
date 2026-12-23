@@ -10,8 +10,11 @@ export const gitText = (bytes: Uint8Array): string =>
 /** Git's output without the newline that ends it. */
 export const gitLine = (output: string): string => output.replace(/\n$/, "");
 
-/** The commit that `git ls-remote` names for exactly this ref, when it names nothing else. */
+/**
+ * The commit that `git ls-remote` names for exactly this ref, when it names nothing else. Pass its
+ * output as printed: one line that holds the commit, a tab and the ref.
+ */
 export function remoteCommit(output: string, ref: string): string | undefined {
-  const [commit, name, ...more] = gitLine(output).split(/[\t\n]/);
-  return name === ref && !more.length ? commit : undefined;
+  const line = /^([0-9a-f]{40}|[0-9a-f]{64})\t([^\t\n]+)\n?$/.exec(output);
+  return line?.[2] === ref ? line[1] : undefined;
 }

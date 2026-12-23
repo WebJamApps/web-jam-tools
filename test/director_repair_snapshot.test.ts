@@ -1,3 +1,4 @@
+import { remoteCommit } from "../src/director/git_output.ts";
 import { repairSnapshot } from "../src/director/repair_snapshot.ts";
 import { assertRejects } from "@std/assert";
 import {
@@ -16,6 +17,28 @@ const coord = "aaaaaaaa-1111-4111-8111-111111111111",
 function eq(a: unknown, b: unknown) {
   if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("values differ");
 }
+/** Answers for one ref that are no single `git ls-remote` line. */
+const badRefLines = (sha: string, ref: string) => [
+  `${sha}\n${ref}\n`,
+  `${sha} ${ref}\n`,
+  `${sha}\t${ref}\n\n`,
+  `\n${sha}\t${ref}\n`,
+  `${sha}\t${ref}\t\n`,
+  `${sha}\t\t${ref}\n`,
+  `${sha}\t${ref}\r\n`,
+  `${sha}\t${ref}\n${sha}\t${ref}\n`,
+  `${sha.toUpperCase()}\t${ref}\n`,
+  `${sha.slice(1)}\t${ref}\n`,
+  `${sha}\t${ref}x\n`,
+];
+Deno.test("a remote ref is one line with a commit, a tab and the exact ref", () => {
+  const ref = "refs/heads/feature";
+  for (const end of ["", "\n"]) eq(remoteCommit(`${a}\t${ref}${end}`, ref), a);
+  eq(remoteCommit(`${a}\trefs/heads/\u2003\n`, "refs/heads/\u2003"), a);
+  for (const bad of badRefLines(a, ref)) {
+    if (remoteCommit(bad, ref) !== undefined) throw new Error(JSON.stringify(bad));
+  }
+});
 Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", async () => {
   const root = await Deno.makeTempDir();
   try {
@@ -174,6 +197,20 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       eq([localBranch, targetBranch], [local, source]);
     }
     await assertRejects(() => spaced("fix-pr/12\u2003"), Error, "local branch");
+    // Each of the two refs must come back as one complete line.
+    for (const [ref, sha] of [["refs/heads/dev", c], ["refs/heads/feature", b]]) {
+      for (const stdout of badRefLines(sha, ref)) {
+        await assertRejects(() =>
+          repairSnapshot(request, {
+            ...deps,
+            runGit: (args) =>
+              args[0] === "ls-remote" && args.at(-1) === ref
+                ? Promise.resolve({ code: 0, stdout })
+                : git(args),
+          })
+        );
+      }
+    }
     for (
       const [command, value, message] of [
         ["symbolic-ref", "other-branch", "local branch"],

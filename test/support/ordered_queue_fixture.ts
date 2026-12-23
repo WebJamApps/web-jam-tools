@@ -96,6 +96,22 @@ export const reviewTarget = (number: number) => ({
   instructions: "Review independently.",
 });
 
+/** Answers for a clone that can hold every new repair except those whose branch already exists. */
+export const repairPlace = (taken: ReadonlySet<number>) => ({
+  absent: () => Promise.resolve(true),
+  verify: () => Promise.resolve("d".repeat(64)),
+  realPath: (path: string | URL) => Promise.resolve(String(path)),
+  git: (cwd: string, args: string[]) => {
+    const answers: Record<string, string> = {
+      remote: `https://github.com/${ORDERED_REPO}.git`,
+      "rev-parse": args[1] === "--verify" ? "a".repeat(40) : "/tmp/common-git",
+      "symbolic-ref": `fix-pr/${cwd.split("-").at(-1)}`,
+    };
+    const free = args[0] === "show-ref" && !taken.has(Number(args.at(-1)!.split("/").at(-1)));
+    return Promise.resolve({ code: free ? 1 : 0, stdout: answers[args[0]] ?? "" });
+  },
+});
+
 /** Start an oldest-first run over those pull requests. */
 export const withOrderedRun = (
   test: (

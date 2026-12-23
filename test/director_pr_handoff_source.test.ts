@@ -73,9 +73,11 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       base,
       baseBranch: "dev",
     };
+    let reads = 0;
     const prs = {
       open: () => Promise.resolve([pr]),
-      read: () => Promise.resolve(pr),
+      // Every other answer leaves the source branch out.
+      read: () => Promise.resolve(++reads % 2 ? { ...pr, headBranch: "feature" } : pr),
       baseTip: () => Promise.resolve(base),
     };
     await refreshPullRequestRun(run.runId, prs, director);
@@ -111,6 +113,9 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
     let reviewedCommit = "d".repeat(40);
     let queueReviews: unknown[] = [];
+    // Another signed review of the same moment, which leaves unclear which one is the newest.
+    const submittedAt = new Date(Date.now() + 10_000).toISOString();
+    let tied: string[] = [];
     const queue = {
       inspect: () =>
         Promise.resolve({
@@ -155,11 +160,10 @@ Deno.test("production handoff accepts only a review of its captured head and bas
             headRepository: { nameWithOwner: repo },
             baseRefName: "dev",
             baseRefOid: base,
-            reviews: [{
-              body,
-              submittedAt: new Date().toISOString(),
-              commit: { oid: reviewedCommit },
-            }],
+            reviews: [
+              ...tied.map((body) => ({ body, submittedAt, commit: { oid: head } })),
+              { body, submittedAt, commit: { oid: reviewedCommit } },
+            ],
             comments: [],
           }),
         ),
@@ -218,6 +222,13 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       Error,
       "already reached GitHub",
     );
+    tied = [body.replace("✅ Passed", "✅ Read")];
+    await assertRejects(
+      () => finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director),
+      Error,
+      "current signed review by the assigned worker",
+    );
+    tied = [];
     assertEquals(
       (await finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director)).status,
       "completed",

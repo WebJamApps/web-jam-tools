@@ -340,7 +340,9 @@ async function setupRepairWorkerRead(
   const counts = { prReads: 0, tipReads: 0, checkoutChecks: 0 };
 
   const initialSource = {
-    open: () => Promise.resolve([currentPr]),
+    // One list leaves the source branch out, so only the claim knows it.
+    open: () =>
+      Promise.resolve([mode === "plaintext" ? { ...currentPr, headBranch: undefined } : currentPr]),
     read: () => Promise.resolve(currentPr),
     baseTip: () => Promise.resolve(oldTip),
   };

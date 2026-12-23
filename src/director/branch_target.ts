@@ -60,6 +60,13 @@ export const isBranchName = (value: unknown): value is string =>
 export const isRecordedBranch = (value: unknown): value is string =>
   isBranchName(value) || typeof value === "string" && value.trim() !== "";
 
+/**
+ * Whether two names for the source branch of one pull request differ. An answer that left the name
+ * out, or gave one that Git refuses, says nothing about it, so only two real names show a move.
+ */
+export const sourceBranchMoved = (known?: string, named?: string): boolean =>
+  isBranchName(known) && isBranchName(named) && known !== named;
+
 /** Whether an error reports a change during the reads, which a new read resolves. */
 export const evidenceChanged = (error: unknown): boolean =>
   error instanceof ChangedEvidenceError || error instanceof ReportedBaseRefreshError ||

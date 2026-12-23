@@ -114,13 +114,9 @@ export function githubPrAttributionSource(): PrAttributionSource {
         if (new Set(prCommits).size !== prCommits.length) {
           throw new Error("PR commit evidence is malformed");
         }
-        if (!prCommits.includes(before.head)) {
-          throw new ChangedEvidenceError("PR commit range changed");
-        }
-        if (prCommits.at(-1) !== before.head) {
-          throw new Error("PR commit evidence is malformed");
-        }
-        if (before.base !== baseTip) {
+        // A list that does not end at the head is incomplete, unless a new read shows a new head.
+        const complete = prCommits.at(-1) === before.head;
+        if (complete && before.base !== baseTip) {
           const baseCompare = await ghJson([
             "api",
             `repos/${ref.repo}/compare/${before.base}...${baseTip}`,
@@ -129,14 +125,17 @@ export function githubPrAttributionSource(): PrAttributionSource {
           ], "Reported base comparison is unavailable");
           compareBaseToTip(baseCompare, before.base, baseTip);
         }
-        const headCompare = await ghJson([
-          "api",
-          `repos/${ref.repo}/compare/${baseTip}...${before.head}`,
-          "--method",
-          "GET",
-        ], "Branch ancestry comparison is unavailable");
-        compareTipToHead(headCompare, baseTip, before.head);
-        const commits = extractCompareCommits(headCompare, before.head);
+        let commits: string[] = [];
+        if (complete) {
+          const headCompare = await ghJson([
+            "api",
+            `repos/${ref.repo}/compare/${baseTip}...${before.head}`,
+            "--method",
+            "GET",
+          ], "Branch ancestry comparison is unavailable");
+          compareTipToHead(headCompare, baseTip, before.head);
+          commits = extractCompareCommits(headCompare, before.head);
+        }
         const comments = details.comments.map((raw: unknown) => {
           if (!raw || typeof raw !== "object") throw new Error("PR comment is malformed");
           const comment = raw as Record<string, unknown>;
@@ -161,6 +160,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
           if (attempt === 0) continue;
           throw new ChangedEvidenceError("PR refs changed during attribution");
         }
+        if (!complete) throw new Error("PR commit evidence is incomplete");
         return {
           ref,
           head: before.head,
@@ -221,8 +221,10 @@ export async function challengePrAttribution(
       assignment.pullRequest?.number === ref.number
     );
   if (!covered) throw new Error("The pull request is outside this run");
-  const facts = await source.read(ref);
-  if (issueKey(facts.ref) !== key) throw new Error("The pull request target changed");
+  const read = await source.read(ref);
+  if (issueKey(read.ref) !== key) throw new Error("The pull request target changed");
+  // The judgment is bound to these facts, so the order of GitHub's list must not end it.
+  const facts = { ...read, comments: read.comments.toSorted((a, b) => a.id < b.id ? -1 : 1) };
   const signed: Array<{ source: string; author: string; label: string }> = [];
   const original = signature(facts.body, "Work");
   if (original) {

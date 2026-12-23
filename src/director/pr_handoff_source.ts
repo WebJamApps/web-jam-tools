@@ -1,7 +1,12 @@
 /** Production evidence for a guarded, independent PR review handoff. */
 import { launchReservations } from "./codex_reservation_override.ts";
 import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
-import { ChangedEvidenceError, compareBaseToTip, isCommitSha } from "./branch_target.ts";
+import {
+  ChangedEvidenceError,
+  compareBaseToTip,
+  isCommitSha,
+  sourceBranchMoved,
+} from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
 import {
@@ -916,7 +921,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         });
         const reviewedAt = review ? Date.parse(review.timestamp) : NaN;
         if (
-          !review || matches.length !== 1 || !Number.isFinite(reviewedAt) ||
+          !review || matches.length !== 1 ||
+          !Number.isFinite(reviewedAt) ||
           reviewedAt < Date.parse(handoff.intendedAt) ||
           reviewedAt > (options.now?.() ?? new Date()).getTime() + 30_000 ||
           !review.body.trimEnd().endsWith(`🤖 Reviewed by ${author}`)
@@ -942,7 +948,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           latest.number !== assignment.number || latest.head !== action.head ||
           latest.state !== "open" || latest.baseBranch !== action.baseBranch ||
           latest.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
-          latest.headBranch !== before.headBranch || base !== action.baseTip
+          sourceBranchMoved(result.headRefName, latest.headBranch) || base !== action.baseTip
         ) throw new Error("The reviewed refs changed");
         if (latest.base !== before.base) {
           if (attempt === 0) continue;

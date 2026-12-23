@@ -555,6 +555,24 @@ Deno.test("director:resolve-repair enforces observation, live refs, TOCTOU, cros
     await saveRecord(dispatched, { stateDir });
     currentPr = { ...pr };
 
+    // Git's answer for a remote ref must be one line that a tab separates.
+    const path = Deno.env.get("PATH")!, bin = join(root, "bin");
+    await Deno.mkdir(bin);
+    try {
+      for (const [change, ok] of [["cat", true], ["tr '\\t' '\\n'", false], ["sed G", false]]) {
+        await Deno.writeTextFile(
+          join(bin, "git"),
+          `#!/bin/sh\nPATH='${path}'\nif [ "$1" = ls-remote ]; then git "$@" | ${change}; else exec git "$@"; fi\n`,
+          { mode: 0o755 },
+        );
+        Deno.env.set("PATH", `${bin}:${path}`);
+        const found = await resolveTargetCli(args, { directorOptions, runGh });
+        assertEquals(found.ok, ok, `${change}`);
+      }
+    } finally {
+      Deno.env.set("PATH", path);
+    }
+
     // 9. Moved remote branch (new commit pushed to origin/feature) -> MUST refuse.
     const pusher = join(root, "pusher");
     await git(root, ["clone", origin, pusher]);

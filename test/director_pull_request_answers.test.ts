@@ -7,135 +7,22 @@ import {
   evidenceChanged,
   isBranchName,
 } from "../src/director/branch_target.ts";
-import { preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { githubPullRequests } from "../src/director/pull_requests.ts";
-import { githubQueueFacts } from "../src/director/queue_github.ts";
-import { refreshReviewQueue } from "../src/director/queue_run.ts";
-import { githubQueueSource } from "../src/director/queue_source.ts";
 import { parseRunRecord } from "../src/director/record.ts";
 import { refreshPullRequestRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
+import { withOrderedRun } from "./support/ordered_queue_fixture.ts";
 import {
-  ORDERED_BASE,
-  ORDERED_REPO,
-  reviewTarget,
-  withOrderedRun,
-} from "./support/ordered_queue_fixture.ts";
-
-type Row = Record<string, unknown>;
-type Path = (string | number)[];
-const HEAD = "a".repeat(40), OTHER = "c".repeat(40), AT = "2026-12-23T10:00:00Z";
-const SIGNED = "## PR Review Summary\n**🛑 Changes**\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
-const rest = (): Row => ({
-  number: 1,
-  title: "PR 1",
-  state: "open",
-  draft: false,
-  merged_at: null,
-  created_at: "2020-01-01T00:00:00Z",
-  user: { login: "author" },
-  head: { sha: HEAD, ref: "feature", repo: { full_name: ORDERED_REPO } },
-  base: { sha: ORDERED_BASE, ref: "dev", repo: { full_name: ORDERED_REPO } },
-});
-const details = (): Row => ({
-  number: 1,
-  state: "OPEN",
-  headRefOid: HEAD,
-  headRefName: "feature",
-  headRepository: { nameWithOwner: ORDERED_REPO },
-  baseRefName: "dev",
-  baseRefOid: ORDERED_BASE,
-  mergeable: "MERGEABLE",
-  reviews: [
-    { body: SIGNED, submittedAt: AT, state: "COMMENTED", commit: { oid: OTHER } },
-    { body: "Fine", submittedAt: AT, state: "COMMENTED", commit: { oid: OTHER } },
-  ],
-  comments: [{ body: "One", createdAt: AT }, { body: "Two", createdAt: AT }],
-  statusCheckRollup: [
-    { __typename: "StatusContext", context: "build", state: "SUCCESS" },
-    { __typename: "CheckRun", name: "lint", status: "IN_PROGRESS", conclusion: "" },
-  ],
-});
-const compared = (): Row => ({
-  base_commit: { sha: ORDERED_BASE },
-  merge_base_commit: { sha: ORDERED_BASE },
-  status: "ahead",
-});
-
-const at = (whole: Row, path: Path) =>
-  path.reduce<unknown>((value, key) => (value as Row)[key], whole);
-/** The same answer with one value replaced, or left out. */
-function broken(make: () => Row, path: Path, value: unknown): Row {
-  const whole = make(), parent = at(whole, path.slice(0, -1)) as Row;
-  if (value === undefined) delete parent[path.at(-1)!];
-  else parent[path.at(-1)!] = value;
-  return whole;
-}
-function* paths(value: unknown, path: Path = []): Generator<Path> {
-  if (path.length) yield path;
-  if (value && typeof value === "object") {
-    for (const [key, inner] of Object.entries(value)) yield* paths(inner, [...path, key]);
-  }
-}
-
-/** The ordered queue whose oldest pull request is read from answers that a test can replace. */
-const withAnswers = (
-  test: (run: {
-    answers: Partial<Record<"rest1" | "rest2" | "details1" | "details2" | "compare", unknown>>;
-    inspect: () => Promise<unknown>;
-    reason: () => Promise<string>;
-    startNewer: () => Promise<unknown>;
-  }) => Promise<void>,
-) =>
-  withOrderedRun(async ({ id, options, source }) => {
-    const answers: Parameters<typeof test>[0]["answers"] = {};
-    let restReads = 0, detailReads = 0;
-    const answer = (args: string[]) => {
-      if (args[0] === "pr") {
-        return ++detailReads === 1 ? answers.details1 ?? details() : answers.details2 ?? details();
-      }
-      if (args[1].includes("/pulls/")) {
-        return ++restReads === 1 ? answers.rest1 ?? rest() : answers.rest2 ?? rest();
-      }
-      if (args[1].includes("/commits/")) return { sha: ORDERED_BASE };
-      if (args[1].includes("/compare/")) return answers.compare ?? compared();
-      return { permissions: { push: true } };
-    };
-    const reply = (stdout: string) => Promise.resolve({ code: 0, stdout, stderr: "" });
-    const live = githubQueueSource(
-      id,
-      options,
-      githubPullRequests((args) => reply(JSON.stringify(answer(args)))),
-      undefined,
-      false,
-      (pr, tip, record, home) =>
-        githubQueueFacts(pr, tip, record, home, (command, args) =>
-          reply(
-            command === "gh"
-              ? JSON.stringify(answer(args))
-              : args[0] === "remote"
-              ? `https://github.com/${ORDERED_REPO}.git`
-              : `worktree /tmp/unrelated\0HEAD ${"d".repeat(40)}\0branch refs/heads/dev\0\0`,
-          )),
-    );
-    const inspect = () => {
-      restReads = detailReads = 0;
-      return live.inspect(ORDERED_REPO, 1);
-    };
-    const mixed = {
-      ...source,
-      inspect: (repository: string, number: number) =>
-        number === 1 ? inspect() : source.inspect(repository, number),
-    };
-    await test({
-      answers,
-      inspect,
-      reason: async () =>
-        (await refreshReviewQueue(id, mixed, undefined, options)).items
-          .find((item) => item.number === 1)!.reason,
-      startNewer: () => preparePrHandoff(id, reviewTarget(2), mixed, options),
-    });
-  });
+  broken,
+  compared,
+  details,
+  HEAD,
+  OTHER,
+  type Path,
+  paths,
+  rest,
+  type Row,
+  withAnswers,
+} from "./support/pull_request_answers.ts";
 
 /** Whether a value is another one that GitHub could really send for this field. */
 function names(path: Path, value: unknown): boolean {
@@ -197,6 +84,10 @@ Deno.test("a real change in the last answer counts beside bad data in any other 
           assert(evidenceChanged(error), `${path} with ${other} = ${JSON.stringify(bad)}`);
         }
       }
+      // An unreadable owner is no other owner, also in an answer that is too malformed to use.
+      const owner = () => broken(rest, ["user", "login"], "bad name");
+      answers.rest2 = broken(owner, ["title"], null);
+      assert(!evidenceChanged(await assertRejects(inspect, Error)));
       for (const repo of ["other/project", "WebJamApps/web-jam-back"]) {
         answers.rest2 = broken(
           () => broken(rest, path, value),
@@ -242,6 +133,10 @@ Deno.test("a list says the same in any order, and its real changes count", () =>
     assertEquals(await second("reviews", ([, other]) => [spelled, other]), false);
     const draft = { ...review, body: "", submittedAt: null, state: "PENDING" };
     assertEquals(await second("reviews", (rows) => [...rows, draft]), true);
+    // A signed review needs its time, because that decides which findings are current.
+    const reviews = [...details().reviews as Row[], { ...draft, body: review.body }];
+    answers.details2 = broken(details, ["reviews"], reviews);
+    assert(!evidenceChanged(await assertRejects(inspect, Error)));
   }));
 
 Deno.test("a branch that only the details named is still compared with the last answer", () =>
@@ -311,6 +206,11 @@ Deno.test("a saved run needs target and source branches that are text", () =>
       for (const good of ["dev", "\u2003", "a\u00a0b"]) parse(field, good)();
       for (const bad of [42, {}, ["dev"], " ", "", null, true]) {
         for (const blocked of [false, true]) {
+          // A blocked item can have no known target, which no Git name can be taken for.
+          if (field === "baseBranch" && bad === "" && blocked) {
+            parse(field, bad, blocked)();
+            continue;
+          }
           await assertRejects(
             () => Promise.resolve().then(parse(field, bad, blocked)),
             Error,

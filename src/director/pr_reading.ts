@@ -8,6 +8,8 @@ import { isoTimestampMs, selectCurrentReviewFindings } from "../fix-pr/review_fi
 import { isBranchName, isCommitSha } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 import type { PullRequest } from "./pull_requests.ts";
+import type { ReviewEvidence } from "./review_decision.ts";
+import type { QueueItemEvidence } from "./review_queue.ts";
 
 type Field =
   | "title"
@@ -203,13 +205,19 @@ export function readPullRequest(pr: PullRequest): PullRequestReading {
 /** The same pull request with the source branch that a detail read named, for the next comparison. */
 export function withSourceBranch(pr: PullRequest, details: PullRequestReading): PullRequest {
   const { headBranch } = details.fields;
-  return headBranch ? { ...pr, headBranch } : pr;
+  if (!headBranch) return pr;
+  // Some checks hash a pull request, so the name takes the place that it has in a complete answer.
+  const { head, baseBranch, base, ...rest } = pr;
+  return { ...rest, headBranch, head, baseBranch, base };
 }
+
+/** Fields whose unreadable value the queue judges by itself, because a repair may not need them. */
+const OPTIONAL: readonly Field[] = ["mergeable", "checks"];
 
 /**
  * Compare the fields that both reads ask for. A proven change counts before anything unreadable, and
- * a field that only one of them could read leaves the comparison unreadable. An answer about another
- * pull request says nothing about this one.
+ * a field that either could not read leaves the comparison unreadable. An answer about another pull
+ * request says nothing about this one.
  */
 export function compareReadings(
   before: PullRequestReading,
@@ -226,5 +234,36 @@ export function compareReadings(
   if (changed.length) {
     return changed.every(([field]) => field === "base") ? "base-changed" : "changed";
   }
-  return pairs.some(([, old, now]) => !old !== !now) ? "unreadable" : "same";
+  return pairs.some(([field, old, now]) =>
+      !old !== !now || !old && !OPTIONAL.includes(field as Field)
+    )
+    ? "unreadable"
+    : "same";
+}
+
+/** One spelling for the same data, whatever the order of its keys. */
+const spelled = (value: unknown) =>
+  JSON.stringify(
+    value,
+    (_, inner) =>
+      inner && typeof inner === "object" && !Array.isArray(inner)
+        ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => a < b ? -1 : 1))
+        : inner,
+  );
+
+/** One spelling for the same review evidence, whatever the order of its reviews and comments. */
+export function spelledReview(evidence: Partial<ReviewEvidence>): string {
+  const { reviews, comments } = record(evidence.findings);
+  const read = [entries(reviews, review), entries(comments, comment)].map(listed);
+  return spelled(read.every(Boolean) ? { ...evidence, findings: read } : evidence);
+}
+
+/** Whether two whole inspections of a pull request found the same, by the rules for two reads. */
+export function sameInspection(before: QueueItemEvidence, latest: QueueItemEvidence): boolean {
+  const others = ({ pullRequest: _, review, ...rest }: QueueItemEvidence) =>
+    spelled([rest, review && spelledReview(review)]);
+  return compareReadings(
+        readPullRequest(before.pullRequest),
+        readPullRequest(latest.pullRequest),
+      ) === "same" && others(before) === others(latest);
 }

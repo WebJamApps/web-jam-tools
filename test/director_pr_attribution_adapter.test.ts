@@ -102,6 +102,15 @@ esac
       await Deno.remove(`${root}/seen`);
       await Deno.writeTextFile(`${root}/change`, "enabled");
       await assertRejects(() => source.read(ref), Error, "refs changed");
+      // The details name the branch that the first read left out, so a later rename shows.
+      const { ref: _, ...nameless } = pr.head;
+      await Deno.writeTextFile(`${root}/pr`, JSON.stringify({ ...pr, head: nameless }));
+      await Deno.writeTextFile(
+        `${root}/changed-pr`,
+        JSON.stringify({ ...pr, head: { ...pr.head, ref: "renamed" } }),
+      );
+      await Deno.remove(`${root}/seen`);
+      await assertRejects(() => source.read(ref), Error, "refs changed");
       await Deno.remove(`${root}/change`);
       await Deno.writeTextFile(
         `${root}/pr`,
@@ -121,7 +130,6 @@ esac
           { baseRefName: "main" },
           { state: "MERGED" },
           { baseRefOid: first },
-          { commits: [{ oid: first }] },
         ]
       ) {
         await Deno.writeTextFile(`${root}/details`, JSON.stringify({ ...details, ...moved }));
@@ -130,6 +138,7 @@ esac
       // Malformed data would be the same on every read, so it is not a change.
       for (
         const malformed of [
+          { commits: [{ oid: first }] },
           { commits: [{ oid: head }, { oid: first }] },
           { commits: [{ oid: first }, { oid: first }, { oid: head }] },
           { commits: [{ oid: head }, { oid: head.toUpperCase() }] },

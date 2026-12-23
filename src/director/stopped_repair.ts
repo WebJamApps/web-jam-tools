@@ -2,7 +2,7 @@
 import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
-import { compareBaseToTip, compareTipToHead } from "./branch_target.ts";
+import { compareBaseToTip, compareTipToHead, sourceBranchMoved } from "./branch_target.ts";
 import { verifyRepairWorktree } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubQueueSource } from "./queue_source.ts";
@@ -131,7 +131,8 @@ export async function verifyStoppedRepair(
     assignment.handoffs.at(-1)?.verifiedTarget?.branch ?? tracked?.pullRequest.headBranch;
   if (
     !originalBranch || ["dev", "main"].includes(originalBranch) || /^[+-]/.test(originalBranch) ||
-    (tracked && (tracked.obstacle || tracked.pullRequest.headBranch !== originalBranch ||
+    (tracked && (tracked.obstacle ||
+      sourceBranchMoved(originalBranch, tracked.pullRequest.headBranch) ||
       tracked.pullRequest.head !== action.head ||
       tracked.pullRequest.baseBranch !== action.baseBranch)) ||
     (!tracked && !claim[0].headBranch && !assignment.handoffs.at(-1)?.verifiedTarget?.branch)

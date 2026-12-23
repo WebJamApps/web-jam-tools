@@ -113,7 +113,9 @@ for (
         baseBranch: "dev",
       };
       const initialSource = {
-        open: () => Promise.resolve([oldPr]),
+        // One list leaves the source branch out, so only the claim knows it.
+        open: () =>
+          Promise.resolve([mode === "initial" ? { ...oldPr, headBranch: undefined } : oldPr]),
         read: () => Promise.resolve(oldPr),
         baseTip: () => Promise.resolve(oldTip),
       };

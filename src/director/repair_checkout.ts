@@ -3,7 +3,8 @@ import { gitLine, gitText } from "./git_output.ts";
 import { dirname, join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
-import { compareBaseToTip } from "./branch_target.ts";
+import { compareBaseToTip, sourceBranchMoved } from "./branch_target.ts";
+import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, type QueueSource, refreshForStart } from "./queue_run.ts";
@@ -238,7 +239,7 @@ export async function prepareRepairCheckout(
   let phase: "reserved" | "fetching" | "creating" = "reserved";
   try {
     const current = await source.inspect(repository, number);
-    if (JSON.stringify(current) !== JSON.stringify(initial)) {
+    if (!sameInspection(initial, current)) {
       throw new Error("The PR changed before checkout");
     }
     const runGit = dependencies.git ?? git, branch = `fix-pr/${number}`;
@@ -256,7 +257,7 @@ export async function prepareRepairCheckout(
         live.repository.toLowerCase() !== repository.toLowerCase() || live.number !== number ||
         live.state !== "open" || live.draft !== (claim.draft === true) ||
         live.head !== claim.head ||
-        (claim.headBranch !== undefined && live.headBranch !== claim.headBranch) ||
+        sourceBranchMoved(claim.headBranch, live.headBranch) ||
         live.baseBranch !== claim.baseBranch ||
         live.headRepository?.toLowerCase() !== repository.toLowerCase() ||
         await source.pullRequests!.baseTip(repository, claim.baseBranch) !== claim.baseTip
@@ -272,7 +273,7 @@ export async function prepareRepairCheckout(
         state.worker !== "stopped" || state.worktree !== "unchanged" ||
         await verifyRepairCheckout(repository, number, path, claim.head, options, dependencies) !==
           digest ||
-        JSON.stringify(await source.inspect(repository, number)) !== JSON.stringify(initial)
+        !sameInspection(initial, await source.inspect(repository, number))
       ) {
         throw new Error("The existing repair checkout changed during inspection");
       }
@@ -447,7 +448,8 @@ export function liveUnusedRepairRelease(
     if (
       live.state !== "open" || live.repository.toLowerCase() !== repository.toLowerCase() ||
       live.number !== number || live.headRepository?.toLowerCase() !== repository.toLowerCase() ||
-      live.headBranch !== claim.headBranch || live.baseBranch !== claim.baseBranch ||
+      sourceBranchMoved(claim.headBranch, live.headBranch) ||
+      live.baseBranch !== claim.baseBranch ||
       live.draft !== !!claim.draft || live.head === claim.head
     ) return false;
     const baseTip = await source.pullRequests.baseTip(repository, live.baseBranch);
@@ -543,9 +545,7 @@ export async function reconcileRepairCheckout(
       );
       if (
         !tracked || tracked.obstacle || tracked.pullRequest.baseBranch !== claim.baseBranch ||
-        (tracked.pullRequest.headBranch !== undefined &&
-          rawBefore.pullRequest.headBranch !== undefined &&
-          tracked.pullRequest.headBranch !== rawBefore.pullRequest.headBranch)
+        sourceBranchMoved(tracked.pullRequest.headBranch, rawBefore.pullRequest.headBranch)
       ) {
         throw new Error("The original repair references cannot be verified");
       }
@@ -568,10 +568,11 @@ export async function reconcileRepairCheckout(
         !/^[0-9a-f]{40}$/i.test(liveTip) ||
         live.baseBranch !== claim.baseBranch ||
         live.headRepository?.toLowerCase() !== claim.repository.toLowerCase() ||
-        (claim.headBranch !== undefined && live.headBranch !== claim.headBranch) ||
+        sourceBranchMoved(claim.headBranch, live.headBranch) ||
         pr.repository.toLowerCase() !== live.repository.toLowerCase() ||
         pr.number !== live.number || pr.state !== live.state || pr.draft !== live.draft ||
-        pr.head !== live.head || pr.headBranch !== live.headBranch ||
+        pr.head !== live.head || sourceBranchMoved(pr.headBranch, live.headBranch) ||
+        sourceBranchMoved(claim.headBranch, pr.headBranch) ||
         pr.baseBranch !== live.baseBranch || pr.base !== live.base ||
         pr.headRepository !== live.headRepository ||
         item.currentBaseTip !== liveTip ||
@@ -666,14 +667,17 @@ export async function reconcileRepairCheckout(
       }
     };
     const initial = await inspectChangedSource(rawBefore);
+    const moved = (current: typeof initial) =>
+      compareReadings(readPullRequest(initial.live), readPullRequest(current.live)) !== "same" ||
+      current.liveTip !== initial.liveTip || !sameInspection(initial.item, current.item);
     const recheck = async () => {
       const current = await inspectChangedSource();
-      if (JSON.stringify(current) !== JSON.stringify(initial)) {
+      if (moved(current)) {
         throw new Error("The PR changed during unused reservation release");
       }
       await verifyUnusedLocalState();
       const after = await inspectChangedSource();
-      if (JSON.stringify(after) !== JSON.stringify(initial)) {
+      if (moved(after)) {
         throw new Error("The PR changed during unused reservation release");
       }
     };
@@ -712,9 +716,10 @@ export async function reconcileRepairCheckout(
     const original = tracked?.pullRequest, live = before.pullRequest;
     const tip = before.currentBaseTip!;
     if (
-      !tracked || tracked.obstacle || !original?.headBranch || !live.headBranch ||
-      original.headBranch !== live.headBranch || original.head !== claim.head ||
-      (claim.headBranch !== undefined && claim.headBranch !== live.headBranch) ||
+      !tracked || tracked.obstacle || !(original?.headBranch ?? claim.headBranch) ||
+      !live.headBranch || sourceBranchMoved(original?.headBranch, live.headBranch) ||
+      original?.head !== claim.head ||
+      sourceBranchMoved(claim.headBranch, live.headBranch) ||
       original.baseBranch !== claim.baseBranch || original.state !== "open" ||
       original.headRepository?.toLowerCase() !== live.headRepository?.toLowerCase() ||
       !source.pullRequests.compare || !claim.digest
@@ -722,7 +727,7 @@ export async function reconcileRepairCheckout(
     const recheck = async () => {
       const current = await inspect();
       if (
-        JSON.stringify(current) !== JSON.stringify(before) ||
+        !sameInspection(before, current) ||
         await source.pullRequests!.baseTip(claim.repository, claim.baseBranch) !== tip ||
         await verifyRepairCheckout(
             claim.repository,
@@ -742,7 +747,7 @@ export async function reconcileRepairCheckout(
       );
       const after = await inspect();
       if (
-        JSON.stringify(after) !== JSON.stringify(before) ||
+        !sameInspection(before, after) ||
         await source.pullRequests!.baseTip(claim.repository, claim.baseBranch) !== tip ||
         await verifyRepairCheckout(
             claim.repository,
@@ -794,7 +799,7 @@ export async function reconcileRepairCheckout(
   }
   const after = await inspect();
   if (
-    JSON.stringify(before) !== JSON.stringify(after) || (unstarted && !await safeToCancel()) ||
+    !sameInspection(before, after) || (unstarted && !await safeToCancel()) ||
     (digest && digest !== await verifyRepairCheckout(
           claim.repository,
           claim.number,

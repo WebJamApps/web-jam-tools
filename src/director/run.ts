@@ -10,6 +10,7 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
+import { sourceBranchMoved } from "./branch_target.ts";
 import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CodexWorkerIdentity,
@@ -1849,7 +1850,7 @@ export function releaseUnusedRepairCheckout(
         live.baseBranch !== original.baseBranch ||
         live.draft !== (original.draft === true) ||
         live.headRepository?.toLowerCase() !== original.repository.toLowerCase() ||
-        (original.headBranch !== undefined && live.headBranch !== original.headBranch) ||
+        sourceBranchMoved(original.headBranch, live.headBranch) ||
         !/^[0-9a-f]{40}$/i.test(live.head) || live.head === original.head ||
         !/^[0-9a-f]{40}$/i.test(tip)
       ) {
@@ -1997,8 +1998,7 @@ export function reserveRepairCheckout(
             !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
             tracked.pullRequest.draft !== (claim.draft === true) ||
             tracked.pullRequest.head !== claim.head ||
-            (claim.headBranch !== undefined &&
-              tracked.pullRequest.headBranch !== claim.headBranch) ||
+            sourceBranchMoved(claim.headBranch, tracked.pullRequest.headBranch) ||
             tracked.pullRequest.baseBranch !== claim.baseBranch || tracked.baseTip !== claim.baseTip
           ) {
             throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
@@ -2134,8 +2134,7 @@ export function claimPullRequestAction(
           if (
             !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
             tracked.pullRequest.head !== request.prAction!.head ||
-            (checkout?.headBranch !== undefined &&
-              checkout.headBranch !== tracked.pullRequest.headBranch) ||
+            sourceBranchMoved(checkout?.headBranch, tracked.pullRequest.headBranch) ||
             tracked.pullRequest.baseBranch !== request.prAction!.baseBranch ||
             tracked.baseTip !== request.prAction!.baseTip
           ) {

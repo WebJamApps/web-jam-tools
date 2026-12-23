@@ -1,4 +1,5 @@
 /** Capture a stopped PR repair worker's new checkout without trusting its report. */
+import { sourceBranchMoved } from "./branch_target.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -94,7 +95,7 @@ export async function observePrWorktree(
       pr.number !== assignment.pullRequest!.number ||
       pr.state !== "open" ||
       pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
-      (sourceBranch !== undefined && pr.headBranch !== sourceBranch) ||
+      sourceBranchMoved(sourceBranch, pr.headBranch) ||
       pr.baseBranch !== action.baseBranch || base !== action.baseTip ||
       ![action.head, head].includes(pr.head) ||
       !/^[0-9a-f]{64}$/i.test(digest) || await source.head(assignment.worktree!) !== head

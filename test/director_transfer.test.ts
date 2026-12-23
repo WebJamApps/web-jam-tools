@@ -375,6 +375,11 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
   let head = "branch", branch = "branch", base = "d".repeat(40), remoteReadable = true;
   let origin = `https://github.com/${repo}.git`, remoteCalls = 0;
   let inline: unknown = [[]];
+  let lists: Record<"reviews" | "comments" | "statusCheckRollup", unknown[]> = {
+    reviews: [],
+    comments: [],
+    statusCheckRollup: [],
+  };
   const source = githubTransferSource(pickup, undefined, {
     fingerprint: () => Promise.resolve("b".repeat(64)),
     read: (_command, args) => {
@@ -399,9 +404,7 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
             baseRefOid: "0".repeat(40),
             isCrossRepository: false,
             headRepository: { nameWithOwner: repo },
-            reviews: [],
-            comments: [],
-            statusCheckRollup: [],
+            ...lists,
           }),
       );
     },
@@ -422,6 +425,25 @@ Deno.test("live transfer snapshot binds origin, branch, PR, findings and checks 
   origin = `https://github.com/${repo}.git`;
   assertEquals(snapshot.branchHead, "a".repeat(40));
   assertEquals(snapshot.findingsDigest.length, 64);
+  // The digests stay the same for the same entries in any order, and count each entry.
+  const two = [{ body: "One" }, { body: "Two" }], empty = lists;
+  lists = { reviews: two, comments: two, statusCheckRollup: two };
+  inline = [two, [{ body: "Three" }]];
+  const listed = await source.snapshot(assignment);
+  const turned = two.toReversed();
+  lists = { reviews: turned, comments: turned, statusCheckRollup: turned };
+  inline = [[{ body: "Three" }], turned];
+  assertEquals(await source.snapshot(assignment), listed);
+  for (const list of ["reviews", "comments", "statusCheckRollup"] as const) {
+    lists = { reviews: two, comments: two, statusCheckRollup: two, [list]: [...two, two[0]] };
+    const { findingsDigest, checksDigest } = await source.snapshot(assignment);
+    assertEquals(
+      [findingsDigest === listed.findingsDigest, checksDigest === listed.checksDigest],
+      [list === "statusCheckRollup", list !== "statusCheckRollup"],
+    );
+  }
+  lists = empty;
+  inline = [[]];
   const repair = { ...assignment, skill: "fix-pr" as const };
   branch = "fix-pr/50";
   head = "feature";
@@ -948,6 +970,16 @@ Deno.test("PR-shaped repair transfer reconciles its original worker and preserve
       stopped: () => Promise.resolve(true),
       fingerprint: () => Promise.resolve(fingerprint),
     };
+    // A name that Git refuses is no branch, and Git allows one made of Unicode spaces.
+    for (snapshot.localBranch of ["", " ", "bad name", "a..b"]) {
+      await assertRejects(
+        () => prepareOpusTransfer(run.runId, claim.key, settings),
+        Error,
+        "evidence is incomplete",
+      );
+      reads = 0;
+    }
+    snapshot.localBranch = "\u2003";
     await assertRejects(
       () => prepareOpusTransfer(run.runId, claim.key, settings),
       Error,

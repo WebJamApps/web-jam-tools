@@ -1,7 +1,7 @@
 /** A guarded review post is recorded only by its verified assigned worker session. */
 import type { Assignment, RunRecord } from "./record.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
-import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
+import { compareBaseToTip, isCommitSha, sourceBranchMoved } from "./branch_target.ts";
 import { invocationDigest } from "./invocation.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -76,7 +76,7 @@ async function refs(assignment: Assignment, source: PullRequestSource): Promise<
       after.number !== before.number ||
       after.state !== before.state ||
       after.headRepository?.toLowerCase() !== before.headRepository.toLowerCase() ||
-      after.headBranch !== before.headBranch ||
+      sourceBranchMoved(before.headBranch, after.headBranch) ||
       after.head !== action.head ||
       after.baseBranch !== action.baseBranch ||
       !isCommitSha(after.base) ||

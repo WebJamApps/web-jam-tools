@@ -1,5 +1,6 @@
 /** Safely transfer stopped Opus-chain work without losing its previous owner or checkout. */
-import { gitLine, gitText } from "./git_output.ts";
+import { isBranchName } from "./branch_target.ts";
+import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import {
   activeAssignment,
   type Assignment,
@@ -82,7 +83,7 @@ export function githubTransferSource(
         throw new Error("Saved checkout and session are required");
       }
       const cwd = assignment.worktree;
-      const read = async (command: string, args: string[]) => {
+      const output = async (command: string, args: string[]) => {
         if (fixtures) return await fixtures.read(command, args, cwd);
         const result = await new Deno.Command(command, {
           args,
@@ -94,8 +95,9 @@ export function githubTransferSource(
         if (!result.success || result.stdout.length > 8 * 1024 * 1024) {
           throw new Error("Transfer evidence could not be read");
         }
-        return gitLine(gitText(result.stdout));
+        return gitText(result.stdout);
       };
+      const read = async (command: string, args: string[]) => gitLine(await output(command, args));
       const [origin, branch, branchHead, worktreeDigest, review] = await Promise.all([
         read("git", ["remote", "get-url", "origin"]),
         read("git", ["branch", "--show-current"]),
@@ -115,16 +117,12 @@ export function githubTransferSource(
       ) {
         throw new Error("Checkout or reviewer evidence is invalid");
       }
-      const remoteBase = await read("git", [
-        "ls-remote",
-        "--exit-code",
-        "origin",
+      const baseCommit = remoteCommit(
+        await output("git", ["ls-remote", "--exit-code", "origin", "refs/heads/dev"]),
         "refs/heads/dev",
-      ]);
+      );
+      if (!baseCommit) throw new Error("The live base commit is unreadable");
       let metadata: unknown = { pullRequest: null }, findings: unknown = [], checks: unknown = [];
-      const baseMatch = /^([0-9a-f]{40,64})\s+refs\/heads\/dev$/i.exec(remoteBase);
-      if (!baseMatch) throw new Error("The live base commit is unreadable");
-      const baseCommit = baseMatch[1];
       if (assignment.pullRequest) {
         const raw = await read("gh", [
           "pr",
@@ -168,8 +166,12 @@ export function githubTransferSource(
           !Array.isArray(inline) || !inline.length ||
           inline.some((page: unknown) => !Array.isArray(page))
         ) throw new Error("Inline review findings are unreadable");
-        findings = { reviews: pr.reviews, comments: pr.comments, inline };
-        checks = pr.statusCheckRollup;
+        findings = {
+          reviews: inAnyOrder(pr.reviews),
+          comments: inAnyOrder(pr.comments),
+          inline: inAnyOrder(inline.flat()),
+        };
+        checks = inAnyOrder(pr.statusCheckRollup);
       } else {
         const issueBranch = /^(?:agy|gemini|claude|codex)\/([0-9]+)-[A-Za-z0-9._-]+$/i.exec(branch);
         if (assignment.skill !== "work-issue" || issueBranch?.[1] !== String(assignment.number)) {
@@ -196,14 +198,17 @@ export function githubTransferSource(
   };
 }
 
+/** The same entries give the same list, whatever order GitHub returned them in. */
+const inAnyOrder = (entries: unknown[]) => entries.map((entry) => JSON.stringify(entry)).sort();
+
 function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean {
   const hash = (text: string) => typeof text === "string" && /^[0-9a-f]{64}$/i.test(text);
   return !!value && value.repository?.toLowerCase() === assignment.repository.toLowerCase() &&
     value.number === assignment.number && value.workerSession === assignment.worker.sessionRef &&
     value.worktree === assignment.worktree &&
     value.pullRequest === assignment.pullRequest?.number &&
-    /^[0-9a-f]{40,64}$/i.test(value.branchHead) && typeof value.localBranch === "string" &&
-    !!value.localBranch.trim() && /^[0-9a-f]{40,64}$/i.test(value.baseCommit) &&
+    /^[0-9a-f]{40,64}$/i.test(value.branchHead) && isBranchName(value.localBranch) &&
+    /^[0-9a-f]{40,64}$/i.test(value.baseCommit) &&
     hash(value.worktreeDigest) &&
     hash(value.findingsDigest) &&
     hash(value.checksDigest) && hash(value.metadataDigest) && Array.isArray(value.contributors) &&

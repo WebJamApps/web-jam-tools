@@ -1,5 +1,5 @@
 /** Recheck a reserved transfer immediately before the scrubbed Antigravity launch. */
-import { gitLine, gitText } from "./git_output.ts";
+import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import { verifyCoordinator } from "./identity.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
@@ -130,7 +130,7 @@ export async function verifyAgyTransfer(
   }).output();
   if (
     !base.success ||
-    new TextDecoder().decode(base.stdout).trim() !== `${intent.baseCommit}\trefs/heads/dev`
+    remoteCommit(gitText(base.stdout), "refs/heads/dev") !== intent.baseCommit
   ) {
     return false;
   }
