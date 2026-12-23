@@ -55,6 +55,16 @@ Only Josh merges.
 
 ## How to run it
 
+When handing a new standalone Codex draft to Director, include `--director-handoff` on the
+creation command after the guarded push. Run the script directly from the registered worktree
+and return its stdout intact to the Codex tool. If the command is still running, poll that same
+numeric session with `write_stdin` and empty input. Director accepts the raw output or its JSON
+wrapper. Keep the command and results in one turn. This mode checks the published branch and saves
+a private receipt in the worktree's Git directory. Leave the checkout clean and stop after
+reporting the draft. Director checks the completed author turn before pickup. If the author
+continues working, the handoff expires. Existing drafts and Director-assigned workers retain
+their original ownership checks.
+
 Push the branch through `deno task push` on every surface (Claude Code, agy, and Codex alike).
 Run the shared config invocation below from the target feature worktree. It works even when that repo has no Deno config or `push` task: `--repo-dir "$PWD"` explicitly selects that worktree's Git directory, independently of the shared config location or any inherited task environment. Do not change into the web-jam-tools main clone to push.
 

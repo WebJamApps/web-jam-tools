@@ -27,6 +27,9 @@
 #       [--test-plan TEXT | --test-plan-file PATH] \
 #       [--test-evidence TEXT | --test-evidence-file PATH] [--screenshots TEXT]
 #
+#   --director-handoff  A standalone Codex author can release a newly opened draft to Director.
+#                   Requires a guarded push first. Verifies the remote and records the publication
+#                   in the local Git directory. Cannot be combined with --update.
 #   --author        Required on Claude Code. e.g. "Claude Code — Opus", "agy — Gemini Flash",
 #                   "Claude Code — Sonnet 5.6". Lands in the footer so Josh can track per-model
 #                   quality. MUST name a model on the ROSTER list maintained near
@@ -270,10 +273,14 @@ NO_CLOSE_REASON=""
 HAS_NO_CLOSE_REASON=0
 NO_CLOSE_REASON_FILE=""
 DRY_RUN=0
+DIRECTOR_HANDOFF=0
 UPDATE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --director-handoff)
+      DIRECTOR_HANDOFF=1
+      shift 1 ;;
     --local-step)
       LOCAL_STEP=1
       shift 1 ;;
@@ -1068,8 +1075,25 @@ set_issue_status_in_review() {
 }
 
 # --- push, then either open a new draft PR or update the existing one (web-jam-tools#236) ---
-echo "Pushing branch '$BRANCH' to origin..."
-git push -u origin HEAD
+if [ "$DIRECTOR_HANDOFF" -eq 1 ]; then
+  if [ "$UPDATE" -ne 0 ] || [[ ! "${CODEX_THREAD_ID:-}" =~ ^[a-f0-9-]{36}$ ]] ||
+    [[ "$AUTHOR" != "Codex — "* ]]; then
+    echo "ERROR: --director-handoff requires a new draft from a Codex session." >&2
+    exit 1
+  fi
+  DRAFT_HEAD="$(git rev-parse --verify HEAD)"
+  DRAFT_REF="refs/heads/$BRANCH"
+  DRAFT_DIR="$(git rev-parse --absolute-git-dir)"
+  DRAFT_RECORD="$DRAFT_DIR/director-draft-$DRAFT_HEAD"
+  PUBLISHED="$(git ls-remote --exit-code --heads origin "$DRAFT_REF")"
+  if [ "$PUBLISHED" != "$DRAFT_HEAD"$'\t'"$DRAFT_REF" ] || [ -e "$DRAFT_RECORD" ] || [ -L "$DRAFT_RECORD" ]; then
+    echo "ERROR: handoff needs a matching published branch and no previous receipt." >&2
+    exit 1
+  fi
+else
+  echo "Pushing branch '$BRANCH' to origin..."
+  git push -u origin HEAD
+fi
 
 if [ "$UPDATE" -eq 1 ]; then
   echo "Looking up the existing PR for branch '$BRANCH'..."
@@ -1143,5 +1167,21 @@ else
     exit 1
   fi
   echo "  model label: $PR_MODEL_LABEL"
+  if [ "$DIRECTOR_HANDOFF" -eq 1 ]; then
+    if ! DRAFT_STATUS="$(git status --porcelain --untracked-files=all)" ||
+      [ "$(git rev-parse HEAD)" != "$DRAFT_HEAD" ] ||
+      [ "$(git symbolic-ref HEAD)" != "$DRAFT_REF" ] || [ -n "$DRAFT_STATUS" ] ||
+      [ "$(git ls-remote --exit-code --heads origin "$DRAFT_REF")" != "$PUBLISHED" ]; then
+      echo "ERROR: draft opened but the branch changed. Director handoff withheld." >&2
+      exit 1
+    fi
+    # The matching native result must occur in the author's final, completed turn.
+    DRAFT_TEMP="$(mktemp "$DRAFT_DIR/.handoff.XXXXXXXXXXXXXXXX")"
+    DRAFT_MARKER="Director handoff $PR_URL $BRANCH $DRAFT_HEAD ${DRAFT_TEMP##*.}"
+    printf '%s\n%s\n' "$CODEX_THREAD_ID" "$DRAFT_MARKER" > "$DRAFT_TEMP"
+    ln -T "$DRAFT_TEMP" "$DRAFT_RECORD"
+    unlink "$DRAFT_TEMP"
+    echo "$DRAFT_MARKER"
+  fi
   echo "Josh reviews the diff and flips draft -> ready on GitHub."
 fi

@@ -145,6 +145,7 @@ export async function prepareRepairCheckout(
     ...(pr.headBranch ? { headBranch: pr.headBranch } : {}),
     baseBranch: pr.baseBranch,
     ...(pr.draft ? { draft: true as const } : {}),
+    ...(initial.draftAuthor ? { draftAuthor: initial.draftAuthor } : {}),
     baseTip: initial.currentBaseTip,
     path,
     status: "reserved" as const,

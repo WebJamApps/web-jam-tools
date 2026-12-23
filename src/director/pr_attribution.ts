@@ -1,4 +1,5 @@
 /** Bind the coordinator's contributor judgments to current PR commits and signed sources. */
+import { verifyDraftAuthor } from "./draft_author.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import {
@@ -10,7 +11,7 @@ import {
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { githubPullRequests } from "./pull_requests.ts";
+import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
 export interface PrAttributionFacts {
@@ -344,4 +345,31 @@ export async function assessedPrDetails(
     ...(current.facts.baseBranch !== undefined ? { baseBranch: current.facts.baseBranch } : {}),
     baseTip: current.facts.baseTip,
   };
+}
+
+/** Recheck the signed source and native publication each time, without synthesizing an assignment. */
+export async function stoppedDraftCheckout(
+  runId: string,
+  pr: PullRequest,
+  baseTip: string,
+  options: DirectorOptions,
+  source: PrAttributionSource = githubPrAttributionSource(),
+) {
+  const { record } = await requireOwnedRun(runId, options);
+  const ref = { repo: pr.repository, number: pr.number };
+  const entries = Array.isArray(record.prAttributions)
+    ? record.prAttributions.filter((a: PrAssessment) => a?.key === issueKey(ref)) as PrAssessment[]
+    : [];
+  if (record.scope.kind !== "prs" || entries.length !== 1) return;
+  const saved = entries[0];
+  const current = await challengePrAttribution(runId, ref, options, source);
+  const author = current.signed.find((entry) => entry.source === "body");
+  if (
+    !author || saved.sessionId !== current.provenance.sessionId ||
+    saved.digest !== current.digest ||
+    current.facts.baseTip !== baseTip || current.facts.head !== pr.head ||
+    current.facts.baseBranch !== pr.baseBranch ||
+    verifyJudgments(saved.contributors, current).some((c) => c.source !== "body")
+  ) return;
+  return await verifyDraftAuthor(pr, author.author, options);
 }
