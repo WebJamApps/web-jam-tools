@@ -154,8 +154,6 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   readAllowanceBalances?: () => Promise<Partial<Record<DirectorAllowance, number[]>>>;
   /** Minimum remaining fraction required per allowance for the launch being reserved. */
   allowanceMinimums?: Partial<Record<DirectorAllowance, number>>;
-  /** The later reviewer those minimums were estimated with; a repair's usual one when absent. */
-  allowanceReviewer?: string;
 }
 
 async function invocation(
@@ -747,7 +745,7 @@ function changeRun(
           "repairCheckouts",
           "recoveryReceiptHolds",
           "pullRequests",
-          "startEstimates",
+          "pullRequestEstimates",
           "reviewReceipts",
           "reviewPosts",
           "reviewQueue",
@@ -1537,55 +1535,68 @@ export function orderedQueueDigest(record: RunRecord): Promise<string> {
     pullRequests: record.pullRequests,
     pendingQuestions: holdingQuestions(record),
     recoveryHolds: record.recoveryHolds,
+    prAttributions: record.prAttributions,
+    smallFixAssessments: record.smallFixAssessments,
   }));
 }
 
 type QueueItem = import("./review_queue.ts").QueueItemDecision;
 type LiveStarts = import("./queue_run.ts").LiveStarts;
 
-/** The commits, action, worker and exact reviewer that an estimate was made for. */
-export type EstimateBasis = Omit<NonNullable<RunRecord["startEstimates"]>[number], "minimums">;
-const samePr = (a: EstimateBasis, b: EstimateBasis) =>
-  a.number === b.number && a.repository.toLowerCase() === b.repository.toLowerCase();
-const sameBasis = (basis: EstimateBasis) => (item: EstimateBasis) =>
-  samePr(item, basis) && item.work === basis.work && item.pair === basis.pair;
+type Estimates = NonNullable<RunRecord["pullRequestEstimates"]>;
+type Minimums = Partial<Record<DirectorAllowance, number>>;
+const allowanceSet = (names: readonly string[]) => names.toSorted().join();
 
-/** Save an estimate, dropping those of this pull request that were made for other work. */
-export function recordStartEstimate(
+/** What an estimate belongs to: a pull request's current action, at the commits it is judged at. */
+export const estimatedWork = (
+  action: QueueItem["action"],
+  { head, baseBranch }: { head: string; baseBranch: string },
+  baseTip: string | null | undefined,
+): string => `${action} ${head} onto ${baseBranch} ${baseTip}`;
+
+/**
+ * Keep what a start's command estimated for its pull request, so that the queue can tell later
+ * whether it fits. Estimates of other work on it are dropped, and a review draws on one allowance.
+ */
+export function recordEstimate(
   runId: string,
-  basis: EstimateBasis,
-  minimums: Partial<Record<DirectorAllowance, number>>,
+  target: Pick<Estimates[number], "repository" | "number" | "work">,
+  minimums: Minimums,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
+  const { repository, number, work } = target;
+  const given = work.startsWith("review ")
+    ? Object.entries(minimums).map(([name, share]) => ({ [name]: share }))
+    : [minimums];
+  const sets = new Set(given.map((item) => allowanceSet(Object.keys(item))));
   return changeRun(
     runId,
-    (record) => {
-      const saved = record.startEstimates ?? [], same = sameBasis(basis);
-      return {
-        ...record,
-        startEstimates: [
-          ...saved.filter((item) =>
-            !samePr(item, basis) || item.work === basis.work && !same(item)
-          ),
-          { ...basis, minimums: { ...saved.find(same)?.minimums, ...minimums } },
-        ],
-      };
-    },
+    (record) => ({
+      ...record,
+      pullRequestEstimates: [
+        ...(record.pullRequestEstimates ?? []).filter((item) =>
+          item.number !== number || item.repository.toLowerCase() !== repository.toLowerCase() ||
+          item.work === work && !sets.has(allowanceSet(Object.keys(item.minimums)))
+        ),
+        ...given.map((minimums) => ({ repository, number, work, minimums })),
+      ],
+    }),
     true,
     options,
   );
 }
 
-/** The estimate made for exactly this work and pair, over the saved plan's. */
-export function startEstimate(
+/** What was estimated for this work on exactly these allowances, or else by the saved plan. */
+export const estimateFor = (
   record: RunRecord,
-  basis: EstimateBasis,
-): Partial<Record<DirectorAllowance, number>> {
-  return {
-    ...savedPlanMinimums(record),
-    ...record.startEstimates?.find(sameBasis(basis))?.minimums,
-  };
-}
+  { repository, number, work }: Pick<Estimates[number], "repository" | "number" | "work">,
+  allowances: readonly DirectorAllowance[],
+): Minimums | undefined =>
+  record.pullRequestEstimates?.find((item) =>
+    item.number === number && item.work === work &&
+    item.repository.toLowerCase() === repository.toLowerCase() &&
+    allowanceSet(Object.keys(item.minimums)) === allowanceSet(allowances)
+  )?.minimums ?? savedPlanMinimums(record);
 
 /** The launch overlaps other reservations and could fit; only its own estimates are missing. */
 export class UnsizedLaunch extends DirectorRefusal {
@@ -2073,7 +2084,7 @@ export function claimPullRequestAction(
           runs: runRecords.map((item) => item.runId === runId ? record : item),
           assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
           directReview: request.prAction?.directReview === true,
-          requestMinimums: request.allowanceReservation?.minimums ?? options.allowanceMinimums,
+          requestMinimums: request.allowanceReservation?.minimums,
           options,
         });
         const next = addHandoffIntent(

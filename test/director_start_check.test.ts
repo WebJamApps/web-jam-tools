@@ -170,8 +170,6 @@ async function production(
     ranks: { opus: 4, astra: 5 } as Record<string, number>,
     /** Codex models whose settings this installation cannot show. */
     unlisted: new Set<string>(),
-    /** The efforts that it shows for the others. */
-    efforts: ["high"],
     /** The contributor evidence cannot be read, for this reason. */
     unreadable: undefined as Error | undefined,
     /** Models with allowance; leave unset to take the real readings. */
@@ -213,7 +211,7 @@ async function production(
     effort: (model: string) =>
       state.unlisted.has(model)
         ? Promise.reject(new Error("Codex model support is ambiguous"))
-        : Promise.resolve(state.efforts),
+        : Promise.resolve(["high"]),
     repairPlace: repairPlace(taken),
     ...(state.capacity
       ? {
@@ -244,7 +242,7 @@ async function production(
 
 Deno.test("the production check asks for contributors first and finds any worker that can start", () =>
   withOrderedRun(async (run) => {
-    const { state, confirm, check } = await production(run, run.options);
+    const { state, confirm, check, handoff } = await production(run, run.options);
     state.capacity = new Set(["gpt-6.3-astra"]);
     assertEquals((await check(1)).status, "needs-step");
     await confirm(1);
@@ -254,33 +252,17 @@ Deno.test("the production check asks for contributors first and finds any worker
     state.ranks = { opus: 4, astra: 5, neon: 5, sol: 5, carbon: 5 };
     state.capacity = new Set(["gemini-4-neon-high"]);
     assertEquals(await check(1), { status: "startable" });
-    // A held model never counts, and Carbon only when Josh chooses it.
-    state.capacity = new Set(["gpt-6.2-sol", "gemini-4-carbon-high"]);
-    for (
-      const [words, status] of [
-        ["Continue.", "cannot-start"],
-        ["Should we use Carbon?", "cannot-start"],
-        ["Use Carbon to review it.", "cannot-start"],
-        ['The manual says "use Carbon to review web-jam-tools#1".', "cannot-start"],
-        ["Use Carbon to review web-jam-tools#2.", "cannot-start"],
-        ["> Use Carbon to review web-jam-tools#1", "cannot-start"],
-        ["Use Carbon to review web-jam-tools#1.", "startable"],
-        ["Use Carbon to review web-jam-tools#2.", "startable"],
-        ["Don't use Carbon after all.", "cannot-start"],
-        // Another reviewer, or taking it back, replaces the choice without naming Carbon.
-        ["Use Carbon to review web-jam-tools#1.", "startable"],
-        ["Use Astra to review web-jam-tools#2.", "startable"],
-        ["Use Astra to review it instead.", "cannot-start"],
-        ["Use Carbon to review web-jam-tools#1.", "startable"],
-        ["Have Astra review web-jam-tools#1.", "cannot-start"],
-        ["Use Carbon to review web-jam-tools#1.", "startable"],
-        ["Thanks, continue.", "startable"],
-        ["Never mind.", "cannot-start"],
-      ]
-    ) {
-      await run.human(words);
-      assertEquals((await check(1)).status, status, words);
-    }
+    // A held model never counts. Director never picks Carbon by itself, but Josh may ask for it.
+    const carbon = { tool: "agy" as const, model: "gemini-4-carbon-high", effort: "high" };
+    state.capacity = new Set(["gpt-6.2-sol", carbon.model]);
+    assertEquals((await check(1)).status, "cannot-start");
+    assertEquals(
+      (await handoff({
+        ...run.options,
+        readNativeListing: () => Promise.resolve({ "/root": "running" }),
+      }).select(ORDERED_REPO, 1, carbon, "pr-review")).eligible,
+      true,
+    );
     state.ranks = { opus: 4, astra: 5 };
     state.capacity = new Set();
     assertEquals(await check(1), {
@@ -389,7 +371,7 @@ async function halfCommitted(run: Run, codex: () => number) {
   const options: DirectorOptions = {
     ...run.options,
     allowanceMinimums: undefined,
-    readAllowanceBalances: () => Promise.resolve({ codex: [codex()] }),
+    readAllowanceBalances: () => Promise.resolve({ codex: [codex()], "claude-code": [1] }),
     readNativeListing: () => Promise.resolve({ "/root": "running" }),
   };
   const first = { ...options, allowanceMinimums: { codex: 0.5 } };
@@ -405,31 +387,40 @@ async function halfCommitted(run: Run, codex: () => number) {
   return { ...made, options, start };
 }
 
-Deno.test("an estimate belongs to one pull request, commit and worker, and the claim uses it", () =>
+Deno.test("an older pull request nobody sized holds newer ones until its own estimate decides", () =>
   withOrderedRun(async (run) => {
     const { check, confirm, start, options } = await halfCommitted(run, () => 1);
+    const estimates = async () => {
+      const saved = await readRun(run.id, options);
+      assert("record" in saved);
+      return (saved.record.pullRequestEstimates ?? []).filter((item) => item.number === 2)
+        .map((item) => item.minimums);
+    };
     const unsized = async () => {
       const result = await check(2);
       assert(result.status === "needs-step", JSON.stringify(result));
-      assertStringIncludes(result.reason, "codex use by gpt-6.3-astra at high");
+      assertStringIncludes(result.reason, "--minimums that estimate codex, for example for gpt-6");
+      // A newer pull request's own estimate says nothing about the older one.
+      const error = await assertRejects(() => start(3, { codex: 0.1 }), Error, "#2 comes first");
+      assertStringIncludes(error.message, "start it with --minimums that estimate codex");
+      assertEquals(await estimates(), []);
     };
     await unsized();
-    // A newer pull request's own estimate says nothing about the older one.
-    await assertRejects(() => start(3, { codex: 0.1 }), Error, `${ORDERED_REPO}#2 comes first`);
-    await unsized();
 
-    // Too large to fit: the older one is passed, and an unrelated figure never drops the estimate.
+    // Too large to fit: only now may the newer one pass. Another allowance's figure changes nothing.
     await assertRejects(() => start(2, { codex: 0.8 }), Error, "allowance");
     assertEquals((await check(2)).status, "cannot-start");
-    await assertRejects(() => start(2, { "agy-gemini": 0.1 }), Error, "allowance");
+    await assertRejects(() => start(2, { "agy-gemini": 0.1 }), Error, "Cannot size");
     assertEquals((await check(2)).status, "cannot-start");
+    assertEquals(await estimates(), [{ codex: 0.8 }, { "agy-gemini": 0.1 }]);
 
-    // New commits need a new estimate, and so does another worker.
+    // New commits need a new estimate, and hold the newer one again.
     run.row(2).head = "e".repeat(40);
     await refreshPullRequestRun(run.id, run.source.pullRequests, options);
     await confirm(2);
-    await unsized();
-    await assertRejects(() => start(3, { codex: 0.1 }), Error, `${ORDERED_REPO}#2 comes first`);
+    const old = await check(2);
+    assertEquals(old.status, "needs-step");
+    await assertRejects(() => start(3, { codex: 0.1 }), Error, "#2 comes first");
     await start(2, { codex: 0.2 });
     const saved = await readRun(run.id, options);
     assert("record" in saved);
@@ -437,10 +428,14 @@ Deno.test("an estimate belongs to one pull request, commit and worker, and the c
       saved.record.assignments.at(-1)!.handoffs.at(-1)!.allowanceReservation!.minimums,
       { codex: 0.2 },
     );
-    assertEquals(
-      saved.record.startEstimates!.filter((item) => item.number === 2).map((item) => item.minimums),
-      [{ codex: 0.2 }],
-    );
+    assertEquals(await estimates(), [{ codex: 0.2 }]);
+  }));
+
+Deno.test("a newer pull request starts once the older one's own estimate cannot fit", () =>
+  withOrderedRun(async (run) => {
+    const { start } = await halfCommitted(run, () => 1);
+    await assertRejects(() => start(2, { codex: 0.8 }), Error, "allowance");
+    assertEquals((await start(3, { codex: 0.1 })).key, `pr:${ORDERED_REPO}#3`);
   }));
 
 Deno.test("an allowance that others fully committed is passed without asking for an estimate", () =>
@@ -530,41 +525,64 @@ Deno.test("a repair is reserved for the action it needs now, not the one the ref
     assertEquals(saved.record.repairCheckouts ?? [], []);
   }));
 
-Deno.test("a repair estimate names its worker and lets a newer repair pass when it cannot fit", () =>
+Deno.test("a repair is sized for its worker and review together before a newer repair may pass", () =>
   withOrderedRun(async (run) => {
     run.behind.add(2).add(3);
-    const { state, options, check, source: checked } = await halfCommitted(run, () => 1);
-    state.capacity = new Set(["gpt-6-luna", "gpt-6.3-astra"]);
-    state.ranks = { luna: 1, opus: 4, astra: 5 };
-    assertEquals((await check(2)).status, "needs-step");
-    const luna = { tool: "codex" as const, model: "gpt-6-luna", effort: "high" };
-    const prepare = (number: number, share: number, worker?: typeof luna) => {
-      const given = { ...options, allowanceMinimums: { codex: share } };
-      const queue = { ...checked(), saveEstimate: estimates(given) };
-      return prepareRepairCheckout(
+    const { state, options, check, confirm, handoff, source: checked } = await halfCommitted(
+      run,
+      () => 1,
+    );
+    state.author = "Claude Code — Claude Haiku 5.5";
+    state.label = "Haiku";
+    await confirm(2);
+    await confirm(3);
+    const luna = "gpt-6-luna", terra = "gpt-6.1-terra", sonnet = "claude-sonnet-5-6";
+    state.ranks = { luna: 1, haiku: 1, terra: 2, sonnet: 2, opus: 5, astra: 5 };
+    state.capacity = new Set([luna, terra, sonnet]);
+    const prepare = (number: number, allowanceMinimums?: DirectorOptions["allowanceMinimums"]) =>
+      prepareRepairCheckout(
         run.id,
         ORDERED_REPO,
         number,
-        queue,
-        given,
+        checked(),
+        { ...options, allowanceMinimums },
         repairPlace(new Set()),
-        worker,
       );
+    const both = { codex: 0.8, "claude-code": 0.1 };
+    await assertRejects(
+      () => prepare(2),
+      Error,
+      `estimate codex, for example for ${luna} with a review by ${terra}; or codex and claude-code`,
+    );
+    // One pair that cannot fit does not decide for the pair that draws on something else.
+    await assertRejects(() => prepare(2, { codex: 0.8 }), Error, "estimate codex and claude-code");
+    await assertRejects(() => prepare(3, { codex: 0.2 }), Error, "#2 comes first");
+    await assertRejects(() => prepare(2, both), Error, "cannot fit this launch");
+    assertEquals((await check(2)).status, "cannot-start");
+    assertEquals((await prepare(3, { codex: 0.2 })).path, "/tmp/fix-pr-3");
+
+    // The handoff refuses an estimate that was made for another reviewer.
+    const select = (model: string, allowanceMinimums: DirectorOptions["allowanceMinimums"]) => {
+      const worker: WorkerRef = model === luna
+        ? { tool: "codex", model, effort: "high" }
+        : { tool: "claude-code", model, effort: "high", ultracode: false };
+      return handoff({ ...options, allowanceMinimums }).select(ORDERED_REPO, 2, worker, "fix-pr");
     };
-    const made = await production(run, options);
-    made.state.capacity = state.capacity;
-    made.state.ranks = state.ranks;
-    const estimates = (given: DirectorOptions) => made.handoff(given).saveEstimate;
-    await assertRejects(() => prepare(2, 0.8), Error, "must name the worker");
-    await assertRejects(() => prepare(2, 0.8, luna), Error, "cannot fit this launch");
-    // Another worker that could start it does not let the sized one through.
-    const others = ["claude-haiku-5-5", "gemini-4-neon-high"];
-    Object.assign(state.ranks, { haiku: 1, neon: 5 });
-    others.forEach((model) => state.capacity!.add(model));
-    assertEquals(await check(2), { status: "startable" });
-    await assertRejects(() => prepare(2, 0.8, luna), Error, "cannot fit this launch");
-    others.forEach((model) => state.capacity!.delete(model));
-    assertEquals((await prepare(3, 0.2, luna)).path, "/tmp/fix-pr-3");
+    await assertRejects(
+      () => select(luna, { codex: 0.2, "claude-code": 0.1 }),
+      Error,
+      `${terra} would review this repair, so --minimums must estimate codex for ${luna}`,
+    );
+    const haiku = "claude-haiku-5-5", split = { codex: 0.2, "claude-code": 0.1 };
+    state.capacity = new Set([haiku, terra, sonnet]);
+    assertEquals((await select(haiku, split)).reviewer, "terra");
+    state.capacity.delete(terra);
+    await assertRejects(
+      () => select(haiku, split),
+      Error,
+      `${sonnet} would review this repair, so --minimums must estimate claude-code for ${haiku}`,
+    );
+    assertEquals((await select(haiku, { "claude-code": 0.3 })).reviewer, "sonnet");
   }));
 
 Deno.test("a repair is reserved only when its own live check can start it", () =>
@@ -625,16 +643,12 @@ Deno.test("a repair takes its author's usual reviewer, then the next that can ru
       assertEquals((await check(1)).status, eligible ? "startable" : "cannot-start");
       return eligible ? reviewer : undefined;
     };
-    state.ranks = { haiku: 1, terra: 2, sonnet: 2, opus: 5, astra: 5, neon: 5, carbon: 5 };
+    state.ranks = { haiku: 1, terra: 2, sonnet: 2, opus: 5, astra: 5, neon: 5 };
     await confirm(1);
     assertEquals(await reviewer(neon), "neon");
     assertEquals(await reviewer(neon, astra), "neon");
     assertEquals(await reviewer(astra), "astra");
     assertEquals(await reviewer(terra, sonnet), undefined);
-    await run.human("Use Carbon to review web-jam-tools#1");
-    assertEquals(await reviewer(neon, "gemini-4-carbon-high"), "carbon");
-    await run.human("Not Carbon.");
-    assertEquals(await reviewer(neon, "gemini-4-carbon-high"), "neon");
 
     // The order follows who wrote the pull request.
     state.author = "Claude Code — Claude Haiku 5.5";
@@ -724,75 +738,42 @@ Deno.test("a change seen by the check asks for a refresh, and unreadable evidenc
     assertEquals((await start()).key, `pr:${ORDERED_REPO}#2`);
   }));
 
-Deno.test("an estimate counts for the effort it was made for", () =>
+Deno.test("a worker that its tool cannot run is refused before anything is claimed", () =>
   withOrderedRun(async (run) => {
-    const { state, options, check, confirm, handoff, source: checked } = await halfCommitted(
-      run,
-      () => 1,
-    );
-    state.efforts = ["medium", "high", "xhigh"];
-    const given = { ...options, allowanceMinimums: { codex: 0.2 } };
-    const astra = { tool: "codex" as const, model: "gpt-6.3-astra", effort: "xhigh" };
-    const item = await run.source.inspect(ORDERED_REPO, 2);
-    assertEquals((await check(2)).status, "needs-step");
-    // A recheck uses the estimate but keeps nothing; only the start being assessed saves it.
-    const select = (assessed?: typeof item) =>
-      handoff(given).select(ORDERED_REPO, 2, astra, "pr-review", undefined, assessed);
-    const estimates = async () => {
-      const saved = await readRun(run.id, options);
-      assert("record" in saved);
-      return saved.record.startEstimates?.map((saved) => saved.pair) ?? [];
+    run.behind.add(1);
+    const { handoff } = await production(run, run.options);
+    const worker = {
+      tool: "claude-code" as const,
+      model: "gpt-6-luna",
+      effort: "high",
+      ultracode: false,
     };
-    assertEquals((await select()).minimums, { codex: 0.2 });
-    assertEquals(await estimates(), []);
-    assertEquals((await select(item)).minimums, { codex: 0.2 });
-    assertEquals(await estimates(), ["gpt-6.3-astra at xhigh"]);
-    assertEquals(await check(2), { status: "startable" });
-
-    // A repair is judged for the worker that was sized, not for the same model at high.
-    run.behind.add(3);
-    await confirm(3);
-    state.capacity = new Set(["gpt-6-luna", "gpt-6.3-astra"]);
-    state.ranks = { luna: 1, opus: 4, astra: 5 };
-    const prepare = (worker: WorkerRef) => {
-      const queue = { ...checked(), saveEstimate: handoff(given).saveEstimate };
-      return prepareRepairCheckout(
-        run.id,
-        ORDERED_REPO,
-        3,
-        queue,
-        given,
-        repairPlace(new Set()),
-        worker,
-      );
-    };
-    const luna = { tool: "codex" as const, model: "gpt-6-luna", effort: "xhigh" };
     await assertRejects(
-      () => prepare({ ...luna, effort: "max" }),
+      () =>
+        preparePrHandoff(
+          run.id,
+          { ...reviewTarget(1), skill: "fix-pr", worker },
+          handoff(),
+          run.options,
+        ),
       Error,
-      "cannot take this repair",
+      "worker model or effort is unsupported",
     );
-    run.source.startCheck = () => () => Promise.resolve({ status: "cannot-start", reason: "held" });
-    await preparePrHandoff(run.id, reviewTarget(2), handoff(given), given);
-    assertEquals((await prepare(luna)).path, "/tmp/fix-pr-3");
+    const read = await readRun(run.id, run.options);
+    assert("record" in read);
+    assertEquals([read.record.assignments, read.record.pullRequestEstimates], [[], undefined]);
   }));
 
 Deno.test("a pull request that moves during its own start is not claimed or sized again", () =>
   withOrderedRun(async (run) => {
-    const { options, handoff, confirm } = await halfCommitted(run, () => 1);
+    const { options, handoff, confirm, check } = await halfCommitted(run, () => 1);
     const given = { ...options, allowanceMinimums: { codex: 0.2 } };
-    const current = handoff(given);
     const moving = {
-      ...current,
+      ...handoff(given),
       checkout: () => {
         run.row(2).head = "e".repeat(40);
         return Promise.resolve("c".repeat(64));
       },
-    };
-    const saved = async () => {
-      const read = await readRun(run.id, options);
-      assert("record" in read);
-      return read.record;
     };
     await assertRejects(
       () => preparePrHandoff(run.id, reviewTarget(2), moving, given),
@@ -800,76 +781,10 @@ Deno.test("a pull request that moves during its own start is not claimed or size
       "changed during this start",
     );
     await confirm(2);
-    const { assignments, startEstimates } = await saved();
-    assertEquals(assignments.map((item) => item.number), [1]);
-    assertEquals(startEstimates!.map((item) => item.work.includes(HEAD)), [true]);
-  }));
-
-Deno.test("a repair estimate belongs to its worker and one exact reviewer", () =>
-  withOrderedRun(async (run) => {
-    run.behind.add(2);
-    const { state, options, confirm, check, handoff } = await halfCommitted(run, () => 1);
-    state.author = "Claude Code — Claude Haiku 5.5";
-    state.label = "Haiku";
-    await confirm(2);
-    state.ranks = { luna: 1, haiku: 1, terra: 2, sonnet: 2, opus: 5, astra: 5 };
-    const luna = { tool: "codex" as const, model: "gpt-6-luna", effort: "high" };
-    const terra = "gpt-6.1-terra", astra = "gpt-6.3-astra";
-    state.capacity = new Set([luna.model, terra, astra]);
-    const item = await run.source.inspect(ORDERED_REPO, 2);
-    const save = (share: number, allowanceReviewer?: string) =>
-      handoff({ ...options, allowanceMinimums: { codex: share }, allowanceReviewer })
-        .saveEstimate!(item, luna);
-    const pairs = async () => {
-      const read = await readRun(run.id, options);
-      assert("record" in read);
-      return read.record.startEstimates!.map((saved) => [saved.pair, saved.minimums.codex]);
-    };
-    const first = `gpt-6-luna at high, reviewed by ${terra} on codex`;
-    const second = `gpt-6-luna at high, reviewed by ${astra} on codex`;
-    await save(0.8);
-    assertEquals(await pairs(), [[first, 0.8]]);
-    // The next reviewer still needs its own estimate, and the check names that pair.
-    const next = await check(2);
-    assert(next.status === "needs-step");
-    assertStringIncludes(next.reason, `gpt-6-luna at high and its review (--reviewer ${astra})`);
-    await save(0.7, astra);
-    assertEquals(await pairs(), [[first, 0.8], [second, 0.7]]);
-    assertEquals((await check(2)).status, "cannot-start");
-    await save(0.2, astra);
-    assertEquals(await pairs(), [[first, 0.8], [second, 0.2]]);
-    assertEquals(await check(2), { status: "startable" });
-    // A start uses that pair's reviewer and amounts together.
-    const { eligible, reviewer, reviewerTool, minimums } = await handoff().select(
-      ORDERED_REPO,
-      2,
-      luna,
-      "fix-pr",
-    );
-    assertEquals([eligible, reviewer, reviewerTool, minimums], [true, "astra", "codex", {
-      codex: 0.2,
-    }]);
-    // An estimate for one reviewer cannot start a repair that another one would review.
-    await assertRejects(
-      () =>
-        handoff({ ...options, allowanceMinimums: { codex: 0.8 }, allowanceReviewer: terra })
-          .select(ORDERED_REPO, 2, luna, "fix-pr"),
-      Error,
-      `estimate that with --reviewer ${astra}`,
-    );
-    await assertRejects(() => save(0.2, "gpt-6.2-sol"), Error, "No repair by gpt-6-luna");
-    // Without a named reviewer, every figure must belong to the pair; the first that fits takes it.
-    const sized = (allowanceMinimums: DirectorOptions["allowanceMinimums"], name?: string) =>
-      handoff({ ...options, allowanceMinimums, allowanceReviewer: name }).saveEstimate!(item, luna);
-    const both = { codex: 0.3, "claude-code": 0.1 };
-    await assertRejects(() => sized({ ...both, "agy-gemini": 0.1 }), Error, "name the reviewer");
-    await sized(both);
-    await sized({ ...both, codex: 0.4 }, astra);
-    assertEquals(await pairs(), [
-      [first, 0.8],
-      ["gpt-6-luna at high, reviewed by claude-sonnet-5-6 on claude-code", 0.3],
-      [second, 0.4],
-    ]);
+    const read = await readRun(run.id, options);
+    assert("record" in read);
+    assertEquals(read.record.assignments.map((item) => item.number), [1]);
+    assertEquals((await check(2)).status, "needs-step");
   }));
 
 Deno.test("a repair reserves only the tool that its Sonnet reviewer runs on", () =>
@@ -902,7 +817,7 @@ Deno.test("a repair reserves only the tool that its Sonnet reviewer runs on", ()
     assertEquals(handoffs[0].allowanceReservation?.allowances, ["codex", "claude-code"]);
   }));
 
-Deno.test("Sonnet work is judged at the version that signed it, and Hydrogen reviews nothing new", () =>
+Deno.test("Sonnet work is judged at the version that signed it, and Hydrogen takes no new work", () =>
   withOrderedRun(async (run) => {
     const { state, confirm, check, select, handoff } = await production(run, {
       ...run.options,
@@ -926,33 +841,45 @@ Deno.test("Sonnet work is judged at the version that signed it, and Hydrogen rev
     state.capacity = new Set([hydrogen.model]);
     assertEquals((await check(1)).status, "cannot-start");
     const { eligible, reason } = await handoff().select(ORDERED_REPO, 1, hydrogen, "pr-review");
-    assertEquals([eligible, reason], [false, "Hydrogen is retired from new reviews"]);
-    // It is not picked to review a repair either; Sonnet 5.6 stands above Terra and takes it.
+    assertEquals([eligible, reason], [false, "Hydrogen is retired from new work"]);
+    // It takes no repair either, even though it could be reviewed.
     run.behind.add(1);
+    state.capacity = new Set([hydrogen.model, "gpt-6.3-astra"]);
+    assertEquals((await check(1)).status, "cannot-start");
+    assertEquals(
+      (await handoff().select(ORDERED_REPO, 1, hydrogen, "fix-pr")).reason,
+      "Hydrogen is retired from new work",
+    );
+    // It is not picked to review a repair; Sonnet 5.6 stands above Terra and takes it.
     state.capacity = new Set(["claude-haiku-5-5", hydrogen.model]);
     assertEquals((await select(1, "claude-haiku-5-5")).eligible, false);
     state.capacity.add("claude-sonnet-5-6");
     assertEquals((await select(1, "claude-haiku-5-5")).reviewer, "sonnet");
   }));
 
-Deno.test("a run saved with an earlier estimate shape stays readable and keeps its other state", () =>
+Deno.test("saved estimates are validated, and a field from an earlier revision is ignored", () =>
   withOrderedRun(async (run) => {
     const { options, start } = await halfCommitted(run, () => 1);
     await assertRejects(() => start(2, { codex: 0.8 }), Error, "allowance");
     const read = await readRun(run.id, options);
     assert("record" in read);
-    const { record } = read, [kept] = record.startEstimates!;
-    const old = {
-      repository: ORDERED_REPO,
-      number: 1,
-      skill: "pr-review",
-      minimums: { codex: 0.1 },
-    };
-    const parse = (startEstimates: unknown[]) =>
-      parseRunRecord(structuredClone({ ...record, startEstimates }), run.id);
-    assertEquals(parse([old, kept]), record);
-    const { startEstimates: _, ...rest } = record;
-    assertEquals(parse([old]), rest);
-    assertThrows(() => parse([{ ...old, extra: true }]));
-    assertThrows(() => parse([{ ...old, skill: "other" }]));
+    const { record } = read, [kept] = record.pullRequestEstimates!.slice(-1);
+    const parse = (fields: Record<string, unknown>) =>
+      parseRunRecord(structuredClone({ ...record, ...fields }), run.id);
+    const old = { repository: ORDERED_REPO, number: 1, skill: "pr-review", minimums: { codex: 1 } };
+    assertEquals(parse({ startEstimates: [old] }).pullRequestEstimates, [
+      ...record.pullRequestEstimates!,
+    ]);
+    for (
+      const bad of [
+        { repository: null },
+        { number: -1 },
+        { work: "" },
+        { minimums: "x" },
+        { minimums: {} },
+        { minimums: { codex: 2 } },
+        { minimums: { other: 0.1 } },
+      ]
+    ) assertThrows(() => parse({ pullRequestEstimates: [{ ...kept, ...bad }] }));
+    assertThrows(() => parse({ pullRequestEstimates: [kept, kept] }));
   }));

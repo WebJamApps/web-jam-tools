@@ -1,4 +1,5 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { evidenceChanged } from "../src/director/branch_target.ts";
 import { githubQueueFacts } from "../src/director/queue_github.ts";
 import type { RunRecord } from "../src/director/record.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
@@ -80,6 +81,10 @@ esac
       assertEquals(facts.activeAuthor, false);
       assertEquals(facts.review?.checks, "passed");
       assertEquals(facts.repairAccess, "allowed");
+      // A renamed source branch is a change to read again, not unreadable evidence.
+      const renamed = { ...pr, headBranch: "renamed" };
+      const moved = await assertRejects(() => githubQueueFacts(renamed, base, record, root), Error);
+      assert(evidenceChanged(moved));
       for (
         const [check, expected] of [
           [{ __typename: "CheckRun", status: "IN_PROGRESS" }, "pending"],

@@ -310,13 +310,6 @@ export async function directorCommand(
       }
       options = { ...options, director: { ...options.director, allowanceMinimums: parsed } };
       rest.splice(marker, 2);
-      if (
-        rest.at(-2) === "--reviewer" && ["prepare-pr", "prepare-repair-checkout"].includes(command)
-      ) {
-        const allowanceReviewer = rest.at(-1);
-        options = { ...options, director: { ...options.director, allowanceReviewer } };
-        rest.splice(-2);
-      }
     }
   }
   if (command === "watch-limit" && rest.length === 1) {
@@ -1446,10 +1439,15 @@ export async function directorCommand(
       instructions,
       ultra,
     ] = rest;
-    if (!["pr-review", "fix-pr"].includes(skill)) {
+    if (
+      !["pr-review", "fix-pr"].includes(skill) || !["codex", "claude-code", "agy"].includes(tool) ||
+      (tool === "claude-code" ? !["on", "off"].includes(ultra) : ultra !== undefined)
+    ) {
       throw new Error("Invalid PR handoff skill, worker or Ultracode setting");
     }
-    const worker = prWorker(tool, model, effort, ultra);
+    const worker = tool === "claude-code"
+      ? { tool: "claude-code" as const, model, effort, ultracode: ultra === "on" }
+      : { tool: tool as "codex" | "agy", model, effort };
     return await withPlanningPass(async () => {
       const dir = passDirectorOptions();
       const prHandoffSource = options.prHandoffSource ??
@@ -1495,8 +1493,7 @@ export async function directorCommand(
       options.repairCheckoutDependencies,
     );
   }
-  if (command === "prepare-repair-checkout" && [3, 6, 7].includes(rest.length)) {
-    const worker = rest.length > 3 ? prWorker(rest[3], rest[4], rest[5], rest[6]) : undefined;
+  if (command === "prepare-repair-checkout" && rest.length === 3) {
     const source = options.queueSource ?? startChecked(
       runId,
       githubQueueSource(
@@ -1514,7 +1511,6 @@ export async function directorCommand(
       source,
       options.director,
       options.repairCheckoutDependencies,
-      worker,
     );
   }
   if (command === "launch-pr" && rest.length === 4) {
@@ -1780,8 +1776,8 @@ export async function directorCommand(
     "claude-usage",
     "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
-    "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off] [[--reviewer <model>] --minimums JSON]",
-    "prepare-repair-checkout <run-id> <repo> <pr> [<codex|claude-code|agy> <model> <effort> [on|off] [--reviewer <model>] --minimums JSON]",
+    "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off] [--minimums JSON]",
+    "prepare-repair-checkout <run-id> <repo> <pr> [--minimums JSON]",
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions> [--minimums JSON]",
@@ -1796,22 +1792,6 @@ export async function directorCommand(
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;
   throw new Error(usage);
-}
-
-/** The worker that a pull request command names; only Claude Code takes an Ultracode setting. */
-function prWorker(
-  tool: string,
-  model: string,
-  effort: string,
-  ultra?: string,
-): import("../src/director/record.ts").WorkerRef {
-  if (
-    !["codex", "claude-code", "agy"].includes(tool) ||
-    (tool === "claude-code" ? !["on", "off"].includes(ultra ?? "") : ultra !== undefined)
-  ) throw new Error("Invalid PR handoff skill, worker or Ultracode setting");
-  return tool === "claude-code"
-    ? { tool, model, effort, ultracode: ultra === "on" }
-    : { tool: tool as "codex" | "agy", model, effort };
 }
 
 async function startLimitWatcher(runId: string): Promise<void> {

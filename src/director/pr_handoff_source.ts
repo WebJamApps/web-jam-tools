@@ -3,7 +3,7 @@ import { launchReservations } from "./codex_reservation_override.ts";
 import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
 import { ChangedEvidenceError, compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
-import { MODEL_NAMES, modelIdentity } from "./model_identity.ts";
+import { modelIdentity } from "./model_identity.ts";
 import {
   type NativeListing,
   readNativeListing,
@@ -22,7 +22,6 @@ import { inspectToolCapacity } from "./tool_capacity.ts";
 import { capacityQuestionText } from "./capacity_plan.ts";
 import {
   type Allowance,
-  readCoordinatorMessages,
   recordCapacityQuestion,
   retireCapacityQuestions,
 } from "./operator_capacity.ts";
@@ -43,10 +42,10 @@ import { DirectorRefusal } from "./identity.ts";
 import {
   checkPrLaunch,
   type DirectorOptions,
-  type EstimateBasis,
+  estimatedWork,
+  estimateFor,
   holdsRepair,
-  recordStartEstimate,
-  startEstimate,
+  savedPlanMinimums,
   UnsizedLaunch,
 } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
@@ -89,7 +88,6 @@ const REVIEWERS: readonly WorkerRef[] = [
   { tool: "claude-code", model: "claude-sonnet-5-6", effort: "high", ultracode: false },
   { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
 ];
-const CARBON: WorkerRef = { tool: "agy", model: "gemini-4-carbon-high", effort: "high" };
 
 /**
  * Each author's default reviewer, then its second choice, from the tier design's "How the order is
@@ -110,48 +108,24 @@ const REVIEWER_ORDER: Readonly<Record<string, readonly string[]>> = {
   carbon: ["astra", "neon"],
 };
 
-/** The one message that chooses Carbon as a reviewer: its pull request, with nothing else in it. */
-const CARBON_CHOICE =
-  /^(?:please\s+)?use\s+(?:gemini\s+(?:4\s+)?)?carbon\s+to\s+review\s+(?:webjamapps\/)?([\w.-]+)#([1-9]\d*)(?:,?\s+please)?[.!]?$/i;
-
-/** Words that show a later message may be about who reviews. */
-const REVIEWER_WORDS = new RegExp(
-  `\\b(?:${
-    [...MODEL_NAMES].join("|")
-  }|gpt|gemini|claude|codex|review\\w*|instead|else|another|different|cancel|never ?mind|stop|(?:do not|don.?t) use)\\b`,
-  "i",
-);
-
-/**
- * One whole way to start a pull request's current action. The live check, the selection and the
- * reservation all use it as it is, so none of them can judge another worker, reviewer or cost.
- */
+/** One way to start an action: the worker, and who reviews its result. */
 interface StartPlan {
   worker: WorkerRef;
   directReview: boolean;
-  /** Who reviews the result; for a review, the worker itself. */
+  /** For a review, the worker itself. */
   reviewer: WorkerRef;
-  /** What the worker and a later reviewer draw on. */
-  allowances: readonly Allowance[];
-  basis: EstimateBasis;
-  /** The estimate made for exactly this plan. */
-  minimums: NonNullable<DirectorOptions["allowanceMinimums"]>;
 }
+type Minimums = NonNullable<DirectorOptions["allowanceMinimums"]>;
 
-/** How an estimate names its worker. */
-const workerText = (worker: WorkerRef) =>
-  `${worker.model} at ${worker.effort}${worker.ultracode ? " with ultracode" : ""}`;
-const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-/** The estimated shares of these allowances, in their order. */
-const drawn = (
-  allowances: readonly Allowance[],
-  minimums: NonNullable<DirectorOptions["allowanceMinimums"]>,
-): StartPlan["minimums"] =>
-  Object.fromEntries(allowances.flatMap((name) => {
-    const share = minimums[name];
-    return share === undefined ? [] : [[name, share]];
-  }));
-const REVIEWED_BY = ", reviewed by ";
+/** What a repair's worker and its reviewer draw on, or a review's worker. */
+const planAllowances = (
+  { worker, reviewer }: StartPlan,
+  skill: PrSelection["skill"],
+): readonly Allowance[] =>
+  assignmentAllowances(
+    { skill, worker },
+    ...(skill === "fix-pr" ? [modelIdentity(reviewer.model), reviewer.tool] as const : []),
+  ) ?? [];
 
 /** Find signed reviews or guarded posts for the same PR and refs. */
 export async function hasPostedReviewForHead(
@@ -280,33 +254,6 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       );
     }
   };
-  /**
-   * Whether Josh chose Carbon to review this pull request since this request began. Only a message
-   * that says exactly that counts. Any other later mention of Carbon withdraws every choice, and so
-   * does a later message about reviewers, unless it names only other pull requests.
-   */
-  const choosesCarbon = async (repository: string, number: number): Promise<boolean> => {
-    try {
-      const { identity, record } = await requireOwnedRun(runId, options);
-      const since = Date.parse(record.coordinator.invocation?.timestamp ?? "");
-      const chosen = new Set<string>();
-      for (const message of await readCoordinatorMessages(identity.sessionId, options)) {
-        if (!(Date.parse(message.timestamp) >= since)) continue;
-        const choice = CARBON_CHOICE.exec(message.text.trim());
-        if (choice) chosen.add(`webjamapps/${choice[1]}#${choice[2]}`.toLowerCase());
-        else if (/carbon/i.test(message.text)) chosen.clear();
-        else if (REVIEWER_WORDS.test(message.text)) {
-          const named = [...message.text.matchAll(/(?:#|\/pull\/)(\d+)/g)].map((found) => found[1]);
-          for (const key of chosen) {
-            if (!named.length || named.includes(key.split("#")[1])) chosen.delete(key);
-          }
-        }
-      }
-      return chosen.has(`${repository}#${number}`.toLowerCase());
-    } catch {
-      return false;
-    }
-  };
   /** What decides who may take the pull request's current action, whichever worker is asked. */
   const readAction = async (
     repository: string,
@@ -348,21 +295,15 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     const smallWorkers = action === "fix-small" && item.review
       ? await smallFixWorkers(runId, { repo: repository, number }, item.review, options)
       : [];
-    const carbonReviews = await choosesCarbon(repository, number);
-    const work = `${action} ${head} onto ${item.pullRequest.baseBranch} ${baseTip}`;
-    return { contributors, implementer, action, ranks, smallWorkers, carbonReviews, work };
+    return { contributors, implementer, action, ranks, smallWorkers };
   };
   type Facts = Awaited<ReturnType<typeof readAction>>;
   const heldWorker = (worker: WorkerRef) =>
     worker.tool === "codex"
       ? HELD_CODEX_MODELS.has(worker.model)
       : worker.tool === "agy" && heldAgyClaude(worker.model);
-  /** Hydrogen's past work stays recognized, but it takes no new review. */
-  const retiredReviewer = (worker: WorkerRef) => modelIdentity(worker.model) === "hydrogen";
-  /** Carbon repairs only its own pull requests, and reviews only where Josh chose it. */
-  const unchosenCarbon = ({ action, carbonReviews }: Facts, worker: WorkerRef) =>
-    modelIdentity(worker.model) === "carbon" && action !== "fix-implementer" &&
-    !(action === "review" && carbonReviews);
+  /** Hydrogen's past work stays recognized, but it takes no new review or repair. */
+  const retiredWorker = (worker: WorkerRef) => modelIdentity(worker.model) === "hydrogen";
   const supportsSettings = async (worker: WorkerRef): Promise<boolean> => {
     if (worker.tool === "codex") {
       const env = options.env ?? ((name: string) => Deno.env.get(name));
@@ -372,7 +313,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     }
     if (worker.tool === "agy") return worker.effort === "high";
     return worker.ultracode === false && !!worker.effort &&
-      CLAUDE_EFFORTS.includes(worker.effort);
+      ["low", "medium", "high", "xhigh", "max"].includes(worker.effort);
   };
   /**
    * The independent reviewers for this worker's action whose settings this machine supports, in
@@ -383,12 +324,12 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     worker: WorkerRef,
     skill: PrSelection["skill"],
   ): Promise<WorkerRef[]> => {
-    const { contributors, implementer, action, ranks, smallWorkers, carbonReviews } = facts;
+    const { contributors, implementer, action, ranks, smallWorkers } = facts;
     const identity = modelIdentity(worker.model);
     const original = implementer && modelIdentity(implementer);
     if (
       !identity || !contributors.length || heldWorker(worker) ||
-      unchosenCarbon(facts, worker) || skill === "pr-review" && retiredReviewer(worker)
+      retiredWorker(worker)
     ) return [];
     if (action === "fix-implementer" && original !== identity) return [];
     if (action === "fix-small") {
@@ -400,7 +341,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         !smallWorkers.some((candidate) => modelIdentity(candidate) === identity)
       ) return [];
     }
-    if (action === "repair-base" && !["luna", "haiku", "hydrogen"].includes(identity)) return [];
+    if (action === "repair-base" && !["luna", "haiku"].includes(identity)) return [];
     const independent = (reviewer: WorkerRef) =>
       reviewerEligible(
         contributors[0],
@@ -414,10 +355,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const index = order.indexOf(modelIdentity(reviewer.model)!);
       return index < 0 ? order.length : index;
     };
-    const candidates = [
-      ...(carbonReviews ? [CARBON] : []),
-      ...REVIEWERS.toSorted((a, b) => place(a) - place(b)),
-    ];
+    const candidates = REVIEWERS.toSorted((a, b) => place(a) - place(b));
     const reviewers: WorkerRef[] = [];
     for (const candidate of candidates.filter(independent)) {
       try {
@@ -428,90 +366,22 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   };
   /** This worker's possible starts, one for each reviewer that could follow it, in order. */
   const startPlans = async (
-    record: RunRecord,
-    repository: string,
-    number: number,
     facts: Facts,
-    skill: PrSelection["skill"],
     worker: WorkerRef,
+    skill: PrSelection["skill"],
     directReview = false,
   ): Promise<StartPlan[]> =>
-    (await eligibleReviewers(facts, worker, skill)).map((reviewer) => {
-      const repair = skill === "fix-pr";
-      const allowances = assignmentAllowances(
-        { skill, worker },
-        repair ? modelIdentity(reviewer.model) : undefined,
-        repair ? reviewer.tool : undefined,
-      ) ?? [];
-      const basis = {
-        repository,
-        number,
-        work: facts.work,
-        pair: workerText(worker) +
-          (repair ? `${REVIEWED_BY}${reviewer.model} on ${reviewer.tool}` : ""),
-      };
-      return {
-        worker,
-        directReview,
-        reviewer,
-        allowances,
-        basis,
-        minimums: drawn(allowances, startEstimate(record, basis)),
-      };
-    });
+    (await eligibleReviewers(facts, worker, skill)).map((reviewer) => ({
+      worker,
+      directReview,
+      reviewer,
+    }));
   /** Whether the worker's or reviewer's own allowance is known to be available. */
   const roleAvailable = async (role: WorkerRef): Promise<boolean> => {
     if (dependencies.capacity) return await dependencies.capacity(role);
     const allowance = allowanceForWorker(role);
     return !!allowance &&
       (await inspectToolCapacity(runId, allowance, options)).status === "available";
-  };
-  /**
-   * Give the command's own estimate to the one plan it was made for: the reviewer it names, or the
-   * first available one that uses every allowance it estimates. Only `save` keeps it for an ordered
-   * run's later checks, which belongs to the evidence being assessed and never to a recheck.
-   */
-  const bindEstimate = async (
-    record: RunRecord,
-    plans: StartPlan[],
-    skill: PrSelection["skill"],
-    save: boolean,
-  ): Promise<StartPlan | undefined> => {
-    const { allowanceMinimums: given, allowanceReviewer: name } = options;
-    if (!given || !plans.length) return undefined;
-    let plan: StartPlan | undefined = plans[0];
-    if (skill === "fix-pr") {
-      const names = Object.keys(given) as Allowance[];
-      const matching = plans.filter(({ reviewer, allowances }) =>
-        name
-          ? reviewer.model === name && names.some((key) => allowances.includes(key))
-          : names.every((key) => allowances.includes(key))
-      );
-      plan = matching[0];
-      if (!name) {
-        for (const candidate of matching) {
-          if (!await roleAvailable(candidate.reviewer)) continue;
-          plan = candidate;
-          break;
-        }
-      }
-    }
-    if (!plan) {
-      throw new DirectorRefusal(
-        "conflict",
-        `No repair by ${workerText(plans[0].worker)}${name ? `${REVIEWED_BY}${name}` : ""} uses ${
-          Object.keys(given).join(" and ")
-        }; name the reviewer you estimated with --reviewer`,
-      );
-    }
-    const own = drawn(plan.allowances, given);
-    const minimums = drawn(plan.allowances, { ...plan.minimums, ...own });
-    if (
-      save && record.scope.kind === "prs" && record.scope.order === "oldest-first" &&
-      JSON.stringify(plan.minimums) !== JSON.stringify(minimums)
-    ) await recordStartEstimate(runId, plan.basis, own, options);
-    plan.minimums = minimums;
-    return plan;
   };
   /** Read whether the worker and its later reviewer have allowance now, recording nothing. */
   const readAllowances = async (
@@ -577,15 +447,11 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       reviewCheck,
     };
   };
-  /**
-   * Every worker this coordinator could launch, or itself as a direct reviewer. Each runs at high,
-   * Director's usual effort, and at every other effort that already has an estimate for this work.
-   * A higher effort without one is not asked for: it needs more than the high one that did not fit.
-   */
+  /** Every worker Director could launch by itself, or the coordinator as a direct reviewer. */
   const launchableWorkers = async (
+    { action }: Facts,
     skill: PrSelection["skill"],
     sessionId: string,
-    estimated: (worker: WorkerRef) => boolean,
   ): Promise<Array<{ worker: WorkerRef; directReview: boolean }>> => {
     const env = options.env ?? ((name: string) => Deno.env.get(name));
     const codexHome = env("CODEX_HOME") ?? (env("HOME") ? `${env("HOME")}/.codex` : "");
@@ -594,20 +460,19 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       if (HELD_CODEX_MODELS.has(model)) continue;
       try {
         const efforts = await (dependencies.effort ?? codexEfforts)(model, codexHome);
-        const usual = efforts.includes("high") ? "high" : efforts[0];
-        for (const effort of efforts) {
-          const worker: WorkerRef = { tool: "codex", model, effort };
-          if (effort === usual || estimated(worker)) workers.push(worker);
-        }
+        workers.push({
+          tool: "codex",
+          model,
+          effort: efforts.includes("high") ? "high" : efforts[0],
+        });
       } catch { /* This Codex installation does not offer the model. */ }
     }
     for (const model of Object.keys(CURRENT_CLAUDE_LABELS)) {
-      for (const effort of CLAUDE_EFFORTS) {
-        const worker: WorkerRef = { tool: "claude-code", model, effort, ultracode: false };
-        if (effort === "high" || estimated(worker)) workers.push(worker);
-      }
+      workers.push({ tool: "claude-code", model, effort: "high", ultracode: false });
     }
     for (const model of ALLOWED_SESSION_SLUGS) {
+      // Carbon takes only the repairs of its own pull requests unless Josh asks for it.
+      if (modelIdentity(model) === "carbon" && action !== "fix-implementer") continue;
       if (supportedNewLaunch("agy", model)) workers.push({ tool: "agy", model, effort: "high" });
     }
     const launches = workers.map((worker) => ({ worker, directReview: false }));
@@ -621,7 +486,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   };
   /** Why this plan could not be reserved now, by the claim's own rules, or nothing if it could. */
   const planObstacle = async (
-    { worker, directReview, reviewer, minimums }: StartPlan,
+    { worker, directReview, reviewer }: StartPlan,
+    minimums: Minimums | undefined,
     skill: PrSelection["skill"],
     record: RunRecord,
     runs: RunRecord[],
@@ -669,7 +535,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       compareBaseToTip(comparison, oldTip, newTip);
     },
     inspect: queue.inspect,
-    startCheck(item, only) {
+    startCheck(item) {
       const { repository, number, head } = item.pullRequest;
       const skill = reviewQueue([item]).items[0].action === "review" ? "pr-review" : "fix-pr";
       // The evidence belongs to these commits, so only what can change without them is read again.
@@ -706,49 +572,35 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
             ? { status: "needs-step", reason: "confirm who contributed to its current commits" }
             : { status: "cannot-start", reason: "No signature shows which model wrote it" };
         }
-        const { work } = facts;
-        const estimated = (worker: WorkerRef) =>
-          !!record.startEstimates?.some((saved) =>
-            saved.number === number && saved.work === work &&
-            saved.repository.toLowerCase() === repository.toLowerCase() &&
-            saved.pair.split(REVIEWED_BY)[0] === workerText(worker)
-          );
-        if (only && !await supportsSettings(only)) {
-          return { status: "cannot-start", reason: `${workerText(only)} is not supported here` };
-        }
+        const work = estimatedWork(facts.action, item.pullRequest, item.currentBaseTip);
         const reasons = new Set<string>(), unsized = new Map<string, string>();
         const tried = new Map<string, DirectorRefusal>();
         for (
-          const { worker, directReview } of only
-            ? [{ worker: only, directReview: false }]
-            : await launchableWorkers(skill, identity.sessionId, estimated)
+          const { worker, directReview } of await launchableWorkers(
+            facts,
+            skill,
+            identity.sessionId,
+          )
         ) {
-          for (
-            const plan of await startPlans(
-              record,
-              repository,
-              number,
-              facts,
-              skill,
-              worker,
-              directReview,
-            )
-          ) {
-            // Plans that need the same amounts of the same allowances find the same capacity.
+          for (const plan of await startPlans(facts, worker, skill, directReview)) {
+            const allowances = planAllowances(plan, skill);
+            // Plans that draw on the same allowances find the same capacity.
             const draws = JSON.stringify([
               directReview,
-              plan.allowances.map((name) => [name, plan.minimums[name]]),
+              allowances,
               ...(dependencies.capacity ? [worker.model, plan.reviewer.model] : []),
             ]);
-            const obstacle = tried.get(draws) ?? await planObstacle(plan, skill, record, runs);
+            const minimums = estimateFor(record, { repository, number, work }, allowances);
+            const obstacle = tried.get(draws) ??
+              await planObstacle(plan, minimums, skill, record, runs);
             if (!obstacle) return { status: "startable" };
             tried.set(draws, obstacle);
             if (!(obstacle instanceof UnsizedLaunch)) reasons.add(obstacle.message);
-            else if (!unsized.has(workerText(worker))) {
+            else if (!unsized.has(allowances.toSorted().join())) {
               unsized.set(
-                workerText(worker),
-                `${obstacle.allowances.join(" and ")} use by ${workerText(worker)}` +
-                  (skill === "fix-pr" ? ` and its review (--reviewer ${plan.reviewer.model})` : ""),
+                allowances.toSorted().join(),
+                `${allowances.join(" and ")}, for example for ${worker.model}` +
+                  (skill === "fix-pr" ? ` with a review by ${plan.reviewer.model}` : ""),
               );
             }
           }
@@ -756,7 +608,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         if (unsized.size) {
           return {
             status: "needs-step",
-            reason: `start it with --minimums that estimate ${[...unsized.values()].join(", or ")}`,
+            reason: `start it with --minimums that estimate ${[...unsized.values()].join("; or ")}`,
           };
         }
         return {
@@ -766,38 +618,19 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         };
       };
     },
-    async saveEstimate(item, worker) {
-      const { repository, number } = item.pullRequest;
-      const { record } = await requireOwnedRun(runId, options);
-      const facts = await readAction(repository, number, "fix-pr", await readRuns(), item);
-      const plans = await startPlans(record, repository, number, facts, "fix-pr", worker);
-      if (!plans.length || !await supportsSettings(worker)) {
-        throw new DirectorRefusal("conflict", `${worker.model} cannot take this repair`);
-      }
-      await bindEstimate(record, plans, "fix-pr", true);
-    },
     async select(
       repository,
       number,
       worker,
       skill,
       directReview,
-      assessed,
     ): Promise<PrSelection> {
       const { identity, record } = await requireOwnedRun(runId, options);
       const runs = await readRuns();
       const exclude = ownClaim(repository, number);
       if (!directReview) await requirePlace(identity.sessionId, runs, exclude);
-      const facts = await readAction(repository, number, skill, runs, assessed);
-      const plans = await startPlans(
-        record,
-        repository,
-        number,
-        facts,
-        skill,
-        worker,
-        directReview,
-      );
+      const facts = await readAction(repository, number, skill, runs);
+      const plans = await startPlans(facts, worker, skill, directReview);
       const eligible = plans.length > 0;
       const supported = await supportsSettings(worker);
       const prepared = record.assignments.find((item) =>
@@ -806,38 +639,34 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           exclude.key.toLowerCase()
       );
       const reserved = prepared?.prAction;
-      let plan: StartPlan | undefined;
-      if (prepared && reserved) {
-        // A prepared action keeps the reviewer and the amounts that it reserved.
+      // A prepared action keeps the reviewer and the amounts that it reserved.
+      const minimums = reserved
+        ? prepared.handoffs.at(-1)?.allowanceReservation?.minimums
+        : options.allowanceMinimums ?? savedPlanMinimums(record);
+      let plan = plans[0] as StartPlan | undefined;
+      if (reserved) {
         plan = plans.find(({ reviewer }) =>
           modelIdentity(reviewer.model) === modelIdentity(reserved.reviewer) &&
           (!reserved.reviewerTool || reserved.reviewerTool === reviewer.tool)
-        );
-        if (plan) {
-          plan.minimums = drawn(
-            plan.allowances,
-            prepared.handoffs.at(-1)?.allowanceReservation?.minimums ?? {},
-          );
-        }
-      } else if (supported) {
-        const bound = await bindEstimate(record, plans, skill, !!assessed);
-        if (plans.length > 1) {
-          for (const candidate of plans) {
-            if (await planObstacle(candidate, skill, record, runs, exclude)) continue;
-            plan = candidate;
-            break;
-          }
-          if (bound && plan && plan !== bound) {
+        ) ?? plan;
+      } else if (supported && skill === "fix-pr") {
+        for (const candidate of plans) {
+          if (await planObstacle(candidate, minimums, skill, record, runs, exclude)) continue;
+          plan = candidate;
+          // An estimate made for another reviewer says nothing about what this pair needs.
+          const given = Object.keys(options.allowanceMinimums ?? {}).sort();
+          const needed = planAllowances(candidate, skill).toSorted();
+          if (given.length && given.join() !== needed.join()) {
             throw new DirectorRefusal(
               "conflict",
-              `The estimate counts a review by ${bound.reviewer.model}, but ${plan.reviewer.model} would review this repair; estimate that with --reviewer ${plan.reviewer.model}`,
+              `${candidate.reviewer.model} would review this repair, so --minimums must estimate ${
+                needed.join(" and ")
+              } for ${worker.model} and that review together`,
             );
           }
+          break;
         }
-        plan ??= bound;
       }
-      plan ??= plans[0];
-      const minimums = plan?.minimums ?? {};
       const reviewWorker = plan?.reviewer ?? (skill === "pr-review" ? worker : REVIEWERS[0]);
       const reviewer = modelIdentity(reviewWorker.model);
       let available: boolean;
@@ -912,15 +741,10 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         reviewerTool: reviewWorker.tool,
         contributors: facts.contributors,
         ...(facts.implementer ? { implementer: facts.implementer } : {}),
-        minimums,
         reason: heldWorker(worker)
           ? "This model is on hold for new work"
-          : skill === "pr-review" && retiredReviewer(worker)
-          ? "Hydrogen is retired from new reviews"
-          : unchosenCarbon(facts, worker) && skill === "pr-review"
-          ? `Carbon needs Josh's own message: use Carbon to review ${
-            repository.split("/")[1]
-          }#${number}`
+          : retiredWorker(worker)
+          ? "Hydrogen is retired from new work"
           : !eligible
           ? "This worker cannot take the action independently of the contributors"
           : !available
@@ -1130,16 +954,16 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   };
 }
 
-/** Give a queue source the live start check and estimates that an ordered run needs. */
+/** Give a queue source the live start check that an ordered run needs. */
 export function withStartCheck(
   runId: string,
   queue: QueueSource,
   options: DirectorOptions = {},
   dependencies: Omit<Parameters<typeof githubPrHandoffSource>[2] & object, "queue"> = {},
 ): QueueSource {
-  const { startCheck, saveEstimate } = githubPrHandoffSource(runId, options, {
+  const { startCheck } = githubPrHandoffSource(runId, options, {
     ...dependencies,
     queue,
   });
-  return { ...queue, startCheck, saveEstimate };
+  return { ...queue, startCheck };
 }

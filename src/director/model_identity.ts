@@ -10,9 +10,6 @@ const names = new Set([
   "Josh",
 ].map((item) => item.toLowerCase()));
 
-/** Every name that can sign, review or be asked for. */
-export const MODEL_NAMES: ReadonlySet<string> = names;
-
 /** The exact Sonnet model that a signature names, because its two versions rank differently. */
 export function signedSonnet(author: string): string | undefined {
   const version = /\bsonnet 5\.([56])\b/i.exec(author)?.[1];

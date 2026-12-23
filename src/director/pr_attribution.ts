@@ -5,6 +5,7 @@ import {
   ChangedEvidenceError,
   compareBaseToTip,
   compareTipToHead,
+  detailsMoved,
   extractCompareCommits,
   isCommitSha,
 } from "./branch_target.ts";
@@ -86,13 +87,9 @@ export function githubPrAttributionSource(): PrAttributionSource {
           "--json",
           "number,state,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body,commits,comments",
         ], "PR attribution evidence is unavailable");
-        if (
-          details.number === ref.number &&
-          (["CLOSED", "MERGED"].includes(details.state as string) ||
-            isCommitSha(details.headRefOid) && details.headRefOid !== before.head ||
-            typeof details.baseRefName === "string" && !!details.baseRefName &&
-              details.baseRefName !== before.baseBranch)
-        ) throw new ChangedEvidenceError("PR refs changed during attribution");
+        if (detailsMoved(details, { ...before, baseBranch: before.baseBranch })) {
+          throw new ChangedEvidenceError("PR refs changed during attribution");
+        }
         const headRepo = details.headRepository && typeof details.headRepository === "object" &&
             !Array.isArray(details.headRepository)
           ? (details.headRepository as Record<string, unknown>).nameWithOwner
@@ -111,7 +108,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
         ) throw new Error("PR attribution evidence is incomplete");
         if (details.baseRefOid !== before.base) {
           if (attempt === 0) continue;
-          throw new Error("PR attribution evidence is incomplete");
+          throw new ChangedEvidenceError("PR refs changed during attribution");
         }
         const prCommits = details.commits.map((raw: unknown) => {
           if (
@@ -121,7 +118,10 @@ export function githubPrAttributionSource(): PrAttributionSource {
           ) throw new Error("PR commit is malformed");
           return (raw as { oid: string }).oid;
         });
-        if (new Set(prCommits).size !== prCommits.length || prCommits.at(-1) !== before.head) {
+        if (new Set(prCommits).size !== prCommits.length) {
+          throw new Error("PR commit evidence is malformed");
+        }
+        if (prCommits.at(-1) !== before.head) {
           throw new ChangedEvidenceError("PR commit range changed");
         }
         if (before.base !== baseTip) {

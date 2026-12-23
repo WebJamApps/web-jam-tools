@@ -46,6 +46,24 @@ const CHANGES: ReadonlySet<BranchCheckFailureCode> = new Set([
   "prReportedBaseChanged",
 ]);
 
+/**
+ * Whether GitHub's details of a pull request validly name another state, commit or branch than the
+ * read before them. A value that is missing or malformed is unreadable, not a change.
+ */
+export function detailsMoved(
+  details: Record<string, unknown>,
+  before: { number: number; head: string; baseBranch: string; headBranch?: string },
+): boolean {
+  const named = (value: unknown, other: string | undefined) =>
+    other !== undefined && typeof value === "string" && /^[^\s\p{Cc}]+$/u.test(value) &&
+    value !== other;
+  return details.number === before.number &&
+    (["CLOSED", "MERGED"].includes(details.state as string) ||
+      isCommitSha(details.headRefOid) && details.headRefOid !== before.head ||
+      named(details.baseRefName, before.baseBranch) ||
+      named(details.headRefName, before.headBranch));
+}
+
 /** Whether an error reports a change during the reads, which a new read resolves. */
 export const evidenceChanged = (error: unknown): boolean =>
   error instanceof ChangedEvidenceError || error instanceof ReportedBaseRefreshError ||

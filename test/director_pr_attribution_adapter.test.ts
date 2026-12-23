@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { evidenceChanged } from "../src/director/branch_target.ts";
+import { detailsMoved, evidenceChanged } from "../src/director/branch_target.ts";
 import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -115,10 +115,35 @@ esac
       await Deno.writeTextFile(`${root}/pr`, JSON.stringify({ ...pr, state: "closed" }));
       assert(evidenceChanged(await assertRejects(() => source.read(ref), Error, "closed")));
       await Deno.writeTextFile(`${root}/pr`, JSON.stringify(pr));
-      for (const moved of [{ headRefOid: first }, { baseRefName: "main" }, { state: "MERGED" }]) {
+      for (
+        const moved of [
+          { headRefOid: first },
+          { baseRefName: "main" },
+          { state: "MERGED" },
+          { baseRefOid: first },
+          { commits: [{ oid: head }, { oid: first }] },
+        ]
+      ) {
         await Deno.writeTextFile(`${root}/details`, JSON.stringify({ ...details, ...moved }));
-        assert(evidenceChanged(await assertRejects(() => source.read(ref), Error, "refs changed")));
+        assert(evidenceChanged(await assertRejects(() => source.read(ref), Error, "changed")));
       }
+      // Malformed data would be the same on every read, so it is not a change.
+      for (
+        const malformed of [
+          { commits: [{ oid: first }, { oid: first }, { oid: head }] },
+          { headRefOid: "bad" },
+          { headRefName: "" },
+          { state: "OTHER" },
+        ]
+      ) {
+        await Deno.writeTextFile(`${root}/details`, JSON.stringify({ ...details, ...malformed }));
+        assert(!evidenceChanged(await assertRejects(() => source.read(ref), Error)));
+      }
+      const seen = { number: 7, head, baseBranch: "dev", headBranch: "feature" };
+      assert(!detailsMoved(details, seen));
+      assert(!detailsMoved({ ...details, headRefName: "bad name" }, seen));
+      assert(!detailsMoved({ ...details, number: 8, headRefName: "other" }, seen));
+      assert(detailsMoved({ ...details, headRefName: "other" }, seen));
     } finally {
       if (oldPath === undefined) Deno.env.delete("PATH");
       else Deno.env.set("PATH", oldPath);

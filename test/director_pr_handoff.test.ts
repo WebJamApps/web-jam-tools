@@ -157,8 +157,6 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
       "high",
       target.worktree,
       target.instructions,
-      "--reviewer",
-      "gpt-6.3-astra",
       "--minimums",
       '{"codex":0.1}',
     ], { director: options, prHandoffSource: source }) as {

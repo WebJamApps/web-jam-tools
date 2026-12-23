@@ -433,14 +433,12 @@ export interface RunRecord {
     release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
-  /** What one worker and its reviewer are estimated to need for a pull request's current action. */
-  startEstimates?: Array<{
+  /** What a pull request's current work is estimated to need, once for each set of allowances. */
+  pullRequestEstimates?: Array<{
     repository: string;
     number: number;
-    /** The action and the commits it was assessed at. */
+    /** The action and the commits it was judged at. */
     work: string;
-    /** The worker's model and effort, and for a repair the exact reviewer of its work. */
-    pair: string;
     minimums: Partial<Record<NonNullable<Assignment["allowance"]>, number>>;
   }>;
   reviewReceipts?: Array<
@@ -1535,34 +1533,22 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
     }
   }
-  if (Array.isArray(value.startEstimates)) {
-    // Estimates saved before they were tied to exact work cannot be matched to any, so drop them.
-    const bound = value.startEstimates.filter((item: unknown) =>
-      !isObj(item) || Object.keys(item).sort().join(",") !== "minimums,number,repository,skill" ||
-      !["fix-pr", "pr-review"].includes(item.skill as string)
-    );
-    if (bound.length) value.startEstimates = bound;
-    else delete value.startEstimates;
-  }
-  if (value.startEstimates !== undefined) {
+  if (value.pullRequestEstimates !== undefined) {
     const seen = new Set<string>();
-    for (const estimate of objects(value.startEstimates, "startEstimates")) {
-      const repository = text(estimate.repository, "startEstimates.repository");
-      const number = positiveInt(estimate.number, "startEstimates.number");
-      const key = `${repository.toLowerCase()}#${number}`, minimums = estimate.minimums;
-      const basis = JSON.stringify([
-        key,
-        text(estimate.work, "startEstimates.work"),
-        text(estimate.pair, "startEstimates.pair"),
-      ]);
+    for (const estimate of objects(value.pullRequestEstimates, "pullRequestEstimates")) {
+      const repository = text(estimate.repository, "pullRequestEstimates.repository");
+      const number = positiveInt(estimate.number, "pullRequestEstimates.number");
+      const work = text(estimate.work, "pullRequestEstimates.work");
+      const key = `${repository.toLowerCase()}#${number}`;
+      const shares = isObj(estimate.minimums) ? Object.entries(estimate.minimums) : [];
+      const basis = JSON.stringify([key, work, shares.map(([name]) => name).sort()]);
       if (
-        !KEY_RE.test(key) || seen.has(basis) || !minimums ||
-        typeof minimums !== "object" || Array.isArray(minimums) ||
-        Object.entries(minimums).some(([name, share]) =>
+        !KEY_RE.test(key) || seen.has(basis) || !shares.length ||
+        shares.some(([name, share]) =>
           !["codex", "claude-code", "agy-gemini", "agy-claude-gpt"].includes(name) ||
           typeof share !== "number" || !(share > 0 && share <= 1)
         )
-      ) fail("startEstimates", "invalid or duplicate estimate");
+      ) fail("pullRequestEstimates", "invalid or duplicate estimate");
       seen.add(basis);
     }
   }

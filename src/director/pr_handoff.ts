@@ -57,8 +57,6 @@ export interface PrSelection {
   contributors: string[];
   /** Named implementing model, required for Must Fix and substantial repairs. */
   implementer?: string;
-  /** The one estimate for this worker and reviewer, used from selection to the reservation. */
-  minimums?: DirectorOptions["allowanceMinimums"];
   reason: string;
 }
 
@@ -68,18 +66,12 @@ export interface PrHandoffSource {
   baseAdvanced?: (repository: string, oldTip: string, newTip: string) => Promise<void>;
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
   startCheck?: import("./queue_run.ts").QueueSource["startCheck"];
-  saveEstimate?: import("./queue_run.ts").QueueSource["saveEstimate"];
-  /**
-   * Choose the reviewer and check the pair. Only the call that gives the evidence being `assessed`
-   * takes the options' estimate; later rechecks read, and never save, whatever has changed.
-   */
   select(
     repository: string,
     number: number,
     worker: WorkerRef,
     skill: PrSelection["skill"],
     directReview?: boolean,
-    assessed?: QueueItemEvidence,
   ): Promise<PrSelection>;
   /** Verify repository identity and worktree safety, returning a current SHA-256 fingerprint. */
   checkout(
@@ -327,15 +319,6 @@ export async function preparePrHandoff(
 ): Promise<{ key: string; handoffId: string; taskName: string; prompt: string }> {
   const run = await readRun(runId, options);
   if (!("record" in run)) throw new DirectorRefusal("unreadable", "The run cannot be read");
-  let live: LiveStarts | undefined;
-  if (run.record.scope.kind === "prs") {
-    if (!source.pullRequests) {
-      throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
-    }
-    if (run.record.scope.order === "oldest-first") {
-      live = await refreshForStart(runId, source, options);
-    } else await refreshPullRequestRun(runId, source.pullRequests, options);
-  }
   if (!target.worktree.startsWith("/") || !target.instructions.trim() || target.worker.sessionRef) {
     throw new DirectorRefusal(
       "conflict",
@@ -356,10 +339,19 @@ export async function preparePrHandoff(
   ) {
     throw new DirectorRefusal("conflict", "The worker model or effort is unsupported");
   }
+  let live: LiveStarts | undefined;
+  if (run.record.scope.kind === "prs") {
+    if (!source.pullRequests) {
+      throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
+    }
+    if (run.record.scope.order === "oldest-first") {
+      live = await refreshForStart(runId, target, source, options);
+    } else await refreshPullRequestRun(runId, source.pullRequests, options);
+  }
   const prefix = target.worker.tool === "codex" ? "$" : "/";
   const handoffId = crypto.randomUUID();
   const key = `pr:${target.repository}#${target.number}`;
-  const inspect = async (first = false) => {
+  const inspect = async () => {
     const item = await source.inspect(target.repository, target.number);
     if (
       item.pullRequest.repository.toLowerCase() !== target.repository.toLowerCase() ||
@@ -374,7 +366,6 @@ export async function preparePrHandoff(
       target.worker,
       target.skill,
       target.directReview,
-      first ? item : undefined,
     );
     if (selection?.eligible === false) {
       throw new DirectorRefusal(
@@ -412,7 +403,7 @@ export async function preparePrHandoff(
   };
   let initial: Awaited<ReturnType<typeof inspect>>;
   try {
-    initial = await inspect(true);
+    initial = await inspect();
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;
     throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
@@ -455,7 +446,7 @@ export async function preparePrHandoff(
       selectionReason: initial.selection.reason,
     },
     handoffId,
-    { ...options, allowanceMinimums: initial.selection.minimums ?? options.allowanceMinimums },
+    options,
     live,
   );
   try {

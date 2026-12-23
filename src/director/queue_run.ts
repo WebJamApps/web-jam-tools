@@ -5,17 +5,19 @@ import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./r
 import {
   availableQueueItems,
   type DirectorOptions,
+  estimatedWork,
   holdingQuestions,
   needsWork,
   orderedQueueDigest,
   queueLimitAuthorized,
+  recordEstimate,
   recordQueueSnapshot,
   refreshPullRequestRun,
   unheldQueueItems,
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { hasBlockingQuestion, type RunRecord, type WorkerRef } from "./record.ts";
+import { hasBlockingQuestion, type RunRecord } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
@@ -23,12 +25,9 @@ export interface QueueSource {
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
   /**
    * Give a check, changing nothing, of whether any worker could start this item's action now. It
-   * can run again for the same evidence. Name a worker to ask about that one only. Without this
-   * check an ordered run starts only its oldest item.
+   * can run again for the same evidence. Without it an ordered run starts only its oldest item.
    */
-  startCheck?(item: QueueItemEvidence, worker?: WorkerRef): () => Promise<StartCheck>;
-  /** Save the options' minimums as this worker's estimate for the item's current action. */
-  saveEstimate?(item: QueueItemEvidence, worker: WorkerRef): Promise<void>;
+  startCheck?(item: QueueItemEvidence): () => Promise<StartCheck>;
 }
 
 export type StartCheck =
@@ -85,29 +84,40 @@ async function markUnstartable(
 
 /** The live checks of one start: read the evidence just before the claim, repeat under its lock. */
 export interface LiveStarts {
-  /**
-   * Read this item and every older one nobody holds again; return this item's evidence. A repair
-   * also has its own start checked, for its named worker when there is one.
-   */
-  reread(
-    repository: string,
-    number: number,
-    repair?: { worker?: WorkerRef },
-  ): Promise<QueueItemEvidence>;
+  /** Read this item and every older one nobody holds again; return this item's evidence. */
+  reread(repository: string, number: number, checkTarget?: boolean): Promise<QueueItemEvidence>;
   /** Check an item against that evidence and the current places, allowances and owners. */
   check(repository: string, number: number): Promise<StartCheck | undefined>;
 }
 
-/** Refresh an ordered run for one start and give the live checks that its claim needs. */
+/**
+ * Refresh an ordered run for one start and give the live checks that its claim needs. An estimate
+ * in the start's command is kept first, because it counts even when it shows that nothing fits.
+ */
 export async function refreshForStart(
   runId: string,
+  target: { repository: string; number: number },
   source: QueueSource,
   options: DirectorOptions = {},
 ): Promise<LiveStarts> {
   const { items } = await refreshReviewQueue(runId, source, undefined, options);
+  if (options.allowanceMinimums) {
+    const key = itemKey(target.repository, target.number);
+    const refreshed = await readRun(runId, options);
+    const tracked = "record" in refreshed
+      ? refreshed.record.pullRequests?.find(({ pullRequest }) =>
+        itemKey(pullRequest.repository, pullRequest.number) === key
+      )
+      : undefined;
+    const item = items.find((item) => itemKey(item.repository, item.number) === key);
+    if (tracked && item && needsWork(item)) {
+      const work = estimatedWork(item.action, tracked.pullRequest, tracked.baseTip);
+      await recordEstimate(runId, { ...target, work }, options.allowanceMinimums, options);
+    }
+  }
   const checks = new Map<string, () => Promise<StartCheck>>();
   return {
-    async reread(repository, number, repair) {
+    async reread(repository, number, checkTarget = false) {
       checks.clear();
       const saved = await readRun(runId, options);
       if (!("record" in saved)) {
@@ -121,11 +131,10 @@ export async function refreshForStart(
       const reads = await inspectAll(source, targets);
       for (const [index, target] of targets.entries()) {
         const key = itemKey(target.repository, target.number);
-        const own = index === older.length ? repair?.worker : undefined;
-        const check = itemCheck(source, saved.record, key, reads[index], own);
+        const check = itemCheck(source, saved.record, key, reads[index]);
         checks.set(key, () => safely(check));
         // Read what the check needs from GitHub now, so that the claim holds its lock briefly.
-        if (index < older.length || repair) await checks.get(key)!();
+        if (index < older.length || checkTarget) await checks.get(key)!();
       }
       const own = reads[reads.length - 1];
       if (own.status === "rejected") {
@@ -147,7 +156,6 @@ function itemCheck(
   record: RunRecord,
   key: string,
   read: PromiseSettledResult<QueueItemEvidence>,
-  worker?: WorkerRef,
 ): () => Promise<StartCheck> {
   if (read.status === "rejected") return () => Promise.reject(read.reason);
   const tracked = record.pullRequests?.find(({ pullRequest }) =>
@@ -160,7 +168,7 @@ function itemCheck(
   if (!needsWork(decision)) {
     return () => Promise.resolve({ status: "cannot-start", reason: decision.reason });
   }
-  return source.startCheck?.(read.value, worker) ??
+  return source.startCheck?.(read.value) ??
     (() => Promise.resolve({ status: "needs-step", reason: "no live check can pass over it" }));
 }
 
