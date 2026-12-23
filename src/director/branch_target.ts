@@ -1,4 +1,5 @@
 /** Verify reported PR base ancestry and live target-branch comparison fail-closed. */
+import type { PullRequest } from "./pull_requests.ts";
 
 export const BRANCH_CHECK_REASONS = {
   invalidInputs: "Branch ancestry inputs are invalid",
@@ -46,10 +47,13 @@ const CHANGES: ReadonlySet<BranchCheckFailureCode> = new Set([
   "prReportedBaseChanged",
 ]);
 
-/** Whether Git accepts this name for a branch, by the rules of `git check-ref-format`. */
+/**
+ * Whether Git accepts this short name for a branch, by the rules of `git check-ref-format --branch`.
+ * Git forbids only ASCII control characters and spaces; other Unicode is part of the name.
+ */
 export const isBranchName = (value: unknown): value is string =>
-  typeof value === "string" && !/[\s\p{Cc}~^:?*[\\]|\.\.|@\{|\/\/|^\/|[/.]$/u.test(value) &&
-  value !== "@" &&
+  typeof value === "string" && !/[^!-~\u0080-\u{10ffff}]|[~^:?*[\\]|\.\.|@\{|^-|\.$/u.test(value) &&
+  value !== "HEAD" &&
   value.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
 
 /**
@@ -69,6 +73,49 @@ export function detailsMoved(
       named(details.headRefName, before.headBranch));
 }
 
+/**
+ * What a second read of a pull request shows: that it moved, or values so malformed that they show
+ * nothing. Otherwise nothing is returned, and any difference that is left is a change.
+ */
+export function rereadFailure(
+  details: Record<string, unknown>,
+  before: {
+    number: number;
+    head: string;
+    baseBranch: string;
+    headBranch?: string;
+    headRepository: string | null;
+  },
+): "prRefsChanged" | "prMetadataIncomplete" | undefined {
+  if (detailsMoved(details, before)) return "prRefsChanged";
+  const malformed = (value: unknown, other: string | undefined) =>
+    value !== other && !isBranchName(value);
+  const { headRepository: repository } = details;
+  if (
+    details.number !== before.number || details.state !== "OPEN" ||
+    !isCommitSha(details.headRefOid) || !isCommitSha(details.baseRefOid) ||
+    malformed(details.baseRefName, before.baseBranch) ||
+    malformed(details.headRefName, before.headBranch) ||
+    repository !== before.headRepository && repository !== null &&
+      (typeof repository !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repository))
+  ) return "prMetadataIncomplete";
+}
+
+/** The same check for a second read through {@link PullRequest}, whose branch names are unchecked. */
+export const rereadPullRequestFailure = (
+  latest: PullRequest,
+  before: PullRequest,
+): ReturnType<typeof rereadFailure> =>
+  rereadFailure({
+    number: latest.number,
+    state: latest.state.toUpperCase(),
+    headRefOid: latest.head,
+    baseRefOid: latest.base,
+    baseRefName: latest.baseBranch,
+    headRefName: latest.headBranch,
+    headRepository: latest.headRepository,
+  }, before);
+
 /** Whether an error reports a change during the reads, which a new read resolves. */
 export const evidenceChanged = (error: unknown): boolean =>
   error instanceof ChangedEvidenceError || error instanceof ReportedBaseRefreshError ||
@@ -81,8 +128,9 @@ export class ReportedBaseRefreshError extends BranchCheckError {
   }
 }
 
+/** A full commit ID as Git writes it. Another spelling of one is malformed, never a new commit. */
 export function isCommitSha(value: unknown): value is string {
-  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
+  return typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
 }
 
 function recordObject(value: unknown, code: BranchCheckFailureCode): Record<string, unknown> {

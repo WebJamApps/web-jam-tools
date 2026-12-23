@@ -9,6 +9,7 @@ import {
   isBranchName,
   isCommitSha,
   ReportedBaseRefreshError,
+  rereadFailure,
 } from "./branch_target.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
 import type { PullRequest } from "./pull_requests.ts";
@@ -356,8 +357,22 @@ export async function githubQueueFacts(
     fields,
   ]);
   if (JSON.stringify(latest) !== JSON.stringify(details)) {
+    const failure = rereadFailure({
+      ...latest,
+      headRepository: latest.headRepository === null
+        ? null
+        : object(latest.headRepository).nameWithOwner,
+    }, { ...pr, headBranch: details.headRefName });
+    if (failure) throw new BranchCheckError(failure);
+    // The rest must be as readable as it was the first time before a difference counts as a change.
+    selectCurrentReviewFindings(latest);
     if (
-      isCommitSha(latest.baseRefOid) &&
+      (latest.reviews as unknown[]).length >= 100 || (latest.comments as unknown[]).length >= 100 ||
+      !["MERGEABLE", "CONFLICTING", "UNKNOWN"].includes(latest.mergeable as string) ||
+      checks(latest.statusCheckRollup) === "unknown" &&
+        checks(details.statusCheckRollup) !== "unknown"
+    ) throw new BranchCheckError("prMetadataIncomplete");
+    if (
       JSON.stringify({ ...latest, baseRefOid: details.baseRefOid }) === JSON.stringify(details)
     ) {
       throw new ReportedBaseRefreshError("prEvidenceChanged");

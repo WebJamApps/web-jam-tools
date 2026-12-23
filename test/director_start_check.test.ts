@@ -8,7 +8,9 @@ import {
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
 import { preparePrHandoff } from "../src/director/pr_handoff.ts";
 import { githubPrHandoffSource, withStartCheck } from "../src/director/pr_handoff_source.ts";
+import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import { githubQueueSource } from "../src/director/queue_source.ts";
 import { parseRunRecord, type WorkerRef } from "../src/director/record.ts";
 import { prepareRepairCheckout } from "../src/director/repair_checkout.ts";
 import {
@@ -394,7 +396,7 @@ Deno.test("an older pull request that cannot be sized holds newer ones, whatever
     };
     await held();
     // A refused start, for the wrong work, settings or amount, never lets a newer one pass.
-    await assertRejects(() => start(2, { codex: 0.8 }), Error, "allowance");
+    await assertRejects(() => start(2, { codex: 0.8 }), Error, "Insufficient codex capacity");
     await held();
     const given = { ...options, allowanceMinimums: { codex: 0.8 } };
     for (
@@ -547,7 +549,7 @@ Deno.test("a repair's checkout and handoff use only the reviewers that its estim
     // Figures that match no pair are refused with the estimates that would be useful.
     await assertRejects(() => prepare(2, { "agy-gemini": 0.1 }), Error, needs);
     // Figures that match a pair but do not fit it say so, and the newer repair still waits.
-    await assertRejects(() => prepare(2, { codex: 0.8 }), Error, "cannot fit this launch");
+    await assertRejects(() => prepare(2, { codex: 0.8 }), Error, "Insufficient codex capacity");
     await assertRejects(() => prepare(3, { codex: 0.2 }), Error, "#2 comes first");
     assertEquals((await check(2)).status, "needs-step");
 
@@ -760,6 +762,88 @@ Deno.test("a change seen by the check asks for a refresh, and unreadable evidenc
     await assertRejects(() => check(1), ChangedEvidenceError);
 
     checks.set(1, new BranchCheckError("prCommitMalformed"));
+    assertEquals((await start()).key, `pr:${ORDERED_REPO}#2`);
+  }));
+
+Deno.test("the queue keeps an older branch that Git allows, and passes one it cannot read twice", () =>
+  withOrderedRun(async (run) => {
+    const { id, options, source, row } = run;
+    let name = "feature", viewed: Record<string, unknown> = {}, listed = {}, views = 0;
+    const older = () => ({ ...structuredClone(row(1)), headBranch: name });
+    const pulls = {
+      ...source.pullRequests,
+      read: (repository: string, number: number) => {
+        if (number !== 1) return source.pullRequests.read(repository, number);
+        // The confirming read is the one that follows both detail reads.
+        const again = views === 2 ? listed : {};
+        views = 0;
+        return Promise.resolve({ ...older(), ...again });
+      },
+    };
+    const gh: QueueRead = (command, args) => {
+      const pr = older();
+      const answer = command === "git"
+        ? args[0] === "remote"
+          ? `https://github.com/${ORDERED_REPO}.git`
+          : `worktree /tmp/unrelated\0HEAD ${"c".repeat(40)}\0branch refs/heads/dev\0\0`
+        : args[0] === "pr"
+        ? JSON.stringify({
+          number: 1,
+          state: "OPEN",
+          headRefOid: pr.head,
+          headRefName: name,
+          headRepository: { nameWithOwner: ORDERED_REPO },
+          baseRefName: "dev",
+          baseRefOid: pr.base,
+          mergeable: "MERGEABLE",
+          reviews: [],
+          comments: [],
+          statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+          ...(++views === 2 ? viewed : {}),
+        })
+        : args[1].includes("/compare/")
+        ? JSON.stringify({
+          base_commit: { sha: pr.base },
+          merge_base_commit: { sha: pr.base },
+          status: "ahead",
+        })
+        : JSON.stringify({ permissions: { push: true } });
+      return Promise.resolve({ code: 0, stdout: answer });
+    };
+    const live = githubQueueSource(
+      id,
+      options,
+      pulls,
+      undefined,
+      false,
+      (pr, base, record, home) => githubQueueFacts(pr, base, record, home, gh),
+    );
+    const mixed = {
+      ...source,
+      inspect: (repository: string, number: number) =>
+        number === 1 ? live.inspect(repository, 1) : source.inspect(repository, number),
+    };
+    const start = () => preparePrHandoff(id, reviewTarget(2), mixed, options);
+    for (name of ["feature", "@", "feat/a\u00a0b"]) {
+      await assertRejects(start, Error, NOT_NEXT, name);
+    }
+    name = "feature";
+    // A genuine rename holds the newer one, whichever read shows it.
+    viewed = { headRefName: "renamed" };
+    await assertRejects(start, Error, "refresh the queue again");
+    viewed = {};
+    listed = { headBranch: "renamed" };
+    await assertRejects(start, Error, "refresh the queue again");
+    // Malformed values would come back on every refresh, so they hold nothing.
+    for (const bad of ["feature..bad", "feature.lock", "-bad"]) {
+      for (const where of ["viewed", "listed"]) {
+        viewed = where === "viewed" ? { headRefName: bad } : {};
+        listed = where === "listed" ? { headBranch: bad } : {};
+        const { items } = await refreshReviewQueue(id, mixed, undefined, options);
+        assertEquals(items[0].number, 1);
+        assert(!items[0].reason.includes("refresh the queue again"), items[0].reason);
+      }
+    }
     assertEquals((await start()).key, `pr:${ORDERED_REPO}#2`);
   }));
 

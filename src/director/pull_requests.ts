@@ -61,7 +61,7 @@ function parse(value: unknown, repository: string): PullRequest {
     base: nonempty(base.sha),
   };
   issueKey({ repo: repository, number: result.number });
-  if (!/^[0-9a-f]{40}$/i.test(result.head) || !/^[0-9a-f]{40}$/i.test(result.base)) {
+  if (!isCommitSha(result.head) || !isCommitSha(result.base)) {
     throw new Error("Invalid pull request commit evidence");
   }
   return result;
@@ -119,7 +119,7 @@ export function githubPullRequests(runner: CommandRunner = runGh) {
       ]);
       if (response.code !== 0) throw new Error("Cannot read base branch tip");
       const sha = nonempty(object(JSON.parse(response.stdout)).sha);
-      if (!/^[0-9a-f]{40}$/i.test(sha)) throw new Error("Invalid base branch tip");
+      if (!isCommitSha(sha)) throw new Error("Invalid base branch tip");
       return sha;
     },
     async compare(repository: string, base: string, head: string): Promise<unknown> {

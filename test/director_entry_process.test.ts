@@ -4,6 +4,7 @@ import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/sto
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
 import {
+  linkScriptsWithoutExternalJobs,
   SESSION_A,
   SESSION_B,
   stubDirectorServices,
@@ -340,9 +341,10 @@ for (const scope of ["urgent", "epic"] as const) {
       const actual = fromFileUrl(new URL("../", import.meta.url));
       const home = fx.env(SESSION_A).HOME, root = join(home, "WebJamApps/web-jam-tools");
       await Deno.mkdir(join(root, "skills/director"), { recursive: true });
-      for (const name of ["scripts", "src", "hooks", "codex"]) {
+      for (const name of ["src", "hooks", "codex"]) {
         await Deno.symlink(join(actual, name), join(root, name));
       }
+      await linkScriptsWithoutExternalJobs(actual, root);
       await Deno.symlink(join(actual, "skills/fix-labels"), join(root, "skills/fix-labels"));
       for (const name of ["deno.json", "deno.lock", "skills/director/SKILL.md"]) {
         await Deno.copyFile(join(actual, name), join(root, name));

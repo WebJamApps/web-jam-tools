@@ -1,6 +1,10 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
 import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
-import { BranchCheckError, ReportedBaseRefreshError } from "./branch_target.ts";
+import {
+  BranchCheckError,
+  ReportedBaseRefreshError,
+  rereadPullRequestFailure,
+} from "./branch_target.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -402,6 +406,8 @@ export function githubQueueSource(
         if (baseTip) {
           const latest = await pullRequests.read(repository, number);
           const latestBase = await pullRequests.baseTip(repository, pullRequest.baseBranch);
+          const failure = rereadPullRequestFailure(latest, pullRequest);
+          if (failure) throw new BranchCheckError(failure);
           if (
             latest.state !== pullRequest.state || latest.draft !== pullRequest.draft ||
             latest.head !== pullRequest.head ||

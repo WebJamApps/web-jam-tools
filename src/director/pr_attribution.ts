@@ -9,6 +9,7 @@ import {
   extractCompareCommits,
   isBranchName,
   isCommitSha,
+  rereadPullRequestFailure,
 } from "./branch_target.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { DirectorRefusal } from "./identity.ts";
@@ -113,9 +114,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
         }
         const prCommits = details.commits.map((raw: unknown) => {
           if (
-            !raw || typeof raw !== "object" ||
-            typeof (raw as Record<string, unknown>).oid !== "string" ||
-            !/^[a-f0-9]{40}$/i.test((raw as { oid: string }).oid)
+            !raw || typeof raw !== "object" || !isCommitSha((raw as Record<string, unknown>).oid)
           ) throw new Error("PR commit is malformed");
           return (raw as { oid: string }).oid;
         });
@@ -156,6 +155,9 @@ export function githubPrAttributionSource(): PrAttributionSource {
         }
         const after = await prs.read(ref.repo, ref.number);
         const afterTip = await prs.baseTip(ref.repo, before.baseBranch);
+        if (rereadPullRequestFailure(after, before) === "prMetadataIncomplete") {
+          throw new Error("PR attribution evidence is incomplete");
+        }
         if (
           after.repository.toLowerCase() !== before.repository.toLowerCase() ||
           after.number !== before.number || after.title !== before.title ||

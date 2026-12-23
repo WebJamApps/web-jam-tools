@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { detailsMoved, evidenceChanged, isBranchName } from "../src/director/branch_target.ts";
+import { detailsMoved, evidenceChanged } from "../src/director/branch_target.ts";
 import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -131,6 +131,9 @@ esac
       for (
         const malformed of [
           { commits: [{ oid: first }, { oid: first }, { oid: head }] },
+          { commits: [{ oid: head }, { oid: head.toUpperCase() }] },
+          { commits: [{ oid: head.toUpperCase() }, { oid: head }] },
+          { headRefOid: head.toUpperCase() },
           { headRefOid: "bad" },
           { headRefName: "" },
           { state: "OTHER" },
@@ -140,7 +143,14 @@ esac
         assert(!evidenceChanged(await assertRejects(() => source.read(ref), Error)));
       }
       await Deno.writeTextFile(`${root}/details`, JSON.stringify(details));
-      for (const commits of [[first, first, head], [head, first]]) {
+      for (
+        const commits of [
+          [first, first, head],
+          [head, head.toUpperCase()],
+          [head.toUpperCase(), head],
+          [head, first],
+        ]
+      ) {
         await Deno.writeTextFile(
           `${root}/compare`,
           JSON.stringify({
@@ -150,24 +160,40 @@ esac
           }),
         );
         const error = await assertRejects(() => source.read(ref), Error);
-        assertEquals(evidenceChanged(error), commits.at(-1) !== head);
+        assertEquals(evidenceChanged(error), commits.at(-1) === first);
       }
-      for (const name of ["dev", "agy/2400-keep.the-oldest", "a@b", "é"]) {
-        assert(isBranchName(name));
-      }
+      // The confirming read follows the same rule as the first one.
+      await Deno.writeTextFile(`${root}/compare`, JSON.stringify(compare));
+      const named = (ref: unknown, sha = head) => ({ ...pr, head: { ...pr.head, ref, sha } });
+      await Deno.writeTextFile(`${root}/pr`, JSON.stringify(named("feature")));
+      await Deno.writeTextFile(`${root}/change`, "enabled");
       for (
-        const name of [
-          ...["", "@", "/a", "a/", "a//b", "a..b", "a.lock", "a.lock/b", ".a", "a/.b", "a.", "a b"],
-          ...["a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", "a@{b", "a\nb", undefined],
-        ]
-      ) assert(!isBranchName(name), String(name));
+        const [again, changed] of [
+          [named("feature..bad"), false],
+          [named("feature.lock"), false],
+          [named(undefined), false],
+          [named("feature", head.toUpperCase()), false],
+          [{ ...named("feature"), base: { ...pr.base, ref: "-bad" } }, false],
+          [named("renamed"), true],
+          [named("feature..bad", first), true],
+          [{ ...named("feature"), base: { ...pr.base, ref: "main" } }, true],
+          [{ ...named("feature"), title: "Retitled" }, true],
+        ] as const
+      ) {
+        await Deno.writeTextFile(`${root}/changed-pr`, JSON.stringify(again));
+        await Deno.remove(`${root}/seen`).catch(() => {});
+        const error = await assertRejects(() => source.read(ref), Error);
+        assertEquals(evidenceChanged(error), changed, JSON.stringify(again));
+      }
       const seen = { number: 7, head, baseBranch: "dev", headBranch: "feature" };
       assert(!detailsMoved({ ...details, headRefName: "feature..bad" }, seen));
       assert(!detailsMoved({ ...details, baseRefName: "dev.lock" }, seen));
       assert(!detailsMoved(details, seen));
       assert(!detailsMoved({ ...details, headRefName: "bad name" }, seen));
+      assert(!detailsMoved({ ...details, headRefName: "-bad" }, seen));
       assert(!detailsMoved({ ...details, number: 8, headRefName: "other" }, seen));
       assert(detailsMoved({ ...details, headRefName: "other" }, seen));
+      assert(detailsMoved({ ...details, headRefName: "@" }, seen));
     } finally {
       if (oldPath === undefined) Deno.env.delete("PATH");
       else Deno.env.set("PATH", oldPath);

@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { evidenceChanged } from "../src/director/branch_target.ts";
-import { githubQueueFacts } from "../src/director/queue_github.ts";
+import { evidenceChanged, isBranchName } from "../src/director/branch_target.ts";
+import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
 import type { RunRecord } from "../src/director/record.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -118,3 +118,110 @@ esac
       else Deno.env.set("PATH", oldPath);
     }
   }));
+
+Deno.test("a branch name is valid exactly when Git accepts it", async () => {
+  for (
+    const [name, valid] of [
+      ...["dev", "agy/2400-keep.the-oldest", "a@b", "é", "@", "a/@", "a/-b", "a.LOCK", "head"]
+        .map((item) => [item, true] as const),
+      ...["feat/a\u00a0b", "\u2003", "a\u0085b", "\u{1f600}"].map((item) => [item, true] as const),
+      ...["", "/a", "a/", "a//b", "a..b", "a.lock", "a.lock/b", ".a", "a/.b", "a.", "a b", "HEAD"]
+        .map((item) => [item, false] as const),
+      ...["-bad", "-", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", "a@{b", "a\nb", "a\x7fb"]
+        .map((item) => [item, false] as const),
+    ]
+  ) {
+    const git = await new Deno.Command("git", {
+      args: ["check-ref-format", "--branch", name],
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    assertEquals([git.success, isBranchName(name)], [valid, valid], JSON.stringify(name));
+  }
+  assert(!isBranchName(undefined));
+});
+
+Deno.test("a second read counts as a change only when its values are readable", async () => {
+  const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+  const pr = {
+    repository: repo,
+    number: 7,
+    title: "Work",
+    state: "open" as const,
+    draft: false,
+    owner: "author",
+    headRepository: repo,
+    headBranch: "feature",
+    head,
+    base,
+    baseBranch: "dev",
+  };
+  const first = {
+    number: 7,
+    state: "OPEN",
+    headRefOid: head,
+    headRefName: "feature",
+    headRepository: { nameWithOwner: repo },
+    baseRefName: "dev",
+    baseRefOid: base,
+    mergeable: "MERGEABLE",
+    reviews: [] as unknown,
+    comments: [] as unknown,
+    statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }] as unknown,
+  };
+  const inspect = (second: Partial<Record<keyof typeof first, unknown>>, name = "feature") => {
+    let views = 0;
+    const run: QueueRead = (command, args) => {
+      const answer = command === "git"
+        ? args[0] === "remote"
+          ? `https://github.com/${repo}.git`
+          : `worktree /tmp/unrelated\0HEAD ${"c".repeat(40)}\0branch refs/heads/dev\0\0`
+        : args[0] === "pr"
+        ? JSON.stringify({ ...first, headRefName: name, ...(views++ ? second : {}) })
+        : args[1].includes("/compare/")
+        ? JSON.stringify({
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          status: "ahead",
+        })
+        : JSON.stringify({ permissions: { push: true } });
+      return Promise.resolve({ code: 0, stdout: answer });
+    };
+    const record = { reviewReceipts: [] } as unknown as RunRecord;
+    return githubQueueFacts({ ...pr, headBranch: name }, base, record, "/tmp/home", run);
+  };
+  for (const name of ["feature", "@", "feat/a\u00a0b"]) {
+    assertEquals((await inspect({}, name)).activeAuthor, false);
+  }
+  for (
+    const [second, changed] of [
+      [{ headRefName: "feature..bad" }, false],
+      [{ headRefName: "feature.lock" }, false],
+      [{ headRefName: "-bad" }, false],
+      [{ baseRefName: "dev.lock" }, false],
+      [{ headRefOid: "bad" }, false],
+      [{ headRefOid: head.toUpperCase() }, false],
+      [{ baseRefOid: "bad" }, false],
+      [{ number: 8 }, false],
+      [{ state: "OTHER" }, false],
+      [{ headRepository: { nameWithOwner: "bad" } }, false],
+      [{ reviews: null }, false],
+      [{ comments: Array(100).fill({}) }, false],
+      [{ mergeable: "OTHER" }, false],
+      [{ statusCheckRollup: [{ __typename: "Other" }] }, false],
+      [{ headRefName: "renamed" }, true],
+      [{ headRefName: "feature..bad", headRefOid: base }, true],
+      [{ baseRefName: "main" }, true],
+      [{ state: "MERGED" }, true],
+      [{ baseRefOid: head }, true],
+      [{ headRepository: { nameWithOwner: "WebJamApps/renamed" } }, true],
+      [{ headRepository: null }, true],
+      [{ comments: [{ body: "New" }] }, true],
+      [{ mergeable: "CONFLICTING" }, true],
+      [{ statusCheckRollup: [{ __typename: "StatusContext", state: "PENDING" }] }, true],
+    ] as const
+  ) {
+    const error = await assertRejects(() => inspect(second), Error);
+    assertEquals(evidenceChanged(error), changed, JSON.stringify(second));
+  }
+});
