@@ -1,4 +1,10 @@
-import { assert, assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import {
   checkPriorityChain,
   nativePriority,
@@ -99,7 +105,7 @@ Deno.test("Priority: nested Epics need distinct Urgent positions, exemptions onl
   const child = issue(3, "High", { parent: inner.id });
   const facts = [outer, inner, child];
   const urgent = [{ id: child.id, priority: "Urgent" }];
-  const same = checkPriorityChain(facts, [...urgent, { id: inner.id, priority: "Urgent" }]);
+  const same = checkPriorityChain(facts, urgent);
   assertStringIncludes(same.conflicts.join(" "), outer.id);
   outer.id = id(1, other);
   inner.parent = outer.id;
@@ -273,6 +279,7 @@ Deno.test("Priority: paginated links include cross-repo ancestors, skip closed n
   const facts = await readPriorityFacts(g.runCmd, [{ id: id(10) }]);
   assertEquals(facts.map((i) => i.id), [id(10), id(20), id(20, other), id(5)]);
   assertEquals(new Set(g.reads).size, g.reads.length);
+  assert(!g.reads.includes(`repos/${repo}/issues/20`));
   assertEquals(g.log, []);
 });
 
@@ -462,5 +469,58 @@ Deno.test("edit-issue: refresh catches a new rival and unreadable parent before 
   const missing = await g.edit("--priority", "Medium");
   assertEquals(missing.code, 1, missing.text);
   assertStringIncludes(missing.text, "issues/2");
+  assertEquals(g.log, []);
+});
+
+Deno.test("Priority: trust an explicit zero summary and reject malformed, failed or incomplete reads", async () => {
+  const root = issue(10, "Low");
+  const response = (v: unknown) => Promise.resolve({ stdout: JSON.stringify(v), code: 0 });
+  const data = {
+    ...wire(root),
+    issue_dependencies_summary: { blocked_by: 0, blocking: 0 },
+    sub_issues_summary: { total: 0 },
+  };
+  let count = 0;
+  const facts = await readPriorityFacts(() => {
+    count++;
+    return response(data);
+  }, [{ id: root.id }]);
+  assertEquals(count, 1);
+  assertEquals(facts, [root]);
+  for (
+    const bad of [
+      { ...data, state: ["open"] },
+      { ...data, labels: [null] },
+      { ...data, type: {} },
+      { ...data, issue_field_values: null },
+      { ...data, number: 11 },
+      { ...data, number: 0 },
+    ]
+  ) {
+    await assertRejects(() => readPriorityFacts(() => response(bad), [{ id: root.id }]));
+  }
+  for (const invalid of [[], [null], [[{}]], [[]], [[wire(root), wire(root)]]]) {
+    await assertRejects(() =>
+      readPriorityFacts(
+        (cmd) =>
+          cmd.includes("--slurp")
+            ? response(invalid)
+            : response({ ...data, issue_dependencies_summary: { blocked_by: 1 } }),
+        [{ id: root.id }],
+      )
+    );
+  }
+});
+
+Deno.test("edit-issue: a late parent change cannot replace a different parent", async () => {
+  const target = issue(10, "Low", { parent: id(1) });
+  const g = github([target, issue(1, "Medium"), issue(2, "Medium")]);
+  let directReads = 0;
+  g.settings.beforeRead = (path) => {
+    if (path.endsWith("/issues/10") && ++directReads === 3) target.parent = id(3);
+  };
+  const result = await g.edit("--parent", "2", "--replace-parent");
+  assertEquals(result.code, 1, result.text);
+  assertStringIncludes(result.text, "parent changed");
   assertEquals(g.log, []);
 });
