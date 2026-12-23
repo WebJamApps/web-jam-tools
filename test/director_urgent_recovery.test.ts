@@ -158,7 +158,7 @@ Deno.test("implementation restriction refuses both Claude and agy, including pre
     const run = await startRun(urgentScopeFor(repo, "filtered", input), options);
     for (
       const worker of [
-        { tool: "claude-code" as const, model: "claude-opus-5-5", effort: "high" },
+        { tool: "claude-code" as const, model: "claude-opus-5-6", effort: "high" },
         { tool: "agy" as const, model: "gemini-neon-high", effort: "high" },
       ]
     ) {

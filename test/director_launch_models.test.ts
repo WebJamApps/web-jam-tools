@@ -1,0 +1,82 @@
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { availableReviewer, launchLabel } from "../src/director/launch_models.ts";
+import { modelIdentity } from "../src/director/model_identity.ts";
+import { claimAssignment, startRun } from "../src/director/run.ts";
+import { readRun } from "../src/director/store.ts";
+import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("recorded model names are independent of current tool and review availability", () => {
+  for (
+    const [name, label, tool] of [
+      ["claude-opus-5-6", "Opus", "claude-code"],
+      ["claude-sonnet-5-6", "Sonnet", "claude-code"],
+      ["claude-haiku-5-5", "Haiku", "claude-code"],
+      ["claude-opus-5-5", "Opus"],
+      ["claude-sonnet-5-5", "Sonnet"],
+      ["claude-sonnet-5-5-high", "Sonnet", "agy"],
+      ["claude-opus-5-5-high", "Opus"],
+      ["claude-fable-5-2", "Fable"],
+      ["gpt-6.2-sol", "Sol"],
+      ["gpt-6.1-terra", "Terra", "codex"],
+      ["claude-sonnet-5-60"],
+      ["claude-opus-5-6-extra"],
+      [""],
+      ["constructor"],
+    ] as const
+  ) {
+    assertEquals(modelIdentity(name), label?.toLowerCase(), name);
+    assertEquals(availableReviewer(name), !!tool, name);
+    for (const candidate of ["agy", "codex", "claude-code"]) {
+      assertEquals(launchLabel(candidate, name), candidate === tool ? label : undefined, name);
+    }
+  }
+});
+
+Deno.test("a held worker or reviewer cannot reserve a terminal or allowance for any skill", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    let reads = 0;
+    const options = fx.options(SESSION_A, {
+      readAllowanceBalances: () => {
+        reads++;
+        return Promise.resolve({ codex: [1], "agy-claude-gpt": [1, 1], "claude-code": [1, 1] });
+      },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const target = { repository: EPIC_SCOPE.repository, number: 2355 };
+    for (
+      const worker of [
+        { tool: "codex", model: "gpt-6.2-sol", effort: "high" },
+        { tool: "agy", model: "claude-opus-5-5-high", effort: "high" },
+        { tool: "claude-code", model: "claude-fable-5-2", effort: "high", ultracode: false },
+      ] as const
+    ) {
+      for (const skill of ["work-issue", "pr-review", "fix-pr"] as const) {
+        await assertRejects(
+          () =>
+            claimAssignment(run.runId, {
+              ...target,
+              skill,
+              worker,
+            }, options),
+          Error,
+          "unavailable",
+        );
+      }
+      await assertRejects(
+        () =>
+          claimAssignment(run.runId, {
+            ...target,
+            skill: "work-issue",
+            issueReviewer: worker.model,
+            worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          }, options),
+        Error,
+        "unavailable",
+      );
+    }
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments, []);
+    assertEquals(reads, 0);
+  }));

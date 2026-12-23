@@ -214,6 +214,7 @@ for (const failure of ["edit", "unreadable", "mismatch", "drop"]) {
 
 for (const lane of [["Sol", "Opus"], ["Hydrogen"], ["Terra", "Sonnet"], ["Neon"], ["Carbon"]]) {
   for (const model of lane) {
+    if (model === "Sol") continue;
     for (const label of lane) {
       Deno.test(`setup records ${model} working ${label} without a model override`, async () => {
         await withModel(model, async (env, author) => {
@@ -232,9 +233,8 @@ for (const lane of [["Sol", "Opus"], ["Hydrogen"], ["Terra", "Sonnet"], ["Neon"]
 
 for (
   const [model, labels] of [
-    ["Sol", ["Sol", "Opus"]],
+    ["Opus", ["Sol", "Opus"]],
     ["Terra", ["Terra", "Sonnet"]],
-    ["Fable", ["Fable", "Sonnet"]],
   ] as const
 ) {
   Deno.test(`setup collapses optional lane labels ${labels.join("/")}`, async () => {
@@ -260,13 +260,33 @@ Deno.test("agy Sonnet uses its recorded identity for everyday-lane setup", async
     const result = await setupFixture(["Terra", "Josh"], env, "agy — Gemini Argon");
     assertEquals(result.code, 0, result.stderr);
     assertEquals(result.labels.sort(), ["Sonnet", "Josh"].sort());
-  }, AGY_IDENTITIES[1]);
+  }, AGY_IDENTITIES.find((value) => value.label === "Sonnet")!);
 });
+
+for (const model of ["Sol", "Fable", "agy Opus"]) {
+  Deno.test(`setup refuses held ${model} before any label edit or branch`, async () => {
+    const verify = async (env: Record<string, string>, author?: string) => {
+      const labels = model === "agy Opus" ? ["Opus"] : [model, "bug"];
+      const result = await setupFixture(labels, env, author);
+      assertEquals(result.code, 1);
+      assertStringIncludes(result.stderr, "unavailable for new work");
+      assertEquals(result.labels, labels);
+      assertEquals(result.edits, 0);
+      assertEquals(result.branches, "");
+    };
+    if (model === "agy Opus") {
+      await withAgySigningFixture(
+        (_options, env) => verify(env),
+        AGY_IDENTITIES.find((value) => value.label === "Opus")!,
+      );
+    } else await withModel(model, verify);
+  });
+}
 
 for (const failure of ["edit", "unreadable", "mismatch"]) {
   Deno.test(`setup ${failure} label update refuses before any branch exists`, async () => {
-    await withModel("Sol", async (env, author) => {
-      const result = await setupFixture(["Opus", "Josh"], env, author, failure);
+    await withModel("Opus", async (env, author) => {
+      const result = await setupFixture(["Sol", "Josh"], env, author, failure);
       assertEquals(result.code, 1);
       assertStringIncludes(result.stderr, "Refused setup for Fixture1468-");
       assertEquals(result.branches, "");
@@ -279,15 +299,13 @@ for (
     ["Astra", ["Sol", "Fable"], "ask Josh"],
     ["Astra", ["Sol", "Helium"], "ask Josh"],
     ["Opus", ["Astra"], "ask Josh"],
-    ["Sol", ["Astra"], "ask Josh"],
-    ["Sol", ["Terra"], "ask Josh"],
-    ["Sol", ["Hydrogen"], "ask Josh"],
-    ["Sol", ["Fable"], "ask Josh"],
-    ["Fable", ["Sonnet"], "ask Josh"],
-    ["Sol", ["Mystery", "Josh"], "ask Josh"],
+    ["Opus", ["Terra"], "ask Josh"],
+    ["Opus", ["Hydrogen"], "ask Josh"],
+    ["Opus", ["Fable"], "ask Josh"],
+    ["Opus", ["Mystery", "Josh"], "ask Josh"],
     // "Claiming an existing mixed-lane issue": the working model's own label is absent.
     ["Terra", ["Sonnet", "Hydrogen"], "cannot take labels [Sonnet, Hydrogen]; ask Josh"],
-    ["Sol", ["Hydrogen", "Sonnet"], "cannot take labels [Hydrogen, Sonnet]; ask Josh"],
+    ["Opus", ["Hydrogen", "Sonnet"], "cannot take labels [Hydrogen, Sonnet]; ask Josh"],
     ["Sonnet", ["Sonnet", "Argon"], "retired model label (Argon)"],
     ["Sonnet", ["Sonnet", "Hydrogen", "Argon"], "retired model label (Argon)"],
   ] as const
@@ -310,8 +328,8 @@ for (
     ["Hydrogen", ["Hydrogen", "Sonnet", "bug"], ["Hydrogen", "bug"]],
     ["Terra", ["Terra", "Sonnet", "Hydrogen"], ["Terra"]],
     ["Opus", ["Sonnet", "Hydrogen", "Opus"], ["Opus"]],
-    ["Sol", ["Sol", "Hydrogen"], ["Sol"]],
-    ["Sol", ["Sol", "Terra"], ["Sol"]],
+    ["Opus", ["Opus", "Hydrogen"], ["Opus"]],
+    ["Opus", ["Opus", "Terra"], ["Opus"]],
     ["Terra", ["Sonnet"], ["Terra"]],
   ] as const
 ) {
@@ -389,6 +407,7 @@ async function runArgOrderCase(
     initialLabels?: string[];
     withTargetRepo?: boolean;
     headlessStub?: boolean;
+    retrySonnet?: boolean;
     identityEnv?: Record<string, string>;
   } = {},
 ) {
@@ -425,7 +444,9 @@ async function runArgOrderCase(
       `elif [ "$1 $2" = "pr list" ]; then
   for a in "$@"; do if [ "$a" = "--head" ]; then echo "123"; exit 0; fi; done
 elif [ "$1 $2" = "pr view" ]; then
-  echo -e "Closes #1975\\n\\n🤖 Work by agy — Gemini Hydrogen"`,
+  echo -e "Closes #1975\\n\\n🤖 Work by agy — ${
+        options.retrySonnet ? "Claude Sonnet 5.5" : "Gemini Hydrogen"
+      }"`,
     )
     : fakeGh;
   await Deno.writeTextFile(
@@ -436,7 +457,15 @@ elif [ "$1 $2" = "pr view" ]; then
   if (options.headlessStub) {
     await Deno.writeTextFile(
       `${home}/agy`,
-      '#!/usr/bin/env bash\ngit commit --allow-empty -m "feat: stub" >/dev/null 2>&1 || true\n',
+      `#!/usr/bin/env bash
+echo "$2|\${FORCED_PR_AUTHOR:-probe}" >> "$HOME/agy-attempts"
+if [ "$3" = "-p" ]; then exit 0; fi
+if [ "${!!options.retrySonnet}" = true ] && [ ! -f "$HOME/crashed" ]; then
+  touch "$HOME/crashed"
+  exit 1
+fi
+git commit --allow-empty -m "feat: stub" >/dev/null 2>&1 || true
+`,
     );
     await Deno.chmod(`${home}/agy`, 0o755);
   }
@@ -467,6 +496,13 @@ elif [ "$1 $2" = "pr view" ]; then
       stdout: new TextDecoder().decode(result.stdout),
       stderr: new TextDecoder().decode(result.stderr),
       ghCalled,
+      starts: await Deno.readTextFile(`${home}/agy-attempts`).then(
+        (text) => text.trim().split("\n"),
+        (error) => {
+          if (error instanceof Deno.errors.NotFound) return [];
+          throw error;
+        },
+      ),
       targetDir,
       labels: JSON.parse(await Deno.readTextFile(issuePath)).labels.map((l: { name: string }) =>
         l.name
@@ -611,6 +647,45 @@ Deno.test("agy Neon XHigh setup records Neon from its recorded conversation", as
     assertEquals(result.labels.sort(), ["Josh", "Neon"]);
     assertStringIncludes(result.branches, "agy/1468-");
   }, NEON_XHIGH);
+});
+
+Deno.test("the shell probes and retries Sonnet High with its matching signed author", async () => {
+  const model = "Claude Sonnet 5.5 (High)";
+  const author = "agy — Claude Sonnet 5.5";
+  const result = await runArgOrderCase((repo) => ["--headless", `${repo}#1975`, "--no-land"], {
+    headlessStub: true,
+    retrySonnet: true,
+    initialLabels: ["Sonnet"],
+    identityEnv: { AGY_MODELS: model },
+  });
+  assertEquals(result.code, 0, result.stderr);
+  assertEquals(result.starts, [`${model}|probe`, `${model}|${author}`, `${model}|${author}`]);
+});
+
+Deno.test("the shell rejects any held entry before a probe, branch or issue read", async () => {
+  for (
+    const selection of [
+      "claude-opus-5-5-high",
+      "Claude Opus 5.5 (High)",
+      "Claude Sonnet 5.5 (High)|Claude Opus 5.5 (High)",
+      "Claude Sonnet 5.5 (High)|",
+      "Claude Sonnet 5.5 (High)\nClaude Opus 5.5 (High)",
+      "",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5-60",
+      "claude-opus-5-6-extra",
+    ]
+  ) {
+    const result = await runArgOrderCase((repo) => ["--headless", `${repo}#1975`], {
+      identityEnv: { AGY_MODELS: selection },
+      headlessStub: true,
+    });
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.stderr, "unsupported or on hold");
+    assertEquals(result.starts, []);
+    assertEquals(result.ghCalled, false);
+    assertEquals(result.branches, "");
+  }
 });
 
 for (const control of AGY_NEGATIVE_CONTROLS.filter(({ inProcessOnly }) => !inProcessOnly)) {

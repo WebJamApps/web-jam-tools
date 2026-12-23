@@ -446,7 +446,7 @@ Deno.test("resume holds a running worker, refreshes the Epic plan, and refuses d
     await fixture.session(SESSION_A);
     const estimates = {
       readAllowanceBalances: () =>
-        Promise.resolve({ codex: [0.9], "agy-claude-gpt": [0.9], "agy-gemini": [0.9] }),
+        Promise.resolve({ codex: [0.9], "agy-claude-gpt": [0.9, 0.9], "agy-gemini": [0.9] }),
       allowanceMinimums: { codex: 0.1, "agy-claude-gpt": 0.1, "agy-gemini": 0.1 },
     };
     const oldOptions = fixture.options(SESSION_A, estimates);

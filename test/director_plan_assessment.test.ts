@@ -297,7 +297,7 @@ Deno.test("a failed PR history read in one repository leaves only that repositor
             worker: "gpt-6.1-terra",
             tool: "codex",
             effort: "high",
-            reviewer: "Sol",
+            reviewer: "Astra",
             minutes: 30,
             uncertain: true,
             fitsCapacity: true,
@@ -554,10 +554,12 @@ Deno.test("issue plans hold non-Codex reviewers without consuming a competing Ne
       false,
     ]);
 
-    await attest(["Astra", "Terra", "Sol", "Luna"].map((reviewer) => ({ ...neon, reviewer })));
+    for (const reviewer of ["Sol", "gpt-6.2-sol", "Fable", "claude-opus-5-5-high"]) {
+      await assertRejects(() => attest([{ ...neon, reviewer }]), Error, "outside");
+    }
+    await attest(["Astra", "Terra", "Luna"].map((reviewer) => ({ ...neon, reviewer })));
     const codexReviewers = await readAssessedPlan(run.runId, discover, director, source);
     assertEquals(codexReviewers.choices[neonKey].map((choice) => choice.reviewerAvailable), [
-      true,
       true,
       true,
       true,
@@ -566,7 +568,6 @@ Deno.test("issue plans hold non-Codex reviewers without consuming a competing Ne
     codexRemaining = 0.05;
     const scarce = await readAssessedPlan(run.runId, discover, director, source);
     assertEquals(scarce.choices[neonKey].map((choice) => choice.reviewerAvailable), [
-      false,
       false,
       false,
       false,
@@ -1324,10 +1325,10 @@ Deno.test("Counting live work in a terminal: 3-place limit, deduplication, idle 
       repository: repo,
       number: 992,
       skill: "work-issue",
-      worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+      worker: { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
     }, optsA);
     await recordOutcome(epicRun.runId, legacyClaim.key, legacyClaim.handoffId, {
-      reportedModel: "claude-opus-5-5",
+      reportedModel: "claude-opus-5-6",
       observedEffort: "high",
       sessionRef: "legacy-claude-992",
     }, optsA);

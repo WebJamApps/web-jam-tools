@@ -7,7 +7,7 @@ Deno.test("Claude adapter corroborates a simulated turn against the worker trans
     const bin = `${root}/bin`, projects = `${root}/.claude/projects/work`;
     await Deno.mkdir(bin, { recursive: true });
     await Deno.mkdir(projects, { recursive: true });
-    const session = "fixture-session", model = "claude-sonnet-5-5";
+    const session = "fixture-session", model = "claude-sonnet-5-6";
     const stream = [
       { type: "system", subtype: "init", session_id: session, model },
       { type: "assistant", session_id: session, message: { model } },
@@ -76,7 +76,24 @@ Deno.test("Claude 5.6 subprocess receives the exact model and effort", () =>
     const oldPath = Deno.env.get("PATH");
     Deno.env.set("PATH", `${bin}:${oldPath ?? ""}`);
     try {
-      for (const model of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+      for (
+        const model of [
+          "claude-opus-5-5",
+          "claude-sonnet-5-5",
+          "claude-fable-5-2",
+          "claude-opus-5-6-extra",
+        ]
+      ) {
+        const result = await runClaudeTurn({
+          cwd: root,
+          prompt: "fixture",
+          model,
+          effort: "high",
+          ultracode: false,
+        });
+        assertEquals(result.evidence, { notStarted: true });
+      }
+      for (const model of ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]) {
         await runClaudeTurn({
           cwd: root,
           prompt: "fixture",

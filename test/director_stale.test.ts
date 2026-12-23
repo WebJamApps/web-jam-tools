@@ -348,12 +348,13 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
             effort: "high",
             ultracode: false,
           },
-          { tool: "agy" as const, model: "claude-sonnet-5-5-high", effort: "high" },
+          { tool: "agy" as const, model: "claude-opus-5-5-high", effort: "high" },
+          { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" },
         ]
       ) {
         current = {
           ...assessment,
-          workerLabel: worker.tool === "agy" ? "Sonnet" : "Opus",
+          workerLabel: worker.tool === "codex" ? "Sol" : "Opus",
           request: { ...assessment.request, worker },
         };
         await assertRejects(() => prepareStaleCorrection(run.runId, repo, 2355, options));

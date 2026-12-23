@@ -78,7 +78,7 @@ const OPUS: HandoffRequest = {
   repository: "WebJamApps/web-jam-tools",
   number: 2353,
   skill: "work-issue",
-  worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "xhigh", ultracode: true },
+  worker: { tool: "claude-code", model: "claude-opus-5-6", effort: "xhigh", ultracode: true },
 };
 
 async function refused(
@@ -451,7 +451,7 @@ Deno.test("dispatch records the worker's session; an outcome is checked, not ass
     const epic = await started(fx);
     const { handoffId } = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
     const dispatched = await recordOutcome(epic.runId, KEY, handoffId, {
-      reportedModel: "claude-opus-5-5",
+      reportedModel: "claude-opus-5-6",
       observedEffort: "xhigh",
       observedUltracode: "unknown" as const,
       sessionRef: "claude-session-7",

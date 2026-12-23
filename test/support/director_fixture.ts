@@ -10,7 +10,13 @@ export const ASTRA_MODEL = "gpt-6.3-astra";
 export const ASTRA_AUTHOR = "Codex — GPT-6.3 Astra";
 
 /** A fixed roster so in-process tests do not depend on the shell probe. */
-export const FIXTURE_ROSTER = ["Gemini Neon", "Claude Opus", "GPT-6.2 Sol", "GPT-6.3 Astra"];
+export const FIXTURE_ROSTER = [
+  "Gemini Neon",
+  "Claude Opus",
+  "GPT-6.1 Terra",
+  "GPT-6.2 Sol",
+  "GPT-6.3 Astra",
+];
 
 /** session_meta of a session Josh started in the Codex TUI. */
 export const HUMAN_META = { source: "cli", originator: "codex-tui" };
