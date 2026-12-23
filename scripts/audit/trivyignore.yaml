@@ -1,13 +1,14 @@
 # Findings that `deno task audit` accepts until a fixed release can be used. Each entry names the exact
-# package version, and the scan fails again once its date passes.
+# package version, and the scan fails again once its date passes. A new cheerio release is not enough to
+# remove them: cheerio-select and css-select can still bring in domutils 3 beside a newer one.
 vulnerabilities:
   - id: CVE-2026-145164
     purls:
       - "pkg:npm/domutils@3.2.2"
     expired_at: 2027-01-06
-    statement: cheerio 1.2.0 needs domutils 3 and never calls the affected getFeed(). Remove once a cheerio release uses domutils 4.1 or later.
+    statement: cheerio 1.2.0 and its selector packages need domutils 3, and nothing here calls the affected getFeed(). To remove, upgrade, check that deno.lock no longer holds an affected domutils, and pass the audit without this entry.
   - id: CVE-2026-145165
     purls:
       - "pkg:npm/domutils@3.2.2"
     expired_at: 2027-01-06
-    statement: cheerio 1.2.0 needs domutils 3. A crafted page can only slow the venue and devotional scripts that read it. Remove once a cheerio release uses domutils 4.1 or later.
+    statement: cheerio 1.2.0 and its selector packages need domutils 3. A crafted page can use all of the CPU while it is processed. That can stall the daily devotional email and stop its server from answering, or hang venue mining. To remove, upgrade, check that deno.lock no longer holds an affected domutils, and pass the audit without this entry.
