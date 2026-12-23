@@ -5,12 +5,17 @@ import { replanRun } from "./plan_run.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
 import { revalidateOperatorLimits } from "./operator_capacity.ts";
 import {
+  type NativeContinuationDependencies,
+  observeNativeContinuation,
+} from "./native_continue.ts";
+import {
   ACTIVE_STATUSES,
   allowanceForWorker,
   type Assignment,
   assignmentAllowances,
   hasBlockingQuestion,
   hasPendingWriteForPr,
+  nativeDeliveryOwner,
   prestartRefusalReason,
 } from "./record.ts";
 import {
@@ -35,6 +40,7 @@ function unresolvedIntent(
 }
 
 export interface RecoverySources {
+  nativeReceipt?: NativeContinuationDependencies;
   discover?: DiscoveryProducer;
   plan?: () => Promise<PlanEvidence>;
   queue?: QueueSource;
@@ -50,6 +56,7 @@ export async function reconcileHeldAssignment(
   runId: string,
   key: string,
   sources: {
+    nativeReceipt?: NativeContinuationDependencies;
     inspect: NonNullable<RecoverySources["inspect"]>;
     checkPlan: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
     checkObsoletePlan?: (record: import("./record.ts").RunRecord, key: string) => Promise<boolean>;
@@ -73,6 +80,21 @@ export async function reconcileHeldAssignment(
   const transfer = saved.record.transferIntents?.find((item) =>
     item.assignment.toLowerCase() === key.toLowerCase() && item.status !== "completed"
   );
+  if (
+    current?.skill === "fix-pr" && current.continuation?.native &&
+    saved.record.recoveryReceiptHolds?.some((hold) =>
+      hold.key.toLowerCase() === key.toLowerCase() &&
+      hold.continuationId === current.continuation?.id
+    )
+  ) {
+    return await observeNativeContinuation(
+      runId,
+      key,
+      current.continuation.id,
+      options,
+      sources.nativeReceipt,
+    );
+  }
   if (/^pr:/i.test(key) && !transfer) {
     if (
       [...saved.record.routingIntents ?? [], ...saved.record.staleIntents ?? []].some((intent) =>
@@ -325,17 +347,23 @@ export async function resumeAndReconcile(
     const priorReceipt = resumed.record.recoveryReceiptHolds?.some((item) =>
       item.key.toLowerCase() === assignment.key.toLowerCase() &&
       item.continuationId === continuation?.id &&
-      item.coordinatorSessionId === current.record.coordinator.sessionId &&
-      item.coordinatorGeneration === current.record.coordinator.generation
+      [current.record.coordinator, ...current.record.previousCoordinators].some((owner) =>
+        item.coordinatorSessionId === owner.sessionId &&
+        item.coordinatorGeneration === owner.generation &&
+        (owner.generation === current.record.coordinator.generation ||
+          (continuation?.native &&
+            owner.generation >= (continuation.coordinatorGeneration ?? Infinity)))
+      )
     );
     if (
       assignment.skill === "fix-pr" && assignment.prAction && continuation &&
       continuation.outcome?.status !== "observed" &&
       (continuation.native || continuation.external) && assignment.status === "dispatched" &&
       assignment.handoffs.at(-1)?.outcome?.status === "dispatched" &&
-      continuation.coordinatorGeneration === current.record.coordinator.generation &&
-      (continuation.native?.coordinatorSessionId ?? continuation.external?.coordinatorSessionId) ===
-        current.record.coordinator.sessionId &&
+      (continuation.native
+        ? nativeDeliveryOwner(current.record, assignment)
+        : continuation.coordinatorGeneration === current.record.coordinator.generation &&
+          continuation.external?.coordinatorSessionId === current.record.coordinator.sessionId) &&
       (!priorHold || priorReceipt) && !pendingHandoff && !unverifiedLimit &&
       !hasBlockingQuestion(current.record, assignment.key, assignmentAllowances(assignment))
     ) {
@@ -394,13 +422,39 @@ export async function resumeAndReconcile(
     )
   );
   const outstandingTransfers = transfers.map((intent) => intent.id);
-  const saved = await finishRecovery(
+  let saved = await finishRecovery(
     id,
     JSON.stringify(current.record),
     [...holds],
     recoveryOptions,
     safeReceiptHolds,
   );
+  // Persist the hold first. A crash or an unavailable history leaves a repeatable observation,
+  // never a fresh delivery. The observer rechecks the exact run under both locks.
+  for (const hold of safeReceiptHolds) {
+    const assignment = saved.assignments.find((item) =>
+      item.continuation?.id === hold.continuationId
+    );
+    if (!assignment?.continuation?.native) continue;
+    try {
+      saved = await observeNativeContinuation(
+        id,
+        hold.key,
+        hold.continuationId,
+        recoveryOptions,
+        currentSources.nativeReceipt,
+      );
+    } catch {
+      const latest = await readRun(id, recoveryOptions);
+      if (
+        !("record" in latest) ||
+        JSON.stringify(latest.record.coordinator) !== JSON.stringify(saved.coordinator)
+      ) {
+        throw new Error("Run ownership changed during receipt recovery");
+      }
+      saved = latest.record;
+    }
+  }
   return {
     kind: "reconciled" as const,
     record: saved,

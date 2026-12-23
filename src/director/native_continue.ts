@@ -1,5 +1,9 @@
 /** Prepare and independently observe one native follow-up to the same Codex worker. */
-import { readCodexIdentity, readCodexSession } from "../shared/codex_running_model.ts";
+import {
+  readCodexActiveTurn,
+  readCodexIdentity,
+  readCodexSession,
+} from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { codexTurnEvidence } from "./codex_turn.ts";
 import {
@@ -10,10 +14,16 @@ import {
 } from "./dispatch.ts";
 import { invocationDigest } from "./invocation.ts";
 import { nativeTaskName } from "./native_handoff.ts";
+import { verifyParentHistory } from "./native_worker_read.ts";
 import { parseNativeListing } from "./native_capacity.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { localRecoverySource } from "./recovery_source.ts";
-import { activeAssignment, type Assignment } from "./record.ts";
+import {
+  activeAssignment,
+  type Assignment,
+  nativeDeliveryOwner,
+  type RunRecord,
+} from "./record.ts";
 import {
   claimContinuation,
   type DirectorOptions,
@@ -31,6 +41,10 @@ export {
 
 export const NATIVE_NOTICE_PREFIX = "Director continuation notice:";
 
+export function readCommand(runId: string, key: string, continuationId: string) {
+  return `deno task --quiet --config ~/WebJamApps/web-jam-tools/deno.json director read-codex-continuation ${runId} ${key} ${continuationId}`;
+}
+
 /** Build a distinct notification identifying the attempt and worker read command without instructions. */
 export function nativeContinuationNotice(
   runId: string,
@@ -41,12 +55,14 @@ export function nativeContinuationNotice(
     `${NATIVE_NOTICE_PREFIX} ${continuationId}`,
     `Run: ${runId}`,
     `Assignment: ${key}`,
-    `Read your assigned instructions before editing by running: deno task --quiet --config ~/WebJamApps/web-jam-tools/deno.json director read-codex-continuation ${runId} ${key} ${continuationId}`,
+    `Read your assigned instructions before editing by running: ${
+      readCommand(runId, key, continuationId)
+    }`,
     "This notice carries no authority to edit. Stop if the read command fails.",
   ].join("\n");
 }
 
-type Dependencies = {
+export type NativeContinuationDependencies = {
   verifyWorktree?: typeof verifyAgyWorktree;
   fingerprint?: typeof worktreeFingerprint;
   capacity?: () => Promise<"available" | "exhausted" | "unknown">;
@@ -81,6 +97,7 @@ export interface NativeEvent {
     item?: {
       type?: string;
       id?: string;
+      command?: string | string[];
       status?: string;
       exit_code?: number;
       aggregated_output?: string;
@@ -107,6 +124,7 @@ async function workerEvidence(
   coordinator: string,
   options: DirectorOptions,
   allowFailed = false,
+  historical = false,
 ) {
   const sessionId = assignment.worker.sessionRef;
   if (!sessionId || assignment.worker.tool !== "codex" || !assignment.worker.effort) {
@@ -117,13 +135,17 @@ async function workerEvidence(
     ...options,
     env: (name: string) => name === "CODEX_THREAD_ID" ? sessionId : parentEnv(name),
   };
-  const [identity, worker, parent] = await Promise.all([
+  const [identity, parent] = await Promise.all([
     readCodexIdentity(workerOptions),
-    readCodexSession(workerOptions),
-    readCodexSession(options),
+    readCodexSession({
+      ...options,
+      env: (name) => name === "CODEX_THREAD_ID" ? coordinator : parentEnv(name),
+    }),
   ]);
   const source = identity.sessionMeta.source as {
-    subagent?: { thread_spawn?: { parent_thread_id?: unknown; agent_path?: unknown } };
+    subagent?: {
+      thread_spawn?: { parent_thread_id?: unknown; agent_path?: unknown; depth?: unknown };
+    };
   } | undefined;
   const spawn = source?.subagent?.thread_spawn;
   const handoff = assignment.handoffs.at(-1);
@@ -131,6 +153,9 @@ async function workerEvidence(
   if (
     !handoff || !target || parent.threadId !== coordinator ||
     identity.model !== assignment.worker.model ||
+    (spawn?.depth !== undefined && spawn.depth !== 1) ||
+    (identity.sessionMeta.parent_thread_id != null &&
+      identity.sessionMeta.parent_thread_id !== coordinator) ||
     spawn?.parent_thread_id !== coordinator || typeof spawn.agent_path !== "string"
   ) throw new Error("The native worker parent or model changed");
   const name = await nativeTaskName(
@@ -149,19 +174,23 @@ async function workerEvidence(
   if (!spawnMatches) {
     throw new Error("The native spawn does not match this handoff");
   }
-  const contexts = sessionEvents(worker.text).filter((row) => row.type === "turn_context");
-  const turn = codexTurnEvidence(worker.text);
+  const contexts = sessionEvents(identity.sessionText).filter((row) => row.type === "turn_context");
+  const turn = codexTurnEvidence(identity.sessionText);
   if (
     contexts.at(-1)?.payload?.effort !== assignment.worker.effort ||
     contexts.at(-1)?.payload?.turn_id !== turn.turnId
   ) {
     throw new Error("The native worker effort or turn context changed");
   }
-  const listing = parseNativeListing(coordinator, parent.text, options.now?.() ?? new Date());
+  // Only the parent can refresh its agent list. Historical receipts instead recheck the
+  // worker's terminal event and stopped checkout under the current owner's locks.
+  const listing = historical
+    ? undefined
+    : parseNativeListing(coordinator, parent.text, options.now?.() ?? new Date())[spawn.agent_path];
   const acceptable =
-    turn.status === "finished" && ["idle", "completed"].includes(listing[spawn.agent_path]) ||
+    turn.status === "finished" && (historical || listing === "idle" || listing === "completed") ||
     allowFailed && turn.status === "failed" &&
-      ["idle", "failed"].includes(listing[spawn.agent_path]);
+      (historical || listing === "idle" || listing === "failed");
   if (!acceptable || !turn.turnId) {
     throw new Error("The native worker is not verified idle after a terminal turn");
   }
@@ -171,11 +200,170 @@ async function workerEvidence(
     turnId: turn.turnId,
     turnStatus: turn.status as "finished" | "failed",
     parent: parent.text,
-    worker: worker.text,
+    worker: identity.sessionText,
   };
 }
 
-/** Bind the new terminal turn to the prompt delivered in this worker's own session. */
+function isReadCommand(value: string | string[] | undefined, command: string) {
+  if (typeof value === "string") return value === command;
+  if (!Array.isArray(value)) return false;
+  return (value.length === 3 &&
+    ["/bin/bash", "/usr/bin/bash", "bash", "sh", "/bin/sh"].includes(value[0]) &&
+    ["-lc", "-c"].includes(value[1]) && value[2] === command) ||
+    JSON.stringify(value) === JSON.stringify(command.split(" "));
+}
+
+/** Reject even an edit that was reverted before the final checkout inspection. */
+export function checkBeforeRead(events: NativeEvent[], command: string, readId?: string) {
+  let pendingExec = false;
+  for (const { type, payload } of events) {
+    if (type === "response_item" && payload.type === "function_call") {
+      const input = parseEvidence(payload.arguments ?? "") as { cmd?: unknown };
+      if (!pendingExec && payload.name === "exec_command" && input?.cmd === command) {
+        pendingExec = true;
+        continue;
+      }
+      throw new Error("The worker invoked a tool before its instruction read");
+    }
+    // Codex wraps the command in one exec call. Its output follows CommandExecution.
+    if (
+      type === "response_item" && payload.type === "custom_tool_call" &&
+      payload.name === "exec" && !pendingExec
+    ) {
+      pendingExec = true;
+      continue;
+    }
+    if (
+      type === "response_item" &&
+      ["custom_tool_call", "custom_tool_call_output", "function_call_output"].includes(
+        payload.type ?? "",
+      )
+    ) {
+      throw new Error("The worker invoked a tool before its instruction read");
+    }
+    if (type !== "event_msg") continue;
+    if (
+      payload.type === "item_started" && payload.item?.type === "CommandExecution" &&
+      (!readId || payload.item.id === readId) && isReadCommand(payload.item.command, command)
+    ) continue;
+    if (
+      (["item_started", "item_completed"].includes(payload.type ?? "") &&
+        ["CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall"].includes(
+          payload.item?.type ?? "",
+        )) ||
+      ["patch_apply_begin", "patch_apply_end", "exec_command_end"].includes(payload.type ?? "")
+    ) throw new Error("The worker operated before its instruction read");
+  }
+}
+
+/** A saved read precedes stdout. Only the worker's own successful result proves receipt. */
+async function verifyDelivery(
+  record: RunRecord,
+  assignment: Assignment,
+  observed: Awaited<ReturnType<typeof workerEvidence>>,
+  options: DirectorOptions,
+) {
+  const continuation = assignment.continuation!;
+  const native = continuation.native!;
+  const owner = nativeDeliveryOwner(record, assignment);
+  if (!owner) throw new Error("The original delivery generation is unverified");
+  const proof = await verifyParentHistory(
+    assignment,
+    continuation.id,
+    native,
+    options,
+    owner.author,
+  );
+  const { worker, turnId, turnStatus, path } = observed;
+  if (
+    path !== native.path || !await workerReceivedPrompt(
+      worker,
+      path,
+      native.priorTurnId,
+      turnId,
+      turnStatus,
+      proof.followupMessageDigest,
+    )
+  ) throw new Error("The worker notification is unverified");
+  const events = sessionEvents(worker);
+  const ended = events.findLastIndex((event) =>
+    event.type === "event_msg" &&
+    ["task_complete", "turn_aborted"].includes(event.payload.type ?? "")
+  );
+  const beforeEnd = events.slice(0, ended);
+  const turn = readCodexActiveTurn(
+    beforeEnd.map((e) => JSON.stringify(e)).join("\n"),
+    "worker history",
+  );
+  if (
+    turn.turnId !== turnId || turn.completedTurns.at(-1) !== native.priorTurnId ||
+    turn.model !== assignment.worker.model || turn.effort !== assignment.worker.effort
+  ) {
+    throw new Error("The worker turn does not immediately follow the prepared turn");
+  }
+  const started = beforeEnd.findLastIndex((event) =>
+    event.type === "event_msg" && event.payload.type === "task_started"
+  );
+  const current = beforeEnd.slice(started + 1);
+  const notification = current.findIndex((event) =>
+    event.type === "response_item" && event.payload.type === "agent_message"
+  );
+  // Older preparations can prove the literal instruction independently of opaque notices.
+  const observedGeneration = record.coordinator.generation;
+  if (!native.noticeDigest && !native.read) {
+    checkBeforeRead(current.slice(0, notification), "");
+    return {
+      turnId,
+      resultRef: proof.preparationRef,
+      resultDigest: proof.preparationDigest,
+      observedGeneration,
+    };
+  }
+  const read = native.read;
+  if (
+    !read || read.turnId !== turnId || read.preparationRef !== proof.preparationRef ||
+    read.preparationDigest !== proof.preparationDigest ||
+    read.followupCallId !== proof.followupCallId ||
+    read.followupMessageDigest !== proof.followupMessageDigest
+  ) {
+    throw new Error("The saved read does not match the original delivery");
+  }
+  const command = readCommand(record.runId, assignment.key, continuation.id);
+  const expected = {
+    key: assignment.key,
+    continuationId: continuation.id,
+    turnId,
+    instructions: proof.instruction,
+  };
+  const results = current.filter(({ type, payload }) =>
+    type === "event_msg" &&
+    payload.type === "item_completed" && payload.item?.type === "CommandExecution" &&
+    (isReadCommand(payload.item.command, command) ||
+      (payload.item.aggregated_output?.includes(continuation.id) &&
+        payload.item.aggregated_output.includes('"instructions"')))
+  );
+  const result = results[0];
+  const item = result?.payload.item;
+  const output = item?.aggregated_output?.trim();
+  if (
+    results.length !== 1 || !item || !item.id || !isReadCommand(item.command, command) ||
+    result.payload.thread_id !== native.sessionId || result.payload.turn_id !== turnId ||
+    current.indexOf(result) <= notification || item.status !== "completed" ||
+    item.exit_code !== 0 ||
+    (output !== JSON.stringify(expected, null, 2) && output !== JSON.stringify(expected))
+  ) {
+    throw new Error("A unique successful worker read with the exact instruction is required");
+  }
+  checkBeforeRead(current.slice(0, current.indexOf(result)), command, item.id);
+  return {
+    turnId,
+    resultRef: item.id,
+    resultDigest: await invocationDigest(output),
+    observedGeneration,
+  };
+}
+
+/** Bind the new terminal turn to the message delivered in this worker's own session. */
 async function workerReceivedPrompt(
   text: string,
   path: string,
@@ -262,7 +450,7 @@ export async function prepareNativeContinuation(
   key: string,
   instructions: string,
   options: DirectorOptions = {},
-  dependencies: Dependencies = {},
+  dependencies: NativeContinuationDependencies = {},
 ) {
   if (!instructions.trim()) throw new Error("A continuation needs instructions");
   const { identity, record } = await requireOwnedRun(runId, options);
@@ -397,36 +585,49 @@ export async function observeNativeContinuation(
   key: string,
   id: string,
   options: DirectorOptions = {},
-  dependencies: Dependencies = {},
+  dependencies: NativeContinuationDependencies = {},
 ) {
   const { identity, record } = await requireOwnedRun(runId, options);
   const assignment = activeAssignment(record, key),
     continuation = assignment?.continuation,
     native = continuation?.native;
   if (
-    !assignment || !continuation || continuation.id !== id || continuation.outcome || !native ||
-    native.coordinatorSessionId !== identity.sessionId ||
-    (assignment.skill === "fix-pr" &&
-      continuation.coordinatorGeneration !== record.coordinator.generation) ||
+    !assignment || assignment.status !== "dispatched" || !continuation || continuation.id !== id ||
+    continuation.outcome?.status === "observed" || !native ||
+    (assignment.skill !== "fix-pr" && native.coordinatorSessionId !== identity.sessionId) ||
     assignment.worker.sessionRef !== native.sessionId || !assignment.worktree
   ) {
     throw new Error("The prepared native continuation is unavailable");
   }
-  const observed = await workerEvidence(assignment, identity.sessionId, options, true);
-  if (
-    observed.path !== native.path || observed.turnId === native.priorTurnId ||
-    !await followupRecorded(observed.parent, native.path, native.promptDigest) ||
-    !await workerReceivedPrompt(
-      observed.worker,
-      native.path,
-      native.priorTurnId,
-      observed.turnId,
-      observed.turnStatus,
-      native.promptDigest,
-    )
-  ) {
-    throw new Error("The exact native follow-up and its new terminal turn are unverified");
-  }
+  const repair = assignment.skill === "fix-pr";
+  const historical = repair && continuation.coordinatorGeneration !== record.coordinator.generation;
+  const inspect = async () => {
+    const observed = await workerEvidence(
+      assignment,
+      native.coordinatorSessionId,
+      options,
+      true,
+      historical,
+    );
+    if (repair || native.read) {
+      return { ...observed, delivery: await verifyDelivery(record, assignment, observed, options) };
+    } else if (
+      observed.path !== native.path || observed.turnId === native.priorTurnId ||
+      !await followupRecorded(observed.parent, native.path, native.promptDigest) ||
+      !await workerReceivedPrompt(
+        observed.worker,
+        native.path,
+        native.priorTurnId,
+        observed.turnId,
+        observed.turnStatus,
+        native.promptDigest,
+      )
+    ) {
+      throw new Error("The exact native follow-up and its new terminal turn are unverified");
+    }
+    return { ...observed, delivery: undefined };
+  };
+  const observed = await inspect();
   if (
     !(assignment.skill === "fix-pr" && !dependencies.verifyWorktree
       ? await verifyRepairWorktree(
@@ -461,24 +662,19 @@ export async function observeNativeContinuation(
     }
   };
   await checkRepair();
-  const again = await workerEvidence(assignment, identity.sessionId, options, true);
-  if (
-    again.path !== observed.path || again.turnId !== observed.turnId ||
-    again.turnStatus !== observed.turnStatus ||
-    !await followupRecorded(again.parent, native.path, native.promptDigest) ||
-    !await workerReceivedPrompt(
-      again.worker,
-      native.path,
-      native.priorTurnId,
-      again.turnId,
-      again.turnStatus,
-      native.promptDigest,
-    ) ||
-    await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree) !== after
-  ) {
-    throw new Error("The native worker or checkout changed during observation");
-  }
-  await checkRepair();
+  const recheck = async () => {
+    await checkRepair();
+    const again = await inspect();
+    if (
+      again.path !== observed.path || again.turnId !== observed.turnId ||
+      again.turnStatus !== observed.turnStatus ||
+      JSON.stringify(again.delivery) !== JSON.stringify(observed.delivery) ||
+      await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree!) !== after
+    ) {
+      throw new Error("The native worker or checkout changed during observation");
+    }
+    return again.delivery;
+  };
   return await recordContinuation(
     runId,
     key,
@@ -495,6 +691,7 @@ export async function observeNativeContinuation(
     undefined,
     options,
     { path: assignment.worktree, digest: after },
-    assignment.skill === "fix-pr" ? JSON.stringify(record) : undefined,
+    JSON.stringify(record),
+    recheck,
   );
 }

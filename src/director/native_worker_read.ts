@@ -1,11 +1,17 @@
 /** Worker-only read command for a prepared Codex continuation instruction. */
 import { join } from "@std/path";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
-import { readCodexIdentity, readCodexSession } from "../shared/codex_running_model.ts";
+import { readCodexIdentity } from "../shared/codex_running_model.ts";
 import { matchesNativeSpawn, verifyAgyWorktree, verifyRepairWorktree } from "./dispatch.ts";
 import { type CodexWorkerIdentity, DirectorRefusal, verifyCodexWorker } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
-import { type NativeEvent, parseEvidence, sessionEvents } from "./native_continue.ts";
+import {
+  checkBeforeRead,
+  type NativeEvent,
+  parseEvidence,
+  readCommand,
+  sessionEvents,
+} from "./native_continue.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubPullRequests } from "./pull_requests.ts";
@@ -17,6 +23,7 @@ import {
   assignmentAllowances,
   hasBlockingQuestion,
   type NativeContinuationRead,
+  nativeDeliveryOwner,
   type RunRecord,
 } from "./record.ts";
 import { type DirectorOptions, recordNativeContinuationRead, requireRecovered } from "./run.ts";
@@ -263,22 +270,8 @@ function verifyReservation(
   }
   const verifiedTarget = handoff.verifiedTarget;
   if (
-    !verifiedTarget ||
-    verifiedTarget.runId !== runId ||
-    verifiedTarget.coordinatorSessionId !== record.coordinator.sessionId ||
-    verifiedTarget.coordinatorGeneration !== record.coordinator.generation ||
-    verifiedTarget.assignment.toLowerCase() !== keyLower ||
-    verifiedTarget.handoffId !== handoff.id ||
-    verifiedTarget.workerTool !== "codex" ||
-    verifiedTarget.workerModel !== assignment.worker.model ||
-    verifiedTarget.workerSession !== worker.sessionId ||
-    verifiedTarget.repository.toLowerCase() !== repoLower ||
-    verifiedTarget.number !== prNumber ||
-    verifiedTarget.branch !== originalBranch ||
-    verifiedTarget.head !== action.head ||
-    verifiedTarget.baseBranch !== action.baseBranch ||
-    verifiedTarget.baseTip !== action.baseTip ||
-    verifiedTarget.worktree !== assignment.worktree
+    !verifiedTarget || verifiedTarget.branch !== originalBranch ||
+    !nativeDeliveryOwner(record, assignment)
   ) {
     throw new DirectorRefusal("conflict", "The verified repair target reservation does not match");
   }
@@ -311,11 +304,13 @@ function preparationOutput(output: string): string {
   return "";
 }
 
-async function verifyParentHistory(
+/** Replay the original preparation and notification for both the worker and its observer. */
+export async function verifyParentHistory(
   assignment: Assignment,
   continuationId: string,
   native: NativeEvidence,
   options: DirectorOptions,
+  expectedAuthor?: string,
 ): Promise<VerifiedParentProof> {
   const baseEnv = options.env ?? ((name: string) => Deno.env.get(name));
   const parentOptions = {
@@ -323,12 +318,8 @@ async function verifyParentHistory(
     env: (name: string) => name === "CODEX_THREAD_ID" ? native.coordinatorSessionId : baseEnv(name),
   };
   let parentIdentity;
-  let parentSession;
   try {
-    [parentIdentity, parentSession] = await Promise.all([
-      readCodexIdentity(parentOptions),
-      readCodexSession(parentOptions),
-    ]);
+    parentIdentity = await readCodexIdentity(parentOptions);
   } catch (error) {
     throw new DirectorRefusal(
       "missing",
@@ -339,6 +330,7 @@ async function verifyParentHistory(
   }
   if (
     parentIdentity.threadId !== native.coordinatorSessionId ||
+    (expectedAuthor !== undefined && parentIdentity.author !== expectedAuthor) ||
     !isHumanStartedCodexMeta(parentIdentity.sessionMeta)
   ) {
     throw new DirectorRefusal("conflict", "The parent session is not the verified coordinator");
@@ -361,14 +353,14 @@ async function verifyParentHistory(
   );
   let spawnMatches = false;
   try {
-    spawnMatches = matchesNativeSpawn(parentSession.text, native.path, taskName);
+    spawnMatches = matchesNativeSpawn(parentIdentity.sessionText, native.path, taskName);
   } catch { /* Unreadable evidence holds. */ }
   if (!spawnMatches) {
     throw new DirectorRefusal("conflict", "The parent spawn record does not match this handoff");
   }
   let events: NativeEvent[];
   try {
-    events = sessionEvents(parentSession.text);
+    events = sessionEvents(parentIdentity.sessionText);
   } catch {
     throw new DirectorRefusal("unreadable", "The parent session evidence is unreadable");
   }
@@ -432,7 +424,9 @@ async function verifyParentHistory(
   if (prep.threadId !== undefined && prep.threadId !== native.coordinatorSessionId) {
     throw new DirectorRefusal("conflict", "The preparation result belongs to another session");
   }
-  const allowedPrepKeys = new Set(["key", "continuationId", "target", "prompt", "notice"]);
+  const legacy = native.noticeDigest === undefined;
+  const allowedPrepKeys = new Set(["key", "continuationId", "target", "prompt"]);
+  if (!legacy) allowedPrepKeys.add("notice");
   const prepKeys = Object.keys(prep.parsed);
   if (
     prepKeys.length !== allowedPrepKeys.size ||
@@ -445,7 +439,7 @@ async function verifyParentHistory(
     typeof prepKey !== "string" || prepKey.toLowerCase() !== assignment.key.toLowerCase() ||
     target !== native.path ||
     typeof prompt !== "string" || !prompt.trim() ||
-    typeof notice !== "string" || !notice.trim() ||
+    (!legacy && (typeof notice !== "string" || !notice.trim())) ||
     notice === prompt ||
     !validReferenceId(prep.itemId)
   ) {
@@ -453,7 +447,7 @@ async function verifyParentHistory(
   }
   const [promptDigest, noticeDigest, preparationDigest] = await Promise.all([
     invocationDigest(prompt),
-    invocationDigest(notice),
+    typeof notice === "string" ? invocationDigest(notice) : undefined,
     invocationDigest(prep.rawOutput),
   ]);
   if (promptDigest !== native.promptDigest || noticeDigest !== native.noticeDigest) {
@@ -525,14 +519,17 @@ async function verifyParentHistory(
     throw new DirectorRefusal("conflict", "The follow-up call output is missing or unsuccessful");
   }
   const followupMessageDigest = await invocationDigest(followup.message);
-  if (followupMessageDigest === native.promptDigest) {
+  if (legacy && followup.message !== prompt) {
+    throw new DirectorRefusal("conflict", "The legacy instruction lacks independent proof");
+  }
+  if (!legacy && followupMessageDigest === native.promptDigest) {
     throw new DirectorRefusal(
       "conflict",
       "The follow-up call carried the raw instruction instead of a distinct notice",
     );
   }
   if (
-    followup.message !== notice &&
+    !legacy && followup.message !== notice &&
     (followup.message.length % 4 !== 0 ||
       !/^gAAAAA[A-Za-z0-9_-]{92,}={0,2}$/.test(followup.message))
   ) {
@@ -554,6 +551,7 @@ async function verifyWorkerNotification(
   worker: CodexWorkerIdentity,
   native: NativeEvidence,
   followupMessageDigest: string,
+  command: string,
 ): Promise<void> {
   let events: NativeEvent[];
   try {
@@ -577,7 +575,11 @@ async function verifyWorkerNotification(
       "The active worker turn did not start after the recorded prior turn",
     );
   }
+  if (worker.completedTurns.at(-1) !== native.priorTurnId) {
+    throw new DirectorRefusal("conflict", "An intervening worker turn preceded the read");
+  }
   const turnEvents = events.slice(activeStarted + 1);
+  checkBeforeRead(turnEvents, command);
   if (
     turnEvents.some((event) =>
       event.type === "event_msg" &&
@@ -760,7 +762,12 @@ export async function readNativeContinuationInstruction(
       allRuns,
     );
     const parentProof = await verifyParentHistory(assignment, continuationId, native, options);
-    await verifyWorkerNotification(currentWorker, native, parentProof.followupMessageDigest);
+    await verifyWorkerNotification(
+      currentWorker,
+      native,
+      parentProof.followupMessageDigest,
+      readCommand(runId, assignment.key, continuationId),
+    );
     await verifyCheckoutAndRefs(
       assignment,
       native,
