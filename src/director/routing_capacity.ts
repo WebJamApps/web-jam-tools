@@ -6,17 +6,19 @@ import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { CapacityReport } from "./routing.ts";
 import type { DirectorOptions } from "./run.ts";
+import type { PendingReservationRef } from "./terminal_capacity.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
 
 export async function routingCapacity(
   runId: string,
   key: string,
-  readPlan: () => Promise<PlanEvidence>,
+  readPlan: (pending?: PendingReservationRef) => Promise<PlanEvidence>,
   capacity: (allowance: Allowance) => Promise<Capacity>,
   options: DirectorOptions = {},
+  pending?: PendingReservationRef,
 ): Promise<CapacityReport> {
   const { record, identity } = await requireOwnedRun(runId, options);
-  const evidence = await readPlan();
+  const evidence = await readPlan(pending);
   const choices = evidence.choices[key.toLowerCase()] ?? [];
   const contributors = evidence.contributors[key.toLowerCase()];
   const [opus, gemini, codex] = await Promise.all([
@@ -26,11 +28,12 @@ export async function routingCapacity(
   ]);
   const has = (model: string) =>
     choices.some((choice) => modelIdentity(choice.worker) === model.toLowerCase());
+  const hasReviewerSlot = (name: string) => evidence.reviewerSlots[name] !== 0;
   const usable = (model: string) =>
     choices.some((choice) =>
       modelIdentity(choice.worker) === model.toLowerCase() && pairAvailable(choice) &&
       choice.eligible && choice.reviewerEligible &&
-      modelIdentity(choice.reviewer) === "astra"
+      modelIdentity(choice.reviewer) === "astra" && hasReviewerSlot(choice.reviewer)
     );
   const allowedModels = ["Opus", ...["Neon", "Terra"].filter(has)].filter((model) =>
     restrictionAllows(record.scope, model)
@@ -39,10 +42,36 @@ export async function routingCapacity(
     choices.some((choice) =>
         modelIdentity(choice.reviewer) === "astra" && choice.fitsCapacity !== false &&
         choice.reviewerAvailable &&
-        choice.reviewerEligible
+        choice.reviewerEligible && hasReviewerSlot(choice.reviewer)
       )
       ? { model: "Astra", capacity: "available" as const, eligible: true }
       : undefined;
+  const diag = evidence.allowanceDiagnostics;
+  let holdReason: string | undefined;
+  if (!reviewer) {
+    const codexDetail = diag?.codex && !diag.codex.fits ? diag.codex.detail : undefined;
+    holdReason = codexDetail
+      ? `Reviewer Astra is unavailable: ${codexDetail}`
+      : codex === "exhausted"
+      ? "Reviewer Astra is unavailable: The codex allowance is exhausted"
+      : "Reviewer Astra is unavailable";
+  } else if (opus === "exhausted" && gemini === "available" && !usable("Neon")) {
+    holdReason =
+      (diag?.["agy-gemini"] && !diag["agy-gemini"].fits ? diag["agy-gemini"].detail : undefined) ??
+        (diag?.codex && !diag.codex.fits
+          ? `Reviewer Astra is unavailable: ${diag.codex.detail}`
+          : undefined);
+  } else if (
+    opus === "exhausted" && gemini === "exhausted" && codex === "available" && !usable("Terra")
+  ) {
+    holdReason = diag?.codex && !diag.codex.fits ? diag.codex.detail : undefined;
+  } else if (opus === "exhausted" && gemini === "unknown") {
+    holdReason = diag?.["agy-gemini"] && !diag["agy-gemini"].fits
+      ? diag["agy-gemini"].detail
+      : undefined;
+  } else if (opus === "exhausted" && gemini === "exhausted" && codex !== "available") {
+    holdReason = diag?.codex && !diag.codex.fits ? diag.codex.detail : undefined;
+  }
   const now = options.now?.() ?? new Date();
   const saved = record.planJudgments as { digest?: unknown } | undefined;
   if (
@@ -61,5 +90,6 @@ export async function routingCapacity(
     sourceRef: `plan:${identity.sessionId}:${saved.digest}`,
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 60_000).toISOString(),
+    ...(holdReason ? { holdReason } : {}),
   };
 }

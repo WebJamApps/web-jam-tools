@@ -4,8 +4,10 @@
  * ("Counting live work in a terminal", "When another Director owns the work", and
  * "Two Directors using Neon" in `astra-epic-urgent-issues-design.md`).
  */
+import { CLAUDE_WINDOWS_REQUIRED } from "./claude_capacity.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
+import { DirectorRefusal } from "./identity.ts";
 import {
   allowanceForWorker,
   type AllowanceReservation,
@@ -14,8 +16,10 @@ import {
   isActive,
   type RunRecord,
   type TerminalOrigin,
+  type WorkerRef,
   type WorkerTool,
 } from "./record.ts";
+import type { Capacity } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 
 /** Maximum simultaneous live background jobs Director may run in one terminal. */
@@ -976,6 +980,348 @@ export function allowanceFitsWithReservations(input: {
   const eps = 1e-9;
   const need = input.required !== undefined ? input.required : (input.activeReserved > 0 ? eps : 0);
   return input.remaining.every((amount) => amount - input.activeReserved + eps >= need);
+}
+
+/** Identifies one pending handoff whose own reservation is being rechecked before launch. */
+export interface PendingReservationRef {
+  runId: string;
+  key: string;
+  handoffId: string;
+  worker?: WorkerRef;
+  reviewer?: string;
+  routeId?: string;
+}
+
+export interface VerifiedReservationExclusion {
+  runId: string;
+  key: string;
+  handoffId: string;
+  onlyIntended: true;
+}
+
+export interface AllowanceFitEvaluation {
+  fits: boolean;
+  reason?: "exhausted" | "shortfall" | "missing-evidence" | "unsized-reservation";
+  allowance: DirectorAllowance;
+  limitingWindow?: string;
+  balance?: number;
+  otherReserved?: number;
+  required?: number;
+  detail?: string;
+}
+
+function formatPercent(fraction: number): string {
+  return `${Number((fraction * 100).toFixed(2))}%`;
+}
+
+export function codexWindowLabel(durationMinutes: number): string {
+  if (durationMinutes === 10_080) return "weekly";
+  if (durationMinutes === 300) return "5h";
+  return `${durationMinutes}m`;
+}
+
+function defaultWindowLabel(
+  allowance: DirectorAllowance,
+  index: number,
+  total: number,
+): string {
+  // parseClaudeUsage returns the session first, then the all-models week.
+  if (allowance === "claude-code" && total === 2) return index === 0 ? "5h" : "weekly";
+  if ((allowance === "agy-gemini" || allowance === "agy-claude-gpt") && total === 2) {
+    return index === 0 ? "weekly" : "5h";
+  }
+  if (allowance === "codex" && total === 1) return "weekly";
+  return total === 1 ? "current" : index === 0 ? "primary" : "secondary";
+}
+
+/**
+ * Verify that `claim` identifies the caller's own still-pending reservation in an active owned run
+ * before excluding it from a single capacity or terminal recheck. Fails closed on any mismatch.
+ */
+export function verifyPendingReservation(input: {
+  runs: RunRecord[];
+  runId: string;
+  coordinatorSessionId: string;
+  claim: PendingReservationRef;
+  expectedMinimums?: Partial<Record<DirectorAllowance, number>>;
+}): VerifiedReservationExclusion {
+  const { runs, runId, coordinatorSessionId, claim, expectedMinimums } = input;
+  if (
+    !claim || typeof claim.runId !== "string" || !claim.runId.trim() ||
+    typeof claim.key !== "string" || !claim.key.trim() ||
+    typeof claim.handoffId !== "string" || !claim.handoffId.trim()
+  ) {
+    throw new DirectorRefusal("conflict", "The pending reservation identity is incomplete");
+  }
+  if (claim.runId !== runId) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The pending reservation belongs to a different Director run",
+    );
+  }
+  const matchingRuns = runs.filter((item) => item.runId === runId);
+  if (matchingRuns.length !== 1) {
+    throw new DirectorRefusal("unreadable", "The owned Director run cannot be uniquely verified");
+  }
+  const run = matchingRuns[0];
+  if (run.status !== "active" || run.coordinator.sessionId !== coordinatorSessionId) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The coordinator owner changed for this pending reservation",
+    );
+  }
+  const keyLower = claim.key.toLowerCase();
+  for (const other of runs) {
+    if (other.runId === runId) continue;
+    if (
+      other.assignments.some((item) => isActive(item) && item.key.toLowerCase() === keyLower)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Another Director run (${other.runId}) actively owns ${claim.key}`,
+      );
+    }
+  }
+  const matchingAssignments = run.assignments.filter((item) =>
+    isActive(item) && item.key.toLowerCase() === keyLower
+  );
+  if (matchingAssignments.length === 0) {
+    throw new DirectorRefusal("conflict", "The pending reservation is missing or no longer active");
+  }
+  if (matchingAssignments.length > 1) {
+    throw new DirectorRefusal("conflict", "Multiple active assignments match this reservation");
+  }
+  const assignment = matchingAssignments[0];
+  if (assignment.status !== "intended") {
+    throw new DirectorRefusal(
+      "conflict",
+      `The reservation is no longer pending launch (assignment status is ${assignment.status})`,
+    );
+  }
+  if (assignment.continuation) {
+    throw new DirectorRefusal("conflict", "The reservation already has an active continuation");
+  }
+  const handoff = assignment.handoffs.at(-1);
+  if (!handoff || handoff.id !== claim.handoffId) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The pending handoff was replaced and no longer matches the saved reservation",
+    );
+  }
+  if (
+    handoff.outcome || handoff.started || handoff.launchRefusal || assignment.worker.sessionRef
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The pending reservation has already been used, started, or resolved",
+    );
+  }
+  if (claim.routeId !== undefined) {
+    const intents = run.routingIntents?.filter((item) => item.id === claim.routeId) ?? [];
+    const byHandoff = run.routingIntents?.filter((item) => item.handoffId === handoff.id) ?? [];
+    const intent = intents[0];
+    if (
+      intents.length !== 1 || byHandoff.length !== 1 ||
+      intent.assignment.toLowerCase() !== keyLower || intent.handoffId !== handoff.id
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The fallback route does not match the saved pending handoff",
+      );
+    }
+    if (intent.status === "launching") {
+      throw new DirectorRefusal(
+        "conflict",
+        "The fallback route reservation has already been consumed for launch",
+      );
+    }
+    if (claim.reviewer !== undefined && intent.reviewer !== claim.reviewer) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The fallback reviewer does not match the saved reservation",
+      );
+    }
+  }
+  if (claim.worker) {
+    if (
+      assignment.worker.tool !== claim.worker.tool ||
+      assignment.worker.model !== claim.worker.model ||
+      assignment.worker.effort !== claim.worker.effort ||
+      assignment.worker.ultracode !== claim.worker.ultracode
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The saved reservation does not match the worker, tool, or effort",
+      );
+    }
+  }
+  const reservation = handoff.allowanceReservation;
+  if (!reservation) {
+    throw new DirectorRefusal("conflict", "The pending handoff has no saved allowance reservation");
+  }
+  if (reservation.releasedAt) {
+    throw new DirectorRefusal("conflict", "The saved allowance reservation was already released");
+  }
+  const expectedAllowances = assignmentAllowances(assignment, claim.reviewer);
+  if (!expectedAllowances || expectedAllowances.length === 0) {
+    throw new DirectorRefusal("unreadable", "The reserved allowances cannot be determined");
+  }
+  const savedSorted = [...new Set(reservation.allowances)].sort();
+  const expectedSorted = [...new Set(expectedAllowances)].sort();
+  if (
+    savedSorted.length !== expectedSorted.length ||
+    savedSorted.some((item, index) => item !== expectedSorted[index])
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The saved allowance reservation does not match the current worker and reviewer",
+    );
+  }
+  if (expectedMinimums !== undefined) {
+    for (const allowance of expectedSorted) {
+      const savedAmount = reservation.minimums?.[allowance];
+      const expectedAmount = expectedMinimums[allowance];
+      if (
+        (savedAmount === undefined) !== (expectedAmount === undefined) ||
+        (savedAmount !== undefined && expectedAmount !== undefined &&
+          Math.abs(savedAmount - expectedAmount) > 1e-9)
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          `The saved ${allowance} reservation amount disagrees with the current plan`,
+        );
+      }
+    }
+  }
+  return {
+    runId,
+    key: assignment.key,
+    handoffId: handoff.id,
+    onlyIntended: true,
+  };
+}
+
+/** Evaluate whether one allowance fits after other reservations, with a clear wait explanation. */
+export function evaluateAllowanceFit(input: {
+  allowance: DirectorAllowance;
+  status?: Capacity;
+  remaining: number[];
+  windowLabels?: string[];
+  activeReserved: number;
+  activeCount: number;
+  unsized: number;
+  required?: number;
+}): AllowanceFitEvaluation {
+  const { allowance, status = "available", remaining, activeReserved, activeCount, unsized } =
+    input;
+  const required = input.required;
+  if (status === "exhausted") {
+    return {
+      fits: false,
+      reason: "exhausted",
+      allowance,
+      detail: `The ${allowance} allowance is exhausted`,
+    };
+  }
+  if (status === "unknown") {
+    return {
+      fits: false,
+      reason: "missing-evidence",
+      allowance,
+      detail: `Missing current ${allowance} capacity evidence`,
+    };
+  }
+  if (remaining.some((amount) => !Number.isFinite(amount) || amount <= 0 || amount > 1)) {
+    return {
+      fits: false,
+      reason: "exhausted",
+      allowance,
+      detail: `The ${allowance} allowance is unavailable`,
+    };
+  }
+  if (unsized > 0) {
+    return {
+      fits: false,
+      reason: "unsized-reservation",
+      allowance,
+      otherReserved: activeReserved,
+      ...(required !== undefined ? { required } : {}),
+      detail:
+        `Missing estimate for competing ${allowance} reservations; cannot verify remaining balance`,
+    };
+  }
+  if (allowance === "claude-code" && required && !remaining.length) {
+    return {
+      fits: false,
+      reason: "missing-evidence",
+      allowance,
+      required,
+      detail: CLAUDE_WINDOWS_REQUIRED,
+    };
+  }
+  if (activeCount > 0 && (required === undefined || remaining.length === 0)) {
+    return {
+      fits: false,
+      reason: "missing-evidence",
+      allowance,
+      otherReserved: activeReserved,
+      ...(required !== undefined ? { required } : {}),
+      detail: `Cannot size overlapping ${allowance} reservations against a current balance`,
+    };
+  }
+  if (remaining.length === 0) {
+    return {
+      fits: true,
+      allowance,
+      otherReserved: activeReserved,
+      ...(required !== undefined ? { required } : {}),
+    };
+  }
+  if (required === undefined) {
+    return {
+      fits: false,
+      reason: "missing-evidence",
+      allowance,
+      otherReserved: activeReserved,
+      detail: `Missing ${allowance} allowance estimate in the current plan`,
+    };
+  }
+  const eps = 1e-9;
+  let worstIndex = -1;
+  let worstHeadroom = Infinity;
+  for (let i = 0; i < remaining.length; i++) {
+    const headroom = remaining[i] - activeReserved;
+    if (headroom + eps < required && headroom < worstHeadroom) {
+      worstHeadroom = headroom;
+      worstIndex = i;
+    }
+  }
+  if (worstIndex !== -1) {
+    const limitingWindow = input.windowLabels?.[worstIndex] ??
+      defaultWindowLabel(allowance, worstIndex, remaining.length);
+    const balance = remaining[worstIndex];
+    return {
+      fits: false,
+      reason: "shortfall",
+      allowance,
+      limitingWindow,
+      balance,
+      otherReserved: activeReserved,
+      required,
+      detail: `Insufficient ${allowance} capacity in the ${limitingWindow} window: ${
+        formatPercent(balance)
+      } remaining, ${formatPercent(activeReserved)} reserved for other work, ${
+        formatPercent(required)
+      } needed`,
+    };
+  }
+  return {
+    fits: true,
+    allowance,
+    balance: Math.min(...remaining),
+    otherReserved: activeReserved,
+    required,
+  };
 }
 
 /** Build an AllowanceReservation for a handoff or continuation from its allowances and optional minimums. */

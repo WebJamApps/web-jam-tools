@@ -73,16 +73,18 @@ import {
 } from "./record.ts";
 import {
   type AgyProcessInfo,
-  allowanceFitsWithReservations,
   buildAllowanceReservation,
+  codexWindowLabel,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
   type DirectorAllowance,
+  evaluateAllowanceFit,
   type ExternalLocalJob,
   readCoordinatorNativeListing,
   readExternalLocalJobs,
   resolveTerminalOrigin,
   type TmuxPaneInfo,
+  verifyPendingReservation,
 } from "./terminal_capacity.ts";
 import type { NativeListing } from "./native_capacity.ts";
 import {
@@ -90,7 +92,7 @@ import {
   type ClaudeCapacityCache,
   readClaudeCapacity,
 } from "./claude_capacity.ts";
-import { readCodexBalances } from "./codex_capacity.ts";
+import { readCodexSnapshot } from "./codex_capacity.ts";
 import { readAgyBalances } from "./quota.ts";
 import {
   listRuns,
@@ -312,6 +314,7 @@ async function reserveTerminalAndAllowance(input: {
   usePlanBudget?: boolean;
   reviewerOverride?: string;
   requestMinimums?: Partial<Record<DirectorAllowance, number>>;
+  verifyFallbackBalances?: boolean;
   exclude?: {
     runId: string;
     key: string;
@@ -369,6 +372,7 @@ async function reserveTerminalAndAllowance(input: {
   );
   if (allowanceReservation) {
     let balances: Partial<Record<DirectorAllowance, number[]>>;
+    let windowLabels: Partial<Record<DirectorAllowance, string[]>> = {};
     try {
       if (input.options.readAllowanceBalances) {
         balances = await input.options.readAllowanceBalances();
@@ -378,7 +382,7 @@ async function reserveTerminalAndAllowance(input: {
             ? readClaudeCapacity({ env: input.options.env })
             : Promise.resolve(undefined),
           allowanceReservation.allowances.includes("codex")
-            ? readCodexBalances({ ...input.options, codexCapacityCache: undefined })
+            ? readCodexSnapshot({ ...input.options, codexCapacityCache: undefined })
             : Promise.resolve(undefined),
           allowanceReservation.allowances.some((name) =>
               name === "agy-gemini" || name === "agy-claude-gpt"
@@ -389,15 +393,30 @@ async function reserveTerminalAndAllowance(input: {
         const windows = (v: { status: string; weekly?: number; fiveHour?: number }) =>
           v.status === "exhausted"
             ? [0]
-            : v.weekly === undefined || v.fiveHour === undefined
+            : v.status !== "available" || v.weekly === undefined || v.fiveHour === undefined
             ? []
             : [v.weekly, v.fiveHour];
         balances = {
           ...(claude ? { "claude-code": claude.remaining } : {}),
-          ...(codex ? { codex: codex.status === "exhausted" ? [0] : codex.remaining } : {}),
+          ...(codex
+            ? {
+              codex: codex.status === "exhausted"
+                ? [0]
+                : codex.status === "available"
+                ? codex.remaining
+                : [],
+            }
+            : {}),
           ...(agy
             ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) }
             : {}),
+        };
+        windowLabels = {
+          ...(codex && codex.status !== "exhausted" &&
+              codex.windows.length === codex.remaining.length
+            ? { codex: codex.windows.map((window) => codexWindowLabel(window.durationMinutes)) }
+            : {}),
+          ...(agy ? { "agy-gemini": ["weekly", "5h"], "agy-claude-gpt": ["weekly", "5h"] } : {}),
         };
       }
     } catch {
@@ -431,29 +450,49 @@ async function reserveTerminalAndAllowance(input: {
           CLAUDE_WINDOWS_REQUIRED,
         );
       }
-      if (remaining?.some((amount) => !Number.isFinite(amount) || amount <= 0 || amount > 1)) {
-        throw new DirectorRefusal("conflict", `The ${allowance} allowance is unavailable`);
+      if (!remaining || remaining.length === 0) {
+        if (active.counts[allowance] > 0) {
+          throw new DirectorRefusal(
+            "unreadable",
+            active.unsized[allowance] > 0
+              ? `Missing estimate for competing ${allowance} reservations; cannot verify remaining balance`
+              : `Cannot size overlapping ${allowance} reservations against a current balance`,
+          );
+        }
+        if (input.verifyFallbackBalances && allowance !== "claude-code") {
+          const { operatorCapacity } = await import("./operator_capacity.ts");
+          if (
+            await operatorCapacity(input.record.runId, allowance, input.options) !== "available"
+          ) {
+            throw new DirectorRefusal(
+              "unreadable",
+              `Missing current ${allowance} capacity evidence for fallback launch`,
+            );
+          }
+        }
+        continue;
       }
-      if (
-        active.counts[allowance] > 0 &&
-        (!required || active.unsized[allowance] > 0 || !remaining?.length)
-      ) {
-        throw new DirectorRefusal(
-          "unreadable",
-          `Cannot size overlapping ${allowance} reservations against a current balance`,
-        );
-      }
-      if (!remaining || remaining.length === 0) continue;
-      if (
-        !allowanceFitsWithReservations({
-          remaining,
-          activeReserved: active.minimums[allowance],
-          required,
-        })
-      ) {
+      const fit = evaluateAllowanceFit({
+        allowance,
+        remaining,
+        windowLabels: windowLabels[allowance],
+        activeReserved: active.minimums[allowance],
+        activeCount: active.counts[allowance],
+        unsized: active.unsized[allowance],
+        required: required ?? (active.counts[allowance] > 0 ? undefined : 0),
+      });
+      if (!fit.fits) {
+        if (fit.reason === "unsized-reservation" || fit.reason === "missing-evidence") {
+          throw new DirectorRefusal(
+            "unreadable",
+            fit.detail ??
+              `Cannot size overlapping ${allowance} reservations against a current balance`,
+          );
+        }
         throw new DirectorRefusal(
           "conflict",
-          `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
+          fit.detail ??
+            `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
         );
       }
     }
@@ -698,7 +737,7 @@ function activeKeys(record: RunRecord): Set<string> {
 }
 
 /**
- * Change the run as its coordinator. `change` is pure. It cannot hand the run to another session
+ * Change the run as its coordinator. `change` runs under the run lock. It cannot hand the run to another session
  * or make an assignment active: that is {@link resumeRun} and {@link claimAssignment}.
  */
 function changeRun(
@@ -2869,10 +2908,30 @@ export function recordStaleTransition(
 
 export function recordRoutingReadback(
   runId: string,
-  id: string,
+  expected: RoutingIntent,
+  readback: () => Promise<void>,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => verifyRoutingIntent(record, id), true, options);
+  return changeRun(
+    runId,
+    async (record) => {
+      requireRecovered(record, expected.assignment);
+      const current = record.routingIntents?.find((item) => item.id === expected.id);
+      if (JSON.stringify(current) !== JSON.stringify(expected)) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The fallback route changed before readback",
+        );
+      }
+      // Verify the exact active handoff before the external edit. A failed write or
+      // readback leaves the persisted intent pending for recovery.
+      const next = verifyRoutingIntent(record, expected.id);
+      await readback();
+      return next;
+    },
+    true,
+    options,
+  );
 }
 
 export function claimRoutingLaunch(
@@ -2898,34 +2957,48 @@ export function claimRoutingLaunch(
         const intent = record.routingIntents?.find((item) => item.id === id);
         requireRecovered(record, intent?.assignment);
         const assignment = intent ? activeAssignment(record, intent.assignment) : undefined;
-        if (intent && assignment) {
-          const reserved = await reserveTerminalAndAllowance({
-            identity,
-            record,
-            runs: runRecords.map((item) => item.runId === runId ? record : item),
-            assignment,
-            usePlanBudget: true,
-            reviewerOverride: intent.reviewer,
-            exclude: {
-              runId,
-              key: intent.assignment,
-              handoffId: intent.handoffId,
-              onlyIntended: true,
-            },
-            options,
-          });
-          const next = launchRoutingIntent(record, id);
-          const handoff = activeAssignment(next, intent.assignment)?.handoffs.at(-1);
-          if (handoff) {
-            handoff.coordinatorGeneration = next.coordinator.generation;
-            if (reserved.terminalOrigin) handoff.terminalOrigin = reserved.terminalOrigin;
-            if (reserved.allowanceReservation) {
-              handoff.allowanceReservation = reserved.allowanceReservation;
-            }
-          }
-          return await save(next, options);
+        if (!intent || intent.status !== "verified" || !assignment) {
+          throw new DirectorRefusal("conflict", "Verified route is no longer available");
         }
-        return await save(launchRoutingIntent(record, id), options);
+        const expectedWorker = intent.workerLabel === "Neon"
+          ? { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" }
+          : { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" };
+        const runs = runRecords.map((item) => item.runId === runId ? record : item);
+        const exclude = verifyPendingReservation({
+          runs,
+          runId,
+          coordinatorSessionId: identity.sessionId,
+          claim: {
+            runId,
+            key: intent.assignment,
+            handoffId: intent.handoffId,
+            routeId: id,
+            worker: expectedWorker,
+            reviewer: intent.reviewer,
+          },
+          expectedMinimums: options.allowanceMinimums ?? savedPlanMinimums(record),
+        });
+        const reserved = await reserveTerminalAndAllowance({
+          identity,
+          record,
+          runs,
+          assignment,
+          usePlanBudget: true,
+          reviewerOverride: intent.reviewer,
+          verifyFallbackBalances: true,
+          exclude,
+          options,
+        });
+        const next = launchRoutingIntent(record, id);
+        const handoff = activeAssignment(next, intent.assignment)?.handoffs.at(-1);
+        if (handoff) {
+          handoff.coordinatorGeneration = next.coordinator.generation;
+          if (reserved.terminalOrigin) handoff.terminalOrigin = reserved.terminalOrigin;
+          if (reserved.allowanceReservation) {
+            handoff.allowanceReservation = reserved.allowanceReservation;
+          }
+        }
+        return await save(next, options);
       }, options);
     }, options);
   });

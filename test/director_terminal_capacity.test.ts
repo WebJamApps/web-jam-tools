@@ -1,17 +1,37 @@
-import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import { join } from "@std/path";
 import {
+  activeAllowanceReservations,
   agyCheckoutIdle,
   agyWorkerIdle,
+  allowanceFitsWithReservations,
   countTerminalLiveJobs,
+  evaluateAllowanceFit,
   readAgyProcesses,
   readCoordinatorNativeListing,
   resolveTerminalOrigin,
+  verifyPendingReservation,
 } from "../src/director/terminal_capacity.ts";
-import { claimAssignment, recordOutcome, startRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  recordOutcome,
+  recordRoutingIntent,
+  startRun,
+} from "../src/director/run.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
-import { readRun } from "../src/director/store.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 Deno.test("terminal origin verifies a real tmux command and caller ancestry", async () => {
   const dir = await Deno.makeTempDir();
@@ -337,4 +357,276 @@ Deno.test("terminal count refuses two native paths claiming the same handoff", (
       Error,
       "Native worker ownership is ambiguous",
     );
+  }));
+
+Deno.test("pending reservation verification reproduces 54% vs 42% math and fails closed on every mismatch", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, "work on urgent issues");
+    const optsA = fixture.options(SESSION_A, {
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9], "agy-gemini": [0.4392, 0.9498] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.12 },
+    });
+    const optsB = fixture.options(SESSION_B, {
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9, 0.95] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.15 },
+    });
+    const runB = await startRun({
+      kind: "urgent",
+      repository: "WebJamApps/web-jam-back",
+      goal: "Earlier Gemini work",
+    }, optsB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 101,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, optsB);
+    await claimAssignment(runB.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 102,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, optsB);
+
+    const runA = await startRun(EPIC_SCOPE, optsA);
+    const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
+    const claim = await claimAssignment(runA.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 2355,
+      skill: "work-issue",
+      worker,
+    }, optsA);
+    const routeId = crypto.randomUUID();
+    await recordRoutingIntent(runA.runId, {
+      id: routeId,
+      assignment: claim.key,
+      handoffId: claim.handoffId,
+      originalLabel: "Opus",
+      workerLabel: "Neon",
+      reviewer: "Astra",
+      metadataDigest: "a".repeat(64),
+      capacitySourceRef: "plan:fixture",
+      capacityObservedAt: new Date(Date.now() - 1000).toISOString(),
+      capacityValidUntil: new Date(Date.now() + 60_000).toISOString(),
+      status: "intended",
+      recordedAt: new Date().toISOString(),
+    }, optsA);
+
+    const savedA = await readRun(runA.runId, optsA);
+    const savedB = await readRun(runB.runId, optsB);
+    assert("record" in savedA && "record" in savedB);
+    const runs = [savedB.record, savedA.record];
+
+    // Without exclusion, the two 15% + pending 12% reservations total 42%, so re-adding 12%
+    // reproduces the erroneous 54% charge and fails at 43.92%.
+    const unexcluded = activeAllowanceReservations(runs);
+    assertEquals(Number(unexcluded.minimums["agy-gemini"].toFixed(2)), 0.42);
+    assertEquals(
+      allowanceFitsWithReservations({
+        remaining: [0.4392, 0.9498],
+        activeReserved: unexcluded.minimums["agy-gemini"],
+        required: 0.12,
+      }),
+      false,
+    );
+
+    // With verified exclusion, only the two 15% competing reservations (30%) count.
+    const verifiedExclude = verifyPendingReservation({
+      runs,
+      runId: runA.runId,
+      coordinatorSessionId: SESSION_A,
+      claim: {
+        runId: runA.runId,
+        key: claim.key,
+        handoffId: claim.handoffId,
+        routeId,
+        worker,
+        reviewer: "Astra",
+      },
+      expectedMinimums: { codex: 0.1, "agy-gemini": 0.12 },
+    });
+    const excluded = activeAllowanceReservations(runs, verifiedExclude);
+    assertEquals(Number(excluded.minimums["agy-gemini"].toFixed(2)), 0.30);
+
+    // 43.92% and 42% fit; 41.99% reports the exact shortfall with allowance, window, and figures.
+    assertEquals(
+      evaluateAllowanceFit({
+        allowance: "agy-gemini",
+        remaining: [0.4392, 0.9498],
+        activeReserved: excluded.minimums["agy-gemini"],
+        activeCount: excluded.counts["agy-gemini"],
+        unsized: excluded.unsized["agy-gemini"],
+        required: 0.12,
+      }).fits,
+      true,
+    );
+    assertEquals(
+      evaluateAllowanceFit({
+        allowance: "agy-gemini",
+        remaining: [0.42, 0.9498],
+        activeReserved: excluded.minimums["agy-gemini"],
+        activeCount: excluded.counts["agy-gemini"],
+        unsized: excluded.unsized["agy-gemini"],
+        required: 0.12,
+      }).fits,
+      true,
+    );
+    const shortfall = evaluateAllowanceFit({
+      allowance: "agy-gemini",
+      remaining: [0.4199, 0.9498],
+      activeReserved: excluded.minimums["agy-gemini"],
+      activeCount: excluded.counts["agy-gemini"],
+      unsized: excluded.unsized["agy-gemini"],
+      required: 0.12,
+    });
+    assertEquals(shortfall.fits, false);
+    assertEquals(shortfall.reason, "shortfall");
+    assertEquals(shortfall.limitingWindow, "weekly");
+    assertStringIncludes(shortfall.detail ?? "", "agy-gemini");
+    assertStringIncludes(shortfall.detail ?? "", "weekly");
+    assertStringIncludes(shortfall.detail ?? "", "41.99% remaining");
+    assertStringIncludes(shortfall.detail ?? "", "30% reserved for other work");
+    assertStringIncludes(shortfall.detail ?? "", "12% needed");
+
+    // Lowering only the 5h window names the 5h window.
+    const fiveHourShortfall = evaluateAllowanceFit({
+      allowance: "agy-gemini",
+      remaining: [0.4392, 0.4199],
+      activeReserved: excluded.minimums["agy-gemini"],
+      activeCount: excluded.counts["agy-gemini"],
+      unsized: excluded.unsized["agy-gemini"],
+      required: 0.12,
+    });
+    assertEquals(fiveHourShortfall.fits, false);
+    assertEquals(fiveHourShortfall.limitingWindow, "5h");
+    assertStringIncludes(fiveHourShortfall.detail ?? "", "5h");
+
+    // Unsized competing reservation fails closed with unsized-reservation reason.
+    const unsizedFit = evaluateAllowanceFit({
+      allowance: "agy-gemini",
+      remaining: [0.9, 0.9],
+      activeReserved: 0.15,
+      activeCount: 2,
+      unsized: 1,
+      required: 0.12,
+    });
+    assertEquals(unsizedFit.fits, false);
+    assertEquals(unsizedFit.reason, "unsized-reservation");
+    assertStringIncludes(unsizedFit.detail ?? "", "Missing estimate");
+
+    // Fail-closed identity checks: wrong run, wrong owner, replaced handoff, wrong worker/effort,
+    // mismatched amount, released reservation, uncertain assignment, consumed route.
+    const baseClaim = {
+      runId: runA.runId,
+      key: claim.key,
+      handoffId: claim.handoffId,
+      routeId,
+      worker,
+      reviewer: "Astra",
+    };
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs,
+          runId: runA.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: { ...baseClaim, runId: runB.runId },
+        }),
+      Error,
+      "different Director run",
+    );
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs,
+          runId: runA.runId,
+          coordinatorSessionId: SESSION_B,
+          claim: baseClaim,
+        }),
+      Error,
+      "coordinator owner changed",
+    );
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs,
+          runId: runA.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: { ...baseClaim, handoffId: crypto.randomUUID() },
+        }),
+      Error,
+      "replaced",
+    );
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs,
+          runId: runA.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: { ...baseClaim, worker: { ...worker, effort: "xhigh" } },
+        }),
+      Error,
+      "worker, tool, or effort",
+    );
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs,
+          runId: runA.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: baseClaim,
+          expectedMinimums: { codex: 0.1, "agy-gemini": 0.15 },
+        }),
+      Error,
+      "disagrees with the current plan",
+    );
+
+    const releasedRun = structuredClone(savedA.record);
+    releasedRun.assignments[0].handoffs[0].allowanceReservation!.releasedAt = new Date()
+      .toISOString();
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs: [savedB.record, releasedRun],
+          runId: runA.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: baseClaim,
+        }),
+      Error,
+      "already released",
+    );
+
+    const uncertainRun = structuredClone(savedA.record);
+    uncertainRun.assignments[0].status = "uncertain";
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs: [savedB.record, uncertainRun],
+          runId: runA.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: baseClaim,
+        }),
+      Error,
+      "uncertain",
+    );
+
+    const launchingRun = structuredClone(savedA.record);
+    launchingRun.routingIntents![0].status = "launching";
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs: [savedB.record, launchingRun],
+          runId: runA.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: baseClaim,
+        }),
+      Error,
+      "already been consumed",
+    );
+
+    // Ensure saving modified record was never needed for the real stored run.
+    await saveRecord(savedA.record, optsA);
   }));
