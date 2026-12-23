@@ -28,6 +28,7 @@ import {
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
   ASTRA_AUTHOR,
+  ASTRA_MODEL,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
@@ -807,6 +808,13 @@ for (
     "wrong-parent",
     "legacy-opaque",
     "changed-preparation",
+    "model-switched",
+    "unlisted-model",
+    "delivery-wrong-model",
+    "delivery-no-model",
+    "delivery-mixed-model",
+    "delivery-other-turn-id",
+    "followup-wrong-model",
   ] as const
 ) {
   Deno.test(`Codex repair delivery across coordinator generations (${mode})`, () =>
@@ -849,6 +857,40 @@ for (
           fx.sessionPath(SESSION_A),
           parent.replace("exec-prep-1", "other-prep"),
         );
+      }
+      // The old coordinator session moves to another model after it delivered.
+      if (mode === "model-switched") await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+      if (mode === "unlisted-model") await fx.switchModel(SESSION_A, "gpt-9-unlisted");
+      if (
+        mode === "delivery-wrong-model" || mode === "delivery-no-model" ||
+        mode === "delivery-mixed-model" || mode === "delivery-other-turn-id" ||
+        mode === "followup-wrong-model"
+      ) {
+        // Only one delivering turn is wrong; the newest turn stays on the owner's model.
+        const rows = (await Deno.readTextFile(fx.sessionPath(SESSION_A))).trim().split("\n")
+          .map((line) => JSON.parse(line));
+        const at = rows.findIndex((row) =>
+          mode === "followup-wrong-model"
+            ? row.payload?.name === "followup_task"
+            : row.payload?.item?.id === "exec-prep-1"
+        );
+        const context = (model?: string) => ({ type: "turn_context", payload: { model } });
+        const contexts = {
+          "delivery-wrong-model": [context("gpt-6.2-sol")],
+          "delivery-no-model": [context()],
+          "delivery-mixed-model": [context("gpt-6.2-sol"), context(ASTRA_MODEL)],
+          "delivery-other-turn-id": [context(ASTRA_MODEL)],
+          "followup-wrong-model": [context("gpt-6.2-sol")],
+        }[mode];
+        const turn = mode === "delivery-other-turn-id" || mode === "followup-wrong-model"
+          ? "coord-turn-2"
+          : "coord-turn-1";
+        rows.splice(at, 0, env.event(turn, "task_started"), ...contexts);
+        await Deno.writeTextFile(
+          fx.sessionPath(SESSION_A),
+          rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
+        await fx.switchModel(SESSION_A, ASTRA_MODEL);
       }
       if (mode === "unreadable-worker") {
         await Deno.writeTextFile(fx.sessionPath(SESSION_B), "{", { append: true });
@@ -897,8 +939,24 @@ for (
       await assertRejects(() => observe());
       await assertRejects(() => observe());
       assertEquals(await state(), first);
-      const proven = ["finished", "aborted", "interrupted", "lost-at-save", "same-session"]
-        .includes(mode);
+      const proven = [
+        "finished",
+        "aborted",
+        "interrupted",
+        "lost-at-save",
+        "same-session",
+        "model-switched",
+        "unlisted-model",
+      ].includes(mode);
+      if (mode === "delivery-wrong-model" || mode === "followup-wrong-model") {
+        await assertRejects(() => observe(), Error, "delivery turn did not run on the verified");
+      }
+      if (
+        mode === "delivery-no-model" || mode === "delivery-mixed-model" ||
+        mode === "delivery-other-turn-id"
+      ) {
+        await assertRejects(() => observe(), Error, "model is missing or ambiguous");
+      }
       const assignment = first.assignments[0];
       const receipt = assignment.continuation?.native?.delivery;
       assertEquals(receipt?.turnId, proven ? "second" : undefined);

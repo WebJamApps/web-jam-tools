@@ -1,7 +1,7 @@
 /** Worker-only read command for a prepared Codex continuation instruction. */
 import { join } from "@std/path";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
-import { readCodexIdentity } from "../shared/codex_running_model.ts";
+import { codexAuthor, readCodexSessionWithMeta } from "../shared/codex_running_model.ts";
 import { matchesNativeSpawn, verifyAgyWorktree, verifyRepairWorktree } from "./dispatch.ts";
 import { type CodexWorkerIdentity, DirectorRefusal, verifyCodexWorker } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
@@ -304,6 +304,40 @@ function preparationOutput(output: string): string {
   return "";
 }
 
+/**
+ * The model recorded for the turn that holds `events[at]`. Later turns are ignored, so a session
+ * that changes model afterwards does not change who delivered.
+ */
+function deliveryTurnModel(events: NativeEvent[], at: number): string {
+  const { turn_id, internal_chat_message_metadata_passthrough } = events[at].payload;
+  const eventTurn = turn_id ?? internal_chat_message_metadata_passthrough?.turn_id;
+  let openTurn: string | undefined;
+  let contexts: NativeEvent["payload"][] = [];
+  for (const { type, payload } of events.slice(0, at)) {
+    if (
+      type === "event_msg" &&
+      ["task_started", "task_complete", "turn_aborted"].includes(payload.type ?? "")
+    ) {
+      openTurn = payload.type === "task_started" ? payload.turn_id : undefined;
+      contexts = [];
+    } else if (type === "turn_context") {
+      contexts = openTurn ? [...contexts, payload] : [payload];
+    }
+  }
+  const model = contexts[0]?.model;
+  if (
+    typeof model !== "string" || !model ||
+    contexts.some((context) =>
+      context.model !== model ||
+      (openTurn && context.turn_id && context.turn_id !== openTurn)
+    ) ||
+    (openTurn && eventTurn && eventTurn !== openTurn)
+  ) {
+    throw new DirectorRefusal("ambiguous", "The delivery turn's model is missing or ambiguous");
+  }
+  return model;
+}
+
 /** Replay the original preparation and notification for both the worker and its observer. */
 export async function verifyParentHistory(
   assignment: Assignment,
@@ -317,9 +351,9 @@ export async function verifyParentHistory(
     ...options,
     env: (name: string) => name === "CODEX_THREAD_ID" ? native.coordinatorSessionId : baseEnv(name),
   };
-  let parentIdentity;
+  let parent;
   try {
-    parentIdentity = await readCodexIdentity(parentOptions);
+    parent = await readCodexSessionWithMeta(parentOptions);
   } catch (error) {
     throw new DirectorRefusal(
       "missing",
@@ -329,9 +363,8 @@ export async function verifyParentHistory(
     );
   }
   if (
-    parentIdentity.threadId !== native.coordinatorSessionId ||
-    (expectedAuthor !== undefined && parentIdentity.author !== expectedAuthor) ||
-    !isHumanStartedCodexMeta(parentIdentity.sessionMeta)
+    parent.threadId !== native.coordinatorSessionId ||
+    !isHumanStartedCodexMeta(parent.sessionMeta)
   ) {
     throw new DirectorRefusal("conflict", "The parent session is not the verified coordinator");
   }
@@ -353,14 +386,14 @@ export async function verifyParentHistory(
   );
   let spawnMatches = false;
   try {
-    spawnMatches = matchesNativeSpawn(parentIdentity.sessionText, native.path, taskName);
+    spawnMatches = matchesNativeSpawn(parent.text, native.path, taskName);
   } catch { /* Unreadable evidence holds. */ }
   if (!spawnMatches) {
     throw new DirectorRefusal("conflict", "The parent spawn record does not match this handoff");
   }
   let events: NativeEvent[];
   try {
-    events = sessionEvents(parentIdentity.sessionText);
+    events = sessionEvents(parent.text);
   } catch {
     throw new DirectorRefusal("unreadable", "The parent session evidence is unreadable");
   }
@@ -537,6 +570,27 @@ export async function verifyParentHistory(
       "conflict",
       "The follow-up notice does not match the prepared continuation notice",
     );
+  }
+  // Both the preparation and the send must have run as the saved owner.
+  for (const at of [prep.index, followup.index]) {
+    const model = deliveryTurnModel(events, at);
+    let author: string;
+    try {
+      author = await codexAuthor(model, options);
+    } catch (error) {
+      throw new DirectorRefusal(
+        "missing",
+        `The delivery turn's author cannot be verified: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    if (expectedAuthor !== undefined && author !== expectedAuthor) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The delivery turn did not run on the verified coordinator model",
+      );
+    }
   }
   return {
     instruction: prompt,

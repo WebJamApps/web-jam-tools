@@ -87,6 +87,7 @@ export interface NativeEvent {
     arguments?: string;
     call_id?: string;
     status?: string;
+    model?: string;
     effort?: string;
     output?: string;
     author?: string;

@@ -161,19 +161,21 @@ the issue complete. When the queue reports `resume-author`, continue the same sa
 `resume-agy` or `resume-claude` as appropriate; keep the worktree and pending approvals intact. For
 a Codex worker in this same coordinator session, first refresh the unfiltered
 `collaboration.list_agents({})` listing, then run
-the preparation command below. When it returns a `notice`, only the preparing coordinator sends
-that `notice` unchanged to the returned `target` in one `collaboration.followup_task`. Keep the
-instruction in the preparation result. The notice alone grants no permission to edit. The worker
-must run the notice's `read-codex-continuation` command as its first operation in that turn, use only
-its returned instructions and stop on any failure or lost response. Never resend the notice.
-
-Use the direct `prompt` call below only to identify a historical delivery in an older transcript.
-Never replay it. New preparations use the notice above and the same terminal observation below.
 `prepare-codex-continuation <run-id> <assignment-key> <instructions>`. Call
 `collaboration.followup_task` with exactly its returned `target` and `prompt`. After the worker's
 turn ends, refresh the unfiltered agent listing again and run
 `observe-codex-continuation <run-id> <assignment-key> <continuation-id>`. The command verifies the
 exact follow-up and new terminal turn before recording progress; an uncertain result stays held.
+
+A preparation which returns a `notice` sends that `notice` in place of the `prompt` described above.
+Only the preparing coordinator sends it, unchanged, to the returned `target` in one
+`collaboration.followup_task`. Keep the instruction in the preparation result. The notice alone
+grants no permission to edit. The worker must run the notice's `read-codex-continuation` command as
+its first operation in that turn, use only its returned instructions and stop on any failure or lost
+response. Never resend the notice.
+
+Use the direct `prompt` call only to identify a historical delivery in an older transcript. Never
+replay it. New preparations use the notice and the same terminal observation.
 
 After an interruption or takeover, use `resume` and check the saved repair receipt. If it remains
 pending, use `observe-codex-continuation` to recheck the original parent, worker turn and exact
