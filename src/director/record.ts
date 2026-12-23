@@ -450,6 +450,7 @@ export interface RunRecord {
     headBranch?: string;
     baseBranch: string;
     draft?: true;
+    draftAuthor?: import("./draft_author.ts").DraftAuthorProof;
     baseTip: string;
     path: string;
     status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
@@ -1499,6 +1500,16 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         "consumed",
         "cancelled",
       ], "repairCheckouts.status");
+      const author = claim.draftAuthor;
+      if (
+        author !== undefined && (claim.draft !== true || !claim.headBranch ||
+          !isObj(author) || !/^[0-9a-f]{40}$/.test(text(author.head, "draftAuthor.head")) ||
+          !/^[0-9a-f]{64}$/.test(text(author.digest, "draftAuthor.digest")) ||
+          !text(author.author, "draftAuthor.author").startsWith("Codex — ") ||
+          !text(author.checkout, "draftAuthor.checkout").startsWith("/"))
+      ) {
+        fail("repairCheckouts", "invalid standalone author proof");
+      }
       if (
         !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || ids.has(id) ||
         !/^[0-9a-f]{40}$/i.test(text(claim.head, "repairCheckouts.head")) ||
