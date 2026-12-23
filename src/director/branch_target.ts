@@ -46,6 +46,12 @@ const CHANGES: ReadonlySet<BranchCheckFailureCode> = new Set([
   "prReportedBaseChanged",
 ]);
 
+/** Whether Git accepts this name for a branch, by the rules of `git check-ref-format`. */
+export const isBranchName = (value: unknown): value is string =>
+  typeof value === "string" && !/[\s\p{Cc}~^:?*[\\]|\.\.|@\{|\/\/|^\/|[/.]$/u.test(value) &&
+  value !== "@" &&
+  value.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
+
 /**
  * Whether GitHub's details of a pull request validly name another state, commit or branch than the
  * read before them. A value that is missing or malformed is unreadable, not a change.
@@ -55,8 +61,7 @@ export function detailsMoved(
   before: { number: number; head: string; baseBranch: string; headBranch?: string },
 ): boolean {
   const named = (value: unknown, other: string | undefined) =>
-    other !== undefined && typeof value === "string" && /^[^\s\p{Cc}]+$/u.test(value) &&
-    value !== other;
+    isBranchName(value) && isBranchName(other) && value !== other;
   return details.number === before.number &&
     (["CLOSED", "MERGED"].includes(details.state as string) ||
       isCommitSha(details.headRefOid) && details.headRefOid !== before.head ||
@@ -183,8 +188,7 @@ export function extractCompareCommits(compare: unknown, head: string): string[] 
     if (!isCommitSha(sha)) throw new BranchCheckError("commitMalformed");
     return sha;
   });
-  if (new Set(commits).size !== commits.length || commits.at(-1) !== head) {
-    throw new BranchCheckError("commitRangeChanged");
-  }
+  if (new Set(commits).size !== commits.length) throw new BranchCheckError("commitMalformed");
+  if (commits.at(-1) !== head) throw new BranchCheckError("commitRangeChanged");
   return commits;
 }

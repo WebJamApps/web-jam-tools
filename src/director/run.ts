@@ -745,7 +745,6 @@ function changeRun(
           "repairCheckouts",
           "recoveryReceiptHolds",
           "pullRequests",
-          "pullRequestEstimates",
           "reviewReceipts",
           "reviewPosts",
           "reviewQueue",
@@ -1542,61 +1541,6 @@ export function orderedQueueDigest(record: RunRecord): Promise<string> {
 
 type QueueItem = import("./review_queue.ts").QueueItemDecision;
 type LiveStarts = import("./queue_run.ts").LiveStarts;
-
-type Estimates = NonNullable<RunRecord["pullRequestEstimates"]>;
-type Minimums = Partial<Record<DirectorAllowance, number>>;
-const allowanceSet = (names: readonly string[]) => names.toSorted().join();
-
-/** What an estimate belongs to: a pull request's current action, at the commits it is judged at. */
-export const estimatedWork = (
-  action: QueueItem["action"],
-  { head, baseBranch }: { head: string; baseBranch: string },
-  baseTip: string | null | undefined,
-): string => `${action} ${head} onto ${baseBranch} ${baseTip}`;
-
-/**
- * Keep what a start's command estimated for its pull request, so that the queue can tell later
- * whether it fits. Estimates of other work on it are dropped, and a review draws on one allowance.
- */
-export function recordEstimate(
-  runId: string,
-  target: Pick<Estimates[number], "repository" | "number" | "work">,
-  minimums: Minimums,
-  options: DirectorOptions = {},
-): Promise<RunRecord> {
-  const { repository, number, work } = target;
-  const given = work.startsWith("review ")
-    ? Object.entries(minimums).map(([name, share]) => ({ [name]: share }))
-    : [minimums];
-  const sets = new Set(given.map((item) => allowanceSet(Object.keys(item))));
-  return changeRun(
-    runId,
-    (record) => ({
-      ...record,
-      pullRequestEstimates: [
-        ...(record.pullRequestEstimates ?? []).filter((item) =>
-          item.number !== number || item.repository.toLowerCase() !== repository.toLowerCase() ||
-          item.work === work && !sets.has(allowanceSet(Object.keys(item.minimums)))
-        ),
-        ...given.map((minimums) => ({ repository, number, work, minimums })),
-      ],
-    }),
-    true,
-    options,
-  );
-}
-
-/** What was estimated for this work on exactly these allowances, or else by the saved plan. */
-export const estimateFor = (
-  record: RunRecord,
-  { repository, number, work }: Pick<Estimates[number], "repository" | "number" | "work">,
-  allowances: readonly DirectorAllowance[],
-): Minimums | undefined =>
-  record.pullRequestEstimates?.find((item) =>
-    item.number === number && item.work === work &&
-    item.repository.toLowerCase() === repository.toLowerCase() &&
-    allowanceSet(Object.keys(item.minimums)) === allowanceSet(allowances)
-  )?.minimums ?? savedPlanMinimums(record);
 
 /** The launch overlaps other reservations and could fit; only its own estimates are missing. */
 export class UnsizedLaunch extends DirectorRefusal {

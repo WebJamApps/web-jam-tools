@@ -197,7 +197,7 @@ export async function prepareRepairCheckout(
   let live: LiveStarts | undefined;
   if (record.scope.kind === "prs") {
     if (record.scope.order === "oldest-first") {
-      live = await refreshForStart(runId, { repository, number }, source, options);
+      live = await refreshForStart(runId, source, options);
     } else await refreshPullRequestRun(runId, source.pullRequests, options);
   }
   // The claim's live check uses this same evidence, so it judges exactly this repair.

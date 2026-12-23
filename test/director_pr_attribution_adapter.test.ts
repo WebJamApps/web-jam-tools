@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { detailsMoved, evidenceChanged } from "../src/director/branch_target.ts";
+import { detailsMoved, evidenceChanged, isBranchName } from "../src/director/branch_target.ts";
 import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -139,7 +139,31 @@ esac
         await Deno.writeTextFile(`${root}/details`, JSON.stringify({ ...details, ...malformed }));
         assert(!evidenceChanged(await assertRejects(() => source.read(ref), Error)));
       }
+      await Deno.writeTextFile(`${root}/details`, JSON.stringify(details));
+      for (const commits of [[first, first, head], [head, first]]) {
+        await Deno.writeTextFile(
+          `${root}/compare`,
+          JSON.stringify({
+            ...compare,
+            total_commits: commits.length,
+            commits: commits.map((sha) => ({ sha })),
+          }),
+        );
+        const error = await assertRejects(() => source.read(ref), Error);
+        assertEquals(evidenceChanged(error), commits.at(-1) !== head);
+      }
+      for (const name of ["dev", "agy/2400-keep.the-oldest", "a@b", "é"]) {
+        assert(isBranchName(name));
+      }
+      for (
+        const name of [
+          ...["", "@", "/a", "a/", "a//b", "a..b", "a.lock", "a.lock/b", ".a", "a/.b", "a.", "a b"],
+          ...["a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", "a@{b", "a\nb", undefined],
+        ]
+      ) assert(!isBranchName(name), String(name));
       const seen = { number: 7, head, baseBranch: "dev", headBranch: "feature" };
+      assert(!detailsMoved({ ...details, headRefName: "feature..bad" }, seen));
+      assert(!detailsMoved({ ...details, baseRefName: "dev.lock" }, seen));
       assert(!detailsMoved(details, seen));
       assert(!detailsMoved({ ...details, headRefName: "bad name" }, seen));
       assert(!detailsMoved({ ...details, number: 8, headRefName: "other" }, seen));

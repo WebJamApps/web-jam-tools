@@ -345,7 +345,7 @@ export async function preparePrHandoff(
       throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
     }
     if (run.record.scope.order === "oldest-first") {
-      live = await refreshForStart(runId, target, source, options);
+      live = await refreshForStart(runId, source, options);
     } else await refreshPullRequestRun(runId, source.pullRequests, options);
   }
   const prefix = target.worker.tool === "codex" ? "$" : "/";

@@ -433,14 +433,6 @@ export interface RunRecord {
     release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
-  /** What a pull request's current work is estimated to need, once for each set of allowances. */
-  pullRequestEstimates?: Array<{
-    repository: string;
-    number: number;
-    /** The action and the commits it was judged at. */
-    work: string;
-    minimums: Partial<Record<NonNullable<Assignment["allowance"]>, number>>;
-  }>;
   reviewReceipts?: Array<
     {
       repository: string;
@@ -1531,25 +1523,6 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       }
       ids.add(id);
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
-    }
-  }
-  if (value.pullRequestEstimates !== undefined) {
-    const seen = new Set<string>();
-    for (const estimate of objects(value.pullRequestEstimates, "pullRequestEstimates")) {
-      const repository = text(estimate.repository, "pullRequestEstimates.repository");
-      const number = positiveInt(estimate.number, "pullRequestEstimates.number");
-      const work = text(estimate.work, "pullRequestEstimates.work");
-      const key = `${repository.toLowerCase()}#${number}`;
-      const shares = isObj(estimate.minimums) ? Object.entries(estimate.minimums) : [];
-      const basis = JSON.stringify([key, work, shares.map(([name]) => name).sort()]);
-      if (
-        !KEY_RE.test(key) || seen.has(basis) || !shares.length ||
-        shares.some(([name, share]) =>
-          !["codex", "claude-code", "agy-gemini", "agy-claude-gpt"].includes(name) ||
-          typeof share !== "number" || !(share > 0 && share <= 1)
-        )
-      ) fail("pullRequestEstimates", "invalid or duplicate estimate");
-      seen.add(basis);
     }
   }
   if (value.reviewReceipts !== undefined) {

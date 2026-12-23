@@ -7,6 +7,7 @@ import {
   compareTipToHead,
   detailsMoved,
   extractCompareCommits,
+  isBranchName,
   isCommitSha,
 } from "./branch_target.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
@@ -97,7 +98,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
         if (
           details.number !== ref.number || details.state !== "OPEN" ||
           details.headRefOid !== before.head || details.baseRefName !== before.baseBranch ||
-          typeof details.headRefName !== "string" || !details.headRefName ||
+          !isBranchName(details.headRefName) ||
           (before.headBranch !== undefined && details.headRefName !== before.headBranch) ||
           typeof headRepo !== "string" ||
           headRepo.toLowerCase() !== before.headRepository.toLowerCase() ||

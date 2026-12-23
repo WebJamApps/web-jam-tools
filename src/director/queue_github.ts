@@ -6,6 +6,7 @@ import {
   compareBaseToTip,
   compareTipToHead,
   detailsMoved,
+  isBranchName,
   isCommitSha,
   ReportedBaseRefreshError,
 } from "./branch_target.ts";
@@ -242,10 +243,7 @@ export async function githubQueueFacts(
   if (
     details.number !== pr.number || details.state !== "OPEN" ||
     details.headRefOid !== pr.head || details.baseRefName !== pr.baseBranch ||
-    typeof details.headRefName !== "string" || !details.headRefName ||
-    [...details.headRefName].some((character) =>
-      character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127
-    ) ||
+    !isBranchName(details.headRefName) ||
     (pr.headBranch !== undefined && details.headRefName !== pr.headBranch) ||
     !repoMatches || !isCommitSha(details.baseRefOid) || !Array.isArray(details.reviews) ||
     !Array.isArray(details.comments) || details.reviews.length >= 100 ||

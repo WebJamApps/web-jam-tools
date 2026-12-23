@@ -42,8 +42,6 @@ import { DirectorRefusal } from "./identity.ts";
 import {
   checkPrLaunch,
   type DirectorOptions,
-  estimatedWork,
-  estimateFor,
   holdsRepair,
   savedPlanMinimums,
   UnsizedLaunch,
@@ -376,6 +374,15 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       directReview,
       reviewer,
     }));
+  /**
+   * The plans that the command's estimate was made for: a repair's figures must name exactly the
+   * allowances of its worker and reviewer, so they never pay for a pair that needs others.
+   */
+  const estimatedPlans = (plans: StartPlan[], skill: PrSelection["skill"]): StartPlan[] => {
+    const given = Object.keys(options.allowanceMinimums ?? {}).sort().join();
+    if (!given || skill === "pr-review") return plans;
+    return plans.filter((plan) => planAllowances(plan, skill).toSorted().join() === given);
+  };
   /** Whether the worker's or reviewer's own allowance is known to be available. */
   const roleAvailable = async (role: WorkerRef): Promise<boolean> => {
     if (dependencies.capacity) return await dependencies.capacity(role);
@@ -535,7 +542,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       compareBaseToTip(comparison, oldTip, newTip);
     },
     inspect: queue.inspect,
-    startCheck(item) {
+    startCheck(item, own = false) {
       const { repository, number, head } = item.pullRequest;
       const skill = reviewQueue([item]).items[0].action === "review" ? "pr-review" : "fix-pr";
       // The evidence belongs to these commits, so only what can change without them is read again.
@@ -572,7 +579,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
             ? { status: "needs-step", reason: "confirm who contributed to its current commits" }
             : { status: "cannot-start", reason: "No signature shows which model wrote it" };
         }
-        const work = estimatedWork(facts.action, item.pullRequest, item.currentBaseTip);
+        const given = own ? options.allowanceMinimums : undefined;
+        const minimums = given ?? savedPlanMinimums(record);
         const reasons = new Set<string>(), unsized = new Map<string, string>();
         const tried = new Map<string, DirectorRefusal>();
         for (
@@ -584,28 +592,33 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         ) {
           for (const plan of await startPlans(facts, worker, skill, directReview)) {
             const allowances = planAllowances(plan, skill);
+            const needsEstimate = () =>
+              unsized.set(
+                allowances.toSorted().join(),
+                unsized.get(allowances.toSorted().join()) ??
+                  `${allowances.join(" and ")}, for example for ${worker.model}` +
+                    (skill === "fix-pr" ? ` with a review by ${plan.reviewer.model}` : ""),
+              );
+            if (given && !estimatedPlans([plan], skill).length) {
+              needsEstimate();
+              continue;
+            }
             // Plans that draw on the same allowances find the same capacity.
             const draws = JSON.stringify([
               directReview,
               allowances,
               ...(dependencies.capacity ? [worker.model, plan.reviewer.model] : []),
             ]);
-            const minimums = estimateFor(record, { repository, number, work }, allowances);
             const obstacle = tried.get(draws) ??
               await planObstacle(plan, minimums, skill, record, runs);
             if (!obstacle) return { status: "startable" };
             tried.set(draws, obstacle);
-            if (!(obstacle instanceof UnsizedLaunch)) reasons.add(obstacle.message);
-            else if (!unsized.has(allowances.toSorted().join())) {
-              unsized.set(
-                allowances.toSorted().join(),
-                `${allowances.join(" and ")}, for example for ${worker.model}` +
-                  (skill === "fix-pr" ? ` with a review by ${plan.reviewer.model}` : ""),
-              );
-            }
+            if (obstacle instanceof UnsizedLaunch) needsEstimate();
+            else reasons.add(obstacle.message);
           }
         }
-        if (unsized.size) {
+        // Figures that match a pair but do not fit it are the answer, whatever others would need.
+        if (unsized.size && !(given && reasons.size)) {
           return {
             status: "needs-step",
             reason: `start it with --minimums that estimate ${[...unsized.values()].join("; or ")}`,
@@ -650,20 +663,19 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           (!reserved.reviewerTool || reserved.reviewerTool === reviewer.tool)
         ) ?? plan;
       } else if (supported && skill === "fix-pr") {
-        for (const candidate of plans) {
+        const estimated = estimatedPlans(plans, skill);
+        if (plan && !estimated.length) {
+          throw new DirectorRefusal(
+            "conflict",
+            `${plan.reviewer.model} would review this repair, so --minimums must estimate ${
+              planAllowances(plan, skill).toSorted().join(" and ")
+            } for ${worker.model} and that review together`,
+          );
+        }
+        plan = estimated[0];
+        for (const candidate of estimated) {
           if (await planObstacle(candidate, minimums, skill, record, runs, exclude)) continue;
           plan = candidate;
-          // An estimate made for another reviewer says nothing about what this pair needs.
-          const given = Object.keys(options.allowanceMinimums ?? {}).sort();
-          const needed = planAllowances(candidate, skill).toSorted();
-          if (given.length && given.join() !== needed.join()) {
-            throw new DirectorRefusal(
-              "conflict",
-              `${candidate.reviewer.model} would review this repair, so --minimums must estimate ${
-                needed.join(" and ")
-              } for ${worker.model} and that review together`,
-            );
-          }
           break;
         }
       }

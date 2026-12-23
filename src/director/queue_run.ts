@@ -5,12 +5,10 @@ import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./r
 import {
   availableQueueItems,
   type DirectorOptions,
-  estimatedWork,
   holdingQuestions,
   needsWork,
   orderedQueueDigest,
   queueLimitAuthorized,
-  recordEstimate,
   recordQueueSnapshot,
   refreshPullRequestRun,
   unheldQueueItems,
@@ -25,9 +23,10 @@ export interface QueueSource {
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
   /**
    * Give a check, changing nothing, of whether any worker could start this item's action now. It
-   * can run again for the same evidence. Without it an ordered run starts only its oldest item.
+   * can run again for the same evidence. The options' estimate counts only for the item that the
+   * command names as its own. Without this check an ordered run starts only its oldest item.
    */
-  startCheck?(item: QueueItemEvidence): () => Promise<StartCheck>;
+  startCheck?(item: QueueItemEvidence, own?: boolean): () => Promise<StartCheck>;
 }
 
 export type StartCheck =
@@ -90,31 +89,13 @@ export interface LiveStarts {
   check(repository: string, number: number): Promise<StartCheck | undefined>;
 }
 
-/**
- * Refresh an ordered run for one start and give the live checks that its claim needs. An estimate
- * in the start's command is kept first, because it counts even when it shows that nothing fits.
- */
+/** Refresh an ordered run for one start and give the live checks that its claim needs. */
 export async function refreshForStart(
   runId: string,
-  target: { repository: string; number: number },
   source: QueueSource,
   options: DirectorOptions = {},
 ): Promise<LiveStarts> {
   const { items } = await refreshReviewQueue(runId, source, undefined, options);
-  if (options.allowanceMinimums) {
-    const key = itemKey(target.repository, target.number);
-    const refreshed = await readRun(runId, options);
-    const tracked = "record" in refreshed
-      ? refreshed.record.pullRequests?.find(({ pullRequest }) =>
-        itemKey(pullRequest.repository, pullRequest.number) === key
-      )
-      : undefined;
-    const item = items.find((item) => itemKey(item.repository, item.number) === key);
-    if (tracked && item && needsWork(item)) {
-      const work = estimatedWork(item.action, tracked.pullRequest, tracked.baseTip);
-      await recordEstimate(runId, { ...target, work }, options.allowanceMinimums, options);
-    }
-  }
   const checks = new Map<string, () => Promise<StartCheck>>();
   return {
     async reread(repository, number, checkTarget = false) {
@@ -131,7 +112,7 @@ export async function refreshForStart(
       const reads = await inspectAll(source, targets);
       for (const [index, target] of targets.entries()) {
         const key = itemKey(target.repository, target.number);
-        const check = itemCheck(source, saved.record, key, reads[index]);
+        const check = itemCheck(source, saved.record, key, reads[index], index === older.length);
         checks.set(key, () => safely(check));
         // Read what the check needs from GitHub now, so that the claim holds its lock briefly.
         if (index < older.length || checkTarget) await checks.get(key)!();
@@ -141,6 +122,13 @@ export async function refreshForStart(
         throw evidenceChanged(own.reason)
           ? new DirectorRefusal("conflict", `The pull request cannot start: ${CHANGED.reason}`)
           : own.reason;
+      }
+      // An estimate was made for the work that the refresh found, so other work needs a new one.
+      if (
+        options.allowanceMinimums &&
+        reviewQueue([own.value]).items[0].action !== items[last]?.action
+      ) {
+        throw new DirectorRefusal("conflict", `The pull request cannot start: ${CHANGED.reason}`);
       }
       return own.value;
     },
@@ -156,6 +144,7 @@ function itemCheck(
   record: RunRecord,
   key: string,
   read: PromiseSettledResult<QueueItemEvidence>,
+  own: boolean,
 ): () => Promise<StartCheck> {
   if (read.status === "rejected") return () => Promise.reject(read.reason);
   const tracked = record.pullRequests?.find(({ pullRequest }) =>
@@ -168,7 +157,7 @@ function itemCheck(
   if (!needsWork(decision)) {
     return () => Promise.resolve({ status: "cannot-start", reason: decision.reason });
   }
-  return source.startCheck?.(read.value) ??
+  return source.startCheck?.(read.value, own) ??
     (() => Promise.resolve({ status: "needs-step", reason: "no live check can pass over it" }));
 }
 
