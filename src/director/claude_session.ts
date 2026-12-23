@@ -39,7 +39,8 @@ export interface CallShell {
 
 // Deno cannot read procfs without --allow-all, so this fixed script does. It prints this command's
 // shell first, then only the shells that the same Claude Code process started within a second of
-// it. Linux always reports start times in hundredths of a second.
+// it. Linux always reports start times in hundredths of a second. They are compared with the start
+// of a process begun just now, because a container's /proc/uptime can count from another moment.
 const SHELLS = `pid=$PPID; shell=; count=0
 fields() { IFS= read -r stat < "/proc/$1/stat" && read -r -a f <<< "\${stat##*) }"; }
 while (( pid > 1 )); do
@@ -51,12 +52,12 @@ while (( pid > 1 )); do
 done
 (( pid > 1 )) && [[ -n $shell ]] && fields "$shell" || exit 1
 own=\${f[19]}
-read -r up _ < /proc/uptime; now=\${EPOCHREALTIME//[!0-9]/}
+now=\${EPOCHREALTIME//[!0-9]/}; begun=$(fields self && echo "\${f[19]}") || exit 1
 show() {
   fields "$1" || return
   (( f[1] == pid && f[19] - own <= 100 && own - f[19] <= 100 )) || return
   args=; while IFS= read -r -d '' arg; do args+="$arg "; done < "/proc/$1/cmdline" || return
-  printf '%s\\0%s\\0' "$(( now / 1000 - (10#\${up/./} - f[19]) * 10 ))" "$args"
+  printf '%s\\0%s\\0' "$(( now / 1000 - (begun - f[19]) * 10 ))" "$args"
 }
 show "$shell"
 for path in /proc/[0-9]*; do
