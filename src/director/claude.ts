@@ -224,6 +224,9 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
     child = new Deno.Command("claude", {
       args,
       cwd: turn.cwd,
+      // Only Claude can supply the worker's session. A resume selects it via --resume.
+      // Keep the parent's environment and the child's normal permission settings intact.
+      env: { CODEX_THREAD_ID: "", CLAUDE_CODE_SESSION_ID: "" },
       stdin: "null",
       stdout: "piped",
       stderr: "null",
