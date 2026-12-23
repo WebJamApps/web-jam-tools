@@ -22,6 +22,7 @@ const SCRIPT_PATH = new URL("../hooks/lib/check_agy_model.ts", import.meta.url).
 
 Deno.test("session slugs are exact: no inferred version or helper variants", () => {
   assertEquals(ALLOWED_SESSION_SLUGS, [
+    "gemini-helium-high",
     "gemini-4-hydrogen-high",
     "gemini-4-neon-high",
     "gemini-4-carbon-high",
@@ -62,19 +63,20 @@ for (const flag of ["--allowed-slugs", "--default-models"]) {
     assertEquals(
       new TextDecoder().decode(result.stdout).trim(),
       flag === "--allowed-slugs"
-        ? "gemini-4-hydrogen-high or gemini-4-neon-high or gemini-4-carbon-high or claude-sonnet-5-5-high or claude-opus-5-5-high"
+        ? "gemini-helium-high or gemini-4-hydrogen-high or gemini-4-neon-high or gemini-4-carbon-high or claude-sonnet-5-5-high or claude-opus-5-5-high"
         : "Gemini 4 Hydrogen (High)",
     );
   });
 }
-Deno.test("default retry chain contains only Hydrogen", () => {
+Deno.test("default retry chain contains only Hydrogen while the model list names it", () => {
   assertEquals(DEFAULT_AGY_MODELS.map((model) => model.displayName), ["Gemini 4 Hydrogen (High)"]);
 });
 
 // --- The agy model guard (tier-order design 1.17.0): Carbon and Opus at high, Argon retired ---
 
-Deno.test("ALLOWED_AGY_MODELS lists Hydrogen, Neon, Carbon, Sonnet and Opus high and nothing else", () => {
+Deno.test("ALLOWED_AGY_MODELS lists Helium, Hydrogen, Neon, Carbon, Sonnet and Opus high and nothing else", () => {
   assertEquals(ALLOWED_AGY_MODELS.map((m) => [m.slug, m.displayName]), [
+    ["gemini-helium-high", "Gemini Helium (High)"],
     ["gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"],
     ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
     ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
@@ -306,8 +308,9 @@ async function labelCli(...args: string[]) {
   return { code: result.code, stdout: decode(result.stdout).trim(), stderr: decode(result.stderr) };
 }
 
-Deno.test("the shared table holds the five approved models, in the guard's order", () => {
+Deno.test("the shared table holds the approved models, in the guard's order", () => {
   assertEquals(AGY_MODEL_FAMILIES.map(({ label }) => label), [
+    "Helium",
     "Hydrogen",
     "Neon",
     "Carbon",
@@ -333,7 +336,16 @@ for (const input of AGY_REJECTED_INPUTS) {
 }
 
 Deno.test("agyModelLabel keys exactly the roster aliases' own spellings and nothing else", () => {
-  for (const alias of ["Gemini Neon", "Gemini Hydrogen", "Claude Opus", "Neon", "neon"]) {
+  for (
+    const alias of [
+      "Gemini Neon",
+      "Gemini Helium",
+      "Gemini Hydrogen",
+      "Claude Opus",
+      "Neon",
+      "neon",
+    ]
+  ) {
     assertEquals(agyModelLabel(alias), undefined, alias);
   }
 });

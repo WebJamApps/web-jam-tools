@@ -9,6 +9,7 @@ import {
   splitShellTokens,
   stripHeredocs,
 } from "./normalize_command.ts";
+import activeVocabulary from "../../skills/fix-labels/model-labels.json" with { type: "json" };
 
 export interface AgyModelSpec {
   slug: string;
@@ -23,16 +24,27 @@ export interface AgyModelFamily {
 }
 
 /**
- * The shared table of approved agy models (tier-order design, "The agy model guard"). Its label is
- * the key into the author roster. Argon is retired. Every list below is derived from this one.
+ * Every agy model this repository can still name (tier-order design, "The agy model guard"). Its
+ * label is the key into the author roster. Argon is retired. Being listed identifies a model in a
+ * saved record; only the active families below may start work or sign it.
  */
 export const AGY_MODEL_FAMILIES: readonly AgyModelFamily[] = [
+  { slugStem: "gemini-helium", displayStem: "Gemini Helium", label: "Helium" },
   { slugStem: "gemini-4-hydrogen", displayStem: "Gemini 4 Hydrogen", label: "Hydrogen" },
   { slugStem: "gemini-4-neon", displayStem: "Gemini 4 Neon", label: "Neon" },
   { slugStem: "gemini-4-carbon", displayStem: "Gemini 4 Carbon", label: "Carbon" },
   { slugStem: "claude-sonnet-5-5", displayStem: "Claude Sonnet 5.5", label: "Sonnet" },
   { slugStem: "claude-opus-5-5", displayStem: "Claude Opus 5.5", label: "Opus" },
 ];
+
+/**
+ * The approved families: those whose label the generated model list still names. Helium replaces
+ * Hydrogen when that list drops Hydrogen, so the guards, the launcher and signing all switch on the
+ * same edit (tier-order design, "Replacing the Hydrogen label"). Until then both are recognized.
+ */
+export const ACTIVE_AGY_MODEL_FAMILIES: readonly AgyModelFamily[] = AGY_MODEL_FAMILIES.filter(
+  (family) => activeVocabulary.modelLabels.includes(family.label),
+);
 
 /** The agy CLI's effort vocabulary: the slug suffix and the display suffix of each level. */
 export const AGY_EFFORTS: readonly (readonly [slug: string, display: string])[] = [
@@ -57,26 +69,31 @@ const HIGH = AGY_EFFORTS.find(([slug]) => slug === "high")!;
  * Every model an agent-written command may start: each approved family at high. Josh's own choice of
  * effort is not limited to this list (tier-order design, "Choosing reasoning effort").
  */
-export const ALLOWED_AGY_MODELS: readonly AgyModelSpec[] = AGY_MODEL_FAMILIES.map((family) =>
-  atEffort(family, HIGH)
-);
+export const ALLOWED_AGY_MODELS: readonly AgyModelSpec[] = ACTIVE_AGY_MODEL_FAMILIES.map((
+  family,
+) => atEffort(family, HIGH));
 
 /**
- * The models agy dispatches on when nothing names one: Hydrogen only. Selecting Neon, Carbon, Sonnet
- * or Opus through AGY_MODELS or --model never adds any of them to the default retry chain.
+ * The one model agy dispatches on when nothing names one: Hydrogen while the model list names it,
+ * then Helium. Selecting another model through AGY_MODELS or --model never adds it to this chain.
  */
-export const DEFAULT_AGY_MODELS: readonly AgyModelSpec[] = ALLOWED_AGY_MODELS.filter((model) =>
-  model.slug === "gemini-4-hydrogen-high"
-);
+export const DEFAULT_AGY_MODELS: readonly AgyModelSpec[] = ["Hydrogen", "Helium"]
+  .flatMap((label) => ACTIVE_AGY_MODEL_FAMILIES.filter((family) => family.label === label))
+  .slice(0, 1)
+  .map((family) => atEffort(family, HIGH));
 
 /**
- * The model label for an exact agy slug or display name: a whole stem from the shared table
- * followed by exactly one effort suffix. A prefix, another version, an orchestrator, a different
- * case or trailing text names no model. Recognising an effort claims nothing about whether agy
- * offers it, and this lookup grants no permission to run.
+ * The model label for an exact agy slug or display name: a whole stem from `families` followed by
+ * exactly one effort suffix. A prefix, another version, an orchestrator, a different case or
+ * trailing text names no model. Recognising an effort claims nothing about whether agy offers it,
+ * and this lookup grants no permission to run. Pass AGY_MODEL_FAMILIES to read a saved record,
+ * which may name a model that has since left the active list.
  */
-export function agyModelLabel(value: string): string | undefined {
-  for (const family of AGY_MODEL_FAMILIES) {
+export function agyModelLabel(
+  value: string,
+  families: readonly AgyModelFamily[] = ACTIVE_AGY_MODEL_FAMILIES,
+): string | undefined {
+  for (const family of families) {
     for (const effort of AGY_EFFORTS) {
       const spec = atEffort(family, effort);
       if (value === spec.slug || value === spec.displayName) return family.label;

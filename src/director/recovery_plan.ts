@@ -1,5 +1,5 @@
 /** Read-only fresh-plan check before releasing an existing issue worker's recovery hold. */
-import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
+import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { isSignedReviewBody } from "../fix-pr/review_findings.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
@@ -122,7 +122,7 @@ export function liveRecoveryPlan(
       ? CODEX_LABELS[assignment.worker.model]
       : assignment.worker.tool === "claude-code"
       ? CLAUDE_LABELS[assignment.worker.model]
-      : agyModelLabel(assignment.worker.model);
+      : agyModelLabel(assignment.worker.model, AGY_MODEL_FAMILIES);
     const allowance = allowanceForWorker(assignment.worker);
     const modelLabels = loadModelLabels();
     const eligible = !!label && restrictionAllows(record.scope, label) &&

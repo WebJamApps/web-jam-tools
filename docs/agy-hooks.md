@@ -55,7 +55,7 @@ under a control/test A/B, not by what the model said.
    `PreToolHookResult{decision, reason, overwrite, permissionOverrides, allowTool}`, decision enum
    `allow | deny | ask | force_ask | deny_unless_prior_grant`. Stop hooks take a separate enum,
    `stop | continue | block`.
-7. **agy exposes `modelName` to hooks** (e.g. `gemini-4-hydrogen-high`) directly in the payload —
+7. **agy exposes `modelName` to hooks** (e.g. `gemini-helium-high`) directly in the payload —
    Claude Code does not expose the current model to hooks at all.
 8. **`PostToolUse` fires, but cannot see tool output.** Its payload carries `toolCall`, `error`,
    `modelName`, `stepIdx`, `transcriptPath` — no tool result. `PostToolHookResult` carries no

@@ -1,8 +1,9 @@
+/** The design's one row that holds only once the generated model list has dropped Hydrogen. */
+export const HYDROGEN_RETIRED_COMMAND = `agy --model gemini-4-hydrogen-high -p="x"`;
+
 /**
- * The literal agent-written commands in the model tier-order design, "The agy model guard", in its
- * order. The design's five other rows allow Helium at high and refuse Hydrogen at high. They arrive
- * with web-jam-tools#2389 "Antigravity: recognize Helium sessions and sign work with the recorded
- * model".
+ * The other literal agent-written commands in the model tier-order design, "The agy model guard",
+ * in its order. They hold both before and after Hydrogen leaves the model list.
  */
 export const AGY_COMMAND_TABLE:
   readonly (readonly [command: string, expected: "allow" | "refuse"])[] = [
@@ -37,6 +38,13 @@ export const AGY_COMMAND_TABLE:
     [`agy --model "Gemini 4 Neon (XHigh)" -p="x"`, "refuse"],
     [`agy --model gemini-pro-orchestrator-neon -p="x"`, "refuse"],
     [`agy --model "Orchestrator (Neon)" -p="x"`, "refuse"],
+    [`agy --model gemini-helium-high -p="x"`, "allow"],
+    [`agy --model "Gemini Helium (High)" -p="x"`, "allow"],
+    [
+      `AGY_MODELS='Gemini Helium (High)' scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"`,
+      "allow",
+    ],
+    [`timeout 180 agy --model gemini-helium-high -p="x"`, "allow"],
     [`agy -p="x"`, "allow"],
     [`agy --print "x"`, "allow"],
     [`agy --prompt=x`, "allow"],

@@ -182,6 +182,7 @@ Deno.test("--list-roster is read-only and needs no git repository", async () => 
     for (
       const entry of [
         "Gemini Carbon",
+        "Gemini Helium",
         "Gemini Hydrogen",
         "GPT-6.1 Terra",
         "Claude Fable 5.2",
@@ -1566,6 +1567,7 @@ const MODEL_LABEL_CASES = [
   ["Codex — GPT-6 Luna", "Luna"],
   ["Codex — GPT-6.1 Terra", "Terra"],
   ["Claude Code — Claude Fable 5.2", "Fable"],
+  ["agy — Gemini Helium", "Helium"],
   ["agy — Gemini Hydrogen", "Hydrogen"],
   ["agy — Gemini Neon", "Neon"],
   ["agy — Gemini Carbon", "Carbon"],
