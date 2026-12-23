@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { evidenceChanged, isBranchName } from "../src/director/branch_target.ts";
+import { compareReadings, readDetails } from "../src/director/pr_reading.ts";
 import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
 import type { RunRecord } from "../src/director/record.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
@@ -91,11 +92,13 @@ esac
           [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" }, "failed"],
           [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "OTHER" }, "unknown"],
           [{ __typename: "StatusContext", state: "ERROR" }, "failed"],
+          // One unreadable check leaves the outcome unknown, even beside a failure.
+          [[{ __typename: "StatusContext", state: "ERROR" }, null], "unknown"],
         ] as const
       ) {
         await Deno.writeTextFile(
           `${root}/details`,
-          JSON.stringify({ ...details, statusCheckRollup: [check] }),
+          JSON.stringify({ ...details, statusCheckRollup: [check].flat() }),
         );
         assertEquals((await inspect()).review?.checks, expected);
       }
@@ -209,6 +212,15 @@ Deno.test("a second read counts as a change only when its values are readable", 
       [{ comments: Array(100).fill({}) }, false],
       [{ mergeable: "OTHER" }, false],
       [{ statusCheckRollup: [{ __typename: "Other" }] }, false],
+      [{ statusCheckRollup: [{ __typename: "StatusContext", state: "FAILURE" }, null] }, false],
+      [{ reviews: [null] }, false],
+      [{ reviews: [{ body: "Fine", submittedAt: "yesterday" }] }, false],
+      [{ reviews: [{ body: "Fine", submittedAt: "1" }] }, false],
+      [{ reviews: [{ body: "## PR Review Summary\nFine" }] }, false],
+      [{ reviews: [{ body: "Fine", commit: { oid: "bad" } }] }, false],
+      [{ comments: [{ body: 42 }] }, false],
+      [{ headRepository: { nameWithOwner: "../.." } }, false],
+      [{ headRepository: undefined }, false],
       [{ headRefName: "renamed" }, true],
       [{ headRefName: "feature..bad", headRefOid: base }, true],
       [{ baseRefName: "main" }, true],
@@ -218,10 +230,83 @@ Deno.test("a second read counts as a change only when its values are readable", 
       [{ headRepository: null }, true],
       [{ comments: [{ body: "New" }] }, true],
       [{ mergeable: "CONFLICTING" }, true],
+      [{ mergeable: "CONFLICTING", statusCheckRollup: [] }, true],
+      [{ statusCheckRollup: [] }, true],
+      [{ headRefName: "renamed", headRepository: undefined }, true],
+      [{ headRefOid: base, headRepository: undefined }, true],
+      [{ baseRefOid: head, statusCheckRollup: [null] }, true],
       [{ statusCheckRollup: [{ __typename: "StatusContext", state: "PENDING" }] }, true],
     ] as const
   ) {
     const error = await assertRejects(() => inspect(second), Error);
     assertEquals(evidenceChanged(error), changed, JSON.stringify(second));
   }
+});
+
+Deno.test("every readable change counts, whatever other field became unreadable", () => {
+  const head = "a".repeat(40), base = "b".repeat(40), repo = "WebJamApps/web-jam-tools";
+  const status = { __typename: "StatusContext", state: "SUCCESS" };
+  const said = { body: "Fine", submittedAt: "2026-12-23T10:00:00Z", commit: { oid: head } };
+  const first = {
+    number: 7,
+    state: "OPEN",
+    headRefOid: head,
+    headRefName: "feature",
+    headRepository: { nameWithOwner: repo },
+    baseRefName: "dev",
+    baseRefOid: base,
+    mergeable: "MERGEABLE",
+    statusCheckRollup: [status],
+    reviews: [said],
+    comments: [{ body: "Note", createdAt: "2026-12-23T10:00:00Z" }],
+  };
+  // Each field with values that name something else, and values that name nothing.
+  const cases: [string, unknown[], unknown[]][] = [
+    ["state", ["CLOSED", "MERGED"], ["OTHER", 1]],
+    ["headRefOid", ["c".repeat(40)], ["bad", "A".repeat(40)]],
+    ["headRefName", ["renamed", "\u2003"], ["a..b", " "]],
+    ["headRepository", [null, { nameWithOwner: "other/fork" }], [[], { nameWithOwner: "a/.." }]],
+    ["baseRefName", ["main"], ["dev.lock"]],
+    ["baseRefOid", ["c".repeat(40)], ["bad"]],
+    ["mergeable", ["CONFLICTING", "UNKNOWN"], ["OTHER"]],
+    ["statusCheckRollup", [[], [{ ...status, state: "PENDING" }]], [[status, null], [{}], "x"]],
+    ["reviews", [[], [said, said]], [[said, null], [{ ...said, body: 1 }], Array(100).fill(said)]],
+    ["comments", [[], [{ body: "New" }]], [[{ body: 42 }], [{ body: "Note", createdAt: 1 }]]],
+  ];
+  const again = (second: Record<string, unknown>) =>
+    compareReadings(readDetails(first), readDetails({ ...first, ...second }));
+  const broken = cases.flatMap(([field, , bad]) => {
+    const values = [...bad, undefined, ...(field === "headRepository" ? [] : [null])];
+    return values.map((value) => [field, value] as const);
+  });
+  for (const [field, value] of broken) {
+    const message = JSON.stringify({ [field]: value });
+    assertEquals(again({ [field]: value }), "unreadable", message);
+    // The first read may be the unreadable one.
+    const reversed = compareReadings(readDetails({ ...first, [field]: value }), readDetails(first));
+    assertEquals(reversed, "unreadable", message);
+  }
+  let combinations = 0;
+  for (const [field, changes] of cases) {
+    const expected = field === "baseRefOid" ? "base-changed" : "changed";
+    for (const change of changes) {
+      assertEquals(again({ [field]: change }), expected, field);
+      for (const [other, value] of broken) {
+        if (other === field) continue;
+        const second = { [field]: change, [other]: value };
+        assertEquals(again(second), expected, JSON.stringify(second));
+        combinations++;
+      }
+    }
+  }
+  assert(combinations > 300);
+  // The same values say the same thing in any key order, and another pull request says nothing.
+  const reordered = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(reordered)
+      : value && typeof value === "object"
+      ? Object.fromEntries(Object.entries(value).reverse().map(([k, v]) => [k, reordered(v)]))
+      : value;
+  assertEquals(again(reordered(first) as Record<string, unknown>), "same");
+  assertEquals(again({ number: 8, headRefName: "renamed" }), "unreadable");
 });

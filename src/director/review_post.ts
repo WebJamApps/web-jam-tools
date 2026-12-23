@@ -43,7 +43,7 @@ async function workerIdentity(assignment: Assignment, options: DirectorOptions):
 async function refs(assignment: Assignment, source: PullRequestSource): Promise<void> {
   const action = assignment.prAction;
   if (!action) throw new Error("Review action is unavailable");
-  if (!isCommitSha(action.head) || !isCommitSha(action.baseTip) || !action.baseBranch?.trim()) {
+  if (!isCommitSha(action.head) || !isCommitSha(action.baseTip) || !action.baseBranch) {
     throw new Error("Review action refs are invalid");
   }
   for (let attempt = 0; attempt < 2; attempt++) {

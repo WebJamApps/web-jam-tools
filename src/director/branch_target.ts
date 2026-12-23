@@ -1,5 +1,4 @@
 /** Verify reported PR base ancestry and live target-branch comparison fail-closed. */
-import type { PullRequest } from "./pull_requests.ts";
 
 export const BRANCH_CHECK_REASONS = {
   invalidInputs: "Branch ancestry inputs are invalid",
@@ -55,66 +54,6 @@ export const isBranchName = (value: unknown): value is string =>
   typeof value === "string" && !/[^!-~\u0080-\u{10ffff}]|[~^:?*[\\]|\.\.|@\{|^-|\.$/u.test(value) &&
   value !== "HEAD" &&
   value.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
-
-/**
- * Whether GitHub's details of a pull request validly name another state, commit or branch than the
- * read before them. A value that is missing or malformed is unreadable, not a change.
- */
-export function detailsMoved(
-  details: Record<string, unknown>,
-  before: { number: number; head: string; baseBranch: string; headBranch?: string },
-): boolean {
-  const named = (value: unknown, other: string | undefined) =>
-    isBranchName(value) && isBranchName(other) && value !== other;
-  return details.number === before.number &&
-    (["CLOSED", "MERGED"].includes(details.state as string) ||
-      isCommitSha(details.headRefOid) && details.headRefOid !== before.head ||
-      named(details.baseRefName, before.baseBranch) ||
-      named(details.headRefName, before.headBranch));
-}
-
-/**
- * What a second read of a pull request shows: that it moved, or values so malformed that they show
- * nothing. Otherwise nothing is returned, and any difference that is left is a change.
- */
-export function rereadFailure(
-  details: Record<string, unknown>,
-  before: {
-    number: number;
-    head: string;
-    baseBranch: string;
-    headBranch?: string;
-    headRepository: string | null;
-  },
-): "prRefsChanged" | "prMetadataIncomplete" | undefined {
-  if (detailsMoved(details, before)) return "prRefsChanged";
-  const malformed = (value: unknown, other: string | undefined) =>
-    value !== other && !isBranchName(value);
-  const { headRepository: repository } = details;
-  if (
-    details.number !== before.number || details.state !== "OPEN" ||
-    !isCommitSha(details.headRefOid) || !isCommitSha(details.baseRefOid) ||
-    malformed(details.baseRefName, before.baseBranch) ||
-    malformed(details.headRefName, before.headBranch) ||
-    repository !== before.headRepository && repository !== null &&
-      (typeof repository !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repository))
-  ) return "prMetadataIncomplete";
-}
-
-/** The same check for a second read through {@link PullRequest}, whose branch names are unchecked. */
-export const rereadPullRequestFailure = (
-  latest: PullRequest,
-  before: PullRequest,
-): ReturnType<typeof rereadFailure> =>
-  rereadFailure({
-    number: latest.number,
-    state: latest.state.toUpperCase(),
-    headRefOid: latest.head,
-    baseRefOid: latest.base,
-    baseRefName: latest.baseBranch,
-    headRefName: latest.headBranch,
-    headRepository: latest.headRepository,
-  }, before);
 
 /** Whether an error reports a change during the reads, which a new read resolves. */
 export const evidenceChanged = (error: unknown): boolean =>

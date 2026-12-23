@@ -102,7 +102,7 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       continue;
     }
     if (
-      !/^[0-9a-f]{40}$/i.test(pr.head) || !/^[0-9a-f]{40}$/i.test(pr.base) || !pr.baseBranch?.trim()
+      !/^[0-9a-f]{40}$/i.test(pr.head) || !/^[0-9a-f]{40}$/i.test(pr.base) || !pr.baseBranch
     ) {
       unknown++;
       decisions.push({

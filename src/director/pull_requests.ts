@@ -1,8 +1,9 @@
 /** Read-only evidence for a repository pull request run. */
 import { object, runGh } from "../backlog-groom/github.ts";
 import type { CommandRunner } from "../shared/repos.ts";
-import { isCommitSha } from "./branch_target.ts";
+import { BranchCheckError, isCommitSha } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
+import { compareReadings, readPullRequest, readRest } from "./pr_reading.ts";
 
 export interface PullRequest {
   repository: string;
@@ -23,6 +24,12 @@ export interface PullRequest {
 
 function nonempty(value: unknown): string {
   if (typeof value !== "string" || !value.trim()) throw new Error("Missing pull request field");
+  return value;
+}
+
+/** Git allows names made of Unicode spaces, so a name is required here but never trimmed. */
+function branchName(value: unknown): string {
+  if (typeof value !== "string" || !value) throw new Error("Missing pull request field");
   return value;
 }
 
@@ -55,9 +62,9 @@ function parse(value: unknown, repository: string): PullRequest {
     draft: row.draft,
     owner: nonempty(object(row.user).login),
     headRepository: head.repo === null ? null : nonempty(object(head.repo).full_name),
-    ...(head.ref !== undefined ? { headBranch: nonempty(head.ref) } : {}),
+    ...(head.ref !== undefined ? { headBranch: branchName(head.ref) } : {}),
     head: nonempty(head.sha),
-    baseBranch: nonempty(base.ref),
+    baseBranch: branchName(base.ref),
     base: nonempty(base.sha),
   };
   issueKey({ repo: repository, number: result.number });
@@ -94,7 +101,8 @@ export function githubPullRequests(runner: CommandRunner = runGh) {
       }
       return result;
     },
-    async read(repository: string, number: number): Promise<PullRequest> {
+    /** Given an earlier read, report a change since then even when the rest is malformed. */
+    async read(repository: string, number: number, before?: PullRequest): Promise<PullRequest> {
       issueKey({ repo: repository, number });
       const response = await runner([
         "api",
@@ -103,14 +111,24 @@ export function githubPullRequests(runner: CommandRunner = runGh) {
         "GET",
       ]);
       if (response.code !== 0) throw new Error("Cannot read pull request");
-      const result = parse(JSON.parse(response.stdout), repository);
+      const row: unknown = JSON.parse(response.stdout);
+      let result: PullRequest;
+      try {
+        result = parse(row, repository);
+      } catch (error) {
+        const found = before && compareReadings(readPullRequest(before), readRest(row));
+        if (found === "changed" || found === "base-changed") {
+          throw new BranchCheckError("prRefsChanged");
+        }
+        throw error;
+      }
       if (result.number !== number) throw new Error("Wrong pull request");
       return result;
     },
     /** PR base metadata can lag the target branch, so always read the current tip separately. */
     async baseTip(repository: string, branch: string): Promise<string> {
       issueKey({ repo: repository, number: 1 });
-      if (!branch.trim()) throw new Error("Missing base branch");
+      if (!branch) throw new Error("Missing base branch");
       const response = await runner([
         "api",
         `repos/${repository}/commits/${encodeURIComponent(branch)}`,

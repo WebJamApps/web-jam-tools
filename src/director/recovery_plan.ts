@@ -242,7 +242,7 @@ export function liveObsoletePrRecoveryPlan(
         before.repository.toLowerCase() !== repository.toLowerCase() || before.number !== number ||
         before.state !== "open" || before.head !== action.head ||
         before.baseBranch !== action.baseBranch ||
-        !before.headBranch?.trim() ||
+        !before.headBranch ||
         before.headRepository?.toLowerCase() !== repository.toLowerCase() || tip === action.baseTip
       ) return false;
       if (record.scope.kind === "prs") {

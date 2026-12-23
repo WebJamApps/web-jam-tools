@@ -31,7 +31,7 @@ export interface SelectedReviewFinding {
 
 const SUMMARY_HEADING_RE = /^## PR Review Summary[ \t]*$/im;
 const REVIEWER_SIGNATURE_RE = /^🤖 Reviewed by \S.*? — \S.*?\s*$/mu;
-const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+export const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const FENCE_OPEN_RE = /^[ \t]*(`{3,})/;
 
 /**

@@ -1,6 +1,7 @@
 // web-jam-tools#2400: an ordered run checks live why its oldest pull request cannot start.
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
+  BRANCH_CHECK_REASONS,
   BranchCheckError,
   ChangedEvidenceError,
   ReportedBaseRefreshError,
@@ -768,14 +769,14 @@ Deno.test("a change seen by the check asks for a refresh, and unreadable evidenc
 Deno.test("the queue keeps an older branch that Git allows, and passes one it cannot read twice", () =>
   withOrderedRun(async (run) => {
     const { id, options, source, row } = run;
-    let name = "feature", viewed: Record<string, unknown> = {}, listed = {}, views = 0;
+    let name = "feature", viewed: Record<string, unknown> = {}, listed = {}, found = {}, views = 0;
     const older = () => ({ ...structuredClone(row(1)), headBranch: name });
     const pulls = {
       ...source.pullRequests,
       read: (repository: string, number: number) => {
         if (number !== 1) return source.pullRequests.read(repository, number);
         // The confirming read is the one that follows both detail reads.
-        const again = views === 2 ? listed : {};
+        const again = views === 2 ? listed : found;
         views = 0;
         return Promise.resolve({ ...older(), ...again });
       },
@@ -834,15 +835,44 @@ Deno.test("the queue keeps an older branch that Git allows, and passes one it ca
     viewed = {};
     listed = { headBranch: "renamed" };
     await assertRejects(start, Error, "refresh the queue again");
+    listed = {};
+    // It stays a change when another part of the same answer is unreadable.
+    for (
+      viewed of [
+        { headRefName: "renamed", headRepository: undefined },
+        { headRefOid: "d".repeat(40), headRepository: undefined },
+        { mergeable: "CONFLICTING", statusCheckRollup: [null] },
+      ]
+    ) await assertRejects(start, Error, "refresh the queue again", JSON.stringify(viewed));
     // Malformed values would come back on every refresh, so they hold nothing.
     for (const bad of ["feature..bad", "feature.lock", "-bad"]) {
-      for (const where of ["viewed", "listed"]) {
+      for (const where of ["found", "viewed", "listed"]) {
+        views = 0;
+        found = where === "found" ? { headBranch: bad } : {};
         viewed = where === "viewed" ? { headRefName: bad } : {};
         listed = where === "listed" ? { headBranch: bad } : {};
         const { items } = await refreshReviewQueue(id, mixed, undefined, options);
         assertEquals(items[0].number, 1);
-        assert(!items[0].reason.includes("refresh the queue again"), items[0].reason);
+        assertEquals(items[0].reason, BRANCH_CHECK_REASONS.prMetadataIncomplete, `${where} ${bad}`);
       }
+    }
+    listed = {};
+    found = {};
+    for (
+      viewed of [
+        { reviews: [null] },
+        { comments: [{ body: 42 }] },
+        { statusCheckRollup: [{ __typename: "StatusContext", state: "FAILURE" }, null] },
+        { headRepository: { nameWithOwner: "../.." } },
+      ]
+    ) {
+      const { items } = await refreshReviewQueue(id, mixed, undefined, options);
+      assertEquals(items[0].number, 1);
+      assertEquals(
+        items[0].reason,
+        BRANCH_CHECK_REASONS.prMetadataIncomplete,
+        JSON.stringify(viewed),
+      );
     }
     assertEquals((await start()).key, `pr:${ORDERED_REPO}#2`);
   }));

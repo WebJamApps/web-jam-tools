@@ -14,7 +14,7 @@ export interface TrackedPullRequest {
 
 export interface PullRequestSource {
   open(repository: string): Promise<PullRequest[]>;
-  read(repository: string, number: number): Promise<PullRequest>;
+  read(repository: string, number: number, before?: PullRequest): Promise<PullRequest>;
   baseTip(repository: string, branch: string): Promise<string>;
   compare?(repository: string, base: string, head: string): Promise<unknown>;
 }
@@ -37,7 +37,7 @@ function validate(pr: PullRequest, repository: string): void {
     !["open", "closed", "merged"].includes(pr.state) || typeof pr.draft !== "boolean" ||
     !pr.title?.trim() || !pr.owner?.trim() || !/^[0-9a-f]{40}$/i.test(pr.head) ||
     !/^[0-9a-f]{40}$/i.test(pr.base) ||
-    !pr.baseBranch?.trim() || (pr.headRepository !== null && !pr.headRepository?.trim())
+    !pr.baseBranch || (pr.headRepository !== null && !pr.headRepository?.trim())
   ) throw new Error("Incomplete pull request evidence");
 }
 
@@ -79,7 +79,7 @@ export function validateTrackedPullRequests(
         !approval.reviewer.trim() || approval.head !== tracked.pullRequest.head ||
         approval.baseTip !== tracked.baseTip ||
         (approval.baseBranch !== undefined &&
-          (typeof approval.baseBranch !== "string" || !approval.baseBranch.trim() ||
+          (typeof approval.baseBranch !== "string" || !approval.baseBranch ||
             approval.baseBranch !== tracked.pullRequest.baseBranch))
       ) throw new Error("Invalid saved approval");
     }

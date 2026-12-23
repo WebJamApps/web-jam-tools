@@ -1,12 +1,9 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
 import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
-import {
-  BranchCheckError,
-  ReportedBaseRefreshError,
-  rereadPullRequestFailure,
-} from "./branch_target.ts";
+import { BranchCheckError, ReportedBaseRefreshError } from "./branch_target.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
+import { compareReadings, readPullRequest } from "./pr_reading.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import type { DirectorOptions } from "./run.ts";
 import { listRuns, readRun } from "./store.ts";
@@ -404,20 +401,14 @@ export function githubQueueSource(
           if (workers.length) facts.review = { ...facts.review, onlySmallSuggestions: true };
         }
         if (baseTip) {
-          const latest = await pullRequests.read(repository, number);
-          const latestBase = await pullRequests.baseTip(repository, pullRequest.baseBranch);
-          const failure = rereadPullRequestFailure(latest, pullRequest);
-          if (failure) throw new BranchCheckError(failure);
-          if (
-            latest.state !== pullRequest.state || latest.draft !== pullRequest.draft ||
-            latest.head !== pullRequest.head ||
-            latest.headBranch !== pullRequest.headBranch ||
-            latest.headRepository !== pullRequest.headRepository ||
-            latest.baseBranch !== pullRequest.baseBranch || latestBase !== baseTip
-          ) {
+          const latest = await pullRequests.read(repository, number, pullRequest);
+          const found = compareReadings(readPullRequest(pullRequest), readPullRequest(latest));
+          if (found === "changed") throw new BranchCheckError("prRefsChanged");
+          if (found === "unreadable") throw new BranchCheckError("prMetadataIncomplete");
+          if (await pullRequests.baseTip(repository, pullRequest.baseBranch) !== baseTip) {
             throw new BranchCheckError("prRefsChanged");
           }
-          if (latest.base !== pullRequest.base) {
+          if (found === "base-changed") {
             if (attempt === 0) continue;
             throw new BranchCheckError("prReportedBaseChanged");
           }

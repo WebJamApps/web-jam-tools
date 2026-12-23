@@ -3460,7 +3460,7 @@ export function associateVerifiedIssuePr(
       !Number.isSafeInteger(number) || number < 1 || expected.skill !== "work-issue" ||
       expected.targetKind === "pr" || !/^[0-9a-f]{40}$/i.test(head) ||
       (base !== undefined &&
-        (!base.baseBranch?.trim() || !/^[0-9a-f]{40}$/i.test(base.reportedBase) ||
+        (!base.baseBranch || !/^[0-9a-f]{40}$/i.test(base.reportedBase) ||
           !/^[0-9a-f]{40}$/i.test(base.baseTip)))
     ) throw new DirectorRefusal("conflict", "Invalid worker PR evidence");
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);

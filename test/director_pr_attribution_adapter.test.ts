@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { detailsMoved, evidenceChanged } from "../src/director/branch_target.ts";
+import { evidenceChanged } from "../src/director/branch_target.ts";
 import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -178,6 +178,12 @@ esac
           [named("feature..bad", first), true],
           [{ ...named("feature"), base: { ...pr.base, ref: "main" } }, true],
           [{ ...named("feature"), title: "Retitled" }, true],
+          // The confirming answer may be too malformed to use and still prove a change.
+          [{ ...named("renamed"), title: null }, true],
+          [{ ...named("feature", first), user: null }, true],
+          [{ ...named("feature"), base: { ...pr.base, sha: first }, draft: "yes" }, true],
+          [{ ...named("feature"), title: null }, false],
+          [{ ...named("feature"), base: null }, false],
         ] as const
       ) {
         await Deno.writeTextFile(`${root}/changed-pr`, JSON.stringify(again));
@@ -185,15 +191,6 @@ esac
         const error = await assertRejects(() => source.read(ref), Error);
         assertEquals(evidenceChanged(error), changed, JSON.stringify(again));
       }
-      const seen = { number: 7, head, baseBranch: "dev", headBranch: "feature" };
-      assert(!detailsMoved({ ...details, headRefName: "feature..bad" }, seen));
-      assert(!detailsMoved({ ...details, baseRefName: "dev.lock" }, seen));
-      assert(!detailsMoved(details, seen));
-      assert(!detailsMoved({ ...details, headRefName: "bad name" }, seen));
-      assert(!detailsMoved({ ...details, headRefName: "-bad" }, seen));
-      assert(!detailsMoved({ ...details, number: 8, headRefName: "other" }, seen));
-      assert(detailsMoved({ ...details, headRefName: "other" }, seen));
-      assert(detailsMoved({ ...details, headRefName: "@" }, seen));
     } finally {
       if (oldPath === undefined) Deno.env.delete("PATH");
       else Deno.env.set("PATH", oldPath);

@@ -5,16 +5,15 @@ import {
   ChangedEvidenceError,
   compareBaseToTip,
   compareTipToHead,
-  detailsMoved,
   extractCompareCommits,
   isBranchName,
   isCommitSha,
-  rereadPullRequestFailure,
 } from "./branch_target.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { modelIdentity, signedSonnet } from "./model_identity.ts";
+import { compareReadings, readDetails, readPullRequest } from "./pr_reading.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
@@ -75,7 +74,9 @@ export function githubPrAttributionSource(): PrAttributionSource {
         if (
           before.headRepository?.toLowerCase() !== ref.repo.toLowerCase()
         ) throw new Error("The PR is forked");
-        if (!isCommitSha(before.head) || !isCommitSha(before.base) || !before.baseBranch?.trim()) {
+        if (
+          !isCommitSha(before.head) || !isCommitSha(before.base) || !isBranchName(before.baseBranch)
+        ) {
           throw new Error("PR attribution commit evidence is malformed");
         }
         const baseTip = await prs.baseTip(ref.repo, before.baseBranch);
@@ -89,29 +90,21 @@ export function githubPrAttributionSource(): PrAttributionSource {
           "--json",
           "number,state,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body,commits,comments",
         ], "PR attribution evidence is unavailable");
-        if (detailsMoved(details, { ...before, baseBranch: before.baseBranch })) {
+        const reading = readDetails(details);
+        const found = compareReadings(readPullRequest(before), reading);
+        if (found === "changed") {
           throw new ChangedEvidenceError("PR refs changed during attribution");
         }
-        const headRepo = details.headRepository && typeof details.headRepository === "object" &&
-            !Array.isArray(details.headRepository)
-          ? (details.headRepository as Record<string, unknown>).nameWithOwner
-          : null;
-        if (
-          details.number !== ref.number || details.state !== "OPEN" ||
-          details.headRefOid !== before.head || details.baseRefName !== before.baseBranch ||
-          !isBranchName(details.headRefName) ||
-          (before.headBranch !== undefined && details.headRefName !== before.headBranch) ||
-          typeof headRepo !== "string" ||
-          headRepo.toLowerCase() !== before.headRepository.toLowerCase() ||
-          !isCommitSha(details.baseRefOid) || typeof details.body !== "string" ||
-          !Array.isArray(details.commits) || !details.commits.length ||
-          details.commits.length >= 100 || !Array.isArray(details.comments) ||
-          details.comments.length >= 100
-        ) throw new Error("PR attribution evidence is incomplete");
-        if (details.baseRefOid !== before.base) {
+        if (found === "base-changed") {
           if (attempt === 0) continue;
           throw new ChangedEvidenceError("PR refs changed during attribution");
         }
+        if (
+          found === "unreadable" || !reading.fields.headBranch ||
+          typeof details.body !== "string" || !Array.isArray(details.commits) ||
+          !details.commits.length || details.commits.length >= 100 ||
+          !Array.isArray(details.comments) || details.comments.length >= 100
+        ) throw new Error("PR attribution evidence is incomplete");
         const prCommits = details.commits.map((raw: unknown) => {
           if (
             !raw || typeof raw !== "object" || !isCommitSha((raw as Record<string, unknown>).oid)
@@ -153,20 +146,13 @@ export function githubPrAttributionSource(): PrAttributionSource {
         if (new Set(comments.map((item) => item.id)).size !== comments.length) {
           throw new Error("PR comment evidence is ambiguous");
         }
-        const after = await prs.read(ref.repo, ref.number);
-        const afterTip = await prs.baseTip(ref.repo, before.baseBranch);
-        if (rereadPullRequestFailure(after, before) === "prMetadataIncomplete") {
-          throw new Error("PR attribution evidence is incomplete");
-        }
+        const after = await prs.read(ref.repo, ref.number, before);
+        const confirmed = compareReadings(readPullRequest(before), readPullRequest(after));
+        if (confirmed === "unreadable") throw new Error("PR attribution evidence is incomplete");
         if (
-          after.repository.toLowerCase() !== before.repository.toLowerCase() ||
-          after.number !== before.number || after.title !== before.title ||
-          after.state !== before.state || after.draft !== before.draft ||
-          after.owner !== before.owner || after.headRepository !== before.headRepository ||
-          after.headBranch !== before.headBranch || after.head !== before.head ||
-          after.baseBranch !== before.baseBranch || afterTip !== baseTip
+          confirmed === "changed" || await prs.baseTip(ref.repo, before.baseBranch) !== baseTip
         ) throw new ChangedEvidenceError("PR refs changed during attribution");
-        if (after.base !== before.base) {
+        if (confirmed === "base-changed") {
           if (attempt === 0) continue;
           throw new ChangedEvidenceError("PR refs changed during attribution");
         }
