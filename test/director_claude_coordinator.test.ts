@@ -835,7 +835,7 @@ kill %1`,
     await Deno.writeTextFile(
       join(directory, "pause.sh"),
       `left=${pauses}
-pause() { [[ $BASH_COMMAND == begun=* ]] && (( left > 0 )) && (( left -= 1 )) ; }
+pause() { [[ $BASH_COMMAND == begun=* ]] && (( left-- > 0 )); }
 trap 'pause && sleep 0.08; :' DEBUG`,
     );
     const before = Date.now();
