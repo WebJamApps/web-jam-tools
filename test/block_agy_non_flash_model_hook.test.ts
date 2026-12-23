@@ -6,7 +6,8 @@
 // test/block_secret_dumps_hook.test.ts (re-implementing the shell/python
 // logic in TypeScript would test a copy, not the real guard).
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { AGY_COMMAND_TABLE, AGY_FLAG_CASES } from "./support/agy_command_table.ts";
 
 const SCRIPT_PATH = new URL("../hooks/block-agy-non-flash-model.sh", import.meta.url).pathname;
 
@@ -36,6 +37,32 @@ function assertBlocked(stderr: string) {
     throw new Error(`expected BLOCKED message in stderr, got: ${stderr}`);
   }
 }
+
+// --- the design's literal command table, through the installed entry point ---
+
+Deno.test("the hook gives every agent command in the table its expected result", async () => {
+  const cases = [...AGY_COMMAND_TABLE, ...AGY_FLAG_CASES];
+  const wrong: string[] = [];
+  for (let i = 0; i < cases.length; i += 8) {
+    await Promise.all(
+      cases.slice(i, i + 8).map(async ([command, expected]) => {
+        const { code, stderr } = await runHook(command);
+        if (code !== (expected === "allow" ? 0 : 2)) {
+          wrong.push(`${expected}: ${command} (exit ${code}) ${stderr}`);
+        }
+      }),
+    );
+  }
+  assertEquals(wrong, []);
+});
+
+Deno.test("a refused effort names the effort and where Josh's own choice goes", async () => {
+  const res = await runHook("agy --model gemini-4-neon-high --effort xhigh -p x");
+  assertEquals(res.code, 2);
+  assertBlocked(res.stderr);
+  assertStringIncludes(res.stderr, "agy --effort 'xhigh' is not high");
+  assertStringIncludes(res.stderr, "in his own shell");
+});
 
 // --- allowed: bare agy, no --model ---
 

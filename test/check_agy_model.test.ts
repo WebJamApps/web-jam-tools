@@ -11,6 +11,7 @@ import {
   isAllowedAgyModel,
   isAllowedModelSlug,
 } from "../hooks/lib/check_agy_model.ts";
+import { AGY_COMMAND_TABLE, AGY_FLAG_CASES } from "./support/agy_command_table.ts";
 import {
   AGY_ACCEPTED_INPUTS,
   AGY_REJECTED_INPUTS,
@@ -264,6 +265,20 @@ for (const cmd of REFUSED_COMMANDS) {
     );
   });
 }
+
+for (const [cmd, expected] of [...AGY_COMMAND_TABLE, ...AGY_FLAG_CASES]) {
+  Deno.test(`agent command table: ${expected} ${cmd}`, () => {
+    assertEquals(checkAgyModel(cmd) === "OK" ? "allow" : "refuse", expected);
+  });
+}
+
+Deno.test("a refused effort is reported as an effort, not as a model", () => {
+  assertEquals(
+    checkAgyModel("agy --model gemini-4-neon-high --effort xhigh -p x"),
+    "BLOCK_EFFORT:xhigh",
+  );
+  assertEquals(checkAgyModel("agy --effort"), "BLOCK_EFFORT:(missing value)");
+});
 
 Deno.test("checkAgyModel: a command that mentions agy and cannot be parsed fails closed", () => {
   assert(checkAgyModel(`agy --model "gemini-4-hydrogen-high -p=x`).startsWith("BLOCK_PARSE:"));
