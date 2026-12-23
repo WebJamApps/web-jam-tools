@@ -2589,11 +2589,17 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
   ],
   ["throwaway cleanup", "branch -D fix-pr/<number>"],
   ["unpushed commits check", "rev-list origin/<branch>..fix-pr/<number>"],
-  ["unreadable unpushed check", "cannot be read, stop and report the error."],
   [
-    "unpushed commits guard",
-    "stop, leaving the worktree and the branch exactly as they are.",
+    "unreadable unpushed check",
+    "If that command fails or its output cannot be read, stop and report the error.",
   ],
+  ["default continuation", "Continue by default without asking again."],
+  ["saved commit preservation", "Keep every commit and skip item 6."],
+  [
+    "explicit discard",
+    "Discard saved commits only if Josh explicitly asks to start fresh for this pull request.",
+  ],
+  ["unreadable commit log", "If the log fails or cannot be read, stop and report the error."],
   ["actionable Suggestions", "apply every actionable Suggestion."],
   [
     "CI build for the head commit",
@@ -2711,14 +2717,23 @@ Deno.test("fix-pr checks registrations after fetch and before protecting unpushe
   }
 });
 
-Deno.test("fix-pr rule check fails when the unpushed commits guard is dropped (web-jam-tools#1998)", () => {
-  const unguarded = FIX_PR_TEXT.replace(
-    /stop, leaving the worktree and the branch exactly as they are\./,
-    "",
-  );
-  assert(unguarded !== FIX_PR_TEXT, "fixture must actually drop the guard");
-  assertThrows(() => assertFixPrSkillRules(unguarded), Error, "unpushed commits guard");
-});
+for (
+  const [rule, original, replacement] of [
+    [
+      "default continuation",
+      "Continue by default without asking again.",
+      "Ask Josh before resuming.",
+    ],
+    ["explicit discard", "only if Josh explicitly asks to start fresh", "by default"],
+  ]
+) {
+  Deno.test(`fix-pr rejects a change to the ${rule} rule for saved commits`, () => {
+    const skill = FIX_PR_TEXT.replace(/\s+/g, " ");
+    const changed = skill.replace(original, replacement);
+    assert(changed !== skill, `fixture must change the ${rule} rule`);
+    assertThrows(() => assertFixPrSkillRules(changed), Error, rule);
+  });
+}
 
 Deno.test("fix-pr rule check fails when the review findings helper or fail-closed guard is dropped (web-jam-tools#2024)", () => {
   const withoutHelper = FIX_PR_TEXT.replace(
