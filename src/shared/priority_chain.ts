@@ -89,7 +89,11 @@ function inspect(graph: Graph) {
       const parent = get(graph, id);
       if (path.has(parent.id)) throw new Error(`Parent cycle at ${id}`);
       path.add(parent.id);
-      if (parent.type === "Epic") cap(parent.priority, `parent Epic ${id}`);
+      if (parent.type === "Epic") {
+        cap(parent.priority, `parent Epic ${id}`);
+        const rival = counted(parent) && epics.get(key(repo(id)))?.find((i) => i !== parent);
+        if (rival) cap("High", `parent Epic ${id} competing with Urgent Epic ${rival.id}`);
+      }
       id = parent.parent;
     }
     if (issue.type === "Epic" && !labeled(issue, "needs design")) {
@@ -170,7 +174,7 @@ export function checkPriorityChain(
       }
     }
   }
-  const previous = conflicts(before, inspect(before).limits);
+  let previous = conflicts(before, inspect(before).limits);
   const final = inspect(proposed);
   const errors: string[] = [];
   for (const [id, error] of conflicts(proposed, final.limits)) {
@@ -199,8 +203,7 @@ export function checkPriorityChain(
         const interimErrors = conflicts(interim, inspect(interim).limits);
         if ([...interimErrors].some(([id, error]) => previous.get(id) !== error)) return false;
         current = interim;
-        previous.clear();
-        for (const pair of interimErrors) previous.set(...pair);
+        previous = interimErrors;
         return true;
       });
       if (index === -1) {
@@ -217,6 +220,7 @@ export function checkPriorityChain(
     steps: errors.length ? [] : steps,
   };
 }
+
 export interface ParentIssueInfo {
   repo: string;
   number: number;
@@ -270,7 +274,7 @@ type Read = (cmd: string[]) => Promise<{ code: number; stdout: string }>;
 // GitHub omits parent_issue_url on a root. Project it to JSON null, keeping
 // unavailable fields (notably issue_field_values) distinct from empty lists.
 const issueFields =
-  "{number,repository_url,state,type,parent_issue_url,labels,issue_field_values,pull_request}";
+  "{number,repository_url,state,type,parent_issue_url,labels,issue_field_values,pull_request,issue_dependencies_summary,sub_issues_summary}";
 
 function issueId(row: Record<string, unknown>): string {
   const match = typeof row.repository_url === "string" &&
@@ -284,9 +288,9 @@ function issueId(row: Record<string, unknown>): string {
 function parseIssue(row: Record<string, unknown>): PriorityIssue {
   const type = row.type === null ? null : (row.type as { name?: string })?.name;
   if (
-    row.pull_request || !["open", "closed"].includes(String(row.state)) ||
+    row.pull_request || (row.state !== "open" && row.state !== "closed") ||
     (type !== null && (typeof type !== "string" || !type)) ||
-    !Array.isArray(row.labels) || row.labels.some((l) => typeof l?.name !== "string")
+    !Array.isArray(row.labels) || row.labels.some((l) => typeof l?.name !== "string" || !l.name)
   ) {
     throw new Error("invalid issue state, type or labels");
   }
@@ -307,6 +311,9 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
   const graph: Graph = new Map();
   const expanded = new Set<string>();
   const scans = new Set<string>();
+  // Reuse full issue records from paginated responses within this snapshot.
+  // A list of 100 competing Epics should not need 100 more issue requests.
+  const records = new Map<string, Record<string, unknown>>();
   async function read<T>(path: string, args: string[], parse: (json: unknown) => T): Promise<T> {
     try {
       const result = await call(["gh", "api", path, ...args]);
@@ -326,7 +333,12 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
       for (const row of pages.flat()) {
         if (row?.pull_request || row?.state === "closed") continue;
         if (row?.state !== "open") throw new Error("invalid issue state");
-        ids.add(issueId(row));
+        const id = issueId(row);
+        if (ids.has(id)) throw new Error(`Duplicate issue ${id} in paginated results`);
+        ids.add(id);
+        if (row.issue_field_values && row.labels && "type" in row && !records.has(key(id))) {
+          records.set(key(id), { parent_issue_url: null, ...row });
+        }
       }
       return [...ids];
     });
@@ -335,27 +347,50 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
     if (!/^[\w.-]+\/[\w.-]+#[1-9]\d*$/.test(id)) throw new Error(`Invalid issue ${id}`);
     const path = `repos/${id.replace("#", "/issues/")}`;
     if (!graph.has(key(id))) {
-      const issue = await read(
-        path,
-        ["--jq", issueFields],
-        (data) => parseIssue(data as Record<string, unknown>),
-      );
+      const row = records.get(key(id)) ??
+        await read(path, ["--jq", issueFields], (data) => data as Record<string, unknown>);
+      let issue: PriorityIssue;
+      try {
+        issue = parseIssue(row);
+      } catch (error) {
+        throw new Error(`Cannot establish Priority facts for ${id}: ${error}`);
+      }
       if (key(issue.id) !== key(id)) throw new Error(`Wrong issue returned for ${id}`);
+      records.set(key(id), row);
       graph.set(key(id), issue);
       if (issue.parent) await load(issue.parent, false);
     }
     const issue = get(graph, id);
     if (!expand || !issue.open || expanded.has(key(id))) return issue;
     expanded.add(key(id));
-    issue.blockers = await list(path + "/dependencies/blocked_by");
+    const row = records.get(key(id))!;
+    const links = async (suffix: string, summary: unknown, field: string) => {
+      const count = (summary as Record<string, unknown> | null)?.[field];
+      const ids = count === 0 ? [] : await list(path + "/" + suffix);
+      if (field !== "total" && count !== undefined && count !== ids.length) {
+        throw new Error(`Inconsistent ${suffix} count for ${id}`);
+      }
+      return ids;
+    };
+    issue.blockers = await links(
+      "dependencies/blocked_by",
+      row.issue_dependencies_summary,
+      "blocked_by",
+    );
     for (const blocker of issue.blockers) await load(blocker, true);
-    for (const waiter of await list(path + "/dependencies/blocking")) {
+    for (
+      const waiter of await links(
+        "dependencies/blocking",
+        row.issue_dependencies_summary,
+        "blocking",
+      )
+    ) {
       const waiting = await load(waiter, true);
       if (!waiting.blockers.some((i) => key(i) === key(id))) {
         throw new Error(`Inconsistent dependency between ${id} and ${waiter}`);
       }
     }
-    for (const child of await list(path + "/sub_issues")) {
+    for (const child of await links("sub_issues", row.sub_issues_summary, "total")) {
       const descendant = await load(child, true);
       if (key(descendant.parent ?? "") !== key(id)) {
         throw new Error(`Inconsistent parent between ${id} and ${child}`);

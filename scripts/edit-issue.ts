@@ -332,6 +332,7 @@ async function resolveIssueNodeAndParent(
   call: CmdCall,
   repoFull: string,
   issueNum: number,
+  expected: string | null,
 ): Promise<{ nodeId: string; parent: ParentIssueInfo | null }> {
   const res = await call([
     "gh",
@@ -357,10 +358,11 @@ async function resolveIssueNodeAndParent(
   if (!isValidIssueNodeId(nodeId) || !("parent_issue_url" in record)) {
     throw new Error("could not resolve the issue node ID and parent");
   }
-  return {
-    nodeId,
-    parent: parseParentIssueUrl(record.parent_issue_url),
-  };
+  const parent = parseParentIssueUrl(record.parent_issue_url);
+  if (parent?.display.toLowerCase() !== expected?.toLowerCase()) {
+    throw new Error(`parent changed since validation to ${parent?.display ?? "none"}`);
+  }
+  return { nodeId, parent };
 }
 
 /** Read `.parent_issue_url` once as JSON and parse it, throwing on non-zero exit or invalid payload. */
@@ -371,7 +373,12 @@ async function readParentOnce(call: CmdCall, endpoint: string): Promise<ParentIs
 }
 
 /** Link `opts.issue` under `parentRef` via `addSubIssue` and refuse success until REST confirms it. */
-async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): Promise<void> {
+async function setParent(
+  opts: Options,
+  parentRef: ParsedIssueRef,
+  deps: Deps,
+  expected: string | null,
+): Promise<void> {
   const target = `${opts.repo}#${opts.issue}`;
   const parentFull = `${parentRef.owner}/${parentRef.repo}`;
   const parentDisplay = `${parentFull}#${parentRef.number}`;
@@ -386,6 +393,7 @@ async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): 
       call,
       opts.repo!,
       opts.issue!,
+      expected,
     ));
   } catch (error) {
     throw new Error(
@@ -445,7 +453,7 @@ async function setParent(opts: Options, parentRef: ParsedIssueRef, deps: Deps): 
 }
 
 /** Detach `opts.issue` from its current parent via `removeSubIssue` and verify read-back `null`. */
-async function removeParent(opts: Options, deps: Deps): Promise<void> {
+async function removeParent(opts: Options, deps: Deps, expected: string | null): Promise<void> {
   const target = `${opts.repo}#${opts.issue}`;
   const context = `Parent removal for ${target}`;
   const endpoint = `repos/${opts.repo}/issues/${opts.issue}`;
@@ -458,6 +466,7 @@ async function removeParent(opts: Options, deps: Deps): Promise<void> {
       call,
       opts.repo!,
       opts.issue!,
+      expected,
     ));
   } catch (error) {
     throw new Error(
@@ -935,6 +944,11 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         }
         request.labels = labels;
       }
+      if (request.parent) {
+        request.parent = facts.find((i) =>
+          i.id.toLowerCase() === request.parent!.toLowerCase()
+        )!.id;
+      }
       if (request.parent && target.parent) {
         if (request.parent.toLowerCase() === target.parent.toLowerCase()) {
           request.parent = target.parent;
@@ -973,10 +987,10 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       } else if (parentRef) {
         const ref = parentRef;
         description = `link ${id} under parent ${request.parent}`;
-        apply = () => setParent(opts, ref, deps);
+        apply = () => setParent(opts, ref, deps, plan!.facts[0].parent);
       } else {
         description = `detach ${id} from its parent`;
-        apply = () => removeParent(opts, deps);
+        apply = () => removeParent(opts, deps, plan!.facts[0].parent);
       }
       steps.push({
         description,
