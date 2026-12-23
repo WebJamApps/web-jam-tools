@@ -74,10 +74,19 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       baseBranch: "dev",
     };
     let reads = 0;
+    // The source branch that each next read names, when it is not every other one.
+    let named: (string | undefined)[] = [];
     const prs = {
       open: () => Promise.resolve([pr]),
       // Every other answer leaves the source branch out.
-      read: () => Promise.resolve(++reads % 2 ? { ...pr, headBranch: "feature" } : pr),
+      read: () =>
+        Promise.resolve(
+          named.length
+            ? { ...pr, headBranch: named.shift() }
+            : ++reads % 2
+            ? { ...pr, headBranch: "feature" }
+            : pr,
+        ),
       baseTip: () => Promise.resolve(base),
     };
     await refreshPullRequestRun(run.runId, prs, director);
@@ -229,6 +238,15 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       "current signed review by the assigned worker",
     );
     tied = [];
+    for (const answers of [["renamed"], [undefined, "renamed"], ["feature", undefined, "a..b"]]) {
+      named = [...answers];
+      await assertRejects(
+        () => finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director),
+        Error,
+        undefined,
+        `${answers}`,
+      );
+    }
     assertEquals(
       (await finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director)).status,
       "completed",

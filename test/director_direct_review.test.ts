@@ -34,6 +34,7 @@ Deno.test("direct Astra review records guarded post and checks captured head and
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",

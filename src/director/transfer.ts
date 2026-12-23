@@ -1,5 +1,6 @@
 /** Safely transfer stopped Opus-chain work without losing its previous owner or checkout. */
 import { isBranchName } from "./branch_target.ts";
+import { spelled } from "./pr_reading.ts";
 import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import {
   activeAssignment,
@@ -62,7 +63,11 @@ export interface TransferSnapshot {
   reviewer: string;
 }
 export interface TransferSource {
-  snapshot(assignment: Assignment): Promise<TransferSnapshot>;
+  /** Give the digests in the form that an intent saved. One without a form has the first. */
+  snapshot(
+    assignment: Assignment,
+    evidenceForm?: TransferIntent["evidenceForm"],
+  ): Promise<TransferSnapshot>;
 }
 
 /** Read the saved checkout and current PR without storing its review text or check output. */
@@ -78,7 +83,7 @@ export function githubTransferSource(
   ) => Promise<{ contributors: string[]; reviewer: string }>,
 ): TransferSource {
   return {
-    async snapshot(assignment) {
+    async snapshot(assignment, evidenceForm) {
       if (!assignment.worktree || !assignment.worker.sessionRef) {
         throw new Error("Saved checkout and session are required");
       }
@@ -166,12 +171,18 @@ export function githubTransferSource(
           !Array.isArray(inline) || !inline.length ||
           inline.some((page: unknown) => !Array.isArray(page))
         ) throw new Error("Inline review findings are unreadable");
-        findings = {
-          reviews: inAnyOrder(pr.reviews),
-          comments: inAnyOrder(pr.comments),
-          inline: inAnyOrder(inline.flat()),
-        };
-        checks = inAnyOrder(pr.statusCheckRollup);
+        const { reviews, comments, statusCheckRollup } = pr;
+        if (evidenceForm === "any-order") {
+          findings = {
+            reviews: inAnyOrder(reviews),
+            comments: inAnyOrder(comments),
+            inline: inAnyOrder(inline.flat()),
+          };
+          checks = inAnyOrder(statusCheckRollup);
+        } else {
+          findings = { reviews, comments, inline };
+          checks = statusCheckRollup;
+        }
       } else {
         const issueBranch = /^(?:agy|gemini|claude|codex)\/([0-9]+)-[A-Za-z0-9._-]+$/i.exec(branch);
         if (assignment.skill !== "work-issue" || issueBranch?.[1] !== String(assignment.number)) {
@@ -198,8 +209,8 @@ export function githubTransferSource(
   };
 }
 
-/** The same entries give the same list, whatever order GitHub returned them in. */
-const inAnyOrder = (entries: unknown[]) => entries.map((entry) => JSON.stringify(entry)).sort();
+/** The same entries give the same list, whatever the order of the entries or of their keys. */
+const inAnyOrder = (entries: unknown[]) => entries.map(spelled).sort();
 
 function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean {
   const hash = (text: string) => typeof text === "string" && /^[0-9a-f]{64}$/i.test(text);
@@ -275,7 +286,7 @@ export async function transferRecoveryEvidence(
     current.worker.effort !== expected.effort
   ) return false;
   const [snapshot, route] = await Promise.all([
-    options.source.snapshot(previous),
+    options.source.snapshot(previous, intent.evidenceForm),
     freshRoute(options.pickup, options.director),
   ]);
   const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
@@ -353,7 +364,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
       "The prior worker is running or cannot be verified stopped",
     );
   }
-  const snapshot = await options.source.snapshot(previous);
+  const snapshot = await options.source.snapshot(previous, "any-order");
   if (
     !validSnapshot(snapshot, previous) || !previous.worktreeDigest ||
     snapshot.worktreeDigest !== previous.worktreeDigest
@@ -412,6 +423,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     worktreeDigest: snapshot.worktreeDigest,
     findingsDigest: snapshot.findingsDigest,
     checksDigest: snapshot.checksDigest,
+    evidenceForm: "any-order",
     pullRequestDigest: snapshot.metadataDigest,
     reviewer: snapshot.reviewer,
     metadataDigest,
@@ -442,7 +454,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     selectionReason: `Opus quota transfer to ${label}; independent reviewer ${route.reviewer}`,
   };
   await recordTransferIntent(runId, request, intent, options.director);
-  const latest = await options.source.snapshot(previous);
+  const latest = await options.source.snapshot(previous, "any-order");
   if (
     !validSnapshot(latest, previous) || JSON.stringify(latest) !== JSON.stringify(snapshot) ||
     !await (options.stopped ??
@@ -532,7 +544,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   ) {
     throw new DirectorRefusal("conflict", "The reserved transfer worker changed");
   }
-  const snapshot = await options.source.snapshot(previous);
+  const snapshot = await options.source.snapshot(previous, intent.evidenceForm);
   const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
   if (
     !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
@@ -697,7 +709,7 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
       assignmentAllowances(current, intent.reviewer),
     )
   ) throw new DirectorRefusal("conflict", "The interrupted transfer cannot be reconciled");
-  const snapshot = await options.source.snapshot(previous);
+  const snapshot = await options.source.snapshot(previous, intent.evidenceForm);
   const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
   const { route, report } = await freshRoute(options.pickup, options.director);
   if (

@@ -242,7 +242,7 @@ export function compareReadings(
 }
 
 /** One spelling for the same data, whatever the order of its keys. */
-const spelled = (value: unknown) =>
+export const spelled = (value: unknown) =>
   JSON.stringify(
     value,
     (_, inner) =>

@@ -363,6 +363,48 @@ for (
         assertEquals(authority.worktree, checkoutPath);
         assertEquals(authority.workerSession, SESSION_B);
         await assertRejects(() => verifyDirectorRepair(run.runId, target, fx.root, options));
+        // The saved pull request has to name the branch that the claim and the target verified.
+        const named = structuredClone(authority.run);
+        named.assignments[0].handoffs.at(-1)!.verifiedTarget = {
+          runId: run.runId,
+          coordinatorSessionId: SESSION_A,
+          coordinatorGeneration: named.coordinator.generation,
+          assignment: key,
+          handoffId,
+          workerTool: "codex",
+          workerModel: worker.model,
+          workerSession: SESSION_B,
+          workerAuthor: "Codex — GPT-6.2 Sol",
+          repository: repo,
+          number,
+          branch: "feature",
+          head,
+          baseBranch: "dev",
+          reportedBase: oldTip,
+          baseTip: oldTip,
+          worktree: checkoutPath,
+          checkoutBranch: `fix-pr/${number}`,
+          localHead: head,
+          verifiedAt: new Date().toISOString(),
+        };
+        await saveRecord(named, options);
+        await verifyDirectorRepair(run.runId, target, checkoutPath, options);
+        for (const headBranch of ["renamed", "feature..bad", undefined]) {
+          const changed = structuredClone(named);
+          Object.assign(changed.pullRequests![0].pullRequest, { headBranch });
+          await saveRecord(changed, options);
+          await assertRejects(
+            () => verifyStoppedRepair(run.runId, key, options, repair),
+            Error,
+            "The saved pull request references cannot be verified",
+          );
+          await assertRejects(
+            () => verifyDirectorRepair(run.runId, target, checkoutPath, options),
+            Error,
+            "The tracked pull request moved or is outside the run",
+          );
+        }
+        await saveRecord(authority.run, options);
         await assertRejects(() =>
           verifyDirectorRepair(run.runId, target, checkoutPath, {
             ...options,
@@ -803,12 +845,27 @@ for (
       assertEquals(saved.record.assignments[0].worktreeDigest, digest);
       assertEquals(saved.record.assignments[0].continuation?.outcome?.status, "observed");
       if (mode === "initial") assertEquals(saved.record.recoveryHolds, []);
-      await observePrWorktree(run.runId, key, options, {
-        pullRequests,
-        stopped: () => Promise.resolve(true),
-        head: () => Promise.resolve(localHead),
-        verify: () => Promise.resolve(digest),
-      });
+      let names: (string | undefined)[] = [];
+      const observe = () =>
+        observePrWorktree(run.runId, key, options, {
+          pullRequests: {
+            ...pullRequests,
+            read: () =>
+              Promise.resolve(
+                names.length ? { ...currentPr, headBranch: names.shift() } : currentPr,
+              ),
+          },
+          stopped: () => Promise.resolve(true),
+          head: () => Promise.resolve(localHead),
+          verify: () => Promise.resolve(digest),
+        });
+      for (const answers of [["renamed"], ["feature..bad", undefined], [undefined, "renamed"]]) {
+        names = [...answers];
+        await assertRejects(observe, Error, undefined, `${answers}`);
+      }
+      // One answer without the name is read again.
+      names = [undefined];
+      await observe();
       if (mode === "initial") {
         const next = await prepareNativeContinuation(
           run.runId,

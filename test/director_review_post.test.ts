@@ -142,14 +142,17 @@ Deno.test("a moved base after the guarded post leaves a one-shot unresolved inte
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
     };
     let liveBase = base;
+    // The source branch that each next read names, when it differs from the listed one.
+    let named: (string | undefined)[] = [];
     const source = {
       open: () => Promise.resolve([pr]),
-      read: () => Promise.resolve(pr),
+      read: () => Promise.resolve(named.length ? { ...pr, headBranch: named.shift() } : pr),
       baseTip: () => Promise.resolve(liveBase),
     };
     await refreshPullRequestRun(run.runId, source, options);
@@ -184,6 +187,24 @@ Deno.test("a moved base after the guarded post leaves a one-shot unresolved inte
     }, options);
     const identity = () => Promise.resolve("Codex — GPT-6.3 Astra"),
       body = "Review\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
+    const unconfirmed = [
+      [undefined, undefined],
+      ["feature..bad", undefined],
+      ["renamed"],
+      ["feature", undefined, "feature..bad"],
+      ["feature", "renamed"],
+    ];
+    for (const answers of unconfirmed) {
+      named = [...answers];
+      await assertRejects(
+        () => captureReviewPost(run.runId, handoff, repo, 7, head, body, options, source, identity),
+        Error,
+        "changed",
+        `${answers}`,
+      );
+    }
+    // One answer without the name is read again.
+    named = [undefined, "feature", "feature..bad", "feature"];
     const capture = await captureReviewPost(
       run.runId,
       handoff,
@@ -195,6 +216,16 @@ Deno.test("a moved base after the guarded post leaves a one-shot unresolved inte
       source,
       identity,
     );
+    assertEquals([capture.headBranch, named], ["feature", []]);
+    for (const answers of unconfirmed) {
+      named = [...answers];
+      await assertRejects(
+        () => saveReviewPost(capture, options, source, identity),
+        Error,
+        "changed",
+        `${answers}`,
+      );
+    }
     liveBase = "e".repeat(40);
     await assertRejects(() => saveReviewPost(capture, options, source, identity), Error, "changed");
     liveBase = base;

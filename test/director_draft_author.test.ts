@@ -346,7 +346,7 @@ esac
           mergeable: "MERGEABLE",
           reviews: [],
           comments: [],
-          statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+          statusCheckRollup: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
         }
         : args[1].includes("/compare/")
         ? { base_commit: { sha: base }, merge_base_commit: { sha: base }, status: "ahead" }

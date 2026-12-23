@@ -5,7 +5,7 @@ import { BRANCH_CHECK_REASONS, evidenceChanged } from "../src/director/branch_ta
 import { readPullRequest, sameInspection, withSourceBranch } from "../src/director/pr_reading.ts";
 import { githubPullRequests } from "../src/director/pull_requests.ts";
 import { refreshPullRequests } from "../src/director/pull_request_refresh.ts";
-import { ORDERED_BASE, ORDERED_REPO } from "./support/ordered_queue_fixture.ts";
+import { ORDERED_BASE, ORDERED_REPO, repairPlace } from "./support/ordered_queue_fixture.ts";
 import {
   broken,
   details,
@@ -104,13 +104,98 @@ Deno.test("a source branch that some answers leave out holds neither start", asy
           }
           await start();
           if (kind === "repair") {
-            const [claim] = (await saved()).repairCheckouts!;
-            assertEquals([claim.status, claim.headBranch], ["created", "feature"], message);
+            const { pullRequests, repairCheckouts } = await saved();
+            const [claim] = repairCheckouts!;
+            const tracked = pullRequests!.find((item) => item.pullRequest.number === 1)!;
+            assertEquals(
+              [claim.status, claim.headBranch, tracked.pullRequest.headBranch],
+              ["created", "feature", "feature"],
+              message,
+            );
           }
         });
       }
     }
   }
+});
+
+/** Both kinds of answer about a pull request whose source branch has this name, or none. */
+const answered = (name?: string) => ({
+  rest: broken(rest, ["head", "ref"], name),
+  details: settled(name === undefined ? {} : { headRefName: name }),
+});
+
+Deno.test("no inspection and no later read of a repair start passes without its source branch", async () => {
+  for (const name of ["renamed", "feature..bad", undefined]) {
+    for (const by of ["inspection", "read"] as const) {
+      const statuses = new Set<string>();
+      for (let from = 1;; from++) {
+        let started = false, reached = false, reads = 0;
+        await withAnswers(async ({ answers, repair, saved }) => {
+          answers.compare = behind;
+          answers.details1 = answers.details2 = settled();
+          if (by === "read") {
+            // The reads after the first one of each inspection, those around the new checkout too.
+            answers.rest2 = () => {
+              if (++reads < from) return rest();
+              reached = true;
+              return answered(name).rest;
+            };
+          } else {
+            const given = (which: "rest" | "details") => (inspection: number) => {
+              reached ||= inspection >= from;
+              return answered(inspection >= from ? name : "feature")[which];
+            };
+            answers.rest1 = answers.rest2 = given("rest");
+            answers.details1 = answers.details2 = given("details");
+          }
+          started = await repair().then(() => true, () => false);
+          statuses.add((await saved()).repairCheckouts?.[0].status ?? "none");
+        });
+        assertEquals(started, !reached, `${name} from ${by} ${from}`);
+        if (started) break;
+      }
+      // The answers changed before, during and after the claim made its checkout.
+      assertEquals(
+        [...statuses],
+        by === "read"
+          ? ["none", "cancelled", "fetching", "creating", "created"]
+          : ["none", "cancelled", "created"],
+        `${name} by ${by}`,
+      );
+    }
+  }
+});
+
+Deno.test("an interrupted checkout is taken over only while its source branch is confirmed", async () => {
+  await withAnswers(async ({ answers, inspect, repair, reconcile, saved }) => {
+    const status = async () => (await saved()).repairCheckouts!.map((claim) => claim.status);
+    answers.compare = behind;
+    answers.details1 = answers.details2 = settled();
+    const place = repairPlace(new Set()), git = place.git;
+    place.git = (cwd, args) =>
+      args[0] === "worktree" ? Promise.reject(new Error("interrupted")) : git(cwd, args);
+    await assertRejects(() => repair(place), Error, "interrupted");
+    assertEquals(await status(), ["creating"]);
+    for (const name of ["renamed", "feature..bad", undefined]) {
+      const { rest, details } = answered(name);
+      Object.assign(answers, { rest2: rest, details1: details, details2: details });
+      // The first read alone can show that the claim belongs to another branch, or leave it open.
+      for (answers.rest1 of [rest, nameless()]) {
+        await assertRejects(reconcile, Error, undefined, name);
+        assertEquals(await status(), ["creating"], name);
+      }
+      await assertRejects(inspect, Error, undefined, name);
+    }
+    Object.assign(answers, {
+      rest1: nameless(),
+      rest2: rest(),
+      details1: settled(),
+      details2: settled(),
+    });
+    assertEquals((await reconcile()).status, "created");
+    assertEquals(await status(), ["created"]);
+  });
 });
 
 Deno.test("a rename is found in whichever answer first names the branch", async () => {

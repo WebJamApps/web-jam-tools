@@ -16,6 +16,7 @@ function pr(number: number): PullRequest {
     draft: false,
     owner: "author",
     headRepository: repo,
+    headBranch: `feature-${number}`,
     head: "b".repeat(40),
     base: "c".repeat(40),
     baseBranch: "dev",
@@ -136,6 +137,75 @@ Deno.test("oldest-first refresh resolves missing dates and preserves creation or
     Error,
     `${repo}#1`,
   );
+});
+
+Deno.test("every readable creation date must agree, or a new direct read must confirm the list", async () => {
+  const old = "2020-01-01T00:00:00Z", late = "2022-01-01T00:00:00Z", bad = "2021-02-30T00:00:00Z";
+  const other = { ...pr(2), createdAt: "2021-01-01T00:00:00Z" };
+  /** Refresh with one listed row, the direct answers in turn, and perhaps a saved date. */
+  const order = async (
+    listed: Partial<PullRequest>,
+    direct: Partial<PullRequest>[],
+    saved?: string,
+  ) => {
+    let reads = 0;
+    const source = {
+      open: () => Promise.resolve([other, { ...pr(1), ...listed }]),
+      read: () =>
+        reads < direct.length
+          ? Promise.resolve({ ...pr(1), ...direct[reads++] })
+          : Promise.reject(new Error("unexpected read")),
+      baseTip: () => Promise.resolve(tip),
+    };
+    const previous = saved ? [{ pullRequest: { ...pr(1), createdAt: saved }, baseTip: tip }] : [];
+    const result = await refreshPullRequests(source, repo, previous, "oldest-first");
+    assertEquals(reads, direct.length);
+    const { pullRequest } = result.find((item) => item.pullRequest.number === 1)!;
+    assertEquals(
+      [pullRequest.baseBranch, pullRequest.headBranch, pullRequest.createdAt],
+      ["dev", "feature-1", listed.createdAt === bad ? old : listed.createdAt],
+    );
+    return result.map((item) => item.pullRequest.number);
+  };
+  const noTarget = { baseBranch: "dev..bad" }, noSource = { headBranch: undefined };
+  for (const unnamed of [noTarget, noSource]) {
+    // The direct answer gives the missing name. It must not take away the date of the list.
+    for (const createdAt of [undefined, bad, old]) {
+      assertEquals(await order({ ...unnamed, createdAt: old }, [{ createdAt }]), [1, 2]);
+    }
+    assertEquals(await order({ ...unnamed, createdAt: bad }, [{ createdAt: old }]), [1, 2]);
+    // Two different dates need a third answer, which has to agree with the list.
+    const both = { ...unnamed, createdAt: old };
+    assertEquals(await order(both, [{ createdAt: late }, { createdAt: old }]), [1, 2]);
+    for (const createdAt of [late, bad, undefined]) {
+      await assertRejects(
+        () => order(both, [{ createdAt: late }, { createdAt }]),
+        Error,
+        `${repo}#1`,
+      );
+    }
+  }
+  assertEquals(await order({ createdAt: old }, [], old), [1, 2]);
+  assertEquals(await order({ createdAt: old }, [{ createdAt: old }], late), [1, 2]);
+  assertEquals(await order({ createdAt: late }, [{ createdAt: late }], old), [2, 1]);
+  await assertRejects(
+    () => order({ createdAt: late }, [{ createdAt: old }], old),
+    Error,
+    `${repo}#1`,
+  );
+  // A run without that order keeps the date of the list as well.
+  const [kept] = await refreshPullRequests(
+    {
+      open: () => Promise.resolve([{ ...pr(1), ...noTarget, createdAt: old }]),
+      read: () => Promise.resolve(pr(1)),
+      baseTip: () => Promise.resolve(tip),
+    },
+    repo,
+    [],
+  );
+  assertEquals([kept.pullRequest.baseBranch, kept.pullRequest.createdAt], ["dev", old]);
+  // The saved date stands in for a list without one.
+  assertEquals(await order({ createdAt: bad }, [], old), [1, 2]);
 });
 
 Deno.test("a reopened PR keeps its original place when new PRs arrive", async () => {

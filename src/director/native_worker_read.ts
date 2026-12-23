@@ -1,5 +1,5 @@
 /** Worker-only read command for a prepared Codex continuation instruction. */
-import { sourceBranchMoved } from "./branch_target.ts";
+import { confirmsSourceBranch } from "./branch_target.ts";
 import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
@@ -258,7 +258,7 @@ function verifyReservation(
   if (
     !originalBranch || ["dev", "main"].includes(originalBranch) || /^[+-]/.test(originalBranch) ||
     (tracked && (tracked.obstacle ||
-      sourceBranchMoved(originalBranch, tracked.pullRequest.headBranch) ||
+      !confirmsSourceBranch(originalBranch, tracked.pullRequest.headBranch) ||
       tracked.pullRequest.head !== action.head ||
       tracked.pullRequest.baseBranch !== action.baseBranch))
   ) {

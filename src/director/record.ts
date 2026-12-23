@@ -393,6 +393,8 @@ export interface TransferIntent {
   worktreeDigest: string;
   findingsDigest: string;
   checksDigest: string;
+  /** How both digests above spell their entries. An older intent keeps GitHub's own order. */
+  evidenceForm?: "any-order";
   pullRequestDigest: string;
   reviewer: string;
   metadataDigest: string;
@@ -1731,6 +1733,9 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       text(item.capacityObservedAt, `${where}.capacityObservedAt`);
       text(item.capacityValidUntil, `${where}.capacityValidUntil`);
       if (item.pullRequest !== undefined) positiveInt(item.pullRequest, `${where}.pullRequest`);
+      if (item.evidenceForm !== undefined) {
+        oneOf(item.evidenceForm, ["any-order"], `${where}.evidenceForm`);
+      }
       oneOf(item.status, ["intended", "verified", "launching", "completed"], `${where}.status`);
     });
   }

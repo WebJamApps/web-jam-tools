@@ -1,8 +1,8 @@
 /** Capture a stopped PR repair worker's new checkout without trusting its report. */
-import { sourceBranchMoved } from "./branch_target.ts";
+import { confirmsSourceBranch } from "./branch_target.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { githubPullRequests } from "./pull_requests.ts";
-import type { PullRequestSource } from "./pull_request_refresh.ts";
+import { type PullRequestSource, readConfirming } from "./pull_request_refresh.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { activeAssignment, type Assignment } from "./record.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
@@ -85,9 +85,11 @@ export async function observePrWorktree(
       assignment.worktree!,
       head,
     );
-    const pr = await source.pullRequests.read(
+    const pr = await readConfirming(
+      source.pullRequests,
       assignment.repository,
       assignment.pullRequest!.number,
+      sourceBranch,
     );
     const base = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     if (
@@ -95,7 +97,7 @@ export async function observePrWorktree(
       pr.number !== assignment.pullRequest!.number ||
       pr.state !== "open" ||
       pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
-      sourceBranchMoved(sourceBranch, pr.headBranch) ||
+      !confirmsSourceBranch(sourceBranch, pr.headBranch) ||
       pr.baseBranch !== action.baseBranch || base !== action.baseTip ||
       ![action.head, head].includes(pr.head) ||
       !/^[0-9a-f]{64}$/i.test(digest) || await source.head(assignment.worktree!) !== head

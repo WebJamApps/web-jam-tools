@@ -5,7 +5,10 @@ import { githubQueueFacts } from "../../src/director/queue_github.ts";
 import { refreshReviewQueue } from "../../src/director/queue_run.ts";
 import { githubQueueSource } from "../../src/director/queue_source.ts";
 import type { RunRecord } from "../../src/director/record.ts";
-import { prepareRepairCheckout } from "../../src/director/repair_checkout.ts";
+import {
+  prepareRepairCheckout,
+  reconcileRepairCheckout,
+} from "../../src/director/repair_checkout.ts";
 import type { QueueItemEvidence } from "../../src/director/review_queue.ts";
 import { readRun } from "../../src/director/store.ts";
 import {
@@ -84,7 +87,9 @@ export const withAnswers = (
     startNewer: () => Promise<unknown>;
     /** Start the oldest pull request itself, counting its inspections from one. */
     review: () => Promise<{ key: string }>;
-    repair: () => Promise<{ path: string }>;
+    repair: (place?: ReturnType<typeof repairPlace>) => Promise<{ path: string }>;
+    /** Look again at the one repair checkout that the run claimed. */
+    reconcile: () => Promise<{ status: string }>;
     /** What the run saved. */
     saved: () => Promise<RunRecord>;
     row: ReturnType<typeof orderedQueueSource>["row"];
@@ -121,6 +126,11 @@ export const withAnswers = (
               ? `https://github.com/${ORDERED_REPO}.git`
               : `worktree /tmp/unrelated\0HEAD ${"d".repeat(40)}\0branch refs/heads/dev\0\0`,
           )),
+      undefined,
+      undefined,
+      undefined,
+      // The checkout of an interrupted claim, as the fixture's place made it.
+      () => Promise.resolve("d".repeat(64)),
     );
     const inspect = () => {
       restReads = detailReads = 0;
@@ -139,6 +149,11 @@ export const withAnswers = (
             : source.pullRequests.read(repository, number),
       },
     };
+    const saved = async () => {
+      const read = await readRun(id, options);
+      if (!("record" in read)) throw new Error("The run is unreadable");
+      return read.record;
+    };
     await test({
       answers,
       inspect,
@@ -150,16 +165,16 @@ export const withAnswers = (
         inspections = 0;
         return preparePrHandoff(id, reviewTarget(1), mixed, options);
       },
-      repair: () => {
+      repair: (place = repairPlace(new Set())) => {
         inspections = 0;
         const given = { ...options, allowanceMinimums: undefined };
-        return prepareRepairCheckout(id, ORDERED_REPO, 1, mixed, given, repairPlace(new Set()));
+        return prepareRepairCheckout(id, ORDERED_REPO, 1, mixed, given, place);
       },
-      saved: async () => {
-        const read = await readRun(id, options);
-        if (!("record" in read)) throw new Error("The run is unreadable");
-        return read.record;
+      reconcile: async () => {
+        const [claim] = (await saved()).repairCheckouts!;
+        return await reconcileRepairCheckout(id, claim.id, mixed, options, repairPlace(new Set()));
       },
+      saved,
       row,
     });
   });

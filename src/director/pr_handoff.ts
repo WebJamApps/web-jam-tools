@@ -25,7 +25,7 @@ import {
   type VerifiedRepairTarget,
   type WorkerRef,
 } from "./record.ts";
-import type { PullRequestSource } from "./pull_request_refresh.ts";
+import { type PullRequestSource, readConfirming } from "./pull_request_refresh.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
@@ -35,7 +35,7 @@ import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check
 import { CODEX_LABELS, resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
-import { sourceBranchMoved } from "./branch_target.ts";
+import { confirmsSourceBranch } from "./branch_target.ts";
 import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
@@ -162,6 +162,9 @@ export async function finishPrHandoff(
   ) {
     throw new DirectorRefusal("conflict", "The worker or current PR checks are incomplete");
   }
+  // Every later read has to confirm the source branch that the handoff or this inspection verified.
+  const sourceBranch = assignment.handoffs.at(-1)?.verifiedTarget?.branch ??
+    item.pullRequest.headBranch;
   const decision =
     reviewQueue([{ ...item, activeAuthor: false, repairInProgress: false }]).items[0];
   let receipt: {
@@ -192,7 +195,12 @@ export async function finishPrHandoff(
       let latest: Awaited<ReturnType<PullRequestSource["read"]>>;
       let base: string;
       try {
-        latest = await source.pullRequests.read(assignment.repository, prNumber);
+        latest = await readConfirming(
+          source.pullRequests,
+          assignment.repository,
+          prNumber,
+          sourceBranch,
+        );
         base = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
       } catch {
         throw new DirectorRefusal("unreadable", "The reviewed references cannot be reread");
@@ -201,6 +209,7 @@ export async function finishPrHandoff(
         latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
         latest.number !== prNumber || latest.state !== "open" ||
         latest.head !== action.head || latest.baseBranch !== action.baseBranch ||
+        !confirmsSourceBranch(sourceBranch, latest.headBranch) ||
         base !== action.baseTip
       ) {
         throw new DirectorRefusal(
@@ -223,7 +232,9 @@ export async function finishPrHandoff(
     if (!source.pullRequests || !assignment.worktree || !assignment.worktreeDigest) {
       throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
     }
-    const latest = await source.pullRequests.read(assignment.repository, prNumber);
+    const prs = source.pullRequests;
+    const reread = () => readConfirming(prs, assignment.repository, prNumber, sourceBranch);
+    const latest = await reread();
     const latestBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     const checkout = await source.checkout(
       assignment.repository,
@@ -231,7 +242,7 @@ export async function finishPrHandoff(
       item.pullRequest.head,
       "fix-pr",
     );
-    const after = await source.pullRequests.read(assignment.repository, prNumber);
+    const after = await reread();
     const afterBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     const afterCheckout = await source.checkout(
       assignment.repository,
@@ -241,10 +252,7 @@ export async function finishPrHandoff(
     );
     if (
       latest.state !== "open" || latest.head !== item.pullRequest.head ||
-      sourceBranchMoved(
-        assignment.handoffs.at(-1)?.verifiedTarget?.branch,
-        latest.headBranch,
-      ) ||
+      !confirmsSourceBranch(sourceBranch, latest.headBranch) ||
       latest.baseBranch !== action.baseBranch || latestBase !== action.baseTip ||
       compareReadings(readPullRequest(latest), readPullRequest(after)) !== "same" ||
       afterBase !== latestBase ||
