@@ -1,7 +1,7 @@
 /** Read-only evidence for a repository pull request run. */
 import { object, runGh } from "../backlog-groom/github.ts";
 import type { CommandRunner } from "../shared/repos.ts";
-import { BranchCheckError, isCommitSha } from "./branch_target.ts";
+import { BranchCheckError, isCommitSha, isRecordedBranch } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 import { compareReadings, readPullRequest, readRest } from "./pr_reading.ts";
 
@@ -29,7 +29,7 @@ function nonempty(value: unknown): string {
 
 /** Git allows names made of Unicode spaces, so a name is required here but never trimmed. */
 function branchName(value: unknown): string {
-  if (typeof value !== "string" || !value) throw new Error("Missing pull request field");
+  if (!isRecordedBranch(value)) throw new Error("Missing pull request field");
   return value;
 }
 

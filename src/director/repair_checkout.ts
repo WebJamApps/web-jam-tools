@@ -1,4 +1,5 @@
 /** Reserve an unowned PR before creating its isolated, non-destructive repair checkout. */
+import { gitLine, gitText } from "./git_output.ts";
 import { dirname, join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
@@ -67,7 +68,7 @@ const git: Git = async (cwd, args) => {
     stderr: "null",
   }).output();
   if (result.stdout.length > 1024 * 1024) throw new Error("Git checkout evidence is too large");
-  return { code: result.code, stdout: new TextDecoder().decode(result.stdout).trim() };
+  return { code: result.code, stdout: gitLine(gitText(result.stdout)) };
 };
 const absent = async (path: string) => {
   try {

@@ -1,4 +1,5 @@
 /** Independently snapshot live GitHub, Git and Director evidence for a prepared repair. */
+import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import { githubRepository } from "../../hooks/lib/fix_run.ts";
 import { type RepairContextOptions, verifyDirectorRepair } from "./repair_context.ts";
 import type { RepairTarget } from "./repair_authority.ts";
@@ -25,7 +26,7 @@ export interface SnapshotDeps extends RepairContextOptions {
 async function git(args: string[], cwd: string): Promise<CommandResult> {
   const result = await new Deno.Command("git", { args, cwd, stdout: "piped", stderr: "piped" })
     .output();
-  return { code: result.code, stdout: new TextDecoder().decode(result.stdout) };
+  return { code: result.code, stdout: gitText(result.stdout) };
 }
 async function pullRequest(repo: string, number: number): Promise<unknown> {
   const result = await new Deno.Command("gh", {
@@ -79,7 +80,7 @@ export async function repairSnapshot(
   const call = async (...args: string[]) => {
     const result = await run(args, request.repoDir);
     if (result.code !== 0) throw new Error(`Git could not verify ${args[0]}`);
-    return result.stdout.trim();
+    return gitLine(result.stdout);
   };
   const origin = await call("remote", "get-url", "--push", "--all", "origin");
   const repo = githubRepository(origin);
@@ -117,25 +118,21 @@ export async function repairSnapshot(
   const localCommit = await call("rev-parse", "--verify", "HEAD^{commit}");
   if (!oid(localCommit)) throw new Error("The local commit cannot be verified");
   const baseRef = `refs/heads/${pr.baseRefName}`;
-  const baseRemote = (await call("ls-remote", "--heads", "origin", baseRef)).split(/\s+/);
-  if (
-    baseRemote.length !== 2 || baseRemote[1] !== baseRef || !oid(baseRemote[0]) ||
-    baseRemote[0] !== request.prepared.baseCommit
-  ) {
+  const baseTip = remoteCommit(await call("ls-remote", "--heads", "origin", baseRef), baseRef);
+  if (!oid(baseTip) || baseTip !== request.prepared.baseCommit) {
     throw new Error("The live target branch cannot be verified");
   }
-  if (action && baseRemote[0] !== action.baseTip) {
+  if (action && baseTip !== action.baseTip) {
     throw new Error("The target branch tip changed since the handoff");
   }
-  await call("merge-base", "--is-ancestor", baseRemote[0], localCommit);
+  await call("merge-base", "--is-ancestor", baseTip, localCommit);
   const ref = `refs/heads/${pr.headRefName}`;
-  const remote = await call("ls-remote", "--heads", "origin", ref);
-  const parts = remote.split(/\s+/);
-  if (parts.length !== 2 || parts[1] !== ref || !oid(parts[0]) || parts[0] !== pr.headRefOid) {
+  const remoteHead = remoteCommit(await call("ls-remote", "--heads", "origin", ref), ref);
+  if (!oid(remoteHead) || remoteHead !== pr.headRefOid) {
     throw new Error("The remote ref and live pull request head do not agree");
   }
   const ancestry = await run(
-    ["merge-base", "--is-ancestor", parts[0], localCommit],
+    ["merge-base", "--is-ancestor", remoteHead, localCommit],
     request.repoDir,
   );
   if (ancestry.code !== 0 && ancestry.code !== 1) {
@@ -162,8 +159,8 @@ export async function repairSnapshot(
     localBranch,
     targetBranch: pr.headRefName,
     localCommit,
-    remoteCommit: parts[0],
-    baseCommit: baseRemote[0],
+    remoteCommit: remoteHead,
+    baseCommit: baseTip,
     historyRewritten: ancestry.code === 1,
     checkSummary,
   };

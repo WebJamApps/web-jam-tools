@@ -8,7 +8,13 @@ import {
   isCommitSha,
   ReportedBaseRefreshError,
 } from "./branch_target.ts";
-import { checksOutcome, compareReadings, readDetails, readPullRequest } from "./pr_reading.ts";
+import {
+  checksOutcome,
+  compareReadings,
+  readDetails,
+  readPullRequest,
+  withSourceBranch,
+} from "./pr_reading.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
 import type { PullRequest } from "./pull_requests.ts";
 import type { RunRecord } from "./record.ts";
@@ -206,6 +212,7 @@ export async function githubQueueFacts(
     found === "unreadable" || reading.state !== "OPEN" || !reading.headBranch ||
     !reading.headRepository || !reading.reviews || !reading.comments
   ) throw new BranchCheckError("prMetadataIncomplete");
+  const pullRequest = withSourceBranch(pr, first);
   let reportedBaseState: "current" | "ancestor" = "current";
   if (pr.base !== baseTip) {
     const baseCompare = await json(
@@ -233,6 +240,7 @@ export async function githubQueueFacts(
   );
   if (active !== false) {
     return {
+      pullRequest,
       activeAuthor: active,
       repairInProgress: active,
       repairAccess: "unknown",
@@ -311,6 +319,7 @@ export async function githubQueueFacts(
   if (confirmed === "changed") throw new BranchCheckError("prEvidenceChanged");
   if (confirmed === "unreadable") throw new BranchCheckError("prMetadataIncomplete");
   return {
+    pullRequest,
     activeAuthor: false,
     repairInProgress: false,
     repairAccess,

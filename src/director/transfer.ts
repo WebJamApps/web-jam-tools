@@ -1,4 +1,5 @@
 /** Safely transfer stopped Opus-chain work without losing its previous owner or checkout. */
+import { gitLine, gitText } from "./git_output.ts";
 import {
   activeAssignment,
   type Assignment,
@@ -93,7 +94,7 @@ export function githubTransferSource(
         if (!result.success || result.stdout.length > 8 * 1024 * 1024) {
           throw new Error("Transfer evidence could not be read");
         }
-        return new TextDecoder().decode(result.stdout).trim();
+        return gitLine(gitText(result.stdout));
       };
       const [origin, branch, branchHead, worktreeDigest, review] = await Promise.all([
         read("git", ["remote", "get-url", "origin"]),

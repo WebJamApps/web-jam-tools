@@ -1,4 +1,5 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
+import { gitLine, gitText } from "./git_output.ts";
 import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
 import { BranchCheckError, ReportedBaseRefreshError } from "./branch_target.ts";
 import type { QueueSource } from "./queue_run.ts";
@@ -118,7 +119,7 @@ export function githubQueueSource(
               stderr: "null",
             }).output();
             if (!result.success) throw new Error("The stopped repair checkout cannot be read");
-            return new TextDecoder().decode(result.stdout).trim();
+            return gitLine(gitText(result.stdout));
           };
           const [head, branch, digest] = await Promise.all([
             readGit(["rev-parse", "--verify", "HEAD^{commit}"]),
@@ -401,8 +402,10 @@ export function githubQueueSource(
           if (workers.length) facts.review = { ...facts.review, onlySmallSuggestions: true };
         }
         if (baseTip) {
-          const latest = await pullRequests.read(repository, number, pullRequest);
-          const found = compareReadings(readPullRequest(pullRequest), readPullRequest(latest));
+          // The detail reads name the source branch even when the first read left it out.
+          const known = facts.pullRequest ?? pullRequest;
+          const latest = await pullRequests.read(repository, number, known);
+          const found = compareReadings(readPullRequest(known), readPullRequest(latest));
           if (found === "changed") throw new BranchCheckError("prRefsChanged");
           if (found === "unreadable") throw new BranchCheckError("prMetadataIncomplete");
           if (await pullRequests.baseTip(repository, pullRequest.baseBranch) !== baseTip) {

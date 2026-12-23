@@ -31,7 +31,12 @@ Deno.test("queue adapter reads bounded local commands and holds incomplete or co
       mergeable: "MERGEABLE",
       reviews: [],
       comments: [],
-      statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+      statusCheckRollup: [{
+        __typename: "CheckRun",
+        name: "build",
+        status: "COMPLETED",
+        conclusion: "SUCCESS",
+      }],
     };
     const bin = `${root}/bin`;
     await Deno.mkdir(bin);
@@ -88,12 +93,24 @@ esac
       assert(evidenceChanged(moved));
       for (
         const [check, expected] of [
-          [{ __typename: "CheckRun", status: "IN_PROGRESS" }, "pending"],
-          [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" }, "failed"],
-          [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "OTHER" }, "unknown"],
-          [{ __typename: "StatusContext", state: "ERROR" }, "failed"],
+          [{ __typename: "CheckRun", name: "build", status: "IN_PROGRESS" }, "pending"],
+          [
+            { __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "FAILURE" },
+            "failed",
+          ],
+          [
+            { __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "OTHER" },
+            "unknown",
+          ],
+          [
+            { __typename: "StatusContext", context: "ci/circleci: build", state: "ERROR" },
+            "failed",
+          ],
           // One unreadable check leaves the outcome unknown, even beside a failure.
-          [[{ __typename: "StatusContext", state: "ERROR" }, null], "unknown"],
+          [
+            [{ __typename: "StatusContext", context: "ci/circleci: build", state: "ERROR" }, null],
+            "unknown",
+          ],
         ] as const
       ) {
         await Deno.writeTextFile(
@@ -170,7 +187,11 @@ Deno.test("a second read counts as a change only when its values are readable", 
     mergeable: "MERGEABLE",
     reviews: [] as unknown,
     comments: [] as unknown,
-    statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }] as unknown,
+    statusCheckRollup: [{
+      __typename: "StatusContext",
+      context: "ci/circleci: build",
+      state: "SUCCESS",
+    }] as unknown,
   };
   const inspect = (second: Partial<Record<keyof typeof first, unknown>>, name = "feature") => {
     let views = 0;
@@ -212,7 +233,13 @@ Deno.test("a second read counts as a change only when its values are readable", 
       [{ comments: Array(100).fill({}) }, false],
       [{ mergeable: "OTHER" }, false],
       [{ statusCheckRollup: [{ __typename: "Other" }] }, false],
-      [{ statusCheckRollup: [{ __typename: "StatusContext", state: "FAILURE" }, null] }, false],
+      [{
+        statusCheckRollup: [{
+          __typename: "StatusContext",
+          context: "ci/circleci: build",
+          state: "FAILURE",
+        }, null],
+      }, false],
       [{ reviews: [null] }, false],
       [{ reviews: [{ body: "Fine", submittedAt: "yesterday" }] }, false],
       [{ reviews: [{ body: "Fine", submittedAt: "1" }] }, false],
@@ -228,14 +255,21 @@ Deno.test("a second read counts as a change only when its values are readable", 
       [{ baseRefOid: head }, true],
       [{ headRepository: { nameWithOwner: "WebJamApps/renamed" } }, true],
       [{ headRepository: null }, true],
-      [{ comments: [{ body: "New" }] }, true],
+      [{ comments: [{ body: "New" }] }, false],
+      [{ comments: [{ body: "New", createdAt: "2026-12-23T10:00:00Z" }] }, true],
       [{ mergeable: "CONFLICTING" }, true],
       [{ mergeable: "CONFLICTING", statusCheckRollup: [] }, true],
       [{ statusCheckRollup: [] }, true],
       [{ headRefName: "renamed", headRepository: undefined }, true],
       [{ headRefOid: base, headRepository: undefined }, true],
       [{ baseRefOid: head, statusCheckRollup: [null] }, true],
-      [{ statusCheckRollup: [{ __typename: "StatusContext", state: "PENDING" }] }, true],
+      [{
+        statusCheckRollup: [{
+          __typename: "StatusContext",
+          context: "ci/circleci: build",
+          state: "PENDING",
+        }],
+      }, true],
     ] as const
   ) {
     const error = await assertRejects(() => inspect(second), Error);
@@ -245,7 +279,7 @@ Deno.test("a second read counts as a change only when its values are readable", 
 
 Deno.test("every readable change counts, whatever other field became unreadable", () => {
   const head = "a".repeat(40), base = "b".repeat(40), repo = "WebJamApps/web-jam-tools";
-  const status = { __typename: "StatusContext", state: "SUCCESS" };
+  const status = { __typename: "StatusContext", context: "ci/circleci: build", state: "SUCCESS" };
   const said = { body: "Fine", submittedAt: "2026-12-23T10:00:00Z", commit: { oid: head } };
   const first = {
     number: 7,
@@ -271,7 +305,11 @@ Deno.test("every readable change counts, whatever other field became unreadable"
     ["mergeable", ["CONFLICTING", "UNKNOWN"], ["OTHER"]],
     ["statusCheckRollup", [[], [{ ...status, state: "PENDING" }]], [[status, null], [{}], "x"]],
     ["reviews", [[], [said, said]], [[said, null], [{ ...said, body: 1 }], Array(100).fill(said)]],
-    ["comments", [[], [{ body: "New" }]], [[{ body: 42 }], [{ body: "Note", createdAt: 1 }]]],
+    [
+      "comments",
+      [[], [{ body: "New", createdAt: "2026-12-23T10:00:00Z" }]],
+      [[{ body: 42 }], [{ body: "Note", createdAt: 1 }], [{ body: "Note" }]],
+    ],
   ];
   const again = (second: Record<string, unknown>) =>
     compareReadings(readDetails(first), readDetails({ ...first, ...second }));

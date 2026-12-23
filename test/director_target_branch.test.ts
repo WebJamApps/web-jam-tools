@@ -188,7 +188,7 @@ interface SimulatedPr {
   baseBranch: string;
   body: string;
   reviews: Array<{ body: string; submittedAt: string; commit?: { oid: string } }>;
-  comments: Array<{ id: string; body: string }>;
+  comments: Array<{ id: string; body: string; createdAt?: string }>;
   pushAllowed?: boolean;
   mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
   failCompare?: boolean;
@@ -515,6 +515,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
                 comments: item.comments,
                 statusCheckRollup: [{
                   __typename: "CheckRun",
+                  name: "build",
                   status: "COMPLETED",
                   conclusion: "SUCCESS",
                 }],
@@ -904,6 +905,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
         prs.get(11)!.head = gitRepo.headRepaired;
         prs.get(11)!.comments.push({
           id: "IC_fix_11",
+          createdAt: new Date().toISOString(),
           body: "Rebased onto dev\n\n🤖 Fixed by Codex — GPT-6 Luna",
         });
         assertEquals(
@@ -1289,6 +1291,7 @@ Deno.test("indeterminate evidence fails closed on affected PR while unrelated PR
             comments: item.comments,
             statusCheckRollup: [{
               __typename: "CheckRun",
+              name: "build",
               status: "COMPLETED",
               conclusion: "SUCCESS",
             }],
@@ -1745,6 +1748,7 @@ Deno.test("contradictory ancestry and non-string status are refused before repai
             comments: [],
             statusCheckRollup: [{
               __typename: "CheckRun",
+              name: "build",
               status: "COMPLETED",
               conclusion: "SUCCESS",
             }],
@@ -2254,6 +2258,7 @@ Deno.test("refreshReviewQueue uses controlled branch failure reasons and never l
             comments: [],
             statusCheckRollup: [{
               __typename: "CheckRun",
+              name: "build",
               status: "COMPLETED",
               conclusion: "SUCCESS",
             }],

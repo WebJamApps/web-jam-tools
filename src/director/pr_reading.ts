@@ -1,9 +1,10 @@
 /**
  * Read what GitHub says about a pull request one field at a time, and compare two such reads.
  * A field is readable or it is not, whatever the other fields hold. Two readable values that differ
- * are a change, and a value that only one read could read shows nothing.
+ * are a change, and a value that only one read could read shows nothing. A list says the same thing
+ * in any order.
  */
-import { ISO_8601_RE, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
+import { isoTimestampMs, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
 import { isBranchName, isCommitSha } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 import type { PullRequest } from "./pull_requests.ts";
@@ -29,6 +30,8 @@ type Field =
  */
 export interface PullRequestReading {
   number: unknown;
+  /** The repository that the pull request belongs to, when the answer names it. */
+  repository?: string;
   fields: Partial<Record<Field, string | null | undefined>>;
 }
 
@@ -44,15 +47,23 @@ const commit = (value: unknown) => isCommitSha(value) ? value : undefined;
 const oneOf = (value: unknown, known: readonly string[]) =>
   typeof value === "string" && known.includes(value) ? value : undefined;
 
-/** GitHub names no repository when the source of a pull request was deleted. */
-function repository(source: unknown, name: unknown): string | undefined {
-  if (source === null) return "deleted";
+/** A GitHub account name. Apps end in `[bot]`, and managed accounts hold an underscore. */
+const login = (value: unknown) =>
+  typeof value === "string" && /^[a-z\d][a-z\d_-]{0,38}(?:\[bot\])?$/i.test(value)
+    ? value
+    : undefined;
+
+function repository(name: unknown): string | undefined {
   try {
     return typeof name === "string" ? issueKey({ repo: name, number: 1 }) : undefined;
   } catch {
     return undefined;
   }
 }
+
+/** GitHub names no repository when the source of a pull request was deleted. */
+const sourceRepository = (source: unknown, name: unknown) =>
+  source === null ? "deleted" : repository(name);
 
 const PENDING = ["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"];
 const FAILED = [
@@ -85,54 +96,64 @@ function entries<T>(value: unknown, read: (raw: unknown) => T | undefined): T[] 
   return result.some((entry) => entry === undefined) ? undefined : result as T[];
 }
 
+/** One spelling for the same entries in any order. Repeated entries all count. */
+const listed = (values: unknown[] | undefined) =>
+  values && JSON.stringify(values.map((value) => JSON.stringify(value)).sort());
+
+/** A check by its name and state, so that two checks which trade states are a change. */
+function check(raw: unknown): { name: string; state: string } | undefined {
+  const item = record(raw), state = checkState(raw);
+  const name = text(item.__typename === "CheckRun" ? item.name : item.context);
+  return name && state ? { name, state } : undefined;
+}
+
 /** The outcome of all checks together. One unreadable check leaves the outcome unknown. */
 export function checksOutcome(value: unknown): "passed" | "failed" | "pending" | "unknown" {
-  const states = entries(value, checkState);
+  const states = entries(value, check)?.map((item) => item.state);
   if (!states?.length) return "unknown";
   return states.includes("failed") ? "failed" : states.includes("pending") ? "pending" : "passed";
 }
 
-/** A review or comment, reduced to what Director uses from it. */
-function finding(raw: unknown): (string | null)[] | undefined {
-  const item = record(raw);
-  const time = item.submittedAt ?? item.createdAt ?? null, on = item.commit ?? null;
-  if (
-    typeof item.body !== "string" ||
-    time !== null &&
-      (typeof time !== "string" || !ISO_8601_RE.test(time) || !Number.isFinite(Date.parse(time))) ||
-    on !== null && !isCommitSha(record(on).oid)
-  ) return undefined;
-  return [item.body, time, on && record(on).oid as string];
+/** A comment, reduced to what Director uses from it. */
+function comment(raw: unknown): unknown[] | undefined {
+  const { body, createdAt } = record(raw), time = isoTimestampMs(createdAt);
+  return typeof body === "string" && time !== undefined ? [body, time] : undefined;
+}
+
+/** A review also names its commit. Only one that its author has not submitted has no time. */
+function review(raw: unknown): unknown[] | undefined {
+  const { body, submittedAt, state, commit: on } = record(raw), oid = commit(record(on).oid);
+  const time = submittedAt === null && state === "PENDING" ? null : isoTimestampMs(submittedAt);
+  return typeof body === "string" && time !== undefined && oid ? [body, time, oid] : undefined;
 }
 
 function findings(value: unknown, kind: "reviews" | "comments"): string | undefined {
-  const read = entries(value, finding);
+  const read = entries(value, kind === "reviews" ? review : comment);
   try {
     // A signed review also needs the exact time that decides which findings are current.
     selectCurrentReviewFindings({ reviews: [], comments: [], [kind]: value });
   } catch {
     return undefined;
   }
-  return read && JSON.stringify(read);
+  return listed(read);
 }
 
 /** Read the answer of `gh pr view`. */
 export function readDetails(details: Record<string, unknown>): PullRequestReading {
-  const states = entries(details.statusCheckRollup, checkState);
   return {
     number: details.number,
     fields: {
       state: oneOf(details.state, ["OPEN", "CLOSED", "MERGED"]),
       head: commit(details.headRefOid),
       headBranch: branch(details.headRefName),
-      headRepository: repository(
+      headRepository: sourceRepository(
         details.headRepository,
         record(details.headRepository).nameWithOwner,
       ),
       baseBranch: branch(details.baseRefName),
       base: commit(details.baseRefOid),
       mergeable: oneOf(details.mergeable, ["MERGEABLE", "CONFLICTING", "UNKNOWN"]),
-      checks: states && JSON.stringify(states),
+      checks: listed(entries(details.statusCheckRollup, check)),
       reviews: findings(details.reviews, "reviews"),
       comments: findings(details.comments, "comments"),
     },
@@ -145,14 +166,15 @@ export function readRest(value: unknown): PullRequestReading {
   const state = oneOf(row.state, ["open", "closed"]);
   return {
     number: row.number,
+    repository: repository(record(base.repo).full_name),
     fields: {
       title: text(row.title),
-      owner: text(record(row.user).login),
+      owner: login(record(row.user).login),
       draft: typeof row.draft === "boolean" ? String(row.draft) : undefined,
       state: state === "closed" && row.merged_at !== null ? "MERGED" : state?.toUpperCase(),
       head: commit(head.sha),
       headBranch: branch(head.ref),
-      headRepository: repository(head.repo, record(head.repo).full_name),
+      headRepository: sourceRepository(head.repo, record(head.repo).full_name),
       baseBranch: branch(base.ref),
       base: commit(base.sha),
     },
@@ -163,29 +185,40 @@ export function readRest(value: unknown): PullRequestReading {
 export function readPullRequest(pr: PullRequest): PullRequestReading {
   return {
     number: pr.number,
+    repository: repository(pr.repository),
     fields: {
       title: text(pr.title),
-      owner: text(pr.owner),
+      owner: login(pr.owner),
       draft: String(pr.draft),
       state: pr.state.toUpperCase(),
       head: commit(pr.head),
       headBranch: pr.headBranch === undefined ? null : branch(pr.headBranch),
-      headRepository: repository(pr.headRepository, pr.headRepository),
+      headRepository: sourceRepository(pr.headRepository, pr.headRepository),
       baseBranch: branch(pr.baseBranch),
       base: commit(pr.base),
     },
   };
 }
 
+/** The same pull request with the source branch that a detail read named, for the next comparison. */
+export function withSourceBranch(pr: PullRequest, details: PullRequestReading): PullRequest {
+  const { headBranch } = details.fields;
+  return headBranch ? { ...pr, headBranch } : pr;
+}
+
 /**
  * Compare the fields that both reads ask for. A proven change counts before anything unreadable, and
- * a field that only one of them could read leaves the comparison unreadable.
+ * a field that only one of them could read leaves the comparison unreadable. An answer about another
+ * pull request says nothing about this one.
  */
 export function compareReadings(
   before: PullRequestReading,
   latest: PullRequestReading,
 ): Comparison {
-  if (latest.number !== before.number) return "unreadable";
+  if (
+    latest.number !== before.number ||
+    before.repository && latest.repository && before.repository !== latest.repository
+  ) return "unreadable";
   const pairs = (Object.keys(before.fields) as Field[])
     .filter((field) => field in latest.fields && before.fields[field] !== null)
     .map((field) => [field, before.fields[field] ?? undefined, latest.fields[field] ?? undefined]);

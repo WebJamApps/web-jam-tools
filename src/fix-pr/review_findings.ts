@@ -31,7 +31,7 @@ export interface SelectedReviewFinding {
 
 const SUMMARY_HEADING_RE = /^## PR Review Summary[ \t]*$/im;
 const REVIEWER_SIGNATURE_RE = /^🤖 Reviewed by \S.*? — \S.*?\s*$/mu;
-export const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const FENCE_OPEN_RE = /^[ \t]*(`{3,})/;
 
 /**
@@ -63,12 +63,25 @@ export function stripFencedCodeBlocks(body: string): string {
   return kept.join("\n");
 }
 
+/**
+ * The time that an ISO-8601 timestamp names, or undefined. `Date.parse` turns February 30 into
+ * March 2, so the date and time as written must come back unchanged.
+ */
+export function isoTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw !== "string" || !ISO_8601_RE.test(raw)) return undefined;
+  const ms = Date.parse(raw), written = raw.slice(0, 19), local = Date.parse(`${written}Z`);
+  return Number.isFinite(ms) && Number.isFinite(local) &&
+      new Date(local).toISOString().slice(0, 19) === written
+    ? ms
+    : undefined;
+}
+
 function parseIsoTimestampMs(raw: unknown, label: string): { timestamp: string; ms: number } {
   if (typeof raw !== "string" || !ISO_8601_RE.test(raw)) {
     throw new Error(`Invalid or missing ${label} ISO-8601 timestamp: ${JSON.stringify(raw)}`);
   }
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) {
+  const ms = isoTimestampMs(raw);
+  if (ms === undefined) {
     throw new Error(`Unparseable ${label} ISO-8601 timestamp: ${JSON.stringify(raw)}`);
   }
   return { timestamp: raw, ms };

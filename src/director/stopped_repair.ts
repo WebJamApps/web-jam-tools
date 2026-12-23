@@ -1,4 +1,5 @@
 /** Revalidate a stopped repair without changing the original pre-edit target check. */
+import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
 import { compareBaseToTip, compareTipToHead } from "./branch_target.ts";
@@ -41,7 +42,7 @@ async function checkoutEvidence(
       stderr: "null",
     }).output();
     if (!result.success) throw new Error("The repair checkout evidence is unreadable");
-    return new TextDecoder().decode(result.stdout).trim();
+    return gitLine(gitText(result.stdout));
   };
   const [branch, head, common, expectedCommon, digest] = await Promise.all([
     git(path, ["symbolic-ref", "--quiet", "--short", "HEAD"]),

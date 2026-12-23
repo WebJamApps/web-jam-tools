@@ -1,4 +1,5 @@
 /** Connect an observed work-issue handoff to its exact live pull request. */
+import { gitLine, gitText } from "./git_output.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import type { Assignment } from "./record.ts";
@@ -48,7 +49,7 @@ export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
     if (!result.success || result.stdout.length > 8 * 1024 * 1024) {
       throw new Error("Worker PR evidence is unavailable");
     }
-    return new TextDecoder().decode(result.stdout).trim();
+    return gitLine(gitText(result.stdout));
   });
   return {
     async stopped(assignment) {

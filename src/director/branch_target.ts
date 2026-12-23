@@ -14,7 +14,6 @@ export const BRANCH_CHECK_REASONS = {
   commitRangeUnreadable: "PR commit range is unreadable",
   commitRangeEmptyOrTruncated: "PR commit range is empty or truncated",
   commitRangeTruncated: "PR commit range is truncated",
-  commitRangeChanged: "PR commit range changed",
   prCommitMalformed: "Pull request commit evidence is malformed",
   prMetadataIncomplete: "The pull request changed or its metadata is incomplete",
   prEvidenceChanged: "Pull request evidence changed during inspection",
@@ -40,7 +39,6 @@ export class BranchCheckError extends Error {
 export class ChangedEvidenceError extends Error {}
 
 const CHANGES: ReadonlySet<BranchCheckFailureCode> = new Set([
-  "commitRangeChanged",
   "prEvidenceChanged",
   "prRefsChanged",
   "prReportedBaseChanged",
@@ -54,6 +52,13 @@ export const isBranchName = (value: unknown): value is string =>
   typeof value === "string" && !/[^!-~\u0080-\u{10ffff}]|[~^:?*[\\]|\.\.|@\{|^-|\.$/u.test(value) &&
   value !== "HEAD" &&
   value.split("/").every((part) => part && !part.startsWith(".") && !part.endsWith(".lock"));
+
+/**
+ * Whether a run may keep this as a branch name. One that Git refuses is kept as well, so that it
+ * blocks only its own pull request, but it must be text and more than ASCII spaces.
+ */
+export const isRecordedBranch = (value: unknown): value is string =>
+  isBranchName(value) || typeof value === "string" && value.trim() !== "";
 
 /** Whether an error reports a change during the reads, which a new read resolves. */
 export const evidenceChanged = (error: unknown): boolean =>
@@ -176,6 +181,7 @@ export function extractCompareCommits(compare: unknown, head: string): string[] 
     return sha;
   });
   if (new Set(commits).size !== commits.length) throw new BranchCheckError("commitMalformed");
-  if (commits.at(-1) !== head) throw new BranchCheckError("commitRangeChanged");
+  // The commits compared are fixed, so another list is malformed and never shows a move.
+  if (commits.at(-1) !== head) throw new BranchCheckError("commitRangeUnreadable");
   return commits;
 }

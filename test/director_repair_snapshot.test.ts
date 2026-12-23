@@ -153,6 +153,27 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     eq(got.workerSession, worker);
     eq(got.pullRequest, 12);
     eq(got.remoteCommit, b);
+    // Git's answers keep Unicode spaces, which are part of a branch name.
+    const source = "\u2003", base = "\u00a0dev\u00a0";
+    const spaced = (local: string) =>
+      repairSnapshot(request, {
+        ...deps,
+        readPr: () => Promise.resolve({ ...pr, headRefName: source, baseRefName: base }),
+        runGit: (args) =>
+          args[0] === "symbolic-ref"
+            ? Promise.resolve({ code: 0, stdout: `${local}\n` })
+            : args[0] === "ls-remote"
+            ? Promise.resolve({
+              code: 0,
+              stdout: `${args.at(-1) === `refs/heads/${base}` ? c : b}\t${args.at(-1)}\n`,
+            })
+            : git(args),
+      });
+    for (const local of [source, "fix-pr/12"]) {
+      const { localBranch, targetBranch } = await spaced(local);
+      eq([localBranch, targetBranch], [local, source]);
+    }
+    await assertRejects(() => spaced("fix-pr/12\u2003"), Error, "local branch");
     for (
       const [command, value, message] of [
         ["symbolic-ref", "other-branch", "local branch"],

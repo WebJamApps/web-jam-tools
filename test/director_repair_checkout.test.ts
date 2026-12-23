@@ -822,6 +822,7 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
                 mergeable: "MERGEABLE",
                 statusCheckRollup: [{
                   __typename: "CheckRun",
+                  name: "build",
                   status: "COMPLETED",
                   conclusion: "SUCCESS",
                 }],

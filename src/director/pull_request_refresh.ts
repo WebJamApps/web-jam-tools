@@ -1,4 +1,5 @@
 /** Reconcile fresh repository PR evidence without inferring closure from list disappearance. */
+import { isBranchName, isRecordedBranch } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 import type { PullRequest } from "./pull_requests.ts";
 
@@ -37,7 +38,9 @@ function validate(pr: PullRequest, repository: string): void {
     !["open", "closed", "merged"].includes(pr.state) || typeof pr.draft !== "boolean" ||
     !pr.title?.trim() || !pr.owner?.trim() || !/^[0-9a-f]{40}$/i.test(pr.head) ||
     !/^[0-9a-f]{40}$/i.test(pr.base) ||
-    !pr.baseBranch || (pr.headRepository !== null && !pr.headRepository?.trim())
+    !isRecordedBranch(pr.baseBranch) ||
+    (pr.headBranch !== undefined && !isRecordedBranch(pr.headBranch)) ||
+    (pr.headRepository !== null && !pr.headRepository?.trim())
   ) throw new Error("Incomplete pull request evidence");
 }
 
@@ -55,6 +58,9 @@ export function validateTrackedPullRequests(
     validate(tracked.pullRequest, repository);
     if (seen.has(tracked.pullRequest.number)) throw new Error("Duplicate tracked item");
     seen.add(tracked.pullRequest.number);
+    if (tracked.baseTip !== undefined && !isBranchName(tracked.pullRequest.baseBranch)) {
+      throw new Error("Invalid tracked target branch");
+    }
     if (tracked.pullRequest.state === "open") {
       const blocked = tracked.obstacle === "base-unreadable" && tracked.baseTip === undefined &&
         tracked.approval === undefined;
@@ -125,6 +131,7 @@ export async function refreshPullRequests(
     }
     let baseTip: string;
     try {
+      if (!isBranchName(pr.baseBranch)) throw new Error("Invalid target branch");
       let read = tips.get(pr.baseBranch);
       if (!read) {
         read = Promise.resolve().then(() => source.baseTip(repository, pr.baseBranch));

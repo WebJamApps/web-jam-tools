@@ -117,7 +117,7 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       draft: false,
       merged_at: null,
       user: { login: "author" },
-      head: { sha: head, repo: { full_name: repo } },
+      head: { sha: head, ref: "feature", repo: { full_name: repo } },
       base: { sha: base, ref: "dev", repo: { full_name: repo } },
     };
     const details = {
@@ -131,7 +131,12 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       mergeable: "MERGEABLE",
       reviews: [],
       comments: [],
-      statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+      statusCheckRollup: [{
+        __typename: "CheckRun",
+        name: "build",
+        status: "COMPLETED",
+        conclusion: "SUCCESS",
+      }],
     };
     const attribution = {
       number: 7,
@@ -437,7 +442,7 @@ for (const scope of ["urgent", "epic"] as const) {
         draft: true,
         merged_at: null,
         user: { login: "author" },
-        head: { sha: head, repo: { full_name: repo } },
+        head: { sha: head, ref: "agy/17-task", repo: { full_name: repo } },
         base: { sha: base, ref: "dev", repo: { full_name: repo } },
       };
       const body = "Closes #17\n\n🤖 Work by Codex — GPT-6.1 Terra";
@@ -475,7 +480,12 @@ for (const scope of ["urgent", "epic"] as const) {
         mergeable: "MERGEABLE",
         reviews: [],
         comments: [],
-        statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+        statusCheckRollup: [{
+          __typename: "CheckRun",
+          name: "build",
+          status: "COMPLETED",
+          conclusion: "SUCCESS",
+        }],
       };
       const compare = {
         base_commit: { sha: base },

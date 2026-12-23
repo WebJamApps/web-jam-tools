@@ -13,7 +13,7 @@ import { issueKey, type IssueRef } from "./discovery.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { modelIdentity, signedSonnet } from "./model_identity.ts";
-import { compareReadings, readDetails, readPullRequest } from "./pr_reading.ts";
+import { compareReadings, readDetails, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
@@ -114,8 +114,11 @@ export function githubPrAttributionSource(): PrAttributionSource {
         if (new Set(prCommits).size !== prCommits.length) {
           throw new Error("PR commit evidence is malformed");
         }
-        if (prCommits.at(-1) !== before.head) {
+        if (!prCommits.includes(before.head)) {
           throw new ChangedEvidenceError("PR commit range changed");
+        }
+        if (prCommits.at(-1) !== before.head) {
+          throw new Error("PR commit evidence is malformed");
         }
         if (before.base !== baseTip) {
           const baseCompare = await ghJson([
@@ -146,8 +149,10 @@ export function githubPrAttributionSource(): PrAttributionSource {
         if (new Set(comments.map((item) => item.id)).size !== comments.length) {
           throw new Error("PR comment evidence is ambiguous");
         }
-        const after = await prs.read(ref.repo, ref.number, before);
-        const confirmed = compareReadings(readPullRequest(before), readPullRequest(after));
+        // The details name the source branch even when the first read left it out.
+        const known = withSourceBranch(before, reading);
+        const after = await prs.read(ref.repo, ref.number, known);
+        const confirmed = compareReadings(readPullRequest(known), readPullRequest(after));
         if (confirmed === "unreadable") throw new Error("PR attribution evidence is incomplete");
         if (
           confirmed === "changed" || await prs.baseTip(ref.repo, before.baseBranch) !== baseTip

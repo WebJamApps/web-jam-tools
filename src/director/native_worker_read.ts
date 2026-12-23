@@ -1,4 +1,5 @@
 /** Worker-only read command for a prepared Codex continuation instruction. */
+import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import { readCodexIdentity, readCodexSession } from "../shared/codex_running_model.ts";
@@ -85,7 +86,7 @@ async function defaultRepairCheckout(
     if (!result.success) {
       throw new DirectorRefusal("unreadable", "The repair checkout evidence is unreadable");
     }
-    return new TextDecoder().decode(result.stdout).trim();
+    return gitLine(gitText(result.stdout));
   };
   const [branch, head, common, expectedCommon, digest] = await Promise.all([
     git(path, ["symbolic-ref", "--quiet", "--short", "HEAD"]),

@@ -727,7 +727,6 @@ Deno.test("a change seen by the check asks for a refresh, and unreadable evidenc
       const error of [
         new BranchCheckError("prRefsChanged"),
         new BranchCheckError("prEvidenceChanged"),
-        new BranchCheckError("commitRangeChanged"),
         new ReportedBaseRefreshError(),
         new ChangedEvidenceError("PR refs changed during attribution"),
       ]
@@ -799,7 +798,11 @@ Deno.test("the queue keeps an older branch that Git allows, and passes one it ca
           mergeable: "MERGEABLE",
           reviews: [],
           comments: [],
-          statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+          statusCheckRollup: [{
+            __typename: "StatusContext",
+            context: "ci/circleci: build",
+            state: "SUCCESS",
+          }],
           ...(++views === 2 ? viewed : {}),
         })
         : args[1].includes("/compare/")
@@ -862,7 +865,13 @@ Deno.test("the queue keeps an older branch that Git allows, and passes one it ca
       viewed of [
         { reviews: [null] },
         { comments: [{ body: 42 }] },
-        { statusCheckRollup: [{ __typename: "StatusContext", state: "FAILURE" }, null] },
+        {
+          statusCheckRollup: [{
+            __typename: "StatusContext",
+            context: "ci/circleci: build",
+            state: "FAILURE",
+          }, null],
+        },
         { headRepository: { nameWithOwner: "../.." } },
       ]
     ) {

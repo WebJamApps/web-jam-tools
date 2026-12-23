@@ -14,7 +14,7 @@ Deno.test("PR attribution adapter verifies complete evidence and rejects changed
       draft: true,
       merged_at: null,
       user: { login: "author" },
-      head: { sha: head, repo: { full_name: repo } },
+      head: { sha: head, ref: "feature", repo: { full_name: repo } },
       base: { sha: base, ref: "dev", repo: { full_name: repo } },
     };
     const details = {
@@ -121,7 +121,7 @@ esac
           { baseRefName: "main" },
           { state: "MERGED" },
           { baseRefOid: first },
-          { commits: [{ oid: head }, { oid: first }] },
+          { commits: [{ oid: first }] },
         ]
       ) {
         await Deno.writeTextFile(`${root}/details`, JSON.stringify({ ...details, ...moved }));
@@ -130,6 +130,7 @@ esac
       // Malformed data would be the same on every read, so it is not a change.
       for (
         const malformed of [
+          { commits: [{ oid: head }, { oid: first }] },
           { commits: [{ oid: first }, { oid: first }, { oid: head }] },
           { commits: [{ oid: head }, { oid: head.toUpperCase() }] },
           { commits: [{ oid: head.toUpperCase() }, { oid: head }] },
@@ -146,9 +147,10 @@ esac
       for (
         const commits of [
           [first, first, head],
+          [head, first],
+          [first],
           [head, head.toUpperCase()],
           [head.toUpperCase(), head],
-          [head, first],
         ]
       ) {
         await Deno.writeTextFile(
@@ -160,7 +162,8 @@ esac
           }),
         );
         const error = await assertRejects(() => source.read(ref), Error);
-        assertEquals(evidenceChanged(error), commits.at(-1) === first);
+        // The commits compared are fixed, so no answer about them shows a move.
+        assert(!evidenceChanged(error));
       }
       // The confirming read follows the same rule as the first one.
       await Deno.writeTextFile(`${root}/compare`, JSON.stringify(compare));

@@ -1,4 +1,5 @@
 /** Worker handoff: preflight, durable intent, launch, then record observed identity. */
+import { gitLine, gitText } from "./git_output.ts";
 import {
   type ClaudeOutcome,
   type ClaudeTurn,
@@ -155,7 +156,7 @@ export async function verifyReservedRepairCheckout(
   }).output();
   if (
     !branch.success || !status.success || status.stdout.length !== 0 ||
-    new TextDecoder().decode(branch.stdout).trim() !== `refs/heads/${target.checkoutBranch}` ||
+    gitLine(gitText(branch.stdout)) !== `refs/heads/${target.checkoutBranch}` ||
     !digest || await fingerprint(target.worktree) !== digest
   ) {
     throw new DirectorRefusal("conflict", "The reserved repair checkout changed before delivery");
