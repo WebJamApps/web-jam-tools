@@ -2,7 +2,8 @@
 import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
-import { compareBaseToTip, compareTipToHead, confirmsSourceBranch } from "./branch_target.ts";
+import { compareBaseToTip, compareTipToHead } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { verifyRepairWorktree } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubQueueSource } from "./queue_source.ts";
@@ -127,15 +128,19 @@ export async function verifyStoppedRepair(
     item.pullRequest.repository.toLowerCase() === assignment.repository.toLowerCase() &&
     item.pullRequest.number === number
   );
-  const originalBranch = claim[0].headBranch ??
-    assignment.handoffs.at(-1)?.verifiedTarget?.branch ?? tracked?.pullRequest.headBranch;
+  const confirmed = new ConfirmedSource(
+    claim[0].headBranch,
+    assignment.handoffs.at(-1)?.verifiedTarget?.branch,
+    action.headBranch,
+    tracked?.pullRequest.headBranch,
+  );
+  const originalBranch = confirmed.branch;
   if (
     !originalBranch || ["dev", "main"].includes(originalBranch) || /^[+-]/.test(originalBranch) ||
     (tracked && (tracked.obstacle ||
-      !confirmsSourceBranch(originalBranch, tracked.pullRequest.headBranch) ||
+      !confirmed.confirms(tracked.pullRequest.headBranch) ||
       tracked.pullRequest.head !== action.head ||
-      tracked.pullRequest.baseBranch !== action.baseBranch)) ||
-    (!tracked && !claim[0].headBranch && !assignment.handoffs.at(-1)?.verifiedTarget?.branch)
+      tracked.pullRequest.baseBranch !== action.baseBranch))
   ) {
     throw new Error("The saved pull request references cannot be verified");
   }

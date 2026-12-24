@@ -1,5 +1,5 @@
 /** Worker-only read command for a prepared Codex continuation instruction. */
-import { confirmsSourceBranch } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
@@ -253,12 +253,17 @@ function verifyReservation(
     item.pullRequest.repository.toLowerCase() === repoLower &&
     item.pullRequest.number === prNumber
   );
-  const originalBranch = claims[0].headBranch ?? handoff.verifiedTarget?.branch ??
-    tracked?.pullRequest.headBranch;
+  const confirmed = new ConfirmedSource(
+    claims[0].headBranch,
+    handoff.verifiedTarget?.branch,
+    action.headBranch,
+    tracked?.pullRequest.headBranch,
+  );
+  const originalBranch = confirmed.branch;
   if (
     !originalBranch || ["dev", "main"].includes(originalBranch) || /^[+-]/.test(originalBranch) ||
     (tracked && (tracked.obstacle ||
-      !confirmsSourceBranch(originalBranch, tracked.pullRequest.headBranch) ||
+      !confirmed.confirms(tracked.pullRequest.headBranch) ||
       tracked.pullRequest.head !== action.head ||
       tracked.pullRequest.baseBranch !== action.baseBranch))
   ) {

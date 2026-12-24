@@ -54,7 +54,7 @@ for (
         draft: false,
         owner: "author",
         headRepository: repo,
-        headBranch: mode === "missing" ? undefined : "feature",
+        headBranch: "feature",
         head,
         base: "f".repeat(40),
         baseBranch: "dev",
@@ -135,6 +135,14 @@ for (
         queueSource: source,
         repairCheckoutDependencies: dependencies,
       });
+      if (mode === "missing") {
+        // Neither the claim nor its run knows the original branch any more.
+        const nameless = await readRun(run.runId, director);
+        assert("record" in nameless);
+        delete nameless.record.repairCheckouts![0].headBranch;
+        delete nameless.record.pullRequests![0].pullRequest.headBranch;
+        await saveRecord(nameless.record, director);
+      }
       if (mode === "advance") {
         const legacy = await readRun(run.runId, director);
         assert("record" in legacy);
@@ -236,12 +244,21 @@ Deno.test("an unused repair is released only for an answer that names its claime
       base: baseTip,
       baseBranch: "dev",
     };
-    const release = async (claimed: string | undefined, names: (string | undefined)[]) => {
+    const release = async (
+      claimed: string | undefined,
+      names: (string | undefined)[],
+      firstHead = live.head,
+    ) => {
       let reads = 0;
       const source = {
         pullRequests: {
           open: () => Promise.reject(new Error("unused")),
-          read: () => Promise.resolve({ ...live, headBranch: names[reads++] }),
+          read: () =>
+            Promise.resolve({
+              ...live,
+              ...(reads ? {} : { head: firstHead }),
+              headBranch: names[reads++],
+            }),
           baseTip: () => Promise.resolve(baseTip),
         },
         checkout: () => Promise.resolve(digest),
@@ -283,6 +300,12 @@ Deno.test("an unused repair is released only for an answer that names its claime
     };
     assertEquals(await release("feature", ["feature"]), true);
     assertEquals(await release("feature", [undefined, "feature"]), true);
+    // The answer without a name still shows that the head moved between the two reads.
+    await assertRejects(
+      () => release("feature", [undefined, "feature"], "9".repeat(40)),
+      Error,
+      "changed",
+    );
     for (
       const [claimed, ...names] of [
         ["feature", undefined, undefined],
@@ -1035,6 +1058,29 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
         Error,
         "cannot be released",
       );
+    }
+    // Without a readable name in the claim, only the tracked one shows what it was made for.
+    for (const claimed of [undefined, "feature..bad"]) {
+      for (const [tracked, named] of [["feature", "renamed"], [undefined, "feature"]]) {
+        const older = structuredClone(afterCrash.record);
+        older.repairCheckouts![0].headBranch = claimed;
+        older.pullRequests!.find((item) => item.pullRequest.number === number)!
+          .pullRequest.headBranch = tracked;
+        await assertRejects(
+          () =>
+            releaseUnusedRepairCheckout(
+              run.runId,
+              older,
+              claimId,
+              mkPr(number, newHead, newTip, named!),
+              newTip,
+              () => Promise.resolve(),
+              director,
+            ),
+          Error,
+          "cannot be released",
+        );
+      }
     }
 
     // 2. Reconcile twice -> exactly 1 release; second call finds saved result without rewriting.

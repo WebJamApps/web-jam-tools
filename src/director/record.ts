@@ -9,6 +9,7 @@
  * `run.ts`. A record that fails validation is unreadable, and an unreadable record decides nothing.
  */
 import { decideContinuation } from "./continuation.ts";
+import { isBranchName } from "./branch_target.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
@@ -293,6 +294,8 @@ export interface Assignment {
   };
   prAction?: {
     head: string;
+    /** The source branch that was inspected for this handoff. Older actions do not have it. */
+    headBranch?: string;
     baseBranch: string;
     baseTip: string;
     promptDigest: string;
@@ -1324,6 +1327,9 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       fail(`${where}.prAction.worktreeDigest`, "must be a SHA-256 digest");
     }
     text(value.prAction.baseBranch, `${where}.prAction.baseBranch`);
+    if (value.prAction.headBranch !== undefined && !isBranchName(value.prAction.headBranch)) {
+      fail(`${where}.prAction.headBranch`, "must be a branch name");
+    }
     const action = oneOf(value.prAction.action, [
       "review",
       "fix-small",
@@ -2827,7 +2833,7 @@ export function addTransferIntent(
     if (
       !before || !after || request.pullRequest?.number !== previous.pullRequest?.number ||
       after.head !== before.head || after.baseTip !== before.baseTip ||
-      after.baseBranch !== before.baseBranch ||
+      after.headBranch !== before.headBranch || after.baseBranch !== before.baseBranch ||
       after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
       after.action !== before.action || after.reviewer !== before.reviewer ||
       after.launchConsumed !== undefined

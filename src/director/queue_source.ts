@@ -1,12 +1,8 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
 import { gitLine, gitText } from "./git_output.ts";
 import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
-import {
-  BranchCheckError,
-  confirmsSourceBranch,
-  isBranchName,
-  ReportedBaseRefreshError,
-} from "./branch_target.ts";
+import { BranchCheckError, isBranchName, ReportedBaseRefreshError } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
@@ -156,7 +152,7 @@ export function githubQueueSource(
         // The first read may leave out the source branch. The last check below then has to confirm it.
         const mayBeSource = (claim: { headBranch?: string }) =>
           !isBranchName(pullRequest.headBranch) ||
-          confirmsSourceBranch(claim.headBranch, pullRequest.headBranch);
+          new ConfirmedSource(claim.headBranch).confirms(pullRequest.headBranch);
         const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
           mayBeSource(checkout.claim) &&
@@ -495,7 +491,7 @@ export function githubQueueSource(
             ? checkout!.claim
             : consumedCheckout;
           const named = known.headBranch ?? latest.headBranch;
-          if (!confirmsSourceBranch(claimed?.headBranch, named)) {
+          if (!new ConfirmedSource(claimed?.headBranch).confirms(named)) {
             throw new BranchCheckError(
               isBranchName(named) ? "prRefsChanged" : "prMetadataIncomplete",
             );

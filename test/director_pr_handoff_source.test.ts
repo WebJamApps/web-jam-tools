@@ -69,6 +69,7 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -84,8 +85,8 @@ Deno.test("production handoff accepts only a review of its captured head and bas
           named.length
             ? { ...pr, headBranch: named.shift() }
             : ++reads % 2
-            ? { ...pr, headBranch: "feature" }
-            : pr,
+            ? pr
+            : { ...pr, headBranch: undefined },
         ),
       baseTip: () => Promise.resolve(base),
     };
@@ -164,7 +165,7 @@ Deno.test("production handoff accepts only a review of its captured head and bas
           JSON.stringify({
             number: 7,
             state: "OPEN",
-            headRefName: "feature",
+            headRefName: pr.headBranch,
             headRefOid: head,
             headRepository: { nameWithOwner: repo },
             baseRefName: "dev",
@@ -247,12 +248,26 @@ Deno.test("production handoff accepts only a review of its captured head and bas
         `${answers}`,
       );
     }
+    // Every answer and the list itself agree on a new name, which the review was not prepared on.
+    const renameTo = async (name: string) => {
+      pr.headBranch = name;
+      named = [];
+      reads = 0;
+      await refreshPullRequestRun(run.runId, prs, director);
+    };
+    await renameTo("renamed");
+    await assertRejects(
+      () => finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director),
+      Error,
+    );
+    await renameTo("feature");
     assertEquals(
       (await finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director)).status,
       "completed",
     );
     const saved = await readRun(run.runId, director);
     if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.assignments[0].prAction?.headBranch, "feature");
     const partialBody = "Findings from the assigned worker\n🤖 Reviewed by Codex — GPT-6.3 Astra";
     const withPost = structuredClone(saved.record);
     withPost.reviewPosts![0].bodyDigest = await invocationDigest(partialBody);
@@ -336,6 +351,7 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -587,6 +603,7 @@ Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -821,6 +838,7 @@ async function astraPr(fixture: DirectorFixture) {
     draft: false,
     owner: "author",
     headRepository: repo,
+    headBranch: "feature",
     head,
     base,
     baseBranch: "dev",

@@ -3,8 +3,8 @@ import { gitLine, gitText } from "./git_output.ts";
 import { dirname, join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
-import { compareBaseToTip, confirmsSourceBranch, isBranchName } from "./branch_target.ts";
-import { readConfirming } from "./pull_request_refresh.ts";
+import { compareBaseToTip, isBranchName } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { reviewQueue } from "./review_queue.ts";
@@ -19,6 +19,7 @@ import {
   releaseRecoveryHold,
   releaseUnusedRepairCheckout,
   reserveRepairCheckout,
+  savedClaimSource,
 } from "./run.ts";
 import {
   type Assignment,
@@ -214,7 +215,7 @@ export async function prepareRepairCheckout(
     pr.headRepository?.toLowerCase() !== repository.toLowerCase() ||
     !["repair-base", "fix-small", "fix-implementer"].includes(action ?? "") ||
     initial.activeAuthor !== false || initial.repairInProgress !== false ||
-    initial.repairAccess !== "allowed" ||
+    initial.repairAccess !== "allowed" || !isBranchName(pr.headBranch) ||
     !/^[0-9a-f]{40}$/i.test(pr.head) || !initial.currentBaseTip ||
     !/^[0-9a-f]{40}$/i.test(initial.currentBaseTip)
   ) {
@@ -229,7 +230,7 @@ export async function prepareRepairCheckout(
     repository,
     number,
     head: pr.head,
-    ...(pr.headBranch ? { headBranch: pr.headBranch } : {}),
+    headBranch: pr.headBranch,
     baseBranch: pr.baseBranch,
     ...(pr.draft ? { draft: true as const } : {}),
     ...(initial.draftAuthor ? { draftAuthor: initial.draftAuthor } : {}),
@@ -253,18 +254,14 @@ export async function prepareRepairCheckout(
       options,
       dependencies,
     );
+    const confirmed = new ConfirmedSource(claim.headBranch);
     const check = async () => {
-      const live = await readConfirming(
-        source.pullRequests!,
-        repository,
-        number,
-        claim.headBranch,
-      );
+      const live = await confirmed.read(source.pullRequests!, repository, number);
       if (
         live.repository.toLowerCase() !== repository.toLowerCase() || live.number !== number ||
         live.state !== "open" || live.draft !== (claim.draft === true) ||
         live.head !== claim.head ||
-        !confirmsSourceBranch(claim.headBranch, live.headBranch) ||
+        !confirmed.confirms(live.headBranch) ||
         live.baseBranch !== claim.baseBranch ||
         live.headRepository?.toLowerCase() !== repository.toLowerCase() ||
         await source.pullRequests!.baseTip(repository, claim.baseBranch) !== claim.baseTip
@@ -452,17 +449,13 @@ export function liveUnusedRepairRelease(
     if (!source.pullRequests || claims?.length !== 1) return false;
     const claim = claims[0];
     // Only the branch that the claim saved can show that the new head belongs to this repair.
-    if (!isBranchName(claim.headBranch)) return false;
-    const live = await readConfirming(
-      source.pullRequests,
-      repository,
-      number,
-      claim.headBranch,
-    );
+    const confirmed = new ConfirmedSource(claim.headBranch);
+    if (!confirmed.branch) return false;
+    const live = await confirmed.read(source.pullRequests, repository, number);
     if (
       live.state !== "open" || live.repository.toLowerCase() !== repository.toLowerCase() ||
       live.number !== number || live.headRepository?.toLowerCase() !== repository.toLowerCase() ||
-      live.headBranch !== claim.headBranch ||
+      !confirmed.confirms(live.headBranch) ||
       live.baseBranch !== claim.baseBranch ||
       live.draft !== !!claim.draft || live.head === claim.head
     ) return false;
@@ -515,6 +508,12 @@ export async function reconcileRepairCheckout(
   ) {
     throw new Error("The interrupted repair checkout is unavailable");
   }
+  // An older claim may have no readable name. Its run then has to know the original branch, because
+  // any live name would otherwise look right.
+  const confirmed = savedClaimSource(record, claim);
+  if (!confirmed.branch) {
+    throw new Error("The original source branch of the repair checkout cannot be established");
+  }
   const safeToCancel = async () => {
     const home = (options.env ?? ((name: string) => Deno.env.get(name)))("HOME"),
       repo = claim.repository.split("/")[1];
@@ -536,7 +535,7 @@ export async function reconcileRepairCheckout(
       pr.repository.toLowerCase() !== claim.repository.toLowerCase() ||
       pr.number !== claim.number ||
       pr.state !== "open" || pr.draft !== (claim.draft === true) || pr.head !== claim.head ||
-      !confirmsSourceBranch(claim.headBranch, pr.headBranch) ||
+      !confirmed.confirms(pr.headBranch) ||
       pr.baseBranch !== claim.baseBranch ||
       pr.headRepository?.toLowerCase() !== claim.repository.toLowerCase() ||
       (!item.currentBaseTip ||
@@ -560,7 +559,7 @@ export async function reconcileRepairCheckout(
       );
       if (
         !tracked || tracked.obstacle || tracked.pullRequest.baseBranch !== claim.baseBranch ||
-        !confirmsSourceBranch(tracked.pullRequest.headBranch, rawBefore.pullRequest.headBranch)
+        !confirmed.confirms(rawBefore.pullRequest.headBranch)
       ) {
         throw new Error("The original repair references cannot be verified");
       }
@@ -569,12 +568,7 @@ export async function reconcileRepairCheckout(
       preloaded?: Awaited<ReturnType<QueueSource["inspect"]>>,
     ) => {
       const [live, item] = await Promise.all([
-        readConfirming(
-          source.pullRequests!,
-          claim.repository,
-          claim.number,
-          claim.headBranch,
-        ),
+        confirmed.read(source.pullRequests!, claim.repository, claim.number),
         preloaded ? Promise.resolve(preloaded) : source.inspect(claim.repository, claim.number),
       ]);
       const liveTip = await source.pullRequests!.baseTip(claim.repository, live.baseBranch);
@@ -588,11 +582,10 @@ export async function reconcileRepairCheckout(
         !/^[0-9a-f]{40}$/i.test(liveTip) ||
         live.baseBranch !== claim.baseBranch ||
         live.headRepository?.toLowerCase() !== claim.repository.toLowerCase() ||
-        !confirmsSourceBranch(claim.headBranch, live.headBranch) ||
+        !confirmed.confirms(live.headBranch) ||
         pr.repository.toLowerCase() !== live.repository.toLowerCase() ||
         pr.number !== live.number || pr.state !== live.state || pr.draft !== live.draft ||
-        pr.head !== live.head || !confirmsSourceBranch(pr.headBranch, live.headBranch) ||
-        !confirmsSourceBranch(claim.headBranch, pr.headBranch) ||
+        pr.head !== live.head || !confirmed.confirms(pr.headBranch) ||
         pr.baseBranch !== live.baseBranch || pr.base !== live.base ||
         pr.headRepository !== live.headRepository ||
         item.currentBaseTip !== liveTip ||
@@ -736,10 +729,8 @@ export async function reconcileRepairCheckout(
     const original = tracked?.pullRequest, live = before.pullRequest;
     const tip = before.currentBaseTip!;
     if (
-      !tracked || tracked.obstacle || !(original?.headBranch ?? claim.headBranch) ||
-      !live.headBranch || !confirmsSourceBranch(original?.headBranch, live.headBranch) ||
+      !tracked || tracked.obstacle || !confirmed.confirms(live.headBranch) ||
       original?.head !== claim.head ||
-      !confirmsSourceBranch(claim.headBranch, live.headBranch) ||
       original.baseBranch !== claim.baseBranch || original.state !== "open" ||
       original.headRepository?.toLowerCase() !== live.headRepository?.toLowerCase() ||
       !source.pullRequests.compare || !claim.digest

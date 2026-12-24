@@ -1,8 +1,8 @@
 /** Capture a stopped PR repair worker's new checkout without trusting its report. */
-import { confirmsSourceBranch } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { githubPullRequests } from "./pull_requests.ts";
-import { type PullRequestSource, readConfirming } from "./pull_request_refresh.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { activeAssignment, type Assignment } from "./record.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
@@ -73,7 +73,11 @@ export async function observePrWorktree(
     claim.baseBranch === action.baseBranch
   );
   if (claims.length !== 1) throw new Error("A matching guarded repair checkout claim is required");
-  const sourceBranch = assignment.handoffs.at(-1)?.verifiedTarget?.branch ?? claims[0].headBranch;
+  const confirmed = new ConfirmedSource(
+    action.headBranch,
+    assignment.handoffs.at(-1)?.verifiedTarget?.branch,
+    claims[0].headBranch,
+  );
   const inspect = async () => {
     if (!await source.stopped(assignment)) {
       throw new Error("The PR repair worker is not verified stopped");
@@ -85,11 +89,10 @@ export async function observePrWorktree(
       assignment.worktree!,
       head,
     );
-    const pr = await readConfirming(
+    const pr = await confirmed.read(
       source.pullRequests,
       assignment.repository,
       assignment.pullRequest!.number,
-      sourceBranch,
     );
     const base = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     if (
@@ -97,7 +100,7 @@ export async function observePrWorktree(
       pr.number !== assignment.pullRequest!.number ||
       pr.state !== "open" ||
       pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
-      !confirmsSourceBranch(sourceBranch, pr.headBranch) ||
+      !confirmed.confirms(pr.headBranch) ||
       pr.baseBranch !== action.baseBranch || base !== action.baseTip ||
       ![action.head, head].includes(pr.head) ||
       !/^[0-9a-f]{64}$/i.test(digest) || await source.head(assignment.worktree!) !== head

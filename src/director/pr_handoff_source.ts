@@ -1,12 +1,7 @@
 /** Production evidence for a guarded, independent PR review handoff. */
 import { launchReservations } from "./codex_reservation_override.ts";
 import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
-import {
-  ChangedEvidenceError,
-  compareBaseToTip,
-  isBranchName,
-  isCommitSha,
-} from "./branch_target.ts";
+import { ChangedEvidenceError, compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
 import {
@@ -36,10 +31,11 @@ import {
   ContributorJudgmentError,
   type PrAttributionSource,
 } from "./pr_attribution.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import type { PrHandoffSource, PrSelection } from "./pr_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubPullRequests } from "./pull_requests.ts";
-import { type PullRequestSource, readConfirming } from "./pull_request_refresh.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible, reviewRank } from "./reviewer_eligibility.ts";
@@ -854,14 +850,16 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         !contributors.length ||
         !reviewerEligible(contributors[0], assignment.worker.model, contributors.slice(1), ranks)
       ) throw new Error("The reviewer is not independent");
+      const confirmed = new ConfirmedSource(action.headBranch, item.pullRequest.headBranch);
       for (let attempt = 0; attempt < 2; attempt++) {
-        const before = await prs.read(assignment.repository, assignment.number);
+        const before = await confirmed.read(prs, assignment.repository, assignment.number);
         const beforeBase = await prs.baseTip(assignment.repository, action.baseBranch);
         if (
           before.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
           before.number !== assignment.number || before.head !== action.head ||
           before.state !== "open" || before.baseBranch !== action.baseBranch ||
           before.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
+          !confirmed.confirms(before.headBranch) ||
           !isCommitSha(before.base) || beforeBase !== action.baseTip
         ) throw new Error("The reviewed refs changed");
         const details: unknown = JSON.parse(
@@ -886,8 +884,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         if (
           result.number !== assignment.number || result.state !== "OPEN" ||
           result.headRefOid !== action.head || result.baseRefName !== action.baseBranch ||
-          !isBranchName(result.headRefName) ||
-          (before.headBranch !== undefined && result.headRefName !== before.headBranch) ||
+          !confirmed.confirms(result.headRefName) ||
           typeof headRepo !== "string" ||
           headRepo.toLowerCase() !== assignment.repository.toLowerCase() ||
           !isCommitSha(result.baseRefOid) ||
@@ -941,19 +938,14 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         if (posts.length !== 1 || posts[0].bodyDigest !== await invocationDigest(review.body)) {
           throw new Error("The guarded worker post is not verified");
         }
-        const latest = await readConfirming(
-          prs,
-          assignment.repository,
-          assignment.number,
-          result.headRefName,
-        );
+        const latest = await confirmed.read(prs, assignment.repository, assignment.number);
         const base = await prs.baseTip(assignment.repository, action.baseBranch);
         if (
           latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
           latest.number !== assignment.number || latest.head !== action.head ||
           latest.state !== "open" || latest.baseBranch !== action.baseBranch ||
           latest.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
-          latest.headBranch !== result.headRefName || base !== action.baseTip
+          !confirmed.confirms(latest.headBranch) || base !== action.baseTip
         ) throw new Error("The reviewed refs changed");
         if (latest.base !== before.base) {
           if (attempt === 0) continue;

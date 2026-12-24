@@ -92,6 +92,7 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -194,11 +195,12 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
     };
-    let currentHead = head, calls = 0;
+    let currentHead = head, currentBranch: string | undefined = "feature", calls = 0;
     const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
     const source = {
       pullRequests: {
@@ -208,7 +210,7 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
       },
       inspect: () =>
         Promise.resolve({
-          pullRequest: { ...pr, head: currentHead },
+          pullRequest: { ...pr, head: currentHead, headBranch: currentBranch },
           currentBaseTip: base,
           activeAuthor: false,
           repairInProgress: false,
@@ -276,6 +278,27 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
     );
     assertEquals(calls, 0);
     currentHead = head;
+    for (currentBranch of ["renamed", "feature..bad", undefined]) {
+      await assertRejects(
+        () =>
+          launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
+            director: options,
+            launchClaude: launch,
+          }),
+        Error,
+        "changed",
+      );
+      assertEquals(calls, 0);
+      // Nor can such an answer prepare a handoff.
+      if (currentBranch !== "renamed") {
+        await assertRejects(
+          () => preparePrHandoff(run.runId, target, source, options),
+          Error,
+          "source branch",
+        );
+      }
+    }
+    currentBranch = "feature";
     remaining = 0;
     await assertRejects(
       () =>
@@ -318,6 +341,7 @@ Deno.test("Claude PR launch records pre-start busy refusal without consuming and
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -463,6 +487,7 @@ Deno.test("Antigravity PR launch preserves durable wrapper refusal and holds pos
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",

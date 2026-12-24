@@ -25,7 +25,7 @@ import {
   type VerifiedRepairTarget,
   type WorkerRef,
 } from "./record.ts";
-import { type PullRequestSource, readConfirming } from "./pull_request_refresh.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
@@ -35,7 +35,8 @@ import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check
 import { CODEX_LABELS, resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
-import { confirmsSourceBranch } from "./branch_target.ts";
+import { isBranchName } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
@@ -148,12 +149,16 @@ export async function finishPrHandoff(
   } catch {
     throw new DirectorRefusal("unreadable", "The worker or PR result cannot be verified");
   }
+  // Every read has to confirm the source branch that this handoff was prepared or verified on.
+  const confirmed = new ConfirmedSource(
+    action.headBranch,
+    assignment.handoffs.at(-1)?.verifiedTarget?.branch,
+  );
   if (
     !stopped || item.activeAuthor !== false || item.repairInProgress !== false ||
     item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
     item.pullRequest.number !== prNumber || item.pullRequest.state !== "open" ||
-    (assignment.handoffs.at(-1)?.verifiedTarget &&
-      item.pullRequest.headBranch !== assignment.handoffs.at(-1)?.verifiedTarget?.branch) ||
+    !confirmed.confirms(item.pullRequest.headBranch) ||
     item.pullRequest.baseBranch !== action.baseBranch || item.currentBaseTip !== action.baseTip ||
     !item.review || item.review.head !== item.pullRequest.head ||
     item.review.baseTip !== item.currentBaseTip ||
@@ -162,9 +167,6 @@ export async function finishPrHandoff(
   ) {
     throw new DirectorRefusal("conflict", "The worker or current PR checks are incomplete");
   }
-  // Every later read has to confirm the source branch that the handoff or this inspection verified.
-  const sourceBranch = assignment.handoffs.at(-1)?.verifiedTarget?.branch ??
-    item.pullRequest.headBranch;
   const decision =
     reviewQueue([{ ...item, activeAuthor: false, repairInProgress: false }]).items[0];
   let receipt: {
@@ -195,12 +197,7 @@ export async function finishPrHandoff(
       let latest: Awaited<ReturnType<PullRequestSource["read"]>>;
       let base: string;
       try {
-        latest = await readConfirming(
-          source.pullRequests,
-          assignment.repository,
-          prNumber,
-          sourceBranch,
-        );
+        latest = await confirmed.read(source.pullRequests, assignment.repository, prNumber);
         base = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
       } catch {
         throw new DirectorRefusal("unreadable", "The reviewed references cannot be reread");
@@ -209,7 +206,7 @@ export async function finishPrHandoff(
         latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
         latest.number !== prNumber || latest.state !== "open" ||
         latest.head !== action.head || latest.baseBranch !== action.baseBranch ||
-        !confirmsSourceBranch(sourceBranch, latest.headBranch) ||
+        !confirmed.confirms(latest.headBranch) ||
         base !== action.baseTip
       ) {
         throw new DirectorRefusal(
@@ -233,7 +230,7 @@ export async function finishPrHandoff(
       throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
     }
     const prs = source.pullRequests;
-    const reread = () => readConfirming(prs, assignment.repository, prNumber, sourceBranch);
+    const reread = () => confirmed.read(prs, assignment.repository, prNumber);
     const latest = await reread();
     const latestBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     const checkout = await source.checkout(
@@ -252,7 +249,7 @@ export async function finishPrHandoff(
     );
     if (
       latest.state !== "open" || latest.head !== item.pullRequest.head ||
-      !confirmsSourceBranch(sourceBranch, latest.headBranch) ||
+      !confirmed.confirms(latest.headBranch) ||
       latest.baseBranch !== action.baseBranch || latestBase !== action.baseTip ||
       compareReadings(readPullRequest(latest), readPullRequest(after)) !== "same" ||
       afterBase !== latestBase ||
@@ -412,6 +409,12 @@ export async function preparePrHandoff(
     if (!/^[0-9a-f]{64}$/i.test(digest) || !item.currentBaseTip) {
       throw new DirectorRefusal("unreadable", "Checkout or base evidence is unreadable");
     }
+    if (!isBranchName(item.pullRequest.headBranch)) {
+      throw new DirectorRefusal(
+        "unreadable",
+        "The source branch of the pull request is unreadable",
+      );
+    }
     return { item, selection, digest };
   };
   let initial: Awaited<ReturnType<typeof inspect>>;
@@ -428,6 +431,7 @@ export async function preparePrHandoff(
     `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
   const action = {
     head: initial.item.pullRequest.head,
+    headBranch: initial.item.pullRequest.headBranch,
     baseBranch: initial.item.pullRequest.baseBranch,
     baseTip: initial.item.currentBaseTip!,
     worktree: target.worktree,
@@ -536,6 +540,7 @@ export async function launchPrHandoff(
     item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
     item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
     item.pullRequest.head !== action.head || item.pullRequest.baseBranch !== action.baseBranch ||
+    !new ConfirmedSource(action.headBranch).confirms(item.pullRequest.headBranch) ||
     item.currentBaseTip !== action.baseTip || fingerprint !== action.worktreeDigest ||
     decision.action !== action.action || !selection || selection.eligible !== true ||
     selection.workerSettingsVerified !== true ||

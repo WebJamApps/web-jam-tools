@@ -10,7 +10,7 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
-import { confirmsSourceBranch } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CodexWorkerIdentity,
@@ -1817,6 +1817,15 @@ export function holdsRepair(
     );
 }
 
+/** The source branch of a checkout claim, from the name it saved and the one its run tracks. */
+export function savedClaimSource(record: RunRecord, claim: RepairCheckout): ConfirmedSource {
+  const tracked = record.pullRequests?.find((item) =>
+    item.pullRequest.repository.toLowerCase() === claim.repository.toLowerCase() &&
+    item.pullRequest.number === claim.number
+  );
+  return new ConfirmedSource(claim.headBranch, tracked?.pullRequest.headBranch);
+}
+
 /**
  * Retire one unused checkout reservation when the PR's source head changed, while excluding
  * competing owners, possible launches, unpublished local work and outstanding writes.
@@ -1841,6 +1850,7 @@ export function releaseUnusedRepairCheckout(
         );
       }
       const original = expected.repairCheckouts?.find((item) => item.id === claimId);
+      const sourceBranch = original && savedClaimSource(expected, original);
       if (
         !original || !["reserved", "fetching", "creating", "created"].includes(original.status) ||
         (original.status === "created" && !original.digest) ||
@@ -1850,7 +1860,7 @@ export function releaseUnusedRepairCheckout(
         live.baseBranch !== original.baseBranch ||
         live.draft !== (original.draft === true) ||
         live.headRepository?.toLowerCase() !== original.repository.toLowerCase() ||
-        !confirmsSourceBranch(original.headBranch, live.headBranch) ||
+        !sourceBranch?.branch || !sourceBranch.confirms(live.headBranch) ||
         !/^[0-9a-f]{40}$/i.test(live.head) || live.head === original.head ||
         !/^[0-9a-f]{40}$/i.test(tip)
       ) {
@@ -1998,7 +2008,7 @@ export function reserveRepairCheckout(
             !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
             tracked.pullRequest.draft !== (claim.draft === true) ||
             tracked.pullRequest.head !== claim.head ||
-            !confirmsSourceBranch(tracked.pullRequest.headBranch, claim.headBranch) ||
+            !savedClaimSource(record, claim).confirms(claim.headBranch) ||
             tracked.pullRequest.baseBranch !== claim.baseBranch || tracked.baseTip !== claim.baseTip
           ) {
             throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
@@ -2101,6 +2111,7 @@ export function claimPullRequestAction(
             checkout.digest !== request.prAction!.worktreeDigest ||
             checkout.head !== request.prAction!.head ||
             checkout.baseTip !== request.prAction!.baseTip ||
+            new ConfirmedSource(checkout.headBranch, request.prAction!.headBranch).conflicts ||
             checkout.baseBranch !== request.prAction!.baseBranch)
         ) {
           throw new DirectorRefusal("conflict", `${key} has a different active checkout claim`);
@@ -2134,7 +2145,8 @@ export function claimPullRequestAction(
           if (
             !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
             tracked.pullRequest.head !== request.prAction!.head ||
-            !confirmsSourceBranch(checkout?.headBranch, tracked.pullRequest.headBranch) ||
+            !new ConfirmedSource(request.prAction!.headBranch, checkout?.headBranch)
+              .confirms(tracked.pullRequest.headBranch) ||
             tracked.pullRequest.baseBranch !== request.prAction!.baseBranch ||
             tracked.baseTip !== request.prAction!.baseTip
           ) {
