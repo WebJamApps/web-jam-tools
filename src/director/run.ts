@@ -295,7 +295,10 @@ function matchingRunId(
     );
   }
   const saved = matches[0]?.scope;
-  if (saved?.kind === "prs" && scope.kind === "prs" && saved.order !== scope.order) {
+  if (
+    saved?.kind === "prs" && scope.kind === "prs" && saved.order !== scope.order &&
+    !(saved.order === undefined && scope.order === "oldest-first")
+  ) {
     throw new DirectorRefusal(
       "conflict",
       `${describeScope(saved)} is already under way in a different order. Which order do you want?`,
@@ -811,6 +814,8 @@ async function takeControl(
       if (record.status === "complete") {
         throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
       }
+      // The saved order may have changed while waiting for the run lock.
+      if (requested) matchingRunId([{ runId: resumeId, record }], requested);
       const same = sameCoordinator(record.coordinator, identity) &&
         record.coordinator.invocation?.messageId === call.messageId &&
         record.coordinator.invocation.timestamp === call.timestamp &&
@@ -883,6 +888,11 @@ async function takeControl(
         },
         nowIso(options),
       );
+      // Only a verified, newer explicit request may add an order to a legacy run.
+      if (
+        next.scope.kind === "prs" && next.scope.order === undefined &&
+        requested?.kind === "prs" && requested.order === "oldest-first"
+      ) next.scope = { ...next.scope, order: requested.order };
       if (options.markRecovery) next.recoveryPending = crypto.randomUUID();
       return {
         kind: "resumed",
