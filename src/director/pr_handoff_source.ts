@@ -718,6 +718,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
                 : `Resolved by verified ${name} capacity reading.`;
             },
             options,
+            record.coordinator,
           );
         }
         if (eligible && supported) {

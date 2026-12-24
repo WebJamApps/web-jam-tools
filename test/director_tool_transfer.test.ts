@@ -13,8 +13,11 @@ import { resumeAndReconcile } from "../src/director/recovery.ts";
 import {
   claimAssignment,
   type DirectorOptions,
+  recordAllowanceQuestion,
   recordApproval,
+  refreshPullRequestRun,
   resumeRun,
+  retireAllowanceQuestions,
   startOrResumeRun,
   startRun,
   updateRun,
@@ -324,6 +327,100 @@ for (const [from, first, to, second] of DIRECTIONS) {
       assertEquals([owner(await saved(a, runId))[2], await ready()], [3, []]);
       await refreshDirectorDiscovery(runId, discoverFixture, a.options());
       assertEquals(await ready(), [`${REPO}#2355`.toLowerCase()]);
+    }));
+
+  Deno.test(`pull requests read by ${from} are refused after the run went to ${to} and back`, () =>
+    withDirectorFixture(async (fx) => {
+      const [, said, scope] = SCOPES[2];
+      const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+      await a.ask(said);
+      const { runId } = await startRun(scope, a.options());
+      const away = async () => {
+        for (const host of [b, a]) {
+          await host.ask(said);
+          await startOrResumeRun(scope, host.options());
+        }
+      };
+      const pr = {
+        repository: REPO,
+        number: 7,
+        title: "Fix",
+        url: `https://github.com/${REPO}/pull/7`,
+        draft: false,
+        state: "open" as const,
+        head: "a".repeat(40),
+        headBranch: "feature",
+        headRepository: REPO,
+        baseBranch: "dev",
+        owner: "JoshuaVSherman",
+        base: "b".repeat(40),
+        createdAt: "2026-12-24T00:00:00Z",
+      };
+      const list = (open: () => Promise<typeof pr[]>) => ({
+        open,
+        read: () => Promise.resolve(pr),
+        baseTip: () => Promise.resolve("b".repeat(40)),
+      });
+      const full = list(() => Promise.resolve([pr]));
+      await assertRejects(
+        () =>
+          refreshPullRequestRun(
+            runId,
+            list(async () => {
+              await away();
+              await refreshPullRequestRun(runId, list(() => Promise.resolve([])), a.options());
+              return [pr];
+            }),
+            a.options(),
+          ),
+        Error,
+        "changed hands",
+      );
+      assertEquals((await saved(a, runId)).pullRequests, []);
+      await refreshPullRequestRun(runId, full, a.options());
+      const before = await saved(a, runId);
+      await assertRejects(
+        () =>
+          refreshReviewQueue(
+            runId,
+            {
+              pullRequests: full,
+              inspect: async () => {
+                await away();
+                throw new Error("unreadable");
+              },
+            },
+            undefined,
+            a.options(),
+          ),
+        Error,
+        "changed hands",
+      );
+      const after = await saved(a, runId);
+      assertEquals([after.reviewQueue, after.reviewReceipts], [
+        before.reviewQueue,
+        before.reviewReceipts,
+      ]);
+      assertEquals(owner(after)[2], 5);
+    }));
+
+  Deno.test(`capacity read by ${from} is refused after the run went to ${to} and back`, () =>
+    withDirectorFixture(async (fx) => {
+      const [, said, scope] = SCOPES[0];
+      const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+      await a.ask(said);
+      const { runId } = await startRun(scope, a.options());
+      const began = (await saved(a, runId)).coordinator;
+      for (const host of [b, a]) {
+        await host.ask(said);
+        await startOrResumeRun(scope, host.options());
+      }
+      await recordAllowanceQuestion(runId, "codex", "Is Codex usable?", a.options());
+      const retire = (since: typeof began) =>
+        retireAllowanceQuestions(runId, ["codex"], () => "Usable", a.options(), since);
+      await assertRejects(() => retire(began), Error, "changed hands");
+      assertEquals((await saved(a, runId)).pendingQuestions[0].answer, undefined);
+      assertEquals(await retire((await saved(a, runId)).coordinator), 1);
     }));
 
   Deno.test(`one watcher is left after a run moves from ${from} to ${to}`, () =>

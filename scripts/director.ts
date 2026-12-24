@@ -1352,7 +1352,7 @@ export async function directorCommand(
   if (command === "plan" && rest.length === 1) {
     return await withPlanningPass(async () => {
       const dir = passDirectorOptions();
-      await requireOwnedRun(rest[0], dir);
+      const { record: { coordinator: readUnder } } = await requireOwnedRun(rest[0], dir);
       const evidence = readPlan
         ? await readPlan()
         : options.planEvidence && await applyCapacity(options.planEvidence);
@@ -1382,6 +1382,7 @@ export async function directorCommand(
         await reconcilePlanCapacityQuestions(rest[0], planned, evidence, statuses, {
           ...dir,
           queueAllowsNewWork,
+          readUnder,
         });
       }
       return planned;
