@@ -1,6 +1,7 @@
 /** Worker-only read command for a prepared Codex continuation instruction. */
 import { ConfirmedSource, listedSourceFor } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
+import { reassignedRepairHead } from "./reassigned_repair_target.ts";
 import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
@@ -246,7 +247,11 @@ function verifyReservation(
   if (!action || !prNumber || !native.repairRefsDigest || assignment.worktree !== action.worktree) {
     throw new DirectorRefusal("conflict", "The repair reservation references are incomplete");
   }
-  const claims = consumedCheckouts(record, assignment);
+  const claims = consumedCheckouts(
+    record,
+    assignment,
+    reassignedRepairHead(record, assignment) ? "transferred" : "original",
+  );
   if (claims.length !== 1) {
     throw new DirectorRefusal("conflict", "The consumed repair checkout reservation is unverified");
   }

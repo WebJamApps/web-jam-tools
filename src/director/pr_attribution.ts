@@ -16,6 +16,8 @@ import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { compareReadings, readDetails, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
+import { matchesLink, savedLink, tracksPullRequest, verifyIssueLink } from "./issue_pr_links.ts";
+import { openPrHistory, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
 export interface PrAttributionFacts {
@@ -28,6 +30,7 @@ export interface PrAttributionFacts {
   comments: Array<{ id: string; body: string }>;
 }
 export interface PrAttributionSource {
+  issueHistory?: () => PrHistoryReader;
   read(ref: IssueRef): Promise<PrAttributionFacts>;
   label(author: string): Promise<string>;
 }
@@ -90,6 +93,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
     return data as Record<string, unknown>;
   };
   return {
+    issueHistory: () => openPrHistory(),
     async read(ref) {
       issueKey(ref);
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -237,20 +241,21 @@ export async function challengePrAttribution(
 ) {
   const { record } = await requireOwnedRun(runId, options);
   const key = issueKey(ref);
-  const covered = record.scope.kind === "prs"
-    ? record.scope.repository.toLowerCase() === ref.repo.toLowerCase() &&
-      record.pullRequests?.some((item) =>
-        item.pullRequest.number === ref.number && item.pullRequest.state === "open"
-      )
-    : record.assignments.some((assignment) =>
-      assignment.repository.toLowerCase() === ref.repo.toLowerCase() &&
-      assignment.pullRequest?.number === ref.number
-    );
-  if (!covered) throw new Error("The pull request is outside this run");
+  const link = savedLink(record, ref.repo, ref.number);
+  if (!tracksPullRequest(record, ref)) throw new Error("The pull request is outside this run");
   const read = await source.read(ref);
   if (issueKey(read.ref) !== key) throw new Error("The pull request target changed");
   // The judgment is bound to these facts, so the order of GitHub's list must not end it.
   const facts = { ...read, comments: read.comments.toSorted((a, b) => a.id < b.id ? -1 : 1) };
+  if (link) {
+    if (
+      !matchesLink(record, ref.repo, ref.number, facts) ||
+      link.issues.some((issue) => !referencesIssue(facts.body, ref.repo, issue))
+    ) {
+      throw new Error("The linked PR changed. Refresh the review queue");
+    }
+    if (source.issueHistory) await verifyIssueLink(record, link, source.issueHistory());
+  }
   const signed: Array<{ source: string; author: string; label: string }> = [];
   const original = signature(facts.body, "Work");
   if (original) {
@@ -263,7 +268,9 @@ export async function challengePrAttribution(
     }
   }
   const provenance = assessmentProvenance(record);
-  const digest = await invocationDigest(JSON.stringify({ runId, provenance, facts, signed }));
+  const digest = await invocationDigest(
+    JSON.stringify({ runId, provenance, facts, signed, linkedIssues: link?.issues }),
+  );
   return { runId, provenance, facts, signed, digest };
 }
 

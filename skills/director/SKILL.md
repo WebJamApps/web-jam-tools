@@ -51,6 +51,17 @@ name matches no supported repository, ask only which repository he means.
   `start-epic <repo> <number> <goal>` and assess each Epic and its design before discovery.
 - `$director resume [run-id]`: use `resume [run-id]`; if several runs match, show their repository
   and goal and ask Josh which one. Reconcile existing work rather than starting a second worker.
+- When Josh asks for the same work again, use the same start command. Follow “Repeating a Director
+  request” in the design. The command finds the unfinished run for that target, moves it to this
+  session and reconciles it, so never ask him for a run ID or a second command. A result with
+  `"kind": "reconciled"` is that existing run: tell him which work continues and what happens next,
+  and use its saved run ID from then on. If fresh planning judgments are required, refresh them and
+  repeat the start command. If the command asks about the order, the workers or which run he means,
+  put that one question to him in plain words. If it does not know part of his wording, ask him
+  what that part means for this work and leave the run alone until he has settled it. For a limit he
+  wants to keep, he repeats the request with that limit in other words. For a delay, he asks again
+  when it is over. Never tell him to leave a limit out or to give it after the start. A question
+  about progress or a request to stop starts and takes over nothing: answer it instead.
 
 For an Epic design assessment, read the current issue and its linked local design. Run
 `challenge-epic <run-id> <repo> <issue> <absolute-design-path>`, verify that they agree, and pass
@@ -319,6 +330,35 @@ re-establish current PR contributor judgments when applicable, then repeat `chal
 `attest-transfer`. Run `reconcile-held <run-id> <assignment-key>` before `reconcile-opus-transfer`;
 the prior worker, checkout, refs, findings and current capacity must still match. An uncertain
 launched turn stays held.
+
+When Josh directly requests Terra xhigh to take over a stopped Luna `repair-base` in a pull request
+queue with Astra to review, first observe the stopped checkout with `observe-pr-worktree` and
+establish current signed contributor judgments for the run's possible Luna repairs. Use
+`challenge-repair-reassignment <run-id>`; Director reads Josh's own recorded message and
+independently selects exactly one eligible repair. A generic direction is held when multiple repairs
+are eligible. A specific direct request may name it, for example:
+`Transfer web-jam-tools#2330 to Terra xhigh with Astra to review`. The command does not accept an
+agent-supplied target. It holds if the request, checkout, worker, contributor evidence or reviewer
+is uncertain. This path does not transfer issue-linked repairs. Do not use it to transfer other
+kinds of work or to authorize a push.
+
+If the stopped work and Astra's independent review both fit the Codex allowance, send
+`{"digest":"<challenge digest>","fits":true,"minimum":0.1}` on stdin to
+`attest-repair-reassignment <run-id>`; replace `minimum` with the combined estimated fraction for
+the repair and review. Then use `prepare-repair-reassignment <run-id>` and
+`launch-repair-reassignment <run-id> <transfer-id>`. Director reserves a terminal place and the
+combined allowance, rechecks the request, ownership and checkout, and returns a native handoff for
+Terra in the existing checkout. Observe the worker, resolve and deliver its bound repair target, and
+retain the original worker's history. The local head may contain the stopped worker's rebased
+commits; the recorded PR head remains the remote baseline. Never launch the handoff twice. If
+preparation is interrupted, resume, re-establish contributor judgments, run `reconcile-held` when
+needed and then `reconcile-repair-reassignment <run-id> <transfer-id>` before launch. A later
+operator message must be reconciled; it cannot be silently ignored. A later direct request naming
+the same PR can renew the direction, while a later correction or an ambiguous request still holds
+the handoff. Reconciliation may carry a proven forward base advance while retaining the original
+base and checkout evidence; if the target moved again before launch, reconcile it again. A released
+Codex repair without a saved continuation must still have exactly its original terminal turn and
+the unchanged observed checkout. Hold unexplained additional turns.
 
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance> [<message-id>]` (pass `<message-id>` only when an unrelated
