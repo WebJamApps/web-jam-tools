@@ -1744,7 +1744,7 @@ const PREFIX_WRAPPERS: Record<string, PrefixWrapperSpec> = {
 };
 
 // Shells whose `-c` flag executes its next argument as shell code.
-const SHELL_INTERPRETER_NAMES = new Set(["bash", "sh", "zsh", "ksh", "dash", "ash"]);
+export const SHELL_INTERPRETER_NAMES = new Set(["bash", "sh", "zsh", "ksh", "dash", "ash"]);
 
 // Flags for `ssh` that consume a following value token, so the host isn't
 // mistaken for a flag's value or vice versa.

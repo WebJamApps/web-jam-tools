@@ -159,109 +159,53 @@ agy_env_args() {
   done
 }
 
-# Model chain: Hydrogen at high is the sole default on Josh's Gemini allowance.
-# Argon, Neon and Sonnet at high are allowed when explicitly selected, and are never
-# added to the default retry chain. Override with:
+# Model chain: with nothing named, the default from hooks/lib/check_agy_model.ts, at high.
+# Naming models in AGY_MODELS replaces that chain, for probes and retries alike, and nothing is
+# added to it. Josh may name any approved model at any effort agy offers, by slug or display name:
 #   AGY_MODELS="Model A|Model B" handle-agy-tasks.sh    (pipe-separated; the
 # names contain spaces, so pipes — not spaces — separate them).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODELS=()
 
-# --- PR author spelling for the running model (web-jam-tools#912) ----------
-# The model chain's display names are VERSION-QUALIFIED — they come from
-# hooks/lib/check_agy_model.ts's ALLOWED_AGY_MODELS, whose entries also have to
-# produce the `--model` slug, so each display name carries a version token
-# ("Gemini <N.N> Flash (High)"). create-draft-pr.sh's ROSTER, by contrast, is
-# deliberately UNVERSIONED ("Gemini Flash" — Josh, 2026-07-26: pinning a
-# version only produced a stale roster), and author_roster_check() SUBSTRING-
-# matches the author against it. A version token sitting between "Gemini" and
-# "Flash" breaks that substring, so "agy — <versioned name>" can NEVER clear
-# the roster check.
-#
-# That made every dispatch on the DEFAULT chain structurally unable to finish
-# through create-draft-pr.sh: the forced author was refused on every attempt,
-# so agy either produced no PR at all or got around the forced author, and the
-# bypass check below then fired — correctly. Dispatches launched with the
-# UNVERSIONED AGY_MODELS override spelling cleared the roster and looked clean.
-# Both spellings are in circulation, which is exactly why the alarm looked
-# "inconsistent" across otherwise-identical runs (web-jam-tools#912).
-#
-# Fix: strip the version token when composing the author, and use the SAME
-# derived string for FORCED_PR_AUTHOR and for the footer the bypass check
-# expects — so what create-draft-pr.sh is told to write and what this script
-# looks for can never disagree again. This does not weaken the bypass check:
-# the body must still end with the exact footer for the model of THIS round, so
-# a PR opened with `gh pr create` (no footer, or any other author) still fails.
+# --- PR author for the running model (web-jam-tools#912) --------------------
+# create-draft-pr.sh's ROSTER names models without agy's version and effort, so the author is looked
+# up, never spelled out from the --model value. scripts/running-model.ts holds the one mapping, the
+# same one that signs from agy's recorded model, so every effort of a model signs alike.
+# FORCED_PR_AUTHOR and the footer the bypass check expects both come from here, so they cannot
+# disagree. An unknown, retired or misspelled model prints its reason and fails.
 pr_author_for_model() {
-  local model="$1"
-  case "$model" in
-    gemini-4-hydrogen-high)
-      printf 'agy — Gemini Hydrogen'
-      return 0
-      ;;
-    gemini-*-flash-high|gemini-*-flash-tiered)
-      printf 'agy — Gemini Flash'
-      return 0
-      ;;
-    gemini-4-neon-high)
-      printf 'agy — Gemini Neon'
-      return 0
-      ;;
-    gemini-4-carbon-high)
-      printf 'agy — Gemini Carbon'
-      return 0
-      ;;
-    claude-sonnet-5-5-high)
-      printf 'agy — Claude Sonnet 5.5'
-      return 0
-      ;;
-    claude-opus-5-5-high|"Claude Opus 5.5 (High)")
-      printf 'agy — Claude Opus'
-      return 0
-      ;;
-  esac
-  # agy models (Gemini Hydrogen, Gemini Neon, Gemini Carbon, Claude Sonnet 5.5, Claude Opus) run at high effort only, so the
-  # "(High)" effort suffix is dropped too: the roster names the model ("Gemini Hydrogen",
-  # "Gemini Neon", "Gemini Carbon", "Claude Sonnet 5.5", "Claude Opus", web-jam-tools#1202, web-jam-tools#1465). A "(Low)" or
-  # "(Medium)" suffix is kept so the roster refuses it.
-  printf 'agy — %s' "$(printf '%s' "$model" | sed -E 's/^([[:alpha:]]+)[[:space:]]+[0-9]+(\.[0-9]+)*[[:space:]]+/\1 /; s/[[:space:]]+\(High\)$//')"
+  deno run --config "$SCRIPT_DIR/../deno.json" --allow-read --allow-run=bash \
+    "$SCRIPT_DIR/running-model.ts" --agy-launch-author "$1" < /dev/null
 }
 
-# Fail fast when a model in the chain cannot produce a roster-valid author:
-# such a run is structurally unable to open a PR through create-draft-pr.sh,
-# which is the precise condition that produced web-jam-tools#912's alarm. The
-# check is delegated to create-draft-pr.sh's own --check-author mode so the
-# roster is read from its single source of truth, never copied here.
+# Stop before any GitHub or agy call when a model in the chain has no author: that run could not
+# open a pull request through create-draft-pr.sh (web-jam-tools#912).
 check_model_chain() {
   for _m in "${MODELS[@]}"; do
-    _candidate="$(pr_author_for_model "$_m")"
-    if ! "$SCRIPT_DIR/create-draft-pr.sh" --check-author "$_candidate" >/dev/null 2>&1; then
-      echo "ERROR: model '$_m' yields PR author '$_candidate', which create-draft-pr.sh's" >&2
-      echo "       roster will refuse — this run could not open a PR through that script," >&2
-      echo "       so agy would be pushed into bypassing it (web-jam-tools#912)." >&2
-      echo "       Fix the model chain (AGY_MODELS / hooks/lib/check_agy_model.ts) or the" >&2
-      echo "       roster in scripts/create-draft-pr.sh so the two agree. Roster refusal:" >&2
-      "$SCRIPT_DIR/create-draft-pr.sh" --check-author "$_candidate" >&2 || true
+    if ! pr_author_for_model "$_m" >/dev/null; then
+      echo "ERROR: AGY_MODELS names '$_m', which cannot be started or signed here." >&2
+      echo "       Use an exact slug or display name from hooks/lib/check_agy_model.ts." >&2
       exit 1
     fi
   done
-  unset _m _candidate
+  unset _m
 }
 
 # A PR handoff is consumed once after its owner, target, checkout, prompt and refs are rechecked.
+# Each Director launch names its author before the guard, so a model that cannot sign uses up nothing.
 if [ "${1:-}" = "--director-pr-action" ]; then
   if [ "$#" -ne 6 ]; then
     echo "ERROR: Invalid Director PR action arguments." >&2
     exit 1
   fi
   director_run="$2" director_key="$3" director_handoff="$4" director_model="$5" director_prompt="$6"
+  AGY_MODELS="$director_model"
+  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
   if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux,agy,codex "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
     "$director_run" "$director_key" "$director_handoff" "$director_model" "$director_prompt"; then
     echo "ERROR: Director PR handoff evidence could not be verified." >&2
     exit 1
   fi
-  AGY_MODELS="$director_model"
-  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
   agy_env_args
   exec env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$director_model" \
     --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt"
@@ -274,13 +218,13 @@ if [ "${1:-}" = "--director-transfer" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_transfer="$4" director_model="$5" director_prompt="$6"
+  AGY_MODELS="$director_model"
+  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
   if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
     "$director_run" "$director_key" "$director_transfer" "$director_model"; then
     echo "ERROR: Director transfer evidence could not be verified." >&2
     exit 1
   fi
-  AGY_MODELS="$director_model"
-  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
   agy_env_args
   exec env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$director_model" \
     --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt"
@@ -294,13 +238,13 @@ if [ "${1:-}" = "--director-resume" ]; then
     exit 1
   fi
   director_run="$2" director_key="$3" director_continuation="$4" director_session="$5" director_model="$6" director_prompt="$7"
+  AGY_MODELS="$director_model"
+  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
   if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
     "$director_run" "$director_key" "$director_continuation" "$director_session" "$director_model"; then
     echo "ERROR: Director continuation evidence could not be verified." >&2
     exit 1
   fi
-  AGY_MODELS="$director_model"
-  FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
   agy_env_args
   exec env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$director_model" --conversation "$director_session" \
     --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt"
@@ -1031,7 +975,8 @@ PRE_AGY_HEAD="$(git rev-parse HEAD)"
 
 # --- run agy ---
 if [ "$DIRECTOR_TURN" -eq 1 ]; then
-  export FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
+  FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
+  export FORCED_PR_AUTHOR
   agy_env_args
   PROMPT="/work-issue $REPO#$ISSUE_NUM"$'\n\n'"$PROMPT"
   env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$ACTIVE_MODEL" --mode default --output-format stream-json --print-timeout 60m -p "$PROMPT" >&3
@@ -1133,10 +1078,8 @@ elif [ "$HEADLESS" -eq 1 ]; then
     # regardless of what --author the model passes (or forgets). $m is the
     # model this round is ACTUALLY running as, so this stays correct across
     # fallback rounds — unlike the model's own self-report.
-    # web-jam-tools#912 — derived via pr_author_for_model so the forced author
-    # is one create-draft-pr.sh's roster actually accepts; the raw display name
-    # carries a version token the roster's substring match can never clear.
-    export FORCED_PR_AUTHOR="$(pr_author_for_model "$m")"
+    FORCED_PR_AUTHOR="$(pr_author_for_model "$m")"
+    export FORCED_PR_AUTHOR
     while [ "$ROUNDS" -lt "$AGY_MAX_ROUNDS" ]; do
       ROUNDS=$((ROUNDS + 1))
       echo ">>> round $ROUNDS/$AGY_MAX_ROUNDS — model: $m"
@@ -1263,11 +1206,10 @@ else
   # task preloaded. You drive it, watch it work, and switch models with /model.
   # web-jam-tools#190: force the exact author for the model this REPL is
   # LAUNCHED on (JaMmusic#1212's confabulated "Gemini 1.5 Pro" attribution
-  # happened in exactly this interactive path). KNOWN LIMITATION: if you
-  # switch models mid-session via /model, this stays pinned to the launch
-  # model — re-run with AGY_MODELS set to the new model (or export
-  # FORCED_PR_AUTHOR yourself) before finishing, if you do switch.
-  export FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
+  # happened in exactly this interactive path). If you switch with /model, create-draft-pr.sh signs
+  # from the recorded conversation, so this launch author does not follow you into the footer.
+  FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
+  export FORCED_PR_AUTHOR
   agy_env_args
   env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$ACTIVE_MODEL" -i "$PROMPT"
 fi
