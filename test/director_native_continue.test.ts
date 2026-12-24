@@ -11,6 +11,7 @@ import {
   nativeContinuationNotice,
   observeNativeContinuation,
   prepareNativeContinuation,
+  readCommand,
   readNativeContinuationInstruction,
 } from "../src/director/native_continue.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
@@ -27,6 +28,7 @@ import {
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
   ASTRA_AUTHOR,
+  ASTRA_MODEL,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
@@ -297,6 +299,7 @@ interface RepairReadFixture {
   setTip: (next: string, recheck?: string) => void;
   setCheckout: (patch: Partial<{ head: string; digest: string }>) => void;
   readDeps: Parameters<typeof readNativeContinuationInstruction>[4];
+  observeDeps: NonNullable<Parameters<typeof directorCommand>[1]>;
   pullRequests: NonNullable<
     Parameters<typeof readNativeContinuationInstruction>[4]
   >["pullRequests"];
@@ -543,18 +546,20 @@ async function setupRepairWorkerRead(
   };
   const instructions = "Rebase onto the current dev tip without pushing.\n" +
     'Check the PR\'s settings.\n{"dryRun":true}\nRun the focused tests.';
-  const prepared = await prepareNativeContinuation(
-    run.runId,
-    claim.key,
-    instructions,
-    coordinatorOptions,
-    {
-      verifyWorktree: () => Promise.resolve(true),
-      fingerprint: () => Promise.resolve(currentCheckout.digest),
-      capacity: () => Promise.resolve("available" as const),
-      repair: repairDeps,
-    },
-  );
+  const observeDeps = {
+    director: coordinatorOptions,
+    verifyAgyWorktree: () => Promise.resolve(true),
+    fingerprint: () => Promise.resolve(currentCheckout.digest),
+    toolCapacity: () => Promise.resolve("available" as const),
+    stoppedRepairDependencies: repairDeps,
+    queueSource: repairDeps.source,
+    recoveryInspect: () =>
+      Promise.resolve({ worker: "stopped" as const, worktree: "changed" as const }),
+  };
+  const prepared = await directorCommand(
+    ["prepare-codex-continuation", run.runId, claim.key, instructions],
+    observeDeps,
+  ) as RepairReadFixture["prepared"];
   // Reset counters after preparation so read assertions measure only the worker read.
   counts.prReads = 0;
   counts.tipReads = 0;
@@ -653,11 +658,341 @@ async function setupRepairWorkerRead(
       currentCheckout = { ...currentCheckout, ...patch };
     },
     readDeps,
+    observeDeps,
     pullRequests,
     checkoutFn,
     append,
     event,
   };
+}
+
+/** The command is recorded separately from the durable pre-return read reservation. */
+async function completeRead(env: RepairReadFixture, mode: string) {
+  const { runId, key, prepared, append, event } = env;
+  const id = prepared.continuationId;
+  await append(SESSION_B, [{
+    type: "response_item",
+    payload: { type: "custom_tool_call", name: "exec", call_id: "worker-exec" },
+  }]);
+  const result = await directorCommand(["read-codex-continuation", runId, key, id], {
+    director: env.workerOptions,
+    pullRequests: env.pullRequests,
+    stoppedRepairDependencies: { checkout: env.checkoutFn },
+  });
+  const command = readCommand(runId, key, id);
+  const execution = {
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      thread_id: SESSION_B,
+      turn_id: "second",
+      item: {
+        type: "CommandExecution",
+        id: "read-1",
+        status: "completed",
+        exit_code: 0,
+        command: ["/bin/bash", "-lc", command],
+        aggregated_output: JSON.stringify(result, null, 2) + "\n",
+      },
+    },
+  };
+  const edit = {
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      thread_id: SESSION_B,
+      turn_id: "second",
+      item: { type: "FileChange", id: "edit-1", status: "completed" },
+    },
+  };
+  const { item } = execution.payload;
+  if (mode === "early-edit") await append(SESSION_B, [edit]);
+  if (mode === "altered") {
+    item.aggregated_output = JSON.stringify({ ...Object(result), instructions: "different" });
+  }
+  if (mode === "substitute") item.command[2] = "echo something";
+  if (mode === "failed-read") item.exit_code = 1;
+  if (mode === "wrong-turn") execution.payload.turn_id = "first";
+  if (mode === "wrong-worker") execution.payload.thread_id = SESSION_A;
+  if (mode === "duplicate") await append(SESSION_B, [execution]);
+  if (mode !== "lost-read") {
+    await append(SESSION_B, [execution, {
+      type: "response_item",
+      payload: { type: "custom_tool_call_output", call_id: "worker-exec" },
+    }]);
+  }
+  if (mode === "interrupted") return;
+  await append(SESSION_B, [
+    edit,
+    event("second", mode === "aborted" ? "turn_aborted" : "task_complete"),
+  ]);
+  if (mode === "later-turn") {
+    await append(SESSION_B, [event("third", "task_started"), {
+      type: "turn_context",
+      payload: { model: env.worker.model, effort: "high", turn_id: "third" },
+    }, event("third", "task_complete")]);
+  }
+  env.setCheckout({ digest: "e".repeat(64) });
+}
+
+Deno.test("the worker cannot read after an earlier edit, even if the files reverted", () =>
+  withDirectorFixture(async (fx) => {
+    const env = await setupRepairWorkerRead(fx);
+    const before = await snapshot(fx.stateDir);
+    await env.append(SESSION_B, [{
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        item: { type: "FileChange", id: "write-before-read" },
+      },
+    }]);
+    await assertRejects(
+      () =>
+        readNativeContinuationInstruction(
+          env.runId,
+          env.key,
+          env.prepared.continuationId,
+          env.workerOptions,
+          env.readDeps,
+        ),
+      Error,
+      "before its instruction read",
+    );
+    assertEquals(await snapshot(fx.stateDir), before);
+  }));
+
+Deno.test("the original coordinator records a completed read only once across racing observers", () =>
+  withDirectorFixture(async (fx) => {
+    const env = await setupRepairWorkerRead(fx, "plaintext");
+    await completeRead(env, "finished");
+    const rows = (await Deno.readTextFile(fx.sessionPath(SESSION_A))).trim().split("\n").map(
+      (row) => JSON.parse(row),
+    );
+    const listing = rows.filter((row) => row.payload.call_id === "list-0");
+    for (const row of listing) row.payload.call_id = "list-1";
+    listing[1].timestamp = new Date().toISOString();
+    await env.append(SESSION_A, listing);
+    const observe = () =>
+      directorCommand(
+        ["observe-codex-continuation", env.runId, env.key, env.prepared.continuationId],
+        env.observeDeps,
+      );
+    const attempts = await Promise.allSettled([observe(), observe()]);
+    assertEquals(attempts.filter((attempt) => attempt.status === "fulfilled").length, 1);
+    const state = await readRun(env.runId, env.coordinatorOptions);
+    assert("record" in state);
+    assertEquals(state.record.assignments[0].continuation?.native?.delivery?.observedGeneration, 1);
+    assertEquals(state.record.assignments[0].worktreeDigest, "e".repeat(64));
+  }));
+
+for (
+  const mode of [
+    "finished",
+    "aborted",
+    "lost-at-save",
+    "interrupted",
+    "same-session",
+    "before-read",
+    "lost-read",
+    "early-edit",
+    "altered",
+    "substitute",
+    "failed-read",
+    "wrong-turn",
+    "wrong-worker",
+    "duplicate",
+    "later-turn",
+    "missing-parent",
+    "unreadable-worker",
+    "changed-generation",
+    "changed-target",
+    "stale-checkout",
+    "wrong-parent",
+    "legacy-opaque",
+    "changed-preparation",
+    "model-switched",
+    "unlisted-model",
+    "delivery-wrong-model",
+    "delivery-no-model",
+    "delivery-mixed-model",
+    "delivery-other-turn-id",
+    "followup-wrong-model",
+  ] as const
+) {
+  Deno.test(`Codex repair delivery across coordinator generations (${mode})`, () =>
+    withDirectorFixture(async (fx) => {
+      const env = await setupRepairWorkerRead(fx);
+      const { runId, key, prepared, observeDeps } = env;
+      const id = prepared.continuationId;
+      const state = async () => {
+        const current = await readRun(runId, env.coordinatorOptions);
+        assert("record" in current);
+        return current.record;
+      };
+      const before = await state();
+      const original = before.assignments[0].handoffs.at(-1)?.verifiedTarget;
+      const incoming = await Deno.readTextFile(fx.sessionPath(SESSION_B));
+      const parent = await Deno.readTextFile(fx.sessionPath(SESSION_A));
+      if (mode === "legacy-opaque") {
+        delete before.assignments[0].continuation!.native!.noticeDigest;
+        await saveRecord(before, env.coordinatorOptions);
+        const rows = parent.trim().split("\n").map((line) => JSON.parse(line));
+        const prep = rows.find((row) => row.payload?.item?.id === "exec-prep-1");
+        prep.payload.item.aggregated_output = JSON.stringify({
+          key,
+          continuationId: id,
+          target: env.path,
+          prompt: prepared.prompt,
+        });
+        await Deno.writeTextFile(
+          fx.sessionPath(SESSION_A),
+          rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
+        await env.append(SESSION_B, [env.event("second", "task_complete")]);
+      } else if (mode !== "before-read") await completeRead(env, mode);
+      if (mode === "wrong-parent") {
+        const worker = await Deno.readTextFile(fx.sessionPath(SESSION_B));
+        await Deno.writeTextFile(fx.sessionPath(SESSION_B), worker.replace(SESSION_A, SESSION_C));
+      }
+      if (mode === "changed-preparation") {
+        await Deno.writeTextFile(
+          fx.sessionPath(SESSION_A),
+          parent.replace("exec-prep-1", "other-prep"),
+        );
+      }
+      // The old coordinator session moves to another model after it delivered.
+      if (mode === "model-switched") await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+      if (mode === "unlisted-model") await fx.switchModel(SESSION_A, "gpt-9-unlisted");
+      if (
+        mode === "delivery-wrong-model" || mode === "delivery-no-model" ||
+        mode === "delivery-mixed-model" || mode === "delivery-other-turn-id" ||
+        mode === "followup-wrong-model"
+      ) {
+        // Only one delivering turn is wrong; the newest turn stays on the owner's model.
+        const rows = (await Deno.readTextFile(fx.sessionPath(SESSION_A))).trim().split("\n")
+          .map((line) => JSON.parse(line));
+        const at = rows.findIndex((row) =>
+          mode === "followup-wrong-model"
+            ? row.payload?.name === "followup_task"
+            : row.payload?.item?.id === "exec-prep-1"
+        );
+        const context = (model?: string) => ({ type: "turn_context", payload: { model } });
+        const contexts = {
+          "delivery-wrong-model": [context("gpt-6.2-sol")],
+          "delivery-no-model": [context()],
+          "delivery-mixed-model": [context("gpt-6.2-sol"), context(ASTRA_MODEL)],
+          "delivery-other-turn-id": [context(ASTRA_MODEL)],
+          "followup-wrong-model": [context("gpt-6.2-sol")],
+        }[mode];
+        const turn = mode === "delivery-other-turn-id" || mode === "followup-wrong-model"
+          ? "coord-turn-2"
+          : "coord-turn-1";
+        rows.splice(at, 0, env.event(turn, "task_started"), ...contexts);
+        await Deno.writeTextFile(
+          fx.sessionPath(SESSION_A),
+          rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+        );
+        await fx.switchModel(SESSION_A, ASTRA_MODEL);
+      }
+      if (mode === "unreadable-worker") {
+        await Deno.writeTextFile(fx.sessionPath(SESSION_B), "{", { append: true });
+      }
+      if (mode === "missing-parent") await Deno.remove(fx.sessionPath(SESSION_A));
+      if (mode === "changed-generation") {
+        const edited = await state();
+        edited.assignments[0].continuation!.coordinatorGeneration = 2;
+        await saveRecord(edited, env.coordinatorOptions);
+      }
+      if (mode === "changed-target") env.setTip("7".repeat(40));
+      if (mode === "stale-checkout") {
+        observeDeps.fingerprint = () => Promise.resolve(env.startDigest);
+      }
+      const owner = mode === "same-session" ? SESSION_A : SESSION_C;
+      if (owner === SESSION_C) await fx.session(owner);
+      await fx.invocation(owner, `resume ${runId}`);
+      const after = { ...observeDeps, director: fx.options(owner) };
+      const resume = () => directorCommand(["resume", runId], after);
+      const observe = (options = after) =>
+        directorCommand(["observe-codex-continuation", runId, key, id], options);
+      if (mode === "lost-at-save") {
+        const fingerprint = after.fingerprint!;
+        let calls = 0;
+        after.fingerprint = (worktree) => {
+          if (++calls === 2) throw new Error("interrupted under the locks");
+          return fingerprint(worktree);
+        };
+      }
+      await resume();
+      await assertRejects(() =>
+        directorCommand(["observe-codex-continuation", runId, key, id], observeDeps)
+      );
+      if (mode === "interrupted" || mode === "lost-at-save") {
+        assertEquals((await state()).assignments[0].continuation?.outcome, undefined);
+        assert((await state()).recoveryHolds?.includes(key.toLowerCase()));
+        if (mode === "interrupted") {
+          await env.append(SESSION_B, [env.event("second", "task_complete")]);
+        }
+        await directorCommand(["reconcile-held", runId, key], {
+          ...after,
+          checkRecoveryPlan: () => Promise.resolve(false),
+        });
+      }
+      const first = await state();
+      await assertRejects(() => observe());
+      await assertRejects(() => observe());
+      assertEquals(await state(), first);
+      const proven = [
+        "finished",
+        "aborted",
+        "interrupted",
+        "lost-at-save",
+        "same-session",
+        "model-switched",
+        "unlisted-model",
+      ].includes(mode);
+      if (mode === "delivery-wrong-model" || mode === "followup-wrong-model") {
+        await assertRejects(() => observe(), Error, "delivery turn did not run on the verified");
+      }
+      if (
+        mode === "delivery-no-model" || mode === "delivery-mixed-model" ||
+        mode === "delivery-other-turn-id"
+      ) {
+        await assertRejects(() => observe(), Error, "model is missing or ambiguous");
+      }
+      const assignment = first.assignments[0];
+      const receipt = assignment.continuation?.native?.delivery;
+      assertEquals(receipt?.turnId, proven ? "second" : undefined);
+      assertEquals(receipt?.resultRef, proven ? "read-1" : undefined);
+      assertEquals(receipt?.observedGeneration, proven ? 2 : undefined);
+      assertEquals(assignment.continuation?.outcome?.status, proven ? "observed" : undefined);
+      assertEquals(
+        assignment.continuation?.outcome?.turnStatus,
+        proven ? mode === "aborted" ? "failed" : "finished" : undefined,
+      );
+      assertEquals(first.recoveryHolds?.includes(key.toLowerCase()), !proven);
+      assertEquals(first.coordinator.generation, 2);
+      assertEquals(assignment.handoffs.at(-1)?.verifiedTarget, original);
+      assertEquals(assignment.status, "dispatched");
+      assertEquals(
+        assignment.worktreeDigest,
+        proven && mode !== "interrupted" ? "e".repeat(64) : env.startDigest,
+      );
+      assertEquals(first.approvals, before.approvals);
+      assertFalse(JSON.stringify(first).includes(prepared.prompt));
+      if (mode === "before-read") {
+        await assertRejects(() =>
+          readNativeContinuationInstruction(runId, key, id, env.workerOptions, env.readDeps)
+        );
+        assertEquals(await Deno.readTextFile(fx.sessionPath(SESSION_B)), incoming);
+      }
+      if (mode !== "missing-parent") {
+        const history = await Deno.readTextFile(fx.sessionPath(SESSION_A));
+        assertEquals(history.match(/"name":"followup_task"/g)?.length, 1);
+      }
+      if (owner !== SESSION_A) {
+        assertFalse((await Deno.readTextFile(fx.sessionPath(owner))).includes("followup_task"));
+      }
+    }));
 }
 
 for (const noticeMode of ["opaque", "plaintext"] as const) {

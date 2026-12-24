@@ -2367,6 +2367,12 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
     // Verify all three independent tool continuation records are observed cleanly.
     const saved = await readRun(run.runId, director);
     assert("record" in saved);
+    // An issue control must never manufacture a repair delivery or a recovery hold.
+    for (const item of saved.record.assignments) {
+      assertEquals(item.continuation?.native?.delivery, undefined);
+      assertEquals(item.continuation?.native?.repairRefsDigest, undefined);
+    }
+    assertEquals(saved.record.recoveryReceiptHolds ?? [], []);
     assertEquals(
       saved.record.assignments.map((a) => [a.worker.tool, a.continuation?.outcome?.status]),
       [["claude-code", "observed"], ["agy", "observed"], ["codex", "observed"]],

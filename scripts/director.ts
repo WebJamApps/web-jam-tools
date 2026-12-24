@@ -282,6 +282,11 @@ export async function directorCommand(
   options: CommandOptions = {},
 ): Promise<unknown> {
   const [command, ...rest] = args;
+  const nativeReceipt = {
+    verifyWorktree: options.verifyAgyWorktree,
+    fingerprint: options.fingerprint,
+    repair: options.stoppedRepairDependencies,
+  };
   if (
     [
       "prepare-pr",
@@ -938,6 +943,7 @@ export async function directorCommand(
             ...(options.recoveryInspect ? { recoveryInspect: options.recoveryInspect } : {}),
           });
         return await reconcileHeldAssignment(rest[0], rest[1], {
+          nativeReceipt,
           inspect: options.recoveryInspect ?? localRecoverySource(dir),
           checkPlan: options.checkRecoveryPlan ??
             livePrRecoveryPlan(rest[0], prSource, queue!, dir),
@@ -1114,6 +1120,7 @@ export async function directorCommand(
         };
         return {
           discover: runDiscover,
+          nativeReceipt,
           plan: readPlan,
           queue: options.queueSource ??
             startChecked(id, githubQueueSource(id, options.director, options.pullRequests)),
@@ -1145,18 +1152,18 @@ export async function directorCommand(
   }
   if (command === "prepare-codex-continuation" && rest.length === 3) {
     return await prepareNativeContinuation(rest[0], rest[1], rest[2], options.director, {
-      verifyWorktree: options.verifyAgyWorktree,
-      fingerprint: options.fingerprint,
+      ...nativeReceipt,
       capacity: () => liveCapacity("codex"),
-      repair: options.stoppedRepairDependencies,
     });
   }
   if (command === "observe-codex-continuation" && rest.length === 3) {
-    return await observeNativeContinuation(rest[0], rest[1], rest[2], options.director, {
-      verifyWorktree: options.verifyAgyWorktree,
-      fingerprint: options.fingerprint,
-      repair: options.stoppedRepairDependencies,
-    });
+    return await observeNativeContinuation(
+      rest[0],
+      rest[1],
+      rest[2],
+      options.director,
+      nativeReceipt,
+    );
   }
   if (command === "observe-external-continuation" && rest.length === 3) {
     return await observeExternalContinuation(rest[0], rest[1], rest[2], options.director, {

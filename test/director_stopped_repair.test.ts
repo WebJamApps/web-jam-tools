@@ -711,7 +711,31 @@ for (
       await assertRejects(() =>
         observeNativeContinuation(run.runId, key, prepared.continuationId, options, deps)
       );
+      // Replay a pre-notice record. The parent still has the exact preparation, and the
+      // worker has the same literal instruction. Neither history alone proves delivery.
+      delete saved.record.assignments[0].continuation!.native!.noticeDigest;
+      await saveRecord(saved.record, options);
+      const legacy = {
+        key: prepared.key,
+        continuationId: prepared.continuationId,
+        target: path,
+        prompt: prepared.prompt,
+      };
       await append(SESSION_A, [
+        {
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            thread_id: SESSION_A,
+            item: {
+              type: "CommandExecution",
+              id: "legacy-prep",
+              status: "completed",
+              exit_code: 0,
+              aggregated_output: JSON.stringify(legacy),
+            },
+          },
+        },
         {
           type: "response_item",
           payload: {
@@ -849,6 +873,9 @@ for (
         await directorCommand(["resume", run.runId], {
           director: takeover,
           queueSource: source,
+          stoppedRepairDependencies: repair,
+          verifyAgyWorktree: deps.verifyWorktree,
+          fingerprint: deps.fingerprint,
           recoveryInspect: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
         });
         await assertRejects(() =>
@@ -856,7 +883,14 @@ for (
         );
         const held = await readRun(run.runId, takeover);
         assert("record" in held);
-        assert(held.record.recoveryHolds?.includes(key.toLowerCase()));
+        assertEquals(held.record.recoveryHolds, []);
+        assertEquals(held.record.assignments[0].continuation?.outcome?.status, "observed");
+        assertEquals(held.record.assignments[0].worktreeDigest, digest);
+        assertEquals(
+          held.record.assignments[0].handoffs.at(-1)?.verifiedTarget?.coordinatorGeneration,
+          1,
+        );
+        assertEquals(held.record.coordinator.generation, 2);
         return;
       }
       if (mode === "target-after") {

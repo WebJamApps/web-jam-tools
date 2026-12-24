@@ -48,6 +48,7 @@ import {
   hasPendingWriteForPr,
   launchRoutingIntent,
   type NativeContinuationRead,
+  type NativeDelivery,
   newRunRecord,
   observeContinuation,
   type PendingQuestion,
@@ -2839,7 +2840,8 @@ export function recordNativeContinuation(
       if (
         !assignment || assignment.worker.tool !== "codex" || !continuation ||
         continuation.id !== id || continuation.outcome || continuation.native ||
-        evidence.read !== undefined ||
+        continuation.coordinatorGeneration !== record.coordinator.generation ||
+        evidence.read !== undefined || evidence.delivery !== undefined ||
         assignment.worker.sessionRef !== evidence.sessionId ||
         assignment.worktreeDigest !== evidence.worktreeDigest ||
         record.coordinator.sessionId !== evidence.coordinatorSessionId
@@ -2936,65 +2938,82 @@ export function recordContinuation(
   options: DirectorOptions = {},
   worktreeSnapshot?: { path: string; digest: string },
   receiptExpected?: string,
+  recheckNativeReceipt?: () => Promise<NativeDelivery | undefined>,
 ): Promise<RunRecord> {
-  return changeRun(
-    runId,
-    (current) => {
-      if (receiptExpected !== undefined && JSON.stringify(current) !== receiptExpected) {
-        throw new DirectorRefusal(
-          "conflict",
-          "The continuation changed during receipt observation",
+  const commit = () =>
+    changeRun(
+      runId,
+      async (current) => {
+        if (receiptExpected !== undefined && JSON.stringify(current) !== receiptExpected) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The continuation changed during receipt observation",
+          );
+        }
+        const delivery = await recheckNativeReceipt?.();
+        const pending = activeAssignment(current, key);
+        if (
+          pending?.skill === "fix-pr" && pending.continuation?.native &&
+          (!delivery || !receiptExpected ||
+            delivery.observedGeneration !== current.coordinator.generation)
+        ) {
+          throw new DirectorRefusal("conflict", "The native repair delivery has not been verified");
+        }
+        const next = observeContinuation(
+          current,
+          key,
+          continuationId,
+          evidence,
+          ended,
+          observableChange,
+          nowIso(options),
         );
-      }
-      const next = observeContinuation(
-        current,
-        key,
-        continuationId,
-        evidence,
-        ended,
-        observableChange,
-        nowIso(options),
-      );
-      let verified = next;
-      const assignment = activeAssignment(next, key);
-      if (
-        assignment?.worktree && assignment.continuation?.outcome?.status === "observed" &&
-        assignment.continuation.outcome.attempted
-      ) {
-        const digest = worktreeSnapshot?.path === assignment.worktree &&
-            /^[0-9a-f]{64}$/i.test(worktreeSnapshot.digest)
-          ? worktreeSnapshot.digest
-          : undefined;
-        verified = setAssignmentProgress(next, key, assignment.handoffs.at(-1)!.id, {
-          worktree: assignment.worktree,
-          ...(digest ? { worktreeDigest: digest } : {}),
-        });
-      }
-      const withQuestion = question ? addPendingQuestion(verified, question) : verified;
-      const receiptHold = receiptExpected !== undefined &&
-        withQuestion.recoveryReceiptHolds?.find((item) =>
-          item.key.toLowerCase() === key.toLowerCase() &&
-          item.continuationId === continuationId &&
-          item.coordinatorSessionId === withQuestion.coordinator.sessionId &&
-          item.coordinatorGeneration === withQuestion.coordinator.generation
-        );
-      if (
-        receiptHold &&
-        activeAssignment(withQuestion, key)?.continuation?.outcome?.status === "observed" &&
-        !question && !limit
-      ) {
-        withQuestion.recoveryHolds = withQuestion.recoveryHolds?.filter((item) =>
-          item.toLowerCase() !== key.toLowerCase()
-        );
-        withQuestion.recoveryReceiptHolds = withQuestion.recoveryReceiptHolds?.filter((item) =>
-          item !== receiptHold
-        );
-      }
-      return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
-    },
-    true,
-    options,
-  );
+        let verified = next;
+        const assignment = activeAssignment(next, key);
+        if (delivery && assignment?.continuation?.native) {
+          assignment.continuation.native.delivery = delivery;
+        }
+        if (
+          assignment?.worktree && assignment.continuation?.outcome?.status === "observed" &&
+          assignment.continuation.outcome.attempted
+        ) {
+          const digest = worktreeSnapshot?.path === assignment.worktree &&
+              /^[0-9a-f]{64}$/i.test(worktreeSnapshot.digest)
+            ? worktreeSnapshot.digest
+            : undefined;
+          verified = setAssignmentProgress(next, key, assignment.handoffs.at(-1)!.id, {
+            worktree: assignment.worktree,
+            ...(digest ? { worktreeDigest: digest } : {}),
+          });
+        }
+        const withQuestion = question ? addPendingQuestion(verified, question) : verified;
+        const receiptHold = receiptExpected !== undefined &&
+          withQuestion.recoveryReceiptHolds?.find((item) =>
+            item.key.toLowerCase() === key.toLowerCase() &&
+            item.continuationId === continuationId &&
+            item.coordinatorSessionId === withQuestion.coordinator.sessionId &&
+            item.coordinatorGeneration === withQuestion.coordinator.generation
+          );
+        if (
+          receiptHold &&
+          activeAssignment(withQuestion, key)?.continuation?.outcome?.status === "observed" &&
+          !question && !limit
+        ) {
+          withQuestion.recoveryHolds = withQuestion.recoveryHolds?.filter((item) =>
+            item.toLowerCase() !== key.toLowerCase()
+          );
+          withQuestion.recoveryReceiptHolds = withQuestion.recoveryReceiptHolds?.filter((item) =>
+            item !== receiptHold
+          );
+        }
+        return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
+      },
+      true,
+      options,
+    );
+  return recheckNativeReceipt
+    ? refusing(() => withFileLock(ownershipLockPath(options), commit, options))
+    : commit();
 }
 
 export function recordObstacleReview(

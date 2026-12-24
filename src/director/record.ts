@@ -226,6 +226,60 @@ export interface NativeContinuationRead {
   repairRefsDigest?: string;
 }
 
+/** A checked delivery, distinct from the worker's pre-return reservation and terminal status. */
+export interface NativeDelivery {
+  turnId: string;
+  resultRef: string;
+  resultDigest: string;
+  observedGeneration: number;
+}
+
+/** A receipt can outlive its sender's ownership. It never transfers send authority. */
+export function nativeDeliveryOwner(record: RunRecord, assignment: Assignment) {
+  const continuation = assignment.continuation;
+  const native = continuation?.native;
+  const generation = continuation?.coordinatorGeneration;
+  if (
+    !native || !generation || generation > record.coordinator.generation ||
+    assignment.worker.tool !== "codex" || assignment.worker.sessionRef !== native.sessionId ||
+    assignment.handoffs.at(-1)?.outcome?.sessionRef !== native.sessionId ||
+    assignment.worktreeDigest !== native.worktreeDigest || continuation.external
+  ) return;
+  const owners = [...record.previousCoordinators, record.coordinator].filter((item) =>
+    item.generation === generation
+  );
+  const owner = owners[0];
+  if (
+    owners.length !== 1 || (owner.tool ?? "codex") !== "codex" ||
+    owner.sessionId !== native.coordinatorSessionId ||
+    !owner.invocation || (generation < record.coordinator.generation && !owner.endedAt)
+  ) return;
+  const intended = Date.parse(continuation.intendedAt);
+  const delivered = native.read ? Date.parse(native.read.recordedAt) : intended;
+  if (
+    !(Date.parse(owner.since) <= intended && intended <= delivered) ||
+    (owner.endedAt && !(delivered <= Date.parse(owner.endedAt)))
+  ) return;
+  if (assignment.skill === "fix-pr") {
+    const handoff = assignment.handoffs.at(-1)!;
+    const target = handoff.verifiedTarget;
+    const action = assignment.prAction;
+    if (
+      !target || !action || !native.repairRefsDigest ||
+      target.runId !== record.runId || target.handoffId !== handoff.id ||
+      target.assignment.toLowerCase() !== assignment.key.toLowerCase() ||
+      target.coordinatorGeneration !== generation ||
+      target.coordinatorSessionId !== owner.sessionId ||
+      target.workerTool !== "codex" || target.workerModel !== assignment.worker.model ||
+      target.workerSession !== native.sessionId || target.worktree !== assignment.worktree ||
+      target.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+      target.number !== assignment.pullRequest?.number || target.head !== action.head ||
+      target.baseBranch !== action.baseBranch || target.baseTip !== action.baseTip
+    ) return;
+  }
+  return owner;
+}
+
 export interface Assignment {
   /** Issue keys are `Owner/Repo#number`; pull request keys have the `pr:` prefix. */
   key: string;
@@ -261,6 +315,7 @@ export interface Assignment {
       noticeDigest?: string;
       repairRefsDigest?: string;
       read?: NativeContinuationRead;
+      delivery?: NativeDelivery;
     };
     external?: import("./external_receipt.ts").ExternalReceipt & {
       coordinatorSessionId: string;
@@ -1114,6 +1169,7 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
         "noticeDigest",
         "repairRefsDigest",
         "read",
+        "delivery",
       ]);
       if (Object.keys(native).some((key) => !allowedNativeKeys.has(key))) {
         fail(`${where}.continuation.native`, "unexpected native field");
@@ -1191,6 +1247,26 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
         ) {
           fail(`${where}.continuation.native.read`, "invalid native read evidence");
         }
+      }
+      if (native.delivery !== undefined) {
+        const delivery = native.delivery;
+        if (
+          !isObj(delivery) ||
+          Object.keys(delivery).some((name) =>
+            !["turnId", "resultRef", "resultDigest", "observedGeneration"].includes(name)
+          ) ||
+          !isObj(value.continuation.outcome) || value.continuation.outcome.status !== "observed" ||
+          typeof delivery.turnId !== "string" || !delivery.turnId ||
+          delivery.turnId === native.priorTurnId ||
+          (native.noticeDigest !== undefined &&
+            (!isObj(native.read) || native.read.turnId !== delivery.turnId)) ||
+          typeof delivery.resultRef !== "string" || !/^\S{1,128}$/.test(delivery.resultRef) ||
+          typeof delivery.resultDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(delivery.resultDigest) ||
+          !Number.isSafeInteger(delivery.observedGeneration) ||
+          typeof value.continuation.coordinatorGeneration !== "number" ||
+          (delivery.observedGeneration as number) < value.continuation.coordinatorGeneration
+        ) fail(`${where}.continuation.native.delivery`, "invalid delivery evidence");
       }
     }
     if (value.continuation.external !== undefined) {
