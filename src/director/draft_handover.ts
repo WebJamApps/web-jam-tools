@@ -141,11 +141,19 @@ export async function attestDraftHandover(
     );
   }
   const [{ pullRequest: pr, author }] = named;
+  // The branch can have carried an earlier draft, so Josh's words cannot be about a newer one.
+  const sentAt = Date.parse(message.timestamp), openedAt = Date.parse(pr.createdAt ?? "");
+  if (!Number.isFinite(openedAt)) {
+    throw new DraftHold("GitHub's record of when it was opened cannot be read");
+  }
+  // GitHub gives whole seconds, so an event in the same second could be the later of the two.
+  if (openedAt + 1000 > sentAt) {
+    throw new DraftHold("it was opened after Josh's message; ask him again");
+  }
   const received = await source.receivedAt(pr.repository, pr.headBranch!, pr.head).catch(() => {
     throw new DraftHold("GitHub's record of when this commit arrived cannot be read");
   });
-  // GitHub gives whole seconds, so a push in the same second could be the later of the two.
-  if (received + 1000 > Date.parse(message.timestamp)) {
+  if (received + 1000 > sentAt) {
     throw new DraftHold("its latest commit arrived after Josh's message; ask him again");
   }
   for (const run of await listRuns(options)) {
@@ -217,7 +225,10 @@ export const DRAFT_HELD = "The draft stays with its author: ";
 export const NOT_JUDGED = "its contributors have not been judged";
 export const WORKER_DRAFT = "Director cannot confirm that its worker published the latest commit";
 
-/** Name each held standalone draft and its author once in a run, for Josh. */
+/**
+ * Name each held standalone draft and its author once in a run, for Josh. The queue stands without
+ * this, so an unreadable description only puts the notice off until the next check.
+ */
 export async function heldDraftNotices(
   runId: string,
   items: readonly QueueItemDecision[],
@@ -237,13 +248,23 @@ export async function heldDraftNotices(
     return pr && !handoverFor(record, pr) && !record.draftNotices?.includes(key(item));
   });
   if (!fresh.length) return [];
-  const bodies = await source.bodies(fresh[0].repository);
+  const name = (item: QueueItemDecision) => {
+    const { title } =
+      record.pullRequests!.find(({ pullRequest }) => pullRequest.number === item.number)!
+        .pullRequest;
+    return `${item.repository.split("/")[1]}#${item.number} "${title}"`;
+  };
+  const bodies = await source.bodies(fresh[0].repository).catch(() => undefined);
+  if (!bodies) {
+    return [
+      `GitHub did not show who wrote the held ${fresh.length > 1 ? "drafts" : "draft"} ${
+        fresh.map(name).join(", ")
+      }. The next queue check tries again.`,
+    ];
+  }
   const notices = fresh.map((item) => {
-    const { title } = record.pullRequests!.find(({ pullRequest }) =>
-      pullRequest.number === item.number
-    )!.pullRequest;
     const author = signature(bodies.get(item.number) ?? "", "Work") ?? UNSIGNED;
-    return `${item.repository.split("/")[1]}#${item.number} "${title}" stays with ${author}: ${
+    return `${name(item)} stays with ${author}: ${
       item.reason.slice(DRAFT_HELD.length)
     }. Josh can hand it over by naming it here.`;
   });

@@ -81,8 +81,8 @@ async function unpublishedCommits(path: string, published: string[]): Promise<nu
 interface LiveSession {
   id: string;
   tool: string;
-  /** Where the session last recorded itself working. */
-  folder: string;
+  /** Where the session last recorded itself working, or nothing when it has no record. */
+  folder?: string;
 }
 
 /** The folder that one line of a session record names. A command says more than its turn does. */
@@ -203,7 +203,9 @@ async function codexSessions(tool: string): Promise<LiveSession[]> {
   const found = await Promise.all(live.map(async (path) => {
     const id = path.slice(directory.length + 1, -".lock".length);
     const folder = await recordOf(join(tool, "sessions"), id, `-${id}.jsonl`);
-    return folder ? [{ id, tool: "Codex", folder }] : [];
+    // Without a record it could be working anywhere, unless it has ended in the meantime.
+    if (!folder && !(await bash(LOCKED, [path])).length) return [];
+    return [{ id, tool: "Codex", folder }];
   }));
   return found.flat();
 }
@@ -274,6 +276,9 @@ export async function checkLocalWork(
     // One checkout can be inside another, so a session belongs to the innermost one.
     const paths = all.map(({ path }) => path).sort((a, b) => b.length - a.length);
     for (const { tool, folder } of live) {
+      if (!folder) {
+        throw new DraftHold(`a live ${tool} session does not show which folder it is in`);
+      }
       const real = await Deno.realPath(folder).catch(() => folder);
       const inside = paths.find((path) => real === path || real.startsWith(`${path}/`));
       if (own.some(({ path }) => path === inside)) {

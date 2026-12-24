@@ -79,6 +79,7 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
   await draft.publish();
   const { pr, base, checkout } = draft;
   pr.title = "Calendar fix";
+  pr.createdAt = new Date(Date.now() - 7_200_000).toISOString();
   const open: PullRequest[] = [pr];
   const bodies = new Map([[7, `Draft\n\n🤖 Work by ${AUTHOR}`]]);
   draft.sign(bodies.get(7)!);
@@ -107,12 +108,13 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
       const result = await new Deno.Command("git", { args, cwd, stderr: "null" }).output();
       return { code: result.code, stdout: new TextDecoder().decode(result.stdout) };
     }
+    const viewed = open.find(({ number }) => args.includes(String(number))) ?? pr;
     const value = args[0] === "pr"
       ? {
-        number: 7,
+        number: viewed.number,
         state: "OPEN",
-        headRefOid: pr.head,
-        headRefName: pr.headBranch,
+        headRefOid: viewed.head,
+        headRefName: viewed.headBranch,
         baseRefName: "dev",
         baseRefOid: base,
         headRepository: { nameWithOwner: DRAFT_REPO },
@@ -171,7 +173,10 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
     attest,
     queue: () =>
       directorCommand(["queue", runId], options) as Promise<
-        { items: Array<{ action: string; reason: string }>; notices?: string[] }
+        {
+          items: Array<{ number: number; action: string; reason: string }>;
+          notices?: string[];
+        }
       >,
     inspect: () => queueSource.inspect(DRAFT_REPO, 7),
     /** Josh names a draft, and the coordinator says which open drafts fit. */
@@ -295,6 +300,17 @@ Deno.test("Josh's word is read again before use and covers what GitHub had when 
       "its latest commit arrived after Josh's message; ask him again",
       () => Promise.resolve(at.received.clear()),
     );
+    // A replacement on the same branch, whose commit GitHub already had before Josh wrote.
+    const { createdAt } = at.pr, later = new Date(Date.now() + 5_000).toISOString();
+    at.pr.createdAt = later;
+    await at.stops(
+      "it was opened after Josh's message; ask him again",
+      () => Promise.resolve(delete at.pr.createdAt),
+    );
+    await at.stops(
+      "GitHub's record of when it was opened cannot be read",
+      () => Promise.resolve(at.pr.createdAt = createdAt),
+    );
     await at.handOver();
     assertEquals((await at.inspect()).activeAuthor, false);
   }));
@@ -408,6 +424,17 @@ Deno.test("a live session in the draft's checkout stops the handover on every to
       await author.ran("ls", { start: Date.now(), cwd: "/tmp" });
       await at.handOver();
     });
+    // A live conversation without a record could be in this checkout.
+    const unknown = join(at.locks, `${crypto.randomUUID()}.lock`);
+    await Deno.writeTextFile(unknown, "");
+    await withLock(unknown, async () => {
+      await assertRejects(
+        () => at.handOver(),
+        DraftHold,
+        "a live Codex session does not show which folder it is in",
+      );
+    });
+    await at.handOver();
     at.agy.push({ pid: 1, cwd: "/tmp" }, { pid: 2, cwd: at.checkout });
     await assertRejects(
       () => at.handOver(),
@@ -491,6 +518,26 @@ Deno.test("a resumed run keeps the handover and never repeats a repair or a noti
         contributors: [{ commit: pr.head, source: "body", model: "Hydrogen" }],
       },
     });
+    // A failed lookup of the author costs the notice only, not the rest of the queue.
+    const { bodies } = at.handoverSource;
+    at.handoverSource.bodies = () => Promise.reject(new Error("offline"));
+    at.open.push({
+      ...pr,
+      number: 8,
+      title: "Ready work",
+      draft: false,
+      headBranch: "ready",
+      head: "8".repeat(40),
+    });
+    const partial = await at.queue();
+    assertEquals(partial.items.map(({ number, action }) => [number, action]), [
+      [7, "blocked"],
+      [8, "review"],
+    ]);
+    assertEquals(partial.notices, [
+      'GitHub did not show who wrote the held draft web-jam-tools#7 "Calendar fix". The next queue check tries again.',
+    ]);
+    at.handoverSource.bodies = bodies;
     const [notice, ...others] = (await at.queue()).notices ?? [];
     assertEquals(others, []);
     assertStringIncludes(notice, `web-jam-tools#7 "Calendar fix" stays with ${AUTHOR}: `);

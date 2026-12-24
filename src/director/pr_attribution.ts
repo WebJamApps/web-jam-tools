@@ -438,9 +438,7 @@ export async function releasedDraftCheckout(
   const author = current.signed.find((entry) => entry.source === latest?.source);
   if (!author) throw new DraftHold("its latest commit has no signed author");
   if (author.author !== headAuthor(current.facts)) {
-    throw new DraftHold(
-      "its contributors have to be judged again: another author signed its latest commit",
-    );
+    throw new DraftHold(JUDGE_AGAIN);
   }
   return await verifyDraftAuthor(pr, author.author, options);
 }
