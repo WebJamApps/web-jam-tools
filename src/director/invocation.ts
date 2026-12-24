@@ -6,6 +6,7 @@ import {
   readHumanMessages,
   skillCallIn,
 } from "./human_messages.ts";
+import { SessionGoneError } from "../../hooks/lib/codex_session_reader.ts";
 import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
 import type { CoordinatorRecord, RunRecord, RunScope } from "./record.ts";
 import { ACTIVE_REPOS, REPO_OWNER } from "../shared/repos.ts";
@@ -435,15 +436,31 @@ export interface ListRequest {
   restriction?: string;
 }
 
-/** A limit on what the list request allows. A doubtful wording counts as a limit. */
-const LIMITS_PUSHING = new RegExp(
-  "\\b(?:do\\s+not|don['’]?t|never|stop|no|without|avoid|hold|skip)\\b[^.!?\\n]*" +
-    "\\b(?:push|rebas|publish|updat|touch|prs?\\b|pull\\s+requests?\\b|branch)" +
-    "|\\bleave\\b[^.!?\\n]*\\balone\\b" +
-    "|\\b(?:only|just)\\s+review|\\breviews?\\s+only\\b" +
-    "|\\b(?:ask|check\\s+with)\\s+(?:me\\s+)?(?:first|before)\\b",
+/** What a list request lets Director change without asking again. */
+const PUSHING =
+  /(?<![\w-])(?:(?:force[\s-]*)?push\w*|rebas\w*|publish\w*|updat\w*|merg\w*|branch(?:es)?|prs?|pull\s+requests?|#?\d+|(?:first|second|third|last|other|that|this)\s+one|them|it)(?![\w-])/i;
+/** Words that hold something back, or keep it for someone else. */
+const HOLDS_BACK = new RegExp(
+  "(?<![\\w-])(?:not|\\w+n['’]?t|cannot|never|no|none|nothing|without|stop\\w*|avoid|hold|wait|skip|" +
+    "leave|keep|freeze|frozen|paus\\w*|except|exclud\\w*|ignor\\w*|only|just|until|till|unless|before|" +
+    "instead|rather|later|alone|off|out|careful|mine|myself|i['’]ll|i\\s+will|i['’]d|i\\s+would|let\\s+me|" +
+    "\\w+\\s+is\\s+(?:working|editing|changing))(?![\\w-])",
   "i",
 );
+/** The same with nothing else named, as in "wait" or "check with me first". */
+const HOLDS_ALL =
+  /^(?:please\s+)?(?:wait|hold|not\s+(?:yet|now)|hands\s+off|careful)\b|\b(?:ask|check\s+with|tell)\s+me\s+(?:first|before)\b|\b(?:only|just)\s+(?:the\s+)?reviews?\b|\breviews?\s+only\b/i;
+
+/**
+ * Whether Josh's later words may limit what the list request allows. Doubtful words count, because
+ * a push that Josh did not want costs more than a question. A question on its own limits nothing.
+ */
+export function limitsPushing(text: string): boolean {
+  return text.split(/(?<=[.!?;\n])\s+/).some((sentence) =>
+    HOLDS_ALL.test(sentence) ||
+    (!/\?\s*$/.test(sentence) && PUSHING.test(sentence) && HOLDS_BACK.test(sentence))
+  );
+}
 
 /** What Josh said to Director in one session, leaving out what he said to its other skills. */
 function saidToDirector(messages: HumanMessage[]): HumanMessage[] {
@@ -498,7 +515,15 @@ export async function verifyListRequest(
     // without that session, so one that is gone changes nothing.
     for (const earlier of owners.slice(0, index)) {
       const id = `${earlier.tool ?? "codex"}:${earlier.sessionId}`;
-      if (!sessions.has(id)) sessions.set(id, await read(earlier).catch(() => []));
+      if (sessions.has(id)) continue;
+      try {
+        sessions.set(id, await read(earlier));
+      } catch (error) {
+        if (error instanceof SessionGoneError) continue;
+        throw new Error(
+          "An earlier session of this run cannot be read, so a later stop is unknown",
+        );
+      }
     }
     const { arguments: _, ...request } = invocation;
     const restriction = laterLimit(
@@ -526,7 +551,7 @@ function laterLimit(
       if (at >= Date.parse(controlledAt) && callsOff(text)) {
         throw new Error("Josh called off this pull request run after his latest request");
       }
-      if (LIMITS_PUSHING.test(text)) restriction = message.text;
+      if (limitsPushing(text)) restriction = message.text;
     }
   }
   return restriction;

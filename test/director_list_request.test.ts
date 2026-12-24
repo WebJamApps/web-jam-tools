@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { readHumanMessages } from "../src/director/human_messages.ts";
-import { invocationDigest, verifyListRequest } from "../src/director/invocation.ts";
+import { invocationDigest, limitsPushing, verifyListRequest } from "../src/director/invocation.ts";
 import type { CoordinatorRecord, RunRecord, RunScope } from "../src/director/record.ts";
 import { resumeRun, startOrResumeRun, startRun } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
@@ -64,7 +64,11 @@ Deno.test("the original list request stands through restarts and is found throug
     assertEquals(await verify(fx, resumed), original);
     // A repeated list request stands by itself, so the earlier sessions are no longer needed.
     const repeated = await takeOver(fx, run.runId, SESSION_A, LIST);
-    await Deno.remove(fx.sessionPath(SESSION_C));
+    // A damaged one could hide a later stop, so it is not the same as one that is gone.
+    const path = fx.sessionPath(SESSION_C), text = await Deno.readTextFile(path);
+    await Deno.writeTextFile(path, text + "{damaged\n");
+    await assertRejects(() => verify(fx, repeated), Error, "a later stop is unknown");
+    await Deno.remove(path);
     await Deno.remove(fx.sessionPath(SESSION_B));
     assertEquals((await verify(fx, repeated)).generation, 4);
   }));
@@ -156,6 +160,40 @@ Deno.test("a later limit on pushing survives a resume and ends with a new list r
       assertEquals((await verify(fx, run)).restriction, undefined, text);
     }
   }));
+
+Deno.test("doubtful words about pushing count as a limit, and ordinary replies do not", () => {
+  for (
+    const text of [
+      "hands off PR 12",
+      "PR 12 is off limits",
+      "keep PR 12 as it is",
+      "PR 12 should wait",
+      "merge dev instead of rebasing",
+      "no more rebases please",
+      "wait until I am back before pushing",
+      "I will handle PR 12 myself",
+      "everything except PR 12",
+      "check with me first",
+      "not yet",
+      "just the reviews for now",
+      "Maria is working on PR 12",
+      "How is PR 12? Don't push it.",
+      "those branches are mine",
+    ]
+  ) assertEquals(limitsPushing(text), true, text);
+  for (
+    const text of [
+      "thanks",
+      "1",
+      "yes, rebase PR 12",
+      "go ahead and push PR 12",
+      "start with PR 12",
+      "how many PRs are left?",
+      "is PR 12 ready?",
+      "which PR is next",
+    ]
+  ) assertEquals(limitsPushing(text), false, text);
+});
 
 Deno.test("a list request passes between Codex and Claude Code", () =>
   withDirectorFixture(async (fx) => {
