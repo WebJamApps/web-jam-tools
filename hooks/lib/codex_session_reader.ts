@@ -23,6 +23,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The tool no longer has this session. Any other failure means its record cannot be trusted. */
+export class SessionGoneError extends Error {}
+
 const supportedSources = ["cli", "vscode"];
 
 /** Recursively list files ending with `suffix` under `dir`. */
@@ -138,7 +141,9 @@ export async function readCodexSession(
   } catch (error) {
     throw new Error(`Could not search for session ${id} under ${directory}: ${error}`);
   }
-  if (files.length === 0) throw new Error(`No session file ends with ${id} under ${directory}`);
+  if (files.length === 0) {
+    throw new SessionGoneError(`No session file ends with ${id} under ${directory}`);
+  }
   if (files.length !== 1) {
     throw new Error(`Multiple session files end with ${id}: ${files.sort().join(", ")}`);
   }

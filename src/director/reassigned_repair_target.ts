@@ -1,6 +1,6 @@
 /** The only transferred repair allowed to start from a locally rebased commit. */
 import { consumedCheckouts } from "./consumed_checkout.ts";
-import type { Assignment, RunRecord } from "./record.ts";
+import { type Assignment, type RunRecord, transferBase } from "./record.ts";
 
 export function reassignedRepairHead(
   record: RunRecord,
@@ -24,7 +24,8 @@ export function reassignedRepairHead(
     transfer.pullRequest === current.pullRequest?.number &&
     transfer.worktree === current.worktree && transfer.worktree === action.worktree &&
     transfer.localBranch === `fix-pr/${number}` &&
-    transfer.baseCommit === action.baseTip && transfer.worktreeDigest === action.worktreeDigest &&
+    transferBase(transfer) === action.baseTip &&
+    transfer.worktreeDigest === action.worktreeDigest &&
     transfer.reviewer.toLowerCase() === "astra" && /^[0-9a-f]{40}$/i.test(transfer.branchHead)
   );
   if (matches.length !== 1 || consumedCheckouts(record, current, "transferred").length !== 1) {

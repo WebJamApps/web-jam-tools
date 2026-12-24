@@ -11,6 +11,7 @@ import {
   type TranscriptEntry,
 } from "../hooks/lib/select_transcript_entry.ts";
 import { agyModelLabel } from "../hooks/lib/check_agy_model.ts";
+import { SessionGoneError } from "../hooks/lib/codex_session_reader.ts";
 
 function uniqueRosterModel(model: string, matches: string[]): string {
   if (matches.length === 0) throw new Error(`Model ${model} has no author roster entry`);
@@ -48,7 +49,7 @@ export async function claudeSessionRecord(
     }
   }
   if (files.length !== 1) {
-    throw new Error(
+    throw new (files.length ? Error : SessionGoneError)(
       `Expected one Claude Code record for ${sessionId} under ${projects}; found ${files.length}`,
     );
   }
