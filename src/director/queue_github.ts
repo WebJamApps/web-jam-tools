@@ -119,9 +119,10 @@ async function localOwnership(
   claimedCheckout?: string,
   stoppedRepairCheckout?: string,
   claimedCheckoutHead?: string,
+  finishingLinked = false,
 ): Promise<boolean | null> {
   if (
-    (pr.draft && !stoppedCheckout && !stoppedRepairCheckout &&
+    (pr.draft && !finishingLinked && !stoppedCheckout && !stoppedRepairCheckout &&
       !(claimedCheckout && claimedCheckoutHead)) ||
     !pr.headRepository ||
     pr.headRepository.toLowerCase() !== pr.repository.toLowerCase()
@@ -186,6 +187,7 @@ export async function githubQueueFacts(
   claimedCheckout?: string,
   stoppedRepairCheckout?: string,
   claimedCheckoutHead?: string,
+  finishingLinked = false,
 ): Promise<Partial<QueueItemEvidence>> {
   if (
     !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
@@ -237,6 +239,7 @@ export async function githubQueueFacts(
     claimedCheckout,
     stoppedRepairCheckout,
     claimedCheckoutHead,
+    finishingLinked,
   );
   if (active !== false) {
     return {

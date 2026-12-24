@@ -1,4 +1,5 @@
 /** Local, model-free observation of the pull requests belonging to a saved Director run. */
+import { savedLink } from "./issue_pr_links.ts";
 import type { RunRecord } from "./record.ts";
 import { isCommitSha } from "./branch_target.ts";
 import {
@@ -52,6 +53,7 @@ export async function observeWait(record: RunRecord, source: PullRequestSource):
       number: number;
       knownMerged: boolean;
       expectedOpen: boolean;
+      savedHead?: string;
       savedBaseBranch?: string;
       savedBaseTip?: string;
     }
@@ -84,14 +86,16 @@ export async function observeWait(record: RunRecord, source: PullRequestSource):
       ) throw new Error("Saved queue target is unreadable");
       const key = `${item.repository.toLowerCase()}#${item.number}`;
       const existing = targets.get(key);
+      const link = savedLink(record, item.repository, item.number);
       const knownMerged = item.action === "closed" && item.reason === "merged";
       targets.set(key, {
         repository: item.repository,
         number: item.number,
         knownMerged: knownMerged || existing?.knownMerged === true,
         expectedOpen: item.action !== "closed" || existing?.expectedOpen === true,
-        savedBaseBranch: existing?.savedBaseBranch,
-        savedBaseTip: existing?.savedBaseTip,
+        savedHead: link?.head,
+        savedBaseBranch: link?.baseBranch ?? existing?.savedBaseBranch,
+        savedBaseTip: link?.baseTip ?? existing?.savedBaseTip,
       });
     }
   }
@@ -138,7 +142,8 @@ export async function observeWait(record: RunRecord, source: PullRequestSource):
           (receipt.baseBranch !== undefined && pr.baseBranch !== receipt.baseBranch) ||
           baseTip !== receipt.baseTip)
         : (pr.state === "open" &&
-          ((target.savedBaseBranch !== undefined && pr.baseBranch !== target.savedBaseBranch) ||
+          ((target.savedHead !== undefined && pr.head !== target.savedHead) ||
+            (target.savedBaseBranch !== undefined && pr.baseBranch !== target.savedBaseBranch) ||
             (target.savedBaseTip !== undefined && baseTip !== target.savedBaseTip))))
     ) changed = true;
   }

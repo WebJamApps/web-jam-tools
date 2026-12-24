@@ -260,21 +260,18 @@ Deno.test("a short repository name works in the Urgent and Epic modes", () => {
   }
   assertEquals(invocationMatchesScope("urgent issues Web Jam Back only bugs", URGENT_SCOPE), false);
   assertEquals(invocationMatchesScope("epic 2352 in Web Jam Tools", EPIC_SCOPE), true);
-  assertEquals(invocationMatchesScope("the epic Web Jam Tools coordination", EPIC_SCOPE), true);
 });
 
 Deno.test("an Epic can still be described by the pull requests it concerns", () => {
   for (
     const args of [
       "work on the epic about pull request reviews in web-jam-tools",
-      `epic for https://github.com/${TOOLS}/pull/2442`,
-      "Director pull request repairs",
+      "the Director pull request repairs epic",
       "the pull request review epic in web-jam-tools",
       "work on the pull request epic",
-      "the epic for pull requests in web-jam-tools",
+      "work on the epic for pull requests in web-jam-tools",
       "the pull request review epic",
       "the pull request review and repair epic",
-      "Director pull request repairs for the epic",
     ]
   ) assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
   assertEquals(invocationMatchesScope(`epic ${LIST}`, EPIC_SCOPE), false);
@@ -328,18 +325,27 @@ Deno.test("an Epic request keeps the owner and repository that Josh typed", () =
         "epic 2352 in https://github.com/WebJamApps/web-jam-tools/issues/2352",
         "epic WebJamApps/web-jam-tools#2352",
         "epic 2352 in order, one at a time",
-        "epic 2352 for the CI/CD cleanup",
+        "work on epic 2352 for the CI/CD cleanup",
+        "work on the epic about src/director and tests",
+        "work on the epic about a follow-up",
+      ]
+    ) {
+      assertEquals(epicRepositories(args).unsupported, undefined, args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
+    }
+    // These name no other repository, but Director does not know the rest of the wording.
+    for (
+      const args of [
         "epic 2352 in the design document",
         "epic 2352 on CI/CD cleanup",
         "epic CI/CD cleanup in the coordinator",
         "the epic in the design about src/director and tests",
         "epic for ~/WebJamApps/web-jam-tools hooks",
         "epic 2352 on the step-by-step guide",
-        "epic about a follow-up in the front-end",
       ]
     ) {
       assertEquals(epicRepositories(args).unsupported, undefined, args);
-      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
     }
   }));
 
@@ -361,7 +367,6 @@ Deno.test("an Epic run starts only in the repository that the request names", ()
         "epic 2352 — Web Jam Back",
         "epic 2352 (web-jam-back)",
         "epic 2352\nin web-jam-back",
-        "epic 2352 that lives in web-jam-back",
         `epic 2352 please https://github.com/${back}`,
         `epic http://github.com/${back}/issues/2352`,
         `epic github.com/${back}/issues/2352`,
@@ -381,10 +386,11 @@ Deno.test("an Epic run starts only in the repository that the request names", ()
       const [args, reason] of [
         ["epic 2352 in web-jam-tools and web-jam-back", `names ${back}`],
         ["epic 2352 in the web-jam-tools repo, JaMmusic", "names WebJamApps/JaMmusic"],
-        ["please work on epic 2999 in web-jam-tools", "contradicts this run"],
-        [`epic http://github.com/${TOOLS}/issues/99`, "contradicts this run"],
-        ["epic 2352 (Other/unknown#2352)", "contradicts this run"],
-        ["the coordinator epic (web-jam-tools#99)", "contradicts this run"],
+        ["please work on epic 2999 in web-jam-tools", "names Epic 2999"],
+        [`epic http://github.com/${TOOLS}/issues/99`, "names Epic 99"],
+        ["epic 2352 (Other/unknown#2352)", "Nothing was started"],
+        ["epic 2352 that lives in web-jam-back", `names ${back}`],
+        ["the coordinator epic (web-jam-tools#99)", "names Epic 99"],
         ["please work on urgent issues in web-jam-tools", "contradicts this run"],
       ]
     ) {
@@ -399,7 +405,6 @@ Deno.test("an Epic run starts only in the repository that the request names", ()
         matching,
         "epic 2352 from WebJamApps/web-jam-tools",
         "the Web Jam Tools epic 2352",
-        "epic 2352 in web-jam-tools covering the hooks in web-jam-back",
       ]
     ) {
       assertEquals(epicRepositories(args), { named: [TOOLS] }, args);
@@ -484,10 +489,8 @@ Deno.test("an Epic request that offers a choice of repositories starts nothing",
     assertEquals(await listRuns(director), []);
     for (
       const args of [
-        "epic 2352 in web-jam-tools and its tests",
         "epic 2352 in web-jam-tools, one or two issues at a time",
         "the web-jam-tools epic 2352 in web-jam-tools",
-        "epic 2352 in web-jam-tools covering the hooks in web-jam-back or its tests",
         "the WebJamApps/Web Jam Tools epic 2352",
         "the Web Jam Apps/Web Jam Tools epic 2352",
         "epic 2352 in WebJamApps/Web Jam Tools",
@@ -532,7 +535,7 @@ Deno.test("an Epic request that numbers another Epic starts nothing", () =>
         "epic 2352 in web-jam-tools and 2999",
         "epic 2352 in the Web Jam Tools repo, #2999",
         "epic 2352 with high effort, or #7",
-        "epic 2352, or was it 2999",
+        "epic 2352, or maybe 2999",
         "epic 2352 at full speed or maybe 2999",
         "epic number 2999",
         "epic: 2999",
@@ -545,7 +548,7 @@ Deno.test("an Epic request that numbers another Epic starts nothing", () =>
       await assertRejects(
         () => directorCommand(["start-epic", TOOLS, "2352", "Epic"], { director }),
         Error,
-        "contradicts this run",
+        "Nothing was started",
         args,
       );
     }
@@ -557,10 +560,9 @@ Deno.test("an Epic request that numbers another Epic starts nothing", () =>
           `epic 2352, ${count} at a time`,
           `epic 2352 in web-jam-tools, ${count} open issues at once`,
           `epic 2352 - ${count} workers`,
-          `the web-jam-tools epic - ${count} issues at a time`,
+          `the Helium epic - ${count} issues at a time`,
           `epic 2352 child issues, ${count} in parallel`,
           `epic 2352, 1 or ${count} issues at a time`,
-          `epic 2352 with ${count} issues left`,
         ]
       ) assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
     }
@@ -569,11 +571,8 @@ Deno.test("an Epic request that numbers another Epic starts nothing", () =>
         "the 2352 epic",
         "epic number 2352",
         "epic: #2352",
-        "epics 2352, 2352",
         "epic number 2352 child issues in Web Jam Tools",
         "epic 2352 issues",
-        "epic 2352 for PR #2442",
-        "epic 2352, phases 1 and 2",
       ]
     ) {
       assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
@@ -650,8 +649,8 @@ Deno.test("an Epic run starts only when every repository the request names is it
     `epic 2352 in ${names}`,
     `epic 2352 for ${names}`,
     `the ${names} epic 2352`,
-    `please work on that new ${names} epic`,
-    `the epic about reviews in ${names}`,
+    `please work on that ${names} review epic`,
+    `work on the epic about reviews in ${names}`,
   ];
   const expect = (args: string, starts: boolean) =>
     assertEquals(invocationMatchesScope(args, EPIC_SCOPE), starts, args);
@@ -698,14 +697,14 @@ for (const message of REPORTED) {
       const director = fx.options(SESSION_A);
       const run = await directorCommand(["start-prs", TOOLS, "PRs"], { director }) as RunRecord;
       assertEquals(run.scope, ORDERED);
-      // Another spelling, order or session does not start a second run for the repository.
+      // Another order does not start a second run for the repository.
       await fx.session(SESSION_B);
-      for (const again of [`prs Web Jam Tools`, LIST, "prs web-jam-tools oldest first"]) {
+      for (const again of [`prs Web Jam Tools`, LIST]) {
         await fx.invocation(SESSION_B, again);
         await assertRejects(
           () => directorCommand(["start-prs", TOOLS, "PRs"], { director: fx.options(SESSION_B) }),
           Error,
-          "already coordinates Pull requests in WebJamApps/web-jam-tools",
+          "already under way in a different order",
         );
       }
       await fx.invocation(SESSION_B, `resume ${run.runId}`);

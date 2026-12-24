@@ -211,7 +211,24 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
   record.reviewReceipts[0].baseBranch = "dev";
   record.reviewReceipts[0].baseTip = "f".repeat(40);
   assertEquals(reviewQueue([await inspect()]).items[0].action, "review");
+  const draft = { ...pr, draft: true };
+  const finishDraft = () =>
+    githubQueueFacts(
+      draft,
+      base,
+      record,
+      "/tmp/home",
+      run,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+  assertEquals((await githubQueueFacts(draft, base, record, "/tmp/home", run)).activeAuthor, null);
+  assertEquals((await finishDraft()).activeAuthor, false);
   checkedOut = true;
+  assertEquals((await finishDraft()).activeAuthor, true);
   assertEquals((await inspect()).activeAuthor, true);
   assertEquals(
     (await githubQueueFacts(pr, base, record, "/tmp/home", run, "/tmp/repo")).activeAuthor,

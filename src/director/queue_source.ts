@@ -4,6 +4,9 @@ import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts
 import { BranchCheckError, isBranchName, ReportedBaseRefreshError } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
+import { openPrHistory } from "./pr_history.ts";
+import { issueKey } from "./discovery.ts";
+import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
@@ -45,7 +48,8 @@ export function githubQueueSource(
 ): QueueSource {
   return {
     pullRequests,
-    async inspect(repository, number) {
+    issueHistory: () => openPrHistory(),
+    async inspect(repository, number, issues, finish) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const [saved, allRuns, pullRequest] = await Promise.all([
           readRun(runId, options),
@@ -62,6 +66,22 @@ export function githubQueueSource(
         ) {
           throw new Error("Pull request evidence names another target");
         }
+        const link = savedLink(saved.record, repository, number);
+        if (link && issues === undefined) {
+          await verifyIssueLink(saved.record, link, openPrHistory());
+        }
+        const linkedIssues = new Set((issues ?? link?.issues ?? []).map(issueKey));
+        const issueOwners = allRuns.flatMap((item) =>
+          "record" in item &&
+            item.record.assignments.some((assignment) =>
+              assignment.targetKind !== "pr" &&
+              isActive(assignment) && linkedIssues.has(assignment.key.toLowerCase()) &&
+              (!assignment.pullRequest || assignment.pullRequest.number !== number ||
+                assignment.repository.toLowerCase() !== repository.toLowerCase())
+            )
+            ? [item.runId]
+            : []
+        );
         const owners = allRuns.flatMap((item) =>
           "record" in item
             ? item.record.assignments.filter((assignment) =>
@@ -78,9 +98,20 @@ export function githubQueueSource(
           (owners[0].assignment.targetKind === "pr" || owners[0].assignment.skill === "fix-pr") &&
           ["intended", "dispatched"].includes(owners[0].assignment.status);
         const action = ownClaim ? owners[0].assignment.prAction : undefined;
+        // A linked handoff already passed the start gate. Its finishing inspection
+        // must survive Josh changing draft state, without granting a new claim.
+        const finishingLinked = ownClaim && owners[0].assignment.status === "dispatched" &&
+          !!action?.linkedIssues && finish?.key === owners[0].assignment.key &&
+          finish.handoffId === owners[0].assignment.handoffs.at(-1)?.id;
+        const checkingStoppedRepair = !!stoppedProof && ownClaim &&
+          owners[0].assignment.skill === "fix-pr" && owners[0].assignment.status === "dispatched" &&
+          !!link && !!issues && !!action && stillSelected(saved.record, link) &&
+          matchesLink(saved.record, repository, number, action) &&
+          JSON.stringify(issues.map(issueKey).sort()) ===
+            JSON.stringify(link.issues.map(issueKey).sort());
         const consumedCheckout = action &&
           consumedCheckouts(saved.record, owners[0].assignment, "transferred").find((claim) =>
-            pullRequest.draft === (claim.draft === true)
+            finishingLinked || checkingStoppedRepair || pullRequest.draft === (claim.draft === true)
           );
         let stoppedClaimHead: string | undefined;
         if (stoppedProof) {
@@ -224,7 +255,7 @@ export function githubQueueSource(
             }
           }
         }
-        const owned = owners.length > 0 && !ownClaim ||
+        const owned = issueOwners.length > 0 || owners.length > 0 && !ownClaim ||
           checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating &&
             !ownStaleCheckout;
         let stoppedCheckout: string | undefined;
@@ -359,6 +390,16 @@ export function githubQueueSource(
         ) {
           throw new BranchCheckError("repairCheckoutBaseChanged");
         }
+        if (
+          link && issues === undefined && (pullRequest.state !== "open" ||
+            !matchesLink(saved.record, repository, number, {
+              ...pullRequest,
+              baseTip: baseTip ?? "",
+            }) ||
+            pullRequest.draft !== link.draft || pullRequest.headRepository !== link.headRepository)
+        ) {
+          throw new Error("The linked PR changed. Refresh the review queue");
+        }
         // A repair may supersede the head, but the original checkout must still be at
         // the released revision. The receipt can only exempt that checkout.
         const historical = allRuns.flatMap((item) =>
@@ -428,6 +469,8 @@ export function githubQueueSource(
         }
         const draftVerified = (!retained && !!standaloneAuthor) || verifiedAuthorHead ||
           verifiedRepairHead ||
+          finishingLinked ||
+          !!stoppedClaimHead ||
           (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
         let facts: Partial<import("./review_queue.ts").QueueItemEvidence> = {};
         if (
@@ -449,6 +492,7 @@ export function githubQueueSource(
                 : consumedCheckout?.path,
               stoppedRepairCheckout,
               ownStaleCheckout && staleCheckoutPath ? checkout!.claim.head : stoppedClaimHead,
+              finishingLinked,
             );
           } catch (error) {
             if (error instanceof ReportedBaseRefreshError && attempt === 0) {
@@ -513,6 +557,19 @@ export function githubQueueSource(
           pullRequest,
           ...(standaloneAuthor ? { draftAuthor: standaloneAuthor } : {}),
           ...(baseTip ? { currentBaseTip: baseTip } : {}),
+          ...(linkedIssues.size
+            ? {
+              ownerRuns: [
+                ...new Set([
+                  ...issueOwners,
+                  ...owners.map((o) =>
+                    o.runId
+                  ),
+                  ...checkoutClaims.map((o) => o.runId),
+                ]),
+              ],
+            }
+            : {}),
           activeAuthor: owned ? true : null,
           repairInProgress: owned ? true : null,
           repairAccess: "unknown" as const,

@@ -1,9 +1,11 @@
 /** Model-independent local observer for a saved coordinator's session usage events. */
+import { join } from "@std/path";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { parseCodexCapacity } from "./codex_capacity.ts";
 import { captureCoordinatorLimit, type CoordinatorLimitEvent } from "./coordinator_limit.ts";
 import { invocationDigest } from "./invocation.ts";
-import { readRun, type StoreOptions } from "./store.ts";
+import type { RunRecord } from "./record.ts";
+import { readRun, runPaths, type StoreOptions, withSoleLock } from "./store.ts";
 
 async function notificationCommand(command: string, args: string[]): Promise<boolean> {
   let child: Deno.ChildProcess;
@@ -101,23 +103,42 @@ export async function limitEvent(
   };
 }
 
-/** Poll only the current saved coordinator; never create work or infer a limit from a failure. */
+type WatchOptions = StoreOptions & {
+  now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
+  readSession?: (sessionId: string) => Promise<string>;
+  display?: () => Promise<void>;
+  ready?: () => Promise<void>;
+  intervalMs?: number;
+};
+
+/**
+ * Poll only the current saved coordinator; never create work or infer a limit from a failure. Each
+ * ownership of the run has one watcher: a second one stops, and a newer ownership ends the first.
+ */
 export async function watchCoordinatorLimit(
   runId: string,
-  options: StoreOptions & {
-    now?: () => Date;
-    sleep?: (ms: number) => Promise<void>;
-    readSession?: (sessionId: string) => Promise<string>;
-    display?: () => Promise<void>;
-    ready?: () => Promise<void>;
-    intervalMs?: number;
-  } = {},
+  options: WatchOptions = {},
 ): Promise<"recorded" | "stopped"> {
   const initial = await readRun(runId, options);
   if (!("record" in initial) || initial.record.status === "complete") {
     throw new Error("The run cannot be read");
   }
-  const sessionId = initial.record.coordinator.sessionId;
+  const watched = await withSoleLock(
+    join(runPaths(runId, options).dir, `watch-${initial.record.coordinator.generation}.lock`),
+    () => watchOwnership(runId, initial.record, options),
+  );
+  if (watched !== "held") return watched.value;
+  await options.ready?.();
+  return "stopped";
+}
+
+async function watchOwnership(
+  runId: string,
+  initial: RunRecord,
+  options: WatchOptions,
+): Promise<"recorded" | "stopped"> {
+  const { sessionId, generation } = initial.coordinator;
   const source = options.env ?? ((name: string) => Deno.env.get(name));
   const read = options.readSession ?? (async (id: string) => {
     const session = await readCodexSession({
@@ -132,7 +153,7 @@ export async function watchCoordinatorLimit(
   if (!Number.isSafeInteger(interval) || interval < 1_000 || interval > 60_000) {
     throw new Error("Invalid watcher interval");
   }
-  const hasPending = initial.record.coordinatorAlerts?.some((item) =>
+  const hasPending = initial.coordinatorAlerts?.some((item) =>
     item.sessionId === sessionId && !item.displayedAt
   );
   let first: string | undefined = hasPending ? undefined : await read(sessionId);
@@ -140,7 +161,7 @@ export async function watchCoordinatorLimit(
   for (;;) {
     const current = await readRun(runId, options);
     if (!("record" in current)) throw new Error("The watched run is unreadable");
-    if (current.record.coordinator.sessionId !== sessionId) return "stopped";
+    if (current.record.coordinator.generation !== generation) return "stopped";
     const pending = (current.record.coordinatorAlerts ?? []).filter((item) =>
       item.sessionId === sessionId && !item.displayedAt
     );

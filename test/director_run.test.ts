@@ -208,9 +208,11 @@ Deno.test("identity is checked again after waiting for the run lock", () =>
     );
     await startedCheck;
     await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+    // Listen before releasing the lock, or a quick refusal arrives with nothing waiting for it.
+    const refusal = refused(() => pending, "ineligible", "may not coordinate");
     release();
     await holder;
-    await refused(() => pending, "ineligible", "may not coordinate");
+    await refusal;
     assertEquals((await recordOf(fx, epic.runId)).assignments.length, 0);
   }));
 
@@ -375,7 +377,7 @@ Deno.test("starting a second run for the same work is refused", () =>
       "conflict",
       epic.runId,
     );
-    await fx.invocation(SESSION_A, "work on another epic");
+    await fx.invocation(SESSION_A, "work on epic 2153");
     await startRun({ ...EPIC_SCOPE, epic: 2153 }, fx.options(SESSION_A));
     await fx.invocation(SESSION_A, "work on urgent issues");
     await startRun(URGENT_SCOPE, fx.options(SESSION_A));
@@ -389,7 +391,7 @@ Deno.test("starting a second run for the same work is refused", () =>
       () => Promise.resolve(true),
       fx.options(SESSION_A),
     );
-    await fx.invocation(SESSION_A, "work on this epic again");
+    await fx.invocation(SESSION_A, "work on epic 2352 again");
     await startRun(EPIC_SCOPE, fx.options(SESSION_A));
   }));
 

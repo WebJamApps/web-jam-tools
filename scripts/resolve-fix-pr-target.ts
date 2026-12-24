@@ -33,6 +33,7 @@ import {
 } from "../hooks/lib/fix_run.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "../src/director/repair_args.ts";
 import { type RepairContextOptions, verifyDirectorRepair } from "../src/director/repair_context.ts";
+import { reassignedRepairHead } from "../src/director/reassigned_repair_target.ts";
 import { compareBaseToTip, isCommitSha } from "../src/director/branch_target.ts";
 import { gitLine, gitText, remoteCommit } from "../src/director/git_output.ts";
 import type { WorkerTool } from "../src/director/record.ts";
@@ -251,7 +252,10 @@ async function resolveFromDirector(
       if (remoteHead !== pr.headRefOid) {
         throw new Error("the remote pull request branch moved and disagrees with GitHub");
       }
-      if (localHead !== pr.headRefOid) {
+      if (
+        localHead !== pr.headRefOid &&
+        reassignedRepairHead(verified.run, verified.assignment) !== localHead
+      ) {
         throw new Error("the repair checkout commit does not match the live pull request head");
       }
       const baseTip = await readRemote(selected.repoDir, `refs/heads/${pr.baseRefName}`);
