@@ -9,7 +9,7 @@ import {
   referencesIssue,
   safeHistoryError,
 } from "./pr_history.ts";
-import type { Assignment, RunRecord } from "./record.ts";
+import { activeAssignment, type Assignment, assignmentKey, type RunRecord } from "./record.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
 
 export interface IssuePrLink {
@@ -55,6 +55,19 @@ export function tracksPullRequest(record: RunRecord, ref: IssueRef): boolean {
     );
 }
 
+/** Only a live handoff can keep its original issue set after discovery changes. */
+function pinned(record: RunRecord, link: IssuePrLink): boolean {
+  const active = activeAssignment(record, assignmentKey(link.repository, link.number, "pr"));
+  return !!active?.prAction?.linkedIssues &&
+    JSON.stringify(active.prAction.linkedIssues) ===
+      JSON.stringify(link.issues.map(issueKey).sort());
+}
+
+export function stillSelected(record: RunRecord, link: IssuePrLink): boolean {
+  const selected = new Set(record.selectedIssueRefs?.map(issueKey));
+  return link.issues.some((issue) => selected.has(issueKey(issue)));
+}
+
 export function matchesLink(
   record: RunRecord,
   repository: string,
@@ -76,9 +89,10 @@ export function matchesLink(
       JSON.stringify(evidence.linkedIssues) === JSON.stringify(link.issues.map(issueKey).sort())) &&
     (evidence.headBranch === undefined || link.headBranch === evidence.headBranch) &&
     link.issues.length > 0 &&
-    link.issues.every((issue) =>
-      record.selectedIssueRefs?.some((ref) => issueKey(ref) === issueKey(issue))
-    );
+    (pinned(record, link) ||
+      link.issues.every((issue) =>
+        record.selectedIssueRefs?.some((ref) => issueKey(ref) === issueKey(issue))
+      ));
 }
 
 interface Candidate {
@@ -88,11 +102,19 @@ interface Candidate {
 
 /** Read each repository participating in this selection once. A dispatch branch
  * alone, or more than one plausible open PR, cannot authorize an action. */
-export async function findIssuePrs(record: RunRecord, history: PrHistoryReader) {
+export async function findIssuePrs(
+  record: RunRecord,
+  history: PrHistoryReader,
+  original: IssueRef[] = [],
+) {
   const candidates = new Map<string, Candidate>();
   const holds: { issue: string; reason: string }[] = [];
   const disputed = new Set<string>();
-  const refs = record.selectedIssueRefs ?? [];
+  const refs = [
+    ...new Map(
+      [...(record.selectedIssueRefs ?? []), ...original].map((ref) => [issueKey(ref), ref]),
+    ).values(),
+  ];
   if (record.scope.kind === "prs" || !refs.length) return { candidates, holds };
   const repositories = historyRepositories(record.scope.repository, [
     ...refs,
@@ -104,6 +126,7 @@ export async function findIssuePrs(record: RunRecord, history: PrHistoryReader) 
     try {
       entries.push(...(await history.read(repo)).filter((item) => item.state === "open"));
     } catch (error) {
+      if (original.length) throw new Error(safeHistoryError(repo, error));
       unavailable.set(repo.toLowerCase(), safeHistoryError(repo, error));
     }
   }
@@ -183,15 +206,16 @@ export async function verifyIssueLink(
   history: PrHistoryReader,
 ) {
   const key = issueKey({ repo: link.repository, number: link.number });
-  const { candidates } = await findIssuePrs(record, history);
+  const inFlight = pinned(record, link);
+  const { candidates } = await findIssuePrs(record, history, inFlight ? link.issues : []);
   const current = candidates.get(key);
   if (
     !current || current.entry.headSha !== link.head ||
     current.entry.headRefName !== link.headBranch ||
     current.entry.baseRefName !== link.baseBranch ||
     current.entry.headRepository?.toLowerCase() !== link.headRepository?.toLowerCase() ||
-    JSON.stringify(current.issues.map(issueKey).sort()) !==
-      JSON.stringify(link.issues.map(issueKey).sort())
+    (!inFlight && current.issues.length !== link.issues.length) ||
+    !link.issues.every((issue) => current.issues.some((ref) => issueKey(ref) === issueKey(issue)))
   ) {
     throw new Error("The issue link changed or is ambiguous. Refresh the review queue");
   }
@@ -207,7 +231,8 @@ export async function verifyLinkedAction(
   if (!action?.linkedIssues) return;
   const link = savedLink(record, assignment.repository, assignment.number);
   if (
-    !link || !matchesLink(record, assignment.repository, assignment.number, action)
+    !link || !matchesLink(record, assignment.repository, assignment.number, action) ||
+    !stillSelected(record, link)
   ) {
     throw new Error("The original issue link is no longer current");
   }

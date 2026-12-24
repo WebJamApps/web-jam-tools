@@ -119,7 +119,7 @@ import {
   withFileLock,
 } from "./store.ts";
 import { issueKey } from "./discovery.ts";
-import { matchesLink, savedLink } from "./issue_pr_links.ts";
+import { matchesLink, savedLink, stillSelected } from "./issue_pr_links.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { replyToQuestion } from "./question_reply.ts";
@@ -3780,6 +3780,22 @@ export function finishVerifiedPrAssignment(
           "conflict",
           "The PR worker or pending questions changed during verification",
         );
+      }
+      if (assignment.skill === "pr-review" && status === "failed") {
+        const link = savedLink(record, assignment.repository, assignment.number);
+        if (
+          !link || !current.prAction?.linkedIssues ||
+          !matchesLink(record, assignment.repository, assignment.number, current.prAction) ||
+          stillSelected(record, link) ||
+          record.reviewPosts?.some((post) => post.handoffId === handoffId) ||
+          record.reviewReceipts?.some((receipt) =>
+            receipt.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            receipt.number === assignment.number && receipt.head === link.head &&
+            receipt.baseTip === link.baseTip
+          )
+        ) {
+          throw new DirectorRefusal("conflict", "The review selection or posting evidence changed");
+        }
       }
       const next = endAssignment(record, assignment.key, handoffId, status, reason);
       if (verifiedHead !== undefined) {

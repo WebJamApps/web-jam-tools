@@ -13,6 +13,8 @@ import {
 } from "../src/director/small_fix_assessment.ts";
 import { issueKey } from "../src/director/discovery.ts";
 import { finishPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
+import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
+import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
 import {
   advanceRepairCheckout,
   claimAssignment,
@@ -396,7 +398,10 @@ Deno.test("a linked review reserves the current head once and fails closed after
     data.history = [entry(11, "Closes #123")];
     await assertRejects(verify);
     await refreshReviewQueue(runId, queue, undefined, options);
-    assertEquals((await refreshReviewQueue(runId, queue, undefined, options)).items, []);
+    assertEquals(
+      (await refreshReviewQueue(runId, queue, undefined, options)).items[0].action,
+      "active",
+    );
   }));
 
 Deno.test("the linked repair checkout must match the assessed head, target and draft state", () =>
@@ -554,89 +559,263 @@ Deno.test("four held issues without a PR do not fill the merge queue", () =>
     assertEquals([result.items, result.uncertain, result.mayAssignNewIssues], [[], 0, true]);
   }));
 
-Deno.test("finish-pr verifies the repair's new head and original issues without a queue refresh", () =>
-  withDirectorFixture(async (fx) => {
-    await fx.session(SESSION_A);
-    const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
-    const { runId } = await startRun(EPIC_SCOPE, options);
-    await refreshDirectorDiscovery(runId, discover, options);
-    const { data, queue } = fixture();
-    await refreshReviewQueue(runId, queue, undefined, options);
-    const claim = repairClaim(), digest = "c".repeat(64);
-    await reserveRepairCheckout(runId, claim, options);
-    await advanceRepairCheckout(runId, claim.id, "reserved", "created", digest, options);
-    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
-    const handoffId = crypto.randomUUID();
-    const { key } = await claimPullRequestAction(
-      runId,
-      {
-        repository: repo,
-        number: 11,
-        targetKind: "pr",
-        pullRequest: { number: 11 },
-        skill: "fix-pr",
-        worker,
-        prAction: {
-          head,
-          baseBranch: "dev",
-          baseTip: base,
-          worktree: claim.path,
-          worktreeDigest: digest,
-          promptDigest: "9".repeat(64),
-          action: "repair-base",
-          reviewer: "Astra",
-          linkedIssues: [local, remote].map(issueKey).sort(),
+const emptySelection: DiscoveryProducer = async (scope) => {
+  const snapshot = await discoverFixture(scope);
+  const root = snapshot.issues[0];
+  return { ...snapshot, issues: [root], selected: [root], children: [], dependencyClear: [] };
+};
+
+const changes = [
+  { name: "one issue leaves", before: discover, after: discoverFixture, remaining: [local] },
+  { name: "one issue joins", before: discoverFixture, after: discover, remaining: [local, remote] },
+  { name: "the only issue leaves", before: discoverFixture, after: emptySelection, remaining: [] },
+];
+
+for (const change of [...changes, undefined]) {
+  Deno.test(`finish-pr verifies the repair's new head when ${change?.name ?? "the queue has not refreshed"}`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
+      const { runId } = await startRun(EPIC_SCOPE, options);
+      await refreshDirectorDiscovery(runId, change?.before ?? discover, options);
+      const { data, queue } = fixture();
+      const refresh = () => refreshReviewQueue(runId, queue, undefined, options);
+      const issues = (await refresh()).issueLinks![0].issues;
+      const claim = repairClaim(), digest = "c".repeat(64);
+      await reserveRepairCheckout(runId, claim, options);
+      await advanceRepairCheckout(runId, claim.id, "reserved", "created", digest, options);
+      const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+      const handoffId = crypto.randomUUID();
+      const { key } = await claimPullRequestAction(
+        runId,
+        {
+          repository: repo,
+          number: 11,
+          targetKind: "pr",
+          pullRequest: { number: 11 },
+          skill: "fix-pr",
+          worker,
+          prAction: {
+            head,
+            baseBranch: "dev",
+            baseTip: base,
+            worktree: claim.path,
+            worktreeDigest: digest,
+            promptDigest: "9".repeat(64),
+            action: "repair-base",
+            reviewer: "Astra",
+            linkedIssues: issues.map(issueKey).sort(),
+          },
         },
-      },
-      handoffId,
-      options,
-    );
-    await recordOutcome(runId, key, handoffId, {
-      reportedModel: worker.model,
-      observedEffort: worker.effort,
-      sessionRef: SESSION_B,
-      turnStatus: "finished",
-    }, options);
-    await recordAssignmentProgress(runId, key, handoffId, {
-      worktree: claim.path,
-      worktreeDigest: digest,
-    }, options);
-    const prs = {
-      read: () => Promise.resolve({ ...data.pr }),
-      open: () => Promise.resolve([data.pr]),
-      baseTip: () => Promise.resolve(data.tip),
-    };
-    const live = githubQueueSource(
-      runId,
-      options,
-      prs,
-      undefined,
-      true,
-      () => queue.inspect(repo, 11),
-    );
-    const finish = () =>
-      finishPrHandoff(runId, key, handoffId, {
-        ...live,
-        issueHistory: queue.issueHistory,
-        stopped: () => Promise.resolve(true),
-        workerAuthor: () => Promise.resolve("Codex — GPT-6.1 Terra"),
-        checkout: () => Promise.resolve(digest),
-        select: () => Promise.reject(new Error("unexpected selection")),
+        handoffId,
+        options,
+      );
+      await recordOutcome(runId, key, handoffId, {
+        reportedModel: worker.model,
+        observedEffort: worker.effort,
+        sessionRef: SESSION_B,
+        turnStatus: "finished",
       }, options);
-    data.pr.head = "e".repeat(40);
-    await assertRejects(finish);
-    data.history[0].headSha = data.pr.head;
-    data.history.push(entry(13));
-    await assertRejects(finish);
-    data.history.pop();
-    data.history[0].body = "unrelated";
-    await assertRejects(finish);
-    data.history[0].body = body;
-    data.tip = "f".repeat(40);
-    await assertRejects(finish);
-    data.tip = base;
-    assertEquals(await finish(), { status: "completed" });
-    const saved = await readRun(runId, options);
-    assert("record" in saved);
-    assertEquals(saved.record.assignments[0].pullRequest?.verifiedHead, data.pr.head);
-  }));
+      await recordAssignmentProgress(runId, key, handoffId, {
+        worktree: claim.path,
+        worktreeDigest: digest,
+      }, options);
+      const prs = {
+        read: () => Promise.resolve({ ...data.pr }),
+        open: () => Promise.resolve([data.pr]),
+        baseTip: () => Promise.resolve(data.tip),
+      };
+      const live = githubQueueSource(
+        runId,
+        options,
+        prs,
+        undefined,
+        true,
+        () => queue.inspect(repo, 11),
+      );
+      const finish = () =>
+        finishPrHandoff(runId, key, handoffId, {
+          ...live,
+          issueHistory: queue.issueHistory,
+          stopped: () => Promise.resolve(true),
+          workerAuthor: () => Promise.resolve("Codex — GPT-6.1 Terra"),
+          checkout: () => Promise.resolve(digest),
+          select: () => Promise.reject(new Error("unexpected selection")),
+        }, options);
+      data.pr.head = "e".repeat(40);
+      await assertRejects(finish);
+      data.history[0].headSha = data.pr.head;
+      if (change) {
+        await refreshDirectorDiscovery(runId, change.after, options);
+        for (let i = 0; i < 3; i++) assertEquals((await refresh()).items[0].action, "active");
+      }
+      data.history.push(entry(13));
+      await assertRejects(finish);
+      data.history.pop();
+      data.history[0].body = "unrelated";
+      await assertRejects(finish);
+      data.history[0].body = body;
+      data.tip = "f".repeat(40);
+      await assertRejects(finish);
+      data.tip = base;
+      assertEquals(await finish(), { status: "completed" });
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      assertEquals(saved.record.assignments[0].pullRequest?.verifiedHead, data.pr.head);
+      if (change) assertEquals((await refresh()).issueLinks?.[0].issues ?? [], change.remaining);
+    }));
+}
+
+for (
+  const change of [...changes, {
+    ...changes[2],
+    name: "the last issue leaves before posting",
+    release: true,
+  }, {
+    ...changes[2],
+    name: "a direct review loses its only issue before posting",
+    release: true,
+    direct: true,
+  }]
+) {
+  Deno.test(`a linked reviewer can finish when ${change.name}`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
+      const { runId } = await startRun(EPIC_SCOPE, options);
+      const { data, queue, attribution } = fixture();
+      const refresh = () => refreshReviewQueue(runId, queue, undefined, options);
+      await refreshDirectorDiscovery(runId, change.before, options);
+      const issues = (await refresh()).issueLinks![0].issues;
+      const ref = { repo, number: 11 };
+      const { digest } = await challengePrAttribution(runId, ref, options, attribution);
+      await attestPrAttribution(
+        runId,
+        ref,
+        { digest, contributors: [{ commit: head, source: "body", model: "Terra" }] },
+        options,
+        attribution,
+      );
+      const worker = { tool: "codex" as const, model: "gpt-6.3-astra", effort: "high" };
+      const direct = "direct" in change;
+      const handoff = crypto.randomUUID();
+      const { key } = await claimPullRequestAction(
+        runId,
+        {
+          repository: repo,
+          number: 11,
+          targetKind: "pr",
+          pullRequest: { number: 11 },
+          skill: "pr-review",
+          worker,
+          prAction: {
+            head,
+            baseBranch: "dev",
+            baseTip: base,
+            worktree: "/tmp/fixture",
+            worktreeDigest: "c".repeat(64),
+            promptDigest: "9".repeat(64),
+            action: "review",
+            reviewer: "Astra",
+            ...(direct ? { directReview: true as const } : {}),
+            linkedIssues: issues.map(issueKey).sort(),
+          },
+        },
+        handoff,
+        options,
+      );
+      await recordOutcome(runId, key, handoff, {
+        reportedModel: worker.model,
+        observedEffort: worker.effort,
+        sessionRef: direct ? SESSION_A : SESSION_B,
+        turnStatus: "finished",
+      }, options);
+      const prs = {
+        read: () => Promise.resolve({ ...data.pr }),
+        open: () => Promise.resolve([data.pr]),
+        baseTip: () => Promise.resolve(data.tip),
+      };
+      const author = "Codex — GPT-6.3 Astra", identity = () => Promise.resolve(author);
+      const review = [
+        "## PR Review Summary",
+        "**✅ Approved**",
+        "### Must Fix Items",
+        "✅ None",
+        "### Checklist Verification",
+        "- Tests ✅",
+        "### Suggestions",
+        "✅ None",
+        "### Nits",
+        "✅ None",
+        "🤖 Reviewed by " + author,
+      ].join("\n");
+      const capture = () =>
+        captureReviewPost(
+          runId,
+          handoff,
+          repo,
+          11,
+          head,
+          review,
+          options,
+          prs,
+          identity,
+          queue.issueHistory!(),
+        );
+      const post = async () => saveReviewPost(await capture(), options, prs, identity);
+      const release = "release" in change;
+      if (!change.remaining.length && !release) await post();
+      await refreshDirectorDiscovery(runId, change.after, options);
+      for (let i = 0; i < 3; i++) assertEquals((await refresh()).items[0].action, "active");
+      if (change.remaining.length) {
+        data.history[0].body = "unrelated";
+        await assertRejects(capture);
+        data.history[0].body = body;
+        await post();
+      }
+      let stopped = true;
+      const source = githubPrHandoffSource(runId, options, {
+        queue,
+        attribution,
+        pullRequests: prs,
+        workerAuthor: identity,
+        ...(direct ? {} : { stopped: () => Promise.resolve(stopped) }),
+        ranks: () => Promise.resolve({ terra: 1, astra: 2 }),
+        command: () =>
+          Promise.resolve(JSON.stringify({
+            number: 11,
+            state: "OPEN",
+            headRefName: data.pr.headBranch,
+            headRefOid: head,
+            headRepository: { nameWithOwner: repo },
+            baseRefName: "dev",
+            baseRefOid: base,
+            comments: [],
+            reviews: release
+              ? []
+              : [{ body: review, submittedAt: new Date().toISOString(), commit: { oid: head } }],
+          })),
+      });
+      const finish = () => finishPrHandoff(runId, key, handoff, source, options);
+      if (release) {
+        await assertRejects(capture);
+        if (!direct) {
+          stopped = false;
+          await assertRejects(finish);
+          stopped = true;
+        }
+      }
+      data.history.push(entry(13));
+      await assertRejects(finish);
+      data.history.pop();
+      data.tip = "e".repeat(40);
+      await assertRejects(finish);
+      data.tip = base;
+      assertEquals(await finish(), { status: release ? "failed" : "completed" });
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      assertEquals(saved.record.reviewReceipts?.length ?? 0, release ? 0 : 1);
+      assertEquals((await refresh()).issueLinks?.[0].issues ?? [], change.remaining);
+      if (!change.remaining.length) assertEquals((await refresh()).items, []);
+    }));
+}

@@ -1,6 +1,7 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
 import { BRANCH_CHECK_REASONS, BranchCheckError, evidenceChanged } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
+import { isActive } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
@@ -272,10 +273,16 @@ export async function refreshReviewQueue(
     `${item.pullRequest.repository.toLowerCase()}#${item.pullRequest.number}`,
     item,
   ]));
+  const inFlight = new Set<string>();
   for (const assignment of saved.record.assignments) {
-    if (!assignment.pullRequest || assignment.prAction?.linkedIssues) continue;
+    if (!assignment.pullRequest) continue;
     const target = { repository: assignment.repository, number: assignment.pullRequest.number };
-    targets.set(`${target.repository.toLowerCase()}#${target.number}`, target);
+    const key = `${target.repository.toLowerCase()}#${target.number}`;
+    if (assignment.prAction?.linkedIssues) {
+      if (!isActive(assignment)) continue;
+      inFlight.add(key);
+    }
+    targets.set(key, target);
   }
   for (const item of saved.record.pullRequests ?? []) {
     const pr = item.pullRequest;
@@ -330,6 +337,19 @@ export async function refreshReviewQueue(
     ) {
       const candidate = candidates.get(key);
       const link = candidate && bindIssuePr(candidate, read.value);
+      // Keep the original target for the guarded post and finish checks. Discovery
+      // takes over again on the first refresh after the handoff ends.
+      if (inFlight.has(key) && read.value.pullRequest.state === "open") {
+        if (
+          last && link && last.head === link.head && last.baseTip === link.baseTip &&
+          last.headBranch === link.headBranch && last.baseBranch === link.baseBranch &&
+          last.headRepository === link.headRepository && last.draft === link.draft &&
+          last.issues.every((issue) => link.issues.some((ref) => issueKey(ref) === issueKey(issue)))
+        ) issueLinks.push(last);
+        else retain();
+        unreadable.push({ ...target, url, action: "active", reason: "Existing linked handoff" });
+        return;
+      }
       if (link) issueLinks.push(link);
       else if (
         read.value.pullRequest.state === "open" &&

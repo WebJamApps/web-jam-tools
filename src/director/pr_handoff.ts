@@ -40,7 +40,8 @@ import { ConfirmedSource } from "./confirmed_source.ts";
 import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { openPrHistory } from "./pr_history.ts";
-import { matchesLink, savedLink, verifyIssueLink } from "./issue_pr_links.ts";
+import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
+import { hasPostedReviewForHead } from "./pr_handoff_source.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
@@ -136,22 +137,25 @@ export async function finishPrHandoff(
       "A pending question needs resolution before finishing this handoff",
     );
   }
-  // A repair changes its own head. Keep the original issue set for ownership checks,
-  // then verify its unique link against the pushed checkout before recording the outcome.
-  const repairLink = assignment.skill === "fix-pr" && action.linkedIssues && "record" in saved
+  // Inspect ownership against the original issues even if discovery has moved on.
+  const link = action.linkedIssues && "record" in saved
     ? savedLink(saved.record, assignment.repository, prNumber)
     : undefined;
-  if (assignment.skill === "fix-pr" && action.linkedIssues && !repairLink) {
-    throw new DirectorRefusal("conflict", "The original repair link is unavailable");
+  if (action.linkedIssues && !link) {
+    throw new DirectorRefusal("conflict", "The original issue link is unavailable");
   }
+  const repairLink = assignment.skill === "fix-pr" ? link : undefined;
+  const unposted = assignment.skill === "pr-review" && link && "record" in saved &&
+    !stillSelected(saved.record, link) &&
+    !saved.record.reviewPosts?.some((post) => post.handoffId === handoffId);
   let item: QueueItemEvidence;
   let stopped: boolean;
   let author: string;
   try {
     stopped = await source.stopped(assignment);
     author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
-    item = await source.inspect(assignment.repository, prNumber, repairLink?.issues);
-    if (assignment.skill === "pr-review" && source.reviewed) {
+    item = await source.inspect(assignment.repository, prNumber, link?.issues);
+    if (assignment.skill === "pr-review" && source.reviewed && !unposted) {
       item = { ...item, review: await source.reviewed(assignment, item, author) };
     }
   } catch {
@@ -187,6 +191,47 @@ export async function finishPrHandoff(
     approved: boolean;
   } | undefined;
   if (assignment.skill === "pr-review") {
+    if (link && "record" in saved) {
+      const pr = item.pullRequest;
+      if (
+        !matchesLink(saved.record, assignment.repository, prNumber, action) ||
+        pr.head !== link.head || pr.headBranch !== link.headBranch ||
+        pr.headRepository !== link.headRepository || pr.draft !== link.draft
+      ) {
+        throw new DirectorRefusal("conflict", "The linked review target changed");
+      }
+      await verifyIssueLink(saved.record, link, source.issueHistory?.() ?? openPrHistory());
+      if (unposted) {
+        // No selected issue remains to authorize a post. A stopped reviewer with
+        // no post attempt may relinquish the claim, never produce a receipt.
+        if (
+          !source.pullRequests || !await source.stopped(assignment) ||
+          await hasPostedReviewForHead(
+            item.review.findings,
+            action.head,
+            assignment.repository,
+            prNumber,
+            action.baseTip,
+            [saved.record],
+          ) ||
+          JSON.stringify(await source.pullRequests.read(assignment.repository, prNumber)) !==
+            JSON.stringify(pr) ||
+          await source.pullRequests.baseTip(assignment.repository, action.baseBranch) !==
+            action.baseTip
+        ) {
+          throw new DirectorRefusal("conflict", "The unposted review cannot be verified");
+        }
+        await finishVerifiedPrAssignment(
+          runId,
+          assignment,
+          handoffId,
+          "failed",
+          "Review stopped before posting after all linked issues left the selection",
+          options,
+        );
+        return { status: "failed" };
+      }
+    }
     const posted = decideReview({ ...item.review, checks: "passed", mergeable: "clean" });
     if (
       item.pullRequest.head !== action.head || item.currentBaseTip !== action.baseTip ||

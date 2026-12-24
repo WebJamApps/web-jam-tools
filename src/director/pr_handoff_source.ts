@@ -70,6 +70,7 @@ import {
 import { directReviewWorker } from "./direct_review.ts";
 import { directorModels, supportedNewLaunch } from "./launch_models.ts";
 import type { QueueSource, StartCheck } from "./queue_run.ts";
+import { savedLink, stillSelected } from "./issue_pr_links.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
 
@@ -842,6 +843,15 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       if (
         assignment.worker.tool === "codex" && assignment.worker.sessionRef === identity.sessionId
       ) {
+        // A direct reviewer has no separate worker to stop. The coordinator can
+        // finish an abandoned review only before any guarded post has begun.
+        if (assignment.prAction?.directReview && assignment.prAction.linkedIssues) {
+          const link = savedLink(record, assignment.repository, assignment.number);
+          if (
+            link && !stillSelected(record, link) &&
+            !record.reviewPosts?.some((post) => post.handoffId === assignment.handoffs.at(-1)?.id)
+          ) return true;
+        }
         return (record.reviewPosts ?? []).some((post) =>
           post.handoffId === assignment.handoffs.at(-1)?.id && post.status === "posted" &&
           post.sessionId === identity.sessionId
