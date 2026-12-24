@@ -3,7 +3,7 @@ import { directorCommand } from "../scripts/director.ts";
 import { readHumanMessages } from "../src/director/human_messages.ts";
 import { invocationDigest, verifyListRequest } from "../src/director/invocation.ts";
 import type { CoordinatorRecord, RunRecord, RunScope } from "../src/director/record.ts";
-import { resumeRun, startRun } from "../src/director/run.ts";
+import { resumeRun, startOrResumeRun, startRun } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { ClaudeSession, OPUS_AUTHOR } from "./support/claude_fixture.ts";
 import {
@@ -41,7 +41,9 @@ async function takeOver(fx: Fixture, runId: string, id: string, args: string): P
   const known = await Deno.stat(fx.sessionPath(id)).then(() => true, () => false);
   if (!known) await fx.session(id, { at: later() });
   await fx.invocation(id, args, later());
-  const result = await resumeRun(args.startsWith("resume") ? runId : PRS, fx.options(id));
+  const result = args.startsWith("resume")
+    ? await resumeRun(runId, fx.options(id))
+    : await startOrResumeRun(PRS, fx.options(id));
   assert(result.kind === "resumed");
   return result.record;
 }
