@@ -6,6 +6,7 @@ import type { RecoverySources } from "./recovery.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
+import { inspectNativeIssueTurn } from "./native_continue.ts";
 import { agyCheckoutIdle, agyWorkerIdle } from "./terminal_capacity.ts";
 
 async function idle(assignment: Assignment, options: DirectorOptions): Promise<boolean> {
@@ -14,6 +15,10 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
     throw new Error("Invalid worker session");
   }
   if (assignment.worker.tool === "codex") {
+    if (assignment.skill === "work-issue" && assignment.continuation?.native) {
+      await inspectNativeIssueTurn(assignment, options);
+      return true;
+    }
     const parent = options.env ?? ((name: string) => Deno.env.get(name));
     const observed = await readCodexSession({
       env: (name) => name === "CODEX_THREAD_ID" ? session : parent(name),
