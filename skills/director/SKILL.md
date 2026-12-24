@@ -19,7 +19,9 @@ answer Josh's prompts, or manufacture approval evidence.
 
 Use `deno task --config ~/WebJamApps/web-jam-tools/deno.json director` followed by the command
 below. The repository argument is the full `WebJamApps/<repository>` name. The command checks the
-current human invocation and keeps a private run record; preserve its returned run ID.
+current human invocation and keeps a private run record; preserve its returned run ID. Josh can give
+the short repository name in any mode, spelled with any capitalization, spaces or hyphens. If the
+name matches no supported repository, ask only which repository he means.
 
 - `$director urgent issues <repository>`: use `start-urgent <repo> <goal>`, then
   `discover <run-id>`.
@@ -37,6 +39,13 @@ current human invocation and keeps a private run record; preserve its returned r
   `approve-urgent-epic <run-id> <repo> <number>` and discover again. The approval covers only that
   Epic in this run; its design still needs the usual assessment.
 - `$director prs <repository>`: use `start-prs <repo> <goal>`, then `refresh-prs <run-id>`.
+  `$director` followed by `https://github.com/WebJamApps/<repository>/pulls` asks for the same run,
+  and Josh can add an order such as “start from oldest to newest please”. Follow “Working a
+  repository’s pull requests” and “Starting with the oldest pull request” in the design. The command
+  reads the repository and order from his original message, so never ask him to retype it. At start
+  and on resume, show the repository and order and say in one line that the run covers publishing
+  necessary rebases. If the command refuses, tell Josh the part it names and leave the queue
+  untouched. Never start another mode from that message.
 - For an Epic, identify the intended issue first. `find-epics` reads the open candidates; compare
   their descriptions and designs. Ask Josh to choose when the intended Epic is ambiguous. Use
   `start-epic <repo> <number> <goal>` and assess each Epic and its design before discovery.
