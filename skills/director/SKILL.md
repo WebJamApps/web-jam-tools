@@ -331,16 +331,16 @@ re-establish current PR contributor judgments when applicable, then repeat `chal
 the prior worker, checkout, refs, findings and current capacity must still match. An uncertain
 launched turn stays held.
 
-When Josh directly requests Terra xhigh to take over a stopped Luna `repair-base` with Astra to
-review, first observe the stopped checkout with `observe-pr-worktree` and establish current signed
-contributor judgments for the run's possible Luna repairs. Use
+When Josh directly requests Terra xhigh to take over a stopped Luna `repair-base` in a pull request
+queue with Astra to review, first observe the stopped checkout with `observe-pr-worktree` and
+establish current signed contributor judgments for the run's possible Luna repairs. Use
 `challenge-repair-reassignment <run-id>`; Director reads Josh's own recorded message and
 independently selects exactly one eligible repair. A generic direction is held when multiple repairs
 are eligible. A specific direct request may name it, for example:
-`Transfer web-jam-tools#2330 to Terra xhigh with
-Astra to review`. The command does not accept an
+`Transfer web-jam-tools#2330 to Terra xhigh with Astra to review`. The command does not accept an
 agent-supplied target. It holds if the request, checkout, worker, contributor evidence or reviewer
-is uncertain. Do not use this path to transfer other kinds of work or to authorize a push.
+is uncertain. This path does not transfer issue-linked repairs. Do not use it to transfer other
+kinds of work or to authorize a push.
 
 If the stopped work and Astra's independent review both fit the Codex allowance, send
 `{"digest":"<challenge digest>","fits":true,"minimum":0.1}` on stdin to

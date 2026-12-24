@@ -87,6 +87,7 @@ async function eligibleRepairs(
       )
     ) continue;
     if (!item.prAction) throw new Error("A possible repair candidate cannot be assessed");
+    if (item.prAction.linkedIssues) continue;
     if (item.prAction.action !== "repair-base") continue;
     if (
       item.prAction.reviewer.toLowerCase() !== "astra" ||
@@ -143,6 +144,9 @@ export async function challengeRepairReassignment(
   sources: ReassignmentSources = {},
 ) {
   const { identity, record } = await requireOwnedRun(runId, options);
+  if (record.scope.kind !== "prs") {
+    throw new Error("Explicit repair reassignment is available only in a pull request queue");
+  }
   if (!restrictionAllows(record.scope, "Terra")) throw new Error("Terra is excluded from this run");
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const codexHome = env("CODEX_HOME") ?? (env("HOME") ? `${env("HOME")}/.codex` : "");
@@ -376,6 +380,7 @@ export async function checkPreparedRepairReassignment(
     );
   const request = intent?.repairReassignment;
   if (
+    record.scope.kind !== "prs" ||
     !intent || !["intended", "verified"].includes(intent.status) || !request || !previous ||
     !current || current.status !== "intended" ||
     intent.previousLabel !== "Luna" || intent.originalModel !== "gpt-6-luna" ||
@@ -384,6 +389,7 @@ export async function checkPreparedRepairReassignment(
     current.worker.tool !== "codex" || current.worker.model !== "gpt-6.1-terra" ||
     current.worker.effort !== "xhigh" || previous.worker.tool !== "codex" ||
     previous.worker.model !== "gpt-6-luna" || current.prAction?.action !== "repair-base" ||
+    current.prAction.linkedIssues !== undefined || previous.prAction?.linkedIssues !== undefined ||
     current.prAction.reviewer.toLowerCase() !== "astra" ||
     current.prAction.reviewerTool !== "codex" ||
     current.targetKind !== "pr" || current.skill !== "fix-pr" ||

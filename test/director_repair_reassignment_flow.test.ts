@@ -238,6 +238,26 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
     delete clearHold.record.recoveryHolds;
     await saveRecord(clearHold.record, director);
     failOtherAttribution = false;
+    const beforeScope = await readRun(run.runId, director);
+    assert("record" in beforeScope);
+    const issueRun = structuredClone(beforeScope.record);
+    issueRun.scope = { kind: "urgent", repository: repo, goal: "issues" };
+    delete issueRun.pullRequests;
+    await saveRecord(issueRun, director);
+    await assertRejects(
+      () => directorCommand(["challenge-repair-reassignment", run.runId], cli),
+      Error,
+      "only in a pull request queue",
+    );
+    const linked = structuredClone(beforeScope.record);
+    activeAssignment(linked, claim.key)!.prAction!.linkedIssues = ["webjamapps/web-jam-tools#12"];
+    await saveRecord(linked, director);
+    await assertRejects(
+      () => directorCommand(["challenge-repair-reassignment", run.runId], cli),
+      Error,
+      "exactly one eligible repair",
+    );
+    await saveRecord(beforeScope.record, director);
     divergent = true;
     await assertRejects(
       () => directorCommand(["challenge-repair-reassignment", run.runId], cli),
@@ -268,6 +288,17 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
     assertEquals(pending.status, "intended");
     const prepared = { transferId: pending.id, handoffId: pending.nextHandoffId };
     stopped = true;
+    const changedLink = structuredClone(saved.record);
+    activeAssignment(changedLink, claim.key)!.prAction!.linkedIssues = [
+      "webjamapps/web-jam-tools#12",
+    ];
+    await saveRecord(changedLink, director);
+    await assertRejects(
+      () => directorCommand(["reconcile-repair-reassignment", run.runId, prepared.transferId], cli),
+      Error,
+      "no longer current",
+    );
+    await saveRecord(saved.record, director);
     const draft = { ...pr, number: 99, draft: true, title: "Unrelated draft" };
     const queuePulls = {
       ...pulls,

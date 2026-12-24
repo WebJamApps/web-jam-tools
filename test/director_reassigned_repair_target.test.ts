@@ -63,6 +63,7 @@ Deno.test("only a completed and claimed Luna-to-Terra repair can preserve a reba
     digest: "e".repeat(64),
   };
   const record = {
+    scope: { kind: "prs", repository: repo, goal: "PR queue" },
     assignments: [old, current],
     transferIntents: [transfer],
     repairCheckouts: [claim],
@@ -86,6 +87,20 @@ Deno.test("only a completed and claimed Luna-to-Terra repair can preserve a reba
   }
   assertEquals(reassignedRepairHead({ ...record, repairCheckouts: [] }, current), undefined);
   assertEquals(reassignedRepairHead({ ...record, assignments: [current] }, current), undefined);
+  assertEquals(
+    reassignedRepairHead(
+      { ...record, scope: { kind: "urgent", repository: repo, goal: "issues" } },
+      current,
+    ),
+    undefined,
+  );
+  assertEquals(
+    reassignedRepairHead(record, {
+      ...current,
+      prAction: { ...current.prAction!, linkedIssues: ["webjamapps/web-jam-tools#12"] },
+    }),
+    undefined,
+  );
   assertEquals(
     reassignedRepairHead(
       { ...record, transferIntents: [transfer, transfer] } as RunRecord,

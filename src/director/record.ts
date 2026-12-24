@@ -2989,11 +2989,12 @@ export function addTransferIntent(
       throw new RecordRuleError("Transfer PR action does not match the verified repair");
     }
   }
-  const explicitRepair = !!intent.repairReassignment &&
+  const explicitRepair = record.scope.kind === "prs" && !!intent.repairReassignment &&
     intent.originalModel === "gpt-6-luna" && intent.previousLabel === "Luna" &&
     intent.workerLabel === "Terra" && previous.worker.tool === "codex" &&
     previous.worker.model === "gpt-6-luna" && previous.targetKind === "pr" &&
     previous.skill === "fix-pr" && previous.prAction?.action === "repair-base" &&
+    previous.prAction.linkedIssues === undefined && request.prAction?.linkedIssues === undefined &&
     previous.prAction.reviewer.toLowerCase() === "astra" &&
     intent.reviewer.toLowerCase() === "astra" && request.worker.tool === "codex" &&
     request.worker.model === "gpt-6.1-terra" && request.worker.effort === "xhigh";

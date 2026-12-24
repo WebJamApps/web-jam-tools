@@ -8,10 +8,11 @@ export function reassignedRepairHead(
 ): string | undefined {
   const action = current.prAction;
   if (
-    current.skill !== "fix-pr" || current.targetKind !== "pr" ||
+    record.scope.kind !== "prs" || current.skill !== "fix-pr" || current.targetKind !== "pr" ||
     current.worker.tool !== "codex" || current.worker.model !== "gpt-6.1-terra" ||
     current.worker.effort !== "xhigh" || action?.action !== "repair-base" ||
     action.reviewer.toLowerCase() !== "astra" || action.reviewerTool !== "codex" ||
+    action.linkedIssues !== undefined ||
     !current.pullRequest
   ) return undefined;
   const handoff = current.handoffs.at(-1)?.id, number = current.pullRequest.number;
@@ -37,7 +38,7 @@ export function reassignedRepairHead(
     item.handoffs.at(-1)?.id === transfer.previousHandoffId &&
     item.worktree === transfer.worktree && item.worktreeDigest === transfer.worktreeDigest &&
     item.pullRequest?.number === transfer.pullRequest &&
-    item.prAction?.head === action.head &&
+    item.prAction?.head === action.head && item.prAction?.linkedIssues === undefined &&
     item.prAction?.baseBranch === action.baseBranch && item.prAction?.action === "repair-base"
   );
   return old.length === 1 ? transfer.branchHead : undefined;
