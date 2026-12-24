@@ -986,7 +986,7 @@ for (
       if ("draft" in change && !change.draft) {
         assertEquals(
           (await liveQueue.inspect(repo, 11, issues)).obstacle,
-          "Draft has no verified stopped author",
+          "The draft stays with its author: its contributors have not been judged",
         );
       }
       const source = githubPrHandoffSource(runId, options, {
