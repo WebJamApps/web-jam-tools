@@ -3,7 +3,14 @@
 // and opens the HTML in Chrome on the active display (web-jam-tools#741).
 
 import * as path from "@std/path";
-import { livePath, masterPath, type SkillMove, skillMoves, toolsClone } from "./skill_design.ts";
+import {
+  livePath,
+  masterPath,
+  type SkillMove,
+  skillMoves,
+  sourcePath,
+  toolsClone,
+} from "./skill_design.ts";
 import { designPathsInBody, isDesignDocFilename } from "../shared/design_body.ts";
 export { isDesignDocFilename } from "../shared/design_body.ts";
 import type { CommandRunner } from "../shared/repos.ts";
@@ -20,9 +27,12 @@ import {
 import { verifyCitations, type VerifyCitationsResult } from "./verify_citations.ts";
 import {
   getGate1ApprovedCopyPath,
+  getGate1RecordPath,
   openGate1Record,
   type OtherDesignSweepResult,
   parsePremisesTable,
+  requireWritableRecord,
+  withGate1RecordLock,
 } from "./gate1_record.ts";
 import { hasDecisionRowDated, scanOtherDesignDocs } from "./sweep_other_designs.ts";
 
@@ -463,6 +473,7 @@ export async function runGate1(options: Gate1Options): Promise<Gate1Result> {
   }
 
   const absDocPath = path.resolve(expandHome(options.docPath.trim()));
+  requireWritableRecord(absDocPath, options.stateDir);
 
   let markdownContent: string;
   try {
@@ -637,7 +648,13 @@ export async function runGate1(options: Gate1Options): Promise<Gate1Result> {
     throw new Error(`Rendered HTML for ${absDocPath} is empty`);
   }
 
-  await Deno.writeTextFile(htmlPath, renderedHtml);
+  // Publication can finish during lint or citation checks. Share the handover's
+  // source lock even when the caller used a symlink for the Dropbox root.
+  const sourceRecord = getGate1RecordPath(sourcePath(absDocPath), options.stateDir);
+  await withGate1RecordLock(sourceRecord, async () => {
+    requireWritableRecord(absDocPath, options.stateDir);
+    await Deno.writeTextFile(htmlPath, renderedHtml);
+  });
 
   // Determine screenshot path
   const screenshotPath = options.screenshotPath

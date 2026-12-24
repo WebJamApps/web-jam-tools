@@ -773,7 +773,7 @@ async function readExistingRecord(recordPath: string): Promise<Gate1Record | nul
 
 // An old Dropbox reference may resolve to the new owner for reading. A writer must
 // present the owner's actual bytes instead of relabelling the private source as public.
-function requireWritableRecord(file: string, dir: string) {
+export function requireWritableRecord(file: string, dir?: string) {
   const move = findMove(skillMoves(undefined, dir, file), file);
   if (move?.mergeCommit && file !== move.destination) {
     throw new Gate1RecordError(

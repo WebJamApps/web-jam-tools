@@ -409,6 +409,60 @@ Deno.test("all Gate 1 writers protect the private record through either name of 
     assertEquals((await getGate1Status(f.destination, options)).status, "approved");
   }, true));
 
+Deno.test("Gate 1 refuses a retired source before rendering through either root name", () =>
+  fixture(async (f) => {
+    await f.pin();
+    await publish(f);
+    const html = f.source.replace(/\.md$/, ".html");
+    write(html, "preserved page");
+    overrides.set("DESIGN_GATE1_STATE_DIR", undefined);
+    for (const docPath of [f.source, f.input]) {
+      await assertRejects(
+        () =>
+          runGate1({
+            docPath,
+            stateDir: f.home + "/state",
+            noOpen: true,
+            renderDesignDocImpl: () => {
+              throw new Error("rendered a retired source");
+            },
+          }),
+        Error,
+        f.destination,
+      );
+      assertEquals(Deno.readTextFileSync(html), "preserved page");
+      assertEquals(Deno.readTextFileSync(f.source), original);
+      assertEquals(Deno.readTextFileSync(f.record), f.approved);
+    }
+  }, true));
+
+Deno.test("a handover during Gate 1 checks preserves the old HTML", () =>
+  fixture(async (f) => {
+    await f.pin();
+    const html = f.source.replace(/\.md$/, ".html");
+    write(html, "prior page");
+    await assertRejects(
+      () =>
+        runGate1({
+          docPath: f.source,
+          dropboxDir: f.root,
+          noOpen: true,
+          findExistingDesignDocsImpl: () => Promise.resolve([]),
+          verifyCitationsImpl: async (_, docPath) => {
+            await publish(f);
+            return { docPath, valid: true, violations: [] };
+          },
+          screenshotImpl: () => {
+            throw new Error("captured a retired source");
+          },
+        }),
+      Error,
+      f.destination,
+    );
+    assertEquals(Deno.readTextFileSync(html), "prior page");
+    assertEquals(Deno.readTextFileSync(f.record), f.approved);
+  }));
+
 Deno.test("a new screening needs the exact public copy in a new plan and cannot change a pinned merge", () =>
   fixture(async (f) => {
     const staged = f.privateDir + "/" + relative;
