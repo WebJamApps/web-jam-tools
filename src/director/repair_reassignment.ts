@@ -7,7 +7,8 @@ import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { inspectOperatorCapacity } from "./operator_capacity.ts";
 import { assessedPrContributors, type PrAttributionSource } from "./pr_attribution.ts";
-import { ACTIVE_STATUSES, activeAssignment, type Assignment } from "./record.ts";
+import { ACTIVE_STATUSES, activeAssignment, type Assignment, transferBase } from "./record.ts";
+import { compareBaseToTip } from "./branch_target.ts";
 import {
   matchesReassignmentReference,
   reassignmentRequest,
@@ -368,7 +369,8 @@ export async function checkPreparedRepairReassignment(
   pickup: PickupSource,
   options: DirectorOptions = {},
   sources: ReassignmentSources & { snapshot?: TransferSource } = {},
-): Promise<void> {
+  allowBaseAdvance = false,
+): Promise<{ baseTip?: string }> {
   const { identity, record } = await requireOwnedRun(runId, options);
   const intent = record.transferIntents?.find((item) => item.id === transferId);
   const current = intent && activeAssignment(record, intent.assignment);
@@ -394,11 +396,15 @@ export async function checkPreparedRepairReassignment(
     current.prAction.reviewerTool !== "codex" ||
     current.targetKind !== "pr" || current.skill !== "fix-pr" ||
     current.pullRequest?.number !== intent.pullRequest ||
+    (current.pullRequest?.baseTip !== undefined &&
+      current.pullRequest.baseTip !== current.prAction.baseTip) ||
+    (current.pullRequest?.baseBranch !== undefined &&
+      current.pullRequest.baseBranch !== current.prAction.baseBranch) ||
     previous.pullRequest?.number !== intent.pullRequest ||
     previous.prAction?.action !== "repair-base" ||
     current.prAction.head !== previous.prAction.head ||
     current.prAction.baseBranch !== previous.prAction.baseBranch ||
-    current.prAction.baseTip !== intent.baseCommit ||
+    current.prAction.baseTip !== transferBase(intent) ||
     current.prAction.worktreeDigest !== intent.worktreeDigest ||
     previous.worktreeDigest !== intent.worktreeDigest ||
     current.worktree !== intent.worktree || previous.worktree !== intent.worktree ||
@@ -439,42 +445,51 @@ export async function checkPreparedRepairReassignment(
   };
   const position = messages.findIndex((item) => item.messageId === request.messageId);
   if (
-    matches.length !== 1 || await invocationDigest(JSON.stringify(matches[0])) !== request.digest ||
-    messages.slice(position + 1).some((message) => !resume(message))
+    matches.length !== 1 || await invocationDigest(JSON.stringify(matches[0])) !== request.digest
   ) throw new Error("The operator request changed or was superseded");
-  // On coordinator takeover, the new invocation authorizes resumption, but no later
-  // unexamined human message may silently change the earlier model direction.
-  if (identity.sessionId !== request.sessionId) {
-    const currentMessages = await readHumanMessages(identity, options);
-    if (
-      currentMessages.at(-1)?.messageId !== record.coordinator.invocation?.messageId ||
-      !resume(currentMessages.at(-1)!) ||
-      currentMessages.some((message) =>
-        Date.parse(message.timestamp) >= Date.parse(matches[0].timestamp) && !resume(message)
-      )
-    ) {
-      throw new Error("A later operator message must be reconciled before reassignment");
-    }
-  }
-  const inspected = new Set([request.sessionId, identity.sessionId]);
-  for (const coordinator of record.previousCoordinators) {
+  const later = messages.slice(position + 1).map((message) => ({
+    sessionId: request.sessionId,
+    message,
+  }));
+  const inspected = new Set([request.sessionId]);
+  for (const coordinator of [record.coordinator, ...record.previousCoordinators]) {
     if (inspected.has(coordinator.sessionId)) continue;
     inspected.add(coordinator.sessionId);
-    const later = await readHumanMessages({
+    const observed = await readHumanMessages({
       tool: coordinator.tool ?? "codex",
       sessionId: coordinator.sessionId,
     }, options);
-    if (
-      later.some((message) =>
-        Date.parse(message.timestamp) >= Date.parse(matches[0].timestamp) && !resume(message)
+    later.push(
+      ...observed.filter((message) =>
+        Date.parse(message.timestamp) >= Date.parse(matches[0].timestamp)
       )
-    ) {
-      throw new Error("A later operator message must be reconciled before reassignment");
-    }
+        .map((message) => ({ sessionId: coordinator.sessionId, message })),
+    );
   }
-  const eligible = await eligibleRepairs(runId, record, options, sources, matches[0], previous);
+  const directions = later.filter(({ message }) => !resume(message)).sort((a, b) =>
+    Date.parse(a.message.timestamp) - Date.parse(b.message.timestamp)
+  );
+  const newest = directions.at(-1);
+  if (
+    newest && new Set(
+        directions.filter((entry) =>
+          Date.parse(entry.message.timestamp) === Date.parse(newest.message.timestamp)
+        ).map((entry) => entry.sessionId),
+      ).size > 1
+  ) {
+    throw new Error("Later operator messages are ambiguous");
+  }
+  const renewed = newest && newest.sessionId === identity.sessionId &&
+      reassignmentRequest(newest.message)?.reference
+    ? newest.message
+    : undefined;
+  if (newest && !renewed) {
+    throw new Error("A later operator message must be reconciled before reassignment");
+  }
+  const direction = renewed ?? matches[0];
+  const eligible = await eligibleRepairs(runId, record, options, sources, direction, previous);
   const chosen = requestedRepairReassignment(
-    matches[0],
+    direction,
     eligible.map(({ assignment }) => ({
       repository: assignment.repository,
       number: assignment.pullRequest!.number,
@@ -491,21 +506,45 @@ export async function checkPreparedRepairReassignment(
     undefined,
     () => Promise.resolve({ contributors, reviewer: "Astra" }),
   );
+  const fingerprint = sources.fingerprint ?? worktreeFingerprint;
+  const workerStopped = sources.workerStopped ??
+    ((worker: Assignment) => verifyStoppedWorker(worker, options, true));
   const snapshot = await source.snapshot(previous, intent.evidenceForm);
   if (
     !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
-    snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
+    snapshot.localBranch !== intent.localBranch ||
     snapshot.worktreeDigest !== intent.worktreeDigest ||
     snapshot.findingsDigest !== intent.findingsDigest ||
     snapshot.checksDigest !== intent.checksDigest ||
     snapshot.metadataDigest !== intent.pullRequestDigest ||
     snapshot.reviewer !== "Astra" ||
     [...snapshot.contributors].sort().join("\0") !== contributors.join("\0") ||
-    await (sources.fingerprint ?? worktreeFingerprint)(intent.worktree) !== intent.worktreeDigest ||
-    !await (sources.workerStopped ?? ((worker) => verifyStoppedWorker(worker, options, true)))(
-      previous,
-    )
+    await fingerprint(intent.worktree) !== intent.worktreeDigest || !await workerStopped(previous)
   ) throw new Error("The stopped worker or repair checkout changed");
+  let baseTip: string | undefined;
+  if (snapshot.baseCommit !== transferBase(intent)) {
+    if (!allowBaseAdvance) {
+      throw new Error("The reassignment base advanced; reconcile it before launch");
+    }
+    const prs = sources.pullRequests ?? githubPullRequests();
+    if (!prs.compare) throw new Error("Base ancestry evidence is unavailable");
+    compareBaseToTip(
+      await prs.compare(previous.repository, transferBase(intent), snapshot.baseCommit),
+      transferBase(intent),
+      snapshot.baseCommit,
+    );
+    const [tip, again] = await Promise.all([
+      prs.baseTip(previous.repository, current.prAction.baseBranch),
+      source.snapshot(previous, intent.evidenceForm),
+    ]);
+    if (
+      tip !== snapshot.baseCommit || JSON.stringify(again) !== JSON.stringify(snapshot) ||
+      await fingerprint(intent.worktree) !== intent.worktreeDigest || !await workerStopped(previous)
+    ) {
+      throw new Error("The repair evidence changed during base reconciliation");
+    }
+    baseTip = tip;
+  }
   for (const entry of await listRuns(options)) {
     if (!("record" in entry)) throw new Error("Repair ownership is unreadable");
     if (
@@ -534,4 +573,5 @@ export async function checkPreparedRepairReassignment(
     balance.remaining.some((value) => !Number.isFinite(value) || value < minimum || value > 1) ||
     operator?.status === "exhausted" || operator?.invalid
   ) throw new Error("Current Codex capacity cannot cover the repair and review");
+  return baseTip ? { baseTip } : {};
 }
