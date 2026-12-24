@@ -117,7 +117,7 @@ Deno.test("agy-skill-run.sh: exports identity flags to child environment", async
       "--conversation-id",
       "conv-alpha-123",
       "--model-name",
-      "gemini-4-argon-high",
+      "Gemini 4 Neon (XHigh)",
       "--transcript-path",
       "/tmp/alpha.jsonl",
       'echo "$AGY_CONVERSATION_ID|$AGY_MODEL_NAME|$AGY_TRANSCRIPT_PATH"',
@@ -129,7 +129,7 @@ Deno.test("agy-skill-run.sh: exports identity flags to child environment", async
   assertEquals(code, 0);
   assertEquals(
     new TextDecoder().decode(stdout).trim(),
-    "conv-alpha-123|gemini-4-argon-high|/tmp/alpha.jsonl",
+    "conv-alpha-123|Gemini 4 Neon (XHigh)|/tmp/alpha.jsonl",
   );
   assertEquals(new TextDecoder().decode(stderr), "");
 });

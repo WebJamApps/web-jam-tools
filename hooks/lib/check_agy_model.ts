@@ -5,6 +5,7 @@ import {
   MAX_WRAPPER_ITERATIONS,
   MAX_WRAPPER_RECURSION_DEPTH,
   resolveWrapperLayer,
+  SHELL_INTERPRETER_NAMES,
   splitOnOperators,
   splitShellTokens,
   stripHeredocs,
@@ -53,7 +54,10 @@ function atEffort(
 
 const HIGH = AGY_EFFORTS.find(([slug]) => slug === "high")!;
 
-/** Every model agy may run: Hydrogen, Neon, Carbon, Sonnet and Opus at high. */
+/**
+ * Every model an agent-written command may start: each approved family at high. Josh's own choice of
+ * effort is not limited to this list (tier-order design, "Choosing reasoning effort").
+ */
 export const ALLOWED_AGY_MODELS: readonly AgyModelSpec[] = AGY_MODEL_FAMILIES.map((family) =>
   atEffort(family, HIGH)
 );
@@ -96,7 +100,47 @@ export function isAllowedModelSlug(slug: string): boolean {
 }
 
 const ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
-const MODEL_FLAG = "--model";
+
+/**
+ * agy's launch options that take a value, from `agy --help`. agy reads flags the Go way: one dash or
+ * two, the value attached with `=` or as the next word. So the word after `-p` is always the prompt.
+ */
+const AGY_VALUE_OPTIONS = new Set([
+  "add-dir",
+  "agent",
+  "conversation",
+  "effort",
+  "hub-port",
+  "i",
+  "input-format",
+  "json-schema",
+  "log-file",
+  "mode",
+  "model",
+  "output-format",
+  "p",
+  "print",
+  "print-timeout",
+  "project",
+  "prompt",
+  "prompt-interactive",
+  "r",
+  "resume",
+  "settings",
+]);
+
+/** Subcommands that start no model turn, so options after them are not launch options. */
+const AGY_DIAGNOSTIC_SUBCOMMANDS = new Set([
+  "agent",
+  "agents",
+  "changelog",
+  "conversations",
+  "help",
+  "mcp",
+  "models",
+  "plugin",
+  "plugins",
+]);
 
 /** True when `value` names an allowed model, as a session slug or as a display name. */
 export function isAllowedAgyModel(value: string): boolean {
@@ -129,6 +173,47 @@ function peelKeyword(argv: string[], i: number, name: string): string[] {
   return argv.slice(j);
 }
 
+// Shell options that take the next word as their value.
+const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
+
+/**
+ * What a shell runs, for the forms resolveWrapperLayer leaves alone: `bash [options] script args`,
+ * `source script args`, and a `-c` that follows or is bundled with other options (`bash -lc`).
+ */
+function resolveShellScript(
+  argv: string[],
+): { kind: "argv"; argv: string[] } | { kind: "nested"; command: string } | null {
+  let i = 0;
+  while (i < argv.length && ASSIGN_RE.test(argv[i])) i++;
+  const name = argv[i]?.split("/").pop() ?? "";
+  if (name === "source" || name === ".") {
+    return { kind: "argv", argv: argv.slice(argv[i + 1] === "--" ? i + 2 : i + 1) };
+  }
+  if (!SHELL_INTERPRETER_NAMES.has(name)) return null;
+  let j = i + 1;
+  let commandString = false;
+  for (; j < argv.length && /^[-+]./.test(argv[j]); j++) {
+    if (argv[j] === "--") {
+      j++;
+      break;
+    }
+    if (/^-[A-Za-z]*c/.test(argv[j])) commandString = true;
+    if (SHELL_VALUE_OPTIONS.has(argv[j]) || /^-[A-Za-z]+o$/.test(argv[j])) j++;
+  }
+  if (j >= argv.length) return null;
+  return commandString
+    ? { kind: "nested", command: argv[j] }
+    : { kind: "argv", argv: argv.slice(j) };
+}
+
+/** The AGY_MODELS value a segment leaves set for later ones: `AGY_MODELS=x` or `export AGY_MODELS=x`. */
+function persistentAgyModels(argv: string[]): string | null {
+  const exporting = ["export", "declare", "typeset", "readonly"].includes(argv[0]);
+  if (!exporting && !argv.every((word) => ASSIGN_RE.test(word))) return null;
+  return argv.findLast((word) => word.startsWith("AGY_MODELS="))?.slice("AGY_MODELS=".length) ??
+    null;
+}
+
 const AGY_WORD_RE = /(^|[^A-Za-z0-9_-])agy($|[^A-Za-z0-9_-])/;
 
 // Returned when a command that mentions agy cannot be parsed, so the guard refuses (fails
@@ -139,14 +224,37 @@ function parseFailure(cmd: string, reason: string): string {
 
 class ParseFailure extends Error {}
 
+/** Check every `model` and `effort` option of one agy launch. An agent may only ask for high. */
+function checkLaunchOptions(args: string[]): string {
+  for (let j = 0; j < args.length; j++) {
+    if (args[j] === "--") break;
+    const option = args[j].match(/^--?([^-=][^=]*)(?:=([\s\S]*))?$/);
+    if (!option) {
+      if (AGY_DIAGNOSTIC_SUBCOMMANDS.has(args[j])) break;
+      continue;
+    }
+    const [, name, attached] = option;
+    const value = attached ?? (AGY_VALUE_OPTIONS.has(name) ? args[++j] : undefined);
+    if (name === "model" && (value === undefined || !isAllowedAgyModel(value))) {
+      return "BLOCK_MODEL:" + (value ?? "(missing value)");
+    }
+    if (name === "effort" && value !== HIGH[0]) {
+      return "BLOCK_EFFORT:" + (value ?? "(missing value)");
+    }
+  }
+  return "OK";
+}
+
 function checkSegments(cmd: string, inheritedEnv: string | null, depth: number): string {
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) throw new ParseFailure("wrappers nested too deeply");
   const { segments, unterminated } = splitOnOperators(stripHeredocs(cmd));
   if (unterminated) throw new ParseFailure("an unterminated quote");
 
+  let persistentEnv = inheritedEnv;
   for (const segment of segments) {
     let argv = splitShellTokens(segment);
-    let envAgyModels = inheritedEnv;
+    persistentEnv = persistentAgyModels(argv) ?? persistentEnv;
+    let envAgyModels = persistentEnv;
     let iterations = 0;
     let nested: string | null = null;
 
@@ -168,7 +276,7 @@ function checkSegments(cmd: string, inheritedEnv: string | null, depth: number):
       }
       // Inspect assignments after EVERY layer; peeling the whole chain loses env's AGY_MODELS
       // before a later timeout or nested shell can inherit it.
-      const resolved = resolveWrapperLayer(argv);
+      const resolved = resolveWrapperLayer(argv) ?? resolveShellScript(argv);
       if (resolved === null) break;
       if (resolved.kind === "nested") {
         nested = resolved.command;
@@ -201,30 +309,8 @@ function checkSegments(cmd: string, inheritedEnv: string | null, depth: number):
     // The known launcher selects its chain through AGY_MODELS, not agy's --model flag.
     if (executable !== "agy") continue;
 
-    let j = 0;
-    while (j < args.length) {
-      const a = args[j];
-      if (a === MODEL_FLAG) {
-        if (j + 1 >= args.length) {
-          return "BLOCK_MODEL:(missing value)";
-        }
-        const val = args[j + 1];
-        if (!isAllowedAgyModel(val)) {
-          return "BLOCK_MODEL:" + val;
-        }
-        j += 2;
-        continue;
-      }
-      if (a.startsWith(MODEL_FLAG + "=")) {
-        const val = a.slice(MODEL_FLAG.length + 1);
-        if (!isAllowedAgyModel(val)) {
-          return "BLOCK_MODEL:" + val;
-        }
-        j += 1;
-        continue;
-      }
-      j += 1;
-    }
+    const launch = checkLaunchOptions(args);
+    if (launch !== "OK") return launch;
   }
 
   return "OK";

@@ -99,6 +99,20 @@ function matchesAgyModel(model: string, entry: string): boolean {
   return label !== undefined && aliases.some((alias) => agyModelLabel(alias) === label);
 }
 
+/**
+ * The author an agy launch signs with, for the exact model the launcher is about to start. It uses
+ * the same mapping as the recorded-model reader, so any effort of one model gives one author. It
+ * takes only an exact slug or display name, never a bare roster name, and it is not evidence of what
+ * ran: signing still reads the recorded conversation.
+ */
+export function agyLaunchAuthor(model: string, roster: string[]): string {
+  if (agyModelLabel(model) === undefined) {
+    throw new Error(`${JSON.stringify(model)} is not an approved agy model`);
+  }
+  const matches = roster.filter((entry) => matchesAgyModel(model, entry));
+  return `agy — ${uniqueRosterModel(model, matches)}`;
+}
+
 function safeEnv(env: (name: string) => string | undefined, name: string): string | undefined {
   try {
     return env(name);
@@ -253,4 +267,27 @@ export async function runRunningModel(
   }
 }
 
-if (import.meta.main) Deno.exit(await runRunningModel());
+/** `--agy-launch-author <model>`, for scripts/handle-agy-tasks.sh. */
+export async function runAgyLaunchAuthor(
+  args: string[],
+  readRoster: () => Promise<string[]> = readAuthorRoster,
+  stdout: (text: string) => void = console.log,
+  stderr: (text: string) => void = console.error,
+): Promise<number> {
+  try {
+    if (args.length !== 1) throw new Error("Name exactly one agy model");
+    stdout(agyLaunchAuthor(args[0], await readRoster()));
+    return 0;
+  } catch (error) {
+    stderr(`Cannot name the launch author: ${error instanceof Error ? error.message : error}`);
+    return 1;
+  }
+}
+
+if (import.meta.main) {
+  Deno.exit(
+    Deno.args[0] === "--agy-launch-author"
+      ? await runAgyLaunchAuthor(Deno.args.slice(1))
+      : await runRunningModel(),
+  );
+}

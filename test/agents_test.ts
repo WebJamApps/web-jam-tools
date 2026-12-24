@@ -420,6 +420,32 @@ Deno.test("agents started over SSH starts every tab without SSH_* variables, so 
   });
 });
 
+Deno.test("agents starts the agy tab with no model or effort, so the operator's saved choice holds", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const bin = `${tmpDir}/bin`;
+    await Deno.mkdir(bin);
+    await Deno.writeTextFile(
+      `${bin}/agy`,
+      `#!/usr/bin/env bash\nprintf '%s:%s\\n' "$#" "$*" > '${tmpDir}/agy.args'\nsleep 60\n`,
+      { mode: 0o755 },
+    );
+    const res = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], {
+      TMUX_TMPDIR: tmpDir,
+      PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+      AGENTS_CLAUDE_CMD: "sleep 60",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "",
+    });
+    assertEquals(res.code, 0, res.stderr);
+    let seen = "";
+    for (let i = 0; i < 30 && !seen; i++) {
+      seen = (await Deno.readTextFile(`${tmpDir}/agy.args`).catch(() => "")).trim();
+      if (!seen) await new Promise((r) => setTimeout(r, 100));
+    }
+    assertEquals(seen, "0:");
+  });
+});
+
 Deno.test("agents.sh supports -S socket path and --no-attach", async () => {
   const tmpDir = await Deno.makeTempDir({ prefix: "agents-test-sock-" });
   const socketPath = `${tmpDir}/custom_socket`;
