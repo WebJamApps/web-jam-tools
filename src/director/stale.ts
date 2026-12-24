@@ -23,8 +23,8 @@ import {
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import type { PendingReservationRef } from "./terminal_capacity.ts";
-import { agyModelLabel, ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
-import { CURRENT_CLAUDE_LABELS, supportedNewLaunch } from "./launch_models.ts";
+import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
+import { launchLabel } from "./launch_models.ts";
 
 /** A coordinator's current, evidenced triage decision, never a worker-supplied assertion. */
 export interface StaleAssessment {
@@ -58,32 +58,16 @@ export interface StaleOptions {
   director?: DirectorOptions;
   ultracodeEvidence?: import("./dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
 }
-const codex: Record<string, string> = {
-  "gpt-6-luna": "Luna",
-  "gpt-6.1-terra": "Terra",
-  "gpt-6.2-sol": "Sol",
-  "gpt-6.3-astra": "Astra",
-};
 function workerLabel(request: HandoffRequest): string | undefined {
   const worker = request.worker;
   if (request.skill !== "work-issue" || worker.sessionRef || !worker.effort) return undefined;
   if (
-    (worker.tool === "claude-code" || worker.tool === "agy") &&
-    !supportedNewLaunch(worker.tool, worker.model)
+    (worker.tool === "agy" && worker.effort !== "high") ||
+    (worker.tool === "claude-code"
+      ? typeof worker.ultracode !== "boolean"
+      : worker.ultracode !== undefined)
   ) return undefined;
-  if (worker.tool === "codex") {
-    return worker.ultracode === undefined ? codex[worker.model] : undefined;
-  }
-  if (worker.tool === "claude-code") {
-    return typeof worker.ultracode === "boolean" && worker.model !== "claude-fable-5-2"
-      ? CURRENT_CLAUDE_LABELS[worker.model]
-      : undefined;
-  }
-  if (
-    worker.tool === "agy" && worker.effort === "high" && worker.ultracode === undefined &&
-    ALLOWED_AGY_MODELS.some((item) => item.slug === worker.model)
-  ) return agyModelLabel(worker.model);
-  return undefined;
+  return launchLabel(worker.tool, worker.model);
 }
 async function assess(
   source: StaleSource,

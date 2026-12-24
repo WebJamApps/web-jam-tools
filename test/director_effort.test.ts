@@ -37,6 +37,9 @@ Deno.test("Codex effort support is read from one unambiguous local model entry",
     };
     await Deno.writeTextFile(path, JSON.stringify({ models: [model] }));
     assertEquals(await codexEfforts(model.slug, root), ["high", "xhigh"]);
+    const held = { ...model, slug: "gpt-6.2-sol" };
+    await Deno.writeTextFile(path, JSON.stringify({ models: [held] }));
+    await assertRejects(() => codexEfforts(held.slug, root), Error, "unavailable");
     await Deno.writeTextFile(path, JSON.stringify({ models: [model, model] }));
     await assertRejects(() => codexEfforts(model.slug, root));
     await assertRejects(() => codexEfforts("unknown", root));

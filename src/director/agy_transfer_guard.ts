@@ -1,6 +1,7 @@
 /** Recheck a reserved transfer immediately before the scrubbed Antigravity launch. */
 import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import { verifyCoordinator } from "./identity.ts";
+import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
@@ -18,6 +19,7 @@ export async function verifyAgyTransfer(
   cwd: string,
   options: DirectorOptions = {},
 ): Promise<boolean> {
+  if (!supportedNewLaunch("agy", model)) return false;
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
   if (
@@ -33,6 +35,7 @@ export async function verifyAgyTransfer(
   );
   if (
     !intent || intent.status !== "launching" ||
+    !availableReviewer(intent.reviewer) ||
     intent.assignment.toLowerCase() !== key.toLowerCase() || intent.workerLabel !== "Neon" ||
     !current || !handoff || current.status !== "intended" || current.worker.tool !== "agy" ||
     current.worker.model !== model || model !== "gemini-4-neon-high" ||

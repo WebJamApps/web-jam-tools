@@ -1668,7 +1668,7 @@ export async function directorCommand(
     }, {
       readiness,
       discover: discovery,
-      beforeLaunch: policy(runId, repository, issueNumber(numberText), {
+      beforeLaunch: checkPolicy(runId, repository, issueNumber(numberText), {
         tool: "agy",
         model,
         effort,
@@ -1677,7 +1677,7 @@ export async function directorCommand(
       director: options.director,
       agyClaudeUsage: options.agyClaudeUsage,
       capacity: (allowance) => liveCapacity(allowance),
-      reviewerCapacity: () => liveCapacity("codex"),
+      reviewerCapacity: liveCapacity,
       launch: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
@@ -1721,7 +1721,7 @@ export async function directorCommand(
         {
           readiness,
           discover: discovery,
-          beforeLaunch: policy(runId, repository, number, {
+          beforeLaunch: checkPolicy(runId, repository, number, {
             tool: "claude-code",
             model,
             effort,
@@ -1733,7 +1733,7 @@ export async function directorCommand(
           launch: options.launch,
           ultracodeEvidence: options.ultracodeEvidence,
           capacity: () => liveCapacity("claude-code"),
-          reviewerCapacity: () => liveCapacity("codex"),
+          reviewerCapacity: liveCapacity,
         },
       );
       return { selection, result };

@@ -12,6 +12,7 @@ import { decideContinuation } from "./continuation.ts";
 import { isBranchName } from "./branch_target.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
+import { modelIdentity } from "./model_identity.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
 
 export const RECORD_SCHEMA = 1;
@@ -2733,6 +2734,7 @@ export function endAssignment(
   return next;
 }
 
+/** A saved reviewer is a short name or an exact model ID; both resolve to the same allowance. */
 function reviewerAllowances(
   reviewer: string | undefined,
   tool?: WorkerRef["tool"],
@@ -2740,11 +2742,22 @@ function reviewerAllowances(
   const id = reviewer?.trim().toLowerCase();
   if (!id) return [];
   if (tool === "codex" || tool === "claude-code") return [tool];
-  if (tool === "agy") return [id === "sonnet" || id === "opus" ? "agy-claude-gpt" : "agy-gemini"];
-  if (["astra", "terra", "sol", "luna"].includes(id)) return ["codex"];
-  if (["opus", "haiku"].includes(id)) return ["claude-code"];
+  if (tool === "agy") {
+    return [
+      ["sonnet", "opus"].includes(modelIdentity(id) ?? "") ? "agy-claude-gpt" : "agy-gemini",
+    ];
+  }
+  // A bare "Sonnet" names no tool, so it holds both allowances that can run it.
   if (id === "sonnet") return ["claude-code", "agy-claude-gpt"];
-  if (["helium", "neon", "hydrogen", "carbon"].includes(id)) return ["agy-gemini"];
+  // An agy ID names its tool, so it draws what an agy worker on that model draws.
+  if (agyModelLabel(id, AGY_MODEL_FAMILIES)) {
+    const allowance = allowanceForWorker({ tool: "agy", model: id });
+    return allowance ? [allowance] : [];
+  }
+  const name = modelIdentity(id) ?? "";
+  if (["astra", "terra", "sol", "luna"].includes(name)) return ["codex"];
+  if (["opus", "sonnet", "haiku"].includes(name)) return ["claude-code"];
+  if (["neon", "hydrogen", "carbon", "helium"].includes(name)) return ["agy-gemini"];
   return [];
 }
 

@@ -84,5 +84,6 @@ export async function verifyNewWorkPolicy(
   if (!queue.mayAssignNewIssues) {
     throw new DirectorRefusal("conflict", "The review queue is at its limit or unreadable");
   }
-  return modelIdentity(candidate.choice.reviewer)!;
+  const reviewer = candidate.choice.reviewer;
+  return modelIdentity(reviewer) === "sonnet" ? reviewer : modelIdentity(reviewer)!;
 }
