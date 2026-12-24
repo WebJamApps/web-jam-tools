@@ -118,6 +118,7 @@ function pr(number: number): PullRequest {
     draft: false,
     owner: "author",
     headRepository: repo,
+    headBranch: "feature",
     head,
     base,
     baseBranch: "dev",

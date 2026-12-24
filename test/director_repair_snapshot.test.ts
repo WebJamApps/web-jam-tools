@@ -1,3 +1,4 @@
+import { remoteCommit } from "../src/director/git_output.ts";
 import { repairSnapshot } from "../src/director/repair_snapshot.ts";
 import { assertRejects } from "@std/assert";
 import {
@@ -16,6 +17,28 @@ const coord = "aaaaaaaa-1111-4111-8111-111111111111",
 function eq(a: unknown, b: unknown) {
   if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("values differ");
 }
+/** Answers for one ref that are no single `git ls-remote` line. */
+const badRefLines = (sha: string, ref: string) => [
+  `${sha}\n${ref}\n`,
+  `${sha} ${ref}\n`,
+  `${sha}\t${ref}\n\n`,
+  `\n${sha}\t${ref}\n`,
+  `${sha}\t${ref}\t\n`,
+  `${sha}\t\t${ref}\n`,
+  `${sha}\t${ref}\r\n`,
+  `${sha}\t${ref}\n${sha}\t${ref}\n`,
+  `${sha.toUpperCase()}\t${ref}\n`,
+  `${sha.slice(1)}\t${ref}\n`,
+  `${sha}\t${ref}x\n`,
+];
+Deno.test("a remote ref is one line with a commit, a tab and the exact ref", () => {
+  const ref = "refs/heads/feature";
+  for (const end of ["", "\n"]) eq(remoteCommit(`${a}\t${ref}${end}`, ref), a);
+  eq(remoteCommit(`${a}\trefs/heads/\u2003\n`, "refs/heads/\u2003"), a);
+  for (const bad of badRefLines(a, ref)) {
+    if (remoteCommit(bad, ref) !== undefined) throw new Error(JSON.stringify(bad));
+  }
+});
 Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", async () => {
   const root = await Deno.makeTempDir();
   try {
@@ -153,6 +176,41 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
     eq(got.workerSession, worker);
     eq(got.pullRequest, 12);
     eq(got.remoteCommit, b);
+    // Git's answers keep Unicode spaces, which are part of a branch name.
+    const source = "\u2003", base = "\u00a0dev\u00a0";
+    const spaced = (local: string) =>
+      repairSnapshot(request, {
+        ...deps,
+        readPr: () => Promise.resolve({ ...pr, headRefName: source, baseRefName: base }),
+        runGit: (args) =>
+          args[0] === "symbolic-ref"
+            ? Promise.resolve({ code: 0, stdout: `${local}\n` })
+            : args[0] === "ls-remote"
+            ? Promise.resolve({
+              code: 0,
+              stdout: `${args.at(-1) === `refs/heads/${base}` ? c : b}\t${args.at(-1)}\n`,
+            })
+            : git(args),
+      });
+    for (const local of [source, "fix-pr/12"]) {
+      const { localBranch, targetBranch } = await spaced(local);
+      eq([localBranch, targetBranch], [local, source]);
+    }
+    await assertRejects(() => spaced("fix-pr/12\u2003"), Error, "local branch");
+    // Each of the two refs must come back as one complete line.
+    for (const [ref, sha] of [["refs/heads/dev", c], ["refs/heads/feature", b]]) {
+      for (const stdout of badRefLines(sha, ref)) {
+        await assertRejects(() =>
+          repairSnapshot(request, {
+            ...deps,
+            runGit: (args) =>
+              args[0] === "ls-remote" && args.at(-1) === ref
+                ? Promise.resolve({ code: 0, stdout })
+                : git(args),
+          })
+        );
+      }
+    }
     for (
       const [command, value, message] of [
         ["symbolic-ref", "other-branch", "local branch"],
@@ -292,6 +350,18 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       if ((e as Error).message === "Unexpected acceptance") throw e;
       if (!(e as Error).message.includes("source branch changed")) throw e;
     }
+    const prepared = structuredClone(rec);
+    prepared.assignments.at(-1)!.prAction!.headBranch = "older-name";
+    for (const verified of [true, false]) {
+      if (!verified) delete prepared.assignments.at(-1)!.handoffs.at(-1)!.verifiedTarget;
+      await saveRecord(prepared, { stateDir });
+      await assertRejects(
+        () => repairSnapshot(prRequest, deps),
+        Error,
+        "source branch changed",
+      );
+    }
+    await saveRecord(rec, { stateDir });
     try {
       await repairSnapshot(prRequest, {
         ...deps,

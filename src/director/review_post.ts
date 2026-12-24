@@ -2,6 +2,7 @@
 import type { Assignment, RunRecord } from "./record.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
+import { ConfirmedSource, listedSourceFor } from "./confirmed_source.ts";
 import { invocationDigest } from "./invocation.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -15,6 +16,8 @@ export interface ReviewPostCapture {
   assignment: Assignment;
   handoffId: string;
   author: string;
+  /** The source branch that the read before the post confirmed. */
+  headBranch: string;
   bodyDigest: string;
 }
 
@@ -40,20 +43,27 @@ async function workerIdentity(assignment: Assignment, options: DirectorOptions):
   return await verifiedWorkerAuthor({ ...assignment.worker, sessionRef }, options);
 }
 
-async function refs(assignment: Assignment, source: PullRequestSource): Promise<void> {
+/** Check the reviewed refs and return the source branch that every answer confirms. */
+async function refs(
+  assignment: Assignment,
+  source: PullRequestSource,
+  confirmed: ConfirmedSource,
+): Promise<string> {
   const action = assignment.prAction;
   if (!action) throw new Error("Review action is unavailable");
-  if (!isCommitSha(action.head) || !isCommitSha(action.baseTip) || !action.baseBranch?.trim()) {
+  if (!isCommitSha(action.head) || !isCommitSha(action.baseTip) || !action.baseBranch) {
     throw new Error("Review action refs are invalid");
   }
   for (let attempt = 0; attempt < 2; attempt++) {
-    const before = await source.read(assignment.repository, assignment.number);
+    const read = () => confirmed.read(source, assignment.repository, assignment.number);
+    const before = await read();
     const beforeTip = await source.baseTip(assignment.repository, action.baseBranch);
     if (
       before.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
       before.number !== assignment.number ||
       before.state !== "open" ||
       before.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
+      !confirmed.confirms(before.headBranch) ||
       before.head !== action.head ||
       before.baseBranch !== action.baseBranch ||
       !isCommitSha(before.base) ||
@@ -69,14 +79,14 @@ async function refs(assignment: Assignment, source: PullRequestSource): Promise<
       const baseCompare = await source.compare(assignment.repository, before.base, action.baseTip);
       compareBaseToTip(baseCompare, before.base, action.baseTip);
     }
-    const after = await source.read(assignment.repository, assignment.number);
+    const after = await read();
     const afterTip = await source.baseTip(assignment.repository, action.baseBranch);
     if (
       after.repository.toLowerCase() !== before.repository.toLowerCase() ||
       after.number !== before.number ||
       after.state !== before.state ||
       after.headRepository?.toLowerCase() !== before.headRepository.toLowerCase() ||
-      after.headBranch !== before.headBranch ||
+      !confirmed.confirms(after.headBranch) || !confirmed.branch ||
       after.head !== action.head ||
       after.baseBranch !== action.baseBranch ||
       !isCommitSha(after.base) ||
@@ -89,7 +99,7 @@ async function refs(assignment: Assignment, source: PullRequestSource): Promise<
       if (attempt === 0) continue;
       throw new Error("The reviewed head or base changed");
     }
-    return;
+    return confirmed.branch;
   }
   throw new Error("The reviewed head or base changed");
 }
@@ -136,12 +146,21 @@ export async function captureReviewPost(
       receipt.baseBranch === action.baseBranch
     )
   ) throw new Error("A current review receipt already exists");
-  await refs(assignment, source);
+  // The list can follow a renamed branch. Only an older action, which has no name, relies on it.
+  const headBranch = await refs(
+    assignment,
+    source,
+    new ConfirmedSource(action.headBranch ?? listedSourceFor(saved.record, repo, number, action)),
+  );
+  // The action keeps the confirmed name, so a new list cannot change it before the post is saved.
+  const { sourceUnknown: _unknown, ...known } = action;
+  const named = { ...assignment, prAction: { ...known, headBranch } };
   const capture = {
     runId,
-    assignment,
+    assignment: named,
     handoffId,
     author,
+    headBranch,
     bodyDigest: await invocationDigest(body),
   };
   await withFileLock(runPaths(runId, options).lock, async () => {
@@ -169,6 +188,9 @@ export async function captureReviewPost(
     const next: RunRecord = {
       ...current.record,
       updatedAt: (options.now?.() ?? new Date()).toISOString(),
+      assignments: current.record.assignments.map((item) =>
+        item.handoffs.at(-1)?.id === handoffId ? named : item
+      ),
       reviewPosts: [...current.record.reviewPosts ?? [], post],
     };
     delete next.monitorWait;
@@ -187,7 +209,7 @@ export async function saveReviewPost(
   if (await identity(assignment, options) !== capture.author) {
     throw new Error("The posting session changed");
   }
-  await refs(assignment, source);
+  await refs(assignment, source, new ConfirmedSource(capture.headBranch));
   await withFileLock(runPaths(capture.runId, options).lock, async () => {
     const saved = await readRun(capture.runId, options);
     if (

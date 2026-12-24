@@ -1,6 +1,8 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { githubPullRequests } from "../src/director/pull_requests.ts";
+import { reviewQueue } from "../src/director/review_queue.ts";
 import type { CommandRunner } from "../src/shared/repos.ts";
+import { refreshPullRequests } from "../src/director/pull_request_refresh.ts";
 
 function row(number: number) {
   return {
@@ -14,6 +16,22 @@ function row(number: number) {
     base: { repo: { full_name: "WebJamApps/project" }, ref: "dev", sha: "b".repeat(40) },
   };
 }
+
+Deno.test("oldest-first sorting uses all GitHub pages and retries missing creation dates", async () => {
+  const source = githubPullRequests((args) => {
+    const payload = args[1].includes("?state=open")
+      ? [[{ ...row(3), created_at: "2021-01-01T00:00:00Z" }], [
+        { ...row(2), created_at: "2021-01-01T00:00:00Z" },
+        row(1),
+      ]]
+      : args[1].includes("/pulls/1")
+      ? { ...row(1), created_at: "2020-01-01T00:00:00Z" }
+      : { sha: "b".repeat(40) };
+    return Promise.resolve({ code: 0, stdout: JSON.stringify(payload), stderr: "" });
+  });
+  const tracked = await refreshPullRequests(source, "WebJamApps/project", [], "oldest-first");
+  assertEquals(tracked.map((item) => item.pullRequest.number), [1, 2, 3]);
+});
 
 Deno.test("repository PR reads include all pages and distinguish closed from merged", async () => {
   const calls: string[][] = [];
@@ -107,4 +125,49 @@ Deno.test("base tip is read separately and missing evidence fails closed", async
     })
   );
   await assertRejects(() => invalid.baseTip("WebJamApps/project", "dev"));
+});
+
+Deno.test("branch names that Git accepts pass both readers and the refresh unchanged", async () => {
+  // Git trims nothing, so a branch can be named with Unicode spaces alone.
+  const names = ["\u2003", "\u00a0", "feat/a\u00a0b", "@"];
+  const named = (index: number) => ({
+    ...row(index + 1),
+    created_at: `2021-01-0${index + 1}T00:00:00Z`,
+    head: { ...row(1).head, ref: names[index] },
+    base: { ...row(1).base, ref: names[index] },
+  });
+  const tips: string[] = [];
+  const source = githubPullRequests((args) => {
+    if (args[1].includes("/commits/")) tips.push(args[1].split("/commits/")[1]);
+    const payload = args[1].includes("?state=open")
+      ? [names.map((_, index) => named(index))]
+      : args[1].includes("/pulls/")
+      ? named(Number(args[1].split("/pulls/")[1]) - 1)
+      : { sha: "b".repeat(40) };
+    return Promise.resolve({ code: 0, stdout: JSON.stringify(payload), stderr: "" });
+  });
+  const tracked = await refreshPullRequests(source, "WebJamApps/project", [], "oldest-first");
+  assertEquals(
+    tracked.map(({ pullRequest: pr }) => [pr.headBranch, pr.baseBranch]),
+    names.map((name) => [name, name]),
+  );
+  assertEquals(tracked.map((item) => item.obstacle), names.map(() => undefined));
+  assertEquals(tips, names.map(encodeURIComponent));
+  for (const [index, name] of names.entries()) {
+    assertEquals((await source.read("WebJamApps/project", index + 1)).headBranch, name);
+  }
+  const again = await refreshPullRequests(source, "WebJamApps/project", tracked, "oldest-first");
+  assertEquals(again.length, names.length);
+  const { items } = reviewQueue(tracked.map(({ pullRequest, baseTip }) => ({
+    pullRequest,
+    currentBaseTip: baseTip,
+    activeAuthor: false,
+    repairInProgress: false,
+    repairAccess: "unknown" as const,
+  })));
+  // The queue gets past the names and stops only at the ancestry that this test leaves out.
+  assertEquals(
+    items.map((item) => item.reason),
+    names.map(() => "Branch ancestry evidence is unreadable"),
+  );
 });

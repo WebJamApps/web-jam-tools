@@ -4,6 +4,7 @@ import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/sto
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
 import {
+  linkScriptsWithoutExternalJobs,
   SESSION_A,
   SESSION_B,
   stubDirectorServices,
@@ -116,7 +117,7 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       draft: false,
       merged_at: null,
       user: { login: "author" },
-      head: { sha: head, repo: { full_name: repo } },
+      head: { sha: head, ref: "feature", repo: { full_name: repo } },
       base: { sha: base, ref: "dev", repo: { full_name: repo } },
     };
     const details = {
@@ -130,7 +131,12 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       mergeable: "MERGEABLE",
       reviews: [],
       comments: [],
-      statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+      statusCheckRollup: [{
+        __typename: "CheckRun",
+        name: "build",
+        status: "COMPLETED",
+        conclusion: "SUCCESS",
+      }],
     };
     const attribution = {
       number: 7,
@@ -340,9 +346,10 @@ for (const scope of ["urgent", "epic"] as const) {
       const actual = fromFileUrl(new URL("../", import.meta.url));
       const home = fx.env(SESSION_A).HOME, root = join(home, "WebJamApps/web-jam-tools");
       await Deno.mkdir(join(root, "skills/director"), { recursive: true });
-      for (const name of ["scripts", "src", "hooks", "codex"]) {
+      for (const name of ["src", "hooks", "codex"]) {
         await Deno.symlink(join(actual, name), join(root, name));
       }
+      await linkScriptsWithoutExternalJobs(actual, root);
       await Deno.symlink(join(actual, "skills/fix-labels"), join(root, "skills/fix-labels"));
       for (const name of ["deno.json", "deno.lock", "skills/director/SKILL.md"]) {
         await Deno.copyFile(join(actual, name), join(root, name));
@@ -370,24 +377,21 @@ for (const scope of ["urgent", "epic"] as const) {
       await Deno.mkdir(sessions, { recursive: true });
       const transcript = join(sessions, `rollout-${SESSION_A}.jsonl`);
       await Deno.copyFile(fx.sessionPath(SESSION_A), transcript);
-      const now = new Date(), reset = Math.floor(now.getTime() / 1000) + 3600;
-      for (
-        const event of [
-          { type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "high" } },
-          {
-            type: "event_msg",
-            timestamp: now.toISOString(),
-            payload: {
-              type: "token_count",
-              rate_limits: {
-                limit_id: "codex",
-                primary: { used_percent: 10, window_minutes: 300, resets_at: reset },
-                secondary: { used_percent: 10, window_minutes: 10080, resets_at: reset },
-              },
-            },
+      const reset = Math.floor(Date.now() / 1000) + 3600;
+      const usage = () => ({
+        type: "event_msg",
+        timestamp: new Date().toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            primary: { used_percent: 10, window_minutes: 300, resets_at: reset },
+            secondary: { used_percent: 10, window_minutes: 10080, resets_at: reset },
           },
-        ]
-      ) await Deno.writeTextFile(transcript, JSON.stringify(event) + "\n", { append: true });
+        },
+      });
+      const turn = { type: "turn_context", payload: { model: "gpt-6.3-astra", effort: "high" } };
+      await Deno.writeTextFile(transcript, JSON.stringify(turn) + "\n", { append: true });
       await Deno.writeTextFile(
         join(codexHome, "models_cache.json"),
         JSON.stringify({
@@ -438,7 +442,7 @@ for (const scope of ["urgent", "epic"] as const) {
         draft: true,
         merged_at: null,
         user: { login: "author" },
-        head: { sha: head, repo: { full_name: repo } },
+        head: { sha: head, ref: "agy/17-task", repo: { full_name: repo } },
         base: { sha: base, ref: "dev", repo: { full_name: repo } },
       };
       const body = "Closes #17\n\n🤖 Work by Codex — GPT-6.1 Terra";
@@ -476,7 +480,12 @@ for (const scope of ["urgent", "epic"] as const) {
         mergeable: "MERGEABLE",
         reviews: [],
         comments: [],
-        statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+        statusCheckRollup: [{
+          __typename: "CheckRun",
+          name: "build",
+          status: "COMPLETED",
+          conclusion: "SUCCESS",
+        }],
       };
       const compare = {
         base_commit: { sha: base },
@@ -537,11 +546,12 @@ for (const scope of ["urgent", "epic"] as const) {
         stderr: "null",
       }).output();
       assertEquals(started.code, 0);
-      // Each installed command may wait behind other coverage workers. Capture
-      // a new listing at the point of use, with the same production freshness checks.
+      // Each installed command may wait behind other coverage workers. Capture a new listing and
+      // usage reading at the point of use, with the same production freshness checks.
       const listWorkers = async (completed?: string) => {
         const call_id = crypto.randomUUID();
         const events = [
+          usage(),
           {
             type: "response_item",
             payload: {

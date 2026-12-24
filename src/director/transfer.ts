@@ -1,4 +1,7 @@
 /** Safely transfer stopped Opus-chain work without losing its previous owner or checkout. */
+import { isBranchName } from "./branch_target.ts";
+import { spelled } from "./pr_reading.ts";
+import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import {
   activeAssignment,
   type Assignment,
@@ -60,7 +63,11 @@ export interface TransferSnapshot {
   reviewer: string;
 }
 export interface TransferSource {
-  snapshot(assignment: Assignment): Promise<TransferSnapshot>;
+  /** Give the digests in the form that an intent saved. One without a form has the first. */
+  snapshot(
+    assignment: Assignment,
+    evidenceForm?: TransferIntent["evidenceForm"],
+  ): Promise<TransferSnapshot>;
 }
 
 /** Read the saved checkout and current PR without storing its review text or check output. */
@@ -76,12 +83,12 @@ export function githubTransferSource(
   ) => Promise<{ contributors: string[]; reviewer: string }>,
 ): TransferSource {
   return {
-    async snapshot(assignment) {
+    async snapshot(assignment, evidenceForm) {
       if (!assignment.worktree || !assignment.worker.sessionRef) {
         throw new Error("Saved checkout and session are required");
       }
       const cwd = assignment.worktree;
-      const read = async (command: string, args: string[]) => {
+      const output = async (command: string, args: string[]) => {
         if (fixtures) return await fixtures.read(command, args, cwd);
         const result = await new Deno.Command(command, {
           args,
@@ -93,8 +100,9 @@ export function githubTransferSource(
         if (!result.success || result.stdout.length > 8 * 1024 * 1024) {
           throw new Error("Transfer evidence could not be read");
         }
-        return new TextDecoder().decode(result.stdout).trim();
+        return gitText(result.stdout);
       };
+      const read = async (command: string, args: string[]) => gitLine(await output(command, args));
       const [origin, branch, branchHead, worktreeDigest, review] = await Promise.all([
         read("git", ["remote", "get-url", "origin"]),
         read("git", ["branch", "--show-current"]),
@@ -114,16 +122,12 @@ export function githubTransferSource(
       ) {
         throw new Error("Checkout or reviewer evidence is invalid");
       }
-      const remoteBase = await read("git", [
-        "ls-remote",
-        "--exit-code",
-        "origin",
+      const baseCommit = remoteCommit(
+        await output("git", ["ls-remote", "--exit-code", "origin", "refs/heads/dev"]),
         "refs/heads/dev",
-      ]);
+      );
+      if (!baseCommit) throw new Error("The live base commit is unreadable");
       let metadata: unknown = { pullRequest: null }, findings: unknown = [], checks: unknown = [];
-      const baseMatch = /^([0-9a-f]{40,64})\s+refs\/heads\/dev$/i.exec(remoteBase);
-      if (!baseMatch) throw new Error("The live base commit is unreadable");
-      const baseCommit = baseMatch[1];
       if (assignment.pullRequest) {
         const raw = await read("gh", [
           "pr",
@@ -167,8 +171,18 @@ export function githubTransferSource(
           !Array.isArray(inline) || !inline.length ||
           inline.some((page: unknown) => !Array.isArray(page))
         ) throw new Error("Inline review findings are unreadable");
-        findings = { reviews: pr.reviews, comments: pr.comments, inline };
-        checks = pr.statusCheckRollup;
+        const { reviews, comments, statusCheckRollup } = pr;
+        if (evidenceForm === "any-order") {
+          findings = {
+            reviews: inAnyOrder(reviews),
+            comments: inAnyOrder(comments),
+            inline: inAnyOrder(inline.flat()),
+          };
+          checks = inAnyOrder(statusCheckRollup);
+        } else {
+          findings = { reviews, comments, inline };
+          checks = statusCheckRollup;
+        }
       } else {
         const issueBranch = /^(?:agy|gemini|claude|codex)\/([0-9]+)-[A-Za-z0-9._-]+$/i.exec(branch);
         if (assignment.skill !== "work-issue" || issueBranch?.[1] !== String(assignment.number)) {
@@ -195,14 +209,17 @@ export function githubTransferSource(
   };
 }
 
+/** The same entries give the same list, whatever the order of the entries or of their keys. */
+const inAnyOrder = (entries: unknown[]) => entries.map(spelled).sort();
+
 function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean {
   const hash = (text: string) => typeof text === "string" && /^[0-9a-f]{64}$/i.test(text);
   return !!value && value.repository?.toLowerCase() === assignment.repository.toLowerCase() &&
     value.number === assignment.number && value.workerSession === assignment.worker.sessionRef &&
     value.worktree === assignment.worktree &&
     value.pullRequest === assignment.pullRequest?.number &&
-    /^[0-9a-f]{40,64}$/i.test(value.branchHead) && typeof value.localBranch === "string" &&
-    !!value.localBranch.trim() && /^[0-9a-f]{40,64}$/i.test(value.baseCommit) &&
+    /^[0-9a-f]{40,64}$/i.test(value.branchHead) && isBranchName(value.localBranch) &&
+    /^[0-9a-f]{40,64}$/i.test(value.baseCommit) &&
     hash(value.worktreeDigest) &&
     hash(value.findingsDigest) &&
     hash(value.checksDigest) && hash(value.metadataDigest) && Array.isArray(value.contributors) &&
@@ -269,7 +286,7 @@ export async function transferRecoveryEvidence(
     current.worker.effort !== expected.effort
   ) return false;
   const [snapshot, route] = await Promise.all([
-    options.source.snapshot(previous),
+    options.source.snapshot(previous, intent.evidenceForm),
     freshRoute(options.pickup, options.director),
   ]);
   const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
@@ -347,7 +364,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
       "The prior worker is running or cannot be verified stopped",
     );
   }
-  const snapshot = await options.source.snapshot(previous);
+  const snapshot = await options.source.snapshot(previous, "any-order");
   if (
     !validSnapshot(snapshot, previous) || !previous.worktreeDigest ||
     snapshot.worktreeDigest !== previous.worktreeDigest
@@ -406,6 +423,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     worktreeDigest: snapshot.worktreeDigest,
     findingsDigest: snapshot.findingsDigest,
     checksDigest: snapshot.checksDigest,
+    evidenceForm: "any-order",
     pullRequestDigest: snapshot.metadataDigest,
     reviewer: snapshot.reviewer,
     metadataDigest,
@@ -436,7 +454,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     selectionReason: `Opus quota transfer to ${label}; independent reviewer ${route.reviewer}`,
   };
   await recordTransferIntent(runId, request, intent, options.director);
-  const latest = await options.source.snapshot(previous);
+  const latest = await options.source.snapshot(previous, "any-order");
   if (
     !validSnapshot(latest, previous) || JSON.stringify(latest) !== JSON.stringify(snapshot) ||
     !await (options.stopped ??
@@ -526,7 +544,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   ) {
     throw new DirectorRefusal("conflict", "The reserved transfer worker changed");
   }
-  const snapshot = await options.source.snapshot(previous);
+  const snapshot = await options.source.snapshot(previous, intent.evidenceForm);
   const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
   if (
     !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
@@ -691,7 +709,7 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
       assignmentAllowances(current, intent.reviewer),
     )
   ) throw new DirectorRefusal("conflict", "The interrupted transfer cannot be reconciled");
-  const snapshot = await options.source.snapshot(previous);
+  const snapshot = await options.source.snapshot(previous, intent.evidenceForm);
   const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
   const { route, report } = await freshRoute(options.pickup, options.director);
   if (

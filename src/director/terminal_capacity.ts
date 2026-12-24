@@ -1330,8 +1330,9 @@ export function buildAllowanceReservation(
   now: string,
   minimums?: Partial<Record<DirectorAllowance, number>>,
   reviewerOverride?: string,
+  reviewerTool?: Assignment["worker"]["tool"],
 ): AllowanceReservation | undefined {
-  const allowances = assignmentAllowances(assignment, reviewerOverride);
+  const allowances = assignmentAllowances(assignment, reviewerOverride, reviewerTool);
   if (!allowances || allowances.length === 0) return undefined;
   const filteredMinimums: Partial<Record<DirectorAllowance, number>> = {};
   if (minimums) {

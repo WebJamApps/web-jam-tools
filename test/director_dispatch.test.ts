@@ -1970,6 +1970,7 @@ Deno.test("fix-pr repair dispatch observes Codex arrival and verifies Claude and
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",

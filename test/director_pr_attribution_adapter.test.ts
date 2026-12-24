@@ -1,4 +1,5 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { evidenceChanged } from "../src/director/branch_target.ts";
 import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -13,7 +14,7 @@ Deno.test("PR attribution adapter verifies complete evidence and rejects changed
       draft: true,
       merged_at: null,
       user: { login: "author" },
-      head: { sha: head, repo: { full_name: repo } },
+      head: { sha: head, ref: "feature", repo: { full_name: repo } },
       base: { sha: base, ref: "dev", repo: { full_name: repo } },
     };
     const details = {
@@ -101,6 +102,15 @@ esac
       await Deno.remove(`${root}/seen`);
       await Deno.writeTextFile(`${root}/change`, "enabled");
       await assertRejects(() => source.read(ref), Error, "refs changed");
+      // The details name the branch that the first read left out, so a later rename shows.
+      const { ref: _, ...nameless } = pr.head;
+      await Deno.writeTextFile(`${root}/pr`, JSON.stringify({ ...pr, head: nameless }));
+      await Deno.writeTextFile(
+        `${root}/changed-pr`,
+        JSON.stringify({ ...pr, head: { ...pr.head, ref: "renamed" } }),
+      );
+      await Deno.remove(`${root}/seen`);
+      await assertRejects(() => source.read(ref), Error, "refs changed");
       await Deno.remove(`${root}/change`);
       await Deno.writeTextFile(
         `${root}/pr`,
@@ -109,9 +119,90 @@ esac
           head: { ...pr.head, repo: { full_name: "other/fork" } },
         }),
       );
-      await assertRejects(() => source.read(ref), Error, "closed or forked");
+      assert(!evidenceChanged(await assertRejects(() => source.read(ref), Error, "forked")));
+      // Closing it, or moving it between the two reads, is a change that a new read resolves.
       await Deno.writeTextFile(`${root}/pr`, JSON.stringify({ ...pr, state: "closed" }));
-      await assertRejects(() => source.read(ref), Error, "closed or forked");
+      assert(evidenceChanged(await assertRejects(() => source.read(ref), Error, "closed")));
+      await Deno.writeTextFile(`${root}/pr`, JSON.stringify(pr));
+      for (
+        const moved of [
+          { headRefOid: first },
+          { baseRefName: "main" },
+          { state: "MERGED" },
+          { baseRefOid: first },
+        ]
+      ) {
+        await Deno.writeTextFile(`${root}/details`, JSON.stringify({ ...details, ...moved }));
+        assert(evidenceChanged(await assertRejects(() => source.read(ref), Error, "changed")));
+      }
+      // Malformed data would be the same on every read, so it is not a change.
+      for (
+        const malformed of [
+          { commits: [{ oid: first }] },
+          { commits: [{ oid: head }, { oid: first }] },
+          { commits: [{ oid: first }, { oid: first }, { oid: head }] },
+          { commits: [{ oid: head }, { oid: head.toUpperCase() }] },
+          { commits: [{ oid: head.toUpperCase() }, { oid: head }] },
+          { headRefOid: head.toUpperCase() },
+          { headRefOid: "bad" },
+          { headRefName: "" },
+          { state: "OTHER" },
+        ]
+      ) {
+        await Deno.writeTextFile(`${root}/details`, JSON.stringify({ ...details, ...malformed }));
+        assert(!evidenceChanged(await assertRejects(() => source.read(ref), Error)));
+      }
+      await Deno.writeTextFile(`${root}/details`, JSON.stringify(details));
+      for (
+        const commits of [
+          [first, first, head],
+          [head, first],
+          [first],
+          [head, head.toUpperCase()],
+          [head.toUpperCase(), head],
+        ]
+      ) {
+        await Deno.writeTextFile(
+          `${root}/compare`,
+          JSON.stringify({
+            ...compare,
+            total_commits: commits.length,
+            commits: commits.map((sha) => ({ sha })),
+          }),
+        );
+        const error = await assertRejects(() => source.read(ref), Error);
+        // The commits compared are fixed, so no answer about them shows a move.
+        assert(!evidenceChanged(error));
+      }
+      // The confirming read follows the same rule as the first one.
+      await Deno.writeTextFile(`${root}/compare`, JSON.stringify(compare));
+      const named = (ref: unknown, sha = head) => ({ ...pr, head: { ...pr.head, ref, sha } });
+      await Deno.writeTextFile(`${root}/pr`, JSON.stringify(named("feature")));
+      await Deno.writeTextFile(`${root}/change`, "enabled");
+      for (
+        const [again, changed] of [
+          [named("feature..bad"), false],
+          [named("feature.lock"), false],
+          [named(undefined), false],
+          [named("feature", head.toUpperCase()), false],
+          [{ ...named("feature"), base: { ...pr.base, ref: "-bad" } }, false],
+          [named("renamed"), true],
+          [named("feature..bad", first), true],
+          [{ ...named("feature"), base: { ...pr.base, ref: "main" } }, true],
+          [{ ...named("feature"), title: "Retitled" }, true],
+          // The confirming answer may be too malformed to use and still prove a change.
+          [{ ...named("renamed"), title: null }, true],
+          [{ ...named("feature", first), user: null }, true],
+          [{ ...named("feature"), base: { ...pr.base, sha: first }, draft: "yes" }, true],
+          [{ ...named("feature"), title: null }, false],
+          [{ ...named("feature"), base: null }, false],
+        ] as const
+      ) {
+        await Deno.writeTextFile(`${root}/changed-pr`, JSON.stringify(again));
+        await Deno.remove(`${root}/seen`).catch(() => {});
+        const error = await assertRejects(() => source.read(ref), Error);
+        assertEquals(evidenceChanged(error), changed, JSON.stringify(again));
+      }
     } finally {
       if (oldPath === undefined) Deno.env.delete("PATH");
       else Deno.env.set("PATH", oldPath);

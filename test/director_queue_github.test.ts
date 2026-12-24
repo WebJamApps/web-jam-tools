@@ -138,9 +138,14 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
     baseRefName: "dev",
     baseRefOid: base,
     mergeable: "MERGEABLE",
-    reviews: [] as Array<{ body: string; submittedAt: string }>,
+    reviews: [] as Array<{ body: string; submittedAt: string; commit: { oid: string } }>,
     comments: [],
-    statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS" }],
+    statusCheckRollup: [{
+      __typename: "CheckRun",
+      name: "build",
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+    }],
   };
   let checkedOut = false;
   let checkedBranch = "feature";
@@ -187,6 +192,7 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
   assertEquals(reviewQueue([await inspect()]).items[0].action, "review");
   details.reviews.push({
     submittedAt: "2026-12-19T00:00:00Z",
+    commit: { oid: head },
     body:
       "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra",
   });
@@ -280,7 +286,11 @@ Deno.test("Node repository queue decisions compare package versions at the verif
           mergeable: "MERGEABLE",
           reviews: [],
           comments: [],
-          statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+          statusCheckRollup: [{
+            __typename: "StatusContext",
+            context: "ci/circleci: build",
+            state: "SUCCESS",
+          }],
         }),
       });
     }
@@ -343,7 +353,11 @@ Deno.test("Node repository queue decisions compare package versions at the verif
           mergeable: "MERGEABLE",
           reviews: [],
           comments: [],
-          statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+          statusCheckRollup: [{
+            __typename: "StatusContext",
+            context: "ci/circleci: build",
+            state: "SUCCESS",
+          }],
         }),
       });
     }

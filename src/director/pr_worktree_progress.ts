@@ -1,4 +1,6 @@
 /** Capture a stopped PR repair worker's new checkout without trusting its report. */
+import { ConfirmedSource } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -63,16 +65,13 @@ export async function observePrWorktree(
   ) {
     throw new Error("A stopped verified PR repair worker is required");
   }
-  const claims = (record.repairCheckouts ?? []).filter((claim) =>
-    claim.status === "consumed" &&
-    claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-    claim.number === assignment.pullRequest!.number &&
-    claim.path === assignment.worktree && claim.head === action.head &&
-    claim.baseTip === action.baseTip &&
-    claim.baseBranch === action.baseBranch
-  );
+  const claims = consumedCheckouts(record, assignment, "any");
   if (claims.length !== 1) throw new Error("A matching guarded repair checkout claim is required");
-  const sourceBranch = assignment.handoffs.at(-1)?.verifiedTarget?.branch ?? claims[0].headBranch;
+  const confirmed = new ConfirmedSource(
+    action.headBranch,
+    assignment.handoffs.at(-1)?.verifiedTarget?.branch,
+    claims[0].headBranch,
+  );
   const inspect = async () => {
     if (!await source.stopped(assignment)) {
       throw new Error("The PR repair worker is not verified stopped");
@@ -84,7 +83,8 @@ export async function observePrWorktree(
       assignment.worktree!,
       head,
     );
-    const pr = await source.pullRequests.read(
+    const pr = await confirmed.read(
+      source.pullRequests,
       assignment.repository,
       assignment.pullRequest!.number,
     );
@@ -94,7 +94,7 @@ export async function observePrWorktree(
       pr.number !== assignment.pullRequest!.number ||
       pr.state !== "open" ||
       pr.headRepository?.toLowerCase() !== assignment.repository.toLowerCase() ||
-      (sourceBranch !== undefined && pr.headBranch !== sourceBranch) ||
+      !confirmed.confirms(pr.headBranch) ||
       pr.baseBranch !== action.baseBranch || base !== action.baseTip ||
       ![action.head, head].includes(pr.head) ||
       !/^[0-9a-f]{64}$/i.test(digest) || await source.head(assignment.worktree!) !== head

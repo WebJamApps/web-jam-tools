@@ -2,6 +2,9 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { initRealRepairFixtureRepo, runRealGit } from "./support/director_repair_git.ts";
 import { directorCommand } from "../scripts/director.ts";
+import type { PrHandoffSource } from "../src/director/pr_handoff.ts";
+import type { RunRecord } from "../src/director/record.ts";
+import { liveUnusedRepairRelease } from "../src/director/repair_checkout.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { githubQueueFacts } from "../src/director/queue_github.ts";
@@ -11,6 +14,7 @@ import {
   completePrRun,
   recordOutcome,
   refreshPullRequestRun,
+  releaseUnusedRepairCheckout,
   reserveRepairCheckout,
   startRun,
   updateRun,
@@ -24,6 +28,8 @@ for (
     "head",
     "branch",
     "missing",
+    "unnamed",
+    "malformed",
     "base-branch",
     "diverged",
     "unreadable",
@@ -48,7 +54,7 @@ for (
         draft: false,
         owner: "author",
         headRepository: repo,
-        headBranch: mode === "missing" ? undefined : "feature",
+        headBranch: "feature",
         head,
         base: "f".repeat(40),
         baseBranch: "dev",
@@ -75,6 +81,10 @@ for (
               ? original.headBranch
               : mode === "branch"
               ? "different"
+              : mode === "unnamed"
+              ? undefined
+              : mode === "malformed"
+              ? "feature..bad"
               : "feature",
             baseBranch: advanced && mode === "base-branch" ? "main" : "dev",
             title: advanced && mode === "moving" && ++inspections > 1 ? "changed" : "PR",
@@ -125,6 +135,14 @@ for (
         queueSource: source,
         repairCheckoutDependencies: dependencies,
       });
+      if (mode === "missing") {
+        // Neither the claim nor its run knows the original branch any more.
+        const nameless = await readRun(run.runId, director);
+        assert("record" in nameless);
+        delete nameless.record.repairCheckouts![0].headBranch;
+        delete nameless.record.pullRequests![0].pullRequest.headBranch;
+        await saveRecord(nameless.record, director);
+      }
       if (mode === "advance") {
         const legacy = await readRun(run.runId, director);
         assert("record" in legacy);
@@ -209,6 +227,97 @@ for (
     }));
 }
 
+Deno.test("an unused repair is released only for an answer that names its claimed branch", () =>
+  withDirectorFixture(async (fx) => {
+    const repository = "WebJamApps/web-jam-tools", number = 7, path = "/tmp/fixture";
+    const head = "a".repeat(40), baseTip = "b".repeat(40), digest = "d".repeat(64);
+    const key = `pr:${repository}#${number}`;
+    const live = {
+      repository,
+      number,
+      title: "PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repository,
+      head: "e".repeat(40),
+      base: baseTip,
+      baseBranch: "dev",
+    };
+    const release = async (
+      claimed: string | undefined,
+      names: (string | undefined)[],
+      firstHead = live.head,
+    ) => {
+      let reads = 0;
+      const source = {
+        pullRequests: {
+          open: () => Promise.reject(new Error("unused")),
+          read: () =>
+            Promise.resolve({
+              ...live,
+              ...(reads ? {} : { head: firstHead }),
+              headBranch: names[reads++],
+            }),
+          baseTip: () => Promise.resolve(baseTip),
+        },
+        checkout: () => Promise.resolve(digest),
+      } as unknown as PrHandoffSource;
+      const record = {
+        runId: "run",
+        assignments: [{
+          key,
+          repository,
+          number,
+          skill: "fix-pr",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          handoffs: [],
+          prAction: { head, baseBranch: "dev", baseTip, worktree: path, worktreeDigest: digest },
+        }],
+        pendingQuestions: [],
+        repairCheckouts: [{
+          id: "claim",
+          repository,
+          number,
+          head,
+          headBranch: claimed,
+          baseBranch: "dev",
+          baseTip,
+          path,
+          digest,
+          status: "consumed",
+        }],
+      } as unknown as RunRecord;
+      const check = liveUnusedRepairRelease(
+        source,
+        fx.options(SESSION_A, { readAgyProcesses: () => Promise.resolve([]) }),
+        {
+          inspectLocalWork: () =>
+            Promise.resolve({ indexClean: true, pendingWrites: [], separatePatches: [] }),
+        },
+      );
+      return !!await check(record, key);
+    };
+    assertEquals(await release("feature", ["feature"]), true);
+    assertEquals(await release("feature", [undefined, "feature"]), true);
+    // The answer without a name still shows that the head moved between the two reads.
+    await assertRejects(
+      () => release("feature", [undefined, "feature"], "9".repeat(40)),
+      Error,
+      "changed",
+    );
+    for (
+      const [claimed, ...names] of [
+        ["feature", undefined, undefined],
+        ["feature", "feature..bad", undefined],
+        ["feature", "renamed"],
+        ["feature", undefined, "renamed"],
+        [undefined, "feature"],
+        ["feature..bad", "feature..bad", "feature..bad"],
+      ]
+    ) assertEquals(await release(claimed, names), false, `${claimed} ${names}`);
+  }));
+
 for (
   const mode of ["success", "draft", "changed", "fetch-failed", "checkout-interrupted"] as const
 ) {
@@ -226,6 +335,7 @@ for (
         draft: mode === "draft",
         owner: "author",
         headRepository: repo,
+        headBranch: "feature",
         head,
         base: "c".repeat(40),
         baseBranch: "dev",
@@ -256,14 +366,14 @@ for (
           state: "not-applicable" as const,
         },
       };
-      let inspections = 0;
+      let inspections = 0, inspected: Partial<typeof pr> = {};
       const source = {
         pullRequests,
         inspect: () =>
           Promise.resolve(
             mode === "changed" && ++inspections > 1
               ? { ...item, pullRequest: { ...pr, head: "9".repeat(40) } }
-              : item,
+              : { ...item, pullRequest: { ...pr, ...inspected } },
           ),
       };
       const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
@@ -356,12 +466,18 @@ for (
         assertEquals(resumed.kind, "reconciled");
         assertEquals(resumed.record.recoveryHolds, [`pr:${repo.toLowerCase()}#7`]);
         verifyFails = false;
-        const result = await directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
-          director: next,
-          queueSource: source,
-          repairCheckoutDependencies: dependencies,
-        }) as { status: string };
-        assertEquals(result.status, "created");
+        const reconcile = () =>
+          directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+            director: next,
+            queueSource: source,
+            repairCheckoutDependencies: dependencies,
+          }) as Promise<{ status: string }>;
+        for (const headBranch of ["renamed", "feature..bad", undefined]) {
+          inspected = { headBranch };
+          await assertRejects(reconcile, Error, "The PR repair evidence changed");
+        }
+        inspected = {};
+        assertEquals((await reconcile()).status, "created");
         saved = await readRun(run.runId, next);
         assert("record" in saved);
         assertEquals(saved.record.recoveryHolds, []);
@@ -695,9 +811,10 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
     });
     let currentHead = oldHead;
     let currentTip = oldTip;
+    let currentBranch = "feature";
     const allPrs = () => [
       mkPr(olderNumber, newHead, newTip, "older-feature"),
-      mkPr(number, currentHead, oldTip, "feature"),
+      mkPr(number, currentHead, oldTip, currentBranch),
       mkPr(newerNumber, newHead, newTip, "newer-feature"),
     ];
     const pullRequests = {
@@ -822,6 +939,7 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
                 mergeable: "MERGEABLE",
                 statusCheckRollup: [{
                   __typename: "CheckRun",
+                  name: "build",
                   status: "COMPLETED",
                   conclusion: "SUCCESS",
                 }],
@@ -923,6 +1041,70 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       `pr:${repo.toLowerCase()}#${number}`,
       unrelatedHold,
     ]);
+
+    // The save itself refuses an answer that does not name the claimed branch.
+    for (const headBranch of ["renamed", "feature..bad", undefined]) {
+      const live = { ...mkPr(number, newHead, newTip, "feature"), headBranch };
+      await assertRejects(
+        () =>
+          releaseUnusedRepairCheckout(
+            run.runId,
+            afterCrash.record,
+            claimId,
+            live,
+            newTip,
+            () => Promise.resolve(),
+            director,
+          ),
+        Error,
+        "cannot be released",
+      );
+    }
+    // Without a readable name in the claim, only the tracked one shows what it was made for.
+    for (const claimed of [undefined, "feature..bad"]) {
+      for (const [tracked, named] of [["feature", "renamed"], [undefined, "feature"]]) {
+        const older = structuredClone(afterCrash.record);
+        older.repairCheckouts![0].headBranch = claimed;
+        older.pullRequests!.find((item) => item.pullRequest.number === number)!
+          .pullRequest.headBranch = tracked;
+        await assertRejects(
+          () =>
+            releaseUnusedRepairCheckout(
+              run.runId,
+              older,
+              claimId,
+              mkPr(number, newHead, newTip, named!),
+              newTip,
+              () => Promise.resolve(),
+              director,
+            ),
+          Error,
+          "cannot be released",
+        );
+      }
+    }
+
+    // A new list never gives an older claim another branch, however often it is read.
+    const legacy = structuredClone(afterCrash.record);
+    delete legacy.repairCheckouts![0].headBranch;
+    await saveRecord(legacy, director);
+    for (currentBranch of ["renamed", "renamed", "feature"]) {
+      await refreshPullRequestRun(run.runId, pullRequests, director);
+      const listed = await readRun(run.runId, director);
+      assert("record" in listed);
+      const [{ status, headBranch }] = listed.record.repairCheckouts!;
+      assertEquals([status, headBranch], ["created", "feature"]);
+      if (currentBranch === "feature") break;
+      await assertRejects(
+        () =>
+          directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+            director,
+            queueSource: reconcileSource,
+          }),
+        Error,
+        "cannot be established",
+      );
+    }
 
     // 2. Reconcile twice -> exactly 1 release; second call finds saved result without rewriting.
     let releases = 0;

@@ -117,7 +117,7 @@ import {
   challengePrAttribution,
   type PrAttributionSource,
 } from "../src/director/pr_attribution.ts";
-import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
+import { githubPrHandoffSource, withStartCheck } from "../src/director/pr_handoff_source.ts";
 import { prepareDirectReview } from "../src/director/direct_review.ts";
 import { attestSmallFix, challengeSmallFix } from "../src/director/small_fix_assessment.ts";
 import {
@@ -287,7 +287,14 @@ export async function directorCommand(
     repair: options.stoppedRepairDependencies,
   };
   if (
-    ["prepare-pr", "resume-claude", "resume-agy", "prepare-codex-continuation"].includes(command)
+    [
+      "prepare-pr",
+      "prepare-direct-review",
+      "prepare-repair-checkout",
+      "resume-claude",
+      "resume-agy",
+      "prepare-codex-continuation",
+    ].includes(command)
   ) {
     const marker = rest.indexOf("--minimums");
     if (marker !== -1) {
@@ -603,9 +610,16 @@ export async function directorCommand(
       ? (issue: DirectorIssue) =>
         closedVerified(runId, issue, options.director, options.closedSource)
       : () => Promise.resolve(false));
+  const startChecked = (id: string, queue: QueueSource) =>
+    withStartCheck(id, queue, options.director, {
+      attribution: options.prAttributionSource,
+      pullRequests: options.pullRequests,
+      recoveryInspect: options.recoveryInspect,
+      repairPlace: options.repairCheckoutDependencies,
+    });
   const queueSource = options.queueSource ??
     (isRunId(runId ?? "")
-      ? githubQueueSource(runId, options.director, options.pullRequests)
+      ? startChecked(runId, githubQueueSource(runId, options.director, options.pullRequests))
       : undefined);
   interface PlanningPass {
     history: PrHistoryReader;
@@ -1108,7 +1122,7 @@ export async function directorCommand(
           nativeReceipt,
           plan: readPlan,
           queue: options.queueSource ??
-            githubQueueSource(id, options.director, options.pullRequests),
+            startChecked(id, githubQueueSource(id, options.director, options.pullRequests)),
           inspect: options.recoveryInspect ?? localRecoverySource(options.director),
         };
       }, options.director)
@@ -1310,7 +1324,18 @@ export async function directorCommand(
     return await startRun(urgentScopeFor(rest[0], rest[1], call.arguments), options.director);
   }
   if (command === "start-prs" && rest.length === 2) {
-    return await startRun({ kind: "prs", repository: rest[0], goal: rest[1] }, options.director);
+    const identity = await verifyCoordinator(options.director);
+    const call = await (options.director?.readInvocation ?? readDirectorInvocation)(
+      identity,
+      options.director ?? {},
+    );
+    const order = /\boldest first\s*$/i.test(call.arguments) ? "oldest-first" as const : undefined;
+    return await startRun({
+      kind: "prs",
+      repository: rest[0],
+      goal: rest[1],
+      ...(order ? { order } : {}),
+    }, options.director);
   }
   if (command === "refresh-prs" && rest.length === 1) {
     return await refreshPullRequestRun(
@@ -1479,14 +1504,16 @@ export async function directorCommand(
     );
   }
   if (command === "prepare-repair-checkout" && rest.length === 3) {
-    const source = options.queueSource ??
+    const source = options.queueSource ?? startChecked(
+      runId,
       githubQueueSource(
         runId,
         options.director,
         options.pullRequests,
         localRecoverySource(options.director),
         true,
-      );
+      ),
+    );
     return await prepareRepairCheckout(
       runId,
       rest[1],
@@ -1754,7 +1781,7 @@ export async function directorCommand(
     "prepare-opus-fallback <run-id> <repo> <issue> <repo-dir> | launch-opus-fallback|reconcile-opus-fallback <run-id> <route-id> <repo-dir>",
     "prepare-opus-transfer <run-id> <assignment> | launch-opus-transfer|reconcile-opus-transfer <run-id> <transfer-id>",
     "challenge-pr-authors <run-id> <repo> <pr>",
-    'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]})',
+    'attest-pr-authors <run-id> <repo> <pr> (stdin: {"digest":"...","contributors":[...]} or {"digest":"...","unknownCommits":[...]})',
     "challenge-small-fix <run-id> <repo> <pr>",
     'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
     "challenge-codex-override <run-id>",
@@ -1767,10 +1794,10 @@ export async function directorCommand(
     "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
     "prepare-pr <run-id> <repo> <pr> <pr-review|fix-pr> <codex|claude-code|agy> <model> <effort> <worktree> <instructions> [on|off] [--minimums JSON]",
-    "prepare-repair-checkout <run-id> <repo> <pr>",
+    "prepare-repair-checkout <run-id> <repo> <pr> [--minimums JSON]",
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
-    "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions>",
+    "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions> [--minimums JSON]",
     "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "approve-urgent-epic <run-id> <repo> <issue>",

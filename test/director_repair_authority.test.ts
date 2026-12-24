@@ -436,6 +436,15 @@ Deno.test("bound repair target rejects every single-field mismatch and conflicti
   };
 
   verifyBoundRepairTarget(ready, prTarget, prIdentity, bound, live);
+  const named = structuredClone(ready);
+  named.assignments[0].prAction!.headBranch = bound.branch;
+  verifyBoundRepairTarget(named, prTarget, prIdentity, bound, live);
+  named.assignments[0].prAction!.headBranch = "feature/renamed";
+  assertThrows(
+    () => verifyBoundRepairTarget(named, prTarget, prIdentity, bound, live),
+    Error,
+    "moved since the handoff",
+  );
 
   // Persist verifiedTarget onto handoff and round-trip through parseRunRecord.
   const persisted = setVerifiedRepairTarget(

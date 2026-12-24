@@ -70,3 +70,30 @@ Deno.test("unreadable evidence, changed refs and a contributor reviewer cannot a
     "blocked",
   );
 });
+
+Deno.test("newest reviews of the same second that disagree decide nothing, in either order", () => {
+  const at = (verdict: Parameters<typeof review>[0], second: number) => ({
+    body: review(verdict),
+    submittedAt: `2026-12-18T09:00:0${second}Z`,
+  });
+  const decide = (reviews: unknown[], change: Partial<ReviewEvidence> = {}) =>
+    decideReview({ ...evidence("approved"), findings: { reviews, comments: [] }, ...change });
+  const tied = [at("must", 1), at("approved", 1)];
+  for (const reviews of [tied, tied.toReversed(), [...tied, tied[0]], [at("must", 0), ...tied]]) {
+    assertEquals(decide(reviews), {
+      kind: "blocked",
+      reason: "The newest reviews have the same time and disagree",
+    });
+    // Reviews of an earlier commit are out of date, whatever they say.
+    assertEquals(decide(reviews, { reviewedHead: "old" }).kind, "review");
+    // A newer review settles it, wherever the list puts it.
+    assertEquals(decide([...reviews, at("approved", 2)]).kind, "ready");
+    assertEquals(decide([at("must", 2), ...reviews]).kind, "fix-implementer");
+  }
+  // The same review twice, or a tied comment that is no review, leaves no doubt.
+  assertEquals(decide([tied[1], tied[1]]).kind, "ready");
+  assertEquals(
+    decide([tied[1], { body: "Thanks", submittedAt: tied[0].submittedAt }]).kind,
+    "ready",
+  );
+});

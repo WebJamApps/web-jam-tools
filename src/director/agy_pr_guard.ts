@@ -1,4 +1,5 @@
 /** Consume a reserved PR handoff only after rereading its target and checkout. */
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
@@ -222,10 +223,12 @@ export async function verifyAndConsumeAgyPr(
       await (options.head ?? head)(cwd) !== action.head
     ) return await refuse("Checkout verification failed before Antigravity launch");
     const source = options.source ?? githubPullRequests();
-    const pr = await source.read(item.repository, item.number);
+    const confirmed = new ConfirmedSource(action.headBranch);
+    const pr = await confirmed.read(source, item.repository, item.number);
     if (
       pr.repository.toLowerCase() !== item.repository.toLowerCase() || pr.number !== item.number ||
       pr.state !== "open" || pr.head !== action.head || pr.baseBranch !== action.baseBranch ||
+      !confirmed.confirms(pr.headBranch) ||
       await source.baseTip(item.repository, action.baseBranch) !== action.baseTip
     ) return await refuse("Pull request references changed before Antigravity launch");
   } catch {

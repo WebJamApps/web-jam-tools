@@ -84,28 +84,22 @@ export async function readReviewRanks(
 }
 
 /**
- * Every rank a model may hold, from its named peers (tier-order design, "Sonnet and Helium on Rung
- * 4"). One label covers two Sonnet versions, so a family name that hides the version gives both.
- * Empty means no rank is known.
+ * A model's review rung. Sonnet 5.6 shares Helium's and Sonnet 5.5 keeps the one written for the
+ * Sonnet label. Opus 5.5 stays beside Sol, whichever rung the Opus label has now. Where the version is unknown, take the rung that cannot admit a wrong review: the
+ * `highest` for a contributor and the `lowest` for a reviewer.
  */
-export function modelRanks(value: string, ranks: ReviewRanks): number[] {
-  const identity = modelIdentity(value);
-  if (!identity) return [];
-  const version = value.replace(/-high$/, "");
-  const shared = Object.hasOwn(ranks, "helium") ? "helium" : "hydrogen";
-  let peers = [identity];
-  if (version === "claude-sonnet-5-5") peers = ["terra"];
-  else if (version === "claude-sonnet-5-6") peers = [shared];
-  else if (identity === "sonnet") peers = ["terra", shared];
-  else if (version === "claude-opus-5-5") peers = ["sol"];
-  const found = peers.map((peer) => ranks[peer]);
-  return found.every(Number.isSafeInteger) ? found : [];
-}
-
-/** True when the reviewer ranks at least as high as the contributor whatever their versions are. */
-function outranks(reviewer: string, contributor: string, ranks: ReviewRanks): boolean {
-  const own = modelRanks(reviewer, ranks), others = modelRanks(contributor, ranks);
-  return own.length > 0 && others.length > 0 && Math.max(...others) <= Math.min(...own);
+export function reviewRank(
+  model: string,
+  ranks: ReviewRanks,
+  unknown: "highest" | "lowest",
+): number | undefined {
+  const identity = modelIdentity(model);
+  if (!identity) return undefined;
+  if (/^claude-opus-5-5(-high)?$/.test(model)) return ranks.sol ?? ranks.opus;
+  if (identity !== "sonnet" || model.startsWith("claude-sonnet-5-5")) return ranks[identity];
+  const current = ranks.helium ?? ranks.hydrogen ?? ranks.sonnet;
+  if (model === "claude-sonnet-5-6") return current;
+  return Math[unknown === "highest" ? "max" : "min"](current, ranks.sonnet);
 }
 
 export function reviewerEligible(
@@ -116,11 +110,16 @@ export function reviewerEligible(
 ): boolean {
   const author = modelIdentity(worker), selected = modelIdentity(reviewer);
   if (!author || !selected || selected === author || !Array.isArray(contributors)) return false;
-  const names = [author, ...contributors.map(modelIdentity)];
-  if (names.some((name) => !name || name === selected)) return false;
+  const names = [worker, ...contributors];
+  if (names.some((name) => !modelIdentity(name) || modelIdentity(name) === selected)) return false;
   if (selected === "josh") return true;
   if (!availableReviewer(reviewer)) return false;
-  return [worker, ...contributors].every((name) => outranks(reviewer, name, ranks));
+  const reviewerRank = reviewRank(reviewer, ranks, "lowest");
+  return Number.isSafeInteger(reviewerRank) &&
+    names.every((name) => {
+      const rank = reviewRank(name, ranks, "highest");
+      return Number.isSafeInteger(rank) && rank! <= reviewerRank!;
+    });
 }
 
 export function withReviewerEligibility(evidence: PlanEvidence, ranks: ReviewRanks): PlanEvidence {

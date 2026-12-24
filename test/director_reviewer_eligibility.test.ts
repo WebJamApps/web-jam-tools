@@ -1,8 +1,8 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import {
-  modelRanks,
   parseReviewRanks,
   reviewerEligible,
+  reviewRank,
 } from "../src/director/reviewer_eligibility.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 
@@ -77,6 +77,21 @@ Deno.test("only the shared name on rung four can bridge the two label lists", ()
   ) assertThrows(() => parseReviewRanks(bad, labels));
 });
 
+Deno.test("Sonnet 5.6 ranks with Helium, Sonnet 5.5 with Terra, and an unclear version admits less", () => {
+  const labels = loadModelLabels();
+  for (const name of ["Hydrogen", "Helium"]) {
+    const ranks = parseReviewRanks(installed.replace("Hydrogen", name), labels);
+    const may = (author: string, reviewer: string) => reviewerEligible(author, reviewer, [], ranks);
+    assertEquals(may("claude-sonnet-5-5", "gpt-6.1-terra"), true);
+    assertEquals(may("claude-sonnet-5-6", "gpt-6.1-terra"), false);
+    assertEquals(may("Sonnet", "gpt-6.1-terra"), false);
+    assertEquals(may("Helium", "claude-sonnet-5-6"), true);
+    assertEquals(may("Helium", "claude-sonnet-5-5"), false);
+    assertEquals(may("Helium", "Sonnet"), false);
+    assertEquals(may("gpt-6.1-terra", "Sonnet"), true);
+  }
+});
+
 Deno.test("review eligibility follows the tier design and all contributors", () => {
   const labels = new Set([
     "Luna",
@@ -133,11 +148,11 @@ Deno.test("each Sonnet version takes its named peer's rank at every stage", () =
   const terra = "gpt-6.1-terra", helium = "gemini-helium-high", haiku = "claude-haiku-5-5";
   const claude = "claude-sonnet-5-6", agy = "claude-sonnet-5-5-high";
   for (const stage of rolloutStages()) {
-    assertEquals(modelRanks(claude, stage), [stage.helium]);
-    assertEquals(modelRanks(agy, stage), [stage.terra]);
-    assertEquals(modelRanks("claude-sonnet-5-5", stage), [stage.terra]);
-    assertEquals(modelRanks("claude-opus-5-5", stage), [stage.sol]);
-    assertEquals(modelRanks("claude-sonnet-5-60", stage), []);
+    assertEquals(reviewRank(claude, stage, "highest"), stage.helium);
+    assertEquals(reviewRank(agy, stage, "highest"), stage.terra);
+    assertEquals(reviewRank("claude-sonnet-5-5", stage, "highest"), stage.terra);
+    assertEquals(reviewRank("claude-opus-5-5", stage, "highest"), stage.sol);
+    assertEquals(reviewRank("claude-sonnet-5-60", stage, "highest"), undefined);
     for (
       const [worker, reviewer, expected] of [
         [claude, helium, true],
@@ -207,5 +222,5 @@ Deno.test("a rank line and label list that do not match are refused", () => {
   // The previous matching pair stays readable and gives Helium no rank it was not installed with.
   const previous = parseReviewRanks(installed, without("Helium"));
   assertEquals(previous.helium, undefined);
-  assertEquals(modelRanks("claude-sonnet-5-6", previous), [previous.hydrogen]);
+  assertEquals(reviewRank("claude-sonnet-5-6", previous, "highest"), previous.hydrogen);
 });

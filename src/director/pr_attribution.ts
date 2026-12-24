@@ -3,14 +3,18 @@ import { verifyDraftAuthor } from "./draft_author.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import {
+  ChangedEvidenceError,
   compareBaseToTip,
   compareTipToHead,
   extractCompareCommits,
+  isBranchName,
   isCommitSha,
 } from "./branch_target.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
+import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
+import { compareReadings, readDetails, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
@@ -27,6 +31,9 @@ export interface PrAttributionSource {
   read(ref: IssueRef): Promise<PrAttributionFacts>;
   label(author: string): Promise<string>;
 }
+/** The coordinator has not yet judged who wrote the pull request as it stands now. */
+export class ContributorJudgmentError extends Error {}
+
 interface ContributorJudgment {
   commit: string;
   source: string;
@@ -37,6 +44,8 @@ interface PrAssessment {
   digest: string;
   sessionId: string;
   contributors: ContributorJudgment[];
+  /** Commits whose author cannot be verified; the pull request stays held while they are listed. */
+  unknownCommits?: string[];
 }
 
 /**
@@ -85,11 +94,13 @@ export function githubPrAttributionSource(): PrAttributionSource {
       issueKey(ref);
       for (let attempt = 0; attempt < 2; attempt++) {
         const before = await prs.read(ref.repo, ref.number);
+        if (before.state !== "open") throw new ChangedEvidenceError("The PR closed");
         if (
-          before.state !== "open" ||
           before.headRepository?.toLowerCase() !== ref.repo.toLowerCase()
-        ) throw new Error("The PR is closed or forked");
-        if (!isCommitSha(before.head) || !isCommitSha(before.base) || !before.baseBranch?.trim()) {
+        ) throw new Error("The PR is forked");
+        if (
+          !isCommitSha(before.head) || !isCommitSha(before.base) || !isBranchName(before.baseBranch)
+        ) {
           throw new Error("PR attribution commit evidence is malformed");
         }
         const baseTip = await prs.baseTip(ref.repo, before.baseBranch);
@@ -103,38 +114,33 @@ export function githubPrAttributionSource(): PrAttributionSource {
           "--json",
           "number,state,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body,commits,comments",
         ], "PR attribution evidence is unavailable");
-        const headRepo = details.headRepository && typeof details.headRepository === "object" &&
-            !Array.isArray(details.headRepository)
-          ? (details.headRepository as Record<string, unknown>).nameWithOwner
-          : null;
-        if (
-          details.number !== ref.number || details.state !== "OPEN" ||
-          details.headRefOid !== before.head || details.baseRefName !== before.baseBranch ||
-          typeof details.headRefName !== "string" || !details.headRefName ||
-          (before.headBranch !== undefined && details.headRefName !== before.headBranch) ||
-          typeof headRepo !== "string" ||
-          headRepo.toLowerCase() !== before.headRepository.toLowerCase() ||
-          !isCommitSha(details.baseRefOid) || typeof details.body !== "string" ||
-          !Array.isArray(details.commits) || !details.commits.length ||
-          details.commits.length >= 100 || !Array.isArray(details.comments) ||
-          details.comments.length >= 100
-        ) throw new Error("PR attribution evidence is incomplete");
-        if (details.baseRefOid !== before.base) {
-          if (attempt === 0) continue;
-          throw new Error("PR attribution evidence is incomplete");
+        const reading = readDetails(details);
+        const found = compareReadings(readPullRequest(before), reading);
+        if (found === "changed") {
+          throw new ChangedEvidenceError("PR refs changed during attribution");
         }
+        if (found === "base-changed") {
+          if (attempt === 0) continue;
+          throw new ChangedEvidenceError("PR refs changed during attribution");
+        }
+        if (
+          found === "unreadable" || !reading.fields.headBranch ||
+          typeof details.body !== "string" || !Array.isArray(details.commits) ||
+          !details.commits.length || details.commits.length >= 100 ||
+          !Array.isArray(details.comments) || details.comments.length >= 100
+        ) throw new Error("PR attribution evidence is incomplete");
         const prCommits = details.commits.map((raw: unknown) => {
           if (
-            !raw || typeof raw !== "object" ||
-            typeof (raw as Record<string, unknown>).oid !== "string" ||
-            !/^[a-f0-9]{40}$/i.test((raw as { oid: string }).oid)
+            !raw || typeof raw !== "object" || !isCommitSha((raw as Record<string, unknown>).oid)
           ) throw new Error("PR commit is malformed");
           return (raw as { oid: string }).oid;
         });
-        if (new Set(prCommits).size !== prCommits.length || prCommits.at(-1) !== before.head) {
-          throw new Error("PR commit range changed");
+        if (new Set(prCommits).size !== prCommits.length) {
+          throw new Error("PR commit evidence is malformed");
         }
-        if (before.base !== baseTip) {
+        // A list that does not end at the head is incomplete, unless a new read shows a new head.
+        const complete = prCommits.at(-1) === before.head;
+        if (complete && before.base !== baseTip) {
           const baseCompare = await ghJson([
             "api",
             `repos/${ref.repo}/compare/${before.base}...${baseTip}`,
@@ -143,14 +149,17 @@ export function githubPrAttributionSource(): PrAttributionSource {
           ], "Reported base comparison is unavailable");
           compareBaseToTip(baseCompare, before.base, baseTip);
         }
-        const headCompare = await ghJson([
-          "api",
-          `repos/${ref.repo}/compare/${baseTip}...${before.head}`,
-          "--method",
-          "GET",
-        ], "Branch ancestry comparison is unavailable");
-        compareTipToHead(headCompare, baseTip, before.head);
-        const commits = extractCompareCommits(headCompare, before.head);
+        let commits: string[] = [];
+        if (complete) {
+          const headCompare = await ghJson([
+            "api",
+            `repos/${ref.repo}/compare/${baseTip}...${before.head}`,
+            "--method",
+            "GET",
+          ], "Branch ancestry comparison is unavailable");
+          compareTipToHead(headCompare, baseTip, before.head);
+          commits = extractCompareCommits(headCompare, before.head);
+        }
         const comments = details.comments.map((raw: unknown) => {
           if (!raw || typeof raw !== "object") throw new Error("PR comment is malformed");
           const comment = raw as Record<string, unknown>;
@@ -163,20 +172,19 @@ export function githubPrAttributionSource(): PrAttributionSource {
         if (new Set(comments.map((item) => item.id)).size !== comments.length) {
           throw new Error("PR comment evidence is ambiguous");
         }
-        const after = await prs.read(ref.repo, ref.number);
-        const afterTip = await prs.baseTip(ref.repo, before.baseBranch);
+        // The details name the source branch even when the first read left it out.
+        const known = withSourceBranch(before, reading);
+        const after = await prs.read(ref.repo, ref.number, known);
+        const confirmed = compareReadings(readPullRequest(known), readPullRequest(after));
+        if (confirmed === "unreadable") throw new Error("PR attribution evidence is incomplete");
         if (
-          after.repository.toLowerCase() !== before.repository.toLowerCase() ||
-          after.number !== before.number || after.title !== before.title ||
-          after.state !== before.state || after.draft !== before.draft ||
-          after.owner !== before.owner || after.headRepository !== before.headRepository ||
-          after.headBranch !== before.headBranch || after.head !== before.head ||
-          after.baseBranch !== before.baseBranch || afterTip !== baseTip
-        ) throw new Error("PR refs changed during attribution");
-        if (after.base !== before.base) {
+          confirmed === "changed" || await prs.baseTip(ref.repo, before.baseBranch) !== baseTip
+        ) throw new ChangedEvidenceError("PR refs changed during attribution");
+        if (confirmed === "base-changed") {
           if (attempt === 0) continue;
-          throw new Error("PR refs changed during attribution");
+          throw new ChangedEvidenceError("PR refs changed during attribution");
         }
+        if (!complete) throw new Error("PR commit evidence is incomplete");
         return {
           ref,
           head: before.head,
@@ -187,7 +195,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
           comments,
         };
       }
-      throw new Error("PR refs changed during attribution");
+      throw new ChangedEvidenceError("PR refs changed during attribution");
     },
     async label(author) {
       if (!/^(?:Codex|Claude Code|agy) — [^\r\n\0]+$/.test(author)) {
@@ -239,8 +247,10 @@ export async function challengePrAttribution(
       assignment.pullRequest?.number === ref.number
     );
   if (!covered) throw new Error("The pull request is outside this run");
-  const facts = await source.read(ref);
-  if (issueKey(facts.ref) !== key) throw new Error("The pull request target changed");
+  const read = await source.read(ref);
+  if (issueKey(read.ref) !== key) throw new Error("The pull request target changed");
+  // The judgment is bound to these facts, so the order of GitHub's list must not end it.
+  const facts = { ...read, comments: read.comments.toSorted((a, b) => a.id < b.id ? -1 : 1) };
   const signed: Array<{ source: string; author: string; label: string }> = [];
   const original = signature(facts.body, "Work");
   if (original) {
@@ -299,23 +309,27 @@ export async function attestPrAttribution(
 ) {
   if (
     !input || typeof input !== "object" || Array.isArray(input) ||
-    Object.keys(input).sort().join(",") !== "contributors,digest"
+    !["contributors,digest", "digest,unknownCommits"].includes(Object.keys(input).sort().join(","))
   ) throw new Error("A structured contributor judgment is required");
-  const value = input as { digest?: unknown; contributors?: unknown };
-  if (typeof value.digest !== "string" || !Array.isArray(value.contributors)) {
+  const value = input as { digest?: unknown; contributors?: unknown; unknownCommits?: unknown };
+  const unknown = value.unknownCommits;
+  if (typeof value.digest !== "string" || !Array.isArray(unknown ?? value.contributors)) {
     throw new Error("A structured contributor judgment is required");
   }
   const challenge = await challengePrAttribution(runId, ref, options, source);
   if (
     challenge.digest !== value.digest ||
-    value.contributors.length !== challenge.facts.commits.length
+    (Array.isArray(unknown)
+      ? !unknown.length || unknown.some((commit) => !challenge.facts.commits.includes(commit))
+      : (value.contributors as unknown[]).length !== challenge.facts.commits.length)
   ) throw new Error("PR attribution evidence changed or is incomplete");
-  const contributors = verifyJudgments(value.contributors, challenge);
+  const contributors = Array.isArray(unknown) ? [] : verifyJudgments(value.contributors, challenge);
   const assessment: PrAssessment = {
     key: issueKey(ref),
     digest: challenge.digest,
     sessionId: challenge.provenance.sessionId,
     contributors,
+    ...(Array.isArray(unknown) ? { unknownCommits: unknown as string[] } : {}),
   };
   await updateRun(
     runId,
@@ -360,14 +374,24 @@ export async function assessedPrDetails(
     ) as PrAssessment[]
     : [];
   if (entries.length !== 1 || entries[0].sessionId !== record.coordinator.sessionId) {
-    throw new Error("A current contributor judgment is required");
+    throw new ContributorJudgmentError("A current contributor judgment is required");
   }
   const current = await challengePrAttribution(runId, ref, options, source);
   if (current.digest !== entries[0].digest || !Array.isArray(entries[0].contributors)) {
-    throw new Error("PR attribution evidence changed");
+    throw new ContributorJudgmentError("PR attribution evidence changed");
+  }
+  if (entries[0].unknownCommits?.length) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Nobody can verify who wrote commit ${
+        entries[0].unknownCommits.map((commit) => commit.slice(0, 8)).join(", ")
+      }`,
+    );
   }
   const contributors = [
-    ...new Set(verifyJudgments(entries[0].contributors, current).map((item) => item.model)),
+    ...new Set(
+      verifyJudgments(entries[0].contributors, current).map((item) => item.model),
+    ),
   ];
   const original = current.signed.filter((item) => item.source === "body");
   return {

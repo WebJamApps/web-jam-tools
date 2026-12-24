@@ -35,7 +35,12 @@ export async function observeWait(record: RunRecord, source: PullRequestSource):
 > {
   if (record.scope.kind === "prs") {
     if (!record.pullRequests) throw new Error("A saved PR queue is required");
-    const fresh = await refreshPullRequests(source, record.scope.repository, record.pullRequests);
+    const fresh = await refreshPullRequests(
+      source,
+      record.scope.repository,
+      record.pullRequests,
+      record.scope.order,
+    );
     if (fresh.some((item) => item.obstacle)) throw new Error("A base branch is unreadable");
     const snapshot = signature(fresh);
     return { changed: snapshot !== signature(record.pullRequests), snapshot };

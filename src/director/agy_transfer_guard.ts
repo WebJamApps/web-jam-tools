@@ -1,4 +1,5 @@
 /** Recheck a reserved transfer immediately before the scrubbed Antigravity launch. */
+import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import { verifyCoordinator } from "./identity.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
@@ -78,7 +79,7 @@ export async function verifyAgyTransfer(
     stdout: "piped",
     stderr: "null",
   }).output();
-  if (!branch.success || new TextDecoder().decode(branch.stdout).trim() !== intent.localBranch) {
+  if (!branch.success || gitLine(gitText(branch.stdout)) !== intent.localBranch) {
     return false;
   }
   const origin = await new Deno.Command("git", {
@@ -132,7 +133,7 @@ export async function verifyAgyTransfer(
   }).output();
   if (
     !base.success ||
-    new TextDecoder().decode(base.stdout).trim() !== `${intent.baseCommit}\trefs/heads/dev`
+    remoteCommit(gitText(base.stdout), "refs/heads/dev") !== intent.baseCommit
   ) {
     return false;
   }
