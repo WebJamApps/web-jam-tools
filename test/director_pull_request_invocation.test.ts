@@ -386,11 +386,11 @@ Deno.test("an Epic run starts only in the repository that the request names", ()
       const [args, reason] of [
         ["epic 2352 in web-jam-tools and web-jam-back", `names ${back}`],
         ["epic 2352 in the web-jam-tools repo, JaMmusic", "names WebJamApps/JaMmusic"],
-        ["please work on epic 2999 in web-jam-tools", "contradicts this run"],
-        [`epic http://github.com/${TOOLS}/issues/99`, "contradicts this run"],
+        ["please work on epic 2999 in web-jam-tools", "names Epic 2999"],
+        [`epic http://github.com/${TOOLS}/issues/99`, "names Epic 99"],
         ["epic 2352 (Other/unknown#2352)", "Nothing was started"],
         ["epic 2352 that lives in web-jam-back", `names ${back}`],
-        ["the coordinator epic (web-jam-tools#99)", "contradicts this run"],
+        ["the coordinator epic (web-jam-tools#99)", "names Epic 99"],
         ["please work on urgent issues in web-jam-tools", "contradicts this run"],
       ]
     ) {

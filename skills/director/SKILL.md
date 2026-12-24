@@ -57,9 +57,11 @@ name matches no supported repository, ask only which repository he means.
   `"kind": "reconciled"` is that existing run: tell him which work continues and what happens next,
   and use its saved run ID from then on. If fresh planning judgments are required, refresh them and
   repeat the start command. If the command asks about the order, the workers or which run he means,
-  put that one question to him in plain words. If it does not know part of his wording, ask him to
-  name the Epic by itself and give other directions once it has started. A question about progress
-  or a request to stop starts and takes over nothing: answer it instead.
+  put that one question to him in plain words. If it does not know part of his wording, ask him
+  what that part means for this work and leave the run alone until he has settled it. For a limit he
+  wants to keep, he repeats the request with that limit in other words. For a delay, he asks again
+  when it is over. Never tell him to leave a limit out or to give it after the start. A question
+  about progress or a request to stop starts and takes over nothing: answer it instead.
 
 For an Epic design assessment, read the current issue and its linked local design. Run
 `challenge-epic <run-id> <repo> <issue> <absolute-design-path>`, verify that they agree, and pass

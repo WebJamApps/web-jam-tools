@@ -310,16 +310,22 @@ const STOPS = new RegExp(
 );
 /** A later clause that is only a stop. "Stop using mocks" there is about something else. */
 const ONLY_STOPS = new RegExp(
-  `${BEFORE_STOP}(?:(?:cancel|stop|pause|abort|halt|scrap|abandon|end|kill|shut down)` +
+  `${BEFORE_STOP}(?:(?:let['’]?s|(?:i|we) (?:want|need)(?: you)? to|(?:i|we)(?:['’]d| would) like(?: you)? to|` +
+    `you (?:can|should|must|need to|have to)|(?:we|i) (?:should|must|have to)|go ahead and|time to) )?` +
+    `(?:(?:cancel|stop|pause|abort|halt|scrap|abandon|end|kill|shut down)` +
     "(?: (?:it|this|that|everything|all(?: of (?:it|them|this))?|work(?:ing)?|director|" +
     "(?:the|this|that|my|all) (?:[\\w-]+ ){0,3}(?:run|work|queue|list|request|job|prs|pull requests)))?|" +
     "call (?:it|this|that|the run|everything) off|call off (?:the|this) (?:run|work)|never ?mind|" +
     "forget (?:it|that)|scratch that|(?:do not|don['’]t) (?:continue|go on|carry on))" +
-    "(?: (?:please|now|right now|for now|here|today))*$",
+    "(?: (?:please|now|right now|right away|immediately|at once|asap|already|entirely|completely|" +
+    "altogether|for now|for good|here|today|tonight))*$",
   "i",
 );
 /** "If it fails, stop" does not stop anything yet. */
 const CONDITION = /^(?:if|when|whenever|once|after|unless|until|before|while|as soon as)\b/i;
+
+/** Whether one clause is nothing but a stop for all of the work. */
+export const stopsEverything = (clause: string): boolean => ONLY_STOPS.test(clause);
 
 /** Whether Josh's words call off the work under way, in any clause. */
 export function callsOff(text: string): boolean {
@@ -329,7 +335,7 @@ export function callsOff(text: string): boolean {
       .split(/\s*[,;:()–—]\s*|\s-\s|\s+(?=(?:and|but|so)\s)/i);
     const until = clauses.findIndex((clause) => CONDITION.test(clause));
     return clauses.slice(0, until < 0 ? undefined : until)
-      .some((clause) => ONLY_STOPS.test(clause));
+      .some(stopsEverything);
   });
 }
 

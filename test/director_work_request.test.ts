@@ -1,5 +1,10 @@
-import { assertEquals } from "@std/assert";
-import { asksToResume, noWorkProblem } from "../src/director/work_request.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { WORKER_LABELS } from "../src/director/urgent_selection.ts";
+import { asksToResume, epicRequestProblem } from "../src/director/work_request.ts";
+
+const TOOLS = "WebJamApps/web-jam-tools";
+const problem = (said: string, epic = 2352, repository = TOOLS) =>
+  epicRequestProblem(said, { repository, epic });
 
 /** Each line holds requests of one kind, separated by "|". "E" stands for "epic 2352". */
 const phrases = (lines: string[]) =>
@@ -32,7 +37,7 @@ Deno.test("a question, a report, a refusal or another instruction asks for no wo
       "work on E for the next two hours | work on E and 2360 | work on E and | Cancel E | Helium E | the epic about reviews",
       "review E | describe E | merge E | abandon E | ask Astra about E | monitor E | quick question about E",
     ])
-  ) assertEquals(typeof noWorkProblem(said), "string", said);
+  ) assertEquals(typeof problem(said), "string", said);
 });
 
 Deno.test("an instruction to work, or the Epic's name alone, asks for the work", () => {
@@ -54,7 +59,7 @@ Deno.test("an instruction to work, or the Epic's name alone, asks for the work",
       "work on that epic for the design-issue skill i cannot remember the number | work on Helium E",
       "could you pick up E where you left off | work on E (two at a time) | Work on E, thanks! | WORK ON E",
     ])
-  ) assertEquals(noWorkProblem(said), undefined, said);
+  ) assertEquals(problem(said), undefined, said);
 });
 
 Deno.test("a request has to name the Epic", () => {
@@ -65,12 +70,12 @@ Deno.test("a request has to name the Epic", () => {
       "work on the epic with two workers | work on this epic with two workers | work on the epic, use two workers",
       "work on the epic using Terra | work on the epic for Astra and Terra | work on the epic for web-jam-tools",
     ])
-  ) assertEquals(typeof noWorkProblem(said), "string", said);
+  ) assertEquals(typeof problem(said), "string", said);
   assertEquals(
-    noWorkProblem("work on the epic"),
+    problem("work on the epic"),
     "Which Epic do you mean? The request does not name one",
   );
-  assertEquals(noWorkProblem("work on the Helium epic"), undefined);
+  assertEquals(problem("work on the Helium epic"), undefined);
 });
 
 Deno.test("only a request that names its work can select a run without its ID", () => {
@@ -98,4 +103,113 @@ Deno.test("only a request that names its work can select a run without its ID", 
       "work on epic 2352",
     ]
   ) assertEquals(asksToResume(said), false, said);
+});
+
+Deno.test("the number and repository that the request gives have to be the run's own", () => {
+  for (
+    const target of [
+      "epic No.2999",
+      "epic no 2999",
+      "epic number 2999",
+      "epic: 2999",
+      "epic #2999",
+      "the 2999 epic",
+      "my 2999 epic",
+      "the Helium epic 2999",
+      "#2999",
+      "web-jam-tools#2999",
+      "web-jam-tools epic 2999",
+      "epic web-jam-tools 2999",
+      "Web Jam Tools epic No.2999",
+      "WebJamApps/web-jam-tools/issues/2999",
+      "github.com/WebJamApps/web-jam-tools/issues/2999",
+      "https://github.com/WebJamApps/web-jam-tools/issues/2999/",
+      "~/WebJamApps/web-jam-tools/issues/2999",
+      "epic WebJamApps/web-jam-tools/issues/2999",
+      "epic 2999 (web-jam-tools#2999)",
+    ]
+  ) {
+    const said = `work on ${target}`;
+    assertEquals(problem(said, 2999), undefined, said);
+    assertEquals(
+      problem(said),
+      "The request names Epic 2999 but the command names Epic 2352",
+      said,
+    );
+  }
+  for (
+    const said of [
+      "work on web-jam-back#2352",
+      "work on WebJamApps/web-jam-back/issues/2352",
+      "work on epic 2352 (web-jam-back#2352)",
+      "work on epic 2352 in Web Jam Back",
+      "in web-jam-back, work on epic 2352",
+    ]
+  ) {
+    assertEquals(problem(said, 2352, "WebJamApps/web-jam-back"), undefined, said);
+    assertEquals(
+      problem(said),
+      `The request names WebJamApps/web-jam-back but the command names ${TOOLS}`,
+      said,
+    );
+  }
+  assertEquals(typeof problem("work on epic 2352 (web-jam-tools#2999)"), "string");
+});
+
+Deno.test("an issue to leave out is never the Epic to work on", () => {
+  for (const verb of ["skip", "skip issue", "exclude", "leave out the issue", "ignore"]) {
+    for (const target of ["epic 2352", "the Helium epic"]) {
+      for (
+        const [other, starts] of [["#2352", false], ["web-jam-tools#2352", false], ["#2386", true]]
+      ) {
+        const said = `work on ${target}, ${verb} ${other}`;
+        assertEquals(problem(said) === undefined, starts, said);
+      }
+    }
+  }
+  assertEquals(problem("work on epic 2352, skip web-jam-back#2352"), undefined);
+  assertEquals(
+    problem("work on the Helium epic, skip issue 2352"),
+    "The request also says to leave out Epic 2352 itself. Ask Josh which one he means",
+  );
+  // The second one is left out too, and is not the Epic's own link.
+  assertEquals(typeof problem("work on epic 2352, skip #2386, web-jam-tools#2352"), "string");
+});
+
+Deno.test("a worker's name can be an Epic's title, and not only a worker", () => {
+  const models = ["Codex", "Claude", "Claude Code", "Antigravity", "agy", "Gemini"];
+  for (const name of [...WORKER_LABELS, ...models, "Helium"]) {
+    for (
+      const said of [
+        `the ${name} epic`,
+        `work on the ${name} epic`,
+        `work on the epic about ${name}`,
+      ]
+    ) {
+      assertEquals(problem(said), undefined, said);
+    }
+    for (const said of [`work on the epic using ${name}`, `work on the epic with ${name}`]) {
+      assertEquals(typeof problem(said), "string", said);
+    }
+  }
+});
+
+Deno.test("a refusal never suggests leaving out a limit", () => {
+  for (
+    const limit of [
+      "wait until I am back",
+      "while CI is green",
+      "do not touch dev",
+      "not before Monday",
+    ]
+  ) {
+    const why = problem(`work on the Helium epic, ${limit}`)!;
+    assertStringIncludes(why, limit);
+    assertStringIncludes(why, "Do not leave it out for him");
+    assertEquals(/by itself|after it has started/.test(why), false, why);
+  }
+  // Known limits stay in the request that starts the work.
+  for (const limit of ["do not use Gemini", "don't use Terra", "skip the blocked issues"]) {
+    assertEquals(problem(`work on the Helium epic, ${limit}`), undefined, limit);
+  }
 });
