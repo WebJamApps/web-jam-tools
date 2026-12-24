@@ -744,7 +744,10 @@ export async function directorCommand(
     }
     return { history, discoveries: new Map(), planSource, codexCache, claudeCache: {} };
   }
-  /** What a pass reads belongs to the run's owner as the pass began. A resume changes the owner. */
+  /**
+   * What a pass reads belongs to the run's owner as the pass began. A resume changes the owner, so
+   * its pass learns the new one from the resume itself.
+   */
   async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
     const previous = activePass;
     const pass = createPlanningPass();
@@ -1200,7 +1203,8 @@ export async function directorCommand(
   /** Take the run over and reconcile it. */
   const continueRun = (target: string | undefined) =>
     withPlanningPass(() =>
-      resumeAndReconcile(target, (id) => {
+      resumeAndReconcile(target, (id, owner) => {
+        if (activePass) activePass.readUnder = owner;
         const runDiscover: DiscoveryProducer = discovery && id === runId ? discovery : (scope) => {
           const raw: DiscoveryProducer = options.discover ?? ((current) =>
             discover(
