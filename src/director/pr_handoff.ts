@@ -153,8 +153,12 @@ export async function finishPrHandoff(
   let author: string;
   try {
     stopped = await source.stopped(assignment);
+    if (!stopped) throw new Error("The worker is still running");
     author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
-    item = await source.inspect(assignment.repository, prNumber, link?.issues);
+    item = await source.inspect(assignment.repository, prNumber, link?.issues, {
+      key: assignment.key,
+      handoffId,
+    });
     if (assignment.skill === "pr-review" && source.reviewed && !unposted) {
       item = { ...item, review: await source.reviewed(assignment, item, author) };
     }
@@ -187,7 +191,7 @@ export async function finishPrHandoff(
     if (
       !prs || !matchesLink(saved.record, assignment.repository, prNumber, action) ||
       pr.headBranch !== link.headBranch || pr.headRepository !== link.headRepository ||
-      pr.draft !== link.draft || !/^[0-9a-f]{40}$/i.test(pr.head) ||
+      !/^[0-9a-f]{40}$/i.test(pr.head) ||
       (unposted && (!item.review || item.review.head !== pr.head ||
         item.review.baseTip !== item.currentBaseTip || item.activeAuthor !== false ||
         item.repairInProgress !== false || await hasPostedReviewForHead(
@@ -253,7 +257,7 @@ export async function finishPrHandoff(
       if (
         !matchesLink(saved.record, assignment.repository, prNumber, action) ||
         pr.head !== link.head || pr.headBranch !== link.headBranch ||
-        pr.headRepository !== link.headRepository || pr.draft !== link.draft
+        pr.headRepository !== link.headRepository
       ) {
         throw new DirectorRefusal("conflict", "The linked review target changed");
       }
@@ -286,6 +290,7 @@ export async function finishPrHandoff(
         latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
         latest.number !== prNumber || latest.state !== "open" ||
         latest.head !== action.head || latest.baseBranch !== action.baseBranch ||
+        latest.draft !== pr.draft ||
         !confirmed.confirms(latest.headBranch) ||
         base !== action.baseTip
       ) {
@@ -347,7 +352,7 @@ export async function finishPrHandoff(
         }) ||
         latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
         latest.number !== prNumber || latest.headBranch !== repairLink.headBranch ||
-        latest.headRepository !== repairLink.headRepository || latest.draft !== repairLink.draft ||
+        latest.headRepository !== repairLink.headRepository ||
         latest.headBranch !== item.pullRequest.headBranch ||
         latest.base !== item.pullRequest.base ||
         latest.headRepository !== item.pullRequest.headRepository ||

@@ -34,6 +34,7 @@ export interface QueueSource {
     repository: string,
     number: number,
     issues?: import("./discovery.ts").IssueRef[],
+    finish?: { key: string; handoffId: string },
   ): Promise<QueueItemEvidence>;
   /**
    * Give a check, changing nothing, of whether any worker could start this item's action now. It

@@ -48,7 +48,7 @@ export function githubQueueSource(
   return {
     pullRequests,
     issueHistory: () => openPrHistory(),
-    async inspect(repository, number, issues) {
+    async inspect(repository, number, issues, finish) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const [saved, allRuns, pullRequest] = await Promise.all([
           readRun(runId, options),
@@ -97,9 +97,14 @@ export function githubQueueSource(
           (owners[0].assignment.targetKind === "pr" || owners[0].assignment.skill === "fix-pr") &&
           ["intended", "dispatched"].includes(owners[0].assignment.status);
         const action = ownClaim ? owners[0].assignment.prAction : undefined;
+        // A linked handoff already passed the start gate. Its finishing inspection
+        // must survive Josh changing draft state, without granting a new claim.
+        const finishingLinked = ownClaim && owners[0].assignment.status === "dispatched" &&
+          !!action?.linkedIssues && finish?.key === owners[0].assignment.key &&
+          finish.handoffId === owners[0].assignment.handoffs.at(-1)?.id;
         const consumedCheckout = action &&
           consumedCheckouts(saved.record, owners[0].assignment, "transferred").find((claim) =>
-            pullRequest.draft === (claim.draft === true)
+            finishingLinked || pullRequest.draft === (claim.draft === true)
           );
         let stoppedClaimHead: string | undefined;
         if (stoppedProof) {
@@ -451,6 +456,7 @@ export function githubQueueSource(
         }
         const draftVerified = (!retained && !!standaloneAuthor) || verifiedAuthorHead ||
           verifiedRepairHead ||
+          finishingLinked ||
           (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
         let facts: Partial<import("./review_queue.ts").QueueItemEvidence> = {};
         if (
@@ -472,6 +478,7 @@ export function githubQueueSource(
                 : consumedCheckout?.path,
               stoppedRepairCheckout,
               ownStaleCheckout && staleCheckoutPath ? checkout!.claim.head : stoppedClaimHead,
+              finishingLinked,
             );
           } catch (error) {
             if (error instanceof ReportedBaseRefreshError && attempt === 0) {

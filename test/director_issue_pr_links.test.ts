@@ -573,16 +573,33 @@ const changes = [
 ];
 
 for (
-  const change of [...changes, undefined, {
-    ...changes[2],
-    name: "a stopped repair never pushed",
-    unpushed: true,
-  }, {
-    ...changes[2],
-    name: "a push was attempted but its outcome is uncertain",
-    unpushed: true,
-    attempted: true,
-  }]
+  const change of [
+    ...changes,
+    undefined,
+    {
+      ...changes[2],
+      name: "a stopped repair never pushed",
+      unpushed: true,
+    },
+    {
+      ...changes[2],
+      name: "a push was attempted but its outcome is uncertain",
+      unpushed: true,
+      attempted: true,
+    },
+    ...[false, true].flatMap((draft) => [{
+      name: `repair draft changes from ${draft}`,
+      before: discoverFixture,
+      after: discoverFixture,
+      remaining: [local],
+      draft,
+    }, {
+      ...changes[2],
+      name: `unpushed repair draft changes from ${draft}`,
+      unpushed: true,
+      draft,
+    }]),
+  ]
 ) {
   Deno.test(`finish-pr checks repair evidence when ${change?.name ?? "the queue has not refreshed"}`, () =>
     withDirectorFixture(async (fx) => {
@@ -591,9 +608,11 @@ for (
       const { runId } = await startRun(EPIC_SCOPE, options);
       await refreshDirectorDiscovery(runId, change?.before ?? discover, options);
       const { data, queue } = fixture();
+      if (change && "draft" in change) data.pr.draft = change.draft === true;
       const refresh = () => refreshReviewQueue(runId, queue, undefined, options);
       const issues = (await refresh()).issueLinks![0].issues;
-      const claim = repairClaim(), digest = "c".repeat(64);
+      const claim = { ...repairClaim(), ...(data.pr.draft ? { draft: true as const } : {}) };
+      const digest = "c".repeat(64);
       await reserveRepairCheckout(runId, claim, options);
       await advanceRepairCheckout(runId, claim.id, "reserved", "created", digest, options);
       const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
@@ -656,6 +675,7 @@ for (
         }, options);
       if (change && "unpushed" in change) {
         await refreshDirectorDiscovery(runId, change.after, options);
+        if ("draft" in change) data.pr.draft = !change.draft;
         for (let i = 0; i < 3; i++) assertEquals((await refresh()).items[0].action, "active");
         if ("attempted" in change) {
           const pending = await readRun(runId, options);
@@ -687,6 +707,7 @@ for (
       data.pr.head = "e".repeat(40);
       await assertRejects(finish);
       data.history[0].headSha = data.pr.head;
+      if (change && "draft" in change) data.pr.draft = !change.draft;
       if (change) {
         await refreshDirectorDiscovery(runId, change.after, options);
         for (let i = 0; i < 3; i++) assertEquals((await refresh()).items[0].action, "active");
@@ -709,26 +730,42 @@ for (
 }
 
 for (
-  const change of [...changes, {
-    ...changes[2],
-    name: "the last issue leaves before posting",
-    release: true,
-  }, {
-    ...changes[2],
-    name: "the target advances before an unposted review ends",
-    release: true,
-    moved: "target",
-  }, {
-    ...changes[2],
-    name: "the author pushes before an unposted review ends",
-    release: true,
-    moved: "head",
-  }, {
-    ...changes[2],
-    name: "a direct review loses its only issue before posting",
-    release: true,
-    direct: true,
-  }]
+  const change of [
+    ...changes,
+    {
+      ...changes[2],
+      name: "the last issue leaves before posting",
+      release: true,
+    },
+    {
+      ...changes[2],
+      name: "the target advances before an unposted review ends",
+      release: true,
+      moved: "target",
+    },
+    {
+      ...changes[2],
+      name: "the author pushes before an unposted review ends",
+      release: true,
+      moved: "head",
+    },
+    {
+      ...changes[2],
+      name: "a direct review loses its only issue before posting",
+      release: true,
+      direct: true,
+    },
+    ...[false, true].flatMap((draft) => [{
+      ...changes[0],
+      name: `posted review draft changes from ${draft}`,
+      draft,
+    }, {
+      ...changes[2],
+      name: `unposted review draft changes from ${draft}`,
+      release: true,
+      draft,
+    }]),
+  ]
 ) {
   Deno.test(`a linked reviewer can finish when ${change.name}`, () =>
     withDirectorFixture(async (fx) => {
@@ -736,6 +773,7 @@ for (
       const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
       const { runId } = await startRun(EPIC_SCOPE, options);
       const { data, queue, attribution } = fixture();
+      if ("draft" in change) data.pr.draft = change.draft === true;
       const refresh = () => refreshReviewQueue(runId, queue, undefined, options);
       await refreshDirectorDiscovery(runId, change.before, options);
       const issues = (await refresh()).issueLinks![0].issues;
@@ -860,9 +898,27 @@ for (
         data.history[0].body = body;
         await post();
       }
+      if ("draft" in change) data.pr.draft = !change.draft;
       let stopped = true;
+      const liveQueue = {
+        ...githubQueueSource(
+          runId,
+          options,
+          prs,
+          undefined,
+          true,
+          () => queue.inspect(repo, 11),
+        ),
+        issueHistory: queue.issueHistory,
+      };
+      if ("draft" in change && !change.draft) {
+        assertEquals(
+          (await liveQueue.inspect(repo, 11, issues)).obstacle,
+          "Draft has no verified stopped author",
+        );
+      }
       const source = githubPrHandoffSource(runId, options, {
-        queue,
+        queue: liveQueue,
         attribution,
         pullRequests: prs,
         workerAuthor: identity,
@@ -899,6 +955,17 @@ for (
         data.tip = "e".repeat(40);
         await assertRejects(finish);
         data.tip = base;
+        if ("draft" in change) {
+          const reviewed = source.reviewed!;
+          source.reviewed = async (...args) => {
+            const result = await reviewed(...args);
+            data.pr.draft = !data.pr.draft;
+            return result;
+          };
+          await assertRejects(finish);
+          data.pr.draft = !data.pr.draft;
+          source.reviewed = reviewed;
+        }
       }
       assertEquals(await finish(), { status: release ? "failed" : "completed" });
       const saved = await readRun(runId, options);
