@@ -208,9 +208,11 @@ Deno.test("identity is checked again after waiting for the run lock", () =>
     );
     await startedCheck;
     await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+    // Listen before releasing the lock, or a quick refusal arrives with nothing waiting for it.
+    const refusal = refused(() => pending, "ineligible", "may not coordinate");
     release();
     await holder;
-    await refused(() => pending, "ineligible", "may not coordinate");
+    await refusal;
     assertEquals((await recordOf(fx, epic.runId)).assignments.length, 0);
   }));
 

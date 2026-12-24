@@ -1,13 +1,13 @@
 /** Recheck a reserved transfer immediately before the scrubbed Antigravity launch. */
 import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import { verifyCoordinator } from "./identity.ts";
-import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import {
   activeAssignment,
   assignmentAllowances,
   hasBlockingQuestion,
   sameCoordinator,
 } from "./record.ts";
+import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";

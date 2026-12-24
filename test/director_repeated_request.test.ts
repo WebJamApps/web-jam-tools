@@ -415,7 +415,7 @@ const PLAN = {
   reviewerSlots: {},
 };
 const WORKERS = [
-  { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+  { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
   { tool: "agy", model: "claude-sonnet-5-5-high", effort: "high" },
   { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
 ] as WorkerRef[];
@@ -425,8 +425,12 @@ for (const worker of WORKERS) {
     withDirectorFixture(async (fx) => {
       const limits = {
         readAllowanceBalances: () =>
-          Promise.resolve({ codex: [0.9], claude: [0.9], "agy-claude-gpt": [0.9] }),
-        allowanceMinimums: { codex: 0.1, claude: 0.1, "agy-claude-gpt": 0.1 },
+          Promise.resolve({
+            codex: [0.9],
+            "claude-code": [0.9, 0.9],
+            "agy-claude-gpt": [0.9, 0.9],
+          }),
+        allowanceMinimums: { codex: 0.1, "claude-code": 0.1, "agy-claude-gpt": 0.1 },
       };
       const { epic, prs } = await twoRuns(fx);
       await fx.invocation(SESSION_A, `resume ${epic.runId}`);

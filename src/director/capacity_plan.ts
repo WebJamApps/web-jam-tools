@@ -8,7 +8,7 @@ import {
   recordCapacityQuestion,
   retireCapacityQuestions,
 } from "./operator_capacity.ts";
-import type { DirectorOptions } from "./run.ts";
+import type { DirectorOptions, ReadUnder } from "./run.ts";
 
 const ALLOWANCES: readonly Allowance[] = [
   "codex",
@@ -266,7 +266,7 @@ export async function reconcilePlanCapacityQuestions(
   plan: PlannedIssue[],
   evidence: PlanEvidence,
   statuses: Partial<Record<Allowance, Capacity>>,
-  options: DirectorOptions & { queueAllowsNewWork?: boolean } = {},
+  options: DirectorOptions & { queueAllowsNewWork?: boolean; readUnder?: ReadUnder } = {},
 ): Promise<{ asked: Allowance[]; retired: number }> {
   const { ask, resolved } = neededCapacityQuestions(plan, evidence, statuses, {
     queueAllowsNewWork: options.queueAllowsNewWork,
@@ -279,6 +279,7 @@ export async function reconcilePlanCapacityQuestions(
         ? `Resolved by verified ${allowance} exhaustion/denial reading.`
         : `Resolved by verified ${allowance} capacity reading.`,
     options,
+    options.readUnder,
   );
   const asked: Allowance[] = [];
   for (const allowance of ask) {
