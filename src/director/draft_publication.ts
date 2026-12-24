@@ -140,7 +140,10 @@ export interface Published {
 interface Push {
   /** The folder it runs in, or null when that is unknown. */
   folder: string | null;
-  /** Whether it pushes the draft's branch to its own repository, or nothing when that is unclear. */
+  /**
+   * Whether its own words send the draft's branch to `origin`, which the checkout proves is the
+   * draft's repository. Nothing when they leave the destination to Git's settings or name another.
+   */
   aims?: boolean;
 }
 
@@ -151,15 +154,17 @@ function gitTarget(words: readonly string[], branch: string): boolean | undefine
   if (words.some((word) => word.startsWith("-") ? !known.test(word) : /[$`*]/.test(word))) {
     return undefined;
   }
-  const [remote = "origin", ...refs] = words.filter((word) => !word.startsWith("-"));
-  if (remote !== "origin") return /[/:]/.test(remote) ? undefined : false;
+  const [remote, ...refs] = words.filter((word) => !word.startsWith("-"));
   const own = (ref: string) => ref === "HEAD" || ref.replace(/^refs\/heads\//, "") === branch;
   const targets = refs.map((ref) => {
     const [from, to = from] = ref.replace(/^\+/, "").split(":");
     return own(to) ? own(from) || undefined : false;
   });
-  return !refs.length || targets.includes(true) ||
-    (targets.includes(undefined) ? undefined : false);
+  if (refs.length && !targets.includes(true)) {
+    return targets.includes(undefined) ? undefined : false;
+  }
+  // Git's settings choose the remote for a bare push, and a branch without a name can have another.
+  return remote === "origin" && refs.length ? true : undefined;
 }
 
 /** The push that this program makes, or nothing when it makes none. */
@@ -171,11 +176,13 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
       ? resolveCommandPath(path.replace(/^\$(?:PWD|\{PWD\})/, () => from), from, home)
       : resolveCommandPath(path, from, home);
   if (named(argv, "git")) {
-    let from = folder, i = 1;
+    let from = folder, i = 1, settings = false;
     for (; argv[i]?.startsWith("-"); i++) {
       if (argv[i] === "-C") from = at(argv[++i], from);
-      else if (argv[i] === "-c") i++;
-      else if (/^--(?:git-dir|work-tree)/.test(argv[i])) {
+      else if (/^(?:-c|--config-env)/.test(argv[i])) {
+        settings = true;
+        if (/^(?:-c|--config-env)$/.test(argv[i])) i++;
+      } else if (/^--(?:git-dir|work-tree)/.test(argv[i])) {
         from = null;
         if (!argv[i].includes("=")) i++;
       }
@@ -184,7 +191,7 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
     const words = argv.slice(i + 1);
     return words.some((word) => /^(?:-n|-d|--dry-run|--delete)$/.test(word))
       ? undefined
-      : { folder: from, aims: gitTarget(words, branch) };
+      : { folder: from, aims: settings ? undefined : gitTarget(words, branch) };
   }
   if (named(argv, DRAFT_HELPER)) {
     return argv.some((word) => NO_PUSH.has(word)) ? undefined : { folder, aims: true };
@@ -211,7 +218,7 @@ const RESULT =
 function printedResult(
   output: string,
   { repository, branch, head }: Published,
-  pushes: readonly Push[],
+  named: boolean,
 ): boolean | undefined {
   let to: string | undefined, printed: boolean | undefined;
   for (const line of output.split(/[\r\n]+/)) {
@@ -223,10 +230,8 @@ function printedResult(
     const result = RESULT.exec(line);
     if (!result) continue;
     const [, commit, name] = result;
-    // A shortened output can lack the repository. Then no push may name another one.
-    const here = to === undefined
-      ? pushes.every(({ aims }) => aims !== false)
-      : to === repository.toLowerCase();
+    // A shortened output can lack the repository. Then the push has to name it.
+    const here = to === undefined ? named : to === repository.toLowerCase();
     if (here && name === branch && (!commit || head.startsWith(commit))) return true;
     printed = false;
   }
@@ -245,6 +250,10 @@ function runsEverything(text: string): boolean {
     .test(bare);
 }
 
+/** Settings in a command that can send its push elsewhere, or run it on another checkout. */
+const REDIRECTS =
+  /\bGIT_(?:CONFIG|DIR|WORK_TREE|COMMON_DIR|NAMESPACE)|\bgit\b[^;&|\n]*\s(?:config|remote)\s/;
+
 /** Whether this command asks Director to take a draft over. */
 function releases(command: SessionCommand, home: string): boolean {
   return programs(command.text, command.folder, home).some(({ argv }) => {
@@ -258,6 +267,9 @@ function releases(command: SessionCommand, home: string): boolean {
  * The one command that pushed the commit. `pushedAt` is Git's own time for that push, in whole
  * seconds. Commands that push something else, or push from another checkout, cannot have made it.
  * The time alone proves nothing: the command also has to show that it published this commit.
+ *
+ * Git's output does not say which checkout it came from. So a command that pushes more than once
+ * has to name this branch and `origin` in every push, all from the draft's checkout.
  */
 export function pushedBy(
   commands: readonly SessionCommand[],
@@ -300,9 +312,11 @@ export function pushedBy(
   if (!command.succeeded) {
     throw new DraftHold("the command that pushed this commit did not succeed");
   }
+  const names = own.length === pushes.length && own.every(({ aims }) => aims) &&
+    !REDIRECTS.test(command.text);
   if (
-    !(printedResult(command.output, published, own) ??
-      (runsEverything(command.text) && own.some(({ aims }) => aims)))
+    own.some(({ aims }) => aims === false) || (pushes.length > 1 && !names) ||
+    !(printedResult(command.output, published, names) ?? (runsEverything(command.text) && names))
   ) {
     throw new DraftHold(
       "the session does not show that its push published this branch at this commit; run the next push in a command of its own",
