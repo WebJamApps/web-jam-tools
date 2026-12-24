@@ -1,4 +1,5 @@
 /** Typed boundary for the independently owned Director discovery producer. */
+import { sameCoordinator } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
@@ -66,7 +67,7 @@ export async function refreshDirectorDiscovery(
   const current = await readRun(runId, options);
   if (
     !("record" in current) || current.record.status !== "active" ||
-    current.record.coordinator.sessionId !== coordinator.sessionId
+    !sameCoordinator(current.record.coordinator, coordinator)
   ) {
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
@@ -252,7 +253,7 @@ export async function refreshDirectorDiscovery(
           blockedBy: `${edge.blockedBy.repo}#${edge.blockedBy.number}`,
         })),
       };
-    }, options);
+    }, { readUnder: current.record.coordinator, ...options });
     return snapshot;
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;

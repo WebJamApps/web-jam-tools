@@ -24,6 +24,7 @@ import { readHumanMessages } from "./human_messages.ts";
 import {
   type DirectorOptions,
   finishRecovery,
+  type ReadUnder,
   recoverFailedPrLaunch,
   releaseRecoveryHold,
   resumeRun,
@@ -303,14 +304,16 @@ export async function reconcileHeldAssignment(
 
 export async function resumeAndReconcile(
   runId: string | undefined,
-  sources: RecoverySources | ((runId: string) => RecoverySources),
+  sources: RecoverySources | ((runId: string, owner: ReadUnder) => RecoverySources),
   options: DirectorOptions = {},
 ) {
-  const recoveryOptions = { ...options, markRecovery: true };
-  const resumed = await resumeRun(runId, recoveryOptions);
+  const resumed = await resumeRun(runId, { ...options, markRecovery: true });
   if (resumed.kind !== "resumed") return resumed;
   const id = resumed.record.runId;
-  const currentSources = typeof sources === "function" ? sources(id) : sources;
+  // Everything read and saved from here on belongs to the owner that this resume made.
+  const readUnder = resumed.record.coordinator;
+  const recoveryOptions = { ...options, markRecovery: true, readUnder };
+  const currentSources = typeof sources === "function" ? sources(id, readUnder) : sources;
   if (!currentSources.queue || !currentSources.inspect) {
     throw new Error("Fresh queue and worker evidence are required for recovery");
   }

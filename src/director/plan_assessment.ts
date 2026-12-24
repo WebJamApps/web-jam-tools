@@ -627,20 +627,25 @@ export async function refreshRoutedPlan(
   if (!matched) {
     throw new Error("Planning evidence changed beyond the verified fallback correction");
   }
-  await updateRun(runId, (latest) => {
-    if (
-      JSON.stringify(latest.planJudgments) !== JSON.stringify(saved) ||
-      !(kind === "fallback" ? latest.routingIntents : latest.staleIntents)?.some((item) =>
-        JSON.stringify(item) === JSON.stringify(intent)
-      ) ||
-      kind === "stale" &&
-        JSON.stringify(latest.staleAssessment) !== JSON.stringify(record.staleAssessment) ||
-      !latest.assignments.some((item) => JSON.stringify(item) === JSON.stringify(assignment))
-    ) {
-      throw new Error("Fallback ownership changed during replanning");
-    }
-    return { ...latest, planJudgments: { ...saved, digest: current.digest } };
-  }, options);
+  await updateRun(
+    runId,
+    (latest) => {
+      if (
+        JSON.stringify(latest.planJudgments) !== JSON.stringify(saved) ||
+        !(kind === "fallback" ? latest.routingIntents : latest.staleIntents)?.some((item) =>
+          JSON.stringify(item) === JSON.stringify(intent)
+        ) ||
+        kind === "stale" &&
+          JSON.stringify(latest.staleAssessment) !== JSON.stringify(record.staleAssessment) ||
+        !latest.assignments.some((item) => JSON.stringify(item) === JSON.stringify(assignment))
+      ) {
+        throw new Error("Fallback ownership changed during replanning");
+      }
+      return { ...latest, planJudgments: { ...saved, digest: current.digest } };
+    },
+    options,
+    current.provenance,
+  );
 }
 
 async function matchExpiredAvailabilityDigest(
@@ -730,7 +735,12 @@ export async function attestPlan(
     seen.add(id);
   }
   const saved: SavedJudgments = { ...input, sessionId: current.provenance.sessionId };
-  await updateRun(runId, (record) => ({ ...record, planJudgments: saved }), options);
+  await updateRun(
+    runId,
+    (record) => ({ ...record, planJudgments: saved }),
+    options,
+    current.provenance,
+  );
 }
 
 export async function readAssessedPlan(

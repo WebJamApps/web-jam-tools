@@ -196,7 +196,12 @@ export async function attestTransfer(
     sessionId: record.coordinator.sessionId,
     observedAt: (options.now?.() ?? new Date()).toISOString(),
   } as unknown as Receipt;
-  await updateRun(runId, (latest) => ({ ...latest, transferAssessment: receipt }), options);
+  await updateRun(
+    runId,
+    (latest) => ({ ...latest, transferAssessment: receipt }),
+    options,
+    record.coordinator,
+  );
 }
 
 export async function assessedTransferCapacity(
