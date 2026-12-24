@@ -11,6 +11,13 @@
  * another session reads the same snapshot.
  */
 import * as path from "@std/path";
+import {
+  livePath,
+  masterPath,
+  physicalRoot as canonicalRoot,
+  type SkillMove,
+  skillMoves,
+} from "./skill_design.ts";
 import { parseArgs } from "@std/cli/parse-args";
 import { listDesignDocsUnderRoot } from "./check_copies.ts";
 import { expandHome, isCanonicalDesignPath, resolveDesignDocsRoot } from "./gate1.ts";
@@ -113,11 +120,20 @@ export function newestRevisionVersion(markdown: string): string | null {
  * must pass the step-zero path rule against the root's real path. A link and its target are one
  * design. An entry whose real path cannot be read keeps its listed path, so the read names it.
  */
-async function listRunDesigns(root: string): Promise<string[]> {
-  const listed = listDesignDocsUnderRoot(root, "design:run");
+async function listRunDesigns(
+  root: string,
+  inventory: Map<string, string>,
+  stateDir?: string,
+): Promise<string[]> {
+  const listed = listDesignDocsUnderRoot(root, "design:run", stateDir, inventory);
+  const moves = skillMoves(root, stateDir);
   const physicalRoot = await realRoot(root);
   const found = new Set<string>();
   for (const p of listed) {
+    if (inventory.has(p)) {
+      found.add(p);
+      continue;
+    }
     let real: string;
     try {
       real = await Deno.realPath(p);
@@ -125,7 +141,9 @@ async function listRunDesigns(root: string): Promise<string[]> {
       found.add(p);
       continue;
     }
-    if (isCanonicalDesignPath(physicalRoot, real)) found.add(real);
+    if (isCanonicalDesignPath(physicalRoot, real) || moves.some((m) => livePath(m) === real)) {
+      found.add(real);
+    }
   }
   return [...found].sort();
 }
@@ -147,8 +165,14 @@ async function realRoot(root: string): Promise<string> {
 }
 
 /** The real path step zero would resolve for a design the run records, or a refusal. */
-async function canonicalRunDesignPath(root: string, docPath: string, runId: string) {
-  const absPath = resolveDocPath(docPath);
+async function canonicalRunDesignPath(
+  root: string,
+  docPath: string,
+  runId: string,
+  stateDir?: string,
+) {
+  const moves = skillMoves(root, stateDir);
+  const absPath = masterPath(moves, resolveDocPath(docPath));
   const physicalRoot = await realRoot(root);
   let real: string;
   try {
@@ -158,7 +182,7 @@ async function canonicalRunDesignPath(root: string, docPath: string, runId: stri
       `${absPath} cannot be read: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  if (!isCanonicalDesignPath(physicalRoot, real)) {
+  if (!isCanonicalDesignPath(physicalRoot, real) && !moves.some((m) => livePath(m) === real)) {
     throw new DesignRunError(
       `${absPath} is not a design document directly inside an eligible theme folder of ${root}, the root design run ${runId} started in.`,
     );
@@ -265,21 +289,24 @@ export async function loadDesignRun(runId: string, stateDir?: string): Promise<D
 export async function startDesignRun(
   options: DesignRunOptions & { root?: string } = {},
 ): Promise<DesignRunRecord> {
-  const root = resolveDesignDocsRoot(options.root);
+  const root = canonicalRoot(resolveDesignDocsRoot(options.root));
   const now = (options.now ?? (() => new Date()))();
   const runId = newDesignRunId(now);
   return await withRunLock(getRunsLockPath(options.stateDir), async () => {
     const history = await readRunHistory(runId, options.stateDir);
     refuseUnreadableHistory(history, "start a design run");
     let docs: string[];
+    const inventory = new Map<string, string>();
     try {
-      docs = await listRunDesigns(root);
+      docs = await listRunDesigns(root, inventory, options.stateDir);
     } catch (err) {
       if (err instanceof DesignRunError) throw err;
       throw new DesignRunError(err instanceof Error ? err.message : String(err));
     }
     const snapshot: Record<string, string> = {};
-    for (const doc of docs) snapshot[doc] = computeFingerprint(await readDoc(doc));
+    for (const doc of docs) {
+      snapshot[doc] = computeFingerprint(inventory.get(doc) ?? await readDoc(doc));
+    }
     const record: DesignRunRecord = {
       schema: 1,
       runId,
@@ -309,10 +336,12 @@ export async function recordDesignRevision(
 ): Promise<{ record: DesignRunRecord; revision: DesignRunRevision; added: boolean }> {
   const recordPath = getDesignRunRecordPath(runId, options.stateDir);
   return await withRunLock(getRunsLockPath(options.stateDir), async () => {
-    const record = await loadDesignRun(runId, options.stateDir);
+    const original = await loadDesignRun(runId, options.stateDir);
+    const record = structuredClone(original);
     const history = await readRunHistory(runId, options.stateDir, record);
     refuseUnreadableHistory(history, "record a revision");
-    const canonical = await canonicalRunDesignPath(record.root, docPath, runId);
+    const canonical = await canonicalRunDesignPath(record.root, docPath, runId, options.stateDir);
+    mapPublishedRevisions(record, history, skillMoves(record.root, options.stateDir));
     const content = await readDoc(canonical);
     const version = newestRevisionVersion(content);
     if (!version) {
@@ -337,8 +366,10 @@ export async function recordDesignRevision(
       recordedAt: (options.now ?? (() => new Date()))().toISOString(),
       seq: history.highestSeq + 1,
     };
+    // Persist only the new association. Earlier approvals and snapshots keep their original bytes.
+    original.revisions.push(revision);
+    await writeRunAtomic(recordPath, original);
     record.revisions.push(revision);
-    await writeRunAtomic(recordPath, record);
     return { record, revision, added: true };
   });
 }
@@ -465,6 +496,24 @@ export async function checkDesignRun(
   );
 }
 
+// Compare a historical association to the published copy only for the exact approved pair.
+function mapPublishedRevisions(record: DesignRunRecord, history: RunHistory, moves: SkillMove[]) {
+  for (const move of moves) {
+    if (!move.mergeCommit) continue;
+    const mapped = (hash: string) =>
+      move.publicCopyBound && hash === move.sourceFingerprint ? move.publicFingerprint : hash;
+    if (Object.hasOwn(record.snapshot, move.source)) {
+      record.snapshot[move.destination] = mapped(record.snapshot[move.source]);
+      delete record.snapshot[move.source];
+    }
+    for (const revision of [...history.revisions, ...record.revisions]) {
+      if (revision.path !== move.source) continue;
+      revision.path = move.destination;
+      revision.fingerprint = mapped(revision.fingerprint);
+    }
+  }
+}
+
 async function checkDesignRunLocked(
   runId: string,
   options: DesignRunOptions,
@@ -472,8 +521,9 @@ async function checkDesignRunLocked(
   const record = await loadDesignRun(runId, options.stateDir);
   const result: DesignRunCheck = { runId, revised: [], otherRuns: [], problems: [] };
   let current: string[];
+  const inventory = new Map<string, string>();
   try {
-    current = await listRunDesigns(record.root);
+    current = await listRunDesigns(record.root, inventory, options.stateDir);
   } catch (err) {
     result.problems.push(err instanceof Error ? err.message : String(err));
     return result;
@@ -486,6 +536,7 @@ async function checkDesignRunLocked(
       }.`,
     );
   }
+  mapPublishedRevisions(record, history, skillMoves(record.root, options.stateDir));
   const all = history.revisions;
   const mine = new Map<string, DesignRunRevision>();
   for (const r of record.revisions) mine.set(r.path, r);
@@ -495,7 +546,7 @@ async function checkDesignRunLocked(
     const ours = mine.get(p);
     let fingerprint: string;
     try {
-      fingerprint = computeFingerprint(await Deno.readTextFile(p));
+      fingerprint = computeFingerprint(inventory.get(p) ?? await Deno.readTextFile(p));
     } catch (err) {
       result.problems.push(
         err instanceof Deno.errors.NotFound

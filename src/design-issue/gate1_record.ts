@@ -8,6 +8,7 @@
 import crypto from "node:crypto";
 import * as path from "@std/path";
 import { expandHome } from "./gate1.ts";
+import { approvalAt, findMove, masterPath, skillMoves } from "./skill_design.ts";
 import {
   isTableSeparatorRow,
   isValidIsoDate,
@@ -770,6 +771,18 @@ async function readExistingRecord(recordPath: string): Promise<Gate1Record | nul
   return parsed as Gate1Record;
 }
 
+// An old Dropbox reference may resolve to the new owner for reading. A writer must
+// present the owner's actual bytes instead of relabelling the private source as public.
+export function requireWritableRecord(file: string, dir?: string) {
+  const move = findMove(skillMoves(undefined, dir, file), file);
+  if (move?.mergeCommit && file !== move.destination) {
+    throw new Gate1RecordError(
+      "This approval is preserved at " + move.source + ". Use the published design at " +
+        move.destination + " for Gate 1 changes.",
+    );
+  }
+}
+
 /**
  * Opens a Gate 1 record on disk each time a design document is presented.
  * Clears any earlier approval, keeps the stored premise rows and active sweep notes, and refuses
@@ -784,6 +797,7 @@ export async function openGate1Record(
   const dir = getGate1StateDir(options?.stateDir);
   const recordPath = getGate1RecordPath(absDocPath, dir);
   return await withGate1RecordLock(recordPath, async () => {
+    requireWritableRecord(absDocPath, dir);
     const existing = await readExistingRecord(recordPath);
 
     const record: Gate1Record = {
@@ -861,6 +875,7 @@ export async function approveGate1Record(
   const dir = getGate1StateDir(options?.stateDir);
   const recordPath = getGate1RecordPath(absDocPath, dir);
 
+  requireWritableRecord(absDocPath, dir);
   let recordText: string;
   try {
     recordText = await Deno.readTextFile(recordPath);
@@ -922,6 +937,7 @@ export async function approveGate1Record(
   // The reply check can take a while; approve only the presentation it checked against, reading
   // the record and document again under the lock so a newer presentation is never written over.
   return await withGate1RecordLock(recordPath, async () => {
+    requireWritableRecord(absDocPath, dir);
     const current = await readExistingRecord(recordPath);
     if (
       !current || current.presentedAt !== record.presentedAt ||
@@ -1006,6 +1022,7 @@ export async function recordSweepNote(
   const dir = getGate1StateDir(options?.stateDir);
   const recordPath = getGate1RecordPath(absDocPath, dir);
   return await withGate1RecordLock(recordPath, async () => {
+    requireWritableRecord(absDocPath, dir);
     const existing = await readExistingRecord(recordPath);
     const now = options?.nowImpl?.() ?? new Date();
     const trimmedReason = reason.trim();
@@ -1068,6 +1085,7 @@ export async function adoptGate1Record(
   }
   const dir = getGate1StateDir(options?.stateDir);
   const recordPath = getGate1RecordPath(absDocPath, dir);
+  requireWritableRecord(absDocPath, dir);
   const existing = await readExistingRecord(recordPath);
   if (existing?.premiseRows && existing.premiseRows.length > 0) {
     throw new Gate1RecordError(
@@ -1081,6 +1099,7 @@ export async function adoptGate1Record(
   // Read the record again under the lock: the reply check can take a while, and a presentation
   // or sweep note written meanwhile must be kept.
   return await withGate1RecordLock(recordPath, async () => {
+    requireWritableRecord(absDocPath, dir);
     const latest = await readExistingRecord(recordPath);
     if (latest?.premiseRows && latest.premiseRows.length > 0) {
       throw new Gate1RecordError(
@@ -1119,9 +1138,16 @@ export async function getGate1Status(
   docPath: string,
   options?: { stateDir?: string },
 ): Promise<Gate1StatusResult> {
-  const absDocPath = path.resolve(expandHome(docPath.trim()));
+  const requested = path.resolve(expandHome(docPath.trim()));
   const dir = getGate1StateDir(options?.stateDir);
-  const recordPath = getGate1RecordPath(absDocPath, dir);
+  const moves = skillMoves(undefined, dir, requested);
+  const move = findMove(moves, requested);
+  const absDocPath = masterPath(moves, requested);
+  // A new presentation at the owning path takes precedence. Never rewrite the private record.
+  const prior = move?.mergeCommit && !approvalAt(absDocPath, dir)?.presentedFingerprint
+    ? move
+    : undefined;
+  const recordPath = getGate1RecordPath(prior?.source ?? absDocPath, dir);
 
   let recordText: string;
   try {
@@ -1188,7 +1214,14 @@ export async function getGate1Status(
     };
   }
 
-  if (currentFingerprint === record.approvedFingerprint) {
+  const stillApproved = prior
+    ? prior.publicCopyBound === true &&
+      record.docPath === prior.source && record.approvedAt === prior.approvedAt &&
+      record.presentedFingerprint === prior.sourceFingerprint &&
+      record.approvedFingerprint === prior.sourceFingerprint &&
+      currentFingerprint === prior.publicFingerprint
+    : currentFingerprint === record.approvedFingerprint;
+  if (stillApproved) {
     return {
       status: "approved",
       docPath: absDocPath,
