@@ -1,4 +1,5 @@
 /** Bind the coordinator's contributor judgments to current PR commits and signed sources. */
+import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { verifyDraftAuthor } from "./draft_author.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
@@ -65,11 +66,27 @@ const PAST_SIGNATURES: Readonly<Record<string, string>> = {
 };
 
 /**
- * A signature that names one model and nothing else. The roster finds its names anywhere in the
- * text, so a signature with a second name or a remark would pass there as either model.
+ * The roster entry a signature names in full. The roster's own lookup finds a name anywhere in the
+ * text, so this compares the whole name, leaving out only the effort and the word "Claude". Opus
+ * is listed without a version, so a version may follow it. The tool must be one that runs the model.
  */
-const ONE_MODEL =
-  /^(?:Codex|Claude Code|agy) — (?:GPT-[\d.]+ [A-Za-z]+|Gemini [A-Za-z]+|(?:Claude )?[A-Za-z]+(?: [\d.]+)?)(?:\s*\(High\))?$/i;
+function signedEntry(author: string, roster: readonly string[]): string | undefined {
+  const [, tool, signed] = /^(Codex|Claude Code|agy) — (.+?)(?:\s*\(High\))?\s*$/i.exec(author) ??
+    [];
+  if (!signed) return undefined;
+  for (const entry of roster) {
+    const claude = entry.startsWith("Claude ");
+    const name = claude && !signed.startsWith("Claude ") ? `Claude ${signed}` : signed;
+    const versioned = claude && name.startsWith(`${entry} `) &&
+      /^\d+\.\d+$/.test(name.slice(entry.length + 1));
+    if (name !== entry && !versioned) continue;
+    const onAgy = entry.startsWith("Gemini ") ||
+      AGY_MODEL_FAMILIES.some(({ displayStem }) => `${displayStem} `.startsWith(`${name} `));
+    const runs = tool === "agy" ? onAgy : tool === "Codex" ? entry.startsWith("GPT-") : claude;
+    return runs ? entry : undefined;
+  }
+  return undefined;
+}
 
 /**
  * The exact Claude model a signature states, when its rank depends on that version. The roster
@@ -217,22 +234,29 @@ export function githubPrAttributionSource(): PrAttributionSource {
       if (!/^(?:Codex|Claude Code|agy) — [^\r\n\0]+$/.test(author)) {
         throw new Error("Invalid signed author");
       }
-      if (!ONE_MODEL.test(author)) {
-        throw new Error("The signed author is not on the roster: it must name one model only");
-      }
-      const name = author.replace(/ \(High\)$/, "");
-      if (Object.hasOwn(PAST_SIGNATURES, name)) return PAST_SIGNATURES[name];
+      const past = author.replace(/\s*\(High\)\s*$/i, "");
+      if (Object.hasOwn(PAST_SIGNATURES, past)) return PAST_SIGNATURES[past];
       const script = new URL("../../scripts/create-draft-pr.sh", import.meta.url).pathname;
-      const result = await new Deno.Command("bash", {
-        args: [script, "--author-label", author],
-        stdin: "null",
-        stdout: "piped",
-        stderr: "null",
-      }).output();
-      if (!result.success || result.stdout.length > 1024) {
-        throw new Error("The signed author is not on the roster");
+      const ask = async (...args: string[]) => {
+        const result = await new Deno.Command("bash", {
+          args: [script, ...args],
+          stdin: "null",
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+        if (!result.success || result.stdout.length > 4096) {
+          throw new Error("The signed author is not on the roster");
+        }
+        return new TextDecoder().decode(result.stdout).trim();
+      };
+      const entry = signedEntry(author, (await ask("--list-roster")).split("\n"));
+      if (!entry) {
+        throw new Error(
+          "The signed author is not on the roster: it must name one model, in full, and its own tool",
+        );
       }
-      const label = new TextDecoder().decode(result.stdout).trim();
+      // The roster labels the entry itself, so no other text in the signature can decide it.
+      const label = await ask("--author-label", `${author.split(" — ")[0]} — ${entry}`);
       if (!modelIdentity(label)) throw new Error("The signed author label is unknown");
       return label;
     },
