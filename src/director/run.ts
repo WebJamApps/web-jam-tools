@@ -123,6 +123,7 @@ import {
   invocationDigest,
   invocationMatchesScope,
   namesResume,
+  noWorkProblem,
   readDirectorInvocation,
   sameInvocation,
   urgentScopeProblem,
@@ -243,7 +244,7 @@ function sameScope(a: RunScope, b: RunScope): boolean {
 /** Refuse a `scope` that the human's own request does not ask for, saying why when it is known. */
 function requireScope(call: DirectorInvocation, scope: RunScope): void {
   const problem = scope.kind === "epic"
-    ? epicRepositoryProblem(call.arguments, scope.repository)
+    ? noWorkProblem(call.arguments) ?? epicRepositoryProblem(call.arguments, scope.repository)
     : scope.kind === "urgent"
     ? urgentScopeProblem(call.arguments)
     : undefined;

@@ -328,6 +328,30 @@ function epicNumbers(request: string): number[] {
   return numbers;
 }
 
+const POLITE =
+  /^(?:(?:hi|hey|ok(?:ay)?|so|and|now|please|kindly|just|also|director|can|could|would|will|you|let['’]?s|i\s+(?:need|want)\s+you\s+to|i['’]d\s+like\s+you\s+to)\b[\s,]*)+/i;
+/** Opening words that ask about the work or stop it. */
+const NOT_WORK = new RegExp(
+  "^(?:what|how|why|when|where|who|which|is|are|was|were|did|does|do\\s+(?:you|we|i|not)|don['’]?t|" +
+    "has|have|should|never|not|stop|cancel|pause|halt|abort|quit|hold|close|tell\\s+me|show|explain|" +
+    "describe|summari[sz]e|(?:give|send)\\s+me|(?:status|progress)(?=\\W*$|\\s+(?:of|on|for|update|report|epic)\\b))(?![\\w-])",
+  "i",
+);
+/** The same after the Epic, as in "epic 2352 status". */
+const ONLY_ASKED =
+  /\bepic(?:\s+#?\d+)?(?:\s+(?:in|for)\s+[\w./-]+)?[\s,:–—-]+(?:stop|cancel|pause|hold|status|progress|updates?|report)(?:\s+(?:it|please|now|update|report))*\W*$/i;
+
+/** Why an Epic request asks for no work, or nothing when it does ask for some. */
+export function noWorkProblem(args: string): string | undefined {
+  const text = args.trim(), plain = text.replace(POLITE, "");
+  // "Can you work on epic 2352?" asks for work. "Epic 2352?" does not say what to do.
+  const asks = NOT_WORK.test(plain) || ONLY_ASKED.test(plain) ||
+    (text.endsWith("?") && plain === text);
+  return asks
+    ? "That reads as a question or a request to stop, not as a request to work on the Epic"
+    : undefined;
+}
+
 /** Why an Urgent request cannot start the whole queue, or nothing when it can. */
 export function urgentScopeProblem(args: string): string | undefined {
   const partial = partialOpening(args);
@@ -349,7 +373,9 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   }
   // A pull request list, even one that cannot be read, never starts an Epic or Urgent run.
   if (concernsPullRequests(args)) return false;
-  if (scope.kind === "epic" && epicRepositoryProblem(args, scope.repository)) return false;
+  if (
+    scope.kind === "epic" && (noWorkProblem(args) || epicRepositoryProblem(args, scope.repository))
+  ) return false;
   if (scope.kind === "urgent" && scope.selection) {
     // The saved filter and worker restriction must be exactly what the human typed.
     try {
