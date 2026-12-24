@@ -44,11 +44,12 @@ import {
 } from "./external_receipt.ts";
 import { invocationDigest } from "./invocation.ts";
 import { launchLabel, supportedNewLaunch } from "./launch_models.ts";
+import { codexExecStopped, startedByCodexExec } from "./codex_exec.ts";
 
-type RepairResumeDependencies = import("./stopped_repair.ts").StoppedRepairDependencies;
+export type RepairResumeDependencies = import("./stopped_repair.ts").StoppedRepairDependencies;
 type RepairResume = Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>;
 
-async function repairResumeEvidence(
+export async function repairResumeEvidence(
   runId: string,
   key: string,
   options: DirectorOptions | undefined,
@@ -61,7 +62,7 @@ async function repairResumeEvidence(
   return await (await import("./stopped_repair.ts")).verifyStoppedRepair(runId, key, options, deps);
 }
 
-function repairRecheck(
+export function repairRecheck(
   runId: string,
   key: string,
   initial: RepairResume,
@@ -85,7 +86,7 @@ function repairRecheck(
   };
 }
 
-async function recheckContinuedRepair(
+export async function recheckContinuedRepair(
   runId: string,
   key: string,
   id: string,
@@ -137,6 +138,27 @@ export async function repairTargetPrompt(target: VerifiedRepairTarget): Promise<
       localHead: target.localHead,
     },
   });
+}
+
+/** The instruction for one continuation: a verified target, a requested explanation, or more work. */
+export async function continuationInstructions(
+  assignment: Assignment,
+  continuationId: string,
+  prompt: string,
+  repairTarget: VerifiedRepairTarget | undefined,
+  repair: RepairResume | undefined,
+): Promise<string> {
+  if (repairTarget) return await repairTargetPrompt(repairTarget);
+  if (assignment.continuation?.askObstacle) {
+    return "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes.";
+  }
+  if (!repair) return prompt;
+  const { assignment: prior, target } = repair;
+  const context = !prior.handoffs.at(-1)?.verifiedTarget && !prior.continuation &&
+      prior.worktreeDigest === prior.prAction?.worktreeDigest
+    ? await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)
+    : `Verified repair checkout ${assignment.worktree}; remote head ${target.pr.head}, local head ${target.checkout.head}, target ${target.pr.baseBranch} at ${target.tip}. Preserve saved work and do not push.`;
+  return `Director continuation: ${continuationId}\n\n${context}\n\n${prompt}`;
 }
 
 export async function verifyReservedRepairCheckout(
@@ -394,7 +416,9 @@ export async function dispatchClaude(
     const repoName = request.repository.split("/")[1];
     outcome = await (options.launch ?? runClaudeTurn)({
       ...turn,
-      prompt: `/work-issue ${repoName}#${request.number}\n\n${turn.prompt}`,
+      // The identifier lets the process listing match this worker before its session is known.
+      prompt:
+        `/work-issue ${repoName}#${request.number}\n\nDirector handoff: ${claim.handoffId}\n\n${turn.prompt}`,
     });
   } catch {
     // It may have started before the failure: retain ownership until checked.
@@ -660,22 +684,15 @@ export async function resumeClaude(
     if (options.repairTarget) {
       await verifyReservedRepairCheckout(options.repairTarget, expectedDigest, options.fingerprint);
     }
-    const prior = repair?.assignment;
-    const repairContext = repair && prior && !prior.handoffs.at(-1)?.verifiedTarget &&
-        !prior.continuation && prior.worktreeDigest === prior.prAction?.worktreeDigest
-      ? `${await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)}\n\n`
-      : repair
-      ? `Verified repair checkout ${assignment.worktree}; remote head ${repair.target.pr.head}, local head ${repair.target.checkout.head}, target ${repair.target.pr.baseBranch} at ${repair.target.tip}. Preserve saved work and do not push.\n\n`
-      : "";
     turn = {
       cwd: assignment.worktree,
-      prompt: options.repairTarget
-        ? await repairTargetPrompt(options.repairTarget)
-        : askObstacle
-        ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
-        : repair
-        ? `Director continuation: ${claimed.continuationId}\n\n${repairContext}${prompt}`
-        : prompt,
+      prompt: await continuationInstructions(
+        assignment,
+        claimed.continuationId,
+        prompt,
+        options.repairTarget,
+        repair,
+      ),
       model: worker.model,
       effort: worker.effort,
       ultracode: worker.ultracode,
@@ -817,11 +834,16 @@ export async function observeCodexHandoff(
   const { verifyCoordinator } = await import("./identity.ts");
   const { readRun } = await import("./store.ts");
   const { readCodexIdentity, readCodexSession } = await import("../shared/codex_running_model.ts");
+  const { observeCodexExecHandoff } = await import("./codex_worker.ts");
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
   if (!("record" in saved) || !sameCoordinator(saved.record.coordinator, coordinator)) {
     throw new DirectorRefusal("unreadable", "The owned run cannot be read");
   }
+  if (
+    coordinator.tool === "claude-code" ||
+    await startedByCodexExec(sessionId, options.env).catch(() => false)
+  ) return await observeCodexExecHandoff(runId, key, handoffId, sessionId, options);
   const assignment = activeAssignment(saved.record, key);
   if (
     !assignment || assignment.worker.tool !== "codex" ||
@@ -1225,7 +1247,8 @@ export async function verifyStoppedWorker(
         worktree,
       ) && await agyWorkerIdle(assignment.worker.sessionRef, worktree, options);
     }
-    return false;
+    // A native Codex child is reconciled through its own parent.
+    return await codexExecStopped(assignment, env);
   } catch {
     return false;
   }
@@ -1376,13 +1399,6 @@ export async function resumeAgy(
     }
     const home = env("HOME");
     if (!home) throw new Error("HOME is unset");
-    const prior = repair?.assignment;
-    const repairContext = repair && prior && !prior.handoffs.at(-1)?.verifiedTarget &&
-        !prior.continuation && prior.worktreeDigest === prior.prAction?.worktreeDigest
-      ? `${await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)}\n\n`
-      : repair
-      ? `Verified repair checkout ${assignment.worktree}; remote head ${repair.target.pr.head}, local head ${repair.target.checkout.head}, target ${repair.target.pr.baseBranch} at ${repair.target.tip}. Preserve saved work and do not push.\n\n`
-      : "";
     input = {
       home,
       runId,
@@ -1391,13 +1407,13 @@ export async function resumeAgy(
       session: worker.sessionRef,
       model: worker.model,
       cwd: assignment.worktree,
-      prompt: options.repairTarget
-        ? await repairTargetPrompt(options.repairTarget)
-        : askObstacle
-        ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
-        : repair
-        ? `Director continuation: ${claim.continuationId}\n\n${repairContext}${prompt}`
-        : prompt,
+      prompt: await continuationInstructions(
+        assignment,
+        claim.continuationId,
+        prompt,
+        options.repairTarget,
+        repair,
+      ),
     };
     if (repair) {
       await recheckContinuedRepair(

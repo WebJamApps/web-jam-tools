@@ -1,6 +1,7 @@
 /** Bind an external continuation to an append-only verified conversation transcript. */
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
 import { invocationDigest } from "./invocation.ts";
+import { lastEndedTurn, onlyNewTurn, readCodexExecSession, recordedTurns } from "./codex_exec.ts";
 import {
   isUserTurnBoundary,
   type TranscriptEntry,
@@ -49,12 +50,41 @@ function terminalAgy(row: Row | undefined): boolean {
     row.content.trim().length > 0 && !row.tool_calls;
 }
 
+/** The one ended turn that a Codex worker's session gained since its receipt was prepared. */
+export async function codexContinuationTurn(receipt: ExternalReceipt, prompt?: string) {
+  const text = await Deno.readTextFile(receipt.transcriptPath);
+  const prefix = text.slice(0, receipt.prefixLength);
+  if (
+    (prompt !== undefined && await invocationDigest(prompt) !== receipt.promptDigest) ||
+    !text.endsWith("\n") || await invocationDigest(prefix) !== receipt.prefixDigest
+  ) throw new Error("The Codex session changed before this continuation");
+  const prior = recordedTurns(prefix).map(({ id }) => id);
+  const turn = onlyNewTurn({ turns: recordedTurns(text) }, prior);
+  if (
+    prior.at(-1) !== receipt.priorTurn || !turn || turn.status === "running" ||
+    typeof turn.prompt !== "string" || await invocationDigest(turn.prompt) !== receipt.promptDigest
+  ) throw new Error("The Codex session does not show this continuation's ended turn");
+  return { ...turn, status: turn.status };
+}
+
 export async function prepareExternalReceipt(
-  tool: "claude-code" | "agy",
+  tool: "claude-code" | "agy" | "codex",
   sessionId: string,
   prompt: string,
   env: (name: string) => string | undefined,
 ): Promise<ExternalReceipt> {
+  if (tool === "codex") {
+    const { path, text, ...session } = await readCodexExecSession(sessionId, env);
+    if (!text.endsWith("\n")) throw new Error("Transcript is incomplete");
+    return {
+      sessionId,
+      transcriptPath: path,
+      prefixLength: text.length,
+      prefixDigest: await invocationDigest(text),
+      priorTurn: lastEndedTurn(session).id,
+      promptDigest: await invocationDigest(prompt),
+    };
+  }
   let transcriptPath: string;
   if (tool === "claude-code") {
     transcriptPath = await claudeSessionRecord(sessionId, env("HOME"));
@@ -95,10 +125,16 @@ export async function prepareExternalReceipt(
 }
 
 export async function verifyExternalReceipt(
-  tool: "claude-code" | "agy",
+  tool: "claude-code" | "agy" | "codex",
   receipt: ExternalReceipt,
   prompt?: string,
 ): Promise<boolean> {
+  if (tool === "codex") {
+    return await codexContinuationTurn(receipt, prompt).then(
+      ({ status }) => status === "finished",
+      () => false,
+    );
+  }
   const text = await Deno.readTextFile(receipt.transcriptPath);
   if (
     (prompt !== undefined && await invocationDigest(prompt) !== receipt.promptDigest) ||

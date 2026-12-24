@@ -260,3 +260,69 @@ export function callingReply(
   ) throw new Error("The session record gives two different commands for this call");
   return { reply, row: row.uuid };
 }
+
+/** The tools that start a helper inside the session's own process. */
+const HELPER_TOOLS = ["Agent", "Task", "Workflow"];
+
+/**
+ * The helpers that a session still runs, listed as a native Codex listing is. One in the background
+ * runs from its launch, or from a message that revives it, until a notice gives it a final status.
+ * One in the foreground runs while the newest reply still waits for its result.
+ */
+export function claudeHelpers({ rows }: Pick<ClaudeRecord, "rows">): Record<string, "running"> {
+  const running = new Set<string>(), main = rows.filter((row) => row.isSidechain !== true);
+  const content = (row: TranscriptEntry) =>
+    Array.isArray(row.message?.content) ? row.message.content : [];
+  for (const row of main) {
+    const result = row.toolUseResult as Record<string, unknown> | string | undefined;
+    if (row.type === "user" && typeof result === "object" && result) {
+      const launched = result.status === "async_launched" && (result.agentId ?? result.taskId);
+      const revived = result.success === true && (result.revivedAgentId ?? result.resumedAgentId);
+      const id = launched || revived;
+      if (typeof id === "string" && id) running.add(id);
+      else if (id || result.status === "async_launched") {
+        throw new Error("A helper's launch cannot be read");
+      }
+    }
+    const queued = row.type === "attachment"
+      ? row.attachment as { prompt?: unknown; commandMode?: unknown } | undefined
+      : undefined;
+    const notice = queued?.commandMode === "task-notification"
+      ? queued.prompt
+      : (row.origin as { kind?: unknown } | undefined)?.kind === "task-notification"
+      ? row.message?.content
+      : undefined;
+    const text = typeof notice === "string"
+      ? notice
+      : Array.isArray(notice)
+      ? notice.map((block) => (block as { text?: unknown }).text ?? "").join("\n")
+      : "";
+    const id = /<task-id>([^<]+)<\/task-id>/.exec(text)?.[1];
+    if (id && /<status>(?:completed|failed|killed|stopped)<\/status>/.test(text)) {
+      running.delete(id);
+    }
+  }
+  const messageId = (row: TranscriptEntry) => (row.message as { id?: unknown } | undefined)?.id;
+  const newest = newestReply(main);
+  const answered = new Set(
+    main.flatMap((row) =>
+      content(row).flatMap((block) => block.type === "tool_result" ? [block.tool_use_id] : [])
+    ),
+  );
+  for (const row of main) {
+    if (
+      row !== newest &&
+      (row.type !== "assistant" || !messageId(row) || messageId(row) !== messageId(newest!))
+    ) continue;
+    for (const block of content(row)) {
+      if (
+        block.type === "tool_use" && HELPER_TOOLS.includes(String(block.name)) &&
+        !answered.has(block.id)
+      ) running.add(String(block.id));
+    }
+  }
+  return {
+    "/root": "running",
+    ...Object.fromEntries([...running].map((id) => [`helper:${id}`, "running" as const])),
+  };
+}

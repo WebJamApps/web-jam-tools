@@ -6,7 +6,7 @@
  * command prints only names the session. The session that Codex saved is the evidence: which turn is
  * new, where it ran, on which model and effort, with which instruction, and how it ended.
  */
-import type { HandoffEvidence } from "./record.ts";
+import type { Assignment, HandoffEvidence } from "./record.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { readCodexSessionWithMeta } from "../shared/codex_running_model.ts";
 
@@ -126,7 +126,7 @@ export async function readCodexExecSession(
 }
 
 /** The last turn of a saved worker session when nothing in it is running, whatever ran before. */
-export function lastEndedTurn(session: CodexExecSession): RecordedTurn {
+export function lastEndedTurn(session: Pick<CodexExecSession, "turns">): RecordedTurn {
   const last = session.turns.at(-1);
   if (!last || last.status === "running") {
     throw new Error("The Codex worker's last turn has not ended");
@@ -134,9 +134,60 @@ export function lastEndedTurn(session: CodexExecSession): RecordedTurn {
   return last;
 }
 
+/** A saved worker session whose last turn ended on the expected model and effort. */
+export async function verifyCodexExecSession(
+  id: string,
+  model: string,
+  effort: string | undefined,
+  env: Env = (name) => Deno.env.get(name),
+): Promise<CodexExecSession> {
+  const session = await readCodexExecSession(id, env), last = lastEndedTurn(session);
+  if (last.model !== model || !effort || last.effort !== effort) {
+    throw new Error("The Codex worker's model or effort changed");
+  }
+  return session;
+}
+
+/** Whether `codex exec` started this saved session. A session that cannot be read throws. */
+export async function startedByCodexExec(
+  id: string,
+  env: Env = (name) => Deno.env.get(name),
+): Promise<boolean> {
+  const { sessionMeta } = await readCodexSessionWithMeta({
+    env: (name) => name === "CODEX_THREAD_ID" ? id : env(name),
+  });
+  return sessionMeta.source === "exec";
+}
+
+/** Whether no Codex process on this machine names one of these sessions or handoffs. */
+export async function codexExecIdle(...ids: (string | undefined)[]): Promise<boolean> {
+  const known = ids.filter((id) => id !== undefined);
+  if (!known.length || known.some((id) => !/^[0-9a-f-]{36}$/.test(id))) {
+    throw new Error("The Codex worker's identifiers are invalid");
+  }
+  const { code } = await new Deno.Command("pgrep", {
+    args: ["-f", "--", `(^|/)codex .*(${known.join("|")})`],
+    stdin: "null",
+    stdout: "null",
+    stderr: "null",
+  }).output();
+  if (code > 1) throw new Error("Codex process state is unavailable");
+  return code === 1;
+}
+
+/** Whether a recorded CLI worker has ended its turn and left no process behind. */
+export async function codexExecStopped(
+  { worker, handoffs }: Pick<Assignment, "worker" | "handoffs">,
+  env: Env = (name) => Deno.env.get(name),
+): Promise<boolean> {
+  if (!worker.sessionRef) return false;
+  await verifyCodexExecSession(worker.sessionRef, worker.model, worker.effort, env);
+  return await codexExecIdle(worker.sessionRef, handoffs.at(-1)?.id);
+}
+
 /** The one turn that a session gained since it held the turns `prior`. */
 export function onlyNewTurn(
-  session: CodexExecSession,
+  session: Pick<CodexExecSession, "turns">,
   prior: readonly string[],
 ): RecordedTurn | undefined {
   const { turns } = session;

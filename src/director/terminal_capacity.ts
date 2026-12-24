@@ -54,7 +54,7 @@ export interface ExternalLocalJob {
   terminalOrigin?: TerminalOrigin;
 }
 
-/** Read only headless print-mode local agent processes; never return their prompts. */
+/** Read only headless local agent processes; never return their prompts, only a handoff they name. */
 export async function readExternalLocalJobs(
   origin: TerminalOrigin | undefined,
   options: DirectorOptions = {},
@@ -62,18 +62,23 @@ export async function readExternalLocalJobs(
   if (options.readExternalJobs) return await options.readExternalJobs(origin);
   const script = `for dir in /proc/[0-9]*; do
   pid=\${dir##*/}; [ -r "$dir/cmdline" ] || continue
-  tool=; print=0; next=; session=; index=0
+  tool=; print=0; next=; session=; handoff=; index=0
   while IFS= read -r -d '' arg; do
     index=$((index+1))
     if [ "$index" -le 2 ]; then
-      case "\${arg##*/}" in agy) tool=agy;; claude) tool=claude-code;; esac
+      case "\${arg##*/}" in agy) tool=agy;; claude) tool=claude-code;; codex) tool=codex;; esac
+    fi
+    [ -z "$handoff" ] && [[ "$arg" =~ [Hh]andoff:?\\ ([0-9a-f]{8}-[0-9a-f-]{27}) ]] && handoff=\${BASH_REMATCH[1]}
+    if [ "$tool" = codex ]; then
+      case "$next$arg" in exec|e) print=1; next=exec;; execresume) next=resume;; resume--) next=session;; esac
+      [ "$next$arg" = session-- ] && continue
     fi
     if [ "$next" = session ]; then
       [[ "$arg" =~ ^[A-Za-z0-9_-]{1,128}$ ]] && session="$arg"
       next=; continue
     fi
     if [ "$next" = prompt ]; then next=; continue; fi
-    case "$arg" in -p|--print) print=1; next=prompt;; --conversation|--resume) next=session;; esac
+    [ "$tool" = codex ] || case "$arg" in -p|--print) print=1; next=prompt;; --conversation|--resume) next=session;; esac
   done < "$dir/cmdline"
   [ -n "$tool" ] && [ "$print" = 1 ] || continue
   cwd=$(readlink -f "$dir/cwd" 2>/dev/null) || cwd=
@@ -86,7 +91,7 @@ export async function readExternalLocalJobs(
     [[ "$parent" =~ ^[[:space:]]*[0-9]+$ ]] || break
     ancestor=$((parent)); count=$((count+1))
   done
-  printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$pid" "$tool" "$session" "$tty" "$cwd"
+  printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$pid" "$tool" "$session" "$handoff" "$tty" "$cwd"
 done`;
   const result = await new Deno.Command("/bin/bash", {
     args: ["-c", script],
@@ -96,8 +101,8 @@ done`;
   }).output();
   if (!result.success) throw new Error("External worker activity cannot be verified");
   return new TextDecoder().decode(result.stdout).split("\n").filter(Boolean).map((line) => {
-    const [pid, tool, sessionRef, tty, worktree] = line.split("\t");
-    if (!/^\d+$/.test(pid) || (tool !== "agy" && tool !== "claude-code")) {
+    const [pid, tool, sessionRef, handoffId, tty, worktree] = line.split("\t");
+    if (!/^\d+$/.test(pid) || (tool !== "agy" && tool !== "claude-code" && tool !== "codex")) {
       throw new Error("External worker activity is malformed");
     }
     const terminalOrigin = tty && TTY_PATH_RE.test(tty)
@@ -107,6 +112,7 @@ done`;
       id: `pid:${pid}`,
       tool,
       ...(sessionRef ? { sessionRef } : {}),
+      ...(handoffId ? { handoffId } : {}),
       ...(terminalOrigin ? { terminalOrigin } : {}),
       ...(worktree?.startsWith("/") ? { worktree } : {}),
     };

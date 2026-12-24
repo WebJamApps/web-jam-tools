@@ -1,3 +1,5 @@
+import { type CodexExecOutcome, runCodexExecTurn, startedByCodexExec } from "./codex_exec.ts";
+import { type LaunchCodex, resumeCodex, type ResumeCodexOptions } from "./codex_worker.ts";
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, refreshForStart } from "./queue_run.ts";
@@ -9,6 +11,7 @@ import {
   finishVerifiedPrAssignment,
   recordAgyPrStart,
   recordClaudePrStart,
+  recordCodexWorkerStart,
   recordOutcome,
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
@@ -667,9 +670,10 @@ export async function launchPrHandoff(
     director?: DirectorOptions;
     launchClaude?: typeof runClaudeTurn;
     launchAgy?: typeof runAgyPrAction;
+    launchCodex?: LaunchCodex;
     claudeBusy?: () => Promise<boolean>;
   } = {},
-): Promise<ClaudeOutcome | AgyOutcome> {
+): Promise<ClaudeOutcome | AgyOutcome | CodexExecOutcome> {
   const saved = await readRun(runId, options.director);
   const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
   const action = assignment?.prAction;
@@ -679,7 +683,11 @@ export async function launchPrHandoff(
     !assignment.pullRequest ||
     !["fix-pr", "pr-review"].includes(assignment.skill) ||
     await invocationDigest(prompt) !== action.promptDigest ||
-    !prompt.startsWith(`/${assignment.skill} ${assignment.repository}#${assignment.number}\n\n`)
+    !prompt.startsWith(
+      `${
+        assignment.worker.tool === "codex" ? "$" : "/"
+      }${assignment.skill} ${assignment.repository}#${assignment.number}\n\n`,
+    )
   ) {
     throw new DirectorRefusal("conflict", "The prepared PR handoff is unavailable");
   }
@@ -722,11 +730,37 @@ export async function launchPrHandoff(
   ) {
     throw new DirectorRefusal("conflict", "The prepared worker selection is unavailable");
   }
-  if (worker.tool === "codex") {
+  if (
+    worker.tool === "codex" && (await verifyCoordinator(options.director)).tool !== "claude-code"
+  ) {
     throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
   }
-  let outcome: ClaudeOutcome | AgyOutcome;
-  if (worker.tool === "claude-code") {
+  let outcome: ClaudeOutcome | AgyOutcome | CodexExecOutcome;
+  if (worker.tool === "codex") {
+    await consumePrLaunch(runId, key, handoffId, "codex", worker.model, action, options.director);
+    try {
+      outcome = await (options.launchCodex ??
+        ((turn) => runCodexExecTurn(turn, options.director?.env)))({
+          cwd: action.worktree,
+          prompt,
+          model: worker.model,
+          effort: worker.effort ?? "",
+          onStart: async ({ sessionRef }) => {
+            await recordCodexWorkerStart(
+              runId,
+              key,
+              handoffId,
+              sessionRef,
+              worker.model,
+              true,
+              options.director,
+            );
+          },
+        });
+    } catch {
+      outcome = { evidence: {}, turn: "unknown" };
+    }
+  } else if (worker.tool === "claude-code") {
     if (options.claudeBusy) {
       let busy = true;
       let refusalReason = "The Claude Code reviewer tool is busy before launch";
@@ -1106,11 +1140,13 @@ export async function verifyPrRepairTarget(
 export interface DeliverRepairTargetOptions extends VerifyRepairTargetOptions {
   claude?: Omit<Parameters<typeof resumeClaude>[3], "director">;
   agy?: Omit<Parameters<typeof resumeAgy>[3], "director">;
+  codex?: Omit<ResumeCodexOptions, "director" | "repairTarget" | "repair">;
 }
 
 /**
  * Verify the assigned repair target through `director:resolve-repair` and return it to the
- * observed worker before edits: native prompt for Codex, or resumed turn for Claude Code and agy.
+ * observed worker before edits: a native prompt for a Codex coordinator's own child, or a resumed
+ * turn for every worker that Director launched itself.
  * Any refusal or indeterminate evidence stops before any worker turn or edit starts.
  */
 export async function deliverPrRepairTarget(
@@ -1122,8 +1158,32 @@ export async function deliverPrRepairTarget(
   | ({ delivered: false; mode: "native" } & VerifiedRepairDelivery)
   | ({ delivered: true; mode: "claude-code"; outcome: ClaudeOutcome } & VerifiedRepairDelivery)
   | ({ delivered: true; mode: "agy"; outcome: AgyOutcome } & VerifiedRepairDelivery)
+  | ({ delivered: true; mode: "codex-exec"; outcome: CodexExecOutcome } & VerifiedRepairDelivery)
 > {
+  const { director } = options;
+  const saved = await readRun(runId, director);
+  const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
+  const session = observedRepairWorkerSession(assignment, true);
+  const cli = assignment?.worker.tool === "codex" && session !== undefined &&
+    await startedByCodexExec(session, director?.env).catch(() => false);
+  if (
+    assignment?.worker.tool === "codex" && !cli &&
+    (await verifyCoordinator(director)).tool === "claude-code"
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Only the Codex session that started this native worker can send it a target",
+    );
+  }
   const verified = await verifyPrRepairTarget(runId, key, handoffId, options);
+  if (cli) {
+    const outcome = await resumeCodex(runId, key, verified.deliveryPrompt, {
+      ...options.codex,
+      director,
+      repairTarget: verified.verifiedTarget,
+    });
+    return { delivered: true, mode: "codex-exec", ...verified, outcome };
+  }
   if (verified.workerTool === "codex") {
     return { delivered: false, mode: "native", ...verified };
   }

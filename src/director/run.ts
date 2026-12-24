@@ -2460,7 +2460,7 @@ export function consumePrLaunch(
   runId: string,
   key: string,
   handoffId: string,
-  tool: "agy" | "claude-code",
+  tool: "agy" | "claude-code" | "codex",
   model: string,
   expected: NonNullable<RunRecord["assignments"][number]["prAction"]>,
   options: DirectorOptions = {},
@@ -2723,13 +2723,36 @@ export function recordAgyWorkerStart(
   );
 }
 
+/** Save the session of a Codex CLI worker once its record shows the requested turn. */
+export function recordCodexWorkerStart(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionRef: string,
+  model: string,
+  pullRequest: boolean,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return recordWorkerStart(
+    runId,
+    key,
+    handoffId,
+    sessionRef,
+    model,
+    "codex",
+    pullRequest,
+    undefined,
+    options,
+  );
+}
+
 function recordWorkerStart(
   runId: string,
   key: string,
   handoffId: string,
   sessionRef: string,
   model: string,
-  tool: "agy" | "claude-code",
+  tool: "agy" | "claude-code" | "codex",
   requirePrAction: boolean,
   worktree: string | undefined,
   options: DirectorOptions,
@@ -3036,7 +3059,7 @@ export function recordExternalContinuation(
       requireRecovered(record, key);
       const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
       if (
-        !assignment || !["claude-code", "agy"].includes(assignment.worker.tool) ||
+        !assignment || !["claude-code", "agy", "codex"].includes(assignment.worker.tool) ||
         !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
         assignment.worker.sessionRef !== evidence.sessionId ||
         assignment.worktreeDigest !== digest ||

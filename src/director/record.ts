@@ -632,9 +632,9 @@ export function activeAssignment(record: RunRecord, key: string): Assignment | u
 
 /**
  * The observed worker session for an active `fix-pr` handoff.
- * A Codex worker must be dispatched through `observe-codex`; a live Claude Code or agy PR worker
- * may also be verified once its consumed launch has recorded `handoff.started` when `allowStarted`
- * is explicitly enabled for pre-edit target verification.
+ * A native Codex worker must be dispatched through `observe-codex`; a live PR worker that Director
+ * launched itself may also be verified once its consumed launch has recorded `handoff.started` when
+ * `allowStarted` is explicitly enabled for pre-edit target verification.
  */
 export function observedRepairWorkerSession(
   assignment: Assignment | undefined,
@@ -647,7 +647,6 @@ export function observedRepairWorkerSession(
   const latest = assignment.handoffs.at(-1);
   if (
     allowStarted && assignment.status === "intended" && assignment.targetKind === "pr" &&
-    (assignment.worker.tool === "claude-code" || assignment.worker.tool === "agy") &&
     assignment.prAction?.launchConsumed === true && !latest?.outcome &&
     latest?.started?.sessionRef?.trim() &&
     latest.started.reportedModel === assignment.worker.model
