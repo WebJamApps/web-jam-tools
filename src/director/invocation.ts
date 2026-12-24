@@ -3,6 +3,7 @@ import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
 import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
 import type { RunScope } from "./record.ts";
 import { ACTIVE_REPOS, REPO_OWNER } from "../shared/repos.ts";
+import { noWorkProblem } from "./work_request.ts";
 import {
   concernsPullRequests,
   leadingRepository,
@@ -326,63 +327,6 @@ function epicNumbers(request: string): number[] {
     }
   }
   return numbers;
-}
-
-const POLITE =
-  /^(?:(?:hi|hey|ok(?:ay)?|so|and|now|please|kindly|just|also|director|can|could|would|will|you|let['’]?s|i\s+(?:need|want)\s+you\s+to|i['’]d\s+like\s+you\s+to)\b[\s,]*)+/i;
-/** Opening words that ask for the work itself. */
-const WORK =
-  /^(?:work(?:ing)?|start|begin|continue|carry\s+on|keep\s+(?:going|working)|go|proceed|resume|restart|run|do|get|finish|complete|build|implement|coordinate|handle|tackle|take|pick\s+up|move)\b/i;
-/** Words that ask about the work, or hold it. */
-const INQUIRY =
-  "(?:status(?:es)?|progress|updates?|reports?|summar\\w*|check(?:s|ing)?|review(?:s|ing)?|look(?:ing)?|" +
-  "read(?:ing)?|show(?:ing)?|list(?:ing)?|tell(?:ing)?|giv(?:e|ing)|explain(?:ing)?|describ(?:e|ing))";
-/** Opening words that ask about the work or stop it. */
-const NOT_WORK = new RegExp(
-  "^(?:what|how|why|when|where|who|which|is|are|was|were|did|does|do\\s+(?:you|we|i|not)|don['’]?t|" +
-    "has|have|should|never|not|stop|cancel|pause|halt|abort|quit|hold|wait|close|find|see|view|inspect|" +
-    "verify|send|let\\s+me\\s+know|remind|compare|discuss|" + INQUIRY + ")(?![\\w-])",
-  "i",
-);
-/** A work word whose object is only a question, as in "do a status check on epic 2352". */
-const WORK_ON_INQUIRY = new RegExp(
-  `${WORK.source}\\s+(?:(?:with|by|on|to|a|an|the|me|over|through|another|quick|full)\\s+)*${INQUIRY}\\b`,
-  "i",
-);
-/** The work itself called off anywhere in the request, as in "epic 2352 - do not start". */
-const CALLED_OFF =
-  /\b(?:do\s+not|don['’]?t|never|not|without)\s+(?:(?:yet|actually|please|to)\s+)*(?:start|begin|continue|resume|proceed|work|working|starting)\b(?!\s+(?:on\s+)?(?:more\s+than|other|any\s+other|anything\s+else))|\bnot\s+(?:yet|now)\b/i;
-/** Words beside the Epic that ask about it or hold it, when nothing asks for work. */
-const HELD =
-  /\b(?:stop|cancel|pause|hold|wait|later|status|progress|updates?|reports?|summary|check)\b/i;
-/** The same after the Epic, as in "epic 2352 status". */
-const ONLY_ASKED =
-  /\bepic(?:\s+#?\d+)?(?:\s+(?:in|for)\s+[\w./-]+)?[\s,:–—-]+(?:stop|cancel|pause|hold|status|progress|updates?|report)(?:\s+(?:it|please|now|update|report))*\W*$/i;
-/** What the Epic is about, or a step after the work, as in "epic 2352, then tell me the status". */
-const ASIDE = /\babout\s[\s\S]*$|[\s,;.]+(?:(?:and|but)\s+)?(?:then|and|afterwards?)\s[\s\S]*$/i;
-
-/** Why an Epic request asks for no work, or nothing when it does ask for some. */
-export function noWorkProblem(args: string): string | undefined {
-  const text = args.trim(), plain = text.replace(POLITE, "");
-  const work = WORK.test(plain) && !WORK_ON_INQUIRY.test(plain);
-  // "Can you work on epic 2352?" asks for work. "Epic 2352?" does not say what to do.
-  const asks = CALLED_OFF.test(plain) || ONLY_ASKED.test(plain) ||
-    (text.endsWith("?") && !(work && plain !== text)) ||
-    (!work && (NOT_WORK.test(plain) || WORK_ON_INQUIRY.test(plain) ||
-      HELD.test(plain.replace(ASIDE, ""))));
-  return asks
-    ? "That reads as a question or a request to stop, not as a request to work on the Epic"
-    : undefined;
-}
-
-/**
- * Whether the request resumes a run by its ID, or resumes without naming any work. Such a request
- * never selects a run by its scope. "Resume epic 2352" does name the work.
- */
-export function asksToResume(args: string): boolean {
-  const plain = args.trim().replace(POLITE, "");
-  return /^resume\b/i.test(plain) &&
-    (/\b\d{8}T\d{6}Z-[0-9a-f]{8}\b/i.test(plain) || !/\bepics?\b|#\d|\/issues\/\d/i.test(plain));
 }
 
 /** Why an Urgent request cannot start the whole queue, or nothing when it can. */

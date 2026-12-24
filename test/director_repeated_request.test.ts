@@ -152,6 +152,55 @@ Deno.test("a question, a stop request, a quotation or a cancelled call leaves th
     assertEquals(await saved(fx, epic.runId), before);
   }));
 
+/** Requests that ask for no work on the Epic, and requests that do, by what tells them apart. */
+const UNCLEAR = [
+  "do not run epic 2352",
+  "please do not restart epic 2352",
+  "Can you get me the current status of epic 2352?",
+  "do you know the status of epic 2352",
+  "will epic 2352 run tonight",
+  "put epic 2352 on hold",
+  "start cancelling epic 2352",
+  "work on epic 2352, but don't start it yet",
+];
+const CLEAR = [
+  "please work on the status page epic 2352",
+  "work on the reviews epic 2352",
+  "can you work on epic 2352?",
+  "resume epic 2352",
+  "please resume epic 2352",
+];
+
+Deno.test("an unclear request creates no run and takes none over, and a clear one does both", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    for (const said of UNCLEAR) {
+      await fx.invocation(SESSION_A, said);
+      await assertRejects(() => startOrResumeRun(EPIC, options), Error, "question", said);
+    }
+    assertEquals(await listRuns(options), []);
+    // Whether a run matches does not change how the words are read.
+    for (const said of CLEAR) {
+      await fx.invocation(SESSION_A, said);
+      const { kind, record } = await startOrResumeRun(EPIC, options);
+      assertEquals(kind, "started", said);
+      await saveRecord({ ...record, status: "complete" }, options);
+    }
+    const { epic } = await twoRuns(fx);
+    await fx.session(SESSION_B);
+    for (const said of UNCLEAR) {
+      await fx.invocation(SESSION_B, said);
+      await assertRejects(() => startOrResumeRun(EPIC, fx.options(SESSION_B)), Error, "question");
+    }
+    assertEquals(await saved(fx, epic.runId), epic);
+    for (const said of CLEAR) {
+      await fx.invocation(SESSION_B, said);
+      const { kind, record } = await startOrResumeRun(EPIC, fx.options(SESSION_B));
+      assertEquals([kind, record.runId], ["resumed", epic.runId], said);
+    }
+  }));
+
 Deno.test("two sessions that ask at once leave one owner, the one that asked last", () =>
   withDirectorFixture(async (fx) => {
     const { epic } = await twoRuns(fx);
@@ -175,7 +224,18 @@ Deno.test("a start command never moves a run that a resume request does not name
   withDirectorFixture(async (fx) => {
     const { epic, prs } = await twoRuns(fx);
     await fx.session(SESSION_B);
-    for (const said of ["resume", `resume ${prs.runId}`, `resume ${epic.runId}`, "please resume"]) {
+    for (
+      const said of [
+        "resume",
+        "please resume",
+        "continue the run",
+        `resume ${prs.runId}`,
+        `resume ${epic.runId}`,
+        `I want to resume ${prs.runId}`,
+        `continue run ${prs.runId}`,
+        `work on epic 2352 in ${prs.runId}`,
+      ]
+    ) {
       await fx.invocation(SESSION_B, said);
       for (
         const args of [["start-epic", REPO, "2352", "Helium"], ["start-prs", REPO, "PRs"]]
