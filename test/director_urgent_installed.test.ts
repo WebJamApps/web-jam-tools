@@ -23,6 +23,8 @@ Deno.test("installed Director selects and refreshes a filtered paginated fixture
     for (const name of ["deno.json", "deno.lock"]) {
       await Deno.copyFile(join(actual, name), join(root, name));
     }
+    // The shared agy model table reads the generated model list from here.
+    await Deno.symlink(join(actual, "skills/fix-labels"), join(root, "skills/fix-labels"));
     await Deno.symlink(
       join(actual, "skills/director/SKILL.md"),
       join(root, "skills/director/SKILL.md"),
