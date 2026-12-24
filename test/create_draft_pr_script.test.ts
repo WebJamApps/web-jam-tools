@@ -1606,8 +1606,12 @@ for (
           { mode: 0o755 },
         );
       };
+      // CircleCI's BASH_ENV would put the real deno ahead of the fake one.
       const run = () =>
-        runScriptWithoutDryRun(repo, [...baseArgs({ author }), "--director-handoff"], env);
+        runScriptWithoutDryRun(repo, [...baseArgs({ author }), "--director-handoff"], {
+          ...env,
+          BASH_ENV: "",
+        });
       await fakes("0000\\trefs/heads/other", 0);
       const early = await run();
       assertEquals(early.code, 1);
