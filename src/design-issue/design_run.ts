@@ -120,12 +120,20 @@ export function newestRevisionVersion(markdown: string): string | null {
  * must pass the step-zero path rule against the root's real path. A link and its target are one
  * design. An entry whose real path cannot be read keeps its listed path, so the read names it.
  */
-async function listRunDesigns(root: string, stateDir?: string): Promise<string[]> {
-  const listed = listDesignDocsUnderRoot(root, "design:run", stateDir);
+async function listRunDesigns(
+  root: string,
+  inventory: Map<string, string>,
+  stateDir?: string,
+): Promise<string[]> {
+  const listed = listDesignDocsUnderRoot(root, "design:run", stateDir, inventory);
   const moves = skillMoves(root, stateDir);
   const physicalRoot = await realRoot(root);
   const found = new Set<string>();
   for (const p of listed) {
+    if (inventory.has(p)) {
+      found.add(p);
+      continue;
+    }
     let real: string;
     try {
       real = await Deno.realPath(p);
@@ -288,14 +296,17 @@ export async function startDesignRun(
     const history = await readRunHistory(runId, options.stateDir);
     refuseUnreadableHistory(history, "start a design run");
     let docs: string[];
+    const inventory = new Map<string, string>();
     try {
-      docs = await listRunDesigns(root, options.stateDir);
+      docs = await listRunDesigns(root, inventory, options.stateDir);
     } catch (err) {
       if (err instanceof DesignRunError) throw err;
       throw new DesignRunError(err instanceof Error ? err.message : String(err));
     }
     const snapshot: Record<string, string> = {};
-    for (const doc of docs) snapshot[doc] = computeFingerprint(await readDoc(doc));
+    for (const doc of docs) {
+      snapshot[doc] = computeFingerprint(inventory.get(doc) ?? await readDoc(doc));
+    }
     const record: DesignRunRecord = {
       schema: 1,
       runId,
@@ -490,7 +501,7 @@ function mapPublishedRevisions(record: DesignRunRecord, history: RunHistory, mov
   for (const move of moves) {
     if (!move.mergeCommit) continue;
     const mapped = (hash: string) =>
-      hash === move.sourceFingerprint ? move.publicFingerprint : hash;
+      move.publicCopyBound && hash === move.sourceFingerprint ? move.publicFingerprint : hash;
     if (Object.hasOwn(record.snapshot, move.source)) {
       record.snapshot[move.destination] = mapped(record.snapshot[move.source]);
       delete record.snapshot[move.source];
@@ -510,8 +521,9 @@ async function checkDesignRunLocked(
   const record = await loadDesignRun(runId, options.stateDir);
   const result: DesignRunCheck = { runId, revised: [], otherRuns: [], problems: [] };
   let current: string[];
+  const inventory = new Map<string, string>();
   try {
-    current = await listRunDesigns(record.root, options.stateDir);
+    current = await listRunDesigns(record.root, inventory, options.stateDir);
   } catch (err) {
     result.problems.push(err instanceof Error ? err.message : String(err));
     return result;
@@ -534,7 +546,7 @@ async function checkDesignRunLocked(
     const ours = mine.get(p);
     let fingerprint: string;
     try {
-      fingerprint = computeFingerprint(await Deno.readTextFile(p));
+      fingerprint = computeFingerprint(inventory.get(p) ?? await Deno.readTextFile(p));
     } catch (err) {
       result.problems.push(
         err instanceof Deno.errors.NotFound

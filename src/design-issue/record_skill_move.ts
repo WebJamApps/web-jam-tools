@@ -5,7 +5,7 @@ import { markdownContentLines } from "../shared/markdown_lines.ts";
 import { getDesignRunRecordPath, loadDesignRun } from "./design_run.ts";
 import { expandHome, isCanonicalDesignPath } from "./gate1.ts";
 import { lintDesignDocFile } from "./lint_doc.ts";
-import { computeFingerprint, withGate1RecordLock } from "./gate1_record.ts";
+import { computeFingerprint, getGate1RecordPath, withGate1RecordLock } from "./gate1_record.ts";
 import {
   approvalAt,
   assertApprovedMove,
@@ -18,6 +18,7 @@ import {
   sourcePath,
   toolsClone,
   verifyPublicationRows,
+  verifyPublicContent,
 } from "./skill_design.ts";
 
 function skillDraft(plan: string): string {
@@ -34,19 +35,19 @@ function skillDraft(plan: string): string {
   return lines.join("\n");
 }
 
-function verifyScreen(source: string, content: string) {
-  for (
-    const { content: line, quoteDepth, fenced } of markdownContentLines(content.split(/\r?\n/))
-  ) {
-    if (
-      !fenced &&
-      (quoteDepth ||
-        /^#{1,6}\s+.*\b(?:verbatim|decisions? (?:record|log|history))\b/i.test(line.trimStart()))
-    ) {
-      throw new Error("Private material remains in the skill design");
-    }
+// A replacement screening is visible only after the new approved plan and both files pass.
+function saveScreening(file: string, move: SkillMove) {
+  const temp = file + "." + crypto.randomUUID();
+  Deno.writeTextFileSync(temp, JSON.stringify(move, null, 2) + "\n", {
+    createNew: true,
+    mode: 0o600,
+  });
+  try {
+    Deno.renameSync(temp, file);
+  } catch (error) {
+    Deno.removeSync(temp);
+    throw error;
   }
-  verifyPublicationRows(source, content);
 }
 
 function storeOnce(file: string, value: string) {
@@ -80,14 +81,16 @@ export async function recordSkillMove(
     if (
       existing &&
       (existing.runId !== runId || existing.destination !== destination ||
-        existing.source !== source ||
-        existing.publicFingerprint !== publicFingerprint ||
-        existing.planFingerprint !== planFingerprint)
+        existing.source !== source || existing.root !== root)
     ) {
       throw new Error("Conflicting skill design publication: " + destination);
     }
+    const sameScreen = existing?.publicFingerprint === publicFingerprint &&
+      existing.planFingerprint === planFingerprint;
     if (existing?.mergeCommit) {
-      if (existing.mergeCommit !== mergeCommit) throw new Error("Merge already pinned");
+      if (!sameScreen || existing.mergeCommit !== mergeCommit) {
+        throw new Error("Merge already pinned");
+      }
       return;
     }
     const revision = run.revisions.findLast((r) => r.path === source);
@@ -101,23 +104,34 @@ export async function recordSkillMove(
       approvedAt,
       sourceFingerprint: revision.fingerprint,
       publicFingerprint,
+      publicCopyBound: true,
       planFingerprint,
     };
     assertApprovedMove(move);
     const plan = readRegular(path.join(runDir, "plan.md"));
     const section = skillDraft(plan);
-    const paths = Array.from(section.matchAll(/`([^`\n]+)`/g), (m) => expandHome(m[1]));
-    if (
-      computeFingerprint(plan) !== planFingerprint || !paths.includes(relative) ||
-      !paths.some((p) => path.isAbsolute(p) && sourcePath(p) === source) ||
-      !paths.includes(move.sourceFingerprint) ||
-      !paths.includes("skills/" + skill + "/SKILL.md")
-    ) throw new Error("Approved plan does not match the skill move");
+    if (computeFingerprint(plan) !== planFingerprint) throw new Error("Approved plan changed");
     const candidate = readRegular(staged);
     if (computeFingerprint(candidate) !== publicFingerprint) {
       throw new Error("Screened copy changed");
     }
-    verifyScreen(readRegular(source), candidate);
+    verifyPublicContent(candidate);
+    verifyPublicationRows(readRegular(source), candidate);
+    // Bind the pair on one line. A digest listed for another skill cannot authorize this copy.
+    const bound = section.split("\n").some((line) => {
+      const fields = Array.from(line.matchAll(/`([^`\n]+)`/g), (m) => expandHome(m[1]));
+      return fields.some((field, i) =>
+        path.isAbsolute(field) && sourcePath(field) === source &&
+        fields[i + 1] === move.sourceFingerprint && fields[i + 2] === relative &&
+        fields[i + 3] === publicFingerprint
+      );
+    });
+    if (!bound || !section.includes("`skills/" + skill + "/SKILL.md`")) {
+      throw new Error(
+        "In the approved Skill draft list the source, source fingerprint, destination and public fingerprint in backticks on one line, plus the skill instructions: " +
+          relative,
+      );
+    }
     if (!(await lintDesignDocFile(source, { dropboxDir: root })).valid) {
       throw new Error("Original design must pass private lint before publication: " + source);
     }
@@ -130,11 +144,24 @@ export async function recordSkillMove(
       } catch (e) {
         if (!(e instanceof Deno.errors.NotFound)) throw e;
       }
-      storeOnce(inventory, JSON.stringify(move, null, 2) + "\n");
+      if (existing && !sameScreen && existing.planFingerprint === planFingerprint) {
+        throw new Error("Approve a new plan before replacing the screened copy at " + destination);
+      }
+      if (
+        existing?.publicCopyBound && existing.approvedAt === approvedAt &&
+        existing.sourceFingerprint === move.sourceFingerprint
+      ) {
+        const prior = new Set(existing.priorScreens);
+        prior.add(existing.publicFingerprint);
+        prior.delete(publicFingerprint);
+        if (prior.size) move.priorScreens = [...prior];
+      }
+      saveScreening(inventory, move);
       return;
     }
     if (
-      !existing || !/^[0-9a-f]{40}$/.test(mergeCommit) || existing.approvedAt !== approvedAt ||
+      !existing || !sameScreen || !existing.publicCopyBound ||
+      !/^[0-9a-f]{40}$/.test(mergeCommit) || existing.approvedAt !== approvedAt ||
       existing.sourceFingerprint !== revision.fingerprint
     ) throw new Error("No matching screened move for this merge");
     const git = (...args: string[]) => skillGit(toolsClone(), ...args).trim();
@@ -157,7 +184,16 @@ export async function recordSkillMove(
     ) {
       throw new Error("Installed skill design differs from the merged publication");
     }
-    storeOnce(path.join(dir, "merge-commit"), mergeCommit);
+    // Serialize the handover with a writer that may already have read either record.
+    await withGate1RecordLock(
+      getGate1RecordPath(source),
+      () =>
+        withGate1RecordLock(getGate1RecordPath(destination), () => {
+          assertApprovedMove(move);
+          storeOnce(path.join(dir, "merge-commit"), mergeCommit);
+          return Promise.resolve();
+        }),
+    );
   });
 }
 

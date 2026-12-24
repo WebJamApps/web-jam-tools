@@ -426,6 +426,7 @@ export function listDesignDocsUnderRoot(
   rootDir: string,
   label = "design:lint-doc",
   stateDir?: string,
+  inventory?: Map<string, string>,
 ): string[] {
   const absRoot = physicalRoot(path.resolve(expandHome(rootDir.trim())));
   let rootEntries: Deno.DirEntry[];
@@ -472,7 +473,7 @@ export function listDesignDocsUnderRoot(
   const masters = new Set(found);
   for (const move of skillMoves(absRoot, stateDir)) {
     masters.delete(move.source);
-    masters.add(masterPath([move], move.source));
+    masters.add(masterPath([move], move.source, inventory));
   }
   return [...masters].sort();
 }
@@ -555,7 +556,8 @@ export function loadDesignDocsIndex(
   options: { excludeDocPath?: string; label?: string; stateDir?: string } = {},
 ): DesignDocIndexEntry[] {
   const label = options.label ?? "design:lint-doc";
-  const otherPaths = listDesignDocsUnderRoot(rootDir, label, options.stateDir);
+  const inventory = new Map<string, string>();
+  const otherPaths = listDesignDocsUnderRoot(rootDir, label, options.stateDir, inventory);
   if (otherPaths.length === 0) return [];
 
   const absDocPath = options.excludeDocPath
@@ -569,7 +571,7 @@ export function loadDesignDocsIndex(
     if (absDocPath && resolvedOther === absDocPath) {
       continue;
     }
-    if (realDocPath !== null) {
+    if (realDocPath !== null && !inventory.has(resolvedOther)) {
       let realOther: string | null = null;
       try {
         realOther = Deno.realPathSync(resolvedOther);
@@ -583,7 +585,7 @@ export function loadDesignDocsIndex(
 
     let otherContent: string;
     try {
-      otherContent = Deno.readTextFileSync(resolvedOther);
+      otherContent = inventory.get(resolvedOther) ?? Deno.readTextFileSync(resolvedOther);
     } catch (err) {
       const noun = label === "design:lint-doc" ? "another design document" : "design document";
       throw new Error(
@@ -983,7 +985,7 @@ function collectAddedSlicesForRange(
   return collectEffectiveTipSlices(repoDir, targetCommits, tipSha, moves);
 }
 
-function collectDefaultBranchSlices(repoDir: string): CheckedFileSlice[] {
+function collectDefaultBranchSlices(repoDir: string, moves: SkillMove[]): CheckedFileSlice[] {
   const head = runGit(repoDir, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   if (head.code !== 0) {
     return [];
@@ -1010,7 +1012,16 @@ function collectDefaultBranchSlices(repoDir: string): CheckedFileSlice[] {
     );
   }
 
-  return collectDiffSlicesForCommitPair(repoDir, mergeBase.stdout.trim(), null);
+  const base = mergeBase.stdout.trim();
+  if (moves.some((move) => !move.mergeCommit)) {
+    const history = runGit(repoDir, ["rev-list", base + ".." + head.stdout.trim()]);
+    if (history.code !== 0) throw new Error("Cannot check pending skill publication history");
+    const commits = history.stdout.trim().split(/\r?\n/).filter(Boolean);
+    for (let i = 0; i < commits.length; i += 100) {
+      checkMoveHistory(repoDir, moves, commits.slice(i, i + 100));
+    }
+  }
+  return collectDiffSlicesForCommitPair(repoDir, base, null);
 }
 
 function collectWholeFileSlices(repoDir: string, wholeFiles: string[]): CheckedFileSlice[] {
@@ -1087,7 +1098,7 @@ export function checkCopies(options: CheckCopiesOptions = {}): CheckCopiesResult
     ? collectWholeFileSlices(repoDir, wholeFiles)
     : options.range !== undefined
     ? collectAddedSlicesForRange(repoDir, options.range, moves)
-    : collectDefaultBranchSlices(repoDir);
+    : collectDefaultBranchSlices(repoDir, moves);
 
   if (slices.length === 0) {
     return { ok: true, violations: [] };

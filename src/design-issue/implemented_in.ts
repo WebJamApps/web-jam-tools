@@ -172,11 +172,12 @@ export function checkImplementedInOverlaps(
   if (own.entries.length === 0) return violations;
 
   const self = docPath ? realPathOrSelf(docPath) : "";
-  for (const otherPath of listDesignDocsUnderRoot(rootDir, undefined, stateDir)) {
-    if (realPathOrSelf(otherPath) === self) continue;
+  const inventory = new Map<string, string>();
+  for (const otherPath of listDesignDocsUnderRoot(rootDir, undefined, stateDir, inventory)) {
+    if ((inventory.has(otherPath) ? otherPath : realPathOrSelf(otherPath)) === self) continue;
     let otherContent: string;
     try {
-      otherContent = Deno.readTextFileSync(otherPath);
+      otherContent = inventory.get(otherPath) ?? Deno.readTextFileSync(otherPath);
     } catch (err) {
       throw new Error(
         `Refusing design:lint-doc: another design document cannot be read at ${otherPath}: ${

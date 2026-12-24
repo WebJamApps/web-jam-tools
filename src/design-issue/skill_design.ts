@@ -18,6 +18,10 @@ export interface SkillMove {
   destination: string;
   sourceFingerprint: string;
   publicFingerprint: string;
+  /** Older moves did not bind the screened bytes to the approved plan. */
+  publicCopyBound?: true;
+  /** Earlier screened bytes for the same approval may occur in intermediate commits only. */
+  priorScreens?: string[];
   planFingerprint: string;
   approvedAt: string;
   runId: string;
@@ -113,6 +117,11 @@ export function skillMoves(
         move.runId !== id || move.destination !== ownerPath(name) ||
         !isCanonicalDesignPath(move.root, move.source) ||
         !move.approvedAt || move.mergeCommit !== undefined ||
+        (move.priorScreens !== undefined &&
+          (!Array.isArray(move.priorScreens) ||
+            move.priorScreens.some((hash) =>
+              typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)
+            ))) ||
         ![move.sourceFingerprint, move.publicFingerprint, move.planFingerprint].every((h) =>
           /^[a-f0-9]{64}$/.test(h)
         )
@@ -139,18 +148,56 @@ export function findMove(moves: SkillMove[], file: string): SkillMove | undefine
   return moves.find((m) => m.source === source || m.destination === file);
 }
 
-export function masterPath(moves: SkillMove[], file: string): string {
+// Path consumers need the installed file. Read-only inventories can instead use the
+// verified dev blob while another branch is checked out, without ever reading its draft.
+export function masterPath(
+  moves: SkillMove[],
+  file: string,
+  inventory?: Map<string, string>,
+): string {
   const move = findMove(moves, file);
   if (!move) return file;
-  const live = livePath(move);
-  if (move.mergeCommit) {
-    if (skillGit(toolsClone(), "symbolic-ref", "HEAD").trim() !== "refs/heads/dev") {
-      throw new Error("Canonical clone must be on dev: " + live);
-    }
-    skillGit(toolsClone(), "merge-base", "--is-ancestor", move.mergeCommit, "HEAD");
+  if (!move.mergeCommit) {
+    readSource(move);
+    return move.source;
   }
-  readRegular(live);
-  return live;
+  const repo = toolsClone();
+  const relative = path.relative(repo, move.destination);
+  try {
+    const dev = skillGit(repo, "rev-parse", "--verify", "refs/heads/dev^{commit}").trim();
+    skillGit(repo, "merge-base", "--is-ancestor", move.mergeCommit, dev);
+    if (skillGit(repo, "rev-parse", "--abbrev-ref", "HEAD").trim() === "dev") {
+      readRegular(move.destination);
+    } else {
+      if (
+        !inventory || !skillGit(repo, "ls-tree", dev, "--", relative).startsWith("100644 blob ")
+      ) {
+        throw new Error("The installed dev checkout is required");
+      }
+      inventory.set(move.destination, skillGit(repo, "show", dev + ":" + relative));
+    }
+  } catch (error) {
+    throw new Error(
+      "Cannot read published design " + move.destination +
+        ". Restore the canonical clone on dev with the verified merge " + move.mergeCommit +
+        " and retry.",
+      { cause: error },
+    );
+  }
+  return move.destination;
+}
+
+function readSource(move: SkillMove): string {
+  try {
+    return readRegular(move.source);
+  } catch (error) {
+    throw new Error(
+      "Pending publication of " + move.destination +
+        " needs the approved source at " + move.source + ". Restore it there and retry run " +
+        move.runId + ".",
+      { cause: error },
+    );
+  }
 }
 
 // Git variables inherited by pre-push must not redirect checks of the canonical clone.
@@ -189,6 +236,20 @@ function revisionRows(text: string): string[][] {
   return rows;
 }
 
+export function verifyPublicContent(content: string) {
+  for (
+    const { content: line, quoteDepth, fenced } of markdownContentLines(content.split(/\r?\n/))
+  ) {
+    if (
+      !fenced &&
+      (quoteDepth ||
+        /^#{1,6}\s+.*\b(?:verbatim|decisions? (?:record|log|history))\b/i.test(line.trimStart()))
+    ) {
+      throw new Error("Private material remains in the skill design");
+    }
+  }
+}
+
 // Recheck pending publications too. An older inventory may have compared only dates.
 export function verifyPublicationRows(source: string, content: string) {
   const history = revisionRows(source);
@@ -205,10 +266,10 @@ export function verifyPublicationRows(source: string, content: string) {
 export function assertApprovedMove(move: SkillMove, stateDir?: string): void {
   const record = approvalAt(move.source, stateDir);
   if (
-    !record || record.approvedAt !== move.approvedAt ||
+    move.publicCopyBound !== true || !record || record.approvedAt !== move.approvedAt ||
     record.approvedFingerprint !== move.sourceFingerprint ||
     record.presentedFingerprint !== move.sourceFingerprint ||
-    computeFingerprint(readRegular(move.source)) !== move.sourceFingerprint ||
+    computeFingerprint(readSource(move)) !== move.sourceFingerprint ||
     approvalAt(move.destination, stateDir)?.presentedFingerprint
   ) {
     throw new Error("Missing, changed or conflicting skill design approval for " + move.source);
@@ -254,11 +315,15 @@ export function checkMoveHistory(repo: string, moves: SkillMove[], commits: stri
       const content = mode === "100644" && /^[0-9a-f]{40}$/.test(oid)
         ? skillGit(repo, "cat-file", "blob", oid)
         : undefined;
-      if (content === undefined || computeFingerprint(content) !== move.publicFingerprint) {
+      const fingerprint = content === undefined ? undefined : computeFingerprint(content);
+      if (
+        content === undefined || !fingerprint ||
+        (fingerprint !== move.publicFingerprint && !move.priorScreens?.includes(fingerprint))
+      ) {
         throw new Error("Outgoing history differs from the screened publication at " + relative);
       }
       assertApprovedMove(move);
-      verifyPublicationRows(readRegular(move.source), content);
+      verifyPublicationRows(readSource(move), content);
       seen.add(key);
     }
   }
@@ -277,7 +342,9 @@ export function checkedSkillDraft(
   if (!move) return;
   if (!linkedCheckout(repo)) return;
   if (move.mergeCommit) {
-    if (computeFingerprint(content) !== move.publicFingerprint) return;
+    // The first fingerprint controls approval carryover, not the identity of future revisions.
+    masterPath([move], move.destination, new Map());
+    verifyPublicContent(content);
   } else {
     assertApprovedMove(move, stateDir);
     const dir = path.join(getGate1StateDir(stateDir), "runs", move.runId);
@@ -288,7 +355,7 @@ export function checkedSkillDraft(
     ) {
       throw new Error("Skill design differs from the screened publication at " + file);
     }
-    verifyPublicationRows(readRegular(move.source), content);
+    verifyPublicationRows(readSource(move), content);
   }
   return move;
 }

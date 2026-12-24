@@ -10,9 +10,13 @@ import {
 import { runMatchDesignCli } from "../src/design-issue/cli.ts";
 import { resolveCanonicalDesignDoc } from "../src/design-issue/gate1.ts";
 import {
+  adoptGate1Record,
+  approveGate1Record,
   computeFingerprint,
   getGate1RecordPath,
   getGate1Status,
+  openGate1Record,
+  recordSweepNote,
 } from "../src/design-issue/gate1_record.ts";
 import { recordSkillMove } from "../src/design-issue/record_skill_move.ts";
 import { ownerPath, toolsClone } from "../src/design-issue/skill_design.ts";
@@ -93,10 +97,13 @@ async function setup(home: string, linked: boolean) {
   const source = root + "/Foods/berry-picker-design.md";
   const input = source.replace(root, alias);
   const version = computeFingerprint(original);
-  const plan = [
-    "## Skill draft",
-    "`" + input + "` `" + version + "` to `" + relative + "` and `skills/fruit/SKILL.md`",
-  ].join("\n");
+  const planFor = (content: string) =>
+    [
+      "## Skill draft",
+      [input, version, relative, computeFingerprint(content), "skills/fruit/SKILL.md"]
+        .map((field) => "`" + field + "`").join(" "),
+    ].join("\n");
+  const plan = planFor(published);
   write(source, "before");
   const { runId } = await startDesignRun({ root: alias });
   write(source, original);
@@ -125,12 +132,12 @@ async function setup(home: string, linked: boolean) {
   git(draft, "add", ".");
   git(draft, "commit", "-m", "screened copy");
   const tip = git(draft, "rev-parse", "HEAD");
-  const pin = (commit?: string, content = published) =>
+  const pin = (commit?: string, content = published, approvedPlan = plan) =>
     recordSkillMove(
       runId,
       "fruit",
       input,
-      computeFingerprint(plan),
+      computeFingerprint(approvedPlan),
       computeFingerprint(content),
       commit,
     );
@@ -148,6 +155,7 @@ async function setup(home: string, linked: boolean) {
     record,
     approved,
     pin,
+    planFor,
     base,
     tip,
     range,
@@ -231,6 +239,7 @@ Deno.test("only a screened move in a linked checkout passes the real copy step o
       Error,
       "Outgoing history",
     );
+    assertThrows(() => checkCopies({ repoDir: f.draft }), Error, "Outgoing history");
     write(f.root + "/Foods/unrelated-design.md", body);
     assertEquals(check().ok, false);
     Deno.removeSync(f.root + "/Foods/unrelated-design.md");
@@ -353,7 +362,125 @@ Deno.test("publication preserves whole evidence and history rows and skips unrel
     ) +
       "## Examples\n| 9.0.0 | test |\n";
     write(staged, text);
-    await f.pin(undefined, text);
+    const plan = f.planFor(text);
+    write(f.privateDir + "/plan.md", plan);
+    await f.pin(undefined, text, plan);
+  }));
+
+Deno.test("all Gate 1 writers protect the private record through either name of the former root", () =>
+  fixture(async (f) => {
+    await f.pin();
+    await publish(f);
+    Deno.env.delete("DESIGN_GATE1_STATE_DIR");
+    const options = { stateDir: f.home + "/state" };
+    for (const file of [f.source, f.input]) {
+      for (
+        const action of [
+          () => openGate1Record(file, original, options),
+          () => approveGate1Record(file, "1", options),
+          () => adoptGate1Record(file, "1", options),
+          () => recordSweepNote(file, f.root + "/Foods/other-design.md", "unrelated", options),
+        ]
+      ) {
+        await assertRejects(
+          async () => {
+            await action();
+          },
+          Error,
+          f.destination,
+        );
+      }
+    }
+    assertEquals(Deno.readTextFileSync(f.record), f.approved);
+    assertEquals((await getGate1Status(f.destination, options)).status, "approved");
+  }, true));
+
+Deno.test("a new screening needs the exact public copy in a new plan and cannot change a pinned merge", () =>
+  fixture(async (f) => {
+    const staged = f.privateDir + "/" + relative;
+    const planFile = f.privateDir + "/plan.md";
+    const changed = published.replace("ten ripe", "twenty unripe");
+    write(staged, changed);
+    await assertRejects(() => f.pin(undefined, changed), Error, "public fingerprint");
+    const unrelated = f.planFor(published) + "\nOther skill: `" + computeFingerprint(changed) + "`";
+    write(planFile, unrelated);
+    await assertRejects(() => f.pin(undefined, changed, unrelated), Error, "public fingerprint");
+    write(planFile, f.planFor(published));
+    write(staged, published);
+    await f.pin();
+    const revised = published + "\n## Examples\nA red basket.\n";
+    const plan = f.planFor(revised);
+    write(staged, revised);
+    await assertRejects(() => f.pin(undefined, revised), Error, "public fingerprint");
+    write(planFile, plan);
+    await f.pin(undefined, revised, plan);
+    assertThrows(
+      () => checkCopies({ repoDir: f.draft, range: f.range }),
+      Error,
+      "screened publication",
+    );
+    write(f.draft + "/" + relative, revised);
+    assertEquals(checkCopies({ repoDir: f.draft, wholeFiles: [relative] }).ok, true);
+    git(f.draft, "commit", "-am", "reviewed wording");
+    assertEquals(checkCopies({ repoDir: f.draft, range: f.base + "..HEAD" }).ok, true);
+    assertEquals(checkCopies({ repoDir: f.draft }).ok, true);
+    await assertRejects(() => f.pin(f.tip, revised, plan), Error, "Cannot verify");
+    write(staged, published);
+    write(planFile, f.planFor(published));
+    await f.pin();
+    await publish(f);
+    await assertRejects(() => f.pin(f.tip, revised, plan), Error, "Merge already pinned");
+    const inventory = path.dirname(staged) + "/publication.json";
+    const old = JSON.parse(Deno.readTextFileSync(inventory));
+    delete old.publicCopyBound;
+    write(inventory, JSON.stringify(old));
+    assertEquals((await getGate1Status(f.destination)).status, "changed since approval");
+  }));
+
+Deno.test("later public revisions keep their identity but need their own approval", () =>
+  fixture(async (f) => {
+    await f.pin();
+    await publish(f);
+    const revised = published + "\n## More rules\nUse the red basket.\n";
+    for (const file of [f.destination, f.draft + "/" + relative]) {
+      write(file, revised);
+      assertEquals((await lintDesignDocFile(file)).violations, []);
+    }
+    assertEquals((await getGate1Status(f.source)).status, "changed since approval");
+    await openGate1Record(f.destination, revised);
+    await approveGate1Record(f.destination, "1");
+    assertEquals((await getGate1Status(f.source)).status, "approved");
+    assertEquals((await lintDesignDocFile(f.destination)).violations, []);
+    assertEquals(Deno.readTextFileSync(f.record), f.approved);
+    write(f.draft + "/" + relative, original);
+    await assertRejects(
+      () => lintDesignDocFile(f.draft + "/" + relative),
+      Error,
+      "Private material",
+    );
+  }));
+
+Deno.test("inventory reads dev without following a draft and names a missing pending source", () =>
+  fixture(async (f) => {
+    await f.pin();
+    const other = f.home + "/other";
+    git(f.repo, "init", other);
+    write(other + "/notes.md", body);
+    const check = () => checkCopies({ repoDir: other, wholeFiles: ["notes.md"] });
+    Deno.removeSync(f.source);
+    const error = assertThrows(check, Error, f.source);
+    assertStringIncludes(error.message, f.destination);
+    assertStringIncludes(error.message, "Restore");
+    write(f.source, original);
+    await publish(f);
+    git(f.repo, "switch", "-c", "unrelated", f.base);
+    write(f.destination, "A different draft");
+    assertEquals(check().ok, false);
+    const run = await startDesignRun();
+    assertEquals(run.snapshot[f.destination], computeFingerprint(published));
+    assertEquals((await checkDesignRun(run.runId)).problems, []);
+    await assertRejects(() => getGate1Status(f.source), Error, "canonical clone on dev");
+    assertEquals(Deno.readTextFileSync(f.destination), "A different draft");
   }));
 
 Deno.test("scoped state follows the published master, including its stored evidence and file claims", () =>
