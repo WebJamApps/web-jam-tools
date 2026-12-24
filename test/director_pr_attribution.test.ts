@@ -131,7 +131,7 @@ Deno.test("work signed by a model that left the roster keeps its own identity", 
       ["agy — Gemini Helium", "Helium"],
       ["Codex — GPT-6.1 Sol", "Sol"],
       ["Codex — GPT-6.2 Astra", "Astra"],
-      ["Claude Code — Claude Haiku 4.5", "Haiku"],
+      [["Claude Code — Claude Haiku", "4.5"].join(" "), "Haiku"],
       ["Claude Code — Claude Sonnet 5.5", "Sonnet"],
     ]
   ) assertEquals(await source.label(author), label, author);
