@@ -3,7 +3,7 @@ import { fromFileUrl } from "@std/path";
 import { runClaudeTurn } from "../src/director/claude.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
 
-Deno.test("fresh and resumed Claude workers sign with their own session only", () =>
+Deno.test("fresh and resumed Claude workers run unattended and sign with their own session only", () =>
   withDirectorFixture(async ({ root }) => {
     const bin = `${root}/bin`;
     await Deno.mkdir(bin);
@@ -27,7 +27,6 @@ exec "${Deno.execPath()}" run --cached-only --no-prompt --allow-env --config "${
     );
     const parent = {
       PATH: `${bin}:${Deno.env.get("PATH")}`,
-      WJT_UNATTENDED: "1",
       CODEX_THREAD_ID: "coordinator",
       CLAUDE_CODE_SESSION_ID: "",
       AGY_CONVERSATION_ID: "",
@@ -36,7 +35,9 @@ exec "${Deno.execPath()}" run --cached-only --no-prompt --allow-env --config "${
       WJT_SURFACE: "",
       FORCED_PR_AUTHOR: "",
     };
-    const previous = Object.keys(parent).map((key) => [key, Deno.env.get(key)] as const);
+    const previous = [...Object.keys(parent), "WJT_UNATTENDED"].map((key) =>
+      [key, Deno.env.get(key)] as const
+    );
     const turn = { cwd: root, model: "claude-opus-5-6", effort: "high", ultracode: false };
     const check = async (prompt: string, sessionRef?: string) => {
       await Deno.writeTextFile(`${root}/result`, "");
@@ -44,12 +45,15 @@ exec "${Deno.execPath()}" run --cached-only --no-prompt --allow-env --config "${
       return (await Deno.readTextFile(`${root}/result`)).trim();
     };
     try {
+      Deno.env.delete("WJT_UNATTENDED");
       for (const [key, value] of Object.entries(parent)) Deno.env.set(key, value);
       assertEquals(await check("review"), author);
+      assertEquals(Deno.env.get("WJT_UNATTENDED"), undefined);
       assertEquals(Deno.env.get("CODEX_THREAD_ID"), "coordinator");
       Deno.env.delete("CODEX_THREAD_ID");
       Deno.env.set("CLAUDE_CODE_SESSION_ID", "parent");
       assertEquals(await check("continue", "worker"), author);
+      assertEquals(Deno.env.get("WJT_UNATTENDED"), undefined);
       assertEquals(Deno.env.get("CLAUDE_CODE_SESSION_ID"), "parent");
       assertEquals(await check("conflict"), "Refusing to sign: two tools claim the session");
     } finally {

@@ -225,8 +225,8 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
       args,
       cwd: turn.cwd,
       // Only Claude can supply the worker's session. A resume selects it via --resume.
-      // Keep the parent's environment and the child's normal permission settings intact.
-      env: { CODEX_THREAD_ID: "", CLAUDE_CODE_SESSION_ID: "" },
+      // A delegated prompt cannot authorize a fresh human request.
+      env: { CODEX_THREAD_ID: "", CLAUDE_CODE_SESSION_ID: "", WJT_UNATTENDED: "1" },
       stdin: "null",
       stdout: "piped",
       stderr: "null",
