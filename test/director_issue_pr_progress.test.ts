@@ -1,3 +1,5 @@
+import { worktreeFingerprint } from "../src/director/progress.ts";
+import type { DraftSources } from "../src/director/issue_draft.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { githubIssuePrSource } from "../src/director/issue_pr_progress.ts";
@@ -9,7 +11,12 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 Deno.test("production PR inspection requires the linked signed PR and exact branch", async () => {
   const repo = EPIC_SCOPE.repository,
@@ -85,6 +92,11 @@ for (
         sessionRef: "worker",
         turnStatus: turn,
       }, director);
+      await assertRejects(
+        () => directorCommand(["check-issue-draft", run.runId, claim.key], { director }),
+        Error,
+        "native issue assignment",
+      );
       const digest = "c".repeat(64);
       await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
         worktree: "/tmp/fixture",
@@ -126,3 +138,272 @@ for (
       assertEquals(saved.record.assignments[0].pullRequest?.verifiedHead, head);
     }));
 }
+
+const workerModel = "gpt-6.2-sol", workerAuthor = "Codex — GPT-6.2 Sol";
+const branch = "agy/2355-check", repo = EPIC_SCOPE.repository;
+
+function history(ids: string[]) {
+  const events: unknown[] = [{
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "turn" },
+  }, { type: "turn_context", payload: { model: workerModel } }];
+  function operation(cmd: string, output: string) {
+    const call_id = String(events.length);
+    events.push({
+      type: "response_item",
+      payload: {
+        type: "custom_tool_call",
+        name: "exec",
+        call_id,
+        input: 'text(await tools.exec_command({cmd:"' + cmd + '"}))',
+      },
+    }, {
+      type: "response_item",
+      payload: {
+        type: "custom_tool_call_output",
+        call_id,
+        output: [{ type: "input_text", text: JSON.stringify({ exit_code: 0, output }) }],
+      },
+    });
+  }
+  for (const id of ids) {
+    operation("git commit -m change", "[" + branch + " " + id.slice(0, 9) + "] change");
+  }
+  operation(
+    "scripts/create-draft-pr.sh --author ...",
+    "Draft PR opened: https://github.com/" + repo + "/pull/7",
+  );
+  events.push({ type: "event_msg", payload: { type: "task_complete", turn_id: "turn" } });
+  return events.map((e) => JSON.stringify(e)).join("\n");
+}
+
+Deno.test("check-issue-draft matches two worker commits without touching the checkout, refs or run", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const director = fixture.options(SESSION_A);
+    const { runId } = await startRun(EPIC_SCOPE, director);
+    const { key, handoffId } = await claimAssignment(runId, {
+      repository: repo,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: workerModel, effort: "high" },
+    }, director);
+    await recordOutcome(runId, key, handoffId, {
+      reportedModel: workerModel,
+      observedEffort: "high",
+      sessionRef: SESSION_B,
+      turnStatus: "blocked",
+    }, director);
+    const path = fixture.root + "/repo";
+    await Deno.mkdir(path);
+    const git = async (...args: string[]) => {
+      const out = await new Deno.Command("git", {
+        args,
+        cwd: path,
+        env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_GLOBAL: "/dev/null" },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      if (!out.success) throw new Error(new TextDecoder().decode(out.stderr));
+      return new TextDecoder().decode(out.stdout).trim();
+    };
+    await git("init", "-b", "dev");
+    const file = path + "/file";
+    async function commit(name: string) {
+      await Deno.writeTextFile(file, name);
+      await git("add", "file");
+      await git(
+        "-c",
+        "user.email=test@example.org",
+        "-c",
+        "user.name=Worker",
+        "commit",
+        "-m",
+        name,
+      );
+      return await git("rev-parse", "HEAD");
+    }
+    const base = await commit("base");
+    await git("switch", "-c", branch);
+    const first = await commit("one"), head = await commit("two");
+    const remotePath = fixture.root + "/bare";
+    await git("clone", "--bare", path, remotePath);
+    const digest = await worktreeFingerprint(path);
+    await recordAssignmentProgress(runId, key, handoffId, {
+      worktree: path,
+      worktreeDigest: digest,
+    }, director);
+    const candidate = {
+      repository: repo,
+      number: 7,
+      state: "open" as const,
+      headRepository: repo,
+      headBranch: branch,
+      head,
+      baseBranch: "dev",
+      base,
+      draft: true,
+      owner: "example",
+      title: "Issue",
+    };
+    const pr = {
+      number: 7,
+      state: "OPEN",
+      isDraft: true,
+      headRefName: branch,
+      headRefOid: head,
+      headRepository: { nameWithOwner: repo },
+      baseRefName: "dev",
+      baseRefOid: base,
+      body: "Closes #2355\n\n🤖 Work by " + workerAuthor,
+      mergeable: "MERGEABLE",
+      statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+    };
+    let tip = base, extra = false, stopped = true, recorded = digest;
+    let commits = [first, head], text = history(commits);
+    const live = githubIssuePrSource({}, {
+      includeChecks: true,
+      command: (name, args) => {
+        if (name === "gh") {
+          return Promise.resolve(JSON.stringify(args[0] === "pr" ? pr : { sha: tip }));
+        }
+        if (args[0] === "remote") return Promise.resolve("https://github.com/" + repo + ".git");
+        if (args[0] === "ls-remote") {
+          return git("ls-remote", "--heads", remotePath, ...args.slice(3));
+        }
+        return git(...args);
+      },
+    });
+    const sources: DraftSources = {
+      checkout: {
+        stopped: () => Promise.resolve(stopped),
+        inspect: () => Promise.resolve({ path, digest: recorded }),
+      },
+      pr: {
+        ...live,
+        author: () => Promise.resolve(workerAuthor),
+        stopped: () => Promise.resolve(stopped),
+      },
+      open: () => Promise.resolve(extra ? [candidate, { ...candidate, number: 8 }] : [candidate]),
+      attribution: {
+        read: (ref) =>
+          Promise.resolve({
+            ref,
+            head,
+            baseBranch: "dev",
+            baseTip: tip,
+            body: pr.body,
+            comments: [],
+            commits,
+          }),
+        label: () => Promise.resolve("Sol"),
+      },
+      session: () => Promise.resolve(text),
+    };
+    const snapshot = async () => [
+      await git("show-ref", "--head"),
+      await git("ls-remote", remotePath),
+      await Deno.readFile(path + "/.git/index"),
+      await worktreeFingerprint(path),
+      await readRun(runId, director),
+    ];
+    async function inspect() {
+      const before = await snapshot();
+      try {
+        const result = await directorCommand(["check-issue-draft", runId, key], {
+          director,
+          draftSources: sources,
+        }) as { status: string };
+        return result.status;
+      } finally {
+        assertEquals(await snapshot(), before);
+      }
+    }
+    assertEquals(await inspect(), "verified");
+    tip = pr.baseRefOid = candidate.base = "c".repeat(40);
+    assertEquals(await inspect(), "target-changed");
+    pr.mergeable = "CONFLICTING";
+    assertEquals(await inspect(), "conflict");
+    tip = pr.baseRefOid = candidate.base = base;
+    pr.mergeable = "UNKNOWN";
+    assertEquals(await inspect(), "mergeability-unknown");
+    pr.mergeable = "MERGEABLE";
+    pr.statusCheckRollup[0].state = "FAILURE";
+    assertEquals(await inspect(), "checks-pending-or-failed");
+    pr.statusCheckRollup[0].state = "SUCCESS";
+    for (
+      const change of [
+        { isDraft: false },
+        { headRefName: "other" },
+        { headRefOid: first },
+        { baseRefName: "main" },
+        { body: pr.body.replace("2355", "2356") },
+        { body: pr.body.replace("Sol", "Terra") },
+        { body: "🤖 Work by Other\n" + pr.body },
+      ]
+    ) {
+      const original = { ...pr };
+      Object.assign(pr, change);
+      await assertRejects(inspect, Error);
+      Object.assign(pr, original);
+    }
+    await git("--git-dir=" + remotePath, "update-ref", "refs/heads/" + branch, first);
+    await assertRejects(inspect, Error, "remote");
+    await git("--git-dir=" + remotePath, "update-ref", "refs/heads/" + branch, head);
+    stopped = false;
+    await assertRejects(inspect, Error, "stopped");
+    stopped = true;
+    extra = true;
+    await assertRejects(inspect, Error, "ambiguous");
+    extra = false;
+    commits = [head];
+    await assertRejects(inspect, Error, "Incomplete");
+    commits = [first, head];
+    for (
+      const fake of [
+        history([base, head]),
+        history(commits).replace(workerModel, "other"),
+        history(commits).replace("git commit", "git log"),
+        history(commits).replace("pull/7", "pull/8"),
+        history(commits).replace("task_complete", "turn_aborted"),
+        history(commits).replace("git commit", "echo git commit"),
+        history(commits).replace("custom_tool_call_output", "message"),
+      ]
+    ) {
+      text = fake;
+      await assertRejects(inspect, Error);
+    }
+    text = history(commits);
+    recorded = "e".repeat(64);
+    await assertRejects(inspect, Error, "saved");
+    recorded = digest;
+    const session = sources.session;
+    let reads = 0;
+    // A change on the second inspection must not be accepted as a stable result.
+    sources.session = (id) => {
+      if (++reads === 1) pr.mergeable = "CONFLICTING";
+      return session(id);
+    };
+    await assertRejects(inspect, Error, "changed during inspection");
+    pr.mergeable = "MERGEABLE";
+    await Deno.mkdir(path + ".patches");
+    reads = 0;
+    sources.session = async (id) => {
+      if (++reads === 2) await Deno.writeTextFile(path + ".patches/late.patch", "late");
+      return session(id);
+    };
+    await assertRejects(inspect, Error, "patches");
+    sources.session = session;
+    await Deno.remove(path + ".patches/late.patch");
+    await Deno.writeTextFile(path + ".patches/extra.patch", "pending");
+    await assertRejects(inspect, Error, "patches");
+    assertEquals(await Deno.readTextFile(path + ".patches/extra.patch"), "pending");
+    await Deno.remove(path + ".patches/extra.patch");
+    await Deno.writeTextFile(path + "/new", "pending");
+    await assertRejects(inspect, Error, "Unpublished");
+    await Deno.remove(path + "/new");
+    await Deno.writeTextFile(file, "pending");
+    await assertRejects(inspect, Error, "Unpublished");
+    await git("add", "file");
+    await assertRejects(inspect, Error, "Unpublished");
+  }));

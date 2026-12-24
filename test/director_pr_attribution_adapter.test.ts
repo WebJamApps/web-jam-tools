@@ -63,7 +63,7 @@ esac
     const oldPath = Deno.env.get("PATH");
     Deno.env.set("PATH", `${bin}:${oldPath ?? ""}`);
     try {
-      const source = githubPrAttributionSource();
+      const source = githubPrAttributionSource(true);
       assertEquals(await source.read(ref), {
         ref,
         head,
@@ -81,6 +81,7 @@ esac
           { ...details, baseRefOid: first },
           { ...details, headRefOid: first },
           { ...details, commits: [] },
+          { ...details, commits: [{ oid: head }] },
           { ...details, commits: [{ oid: first }, { oid: first }] },
           { ...details, commits: [{ oid: "bad" }] },
           { ...details, comments: [{ id: "!", body: "Fix" }] },

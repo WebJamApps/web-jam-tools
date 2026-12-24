@@ -101,6 +101,7 @@ import {
   type RepairCheckoutDependencies,
 } from "../src/director/repair_checkout.ts";
 import { observePrWorktree, type PrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
+import { checkIssueDraft, type DraftSources } from "../src/director/issue_draft.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
@@ -203,6 +204,7 @@ interface CommandOptions {
   planEvidence?: PlanEvidence;
   readPlanEvidence?: () => Promise<PlanEvidence>;
   planSource?: PlanSource;
+  draftSources?: DraftSources;
   issuePrSource?: IssuePrSource;
   issueWorktreeSource?: IssueWorktreeSource;
   prAttributionSource?: PrAttributionSource;
@@ -1164,6 +1166,9 @@ export async function directorCommand(
     await observeCodexHandoff(rest[0], rest[1], rest[2], rest[3], options.director);
     return { observed: true };
   }
+  if (command === "check-issue-draft" && rest.length === 2) {
+    return await checkIssueDraft(runId, rest[1], options.director, options.draftSources);
+  }
   if (command === "observe-issue-pr" && rest.length === 3) {
     return await observeIssuePr(
       rest[0],
@@ -1778,6 +1783,7 @@ export async function directorCommand(
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
     "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | read-codex-continuation <run-id> <assignment> <continuation-id> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
     "observe-external-continuation <run-id> <assignment> <continuation-id>",
+    "check-issue-draft <run-id> <assignment>",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;
