@@ -2,7 +2,12 @@
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
-import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
+import {
+  activeAssignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
+  sameCoordinator,
+} from "./record.ts";
 import { consumeAgyPrLaunch, type DirectorOptions, recordPrLaunchRefusal } from "./run.ts";
 import { readRun } from "./store.ts";
 import { worktreeFingerprint } from "./progress.ts";
@@ -110,7 +115,7 @@ export async function recordAgyPrRefusal(
     !("record" in saved) || saved.record.status !== "active" ||
     saved.record.recoveryPending !== undefined ||
     saved.record.recoveryHolds?.some((entry) => entry.toLowerCase() === key.toLowerCase()) ||
-    saved.record.coordinator.sessionId !== coordinator.sessionId ||
+    !sameCoordinator(saved.record.coordinator, coordinator) ||
     saved.record.coordinator.invocation?.messageId !== call.messageId ||
     saved.record.coordinator.invocation.timestamp !== call.timestamp ||
     saved.record.coordinator.invocation.digest !== call.digest
@@ -156,7 +161,7 @@ export async function verifyAndConsumeAgyPr(
     !("record" in saved) || saved.record.status !== "active" ||
     saved.record.recoveryPending !== undefined ||
     saved.record.recoveryHolds?.some((entry) => entry.toLowerCase() === key.toLowerCase()) ||
-    saved.record.coordinator.sessionId !== coordinator.sessionId ||
+    !sameCoordinator(saved.record.coordinator, coordinator) ||
     saved.record.coordinator.invocation?.messageId !== call.messageId ||
     saved.record.coordinator.invocation.timestamp !== call.timestamp ||
     saved.record.coordinator.invocation.digest !== call.digest

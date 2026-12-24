@@ -21,6 +21,7 @@ import {
   hasBlockingQuestion,
   observedRepairWorkerSession,
   type RunRecord,
+  sameCoordinator,
   setVerifiedRepairTarget,
   type VerifiedRepairTarget,
   type WorkerRef,
@@ -754,7 +755,7 @@ export async function verifyPrRepairTarget(
   const initialRecord = initialRead.record;
   if (
     initialRecord.status !== "active" || initialRecord.recoveryPending !== undefined ||
-    initialRecord.coordinator.sessionId !== identity.sessionId ||
+    !sameCoordinator(initialRecord.coordinator, identity) ||
     initialRecord.coordinator.invocation?.messageId !== call.messageId ||
     initialRecord.coordinator.invocation.timestamp !== call.timestamp ||
     initialRecord.coordinator.invocation.digest !== call.digest
@@ -854,7 +855,7 @@ export async function verifyPrRepairTarget(
     }
     const currentRecord = currentRead.record;
     if (
-      currentRecord.coordinator.sessionId !== identity.sessionId ||
+      !sameCoordinator(currentRecord.coordinator, identity) ||
       currentRecord.coordinator.generation !== initialRecord.coordinator.generation ||
       currentRecord.coordinator.invocation?.messageId !== call.messageId ||
       currentRecord.coordinator.invocation.timestamp !== call.timestamp ||

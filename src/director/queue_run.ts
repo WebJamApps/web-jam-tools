@@ -15,7 +15,7 @@ import {
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { hasBlockingQuestion, type RunRecord } from "./record.ts";
+import { hasBlockingQuestion, type RunRecord, sameCoordinator } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
@@ -213,7 +213,7 @@ export async function refreshReviewQueue(
   let saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== identity.sessionId
+    !sameCoordinator(saved.record.coordinator, identity)
   ) {
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }

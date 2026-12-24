@@ -12,6 +12,7 @@ import {
   type Assignment,
   type HandoffRequest,
   type PendingQuestion,
+  sameCoordinator,
   type UsageLimit,
   type VerifiedRepairTarget,
 } from "./record.ts";
@@ -212,7 +213,7 @@ export async function verifyRunCandidate(
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
   if (
-    !("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId ||
+    !("record" in saved) || !sameCoordinator(saved.record.coordinator, coordinator) ||
     saved.record.status !== "active"
   ) {
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
@@ -832,7 +833,7 @@ export async function observeCodexHandoff(
   const { readCodexIdentity, readCodexSession } = await import("../shared/codex_running_model.ts");
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
-  if (!("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId) {
+  if (!("record" in saved) || !sameCoordinator(saved.record.coordinator, coordinator)) {
     throw new DirectorRefusal("unreadable", "The owned run cannot be read");
   }
   const assignment = activeAssignment(saved.record, key);

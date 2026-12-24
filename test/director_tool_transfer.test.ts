@@ -1,0 +1,347 @@
+/** Moving one run between a Codex and a Claude Code coordinator, in both directions. */
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  approvalApplies,
+  type RunRecord,
+  type RunScope,
+  type WorkerRef,
+} from "../src/director/record.ts";
+import { refreshDirectorDiscovery } from "../src/director/discovery_seam.ts";
+import { watchCoordinatorLimit } from "../src/director/limit_watch.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import { resumeAndReconcile } from "../src/director/recovery.ts";
+import {
+  claimAssignment,
+  type DirectorOptions,
+  recordApproval,
+  resumeRun,
+  startOrResumeRun,
+  startRun,
+  updateRun,
+  useApproval,
+} from "../src/director/run.ts";
+import { listRuns, readRun, saveRecord } from "../src/director/store.ts";
+import { urgentScopeFor } from "../src/director/urgent_selection.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { discoverFixture } from "./support/director_discovery_fixture.ts";
+import {
+  type DirectorFixture,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+
+const REPO = "WebJamApps/web-jam-tools";
+
+/** One session on one tool, which Josh can ask for work. */
+interface Host {
+  tool: "codex" | "claude-code";
+  id: string;
+  ask(args: string): Promise<void>;
+  options(extra?: Partial<DirectorOptions>): DirectorOptions;
+}
+
+/** Requests are ordered by the millisecond in which Josh sent them. */
+const later = () => new Promise<void>((resolve) => setTimeout(resolve, 3));
+
+async function codex(fx: DirectorFixture, id: string): Promise<Host> {
+  await fx.session(id);
+  return {
+    tool: "codex",
+    id,
+    ask: async (args) => {
+      await later();
+      await fx.invocation(id, args);
+    },
+    options: (extra) => fx.options(id, extra),
+  };
+}
+
+function claude(fx: DirectorFixture, id: string): Promise<Host> {
+  const session = new ClaudeSession(fx, id);
+  return Promise.resolve({
+    tool: "claude-code",
+    id,
+    ask: async (args) => {
+      await later();
+      await session.start(args);
+    },
+    options: (extra) => session.options(extra),
+  });
+}
+
+const DIRECTIONS = [["Codex", codex, "Claude Code", claude], [
+  "Claude Code",
+  claude,
+  "Codex",
+  codex,
+]] as const;
+
+const LINK = "https://github.com/WebJamApps/web-jam-tools/issues?q=is%3Aissue+state%3Aopen+" +
+  "label%3AOpus+field.priority%3AUrgent";
+const SCOPES: ReadonlyArray<[name: string, said: string, scope: RunScope]> = [
+  ["Epic", "epic 2352", { kind: "epic", repository: REPO, epic: 2352, goal: "Helium" }],
+  ["filtered Urgent queue", LINK, urgentScopeFor(REPO, "Opus issues", LINK)],
+  [
+    "ordered pull request list",
+    "prs web-jam-tools, oldest first",
+    { kind: "prs", repository: REPO, goal: "PRs", order: "oldest-first" },
+  ],
+];
+const WORKERS: readonly WorkerRef[] = [
+  { tool: "codex", model: "gpt-6.2-sol", effort: "high" },
+  { tool: "claude-code", model: "claude-sonnet-5-6", effort: "high", ultracode: false },
+  { tool: "agy", model: "claude-sonnet-5-6", effort: "high" },
+];
+
+async function saved(host: Host, runId: string): Promise<RunRecord> {
+  const run = await readRun(runId, host.options());
+  assert("record" in run);
+  return run.record;
+}
+
+const owner = ({ coordinator }: RunRecord) => [
+  coordinator.tool,
+  coordinator.sessionId,
+  coordinator.generation,
+];
+
+for (const [from, first, to, second] of DIRECTIONS) {
+  for (const [name, said, scope] of SCOPES) {
+    Deno.test(`a repeated ${name} request moves its run from ${from} to ${to} once and back`, () =>
+      withDirectorFixture(async (fx) => {
+        const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+        await a.ask(said);
+        const { runId } = await startRun(scope, a.options());
+        assertEquals(owner(await saved(a, runId)), [a.tool, SESSION_A, 1]);
+
+        await b.ask(said);
+        const moved = await startOrResumeRun(scope, b.options());
+        assert(moved.kind === "resumed");
+        assertEquals([moved.record.runId, ...owner(moved.record)], [runId, b.tool, SESSION_B, 2]);
+        // An answer that was lost is asked for again without another transfer.
+        await startOrResumeRun(scope, b.options());
+        assertEquals(owner(await saved(b, runId)), [b.tool, SESSION_B, 2]);
+
+        // The tool that lost the run cannot act on it or take it back with its old request.
+        await assertRejects(
+          () => updateRun(runId, (run) => run, a.options()),
+          Error,
+          "is coordinated by",
+        );
+        await assertRejects(() => startOrResumeRun(scope, a.options()), Error, "not newer");
+        assertEquals(owner(await saved(a, runId)), [b.tool, SESSION_B, 2]);
+
+        await a.ask(said);
+        await startOrResumeRun(scope, a.options());
+        const back = await saved(a, runId);
+        assertEquals(owner(back), [a.tool, SESSION_A, 3]);
+        assertEquals(back.previousCoordinators.map(({ tool }) => tool), [a.tool, b.tool]);
+        assertEquals((await listRuns(a.options())).length, 1);
+      }));
+
+    Deno.test(`${from} and ${to} asking for one ${name} at once leave the later request in control`, () =>
+      withDirectorFixture(async (fx) => {
+        const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+        await a.ask(said);
+        const { runId } = await startRun(scope, a.options());
+        await a.ask(said);
+        await b.ask(said);
+        const results = await Promise.allSettled([
+          startOrResumeRun(scope, b.options()),
+          startOrResumeRun(scope, a.options()),
+        ]);
+        assertEquals(results[0].status, "fulfilled");
+        const { coordinator, previousCoordinators } = await saved(b, runId);
+        assertEquals([coordinator.tool, coordinator.sessionId], [b.tool, SESSION_B]);
+        assertEquals(coordinator.generation, previousCoordinators.length + 1);
+        assertEquals((await listRuns(b.options())).length, 1);
+      }));
+  }
+
+  for (const worker of WORKERS) {
+    Deno.test(`a running ${worker.tool} worker is kept when its run moves from ${from} to ${to}`, () =>
+      withDirectorFixture(async (fx) => {
+        const [, said, scope] = SCOPES[0];
+        const limits = {
+          readAllowanceBalances: () =>
+            Promise.resolve({ codex: [0.9], claude: [0.9], "agy-claude-gpt": [0.9] }),
+          allowanceMinimums: { codex: 0.1, claude: 0.1, "agy-claude-gpt": 0.1 },
+          readNativeListing: () => Promise.resolve({}),
+        };
+        const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+        await a.ask(said);
+        const { runId } = await startRun(scope, a.options());
+        const work = { repository: REPO, number: 2355, skill: "work-issue" as const, worker };
+        await claimAssignment(runId, work, a.options(limits));
+        const [original] = (await saved(a, runId)).assignments;
+
+        await b.ask(said);
+        // Interrupted just after the new owner was saved.
+        await startOrResumeRun(scope, b.options({ markRecovery: true }));
+        const cut = await saved(b, runId);
+        assertEquals(owner(cut), [b.tool, SESSION_B, 2]);
+        await assertRejects(
+          () => claimAssignment(runId, { ...work, number: 2356 }, b.options(limits)),
+          Error,
+          "reconciliation",
+        );
+        const result = await resumeAndReconcile(runId, {
+          discover: discoverFixture,
+          plan: () =>
+            Promise.resolve({
+              places: 1,
+              active: [],
+              manual: [],
+              choices: {},
+              contributors: {},
+              reviewerSlots: {},
+              assignments: [],
+              waiting: [],
+              unavailable: [],
+              approvalRequired: [],
+              pendingDecisions: [],
+            } as never),
+          queue: {
+            pullRequests: {
+              open: () => Promise.resolve([]),
+              read: () => Promise.reject(new Error("unexpected")),
+              baseTip: () => Promise.reject(new Error("unexpected")),
+            },
+            inspect: () => Promise.reject(new Error("unexpected")),
+          },
+          inspect: () => Promise.resolve({ worker: "running", worktree: "none" }),
+        }, b.options(limits));
+        assert(result.kind === "reconciled");
+        assertEquals(owner(result.record), [b.tool, SESSION_B, 2]);
+        assertEquals(result.record.assignments, [original]);
+        await assertRejects(() => claimAssignment(runId, work, b.options(limits)));
+        await assertRejects(() => claimAssignment(runId, work, a.options(limits)));
+      }));
+  }
+
+  Deno.test(`approvals stay with a run that moves from ${from} to ${to}, and cannot be replayed`, () =>
+    withDirectorFixture(async (fx) => {
+      const [, said, scope] = SCOPES[0];
+      const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+      await a.ask(said);
+      const { runId } = await startRun(scope, a.options());
+      const wide = {
+        id: "for-the-run",
+        action: "expand-epic",
+        target: REPO,
+        scope: "run" as const,
+        sessionId: SESSION_A,
+        recordedAt: new Date().toISOString(),
+      };
+      const own = { ...wide, id: "for-the-session", scope: "session" as const };
+      await recordApproval(runId, wide, a.options());
+      await recordApproval(runId, own, a.options());
+      await b.ask(`resume ${runId}`);
+      await resumeRun(runId, b.options());
+      const request = { sessionId: SESSION_B, action: wide.action, target: REPO };
+      const after = await saved(b, runId);
+      assertEquals(after.approvals, [wide, own]);
+      assertEquals(approvalApplies(after, wide.id, request).applies, true);
+      assertEquals(approvalApplies(after, own.id, request).applies, false);
+      for (const old of [{ ...wide, id: "late" }, wide]) {
+        await assertRejects(
+          () => recordApproval(runId, old, a.options()),
+          Error,
+          "is coordinated by",
+        );
+      }
+      await useApproval(runId, wide.id, b.options());
+      await assertRejects(() => useApproval(runId, wide.id, b.options()), Error, "already used");
+      assertEquals(approvalApplies(await saved(b, runId), wide.id, request).applies, false);
+    }));
+
+  Deno.test(`one watcher is left after a run moves from ${from} to ${to}`, () =>
+    withDirectorFixture(async (fx) => {
+      const [, said, scope] = SCOPES[0];
+      const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+      await a.ask(said);
+      const { runId } = await startRun(scope, a.options());
+      const read: string[] = [];
+      const watch = (host: Host) => {
+        const { promise: ready, resolve } = Promise.withResolvers<void>();
+        let ended: string | undefined;
+        const done = watchCoordinatorLimit(runId, {
+          ...host.options(),
+          readSession: (id) => {
+            read.push(id);
+            return Promise.resolve("");
+          },
+          sleep: later,
+          ready: () => Promise.resolve(resolve()),
+        }).then((result) => ended = result);
+        return { ready, done, ended: () => ended };
+      };
+      const before = watch(a);
+      await before.ready;
+      await b.ask(said);
+      await startOrResumeRun(scope, b.options());
+      assertEquals(await before.done, "stopped");
+      read.length = 0;
+      const after = watch(b), extra = watch(b);
+      assertEquals(await Promise.race([after.done, extra.done]), "stopped");
+      await later();
+      assertEquals([after, extra].filter((item) => item.ended() === undefined).length, 1);
+      assertEquals([...new Set(read)], [SESSION_B]);
+      await updateRun(runId, (run) => ({ ...run, status: "paused" }), b.options());
+      await Promise.all([after.done, extra.done]);
+    }));
+
+  Deno.test(`one session ID on both ${from} and ${to} never proves ownership`, () =>
+    withDirectorFixture(async (fx) => {
+      const [, said, scope] = SCOPES[0];
+      const a = await first(fx, SESSION_A);
+      await a.ask(said);
+      const { runId } = await startRun(scope, a.options());
+      const same = await second(fx, SESSION_A);
+      await same.ask("status");
+      await assertRejects(
+        () => updateRun(runId, (run) => run, same.options()),
+        Error,
+        "is coordinated by",
+      );
+      await assertRejects(
+        () => refreshDirectorDiscovery(runId, discoverFixture, same.options()),
+        Error,
+        "The active owned run cannot be read",
+      );
+      await assertRejects(
+        () =>
+          refreshReviewQueue(
+            runId,
+            { inspect: () => Promise.reject(new Error("unexpected")) } as never,
+            undefined,
+            same.options(),
+          ),
+        Error,
+        "The active owned run cannot be read",
+      );
+      assertEquals(owner(await saved(a, runId)), [a.tool, SESSION_A, 1]);
+    }));
+}
+
+Deno.test("a run saved before Claude Code could coordinate moves there from Codex", () =>
+  withDirectorFixture(async (fx) => {
+    const [, said, scope] = SCOPES[0];
+    const a = await codex(fx, SESSION_A), b = await claude(fx, SESSION_B);
+    await a.ask(said);
+    const { runId } = await startRun(scope, a.options());
+    const legacy = await saved(a, runId);
+    delete legacy.coordinator.tool;
+    await saveRecord(legacy, a.options());
+    await b.ask(said);
+    await startOrResumeRun(scope, b.options());
+    const moved = await saved(b, runId);
+    assertEquals(owner(moved), ["claude-code", SESSION_B, 2]);
+    assertEquals(moved.previousCoordinators[0].sessionId, SESSION_A);
+    await assertRejects(
+      () => updateRun(runId, (run) => run, a.options()),
+      Error,
+      "is coordinated by",
+    );
+  }));
