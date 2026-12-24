@@ -72,6 +72,13 @@ import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { liveIdleEvidence } from "../src/director/idle_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
+import {
+  attestDraftHandover,
+  challengeDraftHandover,
+  githubHandoverSource,
+  type HandoverSource,
+  heldDraftNotices,
+} from "../src/director/draft_handover.ts";
 import { releaseDraft } from "../src/director/draft_release.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import {
@@ -208,6 +215,7 @@ interface CommandOptions {
   issuePrSource?: IssuePrSource;
   issueWorktreeSource?: IssueWorktreeSource;
   prAttributionSource?: PrAttributionSource;
+  handoverSource?: HandoverSource;
   queueSource?: QueueSource;
   repairCheckoutDependencies?: RepairCheckoutDependencies;
   prWorktreeSource?: PrWorktreeSource;
@@ -619,6 +627,8 @@ export async function directorCommand(
       recoveryInspect: options.recoveryInspect,
       repairPlace: options.repairCheckoutDependencies,
     });
+  const handoverSource = () =>
+    options.handoverSource ?? githubHandoverSource(options.pullRequests?.open);
   const queueSource = options.queueSource ??
     (isRunId(runId ?? "")
       ? startChecked(runId, githubQueueSource(runId, options.director, options.pullRequests))
@@ -908,6 +918,17 @@ export async function directorCommand(
       options.director,
       options.pullRequests,
       options.prAttributionSource,
+    );
+  }
+  if (command === "challenge-draft-handover" && rest.length === 1) {
+    return await challengeDraftHandover(rest[0], options.director, handoverSource());
+  }
+  if (command === "attest-draft-handover" && rest.length === 1) {
+    return await attestDraftHandover(
+      rest[0],
+      options.assessmentInput,
+      options.director,
+      handoverSource(),
     );
   }
   if (command === "claude-usage" && rest.length === 0) {
@@ -1392,12 +1413,19 @@ export async function directorCommand(
   }
   if (command === "queue" && rest.length === 1) {
     if (!queueSource) throw new Error("Queue inspection requires verified evidence");
-    return await refreshReviewQueue(
+    const queue = await refreshReviewQueue(
       rest[0],
       queueSource,
       options.queueLimit,
       options.director,
     );
+    const notices = await heldDraftNotices(
+      rest[0],
+      queue.items,
+      options.director,
+      handoverSource(),
+    );
+    return notices.length ? { ...queue, notices } : queue;
   }
   if (command === "complete-prs" && rest.length === 1) {
     if (!queueSource) throw new Error("Final verification requires verified PR evidence");
@@ -1799,6 +1827,8 @@ export async function directorCommand(
     'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
     'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
     "release-draft <repo> <pr> (the draft's own author)",
+    "challenge-draft-handover <run-id>",
+    'attest-draft-handover <run-id> (stdin: {"digest":"...","messageId":"...","fits":[<pr>,...]})',
     "claude-usage",
     "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
@@ -1902,6 +1932,7 @@ if (import.meta.main) {
         "attest-stale",
         "attest-transfer",
         "attest-pr-authors",
+        "attest-draft-handover",
         "attest-small-fix",
       ]
         .includes(Deno.args[0])

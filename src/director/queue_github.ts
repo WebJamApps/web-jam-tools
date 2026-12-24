@@ -109,13 +109,16 @@ async function packageVersion(run: QueueRead, repo: string, ref: string): Promis
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-/** A draft additionally requires the checkout that its verified author released. */
+/**
+ * A draft additionally requires the checkout that its verified author released, or every checkout
+ * that was checked when Josh handed it over. There can be none left.
+ */
 async function localOwnership(
   run: QueueRead,
   pr: PullRequest,
   headBranch: string,
   home: string,
-  stoppedCheckout?: string,
+  stoppedCheckout?: string | string[],
   claimedCheckout?: string,
   stoppedRepairCheckout?: string,
   claimedCheckoutHead?: string,
@@ -161,10 +164,15 @@ async function localOwnership(
       record.includes(`branch refs/heads/fix-pr/${pr.number}`) &&
       record.includes(`HEAD ${claimedCheckoutHead ?? pr.head}`)
     ) return true;
+    const path = record[0].slice("worktree ".length);
     if (
-      stoppedCheckout && record.includes(`worktree ${stoppedCheckout}`) &&
+      stoppedCheckout && [stoppedCheckout].flat().includes(path) &&
       record.includes(`branch refs/heads/${headBranch}`)
-    ) return await clean(stoppedCheckout);
+    ) {
+      const gone = Array.isArray(stoppedCheckout) &&
+        record.some((field) => field.startsWith("prunable"));
+      return gone || await clean(path);
+    }
     if (
       stoppedRepairCheckout && record.includes(`worktree ${stoppedRepairCheckout}`) &&
       record.includes(`branch refs/heads/fix-pr/${pr.number}`)
@@ -182,7 +190,7 @@ export async function githubQueueFacts(
   record: RunRecord,
   home: string,
   run: QueueRead = runRead,
-  stoppedCheckout?: string,
+  stoppedCheckout?: string | string[],
   claimedCheckout?: string,
   stoppedRepairCheckout?: string,
   claimedCheckoutHead?: string,

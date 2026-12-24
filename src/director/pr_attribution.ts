@@ -32,6 +32,7 @@ export interface PrAttributionSource {
   read(ref: IssueRef): Promise<PrAttributionFacts>;
   label(author: string): Promise<string>;
 }
+export const JUDGE_AGAIN = "its contributors have to be judged again";
 /** The coordinator has not yet judged who wrote the pull request as it stands now. */
 export class ContributorJudgmentError extends Error {}
 
@@ -398,7 +399,7 @@ export async function releasedDraftCheckout(
     saved.sessionId !== current.provenance.sessionId || saved.digest !== current.digest ||
     current.facts.baseTip !== baseTip || current.facts.head !== pr.head ||
     current.facts.baseBranch !== pr.baseBranch
-  ) throw new DraftHold("its contributors have to be judged again");
+  ) throw new DraftHold(JUDGE_AGAIN);
   if (saved.unknownCommits?.length) throw new DraftHold("the author of a commit is unknown");
   // Its latest commit can be a fix, signed in a comment by a different author.
   const latest = verifyJudgments(saved.contributors, current)
