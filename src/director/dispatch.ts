@@ -263,15 +263,19 @@ async function claimIssue(
   options: IssueLaunchChecks,
   verifyWorker: () => Promise<void>,
 ) {
-  const preflight = async (pending?: PendingReservationRef) => {
+  const preflight = async (pending?: PendingReservationRef, reserved?: string) => {
     await verifyWorker();
     if (!options.beforeLaunch) {
       throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
     }
     const reviewer = await options.beforeLaunch(pending) || request.issueReviewer;
-    if (request.worker.tool !== "codex") {
-      const allowance = reviewer ? reviewerAllowanceFor(reviewer) : "codex";
-      if (!allowance) throw new DirectorRefusal("conflict", "Unknown review allowance");
+    if (pending && reviewer !== reserved) {
+      throw new DirectorRefusal("conflict", "The independent reviewer changed before launch");
+    }
+    const allowance = reviewer ? reviewerAllowanceFor(reviewer) : "codex";
+    if (!allowance) throw new DirectorRefusal("conflict", "Unknown review allowance");
+    // A Codex worker's own check already covers a Codex review.
+    if (request.worker.tool !== "codex" || allowance !== "codex") {
       const report = options.reviewerCapacity
         ? { status: await options.reviewerCapacity(allowance), invalid: false }
         : await inspectOperatorCapacity(runId, allowance, options.director);
@@ -294,12 +298,12 @@ async function claimIssue(
     requireCandidate: true,
   });
   try {
-    const confirmedReviewer = await runPass(() =>
-      preflight({ runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker })
+    await runPass(() =>
+      preflight(
+        { runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker },
+        reviewer,
+      )
     );
-    if (confirmedReviewer !== reviewer) {
-      throw new DirectorRefusal("conflict", "The independent reviewer changed before launch");
-    }
   } catch (error) {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
     throw error;

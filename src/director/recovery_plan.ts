@@ -157,8 +157,15 @@ export function liveRecoveryPlan(
         choice.effort === assignment.worker.effort && choice.eligible && choice.reviewerEligible &&
         pairAvailable(choice)
       ) && await stale(assignment);
-    return !!label && !!allowance && (eligible || fallback || triaged) &&
-      await capacity(allowance) === "available";
+    if (!label || !allowance || !(eligible || fallback || triaged)) return false;
+    // A worker that never started can still wait for its review; one underway keeps its place.
+    const needed = assignment.status === "intended"
+      ? assignmentAllowances(assignment, routingIntent?.reviewer) ?? []
+      : [];
+    for (const name of new Set([allowance, ...needed])) {
+      if (await capacity(name) !== "available") return false;
+    }
+    return true;
   };
 }
 

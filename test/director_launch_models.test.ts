@@ -11,6 +11,7 @@ import {
   CODEX_LABELS,
   CURRENT_CLAUDE_LABELS,
   directorModels,
+  exactReviewer,
   launchLabel,
 } from "../src/director/launch_models.ts";
 import { modelIdentity } from "../src/director/model_identity.ts";
@@ -44,6 +45,22 @@ Deno.test("recorded model names are independent of current tool and review avail
       assertEquals(launchLabel(candidate, name), candidate === tool ? label : undefined, name);
     }
   }
+});
+
+Deno.test("a reviewer's name settles its exact model, or nothing when several models carry it", () => {
+  for (
+    const [name, model] of [
+      ["Opus", "claude-opus-5-6"],
+      ["neon", "gemini-4-neon-high"],
+      ["Astra", "gpt-6.3-astra"],
+      ["claude-sonnet-5-6", "claude-sonnet-5-6"],
+      ["claude-sonnet-5-5-high", "claude-sonnet-5-5-high"],
+      ["Sonnet"],
+      ["Sol"],
+      ["claude-opus-5-5"],
+      ["Josh"],
+    ] as const
+  ) assertEquals(exactReviewer(name), model, name);
 });
 
 Deno.test("a hold covers every effort of its agy model and an available model keeps them all", () => {

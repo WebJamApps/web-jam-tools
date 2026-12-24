@@ -116,6 +116,24 @@ Deno.test("relabelled started work remains in the review queue and recovery chec
       () => Promise.resolve({ issue, clear: true }),
     );
     assertEquals(await check(saved.record, key), true);
+    // A launch that never started waits for its reviewer's allowance; a running worker goes on.
+    const withoutReview = liveRecoveryPlan(
+      run.runId,
+      producer,
+      () => Promise.resolve(evidence),
+      queue,
+      (name) => Promise.resolve(name === "agy-gemini" ? "exhausted" : "available"),
+      options,
+      undefined,
+      () => Promise.resolve({ issue, clear: true }),
+    );
+    const reviewed = structuredClone(saved.record);
+    issue.labels = ["Terra"];
+    reviewed.assignments[0].issueReviewer = "gemini-4-neon-high";
+    assertEquals(await withoutReview(reviewed, key), true);
+    reviewed.assignments[0].status = "intended";
+    assertEquals(await withoutReview(reviewed, key), false);
+    assertEquals(await check(reviewed, key), true);
     issue.labels = ["Neon"];
     assertEquals(await check(saved.record, key), false);
     issue.labels = [];

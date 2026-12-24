@@ -43,6 +43,7 @@ import {
   safeHistoryError,
 } from "./pr_history.ts";
 import { githubExistingBranches, hasPostMergeManualStep } from "./readiness.ts";
+import { modelIdentity } from "./model_identity.ts";
 import { allowanceForWorker, isActive, type WorkerTool } from "./record.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { listRuns } from "./store.ts";
@@ -292,7 +293,8 @@ async function nativeListingDigest(listing: NativeListing): Promise<string> {
   return await invocationDigest(JSON.stringify(entries));
 }
 
-function computeReviewerSlots(
+/** How many more assignments this allowance covers. Undefined when no window was measured. */
+function allowanceRoom(
   allowance: Allowance,
   capacities: PlanningCapacities,
   minimums: Partial<Record<Allowance, number>>,
@@ -301,9 +303,8 @@ function computeReviewerSlots(
     minimums: Record<Allowance, number>;
     unsized: Record<Allowance, number>;
   },
-  maxPlaces: number,
   windowLabels?: string[],
-): number {
+): number | undefined {
   const cap = capacities[allowance];
   if (cap.status === "exhausted") return 0;
   if (cap.status === "available") {
@@ -326,9 +327,9 @@ function computeReviewerSlots(
     const minAvail = Math.min(
       ...cap.remaining.map((amount) => amount - (reserved.minimums[allowance] ?? 0)),
     );
-    return Math.max(0, Math.min(maxPlaces, Math.floor((minAvail + 1e-9) / req)));
+    return Math.max(0, Math.floor((minAvail + 1e-9) / req));
   }
-  return Math.max(0, Math.min(maxPlaces, DIRECTOR_TERMINAL_LIMIT));
+  return undefined;
 }
 
 function validInput(input: unknown): input is PlanJudgments {
@@ -845,7 +846,8 @@ export async function readAssessedPlan(
   }
   const choices: Record<string, PlanChoice[]> = {},
     contributors: Record<string, string[]> = {},
-    reviewerSlots: Record<string, number> = {};
+    reviewerSlots: Record<string, number> = {},
+    allowanceSlots: Partial<Record<Allowance, number>> = {};
   // An operator report alone gives no windows to size an estimate against; launch refuses that.
   const windowsUnread = (allowance: Allowance | undefined) =>
     allowance === "claude-code" && !!saved.minimums[allowance] &&
@@ -891,17 +893,23 @@ export async function readAssessedPlan(
     });
     if (!allowance || !availableReviewer(choice.reviewer)) continue;
     const reviewerAllowance = reviewerAllowanceFor(choice.reviewer);
-    // Only native Codex handoffs carry a Claude Code review reservation.
-    const reviewer = reviewerAllowance === "claude-code" ? "Opus" : choice.reviewer;
+    const reviewer = modelIdentity(choice.reviewer) === "opus" ? "Opus" : choice.reviewer;
     contributors[choice.key] = [];
-    reviewerSlots[reviewer] = reviewerAllowance
-      ? computeReviewerSlots(
-        reviewerAllowance,
+    for (const name of new Set([allowance, ...reviewerAllowance ? [reviewerAllowance] : []])) {
+      const room = allowanceRoom(
+        name,
         current.capacities,
         saved.minimums,
         reserved,
+        windowLabelsFor(name),
+      );
+      if (room !== undefined) allowanceSlots[name] = room;
+    }
+    reviewerSlots[reviewer] = reviewerAllowance
+      ? Math.min(
         saved.places,
-        windowLabelsFor(reviewerAllowance),
+        DIRECTOR_TERMINAL_LIMIT,
+        allowanceSlots[reviewerAllowance] ?? Infinity,
       )
       : 0;
     const workerFit = evaluate(allowance);
@@ -919,8 +927,7 @@ export async function readAssessedPlan(
       // individual allowance actually falls short for the wait reason.
       workerAvailable: workerFit.fits,
       reviewerAvailable: !!reviewerFit?.fits &&
-        (reviewerAllowance !== "claude-code" ||
-          (choice.tool === "codex" && !!saved.minimums[reviewerAllowance])),
+        (reviewerAllowance !== "claude-code" || !!saved.minimums[reviewerAllowance]),
     });
   }
   for (const [key, list] of Object.entries(choices)) {
@@ -938,6 +945,7 @@ export async function readAssessedPlan(
     contributors,
     choices,
     reviewerSlots,
+    allowanceSlots,
     ...(Object.keys(pendingReasons).length ? { pendingReasons } : {}),
     ...(terminalReport.waitReason ? { waitPlaceDetail: terminalReport.waitReason } : {}),
     ...(Object.keys(allowanceDiagnostics).length ? { allowanceDiagnostics } : {}),

@@ -1,5 +1,7 @@
 /** Recheck the whole plan and merge queue immediately before a new issue handoff. */
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
+import { reviewerAllowanceFor } from "./capacity_plan.ts";
+import { exactReviewer } from "./launch_models.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { planDiscovery, type PlanEvidence } from "./plan.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
@@ -53,10 +55,11 @@ export async function verifyNewWorkPolicy(
     const workerDiag = workerAllowance
       ? evidence.allowanceDiagnostics?.[workerAllowance]
       : undefined;
-    const codexDiag = evidence.allowanceDiagnostics?.codex;
+    const reviewAllowance = candidate?.choice && reviewerAllowanceFor(candidate.choice.reviewer);
+    const reviewDiag = evidence.allowanceDiagnostics?.[reviewAllowance ?? "codex"];
     const detail = candidate?.waitDetail ??
       (workerDiag && !workerDiag.fits ? workerDiag.detail : undefined) ??
-      (codexDiag && !codexDiag.fits ? codexDiag.detail : undefined) ??
+      (reviewDiag && !reviewDiag.fits ? reviewDiag.detail : undefined) ??
       (candidate?.status === "waiting" ? candidate.reason : undefined);
     throw new DirectorRefusal(
       "conflict",
@@ -84,6 +87,7 @@ export async function verifyNewWorkPolicy(
   if (!queue.mayAssignNewIssues) {
     throw new DirectorRefusal("conflict", "The review queue is at its limit or unreadable");
   }
+  // The exact model keeps the tool and version that this capacity was reserved for.
   const reviewer = candidate.choice.reviewer;
-  return modelIdentity(reviewer) === "sonnet" ? reviewer : modelIdentity(reviewer)!;
+  return exactReviewer(reviewer) ?? modelIdentity(reviewer)!;
 }
