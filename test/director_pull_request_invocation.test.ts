@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { codexSkillCall } from "../hooks/lib/codex_session_reader.ts";
-import { invocationMatchesScope } from "../src/director/invocation.ts";
+import { invocationMatchesScope, unsupportedEpicRepository } from "../src/director/invocation.ts";
 import {
   parsePullRequestInvocation,
   PullRequestRefusal,
@@ -62,6 +62,15 @@ const ORDERED_REQUESTS = [
   `$director prs web-jam-tools oldest first because ${REMARK}`,
   "$director prs web-jam-tools oldest first (another Codex session is fixing the wording)",
   "$director prs web-jam-tools oldest first -- I’m fixing the wording in a separate terminal",
+  "$director prs web-jam-tools start with the oldest first",
+  "$director prs web-jam-tools let's start with the oldest and work to the newest",
+  "$director prs web-jam-tools go ahead and sort oldest first",
+  "$director prs web-jam-tools from the oldest one to the newest one",
+  "$director prs web-jam-tools start with the oldest\npull request",
+  "$director prs web-jam-tools work on them, starting from the oldest",
+  "$director prs web-jam-tools, handle all of the open pull requests in oldest to newest order",
+  "$director prs web-jam-tools oldest first\n\nThe other Claude session is still working on this.",
+  "$director all open pull requests in web-jam-tools from the oldest PR to the newest PR",
 ];
 
 const UNORDERED_REQUESTS = [
@@ -75,6 +84,8 @@ const UNORDERED_REQUESTS = [
   "$director please work on all open pull requests in web-jam-tools",
   "$director prs web-jam-tools please work on all of them",
   `$director prs web-jam-tools -- ${REMARK}`,
+  "$director prs web-jam-tools -- I have another session open",
+  "$director prs web-jam-tools -- there's another terminal running",
 ];
 
 /** Each request with the part its refusal must name. */
@@ -94,6 +105,56 @@ const REFUSED: [string, string][] = [
   ["$director prs web-jam-tools first one", '"first one"'],
   ["$director prs web-jam-tools oldest first by Opus", '"oldest first by Opus"'],
   ["$director prs web-jam-tools label:bug", '"label:bug"'],
+  // A limit beside or inside the order.
+  ["$director prs web-jam-tools oldest first, do one", '"do one"'],
+  ["$director prs web-jam-tools do one, oldest first", '"do one"'],
+  ["$director prs web-jam-tools oldest first, one PR", '"one PR"'],
+  ["$director prs web-jam-tools oldest first -- take one", '"take one"'],
+  ["$director prs web-jam-tools oldest first do one", '"oldest first do one"'],
+  ["$director prs web-jam-tools work one, oldest first", '"work one"'],
+  ["$director prs web-jam-tools start with the oldest, then do one", '"then do one"'],
+  ["$director prs web-jam-tools work the oldest one and then the newest one", "Director cannot"],
+  ["$director prs web-jam-tools oldest two first", '"oldest two first"'],
+  ["$director prs web-jam-tools oldest to newest, one", '"one"'],
+  ["$director prs web-jam-tools oldest to newest one", '"oldest to newest one"'],
+  ["$director prs web-jam-tools oldest to newest\none", '"one"'],
+  ["$director prs web-jam-tools oldest to newest -one", '"oldest to newest -one"'],
+  ["$director prs web-jam-tools start with the oldest, one PR", '"one PR"'],
+  ["$director prs web-jam-tools oldest first (dry run)", '"dry run"'],
+  // Two orders, whichever comes first.
+  ["$director prs web-jam-tools start with the newest, oldest first", "conflicting orders"],
+  ["$director prs web-jam-tools oldest first, start with the newest", "conflicting orders"],
+  ["$director prs web-jam-tools start with the oldest, newest first", "conflicting orders"],
+  ["$director prs web-jam-tools begin at the latest\nearliest first", "conflicting orders"],
+  ["$director prs web-jam-tools start with the newest oldest first", "conflicting orders"],
+  ["$director prs web-jam-tools oldest to newest -- newest to oldest", "conflicting orders"],
+  ["$director prs web-jam-tools work newest to oldest", "not the newest first"],
+  // An instruction beside or inside the remark about another session.
+  ...["just list them", "stand down", "hold", "do one", "leave them", "review only"].flatMap(
+    (order): [string, string][] => [
+      [`$director prs web-jam-tools -- I have another session working on this, ${order}`, order],
+      [`$director prs web-jam-tools -- I have another session working on this ${order}`, order],
+      [`$director prs web-jam-tools -- the other session is running, ${order}`, order],
+      [`$director prs web-jam-tools -- the other session is running ${order}`, order],
+      [`$director prs web-jam-tools -- the other session is running so ${order}`, order],
+      [`$director prs web-jam-tools -- ${order}, the other session is running`, order],
+      [`${REPORTED[1]}, ${order}`, order],
+      [`${REPORTED[1]} ${order}`, order],
+    ],
+  ),
+  // An Epic in a qualifier does not make it an Epic request.
+  [
+    "$director pull requests for Web Jam Tools -- only those linked to this epic",
+    '"only those linked to this epic"',
+  ],
+  ["$director prs web-jam-tools for epic 2352", '"for epic 2352"'],
+  ["$director the Web Jam Tools pull requests linked to the epic", '"linked to the epic"'],
+  ["$director work on all open pull requests in web-jam-tools for the epic", '"for the epic"'],
+  ["$director pull requests in epic 2352", "Which repository do you mean?"],
+  ["$director every open pull request in web-jam-tools for this epic", "does not name"],
+  ["$director review the pull requests in web-jam-tools for this epic", "does not name"],
+  ["$director only the pull requests for the epic", "does not name"],
+  ["$director just the PRs linked to this epic", "does not name"],
   [`$director ${LIST} ${LIST}`, "second link"],
   ["$director prs web-jam-tools -- let the other session do half", "let the other session"],
   ["$director prs web-jam-tools -- I want another session to do it", "I want another session"],
@@ -194,10 +255,68 @@ Deno.test("an Epic can still be described by the pull requests it concerns", () 
       "work on the epic about pull request reviews in web-jam-tools",
       `epic for https://github.com/${TOOLS}/pull/2442`,
       "Director pull request repairs",
+      "the pull request review epic in web-jam-tools",
+      "work on the pull request epic",
+      "the epic for pull requests in web-jam-tools",
     ]
   ) assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
   assertEquals(invocationMatchesScope(`epic ${LIST}`, EPIC_SCOPE), false);
 });
+
+Deno.test("an Epic request keeps the owner and repository that Josh typed", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
+    const start = () => directorCommand(["start-epic", TOOLS, "2352", "Epic"], { director });
+    for (
+      const [args, named] of [
+        ["epic 2352 in Other/web-jam-tools", "Other/web-jam-tools"],
+        ["epic #2352 in the Other/Web-Jam-Tools repo", "Other/Web-Jam-Tools"],
+        ["epic 2352, Other/web-jam-tools", "Other/web-jam-tools"],
+        ["please work on epic 2352 in Other/web-jam-tools.", "Other/web-jam-tools"],
+        ["the Other/web-jam-tools epic about the coordinator", "Other/web-jam-tools"],
+        ["epic 2352 in https://github.com/Other/web-jam-tools", "Other/web-jam-tools"],
+        ["epic 2352 in WebJamApps/unknown", "WebJamApps/unknown"],
+        ["epic 2352 Other/unknown", "Other/unknown"],
+        ["epic in Other/unknown about reviews", "Other/unknown"],
+        ["epic 2352 in unknown-repo", "unknown-repo"],
+        ["epic 2352 from Other/unknown", "Other/unknown"],
+        ["epic 2352 at github.com/Other/web-jam-tools", "Other/web-jam-tools"],
+        ["epic 2352 in the backend repo", "backend repo"],
+        ["epic Other/web-jam-tools#2352", "Other/web-jam-tools"],
+        ["epic 2352 in web-jam-tools-extra, please", "web-jam-tools-extra"],
+        ["epic 2352 in Web Jam Toolbox", "Web Jam Toolbox"],
+      ]
+    ) {
+      assertEquals(unsupportedEpicRepository(args), named, args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
+      await fx.invocation(SESSION_A, args);
+      await assertRejects(start, Error, `Which repository do you mean? Director does not`, args);
+    }
+    assertEquals(await listRuns(director), []);
+    for (
+      const args of [
+        "epic 2352",
+        "epic 2352 in web-jam-tools",
+        "epic 2352 in the WebJamApps/web-jam-tools repo",
+        "epic 2352 in webjamapps/WEB-JAM-TOOLS, please",
+        "epic 2352 in https://github.com/WebJamApps/web-jam-tools",
+        "epic https://github.com/WebJamApps/web-jam-tools/issues/2352",
+        "epic 2352 in https://github.com/WebJamApps/web-jam-tools/issues/2352",
+        "epic WebJamApps/web-jam-tools#2352",
+        "epic 2352 in order, one at a time",
+        "epic 2352 for the CI/CD cleanup",
+        "epic 2352 in the design document",
+        "epic 2352 on CI/CD cleanup",
+        "epic CI/CD cleanup in the coordinator",
+        "the epic in the design about src/director and tests",
+        "epic for ~/WebJamApps/web-jam-tools hooks",
+      ]
+    ) {
+      assertEquals(unsupportedEpicRepository(args), undefined, args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
+    }
+  }));
 
 Deno.test("a quoted transcript or discussion is not a request", () => {
   for (const message of REPORTED) {

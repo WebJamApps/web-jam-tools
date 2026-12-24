@@ -2,6 +2,7 @@
 import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
 import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
 import type { RunScope } from "./record.ts";
+import { ACTIVE_REPOS, REPO_OWNER } from "../shared/repos.ts";
 import {
   concernsPullRequests,
   leadingRepository,
@@ -58,6 +59,45 @@ export function sameInvocation(a: DirectorInvocation, b: DirectorInvocation): bo
     a.timestamp === b.timestamp && a.digest === b.digest;
 }
 
+/** Words after "epic 2352 in" that say how to work it, not where it is. */
+const NOT_A_PLACE = /^(?:full|order|parallel|progress|sequence|turn)\b/i;
+const EPIC_PLACE = new RegExp(
+  "\\bepic(\\s+#?\\d+)?[\\s,]+(?:(?:(in|from|at)|for|on|of)\\s+)?(the\\s+)?" +
+    "<?(?:(?:https?:\\/\\/)?(?:www\\.)?github\\.com\\/)?(\\S.*)",
+  "is",
+);
+
+/**
+ * The repository that an Epic request names but Director does not support, such as another owner's
+ * copy. Josh has to say which one he means. A free-text description names none.
+ */
+export function unsupportedEpicRepository(args: string): string | undefined {
+  const supported = new Set(ACTIVE_REPOS.map((repo) => repo.toLowerCase()));
+  // Another owner's copy of a supported repository is never a description, wherever it stands.
+  for (
+    const [, owner, repo] of args.matchAll(
+      /(?:^|[\s("'`<,]|github\.com\/)(?!(?:www\.)?github\.com\/)([\w.-]+)\/([\w-]+(?:\.[\w-]+)*)/gi,
+    )
+  ) {
+    if (supported.has(repo.toLowerCase()) && owner.toLowerCase() !== REPO_OWNER.toLowerCase()) {
+      return `${owner}/${repo}`;
+    }
+  }
+  const place = EPIC_PLACE.exec(args);
+  if (!place) return;
+  const [, number, inside, article, rest] = place;
+  // A supported name, or an issue that the scope check compares itself.
+  if (leadingRepository(rest) || /^[\w.-]+\/[\w.-]+(?:#|\/(?:issues|pull)\/)\d/.test(rest)) return;
+  const name = /^[\w.-]+\/[\w.-]*\w/.exec(rest)?.[0];
+  if (name && (inside || (number && /^[\s.,;:!?)>/]*$/.test(rest.slice(name.length))))) return name;
+  // "epic 2352 in unknown-repo" names a place, but "in the design" describes one.
+  const words = /^[^,;:!?()\n]*?(?=\.(?:\s|$)|\s-|[,;:!?()\n]|$)/.exec(rest)?.[0].trim() ?? "";
+  return number && inside?.toLowerCase() === "in" && !NOT_A_PLACE.test(rest) &&
+      (!article || /\brepo(?:sitory)?$/i.test(words))
+    ? words
+    : undefined;
+}
+
 /** Reject explicit contradictions without guessing what a free-text Epic description means. */
 export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   if (quotesDirectorCommand(args)) return false;
@@ -72,6 +112,7 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   }
   // A pull request list, even one that cannot be read, never starts an Epic or Urgent run.
   if (concernsPullRequests(args)) return false;
+  if (scope.kind === "epic" && unsupportedEpicRepository(args)) return false;
   if (scope.kind === "urgent" && scope.selection) {
     // The saved filter and worker restriction must be exactly what the human typed.
     try {

@@ -118,6 +118,7 @@ import {
   namesResume,
   readDirectorInvocation,
   sameInvocation,
+  unsupportedEpicRepository,
 } from "./invocation.ts";
 
 export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
@@ -533,6 +534,13 @@ export function startRun(scope: RunScope, options: DirectorOptions = {}): Promis
     const call = await invocation(identity, options);
     if (/^resume(?:\s|$)/i.test(call.arguments.trim())) {
       throw new DirectorRefusal("conflict", "A resume invocation cannot start a new run");
+    }
+    const unsupported = scope.kind === "epic" && unsupportedEpicRepository(call.arguments);
+    if (unsupported) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Which repository do you mean? Director does not support "${unsupported}". Nothing was started.`,
+      );
     }
     if (!invocationMatchesScope(call.arguments, scope)) {
       throw new DirectorRefusal("conflict", "The requested Director scope contradicts this run");
