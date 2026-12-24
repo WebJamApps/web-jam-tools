@@ -895,9 +895,16 @@ export async function directorCommand(
     if (command === "prepare-repair-reassignment") {
       return await prepareRepairReassignment(runId, pickup, dir, sources);
     }
-    const recheck = () => checkPreparedRepairReassignment(runId, rest[1], pickup, dir, sources);
+    const recheck = async () => {
+      await checkPreparedRepairReassignment(runId, rest[1], pickup, dir, sources);
+    };
     if (command === "reconcile-repair-reassignment") {
-      await verifyReassignmentIntent(runId, rest[1], recheck, dir);
+      await verifyReassignmentIntent(
+        runId,
+        rest[1],
+        () => checkPreparedRepairReassignment(runId, rest[1], pickup, dir, sources, true),
+        dir,
+      );
       return { reconciled: true };
     }
     return await launchOpusTransfer(runId, rest[1], {
@@ -1123,8 +1130,8 @@ export async function directorCommand(
             stopped: options.transferStopped,
             fingerprint: options.fingerprint,
             director: options.director,
-            recheckReassignment: (transferId) =>
-              checkPreparedRepairReassignment(
+            recheckReassignment: async (transferId) => {
+              await checkPreparedRepairReassignment(
                 rest[0],
                 transferId,
                 transferPickup!,
@@ -1137,7 +1144,9 @@ export async function directorCommand(
                   workerStopped: options.transferStopped,
                   ...options.reassignmentSources,
                 },
-              ),
+                true,
+              );
+            },
           });
         }),
       }, options.director)
