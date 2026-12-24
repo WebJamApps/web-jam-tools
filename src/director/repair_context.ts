@@ -6,6 +6,7 @@ import {
   assignmentKey,
   observedRepairWorkerSession,
   type RunRecord,
+  sameCoordinator,
 } from "./record.ts";
 import { listRuns, readRun, type StoreOptions } from "./store.ts";
 import { type CoordinatorCheckOptions, verifyCoordinator } from "./identity.ts";
@@ -13,9 +14,14 @@ import type { readCodexSession } from "../shared/codex_running_model.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { type RepairTarget, verifyRepairAssignment } from "./repair_authority.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
-import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
+import { humanMessages, latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
+import {
+  invocationDigest,
+  invocationMatchesScope,
+  type ListRequest,
+  verifyListRequest,
+} from "./invocation.ts";
 import { verifyLinkedAction } from "./issue_pr_links.ts";
-import { invocationDigest, invocationMatchesScope } from "./invocation.ts";
 
 export interface RepairContextOptions extends StoreOptions, CoordinatorCheckOptions {
   /** Injection is for isolated tests; production uses the recorded human session. */
@@ -35,6 +41,8 @@ export interface VerifiedDirectorRepair {
   workerAuthor: string;
   workerSession: string;
   worktree: string;
+  /** For a pull request run, the request from Josh that authorizes it, with any later limit. */
+  listRequest?: ListRequest;
 }
 
 async function sameCanonicalPath(
@@ -63,7 +71,10 @@ export async function verifyDirectorRepair(
     throw new Error("An unattended session cannot authorize a Director repair");
   }
   const injected = await options.readSession?.({ env: options.env });
-  const call = latestHumanSkillCall(injected?.text ?? await readHumanMessages(identity, options));
+  const messages = injected
+    ? humanMessages(injected.text)
+    : await readHumanMessages(identity, options);
+  const call = latestHumanSkillCall(messages);
   if (
     (injected && injected.threadId !== identity.sessionId) || !call || call.cancelled ||
     call.name.split(":").at(-1) !== "director"
@@ -92,6 +103,15 @@ export async function verifyDirectorRepair(
   ) {
     throw new Error("The Director coordinator generation changed");
   }
+  const listRequest = read.record.scope.kind === "prs"
+    ? await verifyListRequest(
+      read.record,
+      (owner) =>
+        sameCoordinator(owner, identity)
+          ? Promise.resolve(messages)
+          : readHumanMessages({ tool: owner.tool ?? "codex", sessionId: owner.sessionId }, options),
+    )
+    : undefined;
   const key = assignmentKey(target.repository, target.assignmentNumber, target.assignmentKind);
   const assignment = activeAssignment(read.record, key);
   const workerSession = observedRepairWorkerSession(
@@ -192,5 +212,6 @@ export async function verifyDirectorRepair(
     workerAuthor,
     workerSession,
     worktree: canonicalWorktree,
+    ...(listRequest ? { listRequest } : {}),
   };
 }
