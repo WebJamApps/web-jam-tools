@@ -30,7 +30,7 @@
 #   --director-handoff  A standalone Codex author can release a newly opened draft to Director.
 #                   Requires a guarded push first. Verifies the remote and records the publication
 #                   in the local Git directory. Cannot be combined with --update.
-#   --author        Required on Claude Code. e.g. "Claude Code — Opus", "agy — Gemini Flash",
+#   --author        Required on Claude Code. e.g. "Claude Code — Opus", "agy — Gemini Helium",
 #                   "Claude Code — Sonnet 5.6". Lands in the footer so Josh can track per-model
 #                   quality. MUST name a model on the ROSTER list maintained near
 #                   the top of this script (web-jam-tools#190) — models routinely
@@ -176,7 +176,6 @@ usage() {
 # format is "<tool> — <model>" (e.g. "Claude Code — Sonnet 5.6" — the tool name
 # already says "Claude", so the model half doesn't repeat it).
 ROSTER=(
-  "Gemini Hydrogen"
   "Gemini Neon"
   "Gemini Carbon"
   # Sonnet is versioned because the two releases rank differently: 5.5 signs agy work and
@@ -200,6 +199,14 @@ ROSTER=(
   # reviews; takes no audio. Replaced the 6.2 release (web-jam-tools#2119).
   "GPT-6.3 Astra"
 )
+# Helium and Hydrogen each sign only while the generated model list names them (tier-order design,
+# "Replacing the Hydrogen label"). A list that cannot be read drops both.
+for label in Helium Hydrogen; do
+  if grep -qs "\"$label\"" "$(dirname "${BASH_SOURCE[0]}")/../skills/fix-labels/model-labels.json"; then
+    ROSTER+=("Gemini $label")
+  fi
+done
+unset label
 
 MATCHED_AUTHOR_MODEL=""
 PR_MODEL_LABEL=""
@@ -229,6 +236,7 @@ author_roster_check() {
       case "$entry" in
         "Claude Haiku 5.5") PR_MODEL_LABEL="Haiku" ;;
         "GPT-6 Luna") PR_MODEL_LABEL="Luna" ;;
+        "Gemini Helium") PR_MODEL_LABEL="Helium" ;;
         "Gemini Hydrogen") PR_MODEL_LABEL="Hydrogen" ;;
         "GPT-6.1 Terra") PR_MODEL_LABEL="Terra" ;;
         "Claude Fable 5.2") PR_MODEL_LABEL="Fable" ;;
