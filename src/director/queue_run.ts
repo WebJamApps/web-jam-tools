@@ -24,7 +24,7 @@ import {
 import type { PrHistoryReader } from "./pr_history.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { hasBlockingQuestion, isActive, type RunRecord } from "./record.ts";
+import { hasBlockingQuestion, isActive, type RunRecord, sameCoordinator } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
@@ -239,10 +239,11 @@ export async function refreshReviewQueue(
   let saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== identity.sessionId
+    !sameCoordinator(saved.record.coordinator, identity)
   ) {
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
+  const readUnder = saved.record.coordinator;
   if (saved.record.scope.kind === "prs") {
     if (!source.pullRequests) {
       throw new DirectorRefusal("unreadable", "A fresh PR list is required");
@@ -482,6 +483,7 @@ export async function refreshReviewQueue(
     fingerprint,
     previousQueue: priorQueue,
     previousLimit: storedLimit,
+    readUnder,
   }, {
     ...result,
     ...(saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first"

@@ -167,20 +167,25 @@ export async function attestStale(
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 10 * 60_000).toISOString(),
   };
-  await updateRun(runId, (latest) => {
-    if (
-      current.recovery && (
-        JSON.stringify(latest.staleAssessment) !== JSON.stringify(current.recovery.previous) ||
-        !latest.staleIntents?.some((item) =>
-          JSON.stringify(item) === JSON.stringify(current.recovery!.intent)
-        ) ||
-        !latest.assignments.some((item) =>
-          JSON.stringify(item) === JSON.stringify(current.recovery!.assignment)
+  await updateRun(
+    runId,
+    (latest) => {
+      if (
+        current.recovery && (
+          JSON.stringify(latest.staleAssessment) !== JSON.stringify(current.recovery.previous) ||
+          !latest.staleIntents?.some((item) =>
+            JSON.stringify(item) === JSON.stringify(current.recovery!.intent)
+          ) ||
+          !latest.assignments.some((item) =>
+            JSON.stringify(item) === JSON.stringify(current.recovery!.assignment)
+          )
         )
-      )
-    ) throw new Error("Triage ownership changed");
-    return { ...latest, staleAssessment: receipt };
-  }, options);
+      ) throw new Error("Triage ownership changed");
+      return { ...latest, staleAssessment: receipt };
+    },
+    options,
+    record.coordinator,
+  );
 }
 
 /** Read only the session-bound receipt, with metadata rechecked before and after its guarded edit. */

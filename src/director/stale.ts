@@ -1,7 +1,12 @@
 /** Guarded correction of a clearly stale model assignment within an active Director run. */
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { worktreeFingerprint } from "./progress.ts";
-import { activeAssignment, type HandoffRequest, type StaleIntent } from "./record.ts";
+import {
+  activeAssignment,
+  type HandoffRequest,
+  sameCoordinator,
+  type StaleIntent,
+} from "./record.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import {
   claudeLimit,
@@ -242,7 +247,7 @@ export async function consumeStaleCorrection(
   const saved = await readRun(runId, options.director);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== coordinator.sessionId
+    !sameCoordinator(saved.record.coordinator, coordinator)
   ) throw new DirectorRefusal("unreadable", "The owned run cannot be read");
   const intent = saved.record.staleIntents?.find((item) => item.id === id);
   const assignment = intent && activeAssignment(saved.record, intent.assignment);
@@ -463,7 +468,7 @@ export async function reconcileStaleCorrection(
   const saved = await readRun(runId, options.director);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== coordinator.sessionId
+    !sameCoordinator(saved.record.coordinator, coordinator)
   ) throw new DirectorRefusal("unreadable", "The owned run cannot be read");
   const intent = saved.record.staleIntents?.find((item) => item.id === id);
   if (intent) requireRecovered(saved.record, intent.assignment);

@@ -9,6 +9,7 @@ import {
   type HandoffRequest,
   hasBlockingQuestion,
   type RunRecord,
+  sameCoordinator,
   type TransferIntent,
 } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
@@ -357,7 +358,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
   const coordinator = await verifyCoordinator(options.director);
   const saved = await readRun(runId, options.director);
   if (
-    !("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId ||
+    !("record" in saved) || !sameCoordinator(saved.record.coordinator, coordinator) ||
     saved.record.status !== "active"
   ) throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   const previous = activeAssignment(saved.record, key);
@@ -532,7 +533,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   const saved = await readRun(runId, options.director);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== coordinator.sessionId
+    !sameCoordinator(saved.record.coordinator, coordinator)
   ) {
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
@@ -725,7 +726,7 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
   const saved = await readRun(runId, options.director);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
-    saved.record.coordinator.sessionId !== coordinator.sessionId
+    !sameCoordinator(saved.record.coordinator, coordinator)
   ) throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   const intent = saved.record.transferIntents?.find((item) => item.id === transferId);
   if (intent) requireRecovered(saved.record, intent.assignment);
