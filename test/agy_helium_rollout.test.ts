@@ -130,7 +130,35 @@ Deno.test("a list without Helium gives it no session, author or default", () =>
   withStagedList(["Helium"], async (run) => {
     assertEquals((await table(run, "--label", "gemini-helium-high")).code, 1);
     assertEquals((await table(run, "--default-models")).stdout, "Gemini 4 Hydrogen (High)");
+    const roster = (...args: string[]) => run("bash", ["scripts/create-draft-pr.sh", ...args]);
+    const listed = (await roster("--list-roster")).stdout.split("\n");
+    assertEquals(listed.includes("Gemini Helium"), false);
+    assertEquals(listed.includes("Gemini Hydrogen"), true);
+    const refused = await roster("--author-label", "agy — Gemini Helium");
+    assertEquals([refused.code, refused.stdout], [1, ""]);
+    assertStringIncludes(refused.stderr, "does not name a model on the roster");
+    assertEquals((await roster("--author-label", "agy — Gemini Hydrogen")).stdout, "Hydrogen");
   }));
+
+Deno.test("every signature the draft script's help suggests is one its roster accepts", async () => {
+  const roster = async (...args: string[]) => {
+    const { code, stdout } = await new Deno.Command("bash", {
+      args: [join(REPO, "scripts/create-draft-pr.sh"), ...args],
+      stdin: "null",
+    }).output();
+    return { code, stdout: new TextDecoder().decode(stdout) };
+  };
+  const help = (await roster("--help")).stdout;
+  const example = help.slice(
+    help.indexOf("Required on Claude Code"),
+    help.indexOf("Lands in the footer"),
+  );
+  const authors = [...example.matchAll(/"([^"]+ — [^"]+)"/g)].map(([, author]) => author);
+  assert(authors.includes("agy — Gemini Helium"), example);
+  for (const author of authors) {
+    assertEquals((await roster("--check-author", author)).code, 0, author);
+  }
+});
 
 Deno.test("with neither shared model the launcher stops instead of guessing a default", () =>
   withStagedList(["Hydrogen", "Helium"], async (run, root) => {
