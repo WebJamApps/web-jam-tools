@@ -1,7 +1,8 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { callsOff, readHumanMessages } from "../src/director/human_messages.ts";
-import { invocationDigest, limitsPushing, verifyListRequest } from "../src/director/invocation.ts";
+import { invocationDigest, verifyListRequest } from "../src/director/invocation.ts";
+import { mayLimitPushing } from "../src/director/later_words.ts";
 import type { CoordinatorRecord, RunRecord, RunScope } from "../src/director/record.ts";
 import { resumeRun, startOrResumeRun, startRun } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
@@ -202,6 +203,11 @@ Deno.test("a stop counts in any clause, unless it depends on something else", ()
       "ok, never mind",
       "enough for tonight, pause the pull request work for now",
       "could you stop the run?",
+      "I want you to stop the run",
+      "Let’s cancel this run",
+      "Status? Please cancel the run immediately.",
+      "we should pause the queue for now",
+      "you can stop now",
     ]
   ) assertEquals(callsOff(text), true, text);
   for (
@@ -213,11 +219,13 @@ Deno.test("a stop counts in any clause, unless it depends on something else", ()
       "did you cancel the run?",
       "do not stop",
       "keep going",
+      "I want you to stop using mocks",
+      "let's not stop the run",
     ]
   ) assertEquals(callsOff(text), false, text);
 });
 
-Deno.test("doubtful words about pushing count as a limit, and ordinary replies do not", () => {
+Deno.test("any words but known harmless ones count as a limit on pushing", () => {
   for (
     const text of [
       "hands off PR 12",
@@ -244,8 +252,29 @@ Deno.test("doubtful words about pushing count as a limit, and ordinary replies d
       "I changed my mind",
       "I am pushing a fix to that branch",
       "if CI fails, stop",
+      "Push after I approve",
+      "You may push if I approve it",
+      "Push once I give the go-ahead",
+      "push PR 12 when CI is green",
+      "push only PR 12",
+      "push PR 12 only",
+      "you can push PR 12 but nothing else",
+      "yes, push it, but ask me about PR 13",
+      "Please do not make any changes",
+      "No more writes",
+      "freeze everything",
+      "read only from here on",
+      "is it ok to leave PR 12 alone?",
+      "are you allowed to push that?",
+      "why did you push PR 12?",
+      "should PR 12 be pushed?",
+      "how is PR 12, and keep it as it is",
+      "is this the right time to push",
+      "how is that acceptable",
+      "no",
+      "the calendar one needs another look",
     ]
-  ) assertEquals(limitsPushing(text), true, text);
+  ) assertEquals(mayLimitPushing(text), true, text);
   for (
     const text of [
       "thanks",
@@ -261,8 +290,17 @@ Deno.test("doubtful words about pushing count as a limit, and ordinary replies d
       "can you push PR 12?",
       "looks good, push it",
       "I merged PR 12",
+      "yes please, push PR 12 and 13",
+      "push https://github.com/WebJamApps/web-jam-tools/pull/12",
+      "PR 12 is merged, continue with the next one",
+      "ok great, thanks! What's the status of PR 12?",
+      "status",
+      "give me a quick update on the queue please",
+      "good morning, how is it going?",
+      "resume 20261224T101112Z-0a1b2c3d",
+      "",
     ]
-  ) assertEquals(limitsPushing(text), false, text);
+  ) assertEquals(mayLimitPushing(text), false, text);
 });
 
 Deno.test("a list request passes between Codex and Claude Code", () =>
