@@ -1,6 +1,68 @@
 import { assertEquals } from "@std/assert";
+import { fromFileUrl } from "@std/path";
 import { runClaudeTurn } from "../src/director/claude.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("fresh and resumed Claude workers run unattended and sign with their own session only", () =>
+  withDirectorFixture(async ({ root }) => {
+    const bin = `${root}/bin`;
+    await Deno.mkdir(bin);
+    const repo = fromFileUrl(new URL("../", import.meta.url));
+    const author = "Claude Code — Claude Opus";
+    await Deno.writeTextFile(
+      `${bin}/claude`,
+      `#!/bin/sh
+set -eu
+test -z "\${CLAUDE_CODE_SESSION_ID:-}"
+test "$WJT_UNATTENDED" = 1
+if [ "$2" = continue ]; then
+  case "$*" in *" --resume worker") ;; *) exit 1 ;; esac
+fi
+export CLAUDE_CODE_SESSION_ID=worker
+if [ "$2" = conflict ]; then export CODEX_THREAD_ID=other; fi
+exec "${Deno.execPath()}" run --cached-only --no-prompt --allow-env --config "${repo}deno.json" \
+  "${repo}scripts/whoami.ts" --signing-author "${author}" > result 2>&1
+`,
+      { mode: 0o700 },
+    );
+    const parent = {
+      PATH: `${bin}:${Deno.env.get("PATH")}`,
+      CODEX_THREAD_ID: "coordinator",
+      CLAUDE_CODE_SESSION_ID: "",
+      AGY_CONVERSATION_ID: "",
+      AGY_MODEL_NAME: "",
+      AGY_TRANSCRIPT_PATH: "",
+      WJT_SURFACE: "",
+      FORCED_PR_AUTHOR: "",
+    };
+    const previous = [...Object.keys(parent), "WJT_UNATTENDED"].map((key) =>
+      [key, Deno.env.get(key)] as const
+    );
+    const turn = { cwd: root, model: "claude-opus-5-6", effort: "high", ultracode: false };
+    const check = async (prompt: string, sessionRef?: string) => {
+      await Deno.writeTextFile(`${root}/result`, "");
+      await runClaudeTurn({ ...turn, prompt, sessionRef });
+      return (await Deno.readTextFile(`${root}/result`)).trim();
+    };
+    try {
+      Deno.env.delete("WJT_UNATTENDED");
+      for (const [key, value] of Object.entries(parent)) Deno.env.set(key, value);
+      assertEquals(await check("review"), author);
+      assertEquals(Deno.env.get("WJT_UNATTENDED"), undefined);
+      assertEquals(Deno.env.get("CODEX_THREAD_ID"), "coordinator");
+      Deno.env.delete("CODEX_THREAD_ID");
+      Deno.env.set("CLAUDE_CODE_SESSION_ID", "parent");
+      assertEquals(await check("continue", "worker"), author);
+      assertEquals(Deno.env.get("WJT_UNATTENDED"), undefined);
+      assertEquals(Deno.env.get("CLAUDE_CODE_SESSION_ID"), "parent");
+      assertEquals(await check("conflict"), "Refusing to sign: two tools claim the session");
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) Deno.env.delete(key);
+        else Deno.env.set(key, value);
+      }
+    }
+  }));
 
 Deno.test("Claude adapter corroborates a simulated turn against the worker transcript", () =>
   withDirectorFixture(async ({ root }) => {
