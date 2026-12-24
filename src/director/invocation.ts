@@ -277,26 +277,49 @@ export function epicRepositoryProblem(args: string, repository: string): string 
   return other && `The request names ${other} but the command names ${repository}`;
 }
 
-const NUMBER = /^[\s(]*(?:(?:the|epics?|issues?|number|no\.?)\s+)*(#?)(\d+)(?![\w%]|\.\d)/i;
+const NUMBER = /^[\s(]*(?:(?:the|epics?|issues?|number|no\.?)\s+)*#?(\d+)(?![\w%]|\.\d)/i;
 /** What joins the next number to a list of Epics. A "#" needs no other sign. */
 const NEXT_NUMBER =
-  /^[\s()]*(?:[,;&+/–—-]|\b(?:and\/or|as\s+well\s+as|and|or|plus|to|through)\b|(?=#))[\s,(]*(?:(?:and|or|plus|also|then|maybe)\s+)*/i;
-/** A number with its unit counts something, as in "epic 2352, 10 issues at a time". */
-const QUANTITY =
-  /^\s*(?:(?:open|more|other|new|linked|child|small|parallel)\s+)*(?:(?:sub-?)?issues?|items?|tasks?|prs?|pull\s+requests?|workers?|agents?|sessions?|reviews?|children|steps?|parts?|times|hours?|minutes?|days?|at\s+(?:a\s+time|once))\b/i;
+  /^[\s()]*(?:[,;&+/–—-]|\b(?:and\/or|as\s+well\s+as|and|or|plus|to|through)\b|(?=#))[\s,;(]*(?:(?:and|or|plus|also|then|maybe)\s+)*/i;
+/**
+ * A number that says how much to do at once or for how long, as in "2 issues at a time" or "3
+ * workers". The number right after "epic" is always the Epic, and "10 issues" alone may name one.
+ */
+const QUANTITY = new RegExp(
+  "(?<![\\w#./-])(?<!\\bepics?\\s+(?:(?:number|no\\.?|issues?)\\s+)*)(?:\\d{1,2}\\s*(?:[–-]|to|or)\\s*)?\\d+\\s+" +
+    "(?:(?:open|more|other|new|linked|child|small|parallel)\\s+)*" +
+    "(?:(?:(?:(?:sub-?)?issues?|items?|tasks?|prs?|pull\\s+requests?|reviews?|children)\\s+)?" +
+    "(?:at\\s+(?:a\\s+time|once)|in\\s+parallel)|workers?|agents?|sessions?|times|hours?|minutes?|days?)\\b",
+  "gi",
+);
+/** Where the Epic is, between two numbers of a list, as in "epic 2352 in web-jam-tools and 2360". */
+const LISTED_PLACE = new RegExp(
+  `^\\s+(?:(?:in|from|for|at|on|of)\\s+)?(?:the\\s+)?${LINK_START}`,
+  "i",
+);
+const ISSUE_NUMBER = /(?<![\w./#-])(?<!\b(?:prs?|pull\s+requests?)\s+)#(\d+)(?![\w-])/gi;
+const OTHER_NUMBER =
+  /\bor\s+(?:(?:the|maybe|perhaps|even|is|was|it|epics?|issues?|number)\s+)*(\d+)(?![\w%]|\.\d)/gi;
 
-/** Every Epic that the request numbers, as in "epics #2352, #2360" or "the 2352 and 2360 epics". */
-function epicNumbers(text: string): number[] {
-  const numbers: number[] = [];
+/**
+ * Every Epic that the request may mean by a number: each "#2352", and each number in a list such as
+ * "epics 2352, 2360" or "the 2352 and 2360 epics".
+ */
+function epicNumbers(request: string): number[] {
+  const text = request.replace(QUANTITY, "");
+  const numbers = [...text.matchAll(ISSUE_NUMBER), ...text.matchAll(OTHER_NUMBER)]
+    .map((match) => Number(match[1]));
   for (const { 0: word, index } of text.matchAll(/\bepics?\b(?:\s*[:–—-])?/gi)) {
     const before = /(?<![\w./#-])(?:#?\d+\s*(?:[,&+/]|and|or|plus)\s*)*#?\d+\s+$/i
       .exec(text.slice(0, index))?.[0] ?? "";
     numbers.push(...[...before.matchAll(/\d+/g)].map(Number));
     let rest = text.slice(index + word.length);
     for (let next = NUMBER.exec(rest); next; next = NUMBER.exec(rest)) {
+      numbers.push(Number(next[1]));
       rest = rest.slice(next[0].length);
-      if (!next[1] && QUANTITY.test(rest)) break;
-      numbers.push(Number(next[2]));
+      const place = LISTED_PLACE.exec(rest)?.[0].length ?? 0;
+      const named = place ? joinedRepositories(rest.slice(place)) : null;
+      if (named) rest = rest.slice(place + named.length).replace(/^\s+repo(?:sitory)?\b/i, "");
       const join = NEXT_NUMBER.exec(rest);
       if (!join) break;
       rest = rest.slice(join[0].length);

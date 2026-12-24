@@ -522,6 +522,18 @@ Deno.test("an Epic request that numbers another Epic starts nothing", () =>
         "epic 2352 (#7)",
         "epic 2352 or the #7",
         "epic 2352; #7",
+        "epic number 2999 child issues in Web Jam Tools",
+        "epic 2999 issues in web-jam-tools",
+        "epic 2999 issues at a time",
+        "epic 2352 and 2999 child issues",
+        "epic #2352, 10 issues at a time, or #2999",
+        "epic 2352, 10 issues at a time, or 2999",
+        "epic 2352, 3 workers, and 2999",
+        "epic 2352 in web-jam-tools and 2999",
+        "epic 2352 in the Web Jam Tools repo, #2999",
+        "epic 2352 with high effort, or #7",
+        "epic 2352, or was it 2999",
+        "epic 2352 at full speed or maybe 2999",
         "epic number 2999",
         "epic: 2999",
         "the #2999 epic",
@@ -545,10 +557,25 @@ Deno.test("an Epic request that numbers another Epic starts nothing", () =>
           `epic 2352, ${count} at a time`,
           `epic 2352 in web-jam-tools, ${count} open issues at once`,
           `epic 2352 - ${count} workers`,
+          `the web-jam-tools epic - ${count} issues at a time`,
+          `epic 2352 child issues, ${count} in parallel`,
+          `epic 2352, 1 or ${count} issues at a time`,
+          `epic 2352 with ${count} issues left`,
         ]
       ) assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
     }
-    for (const args of ["the 2352 epic", "epic number 2352", "epic: #2352", "epics 2352, 2352"]) {
+    for (
+      const args of [
+        "the 2352 epic",
+        "epic number 2352",
+        "epic: #2352",
+        "epics 2352, 2352",
+        "epic number 2352 child issues in Web Jam Tools",
+        "epic 2352 issues",
+        "epic 2352 for PR #2442",
+        "epic 2352, phases 1 and 2",
+      ]
+    ) {
       assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
     }
   }));
