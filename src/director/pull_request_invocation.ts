@@ -25,17 +25,13 @@ function refuse(reason: string): never {
 }
 
 const NOUN = "(?:prs|pull[\\s-]+requests)";
-const opening = (articles: string) =>
-  new RegExp(
-    "^(?:(?:please|can\\s+you|could\\s+you|would\\s+you)[\\s,]+)*" +
-      "(?:(?:work\\s+(?:on|through)|go\\s+through|work|run|start|coordinate)\\s+)?" +
-      `(?:(?:${articles})\\s+)*`,
-    "i",
-  );
+const POLITE_VERB = "^(?:(?:please|can\\s+you|could\\s+you|would\\s+you)[\\s,]+)*" +
+  "(?:(?:work\\s+(?:on|through)|go\\s+through|work|run|start|coordinate)\\s+)?";
+const ARTICLES = "the|all(?:\\s+of)?|every|open|an?|that";
 /** Polite words, a verb to work and articles, which every mode ignores at the start. */
-export const OPENING = opening("the|all(?:\\s+of)?|every|open|an?|that");
+export const OPENING = new RegExp(`${POLITE_VERB}(?:(?:${ARTICLES})\\s+)*`, "i");
 /** The same words with an owner's, only to tell what a request is about. */
-export const OWNED_OPENING = opening("the|all(?:\\s+of)?|every|open|an?|that|my|our");
+export const OWNED_OPENING = new RegExp(`${POLITE_VERB}(?:(?:${ARTICLES}|my|our)\\s+)*`, "i");
 
 /**
  * The words at the start that ask for only part of a list, such as "my" or "urgent issue".
