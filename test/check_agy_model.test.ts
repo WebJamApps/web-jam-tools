@@ -11,7 +11,11 @@ import {
   isAllowedAgyModel,
   isAllowedModelSlug,
 } from "../hooks/lib/check_agy_model.ts";
-import { AGY_COMMAND_TABLE, AGY_FLAG_CASES } from "./support/agy_command_table.ts";
+import {
+  AGY_COMMAND_TABLE,
+  AGY_FLAG_CASES,
+  LAUNCHER_SHELL_CASES,
+} from "./support/agy_command_table.ts";
 import {
   AGY_ACCEPTED_INPUTS,
   AGY_REJECTED_INPUTS,
@@ -266,7 +270,7 @@ for (const cmd of REFUSED_COMMANDS) {
   });
 }
 
-for (const [cmd, expected] of [...AGY_COMMAND_TABLE, ...AGY_FLAG_CASES]) {
+for (const [cmd, expected] of [...AGY_COMMAND_TABLE, ...AGY_FLAG_CASES, ...LAUNCHER_SHELL_CASES]) {
   Deno.test(`agent command table: ${expected} ${cmd}`, () => {
     assertEquals(checkAgyModel(cmd) === "OK" ? "allow" : "refuse", expected);
   });
