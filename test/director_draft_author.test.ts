@@ -548,6 +548,20 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
       ["deno task --help push", RESULT],
       ["deno task push --help", RESULT],
       ["deno task --filter x push"],
+      // The line about this branch came from the push that was only tried.
+      ...["-nu", "--dry-run", "--dry", "-d"].flatMap((option) => [
+        [
+          `git push --tags origin && git push ${option} origin HEAD`,
+          "Everything up-to-date\n" + RESULT,
+        ],
+        [`git push ${option} origin HEAD && git push origin HEAD`, RESULT],
+      ]),
+      // A fetch lists what it brought in like a push.
+      [
+        "git push --tags origin && git fetch origin HEAD:feature",
+        "To https://github.com/WebJamApps/web-jam-tools.git\n * [new tag]  v1 -> v1\n" +
+        "From https://github.com/WebJamApps/web-jam-tools\n * [new branch]  HEAD -> feature",
+      ],
     ]
   ) {
     assertStringIncludes(

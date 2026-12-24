@@ -130,6 +130,21 @@ export async function withFileLock<T>(
   }
 }
 
+/** Run `fn` as the only holder of `lockPath`, or do nothing when another process already holds it. */
+export async function withSoleLock<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+): Promise<{ value: T } | "held"> {
+  const file = await Deno.open(lockPath, { create: true, write: true, mode: 0o600 });
+  try {
+    if (!await file.tryLock(true)) return "held";
+    return { value: await fn() };
+  } finally {
+    // Closing the file also releases the lock.
+    file.close();
+  }
+}
+
 /** Serialize `record`, refusing any credential-shaped value: the record keeps references only. */
 export function serializeRecord(record: RunRecord): string {
   const pending: unknown[] = [record];

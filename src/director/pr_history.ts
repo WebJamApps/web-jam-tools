@@ -40,7 +40,7 @@ export type HistoryCommandRunner = (
 
 const MAX_HISTORY_BYTES = 128 * 1024 * 1024;
 const ISSUE_REFERENCE =
-  /\b(?:closes|fixes|resolves|part of)\s+((?:[a-z0-9_.-]+\/)?[a-z0-9_.-]+)?#([1-9][0-9]*)(?![0-9])/gi;
+  /\b(?:closes|fixes|resolves|part of)\s+((?:[a-z0-9_.-]+\/)?[a-z0-9_.-]+)?#([1-9][0-9]*)(?!\w)/gi;
 const DISPATCH_BRANCH = /^(?:agy|gemini|claude|codex)\/([1-9][0-9]*)(?:-|$)/i;
 const COMMIT_SHA = /^[0-9a-f]{40}$/i;
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
@@ -215,9 +215,15 @@ export async function fetchPrHistoryPages(
   }
 }
 
+/** Link verification needs open PRs only. Planning still checks full contributor history. */
+export function openPrHistory(run: HistoryCommandRunner = runGhHistory): PrHistoryReader {
+  return createPrHistoryReader((repo) => fetchPrHistoryPages(repo, "open", run), "open");
+}
+
 /** Read and validate each repository's pull request history at most once per reader lifetime. */
 export function createPrHistoryReader(
   fetchPages: (repo: string) => Promise<unknown> = (repo) => fetchPrHistoryPages(repo, "all"),
+  expectedState: "all" | "open" = "all",
 ): PrHistoryReader {
   const cache = new Map<string, Promise<PrHistoryEntry[]>>();
   return {
@@ -233,7 +239,7 @@ export function createPrHistoryReader(
           } catch (error) {
             throw new Error(safeHistoryError(repo, error));
           }
-          return parsePrHistoryPages(repo, raw, "all");
+          return parsePrHistoryPages(repo, raw, expectedState);
         })();
         cache.set(key, pending);
       }
@@ -261,6 +267,37 @@ export function safeHistoryError(repo: string, error: unknown): string {
   return `PR history is unavailable for ${safeRepo}`;
 }
 
+/** Each repository participates only once, even with inconsistent casing. */
+export function historyRepositories(root: string, refs: { repo: string }[]): string[] {
+  const unique = new Map<string, string>();
+  for (const repo of [root, ...refs.map((ref) => ref.repo)]) {
+    if (!unique.has(repo.toLowerCase())) unique.set(repo.toLowerCase(), repo);
+  }
+  return [...unique.values()];
+}
+
+/** Branch names are hints for existing work, never proof that a PR belongs in a queue. */
+export function referencesIssue(
+  body: string | null,
+  target: string,
+  ref: import("./discovery.ts").IssueRef,
+  includeHints = false,
+): boolean {
+  if (!body) return false;
+  const text = stripFencedCodeBlocks(body).replace(/<!--[\s\S]*?(?:-->|$)/g, "")
+    .replace(/^\s*>.*$/gm, "").replace(/`[^`\n]*`/g, "");
+  const expected = issueKey(ref);
+  for (const match of text.matchAll(ISSUE_REFERENCE)) {
+    // Legacy Fixes and Resolves are existing-work hints, not canonical PR links.
+    if (!includeHints && !/^(?:closes|part of)\b/i.test(match[0])) continue;
+    const repo = match[1]
+      ? (match[1].includes("/") ? match[1] : target.split("/")[0] + "/" + match[1])
+      : target;
+    if (repo.toLowerCase() + "#" + match[2] === expected) return true;
+  }
+  return false;
+}
+
 /** Find all PRs (preserving reused branches across merges) referencing the given issue. */
 export function matchingPullRequests(
   entries: readonly PrHistoryEntry[],
@@ -268,25 +305,11 @@ export function matchingPullRequests(
   number: number,
 ): PrHistoryEntry[] {
   const expected = repo.toLowerCase();
-  const short = expected.split("/")[1];
-  const matched: PrHistoryEntry[] = [];
-  for (const entry of entries) {
-    if (entry.repository.toLowerCase() !== expected) continue;
-    const branchIssue = DISPATCH_BRANCH.exec(entry.headRefName)?.[1];
-    let matches = branchIssue === String(number);
-    if (!matches && entry.body) {
-      for (const match of stripFencedCodeBlocks(entry.body).matchAll(ISSUE_REFERENCE)) {
-        if (
-          Number(match[2]) === number &&
-          (!match[1] || [expected, short].includes(match[1].toLowerCase()))
-        ) {
-          matches = true;
-          break;
-        }
-      }
-    }
-    if (matches) matched.push(entry);
-  }
+  const matched = entries.filter((entry) =>
+    (entry.repository.toLowerCase() === expected &&
+      DISPATCH_BRANCH.exec(entry.headRefName)?.[1] === String(number)) ||
+    referencesIssue(entry.body, entry.repository, { repo, number }, true)
+  );
   matched.sort((a, b) => a.number - b.number);
   return matched;
 }

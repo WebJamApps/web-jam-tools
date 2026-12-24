@@ -11,7 +11,12 @@ import {
 } from "../src/director/dispatch.ts";
 import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
-import { createPrHistoryReader, type PrHistoryReader } from "../src/director/pr_history.ts";
+import type { RunScope } from "../src/director/record.ts";
+import {
+  createPrHistoryReader,
+  openPrHistory,
+  type PrHistoryReader,
+} from "../src/director/pr_history.ts";
 import {
   type DiscoveryProducer,
   refreshDirectorDiscovery,
@@ -34,7 +39,7 @@ import {
   prepareMonitorWait,
   recordObstacleReview,
   refreshPullRequestRun,
-  startRun,
+  startOrResumeRun,
 } from "../src/director/run.ts";
 import {
   reconcileHeldAssignment,
@@ -185,6 +190,14 @@ import {
   type TransferSource,
 } from "../src/director/transfer.ts";
 import {
+  attestRepairReassignment,
+  challengeRepairReassignment,
+  checkPreparedRepairReassignment,
+  prepareRepairReassignment,
+  type ReassignmentSources,
+} from "../src/director/repair_reassignment.ts";
+import { verifyReassignmentIntent } from "../src/director/run.ts";
+import {
   launchStaleCorrection,
   prepareStaleCorrection,
   reconcileStaleCorrection,
@@ -237,6 +250,7 @@ interface CommandOptions {
   ultracodeEvidence?:
     import("../src/director/dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
   transferSource?: TransferSource;
+  reassignmentSources?: ReassignmentSources;
   triage?: StaleSource;
   transferStopped?: (
     assignment: import("../src/director/record.ts").Assignment,
@@ -631,7 +645,10 @@ export async function directorCommand(
     options.handoverSource ?? githubHandoverSource(options.pullRequests?.open);
   const queueSource = options.queueSource ??
     (isRunId(runId ?? "")
-      ? startChecked(runId, githubQueueSource(runId, options.director, options.pullRequests))
+      ? startChecked(runId, {
+        ...githubQueueSource(runId, options.director, options.pullRequests),
+        issueHistory: () => activePass?.history ?? openPrHistory(),
+      })
       : undefined);
   interface PlanningPass {
     history: PrHistoryReader;
@@ -714,11 +731,11 @@ export async function directorCommand(
         },
         ...(base.inspectWork
           ? {
-            inspectWork(issue) {
-              const key = issueKey(issue.ref);
+            inspectWork(issue, repositories, required) {
+              const key = JSON.stringify([issueKey(issue.ref), repositories, required]);
               let pending = workCache.get(key);
               if (!pending) {
-                pending = base.inspectWork!(issue);
+                pending = base.inspectWork!(issue, repositories, required);
                 workCache.set(key, pending);
               }
               return pending;
@@ -856,6 +873,49 @@ export async function directorCommand(
         sources,
       );
       return { recorded: true };
+    });
+  }
+  if (
+    (command === "challenge-repair-reassignment" || command === "attest-repair-reassignment" ||
+        command === "prepare-repair-reassignment") && rest.length === 1 ||
+    (command === "launch-repair-reassignment" || command === "reconcile-repair-reassignment") &&
+      rest.length === 2
+  ) {
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(home, () => Promise.reject(new Error("Opus fallback capacity is not used")))
+        : undefined);
+    if (!pickup) throw new Error("Repair reassignment evidence is unavailable");
+    const sources = {
+      ranks: options.reviewRanks,
+      attribution: options.prAttributionSource,
+      snapshot: options.transferSource,
+      fingerprint: options.fingerprint,
+      workerStopped: options.transferStopped,
+      ...options.reassignmentSources,
+    };
+    const dir = options.director ?? {};
+    if (command === "challenge-repair-reassignment") {
+      return await challengeRepairReassignment(runId, dir, sources);
+    }
+    if (command === "attest-repair-reassignment") {
+      await attestRepairReassignment(runId, options.assessmentInput, dir, sources);
+      return { recorded: true };
+    }
+    if (command === "prepare-repair-reassignment") {
+      return await prepareRepairReassignment(runId, pickup, dir, sources);
+    }
+    const recheck = () => checkPreparedRepairReassignment(runId, rest[1], pickup, dir, sources);
+    if (command === "reconcile-repair-reassignment") {
+      await verifyReassignmentIntent(runId, rest[1], recheck, dir);
+      return { reconciled: true };
+    }
+    return await launchOpusTransfer(runId, rest[1], {
+      source: options.transferSource ?? githubTransferSource(pickup, dir),
+      pickup,
+      director: dir,
+      recheckReassignment: recheck,
     });
   }
   if (
@@ -1057,13 +1117,33 @@ export async function directorCommand(
       reconcileHeldAssignment(rest[0], rest[1], {
         inspect: options.recoveryInspect ?? localRecoverySource(options.director),
         checkPlan: options.checkRecoveryPlan ?? (async (record, key) => {
-          const transfer = record.transferIntents?.some((item) =>
+          const transfer = record.transferIntents?.find((item) =>
             item.assignment.toLowerCase() === key.toLowerCase() &&
             ["intended", "verified"].includes(item.status)
           );
           if (!transfer) return await issueCheck!(record, key);
-          if (
-            !transferPickup || !queue || queue.uncertain !== 0 ||
+          if (!transferPickup || !queue) return false;
+          if (transfer.repairReassignment) {
+            const assignment = record.assignments.find((item) =>
+              item.key.toLowerCase() === key.toLowerCase() &&
+              item.handoffs.at(-1)?.id === transfer.nextHandoffId
+            );
+            const savedItems = (record.reviewQueue as { items?: typeof queue.items } | undefined)
+              ?.items;
+            const matches = (items: typeof queue.items | undefined) =>
+              items?.filter((item) =>
+                assignment?.pullRequest &&
+                item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+                item.number === assignment.pullRequest.number
+              ) ?? [];
+            const savedTarget = matches(savedItems), freshTarget = matches(queue.items);
+            if (
+              savedTarget.length !== 1 || freshTarget.length !== 1 ||
+              ["blocked", "closed"].includes(freshTarget[0].action) ||
+              JSON.stringify(savedTarget[0]) !== JSON.stringify(freshTarget[0])
+            ) return false;
+          } else if (
+            queue.uncertain !== 0 ||
             JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
               JSON.stringify(queue.items)
           ) return false;
@@ -1074,6 +1154,21 @@ export async function directorCommand(
             stopped: options.transferStopped,
             fingerprint: options.fingerprint,
             director: options.director,
+            recheckReassignment: (transferId) =>
+              checkPreparedRepairReassignment(
+                rest[0],
+                transferId,
+                transferPickup!,
+                options.director,
+                {
+                  ranks: options.reviewRanks,
+                  attribution: options.prAttributionSource,
+                  snapshot: options.transferSource,
+                  fingerprint: options.fingerprint,
+                  workerStopped: options.transferStopped,
+                  ...options.reassignmentSources,
+                },
+              ),
           });
         }),
       }, options.director)
@@ -1128,9 +1223,10 @@ export async function directorCommand(
       await check(pending);
     };
   }
-  if (command === "resume" && rest.length <= 1) {
-    return await withPlanningPass(() =>
-      resumeAndReconcile(rest[0], (id) => {
+  /** Take the run over and reconcile it. */
+  const continueRun = (target: string | undefined) =>
+    withPlanningPass(() =>
+      resumeAndReconcile(target, (id) => {
         const runDiscover: DiscoveryProducer = discovery && id === runId ? discovery : (scope) => {
           const raw: DiscoveryProducer = options.discover ?? ((current) =>
             discover(
@@ -1153,13 +1249,23 @@ export async function directorCommand(
           discover: runDiscover,
           nativeReceipt,
           plan: readPlan,
-          queue: options.queueSource ??
-            startChecked(id, githubQueueSource(id, options.director, options.pullRequests)),
+          queue: options.queueSource ?? startChecked(id, {
+            ...githubQueueSource(id, options.director, options.pullRequests),
+            issueHistory: () => activePass?.history ?? openPrHistory(),
+          }),
           inspect: options.recoveryInspect ?? localRecoverySource(options.director),
         };
       }, options.director)
     );
-  }
+  /** A repeated request continues its unfinished run. Only a request with no match starts one. */
+  const startOrContinue = async (scope: RunScope) => {
+    const result = await startOrResumeRun(scope, { ...options.director, markRecovery: true });
+    // This request owns the run now. Resuming it by its ID gives recovery that run's own readers.
+    return result.kind === "started"
+      ? result.record
+      : await directorCommand(["resume", result.record.runId], options);
+  };
+  if (command === "resume" && rest.length <= 1) return await continueRun(rest[0]);
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], {
       ...options,
@@ -1339,12 +1445,12 @@ export async function directorCommand(
       });
   }
   if (command === "start-epic" && rest.length === 3) {
-    return await startRun({
+    return await startOrContinue({
       kind: "epic",
       repository: rest[0],
       epic: issueNumber(rest[1]),
       goal: rest[2],
-    }, options.director);
+    });
   }
   if (command === "start-urgent" && rest.length === 2) {
     // A filtered link is read from the human's own invocation, never from this command's arguments.
@@ -1353,7 +1459,7 @@ export async function directorCommand(
       identity,
       options.director ?? {},
     );
-    return await startRun(urgentScopeFor(rest[0], rest[1], call.arguments), options.director);
+    return await startOrContinue(urgentScopeFor(rest[0], rest[1], call.arguments));
   }
   if (command === "start-prs" && rest.length === 2) {
     const identity = await verifyCoordinator(options.director);
@@ -1361,10 +1467,7 @@ export async function directorCommand(
       identity,
       options.director ?? {},
     );
-    return await startRun(
-      pullRequestScopeFor(rest[0], rest[1], call.arguments),
-      options.director,
-    );
+    return await startOrContinue(pullRequestScopeFor(rest[0], rest[1], call.arguments));
   }
   if (command === "refresh-prs" && rest.length === 1) {
     return await refreshPullRequestRun(
@@ -1813,6 +1916,8 @@ export async function directorCommand(
     'attest-plan <run-id> (stdin: {"digest":"...","places":3,"minimums":{...},"choices":[...]})',
     "challenge-stale|attest-stale <run-id> <repo> <issue> (attest reads structured judgment on stdin)",
     "challenge-transfer|attest-transfer <run-id> <assignment> (attest reads structured judgment on stdin)",
+    "challenge-repair-reassignment|attest-repair-reassignment|prepare-repair-reassignment <run-id>",
+    "launch-repair-reassignment|reconcile-repair-reassignment <run-id> <transfer-id>",
     "prepare-stale <run-id> <repo> <issue> <repo-dir> | launch-stale <run-id> <correction-id> <repo-dir> <instructions> | reconcile-stale <run-id> <correction-id> <repo-dir>",
     "prepare-opus-fallback <run-id> <repo> <issue> <repo-dir> | launch-opus-fallback|reconcile-opus-fallback <run-id> <route-id> <repo-dir>",
     "prepare-opus-transfer <run-id> <assignment> | launch-opus-transfer|reconcile-opus-transfer <run-id> <transfer-id>",
@@ -1931,6 +2036,7 @@ if (import.meta.main) {
         "attest-plan",
         "attest-stale",
         "attest-transfer",
+        "attest-repair-reassignment",
         "attest-pr-authors",
         "attest-draft-handover",
         "attest-small-fix",
@@ -1962,7 +2068,8 @@ if (import.meta.main) {
       await startLimitWatcher(result.runId);
     }
     if (
-      Deno.args[0] === "resume" && result && typeof result === "object" &&
+      ["resume", "start-epic", "start-urgent", "start-prs"].includes(Deno.args[0]) &&
+      result && typeof result === "object" &&
       "kind" in result && result.kind === "reconciled" && "record" in result &&
       result.record && typeof result.record === "object" && "runId" in result.record &&
       typeof result.record.runId === "string"

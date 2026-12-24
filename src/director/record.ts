@@ -14,6 +14,7 @@ import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_req
 import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 
 export const RECORD_SCHEMA = 1;
 
@@ -349,6 +350,7 @@ export interface Assignment {
     baseTip?: string;
   };
   prAction?: {
+    linkedIssues?: string[];
     head: string;
     /** The source branch that was inspected for this handoff. Older actions do not have it. */
     headBranch?: string;
@@ -444,7 +446,9 @@ export interface TransferIntent {
   nextHandoffId: string;
   previousSession: string;
   originalModel: string;
-  previousLabel: "Opus" | "Neon";
+  previousLabel: "Opus" | "Neon" | "Luna";
+  /** Direct operator request, saved as provenance rather than conversation text. */
+  repairReassignment?: { sessionId: string; messageId: string; digest: string };
   workerLabel: "Neon" | "Terra";
   worktree: string;
   pullRequest?: number;
@@ -487,6 +491,8 @@ export interface RunRecord {
   scope: RunScope;
   coordinator: CoordinatorRecord;
   previousCoordinators: CoordinatorRecord[];
+  /** Current discovery only. Older outstanding issues can outlive the selection. */
+  selectedIssueRefs?: import("./discovery.ts").IssueRef[];
   issues: Array<{ key: string; status: "outstanding" | "completed" }>;
   dependencies: Array<{ issue: string; blockedBy: string }>;
   assignments: Assignment[];
@@ -1433,6 +1439,14 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     ) {
       fail(`${where}.prAction.worktreeDigest`, "must be a SHA-256 digest");
     }
+    const linked = value.prAction.linkedIssues;
+    if (
+      linked !== undefined && (!Array.isArray(linked) || !linked.length ||
+        new Set(linked).size !== linked.length ||
+        linked.some((key) =>
+          typeof key !== "string" || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+#[1-9]\d*$/.test(key)
+        ))
+    ) fail(`${where}.prAction.linkedIssues`, "requires distinct issue references");
     text(value.prAction.baseBranch, `${where}.prAction.baseBranch`);
     if (value.prAction.headBranch !== undefined && !isBranchName(value.prAction.headBranch)) {
       fail(`${where}.prAction.headBranch`, "must be a branch name");
@@ -1604,6 +1618,23 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     });
   }
   checkScope(value.scope);
+  if (value.selectedIssueRefs !== undefined) {
+    const seen = new Set<string>();
+    for (const ref of objects(value.selectedIssueRefs, "selectedIssueRefs")) {
+      const repo = text(ref.repo, "selectedIssueRefs.repo");
+      const key = `${repo.toLowerCase()}#${positiveInt(ref.number, "selectedIssueRefs.number")}`;
+      if (
+        !/^[\w.-]+\/[\w.-]+$/.test(repo) || seen.has(key) ||
+        !Array.isArray(value.issues) || !value.issues.some((issue) =>
+          isObj(issue) &&
+          typeof issue.key === "string" && issue.key.toLowerCase() === key
+        )
+      ) {
+        fail("selectedIssueRefs", "requires distinct tracked issues");
+      }
+      seen.add(key);
+    }
+  }
   if (value.pullRequests !== undefined) {
     if (!isObj(value.scope) || value.scope.kind !== "prs") {
       fail("pullRequests", "requires PR scope");
@@ -1864,7 +1895,20 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           "recordedAt",
         ]
       ) text(item[field], `${where}.${field}`);
-      oneOf(item.previousLabel, ["Opus", "Neon"], `${where}.previousLabel`);
+      oneOf(item.previousLabel, ["Opus", "Neon", "Luna"], `${where}.previousLabel`);
+      if (item.repairReassignment !== undefined) {
+        const request = item.repairReassignment;
+        if (!isObj(request)) fail(`${where}.repairReassignment`, "must be an object");
+        text(request.sessionId, `${where}.repairReassignment.sessionId`);
+        text(request.messageId, `${where}.repairReassignment.messageId`);
+        text(request.digest, `${where}.repairReassignment.digest`);
+        if (!/^[0-9a-f]{64}$/i.test(request.digest as string)) {
+          fail(`${where}.repairReassignment.digest`, "must be a SHA-256 digest");
+        }
+      }
+      if ((item.previousLabel === "Luna") !== (item.repairReassignment !== undefined)) {
+        fail(where, "Luna transfers require explicit repair reassignment provenance");
+      }
       oneOf(item.workerLabel, ["Neon", "Terra"], `${where}.workerLabel`);
       text(item.capacityObservedAt, `${where}.capacityObservedAt`);
       text(item.capacityValidUntil, `${where}.capacityValidUntil`);
@@ -2974,7 +3018,8 @@ export function addTransferIntent(
     const before = previous.prAction, after = request.prAction;
     if (
       !before || !after || request.pullRequest?.number !== previous.pullRequest?.number ||
-      after.head !== before.head || after.baseTip !== before.baseTip ||
+      after.head !== before.head ||
+      after.baseTip !== (intent.repairReassignment ? intent.baseCommit : before.baseTip) ||
       after.headBranch !== before.headBranch || after.baseBranch !== before.baseBranch ||
       after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
       after.action !== before.action || after.reviewer !== before.reviewer ||
@@ -2983,16 +3028,27 @@ export function addTransferIntent(
       throw new RecordRuleError("Transfer PR action does not match the verified repair");
     }
   }
-  if (
-    !["claude-opus-5-5", "claude-opus-5-6"].includes(intent.originalModel) ||
-    !(previous.worker.tool === "claude-code"
+  const explicitRepair = record.scope.kind === "prs" && !!intent.repairReassignment &&
+    intent.originalModel === "gpt-6-luna" && intent.previousLabel === "Luna" &&
+    intent.workerLabel === "Terra" && previous.worker.tool === "codex" &&
+    previous.worker.model === "gpt-6-luna" && previous.targetKind === "pr" &&
+    previous.skill === "fix-pr" && previous.prAction?.action === "repair-base" &&
+    previous.prAction.linkedIssues === undefined && request.prAction?.linkedIssues === undefined &&
+    previous.prAction.reviewer.toLowerCase() === "astra" &&
+    intent.reviewer.toLowerCase() === "astra" && request.worker.tool === "codex" &&
+    request.worker.model === "gpt-6.1-terra" && request.worker.effort === "xhigh";
+  const opusFallback = !intent.repairReassignment &&
+    ["claude-opus-5-5", "claude-opus-5-6"].includes(intent.originalModel) &&
+    (previous.worker.tool === "claude-code"
       ? previous.worker.model === intent.originalModel
       : previous.worker.tool === "agy" && previous.worker.model === "gemini-4-neon-high" &&
         record.transferIntents?.filter((prior) =>
             prior.assignment.toLowerCase() === intent.assignment.toLowerCase() &&
             prior.nextHandoffId === previous.handoffs[0]?.id && prior.status === "completed" &&
             prior.originalModel === intent.originalModel
-          ).length === 1) ||
+          ).length === 1);
+  if (
+    (!explicitRepair && !opusFallback) ||
     previous.worker.model === request.worker.model ||
     !((request.worker.tool === "agy" && request.worker.model === "gemini-4-neon-high" &&
       request.worker.effort === "high") ||
@@ -3000,7 +3056,7 @@ export function addTransferIntent(
         request.worker.effort === "xhigh")) ||
     (previous.continuation?.askObstacle && !previous.continuation.outcome?.obstacleReviewed)
   ) {
-    throw new RecordRuleError("Transfer is outside the approved Opus quota fallback");
+    throw new RecordRuleError("Transfer is outside an approved reassignment or Opus fallback");
   }
   if (
     hasBlockingQuestion(
@@ -3030,17 +3086,50 @@ export function addTransferIntent(
   ) {
     throw new RecordRuleError("The previous worker turn is unresolved");
   }
+  const claims = explicitRepair ? consumedCheckouts(record, previous) : [];
+  if (explicitRepair && (claims.length !== 1 || !/^[0-9a-f]{40}$/i.test(intent.baseCommit))) {
+    throw new RecordRuleError("The reassigned repair checkout is unverified");
+  }
   const released = endAssignment(
     record,
     intent.assignment,
     intent.previousHandoffId,
     "released",
-    "Transferred after a verified usage interruption",
+    explicitRepair
+      ? "Reassigned at the operator's request"
+      : "Transferred after a verified usage interruption",
   );
   const next = addHandoffIntent(released, request, intent.nextHandoffId, now);
   const current = activeAssignment(next, intent.assignment)!;
   current.worktree = previous.worktree;
   if (previous.pullRequest) current.pullRequest = { ...previous.pullRequest };
+  if (explicitRepair && current.pullRequest) {
+    current.pullRequest.baseBranch = request.prAction!.baseBranch;
+    current.pullRequest.baseTip = intent.baseCommit;
+    if (claims[0].baseTip !== intent.baseCommit) {
+      next.repairCheckouts!.push({
+        ...claims[0],
+        id: crypto.randomUUID(),
+        baseTip: intent.baseCommit,
+      });
+    }
+    const tracked = next.pullRequests?.find((item) =>
+      item.pullRequest.repository.toLowerCase() === current.repository.toLowerCase() &&
+      item.pullRequest.number === current.pullRequest!.number
+    );
+    if (tracked) {
+      if (
+        tracked.pullRequest.state !== "open" ||
+        tracked.pullRequest.head !== request.prAction!.head ||
+        tracked.pullRequest.baseBranch !== request.prAction!.baseBranch
+      ) {
+        throw new RecordRuleError("The tracked pull request changed during reassignment");
+      }
+      tracked.baseTip = intent.baseCommit;
+      delete tracked.obstacle;
+      delete tracked.approval;
+    }
+  }
   next.transferIntents ??= [];
   if (next.transferIntents.some((item) => item.id === intent.id)) {
     throw new RecordRuleError("Transfer id already exists");

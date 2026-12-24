@@ -102,7 +102,7 @@ for (const order of ["issue-first", "pr-first"] as const) {
       };
 
       await fx.session(SESSION_A);
-      await fx.invocation(SESSION_A, "work");
+      await fx.invocation(SESSION_A, "work on the Director epic");
       await fx.session(SESSION_B);
       await fx.invocation(SESSION_B, "prs web-jam-tools");
       fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = hookRecords;
@@ -499,7 +499,7 @@ Deno.test("Two Directors using Neon: refuses duplicate pickup, mismatched conver
     const termA = makeTerminal("%1", "/dev/pts/1");
     const termB = makeTerminal("%2", "/dev/pts/2");
     await fx.session(SESSION_A);
-    await fx.invocation(SESSION_A, "work");
+    await fx.invocation(SESSION_A, "work on the Director epic");
     await fx.session(SESSION_B);
     await fx.invocation(SESSION_B, "prs web-jam-tools");
 
