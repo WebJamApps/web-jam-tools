@@ -91,17 +91,20 @@ async function showPhoneAlert(tool: CoordinatorTool): Promise<void> {
   await notificationCommand("/bin/bash", [script, agent, "prompt"], 6000);
 }
 
-/** Show the interruption on the laptop, then notify the phone. Only the laptop alert is retried. */
-export async function showCoordinatorAlert(
+/** The two independent channels that announce an interruption: the laptop display and the phone. */
+export function coordinatorAlert(
   runId: string,
   tool: CoordinatorTool,
   send = { local: showLocalAlert, phone: showPhoneAlert },
-): Promise<void> {
+): { display: () => Promise<void>; phone: () => Promise<void> } {
   const name = tool === "claude-code" ? "Claude Code" : "Codex";
-  await send.local(
-    `Director ${runId} paused: the ${name} coordinator reached a usage limit. Resume the saved run when capacity returns.`,
-  );
-  await send.phone(tool);
+  return {
+    display: () =>
+      send.local(
+        `Director ${runId} paused: the ${name} coordinator reached a usage limit. Resume the saved run when capacity returns.`,
+      ),
+    phone: () => send.phone(tool),
+  };
 }
 
 async function savedEvent(
@@ -176,7 +179,9 @@ type WatchOptions = StoreOptions & {
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   readSession?: (sessionId: string) => Promise<string>;
+  /** Replaces both real channels; `phone` is then notified only when it is given too. */
   display?: () => Promise<void>;
+  phone?: () => Promise<void>;
   ready?: () => Promise<void>;
   intervalMs?: number;
 };
@@ -236,10 +241,7 @@ async function watchOwnership(
       },
     );
   };
-  const alert = {
-    ...options,
-    display: options.display ?? (() => showCoordinatorAlert(runId, tool)),
-  };
+  const alert = options.display ? options : { ...options, ...coordinatorAlert(runId, tool) };
   const sleep = options.sleep ??
     ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const interval = options.intervalMs ?? 15_000;

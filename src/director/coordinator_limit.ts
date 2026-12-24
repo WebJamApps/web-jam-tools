@@ -26,11 +26,14 @@ async function displayDefaultAlert(): Promise<void> {
  * The supervisor provides verified local event evidence. The event is bound to the current
  * coordinator under the run lock; an absent, malformed or stale observation changes nothing.
  * A durable visible alert is saved with the run before it is reported to the caller.
+ *
+ * The phone is notified first, so a laptop that cannot show the alert never holds it back. Each
+ * channel's success is saved on its own: a laptop retry or a restart does not notify the phone again.
  */
 export async function captureCoordinatorLimit(
   runId: string,
   read: (() => Promise<CoordinatorLimitEvent | undefined>) | undefined,
-  options: StoreOptions & { display?: () => Promise<void> } = {},
+  options: StoreOptions & { display?: () => Promise<void>; phone?: () => Promise<void> } = {},
 ): Promise<"recorded" | "already-recorded" | "none"> {
   if (!read) throw new Error("Coordinator limit evidence is unavailable");
   const event = await read();
@@ -89,13 +92,19 @@ export async function captureCoordinatorLimit(
       delete next.monitorWait;
       await saveRecord(next, options);
     }
+    const mark = async (channel: "phonedAt" | "displayedAt") => {
+      next.coordinatorAlerts = next.coordinatorAlerts!.map((item) =>
+        item.id === event.id && item.sessionId === event.sessionId
+          ? { ...item, [channel]: new Date().toISOString() }
+          : item
+      );
+      await saveRecord(next, options);
+    };
+    if (options.phone && !existing?.phonedAt) {
+      if (await options.phone().then(() => true, () => false)) await mark("phonedAt");
+    }
     await (options.display ?? displayDefaultAlert)();
-    next.coordinatorAlerts = next.coordinatorAlerts!.map((item) =>
-      item.id === event.id && item.sessionId === event.sessionId
-        ? { ...item, displayedAt: new Date().toISOString() }
-        : item
-    );
-    await saveRecord(next, options);
+    await mark("displayedAt");
     return "recorded";
   }, options);
 }
