@@ -46,24 +46,28 @@ export async function replanRun(
     issue: `${edge.issue.repo}#${edge.issue.number}`,
     blockedBy: `${edge.blockedBy.repo}#${edge.blockedBy.number}`,
   }));
-  await updateRun(runId, (record) => {
-    if (
-      !Array.isArray(record.readyCandidates) || record.readyCandidates.some((item) =>
-        typeof item !== "string"
-      ) ||
-      JSON.stringify([...record.readyCandidates].sort()) !== JSON.stringify(ready) ||
-      JSON.stringify(record.dependencies) !== JSON.stringify(dependencies) ||
-      JSON.stringify(
-          record.assignments.filter((item) => isActive(item) && item.targetKind !== "pr")
-            .map((item) => item.key.toLowerCase()).sort(),
-        ) !== JSON.stringify(active)
-    ) {
-      throw new DirectorRefusal("conflict", "Discovery changed while the plan was prepared");
-    }
-    return {
-      ...record,
-      plan: { items: plan, createdAt: (options.now?.() ?? new Date()).toISOString() },
-    };
-  }, options);
+  await updateRun(
+    runId,
+    (record) => {
+      if (
+        !Array.isArray(record.readyCandidates) ||
+        record.readyCandidates.some((item) => typeof item !== "string") ||
+        JSON.stringify([...record.readyCandidates].sort()) !== JSON.stringify(ready) ||
+        JSON.stringify(record.dependencies) !== JSON.stringify(dependencies) ||
+        JSON.stringify(
+            record.assignments.filter((item) => isActive(item) && item.targetKind !== "pr")
+              .map((item) => item.key.toLowerCase()).sort(),
+          ) !== JSON.stringify(active)
+      ) {
+        throw new DirectorRefusal("conflict", "Discovery changed while the plan was prepared");
+      }
+      return {
+        ...record,
+        plan: { items: plan, createdAt: (options.now?.() ?? new Date()).toISOString() },
+      };
+    },
+    options,
+    current.record.coordinator,
+  );
   return plan;
 }

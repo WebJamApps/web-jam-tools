@@ -13,6 +13,7 @@ import {
   type TranscriptEntry,
 } from "../../hooks/lib/select_transcript_entry.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
+import type { SessionCommand } from "./draft_publication.ts";
 
 /** A record being appended to can end in part of a line, so it is read again a few times. */
 const READS = 5;
@@ -180,14 +181,93 @@ function finishedCalls(rows: readonly TranscriptEntry[]): Set<string> {
         if (block.type === "tool_result") finished.add(String(block.tool_use_id));
       }
     }
-    const notice = row.type === "attachment"
-      ? (row.attachment as { prompt?: unknown } | undefined)?.prompt
-      : content;
-    if (typeof notice !== "string" || !notice.startsWith("<task-notification>")) continue;
-    const id = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(notice)?.[1];
-    if (id && notice.includes("<status>")) finished.add(id);
+    const notice = backgroundNotice(row);
+    if (notice) finished.add(notice.id);
   }
   return finished;
+}
+
+/** The end of a command that Claude Code had moved to the background. */
+function backgroundNotice(row: TranscriptEntry): { id: string; succeeded: boolean } | undefined {
+  const notice = row.type === "attachment"
+    ? (row.attachment as { prompt?: unknown } | undefined)?.prompt
+    : row.message?.content;
+  if (typeof notice !== "string" || !notice.startsWith("<task-notification>")) return undefined;
+  const id = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(notice)?.[1];
+  return id && notice.includes("<status>")
+    ? {
+      id,
+      succeeded: notice.includes("<status>completed</status>") &&
+        /\(exit code 0\)<\/summary>/.test(notice),
+    }
+    : undefined;
+}
+
+/**
+ * Every command that the main conversation ran, oldest first. A helper's commands are never in its
+ * rows, and a forked session marks the ones that it copied.
+ */
+export function claudeCommands(record: ClaudeRecord): Array<SessionCommand & { cli: boolean }> {
+  const at = (row: TranscriptEntry) => Date.parse(String(row.timestamp));
+  const started = new Map<string, number>();
+  const results = new Map<string, { row: TranscriptEntry; block: Record<string, unknown> }>();
+  const notices = new Map<string, { end: number; succeeded: boolean }>();
+  for (const row of record.rows) {
+    if (row.type === "call-started" && row.sessionId === record.sessionId) {
+      started.set(String(row.toolUseId), at(row));
+    }
+    const content = row.message?.content;
+    if (row.type === "user" && Array.isArray(content)) {
+      for (const block of content) {
+        if (block.type === "tool_result") {
+          results.set(String(block.tool_use_id), {
+            row,
+            block: block as unknown as Record<string, unknown>,
+          });
+        }
+      }
+    }
+    const notice = backgroundNotice(row);
+    if (notice && !notices.has(notice.id)) {
+      notices.set(notice.id, { end: at(row), succeeded: notice.succeeded });
+    }
+  }
+  return record.rows.flatMap((row) => {
+    const content = row.message?.content;
+    if (
+      row.type !== "assistant" || !Array.isArray(content) || row.isSidechain === true ||
+      row.sessionId !== record.sessionId || row.forkedFrom !== undefined
+    ) return [];
+    return content.flatMap((block) => {
+      const text = (block.input as { command?: unknown } | undefined)?.command;
+      if (block.type !== "tool_use" || block.name !== "Bash" || typeof text !== "string") return [];
+      const id = String(block.id), result = results.get(id);
+      const detail = typeof result?.row.toolUseResult === "object"
+        ? result.row.toolUseResult as Record<string, unknown> | null
+        : undefined;
+      const background = Boolean(detail?.backgroundTaskId);
+      const end = background ? notices.get(id) : result && {
+        end: at(result.row),
+        succeeded: result.block.is_error !== true && detail?.interrupted !== true,
+      };
+      const printed = typeof detail?.stdout === "string"
+        ? [detail.stdout, detail.stderr].filter((text) => typeof text === "string").join("\n")
+        : result?.block.content;
+      const cwd = typeof row.cwd === "string" ? row.cwd : null;
+      return [{
+        id,
+        text,
+        // Commands sent together share one shell, so an earlier one can have changed its folder.
+        folder: !result || result.row.cwd === cwd ? cwd : null,
+        start: started.get(id) ?? at(row),
+        end: end?.end,
+        succeeded: end?.succeeded ?? false,
+        ...(typeof row.message?.model === "string" ? { model: row.message.model } : {}),
+        output: typeof printed === "string" ? printed : "",
+        cli: row.entrypoint === "cli",
+      }];
+    });
+  });
 }
 
 export interface ListedCall {

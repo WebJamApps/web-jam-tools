@@ -142,6 +142,12 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   requireCandidate?: boolean;
   /** A resume must reconcile its evidence before starting any new or continued work. */
   markRecovery?: boolean;
+  /**
+   * The owner that a command read its evidence under. Every save of the run that gets these options
+   * then refuses once the run has changed hands. Leave it out when a worker's outcome is saved: that
+   * stays true whoever owns the run.
+   */
+  readUnder?: ReadUnder;
   now?: () => Date;
   /** Test-only evidence provider; the CLI always reads the live human session. */
   readInvocation?: (
@@ -360,6 +366,7 @@ async function readOwned(
       "The current Director invocation does not own this run; resume it first",
     );
   }
+  requireSameHands(read.record, options.readUnder);
   return read.record;
 }
 
@@ -1027,12 +1034,20 @@ function changeRun(
   });
 }
 
+/** The owner of the run as this command starts to read. */
+async function ownedNow(runId: string, options: DirectorOptions): Promise<ReadUnder> {
+  const identity = await verifyCoordinator(options);
+  return (await readOwned(runId, identity, options, await invocation(identity, options)))
+    .coordinator;
+}
+
 /** Finish only after a fresh complete PR list and a known terminal outcome for every tracked item. */
 export async function completePrRun(
   runId: string,
   source: import("./queue_run.ts").QueueSource,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
+  const began = await ownedNow(runId, options);
   const queue = await (await import("./queue_run.ts")).refreshReviewQueue(
     runId,
     source,
@@ -1063,6 +1078,7 @@ export async function completePrRun(
   return await changeRun(
     runId,
     (record) => {
+      requireSameHands(record, began);
       if (
         JSON.stringify({
           pullRequests: record.pullRequests,
@@ -1090,6 +1106,7 @@ export async function completeIssueRun(
   verifyTrackedIssue: (key: string) => Promise<boolean>,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
+  const began = await ownedNow(runId, options);
   const queue = await (await import("./queue_run.ts")).refreshReviewQueue(
     runId,
     queueSource,
@@ -1133,6 +1150,7 @@ export async function completeIssueRun(
   return await changeRun(
     runId,
     (record) => {
+      requireSameHands(record, began);
       if (
         JSON.stringify({
           issues: record.issues,
@@ -1181,12 +1199,38 @@ export async function attestCodexOverride(
   return { recorded: true, expiresAt: saved.codexReservationOverride!.expiresAt };
 }
 
+/** The owner that a change's evidence was read under. */
+export type ReadUnder = Pick<CoordinatorRecord, "invocation">;
+
+/**
+ * Refuse evidence from before the run's latest change of hands. A run can leave a session and come
+ * back to it while that session reads, and what it read is then older than the run.
+ */
+function requireSameHands(record: RunRecord, since: ReadUnder | undefined): void {
+  if (since && JSON.stringify(since.invocation) !== JSON.stringify(record.coordinator.invocation)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The run changed hands while its evidence was read. Read it again",
+    );
+  }
+}
+
+/** Save a change. `since` is the owner that its evidence was read under. */
 export function updateRun(
   runId: string,
   change: (record: RunRecord) => RunRecord,
   options: DirectorOptions = {},
+  since?: ReadUnder,
 ): Promise<RunRecord> {
-  return changeRun(runId, change, false, options);
+  return changeRun(
+    runId,
+    (record) => {
+      requireSameHands(record, since);
+      return change(record);
+    },
+    false,
+    options,
+  );
 }
 
 export function requireRecovered(record: RunRecord, key?: string): void {
@@ -1318,7 +1362,12 @@ export function queueLimitAuthorized(record: RunRecord, limit: number | null): b
 /** Publish a freshly inspected queue only if its tracked targets and authority remain unchanged. */
 export function recordQueueSnapshot(
   runId: string,
-  expected: { fingerprint: string; previousQueue: unknown; previousLimit: number | null },
+  expected: {
+    fingerprint: string;
+    previousQueue: unknown;
+    previousLimit: number | null;
+    readUnder?: ReadUnder;
+  },
   snapshot: {
     items: import("./review_queue.ts").QueueItemDecision[];
     ready: number;
@@ -1334,6 +1383,7 @@ export function recordQueueSnapshot(
   return changeRun(
     runId,
     (record) => {
+      requireSameHands(record, expected.readUnder);
       const current = JSON.stringify({
         selectedIssueRefs: record.selectedIssueRefs,
         pullRequests: record.pullRequests,
@@ -1403,6 +1453,7 @@ export async function refreshPullRequestRun(
   return await changeRun(
     runId,
     (record) => {
+      requireSameHands(record, current.coordinator);
       if (JSON.stringify(record.pullRequests ?? []) !== JSON.stringify(previous)) {
         throw new DirectorRefusal("conflict", "Pull request state changed during refresh");
       }
@@ -3232,6 +3283,7 @@ export async function restoreUsageCapacity(
   return await changeRun(
     runId,
     (current) => {
+      requireSameHands(current, record.coordinator);
       const latest = current.usageLimits?.find((item) => item.id === limitId);
       if (JSON.stringify(latest) !== JSON.stringify(limit)) {
         throw new DirectorRefusal(

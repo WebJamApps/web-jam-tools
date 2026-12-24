@@ -77,6 +77,7 @@ import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { liveIdleEvidence } from "../src/director/idle_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
+import { releaseDraft } from "../src/director/draft_release.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import {
   attestClosed,
@@ -93,7 +94,6 @@ import {
   attestTransfer,
   challengeTransfer,
 } from "../src/director/transfer_capacity.ts";
-import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import {
   liveObsoletePrRecoveryPlan,
@@ -648,12 +648,17 @@ export async function directorCommand(
     planSource: PlanSource;
     codexCache: CodexCapacityCache;
     claudeCache: ClaudeCapacityCache;
+    readUnder?: DirectorOptions["readUnder"];
   }
   let activePass: PlanningPass | undefined;
   const passDirectorOptions = (): DirectorOptions => ({
     ...options.director,
     ...(activePass
-      ? { codexCapacityCache: activePass.codexCache, claudeCapacityCache: activePass.claudeCache }
+      ? {
+        codexCapacityCache: activePass.codexCache,
+        claudeCapacityCache: activePass.claudeCache,
+        ...(activePass.readUnder ? { readUnder: activePass.readUnder } : {}),
+      }
       : {}),
   });
   const liveCapacity = options.toolCapacity ??
@@ -740,9 +745,18 @@ export async function directorCommand(
     }
     return { history, discoveries: new Map(), planSource, codexCache, claudeCache: {} };
   }
+  /**
+   * What a pass reads belongs to the run's owner as the pass began. A resume changes the owner, so
+   * its pass learns the new one from the resume itself.
+   */
   async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
     const previous = activePass;
-    activePass = createPlanningPass();
+    const pass = createPlanningPass();
+    if (command !== "resume" && isRunId(runId ?? "")) {
+      const saved = await readRun(runId, options.director);
+      if ("record" in saved) pass.readUnder = saved.record.coordinator;
+    }
+    activePass = pass;
     try {
       return await fn();
     } finally {
@@ -967,6 +981,15 @@ export async function directorCommand(
     }
     return await approveUrgentEpic(rest[0], rest[1], Number(rest[2]), discovery, options.director);
   }
+  if (command === "release-draft" && rest.length === 2) {
+    return await releaseDraft(
+      rest[0].includes("/") ? rest[0] : `WebJamApps/${rest[0]}`,
+      issueNumber(rest[1]),
+      options.director,
+      options.pullRequests,
+      options.prAttributionSource,
+    );
+  }
   if (command === "claude-usage" && rest.length === 0) {
     return await readClaudeCapacity(options.director);
   }
@@ -1185,14 +1208,9 @@ export async function directorCommand(
       reviewRanks: options.reviewRanks,
     };
     return async (pending?: PendingReservationRef) => {
-      await replanRun(runId, source.discover, await source.plan(pending), options.director);
-      return await verifyNewWorkPolicy(
-        runId,
-        { repository, number, worker },
-        source,
-        options.director,
-        pending,
-      );
+      const dir = passDirectorOptions();
+      await replanRun(runId, source.discover, await source.plan(pending), dir);
+      return await verifyNewWorkPolicy(runId, { repository, number, worker }, source, dir, pending);
     };
   }
   function policy(...args: Parameters<typeof checkPolicy>) {
@@ -1204,7 +1222,8 @@ export async function directorCommand(
   /** Take the run over and reconcile it. */
   const continueRun = (target: string | undefined) =>
     withPlanningPass(() =>
-      resumeAndReconcile(target, (id) => {
+      resumeAndReconcile(target, (id, owner) => {
+        if (activePass) activePass.readUnder = owner;
         const runDiscover: DiscoveryProducer = discovery && id === runId ? discovery : (scope) => {
           const raw: DiscoveryProducer = options.discover ?? ((current) =>
             discover(
@@ -1457,7 +1476,6 @@ export async function directorCommand(
   if (command === "plan" && rest.length === 1) {
     return await withPlanningPass(async () => {
       const dir = passDirectorOptions();
-      await requireOwnedRun(rest[0], dir);
       const evidence = readPlan
         ? await readPlan()
         : options.planEvidence && await applyCapacity(options.planEvidence);
@@ -1902,6 +1920,7 @@ export async function directorCommand(
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true[,"resetUntil":"...","timeZone":"...","messageId":"...","interveningDigest":"...","noSupersedingCorrection":true]})',
     'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
     'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
+    "release-draft <repo> <pr> (the draft's own author)",
     "claude-usage",
     "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
