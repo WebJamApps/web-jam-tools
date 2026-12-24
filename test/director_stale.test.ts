@@ -429,6 +429,7 @@ for (const variant of ["normal", "interrupted", "ultracode"] as const) {
       assertEquals(issue.assignees, ["josh"]);
       const launchClaude = (input: import("../src/director/claude.ts").ClaudeTurn) => {
         assertEquals(input.ultracode, ultracode);
+        assertEquals(input.prompt.split("\n")[0], "/work-issue web-jam-tools#2355");
         launched++;
         return Promise.resolve({
           evidence: {

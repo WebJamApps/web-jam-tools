@@ -132,6 +132,7 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
     await saveRecord(seeded.record, director);
     await fx.human(SESSION_A, "please use terra xhigh for work and astra to review it");
     let stopped = false, fingerprint = changed, otherEligible = false, remaining = 0.8;
+    let metadataDrift = false, checkoutHead = local;
     const pickup = {
       capacity: () => Promise.reject(new Error("Opus capacity must not be read")),
       readIssue: () => Promise.reject(new Error("PR label must not be read")),
@@ -145,18 +146,19 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
           workerSession: assignment.worker.sessionRef!,
           worktree,
           pullRequest: 50,
-          branchHead: local,
+          branchHead: checkoutHead,
           localBranch: "fix-pr/50",
-          baseCommit: base,
+          baseCommit: liveBase,
           worktreeDigest: fingerprint,
           findingsDigest: "1".repeat(64),
           checksDigest: "2".repeat(64),
-          metadataDigest: "3".repeat(64),
+          metadataDigest: (metadataDrift ? "8" : "3").repeat(64),
           contributors: ["luna", "opus"],
           reviewer: "Astra",
         }),
     };
-    let divergent = false, failOtherAttribution = false, otherMerged = false;
+    const laterBase = "6".repeat(40), latestBase = "7".repeat(40);
+    let liveBase = base, divergent = false, failOtherAttribution = false, otherMerged = false;
     const pulls = {
       open: () => Promise.resolve([pr]),
       read: (_repo: string, number: number) =>
@@ -165,7 +167,7 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
           number,
           state: number === 51 && otherMerged ? "merged" as const : "open" as const,
         }),
-      baseTip: () => Promise.resolve(base),
+      baseTip: () => Promise.resolve(liveBase),
       compare: (_repo: string, left: string, right: string) =>
         Promise.resolve({
           base_commit: { sha: left },
@@ -287,7 +289,11 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
     const pending = saved.record.transferIntents![0];
     assertEquals(pending.status, "intended");
     const prepared = { transferId: pending.id, handoffId: pending.nextHandoffId };
+    pending.capacityObservedAt = "2020-01-01T00:00:00.000Z";
+    pending.capacityValidUntil = "2020-01-01T00:01:00.000Z";
+    await saveRecord(saved.record, director);
     stopped = true;
+    liveBase = laterBase;
     const changedLink = structuredClone(saved.record);
     activeAssignment(changedLink, claim.key)!.prAction!.linkedIssues = [
       "webjamapps/web-jam-tools#12",
@@ -311,7 +317,7 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       inspect: (_repo: string, number: number) =>
         Promise.resolve({
           pullRequest: number === 99 ? draft : { ...pr, number },
-          currentBaseTip: base,
+          currentBaseTip: liveBase,
           activeAuthor: number === 99 ? null : false,
           repairInProgress: number === 99 ? null : true,
           repairAccess: "allowed" as const,
@@ -322,12 +328,40 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const });
     await fx.invocation(SESSION_A, `resume ${run.runId}`);
     await resumeAndReconcile(run.runId, { queue: queueSource, inspect: recoveryInspect }, director);
+    metadataDrift = true;
+    await assertRejects(() =>
+      directorCommand(["reconcile-held", run.runId, claim.key], {
+        ...cli,
+        queueSource,
+        recoveryInspect,
+      }), Error);
+    metadataDrift = false;
+    checkoutHead = "9".repeat(40);
+    await assertRejects(() =>
+      directorCommand(["reconcile-held", run.runId, claim.key], {
+        ...cli,
+        queueSource,
+        recoveryInspect,
+      }), Error);
+    checkoutHead = local;
+    divergent = true;
+    await assertRejects(() =>
+      directorCommand(["reconcile-held", run.runId, claim.key], {
+        ...cli,
+        queueSource,
+        recoveryInspect,
+      }), Error);
+    const divergentRead = await readRun(run.runId, director);
+    assert("record" in divergentRead);
+    assertEquals(divergentRead.record.transferIntents?.[0].baseHistory, undefined);
+    divergent = false;
     await directorCommand(["reconcile-held", run.runId, claim.key], {
       ...cli,
       queueSource,
       recoveryInspect,
     });
     await directorCommand(["reconcile-repair-reassignment", run.runId, prepared.transferId], cli);
+    liveBase = latestBase;
     await fx.invocation(SESSION_A, `resume ${run.runId}`);
     await resumeAndReconcile(run.runId, { queue: queueSource, inspect: recoveryInspect }, director);
     await directorCommand(["reconcile-held", run.runId, claim.key], {
@@ -344,16 +378,36 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       saved.record.assignments.find((item) => item.status === "released")?.prAction?.baseTip,
       oldBase,
     );
-    assertEquals(activeAssignment(saved.record, claim.key)?.prAction?.baseTip, base);
+    assertEquals(activeAssignment(saved.record, claim.key)?.prAction?.baseTip, latestBase);
+    assertEquals(saved.record.transferIntents?.[0].baseCommit, base);
+    assertEquals(saved.record.transferIntents?.[0].baseHistory, [base, laterBase, latestBase]);
     assertEquals(
       saved.record.repairCheckouts?.map((item) => item.baseTip).sort(),
-      [base, oldBase].sort(),
+      [base, laterBase, latestBase, oldBase].sort(),
     );
     assertEquals(
       saved.record.pullRequests?.find((item) => item.pullRequest.number === 50)?.baseTip,
-      base,
+      latestBase,
     );
     const priorMessages = await Deno.readTextFile(fx.sessionPath(SESSION_A));
+    await fx.human(SESSION_A, "Do not reassign that repair");
+    await assertRejects(
+      () => directorCommand(["launch-repair-reassignment", run.runId, prepared.transferId], cli),
+      Error,
+    );
+    await fx.human(SESSION_A, "Transfer web-jam-tools#51 to Terra xhigh with Astra to review");
+    await assertRejects(
+      () => directorCommand(["reconcile-repair-reassignment", run.runId, prepared.transferId], cli),
+      Error,
+    );
+    await fx.human(SESSION_A, "Transfer web-jam-tools#50 to Terra xhigh with Astra to review");
+    await directorCommand(["reconcile-repair-reassignment", run.runId, prepared.transferId], cli);
+    const renewed = await readRun(run.runId, director);
+    assert("record" in renewed);
+    assertEquals(
+      renewed.record.transferIntents?.[0].repairReassignment,
+      pending.repairReassignment,
+    );
     await fx.human(SESSION_A, "Do not reassign that repair");
     await assertRejects(
       () => directorCommand(["launch-repair-reassignment", run.runId, prepared.transferId], cli),
@@ -401,6 +455,10 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
     assertStringIncludes(
       launch.prompt,
       "deliver the verified Director repair target before editing",
+    );
+    await assertRejects(
+      () => directorCommand(["reconcile-repair-reassignment", run.runId, prepared.transferId], cli),
+      Error,
     );
     await assertRejects(
       () => directorCommand(["launch-repair-reassignment", run.runId, prepared.transferId], cli),
@@ -480,7 +538,7 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       checkoutBranch: () => Promise.resolve("fix-pr/50"),
       checkoutHead: () => Promise.resolve(local),
       remoteRef: (_dir: string, ref: string) =>
-        Promise.resolve(ref === "refs/heads/dev" ? base : head),
+        Promise.resolve(ref === "refs/heads/dev" ? liveBase : head),
       runGh: () =>
         Promise.resolve({
           code: 0,
@@ -490,7 +548,7 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
             headRefName: "feature",
             headRefOid: head,
             baseRefName: "dev",
-            baseRefOid: base,
+            baseRefOid: liveBase,
             headRepository: { nameWithOwner: repo },
             isCrossRepository: false,
           }),
@@ -530,8 +588,8 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       branch: "feature",
       head,
       baseBranch: "dev",
-      reportedBase: base,
-      baseTip: base,
+      reportedBase: latestBase,
+      baseTip: latestBase,
       worktree,
       checkoutBranch: "fix-pr/50",
       localHead: local,
@@ -545,8 +603,8 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       pullRequest: 50,
       head,
       baseBranch: "dev",
-      reportedBase: base,
-      baseTip: base,
+      reportedBase: latestBase,
+      baseTip: latestBase,
       localHead: local,
     };
     verifyBoundRepairTarget(record, target, identity, bound, live);
@@ -579,7 +637,7 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       pullRequests: {
         open: () => Promise.resolve([pr]),
         read: () => Promise.resolve(pr),
-        baseTip: () => Promise.resolve(base),
+        baseTip: () => Promise.resolve(liveBase),
       },
       stopped: () => Promise.resolve(true),
       head: () => Promise.resolve(local),
@@ -594,19 +652,24 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
         inspect: () =>
           Promise.resolve({
             pullRequest: pr,
-            currentBaseTip: base,
+            currentBaseTip: liveBase,
             activeAuthor: false,
             repairInProgress: false,
             repairAccess: "allowed" as const,
             branch: {
               head,
               baseBranch: "dev",
-              baseTip: base,
+              baseTip: liveBase,
               reportedBase: oldBase,
               reportedBaseState: "ancestor" as const,
               state: "behind" as const,
             },
-            version: { head, baseBranch: "dev", baseTip: base, state: "not-applicable" as const },
+            version: {
+              head,
+              baseBranch: "dev",
+              baseTip: liveBase,
+              state: "not-applicable" as const,
+            },
           }),
       },
       inspectWorker: () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),

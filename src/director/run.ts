@@ -40,6 +40,7 @@ import {
   addRoutingIntent,
   addTransferIntent,
   addUsageLimit,
+  advanceReassignmentBase,
   advanceTransfer,
   type AllowanceReservation,
   answerQuestion,
@@ -3638,7 +3639,7 @@ export function advanceTransferIntent(
 export function verifyReassignmentIntent(
   runId: string,
   id: string,
-  recheck: () => Promise<void>,
+  recheck: () => Promise<void | { baseTip?: string }>,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return refusing(async () => {
@@ -3654,9 +3655,14 @@ export function verifyReassignmentIntent(
           if (!intent?.repairReassignment || !["intended", "verified"].includes(intent.status)) {
             throw new DirectorRefusal("conflict", "The pending reassignment is unavailable");
           }
-          await recheck();
-          if (intent.status === "verified") return record;
-          return await save(advanceTransfer(record, id, "intended", "verified"), options);
+          const evidence = await recheck();
+          const updated = evidence?.baseTip
+            ? advanceReassignmentBase(record, id, evidence.baseTip)
+            : record;
+          if (intent.status === "verified") {
+            return updated === record ? record : await save(updated, options);
+          }
+          return await save(advanceTransfer(updated, id, "intended", "verified"), options);
         }, options),
     );
   });

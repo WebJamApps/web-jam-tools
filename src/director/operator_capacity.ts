@@ -22,7 +22,6 @@ import {
 } from "./reset_time.ts";
 import {
   type DirectorOptions,
-  type ReadUnder,
   recordAllowanceQuestion,
   retireAllowanceQuestions,
   updateRun,

@@ -1,7 +1,11 @@
 /** Codex workers of a run that Claude Code coordinates, started and continued through the CLI. */
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { observeCodexHandoff, verifyStoppedWorker } from "../src/director/dispatch.ts";
-import { resumeCodex, startCodexHandoff } from "../src/director/codex_worker.ts";
+import {
+  resumeCodex,
+  startCodexHandoff,
+  startReturnedHandoff,
+} from "../src/director/codex_worker.ts";
 import { codexTurnStatus } from "../src/director/codex_turn.ts";
 import { activeAssignment, type RunRecord } from "../src/director/record.ts";
 import {
@@ -127,6 +131,25 @@ Deno.test("a Codex coordinator still gets the same handoff for its own agent too
       prepared,
     );
   }));
+
+Deno.test(
+  "a launch that hands work to Codex is run, and any other launch result is left alone",
+  world(async ({ fx, cli, runId, options, prepare, assignment }) => {
+    const { kind: _kind, ...other } = await prepare();
+    for (const result of [undefined, other, { kind: "launched" }]) {
+      assertEquals(
+        await startReturnedHandoff(runId, result, fx.root, { director: options }),
+        result,
+      );
+    }
+    assertEquals(await cli.calls(), []);
+    await startReturnedHandoff(runId, { kind: "native-handoff", ...other }, fx.root, {
+      director: options,
+    });
+    assertEquals((await cli.calls()).length, 1);
+    assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
+  }),
+);
 
 for (
   const [name, change, expected, turnStatus] of [

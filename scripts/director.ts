@@ -753,7 +753,10 @@ export async function directorCommand(
     }
     return { history, discoveries: new Map(), planSource, codexCache, claudeCache: {} };
   }
-  /** What a pass reads belongs to the run's owner as the pass began. A resume changes the owner. */
+  /**
+   * What a pass reads belongs to the run's owner as the pass began. A resume changes the owner, so
+   * its pass learns the new one from the resume itself.
+   */
   async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
     const previous = activePass;
     const pass = createPlanningPass();
@@ -914,9 +917,16 @@ export async function directorCommand(
     if (command === "prepare-repair-reassignment") {
       return await prepareRepairReassignment(runId, pickup, dir, sources);
     }
-    const recheck = () => checkPreparedRepairReassignment(runId, rest[1], pickup, dir, sources);
+    const recheck = async () => {
+      await checkPreparedRepairReassignment(runId, rest[1], pickup, dir, sources);
+    };
     if (command === "reconcile-repair-reassignment") {
-      await verifyReassignmentIntent(runId, rest[1], recheck, dir);
+      await verifyReassignmentIntent(
+        runId,
+        rest[1],
+        () => checkPreparedRepairReassignment(runId, rest[1], pickup, dir, sources, true),
+        dir,
+      );
       return { reconciled: true };
     }
     const launched = await launchOpusTransfer(runId, rest[1], {
@@ -1146,8 +1156,8 @@ export async function directorCommand(
             stopped: options.transferStopped,
             fingerprint: options.fingerprint,
             director: options.director,
-            recheckReassignment: (transferId) =>
-              checkPreparedRepairReassignment(
+            recheckReassignment: async (transferId) => {
+              await checkPreparedRepairReassignment(
                 rest[0],
                 transferId,
                 transferPickup!,
@@ -1160,7 +1170,9 @@ export async function directorCommand(
                   workerStopped: options.transferStopped,
                   ...options.reassignmentSources,
                 },
-              ),
+                true,
+              );
+            },
           });
         }),
       }, options.director)
@@ -1213,7 +1225,8 @@ export async function directorCommand(
   /** Take the run over and reconcile it. */
   const continueRun = (target: string | undefined) =>
     withPlanningPass(() =>
-      resumeAndReconcile(target, (id) => {
+      resumeAndReconcile(target, (id, owner) => {
+        if (activePass) activePass.readUnder = owner;
         const runDiscover: DiscoveryProducer = discovery && id === runId ? discovery : (scope) => {
           const raw: DiscoveryProducer = options.discover ?? ((current) =>
             discover(

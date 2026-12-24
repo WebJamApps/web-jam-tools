@@ -194,6 +194,17 @@ turn ends, refresh the unfiltered agent listing again and run
 `observe-codex-continuation <run-id> <assignment-key> <continuation-id>`. The command verifies the
 exact follow-up and new terminal turn before recording progress; an uncertain result stays held.
 
+On Claude Code there is no native Codex child. There `handoff-codex`, and `launch-pr` for a Codex
+worker, start the worker through the Codex CLI, wait for its turn and record its session, model and
+result. So do the stale, fallback, transfer and reassignment launches. Run them in the background,
+and never launch the same handoff again. If the command was interrupted, find the worker's session
+and run `observe-codex` once; Director checks the exact instruction, model, effort, folder and a
+stopped process before it records anything. Continue a finished or stopped worker with
+`resume-codex <run-id> <assignment-key> <instructions>`, which returns the outcome of the new turn.
+If that response was lost, use `observe-external-continuation`. A Codex coordinator uses the same
+two commands for a worker that the CLI started. The three `codex-continuation` commands are only
+for a native child of the Codex coordinator that sends to it.
+
 A preparation which returns a `notice` sends that `notice` in place of the `prompt` described above.
 Only the preparing coordinator sends it, unchanged, to the returned `target` in one
 `collaboration.followup_task`. Keep the instruction in the preparation result. The notice alone
@@ -210,7 +221,7 @@ read output. A later coordinator can verify past delivery but cannot send as the
 its target permission. Preserve work on an unresolved attempt. Matching opaque messages alone
 cannot establish delivery. An aborted turn can prove receipt while leaving the repair unfinished.
 Recheck the current checkout and target independently before advancing. A receipt never authorizes
-publication. Keep Claude Code and agy on their own external receipt commands.
+publication. Keep Claude Code, agy and Codex CLI workers on their own external receipt commands.
 
 When a stopped issue worker needs its checkout recorded or its post-turn fingerprint refreshed, run
 `observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
@@ -266,7 +277,7 @@ For an unowned same-repository PR that needs repair, first run
 and creates the returned isolated checkout without replacing an existing branch or directory. It can
 reuse the same clean checkout after a verified stopped repair. Use that exact path with `prepare-pr`
 for `fix-pr` so the worker waits before editing while you observe its session and model
-(`observe-codex` for Codex, or `launch-pr` for Claude Code and agy). Once observed, run
+(`observe-codex` for a native Codex child, or `launch-pr` for every other worker). Once observed, run
 `resolve-repair <run-id> <assignment-key> <handoff-id>` (or
 `deliver-repair-target <run-id>
 <assignment-key> <handoff-id>`) to verify the target through
@@ -280,10 +291,10 @@ records the new fingerprint; a changed or unreadable checkout stays held.
 
 For a paused repair, follow "Continuing a delegated repair" in the linked design using the same
 checkout and the continuation commands above: `prepare-codex-continuation` and
-`observe-codex-continuation` for Codex, or `resume-claude` and `resume-agy` for the other workers.
-If a Claude Code or agy continuation's response was lost, use
+`observe-codex-continuation` for a native Codex child, or `resume-codex`, `resume-claude` and
+`resume-agy` for the other workers. If one of their responses was lost, use
 `observe-external-continuation <run-id> <assignment-key> <continuation-id>` to reconcile its saved
-receipt before any retry. Use `observe-codex-continuation` for a Codex receipt. A refusal stays
+receipt before any retry. Use `observe-codex-continuation` for a native Codex receipt. A refusal stays
 held.
 
 When only Suggestions remain and they are small enough for a cheaper qualified worker, inspect
@@ -353,7 +364,12 @@ retain the original worker's history. The local head may contain the stopped wor
 commits; the recorded PR head remains the remote baseline. Never launch the handoff twice. If
 preparation is interrupted, resume, re-establish contributor judgments, run `reconcile-held` when
 needed and then `reconcile-repair-reassignment <run-id> <transfer-id>` before launch. A later
-operator message must be reconciled; it cannot be silently ignored.
+operator message must be reconciled; it cannot be silently ignored. A later direct request naming
+the same PR can renew the direction, while a later correction or an ambiguous request still holds
+the handoff. Reconciliation may carry a proven forward base advance while retaining the original
+base and checkout evidence; if the target moved again before launch, reconcile it again. A released
+Codex repair without a saved continuation must still have exactly its original terminal turn and
+the unchanged observed checkout. Hold unexplained additional turns.
 
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance> [<message-id>]` (pass `<message-id>` only when an unrelated
