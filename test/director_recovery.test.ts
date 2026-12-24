@@ -23,6 +23,7 @@ import {
   consumePrLaunch,
   recordAssignmentProgress,
   recordContinuation,
+  recordNativeContinuation,
   recordOutcome,
   recordPrLaunchRefusal,
   recordQuestion,
@@ -2376,4 +2377,40 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
       saved.record.assignments.map((a) => [a.worker.tool, a.continuation?.outcome?.status]),
       [["claude-code", "observed"], ["agy", "observed"], ["codex", "observed"]],
     );
+
+    // Once a native attempt exists, a worker identity and summary cannot bypass observation.
+    const next = await claimContinuation(run.runId, codexClaim.key, director);
+    const pending = await recordNativeContinuation(run.runId, codexClaim.key, next.continuationId, {
+      coordinatorSessionId: SESSION_A,
+      sessionId: SESSION_B,
+      path: "/root/director_" + "b".repeat(32),
+      priorTurnId: "prior",
+      promptDigest: "c".repeat(64),
+      noticeDigest: "e".repeat(64),
+      worktreeDigest: digestAfter,
+    }, director);
+    await assertRejects(
+      () =>
+        recordContinuation(
+          run.runId,
+          codexClaim.key,
+          next.continuationId,
+          {
+            reportedModel: "gpt-6.1-terra",
+            sessionRef: SESSION_B,
+            observedEffort: "high",
+            turnStatus: "finished",
+          },
+          true,
+          true,
+          undefined,
+          undefined,
+          director,
+        ),
+      Error,
+      "native issue delivery",
+    );
+    const after = await readRun(run.runId, director);
+    assert("record" in after);
+    assertEquals(after.record, pending);
   }));

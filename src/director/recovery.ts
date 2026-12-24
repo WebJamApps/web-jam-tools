@@ -81,12 +81,20 @@ export async function reconcileHeldAssignment(
     item.assignment.toLowerCase() === key.toLowerCase() && item.status !== "completed"
   );
   if (
-    current?.skill === "fix-pr" && current.continuation?.native &&
-    saved.record.recoveryReceiptHolds?.some((hold) =>
-      hold.key.toLowerCase() === key.toLowerCase() &&
-      hold.continuationId === current.continuation?.id
-    )
+    current?.continuation?.native &&
+    ((current.skill === "work-issue" && current.continuation.outcome?.status !== "observed") ||
+      (current.skill === "fix-pr" &&
+        saved.record.recoveryReceiptHolds?.some((hold) =>
+          hold.key.toLowerCase() === key.toLowerCase() &&
+          hold.continuationId === current.continuation?.id
+        )))
   ) {
+    if (current.skill === "work-issue") {
+      const evidence = await sources.inspect(structuredClone(current));
+      if (evidence?.worker !== "stopped" || !["unchanged", "changed"].includes(evidence.worktree)) {
+        throw new Error("The issue worker or checkout is unverified");
+      }
+    }
     return await observeNativeContinuation(
       runId,
       key,
@@ -356,7 +364,9 @@ export async function resumeAndReconcile(
       )
     );
     if (
-      assignment.skill === "fix-pr" && assignment.prAction && continuation &&
+      ((assignment.skill === "fix-pr" && assignment.prAction) ||
+        (assignment.skill === "work-issue" && continuation?.native)) &&
+      continuation &&
       continuation.outcome?.status !== "observed" &&
       (continuation.native || continuation.external) && assignment.status === "dispatched" &&
       assignment.handoffs.at(-1)?.outcome?.status === "dispatched" &&
@@ -436,6 +446,13 @@ export async function resumeAndReconcile(
       item.continuation?.id === hold.continuationId
     );
     if (!assignment?.continuation?.native) continue;
+    if (
+      assignment.skill === "work-issue" &&
+      !report.some((item) =>
+        item.key === assignment.key && item.worker === "stopped" &&
+        (item.worktree === "changed" || item.worktree === "unchanged")
+      )
+    ) continue;
     try {
       saved = await observeNativeContinuation(
         id,
@@ -458,7 +475,14 @@ export async function resumeAndReconcile(
   return {
     kind: "reconciled" as const,
     record: saved,
-    assignments: report,
+    assignments: report.map((item) => {
+      const assignment = saved.assignments.find((a) =>
+        a.key === item.key && ACTIVE_STATUSES.includes(a.status)
+      );
+      const native = assignment?.continuation?.native;
+      if (assignment?.skill !== "work-issue" || !native) return item;
+      return { ...item, delivery: native.delivery ? "verified" : "unknown" };
+    }),
     outstandingTransfers,
     operatorLimits: operatorLimits.reports,
   };

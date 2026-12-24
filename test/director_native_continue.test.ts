@@ -9,12 +9,14 @@ import { directorCommand } from "../scripts/director.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   nativeContinuationNotice,
-  observeNativeContinuation,
   prepareNativeContinuation,
   readCommand,
   readNativeContinuationInstruction,
 } from "../src/director/native_continue.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
+import type { RunRecord } from "../src/director/record.ts";
 import {
   advanceRepairCheckout,
   claimAssignment,
@@ -25,7 +27,7 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
-import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import { newRunId, readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
   ASTRA_AUTHOR,
   EPIC_SCOPE,
@@ -36,12 +38,50 @@ import {
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 
-for (const outcome of ["finished", "failed"] as const) {
-  Deno.test(`native continuation binds the exact saved worker, prompt and ${outcome} terminal turn`, () =>
+for (
+  const mode of [
+    "finished",
+    "failed",
+    "resumed",
+    "second-takeover",
+    "legacy-literal",
+    "legacy-opaque",
+    "raw-instruction",
+    "interrupted",
+    "opaque",
+    "lost-result",
+    "duplicate",
+    "earlier-edit",
+    "conflict",
+    "unmatched-update",
+    "changed-parent",
+    "wrong-worker",
+    "later-turn",
+    "outstanding",
+    "second-claim",
+    "late-write",
+    "failed-prior",
+    "missing-history",
+    "changed-generation",
+    "other-worker",
+    "lost-reservation",
+    "missing-reservation",
+    "changed-preparation",
+    "wrong-output",
+    "unrelated-hold",
+    "stale-listing",
+  ]
+) {
+  Deno.test(`native issue delivery and activity are independent (${mode})`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
-      const options = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, options);
-      const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+      const fixtures = {
+        readRoster: () => Promise.resolve(["GPT-6.3 Astra", "GPT-6.1 Terra", "Claude Opus"]),
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+        allowanceMinimums: { codex: 0.1 },
+      };
+      const options = fx.options(SESSION_A, fixtures), run = await startRun(EPIC_SCOPE, options);
+      const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
       const claim = await claimAssignment(run.runId, {
         repository: EPIC_SCOPE.repository,
         number: 2355,
@@ -145,126 +185,296 @@ for (const outcome of ["finished", "failed"] as const) {
       }, options);
       let digest = "a".repeat(64);
       const deps = {
-        verifyWorktree: () => Promise.resolve(true),
+        verifyAgyWorktree: () => Promise.resolve(true),
         fingerprint: () => Promise.resolve(digest),
-        capacity: () => Promise.resolve("available" as const),
+        toolCapacity: () => Promise.resolve("available" as const),
       };
-      const prepared = await prepareNativeContinuation(
-        run.runId,
-        claim.key,
-        "Continue the saved work.",
-        options,
-        deps,
-      );
+      const key = claim.key, runId = run.runId;
+      const command = (args: string[], director = options) =>
+        directorCommand(args, { ...deps, director });
+      const prepare = () =>
+        command(["prepare-codex-continuation", runId, key, "Continue the saved work."]);
+      const prepared = await prepare() as Awaited<ReturnType<typeof prepareNativeContinuation>>;
+      const id = prepared.continuationId;
       assertEquals(prepared.target, path);
-      await assertRejects(() =>
-        prepareNativeContinuation(run.runId, claim.key, "duplicate", options, deps)
-      );
-      await assertRejects(
-        () =>
-          observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps),
-        Error,
-        "unverified",
-      );
-      await append(SESSION_A, [
-        {
-          type: "response_item",
-          payload: {
-            type: "function_call",
-            namespace: "collaboration",
-            name: "followup_task",
+      await assertRejects(prepare);
+      const observe = () => command(["observe-codex-continuation", runId, key, id]);
+      await assertRejects(observe);
+      const state = async () => {
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        return saved.record;
+      };
+      const notify = async (call: string, message: string, follow = false) => {
+        await append(SESSION_A, [
+          {
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              namespace: "collaboration",
+              name: follow ? "followup_task" : "send_message",
+              status: "completed",
+              call_id: call,
+              arguments: JSON.stringify({ target: path, message }),
+            },
+          },
+          {
+            type: "response_item",
+            payload: { type: "function_call_output", call_id: call, output: "" },
+          },
+        ]);
+        await append(SESSION_B, [
+          { type: "inter_agent_communication_metadata", payload: { trigger_turn: follow } },
+          {
+            type: "response_item",
+            payload: {
+              type: "agent_message",
+              author: "/root",
+              recipient: path,
+              internal_chat_message_metadata_passthrough: { turn_id: "second" },
+              content: [{ type: "input_text", text: "wrapper" }, {
+                type: "encrypted_content",
+                encrypted_content: message,
+              }],
+            },
+          },
+        ]);
+      };
+      const operation = (type: string, item: Record<string, unknown>) => ({
+        type: "event_msg",
+        payload: { type, thread_id: SESSION_B, turn_id: "second", item },
+      });
+      const edit = operation("item_completed", {
+        type: "FileChange",
+        id: "change",
+        status: "completed",
+      });
+      const legacy = mode.startsWith("legacy-");
+      await append(SESSION_A, [{
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: SESSION_A,
+          item: {
+            type: "CommandExecution",
+            id: "prep",
             status: "completed",
-            call_id: "follow",
-            arguments: JSON.stringify({ target: path, message: prepared.prompt }),
+            exit_code: 0,
+            aggregated_output: JSON.stringify(
+              legacy ? { ...prepared, notice: undefined } : prepared,
+            ),
           },
         },
-        {
-          type: "response_item",
-          payload: {
-            type: "function_call_output",
-            call_id: "follow",
-            output: "",
-          },
-        },
-      ]);
-      await list();
-      await assertRejects(
-        () =>
-          observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps),
-        Error,
-        "unverified",
-      );
+      }]);
       await append(SESSION_B, [event("second", "task_started"), {
         type: "turn_context",
         payload: { model: worker.model, effort: worker.effort, turn_id: "second" },
-      }, event("second", "task_complete")]);
-      await assertRejects(
-        () =>
-          observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps),
-        Error,
-        "unverified",
+      }]);
+      const opaque = "gAAAAABr" + "b".repeat(90) + "==";
+      await notify(
+        "follow",
+        mode === "legacy-literal" || mode === "raw-instruction" ? prepared.prompt : opaque,
+        true,
       );
-      await append(SESSION_B, [
-        event("third", "task_started"),
-        {
-          type: "turn_context",
-          payload: { model: worker.model, effort: worker.effort, turn_id: "third" },
-        },
-        { type: "inter_agent_communication_metadata", payload: { trigger_turn: "follow" } },
-        {
-          type: "response_item",
-          payload: {
-            type: "agent_message",
-            author: "/root/other",
-            recipient: path,
-            internal_chat_message_metadata_passthrough: { turn_id: "third" },
-            content: [{ type: "input_text", text: "wrapper" }, {
-              type: "encrypted_content",
-              encrypted_content: prepared.prompt,
-            }],
+      await notify("update-1", "Status update one");
+      const read = () =>
+        command(["read-codex-continuation", runId, key, id], fx.options(SESSION_B, fixtures));
+      if (!legacy && mode !== "opaque" && mode !== "raw-instruction") {
+        const result = await read();
+        await assertRejects(read);
+        if (mode === "earlier-edit") await append(SESSION_B, [edit]);
+        const execution = operation("item_completed", {
+          type: "CommandExecution",
+          id: "receipt",
+          status: "completed",
+          exit_code: 0,
+          command: ["/bin/bash", "-lc", readCommand(runId, key, id)],
+          aggregated_output: JSON.stringify(
+            mode === "wrong-output" ? { ...Object(result), instructions: "different" } : result,
+            null,
+            2,
+          ),
+        });
+        if (mode !== "lost-result") await append(SESSION_B, [execution]);
+        if (mode === "duplicate") await append(SESSION_B, [execution]);
+      }
+      await notify("update-2", "Status update two", mode === "conflict");
+      if (mode === "outstanding") {
+        await append(SESSION_B, [
+          operation("item_started", { type: "CommandExecution", id: "save" }),
+        ]);
+      }
+      if (mode !== "earlier-edit") await append(SESSION_B, [edit]);
+      if (mode !== "interrupted" && mode !== "second-takeover") {
+        await append(SESSION_B, [
+          event("second", mode === "failed" ? "turn_aborted" : "task_complete"),
+        ]);
+      }
+      if (mode === "later-turn") {
+        await append(SESSION_B, [
+          event("third", "task_started"),
+          {
+            type: "turn_context",
+            payload: { model: worker.model, effort: worker.effort, turn_id: "third" },
           },
-        },
-        event("third", "task_complete"),
-      ]);
-      await assertRejects(
-        () =>
-          observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps),
-        Error,
-        "unverified",
-      );
-      await append(SESSION_B, [
-        event("fourth", "task_started"),
-        {
-          type: "turn_context",
-          payload: { model: worker.model, effort: worker.effort, turn_id: "fourth" },
-        },
-        { type: "inter_agent_communication_metadata", payload: { trigger_turn: "follow" } },
-        {
-          type: "response_item",
-          payload: {
-            type: "agent_message",
-            author: "/root",
-            recipient: path,
-            internal_chat_message_metadata_passthrough: { turn_id: "fourth" },
-            content: [{ type: "input_text", text: "wrapper" }, {
-              type: "encrypted_content",
-              encrypted_content: prepared.prompt,
-            }],
-          },
-        },
-        event("fourth", outcome === "finished" ? "task_complete" : "turn_aborted"),
-      ]);
-      if (outcome === "failed") await list({ failed: "failed" });
+          event("third", "task_complete"),
+        ]);
+      }
+      if (mode === "late-write") await append(SESSION_B, [edit]);
+      const replace = async (session: string, from: string, to: string) => {
+        const filename = fx.sessionPath(session);
+        const text = await Deno.readTextFile(filename);
+        assert(text.includes(from));
+        await Deno.writeTextFile(filename, text.replace(from, to));
+      };
+      if (mode === "changed-parent") await replace(SESSION_B, SESSION_A, SESSION_C);
+      if (mode === "failed-prior") await replace(SESSION_B, "task_complete", "turn_aborted");
+      if (mode === "wrong-worker") await replace(SESSION_B, SESSION_B, SESSION_C);
+      if (mode === "unmatched-update") {
+        await replace(SESSION_B, "Status update two", "Other instruction");
+      }
+      if (mode === "changed-preparation") {
+        await replace(SESSION_A, "Continue the saved work.", "Other instruction");
+      }
+      if (mode === "missing-history") await Deno.remove(fx.sessionPath(SESSION_A));
+      const before = await state();
+      const pending = before.assignments[0].continuation!;
+      if (legacy) delete pending.native!.noticeDigest;
+      if (mode === "second-claim") {
+        const rival = structuredClone(before.assignments[0]);
+        rival.key = `${EPIC_SCOPE.repository}#2356`;
+        rival.number = 2356;
+        rival.handoffs[0].id = crypto.randomUUID();
+        delete rival.continuation;
+        await saveRecord({ ...before, runId: newRunId(new Date()), assignments: [rival] }, options);
+      }
+      if (mode === "changed-generation") pending.coordinatorGeneration = 2;
+      if (mode === "unrelated-hold") before.recoveryHolds = [key.toLowerCase()];
+      if (mode === "lost-reservation") {
+        pending.allowanceReservation!.releasedAt = pending.intendedAt;
+      }
+      if (mode === "missing-reservation") delete pending.allowanceReservation;
+      await saveRecord(before, options);
       digest = "b".repeat(64);
-      await observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps);
-      const saved = await readRun(run.runId, options);
-      assert("record" in saved);
-      assertEquals(saved.record.assignments[0].continuation?.outcome?.observableChange, true);
-      assertEquals(saved.record.assignments[0].continuation?.outcome?.turnStatus, outcome);
-      assertEquals(saved.record.assignments[0].worktreeDigest, digest);
-      await assertRejects(() =>
-        observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps)
+      if (mode === "finished" || mode === "failed") {
+        await list(mode === "failed" ? { failed: "aborted" } : { completed: "done" });
+        const attempts = await Promise.allSettled([observe(), observe()]);
+        assertEquals(attempts.filter((a) => a.status === "fulfilled").length, 1);
+      } else {
+        await fx.session(SESSION_C);
+        await fx.invocation(SESSION_C, `resume ${runId}`);
+        const director = fx.options(SESSION_C, {
+          ...fixtures,
+          readNativeListing: () =>
+            mode === "stale-listing" ? Promise.reject(new Error("stale")) : Promise.resolve({
+              "/root": "running",
+              ...(mode === "other-worker" ? { [path]: "running" as const } : {}),
+            }),
+        });
+        const recovery = {
+          ...deps,
+          director,
+          discover: discoverWithLabels(["Terra"]),
+          queueSource: { inspect: () => Promise.reject(new Error("unexpected PR")) },
+          codexCapacity: () => Promise.resolve({ status: "available" as const }),
+          agyClaudeUsage: () => Promise.resolve({ status: "available" as const }),
+          reviewRanks: () => Promise.resolve({ terra: 1, astra: 2 }),
+          readPlanEvidence: () =>
+            Promise.resolve({
+              places: 1,
+              active: [],
+              manual: [],
+              choices: {},
+              contributors: {},
+              reviewerSlots: {},
+            }),
+          checkRecoveryPlan: () => Promise.resolve(true),
+        };
+        const report = await directorCommand(["resume", runId], recovery) as {
+          assignments: { worker: string; delivery: string }[];
+          record: RunRecord;
+        };
+        const status = report.assignments[0];
+        assertEquals(
+          status.delivery,
+          ["resumed", "legacy-literal"].includes(mode) ? "verified" : "unknown",
+        );
+        if (
+          ["opaque", "legacy-opaque", "resumed", "lost-result", "earlier-edit", "wrong-output"]
+            .includes(mode)
+        ) {
+          assertEquals(status.worker, "stopped");
+        }
+        if (
+          [
+            "outstanding",
+            "failed-prior",
+            "late-write",
+            "later-turn",
+            "changed-parent",
+            "interrupted",
+            "wrong-worker",
+            "missing-history",
+            "conflict",
+            "unmatched-update",
+            "other-worker",
+            "stale-listing",
+          ].includes(mode)
+        ) {
+          assertEquals(status.worker, "unknown");
+        }
+        const held = () => directorCommand(["reconcile-held", runId, key], recovery);
+        if (mode === "second-takeover") {
+          const claude = new ClaudeSession(fx, crypto.randomUUID());
+          await claude.start(`resume ${runId}`);
+          await append(SESSION_B, [event("second", "task_complete")]);
+          await directorCommand(["resume", runId], {
+            ...recovery,
+            director: claude.options(fixtures),
+          });
+          assertEquals((await state()).coordinator.generation, 3);
+          assertEquals((await state()).coordinator.tool, "claude-code");
+        } else if (mode === "interrupted") {
+          await append(SESSION_B, [event("second", "task_complete")]);
+          await held();
+        } else if (mode === "unrelated-hold") {
+          await held();
+        } else await assertRejects(held);
+        await assertRejects(observe);
+        assertFalse((await Deno.readTextFile(fx.sessionPath(SESSION_C))).includes("followup_task"));
+      }
+      const saved = await state();
+      const assignment = saved.assignments[0], continuation = assignment.continuation!;
+      const proven = [
+        "finished",
+        "failed",
+        "resumed",
+        "interrupted",
+        "second-takeover",
+        "legacy-literal",
+        "unrelated-hold",
+      ].includes(mode);
+      assertEquals(
+        continuation.native?.delivery?.resultRef,
+        proven ? legacy ? "prep" : "receipt" : undefined,
       );
+      assertEquals(
+        continuation.native?.delivery?.observedGeneration,
+        proven ? saved.coordinator.generation : undefined,
+      );
+      assertEquals(
+        continuation.outcome?.turnStatus,
+        proven ? mode === "failed" ? "failed" : "finished" : undefined,
+      );
+      assertEquals(continuation.outcome?.observableChange, proven ? true : undefined);
+      assertEquals(assignment.worktreeDigest, proven ? digest : "a".repeat(64));
+      assertEquals(
+        !!saved.recoveryHolds?.includes(key.toLowerCase()),
+        !proven || mode === "unrelated-hold",
+      );
+      assertEquals(assignment.status, "dispatched");
+      assertFalse(JSON.stringify(saved).includes(prepared.prompt));
+      if (!proven) assertEquals(continuation, pending);
     }));
 }
 
