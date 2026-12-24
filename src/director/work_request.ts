@@ -2,7 +2,8 @@
  * Whether Josh's words ask Director to work on an Epic. The request has to consist of wording that
  * this module knows, from its first word to its last: an instruction or only the Epic's name, then
  * known details, limits and next steps. Anything else starts nothing, because one unread word can
- * delay the work, call it off or ask about it, and sending the Epic by itself costs little.
+ * delay the work, call it off, limit it or ask about it. The reader also returns the numbers and
+ * repositories it read, so that nothing else has to find them in the text again.
  */
 import { REPO_OWNER } from "../shared/repos.ts";
 import { concernsPullRequests, leadingRepository } from "./pull_request_invocation.ts";
@@ -12,13 +13,14 @@ const any = (...words: string[]) => `(?:${words.join("|")})`;
 /** `source` as whole words at the start of a text. */
 const opens = (source: string) => `^${source}(?![\\w'-])`;
 
-/** Stands for a supported repository's verified name, however Josh spelled it. */
-const REPO = "@repo";
+/** One sign stands for each supported repository's verified name, however Josh spelled it. */
+const FIRST_SIGN = 0xe000;
+const REPO = "[\\ue000-\\uf8ff]";
 const PLACE = `(?:(?:in|on|for|from|at) )?(?:the )?${REPO}(?: repo(?:sitory)?)?`;
 const COUNT = "(?:\\d{1,3}|one|two|three|four|five|six)";
 const MANY = `(?:(?:up to|at most|no more than|only) )?${COUNT}(?: (?:or|to) ${COUNT})?`;
 const AT_ONCE = "(?: (?:at (?:a time|once)|in parallel))";
-const MODEL = any(...WORKER_LABELS, "Codex", "Claude(?: Code)?", "agy", "Antigravity");
+const MODEL = any(...WORKER_LABELS, "Codex", "Claude(?: Code)?", "agy", "Antigravity", "Gemini");
 const MODELS = `${MODEL}(?:(?:,? (?:and|or) |, )${MODEL})*(?: workers?)?`;
 const CLOCK = "(?:\\d{1,2}(?::\\d\\d)?(?: ?[ap]m)?|noon|midnight)";
 const FINISHED = "(?:it is|it's|you are|you're|they are|everything is) " +
@@ -113,22 +115,23 @@ const NOT_A_NAME = any(
     "then than now later soon today tonight tomorrow yesterday yet already still again ever every " +
     "all any some each both either neither only just please instead").split(" "),
   "\\w+n't",
+  "\\d+(?!\\.\\d)",
   "(?:second|minute|hour|day|night|week|weekend|month|year|morning|afternoon|evening)s?",
   "(?:mon|tues|wednes|thurs|fri|satur|sun)day",
 );
 const WORD = `(?!(?:${NOT_A_NAME}|epics?)(?![\\w-]))[\\w.+&'][\\w./+&'-]*`;
 const NAME = `(?:${WORD} ){1,8}?`;
 const OWNER = "(?:the|my|our|this|that) ";
-/** A name that says nothing about which Epic it is. */
-const NAMES_NOTHING = new RegExp(
-  `^(?:(?:last|next|other|same|current|new|old|latest|previous|open|whole|first|entire|main|big|` +
-    `right|wrong|work|workers?|agents?|issues?|epics?|skill|repo|and|the|a|an|of|${COUNT}|${MODEL}|` +
-    `${REPO})(?: |$))*$`,
-  "i",
-);
+/** Words that say nothing about which Epic it is. */
+const VAGUE =
+  `last|next|other|same|current|new|old|latest|previous|open|whole|first|entire|main|big|` +
+  `right|wrong|work|workers?|agents?|issues?|epics?|skill|repo|and|the|a|an|of|${COUNT}|${REPO}`;
+const NAMES_NOTHING = new RegExp(`^(?:(?:${VAGUE})(?: |$))*$`, "i");
+/** "The epic for Terra" can name a worker. "The Terra epic" and "the epic about Terra" cannot. */
+const NAMES_WORKERS = new RegExp(`^(?:(?:${VAGUE}|${MODEL})(?: |$))*$`, "i");
 const ENDS_ASKING =
   /\b(?:status|progress|updates?|reports?|questions?|overview|summary|news|recap)$/i;
-const DESCRIPTION = `(?:about|for|called|named|covering) ` +
+const DESCRIPTION = `(about|for|called|named|covering) ` +
   `((?:the |an? )?${WORD}(?: (?:(?:and|of|the|an?) )*${WORD}){0,9})`;
 const NUMBERED = `(?:(?:number |no\\.? ?|${REPO} ?)?#?\\d+)`;
 /** The Epic: "epic 2352", "the Helium epic", "web-jam-tools#2352" or "that epic for the skill". */
@@ -142,10 +145,11 @@ const EPIC = new RegExp(
 /** Any mention of an Epic, only to tell what a request to go on is about. */
 const MENTIONS_EPIC = /\bepics?\b|#\d+/i;
 
+/** The Epic's own link again, as in "epic 2352 (web-jam-tools#2352)". */
+const AGAIN = new RegExp(opens(`(?:in )?${REPO}#\\d+`), "i");
 /** A detail that can follow the Epic directly. */
 const DETAIL = new RegExp(
   opens(any(
-    `(?:in )?${REPO}#\\d+`,
     PLACE,
     "from (?:here|there)",
     "again",
@@ -192,8 +196,7 @@ const STEP = new RegExp(
     "nothing else",
     `(?:do not|don't) (?:use|exceed|go over) (?:more than )?${COUNT} (?:workers?|agents?)${AT_ONCE}?`,
     `(?:do not|don't) use ${MODELS}`,
-    "(?:skip|leave out|exclude|ignore) (?:the |any |all )?(?:(?:blocked|closed|josh) issues|" +
-      `(?:issue )?(?:${REPO})?#\\d+)`,
+    "(?:skip|leave out|exclude|ignore) (?:the |any |all )?(?:blocked|closed|josh) issues",
     `use ${MODELS}`,
     "(?:start|begin) with (?:the )?(?:oldest|newest|first|urgent)(?: issues?)?",
     "(?:finish|prioriti[sz]e) (?:the )?(?:oldest|urgent|open)(?: issues?| ones?)? first",
@@ -204,6 +207,11 @@ const STEP = new RegExp(
     "ask(?: me)? (?:if|when) (?:anything is|something is|you are|you're) (?:unclear|unsure|stuck)",
     "keep (?:going|working)",
   )),
+  "i",
+);
+/** One issue that the work leaves out. It is never the Epic to work on. */
+const LEAVES_OUT = new RegExp(
+  opens(`(?:skip|leave out|exclude|ignore) (?:the )?(?:(?:issue )?(?:${REPO})?#|issue )\\d+`),
   "i",
 );
 /** A step that reports back. On its own it would ask only for information. */
@@ -221,22 +229,26 @@ const JOINS = /^(?:(?:and|but|then|also|afterwards) )+/i;
 const GAP = /^[\s,;.:!()–—-]*/;
 
 const OWNED = `${REPO_OWNER}/`;
-/** `args` with plain spaces and quotes, and a sign in place of each supported repository's name. */
-function normalize(args: string): string {
+/** `args` with plain spaces and quotes, and a sign for each of the `repositories` it names. */
+function normalize(args: string): { text: string; repositories: string[] } {
   // An owner's own link or path is the same as the plain name. Any other owner stays unread.
-  let rest = args.replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim()
+  let rest = args.replace(/[\ue000-\uf8ff]/g, "?").replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim()
     .replace(
       /(?<![\w./~-])(?:~\/|(?:https?:\/\/)?(?:www\.)?github\.com\/)?web[ -]?jam[ -]?apps\//gi,
       OWNED,
     )
     .replace(new RegExp(`(${OWNED}[\\w.-]+)/issues/(\\d+)/?`, "gi"), "$1#$2")
     .replace(new RegExp(`(${OWNED}[\\w-]+)(?:\\.git|/tree/[\\w./-]+)`, "gi"), "$1");
+  const repositories: string[] = [];
   let text = "";
   while (rest) {
     const [name, number] = /^([\w./-]+)#(\d+)(?![\w-])/.exec(rest)?.slice(1) ?? [];
     const found = leadingRepository(name ?? rest);
     if (found && !(name && found.rest)) {
-      text += REPO + (name ? `#${number}` : "");
+      const at = repositories.indexOf(found.repository);
+      if (at < 0) repositories.push(found.repository);
+      text += String.fromCharCode(FIRST_SIGN + (at < 0 ? repositories.length - 1 : at)) +
+        (name ? `#${number}` : "");
       rest = name ? rest.slice(`${name}#${number}`.length) : found.rest;
     } else {
       // Take a whole word, so that a name inside a longer word or path never counts.
@@ -245,7 +257,7 @@ function normalize(args: string): string {
       rest = rest.slice(word.length);
     }
   }
-  return text;
+  return { text, repositories };
 }
 
 /** Take off each part that `pattern` reads, with the signs around it. */
@@ -257,34 +269,54 @@ function strip(text: string, pattern: RegExp): string {
   return rest;
 }
 
-/** The first words after the Epic that are not a known detail, limit or next step. */
-function unread(text: string, instruction: boolean): string | undefined {
-  for (let rest = text;;) {
+/** What follows the Epic: its known parts, and the first words that are none of them. */
+function readRest(text: string, instruction: boolean) {
+  const targets: string[] = [], about: string[] = [], leftOut: string[] = [];
+  for (let rest = text, steps = false;;) {
     const gap = GAP.exec(rest)![0], part = rest.slice(gap.length);
-    if (!part) return undefined;
+    if (!part) return { targets, about, leftOut };
     const joined = JOINS.exec(part)?.[0] ?? "", clause = part.slice(joined.length);
     const then = /\b(?:then|afterwards)\b/i.test(joined);
     // "Epic 2352, but tell me the status" asks only for the status.
     const reports = then || (instruction && !/\bbut\b/i.test(joined));
     const separate = joined !== "" || gap.trim() !== "";
-    const found = DETAIL.exec(clause) ??
+    const left = separate ? LEAVES_OUT.exec(clause) : null;
+    const again: RegExpExecArray | null = steps ? null : AGAIN.exec(clause);
+    const detail: RegExpExecArray | null = left ?? again ?? DETAIL.exec(clause);
+    const found = detail ??
       (separate ? STEP.exec(clause) ?? (reports ? REPORT.exec(clause) : null) : null) ??
       (then ? THEN_STOP.exec(clause) : null);
-    if (!found) return part;
+    if (!found) return { targets, about, leftOut, unknown: part };
+    (left ? leftOut : about).push(found[0]);
+    if (again) targets.push(again[0]);
+    steps ||= !detail || left !== null;
     rest = clause.slice(found[0].length);
   }
 }
 
 const NOT_WORK =
   "That reads as a question, a request to stop or wording that Director does not know, not as a " +
-  'request to work on the Epic. Ask for the Epic by itself, as in "work on epic 2352"';
+  'request to work on the Epic. A request says so from its first word, as in "work on epic 2352", ' +
+  "and keeps every limit that Josh gave";
 const NO_EPIC = "Which Epic do you mean? The request does not name one";
 
 const URGENT = new RegExp(opens("(?:(?:the|all|every|any|open|my|our|of) )*urgent"), "i");
 
-/** Why an Epic request asks for no work, or nothing when it does ask for some. */
-export function noWorkProblem(args: string): string | undefined {
-  const text = normalize(args), request = strip(text, LEAD);
+/** What a request for an Epic names, in parts that still hold each repository's sign. */
+interface EpicRequest {
+  /** The Epic's number, each time that the request gives it. */
+  targets: string[];
+  /** Issues that the work leaves out. */
+  leftOut: string[];
+  /** Every other part, for the repositories that it names. */
+  about: string[];
+  /** The repositories named in a part. */
+  named(part: string): string[];
+}
+
+/** Read a request for work on an Epic, or say why it asks for none. */
+function readRequest(args: string): EpicRequest | string {
+  const { text, repositories } = normalize(args), request = strip(text, LEAD);
   if (concernsPullRequests(args) || URGENT.test(request.replace(INSTRUCTION, "").trimStart())) {
     return "The request asks for Urgent issues or pull requests, which contradicts this run";
   }
@@ -294,7 +326,7 @@ export function noWorkProblem(args: string): string | undefined {
   if (instruction) rest = rest.replace(PART_OF_THE_WORK, "").trimStart();
   const epic = EPIC.exec(rest);
   if (!epic) return NOT_WORK;
-  const [target, owner, name, numberAfter, numberBefore, link, described] = epic;
+  const [target, owner, name, numberAfter, numberBefore, link, joined, described] = epic;
   // "Cancel epic 2352" and "start cancelling epic 2352" name nothing. "The Helium epic" does.
   const capitals = /\b(?:on|with|through)$/i.test(instruction ?? "") &&
     name?.trim().split(" ").every((word) => /^[A-Z]/.test(word) && !/ing$/i.test(word));
@@ -303,7 +335,7 @@ export function noWorkProblem(args: string): string | undefined {
   if (described && (!instruction || ENDS_ASKING.test(described))) return NOT_WORK;
   if (
     !(numberAfter ?? numberBefore ?? link) && NAMES_NOTHING.test((name ?? "").trim()) &&
-    NAMES_NOTHING.test(described ?? "")
+    (/^for$/i.test(joined ?? "") ? NAMES_WORKERS : NAMES_NOTHING).test(described ?? "")
   ) return NO_EPIC;
   rest = rest.slice(target.length);
   if (gets) {
@@ -316,10 +348,49 @@ export function noWorkProblem(args: string): string | undefined {
     rest = rest.replace(/[?!.\s]+$/, "");
   }
   if (/^\s*\?/.test(rest)) return NOT_WORK;
-  const unknown = unread(rest, instruction !== undefined);
-  return unknown &&
-    `Director does not know the wording "${unknown}", which could delay the work, stop it or only ` +
-      "ask about it. Ask for the Epic by itself and give other directions after it has started";
+  const { targets, about, leftOut, unknown } = readRest(rest, instruction !== undefined);
+  if (unknown) {
+    const words = unknown.replace(
+      new RegExp(REPO, "g"),
+      (sign) => repositories[sign.charCodeAt(0) - FIRST_SIGN],
+    );
+    return `Director does not know the wording "${words}", which could delay, limit or stop the work. ` +
+      "Settle that part with Josh before anything starts. If he wants it kept, he can say it in " +
+      "other words in the same request. Do not leave it out for him";
+  }
+  const number = numberAfter ?? numberBefore ?? link;
+  return {
+    targets: [...(number ? [number] : []), ...targets],
+    leftOut,
+    about: [text.slice(0, -request.length), target, ...about],
+    named: (part) =>
+      [...part.matchAll(new RegExp(REPO, "g"))].map(([sign]) =>
+        repositories[sign.charCodeAt(0) - FIRST_SIGN]
+      ),
+  };
+}
+
+/** Why Josh's words do not ask for work on this Epic, or nothing when they do. */
+export function epicRequestProblem(
+  args: string,
+  { repository, epic }: { repository: string; epic: number },
+): string | undefined {
+  const request = readRequest(args);
+  if (typeof request === "string") return request;
+  const { targets, leftOut, about, named } = request;
+  const elsewhere = (part: string) =>
+    named(part).find((name) => name.toLowerCase() !== repository.toLowerCase());
+  const other = about.map(elsewhere).find((name) => name);
+  if (other) return `The request names ${other} but the command names ${repository}`;
+  // Each of these parts ends in its issue's number.
+  const number = (part: string) => Number(/\d+$/.exec(part)![0]);
+  const wrong = targets.map(number).find((named) => named !== epic);
+  if (wrong !== undefined) {
+    return `The request names Epic ${wrong} but the command names Epic ${epic}`;
+  }
+  return leftOut.some((part) => number(part) === epic && !elsewhere(part))
+    ? `The request also says to leave out Epic ${epic} itself. Ask Josh which one he means`
+    : undefined;
 }
 
 /** A run ID as Josh may type it. */
@@ -332,6 +403,6 @@ const RUN_ID = /(?<!\w)\d{8}T\d{6}Z-[0-9a-f]{8}(?!\w)/i;
  */
 export function asksToResume(args: string): boolean {
   if (RUN_ID.test(args)) return true;
-  const text = normalize(args);
+  const { text } = normalize(args);
   return CONTINUES.test(strip(text, LEAD)) && !MENTIONS_EPIC.test(text);
 }
