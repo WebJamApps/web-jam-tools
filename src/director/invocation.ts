@@ -1,7 +1,13 @@
 /** Bind each run to the human Director invocation that created or explicitly resumed it. */
-import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
+import {
+  callsOff,
+  type HumanMessage,
+  latestHumanSkillCall,
+  readHumanMessages,
+  skillCallIn,
+} from "./human_messages.ts";
 import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
-import type { RunScope } from "./record.ts";
+import type { CoordinatorRecord, RunRecord, RunScope } from "./record.ts";
 import { ACTIVE_REPOS, REPO_OWNER } from "../shared/repos.ts";
 import {
   concernsPullRequests,
@@ -438,4 +444,113 @@ export function namesResume(
 ): boolean {
   const match = /^resume(?:\s+([^\s]+))?\s*$/i.exec(invocation.arguments.trim());
   return !!match && (match[1] ? match[1] === runId : unique);
+}
+
+/** Josh's own request to work a repository's pull request list, checked in the session he sent it in. */
+export interface ListRequest {
+  sessionId: string;
+  messageId: string;
+  timestamp: string;
+  digest: string;
+  /** The coordinator generation that this request started or took over. */
+  generation: number;
+  /** Josh's later words that limit pushing. They stand until he asks for the list again. */
+  restriction?: string;
+}
+
+/** A limit on what the list request allows. A doubtful wording counts as a limit. */
+const LIMITS_PUSHING = new RegExp(
+  "\\b(?:do\\s+not|don['’]?t|never|stop|no|without|avoid|hold|skip)\\b[^.!?\\n]*" +
+    "\\b(?:push|rebas|publish|updat|touch|prs?\\b|pull\\s+requests?\\b|branch)" +
+    "|\\bleave\\b[^.!?\\n]*\\balone\\b" +
+    "|\\b(?:only|just)\\s+review|\\breviews?\\s+only\\b" +
+    "|\\b(?:ask|check\\s+with)\\s+(?:me\\s+)?(?:first|before)\\b",
+  "i",
+);
+
+/** What Josh said to Director in one session, leaving out what he said to its other skills. */
+function saidToDirector(messages: HumanMessage[]): HumanMessage[] {
+  let director = false;
+  return messages.filter((message) => {
+    const call = skillCallIn(message);
+    if (call) director = call.name.split(":").at(-1) === "director";
+    return director;
+  });
+}
+
+/**
+ * Find the request that authorizes a pull request run, from Josh's own messages. A saved record
+ * only says where to look. A resume passes on the request before it and grants nothing itself, so
+ * every owner back to that request has to be verified. Anything missing or contradictory throws.
+ */
+export async function verifyListRequest(
+  run: RunRecord,
+  read: (owner: CoordinatorRecord) => Promise<HumanMessage[]>,
+): Promise<ListRequest> {
+  if (run.scope.kind !== "prs") {
+    throw new Error("This run was not started from a pull request list");
+  }
+  if (run.status === "complete") throw new Error("This pull request run is complete");
+  const owners = [...run.previousCoordinators, run.coordinator];
+  const sessions = new Map<string, HumanMessage[]>();
+  for (let index = owners.length - 1; index >= 0; index--) {
+    const owner = owners[index], saved = owner.invocation, next = owners[index + 1];
+    if (
+      !saved || owner.generation !== index + 1 ||
+      (next && (owner.endedAt !== next.since ||
+        !(Date.parse(saved.timestamp) < Date.parse(next.invocation!.timestamp))))
+    ) throw new Error("The history of who coordinated this run cannot be verified");
+    const session = `${owner.tool ?? "codex"}:${owner.sessionId}`;
+    let messages = sessions.get(session);
+    if (!messages) sessions.set(session, messages = await read(owner));
+    const sent = messages.filter((message) => message.messageId === saved.messageId);
+    const call = sent.length === 1 ? skillCallIn(sent[0]) : null;
+    if (
+      !call || call.name.split(":").at(-1) !== "director" ||
+      sent[0].timestamp !== saved.timestamp || await invocationDigest(call.text) !== saved.digest
+    ) throw new Error("A request that controlled this run is missing from its session");
+    const invocation = { ...saved, sessionId: owner.sessionId, arguments: call.arguments };
+    // Whether a bare resume had one run to choose from was checked under the lock when it took over.
+    if (index > 0 && namesResume(invocation, run.runId, true)) continue;
+    if (!invocationMatchesScope(call.arguments, run.scope)) {
+      throw new Error(
+        "The request that controlled this run does not ask for this pull request list",
+      );
+    }
+    // Josh can also stop the work in a session that ran it before this request. The request stands
+    // without that session, so one that is gone changes nothing.
+    for (const earlier of owners.slice(0, index)) {
+      const id = `${earlier.tool ?? "codex"}:${earlier.sessionId}`;
+      if (!sessions.has(id)) sessions.set(id, await read(earlier).catch(() => []));
+    }
+    const { arguments: _, ...request } = invocation;
+    const restriction = laterLimit(
+      sessions,
+      saved.timestamp,
+      run.coordinator.invocation!.timestamp,
+    );
+    return { ...request, generation: owner.generation, ...(restriction ? { restriction } : {}) };
+  }
+  throw new Error("The original pull request list request cannot be found");
+}
+
+/** Refuse work that Josh called off after his latest request, and return any limit on pushing. */
+function laterLimit(
+  sessions: Map<string, HumanMessage[]>,
+  requestedAt: string,
+  controlledAt: string,
+): string | undefined {
+  let restriction: string | undefined;
+  for (const messages of sessions.values()) {
+    for (const message of saidToDirector(messages)) {
+      const at = Date.parse(message.timestamp);
+      if (at < Date.parse(requestedAt)) continue;
+      const text = skillCallIn(message)?.arguments ?? message.text;
+      if (at >= Date.parse(controlledAt) && callsOff(text)) {
+        throw new Error("Josh called off this pull request run after his latest request");
+      }
+      if (LIMITS_PUSHING.test(text)) restriction = message.text;
+    }
+  }
+  return restriction;
 }

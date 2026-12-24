@@ -297,11 +297,22 @@ export async function readHumanMessages(
   return sentByJosh(await readConversation(session, options));
 }
 
+/** The skill call that one message makes, or null for ordinary text. */
+export function skillCallIn(message: HumanMessage): CodexSkillCall | null {
+  return message.command === false ? null : codexSkillCall(message.text);
+}
+
+/** Whether Josh's words call off the work under way. */
+export function callsOff(text: string): boolean {
+  return /^(?:(?:yes|please|can you|could you)\b[\s,:]*)*(?:cancel|stop|pause|do not continue|don['’]t continue)\b/i
+    .test(text.trim());
+}
+
 /** Latest typed human skill call; later ordinary human messages do not replace it. */
 export function latestHumanSkillCall(messages: string | HumanMessage[]): HumanSkillCall | null {
   let latest: HumanSkillCall | null = null;
   for (const message of typeof messages === "string" ? humanMessages(messages) : messages) {
-    const call = message.command === false ? null : codexSkillCall(message.text);
+    const call = skillCallIn(message);
     if (call) {
       latest = {
         ...call,
@@ -310,11 +321,7 @@ export function latestHumanSkillCall(messages: string | HumanMessage[]): HumanSk
         beforeCall: message.beforeCall,
         cancelled: false,
       };
-    } else if (
-      latest &&
-      /^(?:(?:yes|please|can you|could you)\b[\s,:]*)*(?:cancel|stop|pause|do not continue|don't continue)\b/i
-        .test(message.text.trim())
-    ) {
+    } else if (latest && callsOff(message.text)) {
       latest.cancelled = true;
     }
   }
