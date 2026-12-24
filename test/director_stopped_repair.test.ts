@@ -490,6 +490,111 @@ for (
         );
         let observedHead: string | undefined, observedFormer: string | undefined;
         const proof = { path: checkoutPath, head, digest };
+        // Exercise the production queue adapter with a real stopped checkout and a linked issue.
+        const linked = structuredClone(authority.run);
+        linked.scope = EPIC_SCOPE;
+        delete linked.pullRequests;
+        const issue = { repo, number: 2355 };
+        const issueKey = `${repo.toLowerCase()}#${issue.number}`;
+        linked.issues = [{ key: issueKey, status: "outstanding" }];
+        linked.selectedIssueRefs = [issue];
+        linked.assignments[0].prAction!.linkedIssues = [issueKey];
+        const link = {
+          issues: [issue],
+          repository: repo,
+          number,
+          head,
+          headBranch: "feature",
+          headRepository: repo,
+          baseBranch: "dev",
+          reportedBase: oldTip,
+          baseTip: oldTip,
+          draft: false,
+          owners: [],
+        };
+        linked.reviewQueue = { limit: 4, issueLinks: [link] };
+        let livePr = { ...oldPr };
+        const linkedPrs = { ...pullRequests, read: () => Promise.resolve({ ...livePr }) };
+        const stopped = () =>
+          Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const });
+        const linkedQueue = {
+          ...githubQueueSource(
+            run.runId,
+            options,
+            linkedPrs,
+            stopped,
+            true,
+            (pr, baseTip) =>
+              Promise.resolve({
+                activeAuthor: false,
+                repairInProgress: false,
+                repairAccess: "allowed" as const,
+                branch: {
+                  head: pr.head,
+                  baseBranch: pr.baseBranch,
+                  baseTip,
+                  reportedBase: pr.base,
+                  reportedBaseState: "ancestor" as const,
+                  state: "behind" as const,
+                },
+                version: {
+                  head: pr.head,
+                  baseBranch: pr.baseBranch,
+                  baseTip,
+                  state: "not-applicable" as const,
+                },
+              }),
+            undefined,
+            undefined,
+            proof,
+          ),
+          issueHistory: () => ({
+            read: () =>
+              Promise.resolve([{
+                repository: repo,
+                number,
+                state: "open" as const,
+                merged: false,
+                body: "Part of #2355",
+                headRefName: "feature",
+                headSha: head,
+                headRepository: repo,
+                baseRefName: "dev",
+              }]),
+          }),
+        };
+        const verifyLinked = () =>
+          verifyStoppedRepair(run.runId, key, options, {
+            ...repair,
+            source: linkedQueue,
+            inspectWorker: stopped,
+          });
+        await saveRecord(linked, options);
+        await verifyLinked(); // Target advanced from oldTip to tip.
+        linked.assignments[0].prAction!.action = "fix-implementer";
+        await saveRecord(linked, options);
+        await verifyLinked(); // An advanced base now needs repair ahead of the original fix.
+        linked.assignments[0].prAction!.action = "repair-base";
+        delete linked.assignments[0].prAction!.linkedIssues;
+        await saveRecord(linked, options);
+        await verifyLinked(); // A Director-created issue PR can have a verified link too.
+        linked.assignments[0].prAction!.linkedIssues = [issueKey];
+        await saveRecord(linked, options);
+        livePr.draft = true;
+        await verifyLinked();
+        link.draft = true;
+        linked.repairCheckouts!.find((item) => item.status === "consumed")!.draft = true;
+        livePr.draft = false;
+        await saveRecord(linked, options);
+        await verifyLinked();
+        linked.selectedIssueRefs = [];
+        await saveRecord(linked, options);
+        await assertRejects(verifyLinked, Error, "issue link is no longer current");
+        linked.selectedIssueRefs = [issue];
+        await saveRecord(linked, options);
+        livePr = { ...livePr, headBranch: "other" };
+        await assertRejects(verifyLinked);
+        await saveRecord(authority.run, options);
         const queue = (input = proof, stopped = true) =>
           githubQueueSource(
             run.runId,
