@@ -117,8 +117,9 @@ Design section: "What happens when Josh types it".
       git -C ~/WebJamApps/<Repo> worktree add -B fix-pr/<number> /tmp/fix-pr-<number> origin/<branch>
       ```
 
-   Inside it, rebase onto `origin/dev`, settle conflicts, bump the version again under the rule kept
-   in `skills/pr-review/SKILL.md`, repair formatting, lint and tests, answer every Must Fix item, and
+   Inside it, rebase onto `origin/dev`, settle conflicts, bump the version again under “The version
+   check” in `~/Dropbox/web-jam-llms/Token_Savings/pr-review-self-posting-design-2026-08-22.md`,
+   repair formatting, lint and tests, answer every Must Fix item, and
    apply every actionable Suggestion. A Suggestion that cannot be applied safely within scope stays
    unchanged, and the comment records it with the reason.
 3. **Check** locally, as step 3 of "What happens when Josh types it" in the design document sets
