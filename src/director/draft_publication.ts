@@ -150,6 +150,8 @@ interface Push {
    * tries, so nothing that this command printed proves a push.
    */
   unsure?: boolean;
+  /** Set when it only tries the push or deletes a branch. It prints lines, and publishes nothing. */
+  never?: boolean;
 }
 
 /** Options with which `git push` still publishes the branches that it names. */
@@ -177,7 +179,7 @@ function gitTarget(words: readonly string[], branch: string): boolean | undefine
   return remote === "origin" && refs.length ? true : undefined;
 }
 
-/** The push that this program makes, or nothing when it makes none. */
+/** The push that this program makes or tries, or nothing when it runs none. */
 function pushOf({ argv, folder }: Program, home: string, branch: string): Push | undefined {
   const at = (path: string | undefined, from = folder): string | null =>
     path === undefined
@@ -199,7 +201,7 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
     }
     if (argv[i] !== "push") return undefined;
     const words = argv.slice(i + 1);
-    if (words.some((word) => NEVER_PUBLISHES.test(word))) return undefined;
+    if (words.some((word) => NEVER_PUBLISHES.test(word))) return { folder: from, never: true };
     if (unsure || words.some((word) => word.startsWith("-") && !PUBLISHES.test(word))) {
       return { folder: from, unsure: true };
     }
@@ -239,9 +241,12 @@ function printedResult(
 ): boolean | undefined {
   let to: string | undefined, printed: boolean | undefined;
   for (const line of output.split(/[\r\n]+/)) {
-    const remote = /^To (\S+)$/.exec(line.trim())?.[1];
-    if (remote) {
-      to = /github\.com[:/](.+?)(?:\.git)?\/?$/i.exec(remote)?.[1].toLowerCase() ?? remote;
+    const [, way, remote] = /^(To|From) (\S+)$/.exec(line.trim()) ?? [];
+    if (way) {
+      // What a fetch brought in is listed like a push, and names no place that was pushed to.
+      to = way === "From"
+        ? ""
+        : /github\.com[:/](.+?)(?:\.git)?\/?$/i.exec(remote)?.[1].toLowerCase() ?? remote;
     }
     if (/^Everything up-to-date$/.test(line.trim())) printed ??= false;
     const result = RESULT.exec(line);
@@ -286,7 +291,8 @@ function releases(command: SessionCommand, home: string): boolean {
  * The time alone proves nothing: the command also has to show that it published this commit.
  *
  * Git's output does not say which checkout it came from. So a command that pushes more than once
- * has to name this branch and `origin` in every push, all from the draft's checkout.
+ * has to name this branch and `origin` in every push, all from the draft's checkout. It does not
+ * say either whether the push was only tried, so a command that also tries one proves nothing.
  */
 export function pushedBy(
   commands: readonly SessionCommand[],
@@ -303,7 +309,7 @@ export function pushedBy(
       .map((program) => pushOf(program, home, published.branch)).filter((push) =>
         push !== undefined
       );
-    return pushes.length ? [{ command, pushes }] : [];
+    return pushes.some(({ never }) => !never) ? [{ command, pushes }] : [];
   });
   const inside = (folder: string | null) =>
     folder === checkout || folder?.startsWith(checkout + "/") === true;
@@ -332,7 +338,8 @@ export function pushedBy(
   const names = own.length === pushes.length && own.every(({ aims }) => aims) &&
     !REDIRECTS.test(command.text);
   if (
-    pushes.some(({ unsure }) => unsure) || own.some(({ aims }) => aims === false) ||
+    pushes.some(({ unsure, never }) => unsure || never) ||
+    own.some(({ aims }) => aims === false) ||
     (pushes.length > 1 && !names) ||
     !(printedResult(command.output, published, names) ?? (runsEverything(command.text) && names))
   ) {
