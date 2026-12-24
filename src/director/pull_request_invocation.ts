@@ -28,26 +28,36 @@ const OPENING =
   /^(?:(?:please|can\s+you|could\s+you|would\s+you)[\s,]+)*(?:(?:work\s+(?:on|through)|go\s+through|work|run|start|coordinate)\s+)?(?:(?:the|all|every|open|an?|that|my|our)\s+)*/i;
 const LINK = /^<?((?:https?:\/\/|www\.|github\.com\/)[^\s<>]*)>?/i;
 
-/** Each supported repository, spelled with any capitalization, spaces or hyphens. */
-const NAMES = ACTIVE_REPOS.map((repo) => ({
-  repository: `${REPO_OWNER}/${repo}`,
-  pattern: `(?:${REPO_OWNER}/)?${
-    [...repo.replaceAll("-", "")].join("[\\s-]*")
-  }(?![\\w/#@]|[-.]\\w)`,
-}));
+const REPOSITORIES = ACTIVE_REPOS.map((repo) => `${REPO_OWNER}/${repo}`);
+
+/** The text after `name`, whatever its capitalization, spaces or hyphens, or null. */
+function afterName(text: string, name: string): string | null {
+  let at = 0;
+  for (const letter of name.replaceAll("-", "").toLowerCase()) {
+    while (at > 0 && /[\s-]/.test(text[at] ?? "")) at++;
+    if (text[at]?.toLowerCase() !== letter) return null;
+    at++;
+  }
+  const rest = text.slice(at);
+  return /^(?:[\w/#@]|[-.]\w)/.test(rest) ? null : rest;
+}
 
 /** Read a supported repository's name from the start of `text`. */
 export function leadingRepository(text: string): { repository: string; rest: string } | null {
-  for (const { repository, pattern } of NAMES) {
-    const match = new RegExp(`^${pattern}`, "i").exec(text);
-    if (match) return { repository, rest: text.slice(match[0].length) };
+  const owner = `${REPO_OWNER}/`;
+  const name = text.toLowerCase().startsWith(owner.toLowerCase()) ? text.slice(owner.length) : text;
+  for (const repo of ACTIVE_REPOS) {
+    const rest = afterName(name, repo);
+    if (rest !== null) return { repository: owner + repo, rest };
   }
   return null;
 }
 
-const mentionedRepositories = (text: string): string[] =>
-  NAMES.filter(({ pattern }) => new RegExp(`(?<![\\w-])${pattern}`, "i").test(text))
-    .map(({ repository }) => repository);
+/** Every supported repository named anywhere in `text`. */
+function mentionedRepositories(text: string): string[] {
+  const starts = [...text.matchAll(/(?<![\w-])\w/g)].map((match) => match.index);
+  return starts.flatMap((start) => leadingRepository(text.slice(start))?.repository ?? []);
+}
 
 /** A command that the request quotes, such as a pasted transcript, is not Josh's instruction. */
 export function quotesDirectorCommand(args: string): boolean {
@@ -77,10 +87,10 @@ function linkedRepository(link: string): string {
       `The link is not a repository's https://github.com/${REPO_OWNER}/<repository>/pulls list`,
     );
   }
-  const supported = NAMES.find(({ repository }) =>
+  const supported = REPOSITORIES.find((repository) =>
     repository.toLowerCase() === `${path[1]}/${path[2]}`.toLowerCase()
   );
-  return supported?.repository ??
+  return supported ??
     refuse(`${path[1]}/${path[2]} is not one of the repositories that Director supports`);
 }
 
@@ -114,16 +124,19 @@ function readTarget(args: string): { repository: string; rest: string } {
   );
 }
 
-const OLD = "(?:oldest|earliest)";
-const NEW = "(?:newest|latest|most\\s+recent)";
-const direction = (from: string, to: string) =>
-  new RegExp(
-    `\\b${from}(?:\\s+(?:ones?|prs?|pull\\s+requests?))?\\s+(?:first\\b|(?:to|through|then)\\s+(?:the\\s+)?${to}\\b)` +
-      `|\\b(?:start|begin)(?:n?ing)?\\s+(?:with|from|at)\\s+(?:the\\s+)?${from}\\b(?!.*\\b${to}\\b)`,
-    "i",
+const OLDEST_FIRST =
+  /\boldest(?:\s+(?:ones?|prs?|pull\s+requests?))?\s+(?:first\b|(?:to|through|then)\s+(?:the\s+)?newest\b)|\b(?:start|begin)(?:n?ing)?\s+(?:with|from|at)\s+(?:the\s+)?oldest\b(?!.*\bnewest\b)/i;
+
+/** Which orders `text` asks for. */
+function orders(text: string): { oldest: boolean; newest: boolean } {
+  const plain = text.replace(/\bearliest\b/gi, "oldest")
+    .replace(/\b(?:latest|most\s+recent)\b/gi, "newest");
+  const reversed = plain.replace(
+    /\b(?:oldest|newest)\b/gi,
+    (word) => word.toLowerCase() === "oldest" ? "newest" : "oldest",
   );
-const OLDEST_FIRST = direction(OLD, NEW);
-const NEWEST_FIRST = direction(NEW, OLD);
+  return { oldest: OLDEST_FIRST.test(plain), newest: OLDEST_FIRST.test(reversed) };
+}
 
 /** Words that can accompany an order without restricting or adding work. */
 const ORDER_WORDS = new Set(
@@ -162,7 +175,7 @@ function classify(text: string): Part {
   const remark = words.trim();
   const plain = words.replace(POLITE, " ").replace(/[,-]/g, " ").replace(/\s+/g, " ").trim();
   if (PLAIN_REQUEST.test(plain)) return "nothing";
-  if (OLDEST_FIRST.test(plain) && plain.split(" ").every((word) => ORDER_WORDS.has(word))) {
+  if (orders(plain).oldest && plain.split(" ").every((word) => ORDER_WORDS.has(word))) {
     return "order";
   }
   return OTHER_SESSION.test(remark) && REMARK_START.test(remark) &&
@@ -178,9 +191,10 @@ function readOrder(rest: string, repository: string): "oldest-first" | undefined
   const other = mentionedRepositories(rest).find((name) => name !== repository);
   if (other) refuse(`The request names ${other} as well as ${repository}`);
   const flat = rest.replace(/\s+/g, " ").replace(/(\w)-(?=\w)/g, "$1 ");
-  if (NEWEST_FIRST.test(flat)) {
+  const asked = orders(flat);
+  if (asked.newest) {
     refuse(
-      OLDEST_FIRST.test(flat)
+      asked.oldest
         ? "The request gives two conflicting orders"
         : "Director can work the oldest pull request first, but not the newest first",
     );
