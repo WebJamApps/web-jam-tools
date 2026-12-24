@@ -438,8 +438,31 @@ export async function pruneFromDest(
   return messages;
 }
 
-// Director is a Codex coordinator, not a Claude Code or agy worker skill.
-const CODEX_ONLY_SKILLS = new Set(["director"]);
+// Codex and Claude Code sessions can coordinate. Antigravity takes Director's work but never runs it.
+const COORDINATOR_SKILLS = new Set(["director"]);
+
+const excludedFrom = (label: string, name: string) =>
+  label === "agy" && COORDINATOR_SKILLS.has(name);
+
+/** The skills that this tool gets from the repository. */
+async function skillsFor(skillsSrc: string, label: string): Promise<string[]> {
+  const names: string[] = [];
+  for await (const entry of Deno.readDir(skillsSrc)) {
+    if (entry.isDirectory && !excludedFrom(label, entry.name)) names.push(entry.name);
+  }
+  return names.sort();
+}
+
+/** Whether `path` is a link to this repository's own copy of the skill. */
+async function linksTo(path: string, source: string): Promise<boolean> {
+  try {
+    return (await Deno.lstat(path)).isSymlink &&
+      await Deno.realPath(path) === await Deno.realPath(source);
+  } catch (err) {
+    if (err instanceof Deno.errors.NotFound) return false;
+    throw err;
+  }
+}
 
 export async function installToDest(
   skillsSrc: string,
@@ -451,15 +474,14 @@ export async function installToDest(
   const messages: string[] = [];
   await Deno.mkdir(targetDest, { recursive: true });
 
-  const skillEntries: string[] = [];
-  for await (const entry of Deno.readDir(skillsSrc)) {
-    if (entry.isDirectory && !CODEX_ONLY_SKILLS.has(entry.name)) {
-      skillEntries.push(entry.name);
-    }
+  for (const name of COORDINATOR_SKILLS) {
+    const dest = join(targetDest, name);
+    if (!excludedFrom(label, name) || !await linksTo(dest, join(skillsSrc, name))) continue;
+    await Deno.remove(dest);
+    messages.push(`${label}: ${name}: removed link (only a coordinator runs this skill)`);
   }
-  skillEntries.sort();
 
-  for (const name of skillEntries) {
+  for (const name of await skillsFor(skillsSrc, label)) {
     const src = join(skillsSrc, name);
     const dest = join(targetDest, name);
 
@@ -547,7 +569,9 @@ export async function installToDest(
 export async function installSkills(
   options: InstallSkillsOptions = {},
   deps: ExecDeps = defaultExecDeps,
-): Promise<{ success: boolean; messages: string[]; skillsCount: number }> {
+): Promise<
+  { success: boolean; messages: string[]; skillsCounts: Record<"claude" | "agy", number> }
+> {
   if (options.tool !== undefined) {
     throw new Error(
       "Tool selectors (--tool, --claude-only, --agy-only) are supported only with --check. The write installer installs skills for all tools.",
@@ -627,12 +651,11 @@ export async function installSkills(
   const agyInstallMsgs = await installToDest(skillsSrc, agyDest, agyBackupDest, "agy", stamp);
   messages.push(...claudeInstallMsgs, ...agyInstallMsgs);
 
-  let skillsCount = 0;
-  for await (const entry of Deno.readDir(skillsSrc)) {
-    if (entry.isDirectory && !CODEX_ONLY_SKILLS.has(entry.name)) skillsCount++;
-  }
-
-  return { success: true, messages, skillsCount };
+  const skillsCounts = {
+    claude: (await skillsFor(skillsSrc, "Claude")).length,
+    agy: (await skillsFor(skillsSrc, "agy")).length,
+  };
+  return { success: true, messages, skillsCounts };
 }
 
 export interface SkillCheckItem {
@@ -691,19 +714,14 @@ export async function checkSkillsDest(
   }
 
   // 2. Read skillsSrc
-  const expectedSkills: string[] = [];
+  let expectedSkills: string[];
   try {
-    for await (const entry of Deno.readDir(skillsSrc)) {
-      if (entry.isDirectory && !CODEX_ONLY_SKILLS.has(entry.name)) {
-        expectedSkills.push(entry.name);
-      }
-    }
+    expectedSkills = await skillsFor(skillsSrc, toolLabel);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     messages.push(`error: cannot read skills source directory at ${skillsSrc}: ${msg}`);
     return { tool: toolLabel, dest: targetDest, status: "could-not-tell", items, messages };
   }
-  expectedSkills.sort();
 
   // 3. Read targetDest directory entries
   const destEntries = new Map<string, Deno.FileInfo>();
@@ -808,21 +826,19 @@ export async function checkSkillsDest(
   // 5. Check for stale / legacy / dangling entries in targetDest
   for (const [entryName, info] of destEntries.entries()) {
     const full = join(targetDest, entryName);
-    if (CODEX_ONLY_SKILLS.has(entryName) && info.isSymlink) {
+    if (excludedFrom(toolLabel, entryName)) {
       try {
-        const actual = await Deno.realPath(full);
-        const source = await Deno.realPath(join(skillsSrc, entryName));
-        if (actual === source) {
+        if (await linksTo(full, join(skillsSrc, entryName))) {
           hasDrift = true;
-          messages.push(`drift: ${toolLabel}: Codex-only skill ${entryName} is linked at ${full}`);
+          messages.push(
+            `drift: ${toolLabel}: coordinator skill ${entryName} is linked at ${full}; run deno task install-skills to fix`,
+          );
           continue;
         }
       } catch (err) {
-        if (!(err instanceof Deno.errors.NotFound)) {
-          hasError = true;
-          messages.push(`error: cannot inspect ${toolLabel} skill ${entryName}: ${err}`);
-          continue;
-        }
+        hasError = true;
+        messages.push(`error: cannot inspect ${toolLabel} skill ${entryName}: ${err}`);
+        continue;
       }
     }
     if (entryName.includes(".bak-") || entryName.endsWith(".bak")) {

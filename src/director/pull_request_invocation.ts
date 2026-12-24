@@ -25,7 +25,8 @@ function refuse(reason: string): never {
 }
 
 const NOUN = "(?:prs|pull[\\s-]+requests)";
-const POLITE_VERB = "^(?:(?:please|can\\s+you|could\\s+you|would\\s+you)[\\s,]+)*" +
+const POLITE_START = "^(?:(?:please|can\\s+you|could\\s+you|would\\s+you)[\\s,]+)*";
+const POLITE_VERB = POLITE_START +
   "(?:(?:work\\s+(?:on|through)|go\\s+through|work|run|start|coordinate)\\s+)?";
 const ARTICLES = "the|all(?:\\s+of)?|every|open|an?|that";
 /** Polite words, a verb to work and articles, which every mode ignores at the start. */
@@ -47,6 +48,11 @@ export function partialOpening(args: string): string | undefined {
     ? undefined
     : /^urgent\s+issue\b/i.exec(text.slice(owned.length))?.[0];
 }
+/**
+ * "Review all PRs" asks for the whole list, as "work all PRs" does. Only the pull request mode reads
+ * it so, and "review" without "all" or "every" stays refused because it can mean less.
+ */
+const REVIEW_ALL = new RegExp(`(${POLITE_START})review\\s+(?=(?:all|every)\\b)`, "i");
 const LINK = /^<?((?:https?:\/\/|www\.|github\.com\/)[^\s<>]*)>?/i;
 
 const REPOSITORIES = ACTIVE_REPOS.map((repo) => `${REPO_OWNER}/${repo}`);
@@ -148,11 +154,12 @@ function linkedRepository(link: string): string {
 
 /** Read the repository or its list link, and return what the request says after it. */
 function readTarget(args: string): { repository: string; rest: string } {
-  const partial = partialOpening(args);
+  const request = args.trim().replace(REVIEW_ALL, "$1");
+  const partial = partialOpening(request);
   if (partial) {
     return refuse(`"${partial}" can mean only some pull requests, and a run covers every open one`);
   }
-  const body = args.trim().replace(OPENING, "");
+  const body = request.replace(OPENING, "");
   const noun = new RegExp(
     `^${NOUN}\\b[\\s,:]*(?:(?:in|for|on|from|of|at)\\s+)?(?:the\\s+)?`,
     "i",

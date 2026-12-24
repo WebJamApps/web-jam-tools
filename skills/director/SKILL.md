@@ -39,18 +39,19 @@ name matches no supported repository, ask only which repository he means.
   `approve-urgent-epic <run-id> <repo> <number>` and discover again. The approval covers only that
   Epic in this run; its design still needs the usual assessment.
 - `$director prs <repository>`: use `start-prs <repo> <goal>`, then `refresh-prs <run-id>`.
-  `$director` followed by `https://github.com/WebJamApps/<repository>/pulls` asks for the same run,
-  and Josh can add an order such as “start from oldest to newest please”. Follow “Working a
-  repository’s pull requests” and “Starting with the oldest pull request” in the design. The command
-  reads the repository and order from his original message, so never ask him to retype it. At start
-  and on resume, show the repository and order and say in one line that the run covers publishing
-  necessary rebases. If the command refuses, tell Josh the part it names and leave the queue
-  untouched. Never start another mode from that message.
+  `$director` followed by `https://github.com/WebJamApps/<repository>/pulls`, or by “review all PRs
+  in <repository>”, asks for the same run, and Josh can add an order such as “start from oldest to
+  newest please”. Follow “Working a repository’s pull requests” and “Starting with the oldest pull
+  request” in the design. The command reads the repository and order from his original message, so
+  never ask him to retype it. At start and on resume, show the repository and order and say in one
+  line that the run covers publishing necessary rebases. If the command refuses, tell Josh the part
+  it names and leave the queue untouched. Never start another mode from that message.
 - For an Epic, identify the intended issue first. `find-epics` reads the open candidates; compare
   their descriptions and designs. Ask Josh to choose when the intended Epic is ambiguous. Use
   `start-epic <repo> <number> <goal>` and assess each Epic and its design before discovery.
 - `$director resume [run-id]`: use `resume [run-id]`; if several runs match, show their repository
-  and goal and ask Josh which one. Reconcile existing work rather than starting a second worker.
+  and goal and ask Josh which one. Follow “Recovery after interruptions” in the design. Reconcile
+  existing work rather than starting a second worker.
 - When Josh asks for the same work again, use the same start command. Follow “Repeating a Director
   request” in the design. The command finds the unfinished run for that target, moves it to this
   session and reconciles it, so never ask him for a run ID or a second command. A result with

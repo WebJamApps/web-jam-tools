@@ -505,12 +505,17 @@ Deno.test("installSkills installs all skills, migrates legacy backups, and prune
     if (entry.isDirectory && entry.name !== "director") expectedSkills.push(entry.name);
   }
   assertEquals(result.success, true);
-  assertEquals(result.skillsCount, expectedSkills.length);
+  assertEquals(result.skillsCounts, {
+    claude: expectedSkills.length + 1,
+    agy: expectedSkills.length,
+  });
   assertEquals(expectedSkills.includes("clc"), true);
   assertEquals((await Deno.stat(join(REPO_DIR, "skills", "director"))).isDirectory, true);
-  for (const dest of [claudeDest, agyDest]) {
-    await assertRejects(() => Deno.lstat(join(dest, "director")), Deno.errors.NotFound);
-  }
+  assertEquals(
+    await Deno.readLink(join(claudeDest, "director")),
+    join(REPO_DIR, "skills", "director"),
+  );
+  await assertRejects(() => Deno.lstat(join(agyDest, "director")), Deno.errors.NotFound);
 
   // Check legacy backups were migrated OUT of claudeDest
   let legacyExistsInClaude = false;
@@ -907,25 +912,49 @@ Deno.test("CLI scripts/install-skills.ts: refuses trailing --tool with missing v
   }
 });
 
-Deno.test("worker installers exclude the Codex Director while retaining other skills", async () => {
-  const tempDir = await Deno.makeTempDir({ prefix: "worker-skill-surfaces-" });
+Deno.test("Claude Code gets the shared Director skill and agy never does", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "coordinator-skill-surfaces-" });
   try {
-    const src = join(tempDir, "skills");
-    await Deno.mkdir(join(src, "director"), { recursive: true });
+    const src = join(tempDir, "skills"), source = join(src, "director");
+    await Deno.mkdir(source, { recursive: true });
     await Deno.mkdir(join(src, "worker"), { recursive: true });
-    for (const tool of ["Claude", "agy"] as const) {
-      const dest = join(tempDir, tool);
-      await installToDest(src, dest, join(tempDir, `${tool}-backups`), tool, "stamp");
-      assertEquals((await Deno.lstat(join(dest, "worker"))).isSymlink, true);
-      await assertRejects(() => Deno.lstat(join(dest, "director")), Deno.errors.NotFound);
-      const result = await checkSkillsDest(src, dest, tool);
-      assertEquals(result.status, "ok");
-      assertEquals(result.items.map((item) => item.name), ["worker"]);
-      await Deno.symlink(join(src, "director"), join(dest, "director"));
-      const drift = await checkSkillsDest(src, dest, tool);
-      assertEquals(drift.status, "drifted");
-      assertStringIncludes(drift.messages.join("\n"), "Codex-only skill director");
-    }
+    const install = (tool: "Claude" | "agy") =>
+      installToDest(src, join(tempDir, tool), join(tempDir, `${tool}-backups`), tool, "stamp");
+    const check = async (tool: "Claude" | "agy") => {
+      const { status, items, messages } = await checkSkillsDest(src, join(tempDir, tool), tool);
+      return { status, names: items.map((item) => item.name), text: messages.join("\n") };
+    };
+
+    const claude = join(tempDir, "Claude", "director");
+    await install("Claude");
+    assertEquals(await Deno.readLink(claude), source);
+    await install("Claude");
+    const installed = await check("Claude");
+    assertEquals([installed.status, installed.names], ["ok", ["director", "worker"]]);
+    await Deno.remove(claude);
+    const missing = await check("Claude");
+    assertEquals(missing.status, "drifted");
+    assertStringIncludes(missing.text, "skill director is missing");
+    await install("Claude");
+    assertEquals((await check("Claude")).status, "ok");
+
+    const agy = join(tempDir, "agy", "director");
+    await install("agy");
+    await assertRejects(() => Deno.lstat(agy), Deno.errors.NotFound);
+    assertEquals((await check("agy")).names, ["worker"]);
+    // A link to the shared skill is drift, and the installer removes it.
+    await Deno.symlink(source, agy);
+    const linked = await check("agy");
+    assertEquals(linked.status, "drifted");
+    assertStringIncludes(linked.text, "coordinator skill director is linked");
+    await install("agy");
+    await assertRejects(() => Deno.lstat(agy), Deno.errors.NotFound);
+    assertEquals((await check("agy")).status, "ok");
+    // Someone else's skill of that name stays.
+    await Deno.mkdir(agy);
+    await install("agy");
+    assertEquals((await Deno.lstat(agy)).isDirectory, true);
+    assertEquals((await check("agy")).status, "ok");
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
