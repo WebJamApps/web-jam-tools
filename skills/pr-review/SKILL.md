@@ -30,9 +30,11 @@ read, STOP and name its full path. It illustrates the workflow; the master desig
 ## Purpose & Model Pairing
 
 A direct named invocation by Josh authorizes the current reviewer selection: do not ask again or
-require a switch because a default pairing differs. The separate self-review, actual-identity,
-duplicate-review and head-SHA guards still apply. Follow the master designs for automatic reviewer
-selection and eligibility; never infer the active model from an author footer. Determine the models
+require a switch because a default pairing differs. Direct means that Josh typed it in this session,
+not passed on by an agent or script. Any other request, one from Director included, is an automatic
+review. The separate self-review, actual-identity, duplicate-review and head-SHA guards still apply.
+Follow the master designs for automatic reviewer selection and eligibility; never infer the active
+model from an author footer. Determine the models
 responsible for all implementation and fixes within the review range, including signed fix comments.
 On Codex run `deno task whoami` before applying reviewer eligibility. A model must not review its
 own implementation or behavioral fixes. Versions, effort, a new session, or switching away and back

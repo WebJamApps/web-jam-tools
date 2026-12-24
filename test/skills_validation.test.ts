@@ -1550,12 +1550,12 @@ Deno.test("skills/delegate/SKILL.md escalates coding to Sol or Sonnet and design
   );
 });
 
-// --- Tier-order pin across playbook, delegate, and pr-review (web-jam-tools#1134) ---
+// --- Tier-order pin across playbook and delegate (web-jam-tools#1134) ---
 //
 // The tier order across all seven model labels is:
 // Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus (Sol, Astra, and Sonnet share a rung).
-// Stated in docs/ai-team-playbook.md, skills/delegate/SKILL.md, and skills/pr-review/SKILL.md.
-// Must fail on any other tier-order line in those three files.
+// Stated in docs/ai-team-playbook.md and skills/delegate/SKILL.md.
+// Must fail on any other tier-order line in those two files.
 
 const EXPECTED_TIER_ORDER = "Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus";
 const TIER_ORDER_FILES = [
@@ -1577,7 +1577,7 @@ function assertTierOrder(text: string, file: string): void {
 }
 
 Deno.test(
-  "tier order across docs/ai-team-playbook.md, skills/delegate/SKILL.md, and skills/pr-review/SKILL.md states Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
+  "tier order across docs/ai-team-playbook.md and skills/delegate/SKILL.md states Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
   async () => {
     for (const file of TIER_ORDER_FILES) {
       const text = await Deno.readTextFile(file);
