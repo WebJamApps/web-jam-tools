@@ -287,11 +287,10 @@ function linkedCheckout(repo: string) {
 }
 
 // An unscreened intermediate version stays in Git even if the final tree looks clean.
-// Only first moves need this stronger rule. Ordinary instructions retain tip-only checks.
+// First moves must match a screening. Later revisions can change, but must stay public.
 export function checkMoveHistory(repo: string, moves: SkillMove[], commits: string[]) {
-  const pending = moves.filter((move) => !move.mergeCommit);
-  if (!pending.length || !linkedCheckout(repo)) return;
-  for (const move of pending) {
+  if (!moves.length || !commits.length || !linkedCheckout(repo)) return;
+  for (const move of moves) {
     const relative = path.relative(toolsClone(), move.destination);
     const raw = skillGit(
       repo,
@@ -315,6 +314,12 @@ export function checkMoveHistory(repo: string, moves: SkillMove[], commits: stri
       const content = mode === "100644" && /^[0-9a-f]{40}$/.test(oid)
         ? skillGit(repo, "cat-file", "blob", oid)
         : undefined;
+      if (move.mergeCommit) {
+        if (content === undefined) throw new Error("Invalid outgoing skill design at " + relative);
+        verifyPublicContent(content);
+        seen.add(key);
+        continue;
+      }
       const fingerprint = content === undefined ? undefined : computeFingerprint(content);
       if (
         content === undefined || !fingerprint ||

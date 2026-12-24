@@ -1013,9 +1013,9 @@ function collectDefaultBranchSlices(repoDir: string, moves: SkillMove[]): Checke
   }
 
   const base = mergeBase.stdout.trim();
-  if (moves.some((move) => !move.mergeCommit)) {
+  if (moves.length) {
     const history = runGit(repoDir, ["rev-list", base + ".." + head.stdout.trim()]);
-    if (history.code !== 0) throw new Error("Cannot check pending skill publication history");
+    if (history.code !== 0) throw new Error("Cannot check skill publication history");
     const commits = history.stdout.trim().split(/\r?\n/).filter(Boolean);
     for (let i = 0; i < commits.length; i += 100) {
       checkMoveHistory(repoDir, moves, commits.slice(i, i + 100));

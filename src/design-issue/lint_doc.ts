@@ -12,6 +12,7 @@ import {
   checkedSkillDraft,
   livePath,
   readRegular,
+  type SkillMove,
   skillMoves,
   toolsClone,
 } from "./skill_design.ts";
@@ -2322,6 +2323,30 @@ export async function lintDesignDocFile(
     throw new Error(`Design document at ${absPath} is empty`);
   }
 
+  return (await lintDesignSnapshot(content, absPath, options)).lintResult;
+}
+
+/** Read only the carried proof fields. A presentation or sweep note is not a new approval. */
+async function publicationEvidence(move: SkillMove, stateDir?: string) {
+  const local = await loadGate1Record(move.destination, { stateDir });
+  if (local?.premiseRows !== undefined) return local;
+  const prior = await loadGate1Record(move.source, { stateDir });
+  if (!prior?.premiseRows) return local;
+  return {
+    ...local,
+    premiseRows: prior.premiseRows,
+    premiseRowsSource: prior.premiseRowsSource ??
+      (prior.approvedAt ? "approval" as const : undefined),
+    premiseRowsStoredAt: prior.premiseRowsStoredAt ?? prior.approvedAt,
+  };
+}
+
+/** Gate 1 renders the same bytes that passed the file and publication checks. */
+export async function lintDesignSnapshot(
+  content: string,
+  absPath: string,
+  options: LintDesignDocOptions,
+) {
   if (/\/skills\/[a-z0-9-]+\/design\.md$/.test(absPath)) {
     const requested = options.dropboxDir ?? options.designDocsRoot;
     const root = requested ? resolveDesignDocsRoot(requested) : undefined;
@@ -2344,25 +2369,25 @@ export async function lintDesignDocFile(
           ...options,
           dropboxDir: move.root,
         });
-        if (!original.valid) return original;
+        if (!original.valid) return { lintResult: original, record: undefined };
       }
-      const stored = await loadGate1Record(move.destination, { stateDir: options.stateDir }) ??
-        await loadGate1Record(move.source, { stateDir: options.stateDir });
+      const record = await publicationEvidence(move, options.stateDir);
       const verified: FileLintOptions = {
         ...options,
         dropboxDir: move.root,
         [publicMaster]: livePath(move),
-        premiseRows: stored?.premiseRows ?? [],
+        premiseRows: record?.premiseRows ?? [],
       };
-      return lintDesignDoc(content, absPath, verified);
+      return { lintResult: lintDesignDoc(content, absPath, verified), record };
     }
   }
   const record = await loadGate1Record(absPath, { stateDir: options.stateDir });
-  return lintDesignDoc(content, absPath, {
+  const lintResult = lintDesignDoc(content, absPath, {
     ...options,
     premiseRows: record?.premiseRows ?? [],
     decisionRowCount: options.decisionRowCount ?? record?.decisionRowCount,
   });
+  return { lintResult, record };
 }
 
 /**

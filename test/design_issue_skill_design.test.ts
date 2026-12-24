@@ -8,7 +8,8 @@ import {
   startDesignRun,
 } from "../src/design-issue/design_run.ts";
 import { runMatchDesignCli } from "../src/design-issue/cli.ts";
-import { resolveCanonicalDesignDoc } from "../src/design-issue/gate1.ts";
+import { applyDocRename, planDocRename } from "../src/design-issue/rename_doc.ts";
+import { resolveCanonicalDesignDoc, runGate1 } from "../src/design-issue/gate1.ts";
 import {
   adoptGate1Record,
   approveGate1Record,
@@ -44,7 +45,8 @@ const published = [
   "| Berries grow | garden | 2026-01-01 |",
   "",
 ].join("\n");
-const original = published + "## Appendix B — Verbatim\n> synthetic instructions\n";
+const original = published +
+  "## Appendix B — Verbatim\n> synthetic instructions for old-pointer-design.md\n";
 const relative = "skills/fruit/design.md";
 const decoder = new TextDecoder();
 
@@ -53,9 +55,21 @@ function write(file: string, text: string) {
   Deno.writeTextFileSync(file, text);
 }
 
+// Deno runs parallel files in separate JS workers that share one process environment.
+// Override reads only in this worker and pass the fixture explicitly to its children.
+const overrides = new Map<string, string | undefined>();
+function childEnv() {
+  const env: Record<string, string> = {};
+  for (const [name, value] of overrides) {
+    if (value !== undefined) env[name] = value;
+  }
+  return env;
+}
+
 function git(cwd: string, ...args: string[]) {
   const result = new Deno.Command("git", {
     cwd,
+    env: childEnv(),
     args: ["-c", "user.name=Test", "-c", "user.email=test@example.org", ...args],
     stdin: "null",
     stderr: "piped",
@@ -74,15 +88,14 @@ async function fixture(test: (f: Fixture) => Promise<void>, linked = false) {
     DESIGN_GATE1_STATE_DIR: home + "/state",
     DENO_DIR: Deno.env.get("DENO_DIR") ?? Deno.env.get("HOME") + "/.cache/deno",
   };
-  const previous = Object.keys(env).map((k) => [k, Deno.env.get(k)] as const);
+  const get = Deno.env.get;
   try {
-    for (const [k, v] of Object.entries(env)) Deno.env.set(k, v);
+    for (const [k, v] of Object.entries(env)) overrides.set(k, v);
+    Deno.env.get = (name) => overrides.has(name) ? overrides.get(name) : get(name);
     await test(await setup(home, linked));
   } finally {
-    for (const [k, v] of previous) {
-      if (v === undefined) Deno.env.delete(k);
-      else Deno.env.set(k, v);
-    }
+    Deno.env.get = get;
+    overrides.clear();
     await Deno.remove(home, { recursive: true });
   }
 }
@@ -115,6 +128,7 @@ async function setup(home: string, linked: boolean) {
   const approved = JSON.stringify({
     docPath: source,
     approvedAt: "2026-01-01",
+    presentedAt: "2026-01-01",
     presentedFingerprint: version,
     approvedFingerprint: version,
     premiseRows: [{ premise: "Berries grow", proof: "garden", proved: "2026-01-01" }],
@@ -176,7 +190,7 @@ async function prePush(dir: string, base: string, tip: string) {
   const command = new Deno.Command("bash", {
     cwd: dir,
     args: [hook, "origin", "local"],
-    env: { GITLEAKS_SCRIPT: "/usr/bin/true", DENO_BIN: Deno.execPath() },
+    env: { ...childEnv(), GITLEAKS_SCRIPT: "/usr/bin/true", DENO_BIN: Deno.execPath() },
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -371,7 +385,7 @@ Deno.test("all Gate 1 writers protect the private record through either name of 
   fixture(async (f) => {
     await f.pin();
     await publish(f);
-    Deno.env.delete("DESIGN_GATE1_STATE_DIR");
+    overrides.set("DESIGN_GATE1_STATE_DIR", undefined);
     const options = { stateDir: f.home + "/state" };
     for (const file of [f.source, f.input]) {
       for (
@@ -447,7 +461,10 @@ Deno.test("later public revisions keep their identity but need their own approva
       assertEquals((await lintDesignDocFile(file)).violations, []);
     }
     assertEquals((await getGate1Status(f.source)).status, "changed since approval");
+    await recordSweepNote(f.destination, f.root + "/Foods/other-design.md", "unrelated");
+    assertEquals((await lintDesignDocFile(f.destination)).violations, []);
     await openGate1Record(f.destination, revised);
+    assertEquals((await lintDesignDocFile(f.destination)).violations, []);
     await approveGate1Record(f.destination, "1");
     assertEquals((await getGate1Status(f.source)).status, "approved");
     assertEquals((await lintDesignDocFile(f.destination)).violations, []);
@@ -487,8 +504,8 @@ Deno.test("scoped state follows the published master, including its stored evide
   fixture(async (f) => {
     await f.pin();
     await publish(f);
-    Deno.env.delete("DESIGN_GATE1_STATE_DIR");
-    Deno.env.delete("DESIGN_DOCS_ROOT");
+    overrides.set("DESIGN_GATE1_STATE_DIR", undefined);
+    overrides.set("DESIGN_DOCS_ROOT", undefined);
     const options = {
       stateDir: f.home + "/state",
       dropboxDir: f.root,
@@ -518,13 +535,13 @@ Deno.test("scoped state follows the published master, including its stored evide
 
 Deno.test("a linked root and an explicit state directory resolve the owner after retirement", () =>
   fixture(async (f) => {
-    Deno.env.delete("DESIGN_DOCS_ROOT");
+    overrides.set("DESIGN_DOCS_ROOT", undefined);
     await f.pin();
     assertEquals(listDesignDocsUnderRoot(f.alias), [f.source]);
     await publish(f);
     assertEquals(listDesignDocsUnderRoot(f.alias), [f.destination]);
     Deno.removeSync(f.source);
-    Deno.env.delete("DESIGN_GATE1_STATE_DIR");
+    overrides.set("DESIGN_GATE1_STATE_DIR", undefined);
     const options = { stateDir: f.home + "/state", dropboxDir: f.alias };
     for (const topic of [f.input, f.source, f.destination, "fruit", "berry-picker"]) {
       assertEquals(
@@ -555,7 +572,7 @@ Deno.test("a linked root and an explicit state directory resolve the owner after
     await match(scoped);
     await match([...resume, ...scoped]);
     await match([...resume, "--dropbox-dir", f.home], 2);
-    Deno.env.set("DESIGN_DOCS_ROOT", f.alias);
+    overrides.set("DESIGN_DOCS_ROOT", f.alias);
     await match(resume);
     const topic = await resolveCanonicalDesignDoc({ ...options, topic: "fruit basket" });
     assertEquals(topic.candidates?.map((d) => d.path), [f.destination]);
@@ -588,4 +605,74 @@ Deno.test("a symlinked checkout accepts the screened file and rejects a transien
       Error,
       "Outgoing history",
     );
+  }));
+
+Deno.test("rename protects pending and retired designs even when the plan predates publication", () =>
+  fixture(async (f) => {
+    const options = {
+      dropboxDir: f.root,
+      repos: ["web-jam-tools"],
+      runner: (args: string[]) =>
+        Promise.resolve({
+          code: 0,
+          stdout: args[0] === "gh" ? "[[]]" : args.includes("rev-parse") ? args[2] : "",
+          stderr: "",
+        }),
+    };
+    const rename = (file: string) => planDocRename(file, "renamed-design.md", options);
+    const stale = await rename(f.source);
+    await f.pin();
+    await assertRejects(() => applyDocRename(stale), Error, f.destination);
+    await assertRejects(() => rename(f.source), Error, f.destination);
+    await publish(f);
+    for (const file of [f.source, f.input]) {
+      await assertRejects(() => rename(file), Error, f.destination);
+    }
+    const other = f.root + "/Foods/old-pointer-design.md";
+    write(other, "another design");
+    await applyDocRename(await rename(other));
+    assertEquals(Deno.readTextFileSync(f.root + "/Foods/renamed-design.md"), "another design");
+    assertEquals(Deno.readTextFileSync(f.source), original);
+    assertEquals(Deno.readTextFileSync(f.record), f.approved);
+    assertEquals((await getGate1Status(f.destination)).status, "approved");
+  }, true));
+
+Deno.test("the first public Gate 1 presentation uses the original proof rows", () =>
+  fixture(async (f) => {
+    await f.pin();
+    await publish(f);
+    const result = await runGate1({
+      docPath: f.destination,
+      dropboxDir: f.root,
+      noOpen: true,
+      screenshotPath: f.home + "/preview.png",
+      screenshotImpl: () => Promise.resolve({ sizeBytes: 1 }),
+      findExistingDesignDocsImpl: () => Promise.resolve([]),
+      nowImpl: () => new Date("2026-12-23T12:00:00Z"),
+    });
+    assertEquals(result.premiseRows.carried, 1);
+    assertEquals(result.premiseRows.source, "approval");
+    assertEquals((await lintDesignDocFile(f.destination)).violations, []);
+    assertEquals(Deno.readTextFileSync(f.record), f.approved);
+  }));
+
+Deno.test("published revisions screen the outgoing history even when the final version is clean", () =>
+  fixture(async (f) => {
+    await f.pin();
+    await publish(f);
+    const revise = (text: string, message: string) => {
+      write(f.draft + "/" + relative, text);
+      git(f.draft, "commit", "-am", message);
+    };
+    revise(published + "\nAn ordinary revision.\n", "public");
+    assertEquals(checkCopies({ repoDir: f.draft }).ok, true);
+    revise(original, "private");
+    revise(published + "\nClean revision.\n", "clean");
+    const head = git(f.draft, "rev-parse", "HEAD");
+    for (const range of [undefined, f.tip + ".." + head]) {
+      assertThrows(() => checkCopies({ repoDir: f.draft, range }), Error, "Private material");
+    }
+    const hook = await prePush(f.draft, f.tip, head);
+    assertStringIncludes(hook.error, "Private material");
+    assertEquals(hook.code !== 0, true);
   }));

@@ -11,11 +11,15 @@ import {
   formatApprovalDateLabel,
   renderDesignDocWithMeta,
 } from "../../scripts/render_design_doc.ts";
-import { lintDesignDoc, presentingDay, stripCellDecoration, toLocalIsoDate } from "./lint_doc.ts";
+import {
+  lintDesignSnapshot,
+  presentingDay,
+  stripCellDecoration,
+  toLocalIsoDate,
+} from "./lint_doc.ts";
 import { verifyCitations, type VerifyCitationsResult } from "./verify_citations.ts";
 import {
   getGate1ApprovedCopyPath,
-  loadGate1Record,
   openGate1Record,
   type OtherDesignSweepResult,
   parsePremisesTable,
@@ -479,12 +483,11 @@ export async function runGate1(options: Gate1Options): Promise<Gate1Result> {
   // cannot be bypassed by invoking Gate 1 directly instead of running the linter first
   // (web-jam-tools#815). There is no flag to skip this — the whole point is that it can't be
   // walked around.
-  const record = await loadGate1Record(absDocPath, { stateDir: options.stateDir });
   const now = options.nowImpl?.() ?? new Date();
-  const lintResult = lintDesignDoc(markdownContent, absDocPath, {
+  const { lintResult, record } = await lintDesignSnapshot(markdownContent, absDocPath, {
     nowImpl: () => now,
-    premiseRows: record?.premiseRows ?? [],
-    decisionRowCount: record?.decisionRowCount,
+    stateDir: options.stateDir,
+    dropboxDir: options.dropboxDir,
   });
   if (!lintResult.valid) {
     const violationLines = lintResult.violations
