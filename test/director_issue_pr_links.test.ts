@@ -801,6 +801,21 @@ for (
       release: true,
       direct: true,
     },
+    ...(["closed", "merged"] as const).flatMap((terminal) => [{
+      ...changes[0],
+      name: `an unposted reviewer sees ${terminal}`,
+      terminal,
+    }, {
+      ...changes[0],
+      name: `a direct unposted reviewer sees ${terminal}`,
+      terminal,
+      direct: true,
+    }, {
+      ...changes[2],
+      name: `a direct reviewer loses its issue and sees ${terminal}`,
+      terminal,
+      direct: true,
+    }]),
     ...[false, true].flatMap((draft) => [{
       ...changes[0],
       name: `posted review draft changes from ${draft}`,
@@ -930,7 +945,8 @@ for (
           queue.issueHistory!(),
         );
       const post = async () => saveReviewPost(await capture(), options, prs, identity);
-      const release = "release" in change;
+      const terminal = "terminal" in change;
+      const release = "release" in change || terminal;
       if (!change.remaining.length && !release) await post();
       if ("moved" in change) {
         if (change.moved === "head") data.history[0].headSha = data.pr.head = "d".repeat(40);
@@ -938,14 +954,24 @@ for (
       }
       await refreshDirectorDiscovery(runId, change.after, options);
       for (let i = 0; i < 3; i++) assertEquals((await refresh()).items[0].action, "active");
-      if (change.remaining.length) {
+      if (change.remaining.length && !terminal) {
         data.history[0].body = "unrelated";
         await assertRejects(capture);
         data.history[0].body = body;
         await post();
       }
       if ("draft" in change) data.pr.draft = !change.draft;
+      if (terminal) {
+        data.pr.state = change.terminal === "merged" ? "merged" : "closed";
+        data.history[0].state = "closed";
+        const closed = await refresh();
+        assertEquals(closed.items[0].action, "closed");
+        assertEquals(closed.issueLinks?.length, 1);
+      }
       let stopped = true;
+      let fingerprint = "c".repeat(64);
+      let history: unknown = [[]], nextReviewPage: unknown = [];
+      let historyCalls = 0, reopenAt = 0, workerChangesAt = 0, historyUnavailable = false;
       const liveQueue = {
         ...githubQueueSource(
           runId,
@@ -968,10 +994,22 @@ for (
         attribution,
         pullRequests: prs,
         workerAuthor: identity,
+        fingerprint: () => Promise.resolve(fingerprint),
         ...(direct ? {} : { stopped: () => Promise.resolve(stopped) }),
         ranks: () => Promise.resolve({ terra: 1, astra: 2 }),
-        command: () =>
-          Promise.resolve(JSON.stringify({
+        command: (_command, args) => {
+          if (args[1]?.includes("/reviews?")) {
+            if (historyUnavailable) throw new Error("review history unavailable");
+            if (++historyCalls === reopenAt) data.pr.state = "open";
+            if (historyCalls === workerChangesAt) {
+              stopped = false;
+              fingerprint = "d".repeat(64);
+            }
+            return Promise.resolve(
+              JSON.stringify(args[1].includes("&page=") ? nextReviewPage : history),
+            );
+          }
+          return Promise.resolve(JSON.stringify({
             number: 11,
             state: "OPEN",
             headRefName: data.pr.headBranch,
@@ -983,9 +1021,127 @@ for (
             reviews: release
               ? []
               : [{ body: review, submittedAt: new Date().toISOString(), commit: { oid: head } }],
-          })),
+          }));
+        },
       });
       const finish = () => finishPrHandoff(runId, key, handoff, source, options);
+      if (terminal) {
+        const current = await readRun(runId, options);
+        assert("record" in current);
+        const clean = structuredClone(current.record);
+        const missing = structuredClone(clean);
+        (missing.reviewQueue as { issueLinks: unknown[] }).issueLinks = [];
+        await saveRecord(missing, options);
+        await assertRejects(finish);
+        await saveRecord(clean, options);
+        current.record.reviewPosts = [{
+          key,
+          handoffId: handoff,
+          sessionId: direct ? SESSION_A : SESSION_B,
+          reviewer: author,
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          bodyDigest: "f".repeat(64),
+          status: "posting",
+        }];
+        await saveRecord(current.record, options);
+        await assertRejects(finish);
+        current.record.reviewPosts[0].status = "posted";
+        await saveRecord(current.record, options);
+        await assertRejects(finish);
+        await saveRecord(clean, options);
+        const other = structuredClone(clean);
+        other.runId = clean.runId.replace(/[a-f0-9]{8}$/, crypto.randomUUID().slice(0, 8));
+        other.assignments = [];
+        const now = new Date().toISOString();
+        other.approvals.push({
+          id: crypto.randomUUID(),
+          action: "force-push",
+          scope: "force-push",
+          target: `${repo}#11 codex/shared ${"d".repeat(40)} ${head} ${base}`,
+          sessionId: SESSION_A,
+          recordedAt: now,
+          consumedAt: now,
+        });
+        await saveRecord(other, options);
+        await assertRejects(finish);
+        other.approvals = [];
+        other.assignments = [structuredClone(clean.assignments[0])];
+        await saveRecord(other, options);
+        await assertRejects(finish);
+        const issueOwner = other.assignments[0];
+        issueOwner.targetKind = "issue";
+        issueOwner.number = local.number;
+        issueOwner.key = issueKey(local);
+        issueOwner.pullRequest!.number = 12;
+        await saveRecord(other, options);
+        await assertRejects(finish);
+        other.assignments = [];
+        await saveRecord(other, options);
+        if (direct) {
+          fingerprint = "d".repeat(64);
+          await assertRejects(finish);
+          fingerprint = "c".repeat(64);
+        } else {
+          stopped = false;
+          await assertRejects(finish);
+          stopped = true;
+        }
+        data.pr.head = "d".repeat(40);
+        await assertRejects(finish);
+        data.pr.head = head;
+        const row = (id: number, commit_id = "d".repeat(40), body = "human review") => ({
+          id,
+          commit_id,
+          body,
+          state: "COMMENTED",
+          submitted_at: "2026-12-24T00:00:00Z",
+        });
+        history = [[{ ...row(1, head), body: review }]];
+        await assertRejects(finish);
+        history = [[row(1, head)]]; // An unsigned review at this head is also ambiguous.
+        await assertRejects(finish);
+        history = [[{ ...row(1), state: "PENDING" }]];
+        await assertRejects(finish);
+        history = [[{ ...row(1), state: ["COMMENTED"] }]];
+        await assertRejects(finish);
+        history = [[{ ...row(1), submitted_at: "0" }]];
+        await assertRejects(finish);
+        history = { error: "unavailable" };
+        await assertRejects(finish);
+        historyUnavailable = true;
+        await assertRejects(finish);
+        historyUnavailable = false;
+        history = [[row(1), row(1)]];
+        await assertRejects(finish);
+        history = [[row(1)], [row(2)]];
+        await assertRejects(finish);
+        const firstPage = Array.from({ length: 100 }, (_, index) => row(index + 1));
+        history = [firstPage, [row(101, head, review)]];
+        await assertRejects(finish);
+        history = [firstPage];
+        nextReviewPage = [row(101, head, review)];
+        await assertRejects(finish);
+        nextReviewPage = [];
+        historyCalls = 0;
+        workerChangesAt = 3;
+        await assertRejects(finish);
+        stopped = true;
+        fingerprint = "c".repeat(64);
+        workerChangesAt = 0;
+        historyCalls = 0;
+        reopenAt = 3;
+        await assertRejects(finish);
+        data.pr.state = change.terminal === "merged" ? "merged" : "closed";
+        reopenAt = 0;
+        assertEquals(await finish(), { status: "failed" });
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        assertEquals(saved.record.assignments[0].status, "failed");
+        assertEquals(saved.record.reviewReceipts?.length ?? 0, 0);
+        return;
+      }
       if (release) {
         await assertRejects(capture);
         if (!direct) {

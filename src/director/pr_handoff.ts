@@ -14,7 +14,7 @@ import {
   recordPrLaunchRefusal,
   refreshPullRequestRun,
 } from "./run.ts";
-import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
+import { ownershipLockPath, readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
   activeAssignment,
   assignmentAllowances,
@@ -85,7 +85,9 @@ export interface PrHandoffSource extends QueueSource {
     skill?: PrSelection["skill"],
   ): Promise<string>;
   /** Independently verify that the recorded worker has stopped. */
-  stopped(assignment: import("./record.ts").Assignment): Promise<boolean>;
+  stopped(assignment: import("./record.ts").Assignment, terminal?: true): Promise<boolean>;
+  /** Complete review and ownership evidence for a stopped terminal handoff. */
+  terminalReviewUnposted?(assignment: import("./record.ts").Assignment): Promise<boolean>;
   workerAuthor?: typeof verifiedWorkerAuthor;
   reviewed?: (
     assignment: import("./record.ts").Assignment,
@@ -152,7 +154,10 @@ export async function finishPrHandoff(
   let stopped: boolean;
   let author: string;
   try {
-    stopped = await source.stopped(assignment);
+    stopped = await source.stopped(
+      assignment,
+      assignment.skill === "pr-review" && link ? true : undefined,
+    );
     if (!stopped) throw new Error("The worker is still running");
     author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
     item = await source.inspect(assignment.repository, prNumber, link?.issues, {
@@ -174,7 +179,7 @@ export async function finishPrHandoff(
     assignment.handoffs.at(-1)?.verifiedTarget?.branch,
   );
   const pr = item.pullRequest;
-  if (link && "record" in saved && assignment.skill === "fix-pr" && pr.state !== "open") {
+  if (link && "record" in saved && pr.state !== "open") {
     const prs = source.pullRequests;
     if (
       !prs || !matchesLink(saved.record, assignment.repository, prNumber, action) ||
@@ -182,25 +187,45 @@ export async function finishPrHandoff(
       pr.number !== prNumber || !["closed", "merged"].includes(pr.state) ||
       pr.head !== action.head || pr.headBranch !== link.headBranch ||
       pr.headRepository !== link.headRepository || pr.baseBranch !== action.baseBranch ||
-      !confirmed.confirms(pr.headBranch) || !assignment.worktreeDigest ||
-      !assignment.worktree || assignment.worktree !== action.worktree
-    ) throw new DirectorRefusal("conflict", "The stopped closed repair cannot be verified");
+      !confirmed.confirms(pr.headBranch) ||
+      (assignment.skill === "pr-review" &&
+        (item.activeAuthor === true || item.repairInProgress === true)) ||
+      (assignment.skill === "fix-pr" && (!assignment.worktreeDigest ||
+        !assignment.worktree || assignment.worktree !== action.worktree)) ||
+      (assignment.skill === "pr-review" && !source.terminalReviewUnposted)
+    ) throw new DirectorRefusal("conflict", "The stopped closed handoff cannot be verified");
     const unchanged = async () => {
       const latest = await confirmed.read(prs, assignment.repository, prNumber);
       return compareReadings(readPullRequest(pr), readPullRequest(latest)) === "same" &&
-        await source.stopped(assignment);
+        await source.stopped(assignment, assignment.skill === "pr-review" ? true : undefined) &&
+        (assignment.skill !== "pr-review" || !!source.terminalReviewUnposted &&
+            await source.terminalReviewUnposted(assignment)) &&
+        await source.stopped(assignment, assignment.skill === "pr-review" ? true : undefined) &&
+        compareReadings(
+            readPullRequest(pr),
+            readPullRequest(
+              await confirmed.read(prs, assignment.repository, prNumber),
+            ),
+          ) === "same";
     };
-    if (!await unchanged()) throw new DirectorRefusal("conflict", "The closed repair changed");
-    await finishVerifiedPrAssignment(
-      runId,
-      assignment,
-      handoffId,
-      "failed",
-      "Repair stopped after the linked pull request closed",
+    if (!await unchanged()) throw new DirectorRefusal("conflict", "The closed handoff changed");
+    await withFileLock(
+      ownershipLockPath(options),
+      () =>
+        finishVerifiedPrAssignment(
+          runId,
+          assignment,
+          handoffId,
+          "failed",
+          `${
+            assignment.skill === "fix-pr" ? "Repair" : "Review"
+          } stopped after the linked pull request closed`,
+          options,
+          undefined,
+          undefined,
+          unchanged,
+        ),
       options,
-      undefined,
-      undefined,
-      unchanged,
     );
     return { status: "failed" };
   }

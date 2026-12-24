@@ -3802,7 +3802,7 @@ export function finishVerifiedPrAssignment(
             "The issue selection or publication evidence changed",
           );
         }
-        if (confirmTerminal && (assignment.skill !== "fix-pr" || !await confirmTerminal())) {
+        if (confirmTerminal && !await confirmTerminal()) {
           throw new DirectorRefusal("conflict", "The closed pull request or worker changed");
         }
       }
@@ -3848,7 +3848,10 @@ export function finishVerifiedPrAssignment(
             item.baseTip === receipt.baseTip
           ) ?? [];
           if (tracked.length !== 1) {
-            throw new DirectorRefusal("conflict", "The tracked pull request changed during review");
+            throw new DirectorRefusal(
+              "conflict",
+              "The tracked pull request changed during review",
+            );
           }
           next.pullRequests = next.pullRequests?.map((item) => {
             if (
