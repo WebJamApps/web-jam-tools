@@ -38,7 +38,7 @@ export const OPENING = opening("the|all(?:\\s+of)?|every|open|an?|that");
 export const OWNED_OPENING = opening("the|all(?:\\s+of)?|every|open|an?|that|my|our");
 
 /**
- * The words at the start that ask for only part of a list, such as "my" or "an urgent issue".
+ * The words at the start that ask for only part of a list, such as "my" or "urgent issue".
  * Director works a whole list, so a list request with one of these is refused, not widened.
  */
 export function partialOpening(args: string): string | undefined {
@@ -46,9 +46,10 @@ export function partialOpening(args: string): string | undefined {
   const owned = OWNED_OPENING.exec(text)?.[0] ?? "";
   const owner = /\b(?:my|our)\b/i.exec(owned)?.[0];
   if (owner) return owner;
-  return /\b(?:an?|that|the)\s+(?:open\s+)?$/i.test(owned)
-    ? /^urgent\s+issue\b/i.exec(text.slice(owned.length))?.[0]
-    : undefined;
+  // One "urgent issue" is a single one, unless the request says "every" or "all".
+  return /\b(?:all|every)\b/i.test(owned)
+    ? undefined
+    : /^urgent\s+issue\b/i.exec(text.slice(owned.length))?.[0];
 }
 const LINK = /^<?((?:https?:\/\/|www\.|github\.com\/)[^\s<>]*)>?/i;
 

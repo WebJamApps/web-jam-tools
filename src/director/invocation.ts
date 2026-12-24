@@ -193,25 +193,47 @@ function placeAfterEpic(args: string): Repositories | null {
 }
 
 /**
+ * Every `owner/repository` in the request, read with the whole spoken name after the slash, as in
+ * "Other/Web Jam Tools". `foreign` is the first one that is not Director's own copy.
+ */
+function ownedRepositories(args: string): { elsewhere: string[]; foreign?: string } {
+  const elsewhere: string[] = [];
+  const owners =
+    /(?<=^|[\s("'`<,[]|github\.com\/)(?!(?:www\.)?github\.com\/)([\w.-]+)(\s*)\/\s*(?=\w)/gi;
+  for (const match of args.matchAll(owners)) {
+    const [prefix, owner, space] = match;
+    const after = args.slice(match.index + prefix.length);
+    const own = owner.toLowerCase() === REPO_OWNER.toLowerCase() ||
+      /\bweb[\s-]*jam[\s-]*apps$/i.test(args.slice(0, match.index + owner.length));
+    // Read as Director's own, so that a path after the name is not taken for the repository.
+    const found = repositoryAt(`${REPO_OWNER}/${after}`);
+    if (own && found) elsewhere.push(found.repository);
+    else if (own) {
+      const name = /^[\w-]+(?:\.[\w-]+)*/.exec(after)?.[0];
+      return { elsewhere, foreign: `${owner}/${name}` };
+    } else if (found && !(space && endsWithRepository(args.slice(0, match.index + owner.length)))) {
+      const name = after.slice(0, after.length - found.rest.length).replace(/[/#].*$/s, "");
+      return { elsewhere, foreign: `${owner}/${name.trim()}` };
+    }
+  }
+  return { elsewhere };
+}
+
+/** "web-jam-tools / web-jam-back" joins two repositories. The first is not the second's owner. */
+function endsWithRepository(text: string): boolean {
+  return [...text.matchAll(/(?<![\w-])\w/g)].some(({ index }) =>
+    repositoryAt(text.slice(index))?.rest === ""
+  );
+}
+
+/**
  * The repositories that an Epic request names as the Epic's own, before and after the word "epic".
  * A supported one has its canonical name, and `unsupported` is one that Director does not have, such
  * as another owner's copy. A free-text description names none.
  */
 export function epicRepositories(args: string): Repositories {
-  const elsewhere: string[] = [];
-  for (
-    const match of args.matchAll(
-      /(?<=^|[\s("'`<,[]|github\.com\/)(?!(?:www\.)?github\.com\/)([\w.-]+)\/([\w-]+(?:\.[\w-]+)*)/gi,
-    )
-  ) {
-    const [name, owner, repo] = match;
-    const supported = repositoryAt(args.slice(match.index, match.index + 200));
-    if (supported) elsewhere.push(supported.repository);
-    else if (
-      owner.toLowerCase() === REPO_OWNER.toLowerCase() ||
-      repositoryAt(repo.replace(/\.git$/i, ""))
-    ) return { named: [], unsupported: name };
-  }
+  const { elsewhere, foreign } = ownedRepositories(args);
+  if (foreign) return { named: [], unsupported: foreign };
   const before = repositoriesIn(args.slice(0, Math.max(args.search(/\bepic\b/i), 0)));
   if (before.unsupported) return before;
   const after = placeAfterEpic(args);
@@ -303,8 +325,16 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
       return false;
     }
   }
-  const epicNumber = /\bepic\s+#?([1-9][0-9]*)(?![\w-])/.exec(text)?.[1];
-  if (epicNumber && scope.kind === "epic" && Number(epicNumber) !== scope.epic) return false;
+  if (scope.kind === "epic") {
+    // Every Epic that the request numbers, as in "epic 2352 and epic 2360" or "epics 2352 and 2360".
+    for (
+      const [, first, second] of text.matchAll(
+        /\bepics?\s+#?([1-9]\d*)(?![\w-])(?:\s*(?:&|and|or)\s+#?([1-9]\d+)(?![\w-]))?/g,
+      )
+    ) {
+      if (Number(first) !== scope.epic || (second && Number(second) !== scope.epic)) return false;
+    }
+  }
   const refs = [
     ...text.matchAll(/(?<![\w./#-])([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?#([1-9][0-9]*))(?![\w-])/g),
   ];

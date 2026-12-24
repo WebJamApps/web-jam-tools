@@ -429,6 +429,8 @@ Deno.test("an Epic request that offers a choice of repositories starts nothing",
         "epic 2352 in web-jam-tools and/or web-jam-back",
         "epic 2352 in web-jam-tools (or web-jam-back)",
         "epic 2352 in web-jam-tools as well as web-jam-back",
+        "epic 2352 in web-jam-tools / web-jam-back",
+        "epic 2352 in Web Jam Tools and WebJamApps/Web Jam Back",
         "the web-jam-tools epic 2352 in web-jam-back",
         "the web-jam-back epic 2352 in web-jam-tools",
         "the epic about reviews in web-jam-tools or web-jam-back",
@@ -454,6 +456,17 @@ Deno.test("an Epic request that offers a choice of repositories starts nothing",
         ["the backend or web-jam-tools epic 2352", "backend"],
         ["epic 2352 for the backend or web-jam-tools", "backend or web-jam-tools"],
         ["the epic about reviews in web-jam-tools or web-jam-tools-extra", "web-jam-tools-extra"],
+        // An explicit owner belongs to the whole spoken name.
+        ["the Other/Web Jam Tools epic 2352", "Other/Web Jam Tools"],
+        ["the Other/web-jam-tools epic 2352", "Other/web-jam-tools"],
+        ["the Other / Web Jam Tools epic 2352", "Other/Web Jam Tools"],
+        ["epic 2352 in Other/Web Jam Tools", "Other/Web Jam Tools"],
+        ["epic 2352 in https://github.com/Other/Web Jam Tools", "Other/Web Jam Tools"],
+        ["epic 2352 in web-jam-tools and Other/Web Jam Back", "Other/Web Jam Back"],
+        ["epic 2352 in web-jam-tools or Other/Web Jam Tools", "Other/Web Jam Tools"],
+        ["the web-jam-tools and Other/Web Jam Tools epic 2352", "Other/Web Jam Tools"],
+        ["the epic about reviews in Other/JaM music", "Other/JaM music"],
+        ["epic 2352 in WebJamApps/unknown", "WebJamApps/unknown"],
       ]
     ) {
       assertEquals(epicRepositories(args).unsupported, named, args);
@@ -468,6 +481,9 @@ Deno.test("an Epic request that offers a choice of repositories starts nothing",
         "epic 2352 in web-jam-tools, one or two issues at a time",
         "the web-jam-tools epic 2352 in web-jam-tools",
         "epic 2352 in web-jam-tools covering the hooks in web-jam-back or its tests",
+        "the WebJamApps/Web Jam Tools epic 2352",
+        "the Web Jam Apps/Web Jam Tools epic 2352",
+        "epic 2352 in WebJamApps/Web Jam Tools",
         "my epic 2352 in web-jam-tools",
         "my web-jam-tools epic 2352",
       ]
@@ -476,6 +492,15 @@ Deno.test("an Epic request that offers a choice of repositories starts nothing",
       assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
     }
     assertEquals(invocationMatchesScope("my epic 2352", EPIC_SCOPE), true);
+    // Only one Epic can be the run's own.
+    for (
+      const args of [
+        "epic 2352 and epic 2999 in web-jam-tools",
+        "epics 2352 and 2999 in web-jam-tools",
+        "epic 2352 or #2999",
+      ]
+    ) assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
+    assertEquals(invocationMatchesScope("epic 2352 and 2 issues at a time", EPIC_SCOPE), true);
   }));
 
 Deno.test("words that ask for part of a list never start the whole list", () =>
@@ -490,6 +515,10 @@ Deno.test("words that ask for part of a list never start the whole list", () =>
         ["work on all our open urgent issues in web-jam-tools", "our"],
         ["please work on an urgent issue in web-jam-tools", "urgent issue"],
         ["work on that urgent issue in web-jam-tools", "urgent issue"],
+        ["work on urgent issue web-jam-tools", "urgent issue"],
+        ["please work on urgent issue in Web Jam Tools", "urgent issue"],
+        ["urgent issue in web-jam-tools", "urgent issue"],
+        ["open urgent issue in web-jam-tools", "urgent issue"],
       ]
     ) {
       for (const scope of [TOOLS_URGENT, EPIC_SCOPE, PRS]) {
@@ -527,10 +556,40 @@ Deno.test("words that ask for part of a list never start the whole list", () =>
         "please work on all the open urgent issues in web-jam-tools",
         "could you work on every urgent issue in web-jam-tools",
         "work on all of the urgent issues in web-jam-tools",
+        "every open urgent issue in web-jam-tools",
+        "urgent issues",
         "urgent web-jam-tools",
       ]
     ) assertEquals(invocationMatchesScope(args, TOOLS_URGENT), true, args);
   }));
+
+Deno.test("an Epic run starts only when every repository the request names is its own", () => {
+  const own = ["web-jam-tools", "Web Jam Tools", TOOLS, "WebJamApps/Web Jam Tools"];
+  own.push(`https://github.com/${TOOLS}`);
+  const other = ["web-jam-back", "Web Jam Back", "WebJamApps/Web Jam Back", "Other/web-jam-tools"];
+  other.push("Other/Web Jam Tools", "github.com/Other/Web Jam Tools", "web-jam-tools-extra");
+  const requests = (names: string) => [
+    `epic 2352 in ${names}`,
+    `epic 2352 for ${names}`,
+    `the ${names} epic 2352`,
+    `please work on that new ${names} epic`,
+    `the epic about reviews in ${names}`,
+  ];
+  const expect = (args: string, starts: boolean) =>
+    assertEquals(invocationMatchesScope(args, EPIC_SCOPE), starts, args);
+  for (const name of own) for (const args of requests(name)) expect(args, true);
+  for (const name of other) for (const args of requests(name)) expect(args, false);
+  for (const mine of own) {
+    for (const theirs of other) {
+      for (const join of [" or ", " and ", ", ", " and/or ", " / ", " as well as ", " (or "]) {
+        for (const args of requests(mine + join + theirs)) expect(args, false);
+        for (const args of requests(theirs + join + mine)) expect(args, false);
+      }
+      expect(`the ${mine} epic 2352 in ${theirs}`, false);
+      expect(`the ${theirs} epic 2352 in ${mine}`, false);
+    }
+  }
+});
 
 Deno.test("a quoted transcript or discussion is not a request", () => {
   for (const message of REPORTED) {
