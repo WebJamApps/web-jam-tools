@@ -9,6 +9,8 @@ import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
+import { verifyLinkedAction } from "./issue_pr_links.ts";
+import type { PrHistoryReader } from "./pr_history.ts";
 import { observeClaudeSettings } from "./claude.ts";
 
 export interface ReviewPostCapture {
@@ -114,6 +116,7 @@ export async function captureReviewPost(
   options: DirectorOptions = {},
   source: PullRequestSource = githubPullRequests(),
   identity: typeof workerIdentity = workerIdentity,
+  history?: PrHistoryReader,
 ): Promise<ReviewPostCapture> {
   const saved = await readRun(runId, options);
   if (
@@ -174,6 +177,7 @@ export async function captureReviewPost(
       current.record.reviewPosts?.some((post) => post.handoffId === handoffId) ||
       await identity(assignment, options) !== author
     ) throw new Error("The review handoff changed or was already used");
+    await verifyLinkedAction(current.record, assignment, history);
     const post = {
       key: assignment.key,
       handoffId,

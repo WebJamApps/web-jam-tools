@@ -607,7 +607,7 @@ export async function reconcileOperatorLimit(
     runId,
     [allowance],
     (name) => `Resolved by verified ${name} provider capacity reading.`,
-    { ...options, readUnder: record.coordinator },
+    { readUnder: record.coordinator, ...options },
   );
 }
 
@@ -832,7 +832,7 @@ export async function attestOperatorLimit(
     runId,
     [allowance],
     (name) => `Resolved by operator exhaustion report for ${name}.`,
-    { ...options, readUnder: began.coordinator },
+    { readUnder: began.coordinator, ...options },
   );
   return resultForReport(savedEntry!);
 }
@@ -933,7 +933,7 @@ export async function attestOperatorAvailability(
     runId,
     [allowance],
     (name) => `Resolved by operator availability report for ${name}.`,
-    { ...options, readUnder: record.coordinator },
+    { readUnder: record.coordinator, ...options },
   );
 }
 
@@ -1058,7 +1058,7 @@ export async function correctOperatorLimit(
     runId,
     [allowance],
     (name) => `Resolved by operator correction for ${name}.`,
-    { ...options, readUnder: record.coordinator },
+    { readUnder: record.coordinator, ...options },
   );
   return {
     corrected: true,

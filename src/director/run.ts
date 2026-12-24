@@ -12,6 +12,7 @@
  */
 import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
+import { reassignedRepairHead } from "./reassigned_repair_target.ts";
 import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CodexWorkerIdentity,
@@ -43,6 +44,7 @@ import {
   type AllowanceReservation,
   answerQuestion,
   type ApprovalRef,
+  type Assignment,
   assignmentAllowances,
   assignmentKey,
   type AssignmentProgress,
@@ -117,6 +119,8 @@ import {
   type StoreOptions,
   withFileLock,
 } from "./store.ts";
+import { issueKey } from "./discovery.ts";
+import { matchesLink, savedLink, stillSelected } from "./issue_pr_links.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { replyToQuestion } from "./question_reply.ts";
@@ -301,7 +305,10 @@ function matchingRunId(
     );
   }
   const saved = matches[0]?.scope;
-  if (saved?.kind === "prs" && scope.kind === "prs" && saved.order !== scope.order) {
+  if (
+    saved?.kind === "prs" && scope.kind === "prs" && saved.order !== scope.order &&
+    !(saved.order === undefined && scope.order === "oldest-first")
+  ) {
     throw new DirectorRefusal(
       "conflict",
       `${describeScope(saved)} is already under way in a different order. Which order do you want?`,
@@ -818,6 +825,8 @@ async function takeControl(
       if (record.status === "complete") {
         throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
       }
+      // The saved order may have changed while waiting for the run lock.
+      if (requested) matchingRunId([{ runId: resumeId, record }], requested);
       const same = sameCoordinator(record.coordinator, identity) &&
         record.coordinator.invocation?.messageId === call.messageId &&
         record.coordinator.invocation.timestamp === call.timestamp &&
@@ -890,6 +899,11 @@ async function takeControl(
         },
         nowIso(options),
       );
+      // Only a verified, newer explicit request may add an order to a legacy run.
+      if (
+        next.scope.kind === "prs" && next.scope.order === undefined &&
+        requested?.kind === "prs" && requested.order === "oldest-first"
+      ) next.scope = { ...next.scope, order: requested.order };
       if (options.markRecovery) next.recoveryPending = crypto.randomUUID();
       return {
         kind: "resumed",
@@ -1370,6 +1384,7 @@ export function recordQueueSnapshot(
     (record) => {
       requireSameHands(record, expected.readUnder);
       const current = JSON.stringify({
+        selectedIssueRefs: record.selectedIssueRefs,
         pullRequests: record.pullRequests,
         reviewReceipts: record.reviewReceipts,
         repairCheckouts: record.repairCheckouts,
@@ -2166,6 +2181,33 @@ export function releaseUnusedRepairCheckout(
   });
 }
 
+/** Recheck issue ownership while holding the same lock used to claim the PR. */
+function mayClaimIssuePr(
+  record: RunRecord,
+  records: RunRecord[],
+  repository: string,
+  number: number,
+  evidence: RepairCheckout | NonNullable<Assignment["prAction"]>,
+) {
+  const link = savedLink(record, repository, number);
+  if (!link) {
+    return !("linkedIssues" in evidence) &&
+      record.assignments.some((item) =>
+        item.targetKind !== "pr" && item.repository.toLowerCase() === repository.toLowerCase() &&
+        item.pullRequest?.number === number
+      );
+  }
+  if (link.unverified || !matchesLink(record, repository, number, evidence)) return false;
+  if ("path" in evidence ? link.draft !== !!evidence.draft : !evidence.linkedIssues) return false;
+  const issues = new Set(link.issues.map(issueKey));
+  return !records.some((run) =>
+    run.assignments.some((item) =>
+      item.targetKind !== "pr" && ACTIVE_STATUSES.includes(item.status) &&
+      issues.has(item.key.toLowerCase())
+    )
+  );
+}
+
 /** Claim an exact PR before any worktree creation, under the same lock as PR handoffs. */
 export function reserveRepairCheckout(
   runId: string,
@@ -2179,10 +2221,12 @@ export function reserveRepairCheckout(
     }
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
+      const records: RunRecord[] = [];
       for (const entry of await listRuns(options)) {
         if (!("record" in entry)) {
           throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
         }
+        records.push(entry.record);
         if (holdsRepair(entry.record, claim)) {
           throw new DirectorRefusal("conflict", "The pull request already has active work");
         }
@@ -2211,10 +2255,7 @@ export function reserveRepairCheckout(
             throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
           }
         } else if (
-          !record.assignments.some((item) =>
-            item.repository.toLowerCase() === claim.repository.toLowerCase() &&
-            item.pullRequest?.number === claim.number
-          )
+          !mayClaimIssuePr(record, records, claim.repository, claim.number, claim)
         ) {
           throw new DirectorRefusal("conflict", "The pull request is outside the run");
         }
@@ -2350,9 +2391,12 @@ export function claimPullRequestAction(
             throw new DirectorRefusal("conflict", "The PR has moved or is outside the run");
           }
         } else if (
-          !record.assignments.some((item) =>
-            item.repository.toLowerCase() === request.repository.toLowerCase() &&
-            item.pullRequest?.number === request.number
+          !mayClaimIssuePr(
+            record,
+            runRecords,
+            request.repository,
+            request.number,
+            request.prAction!,
           )
         ) {
           throw new DirectorRefusal("conflict", "The PR is not tracked by this run");
@@ -2880,7 +2924,11 @@ export function claimContinuation(
           }
           const action = assignment.prAction, handoff = assignment.handoffs.at(-1)!;
           const { pr, tip, checkout } = verified.target;
-          const original = consumedCheckouts(record, assignment);
+          const original = consumedCheckouts(
+            record,
+            assignment,
+            reassignedRepairHead(record, assignment) ? "transferred" : "original",
+          );
           if (original.length !== 1 || !pr.headBranch) {
             throw new DirectorRefusal("conflict", "The stopped repair checkout changed");
           }
@@ -3417,6 +3465,7 @@ export function recordTransferIntent(
   request: HandoffRequest,
   intent: TransferIntent,
   options: DirectorOptions = {},
+  recheckReassignment?: () => Promise<void>,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -3434,6 +3483,15 @@ export function recordTransferIntent(
         await recheckIdentity(identity, options);
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, intent.assignment);
+        if (intent.repairReassignment) {
+          if (!recheckReassignment) {
+            throw new DirectorRefusal(
+              "conflict",
+              "Reassignment evidence must be rechecked under the ownership lock",
+            );
+          }
+          await recheckReassignment();
+        }
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -3441,6 +3499,7 @@ export function recordTransferIntent(
           assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
           usePlanBudget: record.scope.kind !== "prs",
           reviewerOverride: intent.reviewer,
+          verifyFallbackBalances: !!intent.repairReassignment,
           requestMinimums: request.allowanceReservation?.minimums,
           exclude: { runId, key: intent.assignment, handoffId: intent.previousHandoffId },
           options,
@@ -3470,9 +3529,23 @@ export function advanceTransferIntent(
   from: "intended" | "verified",
   to: "verified" | "launching",
   options: DirectorOptions = {},
+  recheckReassignment?: () => Promise<void>,
 ): Promise<RunRecord> {
   if (to !== "launching") {
-    return changeRun(runId, (record) => advanceTransfer(record, id, from, to), true, options);
+    return changeRun(
+      runId,
+      (record) => {
+        if (record.transferIntents?.find((item) => item.id === id)?.repairReassignment) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Use the reassignment verification under the ownership lock",
+          );
+        }
+        return advanceTransfer(record, id, from, to);
+      },
+      true,
+      options,
+    );
   }
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -3493,6 +3566,15 @@ export function advanceTransferIntent(
         requireRecovered(record, intent?.assignment);
         const assignment = intent ? activeAssignment(record, intent.assignment) : undefined;
         if (intent && assignment) {
+          if (intent.repairReassignment) {
+            if (!recheckReassignment) {
+              throw new DirectorRefusal(
+                "conflict",
+                "Reassignment evidence must be rechecked before launch",
+              );
+            }
+            await recheckReassignment();
+          }
           const reserved = await reserveTerminalAndAllowance({
             identity,
             record,
@@ -3500,6 +3582,10 @@ export function advanceTransferIntent(
             assignment,
             usePlanBudget: record.scope.kind !== "prs",
             reviewerOverride: intent.reviewer,
+            verifyFallbackBalances: !!intent.repairReassignment,
+            ...(intent.repairReassignment
+              ? { requestMinimums: assignment.handoffs.at(-1)?.allowanceReservation?.minimums }
+              : {}),
             exclude: {
               runId,
               key: intent.assignment,
@@ -3522,6 +3608,34 @@ export function advanceTransferIntent(
         return await save(advanceTransfer(record, id, from, to), options);
       }, options);
     }, options);
+  });
+}
+
+/** Verify a pending explicit reassignment while all repair ownership is locked. */
+export function verifyReassignmentIntent(
+  runId: string,
+  id: string,
+  recheck: () => Promise<void>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(
+      ownershipLockPath(options),
+      () =>
+        withFileLock(runPaths(runId, options).lock, async () => {
+          await recheckIdentity(identity, options);
+          const record = await readOwned(runId, identity, options, call);
+          const intent = record.transferIntents?.find((item) => item.id === id);
+          requireRecovered(record, intent?.assignment);
+          if (!intent?.repairReassignment || !["intended", "verified"].includes(intent.status)) {
+            throw new DirectorRefusal("conflict", "The pending reassignment is unavailable");
+          }
+          await recheck();
+          if (intent.status === "verified") return record;
+          return await save(advanceTransfer(record, id, "intended", "verified"), options);
+        }, options),
+    );
   });
 }
 
@@ -3776,10 +3890,11 @@ export function finishVerifiedPrAssignment(
     approved?: boolean;
   },
   verifiedHead?: string,
+  confirmTerminal?: () => Promise<boolean>,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
-    (record) => {
+    async (record) => {
       const current = activeAssignment(record, assignment.key);
       if (
         !current || JSON.stringify(current) !== JSON.stringify(assignment) ||
@@ -3789,6 +3904,30 @@ export function finishVerifiedPrAssignment(
           "conflict",
           "The PR worker or pending questions changed during verification",
         );
+      }
+      if (status === "failed" && verifiedHead === undefined) {
+        const link = savedLink(record, assignment.repository, assignment.number);
+        if (
+          !link || !current.prAction?.linkedIssues ||
+          !matchesLink(record, assignment.repository, assignment.number, current.prAction) ||
+          (!confirmTerminal && stillSelected(record, link)) ||
+          hasPendingWriteForPr(record, assignment.repository, assignment.number, link.head) ||
+          record.reviewPosts?.some((post) => post.handoffId === handoffId) ||
+          assignment.skill === "pr-review" &&
+            record.reviewReceipts?.some((receipt) =>
+              receipt.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+              receipt.number === assignment.number && receipt.head === link.head &&
+              receipt.baseTip === link.baseTip
+            )
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The issue selection or publication evidence changed",
+          );
+        }
+        if (confirmTerminal && !await confirmTerminal()) {
+          throw new DirectorRefusal("conflict", "The closed pull request or worker changed");
+        }
       }
       const next = endAssignment(record, assignment.key, handoffId, status, reason);
       if (verifiedHead !== undefined) {
@@ -3832,7 +3971,10 @@ export function finishVerifiedPrAssignment(
             item.baseTip === receipt.baseTip
           ) ?? [];
           if (tracked.length !== 1) {
-            throw new DirectorRefusal("conflict", "The tracked pull request changed during review");
+            throw new DirectorRefusal(
+              "conflict",
+              "The tracked pull request changed during review",
+            );
           }
           next.pullRequests = next.pullRequests?.map((item) => {
             if (

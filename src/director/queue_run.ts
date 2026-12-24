@@ -1,5 +1,6 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
 import { BRANCH_CHECK_REASONS, BranchCheckError, evidenceChanged } from "./branch_target.ts";
+import { issueKey } from "./discovery.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
@@ -13,14 +14,28 @@ import {
   refreshPullRequestRun,
   unheldQueueItems,
 } from "./run.ts";
+import {
+  bindIssuePr,
+  findIssuePrs,
+  type IssuePrLink,
+  savedLinks,
+  stillSelected,
+} from "./issue_pr_links.ts";
+import type { PrHistoryReader } from "./pr_history.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { hasBlockingQuestion, type RunRecord, sameCoordinator } from "./record.ts";
+import { hasBlockingQuestion, isActive, type RunRecord, sameCoordinator } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
+  issueHistory?: () => PrHistoryReader;
   /** Read current refs, ancestry, repository version rules, checks, signed findings and ownership. */
-  inspect(repository: string, number: number): Promise<QueueItemEvidence>;
+  inspect(
+    repository: string,
+    number: number,
+    issues?: import("./discovery.ts").IssueRef[],
+    finish?: { key: string; handoffId: string },
+  ): Promise<QueueItemEvidence>;
   /**
    * Give a check, changing nothing, of whether any worker could start this item's action now. It
    * can run again for the same evidence. The options' estimate counts only for the item that the
@@ -167,6 +182,7 @@ type Target = { repository: string; number: number };
 async function inspectAll(
   source: QueueSource,
   targets: readonly Target[],
+  issuesFor?: (key: string) => import("./discovery.ts").IssueRef[],
 ): Promise<PromiseSettledResult<QueueItemEvidence>[]> {
   const reads: PromiseSettledResult<QueueItemEvidence>[] = new Array(targets.length);
   let cursor = 0;
@@ -174,7 +190,10 @@ async function inspectAll(
     while (cursor < targets.length) {
       const index = cursor++, { repository, number } = targets[index];
       try {
-        reads[index] = { status: "fulfilled", value: await source.inspect(repository, number) };
+        reads[index] = {
+          status: "fulfilled",
+          value: await source.inspect(repository, number, issuesFor?.(itemKey(repository, number))),
+        };
       } catch (reason) {
         reads[index] = { status: "rejected", reason };
       }
@@ -207,7 +226,14 @@ export async function refreshReviewQueue(
   limit: number | null | undefined = undefined,
   options: DirectorOptions = {},
 ): Promise<
-  { items: QueueItemDecision[]; ready: number; uncertain: number; mayAssignNewIssues: boolean }
+  {
+    items: QueueItemDecision[];
+    issueLinks?: IssuePrLink[];
+    issueLinkHolds?: { issue: string; reason: string }[];
+    ready: number;
+    uncertain: number;
+    mayAssignNewIssues: boolean;
+  }
 > {
   const identity = await verifyCoordinator(options);
   let saved = await readRun(runId, options);
@@ -257,10 +283,16 @@ export async function refreshReviewQueue(
     `${item.pullRequest.repository.toLowerCase()}#${item.pullRequest.number}`,
     item,
   ]));
+  const inFlight = new Set<string>();
   for (const assignment of saved.record.assignments) {
     if (!assignment.pullRequest) continue;
     const target = { repository: assignment.repository, number: assignment.pullRequest.number };
-    targets.set(`${target.repository.toLowerCase()}#${target.number}`, target);
+    const key = `${target.repository.toLowerCase()}#${target.number}`;
+    if (assignment.prAction?.linkedIssues) {
+      if (!isActive(assignment)) continue;
+      inFlight.add(key);
+    }
+    targets.set(key, target);
   }
   for (const item of saved.record.pullRequests ?? []) {
     const pr = item.pullRequest;
@@ -268,11 +300,32 @@ export async function refreshReviewQueue(
     targets.set(key, { repository: pr.repository, number: pr.number });
     if (pr.state !== "open") knownClosed.set(key, pr.state);
   }
+  const previous = new Map<string, IssuePrLink>();
+  for (const link of savedLinks(saved.record)) {
+    const key = itemKey(link.repository, link.number);
+    // A known change of selection ends the link once its handoff stops.
+    // A missing history result alone must still be checked against the PR.
+    if (inFlight.has(key) || !saved.record.selectedIssueRefs || stillSelected(saved.record, link)) {
+      previous.set(key, link);
+    }
+  }
+  const { candidates, holds } = source.issueHistory && saved.record.scope.kind !== "prs"
+    ? await findIssuePrs(saved.record, source.issueHistory())
+    : { candidates: new Map<string, never>(), holds: [] };
+  const issueLinks: IssuePrLink[] = [];
+  const heldIssues = new Set(holds.map((hold) => hold.issue));
+  for (const [key, { entry }] of candidates) {
+    targets.set(key, { repository: entry.repository, number: entry.number });
+  }
+  // Missing history is not closure. Verify the old PR directly before dropping a link.
+  for (const [key, link] of previous) {
+    targets.set(key, { repository: link.repository, number: link.number });
+  }
   const references = [...targets.values()];
   const open = references.filter((target) =>
     !knownClosed.has(itemKey(target.repository, target.number))
   );
-  const openReads = await inspectAll(source, open);
+  const openReads = await inspectAll(source, open, (key) => candidates.get(key)?.issues ?? []);
   const reads = references.map((target) =>
     openReads[open.indexOf(target)] as typeof openReads[number] | undefined
   );
@@ -284,7 +337,12 @@ export async function refreshReviewQueue(
     const key = `${target.repository.toLowerCase()}#${target.number}`;
     const closed = knownClosed.get(key);
     const prior = expected.get(key);
+    const last = previous.get(key);
+    const retain = () => {
+      if (last) issueLinks.push({ ...last, unverified: true });
+    };
     if (closed) {
+      if (inFlight.has(key)) retain();
       unreadable.push({ ...target, url, action: "closed", reason: closed });
     } else if (
       read?.status === "fulfilled" && read.value?.pullRequest?.number === target.number &&
@@ -292,8 +350,40 @@ export async function refreshReviewQueue(
       (!prior ||
         matchesTracked(prior, read.value))
     ) {
-      evidence.push(read.value);
+      const candidate = candidates.get(key);
+      const link = candidate && bindIssuePr(candidate, read.value);
+      if (inFlight.has(key) && read.value.pullRequest.state !== "open") retain();
+      // Keep the original target for the guarded post and finish checks. Discovery
+      // takes over again on the first refresh after the handoff ends.
+      if (inFlight.has(key) && read.value.pullRequest.state === "open") {
+        if (
+          last && link && last.head === link.head && last.baseTip === link.baseTip &&
+          last.headBranch === link.headBranch && last.baseBranch === link.baseBranch &&
+          last.headRepository === link.headRepository && last.draft === link.draft &&
+          last.issues.every((issue) => link.issues.some((ref) => issueKey(ref) === issueKey(issue)))
+        ) issueLinks.push(last);
+        else retain();
+        unreadable.push({ ...target, url, action: "active", reason: "Existing linked handoff" });
+        return;
+      }
+      if (link) issueLinks.push(link);
+      else if (
+        read.value.pullRequest.state === "open" &&
+        (candidate || last?.issues.some((ref) => heldIssues.has(issueKey(ref))))
+      ) retain();
+      if (
+        (candidate && !link) ||
+        (previous.has(key) && !link && read.value.pullRequest.state === "open")
+      ) {
+        unreadable.push({
+          ...target,
+          url,
+          action: "blocked",
+          reason: "The issue link or pull request changed during queue refresh",
+        });
+      } else evidence.push(read.value);
     } else {
+      retain();
       unreadable.push({
         ...target,
         url,
@@ -326,6 +416,8 @@ export async function refreshReviewQueue(
     unreadable.filter((item) => item.action === "blocked").length;
   const result = {
     items: [...evaluated.items, ...unreadable],
+    ...(issueLinks.length ? { issueLinks } : {}),
+    ...(holds.length ? { issueLinkHolds: holds } : {}),
     ready: evaluated.ready,
     uncertain,
     mayAssignNewIssues: effectiveLimit === null || evaluated.ready + uncertain < effectiveLimit,
@@ -371,6 +463,7 @@ export async function refreshReviewQueue(
           read.value.currentBaseTip !== receipt.baseTip);
   }).map((receipt) => `${receipt.repository.toLowerCase()}#${receipt.number}`);
   const fingerprint = JSON.stringify({
+    selectedIssueRefs: saved.record.selectedIssueRefs,
     pullRequests: saved.record.pullRequests,
     reviewReceipts: saved.record.reviewReceipts,
     repairCheckouts: saved.record.repairCheckouts,
