@@ -2746,11 +2746,16 @@ export function recordContinuation(
         const delivery = await recheckNativeReceipt?.();
         const pending = activeAssignment(current, key);
         if (
-          pending?.skill === "fix-pr" && pending.continuation?.native &&
+          pending?.continuation?.native &&
           (!delivery || !receiptExpected ||
             delivery.observedGeneration !== current.coordinator.generation)
         ) {
-          throw new DirectorRefusal("conflict", "The native repair delivery has not been verified");
+          throw new DirectorRefusal(
+            "conflict",
+            pending.skill === "fix-pr"
+              ? "The native repair delivery has not been verified"
+              : "The native issue delivery has not been verified",
+          );
         }
         const next = observeContinuation(
           current,

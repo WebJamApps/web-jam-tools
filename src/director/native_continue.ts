@@ -13,17 +13,23 @@ import {
   verifyRepairWorktree,
 } from "./dispatch.ts";
 import { invocationDigest } from "./invocation.ts";
+import { codexWorkerSpawn } from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
-import { verifyParentHistory } from "./native_worker_read.ts";
-import { parseNativeListing } from "./native_capacity.ts";
+import { issueNotificationIndex, verifyParentHistory } from "./native_worker_read.ts";
+import { parseNativeListing, readNativeListing } from "./native_capacity.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import {
   activeAssignment,
   type Assignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
+  hasPendingWriteForPr,
+  isActive,
   nativeDeliveryOwner,
   type RunRecord,
 } from "./record.ts";
+import { listRuns } from "./store.ts";
 import {
   claimContinuation,
   type DirectorOptions,
@@ -82,6 +88,7 @@ export interface NativeEvent {
   payload: {
     type?: string;
     thread_id?: string;
+    trigger_turn?: unknown;
     namespace?: string;
     name?: string;
     arguments?: string;
@@ -148,6 +155,7 @@ async function workerEvidence(
     };
   } | undefined;
   const spawn = source?.subagent?.thread_spawn;
+  if (assignment.skill === "work-issue") codexWorkerSpawn(identity);
   const handoff = assignment.handoffs.at(-1);
   const target = assignment.skill === "fix-pr" ? assignment.pullRequest?.number : assignment.number;
   if (
@@ -256,34 +264,49 @@ export function checkBeforeRead(events: NativeEvent[], command: string, readId?:
   }
 }
 
-/** A saved read precedes stdout. Only the worker's own successful result proves receipt. */
-async function verifyDelivery(
-  record: RunRecord,
+/** Link one immediate successor to its sender, independently of whether the read succeeded. */
+async function preparedTurn(
   assignment: Assignment,
-  observed: Awaited<ReturnType<typeof workerEvidence>>,
   options: DirectorOptions,
+  owner?: string,
+  previousGeneration = false,
 ) {
   const continuation = assignment.continuation!;
   const native = continuation.native!;
-  const owner = nativeDeliveryOwner(record, assignment);
-  if (!owner) throw new Error("The original delivery generation is unverified");
+  const issue = assignment.skill === "work-issue";
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  const currentParent = env("CODEX_THREAD_ID");
+  const historical = issue ? currentParent !== native.coordinatorSessionId : previousGeneration;
+  const observed = await workerEvidence(
+    assignment,
+    native.coordinatorSessionId,
+    options,
+    true,
+    historical,
+  );
+  if (issue && historical && currentParent) {
+    const listing = await (options.readNativeListing ?? readNativeListing)(currentParent, options);
+    if (listing[native.path] !== undefined) {
+      throw new Error("A second worker claims this issue path");
+    }
+  }
   const proof = await verifyParentHistory(
     assignment,
     continuation.id,
     native,
     options,
-    owner.author,
+    owner,
   );
   const { worker, turnId, turnStatus, path } = observed;
   if (
-    path !== native.path || !await workerReceivedPrompt(
+    path !== native.path || (!issue && !await workerReceivedPrompt(
       worker,
       path,
       native.priorTurnId,
       turnId,
       turnStatus,
       proof.followupMessageDigest,
-    )
+    ))
   ) throw new Error("The worker notification is unverified");
   const events = sessionEvents(worker);
   const ended = events.findLastIndex((event) =>
@@ -304,13 +327,39 @@ async function verifyDelivery(
   const started = beforeEnd.findLastIndex((event) =>
     event.type === "event_msg" && event.payload.type === "task_started"
   );
+  if (
+    issue &&
+    !beforeEnd.slice(0, started).some(({ type, payload }) =>
+      type === "event_msg" && payload.type === "task_complete" &&
+      payload.turn_id === native.priorTurnId
+    )
+  ) throw new Error("The prior issue turn was not completed");
   const current = beforeEnd.slice(started + 1);
-  const notification = current.findIndex((event) =>
-    event.type === "response_item" && event.payload.type === "agent_message"
-  );
+  const notification = issue
+    ? await issueNotificationIndex(current, path, turnId, proof)
+    : current.findIndex((event) =>
+      event.type === "response_item" && event.payload.type === "agent_message"
+    );
+  if (notification < 0) throw new Error("The issue notification is unverified");
+  if (issue) verifyIssueActivity(events, started, ended, native.sessionId, turnId);
+  return { observed, current, notification, proof };
+}
+
+/** Never infer delivery from a stopped worker, including an opaque notice with no read. */
+async function verifyDelivery(
+  record: RunRecord,
+  assignment: Assignment,
+  { observed, current, notification, proof }: Awaited<ReturnType<typeof preparedTurn>>,
+) {
+  const continuation = assignment.continuation!;
+  const native = continuation.native!;
+  const { turnId } = observed;
   // Older preparations can prove the literal instruction independently of opaque notices.
   const observedGeneration = record.coordinator.generation;
   if (!native.noticeDigest && !native.read) {
+    if (proof.followupMessageDigest !== native.promptDigest) {
+      throw new Error("The legacy instruction lacks independent proof");
+    }
     checkBeforeRead(current.slice(0, notification), "");
     return {
       turnId,
@@ -405,44 +454,123 @@ async function workerReceivedPrompt(
     await invocationDigest(parts[1].encrypted_content) === promptDigest;
 }
 
-async function followupRecorded(
-  text: string,
-  path: string,
-  promptDigest: string,
-): Promise<boolean> {
-  const events = sessionEvents(text);
-  const calls = events.map((event, index) => ({ event, index })).filter(({ event }) =>
-    event.type === "response_item" && event.payload?.type === "function_call" &&
-    event.payload?.namespace === "collaboration" && event.payload?.name === "followup_task"
-  );
-  const targets: Array<{ event: typeof events[number]; index: number; digest: string }> = [];
-  for (const call of calls) {
-    if (typeof call.event.payload.arguments !== "string") {
-      throw new Error("Native session evidence is unreadable");
+/** A terminal marker alone cannot settle a pending command or a later write. */
+function verifyIssueActivity(
+  events: NativeEvent[],
+  started: number,
+  ended: number,
+  session: string,
+  turn: string,
+) {
+  const pending = new Set<string>();
+  const startedIds = new Set<string>();
+  for (const [index, { type, payload }] of events.entries()) {
+    if (index > ended && (type !== "event_msg" || payload.type !== "token_count")) {
+      throw new Error("There is activity after the issue turn");
     }
-    const input = parseEvidence(call.event.payload.arguments) as {
-      target?: unknown;
-      message?: unknown;
-    };
-    if (input.target === path && typeof input.message === "string") {
-      targets.push({ ...call, digest: await invocationDigest(input.message) });
+    if (
+      index >= started &&
+      ((payload.thread_id !== undefined && payload.thread_id !== session) ||
+        (payload.turn_id !== undefined && payload.turn_id !== turn))
+    ) {
+      throw new Error("Issue worker activity belongs to a different turn");
     }
+    const kind = payload.type ?? "";
+    const item = payload.item;
+    let key: string | undefined;
+    let start = false;
+    if (
+      type === "response_item" &&
+      ["function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output"]
+        .includes(kind)
+    ) {
+      start = !kind.endsWith("_output");
+      key = payload.call_id && kind.replace(/_output$/, "") + "/" + payload.call_id;
+    } else if (
+      type === "event_msg" && (kind === "item_started" || kind === "item_completed") &&
+      ["CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall"].includes(
+        item?.type ?? "",
+      )
+    ) {
+      start = kind === "item_started";
+      key = item?.id && item.type + "/" + item.id;
+      // Codex also emits standalone item_completed without an item_started event.
+      if (
+        !start && (!["completed", "failed", "declined"].includes(item?.status ?? "") ||
+          (item?.type === "CommandExecution" && !Number.isInteger(item.exit_code)))
+      ) {
+        throw new Error("The issue operation has no final result");
+      }
+    } else if (
+      type === "event_msg" &&
+      ["exec_command_begin", "exec_command_end", "patch_apply_begin", "patch_apply_end"].includes(
+        kind,
+      )
+    ) {
+      start = kind.endsWith("_begin");
+      key = payload.call_id && kind.replace(/_(begin|end)$/, "") + "/" + payload.call_id;
+    } else continue;
+    if (!key || (start && startedIds.has(key))) throw new Error("Ambiguous issue operation");
+    if (start) {
+      pending.add(key);
+      startedIds.add(key);
+    } else pending.delete(key);
   }
-  const matched = targets.filter((call) => call.digest === promptDigest);
+  if (pending.size) throw new Error("The issue worker still has an outstanding operation");
+}
+
+/** Used by restart inspection even when delivery remains unknown. */
+export async function inspectNativeIssueTurn(assignment: Assignment, options: DirectorOptions) {
+  const native = assignment.continuation?.native;
   if (
-    matched.length !== 1 || targets.at(-1) !== matched[0] ||
-    matched[0].event.payload.status !== "completed"
-  ) return false;
-  const callId = matched[0].event.payload.call_id;
-  const outputs = events.slice(matched[0].index + 1).filter((event) =>
-    event.type === "response_item" &&
-    event.payload?.type === "function_call_output" && event.payload.call_id === callId
-  );
+    !native || !assignment.worktree || native.sessionId !== assignment.worker.sessionRef ||
+    assignment.handoffs.at(-1)?.outcome?.sessionRef !== native.sessionId
+  ) {
+    throw new Error("The issue assignment and worker do not match");
+  }
+  const { observed } = await preparedTurn(assignment, options);
+  const expected = native.read?.turnId ?? native.delivery?.turnId;
+  if (expected && observed.turnId !== expected) throw new Error("The issue worker turn changed");
+}
+
+/** Rechecked inside both locks before the only state change, including after a takeover. */
+async function checkIssueClaims(
+  record: RunRecord,
+  assignment: Assignment,
+  options: DirectorOptions,
+) {
+  const key = assignment.key.toLowerCase();
+  const pending = assignment.continuation!;
+  const reservation = pending.allowanceReservation;
   if (
-    typeof callId !== "string" || outputs.length !== 1 ||
-    typeof outputs[0].payload.output !== "string"
-  ) return false;
-  return outputs[0].payload.output === "";
+    record.recoveryPending || assignment.prAction || pending.native?.repairRefsDigest ||
+    (assignment.pullRequest && hasPendingWriteForPr(
+      record,
+      assignment.repository,
+      assignment.pullRequest.number,
+      assignment.pullRequest.verifiedHead,
+    )) ||
+    !reservation?.allowances.includes("codex") || reservation.releasedAt ||
+    hasBlockingQuestion(record, key, assignmentAllowances(assignment)) ||
+    record.transferIntents?.some((intent) =>
+      intent.assignment.toLowerCase() === key && intent.status !== "completed"
+    ) ||
+    record.usageLimits?.some((limit) => limit.assignment.toLowerCase() === key && !limit.resolvedAt)
+  ) throw new Error("The issue continuation is held by another operation");
+  for (const entry of await listRuns(options)) {
+    if (!("record" in entry)) throw new Error("Issue ownership cannot be verified");
+    if (
+      entry.record.assignments.some((other) =>
+        isActive(other) && !(entry.runId === record.runId && other.key.toLowerCase() === key) &&
+        (other.worktree === assignment.worktree ||
+          other.prAction?.worktree === assignment.worktree ||
+          other.key.toLowerCase() === key ||
+          other.worker.sessionRef === assignment.worker.sessionRef)
+      ) || entry.record.repairCheckouts?.some((claim) =>
+        !["consumed", "cancelled"].includes(claim.status) && claim.path === assignment.worktree
+      )
+    ) throw new Error("Another assignment or checkout claim conflicts with the issue");
+  }
 }
 
 export async function prepareNativeContinuation(
@@ -587,45 +715,28 @@ export async function observeNativeContinuation(
   options: DirectorOptions = {},
   dependencies: NativeContinuationDependencies = {},
 ) {
-  const { identity, record } = await requireOwnedRun(runId, options);
+  const { record } = await requireOwnedRun(runId, options);
   const assignment = activeAssignment(record, key),
     continuation = assignment?.continuation,
     native = continuation?.native;
   if (
     !assignment || assignment.status !== "dispatched" || !continuation || continuation.id !== id ||
     continuation.outcome?.status === "observed" || !native ||
-    (assignment.skill !== "fix-pr" && native.coordinatorSessionId !== identity.sessionId) ||
+    !["work-issue", "fix-pr"].includes(assignment.skill) ||
     assignment.worker.sessionRef !== native.sessionId || !assignment.worktree
   ) {
     throw new Error("The prepared native continuation is unavailable");
   }
-  const repair = assignment.skill === "fix-pr";
-  const historical = repair && continuation.coordinatorGeneration !== record.coordinator.generation;
+  const owner = nativeDeliveryOwner(record, assignment);
+  if (!owner) throw new Error("The original delivery generation is unverified");
   const inspect = async () => {
-    const observed = await workerEvidence(
+    const turn = await preparedTurn(
       assignment,
-      native.coordinatorSessionId,
       options,
-      true,
-      historical,
+      owner.author,
+      continuation.coordinatorGeneration !== record.coordinator.generation,
     );
-    if (repair || native.read) {
-      return { ...observed, delivery: await verifyDelivery(record, assignment, observed, options) };
-    } else if (
-      observed.path !== native.path || observed.turnId === native.priorTurnId ||
-      !await followupRecorded(observed.parent, native.path, native.promptDigest) ||
-      !await workerReceivedPrompt(
-        observed.worker,
-        native.path,
-        native.priorTurnId,
-        observed.turnId,
-        observed.turnStatus,
-        native.promptDigest,
-      )
-    ) {
-      throw new Error("The exact native follow-up and its new terminal turn are unverified");
-    }
-    return { ...observed, delivery: undefined };
+    return { ...turn.observed, delivery: await verifyDelivery(record, assignment, turn) };
   };
   const observed = await inspect();
   if (
@@ -664,6 +775,16 @@ export async function observeNativeContinuation(
   await checkRepair();
   const recheck = async () => {
     await checkRepair();
+    if (assignment.skill === "work-issue") {
+      await checkIssueClaims(record, assignment, options);
+      if (
+        !await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
+          assignment.worktree!,
+          assignment.repository,
+          assignment.number,
+        )
+      ) throw new Error("The issue checkout changed during observation");
+    }
     const again = await inspect();
     if (
       again.path !== observed.path || again.turnId !== observed.turnId ||
