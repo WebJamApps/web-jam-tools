@@ -68,6 +68,11 @@ export class CodexTurns {
     return turn.id === undefined && !this.legacy ? undefined : [...turn.models][0];
   }
 
+  /** The turn that an entry names, when the rollout marks that turn. */
+  named(id: unknown): CodexTurn | undefined {
+    return typeof id === "string" ? this.#turns.get(id) : undefined;
+  }
+
   #turn(id: string): CodexTurn {
     const turn = this.#turns.get(id) ?? { id, models: new Set(), named: false, clear: true };
     this.#turns.set(id, turn);

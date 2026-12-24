@@ -187,6 +187,7 @@ fi`;
 async function verifyCaller(
   tool: CoordinatorTool,
   options: CoordinatorCheckOptions,
+  scripted = false,
 ): Promise<string | undefined> {
   let names: string[];
   let verifiedPair: string | undefined;
@@ -207,7 +208,7 @@ async function verifyCaller(
     caller < 0 || above.some((name) => refusedAbove.includes(name)) ||
     intermediaries.length > 4 ||
     intermediaries.some((name) => !["deno", "bash", "sh"].includes(name)) ||
-    intermediaries.some((name, i) => i > 0 && name === intermediaries[i - 1])
+    (!scripted && intermediaries.some((name, i) => i > 0 && name === intermediaries[i - 1]))
   ) {
     throw new DirectorRefusal(
       "ineligible",
@@ -266,7 +267,7 @@ async function claudeCaller(
         "missing",
         call
           ? "The reply that ran this command is not recorded yet; run it again"
-          : "The main Claude Code conversation did not run this command; helpers cannot coordinate",
+          : "The main Claude Code conversation did not run this command; helpers cannot coordinate or release a draft",
       );
     }
     await new Promise((resolve) => setTimeout(resolve, CLAUDE_REREAD_MS));
@@ -329,7 +330,10 @@ async function verifyClaudeCoordinator(
   };
 }
 
-function classify(error: unknown, role: "coordinator" | "worker" = "coordinator"): DirectorRefusal {
+function classify(
+  error: unknown,
+  role: "coordinator" | "worker" | "author" = "coordinator",
+): DirectorRefusal {
   const message = error instanceof Error ? error.message : String(error);
   if (
     /Two author roster entries|Multiple session files|Multiple active turns|Duplicate turn_id|Conflicting turn_context/
@@ -346,6 +350,7 @@ function classify(error: unknown, role: "coordinator" | "worker" = "coordinator"
 async function verifyCodexSurface(
   options: CoordinatorCheckOptions,
   otherToolSuffix: string,
+  scripted = false,
 ): Promise<{ env: (name: string) => string | undefined; callerPair?: string }> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   if (!env("CODEX_THREAD_ID")) {
@@ -366,7 +371,7 @@ async function verifyCodexSurface(
       `Codex and ${otherTools.join(" and ")} both claim this session; ${otherToolSuffix}`,
     );
   }
-  const callerPair = await verifyCaller("codex", options);
+  const callerPair = await verifyCaller("codex", options, scripted);
   return { env, callerPair };
 }
 
@@ -431,6 +436,44 @@ export async function verifyCoordinator(
     author: identity.author,
     rosterName: identity.rosterName,
   }, callerPair);
+}
+
+/**
+ * Verify that a session Josh started is running this command in its main conversation, and name its
+ * model. Any roster model may release its own draft, so this grants nothing else. The draft helper
+ * runs the command for the author, so a script may stand between the two.
+ */
+export async function verifyDraftCaller(
+  options: CoordinatorCheckOptions = {},
+): Promise<{ tool: CoordinatorTool; sessionId: string; model: string }> {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  const refuse = (message: string) => new DirectorRefusal("ineligible", message);
+  if (env("WJT_UNATTENDED")) throw refuse("An unattended session cannot release a draft");
+  if (isAgySession({ ...options, env })) {
+    throw refuse("An Antigravity session cannot release a draft; only Josh can hand it over");
+  }
+  const claude = env("CLAUDE_CODE_SESSION_ID");
+  try {
+    if (claude && !env("CODEX_THREAD_ID")) {
+      await verifyCaller("claude-code", options, true);
+      const { model } = await claudeCaller(
+        claude,
+        await (options.readCallShells ?? callShells)(),
+        env,
+        options.recordWaitMs ?? CLAUDE_RECORD_WAIT_MS,
+      );
+      if (typeof model !== "string") throw refuse("The session record names no model");
+      return { tool: "claude-code", sessionId: claude, model };
+    }
+    await verifyCodexSurface(options, "the author is ambiguous", true);
+    const { sessionMeta, threadId, model } = await readCodexIdentity({ ...options, env });
+    if (!isHumanStartedCodexMeta(sessionMeta)) {
+      throw refuse("Only a session that Josh started can release a draft, not a helper or worker");
+    }
+    return { tool: "codex", sessionId: threadId, model };
+  } catch (error) {
+    throw error instanceof DirectorRefusal ? error : classify(error, "author");
+  }
 }
 
 /**

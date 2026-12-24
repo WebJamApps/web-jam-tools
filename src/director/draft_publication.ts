@@ -1,105 +1,369 @@
-/** Follow one Codex shell command through its returned process ID and read-only polls. */
-function result(text: string): { stdout: string; session?: number; failed?: boolean } | undefined {
-  if (!text.trimStart().startsWith("{")) return { stdout: text };
-  try {
-    const data = JSON.parse(text);
-    const session = data.session_id;
-    if (session != null && (!Number.isSafeInteger(session) || session < 1)) return;
-    if (typeof data.output !== "string") return;
-    if (data.exit_code != null && !Number.isSafeInteger(data.exit_code)) return;
-    return {
-      stdout: data.output,
-      session: session ?? undefined,
-      failed: data.exit_code != null && data.exit_code !== 0,
-    };
-  } catch {
-    return;
-  }
+/**
+ * src/director/draft_publication.ts — which command in an author's own session published a draft
+ * ("Handing over a standalone draft" in
+ * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ *
+ * Claude Code and Codex both record what each command ran, where, when and how it ended. Git records
+ * when it pushed a commit. A session published the commit when exactly one of its commands could have
+ * made that push, and that command shows that it published this branch at this commit.
+ */
+import { fromFileUrl } from "@std/path";
+import {
+  commandPartsInFolders,
+  resolveCommandPath,
+  resolveThroughWrappers,
+  splitShellTokens,
+} from "../../hooks/lib/normalize_command.ts";
+import { CodexTurns } from "./codex_turns.ts";
+
+/** One command as the session that ran it recorded it. */
+export interface SessionCommand {
+  id: string;
+  text: string;
+  /** Where it began, or null when the record does not show that. */
+  folder: string | null;
+  /** Milliseconds. `end` is missing while the command runs. */
+  start: number;
+  end?: number;
+  succeeded: boolean;
+  model?: string;
+  output: string;
 }
 
-function commandOutput(parts: unknown): string | undefined {
-  if (!Array.isArray(parts)) return;
-  // Codex prepends execution metadata. Only one command result may follow it.
-  const header = parts[0]?.text;
-  const offset = typeof header === "string" &&
-      /^Script completed\r?\nWall time:? \d+(?:\.\d+)? seconds?\r?\nOutput:\s*$/.test(header)
-    ? 1
-    : 0;
-  if (parts.length !== offset + 1) return;
-  const part = parts[offset];
-  if (part?.type === "input_text" && typeof part.text === "string") return part.text;
-}
+/** Why a draft stays with its author. The message is shown to Josh, so it holds no session text. */
+export class DraftHold extends Error {}
 
-function poll(input: string, session: number) {
-  const matches = [...input.matchAll(/\bwrite_stdin\s*\(\s*\{([^{}]*)\}/g)];
-  if (matches.length !== 1 || /\bexec_command\b/.test(input)) return false;
-  const fields = matches[0][1];
-  const ids = [...fields.matchAll(/(?:^|,)\s*["']?session_id["']?\s*:\s*(\d+)\s*(?=,|$)/g)];
-  return ids.length === 1 && Number(ids[0][1]) === session &&
-    (!fields.includes("chars") ||
-      /(?:^|,)\s*["']?chars["']?\s*:\s*(?:""|'')\s*(?:,|$)/.test(fields));
-}
+/** The part of a Codex rollout that names a turn, its model or a finished command. */
+const CODEX_ROWS = /"(?:CommandExecution|turn_context|task_started|task_complete|turn_aborted)"/;
 
-export function publishedHere(text: string, marker: string, model: string): boolean {
-  let currentModel: unknown;
-  let running: number | undefined;
-  let call: string | undefined;
-  let publications = 0;
-  let invalid = false;
-  let finished = false;
-  const observed = new Set<string>();
-  for (const line of text.split("\n").filter(Boolean)) {
-    const { type, payload } = JSON.parse(line);
-    if (type === "event_msg" && payload?.type === "task_started") {
-      running = undefined;
-      call = undefined;
-      publications = 0;
-      invalid = false;
-      finished = false;
-      observed.clear();
-    }
-    if (type === "event_msg" && payload?.type === "task_complete") finished = true;
-    if (type === "turn_context") currentModel = payload.model;
-    if (type !== "response_item" || typeof payload?.call_id !== "string") continue;
+/** Every finished command that this Codex session ran itself, oldest first. */
+export function codexCommands(text: string, session: string): SessionCommand[] {
+  const turns = new CodexTurns();
+  const found: Array<{ turn: unknown; command: SessionCommand }> = [];
+  for (const line of text.split("\n")) {
+    if (!CODEX_ROWS.test(line)) continue;
+    const row = JSON.parse(line);
+    turns.observe(row);
+    const { payload } = row, item = payload?.item;
+    // A forked session begins with a copy of the other session's rows.
     if (
-      payload.type === "custom_tool_call" && payload.name === "exec" &&
-      typeof payload.input === "string"
-    ) {
-      const input = payload.input;
-      if (input.includes(marker)) invalid = true;
-      const starts = input.includes("create-draft-pr.sh") && input.includes("--director-handoff") &&
-        !input.includes("write_stdin");
-      const follows = running !== undefined && poll(input, running);
-      if ((starts || follows) && currentModel === model) {
-        if (
-          finished || call || observed.has(payload.call_id) || (starts && running !== undefined) ||
-          (input.match(/\bexec_command\s*\(/g)?.length ?? 0) > 1
-        ) invalid = true;
-        call = payload.call_id;
-      }
-    }
-    if (payload.type !== "custom_tool_call_output") continue;
-    if (observed.has(payload.call_id)) invalid = true;
-    if (!call || call !== payload.call_id) continue;
-    observed.add(call);
-    call = undefined;
-    const output = commandOutput(payload.output);
-    const parsed = output === undefined ? undefined : result(output);
-    if (!parsed || finished) {
-      invalid = true;
-      continue;
-    }
-    const { session, stdout, failed } = parsed;
-    // A completed failure before publication can be followed by a corrected command.
-    // A marker from an earlier poll still counts against the failed command.
-    if (failed && (session !== undefined || publications > 0 || stdout.includes(marker))) {
-      invalid = true;
-    }
-    if (running !== undefined && session !== undefined && session !== running) {
-      invalid = true;
-    }
-    running = session;
-    publications += stdout.split(/\r?\n/).filter((line) => line === marker).length;
+      row.type !== "event_msg" || payload.type !== "item_completed" ||
+      item?.type !== "CommandExecution" || payload.thread_id !== session
+    ) continue;
+    const argv: unknown = item.command;
+    if (
+      !Array.isArray(argv) || typeof item.id !== "string" ||
+      !Number.isSafeInteger(payload.started_at_ms) || !Number.isSafeInteger(payload.completed_at_ms)
+    ) continue;
+    const cwd = typeof item.cwd === "string" ? item.cwd : "";
+    found.push({
+      turn: payload.turn_id,
+      command: {
+        id: item.id,
+        text: /^-l?c$/.test(argv[1]) && argv.length === 3 ? argv[2] : argv.join(" "),
+        folder: cwd.startsWith("file://") ? fromFileUrl(cwd) : cwd.startsWith("/") ? cwd : null,
+        start: payload.started_at_ms,
+        end: payload.completed_at_ms,
+        succeeded: item.status === "completed" && item.exit_code === 0,
+        output: typeof item.aggregated_output === "string" ? item.aggregated_output : "",
+      },
+    });
   }
-  return finished && !invalid && publications === 1 && running === undefined && !call;
+  return found.map(({ turn, command }) => {
+    const model = turns.modelOf(turns.named(turn));
+    return typeof model === "string" ? { ...command, model } : command;
+  });
+}
+
+interface Program {
+  argv: string[];
+  folder: string | null;
+}
+
+/** Every program that a shell command names, with the folder it runs in. */
+function programs(text: string, folder: string | null, home: string, depth = 0): Program[] {
+  return commandPartsInFolders(text, folder, home).flatMap((part) => {
+    if (part.script) return [];
+    let argv = splitShellTokens(part.text);
+    while (/^(?:if|then|else|elif|while|until|do|!|\{|\w+=.*)$/s.test(argv[0] ?? "")) {
+      argv = argv.slice(1);
+    }
+    const resolved = resolveThroughWrappers(argv);
+    if (resolved.kind === "nested") {
+      return depth < 3 ? programs(resolved.command, part.cwd, home, depth + 1) : [];
+    }
+    if (resolved.kind !== "argv") return [];
+    argv = resolved.argv;
+    while (/^\w+=/.test(argv[0] ?? "")) argv = argv.slice(1);
+    return argv.length ? [{ argv, folder: part.cwd }] : [];
+  });
+}
+
+const named = (argv: readonly string[], file: string): boolean =>
+  [argv[0], ...(/(?:^|\/)(?:ba)?sh$/.test(argv[0]) ? [argv[1]] : [])]
+    .some((word) => word === file || word?.endsWith("/" + file));
+
+const DRAFT_HELPER = "create-draft-pr.sh";
+/** Options with which the draft helper still pushes. Those in the first group take a value. */
+const HELPER_VALUES =
+  /^--(?:author|base|issue|title|summary|test-plan|test-evidence|screenshots|no-close-reason|(?:summary|test-plan|test-evidence|no-close-reason)-file)$/;
+const HELPER_FLAGS = /^--(?:local-step|part-of|no-close|update)$/;
+
+/**
+ * The task that `deno task` runs, with the arguments that follow it. `runs` is false when an option
+ * is not known to leave the task running, such as one that only prints help.
+ */
+function denoTask(
+  argv: readonly string[],
+): { task: string; rest: string[]; cwd?: string; runs: boolean } | null {
+  if (!named(argv, "deno") || argv[1] !== "task") return null;
+  let cwd: string | undefined, runs = true;
+  for (let i = 2; i < argv.length; i++) {
+    const word = argv[i];
+    if (["--config", "-c", "--cwd"].includes(word)) {
+      if (word === "--cwd") cwd = argv[i + 1];
+      i++;
+    } else if (!word.startsWith("-")) return { task: word, rest: argv.slice(i + 1), cwd, runs };
+    else if (word.startsWith("--cwd=")) cwd = word.slice("--cwd=".length);
+    else if (!/^(?:-q|--quiet|--no-lock|--config=.+)$/.test(word)) runs = false;
+  }
+  return null;
+}
+
+/** The commit that a draft published, and where. */
+export interface Published {
+  repository: string;
+  branch: string;
+  head: string;
+}
+
+interface Push {
+  /** The folder it runs in, or null when that is unknown. */
+  folder: string | null;
+  /**
+   * Whether its own words send the draft's branch to `origin`, which the checkout proves is the
+   * draft's repository. Nothing when they leave the destination to Git's settings or name another.
+   */
+  aims?: boolean;
+  /**
+   * Set when an option is not known to publish. Git prints the same lines for a push that it only
+   * tries, so nothing that this command printed proves a push.
+   */
+  unsure?: boolean;
+  /** Set when it only tries the push or deletes a branch. It prints lines, and publishes nothing. */
+  never?: boolean;
+}
+
+/** Options with which `git push` still publishes the branches that it names. */
+const PUBLISHES =
+  /^(?:-[uvqf46]+|--(?:set-upstream|force|force-with-lease(?:=.*)?|force-if-includes|quiet|verbose|progress|no-progress|no-verify|verify|atomic|follow-tags|all|branches|tags|mirror))$/;
+/** Options that only try the push, or delete a branch. */
+const NEVER_PUBLISHES = /^(?:-[uvqf46]*[nd][uvqf46nd]*|--dry-run|--delete)$/;
+/** Options before Git's own command that leave it running. */
+const GIT_OPTIONS = /^(?:-p|-P|--paginate|--no-pager|--no-optional-locks|--literal-pathspecs)$/;
+
+/** Where the words after "git push" send the branch. */
+function gitTarget(words: readonly string[], branch: string): boolean | undefined {
+  // These choose the branches themselves, whatever else the command names.
+  if (words.some((word) => /^--(?:all|branches|tags|mirror)$|[$`*]/.test(word))) return undefined;
+  const [remote, ...refs] = words.filter((word) => !word.startsWith("-"));
+  const own = (ref: string) => ref === "HEAD" || ref.replace(/^refs\/heads\//, "") === branch;
+  const targets = refs.map((ref) => {
+    const [from, to = from] = ref.replace(/^\+/, "").split(":");
+    return own(to) ? own(from) || undefined : false;
+  });
+  if (refs.length && !targets.includes(true)) {
+    return targets.includes(undefined) ? undefined : false;
+  }
+  // Git's settings choose the remote for a bare push, and a branch without a name can have another.
+  return remote === "origin" && refs.length ? true : undefined;
+}
+
+/** The push that this program makes or tries, or nothing when it runs none. */
+function pushOf({ argv, folder }: Program, home: string, branch: string): Push | undefined {
+  const at = (path: string | undefined, from = folder): string | null =>
+    path === undefined
+      ? from
+      : from !== null && /^\$(?:PWD|\{PWD\})(?=\/|$)/.test(path)
+      ? resolveCommandPath(path.replace(/^\$(?:PWD|\{PWD\})/, () => from), from, home)
+      : resolveCommandPath(path, from, home);
+  if (named(argv, "git")) {
+    let from = folder, i = 1, settings = false, unsure = false;
+    for (; argv[i]?.startsWith("-"); i++) {
+      if (argv[i] === "-C") from = at(argv[++i], from);
+      else if (/^(?:-c|--config-env)/.test(argv[i])) {
+        settings = true;
+        if (/^(?:-c|--config-env)$/.test(argv[i])) i++;
+      } else if (/^--(?:git-dir|work-tree)/.test(argv[i])) {
+        from = null;
+        if (!argv[i].includes("=")) i++;
+      } else if (!GIT_OPTIONS.test(argv[i])) unsure = true;
+    }
+    if (argv[i] !== "push") return undefined;
+    const words = argv.slice(i + 1);
+    if (words.some((word) => NEVER_PUBLISHES.test(word))) return { folder: from, never: true };
+    if (unsure || words.some((word) => word.startsWith("-") && !PUBLISHES.test(word))) {
+      return { folder: from, unsure: true };
+    }
+    return { folder: from, aims: settings ? undefined : gitTarget(words, branch) };
+  }
+  if (named(argv, DRAFT_HELPER)) {
+    for (let i = named([argv[0]], DRAFT_HELPER) ? 1 : 2; i < argv.length; i++) {
+      if (HELPER_VALUES.test(argv[i])) i++;
+      else if (!HELPER_FLAGS.test(argv[i])) return undefined;
+    }
+    return { folder, aims: true };
+  }
+  const task = denoTask(argv);
+  // An unknown option can take a value, so any later word could be the task.
+  if (!task || (task.runs ? task.task !== "push" : !argv.includes("push"))) return undefined;
+  // The guarded push publishes the checkout's own branch. Any other option has another purpose.
+  const option = task.rest.indexOf("--repo-dir");
+  const plain = task.rest.every((word, index) =>
+    ["--repo-dir", "--fix-comment", "--force-with-lease"].includes(word) ||
+    ["--repo-dir", "--fix-comment"].includes(task.rest[index - 1])
+  );
+  return {
+    folder: at(option < 0 ? task.cwd : task.rest[option + 1]),
+    ...(plain && task.runs ? { aims: true } : { unsure: true }),
+  };
+}
+
+/** Git's own line for a branch that it published: "  1234567..89abcde  feature -> feature". */
+const RESULT =
+  /^\s*[+*]?\s*(?:\[new branch\]|[0-9a-f]{4,40}\.{2,3}([0-9a-f]{4,40}))\s+\S+\s+->\s+(\S+)(?:\s+\(forced update\))?\s*$/;
+
+/** Whether this whole address is the repository on GitHub. A local path can hold the same words. */
+export function isGithubRemote(address: string, repository: string): boolean {
+  const url = address.replace(/\.git$/i, "").toLowerCase(), repo = repository.toLowerCase();
+  return url === "https://github.com/" + repo || url === "git@github.com:" + repo;
+}
+
+/** Whether Git printed that it published this commit, or nothing when it printed no result. */
+function printedResult(
+  output: string,
+  { repository, branch, head }: Published,
+  named: boolean,
+): boolean | undefined {
+  // A shortened output can lack the repository. Then the push has to name it.
+  let here = named, printed: boolean | undefined;
+  for (const line of output.split(/[\r\n]+/)) {
+    // Git prints a local path as it is, spaces included, so any such line ends the one before.
+    const [, way, remote] = /^(To|From) (.+)$/.exec(line.trim()) ?? [];
+    // What a fetch brought in is listed like a push, and names no place that was pushed to.
+    if (way) here = way === "To" && isGithubRemote(remote, repository);
+    if (/^Everything up-to-date$/.test(line.trim())) printed ??= false;
+    const result = RESULT.exec(line);
+    if (!result) continue;
+    const [, commit, name] = result;
+    if (here && name === branch && (!commit || head.startsWith(commit))) return true;
+    printed = false;
+  }
+  return printed;
+}
+
+/**
+ * Whether a successful command must have run every program in it: a chain of "&&" and nothing else.
+ * After ";" or "||", or in front of "|", a push can be skipped or fail while the command succeeds.
+ */
+function runsEverything(text: string): boolean {
+  const bare = text.trim().replace(/\\\n/g, " ").replace(/\$\{\w+\}/g, "V")
+    .replace(/'[^']*'|"(?:[^"\\$`]|\\.|\$(?!\())*"/g, "Q")
+    .replace(/\d?>&\d/g, " ").replaceAll("&&", " ");
+  return !/[;|&\n`(){}]|(?:^|\s)(?:[!#]|(?:exit|exec|return|kill|eval)(?:\s|$))|\b(?:ba|da|z)?sh\s+-\w*c\b/
+    .test(bare);
+}
+
+/** Settings in a command that can send its push elsewhere, or run it on another checkout. */
+const REDIRECTS =
+  /\bGIT_(?:CONFIG|DIR|WORK_TREE|COMMON_DIR|NAMESPACE)|\bgit\b[^;&|\n]*\s(?:config|remote)\s/;
+
+/** Whether this command asks Director to take a draft over. */
+function releases(command: SessionCommand, home: string): boolean {
+  return programs(command.text, command.folder, home).some(({ argv }) => {
+    const task = denoTask(argv);
+    return (task?.task === "director" && task.runs && task.rest[0] === "release-draft") ||
+      (named(argv, DRAFT_HELPER) && argv.includes("--director-handoff"));
+  });
+}
+
+/**
+ * The one command that pushed the commit. `pushedAt` is Git's own time for that push, in whole
+ * seconds. Commands that push something else, or push from another checkout, cannot have made it.
+ * The time alone proves nothing: the command also has to show that it published this commit.
+ *
+ * Git's output does not say which checkout it came from. So a command that pushes more than once
+ * has to name this branch and `origin` in every push, all from the draft's checkout. It does not
+ * say either whether the push was only tried, so a command that also tries one proves nothing.
+ */
+export function pushedBy(
+  commands: readonly SessionCommand[],
+  pushedAt: number,
+  checkout: string,
+  home: string,
+  published: Published,
+): SessionCommand {
+  const seconds = (ms: number) => Math.floor(ms / 1000);
+  const during = commands.filter(({ start, end }) =>
+    seconds(start) <= pushedAt && (end === undefined || pushedAt <= seconds(end))
+  ).flatMap((command) => {
+    const pushes = programs(command.text, command.folder, home)
+      .map((program) => pushOf(program, home, published.branch)).filter((push) =>
+        push !== undefined
+      );
+    return pushes.some(({ never }) => !never) ? [{ command, pushes }] : [];
+  });
+  const inside = (folder: string | null) =>
+    folder === checkout || folder?.startsWith(checkout + "/") === true;
+  const possible = during.filter(({ pushes }) =>
+    pushes.some(({ folder }) => folder === null || inside(folder))
+  );
+  if (!possible.length) {
+    throw new DraftHold(
+      during.length
+        ? "the session pushed from another folder at that time, not from the draft's checkout"
+        : "the session has no finished command that pushed this commit",
+    );
+  }
+  if (possible.length > 1) {
+    throw new DraftHold("two commands in the session could both have pushed this commit");
+  }
+  const [{ command, pushes }] = possible;
+  const own = pushes.filter(({ folder }) => inside(folder));
+  if (!own.length) {
+    throw new DraftHold("the record does not show which folder the push ran from");
+  }
+  if (command.end === undefined) throw new DraftHold("the command that pushed is still running");
+  if (!command.succeeded) {
+    throw new DraftHold("the command that pushed this commit did not succeed");
+  }
+  const names = own.length === pushes.length && own.every(({ aims }) => aims) &&
+    !REDIRECTS.test(command.text);
+  if (
+    pushes.some(({ unsure, never }) => unsure || never) ||
+    own.some(({ aims }) => aims === false) ||
+    (pushes.length > 1 && !names) ||
+    !(printedResult(command.output, published, names) ?? (runsEverything(command.text) && names))
+  ) {
+    throw new DraftHold(
+      "the session does not show that its push published this branch at this commit; run the next push in a command of its own",
+    );
+  }
+  return command;
+}
+
+/** The command whose own result shows this release. */
+export function releasedBy(
+  commands: readonly SessionCommand[],
+  marker: string,
+  home: string,
+): SessionCommand {
+  const found = commands.find((command) =>
+    command.succeeded && command.output.includes(marker) && !command.text.includes(marker) &&
+    releases(command, home)
+  );
+  if (!found) {
+    throw new DraftHold("the author's session does not show this release; release the draft again");
+  }
+  return found;
 }
