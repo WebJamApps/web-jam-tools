@@ -129,7 +129,7 @@ Deno.test("a question, a stop request, a quotation or a cancelled call leaves th
       await fx.invocation(SESSION_A, said);
       for (const begin of [startOrResumeRun, startRun]) {
         const error = await assertRejects(() => begin(EPIC, options), Error, undefined, said);
-        assert(/question|contradicts/.test(error.message), error.message);
+        assert(error.message.includes("Nothing was started"), error.message);
       }
     }
     assertEquals(await saved(fx, epic.runId), epic);
