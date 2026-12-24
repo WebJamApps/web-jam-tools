@@ -1246,6 +1246,7 @@ export function parseDecisionsRecord(
 }
 
 export interface ResolveCanonicalDesignDocOptions extends FindDesignDocOptions {
+  stateDir?: string;
   runner?: CommandRunner;
   readTextFileImpl?: (filePath: string) => Promise<string>;
 }
@@ -1333,7 +1334,7 @@ export async function resolveCanonicalDesignDoc(
   if (!input) throw new DesignDocResolutionRefusal(root, "no topic slug could be resolved");
   await assertDirectoryReadable(root, "the design-documents root");
   const physicalRoot = await Deno.realPath(root);
-  const moves = skillMoves(physicalRoot);
+  const moves = skillMoves(physicalRoot, options.stateDir);
   const explicit = (value: string) => {
     const rel = value.replace(/^https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\//, "");
     return /^skills\/[a-z0-9-]+\/design\.md$/.test(rel)
@@ -1489,15 +1490,18 @@ export async function resolveCanonicalDesignDoc(
     }
   }
   docs.sort((a, b) => a.path.localeCompare(b.path));
+  const owners = new Map(
+    moves.map((m) => [livePath(m), path.basename(path.dirname(m.destination))]),
+  );
+  const names = (doc: ExistingDesignDocMatch) => {
+    const former = designName(doc.filename);
+    const owner = owners.get(doc.path);
+    return owner ? [former, owner] : [former];
+  };
   if (!citation) {
-    const exact = docs.filter((doc) =>
-      designName(doc.filename) === topic ||
-      moves.some((m) =>
-        livePath(m) === doc.path && path.basename(path.dirname(m.destination)) === topic
-      )
-    );
+    const exact = docs.filter((doc) => names(doc).includes(topic));
     const contiguous = topic.split("-").length >= 2
-      ? docs.filter((doc) => (`-${designName(doc.filename)}-`).includes(`-${topic}-`))
+      ? docs.filter((doc) => names(doc).some((name) => (`-${name}-`).includes(`-${topic}-`)))
       : [];
     const matches = exact.length ? exact : contiguous;
     if (matches.length === 1) return await resolved(matches[0].path);
@@ -1508,11 +1512,12 @@ export async function resolveCanonicalDesignDoc(
   const significant = topic.split("-").filter((word) =>
     word.length >= 2 && !LOOKUP_STOP_WORDS.has(word)
   );
-  const candidates = docs.filter((doc) => {
-    const name = designName(doc.filename);
-    return (milestone && name === milestone) ||
-      name.split("-").some((word) => significant.includes(word));
-  });
+  const candidates = docs.filter((doc) =>
+    names(doc).some((name) =>
+      (milestone && name === milestone) ||
+      name.split("-").some((word) => significant.includes(word))
+    )
+  );
   return unsure(
     "no unique whole-topic match; ask Josh which design this is or whether it is new",
     candidates,

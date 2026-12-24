@@ -160,6 +160,7 @@ export function checkImplementedInOverlaps(
   content: string,
   docPath: string,
   rootDir: string,
+  stateDir?: string,
 ): LintViolation[] {
   const own = parseImplementedIn(content);
   const violations: LintViolation[] = own.unreadable.map(({ line, text }) => ({
@@ -171,7 +172,7 @@ export function checkImplementedInOverlaps(
   if (own.entries.length === 0) return violations;
 
   const self = docPath ? realPathOrSelf(docPath) : "";
-  for (const otherPath of listDesignDocsUnderRoot(rootDir)) {
+  for (const otherPath of listDesignDocsUnderRoot(rootDir, undefined, stateDir)) {
     if (realPathOrSelf(otherPath) === self) continue;
     let otherContent: string;
     try {

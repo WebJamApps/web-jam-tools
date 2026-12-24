@@ -16,6 +16,7 @@ import {
   checkMoveHistory,
   livePath,
   masterPath,
+  physicalRoot,
   readRegular,
   type SkillMove,
   skillMoves,
@@ -426,7 +427,7 @@ export function listDesignDocsUnderRoot(
   label = "design:lint-doc",
   stateDir?: string,
 ): string[] {
-  const absRoot = path.resolve(expandHome(rootDir.trim()));
+  const absRoot = physicalRoot(path.resolve(expandHome(rootDir.trim())));
   let rootEntries: Deno.DirEntry[];
   try {
     rootEntries = [...Deno.readDirSync(absRoot)];
@@ -551,10 +552,10 @@ function resolveRealPathOrSelf(absPath: string): string {
 /** Loads and indexes every design document under `rootDir` (refusing if any cannot be read). */
 export function loadDesignDocsIndex(
   rootDir: string,
-  options: { excludeDocPath?: string; label?: string } = {},
+  options: { excludeDocPath?: string; label?: string; stateDir?: string } = {},
 ): DesignDocIndexEntry[] {
   const label = options.label ?? "design:lint-doc";
-  const otherPaths = listDesignDocsUnderRoot(rootDir, label);
+  const otherPaths = listDesignDocsUnderRoot(rootDir, label, options.stateDir);
   if (otherPaths.length === 0) return [];
 
   const absDocPath = options.excludeDocPath
@@ -611,8 +612,10 @@ export function checkCopiedTextAcrossDesignDocs(
   content: string,
   docPath: string,
   rootDir: string,
+  stateDir?: string,
 ): LintViolation[] {
   const index = loadDesignDocsIndex(rootDir, {
+    stateDir,
     excludeDocPath: docPath,
     label: "design:lint-doc",
   });
@@ -1095,7 +1098,11 @@ export function checkCopies(options: CheckCopiesOptions = {}): CheckCopiesResult
   for (const slice of slices) {
     const file = path.resolve(repoDir, slice.displayPath);
     const move = checkedSkillDraft(moves, repoDir, file, slice.content);
-    if (move && !options.range && readRegular(file) !== slice.content) {
+    if (
+      move && !options.range &&
+      readRegular(path.join(Deno.realPathSync(repoDir), path.relative(repoDir, file))) !==
+        slice.content
+    ) {
       throw new Error("Skill design changed during check: " + file);
     }
     const others = move ? index.filter((doc) => doc.docPath !== livePath(move)) : index;

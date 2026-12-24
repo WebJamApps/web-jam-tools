@@ -46,12 +46,7 @@ import {
   type IssueBodyCheckOptions,
   resolveStepAfterMergeLabelFlags,
 } from "../../hooks/lib/check_model_label_on_issue_create.ts";
-import {
-  defaultOpenBrowserImpl,
-  expandHome,
-  resolveDesignDocsRoot,
-  resolveHtmlPath,
-} from "./gate1.ts";
+import { defaultOpenBrowserImpl, expandHome, resolveHtmlPath } from "./gate1.ts";
 import { masterPath, skillMoves } from "./skill_design.ts";
 import {
   renderDesignDocFile,
@@ -1320,7 +1315,7 @@ export async function checkGate1ApprovalRecord(
 
   const absDocPath = path.resolve(expandHome(designDocPath.trim()));
   try {
-    const file = masterPath(skillMoves(resolveDesignDocsRoot(), options?.stateDir), absDocPath);
+    const file = masterPath(skillMoves(undefined, options?.stateDir, absDocPath), absDocPath);
     await Deno.readTextFile(file);
   } catch (err) {
     return {
@@ -1440,7 +1435,7 @@ export async function lintPlanTableFile(
     uniqueRawDesignDocs.push(trimmed);
     if (!designHeadingsByDoc.has(absDocPath)) {
       try {
-        const file = masterPath(skillMoves(resolveDesignDocsRoot(), options?.stateDir), absDocPath);
+        const file = masterPath(skillMoves(undefined, options?.stateDir, absDocPath), absDocPath);
         const designMarkdown = await Deno.readTextFile(file);
         designHeadingsByDoc.set(absDocPath, extractDesignHeadings(designMarkdown));
       } catch {

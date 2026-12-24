@@ -7,7 +7,7 @@
 
 import crypto from "node:crypto";
 import * as path from "@std/path";
-import { expandHome, resolveDesignDocsRoot } from "./gate1.ts";
+import { expandHome } from "./gate1.ts";
 import { approvalAt, findMove, masterPath, skillMoves } from "./skill_design.ts";
 import {
   isTableSeparatorRow,
@@ -1122,8 +1122,9 @@ export async function getGate1Status(
 ): Promise<Gate1StatusResult> {
   const requested = path.resolve(expandHome(docPath.trim()));
   const dir = getGate1StateDir(options?.stateDir);
-  const move = findMove(skillMoves(resolveDesignDocsRoot(), dir), requested);
-  const absDocPath = masterPath(move ? [move] : [], requested);
+  const moves = skillMoves(undefined, dir, requested);
+  const move = findMove(moves, requested);
+  const absDocPath = masterPath(moves, requested);
   // A new presentation at the owning path takes precedence. Never rewrite the private record.
   const prior = move?.mergeCommit && !approvalAt(absDocPath, dir)?.presentedFingerprint
     ? move

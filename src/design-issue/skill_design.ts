@@ -1,12 +1,15 @@
 // The private run inventory is the only source of skill aliases. Nothing in a proposed
 // checkout can declare its own master or authorize an exception to copy detection.
 import * as path from "@std/path";
+import { markdownContentLines } from "../shared/markdown_lines.ts";
+import { isTableSeparatorRow, splitTableRow, stripCellDecoration } from "./lint_doc.ts";
 import { expandHome, isCanonicalDesignPath } from "./gate1.ts";
 import {
   computeFingerprint,
   type Gate1Record,
   getGate1RecordPath,
   getGate1StateDir,
+  parsePremisesTable,
 } from "./gate1_record.ts";
 
 export interface SkillMove {
@@ -67,7 +70,25 @@ function directories(dir: string): string[] {
   ) ?? [];
 }
 
-export function skillMoves(root: string, stateDir?: string): SkillMove[] {
+// Keep the former name usable even after the file or its theme has been retired.
+export function physicalRoot(root: string): string {
+  return optional(() => Deno.realPathSync(root)) ?? path.resolve(root);
+}
+
+export function sourcePath(file: string): string {
+  const theme = path.dirname(file);
+  return path.join(physicalRoot(path.dirname(theme)), path.basename(theme), path.basename(file));
+}
+
+// Inventories are scoped to a root. An explicit file can instead identify a move
+// in any root in this state directory, including one selected with --dropbox-dir.
+export function skillMoves(
+  root: string | undefined,
+  stateDir?: string,
+  file?: string,
+): SkillMove[] {
+  const scope = root === undefined ? undefined : physicalRoot(root);
+  const requested = file && sourcePath(file);
   const runs = path.join(getGate1StateDir(stateDir), "runs");
   const moves: SkillMove[] = [];
   for (const id of directories(runs)) {
@@ -78,10 +99,19 @@ export function skillMoves(root: string, stateDir?: string): SkillMove[] {
       const raw = optional(() => readRegular(path.join(dir, "publication.json")));
       if (raw === undefined) continue;
       const move: SkillMove = JSON.parse(raw);
-      if (move.root !== root) continue;
+      if (
+        !path.isAbsolute(move.root) || path.resolve(move.source) !== move.source ||
+        !isCanonicalDesignPath(move.root, move.source)
+      ) {
+        throw new Error("Invalid skill design publication in " + dir);
+      }
+      move.root = physicalRoot(move.root);
+      move.source = sourcePath(move.source);
+      if (scope !== undefined && move.root !== scope) continue;
+      if (file && move.destination !== file && move.source !== requested) continue;
       if (
         move.runId !== id || move.destination !== ownerPath(name) ||
-        path.resolve(move.source) !== move.source || !isCanonicalDesignPath(root, move.source) ||
+        !isCanonicalDesignPath(move.root, move.source) ||
         !move.approvedAt || move.mergeCommit !== undefined ||
         ![move.sourceFingerprint, move.publicFingerprint, move.planFingerprint].every((h) =>
           /^[a-f0-9]{64}$/.test(h)
@@ -104,7 +134,9 @@ export function skillMoves(root: string, stateDir?: string): SkillMove[] {
 }
 
 export function findMove(moves: SkillMove[], file: string): SkillMove | undefined {
-  return moves.find((m) => m.source === file || m.destination === file);
+  if (!moves.length) return;
+  const source = sourcePath(file);
+  return moves.find((m) => m.source === source || m.destination === file);
 }
 
 export function masterPath(moves: SkillMove[], file: string): string {
@@ -135,6 +167,41 @@ export function skillGit(repo: string, ...args: string[]): string {
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdout);
 }
 
+function revisionRows(text: string): string[][] {
+  const rows: string[][] = [];
+  let inside = false;
+  for (const { content, quoteDepth, fenced } of markdownContentLines(text.split(/\r?\n/))) {
+    if (fenced || quoteDepth) continue;
+    const line = content.trim();
+    if (/^#{1,2}\s/.test(line)) {
+      if (inside) break;
+      inside = /^##\s+Revision\s+History$/i.test(line);
+    } else if (inside && line.startsWith("|")) {
+      const cells = splitTableRow(line);
+      if (!isTableSeparatorRow(cells)) rows.push(cells);
+    } else if (rows.length) break;
+  }
+  const version = rows[0]?.findIndex((c) => /^version$/i.test(stripCellDecoration(c))) ?? -1;
+  if (
+    version < 0 ||
+    !rows.slice(1).some((row) => /^\d+\.\d+\.\d+/.test(stripCellDecoration(row[version] ?? "")))
+  ) return [];
+  return rows;
+}
+
+// Recheck pending publications too. An older inventory may have compared only dates.
+export function verifyPublicationRows(source: string, content: string) {
+  const history = revisionRows(source);
+  const evidence = parsePremisesTable(source).rows;
+  if (
+    !history.length || !evidence.length ||
+    JSON.stringify(history) !== JSON.stringify(revisionRows(content)) ||
+    JSON.stringify(evidence) !== JSON.stringify(parsePremisesTable(content).rows)
+  ) {
+    throw new Error("Changed revision or evidence in publication");
+  }
+}
+
 export function assertApprovedMove(move: SkillMove, stateDir?: string): void {
   const record = approvalAt(move.source, stateDir);
   if (
@@ -154,7 +221,8 @@ function linkedCheckout(repo: string) {
       skillGit(dir, "rev-parse", "--path-format=absolute", "--git-common-dir").trim(),
     );
   return common(repo) === common(toolsClone()) &&
-    skillGit(repo, "rev-parse", "--show-toplevel").trim() === repo;
+    Deno.realPathSync(skillGit(repo, "rev-parse", "--show-toplevel").trim()) ===
+      Deno.realPathSync(repo);
 }
 
 // An unscreened intermediate version stays in Git even if the final tree looks clean.
@@ -181,16 +249,18 @@ export function checkMoveHistory(repo: string, moves: SkillMove[], commits: stri
     for (const line of raw.split("\n")) {
       if (!line) continue;
       const [, mode, , oid, status] = line.split(/\s+/);
-      if (status === "D" || seen.has(oid)) continue;
-      if (
-        mode !== "100644" || !/^[0-9a-f]{40}$/.test(oid) ||
-        computeFingerprint(skillGit(repo, "cat-file", "blob", oid)) !== move.publicFingerprint
-      ) {
+      const key = `${mode}:${oid}`;
+      if (status === "D" || seen.has(key)) continue;
+      const content = mode === "100644" && /^[0-9a-f]{40}$/.test(oid)
+        ? skillGit(repo, "cat-file", "blob", oid)
+        : undefined;
+      if (content === undefined || computeFingerprint(content) !== move.publicFingerprint) {
         throw new Error("Outgoing history differs from the screened publication at " + relative);
       }
-      seen.add(oid);
+      assertApprovedMove(move);
+      verifyPublicationRows(readRegular(move.source), content);
+      seen.add(key);
     }
-    if (seen.size) assertApprovedMove(move);
   }
 }
 
@@ -218,6 +288,7 @@ export function checkedSkillDraft(
     ) {
       throw new Error("Skill design differs from the screened publication at " + file);
     }
+    verifyPublicationRows(readRegular(move.source), content);
   }
   return move;
 }

@@ -5,16 +5,19 @@ import { markdownContentLines } from "../shared/markdown_lines.ts";
 import { getDesignRunRecordPath, loadDesignRun } from "./design_run.ts";
 import { expandHome, isCanonicalDesignPath } from "./gate1.ts";
 import { lintDesignDocFile } from "./lint_doc.ts";
-import { computeFingerprint, parsePremisesTable, withGate1RecordLock } from "./gate1_record.ts";
+import { computeFingerprint, withGate1RecordLock } from "./gate1_record.ts";
 import {
   approvalAt,
   assertApprovedMove,
   ownerPath,
+  physicalRoot,
   readRegular,
   skillGit,
   type SkillMove,
   skillMoves,
+  sourcePath,
   toolsClone,
+  verifyPublicationRows,
 } from "./skill_design.ts";
 
 function skillDraft(plan: string): string {
@@ -43,14 +46,7 @@ function verifyScreen(source: string, content: string) {
       throw new Error("Private material remains in the skill design");
     }
   }
-  const versions = (text: string) =>
-    Array.from(text.matchAll(/^\|\s*(\d+\.\d+\.\d+)\s*\|/gm), (m) => m[1]);
-  const dates = (text: string) => parsePremisesTable(text).rows.map((r) => r.proved);
-  if (
-    !versions(source).length || !dates(source).length ||
-    JSON.stringify(versions(source)) !== JSON.stringify(versions(content)) ||
-    JSON.stringify(dates(source)) !== JSON.stringify(dates(content))
-  ) throw new Error("Changed revision or evidence in publication");
+  verifyPublicationRows(source, content);
 }
 
 function storeOnce(file: string, value: string) {
@@ -73,12 +69,13 @@ export async function recordSkillMove(
   const runDir = path.dirname(getDesignRunRecordPath(runId));
   const relative = path.relative(toolsClone(), destination);
   const staged = path.join(runDir, relative);
-  const source = path.resolve(expandHome(original));
+  const source = sourcePath(path.resolve(expandHome(original)));
   const dir = path.dirname(staged);
   return await withGate1RecordLock(path.join(runDir, "..", "records"), async () => {
     const run = await loadDesignRun(runId);
-    if (!isCanonicalDesignPath(run.root, source)) throw new Error("Invalid source: " + source);
-    const moves = skillMoves(run.root);
+    const root = physicalRoot(run.root);
+    if (!isCanonicalDesignPath(root, source)) throw new Error("Invalid source: " + source);
+    const moves = skillMoves(undefined);
     const existing = moves.find((m) => m.destination === destination || m.source === source);
     if (
       existing &&
@@ -97,7 +94,7 @@ export async function recordSkillMove(
     const approvedAt = approvalAt(source)?.approvedAt;
     if (!revision || !approvedAt) throw new Error("No approved revision in this run");
     const move: SkillMove = {
-      root: run.root,
+      root,
       source,
       destination,
       runId,
@@ -112,7 +109,8 @@ export async function recordSkillMove(
     const paths = Array.from(section.matchAll(/`([^`\n]+)`/g), (m) => expandHome(m[1]));
     if (
       computeFingerprint(plan) !== planFingerprint || !paths.includes(relative) ||
-      !paths.includes(source) || !paths.includes(move.sourceFingerprint) ||
+      !paths.some((p) => path.isAbsolute(p) && sourcePath(p) === source) ||
+      !paths.includes(move.sourceFingerprint) ||
       !paths.includes("skills/" + skill + "/SKILL.md")
     ) throw new Error("Approved plan does not match the skill move");
     const candidate = readRegular(staged);
@@ -120,7 +118,7 @@ export async function recordSkillMove(
       throw new Error("Screened copy changed");
     }
     verifyScreen(readRegular(source), candidate);
-    if (!(await lintDesignDocFile(source, { dropboxDir: run.root })).valid) {
+    if (!(await lintDesignDocFile(source, { dropboxDir: root })).valid) {
       throw new Error("Original design must pass private lint before publication: " + source);
     }
     assertApprovedMove(move);

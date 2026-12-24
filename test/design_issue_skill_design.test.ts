@@ -31,6 +31,8 @@ const published = [
   "Invoked on a target issue.",
   "## Both surfaces",
   "Claude Code, agy and Codex check the same basket.",
+  "## Where Things Live",
+  "- Implemented in `WebJamApps/web-jam-tools`: `skills/fruit/SKILL.md`.",
   "## Load-bearing premises",
   "| Premise | Proof | Proved |",
   "|---|---|---|",
@@ -58,7 +60,8 @@ function git(cwd: string, ...args: string[]) {
   return decoder.decode(result.stdout).trim();
 }
 
-async function fixture(test: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
+type Fixture = Awaited<ReturnType<typeof setup>>;
+async function fixture(test: (f: Fixture) => Promise<void>, linked = false) {
   const home = await Deno.makeTempDir();
   const env: Record<string, string> = {
     HOME: home,
@@ -69,7 +72,7 @@ async function fixture(test: (f: Awaited<ReturnType<typeof setup>>) => Promise<v
   const previous = Object.keys(env).map((k) => [k, Deno.env.get(k)] as const);
   try {
     for (const [k, v] of Object.entries(env)) Deno.env.set(k, v);
-    await test(await setup(home));
+    await test(await setup(home, linked));
   } finally {
     for (const [k, v] of previous) {
       if (v === undefined) Deno.env.delete(k);
@@ -79,21 +82,24 @@ async function fixture(test: (f: Awaited<ReturnType<typeof setup>>) => Promise<v
   }
 }
 
-async function setup(home: string) {
+async function setup(home: string, linked: boolean) {
   const root = home + "/designs";
+  const alias = linked ? home + "/alias" : root;
+  if (linked) Deno.symlinkSync(root, alias);
   const repo = toolsClone();
   const destination = ownerPath("fruit");
   const draft = home + "/draft";
   const source = root + "/Foods/berry-picker-design.md";
+  const input = source.replace(root, alias);
   const version = computeFingerprint(original);
   const plan = [
     "## Skill draft",
-    "`" + source + "` `" + version + "` to `" + relative + "` and `skills/fruit/SKILL.md`",
+    "`" + input + "` `" + version + "` to `" + relative + "` and `skills/fruit/SKILL.md`",
   ].join("\n");
   write(source, "before");
-  const { runId } = await startDesignRun();
+  const { runId } = await startDesignRun({ root: alias });
   write(source, original);
-  await recordDesignRevision(runId, source);
+  await recordDesignRevision(runId, input);
   const privateDir = path.dirname(getDesignRunRecordPath(runId));
   write(privateDir + "/plan.md", plan);
   write(privateDir + "/" + relative, published);
@@ -122,7 +128,7 @@ async function setup(home: string) {
     recordSkillMove(
       runId,
       "fruit",
-      source,
+      input,
       computeFingerprint(plan),
       computeFingerprint(content),
       commit,
@@ -131,6 +137,8 @@ async function setup(home: string) {
   return {
     home,
     root,
+    alias,
+    input,
     repo,
     destination,
     draft,
@@ -144,6 +152,14 @@ async function setup(home: string) {
     range,
     privateDir,
   };
+}
+
+async function publish(f: Fixture) {
+  // Simulate a verified checkout in this disposable repository only.
+  git(f.repo, "update-ref", "refs/remotes/origin/dev", f.tip);
+  git(f.repo, "read-tree", "-u", "-m", f.base, f.tip);
+  git(f.repo, "update-ref", "refs/heads/dev", f.tip);
+  await f.pin(f.tip);
 }
 
 async function prePush(dir: string, base: string, tip: string) {
@@ -279,11 +295,7 @@ Deno.test("former path, owner, topic, issue and run inventory follow one verifie
     ];
     for (const name of aliases) assertEquals(await resolve(name), f.source);
     assertEquals((await issue(aliases.map((a) => "`" + a + "`").join("\n"))).match?.path, f.source);
-    // Simulate a verified checkout in this disposable repository only.
-    git(f.repo, "update-ref", "refs/remotes/origin/dev", f.tip);
-    git(f.repo, "read-tree", "-u", "-m", f.base, f.tip);
-    git(f.repo, "update-ref", "refs/heads/dev", f.tip);
-    await f.pin(f.tip);
+    await publish(f);
     assertEquals(listDesignDocsUnderRoot(f.root), [f.destination]);
     Deno.removeSync(f.source);
     await f.pin(f.tip);
@@ -317,4 +329,112 @@ Deno.test("former path, owner, topic, issue and run inventory follow one verifie
     Deno.removeSync(f.destination);
     await assertRejects(() => resolve(f.source), Error, "missing or unreadable");
     assertThrows(() => listDesignDocsUnderRoot(f.root));
+  }));
+
+Deno.test("publication preserves whole evidence and history rows and skips unrelated examples", () =>
+  fixture(async (f) => {
+    const staged = f.privateDir + "/" + relative;
+    for (
+      const text of [
+        published.replace("Berries grow", "Berries float"),
+        published.replace("garden", "different proof"),
+        published.replace("1.0.0 | 2026-01-01", "1.0.0 | 2025-01-01"),
+        published.replace("1.0.0 | 2026-01-01 |", "1.0.0 | 2026-01-01 | changed summary |"),
+        published.replace("## Revision History", "## Example"),
+      ]
+    ) {
+      write(staged, text);
+      await assertRejects(() => f.pin(undefined, text), Error, "Changed revision or evidence");
+    }
+    const text = published.replace(
+      "## Revision History",
+      "~~~\n## Revision History\n| 8.0.0 | sample |\n~~~\n## Revision History",
+    ) +
+      "## Examples\n| 9.0.0 | test |\n";
+    write(staged, text);
+    await f.pin(undefined, text);
+  }));
+
+Deno.test("scoped state follows the published master, including its stored evidence and file claims", () =>
+  fixture(async (f) => {
+    await f.pin();
+    await publish(f);
+    Deno.env.delete("DESIGN_GATE1_STATE_DIR");
+    Deno.env.delete("DESIGN_DOCS_ROOT");
+    const options = {
+      stateDir: f.home + "/state",
+      dropboxDir: f.root,
+      nowImpl: () => new Date("2026-05-06T10:00:00Z"),
+    };
+    const lint = () => lintDesignDocFile(f.destination, options);
+    assertEquals((await lint()).violations, []);
+    assertEquals((await getGate1Status(f.destination, options)).status, "approved");
+    Deno.removeSync(f.source);
+    assertEquals((await checkGate1ApprovalRecord(f.source, options)).valid, true);
+    assertEquals((await lint()).violations, []);
+    const targetRecord = getGate1RecordPath(f.destination, options.stateDir);
+    const data = JSON.parse(f.approved);
+    data.docPath = f.destination;
+    data.premiseRows[0].proof = "different proof";
+    write(targetRecord, JSON.stringify(data));
+    assertEquals(
+      (await lint()).violations.some((v) => v.rule === "load-bearing-premises-stale-proof"),
+      true,
+    );
+    const other = f.root + "/Foods/other-design.md";
+    write(other, original);
+    const rules = (await lintDesignDocFile(other, options)).violations.map((v) => v.rule);
+    assertEquals(rules.includes("no-copied-text"), true);
+    assertEquals(rules.includes("implemented-in-overlap"), true);
+  }));
+
+Deno.test("a linked root and an explicit state directory resolve the owner after retirement", () =>
+  fixture(async (f) => {
+    Deno.env.delete("DESIGN_DOCS_ROOT");
+    await f.pin();
+    assertEquals(listDesignDocsUnderRoot(f.alias), [f.source]);
+    await publish(f);
+    assertEquals(listDesignDocsUnderRoot(f.alias), [f.destination]);
+    Deno.removeSync(f.source);
+    Deno.env.delete("DESIGN_GATE1_STATE_DIR");
+    const options = { stateDir: f.home + "/state", dropboxDir: f.alias };
+    for (const topic of [f.input, f.source, f.destination, "fruit", "berry-picker"]) {
+      assertEquals(
+        (await resolveCanonicalDesignDoc({ ...options, topic })).match?.path,
+        f.destination,
+      );
+    }
+    assertEquals((await getGate1Status(f.input, options)).status, "approved");
+    assertEquals((await checkDesignRun(f.runId, options)).problems, []);
+    const topic = await resolveCanonicalDesignDoc({ ...options, topic: "fruit basket" });
+    assertEquals(topic.candidates?.map((d) => d.path), [f.destination]);
+    const issue = await resolveCanonicalDesignDoc({
+      ...options,
+      topic: "#12",
+      runner: () =>
+        Promise.resolve({
+          code: 0,
+          stderr: "",
+          stdout: JSON.stringify({ title: "Fruit: add another basket", body: "" }),
+        }),
+    });
+    assertEquals(issue.candidates?.map((d) => d.path), [f.destination]);
+  }, true));
+
+Deno.test("a symlinked checkout accepts the screened file and rejects a transient executable mode", () =>
+  fixture(async (f) => {
+    await f.pin();
+    const repoDir = f.home + "/linked-draft";
+    Deno.symlinkSync(f.draft, repoDir);
+    assertEquals(checkCopies({ repoDir, range: f.range }).ok, true);
+    assertEquals(checkCopies({ repoDir, wholeFiles: [relative] }).ok, true);
+    for (const mode of ["+x", "-x"]) {
+      git(f.draft, "update-index", "--chmod=" + mode, relative);
+      git(f.draft, "commit", "-m", "change mode " + mode);
+    }
+    assertThrows(
+      () => checkCopies({ repoDir, range: f.base + "..HEAD" }),
+      Error,
+      "Outgoing history",
+    );
   }));

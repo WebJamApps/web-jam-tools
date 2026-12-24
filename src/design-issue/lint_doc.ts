@@ -7,7 +7,7 @@ import { parseArgs } from "@std/cli/parse-args";
 import * as path from "@std/path";
 import { blankCapturedRuleBlocks, checkCopiedTextAcrossDesignDocs } from "./check_copies.ts";
 import { expandHome, resolveDesignDocsRoot } from "./gate1.ts";
-import { loadGate1Record, parsePremisesTable, type PremiseRow } from "./gate1_record.ts";
+import { loadGate1Record, type PremiseRow } from "./gate1_record.ts";
 import { checkedSkillDraft, livePath, readRegular, skillMoves } from "./skill_design.ts";
 import { checkImplementedInOverlaps } from "./implemented_in.ts";
 
@@ -2094,10 +2094,12 @@ export function lintDesignDoc(
   const rootDir = options.dropboxDir || options.designDocsRoot;
   if (rootDir) {
     const identity = (options as FileLintOptions)[publicMaster] ?? docPath;
-    violations.push(...checkCopiedTextAcrossDesignDocs(content, identity, rootDir));
+    violations.push(
+      ...checkCopiedTextAcrossDesignDocs(content, identity, rootDir, options.stateDir),
+    );
     // 12. Check that no other design claims a file this one implements ("Building waits for
     // Gate 1", web-jam-tools#1815).
-    violations.push(...checkImplementedInOverlaps(content, identity, rootDir));
+    violations.push(...checkImplementedInOverlaps(content, identity, rootDir, options.stateDir));
   }
 
   return {
@@ -2325,17 +2327,21 @@ export async function lintDesignDocFile(
       options.stateDir,
     );
     if (move) {
-      if (readRegular(absPath) !== content) {
+      if (
+        readRegular(path.join(Deno.realPathSync(repo), path.relative(repo, absPath))) !== content
+      ) {
         throw new Error("Skill design changed during lint: " + absPath);
       }
       if (!move.mergeCommit) {
         const original = await lintDesignDocFile(move.source, options);
         if (!original.valid) return original;
       }
+      const stored = await loadGate1Record(move.destination, { stateDir: options.stateDir }) ??
+        await loadGate1Record(move.source, { stateDir: options.stateDir });
       const verified: FileLintOptions = {
         ...options,
         [publicMaster]: livePath(move),
-        premiseRows: parsePremisesTable(content).rows,
+        premiseRows: stored?.premiseRows ?? [],
       };
       return lintDesignDoc(content, absPath, verified);
     }

@@ -11,7 +11,13 @@
  * another session reads the same snapshot.
  */
 import * as path from "@std/path";
-import { livePath, masterPath, type SkillMove, skillMoves } from "./skill_design.ts";
+import {
+  livePath,
+  masterPath,
+  physicalRoot as canonicalRoot,
+  type SkillMove,
+  skillMoves,
+} from "./skill_design.ts";
 import { parseArgs } from "@std/cli/parse-args";
 import { listDesignDocsUnderRoot } from "./check_copies.ts";
 import { expandHome, isCanonicalDesignPath, resolveDesignDocsRoot } from "./gate1.ts";
@@ -275,7 +281,7 @@ export async function loadDesignRun(runId: string, stateDir?: string): Promise<D
 export async function startDesignRun(
   options: DesignRunOptions & { root?: string } = {},
 ): Promise<DesignRunRecord> {
-  const root = resolveDesignDocsRoot(options.root);
+  const root = canonicalRoot(resolveDesignDocsRoot(options.root));
   const now = (options.now ?? (() => new Date()))();
   const runId = newDesignRunId(now);
   return await withRunLock(getRunsLockPath(options.stateDir), async () => {
