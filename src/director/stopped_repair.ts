@@ -12,6 +12,7 @@ import {
   activeAssignment,
   assignmentAllowances,
   hasBlockingQuestion,
+  nativeDeliveryOwner,
   verifiedWorktreeTurn,
 } from "./record.ts";
 import { reviewQueue } from "./review_queue.ts";
@@ -86,11 +87,10 @@ export async function verifyStoppedRepair(
   if (
     dependencies.receiptOnly && (!dependencies.pendingContinuationId ||
       assignment?.continuation?.id !== dependencies.pendingContinuationId ||
-      assignment.continuation.coordinatorGeneration !== record.coordinator.generation ||
-      (assignment.continuation.native &&
-        assignment.continuation.native.coordinatorSessionId !== record.coordinator.sessionId) ||
-      (assignment.continuation.external &&
-        assignment.continuation.external.coordinatorSessionId !== record.coordinator.sessionId))
+      (assignment.continuation.native
+        ? !nativeDeliveryOwner(record, assignment)
+        : assignment.continuation.coordinatorGeneration !== record.coordinator.generation ||
+          assignment.continuation.external?.coordinatorSessionId !== record.coordinator.sessionId))
   ) {
     throw new Error("The continuation belongs to another coordinator generation");
   }
@@ -130,6 +130,8 @@ export async function verifyStoppedRepair(
     assignment.handoffs.at(-1)?.verifiedTarget?.branch ?? tracked?.pullRequest.headBranch;
   if (
     !originalBranch || ["dev", "main"].includes(originalBranch) || /^[+-]/.test(originalBranch) ||
+    (dependencies.receiptOnly && assignment.continuation?.native &&
+      assignment.handoffs.at(-1)?.verifiedTarget?.branch !== originalBranch) ||
     (tracked && (tracked.obstacle || tracked.pullRequest.headBranch !== originalBranch ||
       tracked.pullRequest.head !== action.head ||
       tracked.pullRequest.baseBranch !== action.baseBranch)) ||
