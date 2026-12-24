@@ -137,6 +137,12 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   requireCandidate?: boolean;
   /** A resume must reconcile its evidence before starting any new or continued work. */
   markRecovery?: boolean;
+  /**
+   * The owner that a command read its evidence under. Every save of the run that gets these options
+   * then refuses once the run has changed hands. Leave it out when a worker's outcome is saved: that
+   * stays true whoever owns the run.
+   */
+  readUnder?: ReadUnder;
   now?: () => Date;
   /** Test-only evidence provider; the CLI always reads the live human session. */
   readInvocation?: (
@@ -352,6 +358,7 @@ async function readOwned(
       "The current Director invocation does not own this run; resume it first",
     );
   }
+  requireSameHands(read.record, options.readUnder);
   return read.record;
 }
 
@@ -1503,7 +1510,6 @@ export async function retireAllowanceQuestions(
   allowances: readonly NonNullable<PendingQuestion["allowance"]>[],
   reason: (allowance: NonNullable<PendingQuestion["allowance"]>) => string,
   options: DirectorOptions = {},
-  since?: ReadUnder,
 ): Promise<number> {
   if (!allowances.length) return 0;
   const targetSet = new Set(allowances);
@@ -1518,7 +1524,6 @@ export async function retireAllowanceQuestions(
   await changeRun(
     runId,
     (record) => {
-      requireSameHands(record, since);
       let next = record;
       const now = nowIso(options);
       for (const question of record.pendingQuestions) {

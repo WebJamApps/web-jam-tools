@@ -89,7 +89,6 @@ import {
   attestTransfer,
   challengeTransfer,
 } from "../src/director/transfer_capacity.ts";
-import { requireOwnedRun } from "../src/director/authority.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import {
   liveObsoletePrRecoveryPlan,
@@ -632,12 +631,17 @@ export async function directorCommand(
     planSource: PlanSource;
     codexCache: CodexCapacityCache;
     claudeCache: ClaudeCapacityCache;
+    readUnder?: DirectorOptions["readUnder"];
   }
   let activePass: PlanningPass | undefined;
   const passDirectorOptions = (): DirectorOptions => ({
     ...options.director,
     ...(activePass
-      ? { codexCapacityCache: activePass.codexCache, claudeCapacityCache: activePass.claudeCache }
+      ? {
+        codexCapacityCache: activePass.codexCache,
+        claudeCapacityCache: activePass.claudeCache,
+        ...(activePass.readUnder ? { readUnder: activePass.readUnder } : {}),
+      }
       : {}),
   });
   const liveCapacity = options.toolCapacity ??
@@ -724,9 +728,15 @@ export async function directorCommand(
     }
     return { history, discoveries: new Map(), planSource, codexCache, claudeCache: {} };
   }
+  /** What a pass reads belongs to the run's owner as the pass began. A resume changes the owner. */
   async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
     const previous = activePass;
-    activePass = createPlanningPass();
+    const pass = createPlanningPass();
+    if (command !== "resume" && isRunId(runId ?? "")) {
+      const saved = await readRun(runId, options.director);
+      if ("record" in saved) pass.readUnder = saved.record.coordinator;
+    }
+    activePass = pass;
     try {
       return await fn();
     } finally {
@@ -1082,14 +1092,9 @@ export async function directorCommand(
       reviewRanks: options.reviewRanks,
     };
     return async (pending?: PendingReservationRef) => {
-      await replanRun(runId, source.discover, await source.plan(pending), options.director);
-      return await verifyNewWorkPolicy(
-        runId,
-        { repository, number, worker },
-        source,
-        options.director,
-        pending,
-      );
+      const dir = passDirectorOptions();
+      await replanRun(runId, source.discover, await source.plan(pending), dir);
+      return await verifyNewWorkPolicy(runId, { repository, number, worker }, source, dir, pending);
     };
   }
   function policy(...args: Parameters<typeof checkPolicy>) {
@@ -1352,7 +1357,6 @@ export async function directorCommand(
   if (command === "plan" && rest.length === 1) {
     return await withPlanningPass(async () => {
       const dir = passDirectorOptions();
-      const { record: { coordinator: readUnder } } = await requireOwnedRun(rest[0], dir);
       const evidence = readPlan
         ? await readPlan()
         : options.planEvidence && await applyCapacity(options.planEvidence);
@@ -1382,7 +1386,6 @@ export async function directorCommand(
         await reconcilePlanCapacityQuestions(rest[0], planned, evidence, statuses, {
           ...dir,
           queueAllowsNewWork,
-          readUnder,
         });
       }
       return planned;

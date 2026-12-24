@@ -510,12 +510,11 @@ export async function retireCapacityQuestions(
   reason: (allowance: Allowance) => string = (allowance) =>
     `Resolved by verified ${allowance} capacity reading.`,
   options: DirectorOptions = {},
-  since?: ReadUnder,
 ): Promise<number> {
   if (!resolved.length) return 0;
   const now = options.now?.() ?? new Date();
   if (!Number.isFinite(now.getTime())) return 0;
-  return await retireAllowanceQuestions(runId, resolved, reason, options, since);
+  return await retireAllowanceQuestions(runId, resolved, reason, options);
 }
 
 /** Share the same provider selection across planning, launch, and operator checks. */
@@ -608,8 +607,7 @@ export async function reconcileOperatorLimit(
     runId,
     [allowance],
     (name) => `Resolved by verified ${name} provider capacity reading.`,
-    options,
-    record.coordinator,
+    { ...options, readUnder: record.coordinator },
   );
 }
 
@@ -834,8 +832,7 @@ export async function attestOperatorLimit(
     runId,
     [allowance],
     (name) => `Resolved by operator exhaustion report for ${name}.`,
-    options,
-    began.coordinator,
+    { ...options, readUnder: began.coordinator },
   );
   return resultForReport(savedEntry!);
 }
@@ -936,8 +933,7 @@ export async function attestOperatorAvailability(
     runId,
     [allowance],
     (name) => `Resolved by operator availability report for ${name}.`,
-    options,
-    record.coordinator,
+    { ...options, readUnder: record.coordinator },
   );
 }
 
@@ -1062,8 +1058,7 @@ export async function correctOperatorLimit(
     runId,
     [allowance],
     (name) => `Resolved by operator correction for ${name}.`,
-    options,
-    record.coordinator,
+    { ...options, readUnder: record.coordinator },
   );
   return {
     corrected: true,

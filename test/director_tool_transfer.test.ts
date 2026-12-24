@@ -24,6 +24,8 @@ import {
   useApproval,
 } from "../src/director/run.ts";
 import { listRuns, readRun, saveRecord } from "../src/director/store.ts";
+import type { Capacity } from "../src/director/quota.ts";
+import { directorCommand } from "../scripts/director.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
@@ -421,10 +423,99 @@ for (const [from, first, to, second] of DIRECTIONS) {
       }
       await recordAllowanceQuestion(runId, "codex", "Is Codex usable?", a.options());
       const retire = (since: typeof began) =>
-        retireAllowanceQuestions(runId, ["codex"], () => "Usable", a.options(), since);
+        retireAllowanceQuestions(
+          runId,
+          ["codex"],
+          () => "Usable",
+          a.options({ readUnder: since }),
+        );
+      await assertRejects(
+        () => recordAllowanceQuestion(runId, "codex", "Again?", a.options({ readUnder: began })),
+        Error,
+        "changed hands",
+      );
       await assertRejects(() => retire(began), Error, "changed hands");
       assertEquals((await saved(a, runId)).pendingQuestions[0].answer, undefined);
       assertEquals(await retire((await saved(a, runId)).coordinator), 1);
+    }));
+
+  Deno.test(`a plan begun by ${from} changes nothing after the run went to ${to} and back`, () =>
+    withDirectorFixture(async (fx) => {
+      const [, said, scope] = SCOPES[0];
+      const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+      await a.ask(said);
+      const { runId } = await startRun(scope, a.options());
+      const key = `${REPO}#2355`.toLowerCase();
+      const plan = (
+        codex: Capacity,
+        during: { evidence?: () => Promise<void>; capacity?: () => Promise<void> } = {},
+      ) =>
+        directorCommand(["plan", runId], {
+          director: a.options(),
+          discover: discoverFixture,
+          reviewRanks: () => Promise.resolve({ opus: 4, astra: 5 }),
+          codexCapacity: () => Promise.resolve({ status: codex }),
+          readPlanEvidence: async () => {
+            await during.evidence?.();
+            return {
+              places: 1,
+              active: [],
+              manual: [],
+              contributors: { [key]: [] },
+              reviewerSlots: { Astra: 1 },
+              choices: {
+                [key]: [{
+                  worker: "claude-opus-5-6",
+                  tool: "claude-code" as const,
+                  effort: "high",
+                  allowance: "claude-code" as const,
+                  reviewer: "Astra",
+                  eligible: true,
+                  reviewerEligible: true,
+                  workerAvailable: true,
+                  reviewerAvailable: true,
+                  minutes: 30,
+                  uncertain: false,
+                }],
+              },
+            };
+          },
+          toolCapacity: async (allowance) => {
+            await during.capacity?.();
+            return allowance === "codex" ? codex : "available";
+          },
+        });
+      const found = async () => {
+        const { plan, pendingQuestions } = await saved(a, runId);
+        return [
+          (plan as { items: { status: string }[] }).items.map((item) => item.status),
+          pendingQuestions.map((question) => question.allowance),
+        ];
+      };
+      for (const step of ["evidence", "capacity"] as const) {
+        let moved = false;
+        await assertRejects(
+          () =>
+            plan("unknown", {
+              [step]: async () => {
+                if (moved) return;
+                moved = true;
+                for (const host of [b, a]) {
+                  await host.ask(said);
+                  await startOrResumeRun(scope, host.options());
+                }
+                await plan("available");
+              },
+            }),
+          Error,
+          "changed hands",
+          step,
+        );
+        assertEquals(await found(), [["candidate"], []], step);
+      }
+      // The same reading counts when nobody else had the run.
+      await plan("unknown");
+      assertEquals(await found(), [["waiting"], ["codex"]]);
     }));
 
   Deno.test(`one watcher is left after a run moves from ${from} to ${to}`, () =>
