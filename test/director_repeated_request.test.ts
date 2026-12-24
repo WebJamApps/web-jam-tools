@@ -3,6 +3,7 @@ import { directorCommand } from "../scripts/director.ts";
 import type { RunRecord, RunScope, WorkerRef } from "../src/director/record.ts";
 import {
   claimAssignment,
+  recordQuestion,
   resumeRun,
   startOrResumeRun,
   startRun,
@@ -13,6 +14,9 @@ import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import { listRuns, publishRecord, runPaths, saveRecord } from "../src/director/store.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+import { orderedQueueSource, reviewTarget } from "./support/ordered_queue_fixture.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import { preparePrHandoff } from "../src/director/pr_handoff.ts";
 
 const REPO = "WebJamApps/web-jam-tools";
 const EPIC: RunScope = { kind: "epic", repository: REPO, epic: 2352, goal: "Helium" };
@@ -387,23 +391,119 @@ Deno.test("a filtered Urgent queue continues only with the same filter and worke
     assertEquals([continued.record.runId, continued.record.scope], [run.runId, scope]);
   }));
 
-Deno.test("the installed command continues a repeated pull request list and asks about a new order", () =>
+Deno.test("the installed command adds a verified order to a legacy PR run and retains it", () =>
   withDirectorFixture(async (fx) => {
     const { prs, epic } = await twoRuns(fx);
+    const before = fx.options(SESSION_A);
+    // A coordinator-written goal must not supply authority for an order.
+    const legacy = await saved(fx, prs.runId);
+    legacy.scope.goal = "oldest first";
+    await saveRecord(legacy, before);
+    await recordQuestion(prs.runId, {
+      id: "hold-first",
+      text: "Hold this PR?",
+      from: `codex ${SESSION_A}`,
+      assignment: `pr:${REPO}#1`,
+      askedAt: new Date().toISOString(),
+    }, before);
+    const { source } = orderedQueueSource();
     await fx.session(SESSION_B);
+    const options = fx.options(SESSION_B);
     const command = () =>
       directorCommand(["start-prs", REPO, "Other words"], {
-        director: fx.options(SESSION_B),
-        pullRequests: NO_PRS,
+        director: options,
+        queueSource: source,
+        recoveryInspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
       });
-    await fx.invocation(SESSION_B, "prs web-jam-tools oldest first");
-    await assertRejects(command, Error, "Which order do you want?");
-    assertEquals(await saved(fx, prs.runId), prs);
+    // A goal is not evidence that Josh requested an order.
     await fx.invocation(SESSION_B, "prs Web Jam Tools");
+    const unchanged = await command() as { kind: string; record: RunRecord };
+    assertEquals(unchanged.record.scope, legacy.scope);
+    await fx.invocation(SESSION_B, "prs web-jam-tools oldest first but do not start");
+    const prior = await saved(fx, prs.runId);
+    await assertRejects(command);
+    assertEquals(await saved(fx, prs.runId), prior);
+    await fx.invocation(SESSION_B, "prs web-jam-tools oldest first");
     const result = await command() as { kind: string; record: RunRecord };
     assertEquals([result.kind, result.record.runId], ["reconciled", prs.runId]);
-    assertEquals(result.record.scope.goal, "PRs");
+    assertEquals(result.record.scope.goal, "oldest first");
+    assertEquals(result.record.scope.kind === "prs" && result.record.scope.order, "oldest-first");
+    assertEquals(result.record.pendingQuestions[0].id, "hold-first");
+    const queue = await refreshReviewQueue(prs.runId, source, undefined, options);
+    assertEquals(queue.items.map((item) => item.number), [1, 2, 3]);
+    assertEquals(queue.items[0].action, "blocked");
+    await assertRejects(
+      () => preparePrHandoff(prs.runId, reviewTarget(3), source, options),
+      Error,
+      "oldest eligible",
+    );
+    const handoff = await preparePrHandoff(prs.runId, reviewTarget(2), source, options);
+    assertEquals(handoff.key, `pr:${REPO}#2`);
+    await fx.invocation(SESSION_B, `resume ${prs.runId}`);
+    const resumed = await directorCommand(["resume", prs.runId], {
+      director: options,
+      queueSource: source,
+      recoveryInspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+    }) as { record: RunRecord };
+    assertEquals(resumed.record.scope.kind === "prs" && resumed.record.scope.order, "oldest-first");
+    assertEquals(
+      (await refreshReviewQueue(prs.runId, source, undefined, options)).items.map((item) =>
+        item.number
+      ),
+      [1, 2, 3],
+    );
+    await fx.invocation(SESSION_B, "prs web-jam-tools");
+    await assertRejects(command, Error, "Which order do you want?");
     assertEquals(await saved(fx, epic.runId), epic);
+  }));
+
+Deno.test("legacy order is not adopted from an older request or unverifiable history", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools", "2026-12-20T12:00:00Z");
+    const run = await startRun(PRS, fx.options(SESSION_A));
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "prs web-jam-tools oldest first", "2026-12-20T11:00:00Z");
+    const ordered: RunScope = { ...PRS, order: "oldest-first" };
+    await assertRejects(() => startOrResumeRun(ordered, fx.options(SESSION_B)), Error, "not newer");
+    assertEquals(await saved(fx, run.runId), run);
+    const legacy = await saved(fx, run.runId);
+    delete legacy.coordinator.invocation;
+    await saveRecord(legacy, fx.options(SESSION_A));
+    await fx.invocation(SESSION_B, "prs web-jam-tools oldest first", "2026-12-20T13:00:00Z");
+    await assertRejects(
+      () => startOrResumeRun(ordered, fx.options(SESSION_B)),
+      Error,
+      "does not say which request controls it",
+    );
+    assertEquals(await saved(fx, run.runId), legacy);
+  }));
+
+Deno.test("adding legacy order preserves the existing PR assignment and checkout", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const before = fx.options(SESSION_A);
+    const run = await startRun(PRS, before);
+    const { source } = orderedQueueSource();
+    await preparePrHandoff(run.runId, reviewTarget(3), source, before);
+    const original = (await saved(fx, run.runId)).assignments[0];
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "prs web-jam-tools oldest first");
+    const result = await directorCommand(["start-prs", REPO, "PRs"], {
+      director: fx.options(SESSION_B),
+      queueSource: source,
+      recoveryInspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+    }) as { record: RunRecord };
+    assertEquals(result.record.runId, run.runId);
+    assertEquals(result.record.assignments.length, 1);
+    const kept = result.record.assignments[0];
+    assertEquals([kept.key, kept.worker, kept.worktree, kept.handoffs], [
+      original.key,
+      original.worker,
+      original.worktree,
+      original.handoffs,
+    ]);
   }));
 
 const PLAN = {

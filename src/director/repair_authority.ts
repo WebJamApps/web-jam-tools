@@ -1,5 +1,6 @@
 /** Verify a Director repair against the active assignment recorded by its coordinator. */
 import { ConfirmedSource } from "./confirmed_source.ts";
+import { reassignedRepairHead } from "./reassigned_repair_target.ts";
 import {
   activeAssignment,
   assignmentKey,
@@ -196,7 +197,7 @@ export function verifyBoundRepairTarget(
     !sha(bound.head) || !sha(bound.reportedBase) || !sha(bound.baseTip) || !sha(bound.localHead) ||
     bound.head !== live.head || bound.reportedBase !== live.reportedBase ||
     bound.baseTip !== live.baseTip || bound.localHead !== live.localHead ||
-    bound.localHead !== bound.head
+    (bound.localHead !== bound.head && reassignedRepairHead(run, assignment) !== bound.localHead)
   ) {
     throw new Error("The verified target commit evidence does not match live refs");
   }

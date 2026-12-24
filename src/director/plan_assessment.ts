@@ -4,6 +4,7 @@ import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { join } from "@std/path";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
+import { savedLinks } from "./issue_pr_links.ts";
 import { type DirectorIssue, issueKey } from "./discovery.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { availableReviewer, launchLabel } from "./launch_models.ts";
@@ -36,6 +37,7 @@ import {
 import {
   classifyIssuePullRequests,
   createPrHistoryReader,
+  historyRepositories,
   type PrHistoryReader,
   type PrHistorySummary,
   safeHistoryError,
@@ -75,7 +77,11 @@ export interface PlanSource {
   /** A positive clean result means no existing branch, open work or historical related PR. */
   inspect(issue: DirectorIssue): Promise<"clean" | "active" | "history">;
   /** Rich inspection preserving PR repository, number, state, branch and head commit, and isolating read failures. */
-  inspectWork?(issue: DirectorIssue): Promise<IssueWorkEvidence>;
+  inspectWork?(
+    issue: DirectorIssue,
+    repositories?: string[],
+    required?: string[],
+  ): Promise<IssueWorkEvidence>;
   nativeWorkers?(sessionId: string, options: DirectorOptions): Promise<string[]>;
   nativeListing?(sessionId: string, options: DirectorOptions): Promise<NativeListing>;
   capacities?(runId: string, options: DirectorOptions): Promise<PlanningCapacities>;
@@ -183,6 +189,8 @@ export function githubPlanSource(
   }
   async function inspectRaw(
     issue: DirectorIssue,
+    repositories = [issue.ref.repo],
+    required: string[] = [],
   ): Promise<{ state: "clean" | "active" | "history"; pulls: PrHistorySummary[] }> {
     const home = env("HOME");
     if (!home || issue.ref.repo.split("/")[0].toLowerCase() !== "webjamapps") {
@@ -190,19 +198,30 @@ export function githubPlanSource(
     }
     const repoDir = join(home, "WebJamApps", issue.ref.repo.split("/")[1]);
     const [entries, hasBranch] = await Promise.all([
-      reader.read(issue.ref.repo),
+      Promise.all(repositories.map(async (repo) => {
+        try {
+          return await reader.read(repo);
+        } catch (error) {
+          // A failed repository holds its own issues without blocking independent work.
+          if (
+            repo.toLowerCase() === issue.ref.repo.toLowerCase() ||
+            required.some((name) => name.toLowerCase() === repo.toLowerCase())
+          ) throw error;
+          return [];
+        }
+      })),
       checkBranch(repoDir, issue.ref.repo, issue.ref.number),
     ]);
-    const classified = classifyIssuePullRequests(entries, issue.ref.repo, issue.ref.number);
+    const classified = classifyIssuePullRequests(entries.flat(), issue.ref.repo, issue.ref.number);
     return hasBranch ? { state: "active", pulls: classified.pulls } : classified;
   }
   return {
     async inspect(issue) {
       return (await inspectRaw(issue)).state;
     },
-    async inspectWork(issue) {
+    async inspectWork(issue, repositories, required) {
       try {
-        const result = await inspectRaw(issue);
+        const result = await inspectRaw(issue, repositories, required);
         return result.pulls.length ? result : { state: result.state };
       } catch (error) {
         return { state: "unreadable", failure: safeHistoryError(issue.ref.repo, error) };
@@ -356,6 +375,11 @@ export async function challengePlan(
     !(issue.labels.some((label) => label.toLowerCase() === "josh") &&
       !hasPostMergeManualStep(issue.body))
   );
+  const links = savedLinks(record);
+  const repositories = historyRepositories(record.scope.repository, [
+    ...relevant.map((issue) => issue.ref),
+    ...links.map((link) => ({ repo: link.repository })),
+  ]);
   const work: Array<{
     key: string;
     state: "clean" | "active" | "history" | "unreadable";
@@ -367,8 +391,21 @@ export async function challengePlan(
       ...await Promise.all(
         relevant.slice(index, index + 4).map(async (issue) => {
           const key = issueKey(issue.ref);
+          const linked = links.filter((link) => link.issues.some((ref) => issueKey(ref) === key));
+          const pending = linked.find((link) => link.unverified);
+          if (pending) {
+            return {
+              key,
+              state: "unreadable" as const,
+              failure: "The saved PR link needs verification",
+            };
+          }
           if (source.inspectWork) {
-            const inspected = await source.inspectWork(issue);
+            const inspected = await source.inspectWork(
+              issue,
+              repositories,
+              linked.map((link) => link.repository),
+            );
             return {
               key,
               state: inspected.state,

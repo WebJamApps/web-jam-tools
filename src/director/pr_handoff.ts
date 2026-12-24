@@ -14,7 +14,7 @@ import {
   recordPrLaunchRefusal,
   refreshPullRequestRun,
 } from "./run.ts";
-import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
+import { ownershipLockPath, readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
   activeAssignment,
   assignmentAllowances,
@@ -39,6 +39,10 @@ import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { isBranchName } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
+import type { QueueSource } from "./queue_run.ts";
+import { openPrHistory } from "./pr_history.ts";
+import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
+import { hasPostedReviewForHead } from "./pr_handoff_source.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
@@ -64,12 +68,9 @@ export interface PrSelection {
   reason: string;
 }
 
-export interface PrHandoffSource {
-  pullRequests?: PullRequestSource;
+export interface PrHandoffSource extends QueueSource {
   /** Verify that the earlier target tip is an ancestor of the current target tip. */
   baseAdvanced?: (repository: string, oldTip: string, newTip: string) => Promise<void>;
-  inspect(repository: string, number: number): Promise<QueueItemEvidence>;
-  startCheck?: import("./queue_run.ts").QueueSource["startCheck"];
   select(
     repository: string,
     number: number,
@@ -85,7 +86,9 @@ export interface PrHandoffSource {
     skill?: PrSelection["skill"],
   ): Promise<string>;
   /** Independently verify that the recorded worker has stopped. */
-  stopped(assignment: import("./record.ts").Assignment): Promise<boolean>;
+  stopped(assignment: import("./record.ts").Assignment, terminal?: true): Promise<boolean>;
+  /** Complete review and ownership evidence for a stopped terminal handoff. */
+  terminalReviewUnposted?(assignment: import("./record.ts").Assignment): Promise<boolean>;
   workerAuthor?: typeof verifiedWorkerAuthor;
   reviewed?: (
     assignment: import("./record.ts").Assignment,
@@ -137,14 +140,35 @@ export async function finishPrHandoff(
       "A pending question needs resolution before finishing this handoff",
     );
   }
+  // Inspect ownership against the original issues even if discovery has moved on.
+  const link = action.linkedIssues && "record" in saved
+    ? savedLink(saved.record, assignment.repository, prNumber)
+    : undefined;
+  if (action.linkedIssues && !link) {
+    throw new DirectorRefusal("conflict", "The original issue link is unavailable");
+  }
+  const repairLink = assignment.skill === "fix-pr" ? link : undefined;
+  const unposted = assignment.skill === "pr-review" && link && "record" in saved &&
+    !stillSelected(saved.record, link) &&
+    !saved.record.reviewPosts?.some((post) => post.handoffId === handoffId);
   let item: QueueItemEvidence;
   let stopped: boolean;
   let author: string;
   try {
-    stopped = await source.stopped(assignment);
+    stopped = await source.stopped(
+      assignment,
+      assignment.skill === "pr-review" && link ? true : undefined,
+    );
+    if (!stopped) throw new Error("The worker is still running");
     author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
-    item = await source.inspect(assignment.repository, prNumber);
-    if (assignment.skill === "pr-review" && source.reviewed) {
+    item = await source.inspect(assignment.repository, prNumber, link?.issues, {
+      key: assignment.key,
+      handoffId,
+    });
+    if (
+      assignment.skill === "pr-review" && source.reviewed && !unposted &&
+      item.pullRequest.state === "open"
+    ) {
       item = { ...item, review: await source.reviewed(assignment, item, author) };
     }
   } catch {
@@ -155,14 +179,122 @@ export async function finishPrHandoff(
     action.headBranch,
     assignment.handoffs.at(-1)?.verifiedTarget?.branch,
   );
+  const pr = item.pullRequest;
+  if (link && "record" in saved && pr.state !== "open") {
+    const prs = source.pullRequests;
+    if (
+      !prs || !matchesLink(saved.record, assignment.repository, prNumber, action) ||
+      pr.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+      pr.number !== prNumber || !["closed", "merged"].includes(pr.state) ||
+      pr.head !== action.head || pr.headBranch !== link.headBranch ||
+      pr.headRepository !== link.headRepository || pr.baseBranch !== action.baseBranch ||
+      !confirmed.confirms(pr.headBranch) ||
+      (assignment.skill === "pr-review" &&
+        (item.activeAuthor === true || item.repairInProgress === true)) ||
+      (assignment.skill === "fix-pr" && (!assignment.worktreeDigest ||
+        !assignment.worktree || assignment.worktree !== action.worktree)) ||
+      (assignment.skill === "pr-review" && !source.terminalReviewUnposted)
+    ) throw new DirectorRefusal("conflict", "The stopped closed handoff cannot be verified");
+    const unchanged = async () => {
+      const latest = await confirmed.read(prs, assignment.repository, prNumber);
+      return compareReadings(readPullRequest(pr), readPullRequest(latest)) === "same" &&
+        await source.stopped(assignment, assignment.skill === "pr-review" ? true : undefined) &&
+        (assignment.skill !== "pr-review" || !!source.terminalReviewUnposted &&
+            await source.terminalReviewUnposted(assignment)) &&
+        await source.stopped(assignment, assignment.skill === "pr-review" ? true : undefined) &&
+        compareReadings(
+            readPullRequest(pr),
+            readPullRequest(
+              await confirmed.read(prs, assignment.repository, prNumber),
+            ),
+          ) === "same";
+    };
+    if (!await unchanged()) throw new DirectorRefusal("conflict", "The closed handoff changed");
+    await withFileLock(
+      ownershipLockPath(options),
+      () =>
+        finishVerifiedPrAssignment(
+          runId,
+          assignment,
+          handoffId,
+          "failed",
+          `${
+            assignment.skill === "fix-pr" ? "Repair" : "Review"
+          } stopped after the linked pull request closed`,
+          options,
+          undefined,
+          undefined,
+          unchanged,
+        ),
+      options,
+    );
+    return { status: "failed" };
+  }
+  const unpushed = repairLink && "record" in saved && !stillSelected(saved.record, repairLink) &&
+    pr.head === action.head;
   if (
-    !stopped || item.activeAuthor !== false || item.repairInProgress !== false ||
-    item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
-    item.pullRequest.number !== prNumber || item.pullRequest.state !== "open" ||
-    !confirmed.confirms(item.pullRequest.headBranch) ||
-    item.pullRequest.baseBranch !== action.baseBranch || item.currentBaseTip !== action.baseTip ||
-    !item.review || item.review.head !== item.pullRequest.head ||
-    item.review.baseTip !== item.currentBaseTip ||
+    !stopped ||
+    pr.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+    pr.number !== prNumber || pr.state !== "open" ||
+    !confirmed.confirms(pr.headBranch) || pr.baseBranch !== action.baseBranch ||
+    !item.currentBaseTip || !/^[0-9a-f]{40}$/i.test(item.currentBaseTip)
+  ) {
+    throw new DirectorRefusal("conflict", "The worker or current PR checks are incomplete");
+  }
+
+  // Releasing a stopped handoff confers no approval. Verify the original issue set
+  // against stable *current* refs, even when a review can no longer be submitted.
+  // A different repair head may be a published result and must go through normal verification.
+  if (link && "record" in saved && (unposted || unpushed)) {
+    const prs = source.pullRequests;
+    if (
+      !prs || !matchesLink(saved.record, assignment.repository, prNumber, action) ||
+      pr.headBranch !== link.headBranch || pr.headRepository !== link.headRepository ||
+      !/^[0-9a-f]{40}$/i.test(pr.head) ||
+      (unposted && (!item.review || item.review.head !== pr.head ||
+        item.review.baseTip !== item.currentBaseTip || item.activeAuthor !== false ||
+        item.repairInProgress !== false || await hasPostedReviewForHead(
+          item.review.findings,
+          action.head,
+          assignment.repository,
+          prNumber,
+          action.baseTip,
+          [saved.record],
+        ))) ||
+      // stopped() checks the recorded post-turn fingerprint. Local repairs can be
+      // ahead of the remote. Never replace their checkout or credit an unpushed head.
+      (unpushed && (!assignment.worktreeDigest || !assignment.worktree ||
+        assignment.worktree !== action.worktree))
+    ) throw new DirectorRefusal("conflict", "The stopped handoff cannot be verified");
+    await verifyIssueLink(
+      saved.record,
+      { ...link, head: pr.head },
+      source.issueHistory?.() ?? openPrHistory(),
+    );
+    const latest = await confirmed.read(prs, assignment.repository, prNumber);
+    if (
+      latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+      latest.number !== prNumber ||
+      compareReadings(readPullRequest(pr), readPullRequest(latest)) !== "same" ||
+      await prs.baseTip(assignment.repository, action.baseBranch) !== item.currentBaseTip ||
+      !await source.stopped(assignment)
+    ) throw new DirectorRefusal("conflict", "The worker or pull request changed before release");
+    await finishVerifiedPrAssignment(
+      runId,
+      assignment,
+      handoffId,
+      "failed",
+      repairLink
+        ? "Repair stopped before pushing after all linked issues left the selection"
+        : "Review stopped before posting after all linked issues left the selection",
+      options,
+    );
+    return { status: "failed" };
+  }
+  if (
+    item.activeAuthor !== false || item.repairInProgress !== false ||
+    item.currentBaseTip !== action.baseTip || !item.review ||
+    item.review.head !== pr.head || item.review.baseTip !== item.currentBaseTip ||
     !["passed", "failed"].includes(item.review.checks) ||
     !["clean", "conflicting"].includes(item.review.mergeable)
   ) {
@@ -180,6 +312,16 @@ export async function finishPrHandoff(
     approved: boolean;
   } | undefined;
   if (assignment.skill === "pr-review") {
+    if (link && "record" in saved) {
+      if (
+        !matchesLink(saved.record, assignment.repository, prNumber, action) ||
+        pr.head !== link.head || pr.headBranch !== link.headBranch ||
+        pr.headRepository !== link.headRepository
+      ) {
+        throw new DirectorRefusal("conflict", "The linked review target changed");
+      }
+      await verifyIssueLink(saved.record, link, source.issueHistory?.() ?? openPrHistory());
+    }
     const posted = decideReview({ ...item.review, checks: "passed", mergeable: "clean" });
     if (
       item.pullRequest.head !== action.head || item.currentBaseTip !== action.baseTip ||
@@ -207,6 +349,7 @@ export async function finishPrHandoff(
         latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
         latest.number !== prNumber || latest.state !== "open" ||
         latest.head !== action.head || latest.baseBranch !== action.baseBranch ||
+        latest.draft !== pr.draft ||
         !confirmed.confirms(latest.headBranch) ||
         base !== action.baseTip
       ) {
@@ -258,6 +401,27 @@ export async function finishPrHandoff(
       !await source.stopped(assignment)
     ) {
       throw new DirectorRefusal("conflict", "The repaired head or checkout changed");
+    }
+    if (repairLink && "record" in saved) {
+      if (
+        (repairLink.head !== action.head && repairLink.head !== latest.head) ||
+        !matchesLink(saved.record, assignment.repository, prNumber, {
+          ...action,
+          head: repairLink.head,
+        }) ||
+        latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+        latest.number !== prNumber || latest.headBranch !== repairLink.headBranch ||
+        latest.headRepository !== repairLink.headRepository ||
+        latest.headBranch !== item.pullRequest.headBranch ||
+        latest.base !== item.pullRequest.base ||
+        latest.headRepository !== item.pullRequest.headRepository ||
+        latest.draft !== item.pullRequest.draft
+      ) throw new DirectorRefusal("conflict", "The linked repair target changed");
+      await verifyIssueLink(
+        saved.record,
+        { ...repairLink, head: latest.head },
+        source.issueHistory?.() ?? openPrHistory(),
+      );
     }
     if (item.pullRequest.head !== action.head && item.review.checks === "failed") {
       const branch = item.branch, version = item.version;
@@ -427,7 +591,9 @@ export async function preparePrHandoff(
     : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review. When posting through the guarded post-pr-review command, include --director-run ${runId} --director-handoff ${handoffId} --head-sha ${initial.item.pullRequest.head}. For a native worker, wait for the coordinator to observe your session before posting. Do not mark ready or merge.`;
   const prompt =
     `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
+  const link = savedLink(run.record, target.repository, target.number);
   const action = {
+    ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
     head: initial.item.pullRequest.head,
     headBranch: initial.item.pullRequest.headBranch,
     baseBranch: initial.item.pullRequest.baseBranch,

@@ -443,6 +443,59 @@ Deno.test("a start that overlaps a shutdown takes over the same lock file and is
 const DENO_DIR = Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`;
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 
+/** Keep loopback access in a child: the normal test task does not grant the parent network. */
+async function reservePort(): Promise<{ port: number; close: () => Promise<void> }> {
+  const child = new Deno.Command(Deno.execPath(), {
+    args: [
+      "eval",
+      "--allow-net=127.0.0.1",
+      `const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+       console.log(listener.addr.port);
+       await Deno.stdin.read(new Uint8Array(1));
+       listener.close();`,
+    ],
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const reader = child.stdout.getReader();
+  let line = "";
+  while (!line.includes("\n") && line.length < 16) {
+    const next = await reader.read();
+    if (next.done) break;
+    line += new TextDecoder().decode(next.value);
+  }
+  reader.releaseLock();
+  const port = Number(line.trim());
+  if (!line.includes("\n") || !Number.isInteger(port) || port < 1 || port > 65535) {
+    try {
+      child.kill();
+    } catch {
+      // already ended
+    }
+    const result = await child.output();
+    throw new Error(`loopback port reservation failed: ${new TextDecoder().decode(result.stderr)}`);
+  }
+  return {
+    port,
+    async close() {
+      await child.stdin.close();
+      const result = await child.output();
+      if (!result.success) {
+        throw new Error(
+          `loopback port reservation failed: ${new TextDecoder().decode(result.stderr)}`,
+        );
+      }
+    },
+  };
+}
+
+async function unusedLoopbackPort(): Promise<number> {
+  const reservation = await reservePort();
+  await reservation.close();
+  return reservation.port;
+}
+
 function freePort(): number {
   return 20000 + Math.floor(Math.random() * 30000);
 }
@@ -456,15 +509,32 @@ async function stubTailscale(dir: string, output: string, code: number): Promise
   return `${bin}:${Deno.env.get("PATH")}`;
 }
 
-async function waitForPid(path: string): Promise<number> {
+class PortInUse extends Error {}
+
+async function waitForPid(path: string, output: Promise<Deno.CommandOutput>): Promise<number> {
   for (let i = 0; i < 150; i++) {
     try {
       const pid = Number((await Deno.readTextFile(path)).split("\n")[0]);
       if (pid > 0) return pid;
-    } catch {
-      // not yet
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
-    await new Promise((r) => setTimeout(r, 100));
+    const exited = await Promise.race([
+      output.then((result) => ({ result })),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 100)),
+    ]);
+    if (exited) {
+      const stderr = new TextDecoder().decode(exited.result.stderr);
+      if (
+        !exited.result.success &&
+        /^agents-web: refusing to start: Address already in use\b/m.test(stderr)
+      ) {
+        throw new PortInUse(stderr);
+      }
+      throw new Error(
+        `agents-web exited ${exited.result.code} before publishing its PID: ${stderr}`,
+      );
+    }
   }
   throw new Error(`no PID recorded in ${path}`);
 }
@@ -486,33 +556,79 @@ function startTask(home: string, path: string, args: string[]) {
   }).spawn();
 }
 
+async function startOnFreePort(home: string, path: string, pidFile: string, firstPort: number) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const port = attempt === 0 ? firstPort : await unusedLoopbackPort();
+    const child = startTask(home, path, ["--host", "127.0.0.1", "--port", String(port)]);
+    const output = child.output();
+    try {
+      const pid = await waitForPid(pidFile, output);
+      return { child, output, pid, port, attempts: attempt + 1 };
+    } catch (error) {
+      if (error instanceof PortInUse && attempt < 4) continue;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already ended
+      }
+      await output;
+      throw error;
+    }
+  }
+  throw new Error("no free loopback port after five attempts");
+}
+
 Deno.test("deno task agents:web binds the --host 127.0.0.1 it was given while Tailscale is up", async () => {
   await withHome(async (home) => {
     const path = await stubTailscale(home, "100.66.248.113", 0);
-    const port = freePort();
-    const child = startTask(home, path, ["--host", "127.0.0.1", "--port", String(port)]);
     const pidFile = `${home}/.config/agent-alerts/web-server.pid`;
+    const unrelated = Promise.resolve({
+      success: false,
+      code: 2,
+      signal: null,
+      stdout: new Uint8Array(),
+      stderr: new TextEncoder().encode("unrelated startup failure"),
+    });
+    const failure = await assertRejects(
+      () => waitForPid(pidFile, unrelated),
+      Error,
+      "unrelated startup failure",
+    );
+    assert(!(failure instanceof PortInUse));
+    // Force one collision to verify that only an address-in-use startup is retried.
+    const occupied = await reservePort();
+    let server: Awaited<ReturnType<typeof startOnFreePort>>;
     try {
-      const pid = await waitForPid(pidFile);
+      server = await startOnFreePort(home, path, pidFile, occupied.port);
+    } finally {
+      await occupied.close();
+    }
+    const { child, output, pid, port, attempts } = server;
+    try {
+      assert(attempts > 1);
       assertEquals(await httpStatus(`http://127.0.0.1:${port}/`), "401");
 
       // A second server, even on another allowed port, refuses while the first holds the file.
-      const second = await startTask(home, path, [
-        "--host",
-        "127.0.0.1",
-        "--port",
-        String(port + 1),
-      ])
-        .output();
-      assertEquals(second.code, 1);
-      assertStringIncludes(
-        new TextDecoder().decode(second.stderr),
-        `another agents-web server is running (pid ${pid})`,
-      );
-      assertEquals(await httpStatus(`http://127.0.0.1:${port + 1}/`), "000");
+      const other = await reservePort();
+      try {
+        const second = await startTask(home, path, [
+          "--host",
+          "127.0.0.1",
+          "--port",
+          String(other.port),
+        ]).output();
+        assertEquals(second.code, 1);
+        assertStringIncludes(
+          new TextDecoder().decode(second.stderr),
+          `another agents-web server is running (pid ${pid})`,
+        );
+      } finally {
+        await other.close();
+      }
+      assertEquals(await httpStatus(`http://127.0.0.1:${other.port}/`), "000");
 
       Deno.kill(pid, "SIGTERM");
-      const status = await child.output();
+      const status = await output;
       assertEquals(status.code, 0, new TextDecoder().decode(status.stderr));
       await assertRejects(() => Deno.stat(pidFile), Deno.errors.NotFound);
     } finally {
