@@ -373,8 +373,13 @@ ISSUE_NUM="${BASH_REMATCH[2]}"
 
 # Setup runs in the caller's model, without launching agy or selecting its chain.
 if [ "$SETUP_ONLY" -eq 0 ]; then
-  DEFAULT_MODELS=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --default-models 2>/dev/null || echo 'Gemini 4 Hydrogen (High)')
+  # Never guess a default: a name written here would outlive the model it names.
+  DEFAULT_MODELS=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --default-models) || DEFAULT_MODELS=""
   chain="${AGY_MODELS:-$DEFAULT_MODELS}"
+  if [ -z "$chain" ]; then
+    echo "ERROR: the default agy model could not be read; name one in AGY_MODELS." >&2
+    exit 1
+  fi
   if [[ "$chain" == *'|' || "$chain" == *$'\n'* ]]; then
     echo "ERROR: an agy model is unsupported or on hold." >&2
     exit 1

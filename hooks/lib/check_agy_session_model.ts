@@ -15,7 +15,7 @@
  * Fail OPEN when `modelName` is missing/empty: an unparseable/absent field is let through with
  * additionalContext telling the agent to verify the session model.
  */
-import { AGY_EFFORTS, AGY_MODEL_FAMILIES, agyModelLabel } from "./check_agy_model.ts";
+import { ACTIVE_AGY_MODEL_FAMILIES, AGY_EFFORTS, agyModelLabel } from "./check_agy_model.ts";
 import { checkAndConsumeWorkflowSwitch, type SwitchCheckResult } from "./workflow_switch.ts";
 
 export interface SessionModelResult {
@@ -34,7 +34,7 @@ function joinWithOr(items: readonly string[]): string {
 
 /** The approved models, named from the shared table so the message can never list a stale set. */
 function approvedModelsText(): string {
-  const stems = joinWithOr(AGY_MODEL_FAMILIES.map((family) => family.slugStem));
+  const stems = joinWithOr(ACTIVE_AGY_MODEL_FAMILIES.map((family) => family.slugStem));
   const efforts = joinWithOr(AGY_EFFORTS.map(([slug]) => `-${slug}`));
   return `${stems}, each followed by one effort suffix (${efforts})`;
 }

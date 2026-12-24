@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
+  ACTIVE_AGY_MODEL_FAMILIES,
   AGY_EFFORTS,
-  AGY_MODEL_FAMILIES,
   ALLOWED_AGY_MODELS,
 } from "../hooks/lib/check_agy_model.ts";
 import {
@@ -46,7 +46,7 @@ Deno.test("recorded model names are independent of current tool and review avail
 });
 
 Deno.test("a hold covers every effort of its agy model and an available model keeps them all", () => {
-  for (const { slugStem, displayStem, label } of AGY_MODEL_FAMILIES) {
+  for (const { slugStem, displayStem, label } of ACTIVE_AGY_MODEL_FAMILIES) {
     for (const [slug, display] of AGY_EFFORTS) {
       for (const name of [`${slugStem}-${slug}`, `${displayStem} (${display})`]) {
         assertEquals(availableAgyLaunch(name), label !== "Opus", name);
@@ -86,6 +86,7 @@ Deno.test("every accepted reviewer reserves its own allowance on every reservati
     "claude-haiku-5-5": ["claude-code"],
     "claude-sonnet-5-6": ["claude-code"],
     "claude-opus-5-6": ["claude-code"],
+    "gemini-helium-high": ["agy-gemini"],
     "gemini-4-hydrogen-high": ["agy-gemini"],
     "gemini-4-neon-high": ["agy-gemini"],
     "gemini-4-carbon-high": ["agy-gemini"],

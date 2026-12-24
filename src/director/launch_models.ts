@@ -59,10 +59,9 @@ export function availableReviewer(name: string): boolean {
   if (typeof name !== "string" || !name) return false;
   if (name.toLowerCase() === "josh") return true;
   const named = (label: string) => label.toLowerCase() === name.toLowerCase();
-  return named("Helium") ||
-    Object.entries(CODEX_LABELS).some(([slug, label]) =>
-      (name === slug || named(label)) && supportedNewLaunch("codex", slug)
-    ) ||
+  return Object.entries(CODEX_LABELS).some(([slug, label]) =>
+    (name === slug || named(label)) && supportedNewLaunch("codex", slug)
+  ) ||
     Object.entries(CURRENT_CLAUDE_LABELS).some(([slug, label]) =>
       (name === slug || named(label)) && supportedNewLaunch("claude-code", slug)
     ) ||

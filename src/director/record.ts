@@ -10,7 +10,7 @@
  */
 import { decideContinuation } from "./continuation.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
-import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
+import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
 
@@ -1948,10 +1948,10 @@ function checkWorkerRequest(worker: WorkerRef): void {
 export function allowanceForWorker(worker: WorkerRef): Assignment["allowance"] {
   if (worker.tool === "codex") return "codex";
   if (worker.tool === "claude-code") return "claude-code";
-  const label = agyModelLabel(worker.model);
+  const label = agyModelLabel(worker.model, AGY_MODEL_FAMILIES);
   if (label === "Sonnet" || label === "Opus") return "agy-claude-gpt";
-  if (label === "Hydrogen" || label === "Neon" || label === "Carbon") return "agy-gemini";
-  return undefined;
+  // Every other agy family is a Gemini model on the one shared Gemini allowance.
+  return label === undefined ? undefined : "agy-gemini";
 }
 
 /**
@@ -2710,7 +2710,7 @@ function reviewerAllowances(
   // A bare "Sonnet" names no tool, so it holds both allowances that can run it.
   if (id === "sonnet") return ["claude-code", "agy-claude-gpt"];
   // An agy ID names its tool, so it draws what an agy worker on that model draws.
-  if (agyModelLabel(id)) {
+  if (agyModelLabel(id, AGY_MODEL_FAMILIES)) {
     const allowance = allowanceForWorker({ tool: "agy", model: id });
     return allowance ? [allowance] : [];
   }
