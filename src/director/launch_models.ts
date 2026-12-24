@@ -72,16 +72,19 @@ export function availableReviewer(name: string): boolean {
     });
 }
 
-/** The general shell launcher also accepts the exact display spelling. */
+/**
+ * The general shell launcher also accepts the exact display spelling and any effort Josh chose
+ * (tier-order design, "Choosing reasoning effort"). A hold covers every effort of its model.
+ */
+export function availableAgyLaunch(model: string): boolean {
+  const label = agyModelLabel(model);
+  return label !== undefined && !onHold("agy", label);
+}
+
 if (import.meta.main) {
   const [mode, ...models] = Deno.args;
   const allowed = mode === "--director"
     ? models.length === 1 && supportedNewLaunch("agy", models[0])
-    : mode === "--agy" && models.length > 0 && models.every((model) => {
-      const entry = ALLOWED_AGY_MODELS.find((item) =>
-        item.slug === model || item.displayName === model
-      );
-      return entry && supportedNewLaunch("agy", entry.slug);
-    });
+    : mode === "--agy" && models.length > 0 && models.every(availableAgyLaunch);
   if (!allowed) Deno.exit(1);
 }

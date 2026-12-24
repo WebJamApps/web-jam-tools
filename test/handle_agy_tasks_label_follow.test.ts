@@ -682,16 +682,18 @@ Deno.test("the shell probes and retries Sonnet High with its matching signed aut
 
 Deno.test("the shell rejects any held entry before a probe, branch or issue read", async () => {
   for (
-    const selection of [
-      "claude-opus-5-5-high",
-      "Claude Opus 5.5 (High)",
-      "Claude Sonnet 5.5 (High)|Claude Opus 5.5 (High)",
-      "Claude Sonnet 5.5 (High)|",
-      "Claude Sonnet 5.5 (High)\nClaude Opus 5.5 (High)",
-      "",
-      "claude-sonnet-5-5",
-      "claude-sonnet-5-60",
-      "claude-opus-5-6-extra",
+    const [selection, reason] of [
+      ["claude-opus-5-5-high", "unsupported or on hold"],
+      ["Claude Opus 5.5 (High)", "unsupported or on hold"],
+      ["claude-opus-5-5-xhigh", "unsupported or on hold"],
+      ["Claude Opus 5.5 (Medium)", "unsupported or on hold"],
+      ["Claude Sonnet 5.5 (High)|Claude Opus 5.5 (High)", "unsupported or on hold"],
+      ["Gemini 4 Neon (XHigh)|Claude Opus 5.5 (XHigh)", "unsupported or on hold"],
+      ["Claude Sonnet 5.5 (High)|", "unsupported or on hold"],
+      ["Claude Sonnet 5.5 (High)\nClaude Opus 5.5 (High)", "unsupported or on hold"],
+      ["claude-sonnet-5-5", "cannot be started or signed here"],
+      ["claude-sonnet-5-60", "cannot be started or signed here"],
+      ["claude-opus-5-6-extra", "cannot be started or signed here"],
     ]
   ) {
     const result = await runArgOrderCase((repo) => ["--headless", `${repo}#1975`], {
@@ -699,7 +701,7 @@ Deno.test("the shell rejects any held entry before a probe, branch or issue read
       headlessStub: true,
     });
     assertEquals(result.code, 1);
-    assertStringIncludes(result.stderr, "unsupported or on hold");
+    assertStringIncludes(result.stderr, reason, selection);
     assertEquals(result.starts, []);
     assertEquals(result.ghCalled, false);
     assertEquals(result.branches, "");

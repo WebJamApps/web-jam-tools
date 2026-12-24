@@ -283,14 +283,32 @@ export function readCodexActiveTurn(text: string, path: string): CodexActiveTurn
   };
 }
 
-/** Read this Codex session's identity from its own rollout and the author roster. */
-export async function readCodexIdentity(options: RunningModelOptions = {}): Promise<CodexIdentity> {
+/** Read this Codex session's record and sole `session_meta`, without judging any turn's model. */
+export async function readCodexSessionWithMeta(
+  options: Pick<RunningModelOptions, "env"> = {},
+): Promise<
+  { threadId: string; path: string; text: string; sessionMeta: Record<string, unknown> }
+> {
   const { threadId, path, text } = await readCodexSession(options);
-  const model = lastTurnModel(text, path);
   const sessionMeta = soleSessionMeta(text, path);
   if (sessionMeta.id !== threadId) {
     throw new Error(`Session metadata id does not match the current thread in ${path}`);
   }
+  return { threadId, path, text, sessionMeta };
+}
+
+/** The signature for a model recorded on one particular turn. */
+export async function codexAuthor(
+  model: string,
+  options: RunningModelOptions = {},
+): Promise<string> {
+  return `Codex — ${await soleRosterEntry(model, options)}`;
+}
+
+/** Read this Codex session's identity from its own rollout and the author roster. */
+export async function readCodexIdentity(options: RunningModelOptions = {}): Promise<CodexIdentity> {
+  const { threadId, path, text, sessionMeta } = await readCodexSessionWithMeta(options);
+  const model = lastTurnModel(text, path);
   const rosterName = await soleRosterEntry(model, options);
   return {
     threadId,

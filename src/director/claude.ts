@@ -228,6 +228,9 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
     child = new Deno.Command("claude", {
       args,
       cwd: turn.cwd,
+      // Only Claude can supply the worker's session. A resume selects it via --resume.
+      // A delegated prompt cannot authorize a fresh human request.
+      env: { CODEX_THREAD_ID: "", CLAUDE_CODE_SESSION_ID: "", WJT_UNATTENDED: "1" },
       stdin: "null",
       stdout: "piped",
       stderr: "null",

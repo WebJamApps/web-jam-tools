@@ -12,6 +12,8 @@ import type { RecoverySources } from "./recovery.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
 import { readCodexIdentity } from "../shared/codex_running_model.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
+import { type PrAttributionSource, stoppedDraftCheckout } from "./pr_attribution.ts";
+import { type DraftAuthorProof, verifyDraftAuthor } from "./draft_author.ts";
 import { worktreeFingerprint } from "./progress.ts";
 
 export interface StoppedCheckoutProof {
@@ -34,6 +36,7 @@ export function githubQueueSource(
   staleCheckoutId?: string,
   stoppedProof?: StoppedCheckoutProof,
   verifyCheckout: typeof verifyRepairCheckout = verifyRepairCheckout,
+  attribution?: PrAttributionSource,
 ): QueueSource {
   return {
     pullRequests,
@@ -362,7 +365,71 @@ export function githubQueueSource(
         ) {
           throw new BranchCheckError("repairCheckoutBaseChanged");
         }
-        const draftVerified = verifiedAuthorHead || verifiedRepairHead ||
+        // A repair may supersede the head, but the original checkout must still be at
+        // the released revision. The receipt can only exempt that checkout.
+        const historical = allRuns.flatMap((item) =>
+          "record" in item
+            ? (item.record.repairCheckouts ?? []).filter((claim) =>
+              claim.status === "consumed" && claim.draftAuthor && claim.number === number &&
+              claim.repository.toLowerCase() === repository.toLowerCase() &&
+              item.record.assignments.some((a) =>
+                completedRepairs.includes(a) &&
+                a.pullRequest?.verifiedHead === pullRequest.head &&
+                a.prAction?.head === claim.head &&
+                a.prAction.worktree === claim.path && a.prAction.worktreeDigest === claim.digest
+              )
+            )
+            : []
+        );
+        const prior = consumedCheckout?.draftAuthor
+          ? consumedCheckout
+          : verifiedRepairHead && historical.length === 1
+          ? historical[0]
+          : undefined;
+        if (!owned && pullRequest.draft && verifiedRepairHead && historical.length > 1) {
+          throw new Error("Ambiguous standalone draft author history");
+        }
+        let standaloneAuthor: DraftAuthorProof | undefined;
+        const retained = prior?.draftAuthor;
+        const recheck = async () => {
+          if (!retained) return;
+          if (prior?.headBranch !== pullRequest.headBranch) throw new Error("Draft branch changed");
+          const live = await verifyDraftAuthor(
+            { ...pullRequest, head: retained.head },
+            retained.author,
+            options,
+          );
+          if (live.checkout !== retained.checkout || live.digest !== retained.digest) {
+            throw new Error("The original standalone author checkout changed");
+          }
+          return live;
+        };
+        if (!owned && pullRequest.draft && retained) {
+          standaloneAuthor = await recheck();
+          stoppedCheckout = standaloneAuthor?.checkout;
+        }
+        if (
+          !retained && !owned && pullRequest.draft && baseTip && !completedAuthors.length &&
+          !completedRepairs.length && saved.record.scope.kind === "prs" &&
+          Array.isArray(saved.record.prAttributions) && saved.record.prAttributions.some((entry) =>
+            entry?.key === repository.toLowerCase() + "#" + number
+          )
+        ) {
+          try {
+            standaloneAuthor = await stoppedDraftCheckout(
+              runId,
+              pullRequest,
+              baseTip,
+              options,
+              attribution,
+            );
+            stoppedCheckout = standaloneAuthor?.checkout;
+          } catch {
+            /* A stale or unreadable external release keeps the draft held. */
+          }
+        }
+        const draftVerified = (!retained && !!standaloneAuthor) || verifiedAuthorHead ||
+          verifiedRepairHead ||
           (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
         let facts: Partial<import("./review_queue.ts").QueueItemEvidence> = {};
         if (
@@ -386,7 +453,9 @@ export function githubQueueSource(
               ownStaleCheckout && staleCheckoutPath ? checkout!.claim.head : stoppedClaimHead,
             );
           } catch (error) {
-            if (error instanceof ReportedBaseRefreshError && attempt === 0) continue;
+            if (error instanceof ReportedBaseRefreshError && attempt === 0) {
+              continue;
+            }
             throw error;
           }
         }
@@ -397,7 +466,9 @@ export function githubQueueSource(
             facts.review,
             options,
           );
-          if (workers.length) facts.review = { ...facts.review, onlySmallSuggestions: true };
+          if (workers.length) {
+            facts.review = { ...facts.review, onlySmallSuggestions: true };
+          }
         }
         if (baseTip) {
           const latest = await pullRequests.read(repository, number);
@@ -412,12 +483,24 @@ export function githubQueueSource(
             throw new BranchCheckError("prRefsChanged");
           }
           if (latest.base !== pullRequest.base) {
-            if (attempt === 0) continue;
+            if (attempt === 0) {
+              continue;
+            }
             throw new BranchCheckError("prReportedBaseChanged");
           }
         }
+        if (
+          standaloneAuthor && baseTip &&
+          (retained
+              ? await recheck()
+              : await stoppedDraftCheckout(runId, pullRequest, baseTip, options, attribution))
+              ?.digest !== standaloneAuthor.digest
+        ) {
+          throw new Error("The standalone draft author changed during queue inspection");
+        }
         return {
           pullRequest,
+          ...(standaloneAuthor ? { draftAuthor: standaloneAuthor } : {}),
           ...(baseTip ? { currentBaseTip: baseTip } : {}),
           activeAuthor: owned ? true : null,
           repairInProgress: owned ? true : null,

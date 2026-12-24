@@ -2,12 +2,9 @@ import { assert, assertEquals, assertFalse, assertStringIncludes, assertThrows }
 
 const RETIRED_NAME = ["Haiku", "4.5"].join(" ");
 const RETIRED_SLUG = ["haiku", "4", "5"].join("-");
-const OLD_FOOTER_RULE =
-  `- **Older Haiku footers:** A pull request already signed \`Claude ${RETIRED_NAME}\` keeps its footer and is read as a Haiku author; the current roster is used only when signing new work.`;
 
 function assertCurrentNames(file: string, text: string) {
   for (const [index, line] of text.split("\n").entries()) {
-    if (file === "skills/pr-review/SKILL.md" && line.trim() === OLD_FOOTER_RULE) continue;
     const lower = line.toLowerCase();
     assertFalse(
       lower.includes(RETIRED_NAME.toLowerCase()) || lower.includes(RETIRED_SLUG),
@@ -16,7 +13,7 @@ function assertCurrentNames(file: string, text: string) {
   }
 }
 
-Deno.test("Haiku model names: all tracked files use the current version except the old-footer rule", async () => {
+Deno.test("Haiku model names: all tracked files use the current version", async () => {
   const listing = await new Deno.Command("git", {
     args: ["ls-files", "-z"],
     stdout: "piped",
@@ -31,10 +28,8 @@ Deno.test("Haiku model names: all tracked files use the current version except t
 Deno.test("Haiku model names: scratch content reintroducing either old spelling fails", () => {
   assertThrows(() => assertCurrentNames("skills/delegate/SKILL.md", `Sign ${RETIRED_NAME}`));
   assertThrows(() => assertCurrentNames("fixture.ts", `model: claude-${RETIRED_SLUG}`));
-  assertThrows(() => assertCurrentNames("fixture.md", OLD_FOOTER_RULE));
-  assertCurrentNames("skills/pr-review/SKILL.md", OLD_FOOTER_RULE);
   assertThrows(() =>
-    assertCurrentNames("skills/pr-review/SKILL.md", `${OLD_FOOTER_RULE}\nUse ${RETIRED_NAME}`)
+    assertCurrentNames("skills/pr-review/SKILL.md", `Already signed Claude ${RETIRED_NAME}`)
   );
 });
 
@@ -56,8 +51,8 @@ Deno.test("Haiku model names: new authors use the current roster and old PR foot
     assertEquals(result.code, expected);
   }
   const skill = await Deno.readTextFile("skills/pr-review/SKILL.md");
-  assertStringIncludes(skill, OLD_FOOTER_RULE);
-  assertStringIncludes(skill, "`Claude Haiku 5.5`");
+  assertStringIncludes(skill, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(skill, "PR author attribution");
 });
 
 Deno.test("Haiku model names: the shared launcher settings request high effort", async () => {

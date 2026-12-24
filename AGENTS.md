@@ -161,7 +161,8 @@ JSR deps are not covered. SAST findings are **refactored, not suppressed**.
 
 - **Model Tier Order:** The one tier order lives in
   [docs/ai-team-playbook.md](docs/ai-team-playbook.md) ("Tier order"); this file states none of its
-  own. Reviewer-tier pairing follows that order (`skills/pr-review/SKILL.md`). The order does
+  own. Automatic reviewer selection follows “How the order is used”, item 3, in
+  `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`. The playbook's order does
   **not** decide the default lane for everyday work: that stays a cost decision (Flash bills to
   Google; Sol and Astra bill to Plus; Sonnet and Opus bill to the constrained Anthropic budget), so
   Flash remains the default implementation tier.

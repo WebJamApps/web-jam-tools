@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# PreToolUse guard (Bash): restrict `agy` (Antigravity CLI) invocations to
-# Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, Claude Sonnet 5.5 and Claude Opus 5.5 at high
-# effort. Design:
-# web-jam-tools#267 ("agy flash default model fix", approved by Josh 2026-07-25;
-# web-jam-tools#549), extended by the model tier-order design, "The agy model guard".
+# PreToolUse guard (Bash): an agy (Antigravity CLI) command written by an agent may name only an
+# approved model at high effort. The approved models live in one place, the shared table in
+# hooks/lib/check_agy_model.ts. Design: the model tier-order design, "The agy model guard"
+# (first approved in web-jam-tools#267 and web-jam-tools#549).
+#
+# This limits agents only. Josh may choose any effort for an approved model. What he types in his
+# own shell or picks inside agy never reaches this hook.
 #
 # Rationale: agy's own configured default has drifted before, and nothing stopped an ad hoc
 # `agy --model claude-opus-4-6-thinking` (or similar) from burning
@@ -12,16 +14,13 @@
 # — this hook makes it a guarantee.
 #
 # ALLOWED:
-#   - a bare `agy` call with no --model flag (falls through to agy's own
-#     configured default — separately pinned to Hydrogen at high in
-#     ~/.gemini/antigravity-cli/settings.json, a laptop-local step outside
-#     this hook's / this repo's reach, web-jam-tools#267 item 2, web-jam-tools#549).
-#   - `--model` (or `--model=`) equal to Hydrogen, Neon, Carbon, Sonnet or Opus high,
-#     by exact slug or display name from ALLOWED_AGY_MODELS.
-#     agy's default stays Hydrogen at high; every other effort level is refused.
+#   - an agy call naming neither a model nor an effort, which uses agy's own saved setting.
+#   - `--model` naming an approved model at high, by exact slug or display name.
+#   - `--effort high`.
 #
 # BLOCKED:
 #   - any other --model value, including all retired models and helper variants.
+#   - any other --effort value, or --effort with no value, even beside a valid one.
 #   - an AGY_MODELS=... env-var prefix on the SAME agy invocation naming
 #     anything outside the allowed models — that path bypasses --model
 #     entirely, so it must be checked too.
@@ -55,21 +54,24 @@ fi
 [ -z "$result" ] && exit 0
 [ "$result" = "OK" ] && exit 0
 
-ALLOWED_SLUGS=$("$HOOK_DIR/lib/run_hook.sh" --group workflow --name block-agy-non-flash-model --note-file "$NOTE_FILE" deno run --no-config "$HOOK_DIR/lib/check_agy_model.ts" --allowed-slugs 2>/dev/null || echo "Hydrogen, Neon, Carbon, Sonnet and Opus at high")
+ALLOWED_SLUGS=$("$HOOK_DIR/lib/run_hook.sh" --group workflow --name block-agy-non-flash-model --note-file "$NOTE_FILE" deno run --no-config "$HOOK_DIR/lib/check_agy_model.ts" --allowed-slugs 2>/dev/null || true)
 if [ -s "$NOTE_FILE" ] || [ -z "$ALLOWED_SLUGS" ]; then
-  ALLOWED_SLUGS="Hydrogen, Neon, Carbon, Sonnet and Opus at high"
+  ALLOWED_SLUGS="see the table in hooks/lib/check_agy_model.ts"
 fi
 
 block() {
   echo "BLOCKED (agy-model guard): $1" >&2
-  echo "agy is restricted to Hydrogen, Neon, Carbon, Sonnet and Opus at high: $ALLOWED_SLUGS — or omit --model entirely to use agy's own configured default." >&2
-  echo "(design: web-jam-tools#267 — override by rephrasing to one of the allowed slugs)" >&2
+  echo "An agent may start agy only on an approved model at high effort: $ALLOWED_SLUGS. Or leave out --model and --effort to use agy's own saved setting." >&2
+  echo "If Josh chose another effort, ask him to run the command in his own shell. (design: the model tier-order design, \"The agy model guard\")" >&2
   exit 2
 }
 
 case "$result" in
   BLOCK_MODEL:*)
     block "agy --model '${result#BLOCK_MODEL:}' is not an allowed agy model."
+    ;;
+  BLOCK_EFFORT:*)
+    block "agy --effort '${result#BLOCK_EFFORT:}' is not high."
     ;;
   BLOCK_ENV:*)
     block "AGY_MODELS='${result#BLOCK_ENV:}' names a model outside the allowed list (this path bypasses --model)."

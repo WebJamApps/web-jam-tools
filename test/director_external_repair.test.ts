@@ -360,6 +360,14 @@ for (const tool of ["claude-code", "agy"] as const) {
           await saveRecord(held.record, currentOptions);
         }
         const continuationId = held.record.assignments[0].continuation!.id;
+        const external = held.record.assignments[0].continuation!.external;
+        assert(external);
+        await assertRejects(() =>
+          directorCommand(
+            ["observe-codex-continuation", run.runId, handoff.key, continuationId],
+            { director: currentOptions },
+          )
+        );
         const observe = () =>
           directorCommand(
             ["observe-external-continuation", run.runId, handoff.key, continuationId],
@@ -380,6 +388,8 @@ for (const tool of ["claude-code", "agy"] as const) {
         }
         const after = await readRun(run.runId, currentOptions);
         assert("record" in after);
+        assertEquals(after.record.assignments[0].continuation?.native, undefined);
+        assertEquals(after.record.assignments[0].continuation?.external, external);
         assertEquals(
           after.record.assignments[0].continuation?.outcome?.status,
           mode === "delivered" ? "observed" : "uncertain",

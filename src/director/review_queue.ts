@@ -5,6 +5,7 @@ import { issueKey } from "./discovery.ts";
 
 export interface QueueItemEvidence {
   pullRequest: PullRequest;
+  draftAuthor?: import("./draft_author.ts").DraftAuthorProof;
   /** Read separately from PR metadata immediately before this decision. */
   currentBaseTip?: string;
   review?: ReviewEvidence;

@@ -1,6 +1,11 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { ALLOWED_AGY_MODELS } from "../hooks/lib/check_agy_model.ts";
 import {
+  AGY_EFFORTS,
+  AGY_MODEL_FAMILIES,
+  ALLOWED_AGY_MODELS,
+} from "../hooks/lib/check_agy_model.ts";
+import {
+  availableAgyLaunch,
   availableReviewer,
   availableSetupAuthor,
   CODEX_LABELS,
@@ -38,6 +43,21 @@ Deno.test("recorded model names are independent of current tool and review avail
       assertEquals(launchLabel(candidate, name), candidate === tool ? label : undefined, name);
     }
   }
+});
+
+Deno.test("a hold covers every effort of its agy model and an available model keeps them all", () => {
+  for (const { slugStem, displayStem, label } of AGY_MODEL_FAMILIES) {
+    for (const [slug, display] of AGY_EFFORTS) {
+      for (const name of [`${slugStem}-${slug}`, `${displayStem} (${display})`]) {
+        assertEquals(availableAgyLaunch(name), label !== "Opus", name);
+      }
+    }
+  }
+  for (const name of ["", "claude-sonnet-5-5", "gemini-4-neon-high-extra", "gemini-4-argon-high"]) {
+    assertEquals(availableAgyLaunch(name), false, name);
+  }
+  // Director still starts only the listed High models.
+  assertEquals(launchLabel("agy", "gemini-4-neon-xhigh"), undefined);
 });
 
 Deno.test("a setup author may carry one High suffix without widening availability", () => {

@@ -1,6 +1,11 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
-import { claudeRecordedAuthor, runRunningModel } from "../scripts/running-model.ts";
+import {
+  agyLaunchAuthor,
+  claudeRecordedAuthor,
+  runAgyLaunchAuthor,
+  runRunningModel,
+} from "../scripts/running-model.ts";
 import { readAuthorRoster, type RunningModelOptions } from "../src/shared/codex_running_model.ts";
 import { runShim } from "../hooks/lib/agy_hook_shim.ts";
 import { checkSessionModel } from "../hooks/lib/check_agy_session_model.ts";
@@ -621,6 +626,28 @@ Deno.test("running-model refuses ambiguous roster match for Gemini Carbon", () =
     fixture.options.readRoster = () => Promise.resolve(["Gemini Carbon", "Gemini Carbon"]);
     await refuses(fixture, "Two author roster entries stand for gemini-4-carbon-high");
   }));
+
+Deno.test("agy launch author refuses an unknown model, two matching entries and a missing name", async () => {
+  assertEquals(agyLaunchAuthor("gemini-4-neon-xhigh", ["Gemini Neon"]), "agy — Gemini Neon");
+  for (
+    const [args, roster, reason] of [
+      [["Gemini Neon"], ["Gemini Neon"], "is not an approved agy model"],
+      [["gemini-4-neon-high"], ["Gemini Neon", "Gemini Neon"], "Two author roster entries"],
+      [["gemini-4-neon-high"], ["Gemini Carbon"], "has no author roster entry"],
+      [[], ["Gemini Neon"], "Name exactly one agy model"],
+    ] as const
+  ) {
+    const out: string[] = [], errors: string[] = [];
+    const code = await runAgyLaunchAuthor(
+      [...args],
+      () => Promise.resolve([...roster]),
+      (text) => out.push(text),
+      (text) => errors.push(text),
+    );
+    assertEquals([code, out], [1, []]);
+    assertStringIncludes(errors.join("\n"), reason);
+  }
+});
 
 Deno.test("running-model skips a roster entry named like an inherited property", () =>
   withFixture(async (fixture) => {
