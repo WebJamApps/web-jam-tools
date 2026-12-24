@@ -927,7 +927,7 @@ async function astraPr(fixture: DirectorFixture) {
     },
     native: () => Promise.resolve([]),
     effort: () => Promise.resolve(["high"]),
-    ranks: () => Promise.resolve({ astra: 2, opus: 2, neon: 2, sonnet: 2 }),
+    ranks: () => Promise.resolve({ astra: 2, opus: 2, neon: 2, sonnet: 1 }),
     fingerprint: () => Promise.resolve("c".repeat(64)),
     command: (_name: string, args: string[]) =>
       Promise.resolve(args[0] === "rev-parse" ? head : `https://github.com/${repo}.git`),

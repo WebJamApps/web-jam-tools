@@ -10,6 +10,7 @@ import {
   availableSetupAuthor,
   CODEX_LABELS,
   CURRENT_CLAUDE_LABELS,
+  directorModels,
   launchLabel,
 } from "../src/director/launch_models.ts";
 import { modelIdentity } from "../src/director/model_identity.ts";
@@ -58,6 +59,32 @@ Deno.test("a hold covers every effort of its agy model and an available model ke
   }
   // Director still starts only the listed High models.
   assertEquals(launchLabel("agy", "gemini-4-neon-xhigh"), undefined);
+});
+
+Deno.test("Director picks each current model on its own tool, and Helium only after Hydrogen leaves", () => {
+  const picked = (agy?: string[]) =>
+    directorModels(agy).map(({ tool, model }) => `${tool} ${model}`);
+  const others = [
+    "codex gpt-6-luna",
+    "codex gpt-6.1-terra",
+    "codex gpt-6.3-astra",
+    "claude-code claude-haiku-5-5",
+    "claude-code claude-sonnet-5-6",
+    "claude-code claude-opus-5-6",
+  ];
+  const agy = ["gemini-4-neon-high", "claude-sonnet-5-5-high", "claude-opus-5-5-high"];
+  const kept = ["agy gemini-4-neon-high", "agy claude-sonnet-5-5-high"];
+  assertEquals(picked(["gemini-helium-high", "gemini-4-hydrogen-high", ...agy]), [
+    ...others,
+    ...kept,
+  ]);
+  assertEquals(picked(["gemini-helium-high", ...agy]), [
+    ...others,
+    "agy gemini-helium-high",
+    ...kept,
+  ]);
+  // The real list decides when none is given.
+  assertEquals(picked(), picked(ALLOWED_AGY_MODELS.map(({ slug }) => slug)));
 });
 
 Deno.test("a setup author may carry one High suffix without widening availability", () => {

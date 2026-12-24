@@ -43,6 +43,28 @@ export function supportedNewLaunch(tool: string, model: string): boolean {
   return launchLabel(tool, model) !== undefined;
 }
 
+/**
+ * Every model Director may pick by itself, for a review or a repair. Hydrogen is retired. Helium
+ * takes its place once the active model list drops Hydrogen (tier-order design, "Replacing the
+ * Hydrogen label"); until then only an explicit choice may name it.
+ */
+export function directorModels(
+  agyModels: readonly string[] = ALLOWED_AGY_MODELS.map((model) => model.slug),
+): ReadonlyArray<{ tool: "codex" | "claude-code" | "agy"; model: string }> {
+  const switched = !agyModels.some((model) => agyModelLabel(model) === "Hydrogen");
+  return [
+    ...Object.keys(CODEX_LABELS).map((model) => ({ tool: "codex" as const, model })),
+    ...Object.keys(CURRENT_CLAUDE_LABELS).map((model) => ({
+      tool: "claude-code" as const,
+      model,
+    })),
+    ...agyModels.map((model) => ({ tool: "agy" as const, model })),
+  ].filter(({ tool, model }) => {
+    const label = launchLabel(tool, model);
+    return label !== undefined && label !== "Hydrogen" && (label !== "Helium" || switched);
+  });
+}
+
 /** Setup receives a roster-verified author, including the unversioned Opus spelling. */
 export function availableSetupAuthor(author: string, label: string): boolean {
   if (author.startsWith("agy — ")) return !onHold("agy", label);
