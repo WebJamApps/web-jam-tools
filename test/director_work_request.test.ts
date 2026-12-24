@@ -22,6 +22,11 @@ Deno.test("a question, a report, a refusal or another instruction asks for no wo
       "start cancelling E | shut down E | take E offline | finish up and stop E | go ahead and close E",
       "work on E later | start E tomorrow | run E after the holidays | start E when I say so",
       "E is done | E failed | the Helium epic failed last night | E can wait | E no longer matters | E blockers",
+      "E in web-jam-tools status | E in web-jam-tools progress report | E in web-jam-tools is on hold | E issues left",
+      "E in Web Jam Tools status | E in the web-jam-tools repo status | E for a status update | E in web-jam-tools later",
+      "work on E, do not start any work yet | work on E, do not start a run | start E, scratch that | work on E, skip it",
+      "work on E, I changed my mind | work on E, on second thought no | work on E, wrong epic | work on E, ignore me | work on E, don't create a run | work on E, call it off",
+      "work on E, wait until Friday | work on E at 6pm | work on E, if CI passes | work on E, one moment | work on E, hang on",
       "review E | describe E | merge E | abandon E | ask Astra about E | monitor E | quick question about E",
     ])
   ) assertEquals(typeof noWorkProblem(said), "string", said);
@@ -39,9 +44,26 @@ Deno.test("an instruction to work, or the Epic's name alone, asks for the work",
       "work on E but do not merge anything | work on E, don't start anything else | E, don't push without asking",
       "work on E and stop at 6:30 | work on E, stop before merging | work on E, wait for each build before the next push",
       "work on E and report progress | work on E, tell me when it is done | E, then tell me the status",
+      "E in web-jam-tools | E in the web-jam-tools repo, please | work on E in Web Jam Tools with 2 workers",
+      "work on E, use 3 workers | work on E, oldest first | work on E until 6am, then stop | work on E, high effort",
+      "work on E with Astra and Terra | work on E, skip the blocked issues | work on E, ask me before merging",
       "could you pick up E where you left off | work on E (two at a time) | Work on E, thanks! | WORK ON E",
     ])
   ) assertEquals(noWorkProblem(said), undefined, said);
+});
+
+Deno.test("a request has to name the Epic", () => {
+  for (
+    const said of phrases([
+      "hi | please | yes | ok | go | work | start | go ahead | work on it | please run the tests | work on Helium",
+      "epic | the epic | work on the epic | work on this epic again | work on another epic",
+    ])
+  ) assertEquals(typeof noWorkProblem(said), "string", said);
+  assertEquals(
+    noWorkProblem("work on the epic"),
+    "Which Epic do you mean? The request does not name one",
+  );
+  assertEquals(noWorkProblem("work on the Helium epic"), undefined);
 });
 
 Deno.test("only a request that names its work can select a run without its ID", () => {

@@ -715,7 +715,7 @@ Deno.test("Recovery across two Directors preserves other run's finished repair a
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
     await fixture.session(SESSION_B);
-    await fixture.invocation(SESSION_B, "work");
+    await fixture.invocation(SESSION_B, "work on the Director epic");
     const opts1 = fixture.options(SESSION_A, { readTerminalOrigin: () => Promise.resolve(term1) });
     const opts2 = fixture.options(SESSION_B, { readTerminalOrigin: () => Promise.resolve(term2) });
 

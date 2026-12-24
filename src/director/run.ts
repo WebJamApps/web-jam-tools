@@ -250,7 +250,7 @@ function requireScope(call: DirectorInvocation, scope: RunScope): void {
     );
   }
   const problem = scope.kind === "epic"
-    ? noWorkProblem(call.arguments) ?? epicRepositoryProblem(call.arguments, scope.repository)
+    ? epicRepositoryProblem(call.arguments, scope.repository) ?? noWorkProblem(call.arguments)
     : scope.kind === "urgent"
     ? urgentScopeProblem(call.arguments)
     : undefined;

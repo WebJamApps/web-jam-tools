@@ -1008,7 +1008,7 @@ Deno.test("Counting live work in a terminal: 3-place limit, deduplication, idle 
     const paneA = "%11";
     const paneB = "%22";
     await fixture.session(SESSION_A);
-    await fixture.invocation(SESSION_A, "work");
+    await fixture.invocation(SESSION_A, "work on the Director epic");
     await fixture.session(SESSION_B);
     await fixture.invocation(SESSION_B, "prs web-jam-tools");
 
@@ -1395,7 +1395,7 @@ Deno.test("When another Director owns the work: Two Directors trial with finishe
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
     await fixture.session(SESSION_B);
-    await fixture.invocation(SESSION_B, "work");
+    await fixture.invocation(SESSION_B, "work on the Director epic");
     const opts1 = fixture.options(SESSION_A, { readTerminalOrigin: () => Promise.resolve(term1) });
     const opts2 = fixture.options(SESSION_B, { readTerminalOrigin: () => Promise.resolve(term2) });
 

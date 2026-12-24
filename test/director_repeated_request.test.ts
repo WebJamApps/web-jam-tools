@@ -162,6 +162,15 @@ const UNCLEAR = [
   "put epic 2352 on hold",
   "start cancelling epic 2352",
   "work on epic 2352, but don't start it yet",
+  "epic 2352 in web-jam-tools status",
+  "epic 2352 in web-jam-tools is on hold",
+  "work on epic 2352, do not start any work yet",
+  "work on epic 2352, do not start a run",
+  "start epic 2352, scratch that",
+  "hi",
+  "please",
+  "yes",
+  "please run the tests",
 ];
 const CLEAR = [
   "please work on the status page epic 2352",
@@ -169,6 +178,8 @@ const CLEAR = [
   "can you work on epic 2352?",
   "resume epic 2352",
   "please resume epic 2352",
+  "work on the Helium epic",
+  "work on epic 2352, do not work on more than 2 issues at a time",
 ];
 
 Deno.test("an unclear request creates no run and takes none over, and a clear one does both", () =>
@@ -177,7 +188,12 @@ Deno.test("an unclear request creates no run and takes none over, and a clear on
     const options = fx.options(SESSION_A);
     for (const said of UNCLEAR) {
       await fx.invocation(SESSION_A, said);
-      await assertRejects(() => startOrResumeRun(EPIC, options), Error, "question", said);
+      await assertRejects(
+        () => startOrResumeRun(EPIC, options),
+        Error,
+        "Nothing was started",
+        said,
+      );
     }
     assertEquals(await listRuns(options), []);
     // Whether a run matches does not change how the words are read.
@@ -191,7 +207,11 @@ Deno.test("an unclear request creates no run and takes none over, and a clear on
     await fx.session(SESSION_B);
     for (const said of UNCLEAR) {
       await fx.invocation(SESSION_B, said);
-      await assertRejects(() => startOrResumeRun(EPIC, fx.options(SESSION_B)), Error, "question");
+      await assertRejects(
+        () => startOrResumeRun(EPIC, fx.options(SESSION_B)),
+        Error,
+        "Nothing was started",
+      );
     }
     assertEquals(await saved(fx, epic.runId), epic);
     for (const said of CLEAR) {
