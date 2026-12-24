@@ -92,9 +92,9 @@ const SCOPES: ReadonlyArray<[name: string, said: string, scope: RunScope]> = [
   ],
 ];
 const WORKERS: readonly WorkerRef[] = [
-  { tool: "codex", model: "gpt-6.2-sol", effort: "high" },
+  { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
   { tool: "claude-code", model: "claude-sonnet-5-6", effort: "high", ultracode: false },
-  { tool: "agy", model: "claude-sonnet-5-6", effort: "high" },
+  { tool: "agy", model: "claude-sonnet-5-5-high", effort: "high" },
 ];
 
 async function saved(host: Host, runId: string): Promise<RunRecord> {
@@ -168,8 +168,12 @@ for (const [from, first, to, second] of DIRECTIONS) {
         const [, said, scope] = SCOPES[0];
         const limits = {
           readAllowanceBalances: () =>
-            Promise.resolve({ codex: [0.9], claude: [0.9], "agy-claude-gpt": [0.9] }),
-          allowanceMinimums: { codex: 0.1, claude: 0.1, "agy-claude-gpt": 0.1 },
+            Promise.resolve({
+              codex: [0.9],
+              "claude-code": [0.9, 0.9],
+              "agy-claude-gpt": [0.9, 0.9],
+            }),
+          allowanceMinimums: { codex: 0.1, "claude-code": 0.1, "agy-claude-gpt": 0.1 },
           readNativeListing: () => Promise.resolve({}),
         };
         const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
