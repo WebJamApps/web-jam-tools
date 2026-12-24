@@ -263,5 +263,13 @@ for (
         await count([{ ...job, handoffId }, { ...job, id: "pid:2", handoffId }]),
         free - 2,
       );
+      // So are one that names the handoff and one that resumes its session.
+      const sessionRef = crypto.randomUUID();
+      saved.record.assignments[0].worker.sessionRef = sessionRef;
+      assertEquals(await count([{ ...job, sessionRef }]), free);
+      assertEquals(
+        await count([{ ...job, handoffId }, { ...job, id: "pid:2", sessionRef }]),
+        free - 2,
+      );
     }));
 }

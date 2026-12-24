@@ -10,6 +10,7 @@ import {
   codexExecIdle,
   type CodexExecOutcome,
   type CodexExecTurn,
+  readCodexExecSession,
   type RecordedTurn,
   runCodexExecTurn,
   sameFolder,
@@ -147,11 +148,18 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
     // It may have started before the failure: retain ownership until checked.
     outcome = { evidence: {}, turn: "unknown" };
   }
-  if (
-    outcome.turn !== "unknown" && !outcome.evidence.notStarted &&
-    !await (options.isIdle ?? codexExecIdle)(outcome.evidence.sessionRef, handoffId)
-      .catch(() => false)
-  ) outcome = { evidence: outcome.evidence, turn: "unknown" };
+  if (outcome.turn !== "unknown" && !outcome.evidence.notStarted) {
+    const { sessionRef } = outcome.evidence;
+    /** Nothing uses the session any more, and it holds the launched turn alone. */
+    const settled = async () => {
+      if (!await (options.isIdle ?? codexExecIdle)(sessionRef, handoffId)) return false;
+      const { turns } = await readCodexExecSession(sessionRef!, environment(director));
+      return turns.length === 1 && turns[0].status === outcome.turn;
+    };
+    if (!await settled().catch(() => false)) {
+      outcome = { evidence: outcome.evidence, turn: "unknown" };
+    }
+  }
   await saveResult(runId, record, prepared, codexTurnResult(outcome), director);
   return { kind: "codex-turn", key, handoffId, outcome };
 }
@@ -297,7 +305,7 @@ export async function resumeCodex(
     repair ? repairRecheck(runId, key, repair, director, options.repair) : undefined,
   );
   const assignment = activeAssignment(record, key);
-  let turn: CodexExecTurn, before: string, receipt: ExternalReceipt | undefined;
+  let turn: CodexExecTurn, before: string, receipt: ExternalReceipt;
   try {
     if (!assignment?.worktree || assignment.worker.sessionRef !== sessionRef) {
       throw new DirectorRefusal("unreadable", "The worker's saved worktree is required");
@@ -345,6 +353,7 @@ export async function resumeCodex(
       effort,
       sessionRef,
     };
+    receipt = await prepareExternalReceipt("codex", sessionRef, turn.prompt, env);
     if (repair) {
       await recheckContinuedRepair(
         runId,
@@ -355,7 +364,6 @@ export async function resumeCodex(
         director,
         options.repair,
       );
-      receipt = await prepareExternalReceipt("codex", sessionRef, turn.prompt, env);
       const { pr, tip } = repair.target;
       const refs = await invocationDigest(JSON.stringify({ pr, tip }));
       await recordExternalContinuation(
@@ -405,17 +413,19 @@ export async function resumeCodex(
   if (!outcome.evidence.notStarted) {
     try {
       if (!await idle(sessionRef)) throw new Error("The continued Codex session is still running");
-      if (receipt) {
-        const ended = await codexContinuationTurn(receipt, turn.prompt);
-        if (!after || ended.status !== outcome.turn) {
-          throw new Error("The continued Codex session is unverified");
-        }
+      // Read last: a turn that ran while the worktree was read could have changed it.
+      const ended = await codexContinuationTurn(receipt, turn.prompt);
+      if (ended.status !== outcome.turn) {
+        throw new Error("The continued Codex session is unverified");
+      }
+      if (repair) {
+        if (!after) throw new Error("The continued worktree cannot be read");
         await recheckContinuedRepair(
           runId,
           key,
           continuationId,
           after,
-          repair!,
+          repair,
           director,
           options.repair,
         );

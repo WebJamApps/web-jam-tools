@@ -771,28 +771,22 @@ export async function countTerminalLiveJobs(
           handoff.outcome?.sessionRef,
         ].filter((s): s is string => typeof s === "string" && s.length > 0),
       );
-      let externalMatchesRunning = false;
-      for (let i = 0; i < externalJobs.length; i++) {
-        const ext = externalJobs[i];
-        // Two processes that begin with one handoff are two jobs, whichever of them is the worker.
-        const matches = (!!ext.handoffId && ext.handoffId === handoff.id &&
-          ext.tool === assignment.worker.tool &&
-          externalJobs.filter((other) =>
-              other.tool === ext.tool && other.handoffId === ext.handoffId
-            ).length === 1) ||
-          (!!ext.continuationId && ext.continuationId === assignment.continuation?.id) ||
-          (!!ext.nativePath && !!nativePath && ext.nativePath === nativePath) ||
-          (!!ext.sessionRef && ext.tool === assignment.worker.tool &&
-            sessions.has(ext.sessionRef) &&
-            externalJobs.filter((other) =>
-                other.tool === ext.tool && other.sessionRef === ext.sessionRef
-              ).length === 1) ||
-          anonymousMatches.get(i) === assignment;
-        if (matches) {
-          matchedExternalIndices.add(i);
-          externalMatchesRunning = true;
-        }
-      }
+      const named = externalJobs.flatMap((ext, i) =>
+        !matchedExternalIndices.has(i) &&
+          ((!!ext.handoffId && ext.handoffId === handoff.id &&
+            ext.tool === assignment.worker.tool) ||
+            (!!ext.continuationId && ext.continuationId === assignment.continuation?.id) ||
+            (!!ext.nativePath && !!nativePath && ext.nativePath === nativePath) ||
+            (!!ext.sessionRef && ext.tool === assignment.worker.tool &&
+              sessions.has(ext.sessionRef)) ||
+            anonymousMatches.get(i) === assignment)
+          ? [i]
+          : []
+      );
+      // One assignment is one job. When several processes name it, in any way, which one is the
+      // worker is unknown, so each of them counts.
+      const externalMatchesRunning = named.length === 1;
+      if (externalMatchesRunning) matchedExternalIndices.add(named[0]);
 
       // Determine whether this assignment's worker turn is verified finished vs still live/uncertain.
       const verifiedTurn = latestVerifiedTurnStatus(assignment);

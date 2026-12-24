@@ -441,7 +441,30 @@ Deno.test(
       await busy.status;
     }
     assertEquals((await cli.calls()).length, calls + 1);
-    // A process that names the session after the turn leaves the result unproven.
+    // So does another turn that ends while the finished work is being read.
+    const kept = (await assignment()).worktreeDigest;
+    let prints = 0;
+    const joined = await resume({
+      fingerprint: async () => {
+        if (++prints === 1) return digest;
+        await runCodexExecTurn({
+          cwd: at.fx.root,
+          prompt: "Someone else's turn",
+          model: WORKER.model,
+          effort: WORKER.effort,
+          sessionRef: worker.sessionRef,
+        }, at.options.env);
+        return "d".repeat(64);
+      },
+    });
+    assertEquals([joined.turn, (await assignment()).worktreeDigest], ["unknown", kept]);
+  }),
+);
+
+Deno.test(
+  "a continuation whose session another process names afterwards stays unproven",
+  world(async (at) => {
+    const { assignment } = at, { resume } = await finished(at);
     let reads = 0;
     const late = await resume({ isIdle: () => Promise.resolve(++reads < 3) });
     assertEquals([late.turn, reads], ["unknown", 3]);
