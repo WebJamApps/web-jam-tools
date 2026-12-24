@@ -1580,6 +1580,59 @@ const MODEL_LABEL_CASES = [
 ] as const;
 const LABEL_PR_URL = "https://github.com/WebJamApps/web-jam-tools/pull/9999";
 
+for (
+  const author of ["Claude Code — Claude Opus", "Codex — GPT-6.3 Astra", "agy — Gemini Helium"]
+) {
+  Deno.test(`Director handoff: ${author} asks Director once, after the draft is open`, () =>
+    withModelLabelFixture(async ({ repo, dir, env, invocations }) => {
+      const git = async (...args: string[]) =>
+        new TextDecoder().decode(
+          (await new Deno.Command("git", { args, cwd: repo }).output()).stdout,
+        ).trim();
+      const published = `${await git("rev-parse", "HEAD")}\\t${await git("symbolic-ref", "HEAD")}`;
+      const tasks = `${dir}/tasks`;
+      const fakes = async (remote: string, outcome: number) => {
+        await Deno.writeTextFile(tasks, "");
+        await Deno.writeTextFile(
+          `${dir}/git`,
+          `#!/usr/bin/env bash\ncase "$1" in push) exit 42 ;; ls-remote) printf '${remote}\\n' ;; ` +
+            `*) exec /usr/bin/git "$@" ;; esac\n`,
+        );
+        await Deno.writeTextFile(
+          `${dir}/deno`,
+          `#!/usr/bin/env bash\nif [ "$1" = task ] && [ "$4" = director ]; then\n` +
+            `  echo "\${*:4} $(test -f '${dir}/pr-open' && echo open)" >> '${tasks}'; exit ${outcome}\nfi\n` +
+            `exec '${Deno.execPath()}' "$@"\n`,
+          { mode: 0o755 },
+        );
+      };
+      const run = () =>
+        runScriptWithoutDryRun(repo, [...baseArgs({ author }), "--director-handoff"], env);
+      await fakes("0000\\trefs/heads/other", 0);
+      const early = await run();
+      assertEquals(early.code, 1);
+      assertEquals(await invocations(), []);
+      await fakes(published, 0);
+      const opened = await run();
+      if (author.startsWith("agy")) {
+        assertEquals(opened.code, 1);
+        assertStringIncludes(opened.stderr, "from a Claude Code or Codex session");
+        assertEquals(await invocations(), []);
+        return;
+      }
+      assertStringIncludes(early.stderr, "Run the guarded push in its own command");
+      assertEquals(opened.code, 0, opened.stderr);
+      assertEquals(
+        await Deno.readTextFile(tasks),
+        "director release-draft WebJamApps/web-jam-tools 9999 open\n",
+      );
+      await fakes(published, 1);
+      const refused = await run();
+      assertEquals(refused.code, 1);
+      assertStringIncludes(refused.stderr, `the draft is open at ${LABEL_PR_URL}, but it was not`);
+    }, { author }));
+}
+
 for (const [author, label] of MODEL_LABEL_CASES) {
   Deno.test(`model label: creation signed ${author} adds ${label} once after opening`, () =>
     withModelLabelFixture(async ({ repo, env, invocations }) => {

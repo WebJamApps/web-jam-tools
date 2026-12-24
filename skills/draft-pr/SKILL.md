@@ -55,15 +55,19 @@ Only Josh merges.
 
 ## How to run it
 
-When handing a new standalone Codex draft to Director, include `--director-handoff` on the
-creation command after the guarded push. Run the script directly from the registered worktree
-and return its stdout intact to the Codex tool. If the command is still running, poll that same
-numeric session with `write_stdin` and empty input. Director accepts the raw output or its JSON
-wrapper. Keep the command and results in one turn. This mode checks the published branch and saves
-a private receipt in the worktree's Git directory. Leave the checkout clean and stop after
-reporting the draft. Director checks the completed author turn before pickup. If the author
-continues working, the handoff expires. Existing drafts and Director-assigned workers retain
-their original ownership checks.
+To hand a standalone draft to Director, its own Claude Code or Codex author releases it, from the
+main conversation that pushed its latest commit. Push first, in its own command, from the draft's
+registered worktree. Then add `--director-handoff` when opening the draft, or release an open one:
+
+```sh
+deno task --config ~/WebJamApps/web-jam-tools/deno.json director release-draft <Repo> <pr>
+```
+
+Leave the command's output intact: Director looks for its `Director handoff` line in this session's
+record. The release covers that one pull request, branch and commit. You may then keep working, but
+leave the checkout clean and at that commit. A later commit needs a new release. If the command
+refuses, it names what is missing, and the draft stays with you. Helpers, unattended sessions,
+Director-assigned workers and Antigravity sessions cannot release a draft.
 
 Push the branch through `deno task push` on every surface (Claude Code, agy, and Codex alike).
 Run the shared config invocation below from the target feature worktree. It works even when that repo has no Deno config or `push` task: `--repo-dir "$PWD"` explicitly selects that worktree's Git directory, independently of the shared config location or any inherited task environment. Do not change into the web-jam-tools main clone to push.

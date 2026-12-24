@@ -1,5 +1,6 @@
 /** Bind the coordinator's contributor judgments to current PR commits and signed sources. */
 import { verifyDraftAuthor } from "./draft_author.ts";
+import { DraftHold } from "./draft_publication.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import {
@@ -195,7 +196,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
   };
 }
 
-function signature(body: string, kind: "Work" | "Fixed"): string | undefined {
+export function signature(body: string, kind: "Work" | "Fixed"): string | undefined {
   const lines = stripFencedCodeBlocks(body).trim().split(/\r?\n/);
   const prefix = `🤖 ${kind} by `;
   const signatures = lines.filter((line) => line.startsWith(prefix));
@@ -377,8 +378,8 @@ export async function assessedPrDetails(
   };
 }
 
-/** Recheck the signed source and native publication each time, without synthesizing an assignment. */
-export async function stoppedDraftCheckout(
+/** Recheck the signed source and the author's release, without synthesizing an assignment. */
+export async function releasedDraftCheckout(
   runId: string,
   pr: PullRequest,
   baseTip: string,
@@ -393,13 +394,16 @@ export async function stoppedDraftCheckout(
   if (record.scope.kind !== "prs" || entries.length !== 1) return;
   const saved = entries[0];
   const current = await challengePrAttribution(runId, ref, options, source);
-  const author = current.signed.find((entry) => entry.source === "body");
   if (
-    !author || saved.sessionId !== current.provenance.sessionId ||
-    saved.digest !== current.digest ||
+    saved.sessionId !== current.provenance.sessionId || saved.digest !== current.digest ||
     current.facts.baseTip !== baseTip || current.facts.head !== pr.head ||
-    current.facts.baseBranch !== pr.baseBranch ||
-    verifyJudgments(saved.contributors, current).some((c) => c.source !== "body")
-  ) return;
+    current.facts.baseBranch !== pr.baseBranch
+  ) throw new DraftHold("its contributors have to be judged again");
+  if (saved.unknownCommits?.length) throw new DraftHold("the author of a commit is unknown");
+  // Its latest commit can be a fix, signed in a comment by a different author.
+  const latest = verifyJudgments(saved.contributors, current)
+    .find(({ commit }) => commit === pr.head);
+  const author = current.signed.find((entry) => entry.source === latest?.source);
+  if (!author) throw new DraftHold("its latest commit has no signed author");
   return await verifyDraftAuthor(pr, author.author, options);
 }

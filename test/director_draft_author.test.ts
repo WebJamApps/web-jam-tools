@@ -1,5 +1,8 @@
-import { assertEquals, assertRejects } from "@std/assert";
-import { publishedHere } from "../src/director/draft_publication.ts";
+import { assertEquals, assertMatch, assertRejects, assertStringIncludes } from "@std/assert";
+import { fromFileUrl, join } from "@std/path";
+import { verifyDraftAuthor } from "../src/director/draft_author.ts";
+import { DraftHold, pushedBy, type SessionCommand } from "../src/director/draft_publication.ts";
+import { DirectorRefusal } from "../src/director/identity.ts";
 import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
 import {
@@ -12,81 +15,33 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
-import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
-import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  type DirectorFixture,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+import {
+  DRAFT_AUTHORS,
+  DRAFT_REPO,
+  type DraftAuthor,
+  draftFixture,
+  PUSH,
+} from "./support/draft_fixture.ts";
 
-function codexOutput(...results: string[]) {
-  return ["Script completed\nWall time 0.4 seconds\nOutput:\n", ...results].map((text) => ({
-    type: "input_text",
-    text,
-  }));
-}
-
-Deno.test("standalone draft requires a published, stopped author and unchanged local and remote evidence", () =>
+Deno.test("Director picks a released standalone draft up while its author keeps working", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
     await fx.invocation(SESSION_A, "prs web-jam-tools");
-    const director = fx.options(SESSION_A), repository = "WebJamApps/web-jam-tools";
-    const root = join(fx.env(SESSION_A).HOME, repository);
-    const checkout = join(fx.root, "author");
-    await Deno.mkdir(root, { recursive: true });
-    async function git(...args: string[]) {
-      const out = await new Deno.Command("git", {
-        cwd: root,
-        args: ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
-        stdout: "piped",
-        stderr: "piped",
-      }).output();
-      if (!out.success) throw new Error(new TextDecoder().decode(out.stderr));
-      return new TextDecoder().decode(out.stdout).trim();
-    }
-    await git("init", "-b", "dev");
-    const origin = "https://github.com/" + repository + ".git";
-    await git("remote", "add", "origin", origin);
-    // Keep the fixture's origin stable when the host rewrites GitHub HTTPS remotes.
-    await git("config", `url.${origin}.insteadOf`, origin);
-    await git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "base",
-    );
-    const base = await git("rev-parse", "HEAD");
-    const headBranch = "codex/standalone";
-    await git("worktree", "add", "-b", headBranch, checkout);
-    await git(
-      "-C",
-      checkout,
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit",
-      "--allow-empty",
-      "-m",
-      "draft",
-    );
-    const head = await git("-C", checkout, "rev-parse", "HEAD");
-    const pr = {
-      repository,
-      number: 7,
-      title: "Standalone",
-      state: "open" as const,
-      draft: true,
-      owner: "author",
-      headRepository: repository,
-      headBranch,
-      head,
-      base,
-      baseBranch: "dev",
-    };
+    const director = fx.options(SESSION_A), repository = DRAFT_REPO;
+    const author = await DRAFT_AUTHORS.Codex(fx);
+    const draft = await draftFixture(fx, author);
+    await draft.publish();
+    const { pr, checkout, origin, base } = draft, { head, headBranch } = pr;
+    const git = (...args: string[]) => draft.git(args, draft.root);
     const { runId } = await startRun({ kind: "prs", repository, goal: "PRs" }, director);
     let tip = base;
     const pulls = {
@@ -96,18 +51,8 @@ Deno.test("standalone draft requires a published, stopped author and unchanged l
     };
     await refreshPullRequestRun(runId, pulls, director);
     const source = {
-      read: () =>
-        Promise.resolve({
-          ref: { repo: repository, number: 7 },
-          head,
-          baseTip: tip,
-          baseBranch: "dev",
-          draft: pr,
-          body: "Draft\n\n🤖 Work by Codex — GPT-6.2 Sol",
-          commits: [head],
-          comments: [],
-        }),
-      label: () => Promise.resolve("Sol"),
+      ...draft.source,
+      read: async () => ({ ...await draft.source.read(), baseTip: tip }),
     };
     const options = { director, prAttributionSource: source };
     const args = [runId, repository, "7"];
@@ -137,132 +82,37 @@ Deno.test("standalone draft requires a published, stopped author and unchanged l
       source,
     );
     const inspect = () => queue.inspect(repository, 7);
-    const held = async () =>
-      assertEquals((await inspect()).obstacle, "Draft has no verified stopped author");
-    await held();
+    const held = async (reason: string) =>
+      assertEquals((await inspect()).obstacle, `The draft stays with its author: ${reason}`);
+    await held("its contributors have not been judged");
     await attest();
-    await held();
-    const model = "gpt-6.2-sol";
-    const path = await fx.session(SESSION_B, { model });
-    const original = await Deno.readTextFile(path);
-    const url = "https://github.com/" + repository + "/pull/7";
-    const bin = join(fx.root, "bin");
-    await Deno.mkdir(bin);
-    await Deno.writeTextFile(
-      join(bin, "gh"),
-      `#!/bin/bash
-case "$1 $2" in
-  "pr create") echo ${url} ;;
-  "pr edit") exit 0 ;;
-  *) exit 9 ;;
-esac
-`,
-      { mode: 0o700 },
-    );
-    await Deno.writeTextFile(
-      join(bin, "git"),
-      `#!/bin/bash
-case "$1" in
-  ls-remote) printf '%s\\t%s\\n' "$PUBLISHED_HEAD" "refs/heads/${headBranch}" ;;
-  push) exit 42 ;;
-  *) exec /usr/bin/git "$@" ;;
-esac
-`,
-      { mode: 0o700 },
-    );
-    const publish = (published: string) =>
-      new Deno.Command("bash", {
-        args: [
-          new URL("../scripts/create-draft-pr.sh", import.meta.url).pathname,
-          "--director-handoff",
-          "--summary",
-          "- Allow a verified handoff of a Codex draft",
-          "--test-plan",
-          "Inspect the receipt in the worktree after publishing a draft.",
-        ],
-        cwd: checkout,
-        clearEnv: true,
-        env: {
-          ...fx.env(SESSION_B),
-          PATH: bin + ":" + Deno.env.get("PATH"),
-          PUBLISHED_HEAD: published,
-          DENO_DIR: join(fx.root, "deno"),
-          GIT_CONFIG_NOSYSTEM: "1",
-        },
-        stdout: "piped",
-        stderr: "piped",
-      }).output();
-    assertEquals((await publish(base)).success, false);
-    const opened = await publish(head);
-    assertEquals(opened.success, true, new TextDecoder().decode(opened.stderr));
-    const release = new TextDecoder().decode(opened.stdout).split("\n").find((line) =>
-      line.startsWith("Director handoff ")
-    )!;
-    assertEquals(release.startsWith(`Director handoff ${url} ${headBranch} ${head} `), true);
-    assertEquals((await publish(head)).success, false);
-    const receipt = join(
-      await git("-C", checkout, "rev-parse", "--absolute-git-dir"),
-      "director-draft-" + head,
-    );
-    assertEquals(await Deno.readTextFile(receipt), SESSION_B + "\n" + release + "\n");
-    const turn_id = "turn-a";
-    const started = { type: "event_msg", payload: { type: "task_started", turn_id } };
-    const call = "scripts/create-draft-pr.sh --director-handoff";
-    const write = async (message = release, call_id = "publish", input = call) => {
-      const rows = [started, {
-        type: "response_item",
-        payload: {
-          type: "custom_tool_call",
-          name: "exec",
-          call_id: "publish",
-          input,
-        },
-      }, {
-        type: "response_item",
-        payload: {
-          type: "custom_tool_call_output",
-          call_id,
-          output: codexOutput("Draft PR opened: " + url + "\n" + message),
-        },
-      }, {
-        type: "event_msg",
-        payload: { type: "task_complete", turn_id, last_agent_message: "Draft opened" },
-      }];
-      await Deno.writeTextFile(
-        path,
-        original + rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
-      );
-    };
-    await write(release, "publish", "echo " + release);
-    await held();
-    await write(release, "unrelated");
-    await held();
-    await write(release.replace(head, base));
-    await held();
-    await write();
-    await Deno.chmod(receipt, 0o644);
-    await held();
-    await Deno.chmod(receipt, 0o600);
+    await held("its author has not released this commit");
+    await draft.release();
     assertEquals((await inspect()).activeAuthor, false);
     await git("remote", "set-url", "origin", "https://example.invalid/other.git");
-    await held();
+    await held("its checkout belongs to another repository");
     await git("remote", "set-url", "origin", origin);
     const saved = await readRun(runId, director);
     if (!("record" in saved)) throw new Error("Run missing");
     assertEquals(saved.record.assignments, []);
     assertEquals(saved.record.reviewReceipts, undefined);
     tip = "a".repeat(40);
-    await held();
+    await held("its contributors have to be judged again");
     tip = base;
     pr.headRepository = "WebJamApps/foreign";
     assertEquals((await inspect()).obstacle, "Fork ownership or access is unverified");
     pr.headRepository = repository;
     const extra = join(checkout, "unpublished");
     await Deno.writeTextFile(extra, "local work");
-    await held();
+    await held("its checkout changed or holds unpublished work");
     await Deno.remove(extra);
     assertEquals((await inspect()).activeAuthor, false);
     const proof = (await inspect()).draftAuthor;
+    // The author goes on to other work, and later releases the same commit again.
+    await author.ran("deno task test", { start: Date.now(), cwd: "/tmp/other" });
+    assertEquals((await inspect()).draftAuthor, proof);
+    await draft.release();
+    assertEquals((await inspect()).draftAuthor, proof);
     if (!proof) throw new Error("Missing standalone author");
     const id = crypto.randomUUID(), worktree = "/tmp/fix-pr-7", worktreeDigest = "c".repeat(64);
     await reserveRepairCheckout(runId, {
@@ -330,7 +180,7 @@ esac
         }
         if (args[0] === "remote") return { code: 0, stdout: origin };
         if (args[0] === "status" && (cwd === checkout || cwd === worktree)) {
-          return { code: 0, stdout: cwd === checkout ? await git("-C", checkout, ...args) : "" };
+          return { code: 0, stdout: cwd === checkout ? await draft.git(args) : "" };
         }
         throw new Error("Unexpected ownership call");
       }
@@ -390,112 +240,254 @@ esac
     await Deno.writeTextFile(extra, "new local work");
     await assertRejects(() => repaired.inspect(repository, 7));
     await Deno.remove(extra);
-    await Deno.writeTextFile(
-      path,
-      JSON.stringify({ ...started, payload: { type: "task_started", turn_id: "next" } }) + "\n",
-      { append: true },
+    await author.ran("git status", { start: Date.now() });
+    assertEquals((await repaired.inspect(repository, 7)).draftAuthor, proof);
+    // A session that Director assigned work to is not a standalone author.
+    const assigned = await readRun(runId, director);
+    if (!("record" in assigned)) throw new Error("Missing run");
+    const [assignment] = assigned.record.assignments;
+    assignment.worker.sessionRef = assignment.handoffs.at(-1)!.outcome!.sessionRef = SESSION_B;
+    await saveRecord(assigned.record, director);
+    await assertRejects(
+      () => verifyDraftAuthor({ ...pr, head }, author.signature, director),
+      DraftHold,
+      "Director assigned this author",
     );
-    await assertRejects(() => repaired.inspect(repository, 7));
   }));
 
-Deno.test("draft publication follows only the matching read-only Codex shell polls", () => {
-  const marker = "Director handoff example", model = "gpt-6.2-sol";
-  const call = (input: string, id: string) => ({
-    type: "custom_tool_call",
-    name: "exec",
-    input,
-    call_id: id,
-  });
-  const reply = (text: string, id: string, ...extra: string[]) => ({
-    type: "custom_tool_call_output",
-    call_id: id,
-    output: codexOutput(text, ...extra),
-  });
-  const verify = (...events: unknown[]) =>
-    publishedHere(
-      [
-        { type: "event_msg", payload: { type: "task_started", turn_id: "t" } },
-        { type: "turn_context", payload: { model } },
-        ...events.map((payload) => ({ type: "response_item", payload })),
-        { type: "event_msg", payload: { type: "task_complete", turn_id: "t" } },
-      ].map((r) => JSON.stringify(r)).join("\n"),
-      marker,
-      model,
-    );
-  const start = call(
-    'text(await tools.exec_command({cmd:"scripts/create-draft-pr.sh --director-handoff"}))',
-    "a",
-  );
-  const pending = reply(JSON.stringify({ session_id: 123, output: "starting" }), "a");
-  const poll = call('text(await tools.write_stdin({session_id:123,chars:""}))', "b");
-  const wrapped = JSON.stringify({ output: "opened\n" + marker + "\n", exit_code: 0 });
-  const retry = [call(start.input, "retry"), reply(wrapped, "retry")];
-  const failed = JSON.stringify({ output: "missing summary", exit_code: 1 });
-  assertEquals(verify(start, reply(failed, "a")), false);
-  assertEquals(verify(start, reply(failed, "a"), ...retry), true);
-  assertEquals(verify(start, pending, poll, reply(failed, "b"), ...retry), true);
-  assertEquals(verify(start, pending, ...retry), false);
-  assertEquals(verify(start, reply(wrapped, "a"), ...retry), false);
-  for (
-    const ambiguous of [
-      "{",
-      { exit_code: 1 },
-      { output: "error", exit_code: "1" },
-      { output: "error", exit_code: 1, session_id: 0 },
-      { output: "error", exit_code: 1, session_id: 123 },
-      { output: marker, exit_code: 1 },
-    ]
-  ) {
-    const text = typeof ambiguous === "string" ? ambiguous : JSON.stringify(ambiguous);
-    assertEquals(verify(start, reply(text, "a"), ...retry), false);
+/** Run one check for an author of each tool. */
+function forBothTools(
+  name: string,
+  check: (
+    author: DraftAuthor,
+    draft: Awaited<ReturnType<typeof draftFixture>>,
+  ) => Promise<void>,
+) {
+  for (const [tool, make] of Object.entries(DRAFT_AUTHORS)) {
+    Deno.test(`${tool} draft: ${name}`, () =>
+      withDirectorFixture(async (fx: DirectorFixture) => {
+        const author = await make(fx);
+        await check(author, await draftFixture(fx, author));
+      }));
   }
-  const earlyMarker = reply(JSON.stringify({ session_id: 123, output: marker }), "a");
-  assertEquals(verify(start, earlyMarker, poll, reply(failed, "b")), false);
-  assertEquals(verify(start, earlyMarker, poll, reply(failed, "b"), ...retry), false);
-  assertEquals(verify(start, reply(marker, "a"), reply(marker, "a")), false);
-  assertEquals(verify(start, reply("unrelated", "a", marker)), false);
-  assertEquals(verify(start, pending, poll, reply(marker, "b", "unrelated")), false);
-  assertEquals(
-    verify(call(start.input + "; tools.exec_command({})", "a"), reply(marker, "a")),
-    false,
+}
+
+const refused = (action: () => Promise<unknown>, reason: string) =>
+  assertRejects(action, DirectorRefusal, reason);
+
+forBothTools("the author releases each commit once and keeps working", async (author, draft) => {
+  const verify = () => verifyDraftAuthor(draft.pr, author.signature, author.options());
+  await draft.publish();
+  await assertRejects(verify, DraftHold, "has not released this commit");
+  assertMatch(
+    await draft.release(),
+    new RegExp(`^Director handoff .*/pull/7 .* ${draft.pr.head} `),
   );
-  assertEquals(verify(start, { ...reply(marker, "a"), output: codexOutput() }), false);
-  assertEquals(
-    verify(start, { ...reply(marker, "a"), output: codexOutput(marker).slice(1) }),
-    true,
-  );
-  for (const text of [marker, wrapped]) {
-    assertEquals(verify(start, reply(text, "a")), true);
-    assertEquals(verify(start, pending, poll, reply(text, "b")), true);
-    assertEquals(
-      verify(start, pending, call('tools.write_stdin({"session_id":456})', "b"), reply(text, "b")),
-      false,
-    );
-    assertEquals(verify(start, pending, poll, reply(text, "other")), false);
-    assertEquals(
-      verify(
-        start,
-        pending,
-        call('tools.write_stdin({session_id:123,chars:"data"})', "b"),
-        reply(text, "b"),
-      ),
-      false,
-    );
-  }
-  assertEquals(
-    verify(
-      start,
-      pending,
-      poll,
-      reply(JSON.stringify({ session_id: 123, output: "" }), "b"),
-      call('tools.write_stdin({"session_id":123})', "c"),
-      reply(wrapped, "c"),
-    ),
-    true,
-  );
-  assertEquals(
-    verify(start, pending, poll, reply(JSON.stringify({ output: marker, exit_code: 1 }), "b")),
-    false,
-  );
-  assertEquals(verify(start, pending, call(poll.input + marker, "b"), reply(marker, "b")), false);
+  const proof = await verify();
+  await author.ran("deno task test", { start: Date.now(), cwd: "/tmp/other" });
+  assertEquals(await verify(), proof);
+  await draft.publish();
+  await assertRejects(verify, DraftHold, "has not released this commit");
+  await draft.release();
+  assertEquals((await verify()).head, draft.pr.head);
 });
+
+forBothTools("only the author's own main conversation can release", async (author, draft) => {
+  await draft.publish();
+  await refused(() => draft.release(author.options({}, { WJT_UNATTENDED: "1" })), "unattended");
+  await refused(() => draft.release(author.options({}, { WJT_SURFACE: "agy" })), "Antigravity");
+  await author.asHelper();
+  await assertRejects(
+    () => directorCommand(["release-draft", "web-jam-tools", "7"], { director: author.options() }),
+    DirectorRefusal,
+    author.signature.startsWith("Codex") ? "not a helper or worker" : "helpers cannot",
+  );
+});
+
+forBothTools("the signed model must have pushed the commit", async (author, draft) => {
+  await draft.publish({
+    model: author.signature.startsWith("Codex") ? "gpt-6.3-astra" : "claude-haiku-5-5",
+  });
+  await refused(() => draft.release(), "a different model from");
+  await draft.publish();
+  draft.sign("Draft\n\n🤖 Work by agy — Gemini Helium");
+  await refused(() => draft.release(), "signed by agy — Gemini Helium, not by the model running");
+  // The latest commit is a fix that this author signed in a comment.
+  draft.comments.push({ id: "1", body: `Fixed\n\n🤖 Fixed by ${author.signature}` });
+  await draft.release();
+  draft.sign("Draft");
+  draft.comments.length = 0;
+  await refused(() => draft.release(), "it has no signed author");
+});
+
+forBothTools("exactly one successful command must have pushed it", async (author, draft) => {
+  const at = await draft.publish({ command: "deno task check" });
+  await refused(() => draft.release(), "no finished command that pushed this commit");
+  const during = { start: at * 1000 - 500, end: at * 1000 + 500 };
+  await author.ran(PUSH, { ...during, cwd: "/tmp/other" });
+  await refused(() => draft.release(), "pushed from another folder at that time");
+  await author.ran(PUSH, { ...during, cwd: draft.checkout });
+  await draft.release();
+  await author.ran(`git -C ${draft.checkout} push`, { ...during, cwd: "/tmp" });
+  await refused(() => draft.release(), "two commands in the session");
+  await draft.publish({ failed: true });
+  await refused(() => draft.release(), "did not succeed");
+  await draft.publish({ cwd: undefined });
+  await refused(() => draft.release(), "does not show which folder");
+});
+
+forBothTools(
+  "a missing or changed record refuses and says what is missing",
+  async (author, draft) => {
+    await draft.publish();
+    const { head } = draft.pr;
+    draft.pr.draft = false;
+    await refused(() => draft.release(), "not an open draft");
+    draft.pr.draft = true;
+    const extra = join(draft.checkout, "unpublished");
+    await Deno.writeTextFile(extra, "local work");
+    await refused(() => draft.release(), "holds unpublished work");
+    await Deno.remove(extra);
+    await draft.release();
+    const verify = () => verifyDraftAuthor(draft.pr, author.signature, author.options());
+    const folder = await draft.git(["rev-parse", "--absolute-git-dir"]);
+    const receipt = join(folder, "director-draft-" + head),
+      saved = await Deno.readTextFile(receipt);
+    assertEquals((await Deno.stat(receipt)).mode! & 0o777, 0o600);
+    await Deno.chmod(receipt, 0o644);
+    await assertRejects(verify, DraftHold, "not private");
+    await Deno.chmod(receipt, 0o600);
+    await Deno.writeTextFile(receipt, saved.replace(/\w{16}\n$/, "0123456789abcdef\n"));
+    await assertRejects(verify, DraftHold, "does not show this release");
+    await Deno.writeTextFile(receipt, saved.replace(head, draft.base));
+    await assertRejects(verify, DraftHold, "does not match this draft");
+    await Deno.writeTextFile(receipt, saved);
+    await verify();
+    const moved = author.path + ".moved";
+    await Deno.rename(author.path, moved);
+    await assertRejects(verify, DraftHold, "session record is missing");
+    await Deno.rename(moved, author.path);
+    await draft.git(["commit", "--allow-empty", "-m", "not pushed"]);
+    await assertRejects(verify, DraftHold, "one registered checkout at the published commit");
+    await draft.git(["reset", "--hard", head]);
+    await draft.git(["update-ref", "-d", draft.tracking]);
+    await assertRejects(verify, DraftHold, "no record of when this commit was pushed");
+    await draft.git(["update-ref", "--create-reflog", "-m", "fetch", draft.tracking, head]);
+    await assertRejects(verify, DraftHold, "no record of when this commit was pushed");
+  },
+);
+
+Deno.test("an author whose tool cannot release a draft is named in the refusal", () =>
+  withDirectorFixture(async (fx) => {
+    const author = await DRAFT_AUTHORS.Codex(fx), draft = await draftFixture(fx, author);
+    await draft.publish();
+    await assertRejects(
+      () => verifyDraftAuthor(draft.pr, "agy — Gemini Helium", author.options()),
+      DraftHold,
+      "agy — Gemini Helium cannot release a draft; only Josh can hand it over",
+    );
+  }));
+
+Deno.test("a push is recognized in the ways that authors run it", () => {
+  const checkout = "/tmp/author", home = "/home/x";
+  const attempt = (text: string, folder: string = checkout, extra = {}) => {
+    const command: SessionCommand = {
+      id: "pushed",
+      text,
+      folder,
+      start: 99_900,
+      end: 100_800,
+      succeeded: true,
+      output: "",
+      ...extra,
+    };
+    try {
+      return pushedBy([command], 100, checkout, home).id;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
+  for (
+    const [text, folder] of [
+      [PUSH],
+      ["git push -u origin feature"],
+      ["cd /tmp/author && git push", "/tmp"],
+      ["cd /tmp/author/src; if git push; then echo ok; fi", "/tmp"],
+      ["git -C /tmp/author push 2>&1 | tail -4", "/tmp"],
+      ["A=b timeout 60 git push"],
+      ["deno task push --repo-dir /tmp/author", "/tmp"],
+      ["deno task --cwd /tmp/author push", "/tmp"],
+      ["bash scripts/create-draft-pr.sh --summary-file s.md"],
+      ["~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --author x"],
+      ["bash -c 'git push'"],
+      ["deno task test && git push"],
+    ]
+  ) assertEquals(attempt(text, folder), "pushed", text);
+  for (
+    const [text, reason, extra] of [
+      ["echo git push", "no finished command"],
+      ["git push --dry-run", "no finished command"],
+      ["git stash push", "no finished command"],
+      ["deno task --config push check", "no finished command"],
+      ["scripts/create-draft-pr.sh --dry-run", "no finished command"],
+      ["scripts/create-draft-pr.sh --director-handoff --summary-file s.md", "no finished command"],
+      ["cat <<'E'\ngit push\nE", "no finished command"],
+      ["grep -n 'git push' notes.md", "no finished command"],
+      ['cd "$(mktemp -d)" && git push', "does not show which folder"],
+      ["git push", "still running", { end: undefined }],
+      ["git push", "no finished command", { start: 98_000, end: 99_990 }],
+    ] as const
+  ) assertStringIncludes(attempt(text, checkout, extra), reason, text);
+});
+
+Deno.test("the draft helper can stand between an author and the release, as real processes", () =>
+  withDirectorFixture(async (fx) => {
+    await DRAFT_AUTHORS.Codex(fx);
+    const bin = join(fx.root, "bin");
+    const config = fromFileUrl(new URL("../deno.json", import.meta.url));
+    await Deno.mkdir(bin);
+    await Deno.mkdir(fx.env(SESSION_B).HOME, { recursive: true });
+    await Deno.copyFile("/bin/bash", join(bin, "codex"));
+    await Deno.writeTextFile(join(bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const run = async (name: string, command: string) => {
+      const script = join(bin, name), result = join(fx.root, name + ".txt");
+      await Deno.writeTextFile(
+        script,
+        `#!/usr/bin/env bash\ndeno task --config ${config} director ${command}\n`,
+        { mode: 0o755 },
+      );
+      // The wait lets setsid leave, so that nothing which runs these tests stands above the host.
+      await new Deno.Command("setsid", {
+        args: [
+          "-f",
+          join(bin, "codex"),
+          "-c",
+          // The tool runs each command in a shell of its own.
+          `sleep 0.3; /bin/bash -c '${script}; true' > ${result}.part 2>&1; mv ${result}.part ${result}`,
+        ],
+        clearEnv: true,
+        env: {
+          ...fx.env(SESSION_B),
+          PATH: `${bin}:${Deno.env.get("PATH")}`,
+          DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+        },
+        stdin: "null",
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      for (let i = 0; i < 300; i++) {
+        try {
+          return await Deno.readTextFile(result);
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+      throw new Error("The release did not finish");
+    };
+    const [helper, other] = await Promise.all([
+      run("create-draft-pr.sh", "release-draft web-jam-tools 7"),
+      run("another.sh", "start-prs web-jam-tools queue"),
+    ]);
+    assertStringIncludes(helper, "Cannot read pull request");
+    assertStringIncludes(other, "The caller is not a direct Codex invocation");
+  }));
