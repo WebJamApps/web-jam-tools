@@ -475,6 +475,7 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
       ["git push -u origin feature"],
       ["cd /tmp/author && git push", "/tmp", RESULT],
       ["git push fork", checkout, RESULT],
+      ["git push", checkout, RESULT.replace("https://github.com/", "git@github.com:")],
       ["git -c http.postBuffer=1 push", checkout, RESULT],
       ["cd /tmp/author/src; if git push; then echo ok; fi", "/tmp", RESULT],
       ["git -C /tmp/author push 2>&1 | tail -4", "/tmp", RESULT],
@@ -555,6 +556,18 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
           "Everything up-to-date\n" + RESULT,
         ],
         [`git push ${option} origin HEAD && git push origin HEAD`, RESULT],
+      ]),
+      // A local copy or another host can hold the same words as the GitHub address.
+      ...[
+        "/tmp/backup mirror/github.com/WebJamApps/web-jam-tools.git",
+        "/tmp/https://github.com/WebJamApps/web-jam-tools.git",
+        "https://example.com/github.com/WebJamApps/web-jam-tools.git",
+        "https://notgithub.com/WebJamApps/web-jam-tools.git",
+        "git@example.com:github.com/WebJamApps/web-jam-tools.git",
+        "https://github.com/WebJamApps/web-jam-tools.git/mirror",
+      ].map((to) => [
+        "git push backup HEAD",
+        `To ${to}\n * [new branch]  HEAD -> feature`,
       ]),
       // A fetch lists what it brought in like a push.
       ...[

@@ -233,28 +233,29 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
 const RESULT =
   /^\s*[+*]?\s*(?:\[new branch\]|[0-9a-f]{4,40}\.{2,3}([0-9a-f]{4,40}))\s+\S+\s+->\s+(\S+)(?:\s+\(forced update\))?\s*$/;
 
+/** Whether this whole address is the repository on GitHub. A local path can hold the same words. */
+export function isGithubRemote(address: string, repository: string): boolean {
+  const url = address.replace(/\.git$/i, "").toLowerCase(), repo = repository.toLowerCase();
+  return url === "https://github.com/" + repo || url === "git@github.com:" + repo;
+}
+
 /** Whether Git printed that it published this commit, or nothing when it printed no result. */
 function printedResult(
   output: string,
   { repository, branch, head }: Published,
   named: boolean,
 ): boolean | undefined {
-  let to: string | undefined, printed: boolean | undefined;
+  // A shortened output can lack the repository. Then the push has to name it.
+  let here = named, printed: boolean | undefined;
   for (const line of output.split(/[\r\n]+/)) {
     // Git prints a local path as it is, spaces included, so any such line ends the one before.
     const [, way, remote] = /^(To|From) (.+)$/.exec(line.trim()) ?? [];
-    if (way) {
-      // What a fetch brought in is listed like a push, and names no place that was pushed to.
-      to = way === "From"
-        ? ""
-        : /github\.com[:/](.+?)(?:\.git)?\/?$/i.exec(remote)?.[1].toLowerCase() ?? remote;
-    }
+    // What a fetch brought in is listed like a push, and names no place that was pushed to.
+    if (way) here = way === "To" && isGithubRemote(remote, repository);
     if (/^Everything up-to-date$/.test(line.trim())) printed ??= false;
     const result = RESULT.exec(line);
     if (!result) continue;
     const [, commit, name] = result;
-    // A shortened output can lack the repository. Then the push has to name it.
-    const here = to === undefined ? named : to === repository.toLowerCase();
     if (here && name === branch && (!commit || head.startsWith(commit))) return true;
     printed = false;
   }

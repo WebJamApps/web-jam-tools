@@ -13,6 +13,7 @@ import { claudeCommands, readClaudeRecord } from "./claude_session.ts";
 import {
   codexCommands,
   DraftHold,
+  isGithubRemote,
   pushedBy,
   releasedBy,
   type SessionCommand,
@@ -58,14 +59,11 @@ export function isOwnDraft(pr: PullRequest): boolean {
 
 /** Refuse a checkout whose origin is not this pull request's repository. */
 export async function checkOrigin(path: string, pr: PullRequest): Promise<void> {
-  const repo = pr.repository.toLowerCase();
   // Git can push to another address than the one it fetches from.
   const origins = (await Promise.all(
     [[], ["--push", "--all"]].map((kind) => git(path, "remote", "get-url", ...kind, "origin")),
-  )).join("").trimEnd().split("\n").map((url) => url.replace(/\.git$/i, "").toLowerCase());
-  if (
-    origins.some((url) => url !== "https://github.com/" + repo && url !== "git@github.com:" + repo)
-  ) {
+  )).join("").trimEnd().split("\n");
+  if (!origins.every((url) => isGithubRemote(url, pr.repository))) {
     throw new DraftHold("its checkout belongs to another repository");
   }
 }
