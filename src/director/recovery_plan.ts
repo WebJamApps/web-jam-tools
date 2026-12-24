@@ -4,7 +4,12 @@ import { isSignedReviewBody } from "../fix-pr/review_findings.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { type DirectorIssue, issueKey } from "./discovery.ts";
-import { CLAUDE_LABELS, CODEX_LABELS } from "./dispatch.ts";
+import {
+  availableReviewer,
+  CLAUDE_LABELS,
+  CODEX_LABELS,
+  supportedNewLaunch,
+} from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
 import { pairAvailable, planDiscovery, type PlanEvidence } from "./plan.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
@@ -101,6 +106,14 @@ export function liveRecoveryPlan(
       active: [...new Set([...evidence.active, ...tracked.inside])],
     });
     if (!assignment) return true;
+    // Keep a running worker observable even when a fresh launch is no longer allowed.
+    const reviewer = routingIntent?.reviewer ?? assignment.issueReviewer;
+    if (
+      assignment.status === "intended" && (
+        !supportedNewLaunch(assignment.worker.tool, assignment.worker.model) ||
+        (reviewer !== undefined && !availableReviewer(reviewer))
+      )
+    ) return false;
     const outside = tracked.outside.includes(key.toLowerCase());
     if (
       assignment.targetKind === "pr" || assignment.skill !== "work-issue" ||

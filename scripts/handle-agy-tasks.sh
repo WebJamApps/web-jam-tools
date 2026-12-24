@@ -167,6 +167,15 @@ agy_env_args() {
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODELS=()
 
+# Recognition and signing include held models. Check the whole chain before setup
+# and check each actual probe, launch or retry against the current policy.
+require_agy_models() {
+  if ! deno run --no-config --no-lock "$SCRIPT_DIR/../src/director/launch_models.ts" "$@" < /dev/null; then
+    echo "ERROR: an agy model is unsupported or on hold." >&2
+    exit 1
+  fi
+}
+
 # --- PR author for the running model (web-jam-tools#912) --------------------
 # create-draft-pr.sh's ROSTER names models without agy's version and effort, so the author is looked
 # up, never spelled out from the --model value. scripts/running-model.ts holds the one mapping, the
@@ -366,24 +375,26 @@ ISSUE_NUM="${BASH_REMATCH[2]}"
 if [ "$SETUP_ONLY" -eq 0 ]; then
   # Never guess a default: a name written here would outlive the model it names.
   DEFAULT_MODELS=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --default-models) || DEFAULT_MODELS=""
-  if [ -z "${AGY_MODELS:-$DEFAULT_MODELS}" ]; then
+  chain="${AGY_MODELS:-$DEFAULT_MODELS}"
+  if [ -z "$chain" ]; then
     echo "ERROR: the default agy model could not be read; name one in AGY_MODELS." >&2
     exit 1
   fi
-  IFS='|' read -r -a MODELS <<< "${AGY_MODELS:-$DEFAULT_MODELS}"
+  if [[ "$chain" == *'|' || "$chain" == *$'\n'* ]]; then
+    echo "ERROR: an agy model is unsupported or on hold." >&2
+    exit 1
+  fi
+  IFS='|' read -r -a MODELS <<< "$chain"
   if [ "$DIRECTOR_TURN" -eq 1 ] && [ "${#MODELS[@]}" -ne 1 ]; then
     echo "ERROR: Director requires exactly one selected agy model." >&2
     exit 1
   fi
-  if [ "$DIRECTOR_TURN" -eq 1 ]; then
-    allowed_slugs=$(deno run --allow-env "$SCRIPT_DIR/../hooks/lib/check_agy_model.ts" --allowed-slugs) || exit 1
-    allowed_slugs="${allowed_slugs// or / }"
-    if [[ " $allowed_slugs " != *" ${MODELS[0]} "* ]] || [[ "${MODELS[0]}" == claude-opus-* ]]; then
-      echo "ERROR: Director's agy model is unsupported by the existing launch guard." >&2
-      exit 1
-    fi
-  fi
   check_model_chain
+  if [ "$DIRECTOR_TURN" -eq 1 ]; then
+    require_agy_models --director "${MODELS[@]}"
+  else
+    require_agy_models --agy "${MODELS[@]}"
+  fi
 fi
 echo "Fetching issue $REPO#$ISSUE_NUM (title + body + comments) ..."
 ISSUE_JSON=$(gh issue view "$ISSUE_NUM" -R "WebJamApps/$REPO" --json title,body,comments)
@@ -950,6 +961,7 @@ if [ "$DIRECTOR_TURN" -eq 1 ]; then
 else
   for i in "${!MODELS[@]}"; do
     m="${MODELS[$i]}"
+    require_agy_models --agy "$m"
     printf '  probing: %-32s ... ' "$m"
     agy_env_args
     if timeout 90 env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$m" -p "reply with: ok" >/dev/null 2>&1; then
@@ -980,6 +992,7 @@ PRE_AGY_HEAD="$(git rev-parse HEAD)"
 
 # --- run agy ---
 if [ "$DIRECTOR_TURN" -eq 1 ]; then
+  require_agy_models --director "$ACTIVE_MODEL"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
   export FORCED_PR_AUTHOR
   agy_env_args
@@ -1088,6 +1101,7 @@ elif [ "$HEADLESS" -eq 1 ]; then
     while [ "$ROUNDS" -lt "$AGY_MAX_ROUNDS" ]; do
       ROUNDS=$((ROUNDS + 1))
       echo ">>> round $ROUNDS/$AGY_MAX_ROUNDS — model: $m"
+      require_agy_models --agy "$m"
       # --print-timeout: agy's default 5m kills long silent work stretches in -p
       # mode (bit us on JaMmusic#1162 — Flash thinks slowly; run died twice).
       agy_env_args
@@ -1213,6 +1227,7 @@ else
   # LAUNCHED on (JaMmusic#1212's confabulated "Gemini 1.5 Pro" attribution
   # happened in exactly this interactive path). If you switch with /model, create-draft-pr.sh signs
   # from the recorded conversation, so this launch author does not follow you into the footer.
+  require_agy_models --agy "$ACTIVE_MODEL"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$ACTIVE_MODEL")"
   export FORCED_PR_AUTHOR
   agy_env_args

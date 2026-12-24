@@ -1,5 +1,6 @@
 /** Record the working model before handle-agy-tasks creates or resumes a branch. */
 import { resolveSetupAuthor, type RunningModelOptions } from "../src/shared/codex_running_model.ts";
+import { availableSetupAuthor } from "../src/director/launch_models.ts";
 import {
   canWorkModelLabels,
   loadModelLabels,
@@ -80,6 +81,9 @@ export async function recordWorkingModel(
     ])).trim();
     const models = loadModelLabels();
     if (!models.has(label)) throw new Error("the author has no known model label");
+    if (!availableSetupAuthor(author, label)) {
+      throw new Error(`${author} is unavailable for new work`);
+    }
     const view = ["gh", "issue", "view", issue, "--repo", `WebJamApps/${repo}`, "--json", "labels"];
     const labels = readLabels(await checked(view));
     const violation = modelLabelViolation(labels, models, undefined, false);

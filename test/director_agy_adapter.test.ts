@@ -117,6 +117,39 @@ Deno.test("agy adapter holds denied, malformed and unrecordable progress", () =>
     });
   }));
 
+Deno.test("held agy identities remain verifiable but cannot start or resume a provider", () =>
+  withDirectorFixture(async ({ root }) => {
+    const capture = `${root}/starts`, transcript = `${root}/transcript`, record = `${root}/record`;
+    await wrapper(root, `echo started >> '${capture}'`);
+    const model = "claude-opus-5-5-high";
+    await Deno.writeTextFile(transcript, "fixture");
+    await Deno.writeTextFile(
+      record,
+      JSON.stringify({
+        conversationId: "session",
+        modelName: model,
+        transcriptPath: transcript,
+      }),
+    );
+    assertEquals(await verifyAgySession("session", model, record), true);
+    const input = { home: root, runId: "run", key: "repo#7", model, cwd: root, prompt: "work" };
+    for (
+      const result of [
+        await runAgyTurn("owner/repo", 7, model, root),
+        await runAgyContinuation({ ...input, continuationId: "id", session: "session" }),
+        await runAgyPrAction({ ...input, handoffId: "id" }),
+        await runAgyTransfer({ ...input, transferId: "id" }),
+      ]
+    ) assertEquals(result.evidence, { notStarted: true });
+    assertEquals(
+      await Deno.stat(capture).then(() => true, (e) => {
+        if (e instanceof Deno.errors.NotFound) return false;
+        throw e;
+      }),
+      false,
+    );
+  }));
+
 Deno.test("agy session verification requires one transcript and the matching allowed model", () =>
   withDirectorFixture(async ({ root }) => {
     const transcript = `${root}/transcript`, record = `${root}/record`;
