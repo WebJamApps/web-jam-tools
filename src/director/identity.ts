@@ -81,10 +81,28 @@ export interface CodexWorkerIdentity {
 }
 
 // Caller observations are local to one operation and never become part of a saved run.
-const callerPairs = new WeakMap<CoordinatorIdentity, string>();
+type CallerIdentity = CoordinatorIdentity | CodexWorkerIdentity;
+const callerPairs = new WeakMap<CallerIdentity, string>();
 
-export function sameCallerPair(first: CoordinatorIdentity, second: CoordinatorIdentity): boolean {
+function rememberCaller<T extends CallerIdentity>(identity: T, pair?: string): T {
+  if (pair) callerPairs.set(identity, pair);
+  return identity;
+}
+
+/** The live caller must still match the observation made before waiting for a lock. */
+export function sameCallerPair(first: CallerIdentity, second: CallerIdentity): boolean {
   return callerPairs.get(first) === callerPairs.get(second);
+}
+
+export function sameCoordinatorIdentity(a: CoordinatorIdentity, b: CoordinatorIdentity): boolean {
+  return a.tool === b.tool && a.sessionId === b.sessionId && a.author === b.author &&
+    sameCallerPair(a, b);
+}
+
+export function sameWorkerTurn(a: CodexWorkerIdentity, b: CodexWorkerIdentity): boolean {
+  return a.sessionId === b.sessionId && a.parentSessionId === b.parentSessionId &&
+    a.agentPath === b.agentPath && a.model === b.model && a.effort === b.effort &&
+    a.turnId === b.turnId && sameCallerPair(a, b);
 }
 
 export interface CoordinatorCheckOptions extends RunningModelOptions {
@@ -407,14 +425,12 @@ export async function verifyCoordinator(
       "The Codex record does not show one model for the turn in progress; send the request again, and start a new session if that is refused too",
     );
   }
-  const result: CoordinatorIdentity = {
+  return rememberCaller<CoordinatorIdentity>({
     tool: "codex",
     sessionId: identity.threadId,
     author: identity.author,
     rosterName: identity.rosterName,
-  };
-  if (callerPair) callerPairs.set(result, callerPair);
-  return result;
+  }, callerPair);
 }
 
 /**
@@ -424,7 +440,7 @@ export async function verifyCoordinator(
 export async function verifyCodexWorker(
   options: CoordinatorCheckOptions = {},
 ): Promise<CodexWorkerIdentity> {
-  const { env } = await verifyCodexSurface(options, "worker identity is ambiguous");
+  const { env, callerPair } = await verifyCodexSurface(options, "worker identity is ambiguous");
   let identity;
   try {
     identity = await readCodexWorkerTurnIdentity({ ...options, env });
@@ -472,7 +488,7 @@ export async function verifyCodexWorker(
       `Session ${identity.threadId} lacks valid Codex worker spawn metadata`,
     );
   }
-  return {
+  return rememberCaller({
     sessionId: identity.threadId,
     parentSessionId,
     agentPath,
@@ -484,5 +500,5 @@ export async function verifyCodexWorker(
     completedTurns: identity.completedTurns,
     sessionPath: identity.sessionPath,
     sessionText: identity.sessionText,
-  };
+  }, callerPair);
 }

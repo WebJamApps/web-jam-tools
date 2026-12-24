@@ -1,3 +1,4 @@
+import { installCallerPair } from "./support/director_caller_loss.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
@@ -290,13 +291,7 @@ Deno.test({
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
       const home = fx.env(SESSION_A).HOME;
-      const client = join(home, ".codex/packages/standalone/current/bin/codex");
-      const server = join(home, ".codex/packages/app-server-daemon/current/bin/codex");
-      for (const path of [client, server]) {
-        await Deno.mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true });
-        await Deno.copyFile(Deno.execPath(), path);
-        await Deno.chmod(path, 0o755);
-      }
+      const { client, server } = await installCallerPair(home);
       const module = new URL("../src/director/identity.ts", import.meta.url).href;
       const check = `import { verifyCoordinator } from ${JSON.stringify(module)};
       try { await verifyCoordinator({readRoster: () => Promise.resolve(${
@@ -342,69 +337,6 @@ Deno.test({
       assertEquals(await run(client, client), "ineligible");
       assertEquals(await run(server, client), "ineligible");
       assertEquals(await run(server, server), "ineligible");
-      const ready = join(fx.root, "pair-ready");
-      const lostResult = join(fx.root, "pair-lost-result");
-      const lostCheck = `import {verifyCoordinator, sameCallerPair, parseCallerStatus} from ${
-        JSON.stringify(module)
-      };
-      const options = {readRoster: () => Promise.resolve(${JSON.stringify(FIXTURE_ROSTER)})};
-      try {
-        const first = await verifyCoordinator(options);
-        const path = '/proc/' + Deno.ppid + '/status';
-        const originalParent = parseCallerStatus(await Deno.readTextFile(path)).parent;
-        await Deno.writeTextFile(${JSON.stringify(ready)}, 'ready');
-        let changed = false;
-        for (let i = 0; i < 200; i++) {
-          if (parseCallerStatus(await Deno.readTextFile(path)).parent !== originalParent) { changed = true; break; }
-          await new Promise(resolve => setTimeout(resolve, 25));
-        }
-        if (!changed) throw new Error('parent did not exit');
-        const second = await verifyCoordinator(options);
-        await Deno.writeTextFile(${
-        JSON.stringify(lostResult)
-      }, String(sameCallerPair(first, second)));
-      } catch (error) { await Deno.writeTextFile(${
-        JSON.stringify(lostResult)
-      }, 'error:' + error.message); }`;
-      const exitParent = `const [server, script, deno, check, ready] = Deno.args;
-      const child = new Deno.Command(server, {args: ['eval', script, deno, check], stdin: 'null', stdout: 'null', stderr: 'null'}).spawn();
-      child.unref();
-      for (let i = 0; i < 200; i++) {
-        try { await Deno.stat(ready); Deno.exit(0); } catch { await new Promise(resolve => setTimeout(resolve, 25)); }
-      }
-      Deno.exit(1);`;
-      const detached = await new Deno.Command("setsid", {
-        args: [
-          "-f",
-          client,
-          "eval",
-          exitParent,
-          server,
-          serverLauncher,
-          Deno.execPath(),
-          lostCheck,
-          ready,
-        ],
-        clearEnv: true,
-        env: {
-          ...fx.env(SESSION_A),
-          DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
-        },
-        stdin: "null",
-        stdout: "null",
-        stderr: "null",
-      }).output();
-      assertEquals(detached.code, 0);
-      let lost = "";
-      for (let i = 0; i < 300 && !lost; i++) {
-        try {
-          lost = await Deno.readTextFile(lostResult);
-        } catch (error) {
-          if (!(error instanceof Deno.errors.NotFound)) throw error;
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        }
-      }
-      assertEquals(lost, "false");
       const missing = join(home, "other/codex");
       await Deno.mkdir(join(home, "other"));
       await Deno.rename(server, missing);
