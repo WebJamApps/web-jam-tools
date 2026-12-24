@@ -6,8 +6,16 @@ import { markdownContentLines } from "../shared/markdown_lines.ts";
 import { parseArgs } from "@std/cli/parse-args";
 import * as path from "@std/path";
 import { blankCapturedRuleBlocks, checkCopiedTextAcrossDesignDocs } from "./check_copies.ts";
-import { expandHome } from "./gate1.ts";
+import { expandHome, resolveDesignDocsRoot } from "./gate1.ts";
 import { loadGate1Record, type PremiseRow } from "./gate1_record.ts";
+import {
+  checkedSkillDraft,
+  livePath,
+  readRegular,
+  type SkillMove,
+  skillMoves,
+  toolsClone,
+} from "./skill_design.ts";
 import { checkImplementedInOverlaps } from "./implemented_in.ts";
 
 export interface LintViolation {
@@ -2053,7 +2061,7 @@ export function lintDesignDoc(
   }
 
   // 9. Check for a verbatim appendix when the document names a target issue it was invoked on
-  if (sawTargetIssueMarker && !sawBlockquoteAfterMarker) {
+  if (sawTargetIssueMarker && !sawBlockquoteAfterMarker && !(publicMaster in options)) {
     violations.push({
       rule: "require-target-issue-verbatim-appendix",
       message:
@@ -2092,10 +2100,13 @@ export function lintDesignDoc(
   // supplied.
   const rootDir = options.dropboxDir || options.designDocsRoot;
   if (rootDir) {
-    violations.push(...checkCopiedTextAcrossDesignDocs(content, docPath, rootDir));
+    const identity = (options as FileLintOptions)[publicMaster] ?? docPath;
+    violations.push(
+      ...checkCopiedTextAcrossDesignDocs(content, identity, rootDir, options.stateDir),
+    );
     // 12. Check that no other design claims a file this one implements ("Building waits for
     // Gate 1", web-jam-tools#1815).
-    violations.push(...checkImplementedInOverlaps(content, docPath, rootDir));
+    violations.push(...checkImplementedInOverlaps(content, identity, rootDir, options.stateDir));
   }
 
   return {
@@ -2280,6 +2291,10 @@ export function validateBodyPathsListedInWhereThingsLive(lines: string[]): LintV
   return violations;
 }
 
+// Only a verified publication may rely on the private source for its directive appendix.
+const publicMaster = Symbol("publicMaster");
+type FileLintOptions = LintDesignDocOptions & { [publicMaster]?: string };
+
 /**
  * Reads and lints a design document file from disk.
  */
@@ -2308,12 +2323,71 @@ export async function lintDesignDocFile(
     throw new Error(`Design document at ${absPath} is empty`);
   }
 
+  return (await lintDesignSnapshot(content, absPath, options)).lintResult;
+}
+
+/** Read only the carried proof fields. A presentation or sweep note is not a new approval. */
+async function publicationEvidence(move: SkillMove, stateDir?: string) {
+  const local = await loadGate1Record(move.destination, { stateDir });
+  if (local?.premiseRows !== undefined) return local;
+  const prior = await loadGate1Record(move.source, { stateDir });
+  if (!prior?.premiseRows) return local;
+  return {
+    ...local,
+    premiseRows: prior.premiseRows,
+    premiseRowsSource: prior.premiseRowsSource ??
+      (prior.approvedAt ? "approval" as const : undefined),
+    premiseRowsStoredAt: prior.premiseRowsStoredAt ?? prior.approvedAt,
+  };
+}
+
+/** Gate 1 renders the same bytes that passed the file and publication checks. */
+export async function lintDesignSnapshot(
+  content: string,
+  absPath: string,
+  options: LintDesignDocOptions,
+) {
+  if (/\/skills\/[a-z0-9-]+\/design\.md$/.test(absPath)) {
+    const requested = options.dropboxDir ?? options.designDocsRoot;
+    const root = requested ? resolveDesignDocsRoot(requested) : undefined;
+    const repo = path.resolve(path.dirname(absPath), "../..");
+    const move = checkedSkillDraft(
+      skillMoves(root, options.stateDir, path.join(toolsClone(), path.relative(repo, absPath))),
+      repo,
+      absPath,
+      content,
+      options.stateDir,
+    );
+    if (move) {
+      if (
+        readRegular(path.join(Deno.realPathSync(repo), path.relative(repo, absPath))) !== content
+      ) {
+        throw new Error("Skill design changed during lint: " + absPath);
+      }
+      if (!move.mergeCommit) {
+        const original = await lintDesignDocFile(move.source, {
+          ...options,
+          dropboxDir: move.root,
+        });
+        if (!original.valid) return { lintResult: original, record: undefined };
+      }
+      const record = await publicationEvidence(move, options.stateDir);
+      const verified: FileLintOptions = {
+        ...options,
+        dropboxDir: move.root,
+        [publicMaster]: livePath(move),
+        premiseRows: record?.premiseRows ?? [],
+      };
+      return { lintResult: lintDesignDoc(content, absPath, verified), record };
+    }
+  }
   const record = await loadGate1Record(absPath, { stateDir: options.stateDir });
-  return lintDesignDoc(content, absPath, {
+  const lintResult = lintDesignDoc(content, absPath, {
     ...options,
     premiseRows: record?.premiseRows ?? [],
     decisionRowCount: options.decisionRowCount ?? record?.decisionRowCount,
   });
+  return { lintResult, record };
 }
 
 /**
