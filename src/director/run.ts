@@ -3543,10 +3543,11 @@ export function verifyReassignmentIntent(
           const record = await readOwned(runId, identity, options, call);
           const intent = record.transferIntents?.find((item) => item.id === id);
           requireRecovered(record, intent?.assignment);
-          if (!intent?.repairReassignment || intent.status !== "intended") {
+          if (!intent?.repairReassignment || !["intended", "verified"].includes(intent.status)) {
             throw new DirectorRefusal("conflict", "The pending reassignment is unavailable");
           }
           await recheck();
+          if (intent.status === "verified") return record;
           return await save(advanceTransfer(record, id, "intended", "verified"), options);
         }, options),
     );

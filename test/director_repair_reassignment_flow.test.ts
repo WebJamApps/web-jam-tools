@@ -1,4 +1,10 @@
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { activeAssignment, type Assignment } from "../src/director/record.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
@@ -14,10 +20,14 @@ import { verifyBoundRepairTarget } from "../src/director/repair_authority.ts";
 import { resolveTargetCli } from "../scripts/resolve-fix-pr-target.ts";
 import { observePrWorktree } from "../src/director/pr_worktree_progress.ts";
 import { verifyStoppedRepair } from "../src/director/stopped_repair.ts";
+import { resumeAndReconcile } from "../src/director/recovery.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
 const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), local = "b".repeat(40);
-const base = "c".repeat(40), original = "d".repeat(64), changed = "e".repeat(64);
+const base = "c".repeat(40),
+  original = "d".repeat(64),
+  changed = "e".repeat(64),
+  oldBase = "5".repeat(40);
 
 Deno.test("installed reassignment commands preserve a stopped rebased repair and refuse a second launch", () =>
   withDirectorFixture(async (fx) => {
@@ -50,19 +60,19 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       headRepository: repo,
       headBranch: "feature",
       head,
-      base,
+      base: oldBase,
       baseBranch: "dev",
     };
     await refreshPullRequestRun(run.runId, {
       open: () => Promise.resolve([pr]),
       read: () => Promise.resolve(pr),
-      baseTip: () => Promise.resolve(base),
+      baseTip: () => Promise.resolve(oldBase),
     }, director);
     const worktree = "/tmp/fix-pr-50", handoff = crypto.randomUUID();
     const action = {
       head,
       headBranch: "feature",
-      baseTip: base,
+      baseTip: oldBase,
       baseBranch: "dev",
       promptDigest: "f".repeat(64),
       worktree,
@@ -114,7 +124,7 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       head,
       headBranch: "feature",
       baseBranch: "dev",
-      baseTip: base,
+      baseTip: oldBase,
       path: worktree,
       status: "consumed",
       digest: original,
@@ -146,28 +156,94 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
           reviewer: "Astra",
         }),
     };
+    let divergent = false, failOtherAttribution = false, otherMerged = false;
+    const pulls = {
+      open: () => Promise.resolve([pr]),
+      read: (_repo: string, number: number) =>
+        Promise.resolve({
+          ...pr,
+          number,
+          state: number === 51 && otherMerged ? "merged" as const : "open" as const,
+        }),
+      baseTip: () => Promise.resolve(base),
+      compare: (_repo: string, left: string, right: string) =>
+        Promise.resolve({
+          base_commit: { sha: left },
+          merge_base_commit: { sha: right === head || divergent ? "4".repeat(40) : left },
+          status: right === head || divergent ? "diverged" : "ahead",
+        }),
+    };
     const sources = {
       efforts: () => Promise.resolve(["xhigh"]),
       ranks: () => Promise.resolve({ luna: 1, terra: 2, opus: 1, astra: 3 }),
-      contributors: (assignment: Assignment) =>
-        Promise.resolve(assignment.number === 51 && !otherEligible ? ["Astra"] : ["Opus"]),
+      contributors: (assignment: Assignment) => {
+        if (assignment.number === 51 && failOtherAttribution) {
+          return Promise.reject(new Error("stale unrelated attribution"));
+        }
+        return Promise.resolve(assignment.number === 51 && !otherEligible ? ["Astra"] : ["Opus"]);
+      },
       codex: () =>
         Promise.resolve({ status: "available" as const, remaining: [remaining, remaining] }),
       workerStopped: () => Promise.resolve(stopped),
       fingerprint: () => Promise.resolve(fingerprint),
-      verifyRepair: async () => {
-        const saved = await readRun(run.runId, director);
-        assert("record" in saved);
-        return {
-          assignment: activeAssignment(saved.record, claim.key)!,
-          target: { pr, tip: base, checkout: { head: local, digest: changed } },
-          workerAuthor: "Codex — Luna",
-        } as unknown as Awaited<
-          ReturnType<typeof import("../src/director/stopped_repair.ts").verifyStoppedRepair>
-        >;
+      pullRequests: pulls,
+      stopped: {
+        source: {
+          pullRequests: pulls,
+          inspect: () =>
+            Promise.resolve({
+              pullRequest: pr,
+              currentBaseTip: base,
+              activeAuthor: false,
+              repairInProgress: false,
+              repairAccess: "allowed" as const,
+              branch: {
+                head,
+                baseBranch: "dev",
+                baseTip: base,
+                reportedBase: oldBase,
+                reportedBaseState: "ancestor" as const,
+                state: "behind" as const,
+              },
+              version: { head, baseBranch: "dev", baseTip: base, state: "not-applicable" as const },
+            }),
+        },
+        inspectWorker: () =>
+          Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const }),
+        checkout: () => Promise.resolve({ head: local, digest: changed }),
+        author: () => Promise.resolve("Codex — Luna"),
       },
     };
     const cli = { director, pickup, transferSource, reassignmentSources: sources };
+    const genericSession = await Deno.readTextFile(fx.sessionPath(SESSION_A));
+    await fx.human(SESSION_A, "Transfer web-jam-tools#50 to Terra xhigh with Astra to review");
+    failOtherAttribution = true;
+    await directorCommand(["challenge-repair-reassignment", run.runId], cli);
+    await Deno.writeTextFile(fx.sessionPath(SESSION_A), genericSession);
+    await assertRejects(
+      () => directorCommand(["challenge-repair-reassignment", run.runId], cli),
+      Error,
+      "stale unrelated attribution",
+    );
+    otherMerged = true;
+    await directorCommand(["challenge-repair-reassignment", run.runId], cli);
+    otherMerged = false;
+    const held = await readRun(run.runId, director);
+    assert("record" in held);
+    held.record.recoveryHolds = [other.key];
+    await saveRecord(held.record, director);
+    await directorCommand(["challenge-repair-reassignment", run.runId], cli);
+    const clearHold = await readRun(run.runId, director);
+    assert("record" in clearHold);
+    delete clearHold.record.recoveryHolds;
+    await saveRecord(clearHold.record, director);
+    failOtherAttribution = false;
+    divergent = true;
+    await assertRejects(
+      () => directorCommand(["challenge-repair-reassignment", run.runId], cli),
+      Error,
+    );
+    divergent = false;
     otherEligible = true;
     await assertRejects(
       () => directorCommand(["challenge-repair-reassignment", run.runId], cli),
@@ -192,11 +268,60 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
     assertEquals(pending.status, "intended");
     const prepared = { transferId: pending.id, handoffId: pending.nextHandoffId };
     stopped = true;
+    const draft = { ...pr, number: 99, draft: true, title: "Unrelated draft" };
+    const queuePulls = {
+      ...pulls,
+      open: () => Promise.resolve([pr, { ...pr, number: 51 }, draft]),
+      read: (_repo: string, number: number) =>
+        Promise.resolve(number === 99 ? draft : { ...pr, number }),
+    };
+    const queueSource = {
+      pullRequests: queuePulls,
+      inspect: (_repo: string, number: number) =>
+        Promise.resolve({
+          pullRequest: number === 99 ? draft : { ...pr, number },
+          currentBaseTip: base,
+          activeAuthor: number === 99 ? null : false,
+          repairInProgress: number === 99 ? null : true,
+          repairAccess: "allowed" as const,
+          ...(number === 99 ? { obstacle: "Draft has no verified stopped author" } : {}),
+        }),
+    };
+    const recoveryInspect = () =>
+      Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const });
+    await fx.invocation(SESSION_A, `resume ${run.runId}`);
+    await resumeAndReconcile(run.runId, { queue: queueSource, inspect: recoveryInspect }, director);
+    await directorCommand(["reconcile-held", run.runId, claim.key], {
+      ...cli,
+      queueSource,
+      recoveryInspect,
+    });
+    await directorCommand(["reconcile-repair-reassignment", run.runId, prepared.transferId], cli);
+    await fx.invocation(SESSION_A, `resume ${run.runId}`);
+    await resumeAndReconcile(run.runId, { queue: queueSource, inspect: recoveryInspect }, director);
+    await directorCommand(["reconcile-held", run.runId, claim.key], {
+      ...cli,
+      queueSource,
+      recoveryInspect,
+    });
     await directorCommand(["reconcile-repair-reassignment", run.runId, prepared.transferId], cli);
     saved = await readRun(run.runId, director);
     assert("record" in saved);
     assertEquals(saved.record.transferIntents?.[0].status, "verified");
     assertEquals(saved.record.assignments.filter((item) => item.status === "released").length, 1);
+    assertEquals(
+      saved.record.assignments.find((item) => item.status === "released")?.prAction?.baseTip,
+      oldBase,
+    );
+    assertEquals(activeAssignment(saved.record, claim.key)?.prAction?.baseTip, base);
+    assertEquals(
+      saved.record.repairCheckouts?.map((item) => item.baseTip).sort(),
+      [base, oldBase].sort(),
+    );
+    assertEquals(
+      saved.record.pullRequests?.find((item) => item.pullRequest.number === 50)?.baseTip,
+      base,
+    );
     const priorMessages = await Deno.readTextFile(fx.sessionPath(SESSION_A));
     await fx.human(SESSION_A, "Do not reassign that repair");
     await assertRejects(
@@ -238,9 +363,14 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       "launch-repair-reassignment",
       run.runId,
       prepared.transferId,
-    ], cli) as { kind: string; handoffId: string; taskName: string; key: string };
+    ], cli) as { kind: string; handoffId: string; taskName: string; key: string; prompt: string };
     assertEquals(launch.kind, "native-handoff");
     assertEquals(launch.handoffId, prepared.handoffId);
+    assertStringIncludes(launch.prompt, `reserved checkout is ${worktree}`);
+    assertStringIncludes(
+      launch.prompt,
+      "deliver the verified Director repair target before editing",
+    );
     await assertRejects(
       () => directorCommand(["launch-repair-reassignment", run.runId, prepared.transferId], cli),
       Error,
@@ -427,18 +557,6 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
     const observed = await readRun(run.runId, director);
     assert("record" in observed);
     assertEquals(activeAssignment(observed.record, claim.key)?.worktreeDigest, changed);
-    const pulls = {
-      open: () => Promise.resolve([pr]),
-      read: () => Promise.resolve(pr),
-      baseTip: () => Promise.resolve(base),
-      compare: (_repo: string, left: string, right: string) =>
-        Promise.resolve({
-          base_commit: { sha: left },
-          merge_base_commit: { sha: "4".repeat(40) },
-          status: "diverged",
-          head_commit: { sha: right },
-        }),
-    };
     const repair = await verifyStoppedRepair(run.runId, claim.key, director, {
       source: {
         pullRequests: pulls,
@@ -453,8 +571,8 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
               head,
               baseBranch: "dev",
               baseTip: base,
-              reportedBase: base,
-              reportedBaseState: "current" as const,
+              reportedBase: oldBase,
+              reportedBaseState: "ancestor" as const,
               state: "behind" as const,
             },
             version: { head, baseBranch: "dev", baseTip: base, state: "not-applicable" as const },

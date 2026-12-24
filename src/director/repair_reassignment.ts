@@ -8,7 +8,11 @@ import { modelIdentity } from "./model_identity.ts";
 import { inspectOperatorCapacity } from "./operator_capacity.ts";
 import { assessedPrContributors, type PrAttributionSource } from "./pr_attribution.ts";
 import { ACTIVE_STATUSES, activeAssignment, type Assignment } from "./record.ts";
-import { requestedRepairReassignment } from "./repair_reassignment_request.ts";
+import {
+  matchesReassignmentReference,
+  reassignmentRequest,
+  requestedRepairReassignment,
+} from "./repair_reassignment_request.ts";
 import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_eligibility.ts";
 import {
   type DirectorOptions,
@@ -30,6 +34,8 @@ import { verifyStoppedWorker } from "./dispatch.ts";
 import { listRuns } from "./store.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
+import { githubPullRequests } from "./pull_requests.ts";
+import type { PullRequestSource } from "./pull_request_refresh.ts";
 
 export interface ReassignmentSources {
   messages?: () => Promise<HumanMessage[]>;
@@ -43,6 +49,7 @@ export interface ReassignmentSources {
   /** Disposable-state seams; production reads signed PR evidence and the stopped checkout. */
   contributors?: (assignment: Assignment) => Promise<string[]>;
   verifyRepair?: typeof verifyStoppedRepair;
+  pullRequests?: PullRequestSource;
 }
 
 async function eligibleRepairs(
@@ -50,8 +57,11 @@ async function eligibleRepairs(
   record: import("./record.ts").RunRecord,
   options: DirectorOptions,
   sources: ReassignmentSources,
+  message: HumanMessage,
   prior?: Assignment,
 ): Promise<Array<{ assignment: Assignment; contributors: string[] }>> {
+  const request = reassignmentRequest(message);
+  if (!request) throw new Error("A direct operator reassignment request is required");
   const ranks = await (sources.ranks ?? (() => readReviewRanks(options.env)))();
   const potential = record.assignments.filter((item) =>
     activeAssignment(record, item.key) === item &&
@@ -61,6 +71,21 @@ async function eligibleRepairs(
   if (prior) potential.push(prior);
   const eligible: Array<{ assignment: Assignment; contributors: string[] }> = [];
   for (const item of potential) {
+    if (
+      !matchesReassignmentReference({
+        repository: item.repository,
+        number: item.pullRequest?.number ?? item.number,
+        key: item.key,
+      }, request.reference)
+    ) continue;
+    if (
+      item !== prior && (
+        record.recoveryHolds?.some((key) => key.toLowerCase() === item.key.toLowerCase()) ||
+        record.recoveryReceiptHolds?.some((hold) =>
+          hold.key.toLowerCase() === item.key.toLowerCase()
+        )
+      )
+    ) continue;
     if (!item.prAction) throw new Error("A possible repair candidate cannot be assessed");
     if (item.prAction.action !== "repair-base") continue;
     if (
@@ -73,6 +98,20 @@ async function eligibleRepairs(
     ) {
       throw new Error("A possible repair candidate cannot be assessed");
     }
+    const pr = await (sources.pullRequests ?? githubPullRequests()).read(
+      item.repository,
+      item.pullRequest.number,
+    );
+    if (
+      pr.repository.toLowerCase() !== item.repository.toLowerCase() ||
+      pr.number !== item.pullRequest.number || !["open", "closed", "merged"].includes(pr.state)
+    ) throw new Error("A possible repair target cannot be verified");
+    if (pr.state !== "open") continue;
+    if (
+      pr.head !== item.prAction.head || pr.baseBranch !== item.prAction.baseBranch ||
+      (item.prAction.headBranch && pr.headBranch !== item.prAction.headBranch) ||
+      pr.headRepository?.toLowerCase() !== item.repository.toLowerCase()
+    ) continue;
     const workers = record.assignments.filter((other) =>
       other.key.toLowerCase() === item.key.toLowerCase() && other.worker.sessionRef &&
       other.handoffs.some((handoff) => handoff.outcome?.status === "dispatched")
@@ -118,7 +157,7 @@ export async function challengeRepairReassignment(
   const messages = await (sources.messages ?? (() => readHumanMessages(identity, options)))();
   const message = messages.at(-1);
   if (!message) throw new Error("A direct operator reassignment request is required");
-  const eligible = await eligibleRepairs(runId, record, options, sources);
+  const eligible = await eligibleRepairs(runId, record, options, sources, message);
   const selected = requestedRepairReassignment(
     message,
     eligible.map(({ assignment }) => ({
@@ -137,10 +176,7 @@ export async function challengeRepairReassignment(
     options,
     sources.stopped,
   );
-  if (
-    stopped.assignment.prAction?.reviewer.toLowerCase() !== "astra" ||
-    stopped.target.tip !== stopped.assignment.prAction.baseTip
-  ) {
+  if (stopped.assignment.prAction?.reviewer.toLowerCase() !== "astra") {
     throw new Error("The saved independent reviewer is not Astra");
   }
   const [balance, operator] = await Promise.all([
@@ -250,7 +286,7 @@ export async function prepareRepairReassignment(
   if (
     !validSnapshot(snapshot, previous) || snapshot.branchHead !== challenge.target.checkout.head ||
     snapshot.worktreeDigest !== challenge.target.checkout.digest ||
-    snapshot.baseCommit !== previous.prAction.baseTip || snapshot.reviewer !== "Astra" ||
+    snapshot.baseCommit !== challenge.target.tip || snapshot.reviewer !== "Astra" ||
     [...snapshot.contributors].sort().join("\0") !== challenge.contributors.join("\0")
   ) throw new Error("The stopped checkout or review evidence changed");
   const handoffId = crypto.randomUUID(), transferId = crypto.randomUUID();
@@ -292,9 +328,10 @@ export async function prepareRepairReassignment(
     prAction: {
       ...previous.prAction,
       launchConsumed: undefined,
+      baseTip: snapshot.baseCommit,
       worktreeDigest: snapshot.worktreeDigest,
       reviewerTool: "codex",
-      promptDigest: await digest(transferPrompt(previous, handoffId)),
+      promptDigest: await digest(transferPrompt(previous, handoffId, true)),
     },
     allowanceReservation: {
       allowances: ["codex"],
@@ -355,7 +392,7 @@ export async function checkPreparedRepairReassignment(
     previous.prAction?.action !== "repair-base" ||
     current.prAction.head !== previous.prAction.head ||
     current.prAction.baseBranch !== previous.prAction.baseBranch ||
-    current.prAction.baseTip !== previous.prAction.baseTip ||
+    current.prAction.baseTip !== intent.baseCommit ||
     current.prAction.worktreeDigest !== intent.worktreeDigest ||
     previous.worktreeDigest !== intent.worktreeDigest ||
     current.worktree !== intent.worktree || previous.worktree !== intent.worktree ||
@@ -429,7 +466,7 @@ export async function checkPreparedRepairReassignment(
       throw new Error("A later operator message must be reconciled before reassignment");
     }
   }
-  const eligible = await eligibleRepairs(runId, record, options, sources, previous);
+  const eligible = await eligibleRepairs(runId, record, options, sources, matches[0], previous);
   const chosen = requestedRepairReassignment(
     matches[0],
     eligible.map(({ assignment }) => ({

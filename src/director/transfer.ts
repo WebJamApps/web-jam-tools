@@ -227,9 +227,21 @@ export function validSnapshot(value: TransferSnapshot, assignment: Assignment): 
     typeof value.reviewer === "string" && !!value.reviewer.trim();
 }
 
-export function transferPrompt(assignment: Assignment, handoffId: string): string {
+export function transferPrompt(
+  assignment: Assignment,
+  handoffId: string,
+  explicitRepair = false,
+): string {
   const target = assignment.skill === "fix-pr" ? assignment.pullRequest?.number : assignment.number;
   if (!target) throw new Error("The transfer target is missing");
+  if (explicitRepair) {
+    if (assignment.skill !== "fix-pr" || !assignment.worktree) {
+      throw new Error("The reassigned repair checkout is missing");
+    }
+    return `Director handoff: ${handoffId}\n$fix-pr ${
+      assignment.repository.split("/")[1]
+    }#${target}\n\nThe reserved checkout is ${assignment.worktree}. Wait for the coordinator to observe this worker and deliver the verified Director repair target before editing. Continue in that checkout, preserving the branch and findings. Do not reuse session-bound approvals or push; report blocked actions to the coordinator.`;
+  }
   return `Director handoff: ${handoffId}\n$${assignment.skill} ${
     assignment.repository.split("/")[1]
   }#${target}\n\nContinue in the existing worktree, preserving the branch and findings. Do not reuse session-bound approvals; use your own normal permission controls and report blocked actions.`;
@@ -604,7 +616,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   }
   const target = current.skill === "fix-pr" ? current.pullRequest?.number : current.number;
   if (!target) throw new DirectorRefusal("unreadable", "The repair target is missing");
-  const prompt = transferPrompt(current, intent.nextHandoffId);
+  const prompt = transferPrompt(current, intent.nextHandoffId, !!intent.repairReassignment);
   if (current.prAction && await digest(prompt) !== current.prAction.promptDigest) {
     throw new DirectorRefusal("conflict", "The transfer prompt changed");
   }

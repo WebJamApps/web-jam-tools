@@ -11,6 +11,7 @@ Deno.test("only a completed and claimed Luna-to-Terra repair can preserve a reba
     baseBranch: "dev",
     action: "repair-base",
     reviewer: "Astra",
+    reviewerTool: "codex",
     worktree: "/tmp/fix-pr-2330",
     worktreeDigest: digest,
   };

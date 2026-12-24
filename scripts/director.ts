@@ -1079,13 +1079,33 @@ export async function directorCommand(
       reconcileHeldAssignment(rest[0], rest[1], {
         inspect: options.recoveryInspect ?? localRecoverySource(options.director),
         checkPlan: options.checkRecoveryPlan ?? (async (record, key) => {
-          const transfer = record.transferIntents?.some((item) =>
+          const transfer = record.transferIntents?.find((item) =>
             item.assignment.toLowerCase() === key.toLowerCase() &&
             ["intended", "verified"].includes(item.status)
           );
           if (!transfer) return await issueCheck!(record, key);
-          if (
-            !transferPickup || !queue || queue.uncertain !== 0 ||
+          if (!transferPickup || !queue) return false;
+          if (transfer.repairReassignment) {
+            const assignment = record.assignments.find((item) =>
+              item.key.toLowerCase() === key.toLowerCase() &&
+              item.handoffs.at(-1)?.id === transfer.nextHandoffId
+            );
+            const savedItems = (record.reviewQueue as { items?: typeof queue.items } | undefined)
+              ?.items;
+            const matches = (items: typeof queue.items | undefined) =>
+              items?.filter((item) =>
+                assignment?.pullRequest &&
+                item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+                item.number === assignment.pullRequest.number
+              ) ?? [];
+            const savedTarget = matches(savedItems), freshTarget = matches(queue.items);
+            if (
+              savedTarget.length !== 1 || freshTarget.length !== 1 ||
+              ["blocked", "closed"].includes(freshTarget[0].action) ||
+              JSON.stringify(savedTarget[0]) !== JSON.stringify(freshTarget[0])
+            ) return false;
+          } else if (
+            queue.uncertain !== 0 ||
             JSON.stringify((record.reviewQueue as { items?: unknown } | undefined)?.items) !==
               JSON.stringify(queue.items)
           ) return false;

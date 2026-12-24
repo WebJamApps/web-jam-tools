@@ -14,6 +14,7 @@ import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_req
 import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 
 export const RECORD_SCHEMA = 1;
 
@@ -2950,7 +2951,8 @@ export function addTransferIntent(
     const before = previous.prAction, after = request.prAction;
     if (
       !before || !after || request.pullRequest?.number !== previous.pullRequest?.number ||
-      after.head !== before.head || after.baseTip !== before.baseTip ||
+      after.head !== before.head ||
+      after.baseTip !== (intent.repairReassignment ? intent.baseCommit : before.baseTip) ||
       after.headBranch !== before.headBranch || after.baseBranch !== before.baseBranch ||
       after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
       after.action !== before.action || after.reviewer !== before.reviewer ||
@@ -3016,6 +3018,10 @@ export function addTransferIntent(
   ) {
     throw new RecordRuleError("The previous worker turn is unresolved");
   }
+  const claims = explicitRepair ? consumedCheckouts(record, previous) : [];
+  if (explicitRepair && (claims.length !== 1 || !/^[0-9a-f]{40}$/i.test(intent.baseCommit))) {
+    throw new RecordRuleError("The reassigned repair checkout is unverified");
+  }
   const released = endAssignment(
     record,
     intent.assignment,
@@ -3029,6 +3035,33 @@ export function addTransferIntent(
   const current = activeAssignment(next, intent.assignment)!;
   current.worktree = previous.worktree;
   if (previous.pullRequest) current.pullRequest = { ...previous.pullRequest };
+  if (explicitRepair && current.pullRequest) {
+    current.pullRequest.baseBranch = request.prAction!.baseBranch;
+    current.pullRequest.baseTip = intent.baseCommit;
+    if (claims[0].baseTip !== intent.baseCommit) {
+      next.repairCheckouts!.push({
+        ...claims[0],
+        id: crypto.randomUUID(),
+        baseTip: intent.baseCommit,
+      });
+    }
+    const tracked = next.pullRequests?.find((item) =>
+      item.pullRequest.repository.toLowerCase() === current.repository.toLowerCase() &&
+      item.pullRequest.number === current.pullRequest!.number
+    );
+    if (tracked) {
+      if (
+        tracked.pullRequest.state !== "open" ||
+        tracked.pullRequest.head !== request.prAction!.head ||
+        tracked.pullRequest.baseBranch !== request.prAction!.baseBranch
+      ) {
+        throw new RecordRuleError("The tracked pull request changed during reassignment");
+      }
+      tracked.baseTip = intent.baseCommit;
+      delete tracked.obstacle;
+      delete tracked.approval;
+    }
+  }
   next.transferIntents ??= [];
   if (next.transferIntents.some((item) => item.id === intent.id)) {
     throw new RecordRuleError("Transfer id already exists");
