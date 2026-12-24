@@ -302,10 +302,35 @@ export function skillCallIn(message: HumanMessage): CodexSkillCall | null {
   return message.command === false ? null : codexSkillCall(message.text);
 }
 
-/** Whether Josh's words call off the work under way. */
+const BEFORE_STOP =
+  "^(?:(?:yes|no|ok(?:ay)?|actually|sorry|so|and|but|then|just|please|(?:can|could|would|will) you)\\b[\\s,:]*)*";
+const STOPS = new RegExp(
+  `${BEFORE_STOP}(?:cancel|stop|pause|abort|halt|do not continue|don['’]t continue)\\b`,
+  "i",
+);
+/** A later clause that is only a stop. "Stop using mocks" there is about something else. */
+const ONLY_STOPS = new RegExp(
+  `${BEFORE_STOP}(?:(?:cancel|stop|pause|abort|halt|scrap|abandon|end|kill|shut down)` +
+    "(?: (?:it|this|that|everything|all(?: of (?:it|them|this))?|work(?:ing)?|director|" +
+    "(?:the|this|that|my|all) (?:[\\w-]+ ){0,3}(?:run|work|queue|list|request|job|prs|pull requests)))?|" +
+    "call (?:it|this|that|the run|everything) off|call off (?:the|this) (?:run|work)|never ?mind|" +
+    "forget (?:it|that)|scratch that|(?:do not|don['’]t) (?:continue|go on|carry on))" +
+    "(?: (?:please|now|right now|for now|here|today))*$",
+  "i",
+);
+/** "If it fails, stop" does not stop anything yet. */
+const CONDITION = /^(?:if|when|whenever|once|after|unless|until|before|while|as soon as)\b/i;
+
+/** Whether Josh's words call off the work under way, in any clause. */
 export function callsOff(text: string): boolean {
-  return /^(?:(?:yes|please|can you|could you)\b[\s,:]*)*(?:cancel|stop|pause|do not continue|don['’]t continue)\b/i
-    .test(text.trim());
+  if (STOPS.test(text.trim())) return true;
+  return text.split(/[.!?\n]+/).some((sentence) => {
+    const clauses = sentence.replace(/\s+/g, " ").trim()
+      .split(/\s*[,;:()–—]\s*|\s-\s|\s+(?=(?:and|but|so)\s)/i);
+    const until = clauses.findIndex((clause) => CONDITION.test(clause));
+    return clauses.slice(0, until < 0 ? undefined : until)
+      .some((clause) => ONLY_STOPS.test(clause));
+  });
 }
 
 /** Latest typed human skill call; later ordinary human messages do not replace it. */

@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import { readHumanMessages } from "../src/director/human_messages.ts";
+import { callsOff, readHumanMessages } from "../src/director/human_messages.ts";
 import { invocationDigest, limitsPushing, verifyListRequest } from "../src/director/invocation.ts";
 import type { CoordinatorRecord, RunRecord, RunScope } from "../src/director/record.ts";
 import { resumeRun, startOrResumeRun, startRun } from "../src/director/run.ts";
@@ -161,6 +161,62 @@ Deno.test("a later limit on pushing survives a resume and ends with a new list r
     }
   }));
 
+for (const [first, second] of [[SESSION_A, SESSION_B], [SESSION_B, SESSION_A]]) {
+  Deno.test(`every limit stands together, sent in ${first === SESSION_A ? "the old" : "the new"} session first`, () =>
+    withDirectorFixture(async (fx) => {
+      let run = await start(fx);
+      run = await takeOver(fx, run.runId, SESSION_B, "resume");
+      const limits = [
+        "Do not push anything",
+        "Leave PR 12 alone",
+        "Could you please not push PR 13?",
+        "I revoke permission to push",
+      ];
+      for (const [index, text] of limits.entries()) {
+        await fx.human(index % 2 ? second : first, text, later());
+      }
+      assertEquals((await verify(fx, run)).restriction, limits.join("\n"));
+      run = await takeOver(fx, run.runId, SESSION_C, "resume");
+      assertEquals((await verify(fx, run)).restriction, limits.join("\n"));
+      run = await takeOver(fx, run.runId, SESSION_C, LIST);
+      assertEquals((await verify(fx, run)).restriction, undefined);
+      for (const id of [SESSION_A, SESSION_C]) {
+        await fx.human(id, "I changed my mind, cancel the run", later());
+        await assertRejects(() => verify(fx, run), Error, "called off");
+        run = await takeOver(fx, run.runId, SESSION_C, LIST);
+      }
+      await fx.human(SESSION_C, "How is PR 12?", later());
+      assertEquals((await verify(fx, run)).restriction, undefined);
+    }));
+}
+
+Deno.test("a stop counts in any clause, unless it depends on something else", () => {
+  for (
+    const text of [
+      "stop",
+      "please cancel",
+      "I changed my mind, cancel the run",
+      "Thanks for the update. Please stop.",
+      "this is wrong - stop everything",
+      "that is the wrong list; call it off",
+      "ok, never mind",
+      "enough for tonight, pause the pull request work for now",
+      "could you stop the run?",
+    ]
+  ) assertEquals(callsOff(text), true, text);
+  for (
+    const text of [
+      "if CI fails, stop",
+      "when PR 12 is done, stop",
+      "fix the test, stop using mocks",
+      "which PR did you stop at?",
+      "did you cancel the run?",
+      "do not stop",
+      "keep going",
+    ]
+  ) assertEquals(callsOff(text), false, text);
+});
+
 Deno.test("doubtful words about pushing count as a limit, and ordinary replies do not", () => {
   for (
     const text of [
@@ -179,6 +235,15 @@ Deno.test("doubtful words about pushing count as a limit, and ordinary replies d
       "Maria is working on PR 12",
       "How is PR 12? Don't push it.",
       "those branches are mine",
+      "Could you please not push PR 12?",
+      "could you only review PR 12?",
+      "don't push PR 12, ok?",
+      "why not leave PR 12 alone?",
+      "I revoke permission to push",
+      "I take back the approval for PR 12",
+      "I changed my mind",
+      "I am pushing a fix to that branch",
+      "if CI fails, stop",
     ]
   ) assertEquals(limitsPushing(text), true, text);
   for (
@@ -191,6 +256,11 @@ Deno.test("doubtful words about pushing count as a limit, and ordinary replies d
       "how many PRs are left?",
       "is PR 12 ready?",
       "which PR is next",
+      "How is PR 12?",
+      "is PR 12 the only one left?",
+      "can you push PR 12?",
+      "looks good, push it",
+      "I merged PR 12",
     ]
   ) assertEquals(limitsPushing(text), false, text);
 });

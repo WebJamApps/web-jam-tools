@@ -432,7 +432,7 @@ export interface ListRequest {
   digest: string;
   /** The coordinator generation that this request started or took over. */
   generation: number;
-  /** Josh's later words that limit pushing. They stand until he asks for the list again. */
+  /** Each later message of Josh's that limits pushing. All stand until he asks for the list again. */
   restriction?: string;
 }
 
@@ -449,16 +449,28 @@ const HOLDS_BACK = new RegExp(
 );
 /** The same with nothing else named, as in "wait" or "check with me first". */
 const HOLDS_ALL =
-  /^(?:please\s+)?(?:wait|hold|not\s+(?:yet|now)|hands\s+off|careful)\b|\b(?:ask|check\s+with|tell)\s+me\s+(?:first|before)\b|\b(?:only|just)\s+(?:the\s+)?reviews?\b|\breviews?\s+only\b/i;
+  /^(?:please\s+)?(?:wait|hold|not\s+(?:yet|now)|hands\s+off|careful)\b|\b(?:ask|check\s+with|tell)\s+me\s+(?:first|before)\b|\b(?:only|just)\s+(?:the\s+)?reviews?\b|\breviews?\s+only\b|\b(?:revok|withdr[ae]w|rescind|retract)\w*|\btak(?:e|ing)\s+(?:\w+\s+){0,3}back\b|\bchang\w+\s+my\s+mind\b|\bsecond\s+thoughts?\b|\bno\s+longer\b|^(?:if|when|once|after|unless|until|before)\b.*\b(?:stop|cancel|pause|halt|wait|hold)\b/i;
+/** Asks for information. "Could you leave PR 12 alone?" and "don't push, ok?" give instructions. */
+const ASKS =
+  /^(?:(?:and|but|so|ok(?:ay)?|thanks)[\s,]+)*(?:how|what|which|where|who|when|why|is|are|was|were|did|does|has|have)\b[^]*\?\s*$/i;
+const REFUSES =
+  /(?<![\w-])(?:not|\w+n['’]?t|cannot|never|without|stop\w*|avoid|hold|wait|skip|leave|keep|except)(?![\w-])/i;
+/** Words about publishing itself, and the ways to allow it, as in "yes, push PR 12". */
+const PUBLISHES = /(?<![\w-])(?:force[\s-]*)?(?:push|rebas|publish)\w*/i;
+const ALLOWS =
+  /^\s*(?:(?:yes|ok(?:ay)?|sure|great|good|thanks|please|now|then|and|first|next|go\s+ahead(?:\s+and)?|you\s+(?:can|may)|(?:can|could|would|will)\s+you)[\s,:]+)*(?:force[\s-]*)?(?:push|rebase|publish)\b/i;
 
 /**
  * Whether Josh's later words may limit what the list request allows. Doubtful words count, because
- * a push that Josh did not want costs more than a question. A question on its own limits nothing.
+ * a push that Josh did not want costs more than a question. So a statement about publishing limits
+ * it unless it allows it, and only a plain question about the work limits nothing.
  */
 export function limitsPushing(text: string): boolean {
   return text.split(/(?<=[.!?;\n])\s+/).some((sentence) =>
     HOLDS_ALL.test(sentence) ||
-    (!/\?\s*$/.test(sentence) && PUSHING.test(sentence) && HOLDS_BACK.test(sentence))
+    (PUSHING.test(sentence) && (ASKS.test(sentence) ? REFUSES : HOLDS_BACK).test(sentence)) ||
+    (PUBLISHES.test(sentence) && !ASKS.test(sentence) &&
+      !sentence.split(/,|\band\b/i).some((clause) => ALLOWS.test(clause)))
   );
 }
 
@@ -536,13 +548,13 @@ export async function verifyListRequest(
   throw new Error("The original pull request list request cannot be found");
 }
 
-/** Refuse work that Josh called off after his latest request, and return any limit on pushing. */
+/** Refuse work that Josh called off after his latest request, and return every limit on pushing. */
 function laterLimit(
   sessions: Map<string, HumanMessage[]>,
   requestedAt: string,
   controlledAt: string,
 ): string | undefined {
-  let restriction: string | undefined;
+  const limits: { at: number; text: string }[] = [];
   for (const messages of sessions.values()) {
     for (const message of saidToDirector(messages)) {
       const at = Date.parse(message.timestamp);
@@ -551,8 +563,9 @@ function laterLimit(
       if (at >= Date.parse(controlledAt) && callsOff(text)) {
         throw new Error("Josh called off this pull request run after his latest request");
       }
-      if (limitsPushing(text)) restriction = message.text;
+      if (limitsPushing(text)) limits.push({ at, text: message.text });
     }
   }
-  return restriction;
+  // A narrower limit never replaces an earlier one, whichever session it was sent in.
+  return limits.sort((a, b) => a.at - b.at).map(({ text }) => text).join("\n") || undefined;
 }
