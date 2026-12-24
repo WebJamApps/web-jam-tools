@@ -960,7 +960,10 @@ export async function verifyPrRepairTarget(
     throw new DirectorRefusal("conflict", "The verified coordinator does not own this active run");
   }
   const initialAssignment = activeAssignment(initialRecord, key);
-  const observedSession = observedRepairWorkerSession(initialAssignment, true);
+  const observedSession = observedRepairWorkerSession(
+    initialAssignment,
+    initialRecord.coordinator,
+  );
   if (
     !initialAssignment || initialAssignment.skill !== "fix-pr" ||
     initialAssignment.handoffs.at(-1)?.id !== handoffId ||
@@ -1064,7 +1067,10 @@ export async function verifyPrRepairTarget(
       );
     }
     const currentAssignment = activeAssignment(currentRecord, key);
-    const currentSession = observedRepairWorkerSession(currentAssignment, true);
+    const currentSession = observedRepairWorkerSession(
+      currentAssignment,
+      currentRecord.coordinator,
+    );
     if (
       !currentAssignment || !currentSession || currentSession !== observedSession ||
       currentAssignment.handoffs.at(-1)?.id !== handoffId || !currentAssignment.pullRequest
@@ -1121,7 +1127,8 @@ export async function verifyPrRepairTarget(
     !("record" in saved) || saved.record.status !== "active" ||
     saved.record.coordinator.sessionId !== verifiedTarget.coordinatorSessionId ||
     saved.record.coordinator.generation !== verifiedTarget.coordinatorGeneration ||
-    !assignment || observedRepairWorkerSession(assignment, true) !== verifiedTarget.workerSession ||
+    !assignment || observedRepairWorkerSession(assignment, saved.record.coordinator) !==
+      verifiedTarget.workerSession ||
     JSON.stringify(assignment.handoffs.at(-1)?.verifiedTarget) !== JSON.stringify(verifiedTarget)
   ) {
     throw new DirectorRefusal("conflict", "The verified repair target changed before delivery");
@@ -1162,8 +1169,9 @@ export async function deliverPrRepairTarget(
 > {
   const { director } = options;
   const saved = await readRun(runId, director);
-  const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
-  const session = observedRepairWorkerSession(assignment, true);
+  const run = "record" in saved ? saved.record : undefined;
+  const assignment = run && activeAssignment(run, key);
+  const session = observedRepairWorkerSession(assignment, run?.coordinator);
   const cli = assignment?.worker.tool === "codex" && session !== undefined &&
     await startedByCodexExec(session, director?.env).catch(() => false);
   if (

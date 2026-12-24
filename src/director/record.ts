@@ -634,13 +634,14 @@ export function activeAssignment(record: RunRecord, key: string): Assignment | u
 
 /**
  * The observed worker session for an active `fix-pr` handoff.
- * A native Codex worker must be dispatched through `observe-codex`; a live PR worker that Director
- * launched itself may also be verified once its consumed launch has recorded `handoff.started` when
- * `allowStarted` is explicitly enabled for pre-edit target verification.
+ * A native Codex worker must be dispatched through `observe-codex`. A live PR worker that Director
+ * launched itself may also be verified, before any edit, once its consumed launch has recorded
+ * `handoff.started`. A caller allows that by naming the run's coordinator, because Director
+ * launches a Codex worker itself only for Claude Code.
  */
 export function observedRepairWorkerSession(
   assignment: Assignment | undefined,
-  allowStarted = false,
+  startedUnder?: Pick<CoordinatorRecord, "tool">,
 ): string | undefined {
   if (!assignment || assignment.skill !== "fix-pr") return undefined;
   if (assignment.status === "dispatched" && assignment.worker.sessionRef?.trim()) {
@@ -648,7 +649,8 @@ export function observedRepairWorkerSession(
   }
   const latest = assignment.handoffs.at(-1);
   if (
-    allowStarted && assignment.status === "intended" && assignment.targetKind === "pr" &&
+    startedUnder && assignment.status === "intended" && assignment.targetKind === "pr" &&
+    (assignment.worker.tool !== "codex" || startedUnder.tool === "claude-code") &&
     assignment.prAction?.launchConsumed === true && !latest?.outcome &&
     latest?.started?.sessionRef?.trim() &&
     latest.started.reportedModel === assignment.worker.model
@@ -2469,7 +2471,7 @@ export function setVerifiedRepairTarget(
   }
   const assignment = activeAssignment(next, key);
   const handoff = assignment?.handoffs.at(-1);
-  const observedSession = observedRepairWorkerSession(assignment, true);
+  const observedSession = observedRepairWorkerSession(assignment, next.coordinator);
   if (
     !assignment || assignment.skill !== "fix-pr" || !handoff || handoff.id !== handoffId ||
     !observedSession || observedSession !== target.workerSession ||

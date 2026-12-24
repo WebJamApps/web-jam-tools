@@ -352,14 +352,21 @@ Deno.test("repair authority enforces coordinator generation, recovery holds and 
     sessionRef: "codex-unobserved",
     reportedModel: "gpt-6.1-terra",
   };
-  assertThrows(() =>
-    verifyRepairAssignment(codexIntended, { ...target, assignmentKind: "pr" }, {
+  const admit = (run: typeof codexIntended, allowStartedPrWorker = true) =>
+    verifyRepairAssignment(run, { ...target, assignmentKind: "pr" }, {
       ...identity,
       coordinatorGeneration: 1,
       workerSession: "codex-unobserved",
-      allowStartedPrWorker: true,
-    })
-  );
+      allowStartedPrWorker,
+    });
+  assertThrows(() => admit(codexIntended));
+  // Under Claude Code, Director starts the worker itself, so its recorded start is an observation.
+  const launched = structuredClone(codexIntended);
+  launched.coordinator.tool = "claude-code";
+  admit(launched);
+  assertThrows(() => admit(launched, false));
+  delete launched.assignments[0].handoffs[0].started;
+  assertThrows(() => admit(launched));
 });
 
 Deno.test("bound repair target rejects every single-field mismatch and conflicting pair across all dimensions", () => {
