@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { codexSkillCall } from "../hooks/lib/codex_session_reader.ts";
-import { invocationMatchesScope, unsupportedEpicRepository } from "../src/director/invocation.ts";
+import { epicRepositories, invocationMatchesScope } from "../src/director/invocation.ts";
 import {
   parsePullRequestInvocation,
   PullRequestRefusal,
@@ -155,6 +155,20 @@ const REFUSED: [string, string][] = [
   ["$director review the pull requests in web-jam-tools for this epic", "does not name"],
   ["$director only the pull requests for the epic", "does not name"],
   ["$director just the PRs linked to this epic", "does not name"],
+  // An Epic, or a label with that name, that filters the list does not describe an Epic.
+  ["$director pull requests labeled epic in web-jam-tools", "Which repository do you mean?"],
+  ["$director pull requests WebJamTools epic 2352 only", '"epic 2352 only"'],
+  ["$director the Web Jam Tools pull requests epic 2352 only", '"epic 2352 only"'],
+  ["$director pull requests in web-jam-tools labeled epic", '"labeled epic"'],
+  ["$director the pull requests tagged epic", "Which repository do you mean?"],
+  ["$director pull requests epic 2352", "Which repository do you mean?"],
+  ["$director pull request labeled epic in web-jam-tools", "does not name"],
+  ["$director the pull request linked to epic 2352", "does not name"],
+  ["$director only pull requests labeled epic", "does not name"],
+  ["$director just the PRs marked epic 2352", "does not name"],
+  ["$director epic pull requests in web-jam-tools", "does not name"],
+  ["$director epic 2352's pull requests", "does not name"],
+  ["$director the epic’s open PRs in web-jam-tools", "does not name"],
   [`$director ${LIST} ${LIST}`, "second link"],
   ["$director prs web-jam-tools -- let the other session do half", "let the other session"],
   ["$director prs web-jam-tools -- I want another session to do it", "I want another session"],
@@ -258,6 +272,9 @@ Deno.test("an Epic can still be described by the pull requests it concerns", () 
       "the pull request review epic in web-jam-tools",
       "work on the pull request epic",
       "the epic for pull requests in web-jam-tools",
+      "the pull request review epic",
+      "the pull request review and repair epic",
+      "Director pull request repairs for the epic",
     ]
   ) assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
   assertEquals(invocationMatchesScope(`epic ${LIST}`, EPIC_SCOPE), false);
@@ -286,9 +303,15 @@ Deno.test("an Epic request keeps the owner and repository that Josh typed", () =
         ["epic Other/web-jam-tools#2352", "Other/web-jam-tools"],
         ["epic 2352 in web-jam-tools-extra, please", "web-jam-tools-extra"],
         ["epic 2352 in Web Jam Toolbox", "Web Jam Toolbox"],
+        ["epic 2352 in the web-jam-tools-extra", "web-jam-tools-extra"],
+        ["epic 2352 for the web-jam-tools-extra", "web-jam-tools-extra"],
+        ["epic 2352 web-jam-tools-extra", "web-jam-tools-extra"],
+        ["epic 2352 in the web-jam-toolbox", "web-jam-toolbox"],
+        ["the epic about reviews in web-jam-tools-extra", "web-jam-tools-extra"],
+        ["the epic about reviews in WebJamApps/unknown", "WebJamApps/unknown"],
       ]
     ) {
-      assertEquals(unsupportedEpicRepository(args), named, args);
+      assertEquals(epicRepositories(args).unsupported, named, args);
       assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
       await fx.invocation(SESSION_A, args);
       await assertRejects(start, Error, `Which repository do you mean? Director does not`, args);
@@ -311,11 +334,81 @@ Deno.test("an Epic request keeps the owner and repository that Josh typed", () =
         "epic CI/CD cleanup in the coordinator",
         "the epic in the design about src/director and tests",
         "epic for ~/WebJamApps/web-jam-tools hooks",
+        "epic 2352 on the step-by-step guide",
+        "epic about a follow-up in the front-end",
       ]
     ) {
-      assertEquals(unsupportedEpicRepository(args), undefined, args);
+      assertEquals(epicRepositories(args).unsupported, undefined, args);
       assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
     }
+  }));
+
+Deno.test("an Epic run starts only in the repository that the request names", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
+    const back = "WebJamApps/web-jam-back";
+    const start = () => directorCommand(["start-epic", TOOLS, "2352", "Epic"], { director });
+    for (
+      const args of [
+        `epic 2352 in https://github.com/${back}`,
+        `epic 2352 in https://github.com/${back}.git`,
+        `epic 2352 in https://github.com/${back}/tree/dev`,
+        "please work on epic 2352 in Web Jam Back",
+        `epic 2352 from ${back}`,
+        "epic 2352 for web-jam-back",
+        "epic 2352: web-jam-back",
+        "epic 2352 — Web Jam Back",
+        "epic 2352 (web-jam-back)",
+        "epic 2352\nin web-jam-back",
+        "epic 2352 that lives in web-jam-back",
+        `epic 2352 please https://github.com/${back}`,
+        `epic http://github.com/${back}/issues/2352`,
+        `epic github.com/${back}/issues/2352`,
+        `epic 2352 (${back}#2352)`,
+        "the Web Jam Back epic 2352",
+        "in web-jam-back, work on epic 2352",
+      ]
+    ) {
+      assertEquals(epicRepositories(args), { named: [back] }, args);
+      assertEquals(invocationMatchesScope(args, { ...EPIC_SCOPE, repository: back }), true, args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
+      await fx.invocation(SESSION_A, args);
+      await assertRejects(start, Error, `names ${back} but the command names ${TOOLS}`, args);
+    }
+    // Two repositories, or another Epic's number behind a polite opening or an unusual link.
+    for (
+      const [args, reason] of [
+        ["epic 2352 in web-jam-tools and web-jam-back", `names ${back}`],
+        ["epic 2352 in the web-jam-tools repo, JaMmusic", "names WebJamApps/JaMmusic"],
+        ["please work on epic 2999 in web-jam-tools", "contradicts this run"],
+        [`epic http://github.com/${TOOLS}/issues/99`, "contradicts this run"],
+        ["epic 2352 (Other/unknown#2352)", "contradicts this run"],
+        ["the coordinator epic (web-jam-tools#99)", "contradicts this run"],
+        ["please work on urgent issues in web-jam-tools", "contradicts this run"],
+      ]
+    ) {
+      await fx.invocation(SESSION_A, args);
+      await assertRejects(start, Error, reason, args);
+    }
+    assertEquals(await listRuns(director), []);
+
+    const matching = `please work on epic 2352 in https://github.com/${TOOLS}`;
+    for (
+      const args of [
+        matching,
+        "epic 2352 from WebJamApps/web-jam-tools",
+        "the Web Jam Tools epic 2352",
+        "epic 2352 in web-jam-tools covering the hooks in web-jam-back",
+      ]
+    ) {
+      assertEquals(epicRepositories(args), { named: [TOOLS] }, args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
+    }
+    await fx.invocation(SESSION_A, matching);
+    const run = await start() as RunRecord;
+    assertEquals(run.scope, { kind: "epic", repository: TOOLS, epic: 2352, goal: "Epic" });
+    assertEquals((await listRuns(director)).length, 1);
   }));
 
 Deno.test("a quoted transcript or discussion is not a request", () => {

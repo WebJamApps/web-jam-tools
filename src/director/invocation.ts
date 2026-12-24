@@ -6,6 +6,7 @@ import { ACTIVE_REPOS, REPO_OWNER } from "../shared/repos.ts";
 import {
   concernsPullRequests,
   leadingRepository,
+  OPENING,
   parsePullRequestInvocation,
   quotesDirectorCommand,
 } from "./pull_request_invocation.ts";
@@ -59,43 +60,118 @@ export function sameInvocation(a: DirectorInvocation, b: DirectorInvocation): bo
     a.timestamp === b.timestamp && a.digest === b.digest;
 }
 
+const LINK_START = "<?(?:(?:https?:\\/\\/)?(?:www\\.)?github\\.com\\/)?";
 /** Words after "epic 2352 in" that say how to work it, not where it is. */
 const NOT_A_PLACE = /^(?:full|order|parallel|progress|sequence|turn)\b/i;
+/** What directly follows the Epic or its number. */
 const EPIC_PLACE = new RegExp(
-  "\\bepic(\\s+#?\\d+)?[\\s,]+(?:(?:(in|from|at)|for|on|of)\\s+)?(the\\s+)?" +
-    "<?(?:(?:https?:\\/\\/)?(?:www\\.)?github\\.com\\/)?(\\S.*)",
+  "\\bepic(\\s+#?\\d+)?[\\s,:([–—-]+(?:(?:(in|from|at|within|inside|under)|for|on|of)\\s+)?(the\\s+)?" +
+    `${LINK_START}(\\S.*)`,
   "is",
 );
+/** A place that stands further on, as in "the epic about reviews in web-jam-back". */
+const LATER_PLACE = new RegExp(
+  `\\b(?:in|from|at|within|inside|under|on)\\s+(?:the\\s+)?${LINK_START}(?=\\S)`,
+  "gi",
+);
+/** Another repository beside the first one, as in "web-jam-tools and web-jam-back". */
+const ALSO_PLACE = new RegExp(
+  `^(?:\\s+repo(?:sitory)?\\b)?\\s*(?:[,&+/]|\\b(?:and|or|plus)\\b)[\\s,]*(?:(?:and|or|plus|also)\\s+)*` +
+    `(?:(?:in|from|at|for|on)\\s+)?(?:the\\s+)?${LINK_START}(?=\\S)`,
+  "i",
+);
+
+/** The supported repository at the start of `text`, also when an issue, path or `.git` follows. */
+function repositoryAt(text: string): { repository: string; rest: string } | null {
+  const named = leadingRepository(text);
+  if (named) return named;
+  const match = /^(?:([\w.-]+)\/)?([\w-]+)(?:\.git)?(?![\w-]|\.\w)/.exec(text);
+  const repo = ACTIVE_REPOS.find((item) => item.toLowerCase() === match?.[2].toLowerCase());
+  if (!match || !repo || (match[1] && match[1].toLowerCase() !== REPO_OWNER.toLowerCase())) {
+    return null;
+  }
+  return {
+    repository: `${REPO_OWNER}/${repo}`,
+    rest: text.slice(match[0].length).replace(/^[/#][^\s,;)>\]]*/, ""),
+  };
+}
+
+/** A name that extends a supported one or has its form, such as "web-jam-tools-extra". */
+function resemblesRepository(text: string): string | undefined {
+  const name = /^[\w-]+(?:\.[\w-]+)*/.exec(text)?.[0] ?? "";
+  const plain = (value: string) => value.replace(/[-_.]/g, "").toLowerCase();
+  return /^web-jam-\w/i.test(name) || ACTIVE_REPOS.some((repo) => plain(name).includes(plain(repo)))
+    ? name
+    : undefined;
+}
 
 /**
- * The repository that an Epic request names but Director does not support, such as another owner's
- * copy. Josh has to say which one he means. A free-text description names none.
+ * The repositories that an Epic request names as the Epic's own. A supported one has its canonical
+ * name, and `unsupported` is one that Director does not have, such as another owner's copy. A
+ * free-text description names none.
  */
-export function unsupportedEpicRepository(args: string): string | undefined {
-  const supported = new Set(ACTIVE_REPOS.map((repo) => repo.toLowerCase()));
-  // Another owner's copy of a supported repository is never a description, wherever it stands.
+export function epicRepositories(args: string): { named: string[]; unsupported?: string } {
+  const elsewhere: string[] = [];
   for (
-    const [, owner, repo] of args.matchAll(
-      /(?:^|[\s("'`<,]|github\.com\/)(?!(?:www\.)?github\.com\/)([\w.-]+)\/([\w-]+(?:\.[\w-]+)*)/gi,
+    const match of args.matchAll(
+      /(?<=^|[\s("'`<,[]|github\.com\/)(?!(?:www\.)?github\.com\/)([\w.-]+)\/([\w-]+(?:\.[\w-]+)*)/gi,
     )
   ) {
-    if (supported.has(repo.toLowerCase()) && owner.toLowerCase() !== REPO_OWNER.toLowerCase()) {
-      return `${owner}/${repo}`;
-    }
+    const [name, owner, repo] = match;
+    const supported = repositoryAt(args.slice(match.index, match.index + 200));
+    if (supported) elsewhere.push(supported.repository);
+    else if (
+      owner.toLowerCase() === REPO_OWNER.toLowerCase() ||
+      repositoryAt(repo.replace(/\.git$/i, ""))
+    ) return { named: [], unsupported: name };
   }
   const place = EPIC_PLACE.exec(args);
-  if (!place) return;
-  const [, number, inside, article, rest] = place;
-  // A supported name, or an issue that the scope check compares itself.
-  if (leadingRepository(rest) || /^[\w.-]+\/[\w.-]+(?:#|\/(?:issues|pull)\/)\d/.test(rest)) return;
-  const name = /^[\w.-]+\/[\w.-]*\w/.exec(rest)?.[0];
-  if (name && (inside || (number && /^[\s.,;:!?)>/]*$/.test(rest.slice(name.length))))) return name;
-  // "epic 2352 in unknown-repo" names a place, but "in the design" describes one.
-  const words = /^[^,;:!?()\n]*?(?=\.(?:\s|$)|\s-|[,;:!?()\n]|$)/.exec(rest)?.[0].trim() ?? "";
-  return number && inside?.toLowerCase() === "in" && !NOT_A_PLACE.test(rest) &&
+  if (place) {
+    const [, number, inside, article, rest] = place;
+    const named: string[] = [];
+    for (let next = repositoryAt(rest); next;) {
+      named.push(next.repository);
+      const also = ALSO_PLACE.exec(next.rest);
+      next = also && repositoryAt(next.rest.slice(also[0].length));
+    }
+    if (named.length) return { named };
+    const similar = resemblesRepository(rest);
+    if (similar) return { named, unsupported: similar };
+    const name = /^[\w.-]+\/[\w.-]*\w/.exec(rest)?.[0];
+    if (
+      name && !/^(?:#|\/(?:issues|pull)\/)\d/.test(rest.slice(name.length)) &&
+      (inside || (number && /^[\s.,;:!?)>/]*$/.test(rest.slice(name.length))))
+    ) return { named, unsupported: name };
+    // "epic 2352 in unknown-repo" names a place, but "in the design" describes one.
+    const words = /^[^,;:!?()\n]*?(?=\.(?:\s|$)|\s-|[,;:!?()\n]|$)/.exec(rest)?.[0].trim() ?? "";
+    if (
+      number && inside?.toLowerCase() === "in" && !NOT_A_PLACE.test(rest) &&
       (!article || /\brepo(?:sitory)?$/i.test(words))
-    ? words
-    : undefined;
+    ) return { named, unsupported: words };
+  }
+  // "the web-jam-back epic", or a place that the description names later.
+  const first = repositoryAt(args.trim().replace(OPENING, ""));
+  if (first) return { named: [first.repository] };
+  for (const match of args.matchAll(LATER_PLACE)) {
+    const start = match.index + match[0].length, text = args.slice(start, start + 200);
+    const later = repositoryAt(text);
+    if (later) elsewhere.push(later.repository);
+    else {
+      const similar = resemblesRepository(text);
+      if (similar) return { named: [], unsupported: similar };
+    }
+  }
+  return { named: [...new Set(elsewhere)] };
+}
+
+/** Why an Epic request cannot start or own a run in `repository`, or nothing when it can. */
+export function epicRepositoryProblem(args: string, repository: string): string | undefined {
+  const { named, unsupported } = epicRepositories(args);
+  if (unsupported) {
+    return `Which repository do you mean? Director does not support "${unsupported}"`;
+  }
+  const other = named.find((name) => name.toLowerCase() !== repository.toLowerCase());
+  return other && `The request names ${other} but the command names ${repository}`;
 }
 
 /** Reject explicit contradictions without guessing what a free-text Epic description means. */
@@ -112,7 +188,7 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
   }
   // A pull request list, even one that cannot be read, never starts an Epic or Urgent run.
   if (concernsPullRequests(args)) return false;
-  if (scope.kind === "epic" && unsupportedEpicRepository(args)) return false;
+  if (scope.kind === "epic" && epicRepositoryProblem(args, scope.repository)) return false;
   if (scope.kind === "urgent" && scope.selection) {
     // The saved filter and worker restriction must be exactly what the human typed.
     try {
@@ -126,10 +202,7 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
     }
   }
   const text = args.trim().toLowerCase();
-  const leading = text.replace(
-    /^(?:(?:work on|work|run|start|coordinate)\s+)?(?:(?:the|an?|that)\s+)?/,
-    "",
-  );
+  const leading = text.replace(OPENING, "");
   const urgent = /^urgent(?:\s+issues?)?(?:\s|$)/.test(leading);
   const epic = /^epic(?:\s|$)/.test(leading);
   if (
@@ -149,28 +222,22 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
     ) return false;
   }
   const urls = text.matchAll(
-    /https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/issues\/([1-9][0-9]*)(?=$|[\s/?#.,;!])/g,
+    /(?<![\w.-])(?:www\.)?github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/issues\/([1-9][0-9]*)(?!\d)/g,
   );
   for (const url of urls) {
     if (url[1] !== expected || (scope.kind === "epic" && Number(url[2]) !== scope.epic)) {
       return false;
     }
   }
-  const epicNumber = /^epic\s+#?([1-9][0-9]*)(?=$|[\s,.;!?])/.exec(leading)?.[1];
+  const epicNumber = /\bepic\s+#?([1-9][0-9]*)(?![\w-])/.exec(text)?.[1];
   if (epicNumber && scope.kind === "epic" && Number(epicNumber) !== scope.epic) return false;
   const refs = [
-    ...text.matchAll(/(?:^|\s)([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?#([1-9][0-9]*))(?=$|[\s,.;!?])/g),
+    ...text.matchAll(/(?<![\w./#-])([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?#([1-9][0-9]*))(?![\w-])/g),
   ];
   for (const ref of refs) {
     const named = ref[1].slice(0, ref[1].lastIndexOf("#"));
     if (named !== expected && named !== short) return false;
     if (scope.kind === "epic" && Number(ref[2]) !== scope.epic) return false;
-  }
-  if (epic) {
-    const named = leadingRepository(
-      leading.replace(/^epic\s+(?:#?\d+[\s,]+)?(?:in\s+)?(?:the\s+)?/, ""),
-    );
-    if (named && named.repository.toLowerCase() !== expected) return false;
   }
   return true;
 }

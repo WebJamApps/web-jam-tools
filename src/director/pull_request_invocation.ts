@@ -25,7 +25,8 @@ function refuse(reason: string): never {
 }
 
 const NOUN = "(?:prs|pull[\\s-]+requests)";
-const OPENING =
+/** Polite words, a verb to work and articles, which every mode ignores at the start. */
+export const OPENING =
   /^(?:(?:please|can\s+you|could\s+you|would\s+you)[\s,]+)*(?:(?:work\s+(?:on|through)|go\s+through|work|run|start|coordinate)\s+)?(?:(?:the|all|every|open|an?|that|my|our)\s+)*/i;
 const LINK = /^<?((?:https?:\/\/|www\.|github\.com\/)[^\s<>]*)>?/i;
 
@@ -65,27 +66,43 @@ export function quotesDirectorCommand(args: string): boolean {
   return /(?:^|[\s"'`“‘(<>*])[$/]director\b/i.test(args);
 }
 
+/**
+ * What the work on pull requests can be about when it describes an Epic. Any other word before
+ * "epic", such as "labeled" or a repository's name, selects pull requests.
+ */
+const EPIC_TOPIC = "(?:author|automation|check|cleanup|command|coordination|coordinator|" +
+  "description|discovery|draft|fix|fixing|follow-up|handling|handoff|history|intake|invocation|" +
+  "launch|maintenance|management|merge|merging|order|ordering|parser|parsing|pipeline|planning|" +
+  "process|publishing|queue|readiness|rebase|rebasing|recovery|refresh|repair|repairing|request|" +
+  "review|reviewer|reviewing|routing|scheduling|skill|support|tooling|tracking|watcher|wording|" +
+  "work|workflow)s?";
 /** The pull requests describe an Epic here, as in "the pull request review epic". */
-const DESCRIBES_EPIC =
-  /^(?:prs?|pull[\s-]+requests?)(?:\s+(?!(?:for|in|of|on|under|from|to|with|by|about|the|this|that|an?|my|our|any|each)\b)\w+){0,2}\s+epic\b/i;
-
-/** The Epic only selects pull requests here, as in "the pull requests linked to this epic". */
-const SELECTED_BY_EPIC =
-  /^(?:prs|pull[\s-]+requests)\s+(?:\w+\s+)?(?:for|in|of|on|under|from|to|with)\s+(?:(?:the|this|that|an?|my|our)\s+)?epic\b/i;
+const DESCRIBES_EPIC = new RegExp(
+  `^(?:pr|pull[\\s-]+request)(?:\\s+(?:and\\s+)?${EPIC_TOPIC}){0,3}\\s+epic\\b`,
+  "i",
+);
+/** An Epic selects pull requests here: "pull requests labeled epic", "the epic's open PRs". */
+const SELECTED_BY_EPIC = /^(?:prs?|pull[\s-]+requests?)\b[^.;!?\n]*\bepics?\b/i;
+const EPIC_SELECTS =
+  /\bepics?(?:['’]s)?(?:\s+#?\d+(?:['’]s)?)?\s+(?:(?:open|draft|linked|labell?ed)\s+)*(?:prs|pull[\s-]+requests)\b/i;
 
 /**
  * True when the request concerns pull requests, readable or not, so no other mode may use it. What
  * the request opens with decides that. An Epic named in a later qualifier does not.
  */
 export function concernsPullRequests(args: string): boolean {
-  if (/\/pulls(?![\w-])/i.test(args)) return true;
+  if (/\/pulls(?![\w-])/i.test(args) || EPIC_SELECTS.test(args)) return true;
   const body = args.trim().replace(OPENING, "");
   if (/^epic\b/i.test(body)) return false;
   if (/^prs\b/i.test(body) || /\/pull\/\d/i.test(args)) return true;
   const mention = /\b(?:prs?|pull[\s-]+requests?)\b/i.exec(body);
-  if (!mention || DESCRIBES_EPIC.test(body.slice(mention.index))) return false;
+  if (!mention) return false;
+  const text = body.slice(mention.index);
+  if (DESCRIBES_EPIC.test(text)) return false;
   if (new RegExp(`^${NOUN}\\b`, "i").test(body)) return true;
-  if (SELECTED_BY_EPIC.test(body.slice(mention.index))) return true;
+  // "Director pull request repairs for the epic" describes work. A list, or one that the request
+  // opens with, is what the Epic selects.
+  if ((mention.index === 0 || /s$/i.test(mention[0])) && SELECTED_BY_EPIC.test(text)) return true;
   const epic = body.search(/\bepic\b/i);
   return (epic < 0 || epic > mention.index) && mentionedRepositories(args).length > 0;
 }
