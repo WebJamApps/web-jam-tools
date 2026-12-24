@@ -571,7 +571,14 @@ export interface RunRecord {
   >;
   prRecoveryDecisions?: PrRecoveryDecision[];
   coordinatorAlerts?: Array<
-    { id: string; sessionId: string; observedAt: string; resetAt?: string; displayedAt?: string }
+    {
+      id: string;
+      sessionId: string;
+      observedAt: string;
+      resetAt?: string;
+      phonedAt?: string;
+      displayedAt?: string;
+    }
   >;
   /** Fields owned by later steps (wait deadline, alerts, usage limits) are kept on rewrite. */
   [key: string]: unknown;
@@ -1588,6 +1595,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       text(item.sessionId, `coordinatorAlerts[${index}].sessionId`);
       text(item.observedAt, `coordinatorAlerts[${index}].observedAt`);
       optionalText(item.resetAt, `coordinatorAlerts[${index}].resetAt`);
+      optionalText(item.phonedAt, `coordinatorAlerts[${index}].phonedAt`);
       optionalText(item.displayedAt, `coordinatorAlerts[${index}].displayedAt`);
     });
   }

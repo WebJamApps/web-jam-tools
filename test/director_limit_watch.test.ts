@@ -1,9 +1,9 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals } from "@std/assert";
 import { readClaudeRecord } from "../src/director/claude_session.ts";
 import {
   claudeLimitEvent,
+  coordinatorAlert,
   limitEvent,
-  showCoordinatorAlert,
   watchCoordinatorLimit,
 } from "../src/director/limit_watch.ts";
 import { startOrResumeRun, startRun } from "../src/director/run.ts";
@@ -182,21 +182,73 @@ Deno.test("only the limit that ended a Claude Code session's newest reply counts
     assertEquals(await event(true), undefined);
   }));
 
-Deno.test("a coordinator alert names its tool, and the phone follows the laptop alert", async () => {
-  const sent: string[] = [];
-  const send = {
-    local: (message: string) => Promise.resolve(void sent.push(message)),
-    phone: (tool: string) => Promise.resolve(void sent.push(tool)),
-  };
-  await showCoordinatorAlert("run-1", "claude-code", send);
-  await showCoordinatorAlert("run-2", "codex", send);
-  assertEquals(sent.map((line) => /Claude Code|Codex|^[a-z-]+$/.exec(line)?.[0]), [
-    "Claude Code",
-    "claude-code",
-    "Codex",
-    "codex",
-  ]);
-  const failed = { ...send, local: () => Promise.reject(new Error("no terminal")) };
-  await assertRejects(() => showCoordinatorAlert("run-3", "codex", failed), Error, "no terminal");
-  assertEquals(sent.length, 4);
-});
+for (const tool of ["codex", "claude-code"] as const) {
+  Deno.test(`a failed laptop alert does not hold back or repeat the phone alert (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const claude = new ClaudeSession(fx, SESSION_A);
+      const started = new Date("2026-12-18T12:00:00.000Z");
+      const at = "2026-12-18T17:00:00.000Z";
+      if (tool === "codex") await fx.session(SESSION_A);
+      else await claude.start("epic 2352");
+      const options = tool === "codex"
+        ? fx.options(SESSION_A, { now: () => started })
+        : claude.options({ now: () => started });
+      const run = await startRun(EPIC_SCOPE, options);
+      if (tool === "claude-code") await limited(claude, at);
+      const codexLimit = JSON.stringify({
+        type: "event_msg",
+        timestamp: at,
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            primary: { used_percent: 100, resets_at: Date.parse("2026-12-18T20:00:00Z") / 1000 },
+            secondary: null,
+          },
+        },
+      });
+      const sent: string[] = [];
+      let laptop = false, phone = false;
+      const channels = coordinatorAlert(run.runId, tool, {
+        local: (message) => {
+          sent.push(/Claude Code|Codex/.exec(message)![0]);
+          return laptop ? Promise.resolve() : Promise.reject(new Error("no terminal"));
+        },
+        phone: (name) => {
+          sent.push(name);
+          return phone ? Promise.resolve() : Promise.reject(new Error("no network"));
+        },
+      });
+      // Each call is a new watcher. It stops at its second wait, so it tries the alert twice.
+      const watch = () => {
+        let waits = 0;
+        return watchCoordinatorLimit(run.runId, {
+          stateDir: options.stateDir,
+          env: options.env,
+          now: () => new Date(at),
+          intervalMs: 1000,
+          ...(tool === "codex" ? { readSession: () => Promise.resolve(codexLimit) } : {}),
+          sleep: () => ++waits < 2 ? Promise.resolve() : Promise.reject(new Error("stopped")),
+          ...channels,
+        }).catch((error) => error.message);
+      };
+      const saved = async () => {
+        const read = await readRun(run.runId, options);
+        if (!("record" in read)) throw new Error("missing run");
+        assertEquals([read.record.status, read.record.coordinatorAlerts?.length], ["paused", 1]);
+        const { phonedAt, displayedAt } = read.record.coordinatorAlerts![0];
+        return [typeof phonedAt, typeof displayedAt];
+      };
+      const name = tool === "codex" ? "Codex" : "Claude Code";
+      // A phone that could not be reached is tried again with the laptop.
+      assertEquals([await watch(), sent.splice(0)], ["stopped", [tool, name, tool, name]]);
+      assertEquals(await saved(), ["undefined", "undefined"]);
+      phone = true;
+      assertEquals([await watch(), sent.splice(0)], ["stopped", [tool, name, name]]);
+      assertEquals(await saved(), ["string", "undefined"]);
+      laptop = true;
+      assertEquals([await watch(), sent.splice(0)], ["recorded", [name]]);
+      assertEquals(await saved(), ["string", "string"]);
+      assertEquals([await watch(), sent], ["stopped", []]);
+    }));
+}
