@@ -7,7 +7,8 @@
 
 import crypto from "node:crypto";
 import * as path from "@std/path";
-import { expandHome } from "./gate1.ts";
+import { expandHome, resolveDesignDocsRoot } from "./gate1.ts";
+import { approvalAt, findMove, masterPath, skillMoves } from "./skill_design.ts";
 import {
   isTableSeparatorRow,
   isValidIsoDate,
@@ -1119,9 +1120,15 @@ export async function getGate1Status(
   docPath: string,
   options?: { stateDir?: string },
 ): Promise<Gate1StatusResult> {
-  const absDocPath = path.resolve(expandHome(docPath.trim()));
+  const requested = path.resolve(expandHome(docPath.trim()));
   const dir = getGate1StateDir(options?.stateDir);
-  const recordPath = getGate1RecordPath(absDocPath, dir);
+  const move = findMove(skillMoves(resolveDesignDocsRoot(), dir), requested);
+  const absDocPath = masterPath(move ? [move] : [], requested);
+  // A new presentation at the owning path takes precedence. Never rewrite the private record.
+  const prior = move?.mergeCommit && !approvalAt(absDocPath, dir)?.presentedFingerprint
+    ? move
+    : undefined;
+  const recordPath = getGate1RecordPath(prior?.source ?? absDocPath, dir);
 
   let recordText: string;
   try {
@@ -1188,7 +1195,13 @@ export async function getGate1Status(
     };
   }
 
-  if (currentFingerprint === record.approvedFingerprint) {
+  const stillApproved = prior
+    ? record.docPath === prior.source && record.approvedAt === prior.approvedAt &&
+      record.presentedFingerprint === prior.sourceFingerprint &&
+      record.approvedFingerprint === prior.sourceFingerprint &&
+      currentFingerprint === prior.publicFingerprint
+    : currentFingerprint === record.approvedFingerprint;
+  if (stillApproved) {
     return {
       status: "approved",
       docPath: absDocPath,

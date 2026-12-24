@@ -46,7 +46,13 @@ import {
   type IssueBodyCheckOptions,
   resolveStepAfterMergeLabelFlags,
 } from "../../hooks/lib/check_model_label_on_issue_create.ts";
-import { defaultOpenBrowserImpl, expandHome, resolveHtmlPath } from "./gate1.ts";
+import {
+  defaultOpenBrowserImpl,
+  expandHome,
+  resolveDesignDocsRoot,
+  resolveHtmlPath,
+} from "./gate1.ts";
+import { masterPath, skillMoves } from "./skill_design.ts";
 import {
   renderDesignDocFile,
   type RenderDesignDocOptions,
@@ -1313,9 +1319,9 @@ export async function checkGate1ApprovalRecord(
   }
 
   const absDocPath = path.resolve(expandHome(designDocPath.trim()));
-
   try {
-    await Deno.readTextFile(absDocPath);
+    const file = masterPath(skillMoves(resolveDesignDocsRoot(), options?.stateDir), absDocPath);
+    await Deno.readTextFile(file);
   } catch (err) {
     return {
       valid: false,
@@ -1434,7 +1440,8 @@ export async function lintPlanTableFile(
     uniqueRawDesignDocs.push(trimmed);
     if (!designHeadingsByDoc.has(absDocPath)) {
       try {
-        const designMarkdown = await Deno.readTextFile(absDocPath);
+        const file = masterPath(skillMoves(resolveDesignDocsRoot(), options?.stateDir), absDocPath);
+        const designMarkdown = await Deno.readTextFile(file);
         designHeadingsByDoc.set(absDocPath, extractDesignHeadings(designMarkdown));
       } catch {
         // checkGate1ApprovalRecord will record any unreadable design doc violation

@@ -3,6 +3,7 @@
 // and opens the HTML in Chrome on the active display (web-jam-tools#741).
 
 import * as path from "@std/path";
+import { livePath, masterPath, type SkillMove, skillMoves, toolsClone } from "./skill_design.ts";
 import { designPathsInBody, isDesignDocFilename } from "../shared/design_body.ts";
 export { isDesignDocFilename } from "../shared/design_body.ts";
 import type { CommandRunner } from "../shared/repos.ts";
@@ -1332,6 +1333,13 @@ export async function resolveCanonicalDesignDoc(
   if (!input) throw new DesignDocResolutionRefusal(root, "no topic slug could be resolved");
   await assertDirectoryReadable(root, "the design-documents root");
   const physicalRoot = await Deno.realPath(root);
+  const moves = skillMoves(physicalRoot);
+  const explicit = (value: string) => {
+    const rel = value.replace(/^https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\//, "");
+    return /^skills\/[a-z0-9-]+\/design\.md$/.test(rel)
+      ? path.join(toolsClone(), rel)
+      : path.resolve(expandHome(value));
+  };
   let topic = normalizeTopicSlug(input);
   let milestone = "";
   const unsure = (
@@ -1347,7 +1355,7 @@ export async function resolveCanonicalDesignDoc(
     candidates,
   });
   const resolved = async (file: string): Promise<CanonicalDesignDocResolution> => {
-    const canonical = await readableDesignPath(file, physicalRoot);
+    const canonical = await readableDesignPath(file, physicalRoot, moves);
     let content: string;
     try {
       content = await (options.readTextFileImpl ?? Deno.readTextFile)(canonical);
@@ -1365,7 +1373,7 @@ export async function resolveCanonicalDesignDoc(
   };
 
   if (/^(?:\/|~\/|\.{1,2}\/)/.test(input) || input.endsWith(".md")) {
-    return await resolved(path.resolve(expandHome(input)));
+    return await resolved(explicit(input));
   }
 
   const citation = parseDesignIssueCitation(input);
@@ -1397,9 +1405,18 @@ export async function resolveCanonicalDesignDoc(
     milestone = normalizeTopicSlug(issue.milestone?.title ?? "");
     const files = new Set<string>();
     const unreadable: string[] = [];
-    for (const expanded of designPathsInBody(issue.body)) {
+    const named = designPathsInBody(issue.body);
+    for (
+      const match of issue.body.matchAll(
+        /(?:^|[\s`"'(<])((?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|(?:~?\/)[^\s`"'<>]*?\/)?skills\/[a-z0-9-]+\/design\.md)(?=$|[\s`"'<>),.#])/gm,
+      )
+    ) {
+      const file = explicit(match[1]);
+      if (file.startsWith(toolsClone() + "/")) named.push(file);
+    }
+    for (const expanded of named) {
       try {
-        files.add(await readableDesignPath(expanded, physicalRoot));
+        files.add(await readableDesignPath(expanded, physicalRoot, moves));
       } catch (error) {
         files.add(expanded);
         unreadable.push(error instanceof Error ? error.message : String(error));
@@ -1428,6 +1445,11 @@ export async function resolveCanonicalDesignDoc(
       folders.push(entry.name);
     }
   }
+  const present = new Set(folders);
+  for (const move of moves) {
+    const theme = path.basename(path.dirname(move.source));
+    if (!folders.includes(theme)) folders.push(theme);
+  }
   let themes = folders.sort();
   if (options.theme) {
     const match = matchThemeFolder(options.theme, themes);
@@ -1451,16 +1473,29 @@ export async function resolveCanonicalDesignDoc(
   const docs: ExistingDesignDocMatch[] = [];
   for (const theme of themes) {
     const folder = path.join(root, theme);
+    for (
+      const move of moves.filter((m) => path.dirname(m.source) === path.join(physicalRoot, theme))
+    ) {
+      docs.push({ ...designMatch(move.source, topic), path: livePath(move) });
+    }
+    if (!present.has(theme)) continue;
     await assertDirectoryReadable(folder, `the theme folder "${theme}"`);
     for await (const entry of Deno.readDir(folder)) {
       if (entry.isFile && isDesignDocFilename(entry.name)) {
-        docs.push(designMatch(path.join(folder, entry.name), topic));
+        if (!moves.some((m) => m.source === path.join(physicalRoot, theme, entry.name))) {
+          docs.push(designMatch(path.join(folder, entry.name), topic));
+        }
       }
     }
   }
   docs.sort((a, b) => a.path.localeCompare(b.path));
   if (!citation) {
-    const exact = docs.filter((doc) => designName(doc.filename) === topic);
+    const exact = docs.filter((doc) =>
+      designName(doc.filename) === topic ||
+      moves.some((m) =>
+        livePath(m) === doc.path && path.basename(path.dirname(m.destination)) === topic
+      )
+    );
     const contiguous = topic.split("-").length >= 2
       ? docs.filter((doc) => (`-${designName(doc.filename)}-`).includes(`-${topic}-`))
       : [];
@@ -1549,10 +1584,10 @@ export function isCanonicalDesignPath(root: string, candidate: string): boolean 
     !parts[0].startsWith(".") && isDesignDocFilename(parts[1]);
 }
 
-async function readableDesignPath(file: string, root: string): Promise<string> {
+async function readableDesignPath(file: string, root: string, moves: SkillMove[]): Promise<string> {
   try {
-    const canonical = await Deno.realPath(file);
-    if (!isCanonicalDesignPath(root, canonical)) {
+    const canonical = await Deno.realPath(masterPath(moves, file));
+    if (!isCanonicalDesignPath(root, canonical) && !moves.some((m) => livePath(m) === canonical)) {
       throw new Error("not a design document under the root");
     }
     const info = await Deno.stat(canonical);

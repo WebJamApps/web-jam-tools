@@ -11,6 +11,16 @@ import {
 } from "../../scripts/consume_memory_rules.ts";
 import { expandHome, isDesignDocFilename, resolveDesignDocsRoot } from "./gate1.ts";
 import type { LintViolation } from "./lint_doc.ts";
+import {
+  checkedSkillDraft,
+  checkMoveHistory,
+  livePath,
+  masterPath,
+  readRegular,
+  type SkillMove,
+  skillMoves,
+  toolsClone,
+} from "./skill_design.ts";
 
 export const EXCLUDED_COPIED_TEXT_FOLDERS = new Set([
   "resume-records",
@@ -411,7 +421,11 @@ export function extractDesignBodyWords(content: string): BodyWord[] {
 }
 
 /** Lists design document files under the given design-documents root. */
-export function listDesignDocsUnderRoot(rootDir: string, label = "design:lint-doc"): string[] {
+export function listDesignDocsUnderRoot(
+  rootDir: string,
+  label = "design:lint-doc",
+  stateDir?: string,
+): string[] {
   const absRoot = path.resolve(expandHome(rootDir.trim()));
   let rootEntries: Deno.DirEntry[];
   try {
@@ -454,7 +468,12 @@ export function listDesignDocsUnderRoot(rootDir: string, label = "design:lint-do
     }
   }
 
-  return found.sort();
+  const masters = new Set(found);
+  for (const move of skillMoves(absRoot, stateDir)) {
+    masters.delete(move.source);
+    masters.add(masterPath([move], move.source));
+  }
+  return [...masters].sort();
 }
 
 function buildWordGramIndex(words: BodyWord[]): Map<string, number[]> {
@@ -810,6 +829,7 @@ function collectEffectiveTipSlices(
   repoDir: string,
   targetCommits: Set<string>,
   tipSha: string,
+  moves: SkillMove[],
 ): CheckedFileSlice[] {
   if (targetCommits.size === 0) return [];
 
@@ -836,7 +856,13 @@ function collectEffectiveTipSlices(
         `Refusing design:check-copies: failed to inspect commits at ${tipSha}: ${changedRes.stderr.trim()}`,
       );
     }
-    for (const line of changedRes.stdout.split(/\r?\n/)) {
+    const changed = changedRes.stdout.split(/\r?\n/);
+    checkMoveHistory(
+      repoDir,
+      moves.filter((m) => changed.includes(path.relative(toolsClone(), m.destination))),
+      chunk,
+    );
+    for (const line of changed) {
       const filePath = line.trim();
       if (filePath !== "" && isTargetCopyCheckFile(filePath)) {
         candidateSet.add(filePath);
@@ -880,7 +906,11 @@ function collectEffectiveTipSlices(
   return slices;
 }
 
-function collectAddedSlicesForRange(repoDir: string, range: string): CheckedFileSlice[] {
+function collectAddedSlicesForRange(
+  repoDir: string,
+  range: string,
+  moves: SkillMove[],
+): CheckedFileSlice[] {
   const tokens = range.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) {
     throw new Error("Refusing design:check-copies: --range must not be empty.");
@@ -914,7 +944,7 @@ function collectAddedSlicesForRange(repoDir: string, range: string): CheckedFile
       );
     }
     const targetCommits = new Set(revList.stdout.trim().split(/\r?\n/).filter(Boolean));
-    return collectEffectiveTipSlices(repoDir, targetCommits, tipSha);
+    return collectEffectiveTipSlices(repoDir, targetCommits, tipSha, moves);
   }
 
   // `<sha> --not --remotes` or general rev-list range expression
@@ -947,7 +977,7 @@ function collectAddedSlicesForRange(repoDir: string, range: string): CheckedFile
     );
   }
   const targetCommits = new Set(revList.stdout.trim().split(/\r?\n/).filter(Boolean));
-  return collectEffectiveTipSlices(repoDir, targetCommits, tipSha);
+  return collectEffectiveTipSlices(repoDir, targetCommits, tipSha, moves);
 }
 
 function collectDefaultBranchSlices(repoDir: string): CheckedFileSlice[] {
@@ -1048,25 +1078,28 @@ export function checkCopies(options: CheckCopiesOptions = {}): CheckCopiesResult
     throw new Error("Refusing design:check-copies: --whole-file and --range cannot be combined.");
   }
 
+  const rootDir = resolveDesignDocsRoot(options.dropboxDir ?? options.designDocsRoot);
+  const moves = skillMoves(rootDir);
   const slices = wholeFiles.length > 0
     ? collectWholeFileSlices(repoDir, wholeFiles)
     : options.range !== undefined
-    ? collectAddedSlicesForRange(repoDir, options.range)
+    ? collectAddedSlicesForRange(repoDir, options.range, moves)
     : collectDefaultBranchSlices(repoDir);
 
   if (slices.length === 0) {
     return { ok: true, violations: [] };
   }
 
-  const rootDir = resolveDesignDocsRoot(options.dropboxDir ?? options.designDocsRoot);
   const index = loadDesignDocsIndex(rootDir, { label: "design:check-copies" });
-  if (index.length === 0) {
-    return { ok: true, violations: [] };
-  }
-
   const violations: CheckCopyViolation[] = [];
   for (const slice of slices) {
-    violations.push(...checkSliceAgainstIndex(slice, index));
+    const file = path.resolve(repoDir, slice.displayPath);
+    const move = checkedSkillDraft(moves, repoDir, file, slice.content);
+    if (move && !options.range && readRegular(file) !== slice.content) {
+      throw new Error("Skill design changed during check: " + file);
+    }
+    const others = move ? index.filter((doc) => doc.docPath !== livePath(move)) : index;
+    violations.push(...checkSliceAgainstIndex(slice, others));
   }
 
   return {
