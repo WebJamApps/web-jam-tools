@@ -77,7 +77,7 @@ function signedEntry(author: string, roster: readonly string[]): string | undefi
   for (const entry of roster) {
     const claude = entry.startsWith("Claude ");
     const name = claude && !signed.startsWith("Claude ") ? `Claude ${signed}` : signed;
-    const versioned = claude && name.startsWith(`${entry} `) &&
+    const versioned = claude && !/\d$/.test(entry) && name.startsWith(`${entry} `) &&
       /^\d+\.\d+$/.test(name.slice(entry.length + 1));
     if (name !== entry && !versioned) continue;
     const onAgy = entry.startsWith("Gemini ") ||
