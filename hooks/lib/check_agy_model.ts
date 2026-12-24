@@ -5,6 +5,7 @@ import {
   MAX_WRAPPER_ITERATIONS,
   MAX_WRAPPER_RECURSION_DEPTH,
   resolveWrapperLayer,
+  SHELL_INTERPRETER_NAMES,
   splitOnOperators,
   splitShellTokens,
   stripHeredocs,
@@ -189,6 +190,47 @@ function peelKeyword(argv: string[], i: number, name: string): string[] {
   return argv.slice(j);
 }
 
+// Shell options that take the next word as their value.
+const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
+
+/**
+ * What a shell runs, for the forms resolveWrapperLayer leaves alone: `bash [options] script args`,
+ * `source script args`, and a `-c` that follows or is bundled with other options (`bash -lc`).
+ */
+function resolveShellScript(
+  argv: string[],
+): { kind: "argv"; argv: string[] } | { kind: "nested"; command: string } | null {
+  let i = 0;
+  while (i < argv.length && ASSIGN_RE.test(argv[i])) i++;
+  const name = argv[i]?.split("/").pop() ?? "";
+  if (name === "source" || name === ".") {
+    return { kind: "argv", argv: argv.slice(argv[i + 1] === "--" ? i + 2 : i + 1) };
+  }
+  if (!SHELL_INTERPRETER_NAMES.has(name)) return null;
+  let j = i + 1;
+  let commandString = false;
+  for (; j < argv.length && /^[-+]./.test(argv[j]); j++) {
+    if (argv[j] === "--") {
+      j++;
+      break;
+    }
+    if (/^-[A-Za-z]*c/.test(argv[j])) commandString = true;
+    if (SHELL_VALUE_OPTIONS.has(argv[j]) || /^-[A-Za-z]+o$/.test(argv[j])) j++;
+  }
+  if (j >= argv.length) return null;
+  return commandString
+    ? { kind: "nested", command: argv[j] }
+    : { kind: "argv", argv: argv.slice(j) };
+}
+
+/** The AGY_MODELS value a segment leaves set for later ones: `AGY_MODELS=x` or `export AGY_MODELS=x`. */
+function persistentAgyModels(argv: string[]): string | null {
+  const exporting = ["export", "declare", "typeset", "readonly"].includes(argv[0]);
+  if (!exporting && !argv.every((word) => ASSIGN_RE.test(word))) return null;
+  return argv.findLast((word) => word.startsWith("AGY_MODELS="))?.slice("AGY_MODELS=".length) ??
+    null;
+}
+
 const AGY_WORD_RE = /(^|[^A-Za-z0-9_-])agy($|[^A-Za-z0-9_-])/;
 
 // Returned when a command that mentions agy cannot be parsed, so the guard refuses (fails
@@ -225,9 +267,11 @@ function checkSegments(cmd: string, inheritedEnv: string | null, depth: number):
   const { segments, unterminated } = splitOnOperators(stripHeredocs(cmd));
   if (unterminated) throw new ParseFailure("an unterminated quote");
 
+  let persistentEnv = inheritedEnv;
   for (const segment of segments) {
     let argv = splitShellTokens(segment);
-    let envAgyModels = inheritedEnv;
+    persistentEnv = persistentAgyModels(argv) ?? persistentEnv;
+    let envAgyModels = persistentEnv;
     let iterations = 0;
     let nested: string | null = null;
 
@@ -249,7 +293,7 @@ function checkSegments(cmd: string, inheritedEnv: string | null, depth: number):
       }
       // Inspect assignments after EVERY layer; peeling the whole chain loses env's AGY_MODELS
       // before a later timeout or nested shell can inherit it.
-      const resolved = resolveWrapperLayer(argv);
+      const resolved = resolveWrapperLayer(argv) ?? resolveShellScript(argv);
       if (resolved === null) break;
       if (resolved.kind === "nested") {
         nested = resolved.command;

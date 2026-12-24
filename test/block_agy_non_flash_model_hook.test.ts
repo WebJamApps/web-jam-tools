@@ -7,7 +7,11 @@
 // logic in TypeScript would test a copy, not the real guard).
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { AGY_COMMAND_TABLE, AGY_FLAG_CASES } from "./support/agy_command_table.ts";
+import {
+  AGY_COMMAND_TABLE,
+  AGY_FLAG_CASES,
+  LAUNCHER_SHELL_CASES,
+} from "./support/agy_command_table.ts";
 
 const SCRIPT_PATH = new URL("../hooks/block-agy-non-flash-model.sh", import.meta.url).pathname;
 
@@ -41,7 +45,7 @@ function assertBlocked(stderr: string) {
 // --- the design's literal command table, through the installed entry point ---
 
 Deno.test("the hook gives every agent command in the table its expected result", async () => {
-  const cases = [...AGY_COMMAND_TABLE, ...AGY_FLAG_CASES];
+  const cases = [...AGY_COMMAND_TABLE, ...AGY_FLAG_CASES, ...LAUNCHER_SHELL_CASES];
   const wrong: string[] = [];
   for (let i = 0; i < cases.length; i += 8) {
     await Promise.all(

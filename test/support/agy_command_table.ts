@@ -109,6 +109,40 @@ export const AGY_COMMAND_TABLE:
     [`bash -c 'agy --model=gemini-4-neon-xhigh -p x'`, "refuse"],
   ];
 
+const NEON_CHAINS: readonly (readonly [chain: string, expected: "allow" | "refuse"])[] = [
+  ["Gemini 4 Neon (XHigh)", "refuse"],
+  ["gemini-4-neon-xhigh", "refuse"],
+  ["Gemini 4 Neon (High)|gemini-4-neon-xhigh", "refuse"],
+  ["Gemini 4 Neon (High)", "allow"],
+  ["gemini-4-neon-high", "allow"],
+];
+
+/** Every way a shell can run the known launcher, each with an inline chain at XHigh and at High. */
+export const LAUNCHER_SHELL_CASES:
+  readonly (readonly [command: string, expected: "allow" | "refuse"])[] = NEON_CHAINS.flatMap((
+    [chain, expected],
+  ) => {
+    const set = `AGY_MODELS='${chain}'`;
+    const run = 'scripts/handle-agy-tasks.sh --headless "web-jam-tools#fixture"';
+    return [
+      `${set} ${run}`,
+      `${set} bash ${run}`,
+      `${set} /usr/bin/bash ./${run}`,
+      `${set} sh ${run}`,
+      `${set} bash -x ${run}`,
+      `${set} bash -eo pipefail ${run}`,
+      `${set} bash -o pipefail -- ${run}`,
+      `${set} timeout 60 bash ${run}`,
+      `env ${set} bash ${run}`,
+      `${set} source ${run}`,
+      `${set} . ${run}`,
+      `bash -lc "${set} scripts/handle-agy-tasks.sh --headless web-jam-tools#fixture"`,
+      `bash -o pipefail -c "${set} bash scripts/handle-agy-tasks.sh -H web-jam-tools#fixture"`,
+      `export ${set}; bash ${run}`,
+      `export ${set} && ${run}`,
+    ].map((command) => [command, expected] as const);
+  });
+
 /** agy reads flags the Go way, measured on the installed CLI, so these follow its own reading. */
 export const AGY_FLAG_CASES: readonly (readonly [command: string, expected: "allow" | "refuse"])[] =
   [
@@ -135,6 +169,11 @@ export const AGY_FLAG_CASES: readonly (readonly [command: string, expected: "all
     ["agy mcp add fixture --model anything", "allow"],
     ["agy help --effort", "allow"],
     ["agy --effort low models", "refuse"],
+    // A shell running agy or another script.
+    ["bash -lc 'agy --model gemini-4-neon-xhigh -p x'", "refuse"],
+    ["AGY_MODELS='Gemini 4 Neon (XHigh)' bash scripts/other.sh", "allow"],
+    ["bash scripts/handle-agy-tasks.sh --headless web-jam-tools#fixture", "allow"],
+    ["bash --version", "allow"],
     // Codex is not this guard's business.
     ["codex exec -c model_reasoning_effort=xhigh 'explain agy'", "allow"],
     ["codex --model gpt-6.1-terra --effort low", "allow"],
