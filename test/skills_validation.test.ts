@@ -2741,6 +2741,15 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
   ],
   ["default continuation", "Continue by default without asking again."],
   ["saved commit preservation", "Keep every commit and skip item 6."],
+  ["remote commit check", "git log --oneline fix-pr/<number>..origin/<branch>"],
+  [
+    "unreadable remote history",
+    "If this command fails or its output cannot be read, stop and report the error.",
+  ],
+  [
+    "remote commit preservation",
+    "If it lists commits, replay the saved work on top of them first with `git rebase --onto origin/<branch> origin/dev`.",
+  ],
   [
     "explicit discard",
     "Discard saved commits only if Josh explicitly asks to start fresh for this pull request.",
@@ -2889,6 +2898,21 @@ for (
       "Ask Josh before resuming.",
     ],
     ["explicit discard", "only if Josh explicitly asks to start fresh", "by default"],
+    [
+      "remote commit check",
+      "git log --oneline fix-pr/<number>..origin/<branch>",
+      "git log --oneline origin/<branch>..fix-pr/<number>",
+    ],
+    [
+      "unreadable remote history",
+      "If this command fails or its output cannot be read, stop and report the error.",
+      "If this command fails, continue.",
+    ],
+    [
+      "remote commit preservation",
+      "git rebase --onto origin/<branch> origin/dev",
+      "git rebase origin/dev",
+    ],
   ]
 ) {
   Deno.test(`fix-pr rejects a change to the ${rule} rule for saved commits`, () => {
