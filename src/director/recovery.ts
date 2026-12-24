@@ -302,7 +302,7 @@ export async function reconcileHeldAssignment(
 }
 
 export async function resumeAndReconcile(
-  runId: Parameters<typeof resumeRun>[0],
+  runId: string | undefined,
   sources: RecoverySources | ((runId: string) => RecoverySources),
   options: DirectorOptions = {},
 ) {

@@ -118,6 +118,7 @@ import { type PullRequestSource, refreshPullRequests } from "./pull_request_refr
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { replyToQuestion } from "./question_reply.ts";
 import {
+  asksToResume,
   type DirectorInvocation,
   epicRepositoryProblem,
   invocationDigest,
@@ -243,6 +244,12 @@ function sameScope(a: RunScope, b: RunScope): boolean {
 
 /** Refuse a `scope` that the human's own request does not ask for, saying why when it is known. */
 function requireScope(call: DirectorInvocation, scope: RunScope): void {
+  if (asksToResume(call.arguments)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "A request to resume a run does not ask to start this work. Nothing was started.",
+    );
+  }
   const problem = scope.kind === "epic"
     ? noWorkProblem(call.arguments) ?? epicRepositoryProblem(call.arguments, scope.repository)
     : scope.kind === "urgent"
@@ -596,18 +603,69 @@ async function reserveTerminalAndAllowance(input: {
   };
 }
 
-/**
- * Start a run for `scope`, coordinated by this session. Refuses when an unfinished run already
- * covers the same scope, or when any run cannot be read to tell.
- */
-export function startRun(scope: RunScope, options: DirectorOptions = {}): Promise<RunRecord> {
+/** Create the run that `call` asks for. The caller holds the ownership lock and has checked it. */
+async function createRun(
+  scope: RunScope,
+  identity: CoordinatorIdentity,
+  call: DirectorInvocation,
+  runs: Awaited<ReturnType<typeof listRuns>>,
+  options: DirectorOptions,
+): Promise<RunRecord> {
+  if (/^resume(?:\s|$)/i.test(call.arguments.trim())) {
+    throw new DirectorRefusal("conflict", "A resume invocation cannot start a new run");
+  }
+  for (const run of runs) {
+    if ("unreadable" in run) {
+      throw new DirectorRefusal(
+        "unreadable",
+        `Run ${run.runId} cannot be read, so whether it already covers ${
+          describeScope(scope)
+        } is unknown: ${run.unreadable}`,
+      );
+    }
+    if (
+      "record" in run && run.record.status !== "complete" && sameScope(run.record.scope, scope)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Run ${run.runId} already coordinates ${describeScope(scope)}; resume it instead`,
+      );
+    }
+    if ("record" in run && invocationUsed(run.record, call)) {
+      throw new DirectorRefusal(
+        "conflict",
+        "This human Director invocation already belongs to another run",
+      );
+    }
+  }
+  const now = options.now?.() ?? new Date();
+  const record = newRunRecord({
+    runId: newRunId(now),
+    scope,
+    coordinator: {
+      tool: identity.tool,
+      sessionId: identity.sessionId,
+      author: identity.author,
+      invocation: { messageId: call.messageId, timestamp: call.timestamp, digest: call.digest },
+    },
+    now: now.toISOString(),
+  });
+  await publishRecord(record, options);
+  return record;
+}
+
+/** Run `change` for Josh's current request under the ownership lock, with every saved run. */
+function withRequest<T>(
+  options: DirectorOptions,
+  change: (
+    identity: CoordinatorIdentity,
+    call: DirectorInvocation,
+    runs: Awaited<ReturnType<typeof listRuns>>,
+  ) => Promise<T>,
+): Promise<T> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
-    if (/^resume(?:\s|$)/i.test(call.arguments.trim())) {
-      throw new DirectorRefusal("conflict", "A resume invocation cannot start a new run");
-    }
-    requireScope(call, scope);
     return await withFileLock(ownershipLockPath(options), async () => {
       await recheckIdentity(identity, options);
       if (!sameInvocation(call, await invocation(identity, options))) {
@@ -616,46 +674,37 @@ export function startRun(scope: RunScope, options: DirectorOptions = {}): Promis
           "The Director invocation changed while waiting for the lock",
         );
       }
-      for (const run of await listRuns(options)) {
-        if ("unreadable" in run) {
-          throw new DirectorRefusal(
-            "unreadable",
-            `Run ${run.runId} cannot be read, so whether it already covers ${
-              describeScope(scope)
-            } is unknown: ${run.unreadable}`,
-          );
-        }
-        if (
-          "record" in run && run.record.status !== "complete" && sameScope(run.record.scope, scope)
-        ) {
-          throw new DirectorRefusal(
-            "conflict",
-            `Run ${run.runId} already coordinates ${describeScope(scope)}; resume it instead`,
-          );
-        }
-        if ("record" in run && invocationUsed(run.record, call)) {
-          throw new DirectorRefusal(
-            "conflict",
-            "This human Director invocation already belongs to another run",
-          );
-        }
-      }
-      const now = options.now?.() ?? new Date();
-      const runId = newRunId(now);
-      const record = newRunRecord({
-        runId,
-        scope,
-        coordinator: {
-          tool: identity.tool,
-          sessionId: identity.sessionId,
-          author: identity.author,
-          invocation: { messageId: call.messageId, timestamp: call.timestamp, digest: call.digest },
-        },
-        now: now.toISOString(),
-      });
-      await publishRecord(record, options);
-      return record;
+      return await change(identity, call, await listRuns(options));
     }, options);
+  });
+}
+
+/**
+ * Start a run for `scope`, coordinated by this session. Refuses when an unfinished run already
+ * covers the same scope, or when any run cannot be read to tell.
+ */
+export function startRun(scope: RunScope, options: DirectorOptions = {}): Promise<RunRecord> {
+  return withRequest(options, async (identity, call, runs) => {
+    requireScope(call, scope);
+    return await createRun(scope, identity, call, runs, options);
+  });
+}
+
+/**
+ * Continue the one unfinished run that a work request for `scope` means, or start one when there
+ * is none. Both happen under one lock, so two first requests cannot each find nothing.
+ */
+export function startOrResumeRun(
+  scope: RunScope,
+  options: DirectorOptions = {},
+): Promise<{ kind: "started" | "resumed"; record: RunRecord }> {
+  return withRequest(options, async (identity, call, runs) => {
+    requireScope(call, scope);
+    const target = matchingRunId(runs, scope);
+    if (target === undefined) {
+      return { kind: "started", record: await createRun(scope, identity, call, runs, options) };
+    }
+    return await takeControl(target, scope, identity, call, runs, options);
   });
 }
 
@@ -680,18 +729,62 @@ export type ResumeResult =
  * Resume a run in this session. With no run named, one unfinished run resumes; several, or any
  * that cannot be read, are returned for Josh to choose between by repository and goal. A
  * different session's run is taken over: the earlier coordinator can no longer change it.
- *
- * A scope in place of a run ID is a repeated work request. It continues the one unfinished run with
- * that scope, and finds none when a normal start applies.
  */
 export function resumeRun(
-  runId: string | RunScope | undefined,
+  runId: string | undefined,
   options: DirectorOptions = {},
 ): Promise<ResumeResult> {
-  return refusing(async () => {
-    const identity = await verifyCoordinator(options);
-    const call = await invocation(identity, options);
-    return await withFileLock(ownershipLockPath(options), async () => {
+  return withRequest(options, async (identity, call, runs): Promise<ResumeResult> => {
+    let target = runId;
+    if (target === undefined) {
+      const candidates = runs.flatMap((run): ResumeCandidate[] => {
+        if ("unreadable" in run) return [{ runId: run.runId, unreadable: run.unreadable }];
+        if (!("record" in run) || run.record.status === "complete") return [];
+        const { scope, status, updatedAt } = run.record;
+        return [{
+          runId: run.runId,
+          repository: scope.repository,
+          goal: scope.goal,
+          ...(scope.kind === "prs" && scope.order ? { order: scope.order } : {}),
+          ...(scope.kind === "urgent" && scope.selection
+            ? {
+              selection: scope.selection.query,
+              ...(scope.workerRestriction ? { workerRestriction: scope.workerRestriction } : {}),
+            }
+            : {}),
+          status,
+          updatedAt,
+        }];
+      });
+      if (candidates.length === 0) return { kind: "none" };
+      if (candidates.length > 1 || candidates[0].unreadable) {
+        return { kind: "choose", candidates };
+      }
+      target = candidates[0].runId;
+    }
+    return await takeControl(target, undefined, identity, call, runs, options);
+  });
+}
+
+/**
+ * Make `call` the request that controls a run. An explicit resume names the run. A repeated work
+ * request gives its `requested` scope instead. The caller holds the ownership lock.
+ */
+async function takeControl(
+  resumeId: string,
+  requested: RunScope | undefined,
+  identity: CoordinatorIdentity,
+  call: DirectorInvocation,
+  runs: Awaited<ReturnType<typeof listRuns>>,
+  options: DirectorOptions,
+): Promise<Extract<ResumeResult, { kind: "resumed" }>> {
+  const unique =
+    runs.filter((run) => "record" in run && run.record.status !== "complete").length === 1 &&
+    !runs.some((run) => "unreadable" in run);
+  const paths = runPaths(resumeId, options);
+  return await withFileLock(
+    paths.lock,
+    async (): Promise<Extract<ResumeResult, { kind: "resumed" }>> => {
       await recheckIdentity(identity, options);
       if (!sameInvocation(call, await invocation(identity, options))) {
         throw new DirectorRefusal(
@@ -699,134 +792,96 @@ export function resumeRun(
           "The Director invocation changed while waiting for the lock",
         );
       }
-      const requested = typeof runId === "object" ? runId : undefined;
-      if (requested) requireScope(call, requested);
-      const runs = await listRuns(options);
-      let target = typeof runId === "object" ? matchingRunId(runs, runId) : runId;
-      if (requested && target === undefined) return { kind: "none" };
-      if (target === undefined) {
-        const candidates = runs.flatMap((run): ResumeCandidate[] => {
-          if ("unreadable" in run) return [{ runId: run.runId, unreadable: run.unreadable }];
-          if (!("record" in run) || run.record.status === "complete") return [];
-          const { scope, status, updatedAt } = run.record;
-          return [{
-            runId: run.runId,
-            repository: scope.repository,
-            goal: scope.goal,
-            ...(scope.kind === "prs" && scope.order ? { order: scope.order } : {}),
-            ...(scope.kind === "urgent" && scope.selection
-              ? {
-                selection: scope.selection.query,
-                ...(scope.workerRestriction ? { workerRestriction: scope.workerRestriction } : {}),
-              }
-              : {}),
-            status,
-            updatedAt,
-          }];
-        });
-        if (candidates.length === 0) return { kind: "none" };
-        if (candidates.length > 1 || candidates[0].unreadable) {
-          return { kind: "choose", candidates };
-        }
-        target = candidates[0].runId;
+      const read = await readRun(resumeId, options);
+      if ("missing" in read) {
+        throw new DirectorRefusal("unreadable", `Run ${resumeId} has no saved record`);
       }
-      const resumeId = target;
-      const unique = runs.filter((run) =>
-            "record" in run && run.record.status !== "complete"
-          ).length === 1 && !runs.some((run) => "unreadable" in run);
-      const paths = runPaths(resumeId, options);
-      return await withFileLock(paths.lock, async (): Promise<ResumeResult> => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
-        const read = await readRun(resumeId, options);
-        if ("missing" in read) {
-          throw new DirectorRefusal("unreadable", `Run ${resumeId} has no saved record`);
-        }
-        if ("unreadable" in read) throw new DirectorRefusal("unreadable", read.unreadable);
-        const record = read.record;
-        if (record.status === "complete") {
-          throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
-        }
-        const same = sameCoordinator(record.coordinator, identity) &&
-          record.coordinator.invocation?.messageId === call.messageId &&
-          record.coordinator.invocation.timestamp === call.timestamp &&
-          record.coordinator.invocation.digest === call.digest;
-        if (same) {
-          if (
-            record.status === "active" && record.monitorWait === undefined &&
-            (!options.markRecovery || record.recoveryPending !== undefined)
-          ) {
-            return { kind: "resumed", record };
-          }
-          return {
-            kind: "resumed",
-            record: await save({
-              ...record,
-              status: "active",
-              ...(options.markRecovery
-                ? { recoveryPending: record.recoveryPending ?? crypto.randomUUID() }
-                : {}),
-            }, options),
-          };
-        }
-        // A request takes over only if it is new and was provably sent after the owner's.
-        const owner = record.coordinator.invocation;
+      if ("unreadable" in read) throw new DirectorRefusal("unreadable", read.unreadable);
+      const record = read.record;
+      if (record.status === "complete") {
+        throw new DirectorRefusal("conflict", `Run ${resumeId} is complete`);
+      }
+      const same = sameCoordinator(record.coordinator, identity) &&
+        record.coordinator.invocation?.messageId === call.messageId &&
+        record.coordinator.invocation.timestamp === call.timestamp &&
+        record.coordinator.invocation.digest === call.digest;
+      if (same) {
         if (
-          invocationUsed(record, call) ||
-          (owner && !(Date.parse(call.timestamp) > Date.parse(owner.timestamp)))
+          record.status === "active" && record.monitorWait === undefined &&
+          (!options.markRecovery || record.recoveryPending !== undefined)
         ) {
-          throw new DirectorRefusal(
-            "conflict",
-            "This request is not newer than the one that controls the run; ask to resume it again",
-          );
+          return { kind: "resumed", record };
         }
-        // The scope was matched before the run lock, so it is matched again under it.
-        if (
-          requested ? !sameScope(record.scope, requested) : !namesResume(call, resumeId, unique)
-        ) {
-          throw new DirectorRefusal(
-            "conflict",
-            "A different invocation must explicitly resume this run",
-          );
-        }
-        if (
-          runs.some((run) =>
-            "record" in run && run.runId !== resumeId && invocationUsed(run.record, call)
-          )
-        ) {
-          throw new DirectorRefusal(
-            "conflict",
-            "This human Director invocation already belongs to another run",
-          );
-        }
-        const next = takeOver(
-          record,
-          {
-            tool: identity.tool,
-            sessionId: identity.sessionId,
-            author: identity.author,
-            invocation: {
-              messageId: call.messageId,
-              timestamp: call.timestamp,
-              digest: call.digest,
-            },
-          },
-          nowIso(options),
-        );
-        if (options.markRecovery) next.recoveryPending = crypto.randomUUID();
         return {
           kind: "resumed",
-          record: await save(next, options),
-          previousCoordinator: record.coordinator,
+          record: await save({
+            ...record,
+            status: "active",
+            ...(options.markRecovery
+              ? { recoveryPending: record.recoveryPending ?? crypto.randomUUID() }
+              : {}),
+          }, options),
         };
-      }, options);
-    }, options);
-  });
+      }
+      // A request takes over only if it is new and was provably sent after the owner's.
+      const owner = record.coordinator.invocation;
+      if (requested && !owner) {
+        throw new DirectorRefusal(
+          "conflict",
+          `Run ${resumeId} does not say which request controls it, so whether this one is newer is unknown; ask to resume it instead`,
+        );
+      }
+      if (
+        invocationUsed(record, call) ||
+        (owner && !(Date.parse(call.timestamp) > Date.parse(owner.timestamp)))
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "This request is not newer than the one that controls the run; ask to resume it again",
+        );
+      }
+      // The scope was matched before the run lock, so it is matched again under it.
+      if (
+        requested ? !sameScope(record.scope, requested) : !namesResume(call, resumeId, unique)
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "A different invocation must explicitly resume this run",
+        );
+      }
+      if (
+        runs.some((run) =>
+          "record" in run && run.runId !== resumeId && invocationUsed(run.record, call)
+        )
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "This human Director invocation already belongs to another run",
+        );
+      }
+      const next = takeOver(
+        record,
+        {
+          tool: identity.tool,
+          sessionId: identity.sessionId,
+          author: identity.author,
+          invocation: {
+            messageId: call.messageId,
+            timestamp: call.timestamp,
+            digest: call.digest,
+          },
+        },
+        nowIso(options),
+      );
+      if (options.markRecovery) next.recoveryPending = crypto.randomUUID();
+      return {
+        kind: "resumed",
+        record: await save(next, options),
+        previousCoordinator: record.coordinator,
+      };
+    },
+    options,
+  );
 }
 
 function activeKeys(record: RunRecord): Set<string> {

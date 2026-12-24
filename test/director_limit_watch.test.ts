@@ -1,6 +1,6 @@
 import { assertEquals } from "@std/assert";
 import { limitEvent, watchCoordinatorLimit } from "../src/director/limit_watch.ts";
-import { resumeRun, startRun } from "../src/director/run.ts";
+import { startOrResumeRun, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -69,7 +69,7 @@ Deno.test("each ownership of a run has one watcher, and a repeated request ends 
       if (++polls > 1) throw new Error("The old watcher kept polling");
       second = await watch(unexpected);
       await fx.invocation(SESSION_A, "epic 2352 again");
-      assertEquals((await resumeRun(EPIC_SCOPE, options)).kind, "resumed");
+      assertEquals((await startOrResumeRun(EPIC_SCOPE, options)).kind, "resumed");
       // The new ownership gets its own watcher although the old one has not stopped yet.
       third = await watch(unexpected).catch((error) => error.message);
     });
