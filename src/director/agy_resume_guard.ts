@@ -1,6 +1,11 @@
 /** The shell wrapper may resume only an already reserved, owned Director continuation. */
 import { verifyCoordinator } from "./identity.ts";
-import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
+import {
+  activeAssignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
+  sameCoordinator,
+} from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyAgySession } from "./agy.ts";
@@ -19,7 +24,7 @@ export async function verifyAgyResume(
   if (!supportedNewLaunch("agy", model)) return false;
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
-  if (!("record" in saved) || saved.record.coordinator.sessionId !== coordinator.sessionId) {
+  if (!("record" in saved) || !sameCoordinator(saved.record.coordinator, coordinator)) {
     return false;
   }
   const assignment = activeAssignment(saved.record, key);

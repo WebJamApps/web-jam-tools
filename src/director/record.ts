@@ -407,6 +407,8 @@ export interface ApprovalRef {
   action: string;
   target: string;
   scope: ApprovalScope;
+  /** The tool of the session that received it. Records saved before Claude Code omit it. */
+  tool?: CoordinatorTool;
   /** The coordinator session that received it. */
   sessionId: string;
   recordedAt: string;
@@ -1835,6 +1837,9 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     text(item.action, `approvals[${index}].action`);
     text(item.target, `approvals[${index}].target`);
     oneOf(item.scope, ["run", "session", "force-push"], `approvals[${index}].scope`);
+    if (item.tool !== undefined) {
+      oneOf(item.tool, ["codex", "claude-code"], `approvals[${index}].tool`);
+    }
     text(item.sessionId, `approvals[${index}].sessionId`);
     text(item.recordedAt, `approvals[${index}].recordedAt`);
     if ((item.action === "force-push") !== (item.scope === "force-push")) {
@@ -3274,16 +3279,33 @@ export function addApprovalRef(record: RunRecord, approval: ApprovalRef): RunRec
   if (record.approvals.some((item) => item.id === approval.id)) {
     throw new RecordRuleError(`Approval ${approval.id} is already recorded`);
   }
-  const next = copy(record);
-  next.approvals.push({ ...approval });
+  const next = copy(record), { tool } = record.coordinator;
+  if (approval.tool && approval.tool !== (tool ?? "codex")) {
+    throw new RecordRuleError("An approval is recorded by the tool that received it");
+  }
+  next.approvals.push({ ...approval, ...(tool ? { tool } : {}) });
   return next;
 }
+
+/** An approval that Josh gave to one session ends with it, even where two tools share its id. */
+const boundElsewhere = (
+  approval: ApprovalRef,
+  session: Pick<CoordinatorRecord, "tool" | "sessionId">,
+): string | undefined =>
+  approval.scope !== "session" ||
+    sameCoordinator(approval, { ...session, tool: session.tool ?? "codex" })
+    ? undefined
+    : `Approval ${approval.id} belongs to ${
+      approval.tool ?? "codex"
+    } session ${approval.sessionId}; a saved record cannot transfer it`;
 
 export function consumeApproval(record: RunRecord, id: string, now: string): RunRecord {
   const next = copy(record);
   const approval = next.approvals.find((item) => item.id === id);
   if (!approval) throw new RecordRuleError(`No approval ${id}`);
   if (approval.consumedAt) throw new RecordRuleError(`Approval ${id} was already used`);
+  const elsewhere = boundElsewhere(approval, record.coordinator);
+  if (elsewhere) throw new RecordRuleError(elsewhere);
   approval.consumedAt = now;
   return next;
 }
@@ -3298,7 +3320,7 @@ export type ApprovalCheck = { applies: true } | { applies: false; reason: string
 export function approvalApplies(
   record: RunRecord,
   id: string,
-  request: { sessionId: string; action: string; target: string },
+  request: { tool?: CoordinatorTool; sessionId: string; action: string; target: string },
 ): ApprovalCheck {
   const approval = record.approvals.find((item) => item.id === id);
   if (!approval) return { applies: false, reason: `No approval ${id} is recorded` };
@@ -3321,12 +3343,6 @@ export function approvalApplies(
         `Approval ${id} covers ${approval.action} on ${approval.target}, not ${request.action} on ${request.target}`,
     };
   }
-  if (approval.scope === "session" && approval.sessionId !== request.sessionId) {
-    return {
-      applies: false,
-      reason:
-        `Approval ${id} belongs to session ${approval.sessionId}; a saved record cannot transfer it`,
-    };
-  }
-  return { applies: true };
+  const reason = boundElsewhere(approval, request);
+  return reason ? { applies: false, reason } : { applies: true };
 }

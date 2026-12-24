@@ -351,6 +351,7 @@ export async function attestPrAttribution(
       ],
     }),
     options,
+    challenge.provenance,
   );
 }
 
