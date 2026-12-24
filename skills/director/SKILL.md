@@ -167,6 +167,24 @@ turn ends, refresh the unfiltered agent listing again and run
 `observe-codex-continuation <run-id> <assignment-key> <continuation-id>`. The command verifies the
 exact follow-up and new terminal turn before recording progress; an uncertain result stays held.
 
+A preparation which returns a `notice` sends that `notice` in place of the `prompt` described above.
+Only the preparing coordinator sends it, unchanged, to the returned `target` in one
+`collaboration.followup_task`. Keep the instruction in the preparation result. The notice alone
+grants no permission to edit. The worker must run the notice's `read-codex-continuation` command as
+its first operation in that turn, use only its returned instructions and stop on any failure or lost
+response. Never resend the notice.
+
+Use the direct `prompt` call only to identify a historical delivery in an older transcript. Never
+replay it. New preparations use the notice and the same terminal observation.
+
+After an interruption or takeover, use `resume` and check the saved repair receipt. If it remains
+pending, use `observe-codex-continuation` to recheck the original parent, worker turn and exact
+read output. A later coordinator can verify past delivery but cannot send as the parent or reuse
+its target permission. Preserve work on an unresolved attempt. Matching opaque messages alone
+cannot establish delivery. An aborted turn can prove receipt while leaving the repair unfinished.
+Recheck the current checkout and target independently before advancing. A receipt never authorizes
+publication. Keep Claude Code and agy on their own external receipt commands.
+
 When a stopped issue worker needs its checkout recorded or its post-turn fingerprint refreshed, run
 `observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
 worktree, verifies its repository, branch, worker identity and stopped state, and records its
