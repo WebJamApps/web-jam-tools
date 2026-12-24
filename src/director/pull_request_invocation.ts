@@ -25,9 +25,31 @@ function refuse(reason: string): never {
 }
 
 const NOUN = "(?:prs|pull[\\s-]+requests)";
+const opening = (articles: string) =>
+  new RegExp(
+    "^(?:(?:please|can\\s+you|could\\s+you|would\\s+you)[\\s,]+)*" +
+      "(?:(?:work\\s+(?:on|through)|go\\s+through|work|run|start|coordinate)\\s+)?" +
+      `(?:(?:${articles})\\s+)*`,
+    "i",
+  );
 /** Polite words, a verb to work and articles, which every mode ignores at the start. */
-export const OPENING =
-  /^(?:(?:please|can\s+you|could\s+you|would\s+you)[\s,]+)*(?:(?:work\s+(?:on|through)|go\s+through|work|run|start|coordinate)\s+)?(?:(?:the|all|every|open|an?|that|my|our)\s+)*/i;
+export const OPENING = opening("the|all(?:\\s+of)?|every|open|an?|that");
+/** The same words with an owner's, only to tell what a request is about. */
+export const OWNED_OPENING = opening("the|all(?:\\s+of)?|every|open|an?|that|my|our");
+
+/**
+ * The words at the start that ask for only part of a list, such as "my" or "an urgent issue".
+ * Director works a whole list, so a list request with one of these is refused, not widened.
+ */
+export function partialOpening(args: string): string | undefined {
+  const text = args.trim();
+  const owned = OWNED_OPENING.exec(text)?.[0] ?? "";
+  const owner = /\b(?:my|our)\b/i.exec(owned)?.[0];
+  if (owner) return owner;
+  return /\b(?:an?|that|the)\s+(?:open\s+)?$/i.test(owned)
+    ? /^urgent\s+issue\b/i.exec(text.slice(owned.length))?.[0]
+    : undefined;
+}
 const LINK = /^<?((?:https?:\/\/|www\.|github\.com\/)[^\s<>]*)>?/i;
 
 const REPOSITORIES = ACTIVE_REPOS.map((repo) => `${REPO_OWNER}/${repo}`);
@@ -92,7 +114,7 @@ const EPIC_SELECTS =
  */
 export function concernsPullRequests(args: string): boolean {
   if (/\/pulls(?![\w-])/i.test(args) || EPIC_SELECTS.test(args)) return true;
-  const body = args.trim().replace(OPENING, "");
+  const body = args.trim().replace(OWNED_OPENING, "");
   if (/^epic\b/i.test(body)) return false;
   if (/^prs\b/i.test(body) || /\/pull\/\d/i.test(args)) return true;
   const mention = /\b(?:prs?|pull[\s-]+requests?)\b/i.exec(body);
@@ -129,6 +151,10 @@ function linkedRepository(link: string): string {
 
 /** Read the repository or its list link, and return what the request says after it. */
 function readTarget(args: string): { repository: string; rest: string } {
+  const partial = partialOpening(args);
+  if (partial) {
+    return refuse(`"${partial}" can mean only some pull requests, and a run covers every open one`);
+  }
   const body = args.trim().replace(OPENING, "");
   const noun = new RegExp(
     `^${NOUN}\\b[\\s,:]*(?:(?:in|for|on|from|of|at)\\s+)?(?:the\\s+)?`,

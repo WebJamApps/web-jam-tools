@@ -411,6 +411,127 @@ Deno.test("an Epic run starts only in the repository that the request names", ()
     assertEquals((await listRuns(director)).length, 1);
   }));
 
+Deno.test("an Epic request that offers a choice of repositories starts nothing", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
+    const start = () => directorCommand(["start-epic", TOOLS, "2352", "Epic"], { director });
+    const back = "WebJamApps/web-jam-back";
+    for (
+      const args of [
+        "the Web Jam Tools or Web Jam Back epic 2352",
+        "the Web Jam Back or Web Jam Tools epic 2352",
+        "either web-jam-tools or web-jam-back epic 2352",
+        "the new Web Jam Back epic 2352",
+        "my Web Jam Back epic 2352",
+        "epic 2352 in web-jam-tools or web-jam-back",
+        "epic 2352 in either web-jam-tools or web-jam-back",
+        "epic 2352 in web-jam-tools and/or web-jam-back",
+        "epic 2352 in web-jam-tools (or web-jam-back)",
+        "epic 2352 in web-jam-tools as well as web-jam-back",
+        "the web-jam-tools epic 2352 in web-jam-back",
+        "the web-jam-back epic 2352 in web-jam-tools",
+        "the epic about reviews in web-jam-tools or web-jam-back",
+      ]
+    ) {
+      assert(epicRepositories(args).named.includes(back), args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
+      await fx.invocation(SESSION_A, args);
+      await assertRejects(start, Error, `names ${back} but the command names ${TOOLS}`, args);
+    }
+    for (
+      const [args, named] of [
+        ["epic 2352 in web-jam-tools or web-jam-tools-extra", "web-jam-tools-extra"],
+        ["epic 2352 in web-jam-tools and web-jam-tools-extra", "web-jam-tools-extra"],
+        ["epic 2352 in web-jam-tools-extra or web-jam-tools", "web-jam-tools-extra"],
+        ["the web-jam-tools or web-jam-tools-extra epic 2352", "web-jam-tools-extra"],
+        ["the web-jam-tools-extra or web-jam-tools epic 2352", "web-jam-tools-extra"],
+        ["epic 2352 in web-jam-tools or Other/unknown", "Other/unknown"],
+        ["epic 2352 in web-jam-tools and Other/unknown", "Other/unknown"],
+        ["epic 2352 in web-jam-tools or the backend", "backend"],
+        ["epic 2352 in web-jam-tools and the backend repo", "backend repo"],
+        ["the web-jam-tools or backend epic 2352", "backend"],
+        ["the backend or web-jam-tools epic 2352", "backend"],
+        ["epic 2352 for the backend or web-jam-tools", "backend or web-jam-tools"],
+        ["the epic about reviews in web-jam-tools or web-jam-tools-extra", "web-jam-tools-extra"],
+      ]
+    ) {
+      assertEquals(epicRepositories(args).unsupported, named, args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
+      await fx.invocation(SESSION_A, args);
+      await assertRejects(start, Error, `does not support "${named}"`, args);
+    }
+    assertEquals(await listRuns(director), []);
+    for (
+      const args of [
+        "epic 2352 in web-jam-tools and its tests",
+        "epic 2352 in web-jam-tools, one or two issues at a time",
+        "the web-jam-tools epic 2352 in web-jam-tools",
+        "epic 2352 in web-jam-tools covering the hooks in web-jam-back or its tests",
+        "my epic 2352 in web-jam-tools",
+        "my web-jam-tools epic 2352",
+      ]
+    ) {
+      assertEquals(epicRepositories(args), { named: [TOOLS] }, args);
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
+    }
+    assertEquals(invocationMatchesScope("my epic 2352", EPIC_SCOPE), true);
+  }));
+
+Deno.test("words that ask for part of a list never start the whole list", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
+    for (
+      const [args, word] of [
+        ["please work on my urgent issues in web-jam-tools", "my"],
+        ["my urgent issues in web-jam-tools", "my"],
+        ["work all of our urgent issues in web-jam-tools", "our"],
+        ["work on all our open urgent issues in web-jam-tools", "our"],
+        ["please work on an urgent issue in web-jam-tools", "urgent issue"],
+        ["work on that urgent issue in web-jam-tools", "urgent issue"],
+      ]
+    ) {
+      for (const scope of [TOOLS_URGENT, EPIC_SCOPE, PRS]) {
+        assertEquals(invocationMatchesScope(args, scope), false, args);
+      }
+      await fx.invocation(SESSION_A, args);
+      await assertRejects(
+        () => directorCommand(["start-urgent", TOOLS, "Urgent"], { director }),
+        Error,
+        word,
+        args,
+      );
+    }
+    for (
+      const args of [
+        "work my PRs in web-jam-tools",
+        "please work on my open pull requests in web-jam-tools",
+        "our pull requests in web-jam-tools, oldest first",
+        "my PRs",
+      ]
+    ) {
+      for (const scope of [TOOLS_URGENT, EPIC_SCOPE, PRS, ORDERED]) {
+        assertEquals(invocationMatchesScope(args, scope), false, args);
+      }
+      assertThrows(
+        () => parsePullRequestInvocation(args),
+        Error,
+        "can mean only some pull requests",
+        args,
+      );
+    }
+    assertEquals(await listRuns(director), []);
+    for (
+      const args of [
+        "please work on all the open urgent issues in web-jam-tools",
+        "could you work on every urgent issue in web-jam-tools",
+        "work on all of the urgent issues in web-jam-tools",
+        "urgent web-jam-tools",
+      ]
+    ) assertEquals(invocationMatchesScope(args, TOOLS_URGENT), true, args);
+  }));
+
 Deno.test("a quoted transcript or discussion is not a request", () => {
   for (const message of REPORTED) {
     for (const quoted of [`> ${message}`, `"${message}"`, `Why did ${message} fail?`]) {
