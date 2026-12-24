@@ -1028,6 +1028,14 @@ Deno.test("getCurrentBranch: fails closed when the git runner throws", async () 
   assertEquals(await getCurrentBranch(undefined, run), null);
 });
 
+Deno.test("getCurrentBranch: keeps the Unicode spaces of a branch name", async () => {
+  for (const name of ["\u2003", "fix\u00a0", "\ufefffix"]) {
+    const run: GitRunner = (args) =>
+      Promise.resolve({ code: 0, stdout: args[0] === "rev-parse" ? "true\n" : `${name}\n` });
+    assertEquals(await getCurrentBranch(undefined, run), name);
+  }
+});
+
 Deno.test("getCurrentBranch: fails closed when symbolic-ref exits non-zero", async () => {
   const run: GitRunner = (args) =>
     Promise.resolve(

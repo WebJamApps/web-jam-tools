@@ -34,6 +34,7 @@ import {
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "../src/director/repair_args.ts";
 import { type RepairContextOptions, verifyDirectorRepair } from "../src/director/repair_context.ts";
 import { compareBaseToTip, isCommitSha } from "../src/director/branch_target.ts";
+import { gitLine, gitText, remoteCommit } from "../src/director/git_output.ts";
 import type { WorkerTool } from "../src/director/record.ts";
 
 export interface ResolvedFixPrTarget {
@@ -110,7 +111,7 @@ async function currentBranch(repoDir: string): Promise<string | null> {
       stdout: "piped",
       stderr: "piped",
     }).output();
-    return result.code === 0 ? new TextDecoder().decode(result.stdout).trim() || null : null;
+    return result.code === 0 ? gitLine(gitText(result.stdout)) || null : null;
   } catch {
     return null;
   }
@@ -140,10 +141,8 @@ async function remoteRef(repoDir: string, ref: string): Promise<string | null> {
       stderr: "piped",
     }).output();
     if (result.code !== 0) return null;
-    const lines = new TextDecoder().decode(result.stdout).trim().split("\n").filter(Boolean);
-    if (lines.length !== 1) return null;
-    const parts = lines[0].trim().split(/\s+/);
-    return parts.length === 2 && parts[1] === ref && isCommitSha(parts[0]) ? parts[0] : null;
+    const commit = remoteCommit(gitText(result.stdout), ref);
+    return isCommitSha(commit) ? commit : null;
   } catch {
     return null;
   }

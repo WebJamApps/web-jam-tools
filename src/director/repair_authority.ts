@@ -1,4 +1,5 @@
 /** Verify a Director repair against the active assignment recorded by its coordinator. */
+import { ConfirmedSource } from "./confirmed_source.ts";
 import {
   activeAssignment,
   assignmentKey,
@@ -203,7 +204,8 @@ export function verifyBoundRepairTarget(
   if (
     action &&
     (bound.head !== action.head || bound.baseBranch !== action.baseBranch ||
-      bound.baseTip !== action.baseTip)
+      bound.baseTip !== action.baseTip ||
+      !new ConfirmedSource(action.headBranch).confirms(bound.branch))
   ) {
     throw new Error("The pull request commits or target branch moved since the handoff");
   }

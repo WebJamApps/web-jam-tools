@@ -63,12 +63,25 @@ export function stripFencedCodeBlocks(body: string): string {
   return kept.join("\n");
 }
 
+/**
+ * The time that an ISO-8601 timestamp names, or undefined. `Date.parse` turns February 30 into
+ * March 2, so the date and time as written must come back unchanged.
+ */
+export function isoTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw !== "string" || !ISO_8601_RE.test(raw)) return undefined;
+  const ms = Date.parse(raw), written = raw.slice(0, 19), local = Date.parse(`${written}Z`);
+  return Number.isFinite(ms) && Number.isFinite(local) &&
+      new Date(local).toISOString().slice(0, 19) === written
+    ? ms
+    : undefined;
+}
+
 function parseIsoTimestampMs(raw: unknown, label: string): { timestamp: string; ms: number } {
   if (typeof raw !== "string" || !ISO_8601_RE.test(raw)) {
     throw new Error(`Invalid or missing ${label} ISO-8601 timestamp: ${JSON.stringify(raw)}`);
   }
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) {
+  const ms = isoTimestampMs(raw);
+  if (ms === undefined) {
     throw new Error(`Unparseable ${label} ISO-8601 timestamp: ${JSON.stringify(raw)}`);
   }
   return { timestamp: raw, ms };
@@ -89,6 +102,28 @@ function isAutomatedReviewCommentBody(body: string): boolean {
   return SUMMARY_HEADING_RE.test(stripped) && REVIEWER_SIGNATURE_RE.test(stripped);
 }
 
+/** Every automated review with its exact time. */
+function automatedReviews(
+  entries: readonly unknown[],
+): Array<{ ms: number; timestamp: string; body: string }> {
+  return entries.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const { body, submittedAt } = entry as RawReviewEntry;
+    if (typeof body !== "string" || !isAutomatedReviewBody(body)) return [];
+    return [{ ...parseIsoTimestampMs(submittedAt, "review submittedAt"), body }];
+  });
+}
+
+/**
+ * Whether the newest automated reviews have the same time and different text. Only the order of the
+ * list picks one then, and GitHub does not promise that order.
+ */
+export function newestReviewIsAmbiguous(reviews: readonly unknown[]): boolean {
+  const found = automatedReviews(reviews);
+  const newest = found.reduce((latest, { ms }) => Math.max(latest, ms), -Infinity);
+  return new Set(found.filter(({ ms }) => ms === newest).map(({ body }) => body)).size > 1;
+}
+
 /**
  * Select the newest automated review and all automated review follow-up comments with
  * `createdAt >= newestReview.submittedAt` (or all matching comments if no review exists yet).
@@ -103,15 +138,8 @@ export function selectCurrentReviewFindings(payload: unknown): SelectedReviewFin
   }
 
   let newestReview: { ms: number; timestamp: string; body: string } | null = null;
-  for (const entry of obj.reviews) {
-    if (!entry || typeof entry !== "object") continue;
-    const raw = entry as RawReviewEntry;
-    const body = typeof raw.body === "string" ? raw.body : "";
-    if (!isAutomatedReviewBody(body)) continue;
-    const { timestamp, ms } = parseIsoTimestampMs(raw.submittedAt, "review submittedAt");
-    if (!newestReview || ms >= newestReview.ms) {
-      newestReview = { ms, timestamp, body };
-    }
+  for (const review of automatedReviews(obj.reviews)) {
+    if (!newestReview || review.ms >= newestReview.ms) newestReview = review;
   }
 
   const matchedComments: Array<{ ms: number; index: number; timestamp: string; body: string }> = [];

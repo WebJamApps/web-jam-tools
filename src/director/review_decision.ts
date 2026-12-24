@@ -1,5 +1,9 @@
 /** Fail-closed review decisions; callers must obtain fresh evidence before each handoff. */
-import { selectCurrentReviewFindings, stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
+import {
+  newestReviewIsAmbiguous,
+  selectCurrentReviewFindings,
+  stripFencedCodeBlocks,
+} from "../fix-pr/review_findings.ts";
 
 export type ReviewDecision =
   | { kind: "blocked"; reason: string }
@@ -73,6 +77,9 @@ export function decideReview(evidence: ReviewEvidence): ReviewDecision {
       (!evidence.baseBranch || evidence.baseBranch !== evidence.reviewedBaseBranch))
   ) {
     return { kind: "review", reason: "The reviewed head or base has changed" };
+  }
+  if (newestReviewIsAmbiguous((evidence.findings as { reviews: unknown[] }).reviews)) {
+    return { kind: "blocked", reason: "The newest reviews have the same time and disagree" };
   }
   if (
     !evidence.reviewer || evidence.independent !== true ||

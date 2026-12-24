@@ -20,6 +20,7 @@
  * (e.g. detached HEAD or not inside a git repository).
  */
 
+import { gitLine, gitText } from "../src/director/git_output.ts";
 import {
   checkFixRun,
   type FixRun,
@@ -255,7 +256,7 @@ const defaultGitRunner: GitRunner = async (args, cwd) => {
     stdout: "piped",
     stderr: "piped",
   }).output();
-  return { code: res.code, stdout: new TextDecoder().decode(res.stdout) };
+  return { code: res.code, stdout: gitText(res.stdout) };
 };
 
 export type PullRequestLookup = (ref: PullRequestRef) => Promise<PullRequestState | null>;
@@ -352,7 +353,7 @@ export async function getCurrentBranch(
     const sym = await run(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd);
     if (sym.code !== 0) return null;
 
-    const branch = sym.stdout.trim();
+    const branch = gitLine(sym.stdout);
     if (!branch || branch === "HEAD") return null;
     return branch;
   } catch {

@@ -69,13 +69,25 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
     };
+    let reads = 0;
+    // The source branch that each next read names, when it is not every other one.
+    let named: (string | undefined)[] = [];
     const prs = {
       open: () => Promise.resolve([pr]),
-      read: () => Promise.resolve(pr),
+      // Every other answer leaves the source branch out.
+      read: () =>
+        Promise.resolve(
+          named.length
+            ? { ...pr, headBranch: named.shift() }
+            : ++reads % 2
+            ? pr
+            : { ...pr, headBranch: undefined },
+        ),
       baseTip: () => Promise.resolve(base),
     };
     await refreshPullRequestRun(run.runId, prs, director);
@@ -111,6 +123,9 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: ✅ Passed.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
     let reviewedCommit = "d".repeat(40);
     let queueReviews: unknown[] = [];
+    // Another signed review of the same moment, which leaves unclear which one is the newest.
+    const submittedAt = new Date(Date.now() + 10_000).toISOString();
+    let tied: string[] = [];
     const queue = {
       inspect: () =>
         Promise.resolve({
@@ -154,16 +169,15 @@ Deno.test("production handoff accepts only a review of its captured head and bas
           JSON.stringify({
             number: 7,
             state: "OPEN",
-            headRefName: "feature",
+            headRefName: pr.headBranch,
             headRefOid: head,
             headRepository: { nameWithOwner: repo },
             baseRefName: "dev",
             baseRefOid: base,
-            reviews: [{
-              body,
-              submittedAt: new Date().toISOString(),
-              commit: { oid: reviewedCommit },
-            }],
+            reviews: [
+              ...tied.map((body) => ({ body, submittedAt, commit: { oid: head } })),
+              { body, submittedAt, commit: { oid: reviewedCommit } },
+            ],
             comments: [],
           }),
         ),
@@ -238,12 +252,42 @@ Deno.test("production handoff accepts only a review of its captured head and bas
       Error,
       "already reached GitHub",
     );
+    tied = [body.replace("✅ Passed", "✅ Read")];
+    await assertRejects(
+      () => finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director),
+      Error,
+      "current signed review by the assigned worker",
+    );
+    tied = [];
+    for (const answers of [["renamed"], [undefined, "renamed"], ["feature", undefined, "a..b"]]) {
+      named = [...answers];
+      await assertRejects(
+        () => finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director),
+        Error,
+        undefined,
+        `${answers}`,
+      );
+    }
+    // Every answer and the list itself agree on a new name, which the review was not prepared on.
+    const renameTo = async (name: string) => {
+      pr.headBranch = name;
+      named = [];
+      reads = 0;
+      await refreshPullRequestRun(run.runId, prs, director);
+    };
+    await renameTo("renamed");
+    await assertRejects(
+      () => finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director),
+      Error,
+    );
+    await renameTo("feature");
     assertEquals(
       (await finishPrHandoff(run.runId, prepared.key, prepared.handoffId, source, director)).status,
       "completed",
     );
     const saved = await readRun(run.runId, director);
     if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.assignments[0].prAction?.headBranch, "feature");
     const partialBody = "Findings from the assigned worker\n🤖 Reviewed by Codex — GPT-6.3 Astra";
     const withPost = structuredClone(saved.record);
     withPost.reviewPosts![0].bodyDigest = await invocationDigest(partialBody);
@@ -327,6 +371,7 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -578,6 +623,7 @@ Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -812,6 +858,7 @@ async function astraPr(fixture: DirectorFixture) {
     draft: false,
     owner: "author",
     headRepository: repo,
+    headBranch: "feature",
     head,
     base,
     baseBranch: "dev",
@@ -946,7 +993,7 @@ Deno.test("production PR handoff source permits unrelated feedback on head", () 
 
 const astraWorker = { tool: "codex" as const, model: "gpt-6.3-astra", effort: "high" };
 
-Deno.test("Must Fix and failed checks return to Astra with independent Opus 5.6 review", () =>
+Deno.test("Must Fix and failed checks return to Astra, with Opus 5.6 review when Neon is unavailable", () =>
   withDirectorFixture(async (fixture) => {
     const { director, repo, run, head, base, review, dependencies } = await astraPr(fixture);
     const reviewer = "Claude Code — Claude Opus 5.6";
@@ -978,20 +1025,31 @@ Deno.test("Must Fix and failed checks return to Astra with independent Opus 5.6 
       comments: [],
     };
     const probes: string[] = [];
-    let opusAvailable = true;
+    let neonAvailable = true, opusAvailable = true;
     const source = githubPrHandoffSource(run.runId, director, {
       ...dependencies,
       capacity: (worker) => {
         probes.push(worker.model);
-        return Promise.resolve(worker.tool === "codex" || opusAvailable);
+        return Promise.resolve(
+          worker.tool === "codex" ||
+            (worker.model === "claude-opus-5-6" && opusAvailable) ||
+            (worker.model === "gemini-4-neon-high" && neonAvailable),
+        );
       },
     });
     const select = () => source.select(repo, 15, astraWorker, "fix-pr");
+    assertEquals((await select()).reviewer, "neon");
+    neonAvailable = false;
+    probes.length = 0;
     const repair = await select();
     assertEquals(repair.action, "fix-implementer");
     assertEquals(repair.eligible, true);
     assertEquals(repair.reviewer, "opus");
-    assertEquals(probes, [astraWorker.model, "claude-opus-5-6"]);
+    assertEquals([...new Set(probes)], [
+      astraWorker.model,
+      "gemini-4-neon-high",
+      "claude-opus-5-6",
+    ]);
     review.checks = "failed";
     review.findings = { reviews: [], comments: [] };
     assertEquals((await select()).eligible, true);
@@ -1068,6 +1126,8 @@ Deno.test("Astra repairs check both Claude windows against other Opus reservatio
           result: Promise.resolve({ status: "available", remaining }),
         },
       };
+      director.readAllowanceBalances = () =>
+        Promise.resolve({ "claude-code": remaining, codex: [0.9] });
       return (await source.select(repo, 15, astraWorker, "fix-pr")).eligible;
     };
     assertEquals(await eligible([0.3199, 0.8]), false);

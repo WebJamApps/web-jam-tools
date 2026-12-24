@@ -60,6 +60,20 @@ Deno.test("model-free monitor performs twelve five-minute polls on an unchanged 
   assertEquals(lists, 14); // fixture, initial comparison, twelve polls
 });
 
+Deno.test("a run saved before creation times were kept does not wake for them", async () => {
+  const source = githubPullRequests(runner((args) => {
+    const live = { ...raw(), created_at: "2020-01-01T00:00:00Z" };
+    if (args[1].includes("/pulls?")) return [[live]];
+    if (args[1].includes("/commits/")) return { sha: base };
+    throw new Error("unexpected read");
+  }));
+  const current = record({ kind: "prs", repository: repo, goal: "PRs" });
+  const { createdAt, ...older } = (await source.open(repo))[0];
+  assertEquals(createdAt, "2020-01-01T00:00:00Z");
+  current.pullRequests = [{ pullRequest: older, baseTip: base }];
+  assertEquals((await observeWait(current, source)).changed, false);
+});
+
 Deno.test("a repository PR queue arrival wakes the monitor and failed reads refuse", async () => {
   let polls = 0;
   const source = githubPullRequests(runner((args) => {

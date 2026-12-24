@@ -1,13 +1,20 @@
 /** Read current PR, local ownership, checks and branch facts without mutating either repository. */
 import { join } from "@std/path";
-import { selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
 import {
   BranchCheckError,
   compareBaseToTip,
   compareTipToHead,
+  isBranchName,
   isCommitSha,
   ReportedBaseRefreshError,
 } from "./branch_target.ts";
+import {
+  checksOutcome,
+  compareReadings,
+  readDetails,
+  readPullRequest,
+  withSourceBranch,
+} from "./pr_reading.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
 import type { PullRequest } from "./pull_requests.ts";
 import type { RunRecord } from "./record.ts";
@@ -68,39 +75,6 @@ async function json(
   const result = await run("gh", args);
   if (result.code !== 0) throw new BranchCheckError(unavailableCode);
   return object(JSON.parse(result.stdout));
-}
-
-function checks(value: unknown): "passed" | "failed" | "pending" | "unknown" {
-  if (!Array.isArray(value) || !value.length || value.length >= 100) return "unknown";
-  let pending = false;
-  for (const raw of value) {
-    const item = object(raw);
-    if (item.__typename === "CheckRun") {
-      if (item.status !== "COMPLETED") {
-        if (
-          !["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"].includes(
-            String(item.status),
-          )
-        ) return "unknown";
-        pending = true;
-        continue;
-      }
-      if (
-        ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STALE"].includes(
-          String(item.conclusion),
-        )
-      ) return "failed";
-      if (!["SUCCESS", "NEUTRAL", "SKIPPED"].includes(String(item.conclusion))) return "unknown";
-    } else if (item.__typename === "StatusContext") {
-      if (item.state === "PENDING" || item.state === "EXPECTED") {
-        pending = true;
-        continue;
-      }
-      if (item.state === "FAILURE" || item.state === "ERROR") return "failed";
-      if (item.state !== "SUCCESS") return "unknown";
-    } else return "unknown";
-  }
-  return pending ? "pending" : "passed";
 }
 
 function version(value: unknown): number[] | undefined {
@@ -215,7 +189,7 @@ export async function githubQueueFacts(
 ): Promise<Partial<QueueItemEvidence>> {
   if (
     !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
-    !pr.baseBranch?.trim()
+    !isBranchName(pr.baseBranch)
   ) {
     throw new BranchCheckError("prCommitMalformed");
   }
@@ -230,30 +204,15 @@ export async function githubQueueFacts(
     "--json",
     fields,
   ]);
-  const headRepo = details.headRepository === null
-    ? null
-    : object(details.headRepository).nameWithOwner;
-  const repoMatches = headRepo === null
-    ? pr.headRepository === null
-    : typeof headRepo === "string" && pr.headRepository !== null &&
-      headRepo.toLowerCase() === pr.headRepository.toLowerCase();
+  const first = readDetails(details), reading = first.fields;
+  const found = compareReadings(readPullRequest(pr), first);
+  if (found === "changed") throw new BranchCheckError("prRefsChanged");
+  if (found === "base-changed") throw new ReportedBaseRefreshError("prMetadataIncomplete");
   if (
-    details.number !== pr.number || details.state !== "OPEN" ||
-    details.headRefOid !== pr.head || details.baseRefName !== pr.baseBranch ||
-    typeof details.headRefName !== "string" || !details.headRefName ||
-    [...details.headRefName].some((character) =>
-      character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127
-    ) ||
-    (pr.headBranch !== undefined && details.headRefName !== pr.headBranch) ||
-    !repoMatches || !isCommitSha(details.baseRefOid) || !Array.isArray(details.reviews) ||
-    !Array.isArray(details.comments) || details.reviews.length >= 100 ||
-    details.comments.length >= 100
-  ) {
-    throw new BranchCheckError("prMetadataIncomplete");
-  }
-  if (details.baseRefOid !== pr.base) {
-    throw new ReportedBaseRefreshError("prMetadataIncomplete");
-  }
+    found === "unreadable" || reading.state !== "OPEN" || !reading.headBranch ||
+    !reading.headRepository || !reading.reviews || !reading.comments
+  ) throw new BranchCheckError("prMetadataIncomplete");
+  const pullRequest = withSourceBranch(pr, first);
   let reportedBaseState: "current" | "ancestor" = "current";
   if (pr.base !== baseTip) {
     const baseCompare = await json(
@@ -272,7 +231,7 @@ export async function githubQueueFacts(
   const active = await localOwnership(
     run,
     pr,
-    details.headRefName,
+    reading.headBranch,
     home,
     stoppedCheckout,
     claimedCheckout,
@@ -281,6 +240,7 @@ export async function githubQueueFacts(
   );
   if (active !== false) {
     return {
+      pullRequest,
       activeAuthor: active,
       repairInProgress: active,
       repairAccess: "unknown",
@@ -334,7 +294,6 @@ export async function githubQueueFacts(
     ? "denied" as const
     : "unknown" as const;
   const findings = { reviews: details.reviews, comments: details.comments };
-  selectCurrentReviewFindings(findings);
   const receipts = (record.reviewReceipts ?? []).filter((item) =>
     item.repository.toLowerCase() === pr.repository.toLowerCase() && item.number === pr.number &&
     item.head === pr.head && item.baseTip === baseTip && item.baseBranch === pr.baseBranch
@@ -355,16 +314,12 @@ export async function githubQueueFacts(
     "--json",
     fields,
   ]);
-  if (JSON.stringify(latest) !== JSON.stringify(details)) {
-    if (
-      isCommitSha(latest.baseRefOid) &&
-      JSON.stringify({ ...latest, baseRefOid: details.baseRefOid }) === JSON.stringify(details)
-    ) {
-      throw new ReportedBaseRefreshError("prEvidenceChanged");
-    }
-    throw new BranchCheckError("prEvidenceChanged");
-  }
+  const confirmed = compareReadings(first, readDetails(latest));
+  if (confirmed === "base-changed") throw new ReportedBaseRefreshError("prEvidenceChanged");
+  if (confirmed === "changed") throw new BranchCheckError("prEvidenceChanged");
+  if (confirmed === "unreadable") throw new BranchCheckError("prMetadataIncomplete");
   return {
+    pullRequest,
     activeAuthor: false,
     repairInProgress: false,
     repairAccess,
@@ -380,7 +335,7 @@ export async function githubQueueFacts(
       reviewedBaseTip: receipt?.baseTip ?? "",
       reviewer: receipt?.reviewer ?? "",
       independent: receipt ? true : null,
-      checks: checks(details.statusCheckRollup),
+      checks: checksOutcome(details.statusCheckRollup),
       mergeable,
     },
   };

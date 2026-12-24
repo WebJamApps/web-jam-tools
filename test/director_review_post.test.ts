@@ -1,5 +1,10 @@
 import { assertEquals, assertRejects } from "@std/assert";
-import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
+import type { PullRequest } from "../src/director/pull_requests.ts";
+import {
+  captureReviewPost,
+  type ReviewPostCapture,
+  saveReviewPost,
+} from "../src/director/review_post.ts";
 import {
   claimPullRequestAction,
   consumeAgyPrLaunch,
@@ -12,7 +17,7 @@ import {
   refreshPullRequestRun,
   startRun,
 } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 for (const tool of ["agy", "claude-code"] as const) {
@@ -35,6 +40,7 @@ for (const tool of ["agy", "claude-code"] as const) {
         draft: true,
         owner: "author",
         headRepository: repo,
+        headBranch: "feature",
         head,
         base,
         baseBranch: "dev",
@@ -144,14 +150,17 @@ Deno.test("a moved base after the guarded post leaves a one-shot unresolved inte
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
     };
     let liveBase = base;
+    // The source branch that each next read names, when it differs from the listed one.
+    let named: (string | undefined)[] = [];
     const source = {
       open: () => Promise.resolve([pr]),
-      read: () => Promise.resolve(pr),
+      read: () => Promise.resolve(named.length ? { ...pr, headBranch: named.shift() } : pr),
       baseTip: () => Promise.resolve(liveBase),
     };
     await refreshPullRequestRun(run.runId, source, options);
@@ -186,6 +195,24 @@ Deno.test("a moved base after the guarded post leaves a one-shot unresolved inte
     }, options);
     const identity = () => Promise.resolve("Codex — GPT-6.3 Astra"),
       body = "Review\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
+    const unconfirmed = [
+      [undefined, undefined],
+      ["feature..bad", undefined],
+      ["renamed"],
+      ["feature", undefined, "feature..bad"],
+      ["feature", "renamed"],
+    ];
+    for (const answers of unconfirmed) {
+      named = [...answers];
+      await assertRejects(
+        () => captureReviewPost(run.runId, handoff, repo, 7, head, body, options, source, identity),
+        Error,
+        "changed",
+        `${answers}`,
+      );
+    }
+    // One answer without the name is read again.
+    named = [undefined, "feature", "feature..bad", "feature"];
     const capture = await captureReviewPost(
       run.runId,
       handoff,
@@ -197,6 +224,16 @@ Deno.test("a moved base after the guarded post leaves a one-shot unresolved inte
       source,
       identity,
     );
+    assertEquals([capture.headBranch, named], ["feature", []]);
+    for (const answers of unconfirmed) {
+      named = [...answers];
+      await assertRejects(
+        () => saveReviewPost(capture, options, source, identity),
+        Error,
+        "changed",
+        `${answers}`,
+      );
+    }
     liveBase = "e".repeat(40);
     await assertRejects(() => saveReviewPost(capture, options, source, identity), Error, "changed");
     liveBase = base;
@@ -209,6 +246,218 @@ Deno.test("a moved base after the guarded post leaves a one-shot unresolved inte
     if (!("record" in saved)) throw new Error("missing run");
     assertEquals(saved.record.reviewPosts?.[0].status, "posting");
     assertEquals(saved.record.reviewReceipts, undefined);
+  }));
+
+/** A dispatched Codex review whose list, answers and saved names a test can replace. */
+const withReview = (
+  test: (run: {
+    capture: () => Promise<ReviewPostCapture>;
+    save: (capture: ReviewPostCapture) => Promise<void>;
+    /** What each next read answers instead of the unchanged pull request. */
+    answer: (...changes: Partial<PullRequest>[]) => void;
+    /** Rename the source branch everywhere, and let the run see it in a new list. */
+    rename: (name: string) => Promise<void>;
+    /** Leave out the names that a run from before this check did not save. */
+    forget: (tracked?: string) => Promise<void>;
+    status: () => Promise<string | undefined>;
+  }) => Promise<void>,
+) =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fixture.options(SESSION_A), repo = "WebJamApps/web-jam-tools";
+    const head = "a".repeat(40), base = "b".repeat(40);
+    const { runId } = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    const pr: PullRequest = {
+      repository: repo,
+      number: 7,
+      title: "Change",
+      state: "open",
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      headBranch: "feature",
+      head,
+      base,
+      baseBranch: "dev",
+    };
+    let answers: Partial<PullRequest>[] = [];
+    const source = {
+      open: () => Promise.resolve([{ ...pr }]),
+      read: () => Promise.resolve({ ...pr, ...answers.shift() }),
+      baseTip: () => Promise.resolve(base),
+      compare: (_repo: string, left: string) =>
+        Promise.resolve({
+          base_commit: { sha: left },
+          merge_base_commit: { sha: left },
+          status: "ahead",
+        }),
+    };
+    await refreshPullRequestRun(runId, source, options);
+    const handoff = crypto.randomUUID();
+    const claim = (headBranch: string) =>
+      claimPullRequestAction(
+        runId,
+        {
+          repository: repo,
+          number: 7,
+          targetKind: "pr",
+          skill: "pr-review",
+          worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+          pullRequest: { number: 7 },
+          prAction: {
+            head,
+            headBranch,
+            baseBranch: "dev",
+            baseTip: base,
+            promptDigest: "c".repeat(64),
+            worktree: "/tmp/fixture",
+            worktreeDigest: "d".repeat(64),
+            action: "review",
+            reviewer: "Astra",
+          },
+        },
+        handoff,
+        options,
+      );
+    // The list names another branch than the inspection that prepared this review.
+    await assertRejects(() => claim("old-name"), Error, "moved or is outside the run");
+    const { key } = await claim("feature");
+    await recordOutcome(runId, key, handoff, {
+      reportedModel: "gpt-6.3-astra",
+      observedEffort: "high",
+      sessionRef: SESSION_A,
+    }, options);
+    const record = async () => {
+      const saved = await readRun(runId, options);
+      if (!("record" in saved)) throw new Error("missing run");
+      return saved.record;
+    };
+    const author = "Codex — GPT-6.3 Astra", identity = () => Promise.resolve(author);
+    const body = `Review\n\n🤖 Reviewed by ${author}`;
+    await test({
+      capture: () =>
+        captureReviewPost(runId, handoff, repo, 7, head, body, options, source, identity),
+      save: (capture) => saveReviewPost(capture, options, source, identity),
+      answer: (...changes) => void (answers = changes),
+      rename: async (name) => {
+        answers = [];
+        pr.headBranch = name;
+        await refreshPullRequestRun(runId, source, options);
+        assertEquals((await record()).pullRequests![0].pullRequest.headBranch, name);
+      },
+      forget: async (tracked) => {
+        const older = await record();
+        delete older.assignments[0].prAction!.headBranch;
+        older.pullRequests![0].pullRequest.headBranch = tracked;
+        await saveRecord(older, options);
+      },
+      status: async () => (await record()).reviewPosts?.[0].status,
+    });
+  });
+
+Deno.test("a review keeps the branch of its handoff when the run later lists another one", () =>
+  withReview(async ({ capture, save, rename, status }) => {
+    await rename("renamed");
+    await assertRejects(capture, Error, "changed");
+    assertEquals(await status(), undefined);
+    await rename("feature");
+    const captured = await capture();
+    await rename("renamed");
+    await assertRejects(() => save(captured), Error, "changed");
+    assertEquals(await status(), "posting");
+    await rename("feature");
+    await save(captured);
+    assertEquals(await status(), "posted");
+  }));
+
+Deno.test("a new list never renames an older review that saved no branch", () =>
+  withReview(async ({ capture, save, rename, forget, status }) => {
+    await forget("feature");
+    // A second refresh sees only the new name, and still does not make it the reviewed one.
+    for (let refresh = 0; refresh < 2; refresh++) {
+      await rename("renamed");
+      await assertRejects(capture, Error, "changed");
+      assertEquals(await status(), undefined);
+    }
+    await rename("feature");
+    const captured = await capture();
+    assertEquals(captured.headBranch, "feature");
+    await save(captured);
+    assertEquals(await status(), "posted");
+  }));
+
+Deno.test("a new list during a post neither renames an older review nor strands the post", async () => {
+  for (const tracked of ["feature", undefined]) {
+    await withReview(async ({ capture, save, rename, forget, status }) => {
+      await forget(tracked);
+      const captured = await capture();
+      await rename("renamed");
+      await assertRejects(() => save(captured), Error, "changed");
+      assertEquals(await status(), "posting");
+      await rename("feature");
+      await save(captured);
+      assertEquals(await status(), "posted");
+    });
+  }
+  // A list that replaced one without a name is no evidence, so the first answer names the branch.
+  await withReview(async ({ capture, save, rename, forget, answer }) => {
+    await forget();
+    await rename("listed");
+    answer({ headBranch: "feature" }, { headBranch: "feature" });
+    const captured = await capture();
+    assertEquals(captured.headBranch, "feature");
+    assertEquals(captured.assignment.prAction!.sourceUnknown, undefined);
+    await assertRejects(() => save(captured), Error, "changed");
+  });
+});
+
+Deno.test("a review post keeps the first readable branch through every read and attempt", () =>
+  withReview(async ({ capture, save, answer, forget, status }) => {
+    const named = (...names: (string | undefined)[]) =>
+      answer(...names.map((headBranch) => ({ headBranch })));
+    // An older run may have saved no name, or one that Git refuses.
+    await forget("bad..branch");
+    for (const names of [["feature", "renamed"], [undefined, undefined], ["a..b", "a..b"]]) {
+      named(...names);
+      await assertRejects(capture, Error, "changed", `${names}`);
+    }
+    // A reported base that moved starts another attempt, which has to find the same branch.
+    const old = "e".repeat(40);
+    for (const last of ["renamed", undefined]) {
+      const again = { headBranch: last };
+      answer({ base: old }, {}, again, again, again, again);
+      await assertRejects(capture, Error, "changed", last);
+    }
+    assertEquals(await status(), undefined);
+    answer({ headBranch: "bad..branch" }, { headBranch: "feature" });
+    const captured = await capture();
+    assertEquals(captured.headBranch, "feature");
+    named("renamed", "renamed");
+    await assertRejects(() => save(captured), Error, "changed");
+    assertEquals(await status(), "posting");
+    answer({ base: old }, {}, {}, {});
+    await save(captured);
+    assertEquals(await status(), "posted");
+  }));
+
+Deno.test("a changed head counts even when the answer that shows it names no branch", () =>
+  withReview(async ({ capture, save, answer, status }) => {
+    const moved = { headBranch: undefined, head: "f".repeat(40) };
+    const cases = [[moved], [{}, moved]];
+    for (const answers of cases) {
+      answer(...answers);
+      await assertRejects(capture, Error, "changed");
+    }
+    answer();
+    const captured = await capture();
+    for (const answers of cases) {
+      answer(...answers);
+      await assertRejects(() => save(captured), Error, "changed");
+    }
+    assertEquals(await status(), "posting");
+    answer();
+    await save(captured);
   }));
 
 Deno.test("an agy allowance question does not stop an unrelated Codex review while blocking a dependent agy review and retaining global approvals", () =>
@@ -232,6 +481,7 @@ Deno.test("an agy allowance question does not stop an unrelated Codex review whi
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head: headA,
       base,
       baseBranch: "dev",
@@ -244,6 +494,7 @@ Deno.test("an agy allowance question does not stop an unrelated Codex review whi
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head: headB,
       base,
       baseBranch: "dev",

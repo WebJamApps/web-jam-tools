@@ -33,10 +33,13 @@ Deno.test("review findings lead to repair, verification and independent repeat r
       draft,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch,
     });
+    // The source branch that each next direct read names, when it differs from the inspected one.
+    let named: (string | undefined)[] = [];
     const worker = {
       tool: "claude-code" as const,
       model: "claude-sonnet-5-6",
@@ -46,7 +49,12 @@ Deno.test("review findings lead to repair, verification and independent repeat r
     const source = {
       pullRequests: {
         open: () => Promise.resolve(merged ? [] : [pr()]),
-        read: () => Promise.resolve(merged ? { ...pr(), state: "merged" as const } : pr()),
+        read: () =>
+          Promise.resolve({
+            ...pr(),
+            ...(named.length ? { headBranch: named.shift() } : {}),
+            ...(merged ? { state: "merged" as const } : {}),
+          }),
         baseTip: () => Promise.resolve(base),
       },
       inspect: () =>
@@ -230,6 +238,25 @@ Deno.test("review findings lead to repair, verification and independent repeat r
     }, options);
     head = "e".repeat(40);
     checks = "passed";
+    for (
+      const answers of [
+        [undefined, undefined],
+        [undefined, "feature..bad"],
+        ["renamed"],
+        ["feature", undefined, undefined],
+        ["feature", "renamed"],
+      ]
+    ) {
+      named = [...answers];
+      await assertRejects(
+        () => finishPrHandoff(run.runId, retry.key, retry.handoffId, source, options),
+        Error,
+        undefined,
+        `repair ${answers}`,
+      );
+    }
+    // One answer without the name is read again.
+    named = [undefined, "feature", "feature..bad", "feature"];
     assertEquals(await finishPrHandoff(run.runId, retry.key, retry.handoffId, source, options), {
       status: "completed",
     });
@@ -294,9 +321,19 @@ Deno.test("review findings lead to repair, verification and independent repeat r
         pullRequests: { ...source.pullRequests, baseTip: () => Promise.resolve("f".repeat(40)) },
       }, options)
     );
+    for (const answers of [[undefined, undefined], ["feature..bad", undefined], ["renamed"]]) {
+      named = [...answers];
+      await assertRejects(
+        () => finishPrHandoff(run.runId, again.key, again.handoffId, source, options),
+        Error,
+        undefined,
+        `review ${answers}`,
+      );
+    }
     const beforeReceipt = await readRun(run.runId, options);
     if (!("record" in beforeReceipt)) throw new Error("missing run");
     assertEquals(beforeReceipt.record.reviewReceipts ?? [], []);
+    named = [undefined, "feature"];
     await finishPrHandoff(run.runId, again.key, again.handoffId, source, options);
     const approved = await readRun(run.runId, options);
     if (!("record" in approved)) throw new Error("missing run");
@@ -341,6 +378,7 @@ Deno.test("small Suggestions use a qualified cheap repair and preserve independe
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",

@@ -343,7 +343,9 @@ async function setupRepairWorkerRead(
   const counts = { prReads: 0, tipReads: 0, checkoutChecks: 0 };
 
   const initialSource = {
-    open: () => Promise.resolve([currentPr]),
+    // One list leaves the source branch out, so only the claim knows it.
+    open: () =>
+      Promise.resolve([mode === "plaintext" ? { ...currentPr, headBranch: undefined } : currentPr]),
     read: () => Promise.resolve(currentPr),
     baseTip: () => Promise.resolve(oldTip),
   };
@@ -1115,6 +1117,9 @@ for (
     "changed-local-head",
     "invalid-worktree",
     "changed-pr-head",
+    "renamed-saved-branch",
+    "malformed-saved-branch",
+    "unnamed-saved-branch",
     "changed-base-branch",
     "moved-base-tip",
     "moving-base-tip-recheck",
@@ -1320,6 +1325,14 @@ for (
         callDeps = { ...env.readDeps, verifyWorktree: () => Promise.resolve(false) };
       } else if (variant === "changed-pr-head") {
         env.setPr({ head: "1".repeat(40) });
+      } else if (variant.endsWith("-saved-branch")) {
+        const saved = await readRun(env.runId, env.coordinatorOptions);
+        assert("record" in saved);
+        const { pullRequest } = saved.record.pullRequests![0];
+        delete pullRequest.headBranch;
+        if (variant === "renamed-saved-branch") pullRequest.headBranch = "renamed";
+        if (variant === "malformed-saved-branch") pullRequest.headBranch = "feature..bad";
+        await saveRecord(saved.record, env.coordinatorOptions);
       } else if (variant === "changed-base-branch") {
         env.setPr({ baseBranch: "main" });
       } else if (variant === "moved-base-tip") {

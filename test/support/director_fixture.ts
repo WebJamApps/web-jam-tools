@@ -62,6 +62,29 @@ export async function stubDirectorServices(bin: string): Promise<void> {
   }
 }
 
+/**
+ * Install the scripts so that Director sees no headless agents outside its own run. It counts them on
+ * the whole machine, where real workers and the fakes of other test files would take its places.
+ */
+export async function linkScriptsWithoutExternalJobs(actual: string, root: string): Promise<void> {
+  await Deno.mkdir(join(root, "scripts"));
+  for await (const { name } of Deno.readDir(join(actual, "scripts"))) {
+    const original = join(actual, "scripts", name), destination = join(root, "scripts", name);
+    if (name !== "director.ts") {
+      await Deno.symlink(original, destination);
+      continue;
+    }
+    const call = "directorCommand(Deno.args, { assessmentInput, watchReady })";
+    const source = await Deno.readTextFile(original);
+    if (!source.includes(call)) throw new Error("Director CLI call was not found");
+    const isolated = call.replace(
+      "watchReady }",
+      "watchReady, director: { readExternalJobs: () => Promise.resolve([]) } }",
+    );
+    await Deno.writeTextFile(destination, source.replace(call, isolated));
+  }
+}
+
 export async function withDirectorFixture(
   test: (fixture: DirectorFixture) => Promise<void>,
   directory?: string,

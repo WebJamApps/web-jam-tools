@@ -1,4 +1,5 @@
 /** Reconcile fresh repository PR evidence without inferring closure from list disappearance. */
+import { isBranchName, isRecordedBranch } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 import type { PullRequest } from "./pull_requests.ts";
 
@@ -14,9 +15,18 @@ export interface TrackedPullRequest {
 
 export interface PullRequestSource {
   open(repository: string): Promise<PullRequest[]>;
-  read(repository: string, number: number): Promise<PullRequest>;
+  read(repository: string, number: number, before?: PullRequest): Promise<PullRequest>;
   baseTip(repository: string, branch: string): Promise<string>;
   compare?(repository: string, base: string, head: string): Promise<unknown>;
+}
+
+/** Only accept canonical GitHub UTC timestamps, including calendar validity. */
+export function validCreationTime(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)) {
+    return false;
+  }
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value.replace("Z", ".000Z");
 }
 
 function validate(pr: PullRequest, repository: string): void {
@@ -28,7 +38,9 @@ function validate(pr: PullRequest, repository: string): void {
     !["open", "closed", "merged"].includes(pr.state) || typeof pr.draft !== "boolean" ||
     !pr.title?.trim() || !pr.owner?.trim() || !/^[0-9a-f]{40}$/i.test(pr.head) ||
     !/^[0-9a-f]{40}$/i.test(pr.base) ||
-    !pr.baseBranch?.trim() || (pr.headRepository !== null && !pr.headRepository?.trim())
+    (pr.baseBranch !== "" && !isRecordedBranch(pr.baseBranch)) ||
+    (pr.headBranch !== undefined && !isRecordedBranch(pr.headBranch)) ||
+    (pr.headRepository !== null && !pr.headRepository?.trim())
   ) throw new Error("Incomplete pull request evidence");
 }
 
@@ -46,6 +58,9 @@ export function validateTrackedPullRequests(
     validate(tracked.pullRequest, repository);
     if (seen.has(tracked.pullRequest.number)) throw new Error("Duplicate tracked item");
     seen.add(tracked.pullRequest.number);
+    if (tracked.baseTip !== undefined && !isBranchName(tracked.pullRequest.baseBranch)) {
+      throw new Error("Invalid tracked target branch");
+    }
     if (tracked.pullRequest.state === "open") {
       const blocked = tracked.obstacle === "base-unreadable" && tracked.baseTip === undefined &&
         tracked.approval === undefined;
@@ -70,11 +85,62 @@ export function validateTrackedPullRequests(
         !approval.reviewer.trim() || approval.head !== tracked.pullRequest.head ||
         approval.baseTip !== tracked.baseTip ||
         (approval.baseBranch !== undefined &&
-          (typeof approval.baseBranch !== "string" || !approval.baseBranch.trim() ||
+          (typeof approval.baseBranch !== "string" || !approval.baseBranch ||
             approval.baseBranch !== tracked.pullRequest.baseBranch))
       ) throw new Error("Invalid saved approval");
     }
   }
+}
+
+/** Read an open pull request again by its number, or nothing when that answer cannot be used. */
+async function readDirectly(
+  source: PullRequestSource,
+  listed: PullRequest,
+): Promise<PullRequest | undefined> {
+  try {
+    const direct = await source.read(listed.repository, listed.number);
+    validate(direct, listed.repository);
+    return direct.number === listed.number && direct.state === "open" ? direct : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The direct answer, with the names and the creation time that only the list could read. */
+function completed(listed: PullRequest, direct: PullRequest): PullRequest {
+  const pick = <T>(valid: (value: unknown) => boolean, first: T, second: T) =>
+    valid(first) || !valid(second) ? first : second;
+  const createdAt = pick(validCreationTime, listed.createdAt, direct.createdAt);
+  const headBranch = pick(isBranchName, direct.headBranch, listed.headBranch);
+  return {
+    ...direct,
+    ...(createdAt === undefined ? {} : { createdAt }),
+    ...(headBranch === undefined ? {} : { headBranch }),
+    baseBranch: pick(isBranchName, direct.baseBranch, listed.baseBranch),
+  };
+}
+
+/**
+ * The time a pull request was created. It never changes, so every readable time must agree. When
+ * the list has none, it is read directly, and a saved time alone never stands in for that read. When
+ * they disagree, a new direct read must agree with the list, or with the saved time when the list
+ * has none. Until then nothing shows which pull request is older.
+ */
+async function creationTime(
+  source: PullRequestSource,
+  listed: PullRequest,
+  direct?: string,
+  saved?: string,
+): Promise<string> {
+  const answers = [listed.createdAt, direct].filter(validCreationTime);
+  const known = [...answers, saved].filter(validCreationTime);
+  if (answers.length && known.every((time) => time === known[0])) return known[0];
+  const time = (await readDirectly(source, listed))?.createdAt;
+  const expected = [listed.createdAt, saved].find(validCreationTime);
+  if (!validCreationTime(time) || expected !== undefined && time !== expected) {
+    throw new Error(`Cannot establish creation time for ${listed.repository}#${listed.number}`);
+  }
+  return time;
 }
 
 /** A failed list or direct read rejects the refresh, preserving the previous record. */
@@ -82,6 +148,7 @@ export async function refreshPullRequests(
   source: PullRequestSource,
   repository: string,
   previous: readonly TrackedPullRequest[],
+  order?: "oldest-first",
 ): Promise<TrackedPullRequest[]> {
   issueKey({ repo: repository, number: 1 });
   validateTrackedPullRequests(previous, repository);
@@ -107,14 +174,21 @@ export async function refreshPullRequests(
     current.set(number, pr);
   }
   const result: TrackedPullRequest[] = [];
+  const directTimes = new Map<number, string | undefined>();
   const tips = new Map<string, Promise<string>>();
-  for (const [number, pr] of current) {
-    if (pr.state !== "open") {
-      result.push({ pullRequest: pr });
+  for (const [number, listed] of current) {
+    if (listed.state !== "open") {
+      result.push({ pullRequest: listed });
       continue;
     }
+    const direct = isBranchName(listed.baseBranch) && isBranchName(listed.headBranch)
+      ? undefined
+      : await readDirectly(source, listed);
+    directTimes.set(number, direct?.createdAt);
+    const pr = direct ? completed(listed, direct) : listed;
     let baseTip: string;
     try {
+      if (!isBranchName(pr.baseBranch)) throw new Error("Invalid target branch");
       let read = tips.get(pr.baseBranch);
       if (!read) {
         read = Promise.resolve().then(() => source.baseTip(repository, pr.baseBranch));
@@ -139,6 +213,24 @@ export async function refreshPullRequests(
   }
   for (const [number, item] of old) {
     if (!current.has(number)) result.push(item);
+  }
+  if (order === "oldest-first") {
+    for (const item of result) {
+      const { number, state } = item.pullRequest;
+      if (state !== "open") continue;
+      item.pullRequest.createdAt = await creationTime(
+        source,
+        current.get(number)!,
+        directTimes.get(number),
+        old.get(number)?.pullRequest.createdAt,
+      );
+    }
+    result.sort((a, b) => {
+      if (a.pullRequest.state !== "open") return b.pullRequest.state === "open" ? 1 : 0;
+      if (b.pullRequest.state !== "open") return -1;
+      return Date.parse(a.pullRequest.createdAt!) - Date.parse(b.pullRequest.createdAt!) ||
+        a.pullRequest.number - b.pullRequest.number;
+    });
   }
   return result;
 }

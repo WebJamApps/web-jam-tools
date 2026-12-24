@@ -28,6 +28,8 @@ Deno.test("every reviewed commit needs a current signed contributor judgment", (
       read: () => Promise.resolve(pr),
       baseTip: () => Promise.resolve(base),
     }, director);
+    let reads = 0;
+    const thanks = { id: "IC_another", body: "Thanks" };
     let fixBody = "Repair\n\n🤖 Fixed by agy — Gemini Neon";
     const source = {
       read: () =>
@@ -37,7 +39,10 @@ Deno.test("every reviewed commit needs a current signed contributor judgment", (
           baseTip: base,
           body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
           commits: [first, head],
-          comments: [{ id: "IC_example", body: fixBody }],
+          // GitHub lists the same comments in another order each time.
+          comments: ++reads % 2
+            ? [{ id: "IC_example", body: fixBody }, thanks]
+            : [thanks, { id: "IC_example", body: fixBody }],
         }),
       label: (author: string) => Promise.resolve(author.includes("Terra") ? "Terra" : "Neon"),
     };
@@ -69,6 +74,10 @@ Deno.test("every reviewed commit needs a current signed contributor judgment", (
       ...options,
       assessmentInput: { digest: challenge.digest, contributors },
     });
+    assertEquals(await assessedPrContributors(run.runId, { repo, number: 7 }, director, source), [
+      "Terra",
+      "Neon",
+    ]);
     assertEquals(await assessedPrContributors(run.runId, { repo, number: 7 }, director, source), [
       "Terra",
       "Neon",

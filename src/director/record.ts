@@ -9,6 +9,7 @@
  * `run.ts`. A record that fails validation is unreadable, and an unreadable record decides nothing.
  */
 import { decideContinuation } from "./continuation.ts";
+import { isBranchName } from "./branch_target.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { modelIdentity } from "./model_identity.ts";
@@ -28,7 +29,7 @@ export type RunScope =
     /** Model labels Josh separately restricted implementation to, including prerequisites. */
     workerRestriction?: string[];
   }
-  | { kind: "prs"; repository: string; goal: string };
+  | { kind: "prs"; repository: string; goal: string; order?: "oldest-first" };
 
 /** The tools whose sessions can coordinate a run. */
 export type CoordinatorTool = "codex" | "claude-code";
@@ -349,6 +350,10 @@ export interface Assignment {
   };
   prAction?: {
     head: string;
+    /** The source branch that was inspected for this handoff. Older actions do not have it. */
+    headBranch?: string;
+    /** No source branch was known when the list was replaced, so no later list can name it. */
+    sourceUnknown?: true;
     baseBranch: string;
     baseTip: string;
     promptDigest: string;
@@ -356,6 +361,8 @@ export interface Assignment {
     worktreeDigest: string;
     action: "review" | "fix-small" | "fix-implementer" | "repair-base";
     reviewer: string;
+    /** The tool the reviewer was selected on, which decides the allowance it draws on. */
+    reviewerTool?: WorkerRef["tool"];
     launchConsumed?: boolean;
     /** True when Astra performs the review directly inside the coordinator session (0 background places). */
     directReview?: true;
@@ -447,6 +454,8 @@ export interface TransferIntent {
   worktreeDigest: string;
   findingsDigest: string;
   checksDigest: string;
+  /** How both digests above spell their entries. An older intent keeps GitHub's own order. */
+  evidenceForm?: "any-order";
   pullRequestDigest: string;
   reviewer: string;
   metadataDigest: string;
@@ -502,6 +511,8 @@ export interface RunRecord {
     number: number;
     head: string;
     headBranch?: string;
+    /** No source branch was known when the list was replaced, so no later list can name it. */
+    sourceUnknown?: true;
     baseBranch: string;
     draft?: true;
     draftAuthor?: import("./draft_author.ts").DraftAuthorProof;
@@ -661,6 +672,14 @@ function optionalText(value: unknown, where: string): void {
   if (value !== undefined) text(value, where);
 }
 
+/** A mark for an unknown source branch never stands beside a readable one. */
+function checkSourceUnknown(work: Obj, where: string): void {
+  if (work.sourceUnknown === undefined) return;
+  if (work.sourceUnknown !== true || isBranchName(work.headBranch)) {
+    fail(`${where}.sourceUnknown`, "applies only to work without a source branch");
+  }
+}
+
 function optionalSessionRef(value: unknown, where: string): void {
   if (value !== undefined && text(value, where).trim().length === 0) {
     fail(where, "must not be blank");
@@ -704,6 +723,9 @@ function checkScope(value: unknown): void {
     fail("scope.repository", "must be Owner/Repo");
   }
   text(value.goal, "scope.goal");
+  if (value.order !== undefined && (kind !== "prs" || value.order !== "oldest-first")) {
+    fail("scope.order", "must be oldest-first on a PR run");
+  }
   if (kind === "epic") positiveInt(value.epic, "scope.epic");
   if (kind !== "urgent") {
     for (const name of ["selection", "workerRestriction"]) {
@@ -1394,6 +1416,10 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       fail(`${where}.prAction.worktreeDigest`, "must be a SHA-256 digest");
     }
     text(value.prAction.baseBranch, `${where}.prAction.baseBranch`);
+    if (value.prAction.headBranch !== undefined && !isBranchName(value.prAction.headBranch)) {
+      fail(`${where}.prAction.headBranch`, "must be a branch name");
+    }
+    checkSourceUnknown(value.prAction, `${where}.prAction`);
     const action = oneOf(value.prAction.action, [
       "review",
       "fix-small",
@@ -1401,6 +1427,9 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       "repair-base",
     ], `${where}.prAction.action`);
     text(value.prAction.reviewer, `${where}.prAction.reviewer`);
+    if (value.prAction.reviewerTool !== undefined) {
+      oneOf(value.prAction.reviewerTool, TOOLS, `${where}.prAction.reviewerTool`);
+    }
     if ((value.skill === "pr-review") !== (action === "review")) {
       fail(`${where}.prAction.action`, "does not match the skill");
     }
@@ -1595,6 +1624,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       ) {
         fail("repairCheckouts", "invalid or duplicate claim");
       }
+      checkSourceUnknown(claim, "repairCheckouts");
       if (claim.release !== undefined) {
         if (status !== "cancelled" || !isObj(claim.release)) {
           fail("repairCheckouts.release", "applies only to a cancelled unused reservation");
@@ -1800,6 +1830,9 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       text(item.capacityObservedAt, `${where}.capacityObservedAt`);
       text(item.capacityValidUntil, `${where}.capacityValidUntil`);
       if (item.pullRequest !== undefined) positiveInt(item.pullRequest, `${where}.pullRequest`);
+      if (item.evidenceForm !== undefined) {
+        oneOf(item.evidenceForm, ["any-order"], `${where}.evidenceForm`);
+      }
       oneOf(item.status, ["intended", "verified", "launching", "completed"], `${where}.status`);
     });
   }
@@ -2704,9 +2737,16 @@ export function endAssignment(
 /** A saved reviewer is a short name or an exact model ID; both resolve to the same allowance. */
 function reviewerAllowances(
   reviewer: string | undefined,
+  tool?: WorkerRef["tool"],
 ): NonNullable<Assignment["allowance"]>[] {
   const id = reviewer?.trim().toLowerCase();
   if (!id) return [];
+  if (tool === "codex" || tool === "claude-code") return [tool];
+  if (tool === "agy") {
+    return [
+      ["sonnet", "opus"].includes(modelIdentity(id) ?? "") ? "agy-claude-gpt" : "agy-gemini",
+    ];
+  }
   // A bare "Sonnet" names no tool, so it holds both allowances that can run it.
   if (id === "sonnet") return ["claude-code", "agy-claude-gpt"];
   // An agy ID names its tool, so it draws what an agy worker on that model draws.
@@ -2728,17 +2768,22 @@ function reviewerAllowances(
 export function assignmentAllowances(
   assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction" | "issueReviewer">,
   reviewerOverride?: string,
+  reviewerTool?: WorkerRef["tool"],
 ): NonNullable<Assignment["allowance"]>[] | undefined {
   const worker = assignment.allowance ?? allowanceForWorker(assignment.worker);
   if (!worker) return undefined;
   const result = new Set<NonNullable<Assignment["allowance"]>>([worker]);
   if (reviewerOverride) {
-    for (const allowance of reviewerAllowances(reviewerOverride)) result.add(allowance);
+    for (const allowance of reviewerAllowances(reviewerOverride, reviewerTool)) {
+      result.add(allowance);
+    }
   }
   if (assignment.skill === "fix-pr") {
     const reviewer = assignment.prAction?.reviewer;
     if (reviewer) {
-      for (const allowance of reviewerAllowances(reviewer)) result.add(allowance);
+      for (const allowance of reviewerAllowances(reviewer, assignment.prAction?.reviewerTool)) {
+        result.add(allowance);
+      }
     } else if (!reviewerOverride) {
       result.add("codex");
     }
@@ -2891,7 +2936,7 @@ export function addTransferIntent(
     if (
       !before || !after || request.pullRequest?.number !== previous.pullRequest?.number ||
       after.head !== before.head || after.baseTip !== before.baseTip ||
-      after.baseBranch !== before.baseBranch ||
+      after.headBranch !== before.headBranch || after.baseBranch !== before.baseBranch ||
       after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
       after.action !== before.action || after.reviewer !== before.reviewer ||
       after.launchConsumed !== undefined
