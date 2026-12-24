@@ -51,6 +51,14 @@ name matches no supported repository, ask only which repository he means.
   `start-epic <repo> <number> <goal>` and assess each Epic and its design before discovery.
 - `$director resume [run-id]`: use `resume [run-id]`; if several runs match, show their repository
   and goal and ask Josh which one. Reconcile existing work rather than starting a second worker.
+- When Josh asks for the same work again, use the same start command. Follow “Repeating a Director
+  request” in the design. The command finds the unfinished run for that target, moves it to this
+  session and reconciles it, so never ask him for a run ID or a second command. A result with
+  `"kind": "reconciled"` is that existing run: tell him which work continues and what happens next,
+  and use its saved run ID from then on. If fresh planning judgments are required, refresh them and
+  repeat the start command. If the command asks about the order, the workers or which run he means,
+  put that one question to him in plain words. A question about progress or a request to stop starts
+  and takes over nothing: answer it instead.
 
 For an Epic design assessment, read the current issue and its linked local design. Run
 `challenge-epic <run-id> <repo> <issue> <absolute-design-path>`, verify that they agree, and pass

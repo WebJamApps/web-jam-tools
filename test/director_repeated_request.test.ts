@@ -1,7 +1,9 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import type { RunRecord, RunScope } from "../src/director/record.ts";
-import { resumeRun, startRun, updateRun } from "../src/director/run.ts";
+import type { RunRecord, RunScope, WorkerRef } from "../src/director/record.ts";
+import { claimAssignment, resumeRun, startRun, updateRun } from "../src/director/run.ts";
+import { resumeAndReconcile } from "../src/director/recovery.ts";
+import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import { listRuns, publishRecord, runPaths, saveRecord } from "../src/director/store.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
@@ -213,3 +215,74 @@ Deno.test("the installed command continues a repeated pull request list and asks
     assertEquals(result.record.scope.goal, "PRs");
     assertEquals(await saved(fx, epic.runId), epic);
   }));
+
+const PLAN = {
+  places: 1,
+  active: [],
+  manual: [],
+  choices: {},
+  contributors: {},
+  reviewerSlots: {},
+};
+const WORKERS = [
+  { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+  { tool: "agy", model: "claude-sonnet-5-5-high", effort: "high" },
+  { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+] as WorkerRef[];
+
+for (const worker of WORKERS) {
+  Deno.test(`a repeated request keeps a running ${worker.tool} worker, also after an interrupted handoff`, () =>
+    withDirectorFixture(async (fx) => {
+      const limits = {
+        readAllowanceBalances: () =>
+          Promise.resolve({ codex: [0.9], claude: [0.9], "agy-claude-gpt": [0.9] }),
+        allowanceMinimums: { codex: 0.1, claude: 0.1, "agy-claude-gpt": 0.1 },
+      };
+      const { epic, prs } = await twoRuns(fx);
+      await fx.invocation(SESSION_A, `resume ${epic.runId}`);
+      const before = fx.options(SESSION_A, limits);
+      await resumeRun(epic.runId, before);
+      const work = { repository: REPO, number: 2355, skill: "work-issue" as const, worker };
+      await claimAssignment(epic.runId, work, before);
+      const { assignments, coordinator } = await saved(fx, epic.runId);
+
+      await fx.session(SESSION_B);
+      await fx.invocation(SESSION_B, "epic 2352");
+      const options = fx.options(SESSION_B, limits);
+      const sources = {
+        discover: discoverFixture,
+        plan: () => Promise.resolve(PLAN),
+        queue: { pullRequests: NO_PRS, inspect: () => Promise.reject(new Error("unexpected")) },
+        inspect: () => Promise.resolve({ worker: "running" as const, worktree: "none" as const }),
+      };
+      // Interrupted just after the new owner was saved: no new work starts until it is finished.
+      await assertRejects(() => resumeAndReconcile(EPIC, {}, options));
+      const cut = await saved(fx, epic.runId);
+      assertEquals(cut.coordinator.sessionId, SESSION_B);
+      assertEquals(cut.coordinator.generation, coordinator.generation + 1);
+      assert(cut.recoveryPending);
+      const more = { ...work, number: 2356 };
+      await assertRejects(
+        () => claimAssignment(epic.runId, more, options),
+        Error,
+        "reconciliation",
+      );
+
+      const result = await resumeAndReconcile(EPIC, sources, options);
+      assert(result.kind === "reconciled");
+      assertEquals(result.record.coordinator, cut.coordinator);
+      assertEquals(result.record.recoveryPending, undefined);
+      assertEquals(result.assignments.map((item) => item.worker), ["running"]);
+      // The same worker keeps the same assignment, and no second one can take it.
+      assertEquals(result.record.assignments.length, 1);
+      const [kept] = result.record.assignments, [original] = assignments;
+      assertEquals([kept.key, kept.worker, kept.handoffs], [
+        original.key,
+        original.worker,
+        original.handoffs,
+      ]);
+      await assertRejects(() => claimAssignment(epic.runId, work, options));
+      await assertRejects(() => claimAssignment(epic.runId, more, before));
+      assertEquals(await saved(fx, prs.runId), prs);
+    }));
+}
