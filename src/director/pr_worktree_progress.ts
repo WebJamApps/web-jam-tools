@@ -1,5 +1,6 @@
 /** Capture a stopped PR repair worker's new checkout without trusting its report. */
 import { ConfirmedSource } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -64,14 +65,7 @@ export async function observePrWorktree(
   ) {
     throw new Error("A stopped verified PR repair worker is required");
   }
-  const claims = (record.repairCheckouts ?? []).filter((claim) =>
-    claim.status === "consumed" &&
-    claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-    claim.number === assignment.pullRequest!.number &&
-    claim.path === assignment.worktree && claim.head === action.head &&
-    claim.baseTip === action.baseTip &&
-    claim.baseBranch === action.baseBranch
-  );
+  const claims = consumedCheckouts(record, assignment, "any");
   if (claims.length !== 1) throw new Error("A matching guarded repair checkout claim is required");
   const confirmed = new ConfirmedSource(
     action.headBranch,

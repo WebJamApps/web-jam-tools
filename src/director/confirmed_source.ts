@@ -1,5 +1,6 @@
 /** The one check of which source branch a pull request had when Director first confirmed it. */
 import { ChangedEvidenceError, isBranchName } from "./branch_target.ts";
+import { consumedCheckouts, pullRequestNumber } from "./consumed_checkout.ts";
 import { compareReadings, readPullRequest } from "./pr_reading.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import type { PullRequest } from "./pull_requests.ts";
@@ -117,21 +118,19 @@ export function keepSourceBranches(
   const open = record.assignments.filter((item) =>
     item.prAction && ACTIVE_STATUSES.includes(item.status)
   );
-  const numberOf = (item: Assignment) => item.pullRequest?.number ?? item.number;
-  const uses = (item: Assignment, claim: typeof claims[number]) =>
-    item.skill === "fix-pr" && claim.status === "consumed" &&
-    samePullRequest(claim, item.repository, numberOf(item)) &&
-    claim.path === item.prAction!.worktree && claim.head === item.prAction!.head &&
-    claim.baseTip === item.prAction!.baseTip && claim.digest === item.prAction!.worktreeDigest;
+  const used = new Map(open.map((item) => [
+    item,
+    item.skill === "fix-pr" ? consumedCheckouts(record, item, "transferred") : [],
+  ]));
   const verified = (item: Assignment) => item.handoffs.at(-1)?.verifiedTarget?.branch;
   return {
     assignments: record.assignments.map((item) =>
       open.includes(item)
         ? {
           ...item,
-          prAction: keep(item.prAction!, item.repository, numberOf(item), [
+          prAction: keep(item.prAction!, item.repository, pullRequestNumber(item), [
             verified(item),
-            ...claims.filter((claim) => uses(item, claim)).map((claim) => claim.headBranch),
+            ...used.get(item)!.map((claim) => claim.headBranch),
           ]),
         }
         : item
@@ -139,7 +138,7 @@ export function keepSourceBranches(
     ...(record.repairCheckouts
       ? {
         repairCheckouts: claims.map((claim) => {
-          const users = open.filter((item) => uses(item, claim));
+          const users = open.filter((item) => used.get(item)!.includes(claim));
           return ["consumed", "cancelled"].includes(claim.status) && !users.length ? claim : keep(
             claim,
             claim.repository,

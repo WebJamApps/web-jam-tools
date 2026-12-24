@@ -6,6 +6,7 @@ import {
   keepSourceBranches,
   listedSourceFor,
 } from "../src/director/confirmed_source.ts";
+import { consumedCheckouts } from "../src/director/consumed_checkout.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import type { AssignmentStatus, RunRecord } from "../src/director/record.ts";
 
@@ -105,7 +106,8 @@ const repairRun = (names: {
   status?: AssignmentStatus;
   digest?: string;
 }): RunRecord => {
-  const path = "/tmp/fix-pr-7", refs = { head: "a".repeat(40), baseTip: "b".repeat(40) };
+  const path = "/tmp/fix-pr-7";
+  const refs = { head: "a".repeat(40), baseBranch: "dev", baseTip: "b".repeat(40) };
   return {
     pullRequests: [{ pullRequest: { repository, number: 7, headBranch: names.listed } }],
     repairCheckouts: [{
@@ -118,12 +120,13 @@ const repairRun = (names: {
       headBranch: names.claim,
     }],
     assignments: [{
+      key: `${repository}#7`,
       repository: repository.toUpperCase(),
       number: 7,
       skill: "fix-pr",
       status: names.status ?? "dispatched",
       prAction: { ...refs, worktree: path, worktreeDigest: "d", headBranch: names.action },
-      handoffs: [{ verifiedTarget: names.verified && { branch: names.verified } }],
+      handoffs: [{ id: "h", verifiedTarget: names.verified && { branch: names.verified } }],
     }],
   } as unknown as RunRecord;
 };
@@ -148,6 +151,76 @@ Deno.test("a replaced list leaves every open repair the one branch that it had",
   assertEquals(kept(repairRun({ listed: "listed", status: "completed" })), [undefined, undefined]);
   // A checkout of an earlier repair is not evidence for this one.
   assertEquals(kept(repairRun({ listed: "listed", digest: "e", claim: "old" })), ["listed", "old"]);
+});
+
+Deno.test("an earlier checkout for another base at the same commit names no repair", () => {
+  for (const earlier of ["old-source", undefined]) {
+    const record = repairRun({ listed: "feature" }), [current] = record.repairCheckouts!;
+    const release = { ...current, baseBranch: "release", headBranch: earlier };
+    for (const claims of [[release, current], [current, release]]) {
+      const after = keepSourceBranches({ ...record, repairCheckouts: claims });
+      assertEquals(after.assignments[0].prAction!.headBranch, "feature");
+      assertEquals(
+        after.repairCheckouts,
+        claims.map((claim) => claim === release ? release : { ...claim, headBranch: "feature" }),
+      );
+    }
+  }
+});
+
+Deno.test("a transferred repair keeps the branch of the checkout that it took over", () => {
+  // The first worker changed files, so the action names other contents than the claim.
+  const record = repairRun({ listed: "renamed", claim: "feature", digest: "start" });
+  record.transferIntents = [{
+    nextHandoffId: "h",
+    assignment: `${repository}#7`,
+    worktree: "/tmp/fix-pr-7",
+    worktreeDigest: "d",
+    status: "completed",
+  }] as unknown as RunRecord["transferIntents"];
+  assertEquals(kept(record), ["feature", "feature"]);
+  const [repair] = record.assignments;
+  assertEquals(consumedCheckouts(record, repair).length, 0);
+  assertEquals(consumedCheckouts(record, repair, "any").length, 1);
+  for (
+    const other of [
+      { nextHandoffId: "old" },
+      { assignment: `${repository}#8` },
+      { worktree: "/tmp/fix-pr-8" },
+      { worktreeDigest: "e" },
+      { status: "intended" as const },
+    ]
+  ) {
+    const transferIntents = [{ ...record.transferIntents![0], ...other }];
+    const found = consumedCheckouts({ ...record, transferIntents }, repair, "transferred");
+    assertEquals(found.length, 0, JSON.stringify(other));
+  }
+});
+
+Deno.test("only the checkout with every reference of the repair belongs to it", () => {
+  const record = repairRun({}), [repair] = record.assignments, [claim] = record.repairCheckouts!;
+  for (const files of ["original", "transferred", "any"] as const) {
+    const found = (change: Partial<typeof claim>) =>
+      consumedCheckouts({ repairCheckouts: [{ ...claim, ...change }] }, repair, files).length;
+    assertEquals(found({}), 1);
+    assertEquals(found({ digest: "e" }), files === "any" ? 1 : 0);
+    for (
+      const change of [
+        { repository: "WebJamApps/other" },
+        { number: 8 },
+        { path: "/tmp/fix-pr-8" },
+        { head: "c".repeat(40) },
+        { baseBranch: "release" },
+        { baseTip: "c".repeat(40) },
+        { status: "created" as const },
+        { status: "cancelled" as const },
+      ]
+    ) assertEquals(found(change), 0, `${files} ${JSON.stringify(change)}`);
+  }
+  // A repair for an issue uses the checkout of its pull request.
+  const issue = { ...repair, number: 42, pullRequest: { number: 7 } } as typeof repair;
+  assertEquals(consumedCheckouts(record, issue).length, 1);
+  assertEquals(consumedCheckouts(record, { ...repair, prAction: undefined }).length, 0);
 });
 
 Deno.test("work without a known branch takes none from a later list", () => {

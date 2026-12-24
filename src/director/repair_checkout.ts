@@ -5,6 +5,7 @@ import { requireOwnedRun } from "./authority.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
 import { compareBaseToTip, isBranchName } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { reviewQueue } from "./review_queue.ts";
@@ -440,13 +441,8 @@ export function liveUnusedRepairRelease(
       hasBlockingQuestion(record, key, assignmentAllowances(attempt))
     ) return false;
     const { repository, number } = attempt;
-    const claims = record.repairCheckouts?.filter((c) =>
-      c.status === "consumed" && c.repository.toLowerCase() === repository.toLowerCase() &&
-      c.number === number && c.path === action.worktree && c.head === action.head &&
-      c.digest === action.worktreeDigest && c.baseBranch === action.baseBranch &&
-      c.baseTip === action.baseTip
-    );
-    if (!source.pullRequests || claims?.length !== 1) return false;
+    const claims = consumedCheckouts(record, attempt);
+    if (!source.pullRequests || claims.length !== 1 || claims[0].number !== number) return false;
     const claim = claims[0];
     // Only the branch that the claim saved can show that the new head belongs to this repair.
     const confirmed = new ConfirmedSource(claim.headBranch);

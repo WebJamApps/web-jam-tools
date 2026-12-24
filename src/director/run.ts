@@ -11,6 +11,7 @@
  * run holds it, or a record cannot be read, the claim is refused.
  */
 import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CodexWorkerIdentity,
@@ -2683,14 +2684,8 @@ export function claimContinuation(
           }
           const action = assignment.prAction, handoff = assignment.handoffs.at(-1)!;
           const { pr, tip, checkout } = verified.target;
-          const original = record.repairCheckouts?.filter((item) =>
-            item.status === "consumed" &&
-            item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-            item.number === assignment.pullRequest!.number && item.path === assignment.worktree &&
-            item.head === action.head && item.baseBranch === action.baseBranch &&
-            item.baseTip === action.baseTip && item.digest === action.worktreeDigest
-          );
-          if (original?.length !== 1 || !pr.headBranch) {
+          const original = consumedCheckouts(record, assignment);
+          if (original.length !== 1 || !pr.headBranch) {
             throw new DirectorRefusal("conflict", "The stopped repair checkout changed");
           }
           if (tip !== action.baseTip) {

@@ -4,6 +4,7 @@ import { join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
 import { compareBaseToTip, compareTipToHead } from "./branch_target.ts";
 import { ConfirmedSource, listedSourceFor } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import { verifyRepairWorktree } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubQueueSource } from "./queue_source.ts";
@@ -115,14 +116,7 @@ export async function verifyStoppedRepair(
     );
   }
   const number = assignment.pullRequest.number;
-  const claim = (record.repairCheckouts ?? []).filter((item) =>
-    item.status === "consumed" &&
-    item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-    item.number === number &&
-    item.path === assignment.worktree && item.head === action.head &&
-    item.baseBranch === action.baseBranch &&
-    item.baseTip === action.baseTip && item.digest === action.worktreeDigest
-  );
+  const claim = consumedCheckouts(record, assignment);
   if (claim.length !== 1) throw new Error("The consumed repair checkout is unverified");
   const tracked = record.pullRequests?.find((item) =>
     item.pullRequest.repository.toLowerCase() === assignment.repository.toLowerCase() &&

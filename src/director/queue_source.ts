@@ -3,6 +3,7 @@ import { gitLine, gitText } from "./git_output.ts";
 import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
 import { BranchCheckError, isBranchName, ReportedBaseRefreshError } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
@@ -77,21 +78,8 @@ export function githubQueueSource(
           ["intended", "dispatched"].includes(owners[0].assignment.status);
         const action = ownClaim ? owners[0].assignment.prAction : undefined;
         const consumedCheckout = action &&
-          saved.record.repairCheckouts?.find((claim) =>
-            claim.status === "consumed" &&
-            claim.repository.toLowerCase() === repository.toLowerCase() &&
-            claim.number === number && claim.path === action.worktree &&
-            pullRequest.draft === (claim.draft === true) &&
-            (claim.digest === action.worktreeDigest ||
-              saved.record.transferIntents?.some((transfer) =>
-                transfer.nextHandoffId === owners[0].assignment.handoffs.at(-1)?.id &&
-                transfer.assignment.toLowerCase() === owners[0].assignment.key.toLowerCase() &&
-                transfer.worktree === claim.path &&
-                transfer.worktreeDigest === action.worktreeDigest &&
-                ["verified", "launching", "completed"].includes(transfer.status)
-              )) &&
-            claim.head === action.head && claim.baseBranch === action.baseBranch &&
-            claim.baseTip === action.baseTip
+          consumedCheckouts(saved.record, owners[0].assignment, "transferred").find((claim) =>
+            pullRequest.draft === (claim.draft === true)
           );
         let stoppedClaimHead: string | undefined;
         if (stoppedProof) {
@@ -375,13 +363,11 @@ export function githubQueueSource(
         const historical = allRuns.flatMap((item) =>
           "record" in item
             ? (item.record.repairCheckouts ?? []).filter((claim) =>
-              claim.status === "consumed" && claim.draftAuthor && claim.number === number &&
-              claim.repository.toLowerCase() === repository.toLowerCase() &&
+              claim.draftAuthor &&
               item.record.assignments.some((a) =>
                 completedRepairs.includes(a) &&
                 a.pullRequest?.verifiedHead === pullRequest.head &&
-                a.prAction?.head === claim.head &&
-                a.prAction.worktree === claim.path && a.prAction.worktreeDigest === claim.digest
+                consumedCheckouts(item.record, a).includes(claim)
               )
             )
             : []
