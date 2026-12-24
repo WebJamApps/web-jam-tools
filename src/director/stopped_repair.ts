@@ -8,6 +8,8 @@ import { consumedCheckouts } from "./consumed_checkout.ts";
 import { verifyRepairWorktree } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubQueueSource } from "./queue_source.ts";
+import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
+import { openPrHistory } from "./pr_history.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import {
@@ -206,8 +208,25 @@ export async function verifyStoppedRepair(
       },
     );
     if (!source.pullRequests?.compare) throw new Error("Live repair comparisons are unavailable");
-    const item = await source.inspect(assignment.repository, number);
+    const fresh = await requireOwnedRun(runId, options);
+    const current = activeAssignment(fresh.record, key);
+    const link = savedLink(fresh.record, assignment.repository, number);
+    if (JSON.stringify(current) !== JSON.stringify(assignment)) {
+      throw new Error("The repair assignment changed");
+    }
+    if (action.linkedIssues && !link) throw new Error("The original issue link is unavailable");
+    if (link) {
+      if (
+        !matchesLink(fresh.record, assignment.repository, number, action) ||
+        !stillSelected(fresh.record, link)
+      ) {
+        throw new Error("The original issue link is no longer current");
+      }
+      await verifyIssueLink(fresh.record, link, source.issueHistory?.() ?? openPrHistory());
+    }
+    const item = await source.inspect(assignment.repository, number, link?.issues);
     const pr = item.pullRequest, tip = item.currentBaseTip;
+    const nextAction = reviewQueue([item]).items[0]?.action;
     if (
       worker.worker !== "stopped" || worker.worktree !== "unchanged" ||
       checkout.digest !== (dependencies.afterDigest ?? assignment.worktreeDigest) ||
@@ -218,7 +237,8 @@ export async function verifyStoppedRepair(
       pr.baseBranch !== action.baseBranch ||
       !tip || item.activeAuthor !== false || item.repairInProgress !== false ||
       item.repairAccess !== "allowed" ||
-      reviewQueue([item]).items[0]?.action !== action.action
+      (nextAction !== action.action && !(link && tip !== action.baseTip &&
+        nextAction === "repair-base" && ["fix-small", "fix-implementer"].includes(action.action)))
     ) {
       throw new Error("The stopped repair, target or checkout changed");
     }
@@ -252,6 +272,18 @@ export async function verifyStoppedRepair(
   const before = await inspect(), after = await inspect();
   if (JSON.stringify(before) !== JSON.stringify(after)) {
     throw new Error("The stopped repair evidence changed");
+  }
+  const final = await requireOwnedRun(runId, options);
+  if (JSON.stringify(activeAssignment(final.record, key)) !== JSON.stringify(assignment)) {
+    throw new Error("The repair assignment changed");
+  }
+  const finalLink = savedLink(final.record, assignment.repository, number);
+  if (
+    action.linkedIssues && !finalLink || finalLink &&
+      (!matchesLink(final.record, assignment.repository, number, action) ||
+        !stillSelected(final.record, finalLink))
+  ) {
+    throw new Error("The original issue link is no longer current");
   }
   const workerAuthor = await (dependencies.author ?? verifiedWorkerAuthor)(
     assignment.worker,

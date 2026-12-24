@@ -3767,10 +3767,11 @@ export function finishVerifiedPrAssignment(
     approved?: boolean;
   },
   verifiedHead?: string,
+  confirmTerminal?: () => Promise<boolean>,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
-    (record) => {
+    async (record) => {
       const current = activeAssignment(record, assignment.key);
       if (
         !current || JSON.stringify(current) !== JSON.stringify(assignment) ||
@@ -3786,7 +3787,7 @@ export function finishVerifiedPrAssignment(
         if (
           !link || !current.prAction?.linkedIssues ||
           !matchesLink(record, assignment.repository, assignment.number, current.prAction) ||
-          stillSelected(record, link) ||
+          (!confirmTerminal && stillSelected(record, link)) ||
           hasPendingWriteForPr(record, assignment.repository, assignment.number, link.head) ||
           record.reviewPosts?.some((post) => post.handoffId === handoffId) ||
           assignment.skill === "pr-review" &&
@@ -3800,6 +3801,9 @@ export function finishVerifiedPrAssignment(
             "conflict",
             "The issue selection or publication evidence changed",
           );
+        }
+        if (confirmTerminal && (assignment.skill !== "fix-pr" || !await confirmTerminal())) {
+          throw new DirectorRefusal("conflict", "The closed pull request or worker changed");
         }
       }
       const next = endAssignment(record, assignment.key, handoffId, status, reason);

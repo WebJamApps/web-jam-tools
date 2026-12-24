@@ -6,7 +6,7 @@ import { ConfirmedSource } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { openPrHistory } from "./pr_history.ts";
 import { issueKey } from "./discovery.ts";
-import { matchesLink, savedLink, verifyIssueLink } from "./issue_pr_links.ts";
+import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
@@ -102,9 +102,15 @@ export function githubQueueSource(
         const finishingLinked = ownClaim && owners[0].assignment.status === "dispatched" &&
           !!action?.linkedIssues && finish?.key === owners[0].assignment.key &&
           finish.handoffId === owners[0].assignment.handoffs.at(-1)?.id;
+        const checkingStoppedRepair = !!stoppedProof && ownClaim &&
+          owners[0].assignment.skill === "fix-pr" && owners[0].assignment.status === "dispatched" &&
+          !!link && !!issues && !!action && stillSelected(saved.record, link) &&
+          matchesLink(saved.record, repository, number, action) &&
+          JSON.stringify(issues.map(issueKey).sort()) ===
+            JSON.stringify(link.issues.map(issueKey).sort());
         const consumedCheckout = action &&
           consumedCheckouts(saved.record, owners[0].assignment, "transferred").find((claim) =>
-            finishingLinked || pullRequest.draft === (claim.draft === true)
+            finishingLinked || checkingStoppedRepair || pullRequest.draft === (claim.draft === true)
           );
         let stoppedClaimHead: string | undefined;
         if (stoppedProof) {
@@ -457,6 +463,7 @@ export function githubQueueSource(
         const draftVerified = (!retained && !!standaloneAuthor) || verifiedAuthorHead ||
           verifiedRepairHead ||
           finishingLinked ||
+          !!stoppedClaimHead ||
           (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
         let facts: Partial<import("./review_queue.ts").QueueItemEvidence> = {};
         if (

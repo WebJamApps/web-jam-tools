@@ -341,6 +341,7 @@ export async function refreshReviewQueue(
       if (last) issueLinks.push({ ...last, unverified: true });
     };
     if (closed) {
+      if (inFlight.has(key)) retain();
       unreadable.push({ ...target, url, action: "closed", reason: closed });
     } else if (
       read?.status === "fulfilled" && read.value?.pullRequest?.number === target.number &&
@@ -350,6 +351,7 @@ export async function refreshReviewQueue(
     ) {
       const candidate = candidates.get(key);
       const link = candidate && bindIssuePr(candidate, read.value);
+      if (inFlight.has(key) && read.value.pullRequest.state !== "open") retain();
       // Keep the original target for the guarded post and finish checks. Discovery
       // takes over again on the first refresh after the handoff ends.
       if (inFlight.has(key) && read.value.pullRequest.state === "open") {

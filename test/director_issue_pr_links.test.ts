@@ -587,6 +587,11 @@ for (
       unpushed: true,
       attempted: true,
     },
+    ...(["closed", "merged"] as const).map((terminal) => ({
+      ...changes[0],
+      name: `the pull request is ${terminal}`,
+      terminal,
+    })),
     ...[false, true].flatMap((draft) => [{
       name: `repair draft changes from ${draft}`,
       before: discoverFixture,
@@ -664,15 +669,56 @@ for (
         true,
         () => queue.inspect(repo, 11),
       );
+      let stopped = () => true;
       const finish = () =>
         finishPrHandoff(runId, key, handoffId, {
           ...live,
           issueHistory: queue.issueHistory,
-          stopped: () => Promise.resolve(true),
+          stopped: () => Promise.resolve(stopped()),
           workerAuthor: () => Promise.resolve("Codex — GPT-6.1 Terra"),
           checkout: () => Promise.resolve(digest),
           select: () => Promise.reject(new Error("unexpected selection")),
         }, options);
+      if (change && "terminal" in change) {
+        data.pr.state = change.terminal === "merged" ? "merged" : "closed";
+        data.history[0].state = "closed";
+        const refreshed = await refresh();
+        assertEquals(refreshed.items[0].action, "closed");
+        assertEquals(refreshed.issueLinks?.length, 1);
+        data.pr.head = "e".repeat(40);
+        await assertRejects(finish);
+        data.pr.head = head;
+        let calls = 0;
+        stopped = () => {
+          if (++calls === 2) data.pr.state = "open";
+          return true;
+        };
+        await assertRejects(finish);
+        data.pr.state = change.terminal === "merged" ? "merged" : "closed";
+        stopped = () => true;
+        const pending = await readRun(runId, options);
+        assert("record" in pending);
+        const clean = structuredClone(pending.record);
+        const now = new Date().toISOString();
+        pending.record.approvals.push({
+          id: crypto.randomUUID(),
+          action: "force-push",
+          scope: "force-push",
+          target: `${repo}#11 codex/shared ${"d".repeat(40)} ${head} ${base}`,
+          sessionId: SESSION_A,
+          recordedAt: now,
+          consumedAt: now,
+        });
+        await saveRecord(pending.record, options);
+        await assertRejects(finish);
+        await saveRecord(clean, options);
+        assertEquals(await finish(), { status: "failed" });
+        const released = await readRun(runId, options);
+        assert("record" in released);
+        assertEquals(released.record.assignments[0].pullRequest?.verifiedHead, undefined);
+        assertEquals(released.record.reviewReceipts?.length ?? 0, 0);
+        return;
+      }
       if (change && "unpushed" in change) {
         await refreshDirectorDiscovery(runId, change.after, options);
         if ("draft" in change) data.pr.draft = !change.draft;

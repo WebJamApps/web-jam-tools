@@ -159,7 +159,10 @@ export async function finishPrHandoff(
       key: assignment.key,
       handoffId,
     });
-    if (assignment.skill === "pr-review" && source.reviewed && !unposted) {
+    if (
+      assignment.skill === "pr-review" && source.reviewed && !unposted &&
+      item.pullRequest.state === "open"
+    ) {
       item = { ...item, review: await source.reviewed(assignment, item, author) };
     }
   } catch {
@@ -171,6 +174,36 @@ export async function finishPrHandoff(
     assignment.handoffs.at(-1)?.verifiedTarget?.branch,
   );
   const pr = item.pullRequest;
+  if (link && "record" in saved && assignment.skill === "fix-pr" && pr.state !== "open") {
+    const prs = source.pullRequests;
+    if (
+      !prs || !matchesLink(saved.record, assignment.repository, prNumber, action) ||
+      pr.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+      pr.number !== prNumber || !["closed", "merged"].includes(pr.state) ||
+      pr.head !== action.head || pr.headBranch !== link.headBranch ||
+      pr.headRepository !== link.headRepository || pr.baseBranch !== action.baseBranch ||
+      !confirmed.confirms(pr.headBranch) || !assignment.worktreeDigest ||
+      !assignment.worktree || assignment.worktree !== action.worktree
+    ) throw new DirectorRefusal("conflict", "The stopped closed repair cannot be verified");
+    const unchanged = async () => {
+      const latest = await confirmed.read(prs, assignment.repository, prNumber);
+      return compareReadings(readPullRequest(pr), readPullRequest(latest)) === "same" &&
+        await source.stopped(assignment);
+    };
+    if (!await unchanged()) throw new DirectorRefusal("conflict", "The closed repair changed");
+    await finishVerifiedPrAssignment(
+      runId,
+      assignment,
+      handoffId,
+      "failed",
+      "Repair stopped after the linked pull request closed",
+      options,
+      undefined,
+      undefined,
+      unchanged,
+    );
+    return { status: "failed" };
+  }
   const unpushed = repairLink && "record" in saved && !stillSelected(saved.record, repairLink) &&
     pr.head === action.head;
   if (
