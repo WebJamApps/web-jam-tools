@@ -139,6 +139,17 @@ Deno.test("work signed by a model that left the roster keeps its own identity", 
     ]
   ) assertEquals(await source.label(author), label, author);
   await assertRejects(() => source.label("agy — Gemini Unknown"), Error, "not on the roster");
+  for (
+    const mixed of [
+      "Claude Code — Claude Opus 5.6 (formerly Sonnet 5.5)",
+      "Claude Code — Claude Opus 5.6 Sonnet 5.5",
+      "Claude Code — Sonnet 5.6 and Claude Sonnet 5.5",
+      "Claude Code — Claude Opus 5.6, fixes by Sonnet 5.6",
+      "Codex — GPT-6.3 Astra + GPT-6.1 Terra",
+      "agy — Gemini Neon (High) Gemini Carbon",
+      "Claude Code — Claude Opus (High) (High)",
+    ]
+  ) await assertRejects(() => source.label(mixed), Error, "must name one model only", mixed);
 });
 
 Deno.test("a contributor judgment carries the signed Sonnet version and cannot contradict it", () =>
@@ -157,13 +168,7 @@ Deno.test("a contributor judgment carries the signed Sonnet version and cannot c
         ["Claude Code — Claude Sonnet 5.6  (High)", "claude-sonnet-5-6", "claude-sonnet-5-5"],
         ["agy — Claude Sonnet 5.5", "claude-sonnet-5-5-high", "claude-sonnet-5-5"],
         ["Claude Code — Claude Sonnet 5.5", "claude-sonnet-5-5", "claude-sonnet-5-5-high"],
-        // No version can be read from these, so the family name is all a judgment can say.
-        [
-          "Claude Code — Sonnet 5.6 and Claude Sonnet 5.5",
-          "Sonnet",
-          "claude-sonnet-5-5",
-          "claude-sonnet-5-6",
-        ],
+        // No version can be read from this, so the family name is all a judgment can say.
         ["Claude Code — Claude Opus", "Opus", "claude-opus-5-5", "claude-opus-5-6"],
       ]
     ) {

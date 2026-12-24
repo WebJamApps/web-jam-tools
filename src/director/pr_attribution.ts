@@ -65,6 +65,13 @@ const PAST_SIGNATURES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * A signature that names one model and nothing else. The roster finds its names anywhere in the
+ * text, so a signature with a second name or a remark would pass there as either model.
+ */
+const ONE_MODEL =
+  /^(?:Codex|Claude Code|agy) — (?:GPT-[\d.]+ [A-Za-z]+|Gemini [A-Za-z]+|(?:Claude )?[A-Za-z]+(?: [\d.]+)?)(?:\s*\(High\))?$/i;
+
+/**
  * The exact Claude model a signature states, when its rank depends on that version. The roster
  * accepts more spellings than this reads, so a caller treats undefined as an unknown version.
  */
@@ -209,6 +216,9 @@ export function githubPrAttributionSource(): PrAttributionSource {
     async label(author) {
       if (!/^(?:Codex|Claude Code|agy) — [^\r\n\0]+$/.test(author)) {
         throw new Error("Invalid signed author");
+      }
+      if (!ONE_MODEL.test(author)) {
+        throw new Error("The signed author is not on the roster: it must name one model only");
       }
       const name = author.replace(/ \(High\)$/, "");
       if (Object.hasOwn(PAST_SIGNATURES, name)) return PAST_SIGNATURES[name];
