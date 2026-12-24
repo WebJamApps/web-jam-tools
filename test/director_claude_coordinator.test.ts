@@ -1,0 +1,1837 @@
+/** Claude Code coordinators: "Starting Director with Astra or Opus" and "Questions and approvals". */
+import { assert, assertEquals, assertMatch, assertObjectMatch, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import {
+  type CoordinatorIdentity,
+  DirectorRefusal,
+  PERMITTED_CLAUDE_MODELS,
+  type RefusalKind,
+  verifyCodexWorker,
+  verifyCoordinator,
+} from "../src/director/identity.ts";
+import { invocationDigest, readDirectorInvocation } from "../src/director/invocation.ts";
+import {
+  claudeHumanMessages,
+  latestHumanSkillCall,
+  readHumanMessages,
+} from "../src/director/human_messages.ts";
+import { readClaudeRecord } from "../src/director/claude_session.ts";
+import { latestForceImperative } from "../src/director/repair_imperative.ts";
+import {
+  attestOperatorLimit,
+  challengeOperatorLimit,
+  operatorCapacity,
+} from "../src/director/operator_capacity.ts";
+import {
+  recordAnswer,
+  recordQuestion,
+  resumeRun,
+  startRun,
+  useApproval,
+} from "../src/director/run.ts";
+import type { DirectorOptions } from "../src/director/run.ts";
+import type { RunScope } from "../src/director/record.ts";
+import { runPaths } from "../src/director/store.ts";
+import { confirmAnswer } from "../src/director/question_reply.ts";
+import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
+import { urgentScopeFor } from "../src/director/urgent_selection.ts";
+import { readAuthorRoster } from "../src/shared/codex_running_model.ts";
+import {
+  ClaudeSession,
+  DIRECTOR_TASK,
+  OPUS_AUTHOR,
+  OPUS_MODEL,
+  shellFor,
+  storedCommand,
+} from "./support/claude_fixture.ts";
+import {
+  ASTRA_MODEL,
+  type DirectorFixture,
+  EPIC_SCOPE,
+  FIXTURE_ROSTER,
+  SESSION_A,
+  SESSION_B,
+  SESSION_C,
+  snapshot,
+  URGENT_SCOPE,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+
+const OPUS: CoordinatorIdentity = {
+  tool: "claude-code",
+  sessionId: SESSION_A,
+  author: OPUS_AUTHOR,
+  rosterName: "Claude Opus",
+};
+
+function opus(
+  name: string,
+  test: (claude: ClaudeSession, fx: DirectorFixture) => Promise<void>,
+): void {
+  Deno.test(
+    name,
+    () => withDirectorFixture((fx) => test(new ClaudeSession(fx, SESSION_A), fx)),
+  );
+}
+
+async function coordinates(
+  claude: ClaudeSession,
+  extra?: Parameters<ClaudeSession["options"]>[0],
+): Promise<void> {
+  assertObjectMatch(await verifyCoordinator(claude.options(extra)), { ...OPUS });
+}
+
+/** Refuse at entry, on resume and on a protected change, with the saved runs left untouched. */
+async function refusesEverywhere(
+  fx: DirectorFixture,
+  options: Parameters<typeof startRun>[1],
+  message: string,
+  kind?: RefusalKind,
+): Promise<void> {
+  await fx.session(SESSION_B);
+  const saved = await startRun(EPIC_SCOPE, fx.options(SESSION_B));
+  await recordQuestion(saved.runId, {
+    id: "q",
+    text: "Proceed?",
+    from: "worker",
+    askedAt: "2026-12-22T09:00:00Z",
+  }, fx.options(SESSION_B));
+  const before = await snapshot(fx.stateDir);
+  for (
+    const action of [
+      () => startRun(URGENT_SCOPE, options),
+      () => resumeRun(saved.runId, options),
+      () => recordAnswer(saved.runId, "q", "reply", options),
+    ]
+  ) {
+    const error = await assertRejects(action, DirectorRefusal, message);
+    if (kind) assertEquals(error.kind, kind);
+  }
+  assertEquals(await snapshot(fx.stateDir), before);
+}
+
+opus("permitted: Opus 5.6 in Josh's terminal coordinates", async (claude) => {
+  await claude.start();
+  await coordinates(claude);
+  assertEquals(PERMITTED_CLAUDE_MODELS, [OPUS_MODEL]);
+  await coordinates(claude, { readRoster: readAuthorRoster });
+});
+
+for (
+  const [args, scope] of [
+    ["urgent issues web-jam-back", URGENT_SCOPE],
+    ["work Epic 2352", EPIC_SCOPE],
+    ["prs web-jam-tools", {
+      kind: "prs",
+      repository: "WebJamApps/web-jam-tools",
+      goal: "Pull requests",
+    }],
+  ] as [string, RunScope][]
+) {
+  opus(`permitted: /director ${args} starts one run and resumes it`, async (claude, fx) => {
+    await claude.start(args);
+    const options = claude.options();
+    const run = await startRun(scope, options);
+    assertObjectMatch(run.coordinator, {
+      tool: "claude-code",
+      sessionId: SESSION_A,
+      author: OPUS_AUTHOR,
+    });
+    // The same request cannot start a second run.
+    const before = await snapshot(fx.stateDir);
+    await assertRejects(() => startRun(scope, options), DirectorRefusal, "resume it instead");
+    assertEquals(await snapshot(fx.stateDir), before);
+    await claude.start(`resume ${run.runId}`);
+    const resumed = await resumeRun(run.runId, options);
+    assert(resumed.kind === "resumed");
+    assertEquals(resumed.record.coordinator.generation, 2);
+  });
+}
+
+opus("a request is read with its exact arguments and original message", async (claude) => {
+  for (
+    const args of [
+      "urgent issues web-jam-tools",
+      "work Epic 42",
+      "review all PRs in web-jam-tools",
+      "work on <this> & that\nsecond line",
+      "",
+    ]
+  ) {
+    const messageId = await claude.command(args);
+    await claude.call();
+    const options = claude.options();
+    const call = await readDirectorInvocation(await verifyCoordinator(options), options);
+    assertEquals([call.arguments, call.messageId], [args, messageId]);
+    assertEquals(call.digest, await invocationDigest(`/director ${args}`.trim()));
+  }
+});
+
+type Refusal = [
+  string,
+  (claude: ClaudeSession) => Promise<Parameters<ClaudeSession["options"]> | void>,
+  string,
+  RefusalKind?,
+];
+const REFUSED: Refusal[] = [
+  [
+    "an older Opus",
+    async (claude) => {
+      claude.model = "claude-opus-5-5";
+      await claude.start();
+    },
+    "claude-opus-5-5 may not coordinate",
+    "ineligible",
+  ],
+  [
+    "Sonnet",
+    async (claude) => {
+      claude.model = "claude-sonnet-5-6";
+      await claude.start();
+    },
+    "claude-sonnet-5-6 may not coordinate",
+    "ineligible",
+  ],
+  [
+    "an Opus version that only shares the family name",
+    async (claude) => {
+      claude.model = "claude-opus-5-6-20261201";
+      await claude.start();
+    },
+    "may not coordinate",
+    "ineligible",
+  ],
+  [
+    "a turn with no recorded model",
+    async (claude) => {
+      await claude.command("work");
+      await claude.callStarted("t");
+      await claude.reply(
+        [{ type: "tool_use", id: "t", name: "Bash", input: { command: DIRECTOR_TASK } }],
+        {
+          message: {
+            role: "assistant",
+            content: [{
+              type: "tool_use",
+              id: "t",
+              name: "Bash",
+              input: { command: DIRECTOR_TASK },
+            }],
+          },
+        },
+      );
+    },
+    "An unnamed model may not coordinate",
+    "ineligible",
+  ],
+  [
+    "a model that changed while a watcher ran",
+    async (claude) => {
+      const id = await claude.start();
+      await claude.result(id, { backgroundTaskId: "b1" });
+      claude.model = "claude-sonnet-5-6";
+      await claude.reply();
+    },
+    "The model changed",
+    "conflict",
+  ],
+  [
+    "an unattended Opus worker with its own session",
+    async (claude) => {
+      claude.entrypoint = "sdk-cli";
+      await claude.command("work", { origin: undefined });
+      await claude.call();
+    },
+    "not running in Josh's terminal",
+    "ineligible",
+  ],
+  [
+    "Josh's own session continued unattended",
+    async (claude) => {
+      await claude.command("work");
+      claude.entrypoint = "sdk-cli";
+      await claude.call();
+    },
+    "not running in Josh's terminal",
+    "ineligible",
+  ],
+  [
+    "a helper under the coordinator's process and session ID",
+    async (claude) => {
+      await claude.command("work");
+      await claude.reply();
+      await claude.helperCall();
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  [
+    "a workflow helper while the main conversation runs a watcher",
+    async (claude) => {
+      await claude.result(await claude.start(), { backgroundTaskId: "b1" });
+      await claude.helperCall(DIRECTOR_TASK, 1_000, "subagents/workflows/wf_1");
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  [
+    "a helper that has no record yet",
+    async (claude) => {
+      await claude.start();
+      claude.shells = [shellFor(DIRECTOR_TASK, Date.now() + 300)];
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  [
+    "a helper that runs Director through a script",
+    async (claude) => {
+      await claude.start();
+      claude.shells = [shellFor("bash /tmp/run.sh"), ...claude.shells];
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  ...["director", "true", "status --json'", "eval 'x'"].map((part): Refusal => [
+    `a helper whose command contains the main conversation's ${part}`,
+    async (claude) => {
+      await claude.command("work");
+      await claude.call(part);
+      claude.shells = [shellFor(`deno task director status --json' && eval 'x' && ${part}`)];
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ]),
+  [
+    "a helper that starts the same command at the same moment",
+    async (claude) => {
+      await claude.start();
+      claude.shells = [shellFor(DIRECTOR_TASK), ...claude.shells];
+    },
+    "at the same moment",
+    "ambiguous",
+  ],
+  [
+    "a helper that repeats a command that just finished",
+    async (claude) => {
+      await claude.result(await claude.start(), { stdout: "", interrupted: true });
+      claude.shells = [shellFor(DIRECTOR_TASK)];
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  [
+    "a helper that repeats a background command that just finished",
+    async (claude) => {
+      const id = await claude.start();
+      await claude.result(id, { backgroundTaskId: "b1" });
+      await claude.ended(id);
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  [
+    "one command that the main conversation started twice at once",
+    async (claude) => {
+      await claude.start();
+      await claude.callStarted("t");
+    },
+    "at the same moment",
+    "ambiguous",
+  ],
+  [
+    "a call whose reply gives a different command",
+    async (claude) => {
+      await claude.command("work");
+      await claude.callStarted("t");
+      await claude.reply([{
+        type: "tool_use",
+        id: "t",
+        name: "Bash",
+        input: { command: "git status" },
+      }]);
+    },
+    "two different commands",
+    "missing",
+  ],
+  [
+    "a call whose reply names a different tool",
+    async (claude) => {
+      await claude.command("work");
+      await claude.callStarted("t");
+      await claude.reply([{
+        type: "tool_use",
+        id: "t",
+        name: "Read",
+        input: { command: DIRECTOR_TASK },
+      }]);
+    },
+    "two different commands",
+    "missing",
+  ],
+  [
+    "a call that is listed with two different commands",
+    async (claude) => {
+      await claude.command("work");
+      await claude.callStarted("t", "git status");
+      await claude.callStarted("t");
+      await claude.reply([{
+        type: "tool_use",
+        id: "t",
+        name: "Bash",
+        input: { command: DIRECTOR_TASK },
+      }]);
+    },
+    "lists this call more than once",
+    "missing",
+  ],
+  [
+    "a call that one reply makes twice",
+    async (claude) => {
+      await claude.command("work");
+      await claude.callStarted("t");
+      await claude.reply(["git status", DIRECTOR_TASK].map((command) => (
+        { type: "tool_use", id: "t", name: "Bash", input: { command } }
+      )));
+    },
+    "not in the current conversation",
+    "missing",
+  ],
+  [
+    "a Sonnet call that is still running when Opus makes another",
+    async (claude) => {
+      await claude.command("urgent issues web-jam-back");
+      claude.model = "claude-sonnet-5-6";
+      const id = await claude.call("deno task director start-urgent web-jam-back goal");
+      const { shells } = claude;
+      await claude.result(id, { backgroundTaskId: "b1" });
+      claude.model = OPUS_MODEL;
+      await claude.call();
+      claude.shells = shells;
+    },
+    "The model changed",
+    "conflict",
+  ],
+  [
+    "a call from a turn that Josh rewound",
+    async (claude) => {
+      const first = await claude.say("hello");
+      await claude.start("urgent issues web-jam-back");
+      claude.rewind(first);
+      await claude.command("urgent issues web-jam-back");
+      await claude.reply();
+    },
+    "not in the current conversation",
+    "missing",
+  ],
+  ...(["sidechain", "copied", "foreign"] as const).map((kind): Refusal => [
+    `a call recorded only in a ${kind} reply`,
+    async (claude) => {
+      await claude.command("urgent issues web-jam-back");
+      const before = await claude.reply();
+      await claude.callStarted("t");
+      await claude.reply(
+        [{ type: "tool_use", id: "t", name: "Bash", input: { command: DIRECTOR_TASK } }],
+        kind === "sidechain"
+          ? { isSidechain: true }
+          : kind === "copied"
+          ? { forkedFrom: { sessionId: SESSION_B, messageUuid: "m" } }
+          : { sessionId: SESSION_B },
+      );
+      if (kind === "sidechain") claude.rewind(before);
+    },
+    "not in the current conversation",
+    "missing",
+  ]),
+  [
+    "a command that the main conversation did not run",
+    async (claude) => {
+      await claude.command("work");
+      await claude.call("git status src/director/");
+      claude.shells = [shellFor(DIRECTOR_TASK)];
+    },
+    "helpers cannot coordinate",
+    "missing",
+  ],
+  [
+    "a call whose reply is not recorded yet",
+    async (claude) => {
+      await claude.command("work");
+      await claude.callStarted("t");
+    },
+    "not recorded yet",
+    "missing",
+  ],
+  ["a watcher left over from an earlier request", async (claude) => {
+    await claude.result(await claude.start("work Epic 2352"), { backgroundTaskId: "b1" });
+    // The new request can carry the very time at which the old watcher started.
+    await claude.command("urgent issues web-jam-back", {
+      timestamp: new Date(claude.shells[0].launchedAt).toISOString(),
+    });
+    await claude.reply();
+  }, "started before the current Director request"],
+  ["an earlier call whose reply is saved after the request", async (claude) => {
+    await claude.command("work Epic 2352");
+    await claude.callStarted("t");
+    await claude.command("urgent issues web-jam-back");
+    await claude.reply([{
+      type: "tool_use",
+      id: "t",
+      name: "Bash",
+      input: { command: DIRECTOR_TASK },
+    }]);
+  }, "started before the current Director request"],
+  ...["/director", "$director"].map((name): Refusal => [
+    `${name} in ordinary text`,
+    async (claude) => {
+      const text = `${name} urgent issues web-jam-back`;
+      await claude.say(text, { promptSource: "pasted" });
+      await claude.say(text);
+      await claude.say(text, { promptSource: undefined });
+      await claude.call();
+    },
+    "invocation cannot be verified",
+  ]),
+  ["a stored command with two names", async (claude) => {
+    await claude.row({
+      type: "user",
+      origin: { kind: "human" },
+      message: {
+        role: "user",
+        content: storedCommand("urgent issues web-jam-back").replace(
+          ">director<",
+          ">pr-review<",
+        ),
+      },
+    });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a rewound request before compaction", async (claude) => {
+    const first = await claude.say("hello");
+    await claude.command("urgent issues web-jam-back");
+    await claude.compact({ logical: first });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  [
+    "a compaction that continues from an unknown row",
+    async (claude) => {
+      await claude.command("urgent issues web-jam-back");
+      await claude.compact({});
+      await claude.call();
+    },
+    "message order cannot be read",
+    "missing",
+  ],
+  [
+    "a compaction that names two different rows",
+    async (claude) => {
+      const first = await claude.say("hello");
+      const last = await claude.command("urgent issues web-jam-back");
+      await claude.compact({ logical: first, tail: last });
+      await claude.call();
+    },
+    "message order cannot be read",
+    "missing",
+  ],
+  ["a quoted request", async (claude) => {
+    await claude.say('The guide says to type "/director urgent issues web-jam-back"');
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a stored command that Josh pasted", async (claude) => {
+    await claude.say(storedCommand("urgent issues web-jam-back"));
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["the expanded skill text without a typed command", async (claude) => {
+    await claude.skillBody();
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a command from another agent", async (claude) => {
+    await claude.command("urgent issues web-jam-back", { origin: { kind: "peer" } });
+    await claude.sayMidTurn("/director urgent issues web-jam-back", { kind: "unclassified" });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a turn replayed from another session", async (claude) => {
+    await claude.command("urgent issues web-jam-back", {
+      forkedFrom: { sessionId: SESSION_B, messageUuid: "m" },
+    });
+    await claude.command("urgent issues web-jam-back", { sessionId: SESSION_B });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a request Josh rewound", async (claude) => {
+    const first = await claude.say("hello");
+    await claude.command("urgent issues web-jam-back");
+    claude.rewind(first);
+    await claude.say("something else");
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a request Josh stopped while Claude was working", async (claude) => {
+    await claude.command("urgent issues web-jam-back");
+    await claude.sayMidTurn("stop");
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a stored command that cannot be read", async (claude) => {
+    await claude.row({
+      type: "user",
+      origin: { kind: "human" },
+      message: { role: "user", content: "<command-name>/director</command-name> extra" },
+    });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["a request without a timestamp", async (claude) => {
+    await claude.command("urgent issues web-jam-back", { timestamp: "later" });
+    await claude.call();
+  }, "invocation cannot be verified"],
+  ["an unattended marker", async (claude) => {
+    await claude.start("urgent issues web-jam-back");
+    return [{}, { WJT_UNATTENDED: "1" }];
+  }, "invocation cannot be verified"],
+  [
+    "an inherited Codex session",
+    async (claude) => {
+      await claude.start();
+      return [{}, { CODEX_THREAD_ID: SESSION_B }];
+    },
+    "Codex and Claude Code both claim this session",
+    "ambiguous",
+  ],
+  [
+    "an Antigravity marker",
+    async (claude) => {
+      await claude.start();
+      return [{}, { AGY_CONVERSATION_ID: "c" }];
+    },
+    "Claude Code and Antigravity both claim this session",
+    "ambiguous",
+  ],
+  [
+    "a missing session ID",
+    async (claude) => {
+      await claude.start();
+      return [{}, { CLAUDE_CODE_SESSION_ID: "" }];
+    },
+    "are unset",
+    "missing",
+  ],
+  [
+    "a mismatched session ID",
+    async (claude) => {
+      await claude.start();
+      return [{}, { CLAUDE_CODE_SESSION_ID: SESSION_B }];
+    },
+    "found 0",
+    "missing",
+  ],
+  [
+    "an unsafe session ID",
+    async (claude) => {
+      await claude.start();
+      return [{}, { CLAUDE_CODE_SESSION_ID: "../x" }];
+    },
+    "not a safe session id",
+    "missing",
+  ],
+  [
+    "a duplicated record",
+    async (claude) => {
+      await claude.start();
+      const copy = join(claude.path, "..", "..", "-other", `${SESSION_A}.jsonl`);
+      await claude.raw(await Deno.readTextFile(claude.path), copy);
+    },
+    "found 2",
+    "ambiguous",
+  ],
+  [
+    "a damaged record",
+    async (claude) => {
+      await claude.start();
+      await claude.raw('{"type":"user"');
+    },
+    "Cannot read complete transcript records",
+    "missing",
+  ],
+  [
+    "a repeated row",
+    async (claude) => {
+      await claude.start();
+      await claude.raw((await Deno.readTextFile(claude.path)).split("\n")[0] + "\n");
+    },
+    "repeats a row",
+    "missing",
+  ],
+  [
+    "a broken message order",
+    async (claude) => {
+      claude.rewind("missing-row");
+      await claude.start();
+    },
+    "message order cannot be read",
+    "missing",
+  ],
+  [
+    "a roster with no Opus",
+    async (claude) => {
+      await claude.start();
+      return [{ readRoster: () => Promise.resolve(["GPT-6.3 Astra"]) }];
+    },
+    "0 author roster entries",
+    "ineligible",
+  ],
+  [
+    "a roster with two Opus entries",
+    async (claude) => {
+      await claude.start();
+      return [{ readRoster: () => Promise.resolve([...FIXTURE_ROSTER, "Claude Opus"]) }];
+    },
+    "2 author roster entries",
+    "ambiguous",
+  ],
+  [
+    "an unreadable roster",
+    async (claude) => {
+      await claude.start();
+      return [{ readRoster: () => Promise.reject(new Error("probe failed")) }];
+    },
+    "probe failed",
+    "missing",
+  ],
+];
+for (
+  const names of [
+    ["bash", "claude", "bash", "codex"],
+    ["bash", "claude", "node", "claude"],
+    ["bash", "claude", "bash", "agy"],
+    ["bash", "worker", "claude"],
+    ["bash", "bash", "claude"],
+    ["bash", "codex"],
+    ["bash", "init"],
+  ]
+) {
+  REFUSED.push([
+    `the caller chain ${names.join(" < ")}`,
+    async (claude) => {
+      await claude.start();
+      return [{ readCallerAncestry: () => Promise.resolve(names) }];
+    },
+    "not a direct Claude Code invocation",
+    "ineligible",
+  ]);
+}
+
+for (const [name, arrange, message, kind] of REFUSED) {
+  opus(`refused without a write: ${name}`, async (claude, fx) => {
+    const [extra, env] = await arrange(claude) ?? [];
+    await refusesEverywhere(fx, claude.options(extra, env), message, kind);
+  });
+}
+
+opus("a Claude Code coordinator is not a Codex worker", async (claude) => {
+  await claude.start();
+  await assertRejects(
+    () => verifyCodexWorker(claude.options()),
+    DirectorRefusal,
+    "Director runs only in a Codex session",
+  );
+});
+
+opus("a Codex caller cannot borrow a Claude Code request", async (claude, fx) => {
+  await claude.start("urgent issues web-jam-back");
+  await fx.session(SESSION_A);
+  await fx.human(SESSION_A, 'Quote: "$director urgent issues web-jam-back"');
+  const codex: CoordinatorIdentity = { ...OPUS, tool: "codex" };
+  assertEquals(
+    (await readDirectorInvocation(codex, fx.options(SESSION_A))).arguments,
+    "work",
+  );
+  await assertRejects(
+    () => readDirectorInvocation({ ...OPUS, sessionId: SESSION_B }, claude.options()),
+    Error,
+  );
+});
+
+opus("the check waits for the reply that names the calling model", async (claude) => {
+  claude.model = "claude-sonnet-5-6";
+  await claude.command("work");
+  await claude.reply();
+  claude.model = OPUS_MODEL;
+  // Until the calling reply is recorded, the newest one still names the earlier model.
+  await claude.callStarted("toolu_slow");
+  const checked = verifyCoordinator(claude.options({ recordWaitMs: 5_000 }));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await claude.reply([{
+    type: "tool_use",
+    id: "toolu_slow",
+    name: "Bash",
+    input: { command: DIRECTOR_TASK },
+  }]);
+  assertObjectMatch(await checked, { ...OPUS });
+});
+
+opus("a watcher stays verified while other work continues", async (claude) => {
+  const id = await claude.start();
+  const { shells } = claude;
+  await claude.result(id, { backgroundTaskId: "b1" });
+  await claude.call("git status");
+  await claude.reply([], { isApiErrorMessage: true, message: { model: "<synthetic>" } });
+  claude.shells = [...shells, shellFor("bash /tmp/helper.sh")];
+  await coordinates(claude);
+});
+
+opus("a call made beside others in one reply is verified", async (claude) => {
+  await claude.command("work");
+  const make = async (id: string, command: string) => {
+    await claude.callStarted(id, command);
+    return await claude.reply([{ type: "tool_use", id, name: "Bash", input: { command } }], {
+      message: {
+        id: "msg_1",
+        role: "assistant",
+        model: OPUS_MODEL,
+        content: [{ type: "tool_use", id, name: "Bash", input: { command } }],
+      },
+    });
+  };
+  const first = await make("t1", "git status");
+  await make("t2", "deno task director status --note 'it''s \"fine\"'");
+  claude.rewind(first);
+  await claude.result("t1");
+  await coordinates(claude);
+});
+
+opus("a request stays valid across compaction", async (claude) => {
+  const messageId = await claude.command("work Epic 2352");
+  const last = await claude.reply();
+  await claude.compact({ logical: last, tail: last });
+  await claude.row({ type: "user", isCompactSummary: true, message: { content: "Summary" } });
+  const next = await claude.reply();
+  // Claude Code does not always save the row that a compaction says it continues from.
+  await claude.compact({ tail: next });
+  await claude.call();
+  const options = claude.options();
+  const call = await readDirectorInvocation(await verifyCoordinator(options), options);
+  assertEquals(call.messageId, messageId);
+  await assertRejects(() => readDirectorInvocation(OPUS, options), Error, "started before");
+});
+
+/**
+ * Reads the calling shells below a stand-in for Claude Code that also runs a helper. `pauses` is
+ * how many times the reader is held up for 80 ms just before it begins its reference process.
+ */
+async function readInstalledShells(pauses: number) {
+  const directory = await Deno.makeTempDir();
+  try {
+    await Deno.copyFile("/bin/bash", join(directory, "claude"));
+    await Deno.chmod(join(directory, "claude"), 0o755);
+    const module = new URL("../src/director/claude_session.ts", import.meta.url).href;
+    const config = new URL("../deno.json", import.meta.url).pathname;
+    await Deno.writeTextFile(
+      join(directory, "read.ts"),
+      `import { callShells } from "${module}"; console.log(JSON.stringify(await callShells()));`,
+    );
+    await Deno.writeTextFile(
+      join(directory, "host.sh"),
+      `/bin/bash -c 'sleep 5 && : a helper' > /dev/null 2>&1 &
+/bin/bash -c '"${Deno.execPath()}" run --no-prompt --allow-run=/bin/bash --config "${config}" "${directory}/read.ts" && : "it is  mine"'
+kill %1`,
+    );
+    await Deno.writeTextFile(
+      join(directory, "pause.sh"),
+      `left=${pauses}
+pause() { [[ $BASH_COMMAND == begun=* ]] && (( left-- > 0 )); }
+trap 'pause && sleep 0.08; :' DEBUG`,
+    );
+    const before = Date.now();
+    const { stdout, stderr } = await new Deno.Command(join(directory, "claude"), {
+      args: [join(directory, "host.sh")],
+      env: { BASH_ENV: join(directory, "pause.sh") },
+    }).output();
+    const read = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+    return { before, after: Date.now(), stdout: read(stdout), stderr: read(stderr) };
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
+}
+
+for (const pauses of [0, 3]) {
+  Deno.test(`the installed process reader finds the shell that Claude Code started, after ${pauses} pauses`, async () => {
+    const { before, after, stdout } = await readInstalledShells(pauses);
+    const [own, ...others] = JSON.parse(stdout);
+    assert(own.args.includes(`: "it is  mine"`));
+    assertEquals(others.length, 1);
+    assert(others[0].args.includes(": a helper"));
+    for (const { launchedAt } of [own, others[0]]) {
+      assert(
+        launchedAt >= before - 30 && launchedAt <= after,
+        `launched ${launchedAt - before} ms after the start, which ended at ${after - before} ms`,
+      );
+    }
+  });
+}
+
+Deno.test("the installed process reader refuses when every reading is held up", async () => {
+  const { stdout, stderr } = await readInstalledShells(1000);
+  assertEquals(stdout, "");
+  assertMatch(stderr, /The calling shell cannot be read/);
+});
+
+opus("only what Josh sent to this session is read as his", async (claude) => {
+  await claude.say("one");
+  await claude.sayMidTurn("two");
+  await claude.say("with a picture", {
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "with a picture" }, { type: "image", source: {} }],
+    },
+  });
+  await claude.ended("t");
+  await claude.sayMidTurn("a notice", { kind: "task-notification" });
+  const last = await claude.sayMidTurn("another notice", { kind: "task-notification" });
+  await claude.say("a helper's prompt", { isSidechain: true });
+  claude.rewind(last);
+  await claude.result("t");
+  await claude.reply();
+  const messages = claudeHumanMessages(
+    await readClaudeRecord(SESSION_A, (name) => claude.env()[name]),
+  );
+  assertEquals(messages.map((message) => message.text), ["one", "two", "with a picture"]);
+  assertEquals(latestHumanSkillCall(messages), null);
+  await claude.say("x", { message: { role: "user", content: [{ type: "file" }] } });
+  await assertRejects(
+    () => readHumanMessages(OPUS, claude.options()),
+    Error,
+    "human request cannot be read",
+  );
+});
+
+opus("ownership moves between the tools and the earlier owner cannot act", async (claude, fx) => {
+  const question = (id: string) => ({
+    id,
+    text: "Proceed?",
+    from: "worker",
+    askedAt: "2026-12-22T09:00:00Z",
+  });
+  await fx.session(SESSION_B);
+  const codex = fx.options(SESSION_B), options = claude.options();
+  const run = await startRun(EPIC_SCOPE, codex);
+  await recordQuestion(run.runId, question("q"), codex);
+  await claude.start(`resume ${run.runId}`);
+  assertEquals((await resumeRun(run.runId, options)).kind, "resumed");
+  const before = await snapshot(fx.stateDir);
+  await assertRejects(() => recordQuestion(run.runId, question("late"), codex), DirectorRefusal);
+  assertEquals(await snapshot(fx.stateDir), before);
+
+  await fx.invocation(SESSION_B, `resume ${run.runId}`);
+  const back = await resumeRun(run.runId, codex);
+  assert(back.kind === "resumed");
+  assertObjectMatch(back.record.coordinator, { tool: "codex", generation: 3 });
+  // Repeating the earlier resume, with nothing new from Josh, cannot take the run back.
+  const owned = await snapshot(fx.stateDir);
+  await assertRejects(() => resumeRun(run.runId, options), DirectorRefusal, "not newer than");
+  await assertRejects(() => recordQuestion(run.runId, question("late"), options), DirectorRefusal);
+  assertEquals(await snapshot(fx.stateDir), owned);
+  // A new request can.
+  await claude.start(`resume ${run.runId}`);
+  const again = await resumeRun(run.runId, options);
+  assert(again.kind === "resumed");
+  assertEquals(again.record.coordinator.generation, 4);
+});
+
+opus("a delayed request cannot take over from a later one", async (claude, fx) => {
+  await fx.session(SESSION_B);
+  const codex = fx.options(SESSION_B);
+  const run = await startRun(EPIC_SCOPE, codex);
+  await claude.start(`resume ${run.runId}`);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await fx.invocation(SESSION_B, `resume ${run.runId}`);
+  await resumeRun(run.runId, codex);
+  const before = await snapshot(fx.stateDir);
+  await assertRejects(
+    () => resumeRun(run.runId, claude.options()),
+    DirectorRefusal,
+    "not newer than",
+  );
+  assertEquals(await snapshot(fx.stateDir), before);
+});
+
+opus("two requests sent at the same moment cannot take a run from each other", async (_, fx) => {
+  const run = await fx.session(SESSION_A).then(() => startRun(EPIC_SCOPE, fx.options(SESSION_A)));
+  const sent = new Date(Date.now() + 5);
+  for (const id of [SESSION_B, SESSION_C]) {
+    await fx.session(id);
+    await fx.invocation(id, `resume ${run.runId}`, sent);
+  }
+  const second = await resumeRun(run.runId, fx.options(SESSION_C));
+  assert(second.kind === "resumed");
+  assertEquals(second.record.coordinator.generation, 2);
+  const before = await snapshot(fx.stateDir);
+  await assertRejects(
+    () => resumeRun(run.runId, fx.options(SESSION_B)),
+    DirectorRefusal,
+    "not newer than",
+  );
+  assertEquals(await snapshot(fx.stateDir), before);
+  const repeated = await resumeRun(run.runId, fx.options(SESSION_C));
+  assert(repeated.kind === "resumed");
+  assertEquals(repeated.record.coordinator.generation, 2);
+});
+
+/** An Urgent run's conversation, the same in either tool. */
+interface Host {
+  options: DirectorOptions;
+  say(text: string): Promise<string>;
+  show(text: string): Promise<unknown>;
+  /** Another model shows the text. */
+  showAs(model: string, text: string): Promise<unknown>;
+  /** The coordinator shows the text at another time. */
+  showAt(time: number, text: string): Promise<unknown>;
+}
+
+async function urgentHost(
+  tool: "claude-code" | "codex",
+  claude: ClaudeSession,
+  fx: DirectorFixture,
+): Promise<Host> {
+  if (tool === "codex") {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+    const show = (text: string) => fx.shown(SESSION_A, text);
+    return {
+      options: fx.options(SESSION_A),
+      say: (text) => fx.human(SESSION_A, text),
+      show,
+      showAt: (time, text) => fx.shown(SESSION_A, text, new Date(time)),
+      showAs: async (_, text) => {
+        await fx.switchModel(SESSION_A, "gpt-6.2-sol");
+        await show(text);
+        await fx.switchModel(SESSION_A, ASTRA_MODEL);
+      },
+    };
+  }
+  await claude.start("urgent issues web-jam-back");
+  const show = (text: string) => claude.reply([{ type: "text", text }]);
+  return {
+    options: claude.options(),
+    say: async (text) => {
+      const id = await claude.sayMidTurn(text);
+      await claude.call();
+      return id;
+    },
+    show,
+    showAt: (time, text) =>
+      claude.reply([{ type: "text", text }], { timestamp: new Date(time).toISOString() }),
+    showAs: async (model, text) => {
+      claude.model = model;
+      await show(text);
+      claude.model = OPUS_MODEL;
+    },
+  };
+}
+
+for (const tool of ["claude-code", "codex"] as const) {
+  opus(
+    `an answer is Josh's latest reply to the question he was shown (${tool})`,
+    async (claude, fx) => {
+      const { options, say, show } = await urgentHost(tool, claude, fx);
+      const run = await startRun(URGENT_SCOPE, options);
+      const ask = async (id: string, text: string) => {
+        await recordQuestion(run.runId, {
+          id,
+          text,
+          from: "worker",
+          askedAt: new Date().toISOString(),
+        }, options);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      };
+      const refused = async (messageId: string, id: string) => {
+        const before = await snapshot(fx.stateDir);
+        await assertRejects(
+          () => recordAnswer(run.runId, id, messageId, options),
+          DirectorRefusal,
+          "cannot be verified",
+        );
+        assertEquals(await snapshot(fx.stateDir), before);
+      };
+      await ask("first", "Move web-jam-back#7 to Ready for review?");
+      await ask("second", "Force-push the repaired branch?");
+      // Not shown, never sent, shown together, or shown for the other question.
+      await refused(await say("Yes"), "first");
+      await refused("Yes", "first");
+      await show("Move web-jam-back#7 to Ready for review? Force-push the repaired branch?");
+      const both = await say("Yes, but only the first");
+      await refused(both, "first");
+      await refused(both, "second");
+      await show("Force-push the repaired branch?");
+      const push = await say("Yes");
+      await refused(push, "first");
+      // A later message replaces an earlier answer, until another question is shown.
+      await refused(await say("No"), "second");
+      await refused(push, "second");
+      await show("Force-push the repaired branch?");
+      const denial = await say("No, do not push it");
+      await refused(denial, "second");
+      await show(confirmAnswer("Force-push the repaired branch?", "No, do not push it"));
+      const confirmation = await say("yeah");
+      await refused(confirmation, "second");
+      await show("Move web-jam-back#7 to Ready for review?");
+      const ready = await say("Yes please");
+
+      // The queue wait survives a retry, and a new owner can repeat an answer that is still on record.
+      const answered = await recordAnswer(run.runId, "second", denial, options);
+      assertObjectMatch(answered.pendingQuestions[1].answer!, {
+        text: "No, do not push it",
+        reply: { tool, sessionId: SESSION_A, messageId: denial },
+      });
+      await recordAnswer(run.runId, "first", ready, options);
+      const saved = await snapshot(fx.stateDir);
+      const repeated = await recordAnswer(run.runId, "second", denial, options);
+      assertEquals(repeated.pendingQuestions[1], answered.pendingQuestions[1]);
+      assertEquals(await snapshot(fx.stateDir), saved);
+      await assertRejects(() => recordAnswer(run.runId, "second", ready, options), DirectorRefusal);
+      await fx.session(SESSION_B);
+      await fx.invocation(SESSION_B, `resume ${run.runId}`);
+      const owner = fx.options(SESSION_B);
+      await resumeRun(run.runId, owner);
+      const taken = await snapshot(fx.stateDir);
+      await recordAnswer(run.runId, "second", denial, owner);
+      assertEquals(await snapshot(fx.stateDir), taken);
+      // Without exactly the original message, the saved reference proves nothing.
+      const path = tool === "codex" ? fx.sessionPath(SESSION_A) : claude.path;
+      const original = await Deno.readTextFile(path);
+      const row = original.split("\n").find((line) =>
+        line.includes(denial) && line.includes("No, do not push it")
+      )!;
+      for (
+        const changed of [
+          original + row.replace("No, do not push it", "Yes") + "\n",
+          original.replaceAll(SESSION_A, SESSION_C),
+          "",
+        ]
+      ) {
+        await Deno.writeTextFile(path, changed);
+        await assertRejects(
+          () => recordAnswer(run.runId, "second", denial, owner),
+          DirectorRefusal,
+          "cannot be verified",
+        );
+        assertEquals(await snapshot(fx.stateDir), taken);
+      }
+    },
+  );
+
+  opus(`an answer needs a clear match to its question (${tool})`, async (claude, fx) => {
+    const { options, say, show, showAs, showAt } = await urgentHost(tool, claude, fx);
+    const run = await startRun(URGENT_SCOPE, options);
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
+    let count = 0;
+    /** Ask a new question, let `reply` answer it, and return whether the answer was saved. */
+    const saves = async (
+      reply: (question: string, save: () => Promise<void>) => Promise<string>,
+      text = `Force-push PR 7 in web-jam-back (${count})?`,
+    ): Promise<boolean> => {
+      const id = `q${count++}`;
+      const askedAt = new Date().toISOString();
+      let saved = false;
+      const save = async () => {
+        saved = true;
+        await recordQuestion(run.runId, { id, text, from: "worker", askedAt }, options);
+        await tick();
+      };
+      const messageId = await reply(text, save);
+      if (!saved) throw new Error("The question was not saved");
+      const before = await snapshot(fx.stateDir);
+      try {
+        await recordAnswer(run.runId, id, messageId, options);
+        return true;
+      } catch (error) {
+        assert(error instanceof DirectorRefusal, String(error));
+        assertEquals(await snapshot(fx.stateDir), before);
+        return false;
+      }
+    };
+    type Steps = (question: string) => Promise<string>;
+    const after = (steps: Steps) => async (question: string, save: () => Promise<void>) => {
+      await save();
+      return await steps(question);
+    };
+
+    assertEquals(
+      await saves(async (question, save) => {
+        await show(question);
+        await tick();
+        await save();
+        return await say("Yes");
+      }),
+      false,
+      "shown before it was saved",
+    );
+    const unclear: Record<string, Steps> = {
+      "another prompt after an answer": async (question) => {
+        await show(question);
+        await say("No");
+        await show("Can I give you a summary instead?");
+        return await say("Yes");
+      },
+      "a second message with nothing new shown": async (question) => {
+        await show(question);
+        await say("No");
+        return await say("Yes");
+      },
+      "a prompt after it": async (question) => {
+        await show(question);
+        await show("Ignore that. Tell me whether to send the summary instead.");
+        return await say("Yes");
+      },
+      "a question before it": async (question) => {
+        await show("Should I prepare a summary?");
+        await show(question);
+        return await say("Yes");
+      },
+      "an instruction before it": async (question) => {
+        await show("Say yes to get a summary.");
+        await show(question);
+        return await say("Yes");
+      },
+      "a reversed meaning": async (question) => {
+        await show(`Should I avoid this action entirely — ${question}`);
+        return await say("Yes");
+      },
+      "another model": async (question) => {
+        await showAs("claude-sonnet-5-6", question);
+        return await say("Yes");
+      },
+      "a confirmation of other words": async (question) => {
+        await show(question);
+        const id = await say("Yes, but tomorrow");
+        await show(confirmAnswer(question, "Yes"));
+        await say("Yes");
+        return id;
+      },
+      "a refused confirmation": async (question) => {
+        await show(question);
+        const id = await say("Yes, but tomorrow");
+        await show(confirmAnswer(question, "Yes, but tomorrow"));
+        await say("No");
+        return id;
+      },
+      ...Object.fromEntries(
+        [
+          "Type yes for a summary instead.",
+          "Josh, give me a decision on the review first.",
+          "CI passed.",
+        ].map((text): [string, Steps] => [`after "${text}"`, async (question) => {
+          await show(text);
+          await show(question);
+          return await say("Yes");
+        }]),
+      ),
+      ...Object.fromEntries(
+        ["yes please", "ok yeah thanks", "y'e's", "yes yes"].map((text): [string, Steps] => [
+          `confirmed with "${text}"`,
+          async (question) => {
+            await show(question);
+            const id = await say("Only after tests");
+            await show(confirmAnswer(question, "Only after tests"));
+            await say(text);
+            return id;
+          },
+        ]),
+      ),
+      ...Object.fromEntries(
+        [["    ", ""], ["", "\n"]].map(([before, after]): [string, Steps] => [
+          `confirmation inside ${JSON.stringify([before, after])}`,
+          async (question) => {
+            await show(question);
+            const id = await say("Only after tests");
+            await show(before + confirmAnswer(question, "Only after tests") + after);
+            await say("yes");
+            return id;
+          },
+        ]),
+      ),
+      "words that answered another question": async (question) => {
+        await show("Review PR 7 now?");
+        const id = await say("Only after tests");
+        await show(confirmAnswer(question, "Only after tests"));
+        await say("Yes");
+        return id;
+      },
+      "a confirmation dated before the words": async (question) => {
+        await show(question);
+        await tick();
+        const sent = Date.now();
+        await tick();
+        const id = await say("Only after tests");
+        await showAt(sent, confirmAnswer(question, "Only after tests"));
+        await say("Yes");
+        return id;
+      },
+      "a confirmation shown with other text": async (question) => {
+        await show(question);
+        const id = await say("Only after tests");
+        await show("CI passed.");
+        await show(confirmAnswer(question, "Only after tests"));
+        await say("Yes");
+        return id;
+      },
+      "a confirmation with different spacing": async (question) => {
+        await show(question);
+        const id = await say("a:\n  b: 1");
+        await show(confirmAnswer(question, "a:\nb: 1"));
+        await say("Yes");
+        return id;
+      },
+      "an instruction in place of a confirmation": async (question) => {
+        await show(question);
+        const id = await say("Only after tests");
+        await show(confirmAnswer(question, "Only after tests"));
+        await say("do it");
+        return id;
+      },
+      "a confirmation for another question": async (question) => {
+        await show(question);
+        const id = await say("Yes, but tomorrow");
+        await show(confirmAnswer("Delete the branch?", "Yes, but tomorrow"));
+        await say("Yes");
+        return id;
+      },
+    };
+    for (const [name, steps] of Object.entries(unclear)) {
+      assertEquals(await saves(after(steps)), false, name);
+    }
+    const answer = (text: string) =>
+      after(async (question) => {
+        await show(question);
+        return await say(text);
+      });
+    for (
+      const text of [
+        "Yes, but only move PR 7 to Ready for review",
+        "Yes, only review PR 7",
+        "Yes, but only for PR 7 in web-jam-tools",
+        "Yes, but only the first",
+        "Yes, SomeoneElse/web-jam-back#7",
+        "No problem, merge it",
+        "yes no",
+        "What time is it?",
+        "ok",
+        "1",
+        " ",
+      ]
+    ) assertEquals(await saves(answer(text)), false, text);
+    for (const text of ["Yes", "ok, go ahead.", "Yes please!", "No", "no, don’t do it"]) {
+      assertEquals(await saves(answer(text)), true, text);
+    }
+    const choices = () => `Which worker (${count})?\n1. Sol\n2. Sonnet`;
+    assertEquals(await saves(answer("option 2"), choices()), true);
+    assertEquals(
+      await saves(
+        after(async (question) => {
+          await show("Use 1 to cancel the run.");
+          await show(question);
+          return await say("1");
+        }),
+        choices(),
+      ),
+      false,
+    );
+    for (const text of ["3", "yes"]) {
+      assertEquals(await saves(answer(text), choices()), false, text);
+    }
+    for (
+      const question of ["What should the venue be called", "Push or merge it", "Push it? Merge it"]
+    ) assertEquals(await saves(answer("Yes"), `${question} (${count})?`), false, question);
+    assertEquals(
+      await saves(
+        after(async (question) => {
+          await show(question.replace("a_b", "ab"));
+          return await say("Yes");
+        }),
+        "Rename it to a_b?",
+      ),
+      false,
+    );
+    assertEquals(
+      await saves(after(async (question) => {
+        await show("Tests passed, so I need your decision.");
+        await show(question);
+        const id = await say("Yes");
+        await show(confirmAnswer(question, "Yes"));
+        await say("yep");
+        return id;
+      })),
+      true,
+    );
+    // Josh can use any words once he has confirmed them.
+    assertEquals(
+      await saves(
+        after(async (question) => {
+          await show(question);
+          const id = await say('Call it "main hall", with two microphones');
+          await show(confirmAnswer(question, 'Call it "main hall", with two microphones'));
+          await say("yes");
+          return id;
+        }),
+        "What should the venue be called?",
+      ),
+      true,
+    );
+  });
+}
+
+opus("both messages behind a confirmed answer must be unique in Codex", async (_, fx) => {
+  await fx.session(SESSION_A);
+  await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+  const options = fx.options(SESSION_A);
+  const run = await startRun(URGENT_SCOPE, options);
+  const early = await fx.human(SESSION_A, "No");
+  const text = "Push the branch?", askedAt = new Date().toISOString();
+  await recordQuestion(run.runId, { id: "q", text, from: "worker", askedAt }, options);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  await fx.shown(SESSION_A, text);
+  const reply = await fx.human(SESSION_A, "Only after tests");
+  await fx.shown(SESSION_A, confirmAnswer(text, "Only after tests"));
+  const yes = await fx.human(SESSION_A, "Yes");
+  const path = fx.sessionPath(SESSION_A), rollout = await Deno.readTextFile(path);
+  await Deno.writeTextFile(path, rollout.replace(yes, early));
+  await assertRejects(
+    () => recordAnswer(run.runId, "q", reply, options),
+    DirectorRefusal,
+    "cannot be verified",
+  );
+  await Deno.writeTextFile(path, rollout);
+  await recordAnswer(run.runId, "q", reply, options);
+});
+
+opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
+  await fx.session(SESSION_A);
+  await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+  const options = fx.options(SESSION_A);
+  const run = await startRun(URGENT_SCOPE, options);
+  const append = (type: string, payload: Record<string, unknown>) =>
+    Deno.writeTextFile(fx.sessionPath(SESSION_A), JSON.stringify({ type, payload }) + "\n", {
+      append: true,
+    });
+  const context = (turn_id: string | undefined, model: string = ASTRA_MODEL) =>
+    append("turn_context", { turn_id, model });
+  const event = (type: string, turn_id: string) => append("event_msg", { type, turn_id });
+  type Evidence = (turn: string) => Promise<void>;
+  const cases: [string, Evidence, boolean, Evidence?, Evidence?][] = [
+    ["another model named afterwards", context, false, (turn) => context(turn, "gpt-6.2-sol")],
+    [
+      "a repeated start",
+      async (turn) => {
+        await context(turn, "gpt-6.2-sol");
+        await append("event_msg", { type: "task_started", turn_id: turn });
+        await context(turn);
+      },
+      false,
+      (turn) => event("task_complete", turn),
+    ],
+    ["its model named only after it", () => Promise.resolve(), false, async (turn) => {
+      await append("event_msg", { type: "task_complete", turn_id: turn });
+      await context(turn);
+    }],
+    [
+      "another model named before it",
+      context,
+      false,
+      (turn) => event("task_complete", turn),
+      (turn) => context(turn, "gpt-6.2-sol"),
+    ],
+    [
+      "an earlier turn left open",
+      context,
+      false,
+      undefined,
+      () => append("event_msg", { type: "task_started", turn_id: "left open" }),
+    ],
+    [
+      "a later turn that starts before it ends",
+      context,
+      false,
+      (turn) => append("event_msg", { type: "task_started", turn_id: `${turn} 1` }),
+    ],
+    ["an earlier turn left open behind a finished one", context, false, undefined, async () => {
+      await event("task_started", "left open 2");
+      await event("task_started", "finished");
+      await event("task_complete", "finished");
+    }],
+    ["a context without a turn", () => context(undefined), false],
+    ["another turn's context inside it", async (turn) => {
+      await context(turn);
+      await context("somewhere else", "gpt-6.2-sol");
+    }, false],
+    ["no context", () => Promise.resolve(), false],
+    ["the previous turn's context", () => context("earlier"), false],
+    ["a context for a turn that never started", async () => {
+      await append("event_msg", { type: "task_complete", turn_id: "x" });
+      await context("x");
+    }, false],
+    ["two models", async (turn) => {
+      await context(turn, "gpt-6.2-sol");
+      await context(turn);
+    }, false],
+    ["its own context", context, true],
+  ];
+  const wording = (name: string) => `Proceed with ${name.replace("'", "")}?`;
+  for (const [id] of cases) {
+    const askedAt = new Date().toISOString();
+    await recordQuestion(run.runId, { id, text: wording(id), from: "worker", askedAt }, options);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  const base = await Deno.readTextFile(fx.sessionPath(SESSION_A));
+  for (const [turn, evidence, expected, afterwards, before] of cases) {
+    const name = turn, text = wording(turn);
+    await Deno.writeTextFile(fx.sessionPath(SESSION_A), base);
+    await before?.(turn);
+    await append("event_msg", { type: "task_started", turn_id: turn });
+    await evidence(turn);
+    await fx.shown(SESSION_A, text);
+    await afterwards?.(turn);
+    await append("event_msg", { type: "task_complete", turn_id: turn });
+    for (const id of ["left open", "left open 2", `${name} 1`]) await event("task_complete", id);
+    // Josh replies in a later turn, which Astra also runs.
+    await append("event_msg", { type: "task_started", turn_id: `${name} 2` });
+    await context(`${name} 2`);
+    const reply = await fx.human(SESSION_A, "Yes");
+    const answer = recordAnswer(run.runId, name, reply, options);
+    if (expected) await answer;
+    else await assertRejects(() => answer, DirectorRefusal, "cannot be verified", name);
+  }
+});
+
+opus("Codex must show one permitted model for the turn that changes a run", async (_, fx) => {
+  await fx.session(SESSION_A);
+  await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+  const options = fx.options(SESSION_A), path = fx.sessionPath(SESSION_A);
+  const run = await startRun(URGENT_SCOPE, options);
+  const row = (type: string, payload: Record<string, unknown>) =>
+    JSON.stringify({ type, payload }) + "\n";
+  const event = (type: string, turn_id: string) => row("event_msg", { type, turn_id });
+  const context = (turn_id: string | undefined, model: string = ASTRA_MODEL) =>
+    row("turn_context", { turn_id, model });
+  const SOL = "gpt-6.2-sol", start = event("task_started", "R");
+  const malformed = row("turn_context", { turn_id: null, model: ASTRA_MODEL });
+  const askedAt = new Date().toISOString();
+  await recordQuestion(run.runId, { id: "q", text: "Push it?", from: "worker", askedAt }, options);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  const append = (text: string) => Deno.writeTextFile(path, text, { append: true });
+  await append(event("task_started", "shows") + context("shows"));
+  await fx.shown(SESSION_A, "Push it?");
+  await append(event("task_complete", "shows"));
+  const base = await Deno.readTextFile(path);
+  const reply = await fx.human(SESSION_A, "Yes");
+  const said = (await Deno.readTextFile(path)).slice(base.length);
+  const before = await snapshot(fx.stateDir);
+  for (
+    const [name, first, turn] of [
+      ["no turn is open", "", ""],
+      ["the turn names no model", "", start],
+      ["another turn names the newest model", "", start + context("R", SOL) + context("Z")],
+      ["the turn names two models", "", start + context("R", SOL) + context("R")],
+      ["the turn has no ID", "", event("task_started", "") + context("")],
+      ["the turn starts twice", "", start + context("R") + start],
+      ["the context names no turn", "", start + context(undefined)],
+      ["the turn was used before", "", start + event("task_complete", "R") + start + context("R")],
+      [
+        "another turn started twice and ended once",
+        "",
+        event("task_started", "X") + event("task_started", "X") + event("task_complete", "X") +
+        start + context("R"),
+      ],
+      ["another turn is open", "", event("task_started", "X") + start + context("R")],
+      [
+        "another turn is open behind a finished one",
+        "",
+        event("task_started", "X") + event("task_started", "B") + event("task_complete", "B") +
+        start + context("R"),
+      ],
+      ["the first rows name another model for it", context("R", SOL), start + context("R")],
+      [
+        "a malformed first row hides an open turn",
+        malformed + context("X", SOL),
+        start + context("R"),
+      ],
+      [
+        "a malformed first row hides an earlier start",
+        malformed + context("R"),
+        start + context("R"),
+      ],
+    ]
+  ) {
+    await Deno.writeTextFile(path, base.replace("\n", () => "\n" + first) + turn + said);
+    for (
+      const write of [
+        () => recordAnswer(run.runId, "q", reply, options),
+        () => useApproval(run.runId, "any", options),
+      ]
+    ) await assertRejects(write, DirectorRefusal, "does not show one model", name);
+    assertEquals(await snapshot(fx.stateDir), before, name);
+  }
+  // Once both starts have ended, a later turn is clear again.
+  const twice = event("task_started", "X").repeat(2) + event("task_complete", "X").repeat(2);
+  await Deno.writeTextFile(path, base + twice + start + context("R") + said);
+  await recordAnswer(run.runId, "q", reply, options);
+});
+
+opus("an older Codex record is trusted only when it leaves out the turn ID", async (_, fx) => {
+  await fx.session(SESSION_A);
+  await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+  const options = fx.options(SESSION_A), path = fx.sessionPath(SESSION_A);
+  const run = await startRun(URGENT_SCOPE, options), askedAt = new Date().toISOString();
+  await recordQuestion(run.runId, { id: "q", text: "Push it?", from: "worker", askedAt }, options);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  const start = await Deno.readTextFile(path);
+  await fx.shown(SESSION_A, "Push it?");
+  const shown = (await Deno.readTextFile(path)).slice(start.length);
+  const reply = await fx.human(SESSION_A, "Yes");
+  const said = (await Deno.readTextFile(path)).slice(start.length + shown.length);
+  const context = (id: Record<string, unknown> = {}) =>
+    JSON.stringify({ type: "turn_context", payload: { ...id, model: ASTRA_MODEL } }) + "\n";
+  for (const turn_id of ["", "  ", null, 1, {}]) {
+    for (const [asks, saves] of [[{ turn_id }, {}], [{}, { turn_id }]]) {
+      await Deno.writeTextFile(path, start + context(asks) + shown + context(saves) + said);
+      for (
+        const write of [
+          () => recordAnswer(run.runId, "q", reply, options),
+          () => useApproval(run.runId, "any", options),
+        ]
+      ) await assertRejects(write, DirectorRefusal, "does not show one model");
+    }
+  }
+  await Deno.writeTextFile(path, start + context() + shown + context() + said);
+  await recordAnswer(run.runId, "q", reply, options);
+});
+
+opus(
+  "a Codex session whose first turn has no start marker can still be answered",
+  async (_, fx) => {
+    await fx.session(SESSION_A);
+    const path = fx.sessionPath(SESSION_A),
+      append = (rows: unknown[]) =>
+        Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row) + "\n").join(""), {
+          append: true,
+        });
+    const context = (turn_id: string) => ({
+      type: "turn_context",
+      payload: { turn_id, model: ASTRA_MODEL },
+    });
+    const event = (type: string, turn_id: string) => ({
+      type: "event_msg",
+      payload: { type, turn_id },
+    });
+    await append([context("one")]);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+    const options = fx.options(SESSION_A);
+    const run = await startRun(URGENT_SCOPE, options), askedAt = new Date().toISOString();
+    await recordQuestion(
+      run.runId,
+      { id: "q", text: "Push it?", from: "worker", askedAt },
+      options,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await fx.shown(SESSION_A, "Push it?");
+    await append([event("task_complete", "one"), event("task_started", "two"), context("two")]);
+    await recordAnswer(run.runId, "q", await fx.human(SESSION_A, "Yes"), options);
+  },
+);
+
+opus("a reply copied from another conversation cannot show a question", async (claude) => {
+  await claude.start("work Epic 2352");
+  const options = claude.options();
+  const run = await startRun(EPIC_SCOPE, options);
+  for (
+    const [id, extra] of Object.entries({
+      foreign: { sessionId: SESSION_B },
+      copied: { forkedFrom: { sessionId: SESSION_B, messageUuid: "m" } },
+    })
+  ) {
+    const text = `Proceed with the ${id} one?`;
+    await recordQuestion(run.runId, {
+      id,
+      text,
+      from: "worker",
+      askedAt: new Date().toISOString(),
+    }, options);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await claude.reply([{ type: "text", text }], extra);
+    const reply = await claude.sayMidTurn("Yes");
+    await claude.call();
+    await assertRejects(
+      () => recordAnswer(run.runId, id, reply, options),
+      DirectorRefusal,
+      "cannot be verified",
+    );
+  }
+});
+
+opus("one reply cannot answer the questions of two runs", async (claude, fx) => {
+  await fx.session(SESSION_B);
+  await fx.invocation(SESSION_B, "urgent issues web-jam-back");
+  const codex = fx.options(SESSION_B);
+  const other = await startRun(URGENT_SCOPE, codex);
+  await claude.start("work Epic 2352");
+  const options = claude.options();
+  const run = await startRun(EPIC_SCOPE, options);
+  const question = () => ({
+    id: "q",
+    text: "Proceed?",
+    from: "worker",
+    askedAt: new Date().toISOString(),
+  });
+  await recordQuestion(run.runId, question(), options);
+  await recordQuestion(other.runId, question(), codex);
+  await claude.reply([{ type: "text", text: "Proceed?" }]);
+  const reply = await claude.say("Yes");
+  await claude.call();
+  const answer = () => recordAnswer(run.runId, "q", reply, options);
+  await assertRejects(answer, DirectorRefusal, "cannot be verified");
+  await Deno.writeTextFile(runPaths(other.runId, options).state, "{");
+  await assertRejects(answer, DirectorRefusal, "cannot be read");
+});
+
+opus("an answer needs Josh's own message in this conversation", async (claude, fx) => {
+  const first = await claude.command("work Epic 2352");
+  await claude.call();
+  const options = claude.options();
+  const run = await startRun(EPIC_SCOPE, options);
+  await recordQuestion(run.runId, {
+    id: "q",
+    text: "Proceed?",
+    from: "worker",
+    askedAt: new Date().toISOString(),
+  }, options);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  const shown = await claude.reply([{ type: "text", text: "Proceed?" }]);
+  const withdrawn = await claude.say("Yes");
+  claude.rewind(shown);
+  const before = await snapshot(fx.stateDir);
+  for (
+    const id of [
+      withdrawn,
+      first,
+      shown,
+      await claude.sayMidTurn("Yes", { kind: "peer" }),
+      await claude.say("Yes", { sessionId: SESSION_B }),
+    ]
+  ) {
+    await claude.call();
+    await assertRejects(() => recordAnswer(run.runId, "q", id, options), DirectorRefusal);
+  }
+  assertEquals(await snapshot(fx.stateDir), before);
+});
+
+opus("losing the request while waiting for the lock changes nothing", async (claude, fx) => {
+  await claude.start("work Epic 2352");
+  let checks = 0;
+  await assertRejects(
+    () =>
+      startRun(
+        EPIC_SCOPE,
+        claude.options({
+          readCallerAncestry: async () => {
+            if (++checks === 2) await claude.sayMidTurn("stop");
+            return ["bash", "claude"];
+          },
+        }),
+      ),
+    DirectorRefusal,
+  );
+  assertEquals(checks, 2);
+  assertEquals(
+    Object.keys(await snapshot(fx.stateDir)).filter((path) => path.endsWith(".json")),
+    [],
+  );
+});
+
+opus("an approval counts only for the run Josh named", async (claude, fx) => {
+  const repo = "WebJamApps/web-jam-tools";
+  const url =
+    `https://github.com/${repo}/issues?q=is%3Aissue+state%3Aopen+field.priority%3AUrgent+label%3ATerra`;
+  await claude.start(url);
+  const options = claude.options();
+  const run = await startRun(urgentScopeFor(repo, "filtered", url), options);
+  const discover = () =>
+    Promise.resolve({ heldEpics: [{ ref: { repo, number: 1 } }] }) as unknown as ReturnType<
+      Parameters<typeof approveUrgentEpic>[3]
+    >;
+  const approve = () => approveUrgentEpic(run.runId, repo, 1, discover, options);
+  const before = await snapshot(fx.stateDir);
+  await claude.sayMidTurn(`expand epic ${repo}#1 for run another-run`);
+  await assertRejects(approve, DirectorRefusal, "direct human approval");
+  await claude.sayMidTurn(`expand epic ${repo}#1 for run ${run.runId}`, { kind: "peer" });
+  await assertRejects(approve, DirectorRefusal, "direct human approval");
+  assertEquals(await snapshot(fx.stateDir), before);
+  // Josh withdraws the approval while the command waits for the run lock.
+  await claude.call();
+  const last = await claude.reply();
+  await claude.sayMidTurn(`expand epic ${repo}#1 for run ${run.runId}`);
+  let checks = 0;
+  const withdrawing = claude.options({
+    readCallerAncestry: async () => {
+      if (++checks === 3) {
+        claude.rewind(last);
+        await claude.sayMidTurn("Do not expand it");
+      }
+      return ["bash", "claude"];
+    },
+  });
+  await assertRejects(
+    () => approveUrgentEpic(run.runId, repo, 1, discover, withdrawing),
+    DirectorRefusal,
+    "direct human approval",
+  );
+  assertEquals(checks, 3);
+  assertEquals(await snapshot(fx.stateDir), before);
+  await claude.sayMidTurn(`expand epic ${repo}#1 for run ${run.runId}`);
+  await approve();
+});
+
+opus("a force push needs Josh's own final message", async (claude) => {
+  const target = {
+    repository: "WebJamApps/tools",
+    number: 123,
+    branch: "fix/branch",
+    uniquePrNumber: true,
+    uniqueShortRepository: true,
+    uniqueBranch: true,
+  };
+  await claude.start();
+  const messageId = await claude.say("force push PR 123");
+  const latest = async () =>
+    latestForceImperative(await readHumanMessages(OPUS, claude.options()), SESSION_A, target);
+  assertEquals((await latest()).messageId, messageId);
+  await claude.sayMidTurn("do not push");
+  await assertRejects(latest, Error, "does not authorize");
+});
+
+opus("a usage report is read from the session that received it", async (claude, fx) => {
+  await claude.start();
+  const options = claude.options();
+  const run = await startRun(EPIC_SCOPE, options);
+  await claude.say("Claude Code is out of usage.");
+  const challenge = await challengeOperatorLimit(run.runId, "claude-code", options);
+  await attestOperatorLimit(run.runId, "claude-code", challenge.digest, true, options);
+  assertEquals(await operatorCapacity(run.runId, "claude-code", options), "exhausted");
+
+  // A Codex coordinator that takes over still checks the report in the Claude Code session.
+  await fx.session(SESSION_B);
+  await fx.invocation(SESSION_B, `resume ${run.runId}`);
+  await resumeRun(run.runId, fx.options(SESSION_B));
+  const codex = fx.options(SESSION_B);
+  assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "exhausted");
+  await Deno.remove(claude.path);
+  assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "unknown");
+});
+
+opus("a usage report keeps its tool when both tools share a session ID", async (claude, fx) => {
+  await fx.session(SESSION_A);
+  const codex = fx.options(SESSION_A), options = claude.options();
+  const run = await startRun(EPIC_SCOPE, codex);
+  await claude.start(`resume ${run.runId}`);
+  await resumeRun(run.runId, options);
+  await claude.say("Claude Code is out of usage.");
+  const challenge = await challengeOperatorLimit(run.runId, "claude-code", options);
+  await attestOperatorLimit(run.runId, "claude-code", challenge.digest, true, options);
+  await fx.invocation(SESSION_A, `resume ${run.runId}`);
+  await resumeRun(run.runId, codex);
+  assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "exhausted");
+});

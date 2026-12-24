@@ -17,7 +17,8 @@ import {
   readExternalLocalJobs,
   resolveTerminalOrigin,
 } from "./terminal_capacity.ts";
-import { inspectToolCapacity, toolCapacity } from "./tool_capacity.ts";
+import { readClaudeCapacity } from "./claude_capacity.ts";
+import { inspectToolCapacity } from "./tool_capacity.ts";
 import { capacityQuestionText } from "./capacity_plan.ts";
 import {
   type Allowance,
@@ -32,7 +33,7 @@ import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
-import type { DirectorOptions } from "./run.ts";
+import { type DirectorOptions, savedPlanMinimums } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { invocationDigest } from "./invocation.ts";
 import { listRuns, readRun } from "./store.ts";
@@ -49,6 +50,13 @@ import { smallFixWorkers } from "./small_fix_assessment.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
+
+/** The repair worker joins the contributors before the next independent review. */
+function repairReviewer(contributors: string[], worker: WorkerRef): WorkerRef {
+  return [...contributors, worker.model].some((model) => modelIdentity(model) === "astra")
+    ? { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false }
+    : { tool: "codex", model: "gpt-6.3-astra", effort: "high" };
+}
 
 /** Find signed reviews or guarded posts for the same PR and refs. */
 export async function hasPostedReviewForHead(
@@ -126,10 +134,6 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   const recovery = dependencies.recoveryInspect ?? localRecoverySource(options);
   const queue = dependencies.queue ?? githubQueueSource(runId, options, prs, recovery, true);
   const command = dependencies.command ?? runCommand;
-  const capacity = dependencies.capacity ?? (async (worker: WorkerRef) => {
-    const allowance = allowanceForWorker(worker);
-    return !!allowance && await toolCapacity(runId, allowance, options) === "available";
-  });
   return {
     pullRequests: prs,
     async baseAdvanced(repository, oldTip, newTip) {
@@ -215,7 +219,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           runs.flatMap((entry) => "record" in entry ? [entry.record] : []),
         )
       ) throw new Error("A review for the current head already reached GitHub");
-      const reviewer = skill === "pr-review" ? modelIdentity(worker.model) : "astra";
+      const reviewWorker = skill === "pr-review" ? worker : repairReviewer(contributors, worker);
+      const reviewer = modelIdentity(reviewWorker.model);
       const ranks = await (dependencies.ranks ?? readReviewRanks)(options.env);
       const smallWorkers = action === "fix-small" && item.review
         ? await smallFixWorkers(runId, { repo: repository, number }, item.review, options)
@@ -225,7 +230,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const eligible = !!reviewer && contributors.length > 0 &&
         reviewerEligible(
           contributors[0],
-          reviewer,
+          reviewWorker.model,
           skill === "fix-pr" ? [...contributors.slice(1), worker.model] : contributors.slice(1),
           ranks,
         ) &&
@@ -252,46 +257,64 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       let available: boolean;
       let reviewerAvailable: boolean;
       if (dependencies.capacity) {
-        available = await capacity(worker);
+        available = await dependencies.capacity(worker);
         reviewerAvailable = skill === "pr-review" ||
-          await capacity({ tool: "codex", model: "gpt-6.3-astra", effort: "high" });
+          await dependencies.capacity(reviewWorker);
       } else {
         const workerAllowance = allowanceForWorker(worker);
         const workerCheck = workerAllowance
           ? await inspectToolCapacity(runId, workerAllowance, options)
           : { status: "unknown" as const };
-        const needsSeparateCodexReview = skill !== "pr-review" && workerAllowance !== "codex";
-        const reviewCheck = needsSeparateCodexReview
-          ? await inspectToolCapacity(runId, "codex", options)
-          : workerAllowance === "codex"
-          ? workerCheck
-          : { status: "available" as const };
+        const reviewAllowance = allowanceForWorker(reviewWorker);
+        const separateReview = reviewAllowance !== workerAllowance ? reviewAllowance : undefined;
+        // Use the same Claude reading for provider status and both review windows.
+        const claude = separateReview === "claude-code"
+          ? await readClaudeCapacity(options)
+          : undefined;
+        const reviewCheck = separateReview
+          ? await inspectToolCapacity(
+            runId,
+            separateReview,
+            options,
+            claude ? { provider: () => Promise.resolve(claude) } : {},
+          )
+          : workerCheck;
         available = workerCheck.status === "available";
-        reviewerAvailable = skill === "pr-review" || reviewCheck.status === "available";
-        if (options.readAllowanceBalances && (available || reviewerAvailable)) {
-          const balances = await options.readAllowanceBalances();
+        reviewerAvailable = skill === "pr-review" ||
+          (!!reviewAllowance && reviewCheck.status === "available");
+        if ((options.readAllowanceBalances || claude) && (available || reviewerAvailable)) {
+          const balances = await options.readAllowanceBalances?.();
           const reserved = await launchReservations(record, options, runRecords, exclude);
-          if (available && workerAllowance && balances[workerAllowance]?.length) {
-            available = allowanceFitsWithReservations({
-              remaining: balances[workerAllowance]!,
-              activeReserved: reserved.minimums[workerAllowance],
-              required: options.allowanceMinimums?.[workerAllowance],
+          const minimums = options.allowanceMinimums ?? savedPlanMinimums(record);
+          const fits = (allowance: Allowance, remaining: number[]) => {
+            const required = minimums?.[allowance];
+            if (
+              reserved.counts[allowance] &&
+              (!required || reserved.unsized[allowance] || !remaining.length)
+            ) return false;
+            if (allowance === "claude-code" && required && !remaining.length) return false;
+            return allowanceFitsWithReservations({
+              remaining,
+              activeReserved: reserved.minimums[allowance],
+              required,
             });
+          };
+          if (available && workerAllowance && balances?.[workerAllowance]) {
+            available = fits(workerAllowance, balances[workerAllowance]!);
           }
-          if (reviewerAvailable && needsSeparateCodexReview && balances.codex?.length) {
-            reviewerAvailable = allowanceFitsWithReservations({
-              remaining: balances.codex,
-              activeReserved: reserved.minimums.codex,
-              required: options.allowanceMinimums?.codex,
-            });
+          if (reviewerAvailable && separateReview) {
+            reviewerAvailable = fits(
+              separateReview,
+              balances?.[separateReview] ?? claude?.remaining ?? [],
+            );
           }
         }
         const resolvedAllowances: Allowance[] = [];
         if (workerAllowance && workerCheck.status !== "unknown") {
           resolvedAllowances.push(workerAllowance);
         }
-        if (needsSeparateCodexReview && reviewCheck.status !== "unknown") {
-          resolvedAllowances.push("codex");
+        if (separateReview && reviewCheck.status !== "unknown") {
+          resolvedAllowances.push(separateReview);
         }
         if (resolvedAllowances.length) {
           await retireCapacityQuestions(
@@ -318,13 +341,13 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
               options,
             );
           } else if (
-            needsSeparateCodexReview && reviewCheck.status === "unknown" &&
+            separateReview && reviewCheck.status === "unknown" &&
             workerCheck.status === "available"
           ) {
             await recordCapacityQuestion(
               runId,
-              "codex",
-              capacityQuestionText("codex"),
+              separateReview,
+              capacityQuestionText(separateReview),
               options,
             );
           }

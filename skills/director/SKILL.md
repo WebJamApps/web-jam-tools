@@ -72,14 +72,14 @@ the judgments to `attest-plan <run-id>` on stdin, for example:
 {
   "digest": "<challenge digest>",
   "places": 3,
-  "minimums": { "codex": 0.1 },
+  "minimums": { "codex": 0.1, "claude-code": 0.1 },
   "choices": [
     {
       "key": "<owner/repo>#<number>",
-      "worker": "gpt-6.1-terra",
+      "worker": "gpt-6.3-astra",
       "tool": "codex",
       "effort": "high",
-      "reviewer": "Astra",
+      "reviewer": "Opus",
       "minutes": 30,
       "uncertain": true,
       "fitsCapacity": true
@@ -87,6 +87,9 @@ the judgments to `attest-plan <run-id>` on stdin, for example:
   ]
 }
 ```
+
+For this example, follow “Working a Sol or Opus issue on Astra” in the tier design. Estimate Astra's
+implementation on Codex and Opus's independent review on Claude Code separately.
 
 `places` is the Director terminal budget before accounting for live local work — at most three per
 "Counting live work in a terminal" in the design (the Director exception to the general team cap).
@@ -100,13 +103,13 @@ a new session takes ownership. An issue with historical related work stays on ho
 contributors can be verified. During resume, if fresh planning judgments are required, use these
 same commands and then retry `resume <run-id>`.
 
-Stay with the run Josh selected and follow "When another Director owns the work" in the design
-when reporting progress, checking dependencies, or handling ownership across runs.
+Stay with the run Josh selected and follow "When another Director owns the work" in the design when
+reporting progress, checking dependencies, or handling ownership across runs.
 
-Two Directors may run Neon concurrently in separate Antigravity conversations and isolated
-checkouts ("Two Directors using Neon" in the design). Never infer worker ownership from model name,
-newest conversation or process presence; check shared allowance reservations under the ownership
-lock and keep Neon self-review forbidden across conversations.
+Two Directors may run Neon concurrently in separate Antigravity conversations and isolated checkouts
+("Two Directors using Neon" in the design). Never infer worker ownership from model name, newest
+conversation or process presence; check shared allowance reservations under the ownership lock and
+keep Neon self-review forbidden across conversations.
 
 For a held issue worker, first refresh and attest the remaining plan, then run
 `reconcile-held <run-id> <assignment-key>`. Director rereads the queue, current labels,
@@ -114,15 +117,14 @@ dependencies, allowance and stopped worker and checkout before releasing the hol
 external outcome or changed evidence remains held for investigation.
 
 For a held pull request (in a repository PR queue or linked to an issue), run
-`reconcile-held <run-id> pr:<owner/repo>#<number>` without an issue plan. Director rereads the
-saved attempt, recorded pre-start launch refusal, worker process and checkout, live target branch
-comparison, checks, signed comments, reviews, reviewer eligibility and allowances. When the
-launcher durably rejected the attempt before starting a worker — including a previously recorded
-failed launch with a leftover hold — Director records the failed launch and clears only that
-attempt's hold in the same guarded operation so the PR can be reassessed in queue order. A live
-worker keeps its assignment, an already-posted review or changed head prevents a duplicate launch,
-and an interrupted launch after consumption or missing evidence remains held while independent work
-continues.
+`reconcile-held <run-id> pr:<owner/repo>#<number>` without an issue plan. Director rereads the saved
+attempt, recorded pre-start launch refusal, worker process and checkout, live target branch
+comparison, checks, signed comments, reviews, reviewer eligibility and allowances. When the launcher
+durably rejected the attempt before starting a worker — including a previously recorded failed
+launch with a leftover hold — Director records the failed launch and clears only that attempt's hold
+in the same guarded operation so the PR can be reassessed in queue order. A live worker keeps its
+assignment, an already-posted review or changed head prevents a duplicate launch, and an interrupted
+launch after consumption or missing evidence remains held while independent work continues.
 
 The challenge shows validated remaining fractions for the separate provider windows. Assess the
 whole plan through independent review; set `fitsCapacity` only when it fits, and put the estimated
@@ -132,13 +134,14 @@ any current window falls below its minimum. A positive balance alone does not pr
 Director applies one Codex capacity check across planning, fallback, review, dispatch, recovery and
 expiry checks. It validates a fresh snapshot for the Codex account used for the assignment. When
 that cannot establish capacity, it runs a bounded read-only `account/rateLimits/read` query through
-the local Codex app server in that account's provider context before asking Josh. A valid weekly-only
-window establishes capacity when the verified account permits ordinary use and the second window is
-explicitly null. Two windows require room in both. Explicit denial, exhaustion, missing fields,
-account changes or timeouts block pickup. Director checks that an assignment could otherwise start
-before asking Josh, retains the pairing and wait reason during a wait, refreshes automatically when
-the wait clears, shares one unanswered question per allowance across retries in the run and retires
-it once a verified reading resolves it. Never renew a report by replaying an earlier message.
+the local Codex app server in that account's provider context before asking Josh. A valid
+weekly-only window establishes capacity when the verified account permits ordinary use and the
+second window is explicitly null. Two windows require room in both. Explicit denial, exhaustion,
+missing fields, account changes or timeouts block pickup. Director checks that an assignment could
+otherwise start before asking Josh, retains the pairing and wait reason during a wait, refreshes
+automatically when the wait clears, shares one unanswered question per allowance across retries in
+the run and retires it once a verified reading resolves it. Never renew a report by replaying an
+earlier message.
 
 Use `plan <run-id>` to refresh the whole work plan, `queue <run-id>` for review decisions, and
 `complete-issues <run-id>` or `complete-prs <run-id>` only after the corresponding fresh final
@@ -146,19 +149,18 @@ verification. Check current prerequisites, active work, model eligibility, separ
 an independent reviewer before each handoff. Use `dispatch-agy`, `dispatch-claude`, or
 `handoff-codex` with the exact tool, model and effort selected by the plan; use the returned handoff
 and observed worker identity to track progress. Use `prepare-pr`, `launch-pr`, and `finish-pr` for
-review and repair work.
-For PR-only work and continuations, pass a final `--minimums` JSON argument with the estimated
-remaining fraction for each measured worker and reviewer allowance, for example
+review and repair work. For PR-only work and continuations, pass a final `--minimums` JSON argument
+with the estimated remaining fraction for each measured worker and reviewer allowance, for example
 `--minimums '{"agy-gemini":0.1,"codex":0.1}'`. When concurrent reservations lack usable estimates,
-Director holds the competing launch until the missing evidence is available.
-Invoke the command with `--help` for exact argument forms. A missing, stale
-or ambiguous evidence result is a hold, never permission to substitute an assumed value. For a
-native Codex handoff, call `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after
-spawning it and again after its turn ends. The second observation records a verified terminal turn;
-it does not by itself mark the issue complete. When the queue reports `resume-author`, continue the
-same saved worker using `resume-agy` or `resume-claude` as appropriate; keep the worktree and
-pending approvals intact. For a Codex worker in this same coordinator session, first refresh the
-unfiltered `collaboration.list_agents({})` listing, then run
+Director holds the competing launch until the missing evidence is available. Invoke the command with
+`--help` for exact argument forms. A missing, stale or ambiguous evidence result is a hold, never
+permission to substitute an assumed value. For a native Codex handoff, call
+`observe-codex <run-id> <assignment> <handoff-id> <session-id>` after spawning it and again after
+its turn ends. The second observation records a verified terminal turn; it does not by itself mark
+the issue complete. When the queue reports `resume-author`, continue the same saved worker using
+`resume-agy` or `resume-claude` as appropriate; keep the worktree and pending approvals intact. For
+a Codex worker in this same coordinator session, first refresh the unfiltered
+`collaboration.list_agents({})` listing, then run
 `prepare-codex-continuation <run-id> <assignment-key> <instructions>`. Call
 `collaboration.followup_task` with exactly its returned `target` and `prompt`. After the worker's
 turn ends, refresh the unfiltered agent listing again and run
@@ -194,6 +196,16 @@ on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
 PR.
 
+For a standalone Codex draft in a repository PR run, check whether the author used
+`--director-handoff` in the draft-pr skill. Complete the contributor assessment above and refresh
+the queue. Director verifies the signed author, the published head and branch, the private receipt
+in the registered checkout and the matching result in the author's completed turn. It repeats
+these checks when reading the queue. A resumed author, changed checkout, competing owner or missing
+evidence keeps the draft held. Never reconstruct a receipt, reopen the PR or mark it ready to clear
+this hold. A handoff supplies no review or approval. After a verified repair, Director checks
+the original author at the published commit kept in the repair claim and the repair worker
+at the new head. Leave both checkouts intact for the next review.
+
 When Director verifies that the coordinator is eligible to review directly in this session, use
 `prepare-direct-review <run-id> <repo> <pr>
 <repo-dir> <instructions>`. Perform the review against
@@ -210,11 +222,12 @@ and creates the returned isolated checkout without replacing an existing branch 
 reuse the same clean checkout after a verified stopped repair. Use that exact path with `prepare-pr`
 for `fix-pr` so the worker waits before editing while you observe its session and model
 (`observe-codex` for Codex, or `launch-pr` for Claude Code and agy). Once observed, run
-`resolve-repair <run-id> <assignment-key> <handoff-id>` (or `deliver-repair-target <run-id>
-<assignment-key> <handoff-id>`) to verify the target through `director:resolve-repair` under
-"Continuing a delegated repair" in the linked design, bind it to that handoff and return it to that
-worker before any edits; stop on any refusal or indeterminate result without falling back to a
-standalone call. If checkout preparation was interrupted, run
+`resolve-repair <run-id> <assignment-key> <handoff-id>` (or
+`deliver-repair-target <run-id>
+<assignment-key> <handoff-id>`) to verify the target through
+`director:resolve-repair` under "Continuing a delegated repair" in the linked design, bind it to
+that handoff and return it to that worker before any edits; stop on any refusal or indeterminate
+result without falling back to a standalone call. If checkout preparation was interrupted, run
 `reconcile-repair-checkout <run-id> <claim-id>`; an unverified checkout stays held. Once the
 assigned repair worker has stopped, run `observe-pr-worktree <run-id> <assignment-key>` before the
 existing guarded push and `finish-pr`. Director verifies the worker, checkout and current refs and
@@ -225,7 +238,8 @@ checkout and the continuation commands above: `prepare-codex-continuation` and
 `observe-codex-continuation` for Codex, or `resume-claude` and `resume-agy` for the other workers.
 If a Claude Code or agy continuation's response was lost, use
 `observe-external-continuation <run-id> <assignment-key> <continuation-id>` to reconcile its saved
-receipt before any retry. Use `observe-codex-continuation` for a Codex receipt. A refusal stays held.
+receipt before any retry. Use `observe-codex-continuation` for a Codex receipt. A refusal stays
+held.
 
 When only Suggestions remain and they are small enough for a cheaper qualified worker, inspect
 `challenge-small-fix <run-id> <repo> <pr>`. If the findings support that judgment, send
@@ -294,8 +308,8 @@ capacity. If another allowance lacks a verified balance, keep its dependent work
 Use `claude-usage` for a read-only check of Claude Code. Director reads the built-in `/usage`
 display in a private tmux session and returns remaining fractions in session and weekly order.
 Include a `claude-code` estimate in `minimums` when those windows are measured. Director refreshes
-the reading on the next planning pass and before reserving capacity. A missing or incomplete
-display leaves the provider reading unknown. Check the independent reviewer separately.
+the reading on the next planning pass and before reserving capacity. A missing or incomplete display
+leaves the provider reading unknown. Check the independent reviewer separately.
 
 When Josh explicitly directs this run to proceed despite existing Codex reservations, run
 `challenge-codex-override <run-id>`. Verify that the latest direct message after this invocation
@@ -308,15 +322,15 @@ commitments. The override lasts up to one hour from the instruction and ends at 
 human message or coordinator invocation. Never renew it by replaying an old message.
 
 The override discounts only earlier, measured Codex commitments when deciding whether this run can
-start more work. It leaves actual reservations and other runs intact. Unknown costs, missing readings,
-provider limits, terminal places, ownership and independent review still apply.
+start more work. It leaves actual reservations and other runs intact. Unknown costs, missing
+readings, provider limits, terminal places, ownership and independent review still apply.
 
-The override covers only the start of work made under it. It does not carry over to that work's later
-review. Once the hour passes or Josh sends any direct message, even an unrelated reply, the earlier
-Codex reservations count again in full. A reviewer on Codex can then face the same shortfall the
-override had cleared. When work started under an override finishes, report that the override has
-ended and that the finished work now waits for review capacity or fresh consent from Josh, so it does
-not look stalled.
+The override covers only the start of work made under it. It does not carry over to that work's
+later review. Once the hour passes or Josh sends any direct message, even an unrelated reply, the
+earlier Codex reservations count again in full. A reviewer on Codex can then face the same shortfall
+the override had cleared. When work started under an override finishes, report that the override has
+ended and that the finished work now waits for review capacity or fresh consent from Josh, so it
+does not look stalled.
 
 If Josh directly reports usable capacity for a named allowance, use
 `challenge-limit <run-id> <allowance>` and send `{"digest":"<challenge digest>","available":true}`
@@ -324,9 +338,13 @@ on stdin to `attest-availability <run-id> <allowance>`. Active exhaustion or an 
 window wins. Availability entries stay scoped to the current session and expire after five minutes
 without hiding later provider checks.
 
-Show pending questions as they arise, continue unrelated work, and keep guarded confirmation and
-merge decisions with Josh. Use `prepare-wait` and `monitor` for a verified merge-only wait; recheck
-the queue and plan after changes. Preserve the recorded worker, tool, allowance and effort on
-resume. Starting a run also starts a local observer of the coordinator's usage; if it cannot attach
-to the session and a local alert channel, the command reports failure and the saved run needs
-attention.
+Show pending questions as they arise, one at a time. Save each as one yes or no question, or one
+numbered list, with the explanation Josh needs in its wording. Send that wording, unchanged, as the
+only text before he replies. A plain yes, no or listed number is then his answer. After any other
+text or reply, send only the saved wording, a blank line and
+`Save this answer: "<his exact words>"?`. Save his words after he replies with just "yes". Otherwise
+ask again. Continue unrelated work, and keep guarded confirmation and merge decisions with Josh. Use
+`prepare-wait` and `monitor` for a verified merge-only wait; recheck the queue and plan after
+changes. Preserve the recorded worker, tool, allowance and effort on resume. Starting a run also
+starts a local observer of the coordinator's usage; if it cannot attach to the session and a local
+alert channel, the command reports failure and the saved run needs attention.

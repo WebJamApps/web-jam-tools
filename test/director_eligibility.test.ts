@@ -21,6 +21,32 @@ Deno.test("issue assignment permits the named model and its shared lane", () => 
   );
 });
 
+Deno.test("only Astra gains one-way pickup of a validated Sol or Opus assignment", () => {
+  const roster = loadModelLabels();
+  for (const labels of [["Sol"], ["Opus"], ["Opus", "Sol", "bug"], ["Sol", "Sol"], ["Astra"]]) {
+    assertEquals(checkIssueEligibility(labels, roster, "Astra", false).eligible, true);
+  }
+  for (
+    const labels of [
+      [],
+      ["Josh"],
+      ["sol"],
+      ["Terra"],
+      ["Sonnet"],
+      ["Helium"],
+      ["Fable"],
+      ["Sol", "Fable"],
+      ["Sol", "Argon"],
+      ["Sol", "Helium"],
+    ]
+  ) {
+    assertEquals(checkIssueEligibility(labels, roster, "Astra", false).eligible, false);
+  }
+  for (const worker of ["Neon", "Carbon"]) {
+    assertEquals(checkIssueEligibility(["Sol"], roster, worker, false).eligible, false);
+  }
+});
+
 Deno.test("missing evidence, retired labels and unnamed Fable do not authorize dispatch", () => {
   const roster = loadModelLabels();
   assertEquals(checkIssueEligibility(undefined, roster, "Terra", false).eligible, false);

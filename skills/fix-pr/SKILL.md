@@ -15,10 +15,13 @@ its path.
 
 ## Starting a run
 
-Design sections: "What happens when Josh types it", "Parsing the pull request target anywhere in the
-call" and "Accepting CircleCI build and job links".
+Start with "What it is" in the requirements document. For a Director assignment, follow its link
+to Director's "Continuing a delegated repair" and wait for the verified target before work. If the
+Director check fails, stop; never retry as a standalone call. For a standalone call, follow "What
+happens when Josh types it", "Parsing the pull request target anywhere in the call" and "Accepting
+CircleCI build and job links".
 
-The call names exactly one pull request: its GitHub link, `<repo>#<number>`, a number or `#<number>`
+The standalone call names exactly one pull request: its GitHub link, `<repo>#<number>`, a number or `#<number>`
 for the repository checked out here, or a CircleCI build or job link of that pull request. On Codex
 the skill is spelled `$fix-pr`. Any other words in the call are directions to this run, for example a
 request for a helper, to wait for the build, to fix only the Must Fix items, or to continue from or
@@ -30,7 +33,7 @@ Design section: "Which model does the fix".
 
 - Whatever model runs this session does the work. Never compare it with the pull request's author,
   never sort the failure by kind, and never consult the tier order.
-- A helper exists only when the call asks for one by model. Run step 1's target check here before
+- A helper exists only when the call asks for one by model. For a standalone call, run step 1's target check here before
   starting it, then hand it the verified `{ repo, number, branch }`. It does the rest of steps 1 to
   5; this session keeps step 6, since only the session Josh typed into may push. The comment then
   names the helper.
@@ -47,7 +50,9 @@ Design section: "Which model does the fix".
 
 Design section: "What happens when Josh types it".
 
-1. **Check the typed call, then read.** In this session, before any worktree, helper or edit:
+1. **Check the target, then read.** For a Director assignment, use the verified target from the
+   Director procedure above. For a standalone call, in the session Josh typed into, before any
+   worktree, helper or edit:
 
    ```sh
    deno task --config ~/WebJamApps/web-jam-tools/deno.json fix-pr:resolve-target --from-session
@@ -80,13 +85,17 @@ Design section: "What happens when Josh types it".
      Suggestion in the returned review findings): say so, mention any Nits, and end without changes.
 2. **Fix** in a throwaway worktree. Design section: "The fix worktree and throwaway branch".
    1. `git -C ~/WebJamApps/<Repo> fetch origin dev <branch>`.
-   2. Run `git -C ~/WebJamApps/<Repo> worktree list`. For another worktree holding `<branch>`, run
-      `git -C <path> status --porcelain`: if it prints anything or cannot be read, stop and name that
-      worktree. A clean one does not stop the run, even when its branch has commits the remote lacks.
-      Leave it and the local `<branch>` exactly as they are.
-   3. Stop and name `/tmp/fix-pr-<number>` when it exists and is dirty, unreadable, or a directory git
-      has not registered as a worktree. Stop and name any other worktree that has `fix-pr/<number>`
-      checked out.
+   2. Before changing any worktree, follow "Checking worktree records". Pass the verified values
+      from step 1 as separate arguments. Never evaluate branch text as shell code.
+
+      ```sh
+      deno task --config ~/WebJamApps/web-jam-tools/deno.json fix-pr:check-worktrees --repo-dir "$HOME/WebJamApps/<Repo>" --branch "<branch>" --pr <number>
+      ```
+
+   3. If `fix-pr:check-worktrees` fails, stop and report the conflicting path or failed operation.
+      Keep all skipped paths and reasons for step 7 even on failure. Leave the PR branch and its
+      checkouts untouched. On success continue to the unpushed-commit check. If Git later refuses
+      a worktree operation, stop and report the refusal.
    4. Look for work an earlier run committed and never pushed. When
       `git -C ~/WebJamApps/<Repo> show-ref --verify --quiet refs/heads/fix-pr/<number>` finds the
       branch, run `git -C ~/WebJamApps/<Repo> rev-list origin/<branch>..fix-pr/<number>`. If that
@@ -146,7 +155,8 @@ Design section: "What happens when Josh types it".
    git -C ~/WebJamApps/<Repo> branch -D fix-pr/<number>
    ```
 
-7. **Report**: the pull request link, commits pushed, fixes made, and the CI build link from that
+7. **Report** each skipped path and reason to Josh locally only, including when the run stops early.
+   After a push, include the pull request link, commits pushed, fixes made, and the CI build link from that
    push. Waiting for the build happens only on request; then report its outcome, quoting the failed
    step's output if it failed, quoted only from the `ci-failure-report` report step 1 names.
 
@@ -189,6 +199,7 @@ Design section: "What it refuses to do". Obey every row of its table. This run n
 - acts on a call naming no pull request or two different ones, on a CircleCI link for `dev` or
   `main`, on a signed log link, or on a project page with no build or job;
 - takes over a dirty worktree or overwrites another worktree's local branch;
+- prunes or forces past a registration, ignores a lock or treats failed status as proof of absence;
 - removes `/tmp/fix-pr-<number>` or resets `fix-pr/<number>` while that branch holds commits the
   remote lacks, or while that cannot be checked, unless Josh asks to discard them;
 - pushes without the comment, pushes `/learn` work separately, or signs with an unrecorded name;
@@ -208,8 +219,9 @@ Design section: "Both surfaces — Claude Code, agy and Codex".
 | Call              | `/fix-pr`                       | `/fix-pr`                                      | `$fix-pr`                   |
 | Linked at         | `~/.claude/skills`              | `~/.gemini/config/plugins/webjam-tasks/skills` | `~/.codex/skills`           |
 | Helper on request | On Claude Code, use the Agent tool with the model named | none; the run ends before edits | a helper on the model named |
-| Target check      | `fix-pr:resolve-target` first   | `fix-pr:resolve-target` first                  | `fix-pr:resolve-target` first |
+| Target check      | Director procedure for an assignment; `fix-pr:resolve-target --from-session` first for a standalone call | the same | the same |
 | Review & CI       | `fix-pr:review-findings` + `ci-failure-report` | the same                           | the same                    |
+| Worktree records  | `fix-pr:check-worktrees` after fetch, report skips locally | the same | the same |
 | Fix worktree      | `/tmp/fix-pr-<number>` on `fix-pr/<number>` | the same                           | the same                    |
 | Unpushed commits  | stop and ask unless Josh said what to do    | the same                           | the same                    |
 | `/learn`          | skipped                         | step 4                                         | skipped                     |

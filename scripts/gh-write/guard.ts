@@ -9,6 +9,7 @@
  * never check whether its findings are correct — that stays the reviewing
  * model's job, never the transport's.
  */
+import { probeRoster } from "../../hooks/lib/authored_by_footer.ts";
 import { findBareWriteRefs } from "../../hooks/lib/detect_bare_issue_refs.ts";
 import { findCredentialLiteral } from "../../hooks/lib/detect_credential_literal.ts";
 import {
@@ -128,6 +129,32 @@ export function checkReviewerLine(body: string): GuardResult {
   return { ok: true };
 }
 
+/** The closing reviewer line and its author, once checkReviewerLine has accepted the body. */
+export function closingReviewer(body: string): FooterAuthorEntry {
+  const line = body.trimEnd().split(/\r?\n/).at(-1) ?? "";
+  return { line, author: line.match(REVIEWED_BY_LINE)?.[1]?.trim() ?? "" };
+}
+
+/** Refuse signatures naming a model the author roster does not hold (web-jam-tools#1200). */
+export async function checkSignersOnRoster(
+  entries: FooterAuthorEntry[],
+  runCmd: RunCmd,
+  scriptPath?: string,
+): Promise<GuardResult> {
+  for (const { line, author } of entries) {
+    // The probe call and its three-outcome classification live in one place.
+    const probe = await probeRoster(author, runCmd, scriptPath);
+    if (probe.outcome === "not-on-roster") {
+      const reason = `footer line '${line}' names a model not on the author roster.`;
+      return { ok: false, error: `refusing to post: ${reason}\n${probe.rosterMessage}` };
+    }
+    if (probe.outcome === "could-not-run") {
+      return { ok: false, error: `refusing to post: ${probe.message}` };
+    }
+  }
+  return { ok: true };
+}
+
 export interface FooterAuthorEntry {
   line: string;
   author: string;
@@ -153,12 +180,23 @@ export async function rewriteSigningLines(
     return matched ? [index] : [];
   });
   if (indices.length === 0) return body;
-  const first = lines[indices[0]];
-  const typed = (first.match(WORK_BY_LINE) ?? first.match(REVIEWED_BY_LINE) ??
-    first.match(FIXED_BY_LINE))?.[1]?.trim();
-  const author = await resolveSigningAuthor(typed, options);
+  const resolveLine = async (line: string) => {
+    const typed = (line.match(WORK_BY_LINE) ?? line.match(REVIEWED_BY_LINE) ??
+      line.match(FIXED_BY_LINE))?.[1]?.trim();
+    return { typed, author: await resolveSigningAuthor(typed, options) };
+  };
+  const { typed, author } = await resolveLine(lines[indices[0]]);
   const codex = isCodexSession(options);
-  if (!codex && !isAgySession(options) && author === typed) return body;
+  if (!codex && !isAgySession(options) && author === typed) {
+    // Typed names stay as written, so every one of them must pass on its own.
+    for (const index of indices.slice(1)) {
+      const other = await resolveLine(lines[index]);
+      if (other.author !== other.typed) {
+        throw new Error(`Refusing to sign: '${typed}' and '${other.typed}' name different tools`);
+      }
+    }
+    return body;
+  }
   for (const index of indices) {
     // The push path already verified a Codex fix's parent/helper ancestry.
     // Reposting must not replace its permitted helper with the parent.
@@ -172,6 +210,30 @@ export async function rewriteSigningLines(
     lines[index] = `${prefix}🤖 ${kind} by ${author}`;
   }
   return lines.join("");
+}
+
+/**
+ * Every check a pull request comment must pass, with its signing lines written out. The push
+ * command runs this too, so nothing it accepts is refused only after the push has landed.
+ */
+export async function checkedComment(
+  original: string,
+  signing: RunningModelOptions,
+  runCmd: RunCmd,
+  scriptPath?: string,
+): Promise<string> {
+  const body = await rewriteSigningLines(original, signing);
+  // A body carrying the review header is a Step 4 follow-up review; any other
+  // comment (e.g. a "Fixed by" note) is posted exactly as before.
+  const isReview = body.includes(REVIEW_SUMMARY_HEADER);
+  const form = runFormGuards(body, { requireReviewerLine: isReview });
+  if (!form.ok) throw new Error(form.error);
+  // --- Author roster check for Work-by footers and a follow-up review's reviewer line ---
+  const signers = extractFooterEntries(body);
+  if (isReview) signers.push(closingReviewer(body));
+  const roster = await checkSignersOnRoster(signers, runCmd, scriptPath);
+  if (!roster.ok) throw new Error(roster.error);
+  return body;
 }
 
 /**

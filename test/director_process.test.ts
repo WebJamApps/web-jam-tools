@@ -127,39 +127,46 @@ Deno.test("two processes of one session race for one assignment: one handoff is 
     assertEquals((await recordOf(fx, epic.runId)).assignments.length, 1);
   }));
 
-Deno.test("two sessions resuming one run at once leave a single coordinator", () =>
-  withDirectorFixture(async (fx) => {
-    const [epic] = await twoRuns(fx);
-    await fx.session(SESSION_C);
-    await fx.invocation(SESSION_B, `resume ${epic.runId}`);
-    await fx.invocation(SESSION_C, `resume ${epic.runId}`);
-    const results = await Promise.all([
-      run(fx, { action: "resume", threadId: SESSION_B, runId: epic.runId }),
-      run(fx, { action: "resume", threadId: SESSION_C, runId: epic.runId }),
-    ]);
-    assert(results.every((result) => result.ok), JSON.stringify(results));
-    const record = await recordOf(fx, epic.runId);
-    assertEquals(record.coordinator.generation, 3);
-    assertEquals(record.previousCoordinators.map((c) => c.sessionId).slice(0, 1), [SESSION_A]);
-    const current = record.coordinator.sessionId;
-    for (const session of [SESSION_A, SESSION_B, SESSION_C].filter((s) => s !== current)) {
-      const refused = await run(fx, {
+for (const [earlier, later] of [[SESSION_B, SESSION_C], [SESSION_C, SESSION_B]]) {
+  Deno.test(`of two sessions resuming one run at once, the later request wins (${later})`, () =>
+    withDirectorFixture(async (fx) => {
+      const [epic] = await twoRuns(fx);
+      await fx.session(SESSION_C);
+      const sent = Date.now();
+      await fx.invocation(earlier, `resume ${epic.runId}`, new Date(sent + 1));
+      await fx.invocation(later, `resume ${epic.runId}`, new Date(sent + 2));
+      const results = await Promise.all([
+        run(fx, { action: "resume", threadId: SESSION_B, runId: epic.runId }),
+        run(fx, { action: "resume", threadId: SESSION_C, runId: epic.runId }),
+      ]);
+      const [first, last] = earlier === SESSION_B ? results : results.toReversed();
+      assert(last.ok, JSON.stringify(results));
+      // The earlier request has its turn first, or none.
+      if (!first.ok) assertStringIncludes(first.message!, "not newer than");
+      const record = await recordOf(fx, epic.runId);
+      assertEquals(record.coordinator.sessionId, later);
+      assertEquals(record.coordinator.generation, first.ok ? 3 : 2);
+      assertEquals(record.previousCoordinators.map((c) => c.sessionId).slice(0, 1), [SESSION_A]);
+      const current = record.coordinator.sessionId;
+      for (const session of [SESSION_A, SESSION_B, SESSION_C].filter((s) => s !== current)) {
+        const refused = await run(fx, {
+          action: "claim",
+          threadId: session,
+          runId: epic.runId,
+          request: issue(2420),
+        });
+        assertEquals(refused.ok, false);
+        assertStringIncludes(refused.message!, `coordinated by session ${current}`);
+      }
+      const owner = await run(fx, {
         action: "claim",
-        threadId: session,
+        threadId: current,
         runId: epic.runId,
         request: issue(2420),
       });
-      assertEquals(refused.ok, false);
-      assertStringIncludes(refused.message!, `coordinated by session ${current}`);
-    }
-    const owner = await run(fx, {
-      action: "claim",
-      threadId: current,
-      runId: epic.runId,
-      request: issue(2420),
-    });
-    assertEquals(owner.ok, true, JSON.stringify(owner));
-  }));
+      assertEquals(owner.ok, true, JSON.stringify(owner));
+    }));
+}
 
 Deno.test("a process killed part way through saving leaves the last complete record", () =>
   withDirectorFixture(async (fx) => {

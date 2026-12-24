@@ -29,8 +29,13 @@ export type RunScope =
   }
   | { kind: "prs"; repository: string; goal: string };
 
+/** The tools whose sessions can coordinate a run. */
+export type CoordinatorTool = "codex" | "claude-code";
+
 export interface CoordinatorRecord {
-  /** The Codex session id that coordinates the run. */
+  /** The tool that holds the session. Records saved before Claude Code could coordinate omit it. */
+  tool?: CoordinatorTool;
+  /** The session id that coordinates the run. */
   sessionId: string;
   author: string;
   since: string;
@@ -39,6 +44,15 @@ export interface CoordinatorRecord {
   /** Exact human Director invocation that authorized this coordinator for this run. */
   invocation?: { messageId: string; timestamp: string; digest: string };
   endedAt?: string;
+}
+
+/** Whether a session is this coordinator's own. Records saved without a tool are from Codex. */
+export function sameCoordinator(
+  coordinator: CoordinatorRecord,
+  session: { tool: CoordinatorTool; sessionId: string },
+): boolean {
+  return coordinator.sessionId === session.sessionId &&
+    (coordinator.tool ?? "codex") === session.tool;
 }
 
 export type WorkerTool = "codex" | "claude-code" | "agy";
@@ -170,6 +184,15 @@ export function prestartRefusalReason(assignment: Assignment): string | undefine
     : undefined;
 }
 
+export interface RepairCheckoutRelease {
+  reason: "source-head-changed";
+  observedHead: string;
+  observedBaseTip: string;
+  coordinatorSessionId: string;
+  coordinatorGeneration: number;
+  releasedAt: string;
+}
+
 export interface PrRecoveryDecision {
   id: string;
   key: string;
@@ -178,12 +201,28 @@ export interface PrRecoveryDecision {
   handoffId: string;
   coordinatorSessionId: string;
   coordinatorGeneration: number;
-  decision: "failed-launch-cleared";
+  decision: "failed-launch-cleared" | "unused-repair-released";
   reason: string;
   head: string;
+  observedHead?: string;
   baseBranch: string;
   baseTip: string;
+  observedBaseTip?: string;
   recordedAt: string;
+}
+
+/** References and fingerprints recorded before returning an instruction to a Codex worker. */
+export interface NativeContinuationRead {
+  turnId: string;
+  recordedAt: string;
+  preparationRef: string;
+  preparationDigest: string;
+  followupCallId: string;
+  followupMessageDigest: string;
+  promptDigest: string;
+  noticeDigest?: string;
+  worktreeDigest: string;
+  repairRefsDigest?: string;
 }
 
 export interface Assignment {
@@ -197,6 +236,8 @@ export interface Assignment {
   /** The allowance used by this tool/model pair, retained through restarts and handoffs. */
   allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
   selectionReason?: string;
+  /** Selected when the issue handoff was reserved. Older records default to Codex. */
+  issueReviewer?: string;
   status: AssignmentStatus;
   handoffs: Handoff[];
   continuation?: {
@@ -216,7 +257,9 @@ export interface Assignment {
       priorTurnId: string;
       worktreeDigest: string;
       promptDigest: string;
+      noticeDigest?: string;
       repairRefsDigest?: string;
+      read?: NativeContinuationRead;
     };
     external?: import("./external_receipt.ts").ExternalReceipt & {
       coordinatorSessionId: string;
@@ -264,6 +307,14 @@ export interface Assignment {
   endedReason?: string;
 }
 
+/** One message from Josh, in the tool and session that received it. */
+export interface ReplyRef {
+  tool: CoordinatorTool;
+  sessionId: string;
+  messageId: string;
+  timestamp: string;
+}
+
 export interface PendingQuestion {
   id: string;
   text: string;
@@ -273,7 +324,10 @@ export interface PendingQuestion {
   /** When set, this capacity question is shared across retries for one allowance in the run. */
   allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
   askedAt: string;
-  answer?: { text: string; answeredAt: string };
+  /** When Director saved the question. Josh can answer it only after that. */
+  savedAt?: string;
+  /** `reply` is the message from Josh that supplied the text. */
+  answer?: { text: string; answeredAt: string; reply?: ReplyRef };
 }
 
 /**
@@ -394,10 +448,13 @@ export interface RunRecord {
     headBranch?: string;
     baseBranch: string;
     draft?: true;
+    draftAuthor?: import("./draft_author.ts").DraftAuthorProof;
     baseTip: string;
     path: string;
     status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
     digest?: string;
+    /** Recorded outcome when an unused reservation is released after the source head changed. */
+    release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
   reviewReceipts?: Array<
@@ -631,6 +688,7 @@ function checkScope(value: unknown): void {
 
 function checkCoordinator(value: unknown, where: string): void {
   if (!isObj(value)) fail(where, "must be an object");
+  if (value.tool !== undefined) oneOf(value.tool, ["codex", "claude-code"], `${where}.tool`);
   text(value.sessionId, `${where}.sessionId`);
   text(value.author, `${where}.author`);
   text(value.since, `${where}.since`);
@@ -1024,6 +1082,20 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
         fail(`${where}.continuation.native`, "must be an object");
       }
       const native = value.continuation.native;
+      const allowedNativeKeys = new Set([
+        "path",
+        "coordinatorSessionId",
+        "sessionId",
+        "priorTurnId",
+        "worktreeDigest",
+        "promptDigest",
+        "noticeDigest",
+        "repairRefsDigest",
+        "read",
+      ]);
+      if (Object.keys(native).some((key) => !allowedNativeKeys.has(key))) {
+        fail(`${where}.continuation.native`, "unexpected native field");
+      }
       for (
         const key of [
           "path",
@@ -1039,11 +1111,64 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
         typeof native.worktreeDigest !== "string" ||
         !/^[a-f0-9]{64}$/.test(native.worktreeDigest) ||
         typeof native.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(native.promptDigest) ||
+        (native.noticeDigest !== undefined &&
+          (typeof native.noticeDigest !== "string" ||
+            !/^[a-f0-9]{64}$/.test(native.noticeDigest) ||
+            native.noticeDigest === native.promptDigest)) ||
         (native.repairRefsDigest !== undefined &&
           (typeof native.repairRefsDigest !== "string" ||
             !/^[a-f0-9]{64}$/.test(native.repairRefsDigest)))
       ) {
         fail(`${where}.continuation.native`, "invalid native evidence");
+      }
+      if (native.read !== undefined) {
+        if (!isObj(native.read)) fail(`${where}.continuation.native.read`, "must be an object");
+        const read = native.read;
+        const allowedReadKeys = new Set([
+          "turnId",
+          "recordedAt",
+          "preparationRef",
+          "preparationDigest",
+          "followupCallId",
+          "followupMessageDigest",
+          "promptDigest",
+          "noticeDigest",
+          "worktreeDigest",
+          "repairRefsDigest",
+        ]);
+        if (Object.keys(read).some((key) => !allowedReadKeys.has(key))) {
+          fail(`${where}.continuation.native.read`, "unexpected native read field");
+        }
+        for (
+          const key of [
+            "turnId",
+            "recordedAt",
+            "preparationRef",
+            "preparationDigest",
+            "followupCallId",
+            "followupMessageDigest",
+            "promptDigest",
+            "worktreeDigest",
+          ]
+        ) text(read[key], `${where}.continuation.native.read.${key}`);
+        if (
+          read.turnId === native.priorTurnId ||
+          typeof read.preparationRef !== "string" || read.preparationRef.length > 128 ||
+          /\s/.test(read.preparationRef) ||
+          typeof read.followupCallId !== "string" || read.followupCallId.length > 128 ||
+          /\s/.test(read.followupCallId) ||
+          typeof read.preparationDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(read.preparationDigest) ||
+          typeof read.followupMessageDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(read.followupMessageDigest) ||
+          read.followupMessageDigest === native.promptDigest ||
+          read.promptDigest !== native.promptDigest ||
+          read.worktreeDigest !== native.worktreeDigest ||
+          read.noticeDigest !== native.noticeDigest ||
+          read.repairRefsDigest !== native.repairRefsDigest
+        ) {
+          fail(`${where}.continuation.native.read`, "invalid native read evidence");
+        }
       }
     }
     if (value.continuation.external !== undefined) {
@@ -1139,6 +1264,7 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     fail(where, "worktree turn requires a fingerprint and a valid turn identifier");
   }
   optionalText(value.selectionReason, `${where}.selectionReason`);
+  optionalText(value.issueReviewer, `${where}.issueReviewer`);
   optionalText(value.endedReason, `${where}.endedReason`);
   if (value.pullRequest !== undefined) {
     if (!isObj(value.pullRequest)) fail(`${where}.pullRequest`, "must be an object");
@@ -1287,15 +1413,35 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       const handoffId = text(item.handoffId, "prRecoveryDecisions.handoffId");
       text(item.coordinatorSessionId, "prRecoveryDecisions.coordinatorSessionId");
       positiveInt(item.coordinatorGeneration, "prRecoveryDecisions.coordinatorGeneration");
-      oneOf(item.decision, ["failed-launch-cleared"], "prRecoveryDecisions.decision");
+      const decision = oneOf(
+        item.decision,
+        ["failed-launch-cleared", "unused-repair-released"],
+        "prRecoveryDecisions.decision",
+      );
       if (text(item.reason, "prRecoveryDecisions.reason").trim().length === 0) {
         fail("prRecoveryDecisions.reason", "must not be blank");
       }
+      const headSha = text(item.head, "prRecoveryDecisions.head");
+      const baseTipSha = text(item.baseTip, "prRecoveryDecisions.baseTip");
       if (
-        !/^[0-9a-f]{40}$/i.test(text(item.head, "prRecoveryDecisions.head")) ||
-        !/^[0-9a-f]{40}$/i.test(text(item.baseTip, "prRecoveryDecisions.baseTip"))
+        !/^[0-9a-f]{40}$/i.test(headSha) ||
+        !/^[0-9a-f]{40}$/i.test(baseTipSha)
       ) {
         fail("prRecoveryDecisions", "must carry valid commit SHAs");
+      }
+      if (decision === "unused-repair-released") {
+        const observedHead = text(item.observedHead, "prRecoveryDecisions.observedHead");
+        const observedBaseTip = text(item.observedBaseTip, "prRecoveryDecisions.observedBaseTip");
+        if (
+          !/^[0-9a-f]{40}$/i.test(observedHead) || observedHead === headSha ||
+          !/^[0-9a-f]{40}$/i.test(observedBaseTip)
+        ) {
+          fail("prRecoveryDecisions", "unused-repair-released requires distinct observed commits");
+        }
+      } else {
+        if (item.observedHead !== undefined || item.observedBaseTip !== undefined) {
+          fail("prRecoveryDecisions", "observed commits apply only to unused-repair-released");
+        }
       }
       text(item.baseBranch, "prRecoveryDecisions.baseBranch");
       const stamp = text(item.recordedAt, "prRecoveryDecisions.recordedAt");
@@ -1346,6 +1492,16 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         "consumed",
         "cancelled",
       ], "repairCheckouts.status");
+      const author = claim.draftAuthor;
+      if (
+        author !== undefined && (claim.draft !== true || !claim.headBranch ||
+          !isObj(author) || !/^[0-9a-f]{40}$/.test(text(author.head, "draftAuthor.head")) ||
+          !/^[0-9a-f]{64}$/.test(text(author.digest, "draftAuthor.digest")) ||
+          !text(author.author, "draftAuthor.author").startsWith("Codex — ") ||
+          !text(author.checkout, "draftAuthor.checkout").startsWith("/"))
+      ) {
+        fail("repairCheckouts", "invalid standalone author proof");
+      }
       if (
         !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || ids.has(id) ||
         !/^[0-9a-f]{40}$/i.test(text(claim.head, "repairCheckouts.head")) ||
@@ -1361,6 +1517,38 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           (typeof claim.digest !== "string" || !/^[0-9a-f]{64}$/i.test(claim.digest)))
       ) {
         fail("repairCheckouts", "invalid or duplicate claim");
+      }
+      if (claim.release !== undefined) {
+        if (status !== "cancelled" || !isObj(claim.release)) {
+          fail("repairCheckouts.release", "applies only to a cancelled unused reservation");
+        }
+        oneOf(claim.release.reason, ["source-head-changed"], "repairCheckouts.release.reason");
+        const observedHead = text(
+          claim.release.observedHead,
+          "repairCheckouts.release.observedHead",
+        );
+        const observedBaseTip = text(
+          claim.release.observedBaseTip,
+          "repairCheckouts.release.observedBaseTip",
+        );
+        if (
+          !/^[0-9a-f]{40}$/i.test(observedHead) || observedHead === claim.head ||
+          !/^[0-9a-f]{40}$/i.test(observedBaseTip)
+        ) {
+          fail("repairCheckouts.release", "must carry a changed observed head and valid base tip");
+        }
+        text(
+          claim.release.coordinatorSessionId,
+          "repairCheckouts.release.coordinatorSessionId",
+        );
+        positiveInt(
+          claim.release.coordinatorGeneration,
+          "repairCheckouts.release.coordinatorGeneration",
+        );
+        const releasedAt = text(claim.release.releasedAt, "repairCheckouts.release.releasedAt");
+        if (!Number.isFinite(Date.parse(releasedAt))) {
+          fail("repairCheckouts.release.releasedAt", "must be a valid timestamp");
+        }
       }
       ids.add(id);
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
@@ -1435,6 +1623,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     text(item.text, `pendingQuestions[${index}].text`);
     text(item.from, `pendingQuestions[${index}].from`);
     text(item.askedAt, `pendingQuestions[${index}].askedAt`);
+    optionalText(item.savedAt, `pendingQuestions[${index}].savedAt`);
     optionalText(item.assignment, `pendingQuestions[${index}].assignment`);
     if (item.allowance !== undefined) {
       oneOf(
@@ -1447,6 +1636,14 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (!isObj(item.answer)) fail(`pendingQuestions[${index}].answer`, "must be an object");
       text(item.answer.text, `pendingQuestions[${index}].answer.text`);
       text(item.answer.answeredAt, `pendingQuestions[${index}].answer.answeredAt`);
+      const reply = item.answer.reply, where = `pendingQuestions[${index}].answer.reply`;
+      if (reply !== undefined) {
+        if (!isObj(reply)) fail(where, "must be an object");
+        oneOf(reply.tool, ["codex", "claude-code"], `${where}.tool`);
+        text(reply.sessionId, `${where}.sessionId`);
+        text(reply.messageId, `${where}.messageId`);
+        text(reply.timestamp, `${where}.timestamp`);
+      }
     }
   });
   objects(value.decisions, "decisions").forEach((item, index) => {
@@ -1592,7 +1789,7 @@ export function transitionStale(
 export function newRunRecord(input: {
   runId: string;
   scope: RunScope;
-  coordinator: { sessionId: string; author: string; invocation?: CoordinatorRecord["invocation"] };
+  coordinator: Pick<CoordinatorRecord, "tool" | "sessionId" | "author" | "invocation">;
   now: string;
 }): RunRecord {
   const record: RunRecord = {
@@ -1621,7 +1818,7 @@ export function newRunRecord(input: {
 /** Hand the run to a new coordinator session; the earlier one can no longer change it. */
 export function takeOver(
   record: RunRecord,
-  coordinator: { sessionId: string; author: string; invocation?: CoordinatorRecord["invocation"] },
+  coordinator: Pick<CoordinatorRecord, "tool" | "sessionId" | "author" | "invocation">,
   now: string,
 ): RunRecord {
   const next = copy(record);
@@ -1644,6 +1841,7 @@ export interface HandoffRequest {
   skill: WorkerSkill;
   worker: WorkerRef;
   selectionReason?: string;
+  issueReviewer?: string;
   coordinatorGeneration?: number;
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
@@ -1723,6 +1921,7 @@ export function addHandoffIntent(
       ? { allowance: allowanceForWorker(request.worker) }
       : {}),
     ...(request.selectionReason ? { selectionReason: request.selectionReason } : {}),
+    ...(request.issueReviewer ? { issueReviewer: request.issueReviewer } : {}),
     status: "intended",
     handoffs: [{
       id: handoffId,
@@ -1922,12 +2121,53 @@ export function recordLaunchRefusal(
 }
 
 /**
+ * Fail closed when the run record shows any pending or outstanding remote write for this PR.
+ */
+export function hasPendingWriteForPr(
+  record: RunRecord,
+  repository: string,
+  number: number,
+  reservedHead?: string,
+): boolean {
+  const key = assignmentKey(repository, number, "pr").toLowerCase();
+  const repoPrPrefix = `${repository}#${number}`.toLowerCase();
+  if (
+    record.reviewPosts?.some((post) => post.key.toLowerCase() === key && post.status === "posting")
+  ) {
+    return true;
+  }
+  if (
+    record.approvals.some((approval) => {
+      if (approval.scope !== "force-push") return false;
+      const target = approval.target.toLowerCase();
+      const targetsPr = target === repoPrPrefix || target.startsWith(`${repoPrPrefix} `);
+      if (!targetsPr) return false;
+      if (!approval.consumedAt) return true;
+      // A later claim at the pushed commit proves this write landed.
+      const [, , local, remote, base, extra] = target.split(" ");
+      if (extra || ![local, remote, base].every((oid) => /^[0-9a-f]{40}$/.test(oid))) return true;
+      return !reservedHead ||
+        (reservedHead.toLowerCase() !== local && reservedHead.toLowerCase() === remote);
+    })
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * In one pure transition, record a proven pre-start failed PR launch (when still active),
  * record the PR recovery decision, and clear only that PR's recovery hold.
  */
 export function recordPrFailedLaunchRecovery(
   record: RunRecord,
-  input: { key: string; handoffId: string; reason: string; now: string },
+  input: {
+    key: string;
+    handoffId: string;
+    reason: string;
+    now: string;
+    unusedRepairRelease?: { observedHead: string; observedBaseTip: string };
+  },
 ): RunRecord {
   if (
     record.recoveryPending !== undefined ||
@@ -1949,6 +2189,15 @@ export function recordPrFailedLaunchRecovery(
     throw new RecordRuleError("The pull request lacks durable pre-start refusal proof");
   }
   if (
+    input.unusedRepairRelease &&
+    (latest.skill !== "fix-pr" ||
+      !/^[0-9a-f]{40}$/i.test(input.unusedRepairRelease.observedHead) ||
+      input.unusedRepairRelease.observedHead === action.head ||
+      !/^[0-9a-f]{40}$/i.test(input.unusedRepairRelease.observedBaseTip))
+  ) {
+    throw new RecordRuleError("Unused repair release requires a fix-pr attempt and changed head");
+  }
+  if (
     next.reviewPosts?.some((post) =>
       post.handoffId === handoff.id ||
       (post.key.toLowerCase() === input.key.toLowerCase() && post.head === action.head &&
@@ -1957,6 +2206,9 @@ export function recordPrFailedLaunchRecovery(
     )
   ) {
     throw new RecordRuleError("A guarded review post already exists for this pull request attempt");
+  }
+  if (hasPendingWriteForPr(next, latest.repository, latest.number, action.head)) {
+    throw new RecordRuleError("An outstanding write blocks releasing this pull request hold");
   }
   if (next.prRecoveryDecisions?.some((item) => item.handoffId === handoff.id)) {
     throw new RecordRuleError("A recovery decision was already recorded for this handoff");
@@ -1993,11 +2245,15 @@ export function recordPrFailedLaunchRecovery(
     handoffId: handoff.id,
     coordinatorSessionId: next.coordinator.sessionId,
     coordinatorGeneration: next.coordinator.generation,
-    decision: "failed-launch-cleared",
+    decision: input.unusedRepairRelease ? "unused-repair-released" : "failed-launch-cleared",
     reason: input.reason.trim() || prestartRefusalReason(latest)!,
     head: action.head,
+    ...(input.unusedRepairRelease ? { observedHead: input.unusedRepairRelease.observedHead } : {}),
     baseBranch: action.baseBranch,
     baseTip: action.baseTip,
+    ...(input.unusedRepairRelease
+      ? { observedBaseTip: input.unusedRepairRelease.observedBaseTip }
+      : {}),
     recordedAt: input.now,
   });
   return next;
@@ -2146,6 +2402,52 @@ export function beginContinuation(
     askObstacle: decision.action === "ask-obstacle",
   };
   return next;
+}
+
+/** Record a verified worker read once before returning the instruction to that worker. */
+export function recordNativeRead(
+  record: RunRecord,
+  key: string,
+  id: string,
+  read: Omit<NativeContinuationRead, "recordedAt">,
+  now: string,
+): RunRecord {
+  const next = copy(record);
+  const assignment = activeAssignment(next, key);
+  const continuation = assignment?.continuation;
+  const native = continuation?.native;
+  if (
+    !assignment || assignment.status !== "dispatched" || assignment.worker.tool !== "codex" ||
+    !continuation || continuation.id !== id || continuation.outcome || !native
+  ) {
+    throw new RecordRuleError(`${key} has no active prepared Codex continuation ${id}`);
+  }
+  if (native.read) {
+    throw new RecordRuleError(`${key} continuation ${id} was already read`);
+  }
+  if (
+    native.coordinatorSessionId !== next.coordinator.sessionId ||
+    continuation.coordinatorGeneration !== next.coordinator.generation
+  ) {
+    throw new RecordRuleError(`${key} continuation ${id} belongs to a stale coordinator`);
+  }
+  if (continuation.allowanceReservation?.releasedAt) {
+    throw new RecordRuleError(`${key} continuation ${id} reservation is no longer active`);
+  }
+  native.read = {
+    turnId: read.turnId,
+    recordedAt: now,
+    preparationRef: read.preparationRef,
+    preparationDigest: read.preparationDigest,
+    followupCallId: read.followupCallId,
+    followupMessageDigest: read.followupMessageDigest,
+    promptDigest: read.promptDigest,
+    ...(read.noticeDigest !== undefined ? { noticeDigest: read.noticeDigest } : {}),
+    worktreeDigest: read.worktreeDigest,
+    ...(read.repairRefsDigest !== undefined ? { repairRefsDigest: read.repairRefsDigest } : {}),
+  };
+  next.updatedAt = now;
+  return parseRunRecord(next, next.runId);
 }
 
 /** A missing or conflicting identity leaves the continuation held for reconciliation. */
@@ -2339,7 +2641,7 @@ function reviewerAllowances(
  * be identified so callers fail closed against allowance-scoped capacity questions.
  */
 export function assignmentAllowances(
-  assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction">,
+  assignment: Pick<Assignment, "skill" | "worker" | "allowance" | "prAction" | "issueReviewer">,
   reviewerOverride?: string,
 ): NonNullable<Assignment["allowance"]>[] | undefined {
   const worker = assignment.allowance ?? allowanceForWorker(assignment.worker);
@@ -2356,7 +2658,9 @@ export function assignmentAllowances(
       result.add("codex");
     }
   } else if (assignment.skill === "work-issue" && !reviewerOverride) {
-    result.add("codex");
+    const reviewer = reviewerAllowances(assignment.issueReviewer);
+    if (!reviewer.length) result.add("codex");
+    for (const allowance of reviewer) result.add(allowance);
   }
   return [...result];
 }
@@ -2615,12 +2919,22 @@ export function answerQuestion(
   id: string,
   answer: string,
   now: string,
+  reply?: ReplyRef,
 ): RunRecord {
   const next = copy(record);
   const question = next.pendingQuestions.find((item) => item.id === id);
   if (!question) throw new RecordRuleError(`No pending question ${id}`);
   if (question.answer) throw new RecordRuleError(`Question ${id} is already answered`);
-  question.answer = { text: answer, answeredAt: now };
+  if (reply) {
+    const sent = Date.parse(reply.timestamp);
+    if (!(sent >= Date.parse(question.askedAt))) {
+      throw new RecordRuleError(`That reply was sent before question ${id} was asked`);
+    }
+    if (next.pendingQuestions.some((item) => item.answer?.reply?.messageId === reply.messageId)) {
+      throw new RecordRuleError("That reply already answered another question");
+    }
+  }
+  question.answer = { text: answer, answeredAt: now, ...(reply ? { reply } : {}) };
   return next;
 }
 

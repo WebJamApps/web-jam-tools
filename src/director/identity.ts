@@ -2,21 +2,48 @@
  * src/director/identity.ts — the coordinator check in "Both surfaces"
  * (`~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
  *
- * Before a run is started, resumed or changed, the running model is read from the current Codex
- * turn, matched to the author roster and checked against the permitted coordinators. A missing,
- * ambiguous or ineligible identity refuses before anything is read or written, so the queue and
- * GitHub stay untouched. Worker sessions — anything not started by a person in the Codex TUI —
- * cannot coordinate.
+ * Before a run is started, resumed or changed, the running model is read from the current turn in
+ * Codex or Claude Code, matched to the author roster and checked against the permitted coordinators.
+ * A missing, ambiguous or ineligible identity refuses before anything is read or written, so the
+ * queue and GitHub stay untouched. Worker sessions — anything not started by a person in the tool's
+ * terminal — cannot coordinate.
  */
 import {
   isAgySession,
+  readAuthorRoster,
   readCodexIdentity,
+  readCodexWorkerTurnIdentity,
   type RunningModelOptions,
 } from "../shared/codex_running_model.ts";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
+import { matchesClaudeModel } from "../../scripts/running-model.ts";
+import {
+  callByShell,
+  callingReply,
+  type CallShell,
+  callShells,
+  currentBranch,
+  type ListedCall,
+  newestReply,
+  readClaudeRecord,
+} from "./claude_session.ts";
+
+import { CodexTurns } from "./codex_turns.ts";
+import type { CoordinatorTool } from "./record.ts";
 
 /** Roster entries that may coordinate a Director run. A later model is added here, by name. */
 export const PERMITTED_COORDINATORS: readonly string[] = ["GPT-6.3 Astra"];
+
+/**
+ * Exact Claude Code models that may coordinate. The roster names Opus without a version, so the
+ * recorded version is checked here before it is reduced to a roster name.
+ */
+export const PERMITTED_CLAUDE_MODELS: readonly string[] = ["claude-opus-5-6"];
+
+export type { CoordinatorTool };
+
+const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const WORKER_AGENT_PATH_RE = /^\/root\/director_[a-f0-9]{32}$/;
 
 export type RefusalKind = "missing" | "ambiguous" | "ineligible" | "conflict" | "unreadable";
 
@@ -28,17 +55,37 @@ export class DirectorRefusal extends Error {
   }
 }
 
-/** The verified coordinator: the Codex session id and the roster name of its newest turn. */
+/** The verified coordinator: its tool, session id and the roster name of its newest turn. */
 export interface CoordinatorIdentity {
+  tool: CoordinatorTool;
   sessionId: string;
   author: string;
   rosterName: string;
+  /** Claude Code only: the main conversation's call that is running this command. */
+  call?: ListedCall;
+}
+
+/** The verified Codex native worker: session, parent, agent path, model, effort and active turn. */
+export interface CodexWorkerIdentity {
+  sessionId: string;
+  parentSessionId: string;
+  agentPath: string;
+  model: string;
+  rosterName: string;
+  author: string;
+  effort: string;
+  turnId: string;
+  completedTurns: string[];
+  sessionPath: string;
+  sessionText: string;
 }
 
 export interface CoordinatorCheckOptions extends RunningModelOptions {
   permitted?: readonly string[];
   /** Supplies process names nearest first; used by isolated process fixtures. */
   readCallerAncestry?: () => Promise<string[]>;
+  /** Supplies this command's Claude Code shell, then others launched with it; used by fixtures. */
+  readCallShells?: () => Promise<CallShell[]>;
 }
 
 export function parseCallerStatus(status: string): { name: string; parent: number } {
@@ -82,42 +129,164 @@ done`;
 
 /** Normal shell/Deno task launch chains only. This detects accidental inherited context, not
  * hostile code running as the same user, which can also alter the session evidence. */
-async function verifyCaller(options: CoordinatorCheckOptions): Promise<void> {
+async function verifyCaller(
+  tool: CoordinatorTool,
+  options: CoordinatorCheckOptions,
+): Promise<void> {
   let names: string[];
   try {
     names = await (options.readCallerAncestry ?? callerAncestry)();
   } catch {
     throw new DirectorRefusal("missing", "The calling process ancestry cannot be read");
   }
-  const codex = names.indexOf("codex");
-  const intermediaries = names.slice(0, codex);
+  const host = tool === "codex" ? "codex" : "claude";
+  // A Claude Code worker keeps no record of the tool that launched it, so none may stand above it.
+  const refusedAbove = tool === "codex" ? ["codex"] : ["claude", "codex", "agy"];
+  const caller = names.indexOf(host);
+  const intermediaries = names.slice(0, caller);
   if (
-    codex < 0 || names.slice(codex + 1).includes("codex") || intermediaries.length > 4 ||
+    caller < 0 || names.slice(caller + 1).some((name) => refusedAbove.includes(name)) ||
+    intermediaries.length > 4 ||
     intermediaries.some((name) => !["deno", "bash", "sh"].includes(name)) ||
     intermediaries.some((name, i) => i > 0 && name === intermediaries[i - 1])
   ) {
-    throw new DirectorRefusal("ineligible", "The caller is not a direct Codex invocation");
+    throw new DirectorRefusal(
+      "ineligible",
+      `The caller is not a direct ${tool === "codex" ? "Codex" : "Claude Code"} invocation`,
+    );
   }
 }
 
-function classify(error: unknown): DirectorRefusal {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/Two author roster entries|Multiple session files/.test(message)) {
-    return new DirectorRefusal("ambiguous", `The coordinator's identity is ambiguous: ${message}`);
-  }
-  if (/has no author roster entry/.test(message)) {
-    return new DirectorRefusal("ineligible", `The coordinator is not on the roster: ${message}`);
-  }
-  return new DirectorRefusal("missing", `The coordinator's identity cannot be read: ${message}`);
-}
+/** How long a command waits for its own call to reach the record. Changed only by tests. */
+const CLAUDE_RECORD_WAIT_MS = 5_000;
+const CLAUDE_REREAD_MS = 200;
 
 /**
- * Verify that this session may coordinate a Director run. Throws a {@link DirectorRefusal} for a
- * missing, ambiguous or ineligible identity, including a session another tool also claims.
+ * Return this command's call in the main conversation, and the model of the reply that made it. A
+ * command with no entry of its own there, such as a helper's, is refused.
  */
-export async function verifyCoordinator(
-  options: CoordinatorCheckOptions = {},
+async function claudeCaller(
+  sessionId: string,
+  shells: readonly CallShell[],
+  env: (name: string) => string | undefined,
+  wait: number,
+): Promise<{ model: unknown; call: ListedCall }> {
+  const began = performance.now();
+  for (;;) {
+    const record = await readClaudeRecord(sessionId, env);
+    const call = callByShell(record, shells);
+    if (call === "ambiguous") {
+      throw new DirectorRefusal(
+        "ambiguous",
+        "The same command was started twice at the same moment; run it again",
+      );
+    }
+    const branch = currentBranch(record.rows);
+    const caller = call && callingReply(record, branch, call);
+    if (call && caller) {
+      const newest = newestReply(branch);
+      if ([caller.reply, newest].some((reply) => reply?.entrypoint !== "cli")) {
+        throw new DirectorRefusal(
+          "ineligible",
+          "The Claude Code session is not running in Josh's terminal",
+        );
+      }
+      const model = caller.reply.message?.model;
+      if (model !== newest?.message?.model) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The model changed after this command started; run it again",
+        );
+      }
+      return { model, call };
+    }
+    // The call is listed at once, but the reply that names its model follows when it is complete.
+    if (performance.now() - began >= (call ? 6 * wait : wait)) {
+      throw new DirectorRefusal(
+        "missing",
+        call
+          ? "The reply that ran this command is not recorded yet; run it again"
+          : "The main Claude Code conversation did not run this command; helpers cannot coordinate",
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, CLAUDE_REREAD_MS));
+  }
+}
+
+async function verifyClaudeCoordinator(
+  sessionId: string,
+  options: CoordinatorCheckOptions,
+  env: (name: string) => string | undefined,
 ): Promise<CoordinatorIdentity> {
+  await verifyCaller("claude-code", options);
+  let model: unknown, call: ListedCall;
+  try {
+    ({ model, call } = await claudeCaller(
+      sessionId,
+      await (options.readCallShells ?? callShells)(),
+      env,
+      options.recordWaitMs ?? CLAUDE_RECORD_WAIT_MS,
+    ));
+  } catch (error) {
+    if (error instanceof DirectorRefusal) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    const duplicated = /; found (?!0$)\d+$/.test(message);
+    throw new DirectorRefusal(
+      duplicated ? "ambiguous" : "missing",
+      `The coordinator's identity ${duplicated ? "is ambiguous" : "cannot be read"}: ${message}`,
+    );
+  }
+  if (typeof model !== "string" || !PERMITTED_CLAUDE_MODELS.includes(model)) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `${
+        model ?? "An unnamed model"
+      } may not coordinate a Director run in Claude Code; permitted: ${
+        PERMITTED_CLAUDE_MODELS.join(", ")
+      }`,
+    );
+  }
+  let entries: string[];
+  try {
+    entries = (await (options.readRoster ?? readAuthorRoster)()).filter((entry) =>
+      matchesClaudeModel(model, entry)
+    );
+  } catch (error) {
+    throw classify(error);
+  }
+  if (entries.length !== 1) {
+    throw new DirectorRefusal(
+      entries.length ? "ambiguous" : "ineligible",
+      `${entries.length} author roster entries stand for ${model}; exactly one is required`,
+    );
+  }
+  return {
+    tool: "claude-code",
+    sessionId,
+    author: `Claude Code — ${entries[0]}`,
+    rosterName: entries[0],
+    call,
+  };
+}
+
+function classify(error: unknown, role: "coordinator" | "worker" = "coordinator"): DirectorRefusal {
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    /Two author roster entries|Multiple session files|Multiple active turns|Duplicate turn_id|Conflicting turn_context/
+      .test(message)
+  ) {
+    return new DirectorRefusal("ambiguous", `The ${role}'s identity is ambiguous: ${message}`);
+  }
+  if (/has no author roster entry/.test(message)) {
+    return new DirectorRefusal("ineligible", `The ${role} is not on the roster: ${message}`);
+  }
+  return new DirectorRefusal("missing", `The ${role}'s identity cannot be read: ${message}`);
+}
+
+async function verifyCodexSurface(
+  options: CoordinatorCheckOptions,
+  otherToolSuffix: string,
+): Promise<(name: string) => string | undefined> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   if (!env("CODEX_THREAD_ID")) {
     throw new DirectorRefusal(
@@ -134,15 +303,43 @@ export async function verifyCoordinator(
   if (otherTools.length > 0) {
     throw new DirectorRefusal(
       "ambiguous",
-      `Codex and ${otherTools.join(" and ")} both claim this session; a worker cannot coordinate`,
+      `Codex and ${otherTools.join(" and ")} both claim this session; ${otherToolSuffix}`,
     );
   }
-  await verifyCaller(options);
+  await verifyCaller("codex", options);
+  return env;
+}
+
+/**
+ * Verify that this session may coordinate a Director run. Throws a {@link DirectorRefusal} for a
+ * missing, ambiguous or ineligible identity, including a session another tool also claims.
+ */
+export async function verifyCoordinator(
+  options: CoordinatorCheckOptions = {},
+): Promise<CoordinatorIdentity> {
+  const read = options.env ?? ((name: string) => Deno.env.get(name));
+  if (!read("CODEX_THREAD_ID")) {
+    const claudeSession = read("CLAUDE_CODE_SESSION_ID");
+    if (!claudeSession) {
+      throw new DirectorRefusal(
+        "missing",
+        "Director runs only in a Codex or Claude Code session; CODEX_THREAD_ID and CLAUDE_CODE_SESSION_ID are unset",
+      );
+    }
+    if (isAgySession({ ...options, env: read })) {
+      throw new DirectorRefusal(
+        "ambiguous",
+        "Claude Code and Antigravity both claim this session; a worker cannot coordinate",
+      );
+    }
+    return await verifyClaudeCoordinator(claudeSession, options, read);
+  }
+  const env = await verifyCodexSurface(options, "a worker cannot coordinate");
   let identity;
   try {
     identity = await readCodexIdentity({ ...options, env });
   } catch (error) {
-    throw classify(error);
+    throw classify(error, "coordinator");
   }
   if (!isHumanStartedCodexMeta(identity.sessionMeta)) {
     throw new DirectorRefusal(
@@ -157,5 +354,91 @@ export async function verifyCoordinator(
       `${identity.author} may not coordinate a Director run; permitted: ${permitted.join(", ")}`,
     );
   }
-  return { sessionId: identity.threadId, author: identity.author, rosterName: identity.rosterName };
+  const turns = new CodexTurns();
+  for (const line of identity.sessionText.split("\n")) {
+    if (line.trim()) turns.observe(JSON.parse(line));
+  }
+  // The newest model in the record is this turn's only when the turn itself shows that.
+  if (!turns.legacy && turns.modelOf(turns.open) !== identity.model) {
+    throw new DirectorRefusal(
+      "ambiguous",
+      "The Codex record does not show one model for the turn in progress; send the request again, and start a new session if that is refused too",
+    );
+  }
+  return {
+    tool: "codex",
+    sessionId: identity.threadId,
+    author: identity.author,
+    rosterName: identity.rosterName,
+  };
+}
+
+/**
+ * Verify that this session is a depth-1 Codex native subagent worker in an active turn.
+ * Grants no coordinator privileges; human-started sessions and non-Codex surfaces are refused.
+ */
+export async function verifyCodexWorker(
+  options: CoordinatorCheckOptions = {},
+): Promise<CodexWorkerIdentity> {
+  const env = await verifyCodexSurface(options, "worker identity is ambiguous");
+  let identity;
+  try {
+    identity = await readCodexWorkerTurnIdentity({ ...options, env });
+  } catch (error) {
+    throw classify(error, "worker");
+  }
+  const meta = identity.sessionMeta;
+  if (isHumanStartedCodexMeta(meta)) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `Session ${identity.threadId} is a human-started coordinator session; only a Codex worker may read worker instructions`,
+    );
+  }
+  if (
+    (meta.originator !== undefined && meta.originator !== "codex-tui") ||
+    (meta.thread_source !== undefined && meta.thread_source !== "subagent")
+  ) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `Session ${identity.threadId} is not a supported Codex subagent worker`,
+    );
+  }
+  const source = meta.source as {
+    subagent?: {
+      thread_spawn?: {
+        parent_thread_id?: unknown;
+        agent_path?: unknown;
+        depth?: unknown;
+      };
+    };
+  } | undefined;
+  const spawn = source?.subagent?.thread_spawn;
+  const parentSessionId = spawn?.parent_thread_id;
+  const agentPath = spawn?.agent_path;
+  if (
+    !spawn || typeof parentSessionId !== "string" || !CODEX_UUID_RE.test(parentSessionId) ||
+    parentSessionId === identity.threadId ||
+    typeof agentPath !== "string" || !WORKER_AGENT_PATH_RE.test(agentPath) ||
+    (spawn.depth !== undefined && spawn.depth !== 1) ||
+    (meta.parent_thread_id !== undefined && meta.parent_thread_id !== null &&
+      meta.parent_thread_id !== parentSessionId)
+  ) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `Session ${identity.threadId} lacks valid Codex worker spawn metadata`,
+    );
+  }
+  return {
+    sessionId: identity.threadId,
+    parentSessionId,
+    agentPath,
+    model: identity.model,
+    rosterName: identity.rosterName,
+    author: identity.author,
+    effort: identity.effort,
+    turnId: identity.turnId,
+    completedTurns: identity.completedTurns,
+    sessionPath: identity.sessionPath,
+    sessionText: identity.sessionText,
+  };
 }

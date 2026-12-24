@@ -5,11 +5,13 @@ import {
   parseCallerStatus,
   PERMITTED_COORDINATORS,
   type RefusalKind,
+  verifyCodexWorker,
   verifyCoordinator,
 } from "../src/director/identity.ts";
 import {
   codexRunningModel,
   readAuthorRoster,
+  readCodexActiveTurn,
   readCodexIdentity,
 } from "../src/shared/codex_running_model.ts";
 import {
@@ -34,6 +36,7 @@ Deno.test("permitted: a human-started Astra session coordinates", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
     assertEquals(await verifyCoordinator(fx.options(SESSION_A)), {
+      tool: "codex",
       sessionId: SESSION_A,
       author: ASTRA_AUTHOR,
       rosterName: "GPT-6.3 Astra",
@@ -309,4 +312,229 @@ Deno.test("codexRunningModel still signs a session that records no session_meta"
       '{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}\n',
     );
     assertEquals(await codexRunningModel(fx.options(SESSION_A)), ASTRA_AUTHOR);
+  }));
+
+Deno.test("verifyCodexWorker resolves a depth-1 subagent worker in an active turn and refuses coordinator privilege", () =>
+  withDirectorFixture(async (fx) => {
+    const agentPath = `/root/director_${"a".repeat(32)}`;
+    const workerMeta = {
+      originator: "codex-tui",
+      thread_source: "subagent",
+      source: {
+        subagent: {
+          thread_spawn: {
+            parent_thread_id: SESSION_A,
+            depth: 1,
+            agent_path: agentPath,
+          },
+        },
+      },
+    };
+    const path = fx.sessionPath(SESSION_B);
+    await Deno.writeTextFile(
+      path,
+      [
+        { type: "session_meta", payload: { id: SESSION_B, ...workerMeta } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } },
+        {
+          type: "turn_context",
+          payload: { model: "gpt-6.2-sol", effort: "high", turn_id: "turn-1" },
+        },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: "turn-1" } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
+        {
+          type: "turn_context",
+          payload: { model: "gpt-6.2-sol", effort: "high", turn_id: "turn-2" },
+        },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
+    const worker = await verifyCodexWorker(fx.options(SESSION_B));
+    assertEquals(worker.sessionId, SESSION_B);
+    assertEquals(worker.parentSessionId, SESSION_A);
+    assertEquals(worker.agentPath, agentPath);
+    assertEquals(worker.model, "gpt-6.2-sol");
+    assertEquals(worker.rosterName, "GPT-6.2 Sol");
+    assertEquals(worker.author, "Codex — GPT-6.2 Sol");
+    assertEquals(worker.effort, "high");
+    assertEquals(worker.turnId, "turn-2");
+    assertEquals(worker.completedTurns, ["turn-1"]);
+    // The verified worker still cannot coordinate.
+    await refusedAs(
+      () => verifyCoordinator(fx.options(SESSION_B)),
+      "ineligible",
+      "not started by Josh",
+    );
+  }));
+
+Deno.test("verifyCodexWorker refuses human coordinator sessions, invalid spawn metadata and non-active or damaged turns", () =>
+  withDirectorFixture(async (fx) => {
+    const agentPath = `/root/director_${"b".repeat(32)}`;
+    // A human-started coordinator session cannot use the worker read command.
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_A),
+      [
+        { type: "session_meta", payload: { id: SESSION_A, ...HUMAN_META } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: "t1" } },
+        {
+          type: "turn_context",
+          payload: { model: "gpt-6.3-astra", effort: "high", turn_id: "t1" },
+        },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
+    await refusedAs(
+      () => verifyCodexWorker(fx.options(SESSION_A)),
+      "ineligible",
+      "only a Codex worker",
+    );
+
+    const writeWorker = (meta: Record<string, unknown>, events: unknown[]) =>
+      Deno.writeTextFile(
+        fx.sessionPath(SESSION_B),
+        [{ type: "session_meta", payload: { id: SESSION_B, ...meta } }, ...events]
+          .map((row) => JSON.stringify(row)).join("\n") + "\n",
+      );
+    const validMeta = {
+      source: {
+        subagent: {
+          thread_spawn: { parent_thread_id: SESSION_A, depth: 1, agent_path: agentPath },
+        },
+      },
+    };
+    const activeTurn = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
+      {
+        type: "turn_context",
+        payload: { model: "gpt-6.2-sol", effort: "high", turn_id: "turn-2" },
+      },
+    ];
+    for (
+      const [label, meta] of [
+        ["nested depth 2", {
+          source: {
+            subagent: {
+              thread_spawn: { parent_thread_id: SESSION_A, depth: 2, agent_path: agentPath },
+            },
+          },
+        }],
+        ["self parent", {
+          source: {
+            subagent: {
+              thread_spawn: { parent_thread_id: SESSION_B, depth: 1, agent_path: agentPath },
+            },
+          },
+        }],
+        ["invalid agent path", {
+          source: {
+            subagent: {
+              thread_spawn: { parent_thread_id: SESSION_A, depth: 1, agent_path: "/root/other" },
+            },
+          },
+        }],
+        ["exec worker", { source: "exec", originator: "codex_exec" }],
+        ["conflicting top-level parent", {
+          ...validMeta,
+          parent_thread_id: "0c0c0c0c-3333-4ccc-8ccc-0c0c0c0c0c0c",
+        }],
+      ] as const
+    ) {
+      await writeWorker(meta, activeTurn);
+      await refusedAs(
+        () => verifyCodexWorker(fx.options(SESSION_B)),
+        "ineligible",
+        "worker",
+      );
+      void label;
+    }
+
+    // Finished turn (no active turn), missing effort, mismatched turn_context, overlapping turn, duplicate turn.
+    await writeWorker(validMeta, [
+      ...activeTurn,
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "turn-2" } },
+    ]);
+    await refusedAs(
+      () => verifyCodexWorker(fx.options(SESSION_B)),
+      "missing",
+      "No active Codex turn",
+    );
+
+    await writeWorker(validMeta, [
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
+      { type: "turn_context", payload: { model: "gpt-6.2-sol", turn_id: "turn-2" } },
+    ]);
+    await refusedAs(() => verifyCodexWorker(fx.options(SESSION_B)), "missing", "no effort");
+
+    await writeWorker(validMeta, [
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
+      {
+        type: "turn_context",
+        payload: { model: "gpt-6.2-sol", effort: "high", turn_id: "turn-other" },
+      },
+    ]);
+    await refusedAs(
+      () => verifyCodexWorker(fx.options(SESSION_B)),
+      "missing",
+      "does not match active turn",
+    );
+
+    await writeWorker(validMeta, [
+      ...activeTurn,
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn-3" } },
+    ]);
+    await refusedAs(
+      () => verifyCodexWorker(fx.options(SESSION_B)),
+      "ambiguous",
+      "Multiple active turns",
+    );
+
+    await writeWorker(validMeta, [
+      ...activeTurn,
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "turn-2" } },
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
+      {
+        type: "turn_context",
+        payload: { model: "gpt-6.2-sol", effort: "high", turn_id: "turn-2" },
+      },
+    ]);
+    await refusedAs(
+      () => verifyCodexWorker(fx.options(SESSION_B)),
+      "ambiguous",
+      "Duplicate turn_id",
+    );
+
+    // Truncated trailing JSON line fails closed.
+    await writeWorker(validMeta, activeTurn);
+    await Deno.writeTextFile(fx.sessionPath(SESSION_B), '{"type":"event_msg"', { append: true });
+    await refusedAs(
+      () => verifyCodexWorker(fx.options(SESSION_B)),
+      "missing",
+      "Cannot read complete session records",
+    );
+
+    // Direct active-turn parser unit check.
+    const validText = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: "t1" } },
+      { type: "turn_context", payload: { model: "gpt-6.2-sol", effort: "high", turn_id: "t1" } },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n";
+    assertEquals(readCodexActiveTurn(validText, "mem"), {
+      turnId: "t1",
+      model: "gpt-6.2-sol",
+      effort: "high",
+      completedTurns: [],
+    });
+
+    // Competing tool marker and unreadable file fail closed.
+    await writeWorker(validMeta, activeTurn);
+    fx.env(SESSION_B).AGY_CONVERSATION_ID = "conv-1";
+    await refusedAs(
+      () => verifyCodexWorker(fx.options(SESSION_B)),
+      "ambiguous",
+      "both claim this session",
+    );
+    delete fx.env(SESSION_B).AGY_CONVERSATION_ID;
+    await Deno.chmod(fx.sessionPath(SESSION_B), 0o000);
+    try {
+      await refusedAs(() => verifyCodexWorker(fx.options(SESSION_B)), "missing", "Could not read");
+    } finally {
+      await Deno.chmod(fx.sessionPath(SESSION_B), 0o600);
+    }
   }));

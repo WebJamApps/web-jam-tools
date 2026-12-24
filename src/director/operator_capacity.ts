@@ -1,14 +1,18 @@
 /** Record a current human report without saving the human message itself. */
-import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexCapacity } from "./codex_capacity.ts";
-import { type HumanMessage, humanMessages } from "./human_messages.ts";
-import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import {
+  hasValidHumanSessionMeta,
+  type HumanMessage,
+  humanMessages,
+  readHumanMessages,
+} from "./human_messages.ts";
+import { type CoordinatorTool, DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
-import type { PendingQuestion, WorkerTool } from "./record.ts";
+import { type PendingQuestion, sameCoordinator, type WorkerTool } from "./record.ts";
 import {
   formatResolvedReset,
   parseStrictResetInstant,
@@ -37,6 +41,7 @@ const FIVE_MINUTES_MS = 5 * 60_000;
 const REPORT_KEYS = new Set([
   "allowance",
   "tool",
+  "reporter",
   "sessionId",
   "messageId",
   "digest",
@@ -69,6 +74,8 @@ export interface ResetInput {
 export interface OperatorLimitChallenge {
   tool: WorkerTool;
   allowance: Allowance;
+  /** The tool that received the report, when it is not Codex. */
+  reporter?: "claude-code";
   sessionId: string;
   messageId: string;
   observedAt: string;
@@ -117,6 +124,8 @@ export interface RevalidatedOperatorLimit {
 interface Report {
   allowance: Allowance;
   tool?: WorkerTool;
+  /** The tool that received the report. Codex reports leave it out, as they always have. */
+  reporter?: "claude-code";
   sessionId: string;
   messageId: string;
   digest: string;
@@ -146,6 +155,7 @@ function validReports(value: unknown): value is Report[] {
     if (
       typeof record.allowance !== "string" ||
       !allowances.includes(record.allowance as Allowance) ||
+      (record.reporter !== undefined && record.reporter !== "claude-code") ||
       typeof record.sessionId !== "string" || !record.sessionId ||
       typeof record.messageId !== "string" || !record.messageId ||
       typeof record.digest !== "string" || !/^[a-f0-9]{64}$/.test(record.digest) ||
@@ -206,46 +216,41 @@ function validWatermarks(value: unknown): value is Watermarks | undefined {
   return true;
 }
 
-function hasValidHumanSessionMeta(text: string, sessionId: string): boolean {
-  const metas: Record<string, unknown>[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return false;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    const row = parsed as Record<string, unknown>;
-    if (row.type === "session_meta") {
-      if (!row.payload || typeof row.payload !== "object" || Array.isArray(row.payload)) {
-        return false;
-      }
-      metas.push(row.payload as Record<string, unknown>);
-    }
-  }
-  return metas.length === 1 && metas[0].id === sessionId && isHumanStartedCodexMeta(metas[0]);
-}
-
-async function readReportMessage(
+/** Read a coordinator session's human messages. Each one must come from Josh's own terminal. */
+async function sessionMessages(
+  tool: CoordinatorTool,
   sessionId: string,
-  messageId: string,
-  observedAt: string,
   options: DirectorOptions,
-) {
+): Promise<HumanMessage[] | null> {
+  if (tool === "claude-code") return await readHumanMessages({ tool, sessionId }, options);
   const parent = options.env ?? ((name: string) => Deno.env.get(name));
   const session = await readCodexSession({
     env: (name) => name === "CODEX_THREAD_ID" ? sessionId : parent(name),
   });
   if (session.threadId !== sessionId || !hasValidHumanSessionMeta(session.text, sessionId)) {
-    throw new Error("The reporting session cannot be verified");
+    return null;
   }
-  const messages = humanMessages(session.text).filter((message) => message.messageId === messageId);
+  return humanMessages(session.text);
+}
+
+async function readReportMessage(
+  tool: CoordinatorTool,
+  sessionId: string,
+  messageId: string,
+  observedAt: string,
+  options: DirectorOptions,
+) {
+  const all = await sessionMessages(tool, sessionId, options);
+  if (!all) throw new Error("The reporting session cannot be verified");
+  const messages = all.filter((message) => message.messageId === messageId);
   if (messages.length !== 1 || messages[0].timestamp !== observedAt) {
     throw new Error("The original human report message cannot be verified");
   }
   return messages[0];
+}
+
+function reporterOf(tool: CoordinatorTool): { reporter?: "claude-code" } {
+  return tool === "claude-code" ? { reporter: tool } : {};
 }
 
 async function messageDigest(
@@ -319,11 +324,15 @@ export async function readCoordinatorMessages(
   sessionId: string,
   options: DirectorOptions,
 ): Promise<HumanMessage[]> {
-  const session = await readCodexSession(options);
-  if (session.threadId !== sessionId || !hasValidHumanSessionMeta(session.text, sessionId)) {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  const claude = env("CLAUDE_CODE_SESSION_ID");
+  const messages = (claude || env("CODEX_THREAD_ID")) === sessionId
+    ? await sessionMessages(claude ? "claude-code" : "codex", sessionId, options)
+    : null;
+  if (!messages) {
     throw new DirectorRefusal("unreadable", "The coordinator session cannot be verified");
   }
-  return humanMessages(session.text);
+  return messages;
 }
 
 async function challenge(
@@ -348,6 +357,7 @@ async function challenge(
     return {
       tool: allowanceTool(allowance),
       allowance,
+      ...reporterOf(identity.tool),
       sessionId: identity.sessionId,
       messageId: latest.messageId,
       observedAt: latest.timestamp,
@@ -391,6 +401,7 @@ async function challenge(
     return {
       tool: allowanceTool(allowance),
       allowance,
+      ...reporterOf(identity.tool),
       sessionId: identity.sessionId,
       messageId: target.messageId,
       observedAt: target.timestamp,
@@ -408,6 +419,7 @@ async function challenge(
   return {
     tool: allowanceTool(allowance),
     allowance,
+    ...reporterOf(identity.tool),
     sessionId: identity.sessionId,
     messageId: target.messageId,
     observedAt: target.timestamp,
@@ -693,6 +705,7 @@ export async function attestOperatorLimit(
   const report = {
     tool: allowanceTool(allowance),
     allowance,
+    ...reporterOf(identity.tool),
     sessionId: identity.sessionId,
     messageId: target.messageId,
     observedAt: target.timestamp,
@@ -774,6 +787,7 @@ export async function attestOperatorLimit(
     const entry: Report = {
       tool: report.tool,
       allowance: report.allowance,
+      ...(report.reporter ? { reporter: report.reporter } : {}),
       sessionId: report.sessionId,
       messageId: report.messageId,
       observedAt: report.observedAt,
@@ -889,6 +903,7 @@ export async function attestOperatorAvailability(
       operatorLimits: [...reports.filter((item: Report) => item.allowance !== allowance), {
         tool: report.tool,
         allowance: report.allowance,
+        ...(report.reporter ? { reporter: report.reporter } : {}),
         sessionId: report.sessionId,
         messageId: report.messageId,
         observedAt: report.observedAt,
@@ -986,6 +1001,7 @@ export async function correctOperatorLimit(
         {
           tool: report.tool,
           allowance: report.allowance,
+          ...(report.reporter ? { reporter: report.reporter } : {}),
           sessionId: report.sessionId,
           messageId: report.messageId,
           observedAt: report.observedAt,
@@ -999,6 +1015,7 @@ export async function correctOperatorLimit(
         {
           tool: report.tool,
           allowance: report.allowance,
+          ...(report.reporter ? { reporter: report.reporter } : {}),
           sessionId: report.sessionId,
           messageId: report.messageId,
           observedAt: report.observedAt,
@@ -1049,7 +1066,7 @@ export async function inspectOperatorCapacity(
   if (!allowances.includes(allowance)) return { status: "unknown", invalid: true };
   const identity = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
-  if (!("record" in saved) || saved.record.coordinator.sessionId !== identity.sessionId) {
+  if (!("record" in saved) || !sameCoordinator(saved.record.coordinator, identity)) {
     return { status: "unknown", invalid: true };
   }
   if (!validWatermarks(saved.record.operatorLimitWatermarks)) {
@@ -1065,11 +1082,12 @@ export async function inspectOperatorCapacity(
   const report = reports[0];
   const kind = report.status ?? "exhausted";
   const tool = allowanceTool(allowance);
-  const allowedSessions = new Set([
-    saved.record.coordinator.sessionId,
-    ...saved.record.previousCoordinators.map((coordinator) => coordinator.sessionId),
-  ]);
-  if (!allowedSessions.has(report.sessionId)) return { status: "unknown", invalid: true };
+  const reporter = { tool: report.reporter ?? "codex" as const, sessionId: report.sessionId };
+  if (
+    ![saved.record.coordinator, ...saved.record.previousCoordinators].some((item) =>
+      sameCoordinator(item, reporter)
+    )
+  ) return { status: "unknown", invalid: true };
   try {
     const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
     if (
@@ -1078,6 +1096,7 @@ export async function inspectOperatorCapacity(
       saved.record.coordinator.invocation.digest !== call.digest
     ) return { status: "unknown", invalid: true };
     const message = await readReportMessage(
+      reporter.tool,
       report.sessionId,
       report.messageId,
       report.observedAt,
@@ -1091,7 +1110,8 @@ export async function inspectOperatorCapacity(
       return { status: "unknown", invalid: true };
     }
     if (kind === "available") {
-      const current = report.sessionId === identity.sessionId && now - at <= FIVE_MINUTES_MS;
+      const current = reporter.tool === identity.tool && report.sessionId === identity.sessionId &&
+        now - at <= FIVE_MINUTES_MS;
       return {
         status: current ? "available" : "unknown",
         kind: "available",

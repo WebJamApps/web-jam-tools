@@ -1,7 +1,12 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import { initRealRepairFixtureRepo, runRealGit } from "./support/director_repair_git.ts";
 import { directorCommand } from "../scripts/director.ts";
-import { readRun, saveRecord } from "../src/director/store.ts";
+import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import { githubQueueFacts } from "../src/director/queue_github.ts";
 import {
+  advanceRepairCheckout,
   claimPullRequestAction,
   completePrRun,
   recordOutcome,
@@ -619,5 +624,686 @@ for (
         "consumed",
         "consumed",
       ]);
+    }));
+}
+
+Deno.test("unused repair checkout releases exactly once when source advances, preserves checkout and queue order, and recovers at save boundary", () =>
+  withDirectorFixture(async (fx) => {
+    const number = 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0];
+    const olderNumber = number - 1;
+    const newerNumber = number + 1;
+    const checkoutPath = `/tmp/fix-pr-${number}`;
+    const repo = "WebJamApps/web-jam-tools";
+    await Deno.mkdir(checkoutPath); // Exclusive: never collide with an existing checkout.
+    await using _cleanup = {
+      async [Symbol.asyncDispose]() {
+        await Deno.remove(checkoutPath, { recursive: true }).catch(() => {});
+      },
+    };
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    const clock = new Date("2026-12-21T15:00:00.000Z");
+    const director = fx.options(SESSION_A, {
+      now: () => clock,
+      readAgyProcesses: () => Promise.resolve([]),
+    });
+    const repoPath = await initRealRepairFixtureRepo(fx.env(SESSION_A).HOME, repo);
+    await Deno.writeTextFile(join(repoPath, "README.md"), "base\n");
+    await runRealGit(repoPath, ["add", "README.md"]);
+    await runRealGit(repoPath, ["commit", "-m", "base"]);
+    const oldTip = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+    await runRealGit(repoPath, ["checkout", "-b", "feature-source"]);
+    await Deno.writeTextFile(join(repoPath, "feature.ts"), "export const v = 1;\n");
+    await runRealGit(repoPath, ["add", "feature.ts"]);
+    await runRealGit(repoPath, ["commit", "-m", "feature v1"]);
+    const oldHead = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+    await runRealGit(repoPath, ["checkout", "dev"]);
+    await Deno.writeTextFile(join(repoPath, "dev.txt"), "dev advance\n");
+    await runRealGit(repoPath, ["add", "dev.txt"]);
+    await runRealGit(repoPath, ["commit", "-m", "advance dev"]);
+    const newTip = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+    await runRealGit(repoPath, ["checkout", "-b", "feature-rebased", "dev"]);
+    await Deno.writeTextFile(join(repoPath, "feature.ts"), "export const v = 2;\n");
+    await runRealGit(repoPath, ["add", "feature.ts"]);
+    await runRealGit(repoPath, ["commit", "-m", "rebased feature v2"]);
+    const newHead = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+    await runRealGit(repoPath, ["checkout", "dev"]);
+    await runRealGit(repoPath, ["branch", "-D", "feature-source", "feature-rebased"]);
+    // Create the real isolated repair worktree at checkoutPath on fix-pr/<number> at oldHead.
+    await Deno.remove(checkoutPath);
+    await runRealGit(repoPath, [
+      "worktree",
+      "add",
+      "-b",
+      `fix-pr/${number}`,
+      checkoutPath,
+      oldHead,
+    ]);
+
+    const mkPr = (num: number, headSha: string, baseSha: string, branch: string) => ({
+      repository: repo,
+      number: num,
+      title: `PR ${num}`,
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      headBranch: branch,
+      head: headSha,
+      base: baseSha,
+      baseBranch: "dev",
+    });
+    let currentHead = oldHead;
+    let currentTip = oldTip;
+    const allPrs = () => [
+      mkPr(olderNumber, newHead, newTip, "older-feature"),
+      mkPr(number, currentHead, oldTip, "feature"),
+      mkPr(newerNumber, newHead, newTip, "newer-feature"),
+    ];
+    const pullRequests = {
+      open: () => Promise.resolve(allPrs()),
+      read: (_r: string, n: number) => Promise.resolve(allPrs().find((p) => p.number === n)!),
+      baseTip: () => Promise.resolve(currentTip),
+      compare: (_r: string, left: string, right: string) =>
+        Promise.resolve({
+          base_commit: { sha: left },
+          merge_base_commit: { sha: left === oldTip || right === newHead ? left : oldTip },
+          status: left === right ? "identical" : "ahead",
+        }),
+    };
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PR queue" }, director);
+    await refreshPullRequestRun(run.runId, pullRequests, director);
+
+    // Reserve clean checkout via real git + verifiedPrCheckout (no worker launched).
+    const initialSource = {
+      pullRequests,
+      inspect: (_r: string, n: number) => {
+        const pr = allPrs().find((p) => p.number === n)!;
+        return Promise.resolve({
+          pullRequest: pr,
+          currentBaseTip: currentTip,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: {
+            head: pr.head,
+            baseBranch: "dev",
+            baseTip: currentTip,
+            reportedBase: pr.base,
+            reportedBaseState: pr.base === currentTip ? "current" as const : "ancestor" as const,
+            state: pr.head === oldHead ? "behind" as const : "current" as const,
+          },
+          version: {
+            head: pr.head,
+            baseBranch: "dev",
+            baseTip: currentTip,
+            state: "not-applicable" as const,
+          },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head: pr.head,
+            baseBranch: "dev",
+            baseTip: currentTip,
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        });
+      },
+    };
+    const claimId = crypto.randomUUID();
+    await reserveRepairCheckout(run.runId, {
+      id: claimId,
+      repository: repo,
+      number,
+      head: oldHead,
+      headBranch: "feature",
+      baseBranch: "dev",
+      baseTip: oldTip,
+      path: checkoutPath,
+      status: "reserved",
+    }, director);
+    const { verifyRepairCheckout } = await import("../src/director/repair_checkout.ts");
+    const savedDigest = await verifyRepairCheckout(repo, number, checkoutPath, oldHead, director);
+    await advanceRepairCheckout(run.runId, claimId, "reserved", "created", savedDigest, director);
+
+    // Simulate restart hold plus an unrelated PR hold that MUST stay intact.
+    const unrelatedHold = `pr:${repo.toLowerCase()}#999999999`;
+    const beforeAdvance = await readRun(run.runId, director);
+    assert("record" in beforeAdvance);
+    beforeAdvance.record.recoveryHolds = [`pr:${repo.toLowerCase()}#${number}`, unrelatedHold];
+    await saveRecord(beforeAdvance.record, director);
+
+    // Advance source head (rebased onto newTip -> now current with dev).
+    currentHead = newHead;
+    currentTip = newTip;
+
+    const fakeGhFacts = (
+      pr: Parameters<typeof githubQueueFacts>[0],
+      baseTip: string,
+      record: Parameters<typeof githubQueueFacts>[2],
+      home: string,
+      _run?: Parameters<typeof githubQueueFacts>[4],
+      stoppedCheckout?: string,
+      claimedCheckout?: string,
+      stoppedRepairCheckout?: string,
+      claimedCheckoutHead?: string,
+    ) =>
+      githubQueueFacts(
+        pr,
+        baseTip,
+        record,
+        home,
+        async (command, args, cwd) => {
+          if (command === "git") {
+            const result = await new Deno.Command("git", {
+              args,
+              cwd,
+              stdin: "null",
+              stdout: "piped",
+              stderr: "null",
+            }).output();
+            return { code: result.code, stdout: new TextDecoder().decode(result.stdout) };
+          }
+          if (args[0] === "pr" && args[1] === "view") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                number: pr.number,
+                state: "OPEN",
+                headRefOid: pr.head,
+                headRefName: pr.headBranch,
+                headRepository: { nameWithOwner: pr.headRepository },
+                baseRefName: pr.baseBranch,
+                baseRefOid: pr.base,
+                mergeable: "MERGEABLE",
+                statusCheckRollup: [{
+                  __typename: "CheckRun",
+                  status: "COMPLETED",
+                  conclusion: "SUCCESS",
+                }],
+                reviews: [],
+                comments: [],
+              }),
+            };
+          }
+          if (args[0] === "api" && args[1].includes("/compare/")) {
+            const pair = args[1].split("/compare/")[1];
+            const [left] = pair.split("...");
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                base_commit: { sha: left },
+                merge_base_commit: { sha: left },
+                status: "ahead",
+              }),
+            };
+          }
+          if (args[0] === "api" && args[1] === `repos/${repo}`) {
+            return { code: 0, stdout: JSON.stringify({ permissions: { push: true } }) };
+          }
+          throw new Error(`unexpected command ${command} ${args.join(" ")}`);
+        },
+        stoppedCheckout,
+        claimedCheckout,
+        stoppedRepairCheckout,
+        claimedCheckoutHead,
+      );
+
+    // 1. Interruption BEFORE save rename leaves reservation intact and releases 0 times.
+    let crashedBeforeRename = false;
+    const interruptDirector = fx.options(SESSION_A, {
+      now: () => clock,
+      readAgyProcesses: () => Promise.resolve([]),
+      beforeRename: () => {
+        if (!crashedBeforeRename) {
+          crashedBeforeRename = true;
+          return Promise.reject(new Error("simulated crash before rename"));
+        }
+        return Promise.resolve();
+      },
+    });
+    const reconcileSource = githubQueueSource(
+      run.runId,
+      director,
+      pullRequests,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      true,
+      fakeGhFacts,
+      Deno.realPath,
+      claimId,
+    );
+    // Exercise the installed process reader with a harmless local stand-in.
+    const stub = join(fx.root, "agy");
+    await Deno.writeTextFile(stub, "#!/bin/bash\nread -r -t 60 line\n", { mode: 0o700 });
+    const child = new Deno.Command(stub, { cwd: checkoutPath, stdin: "piped" }).spawn();
+    try {
+      await assertRejects(
+        () =>
+          directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+            director: fx.options(SESSION_A, { now: () => clock }),
+            queueSource: reconcileSource,
+          }),
+        Error,
+        "worker process is active",
+      );
+    } finally {
+      await child.stdin.close();
+      await child.status;
+    }
+    const approved = await readRun(run.runId, director);
+    assert("record" in approved);
+    approved.record.approvals.push({
+      id: crypto.randomUUID(),
+      action: "force-push",
+      scope: "force-push",
+      target: [repo + "#" + number, "feature", oldHead, "f".repeat(40), oldTip].join(" "),
+      sessionId: SESSION_A,
+      recordedAt: clock.toISOString(),
+      consumedAt: clock.toISOString(),
+    });
+    await saveRecord(approved.record, director);
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+          director: interruptDirector,
+          queueSource: reconcileSource,
+        }),
+      Error,
+      "simulated crash before rename",
+    );
+    const afterCrash = await readRun(run.runId, director);
+    assert("record" in afterCrash);
+    assertEquals(afterCrash.record.repairCheckouts?.[0].status, "created");
+    assertEquals(afterCrash.record.repairCheckouts?.[0].release, undefined);
+    assertEquals(afterCrash.record.recoveryHolds, [
+      `pr:${repo.toLowerCase()}#${number}`,
+      unrelatedHold,
+    ]);
+
+    // 2. Reconcile twice -> exactly 1 release; second call finds saved result without rewriting.
+    let releases = 0;
+    const first = await directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+      director,
+      queueSource: reconcileSource,
+    }) as { status: string; released: boolean; head: string; baseTip: string; claimId: string };
+    if (first.released) releases++;
+    assertEquals(first.status, "released");
+    assertEquals(first.released, true);
+    assertEquals(first.head, newHead);
+    assertEquals(first.baseTip, newTip);
+    const stateAfterFirst = await Deno.readTextFile(runPaths(run.runId, director).state);
+
+    const second = await directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+      director,
+      queueSource: reconcileSource,
+    }) as { status: string; released: boolean; head: string; baseTip: string; claimId: string };
+    if (second.released) releases++;
+    assertEquals(second.status, "released");
+    assertEquals(second.released, false);
+    assertEquals(second.head, newHead);
+    assertEquals(second.baseTip, newTip);
+    assertEquals(releases, 1);
+    const stateAfterSecond = await Deno.readTextFile(runPaths(run.runId, director).state);
+    assertEquals(stateAfterSecond, stateAfterFirst);
+
+    // Inspect saved record: outcome on original attempt, unrelated hold preserved, queue order kept.
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(saved.record.repairCheckouts?.length, 1);
+    assertEquals(saved.record.repairCheckouts?.[0].status, "cancelled");
+    assertEquals(saved.record.repairCheckouts?.[0].release?.reason, "source-head-changed");
+    assertEquals(saved.record.repairCheckouts?.[0].release?.observedHead, newHead);
+    assertEquals(saved.record.repairCheckouts?.[0].release?.observedBaseTip, newTip);
+    assertEquals(saved.record.recoveryHolds, [unrelatedHold]);
+    assertEquals(
+      saved.record.pullRequests?.map((item) => item.pullRequest.number),
+      [olderNumber, number, newerNumber],
+    );
+
+    // Original checkout on disk is preserved unchanged at oldHead.
+    assertEquals(await runRealGit(checkoutPath, ["rev-parse", "HEAD"]), oldHead);
+    assertEquals(
+      await runRealGit(checkoutPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+      `fix-pr/${number}`,
+    );
+    assertEquals(
+      await Deno.readTextFile(join(checkoutPath, "feature.ts")),
+      "export const v = 1;\n",
+    );
+
+    // Queue reassessment returns the updated PR straight to "review" in queue order!
+    const normalQueueSource = githubQueueSource(
+      run.runId,
+      director,
+      pullRequests,
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      false,
+      fakeGhFacts,
+    );
+    const queue = await refreshReviewQueue(run.runId, normalQueueSource, undefined, director);
+    assertEquals(
+      queue.items.map((item) => [item.number, item.action]),
+      [[olderNumber, "review"], [number, "review"], [newerNumber, "review"]],
+    );
+    // Keep unused helper reference clear.
+    void initialSource;
+  }));
+
+for (
+  const deniedCase of [
+    "second-owner-assignment",
+    "second-owner-checkout",
+    "wrong-coordinator",
+    "possible-launch-codex",
+    "possible-launch-claude",
+    "possible-launch-agy",
+    "possible-launch-process",
+    "consumed-claim",
+    "changed-index",
+    "separate-patch-sibling",
+    "separate-patch-checkpoint",
+    "local-edits-unstaged",
+    "local-edits-untracked",
+    "local-edits-commit",
+    "pending-write-review-post",
+    "pending-write-force-push",
+    "pending-write-comment-file",
+    "unreadable-checkout",
+    "unreadable-remote-read",
+    "unreadable-remote-basetip",
+    "unreadable-remote-inspect",
+    "remote-blocked-assessment",
+  ] as const
+) {
+  Deno.test(`unused repair checkout release denies or fails closed (${deniedCase})`, () =>
+    withDirectorFixture(async (fx) => {
+      const number = 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0];
+      const checkoutPath = `/tmp/fix-pr-${number}`;
+      const siblingPatch = `/tmp/fix-pr-${number}-review.patch`;
+      const siblingComment = `/tmp/fix-pr-${number}-comment.md`;
+      const repo = "WebJamApps/web-jam-tools";
+      await Deno.mkdir(checkoutPath);
+      await using _cleanup = {
+        async [Symbol.asyncDispose]() {
+          await Deno.remove(checkoutPath, { recursive: true }).catch(() => {});
+          await Deno.remove(siblingPatch).catch(() => {});
+          await Deno.remove(siblingComment).catch(() => {});
+        },
+      };
+      await fx.session(SESSION_A);
+      await fx.invocation(SESSION_A, "prs web-jam-tools");
+      let agyProcs: Array<{ pid: number; cwd?: string }> = [];
+      const director = fx.options(SESSION_A, {
+        readAgyProcesses: () => Promise.resolve(agyProcs),
+      });
+      const repoPath = await initRealRepairFixtureRepo(fx.env(SESSION_A).HOME, repo);
+      await Deno.writeTextFile(join(repoPath, "a.ts"), "export const a = 1;\n");
+      await runRealGit(repoPath, ["add", "a.ts"]);
+      await runRealGit(repoPath, ["commit", "-m", "init"]);
+      const oldTip = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+      await runRealGit(repoPath, ["checkout", "-b", "src"]);
+      await Deno.writeTextFile(join(repoPath, "b.ts"), "export const b = 1;\n");
+      await runRealGit(repoPath, ["add", "b.ts"]);
+      await runRealGit(repoPath, ["commit", "-m", "head1"]);
+      const oldHead = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+      await Deno.writeTextFile(join(repoPath, "b.ts"), "export const b = 2;\n");
+      await runRealGit(repoPath, ["add", "b.ts"]);
+      await runRealGit(repoPath, ["commit", "-m", "head2"]);
+      const newHead = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+      await runRealGit(repoPath, ["checkout", "dev"]);
+      await runRealGit(repoPath, ["branch", "-D", "src"]);
+      await Deno.remove(checkoutPath);
+      await runRealGit(
+        repoPath,
+        ["worktree", "add", "-b", `fix-pr/${number}`, checkoutPath, oldHead],
+      );
+
+      const oldPr = {
+        repository: repo,
+        number,
+        title: "PR",
+        state: "open" as const,
+        draft: false,
+        owner: "author",
+        headRepository: repo,
+        headBranch: "feature",
+        head: oldHead,
+        base: oldTip,
+        baseBranch: "dev",
+      };
+      const newPr = { ...oldPr, head: newHead };
+      const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+      await refreshPullRequestRun(run.runId, {
+        open: () => Promise.resolve([oldPr]),
+        read: () => Promise.resolve(oldPr),
+        baseTip: () => Promise.resolve(oldTip),
+      }, director);
+      const claimId = crypto.randomUUID();
+      await reserveRepairCheckout(run.runId, {
+        id: claimId,
+        repository: repo,
+        number,
+        head: oldHead,
+        headBranch: "feature",
+        baseBranch: "dev",
+        baseTip: oldTip,
+        path: checkoutPath,
+        status: "reserved",
+      }, director);
+      const { verifyRepairCheckout } = await import("../src/director/repair_checkout.ts");
+      const digest = await verifyRepairCheckout(repo, number, checkoutPath, oldHead, director);
+      await advanceRepairCheckout(run.runId, claimId, "reserved", "created", digest, director);
+
+      let caller = director;
+      const stored = await readRun(run.runId, director);
+      assert("record" in stored);
+      if (deniedCase === "second-owner-assignment" || deniedCase === "second-owner-checkout") {
+        await fx.session(SESSION_B);
+        await fx.invocation(SESSION_B, "urgent issues web-jam-tools");
+        const otherDir = fx.options(SESSION_B);
+        const otherRun = await startRun(
+          { kind: "urgent", repository: repo, goal: "Other" },
+          otherDir,
+        );
+        const otherSaved = await readRun(otherRun.runId, otherDir);
+        assert("record" in otherSaved);
+        if (deniedCase === "second-owner-assignment") {
+          otherSaved.record.assignments.push({
+            key: `pr:${repo}#${number}`,
+            repository: repo,
+            number,
+            targetKind: "pr",
+            skill: "fix-pr",
+            worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+            status: "intended",
+            handoffs: [{ id: crypto.randomUUID(), intendedAt: new Date().toISOString() }],
+            pullRequest: { number },
+            worktree: checkoutPath,
+            prAction: {
+              head: oldHead,
+              baseBranch: "dev",
+              baseTip: oldTip,
+              promptDigest: "f".repeat(64),
+              worktree: checkoutPath,
+              worktreeDigest: digest,
+              action: "repair-base",
+              reviewer: "Astra",
+            },
+          });
+        } else {
+          otherSaved.record.repairCheckouts = [{
+            id: crypto.randomUUID(),
+            repository: repo,
+            number,
+            head: oldHead,
+            baseBranch: "dev",
+            baseTip: oldTip,
+            path: checkoutPath,
+            status: "reserved",
+          }];
+        }
+        await saveRecord(otherSaved.record, otherDir);
+      } else if (deniedCase === "wrong-coordinator") {
+        await fx.session(SESSION_B);
+        await fx.invocation(SESSION_B, "prs web-jam-tools");
+        caller = fx.options(SESSION_B, { readAgyProcesses: () => Promise.resolve([]) });
+      } else if (
+        deniedCase === "possible-launch-codex" ||
+        deniedCase === "possible-launch-claude" ||
+        deniedCase === "possible-launch-agy"
+      ) {
+        const worker = deniedCase === "possible-launch-codex"
+          ? { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" }
+          : deniedCase === "possible-launch-claude"
+          ? {
+            tool: "claude-code" as const,
+            model: "claude-sonnet-5-5",
+            effort: "high",
+            ultracode: false,
+          }
+          : { tool: "agy" as const, model: "gemini-4-hydrogen-high", effort: "high" };
+        stored.record.assignments.push({
+          key: `pr:${repo}#${number}`,
+          repository: repo,
+          number,
+          targetKind: "pr",
+          skill: "fix-pr",
+          worker,
+          status: "intended",
+          handoffs: [{ id: crypto.randomUUID(), intendedAt: new Date().toISOString() }],
+          pullRequest: { number },
+          worktree: checkoutPath,
+          prAction: {
+            head: oldHead,
+            baseBranch: "dev",
+            baseTip: oldTip,
+            promptDigest: "f".repeat(64),
+            worktree: checkoutPath,
+            worktreeDigest: digest,
+            action: "repair-base",
+            reviewer: "Astra",
+          },
+        });
+        await saveRecord(stored.record, director);
+      } else if (deniedCase === "possible-launch-process") {
+        agyProcs = [{ pid: 999999, cwd: checkoutPath }];
+      } else if (deniedCase === "consumed-claim") {
+        stored.record.repairCheckouts![0].status = "consumed";
+        await saveRecord(stored.record, director);
+      } else if (deniedCase === "changed-index") {
+        // Stage a change in index then restore working tree so ONLY the index differs from HEAD.
+        await Deno.writeTextFile(join(checkoutPath, "b.ts"), "export const b = 99;\n");
+        await runRealGit(checkoutPath, ["add", "b.ts"]);
+        await Deno.writeTextFile(join(checkoutPath, "b.ts"), "export const b = 1;\n");
+      } else if (deniedCase === "separate-patch-sibling") {
+        await Deno.writeTextFile(siblingPatch, "diff --git a/b.ts b/b.ts\n");
+      } else if (deniedCase === "separate-patch-checkpoint") {
+        const cpDir = join(runPaths(run.runId, director).dir, "checkpoints", `fix-pr-${number}`);
+        await Deno.mkdir(cpDir, { recursive: true });
+        await Deno.writeTextFile(join(cpDir, "review.patch"), "diff --git a/b.ts b/b.ts\n");
+      } else if (deniedCase === "local-edits-unstaged") {
+        await Deno.writeTextFile(join(checkoutPath, "b.ts"), "export const b = 42;\n");
+      } else if (deniedCase === "local-edits-untracked") {
+        await Deno.writeTextFile(join(checkoutPath, "notes.ts"), "export const n = 1;\n");
+      } else if (deniedCase === "local-edits-commit") {
+        await Deno.writeTextFile(join(checkoutPath, "c.ts"), "export const c = 1;\n");
+        await runRealGit(checkoutPath, ["add", "c.ts"]);
+        await runRealGit(checkoutPath, ["commit", "-m", "local unpublished commit"]);
+      } else if (deniedCase === "pending-write-review-post") {
+        stored.record.reviewPosts = [{
+          key: `pr:${repo}#${number}`,
+          handoffId: crypto.randomUUID(),
+          sessionId: SESSION_A,
+          reviewer: "Codex — GPT-6.3 Astra",
+          head: oldHead,
+          baseBranch: "dev",
+          baseTip: oldTip,
+          bodyDigest: "e".repeat(64),
+          status: "posting",
+        }];
+        await saveRecord(stored.record, director);
+      } else if (deniedCase === "pending-write-force-push") {
+        stored.record.approvals.push({
+          id: crypto.randomUUID(),
+          action: "force-push",
+          target: `${repo}#${number} feature ${oldHead}`,
+          scope: "force-push",
+          sessionId: SESSION_A,
+          recordedAt: new Date().toISOString(),
+        });
+        await saveRecord(stored.record, director);
+      } else if (deniedCase === "pending-write-comment-file") {
+        await Deno.writeTextFile(siblingComment, "Prepared comment\n");
+      } else if (deniedCase === "unreadable-checkout") {
+        await Deno.remove(checkoutPath, { recursive: true });
+      }
+
+      const stateBefore = await Deno.readTextFile(runPaths(run.runId, director).state);
+      const source = {
+        pullRequests: {
+          open: () => Promise.resolve([newPr]),
+          read: () =>
+            deniedCase === "unreadable-remote-read"
+              ? Promise.reject(new Error("GitHub 503"))
+              : Promise.resolve(newPr),
+          baseTip: () =>
+            deniedCase === "unreadable-remote-basetip"
+              ? Promise.reject(new Error("base tip unreadable"))
+              : Promise.resolve(oldTip),
+        },
+        inspect: () => {
+          if (deniedCase === "unreadable-remote-inspect") {
+            return Promise.reject(new Error("inspect failed"));
+          }
+          return Promise.resolve({
+            pullRequest: newPr,
+            currentBaseTip: oldTip,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+            branch: {
+              head: newHead,
+              baseBranch: "dev",
+              baseTip: oldTip,
+              reportedBase: oldTip,
+              reportedBaseState: "current" as const,
+              state: deniedCase === "remote-blocked-assessment"
+                ? "unknown" as const
+                : "current" as const,
+            },
+            version: {
+              head: newHead,
+              baseBranch: "dev",
+              baseTip: oldTip,
+              state: "not-applicable" as const,
+            },
+            review: {
+              findings: { reviews: [], comments: [] },
+              head: newHead,
+              baseBranch: "dev",
+              baseTip: oldTip,
+              reviewedHead: "",
+              reviewedBaseTip: "",
+              reviewer: "",
+              independent: null,
+              checks: "passed" as const,
+              mergeable: "clean" as const,
+            },
+          });
+        },
+      };
+
+      await assertRejects(() =>
+        directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+          director: caller,
+          queueSource: source,
+        })
+      );
+      const stateAfter = await Deno.readTextFile(runPaths(run.runId, director).state);
+      assertEquals(stateAfter, stateBefore);
     }));
 }

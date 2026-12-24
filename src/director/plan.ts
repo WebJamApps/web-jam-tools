@@ -44,6 +44,13 @@ export interface PlanEvidence {
   pendingReasons?: Record<string, string>;
   /** Actual cause when no terminal place is currently available (local job, uncertain launch, etc.). */
   waitPlaceDetail?: string;
+  /** Per-allowance fit diagnostics (shortfall window/figures, unsized competing claims, missing evidence). */
+  allowanceDiagnostics?: Partial<
+    Record<
+      NonNullable<Assignment["allowance"]>,
+      import("./terminal_capacity.ts").AllowanceFitEvaluation
+    >
+  >;
   /** Read-only map of issues currently owned by another Director run. */
   ownedByOtherRun?: Record<string, string>;
 }

@@ -27,8 +27,11 @@
 #       [--test-plan TEXT | --test-plan-file PATH] \
 #       [--test-evidence TEXT | --test-evidence-file PATH] [--screenshots TEXT]
 #
+#   --director-handoff  A standalone Codex author can release a newly opened draft to Director.
+#                   Requires a guarded push first. Verifies the remote and records the publication
+#                   in the local Git directory. Cannot be combined with --update.
 #   --author        Required on Claude Code. e.g. "Claude Code — Opus", "agy — Gemini Flash",
-#                   "Claude Code — Sonnet 5.5". Lands in the footer so Josh can track per-model
+#                   "Claude Code — Sonnet 5.6". Lands in the footer so Josh can track per-model
 #                   quality. MUST name a model on the ROSTER list maintained near
 #                   the top of this script (web-jam-tools#190) — models routinely
 #                   confabulate their own checkpoint name (JaMmusic#1212: a Gemini
@@ -170,13 +173,16 @@ usage() {
 # The actual, currently-running WebJamApps model roster. Easy to extend: add a
 # line. Entries print verbatim in refusal messages; matching against --author
 # strips a leading "Claude " (see author_roster_check) because the caller
-# format is "<tool> — <model>" (e.g. "Claude Code — Sonnet 5.5" — the tool name
+# format is "<tool> — <model>" (e.g. "Claude Code — Sonnet 5.6" — the tool name
 # already says "Claude", so the model half doesn't repeat it).
 ROSTER=(
   "Gemini Hydrogen"
   "Gemini Neon"
   "Gemini Carbon"
+  # Sonnet is versioned because the two releases rank differently: 5.5 signs agy work and
+  # earlier Claude Code work, 5.6 signs Claude Code work only (web-jam-tools#2475).
   "Claude Sonnet 5.5"
+  "Claude Sonnet 5.6"
   "Claude Haiku 5.5"
   # Unversioned on purpose (Josh, 2026-07-26): the roster exists to stop a
   # model confabulating its checkpoint, and Opus ships new checkpoints faster
@@ -199,7 +205,7 @@ MATCHED_AUTHOR_MODEL=""
 PR_MODEL_LABEL=""
 
 author_roster_check() {
-  local author="$1" entry needle
+  local author="$1" entry needle rest
   # Unversioned/substring roster entries ("Gemini Hydrogen", "Gemini Carbon", "Claude Sonnet 5.5")
   # would otherwise substring-match low or medium display names, so an author naming a low, medium
   # or xhigh effort level is refused before the match runs (web-jam-tools#1202, web-jam-tools#1465).
@@ -213,6 +219,11 @@ author_roster_check() {
   for entry in "${ROSTER[@]}"; do
     needle="${entry#Claude }"
     if printf '%s' "$author" | grep -qF "$needle"; then
+      # A versioned name must end where its version ends: "Sonnet 5.60" is not "Sonnet 5.6".
+      rest="${author#*"$needle"}"
+      [[ "$needle" =~ [0-9]$ && "$rest" =~ ^[[:alnum:].-] ]] && continue
+      # agy has no Sonnet 5.6, so only a Claude Code signature can carry it.
+      [[ "$entry" = "Claude Sonnet 5.6" && "$author" != "Claude Code — "* ]] && continue
       MATCHED_AUTHOR_MODEL="$entry"
       # Use the very roster entry that accepted the signing author, never the issue's label.
       case "$entry" in
@@ -225,7 +236,7 @@ author_roster_check() {
         "Gemini Carbon") PR_MODEL_LABEL="Carbon" ;;
         "GPT-6.2 Sol") PR_MODEL_LABEL="Sol" ;;
         "GPT-6.3 Astra") PR_MODEL_LABEL="Astra" ;;
-        "Claude Sonnet 5.5") PR_MODEL_LABEL="Sonnet" ;;
+        "Claude Sonnet 5.5" | "Claude Sonnet 5.6") PR_MODEL_LABEL="Sonnet" ;;
         "Claude Opus") PR_MODEL_LABEL="Opus" ;;
         *) PR_MODEL_LABEL="" ;;
       esac
@@ -262,10 +273,14 @@ NO_CLOSE_REASON=""
 HAS_NO_CLOSE_REASON=0
 NO_CLOSE_REASON_FILE=""
 DRY_RUN=0
+DIRECTOR_HANDOFF=0
 UPDATE=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --director-handoff)
+      DIRECTOR_HANDOFF=1
+      shift 1 ;;
     --local-step)
       LOCAL_STEP=1
       shift 1 ;;
@@ -1060,8 +1075,25 @@ set_issue_status_in_review() {
 }
 
 # --- push, then either open a new draft PR or update the existing one (web-jam-tools#236) ---
-echo "Pushing branch '$BRANCH' to origin..."
-git push -u origin HEAD
+if [ "$DIRECTOR_HANDOFF" -eq 1 ]; then
+  if [ "$UPDATE" -ne 0 ] || [[ ! "${CODEX_THREAD_ID:-}" =~ ^[a-f0-9-]{36}$ ]] ||
+    [[ "$AUTHOR" != "Codex — "* ]]; then
+    echo "ERROR: --director-handoff requires a new draft from a Codex session." >&2
+    exit 1
+  fi
+  DRAFT_HEAD="$(git rev-parse --verify HEAD)"
+  DRAFT_REF="refs/heads/$BRANCH"
+  DRAFT_DIR="$(git rev-parse --absolute-git-dir)"
+  DRAFT_RECORD="$DRAFT_DIR/director-draft-$DRAFT_HEAD"
+  PUBLISHED="$(git ls-remote --exit-code --heads origin "$DRAFT_REF")"
+  if [ "$PUBLISHED" != "$DRAFT_HEAD"$'\t'"$DRAFT_REF" ] || [ -e "$DRAFT_RECORD" ] || [ -L "$DRAFT_RECORD" ]; then
+    echo "ERROR: handoff needs a matching published branch and no previous receipt." >&2
+    exit 1
+  fi
+else
+  echo "Pushing branch '$BRANCH' to origin..."
+  git push -u origin HEAD
+fi
 
 if [ "$UPDATE" -eq 1 ]; then
   echo "Looking up the existing PR for branch '$BRANCH'..."
@@ -1135,5 +1167,21 @@ else
     exit 1
   fi
   echo "  model label: $PR_MODEL_LABEL"
+  if [ "$DIRECTOR_HANDOFF" -eq 1 ]; then
+    if ! DRAFT_STATUS="$(git status --porcelain --untracked-files=all)" ||
+      [ "$(git rev-parse HEAD)" != "$DRAFT_HEAD" ] ||
+      [ "$(git symbolic-ref HEAD)" != "$DRAFT_REF" ] || [ -n "$DRAFT_STATUS" ] ||
+      [ "$(git ls-remote --exit-code --heads origin "$DRAFT_REF")" != "$PUBLISHED" ]; then
+      echo "ERROR: draft opened but the branch changed. Director handoff withheld." >&2
+      exit 1
+    fi
+    # The matching native result must occur in the author's final, completed turn.
+    DRAFT_TEMP="$(mktemp "$DRAFT_DIR/.handoff.XXXXXXXXXXXXXXXX")"
+    DRAFT_MARKER="Director handoff $PR_URL $BRANCH $DRAFT_HEAD ${DRAFT_TEMP##*.}"
+    printf '%s\n%s\n' "$CODEX_THREAD_ID" "$DRAFT_MARKER" > "$DRAFT_TEMP"
+    ln -T "$DRAFT_TEMP" "$DRAFT_RECORD"
+    unlink "$DRAFT_TEMP"
+    echo "$DRAFT_MARKER"
+  fi
   echo "Josh reviews the diff and flips draft -> ready on GitHub."
 fi

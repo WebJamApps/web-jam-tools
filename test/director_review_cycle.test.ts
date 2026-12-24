@@ -200,7 +200,9 @@ Deno.test("review findings lead to repair, verification and independent repeat r
     await assertRejects(() =>
       finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options)
     );
-    await recordAnswer(run.runId, "question", "Proceed", options);
+    await fixture.shown(SESSION_A, "Needs a decision");
+    const reply = await fixture.human(SESSION_A, "Proceed");
+    await recordAnswer(run.runId, "question", reply, options);
     baseBranch = "release";
     await assertRejects(() =>
       finishPrHandoff(run.runId, repair.key, repair.handoffId, source, options)

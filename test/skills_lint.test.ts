@@ -604,3 +604,19 @@ Deno.test("skills/fix-pr/SKILL.md lints clean: it names Claude Code and Codex ma
   assertEquals(result.violations, []);
   assert(result.valid);
 });
+
+Deno.test("fix-pr entry paths lint without treating Director as a model (web-jam-tools#2431)", () => {
+  const fixture = `---
+name: fix-pr
+description: Repair a pull request.
+---
+
+# fix-pr
+
+Claude Code, agy and Codex follow Director's "Continuing a delegated repair" for an assignment.
+For a standalone call run \`fix-pr:resolve-target --from-session\` first.
+`;
+  const result = lintSkillMarkdown(fixture, "fix-pr/SKILL.md");
+  assertEquals(result.violations, []);
+  assert(result.valid);
+});

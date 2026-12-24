@@ -12,6 +12,8 @@ import type { RecoverySources } from "./recovery.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
 import { readCodexIdentity } from "../shared/codex_running_model.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
+import { type PrAttributionSource, stoppedDraftCheckout } from "./pr_attribution.ts";
+import { type DraftAuthorProof, verifyDraftAuthor } from "./draft_author.ts";
 import { worktreeFingerprint } from "./progress.ts";
 
 export interface StoppedCheckoutProof {
@@ -33,6 +35,8 @@ export function githubQueueSource(
   /** Only the reconciliation command may inspect the specified stale created claim. */
   staleCheckoutId?: string,
   stoppedProof?: StoppedCheckoutProof,
+  verifyCheckout: typeof verifyRepairCheckout = verifyRepairCheckout,
+  attribution?: PrAttributionSource,
 ): QueueSource {
   return {
     pullRequests,
@@ -164,7 +168,7 @@ export function githubQueueSource(
         ) {
           try {
             ownCreating = /^[0-9a-f]{64}$/i.test(
-              await verifyRepairCheckout(
+              await verifyCheckout(
                 repository,
                 number,
                 checkout.claim.path,
@@ -174,8 +178,61 @@ export function githubQueueSource(
             );
           } catch { /* Interrupted or foreign checkouts remain owned. */ }
         }
+        let ownStaleCheckout = false;
+        let staleCheckoutPath: string | undefined;
+        if (
+          allowOwnPrClaim && !owners.length && !!staleCheckoutId && checkout?.runId === runId &&
+          checkout.claim.id === staleCheckoutId && checkout.claim.head !== pullRequest.head &&
+          (checkout.claim.headBranch === undefined ||
+            checkout.claim.headBranch === pullRequest.headBranch) &&
+          pullRequest.draft === (checkout.claim.draft === true) &&
+          checkout.claim.baseBranch === pullRequest.baseBranch
+        ) {
+          if (["reserved", "fetching"].includes(checkout.claim.status)) {
+            ownStaleCheckout = true;
+          } else if (checkout.claim.status === "created" && checkout.claim.digest) {
+            try {
+              if (
+                await verifyCheckout(
+                  repository,
+                  number,
+                  checkout.claim.path,
+                  checkout.claim.head,
+                  options,
+                ) === checkout.claim.digest
+              ) {
+                ownStaleCheckout = true;
+                staleCheckoutPath = checkout.claim.path;
+              }
+            } catch { /* Changed or unreadable checkouts remain owned. */ }
+          } else if (checkout.claim.status === "creating") {
+            try {
+              if (
+                /^[0-9a-f]{64}$/i.test(
+                  await verifyCheckout(
+                    repository,
+                    number,
+                    checkout.claim.path,
+                    checkout.claim.head,
+                    options,
+                  ),
+                )
+              ) {
+                ownStaleCheckout = true;
+                staleCheckoutPath = checkout.claim.path;
+              }
+            } catch {
+              try {
+                await Deno.lstat(checkout.claim.path);
+              } catch (error) {
+                if (error instanceof Deno.errors.NotFound) ownStaleCheckout = true;
+              }
+            }
+          }
+        }
         const owned = owners.length > 0 && !ownClaim ||
-          checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating;
+          checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating &&
+            !ownStaleCheckout;
         let stoppedCheckout: string | undefined;
         let verifiedAuthorHead = false;
         const completedAuthors = allRuns.flatMap((item) =>
@@ -215,7 +272,25 @@ export function githubQueueSource(
             )
             : []
         );
-        if (!owned && completedRepairs.length) {
+        const releasedUnused = allRuns.flatMap((item) =>
+          "record" in item
+            ? (item.record.repairCheckouts ?? []).filter((claim) =>
+              claim.repository.toLowerCase() === repository.toLowerCase() &&
+              claim.number === number && !!claim.digest &&
+              ((claim.status === "cancelled" &&
+                claim.release?.reason === "source-head-changed") ||
+                (claim.status === "consumed" &&
+                  item.record.prRecoveryDecisions?.some((decision) =>
+                    decision.decision === "unused-repair-released" &&
+                    decision.repository.toLowerCase() === repository.toLowerCase() &&
+                    decision.number === number && decision.head === claim.head &&
+                    decision.baseBranch === claim.baseBranch &&
+                    decision.baseTip === claim.baseTip
+                  )))
+            )
+            : []
+        );
+        if (!owned && (completedRepairs.length || releasedUnused.length)) {
           const paths = new Set<string>();
           for (const former of completedRepairs) {
             try {
@@ -227,6 +302,20 @@ export function githubQueueSource(
                 }
               }
             } catch { /* Unverifiable checkouts remain owned. */ }
+          }
+          for (const unused of releasedUnused) {
+            try {
+              const digest = await verifyCheckout(
+                repository,
+                number,
+                unused.path,
+                unused.head,
+                options,
+              );
+              if (digest === unused.digest) {
+                paths.add(await realPath(unused.path));
+              }
+            } catch { /* Modified or absent preserved checkouts are not exempted. */ }
           }
           if (paths.size === 1) stoppedRepairCheckout = [...paths][0];
           else verifiedRepairHead = false;
@@ -276,7 +365,71 @@ export function githubQueueSource(
         ) {
           throw new BranchCheckError("repairCheckoutBaseChanged");
         }
-        const draftVerified = verifiedAuthorHead || verifiedRepairHead ||
+        // A repair may supersede the head, but the original checkout must still be at
+        // the released revision. The receipt can only exempt that checkout.
+        const historical = allRuns.flatMap((item) =>
+          "record" in item
+            ? (item.record.repairCheckouts ?? []).filter((claim) =>
+              claim.status === "consumed" && claim.draftAuthor && claim.number === number &&
+              claim.repository.toLowerCase() === repository.toLowerCase() &&
+              item.record.assignments.some((a) =>
+                completedRepairs.includes(a) &&
+                a.pullRequest?.verifiedHead === pullRequest.head &&
+                a.prAction?.head === claim.head &&
+                a.prAction.worktree === claim.path && a.prAction.worktreeDigest === claim.digest
+              )
+            )
+            : []
+        );
+        const prior = consumedCheckout?.draftAuthor
+          ? consumedCheckout
+          : verifiedRepairHead && historical.length === 1
+          ? historical[0]
+          : undefined;
+        if (!owned && pullRequest.draft && verifiedRepairHead && historical.length > 1) {
+          throw new Error("Ambiguous standalone draft author history");
+        }
+        let standaloneAuthor: DraftAuthorProof | undefined;
+        const retained = prior?.draftAuthor;
+        const recheck = async () => {
+          if (!retained) return;
+          if (prior?.headBranch !== pullRequest.headBranch) throw new Error("Draft branch changed");
+          const live = await verifyDraftAuthor(
+            { ...pullRequest, head: retained.head },
+            retained.author,
+            options,
+          );
+          if (live.checkout !== retained.checkout || live.digest !== retained.digest) {
+            throw new Error("The original standalone author checkout changed");
+          }
+          return live;
+        };
+        if (!owned && pullRequest.draft && retained) {
+          standaloneAuthor = await recheck();
+          stoppedCheckout = standaloneAuthor?.checkout;
+        }
+        if (
+          !retained && !owned && pullRequest.draft && baseTip && !completedAuthors.length &&
+          !completedRepairs.length && saved.record.scope.kind === "prs" &&
+          Array.isArray(saved.record.prAttributions) && saved.record.prAttributions.some((entry) =>
+            entry?.key === repository.toLowerCase() + "#" + number
+          )
+        ) {
+          try {
+            standaloneAuthor = await stoppedDraftCheckout(
+              runId,
+              pullRequest,
+              baseTip,
+              options,
+              attribution,
+            );
+            stoppedCheckout = standaloneAuthor?.checkout;
+          } catch {
+            /* A stale or unreadable external release keeps the draft held. */
+          }
+        }
+        const draftVerified = (!retained && !!standaloneAuthor) || verifiedAuthorHead ||
+          verifiedRepairHead ||
           (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
         let facts: Partial<import("./review_queue.ts").QueueItemEvidence> = {};
         if (
@@ -291,12 +444,18 @@ export function githubQueueSource(
               options.env?.("HOME") ?? Deno.env.get("HOME") ?? "",
               undefined,
               stoppedCheckout,
-              ownCheckout || ownCreating ? checkout!.claim.path : consumedCheckout?.path,
+              ownCheckout || ownCreating
+                ? checkout!.claim.path
+                : ownStaleCheckout
+                ? staleCheckoutPath
+                : consumedCheckout?.path,
               stoppedRepairCheckout,
-              stoppedClaimHead,
+              ownStaleCheckout && staleCheckoutPath ? checkout!.claim.head : stoppedClaimHead,
             );
           } catch (error) {
-            if (error instanceof ReportedBaseRefreshError && attempt === 0) continue;
+            if (error instanceof ReportedBaseRefreshError && attempt === 0) {
+              continue;
+            }
             throw error;
           }
         }
@@ -307,7 +466,9 @@ export function githubQueueSource(
             facts.review,
             options,
           );
-          if (workers.length) facts.review = { ...facts.review, onlySmallSuggestions: true };
+          if (workers.length) {
+            facts.review = { ...facts.review, onlySmallSuggestions: true };
+          }
         }
         if (baseTip) {
           const latest = await pullRequests.read(repository, number);
@@ -322,12 +483,24 @@ export function githubQueueSource(
             throw new BranchCheckError("prRefsChanged");
           }
           if (latest.base !== pullRequest.base) {
-            if (attempt === 0) continue;
+            if (attempt === 0) {
+              continue;
+            }
             throw new BranchCheckError("prReportedBaseChanged");
           }
         }
+        if (
+          standaloneAuthor && baseTip &&
+          (retained
+              ? await recheck()
+              : await stoppedDraftCheckout(runId, pullRequest, baseTip, options, attribution))
+              ?.digest !== standaloneAuthor.digest
+        ) {
+          throw new Error("The standalone draft author changed during queue inspection");
+        }
         return {
           pullRequest,
+          ...(standaloneAuthor ? { draftAuthor: standaloneAuthor } : {}),
           ...(baseTip ? { currentBaseTip: baseTip } : {}),
           activeAuthor: owned ? true : null,
           repairInProgress: owned ? true : null,

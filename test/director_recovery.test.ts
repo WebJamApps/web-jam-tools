@@ -1,11 +1,20 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
 import {
   hasRemoteActivitySinceAttempt,
   livePrRecoveryPlan,
 } from "../src/director/recovery_plan.ts";
+import { initRealRepairFixtureRepo, runRealGit } from "./support/director_repair_git.ts";
+import { verifyRepairCheckout } from "../src/director/repair_checkout.ts";
+import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
+import { githubQueueSource } from "../src/director/queue_source.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import { resumeAgy, resumeClaude } from "../src/director/dispatch.ts";
+import { prepareExternalReceipt, verifyExternalReceipt } from "../src/director/external_receipt.ts";
 import {
+  advanceRepairCheckout,
   associateVerifiedIssuePr,
   claimAssignment,
   claimContinuation,
@@ -13,10 +22,12 @@ import {
   completePrRun,
   consumePrLaunch,
   recordAssignmentProgress,
+  recordContinuation,
   recordOutcome,
   recordPrLaunchRefusal,
   recordQuestion,
   refreshPullRequestRun,
+  reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
 import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
@@ -1755,4 +1766,608 @@ Deno.test("PR recovery allows a previously failed launch with leftover hold and 
     assert(finalSaved.record.recoveryHolds?.includes(h2.key.toLowerCase()));
     assertEquals(finalSaved.record.prRecoveryDecisions?.length, 1);
     assertEquals(finalSaved.record.prRecoveryDecisions?.[0].handoffId, h3.handoffId);
+  }));
+
+for (const tool of ["codex", "claude-code", "agy"] as const) {
+  Deno.test(`pre-launch ${tool} repair reservation releases once when source changes and fails closed on denied cases`, () =>
+    withDirectorFixture(async (fixture) => {
+      const t0 = new Date("2026-12-21T16:00:00.000Z");
+      await fixture.session(SESSION_A);
+      await fixture.invocation(SESSION_A, "prs web-jam-tools");
+      const director = fixture.options(SESSION_A, {
+        now: () => t0,
+        readAgyProcesses: () => Promise.resolve([]),
+        readAllowanceBalances: () =>
+          Promise.resolve({ codex: [0.9], "claude-code": [0.9], "agy-gemini": [0.9] }),
+        allowanceMinimums: { codex: 0.1, "claude-code": 0.1, "agy-gemini": 0.1 },
+      });
+      const number = 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0];
+      const path = `/tmp/fix-pr-${number}`;
+      const root = await initRealRepairFixtureRepo(fixture.env(SESSION_A).HOME, repo);
+      await runRealGit(root, ["commit", "--allow-empty", "-m", "reserved"]);
+      const oldHead = await runRealGit(root, ["rev-parse", "HEAD"]);
+      await Deno.mkdir(path);
+      await using _cleanup = {
+        [Symbol.asyncDispose]: () => Deno.remove(path, { recursive: true }),
+      };
+      await runRealGit(root, ["worktree", "add", "-b", `fix-pr/${number}`, path, oldHead]);
+      const digest = await verifyRepairCheckout(repo, number, path, oldHead, director);
+      const oldTip = "b".repeat(40), newTip = "c".repeat(40), newHead = "e".repeat(40);
+      const older = { ...pr(number - 1), head: newHead, base: newTip, headBranch: "older" };
+      const original = { ...pr(number), head: oldHead, base: oldTip, headBranch: "feature" };
+      const advanced = { ...original, head: newHead, base: newTip };
+      const newer = { ...pr(number + 1), head: newHead, base: newTip, headBranch: "newer" };
+      let live = original;
+      let liveTip = oldTip;
+      const pullRequests = {
+        open: () => Promise.resolve([older, live, newer]),
+        read: (_r: string, n: number) =>
+          Promise.resolve(n === older.number ? older : n === number ? live : newer),
+        baseTip: () => Promise.resolve(liveTip),
+      };
+      const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+      await refreshPullRequestRun(run.runId, pullRequests, director);
+
+      // Reserve checkout + prepare pre-launch fix-pr assignment for this tool.
+      const checkoutId = crypto.randomUUID();
+      await reserveRepairCheckout(run.runId, {
+        id: checkoutId,
+        repository: repo,
+        number,
+        head: oldHead,
+        headBranch: original.headBranch,
+        baseBranch: "dev",
+        baseTip: oldTip,
+        path,
+        status: "reserved",
+      }, director);
+      await advanceRepairCheckout(run.runId, checkoutId, "reserved", "created", digest, director);
+      const worker: WorkerRef = tool === "codex"
+        ? { tool, model: "gpt-6.1-terra", effort: "high" }
+        : tool === "claude-code"
+        ? { tool, model: "claude-sonnet-5-6", effort: "high", ultracode: false }
+        : { tool, model: "gemini-4-hydrogen-high", effort: "high" };
+      const handoffId = crypto.randomUUID();
+      const claim = await claimPullRequestAction(
+        run.runId,
+        {
+          repository: repo,
+          number,
+          targetKind: "pr",
+          pullRequest: { number },
+          skill: "fix-pr",
+          worker,
+          prAction: {
+            head: oldHead,
+            baseBranch: "dev",
+            baseTip: oldTip,
+            promptDigest: "f".repeat(64),
+            worktree: path,
+            worktreeDigest: digest,
+            action: "repair-base",
+            reviewer: "Astra",
+          },
+        },
+        handoffId,
+        director,
+      );
+      const unrelatedHold = `pr:${repo.toLowerCase()}#99`;
+      const held = await readRun(run.runId, director);
+      assert("record" in held);
+      held.record.recoveryHolds = [claim.key.toLowerCase(), unrelatedHold];
+      await saveRecord(held.record, director);
+
+      // Advance source branch on GitHub.
+      live = advanced;
+      liveTip = newTip;
+
+      const tryReconcile = (
+        opts: {
+          dir?: typeof director;
+          inspect?: () => Promise<{
+            worker: "running" | "stopped" | "unknown";
+            worktree: "unchanged" | "changed" | "unknown" | "none";
+          }>;
+          unusedCheck?: () => Promise<{ live: PullRequest; baseTip: string } | false>;
+        } = {},
+      ) =>
+        reconcileHeldAssignment(
+          run.runId,
+          claim.key,
+          {
+            inspect: opts.inspect ??
+              (() => Promise.resolve({ worker: "stopped", worktree: "unchanged" })),
+            checkPlan: () => Promise.resolve(false),
+            checkUnusedRepairRelease: opts.unusedCheck ??
+              (() => Promise.resolve({ live, baseTip: liveTip })),
+          },
+          opts.dir ?? director,
+        );
+
+      // 1. Denied: possible launch (no pre-start refusal proof yet, and when launchConsumed is true).
+      await assertRejects(() => tryReconcile(), Error, "refusal");
+      const withConsumed = await readRun(run.runId, director);
+      assert("record" in withConsumed);
+      withConsumed.record.assignments[0].prAction!.launchConsumed = true;
+      await saveRecord(withConsumed.record, director);
+      await assertRejects(() => tryReconcile(), Error, "consumed");
+      delete withConsumed.record.assignments[0].prAction!.launchConsumed;
+      await saveRecord(withConsumed.record, director);
+
+      // 2. Record tool-specific pre-start refusal (never launched), then re-attach recovery hold.
+      const beforeRefusal = await readRun(run.runId, director);
+      assert("record" in beforeRefusal);
+      beforeRefusal.record.recoveryHolds = [unrelatedHold];
+      await saveRecord(beforeRefusal.record, director);
+      if (tool === "codex") {
+        await recordOutcome(run.runId, claim.key, handoffId, { notStarted: true }, director);
+      } else {
+        await recordPrLaunchRefusal(
+          run.runId,
+          claim.key,
+          handoffId,
+          tool,
+          `${tool} launcher refused before worker start`,
+          director,
+        );
+      }
+      const afterRefusal = await readRun(run.runId, director);
+      assert("record" in afterRefusal);
+      afterRefusal.record.recoveryHolds = [claim.key.toLowerCase(), unrelatedHold];
+      await saveRecord(afterRefusal.record, director);
+
+      if (tool === "codex") {
+        const inspect = localRecoverySource(director);
+        const attempt = afterRefusal.record.assignments[0];
+        assertEquals((await inspect(attempt)).worker, "stopped");
+        const missing = structuredClone(attempt);
+        delete missing.handoffs[0].outcome;
+        assertEquals((await inspect(missing)).worker, "unknown");
+        const exited = structuredClone(attempt);
+        exited.handoffs[0].outcome!.exitCode = 0;
+        assertEquals((await inspect(exited)).worker, "unknown");
+        const ambiguous = structuredClone(attempt);
+        ambiguous.handoffs[0].outcome!.reason = "Unknown launch";
+        assertEquals((await inspect(ambiguous)).worker, "unknown");
+        const consumed = structuredClone(attempt);
+        consumed.prAction!.launchConsumed = true;
+        assertEquals((await inspect(consumed)).worker, "unknown");
+        const started = structuredClone(attempt);
+        started.handoffs[0].outcome!.sessionRef = SESSION_B;
+        assertEquals((await inspect(started)).worker, "unknown");
+      }
+
+      // 3. Denied: changed worktree, running/unknown worker, unreadable remote response.
+      await assertRejects(
+        () =>
+          tryReconcile({
+            inspect: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
+          }),
+        Error,
+        "not safe",
+      );
+      await assertRejects(
+        () =>
+          tryReconcile({
+            inspect: () => Promise.resolve({ worker: "running", worktree: "unchanged" }),
+          }),
+        Error,
+        "still running",
+      );
+      await assertRejects(
+        () =>
+          tryReconcile({
+            inspect: () => Promise.resolve({ worker: "unknown", worktree: "unchanged" }),
+          }),
+        Error,
+        "not safe",
+      );
+      await assertRejects(
+        () => tryReconcile({ unusedCheck: () => Promise.resolve(false) }),
+        Error,
+        "does not authorize",
+      );
+      await assertRejects(
+        () => tryReconcile({ unusedCheck: () => Promise.reject(new Error("remote unreadable")) }),
+        Error,
+        "remote unreadable",
+      );
+
+      // 4. Denied: pending review write (`reviewPosts` status: "posting") blocks release.
+      const withWrite = await readRun(run.runId, director);
+      assert("record" in withWrite);
+      withWrite.record.reviewPosts = [{
+        key: claim.key,
+        handoffId: crypto.randomUUID(),
+        sessionId: SESSION_A,
+        reviewer: "Codex — GPT-6.3 Astra",
+        head: newHead,
+        baseBranch: "dev",
+        baseTip: newTip,
+        bodyDigest: "9".repeat(64),
+        status: "posting",
+      }];
+      await saveRecord(withWrite.record, director);
+      await assertRejects(() => tryReconcile(), Error, "outstanding write");
+      // Remove the pending write so permitted path can run.
+      delete withWrite.record.reviewPosts;
+      await saveRecord(withWrite.record, director);
+
+      // 5. Save-boundary interruption before rename keeps state and hold intact.
+      let crashed = false;
+      const crashDir = fixture.options(SESSION_A, {
+        now: () => t0,
+        beforeRename: () => {
+          if (!crashed) {
+            crashed = true;
+            return Promise.reject(new Error("save interrupted"));
+          }
+          return Promise.resolve();
+        },
+      });
+      await assertRejects(() => tryReconcile({ dir: crashDir }), Error, "save interrupted");
+      const afterCrash = await readRun(run.runId, director);
+      assert("record" in afterCrash);
+      assertEquals(afterCrash.record.recoveryHolds, [claim.key.toLowerCase(), unrelatedHold]);
+      assertEquals(afterCrash.record.prRecoveryDecisions ?? [], []);
+
+      const observedStopped: Record<number, string | undefined> = {};
+      const queueSource = githubQueueSource(
+        run.runId,
+        director,
+        pullRequests,
+        undefined,
+        false,
+        (itemPr, baseSha, _rec, _home, _run, _stoppedAuthor, _claimed, stoppedRepair) => {
+          observedStopped[itemPr.number] = stoppedRepair;
+          return Promise.resolve({
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+            branch: {
+              head: itemPr.head,
+              baseBranch: "dev",
+              baseTip: baseSha,
+              state: "current" as const,
+            },
+            version: {
+              head: itemPr.head,
+              baseBranch: "dev",
+              baseTip: baseSha,
+              state: "not-applicable" as const,
+            },
+            review: {
+              findings: { reviews: [], comments: [] },
+              head: itemPr.head,
+              baseBranch: "dev",
+              baseTip: baseSha,
+              reviewedHead: "",
+              reviewedBaseTip: "",
+              reviewer: "",
+              independent: null,
+              checks: "passed" as const,
+              mergeable: "clean" as const,
+            },
+          });
+        },
+      );
+      const installed = () =>
+        directorCommand(["reconcile-held", run.runId, claim.key], {
+          director,
+          queueSource,
+          pullRequests,
+        });
+      live = { ...advanced, headBranch: "different" };
+      await assertRejects(installed, Error, "does not authorize");
+      live = advanced;
+      // 7. Permitted retry releases ONCE, records outcome on original attempt, preserves unrelated hold.
+      await installed();
+      const released = await readRun(run.runId, director);
+      assert("record" in released);
+      assertEquals(released.record.recoveryHolds, [unrelatedHold]);
+      assertEquals(released.record.assignments[0].status, "failed");
+      assertEquals(
+        released.record.assignments[0].handoffs[0].outcome?.reason,
+        "The worker never started",
+      );
+      assertEquals(released.record.prRecoveryDecisions?.length, 1);
+      assertEquals(released.record.prRecoveryDecisions?.[0].decision, "unused-repair-released");
+      assertEquals(released.record.prRecoveryDecisions?.[0].head, oldHead);
+      assertEquals(released.record.prRecoveryDecisions?.[0].observedHead, newHead);
+      assertEquals(released.record.prRecoveryDecisions?.[0].observedBaseTip, newTip);
+      assertEquals(
+        released.record.pullRequests?.map((item) => item.pullRequest.number),
+        [older.number, number, newer.number],
+      );
+
+      // 8. Second reconcile fails cleanly (released exactly once).
+      await assertRejects(() => tryReconcile(), Error, "no recovery hold");
+
+      // 9. Queue reassessment after release verifies preserved checkout and returns PR to review in order.
+      const queue = await refreshReviewQueue(run.runId, queueSource, undefined, director);
+      assertEquals(observedStopped[number], path);
+      assertEquals(
+        queue.items.find((item) => item.number === number)?.action,
+        "review",
+      );
+      assertEquals(
+        [...queue.items].sort((a, b) => a.number - b.number).map((item) => [
+          item.number,
+          item.action,
+        ]),
+        [[older.number, "review"], [number, "review"], [newer.number, "review"]],
+      );
+    }));
+}
+
+Deno.test("issue continuation controls verify independent Codex, Claude Code and agy/Antigravity evidence", () =>
+  withDirectorFixture(async (fixture) => {
+    const t0 = new Date("2026-12-21T17:00:00.000Z");
+    await fixture.session(SESSION_A);
+    const home = fixture.env(SESSION_A).HOME;
+    const hookLog = join(fixture.root, "agy-hooks.jsonl");
+    fixture.env(SESSION_A).AGY_HOOK_RECORD_PATH = hookLog;
+    const director = fixture.options(SESSION_A, {
+      now: () => t0,
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9], "claude-code": [0.9], "agy-gemini": [0.9] }),
+      allowanceMinimums: { codex: 0.1, "claude-code": 0.1, "agy-gemini": 0.1 },
+    });
+    const run = await startRun(EPIC_SCOPE, director);
+    const digestBefore = "1".repeat(64), digestAfter = "2".repeat(64);
+    const claudeWorktree = join(fixture.root, "wt-claude");
+    const agyWorktree = join(fixture.root, "wt-agy");
+    const codexWorktree = join(fixture.root, "wt-codex");
+    await Deno.mkdir(claudeWorktree, { recursive: true });
+    await Deno.mkdir(agyWorktree, { recursive: true });
+    await Deno.mkdir(codexWorktree, { recursive: true });
+
+    // 1. Claude Code issue continuation control using existing Claude Code JSONL transcript evidence.
+    const claudeSession = "claude-ctrl-session";
+    const claudeProjectDir = join(home, ".claude", "projects", "work");
+    await Deno.mkdir(claudeProjectDir, { recursive: true });
+    const claudeTranscript = join(claudeProjectDir, `${claudeSession}.jsonl`);
+    await Deno.writeTextFile(
+      claudeTranscript,
+      [
+        JSON.stringify({
+          type: "user",
+          sessionId: claudeSession,
+          uuid: "u-1",
+          message: { role: "user", content: "Start issue 2355" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          sessionId: claudeSession,
+          uuid: "a-1",
+          effort: "high",
+          perTurnEffort: "high",
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-5-6",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "Paused for continuation." }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    const claudeClaim = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "claude-code", model: "claude-sonnet-5-6", effort: "high", ultracode: false },
+    }, director);
+    await recordOutcome(run.runId, claudeClaim.key, claudeClaim.handoffId, {
+      reportedModel: "claude-sonnet-5-6",
+      sessionRef: claudeSession,
+      observedEffort: "high",
+      observedUltracode: "off",
+      turnStatus: "finished",
+    }, director);
+    await recordAssignmentProgress(run.runId, claudeClaim.key, claudeClaim.handoffId, {
+      worktree: claudeWorktree,
+      worktreeDigest: digestBefore,
+    }, director);
+    const claudePrompt = "Continue the Claude Code issue work.";
+    const claudeReceipt = await prepareExternalReceipt(
+      "claude-code",
+      claudeSession,
+      claudePrompt,
+      (name) => fixture.env(SESSION_A)[name],
+    );
+    let claudeDigest = digestBefore;
+    await resumeClaude(run.runId, claudeClaim.key, claudePrompt, {
+      director,
+      capacity: () => Promise.resolve("available"),
+      isIdle: () => Promise.resolve(true),
+      verifyWorktree: () => Promise.resolve(true),
+      worktreeExists: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve(claudeDigest),
+      launch: async () => {
+        claudeDigest = digestAfter;
+        await Deno.writeTextFile(
+          claudeTranscript,
+          [
+            JSON.stringify({
+              type: "user",
+              sessionId: claudeSession,
+              uuid: "u-2",
+              message: { role: "user", content: claudePrompt },
+            }),
+            JSON.stringify({
+              type: "assistant",
+              sessionId: claudeSession,
+              uuid: "a-2",
+              effort: "high",
+              perTurnEffort: "high",
+              message: {
+                role: "assistant",
+                model: "claude-sonnet-5-6",
+                stop_reason: "end_turn",
+                content: [{ type: "text", text: "Completed issue continuation." }],
+              },
+            }),
+          ].join("\n") + "\n",
+          { append: true },
+        );
+        return {
+          evidence: {
+            reportedModel: "claude-sonnet-5-6",
+            sessionRef: claudeSession,
+            observedEffort: "high",
+            observedUltracode: "off" as const,
+          },
+          turn: "finished" as const,
+        };
+      },
+    });
+    assertEquals(await verifyExternalReceipt("claude-code", claudeReceipt, claudePrompt), true);
+
+    // 2. agy/Antigravity issue continuation control using existing Antigravity hook log & transcript.
+    const agyConv = "agy-ctrl-conv";
+    const agyTranscript = join(fixture.root, "agy-ctrl-transcript.jsonl");
+    await Deno.writeTextFile(
+      hookLog,
+      JSON.stringify({
+        conversationId: agyConv,
+        modelName: "Gemini 4 Hydrogen (High)",
+        cwd: agyWorktree,
+        transcriptPath: agyTranscript,
+      }) + "\n",
+    );
+    await Deno.writeTextFile(
+      agyTranscript,
+      [
+        JSON.stringify({
+          type: "USER_INPUT",
+          source: "USER_EXPLICIT",
+          step_index: 1,
+          content: "Start issue 2356",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          source: "MODEL",
+          status: "DONE",
+          step_index: 2,
+          content: "Paused for continuation.",
+        }),
+      ].join("\n") + "\n",
+    );
+    const agyClaim = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2356,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+    }, director);
+    await recordOutcome(run.runId, agyClaim.key, agyClaim.handoffId, {
+      reportedModel: "gemini-4-hydrogen-high",
+      sessionRef: agyConv,
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, director);
+    await recordAssignmentProgress(run.runId, agyClaim.key, agyClaim.handoffId, {
+      worktree: agyWorktree,
+      worktreeDigest: digestBefore,
+    }, director);
+    const agyPrompt = "Continue the Antigravity issue work.";
+    const agyReceipt = await prepareExternalReceipt(
+      "agy",
+      agyConv,
+      agyPrompt,
+      (name) => fixture.env(SESSION_A)[name],
+    );
+    let agyDigest = digestBefore;
+    await resumeAgy(run.runId, agyClaim.key, agyPrompt, {
+      director,
+      capacity: () => Promise.resolve("available"),
+      isIdle: () => Promise.resolve(true),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve(agyDigest),
+      launch: async () => {
+        agyDigest = digestAfter;
+        await Deno.writeTextFile(
+          agyTranscript,
+          [
+            JSON.stringify({
+              type: "USER_INPUT",
+              source: "USER_EXPLICIT",
+              step_index: 3,
+              content: `<USER_REQUEST>\n${agyPrompt}\n</USER_REQUEST>`,
+            }),
+            JSON.stringify({
+              type: "PLANNER_RESPONSE",
+              source: "MODEL",
+              status: "DONE",
+              step_index: 4,
+              content: "Completed Antigravity continuation.",
+            }),
+          ].join("\n") + "\n",
+          { append: true },
+        );
+        return {
+          evidence: {
+            reportedModel: "gemini-4-hydrogen-high",
+            sessionRef: agyConv,
+            observedEffort: "high",
+          },
+          turn: "finished" as const,
+          worktree: agyWorktree,
+        };
+      },
+    });
+    assertEquals(await verifyExternalReceipt("agy", agyReceipt, agyPrompt), true);
+
+    // 3. Codex issue continuation control using existing native Codex rollout evidence.
+    await fixture.session(SESSION_B, {
+      model: "gpt-6.1-terra",
+      meta: {
+        source: {
+          subagent: {
+            thread_spawn: { parent_thread_id: SESSION_A, agent_path: "/root/terra" },
+          },
+        },
+      },
+    });
+    const codexClaim = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2357,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, director);
+    await recordOutcome(run.runId, codexClaim.key, codexClaim.handoffId, {
+      reportedModel: "gpt-6.1-terra",
+      sessionRef: SESSION_B,
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, director);
+    await recordAssignmentProgress(run.runId, codexClaim.key, codexClaim.handoffId, {
+      worktree: codexWorktree,
+      worktreeDigest: digestBefore,
+    }, director);
+    const codexCont = await claimContinuation(run.runId, codexClaim.key, director);
+    await recordContinuation(
+      run.runId,
+      codexClaim.key,
+      codexCont.continuationId,
+      {
+        reportedModel: "gpt-6.1-terra",
+        sessionRef: SESSION_B,
+        observedEffort: "high",
+        turnStatus: "finished",
+      },
+      true,
+      true,
+      undefined,
+      undefined,
+      director,
+      { path: codexWorktree, digest: digestAfter },
+    );
+
+    // Verify all three independent tool continuation records are observed cleanly.
+    const saved = await readRun(run.runId, director);
+    assert("record" in saved);
+    assertEquals(
+      saved.record.assignments.map((a) => [a.worker.tool, a.continuation?.outcome?.status]),
+      [["claude-code", "observed"], ["agy", "observed"], ["codex", "observed"]],
+    );
   }));

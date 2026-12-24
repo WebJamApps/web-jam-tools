@@ -8,6 +8,7 @@ import {
   extractEntryModel,
   parseTranscriptJsonl,
   selectSessionModel,
+  type TranscriptEntry,
 } from "../hooks/lib/select_transcript_entry.ts";
 import { agyModelLabel } from "../hooks/lib/check_agy_model.ts";
 
@@ -17,7 +18,7 @@ function uniqueRosterModel(model: string, matches: string[]): string {
   return matches[0];
 }
 
-function matchesClaudeModel(model: string, entry: string): boolean {
+export function matchesClaudeModel(model: string, entry: string): boolean {
   if (!entry.startsWith("Claude ")) return false;
   const slug = entry.toLowerCase().replaceAll(" ", "-").replaceAll(".", "-");
   if (model === slug) return true;
@@ -54,6 +55,14 @@ export async function claudeSessionRecord(
   return files[0];
 }
 
+/** Whether an entry came from the assistant. A synthetic API error does too, though no turn ran. */
+export const isClaudeReply = (entry: TranscriptEntry): boolean =>
+  entry.type === "assistant" || entry.message?.role === "assistant";
+
+/** The model of a turn that really ran, or "" for any other entry, such as a synthetic API error. */
+const claudeTurnModel = (entry: TranscriptEntry): string =>
+  isClaudeReply(entry) && entry.isApiErrorMessage !== true ? extractEntryModel(entry) : "";
+
 /** Resolve a main or helper Claude record through the same sole author roster. */
 export async function claudeRecordedAuthor(
   path: string,
@@ -62,9 +71,7 @@ export async function claudeRecordedAuthor(
 ): Promise<string> {
   const entries = parseTranscriptJsonl(await Deno.readTextFile(path));
   const latest = entries.findLast((entry) =>
-    (entry.type === "assistant" || entry.message?.role === "assistant") &&
-    (helper || entry.isSidechain !== true) && entry.isApiErrorMessage !== true &&
-    extractEntryModel(entry).length > 0
+    (helper || entry.isSidechain !== true) && claudeTurnModel(entry) !== ""
   );
   const model = selectSessionModel(latest ? [{ ...latest, isSidechain: false }] : []);
   if (!model) {

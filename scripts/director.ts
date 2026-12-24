@@ -81,6 +81,7 @@ import {
 } from "../src/director/closed_assessment.ts";
 import { isRunId, listRuns, readRun } from "../src/director/store.ts";
 import { routingCapacity } from "../src/director/routing_capacity.ts";
+import type { PendingReservationRef } from "../src/director/terminal_capacity.ts";
 import {
   assessedTransferCapacity,
   attestTransfer,
@@ -94,6 +95,7 @@ import {
   liveRecoveryPlan,
 } from "../src/director/recovery_plan.ts";
 import {
+  liveUnusedRepairRelease,
   prepareRepairCheckout,
   reconcileRepairCheckout,
   type RepairCheckoutDependencies,
@@ -104,6 +106,7 @@ import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/
 import {
   observeNativeContinuation,
   prepareNativeContinuation,
+  readNativeContinuationInstruction,
 } from "../src/director/native_continue.ts";
 import {
   type ExternalObservationDependencies,
@@ -119,6 +122,7 @@ import { prepareDirectReview } from "../src/director/direct_review.ts";
 import { attestSmallFix, challengeSmallFix } from "../src/director/small_fix_assessment.ts";
 import {
   reconcilePlanCapacityQuestions,
+  reviewerAllowanceFor,
   withAgyClaudeCapacity,
   withCodexCapacity,
   withOperatorLimits,
@@ -304,6 +308,14 @@ export async function directorCommand(
   }
   if (command === "watch-limit" && rest.length === 1) {
     return await watchCoordinatorLimit(rest[0], { ...options.director, ready: options.watchReady });
+  }
+  if (command === "read-codex-continuation" && rest.length === 3) {
+    return await readNativeContinuationInstruction(rest[0], rest[1], rest[2], options.director, {
+      verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
+      pullRequests: options.pullRequests,
+      checkout: options.stoppedRepairDependencies?.checkout,
+    });
   }
   if (command === "find-epics" && rest.length === 0) {
     const identity = await verifyCoordinator(options.director);
@@ -848,16 +860,14 @@ export async function directorCommand(
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
     : discovery && isRunId(runId ?? "")
-    ? async (
-      excludeOwnIntended?: { key: string; worker: import("../src/director/record.ts").WorkerRef },
-    ) =>
+    ? async (pendingClaim?: PendingReservationRef) =>
       await applyCapacity(
         await readAssessedPlan(
           runId,
           discovery,
           passDirectorOptions(),
           passPlanSource(),
-          excludeOwnIntended,
+          pendingClaim,
         ),
       )
     : undefined;
@@ -917,7 +927,14 @@ export async function directorCommand(
           checkPlan: options.checkRecoveryPlan ??
             livePrRecoveryPlan(rest[0], prSource, queue!, dir),
           ...(!options.checkRecoveryPlan
-            ? { checkObsoletePlan: liveObsoletePrRecoveryPlan(prSource, queue!) }
+            ? {
+              checkObsoletePlan: liveObsoletePrRecoveryPlan(prSource, queue!),
+              checkUnusedRepairRelease: liveUnusedRepairRelease(
+                prSource,
+                dir,
+                options.repairCheckoutDependencies,
+              ),
+            }
             : {}),
         }, dir);
       });
@@ -1027,7 +1044,7 @@ export async function directorCommand(
       clock: options.monitorClock,
     });
   }
-  function policy(
+  function checkPolicy(
     runId: string,
     repository: string,
     number: number,
@@ -1042,10 +1059,21 @@ export async function directorCommand(
       queue: queueSource,
       reviewRanks: options.reviewRanks,
     };
-    return async () => {
-      const own = { key: `${repository}#${number}`.toLowerCase(), worker };
-      await replanRun(runId, source.discover, await source.plan(own), options.director);
-      await verifyNewWorkPolicy(runId, { repository, number, worker }, source, options.director);
+    return async (pending?: PendingReservationRef) => {
+      await replanRun(runId, source.discover, await source.plan(pending), options.director);
+      return await verifyNewWorkPolicy(
+        runId,
+        { repository, number, worker },
+        source,
+        options.director,
+        pending,
+      );
+    };
+  }
+  function policy(...args: Parameters<typeof checkPolicy>) {
+    const check = checkPolicy(...args);
+    return async (pending?: PendingReservationRef) => {
+      await check(pending);
     };
   }
   if (command === "resume" && rest.length <= 1) {
@@ -1189,7 +1217,8 @@ export async function directorCommand(
         repository: string,
         number: number,
         worker: import("../src/director/record.ts").WorkerRef,
-      ) => policy(runId, repository, number, worker)(),
+        pending?: PendingReservationRef,
+      ) => policy(runId, repository, number, worker)(pending),
       withPass: withPlanningPass,
       readiness: passReadiness(repoDir),
     };
@@ -1298,7 +1327,8 @@ export async function directorCommand(
       for (const choices of Object.values(evidence.choices)) {
         for (const choice of choices) {
           needed.add(choice.allowance);
-          needed.add("codex");
+          const reviewer = reviewerAllowanceFor(choice.reviewer);
+          if (reviewer) needed.add(reviewer);
         }
       }
       if (needed.size > 0) {
@@ -1527,7 +1557,7 @@ export async function directorCommand(
     const repoDir = command === "prepare-opus-fallback" ? fourth : third;
     const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
     const home = env("HOME");
-    const derivedCapacity = async () => {
+    const derivedCapacity = async (pending?: PendingReservationRef) => {
       if (!readPlan) throw new Error("A current assessed plan is required");
       let key = command === "prepare-opus-fallback" ? `${subject}#${issueNumber(third)}` : "";
       if (!key) {
@@ -1537,7 +1567,14 @@ export async function directorCommand(
         if (!intent) throw new Error("The fallback route is unavailable");
         key = intent.assignment;
       }
-      return await routingCapacity(runId, key, readPlan, liveCapacity, passDirectorOptions());
+      return await routingCapacity(
+        runId,
+        key,
+        readPlan,
+        liveCapacity,
+        passDirectorOptions(),
+        pending,
+      );
     };
     const pickup = options.pickup ??
       (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);
@@ -1567,7 +1604,8 @@ export async function directorCommand(
         repository: string,
         number: number,
         worker: import("../src/director/record.ts").WorkerRef,
-      ) => policy(runId, repository, number, worker)(),
+        pending?: PendingReservationRef,
+      ) => policy(runId, repository, number, worker)(pending),
       withPass: withPlanningPass,
     };
     if (command === "prepare-opus-fallback") {
@@ -1683,7 +1721,7 @@ export async function directorCommand(
         discover: discovery,
         director: options.director,
         capacity: () => liveCapacity("codex"),
-        beforeLaunch: policy(runId, repository, number, { tool: "codex", model, effort }),
+        beforeLaunch: checkPolicy(runId, repository, number, { tool: "codex", model, effort }),
         withPass: withPlanningPass,
       },
     );
@@ -1731,7 +1769,7 @@ export async function directorCommand(
     "approve-urgent-epic <run-id> <repo> <issue>",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
-    "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | observe-codex-continuation <run-id> <assignment> <continuation-id>",
+    "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | read-codex-continuation <run-id> <assignment> <continuation-id> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
     "observe-external-continuation <run-id> <assignment> <continuation-id>",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");

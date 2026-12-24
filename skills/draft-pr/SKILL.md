@@ -55,6 +55,16 @@ Only Josh merges.
 
 ## How to run it
 
+When handing a new standalone Codex draft to Director, include `--director-handoff` on the
+creation command after the guarded push. Run the script directly from the registered worktree
+and return its stdout intact to the Codex tool. If the command is still running, poll that same
+numeric session with `write_stdin` and empty input. Director accepts the raw output or its JSON
+wrapper. Keep the command and results in one turn. This mode checks the published branch and saves
+a private receipt in the worktree's Git directory. Leave the checkout clean and stop after
+reporting the draft. Director checks the completed author turn before pickup. If the author
+continues working, the handoff expires. Existing drafts and Director-assigned workers retain
+their original ownership checks.
+
 Push the branch through `deno task push` on every surface (Claude Code, agy, and Codex alike).
 Run the shared config invocation below from the target feature worktree. It works even when that repo has no Deno config or `push` task: `--repo-dir "$PWD"` explicitly selects that worktree's Git directory, independently of the shared config location or any inherited task environment. Do not change into the web-jam-tools main clone to push.
 
@@ -228,7 +238,7 @@ the original 2026-07-11 failure on web-jam-back PR #935 is fixed at the script l
 
 Josh flagged (2026-07-02): web-jam-back PR #892 was built by Sonnet but its footer said the generic "🤖 Generated with [Claude Code](https://claude.com/claude-code)" — wrong per convention.
 
-**Why:** the repo convention (`web-jam-tools/scripts/create-draft-pr.sh`, REQUIRED `--author` flag) puts `🤖 Work by <tool> — <model>` (e.g. "Claude Code — Sonnet 5.5", "agy — Gemini Hydrogen") in the PR footer so Josh can track per-model quality. The generic harness tagline defeats that.
+**Why:** the repo convention (`web-jam-tools/scripts/create-draft-pr.sh`, REQUIRED `--author` flag) puts `🤖 Work by <tool> — <model>` (e.g. "Claude Code — Sonnet 5.6", "agy — Gemini Hydrogen") in the PR footer so Josh can track per-model quality. The generic harness tagline defeats that.
 
 **How to apply:** when Fable/Opus writes a dispatch prompt that ends in a PR, instruct the subagent to either (a) use `~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --author "<tool> — <its real model>"` (it's a SHARED script in web-jam-tools, run from any repo — a Haiku agent once concluded it "doesn't exist" because it looked only inside web-jam-back), or (b) if falling back to `gh pr create`, end the body with `🤖 Work by <tool> — <model>` naming the model actually doing the work — NOT the generic tagline, and NOT Fable's name. Do not retro-edit existing PRs unless Josh asks (he explicitly declined a fix for #892). Bake this into the delegate skill templates when it's next revised.
 
