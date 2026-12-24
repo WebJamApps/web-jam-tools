@@ -159,6 +159,7 @@ import {
   reconcileOperatorLimit,
   type ResetInput,
 } from "../src/director/operator_capacity.ts";
+import { requireOwnedRun } from "../src/director/authority.ts";
 import { verifyCoordinator } from "../src/director/identity.ts";
 import { readDirectorInvocation } from "../src/director/invocation.ts";
 import {
@@ -1533,6 +1534,7 @@ export async function directorCommand(
   }
   if (command === "queue" && rest.length === 1) {
     if (!queueSource) throw new Error("Queue inspection requires verified evidence");
+    const { record: { coordinator: owner } } = await requireOwnedRun(rest[0], options.director);
     const queue = await refreshReviewQueue(
       rest[0],
       queueSource,
@@ -1541,6 +1543,7 @@ export async function directorCommand(
     );
     const notices = await heldDraftNotices(
       rest[0],
+      owner,
       queue.items,
       options.director,
       handoverSource(),

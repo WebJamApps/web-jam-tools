@@ -18,6 +18,7 @@ import {
   refreshPullRequestRun,
   reserveRepairCheckout,
   resumeRun,
+  startOrResumeRun,
   startRun,
 } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
@@ -200,6 +201,57 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
     },
     checkout,
   };
+}
+
+type Evidence = "receivedAt" | "bodies";
+for (const [step, evidence] of Object.entries({ handover: "receivedAt", notice: "bodies" })) {
+  Deno.test(`a ${step} is not saved after the run went to another session and back`, () =>
+    withDirectorFixture(async (fx) => {
+      const at = await handoverFixture(fx), other = new ClaudeSession(fx, SESSION_C);
+      const { scope, coordinator } = await at.record();
+      const args = [at.runId, DRAFT_REPO, "7"];
+      const options = { director: at.director, prAttributionSource: at.source };
+      const judge = async () => {
+        const { digest } = await directorCommand(["challenge-pr-authors", ...args], options) as {
+          digest: string;
+        };
+        await directorCommand(["attest-pr-authors", ...args], {
+          ...options,
+          assessmentInput: {
+            digest,
+            contributors: [{ commit: at.pr.head, source: "body", model: "Hydrogen" }],
+          },
+        });
+      };
+      await judge();
+      const source = at.handoverSource as Record<Evidence, (...read: unknown[]) => unknown>;
+      const read = source[evidence as Evidence];
+      source[evidence as Evidence] = async (...given) => {
+        source[evidence as Evidence] = read;
+        const later = () => new Promise((resolve) => setTimeout(resolve, 5));
+        await later();
+        await other.start("prs web-jam-tools");
+        await startOrResumeRun(scope, other.options());
+        await later();
+        await at.coordinator.begin("prs web-jam-tools");
+        await startOrResumeRun(scope, at.director);
+        return await read(...given);
+      };
+      const run = async () => {
+        await (step === "handover" ? at.handOver() : at.queue());
+      };
+      const saved = async () => {
+        const { draftHandovers = [], draftNotices = [] } = await at.record();
+        return [draftHandovers.length, draftNotices.length];
+      };
+      await assertRejects(run, Error, "The run changed hands while its evidence was read");
+      assertEquals(await saved(), [0, 0]);
+      assertEquals((await at.record()).coordinator.generation, coordinator.generation + 2);
+      // Judged and read again under the present owner, the same command is saved once.
+      await judge();
+      await run();
+      assertEquals(await saved(), step === "handover" ? [1, 0] : [0, 1]);
+    }));
 }
 
 /** A process that is still running, as a live session's would be. */

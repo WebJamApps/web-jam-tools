@@ -17,7 +17,7 @@ import { JUDGE_AGAIN, signature } from "./pr_attribution.ts";
 import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
 import { isActive, type RunRecord } from "./record.ts";
 import type { QueueItemDecision } from "./review_queue.ts";
-import { type DirectorOptions, updateRun } from "./run.ts";
+import { type DirectorOptions, type ReadUnder, updateRun } from "./run.ts";
 import { listRuns } from "./store.ts";
 
 /** Josh's word for one commit. His message stays in the session that he sent it to. */
@@ -124,6 +124,7 @@ export async function attestDraftHandover(
     typeof digest !== "string" || typeof messageId !== "string" || !Array.isArray(fits) ||
     Object.keys(extra).length
   ) throw new Error("Name Josh's message and every open draft that fits it");
+  const { record: { coordinator: owner } } = await requireOwnedRun(runId, options);
   const current = await challengeDraftHandover(runId, options, source);
   if (current.digest !== digest) {
     throw new DirectorRefusal("conflict", "Josh's messages or the drafts changed; read them again");
@@ -187,13 +188,18 @@ export async function attestDraftHandover(
     messageId,
     timestamp: message.timestamp,
   };
-  await updateRun(runId, (record) => ({
-    ...record,
-    draftHandovers: [
-      ...(record.draftHandovers ?? []).filter((item) => !isFor(pr.repository, pr.number)(item)),
-      handover,
-    ],
-  }), options);
+  await updateRun(
+    runId,
+    (record) => ({
+      ...record,
+      draftHandovers: [
+        ...(record.draftHandovers ?? []).filter((item) => !isFor(pr.repository, pr.number)(item)),
+        handover,
+      ],
+    }),
+    options,
+    owner,
+  );
   return {
     handedOver: { number: pr.number, title: pr.title, author, head: pr.head },
     unpublishedWork: remains
@@ -243,10 +249,12 @@ export const WORKER_DRAFT = "Director cannot confirm that its worker published t
 
 /**
  * Name each held standalone draft and its author once in a run, for Josh. The queue stands without
- * this, so an unreadable description only puts the notice off until the next check.
+ * this, so an unreadable description only puts the notice off until the next check. `owner` held
+ * the run before the queue was read.
  */
 export async function heldDraftNotices(
   runId: string,
+  owner: ReadUnder,
   items: readonly QueueItemDecision[],
   options: DirectorOptions = {},
   source: Pick<HandoverSource, "bodies"> = githubHandoverSource(),
@@ -284,9 +292,14 @@ export async function heldDraftNotices(
       item.reason.slice(DRAFT_HELD.length)
     }. Josh can hand it over by naming it here.`;
   });
-  await updateRun(runId, (current) => ({
-    ...current,
-    draftNotices: [...new Set([...current.draftNotices ?? [], ...fresh.map(key)])],
-  }), options);
+  await updateRun(
+    runId,
+    (current) => ({
+      ...current,
+      draftNotices: [...new Set([...current.draftNotices ?? [], ...fresh.map(key)])],
+    }),
+    options,
+    owner,
+  );
   return notices;
 }
