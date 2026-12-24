@@ -5,7 +5,7 @@
  *
  * Claude Code and Codex both record what each command ran, where, when and how it ended. Git records
  * when it pushed a commit. A session published the commit when exactly one of its commands could have
- * made that push.
+ * made that push, and that command shows that it published this branch at this commit.
  */
 import { fromFileUrl } from "@std/path";
 import {
@@ -130,8 +130,40 @@ function denoTask(argv: readonly string[]): { task: string; rest: string[]; cwd?
   return null;
 }
 
-/** Where this program pushes from: a folder, null when that is unknown, undefined for no push. */
-function pushFolder({ argv, folder }: Program, home: string): string | null | undefined {
+/** The commit that a draft published, and where. */
+export interface Published {
+  repository: string;
+  branch: string;
+  head: string;
+}
+
+interface Push {
+  /** The folder it runs in, or null when that is unknown. */
+  folder: string | null;
+  /** Whether it pushes the draft's branch to its own repository, or nothing when that is unclear. */
+  aims?: boolean;
+}
+
+/** Where the words after "git push" send the branch. */
+function gitTarget(words: readonly string[], branch: string): boolean | undefined {
+  const known =
+    /^(?:-[uvqf]+|--(?:set-upstream|force|force-with-lease(?:=.*)?|quiet|verbose|progress))$/;
+  if (words.some((word) => word.startsWith("-") ? !known.test(word) : /[$`*]/.test(word))) {
+    return undefined;
+  }
+  const [remote = "origin", ...refs] = words.filter((word) => !word.startsWith("-"));
+  if (remote !== "origin") return /[/:]/.test(remote) ? undefined : false;
+  const own = (ref: string) => ref === "HEAD" || ref.replace(/^refs\/heads\//, "") === branch;
+  const targets = refs.map((ref) => {
+    const [from, to = from] = ref.replace(/^\+/, "").split(":");
+    return own(to) ? own(from) || undefined : false;
+  });
+  return !refs.length || targets.includes(true) ||
+    (targets.includes(undefined) ? undefined : false);
+}
+
+/** The push that this program makes, or nothing when it makes none. */
+function pushOf({ argv, folder }: Program, home: string, branch: string): Push | undefined {
   const at = (path: string | undefined, from = folder): string | null =>
     path === undefined
       ? from
@@ -149,17 +181,68 @@ function pushFolder({ argv, folder }: Program, home: string): string | null | un
       }
     }
     if (argv[i] !== "push") return undefined;
-    return argv.slice(i).some((word) => /^(?:-n|-d|--dry-run|--delete)$/.test(word))
+    const words = argv.slice(i + 1);
+    return words.some((word) => /^(?:-n|-d|--dry-run|--delete)$/.test(word))
       ? undefined
-      : from;
+      : { folder: from, aims: gitTarget(words, branch) };
   }
   if (named(argv, DRAFT_HELPER)) {
-    return argv.some((word) => NO_PUSH.has(word)) ? undefined : folder;
+    return argv.some((word) => NO_PUSH.has(word)) ? undefined : { folder, aims: true };
   }
   const task = denoTask(argv);
   if (task?.task !== "push") return undefined;
+  // The guarded push publishes the checkout's own branch. Any other option has another purpose.
   const option = task.rest.indexOf("--repo-dir");
-  return at(option < 0 ? task.cwd : task.rest[option + 1]);
+  const plain = task.rest.every((word, index) =>
+    ["--repo-dir", "--fix-comment", "--force-with-lease"].includes(word) ||
+    ["--repo-dir", "--fix-comment"].includes(task.rest[index - 1])
+  );
+  return {
+    folder: at(option < 0 ? task.cwd : task.rest[option + 1]),
+    ...(plain ? { aims: true } : {}),
+  };
+}
+
+/** Git's own line for a branch that it published: "  1234567..89abcde  feature -> feature". */
+const RESULT =
+  /^\s*[+*]?\s*(?:\[new branch\]|[0-9a-f]{4,40}\.{2,3}([0-9a-f]{4,40}))\s+\S+\s+->\s+(\S+)(?:\s+\(forced update\))?\s*$/;
+
+/** Whether Git printed that it published this commit, or nothing when it printed no result. */
+function printedResult(
+  output: string,
+  { repository, branch, head }: Published,
+  pushes: readonly Push[],
+): boolean | undefined {
+  let to: string | undefined, printed: boolean | undefined;
+  for (const line of output.split(/[\r\n]+/)) {
+    const remote = /^To (\S+)$/.exec(line.trim())?.[1];
+    if (remote) {
+      to = /github\.com[:/](.+?)(?:\.git)?\/?$/i.exec(remote)?.[1].toLowerCase() ?? remote;
+    }
+    if (/^Everything up-to-date$/.test(line.trim())) printed ??= false;
+    const result = RESULT.exec(line);
+    if (!result) continue;
+    const [, commit, name] = result;
+    // A shortened output can lack the repository. Then no push may name another one.
+    const here = to === undefined
+      ? pushes.every(({ aims }) => aims !== false)
+      : to === repository.toLowerCase();
+    if (here && name === branch && (!commit || head.startsWith(commit))) return true;
+    printed = false;
+  }
+  return printed;
+}
+
+/**
+ * Whether a successful command must have run every program in it: a chain of "&&" and nothing else.
+ * After ";" or "||", or in front of "|", a push can be skipped or fail while the command succeeds.
+ */
+function runsEverything(text: string): boolean {
+  const bare = text.trim().replace(/\\\n/g, " ").replace(/\$\{\w+\}/g, "V")
+    .replace(/'[^']*'|"(?:[^"\\$`]|\\.|\$(?!\())*"/g, "Q")
+    .replace(/\d?>&\d/g, " ").replaceAll("&&", " ");
+  return !/[;|&\n`(){}]|(?:^|\s)(?:[!#]|(?:exit|exec|return|kill|eval)(?:\s|$))|\b(?:ba|da|z)?sh\s+-\w*c\b/
+    .test(bare);
 }
 
 /** Whether this command asks Director to take a draft over. */
@@ -174,25 +257,29 @@ function releases(command: SessionCommand, home: string): boolean {
 /**
  * The one command that pushed the commit. `pushedAt` is Git's own time for that push, in whole
  * seconds. Commands that push something else, or push from another checkout, cannot have made it.
+ * The time alone proves nothing: the command also has to show that it published this commit.
  */
 export function pushedBy(
   commands: readonly SessionCommand[],
   pushedAt: number,
   checkout: string,
   home: string,
+  published: Published,
 ): SessionCommand {
   const seconds = (ms: number) => Math.floor(ms / 1000);
   const during = commands.filter(({ start, end }) =>
     seconds(start) <= pushedAt && (end === undefined || pushedAt <= seconds(end))
   ).flatMap((command) => {
-    const folders = programs(command.text, command.folder, home)
-      .map((program) => pushFolder(program, home)).filter((folder) => folder !== undefined);
-    return folders.length ? [{ command, folders }] : [];
+    const pushes = programs(command.text, command.folder, home)
+      .map((program) => pushOf(program, home, published.branch)).filter((push) =>
+        push !== undefined
+      );
+    return pushes.length ? [{ command, pushes }] : [];
   });
   const inside = (folder: string | null) =>
     folder === checkout || folder?.startsWith(checkout + "/") === true;
-  const possible = during.filter(({ folders }) =>
-    folders.some((folder) => folder === null || inside(folder))
+  const possible = during.filter(({ pushes }) =>
+    pushes.some(({ folder }) => folder === null || inside(folder))
   );
   if (!possible.length) {
     throw new DraftHold(
@@ -204,13 +291,22 @@ export function pushedBy(
   if (possible.length > 1) {
     throw new DraftHold("two commands in the session could both have pushed this commit");
   }
-  const [{ command, folders }] = possible;
-  if (!folders.some(inside)) {
+  const [{ command, pushes }] = possible;
+  const own = pushes.filter(({ folder }) => inside(folder));
+  if (!own.length) {
     throw new DraftHold("the record does not show which folder the push ran from");
   }
   if (command.end === undefined) throw new DraftHold("the command that pushed is still running");
   if (!command.succeeded) {
     throw new DraftHold("the command that pushed this commit did not succeed");
+  }
+  if (
+    !(printedResult(command.output, published, own) ??
+      (runsEverything(command.text) && own.some(({ aims }) => aims)))
+  ) {
+    throw new DraftHold(
+      "the session does not show that its push published this branch at this commit; run the next push in a command of its own",
+    );
   }
   return command;
 }

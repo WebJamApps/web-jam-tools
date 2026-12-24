@@ -197,6 +197,37 @@ export function githubPrAttributionSource(): PrAttributionSource {
   };
 }
 
+/**
+ * Who signed the latest commit: the signed comment that names it, or else the one author who signed
+ * everything. A release and Director's pickup both follow this rule.
+ */
+export function headAuthor({ head, body, comments }: PrAttributionFacts): string {
+  const fixes = comments.flatMap((comment) => {
+    const author = signature(comment.body, "Fixed");
+    return author ? [{ author, body: comment.body }] : [];
+  });
+  const naming = fixes.filter((fix) =>
+    [...fix.body.matchAll(/(?<![\w-])[0-9a-f]{7,40}(?![\w-])/gi)]
+      .some(([commit]) => head.startsWith(commit.toLowerCase()))
+  );
+  const original = signature(body, "Work");
+  const authors = [
+    ...new Set([
+      ...(original && !naming.length ? [original] : []),
+      ...(naming.length ? naming : fixes).map(({ author }) => author),
+    ]),
+  ];
+  if (!authors.length) throw new DraftHold("it has no signed author");
+  if (authors.length > 1) {
+    throw new DraftHold(
+      `it is signed by ${
+        authors.join(" and ")
+      }, and no one signature says who made its latest commit`,
+    );
+  }
+  return authors[0];
+}
+
 export function signature(body: string, kind: "Work" | "Fixed"): string | undefined {
   const lines = stripFencedCodeBlocks(body).trim().split(/\r?\n/);
   const prefix = `🤖 ${kind} by `;
@@ -406,5 +437,10 @@ export async function releasedDraftCheckout(
     .find(({ commit }) => commit === pr.head);
   const author = current.signed.find((entry) => entry.source === latest?.source);
   if (!author) throw new DraftHold("its latest commit has no signed author");
+  if (author.author !== headAuthor(current.facts)) {
+    throw new DraftHold(
+      "its contributors have to be judged again: another author signed its latest commit",
+    );
+  }
   return await verifyDraftAuthor(pr, author.author, options);
 }

@@ -320,12 +320,60 @@ forBothTools("the signed model must have pushed the commit", async (author, draf
   await draft.publish();
   draft.sign("Draft\n\n🤖 Work by agy — Gemini Helium");
   await refused(() => draft.release(), "signed by agy — Gemini Helium, not by the model running");
-  // The latest commit is a fix that this author signed in a comment.
-  draft.comments.push({ id: "1", body: `Fixed\n\n🤖 Fixed by ${author.signature}` });
+  // The latest commit is a fix that this author signed in a comment, which has to name it.
+  const fixed = (by: string, what = "") => ({
+    id: crypto.randomUUID(),
+    body: `Fixed${what}\n\n🤖 Fixed by ${by}`,
+  });
+  draft.comments.push(fixed(author.signature));
+  await refused(() => draft.release(), "no one signature says who made its latest commit");
+  draft.comments.push(fixed(author.signature, ` in \`${draft.pr.head.slice(0, 8)}\``));
   await draft.release();
+  // Another model signed the fix that is the latest commit, whatever the description says.
+  draft.sign(`Draft\n\n🤖 Work by ${author.signature}`);
+  draft.comments.splice(0, 2, fixed("Claude Code — Haiku 5.5", ` in ${draft.pr.head}`));
+  await refused(() => draft.release(), "signed by Claude Code — Haiku 5.5, not by the model");
+  draft.comments.push(fixed(author.signature, ` in ${draft.pr.head}`));
+  await refused(() => draft.release(), "no one signature says who made its latest commit");
   draft.sign("Draft");
   draft.comments.length = 0;
   await refused(() => draft.release(), "it has no signed author");
+});
+
+forBothTools("the push must have published this branch at this commit", async (author, draft) => {
+  const verify = () => verifyDraftAuthor(draft.pr, author.signature, author.options());
+  const { headBranch: branch } = draft.pr, unproven = "does not show that its push published";
+  for (
+    const command of [
+      "git push origin HEAD:refs/heads/different-branch",
+      "git push backup HEAD",
+      "true || git push -u origin HEAD",
+      "if false; then git push; fi; true",
+    ]
+  ) {
+    await draft.publish({ command });
+    await refused(() => draft.release(), unproven);
+  }
+  // Git's own result settles it, for or against.
+  const range = () => `${draft.base.slice(0, 8)}..${draft.pr.head.slice(0, 8)}`;
+  const during = (at: number) => ({ start: at * 1000 - 900, end: at * 1000 + 700 });
+  const prints = async (to: string, line: () => string) => {
+    const at = await draft.publish({ command: "deno task check" });
+    await author.ran("git push -u origin HEAD | tail -n 3", {
+      ...during(at),
+      cwd: draft.checkout,
+      output: `To https://github.com/${to}.git\n   ${line()}\n`,
+    });
+  };
+  await prints(DRAFT_REPO, () => `${range()}  HEAD -> ${branch}`);
+  await draft.release();
+  await verify();
+  await prints("WebJamApps/web-jam-back", () => `${range()}  HEAD -> ${branch}`);
+  await refused(() => draft.release(), unproven);
+  await prints(DRAFT_REPO, () => `${range()}  HEAD -> different-branch`);
+  await refused(() => draft.release(), unproven);
+  await prints(DRAFT_REPO, () => `1111111..2222222  HEAD -> ${branch}`);
+  await refused(() => draft.release(), unproven);
 });
 
 forBothTools("exactly one successful command must have pushed it", async (author, draft) => {
@@ -398,7 +446,10 @@ Deno.test("an author whose tool cannot release a draft is named in the refusal",
 
 Deno.test("a push is recognized in the ways that authors run it", () => {
   const checkout = "/tmp/author", home = "/home/x";
-  const attempt = (text: string, folder: string = checkout, extra = {}) => {
+  const published = { repository: DRAFT_REPO, branch: "feature", head: "89abcdef".repeat(5) };
+  const RESULT = "To https://github.com/WebJamApps/web-jam-tools.git\n" +
+    "   1234567..89abcde  feature -> feature\n";
+  const attempt = (text: string, folder: string = checkout, extra = {}, output = "") => {
     const command: SessionCommand = {
       id: "pushed",
       text,
@@ -406,31 +457,70 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
       start: 99_900,
       end: 100_800,
       succeeded: true,
-      output: "",
+      output,
       ...extra,
     };
     try {
-      return pushedBy([command], 100, checkout, home).id;
+      return pushedBy([command], 100, checkout, home, published).id;
     } catch (error) {
       return (error as Error).message;
     }
   };
   for (
-    const [text, folder] of [
+    const [text, folder, output] of [
       [PUSH],
       ["git push -u origin feature"],
       ["cd /tmp/author && git push", "/tmp"],
-      ["cd /tmp/author/src; if git push; then echo ok; fi", "/tmp"],
-      ["git -C /tmp/author push 2>&1 | tail -4", "/tmp"],
+      ["cd /tmp/author/src; if git push; then echo ok; fi", "/tmp", RESULT],
+      ["git -C /tmp/author push 2>&1 | tail -4", "/tmp", RESULT],
+      // A shortened output can lack the repository.
+      ["git push | tail -1", checkout, " * [new branch]      HEAD -> feature"],
+      [
+        "git push --force-with-lease; date",
+        checkout,
+        " + 1234567...89abcde feature -> feature (forced update)",
+      ],
+      ["git push origin HEAD:feature 2>&1 && date"],
+      ["git push origin feature:refs/heads/feature"],
       ["A=b timeout 60 git push"],
       ["deno task push --repo-dir /tmp/author", "/tmp"],
       ["deno task --cwd /tmp/author push", "/tmp"],
       ["bash scripts/create-draft-pr.sh --summary-file s.md"],
       ["~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --author x"],
-      ["bash -c 'git push'"],
+      ["bash -c 'git push'", checkout, RESULT],
       ["deno task test && git push"],
     ]
-  ) assertEquals(attempt(text, folder), "pushed", text);
+  ) assertEquals(attempt(text, folder, {}, output), "pushed", text);
+  for (
+    const [text, output] of [
+      ["git push origin HEAD:other"],
+      ["git push fork"],
+      ["git push fork | tail -1", "   1234567..89abcde  feature -> feature"],
+      ["git push --all"],
+      ["git push origin 1234567:feature"],
+      ["git push || true"],
+      ["false && git push; true"],
+      ["exit 0 && git push"],
+      ["git push & date"],
+      ["git push | tail -1"],
+      ["(git push)"],
+      ["bash -c 'true || git push'"],
+      ["git push", "Everything up-to-date"],
+      [
+        "git push",
+        " ! [rejected]  feature -> feature (fetch first)\n   1234567..89abcde  x -> other",
+      ],
+      ["git push", RESULT.replace("web-jam-tools", "web-jam-back")],
+      ["git push", RESULT.replace("89abcde", "7777777")],
+      ["deno task push --director-run r --repo-dir /tmp/author"],
+    ]
+  ) {
+    assertStringIncludes(
+      attempt(text, checkout, {}, output),
+      "does not show that its push published",
+      text,
+    );
+  }
   for (
     const [text, reason, extra] of [
       ["echo git push", "no finished command"],
