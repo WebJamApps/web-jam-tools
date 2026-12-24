@@ -369,6 +369,47 @@ Deno.test("a review keeps the branch of its handoff when the run later lists ano
     assertEquals(await status(), "posted");
   }));
 
+Deno.test("a new list never renames an older review that saved no branch", () =>
+  withReview(async ({ capture, save, rename, forget, status }) => {
+    await forget("feature");
+    // A second refresh sees only the new name, and still does not make it the reviewed one.
+    for (let refresh = 0; refresh < 2; refresh++) {
+      await rename("renamed");
+      await assertRejects(capture, Error, "changed");
+      assertEquals(await status(), undefined);
+    }
+    await rename("feature");
+    const captured = await capture();
+    assertEquals(captured.headBranch, "feature");
+    await save(captured);
+    assertEquals(await status(), "posted");
+  }));
+
+Deno.test("a new list during a post neither renames an older review nor strands the post", async () => {
+  for (const tracked of ["feature", undefined]) {
+    await withReview(async ({ capture, save, rename, forget, status }) => {
+      await forget(tracked);
+      const captured = await capture();
+      await rename("renamed");
+      await assertRejects(() => save(captured), Error, "changed");
+      assertEquals(await status(), "posting");
+      await rename("feature");
+      await save(captured);
+      assertEquals(await status(), "posted");
+    });
+  }
+  // A list that replaced one without a name is no evidence, so the first answer names the branch.
+  await withReview(async ({ capture, save, rename, forget, answer }) => {
+    await forget();
+    await rename("listed");
+    answer({ headBranch: "feature" }, { headBranch: "feature" });
+    const captured = await capture();
+    assertEquals(captured.headBranch, "feature");
+    assertEquals(captured.assignment.prAction!.sourceUnknown, undefined);
+    await assertRejects(() => save(captured), Error, "changed");
+  });
+});
+
 Deno.test("a review post keeps the first readable branch through every read and attempt", () =>
   withReview(async ({ capture, save, answer, forget, status }) => {
     const named = (...names: (string | undefined)[]) =>

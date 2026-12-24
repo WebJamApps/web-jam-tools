@@ -811,9 +811,10 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
     });
     let currentHead = oldHead;
     let currentTip = oldTip;
+    let currentBranch = "feature";
     const allPrs = () => [
       mkPr(olderNumber, newHead, newTip, "older-feature"),
-      mkPr(number, currentHead, oldTip, "feature"),
+      mkPr(number, currentHead, oldTip, currentBranch),
       mkPr(newerNumber, newHead, newTip, "newer-feature"),
     ];
     const pullRequests = {
@@ -1081,6 +1082,28 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
           "cannot be released",
         );
       }
+    }
+
+    // A new list never gives an older claim another branch, however often it is read.
+    const legacy = structuredClone(afterCrash.record);
+    delete legacy.repairCheckouts![0].headBranch;
+    await saveRecord(legacy, director);
+    for (currentBranch of ["renamed", "renamed", "feature"]) {
+      await refreshPullRequestRun(run.runId, pullRequests, director);
+      const listed = await readRun(run.runId, director);
+      assert("record" in listed);
+      const [{ status, headBranch }] = listed.record.repairCheckouts!;
+      assertEquals([status, headBranch], ["created", "feature"]);
+      if (currentBranch === "feature") break;
+      await assertRejects(
+        () =>
+          directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+            director,
+            queueSource: reconcileSource,
+          }),
+        Error,
+        "cannot be established",
+      );
     }
 
     // 2. Reconcile twice -> exactly 1 release; second call finds saved result without rewriting.

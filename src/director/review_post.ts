@@ -2,7 +2,7 @@
 import type { Assignment, RunRecord } from "./record.ts";
 import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
-import { ConfirmedSource } from "./confirmed_source.ts";
+import { ConfirmedSource, listedSourceFor } from "./confirmed_source.ts";
 import { invocationDigest } from "./invocation.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -146,19 +146,18 @@ export async function captureReviewPost(
       receipt.baseBranch === action.baseBranch
     )
   ) throw new Error("A current review receipt already exists");
-  const tracked = saved.record.pullRequests?.find((item) =>
-    item.pullRequest.repository.toLowerCase() === repo.toLowerCase() &&
-    item.pullRequest.number === number
-  );
   // The list can follow a renamed branch. Only an older action, which has no name, relies on it.
   const headBranch = await refs(
     assignment,
     source,
-    new ConfirmedSource(action.headBranch ?? tracked?.pullRequest.headBranch),
+    new ConfirmedSource(action.headBranch ?? listedSourceFor(saved.record, repo, number, action)),
   );
+  // The action keeps the confirmed name, so a new list cannot change it before the post is saved.
+  const { sourceUnknown: _unknown, ...known } = action;
+  const named = { ...assignment, prAction: { ...known, headBranch } };
   const capture = {
     runId,
-    assignment,
+    assignment: named,
     handoffId,
     author,
     headBranch,
@@ -189,6 +188,9 @@ export async function captureReviewPost(
     const next: RunRecord = {
       ...current.record,
       updatedAt: (options.now?.() ?? new Date()).toISOString(),
+      assignments: current.record.assignments.map((item) =>
+        item.handoffs.at(-1)?.id === handoffId ? named : item
+      ),
       reviewPosts: [...current.record.reviewPosts ?? [], post],
     };
     delete next.monitorWait;

@@ -1,8 +1,13 @@
 // web-jam-tools#2400: the one check that remembers a pull request's source branch for every step.
 import { assertEquals, assertRejects } from "@std/assert";
 import { evidenceChanged } from "../src/director/branch_target.ts";
-import { ConfirmedSource } from "../src/director/confirmed_source.ts";
+import {
+  ConfirmedSource,
+  keepSourceBranches,
+  listedSourceFor,
+} from "../src/director/confirmed_source.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
+import type { AssignmentStatus, RunRecord } from "../src/director/record.ts";
 
 const repository = "WebJamApps/web-jam-tools", UNREADABLE = [undefined, null, "", "a..b", 42];
 
@@ -89,4 +94,70 @@ Deno.test("reading again for a missing branch keeps what the first answer showed
       assertEquals(evidenceChanged(error), true);
     }
   }
+});
+
+/** A running repair and its checkout, with only the fields that the kept names depend on. */
+const repairRun = (names: {
+  listed?: string;
+  claim?: string;
+  action?: string;
+  verified?: string;
+  status?: AssignmentStatus;
+  digest?: string;
+}): RunRecord => {
+  const path = "/tmp/fix-pr-7", refs = { head: "a".repeat(40), baseTip: "b".repeat(40) };
+  return {
+    pullRequests: [{ pullRequest: { repository, number: 7, headBranch: names.listed } }],
+    repairCheckouts: [{
+      ...refs,
+      repository,
+      number: 7,
+      path,
+      status: "consumed",
+      digest: names.digest ?? "d",
+      headBranch: names.claim,
+    }],
+    assignments: [{
+      repository: repository.toUpperCase(),
+      number: 7,
+      skill: "fix-pr",
+      status: names.status ?? "dispatched",
+      prAction: { ...refs, worktree: path, worktreeDigest: "d", headBranch: names.action },
+      handoffs: [{ verifiedTarget: names.verified && { branch: names.verified } }],
+    }],
+  } as unknown as RunRecord;
+};
+const kept = (record: RunRecord) => {
+  const { assignments: [{ prAction }], repairCheckouts: [claim] = [] } = keepSourceBranches(record);
+  return [prAction!, claim].map((work) => work.sourceUnknown ? "unknown" : work.headBranch);
+};
+
+Deno.test("a replaced list leaves every open repair the one branch that it had", () => {
+  for (const unreadable of [undefined, "a..b"]) {
+    const older = { listed: "listed", claim: unreadable, action: unreadable };
+    assertEquals(kept(repairRun(older)), ["listed", "listed"]);
+    assertEquals(kept(repairRun({ ...older, listed: unreadable })), ["unknown", "unknown"]);
+    // What the repair itself saved or verified counts before a list that may have moved on.
+    for (const own of ["claim", "action", "verified"]) {
+      assertEquals(kept(repairRun({ ...older, [own]: "feature" })), ["feature", "feature"], own);
+    }
+  }
+  // Names that contradict each other stay as they are, and so do finished repairs.
+  const conflict = repairRun({ listed: "feature", verified: "feature", claim: "renamed" });
+  assertEquals(kept(conflict), [undefined, "renamed"]);
+  assertEquals(kept(repairRun({ listed: "listed", status: "completed" })), [undefined, undefined]);
+  // A checkout of an earlier repair is not evidence for this one.
+  assertEquals(kept(repairRun({ listed: "listed", digest: "e", claim: "old" })), ["listed", "old"]);
+});
+
+Deno.test("work without a known branch takes none from a later list", () => {
+  const before = repairRun({});
+  const after = { ...before, ...keepSourceBranches(before), ...repairRun({ listed: "later" }) };
+  Object.assign(after, keepSourceBranches(before));
+  assertEquals(kept(after), ["unknown", "unknown"]);
+  const { prAction } = after.assignments[0], claim = after.repairCheckouts![0];
+  const listed = (...work: Parameters<typeof listedSourceFor>[3][]) =>
+    listedSourceFor(after, repository, 7, ...work);
+  assertEquals([listed(), listed({}), listed({ headBranch: "x" })], ["later", "later", "later"]);
+  assertEquals([listed(claim), listed({}, prAction!)], [undefined, undefined]);
 });

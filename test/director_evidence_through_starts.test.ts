@@ -426,3 +426,71 @@ Deno.test("two inspections compare every fact, and no order or spelling of the s
       assert(!sameInspection(item, other as unknown as typeof item), path.join("."));
     }
   }));
+
+Deno.test("a new list never renames an older interrupted checkout", async () => {
+  for (const claimed of [undefined, "feature..bad"]) {
+    await withAnswers(async ({ answers, reason, repair, reconcile, resave, row, saved }) => {
+      answers.compare = behind;
+      answers.details1 = answers.details2 = settled();
+      const place = repairPlace(new Set()), git = place.git;
+      place.git = (cwd, args) =>
+        args[0] === "worktree" ? Promise.reject(new Error("interrupted")) : git(cwd, args);
+      await assertRejects(() => repair(place), Error, "interrupted");
+      await resave((record) => void (record.repairCheckouts![0].headBranch = claimed));
+      /** Rename the pull request everywhere, and let the run see it in a new list. */
+      const listAs = async (name: string) => {
+        const { rest, details } = answered(name);
+        Object.assign(answers, { rest1: rest, rest2: rest, details1: details, details2: details });
+        Object.assign(row(1), { headBranch: name });
+        await reason();
+      };
+      // A second refresh sees only the new name, and still does not make it the old one.
+      for (let refresh = 0; refresh < 2; refresh++) {
+        await listAs("renamed");
+        await assertRejects(reconcile, Error, "cannot be established", `${claimed} ${refresh}`);
+        const { status, headBranch } = (await saved()).repairCheckouts![0];
+        assertEquals([status, headBranch], ["creating", "feature"]);
+      }
+      await listAs("feature");
+      assertEquals((await reconcile()).status, "created");
+    });
+  }
+});
+
+Deno.test("a checkout whose branch was never known stays held through every new list", async () => {
+  for (const listed of [undefined, "feature..bad"]) {
+    for (const interrupted of [true, false]) {
+      await withAnswers(async ({ answers, inspect, reason, repair, reconcile, resave, saved }) => {
+        answers.compare = behind;
+        answers.details1 = answers.details2 = settled();
+        const place = repairPlace(new Set()), git = place.git;
+        if (interrupted) {
+          place.git = (cwd, args) =>
+            args[0] === "worktree" ? Promise.reject(new Error("interrupted")) : git(cwd, args);
+          await assertRejects(() => repair(place), Error, "interrupted");
+        } else {
+          await repair(place);
+          // The run may use its own finished checkout while the claim names the branch.
+          assertEquals((await inspect()).repairInProgress, false);
+        }
+        await resave((record) => {
+          delete record.repairCheckouts![0].headBranch;
+          record.pullRequests!.find((item) => item.pullRequest.number === 1)!
+            .pullRequest.headBranch = listed;
+        });
+        // The new list names a branch, but nothing shows that the claim was made for it.
+        for (let refresh = 0; refresh < 2; refresh++) {
+          await reason();
+          const { pullRequests, repairCheckouts: [claim] = [] } = await saved();
+          const row = pullRequests!.find((item) => item.pullRequest.number === 1)!;
+          assertEquals(
+            [row.pullRequest.headBranch, claim.headBranch, claim.sourceUnknown],
+            ["feature", undefined, true],
+          );
+          await assertRejects(reconcile, Error, "cannot be established");
+          assertEquals((await inspect()).repairInProgress, true);
+        }
+      });
+    }
+  }
+});

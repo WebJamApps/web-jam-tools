@@ -10,7 +10,7 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
-import { ConfirmedSource } from "./confirmed_source.ts";
+import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
 import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CodexWorkerIdentity,
@@ -1255,6 +1255,7 @@ export async function refreshPullRequestRun(
       );
       return {
         ...record,
+        ...keepSourceBranches(record),
         pullRequests: tracked,
         ...(retained ? { reviewReceipts: retained } : {}),
       };
@@ -1819,11 +1820,10 @@ export function holdsRepair(
 
 /** The source branch of a checkout claim, from the name it saved and the one its run tracks. */
 export function savedClaimSource(record: RunRecord, claim: RepairCheckout): ConfirmedSource {
-  const tracked = record.pullRequests?.find((item) =>
-    item.pullRequest.repository.toLowerCase() === claim.repository.toLowerCase() &&
-    item.pullRequest.number === claim.number
+  return new ConfirmedSource(
+    claim.headBranch,
+    listedSourceFor(record, claim.repository, claim.number, claim),
   );
-  return new ConfirmedSource(claim.headBranch, tracked?.pullRequest.headBranch);
 }
 
 /**
@@ -2107,7 +2107,7 @@ export function claimPullRequestAction(
           (run.runId !== runId || request.skill !== "fix-pr" ||
             checkout.repository.toLowerCase() !== request.repository.toLowerCase() ||
             checkout.number !== request.number || checkout.status !== "created" ||
-            checkout.path !== request.prAction!.worktree ||
+            checkout.path !== request.prAction!.worktree || checkout.sourceUnknown ||
             checkout.digest !== request.prAction!.worktreeDigest ||
             checkout.head !== request.prAction!.head ||
             checkout.baseTip !== request.prAction!.baseTip ||

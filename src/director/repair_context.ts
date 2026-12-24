@@ -138,7 +138,8 @@ export async function verifyDirectorRepair(
       if (
         !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
         (assignment.prAction &&
-          (tracked.pullRequest.head !== assignment.prAction.head ||
+          (assignment.prAction.sourceUnknown ||
+            tracked.pullRequest.head !== assignment.prAction.head ||
             !new ConfirmedSource(
               assignment.prAction.headBranch,
               assignment.handoffs.at(-1)?.verifiedTarget?.branch,

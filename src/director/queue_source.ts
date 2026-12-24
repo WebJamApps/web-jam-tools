@@ -150,9 +150,9 @@ export function githubQueueSource(
         );
         const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
         // The first read may leave out the source branch. The last check below then has to confirm it.
-        const mayBeSource = (claim: { headBranch?: string }) =>
-          !isBranchName(pullRequest.headBranch) ||
-          new ConfirmedSource(claim.headBranch).confirms(pullRequest.headBranch);
+        const mayBeSource = (claim: { headBranch?: string; sourceUnknown?: true }) =>
+          !claim.sourceUnknown && (!isBranchName(pullRequest.headBranch) ||
+            new ConfirmedSource(claim.headBranch).confirms(pullRequest.headBranch));
         const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
           mayBeSource(checkout.claim) &&

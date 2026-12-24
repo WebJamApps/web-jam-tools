@@ -3,7 +3,7 @@ import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { requireOwnedRun } from "./authority.ts";
 import { compareBaseToTip, compareTipToHead } from "./branch_target.ts";
-import { ConfirmedSource } from "./confirmed_source.ts";
+import { ConfirmedSource, listedSourceFor } from "./confirmed_source.ts";
 import { verifyRepairWorktree } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubQueueSource } from "./queue_source.ts";
@@ -132,7 +132,7 @@ export async function verifyStoppedRepair(
     claim[0].headBranch,
     assignment.handoffs.at(-1)?.verifiedTarget?.branch,
     action.headBranch,
-    tracked?.pullRequest.headBranch,
+    listedSourceFor(record, assignment.repository, number, claim[0], action),
   );
   const originalBranch = confirmed.branch;
   if (
