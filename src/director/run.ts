@@ -129,7 +129,7 @@ import {
   sameInvocation,
   urgentScopeProblem,
 } from "./invocation.ts";
-import { asksToResume, noWorkProblem } from "./work_request.ts";
+import { asksToResume, epicRequestProblem } from "./work_request.ts";
 
 export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   /** Require the target to have been recorded as outstanding in this run at claim time. */
@@ -249,7 +249,8 @@ function requireScope(call: DirectorInvocation, scope: RunScope): void {
     );
   }
   const problem = scope.kind === "epic"
-    ? epicRepositoryProblem(call.arguments, scope.repository) ?? noWorkProblem(call.arguments)
+    ? epicRepositoryProblem(call.arguments, scope.repository) ??
+      epicRequestProblem(call.arguments, scope)
     : scope.kind === "urgent"
     ? urgentScopeProblem(call.arguments)
     : undefined;

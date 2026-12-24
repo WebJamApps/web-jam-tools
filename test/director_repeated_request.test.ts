@@ -92,12 +92,20 @@ Deno.test("a request with no unfinished match leaves the other runs alone", () =
 Deno.test("a request for another target never continues a run", () =>
   withDirectorFixture(async (fx) => {
     const { epic } = await twoRuns(fx);
-    for (const said of ["epic 2999", "urgent web-jam-tools", "prs web-jam-tools"]) {
+    for (
+      const [said, why] of [
+        ["epic 2999", "names Epic 2999"],
+        ["work on epic No.2999", "names Epic 2999"],
+        ["work on WebJamApps/web-jam-tools/issues/2999", "names Epic 2999"],
+        ["urgent web-jam-tools", "contradicts"],
+        ["prs web-jam-tools", "contradicts"],
+      ]
+    ) {
       await fx.invocation(SESSION_A, said);
       await assertRejects(
         () => startOrResumeRun(EPIC, fx.options(SESSION_A)),
         Error,
-        "contradicts",
+        why,
         said,
       );
     }
@@ -167,6 +175,11 @@ const UNCLEAR = [
   "work on epic 2352, do not start any work yet",
   "work on epic 2352, do not start a run",
   "start epic 2352, scratch that",
+  "work on epic No.2999",
+  "work on WebJamApps/web-jam-tools/issues/2999",
+  "work on epic 2352, skip issue #2352",
+  "work on the Helium epic, exclude #2352",
+  "work on the Helium epic, wait until I am back",
   "hi",
   "please",
   "yes",
@@ -179,6 +192,12 @@ const CLEAR = [
   "resume epic 2352",
   "please resume epic 2352",
   "work on the Helium epic",
+  "work on the Codex epic",
+  "work on the Antigravity epic",
+  "work on the Helium epic, do not use Gemini",
+  "work on epic 2352, skip issue #2386",
+  "work on epic No.2352",
+  "work on WebJamApps/web-jam-tools/issues/2352",
   "work on epic 2352, do not work on more than 2 issues at a time",
 ];
 
