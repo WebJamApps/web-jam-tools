@@ -198,7 +198,7 @@ export class ClaudeSession {
   }
 
   /** A coordinator Josh started by typing `/director <args>`, now running a Director command. */
-  async start(args = "work"): Promise<string> {
+  async start(args = "work on the Director epic"): Promise<string> {
     await this.command(args);
     return await this.call();
   }

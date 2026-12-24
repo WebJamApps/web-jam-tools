@@ -204,7 +204,7 @@ const REFUSED: Refusal[] = [
   [
     "a turn with no recorded model",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.callStarted("t");
       await claude.reply(
         [{ type: "tool_use", id: "t", name: "Bash", input: { command: DIRECTOR_TASK } }],
@@ -239,7 +239,7 @@ const REFUSED: Refusal[] = [
     "an unattended Opus worker with its own session",
     async (claude) => {
       claude.entrypoint = "sdk-cli";
-      await claude.command("work", { origin: undefined });
+      await claude.command("work on the Director epic", { origin: undefined });
       await claude.call();
     },
     "not running in Josh's terminal",
@@ -248,7 +248,7 @@ const REFUSED: Refusal[] = [
   [
     "Josh's own session continued unattended",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       claude.entrypoint = "sdk-cli";
       await claude.call();
     },
@@ -258,7 +258,7 @@ const REFUSED: Refusal[] = [
   [
     "a helper under the coordinator's process and session ID",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.reply();
       await claude.helperCall();
     },
@@ -295,7 +295,7 @@ const REFUSED: Refusal[] = [
   ...["director", "true", "status --json'", "eval 'x'"].map((part): Refusal => [
     `a helper whose command contains the main conversation's ${part}`,
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.call(part);
       claude.shells = [shellFor(`deno task director status --json' && eval 'x' && ${part}`)];
     },
@@ -342,7 +342,7 @@ const REFUSED: Refusal[] = [
   [
     "a call whose reply gives a different command",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.callStarted("t");
       await claude.reply([{
         type: "tool_use",
@@ -357,7 +357,7 @@ const REFUSED: Refusal[] = [
   [
     "a call whose reply names a different tool",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.callStarted("t");
       await claude.reply([{
         type: "tool_use",
@@ -372,7 +372,7 @@ const REFUSED: Refusal[] = [
   [
     "a call that is listed with two different commands",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.callStarted("t", "git status");
       await claude.callStarted("t");
       await claude.reply([{
@@ -388,7 +388,7 @@ const REFUSED: Refusal[] = [
   [
     "a call that one reply makes twice",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.callStarted("t");
       await claude.reply(["git status", DIRECTOR_TASK].map((command) => (
         { type: "tool_use", id: "t", name: "Bash", input: { command } }
@@ -446,7 +446,7 @@ const REFUSED: Refusal[] = [
   [
     "a command that the main conversation did not run",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.call("git status src/director/");
       claude.shells = [shellFor(DIRECTOR_TASK)];
     },
@@ -456,7 +456,7 @@ const REFUSED: Refusal[] = [
   [
     "a call whose reply is not recorded yet",
     async (claude) => {
-      await claude.command("work");
+      await claude.command("work on the Director epic");
       await claude.callStarted("t");
     },
     "not recorded yet",
@@ -740,7 +740,7 @@ opus("a Codex caller cannot borrow a Claude Code request", async (claude, fx) =>
   const codex: CoordinatorIdentity = { ...OPUS, tool: "codex" };
   assertEquals(
     (await readDirectorInvocation(codex, fx.options(SESSION_A))).arguments,
-    "work",
+    "work on the Director epic",
   );
   await assertRejects(
     () => readDirectorInvocation({ ...OPUS, sessionId: SESSION_B }, claude.options()),
@@ -750,7 +750,7 @@ opus("a Codex caller cannot borrow a Claude Code request", async (claude, fx) =>
 
 opus("the check waits for the reply that names the calling model", async (claude) => {
   claude.model = "claude-sonnet-5-6";
-  await claude.command("work");
+  await claude.command("work on the Director epic");
   await claude.reply();
   claude.model = OPUS_MODEL;
   // Until the calling reply is recorded, the newest one still names the earlier model.
@@ -777,7 +777,7 @@ opus("a watcher stays verified while other work continues", async (claude) => {
 });
 
 opus("a call made beside others in one reply is verified", async (claude) => {
-  await claude.command("work");
+  await claude.command("work on the Director epic");
   const make = async (id: string, command: string) => {
     await claude.callStarted(id, command);
     return await claude.reply([{ type: "tool_use", id, name: "Bash", input: { command } }], {
