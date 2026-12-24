@@ -8,11 +8,7 @@
 // passed to scripts/handle-agy-tasks.sh.
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
-import {
-  ALLOWED_AGY_MODELS,
-  checkAgyModel,
-  DEFAULT_AGY_MODELS,
-} from "../hooks/lib/check_agy_model.ts";
+import { ALLOWED_AGY_MODELS, checkAgyModel } from "../hooks/lib/check_agy_model.ts";
 
 const DELEGATE_SKILL_PATH = new URL("../skills/delegate/SKILL.md", import.meta.url).pathname;
 const HANDLE_AGY_TASKS_PATH = new URL("../scripts/handle-agy-tasks.sh", import.meta.url).pathname;
@@ -37,18 +33,6 @@ export function extractAgyModelsDeclarations(content: string): string[] {
     }
   }
   return matches;
-}
-
-/**
- * Extracts the hardcoded DEFAULT_MODELS echo fallback literal from scripts/handle-agy-tasks.sh.
- */
-export function extractHandleAgyTasksFallbackLiteral(content: string): string {
-  const match = content.match(/DEFAULT_MODELS=.*?\|\|\s*echo\s*['"]([^'"]+)['"]/);
-  assert(
-    match !== null,
-    "Expected to find DEFAULT_MODELS fallback echo literal in scripts/handle-agy-tasks.sh",
-  );
-  return match[1];
 }
 
 /**
@@ -98,16 +82,14 @@ Deno.test("delegate declarations use exact names; its pending Flash rewrite cann
   }
 });
 
-Deno.test("scripts/handle-agy-tasks.sh fallback literal matches DEFAULT_AGY_MODELS (a subset of ALLOWED_AGY_MODELS)", async () => {
+Deno.test("scripts/handle-agy-tasks.sh names no default model of its own", async () => {
+  // A copy here would keep starting a model after it left the shared table.
   const content = await Deno.readTextFile(HANDLE_AGY_TASKS_PATH);
-  const fallbackLiteral = extractHandleAgyTasksFallbackLiteral(content);
-  validateAgyModelsDeclarations([fallbackLiteral], "scripts/handle-agy-tasks.sh");
-  assertEquals(
-    fallbackLiteral,
-    DEFAULT_AGY_MODELS.map((m) => m.displayName).join("|"),
-    "scripts/handle-agy-tasks.sh fallback literal must match DEFAULT_AGY_MODELS exactly " +
-      "(Argon is allowed but runs only when a dispatch names it)",
-  );
+  for (const { displayName, slug } of ALLOWED_AGY_MODELS) {
+    assert(!content.includes(displayName), displayName);
+    assert(!content.includes(slug), slug);
+  }
+  assert(content.includes('check_agy_model.ts" --default-models'));
 });
 
 Deno.test("validateAgyModelsDeclarations fails and names offending string when version-scrubbed", () => {
