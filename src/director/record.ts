@@ -350,6 +350,7 @@ export interface Assignment {
     baseTip?: string;
   };
   prAction?: {
+    linkedIssues?: string[];
     head: string;
     /** The source branch that was inspected for this handoff. Older actions do not have it. */
     headBranch?: string;
@@ -490,6 +491,8 @@ export interface RunRecord {
   scope: RunScope;
   coordinator: CoordinatorRecord;
   previousCoordinators: CoordinatorRecord[];
+  /** Current discovery only. Older outstanding issues can outlive the selection. */
+  selectedIssueRefs?: import("./discovery.ts").IssueRef[];
   issues: Array<{ key: string; status: "outstanding" | "completed" }>;
   dependencies: Array<{ issue: string; blockedBy: string }>;
   assignments: Assignment[];
@@ -1418,6 +1421,14 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     ) {
       fail(`${where}.prAction.worktreeDigest`, "must be a SHA-256 digest");
     }
+    const linked = value.prAction.linkedIssues;
+    if (
+      linked !== undefined && (!Array.isArray(linked) || !linked.length ||
+        new Set(linked).size !== linked.length ||
+        linked.some((key) =>
+          typeof key !== "string" || !/^[a-z0-9_.-]+\/[a-z0-9_.-]+#[1-9]\d*$/.test(key)
+        ))
+    ) fail(`${where}.prAction.linkedIssues`, "requires distinct issue references");
     text(value.prAction.baseBranch, `${where}.prAction.baseBranch`);
     if (value.prAction.headBranch !== undefined && !isBranchName(value.prAction.headBranch)) {
       fail(`${where}.prAction.headBranch`, "must be a branch name");
@@ -1577,6 +1588,23 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     });
   }
   checkScope(value.scope);
+  if (value.selectedIssueRefs !== undefined) {
+    const seen = new Set<string>();
+    for (const ref of objects(value.selectedIssueRefs, "selectedIssueRefs")) {
+      const repo = text(ref.repo, "selectedIssueRefs.repo");
+      const key = `${repo.toLowerCase()}#${positiveInt(ref.number, "selectedIssueRefs.number")}`;
+      if (
+        !/^[\w.-]+\/[\w.-]+$/.test(repo) || seen.has(key) ||
+        !Array.isArray(value.issues) || !value.issues.some((issue) =>
+          isObj(issue) &&
+          typeof issue.key === "string" && issue.key.toLowerCase() === key
+        )
+      ) {
+        fail("selectedIssueRefs", "requires distinct tracked issues");
+      }
+      seen.add(key);
+    }
+  }
   if (value.pullRequests !== undefined) {
     if (!isObj(value.scope) || value.scope.kind !== "prs") {
       fail("pullRequests", "requires PR scope");

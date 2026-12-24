@@ -1,6 +1,10 @@
 /** Production evidence for a guarded, independent PR review handoff. */
 import { launchReservations } from "./codex_reservation_override.ts";
-import { isSignedReviewBody, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
+import {
+  isoTimestampMs,
+  isSignedReviewBody,
+  selectCurrentReviewFindings,
+} from "../fix-pr/review_findings.ts";
 import { ChangedEvidenceError, compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { codexEfforts } from "./effort.ts";
 import { modelIdentity } from "./model_identity.ts";
@@ -33,6 +37,7 @@ import {
   type PrAttributionSource,
 } from "./pr_attribution.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
+import { issueKey } from "./discovery.ts";
 import type { PrHandoffSource, PrSelection } from "./pr_handoff.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubPullRequests } from "./pull_requests.ts";
@@ -52,10 +57,12 @@ import { requireOwnedRun } from "./authority.ts";
 import { invocationDigest } from "./invocation.ts";
 import { listRuns, readRun } from "./store.ts";
 import {
+  ACTIVE_STATUSES,
   allowanceForWorker,
   type Assignment,
   assignmentAllowances,
   assignmentKey,
+  hasPendingWriteForPr,
   type RunRecord,
   type WorkerRef,
 } from "./record.ts";
@@ -70,6 +77,7 @@ import {
 import { directReviewWorker } from "./direct_review.ts";
 import { directorModels, supportedNewLaunch } from "./launch_models.ts";
 import type { QueueSource, StartCheck } from "./queue_run.ts";
+import { savedLink, stillSelected } from "./issue_pr_links.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
 
@@ -169,6 +177,60 @@ const runCommand: Command = async (name, args, cwd) => {
   }
   return new TextDecoder().decode(result.stdout).trim();
 };
+
+/** Read all review pages; malformed, incomplete or in-progress evidence cannot prove absence. */
+export async function terminalReviewFindings(
+  repository: string,
+  number: number,
+  command: Command,
+): Promise<{ reviews: Array<{ body: string; commit: { oid: string } }> }> {
+  issueKey({ repo: repository, number });
+  const pages: unknown = JSON.parse(
+    await command("gh", [
+      "api",
+      `repos/${repository}/pulls/${number}/reviews?per_page=100`,
+      "--method",
+      "GET",
+      "--paginate",
+      "--slurp",
+    ]),
+  );
+  if (
+    !Array.isArray(pages) || !pages.length ||
+    pages.some((page, index) =>
+      !Array.isArray(page) || page.length > 100 ||
+      (index < pages.length - 1 && page.length !== 100)
+    )
+  ) throw new Error("Review history is incomplete");
+  if (pages.at(-1).length === 100) {
+    const next: unknown = JSON.parse(
+      await command("gh", [
+        "api",
+        `repos/${repository}/pulls/${number}/reviews?per_page=100&page=${pages.length + 1}`,
+        "--method",
+        "GET",
+      ]),
+    );
+    if (!Array.isArray(next) || next.length !== 0) throw new Error("Review history is incomplete");
+  }
+  const ids = new Set<number>();
+  const reviews = pages.flat().map((raw: unknown) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid review");
+    const row = raw as Record<string, unknown>;
+    if (
+      !Number.isSafeInteger(row.id) || (row.id as number) < 1 || ids.has(row.id as number) ||
+      !isCommitSha(row.commit_id) || typeof row.body !== "string" ||
+      typeof row.state !== "string" ||
+      !["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"].includes(row.state) ||
+      isoTimestampMs(row.submitted_at) === undefined
+    ) {
+      throw new Error("Review history is ambiguous");
+    }
+    ids.add(row.id as number);
+    return { body: row.body, commit: { oid: row.commit_id } };
+  });
+  return { reviews };
+}
 
 export function githubPrHandoffSource(runId: string, options: DirectorOptions = {}, dependencies: {
   attribution?: PrAttributionSource;
@@ -555,6 +617,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       );
       compareBaseToTip(comparison, oldTip, newTip);
     },
+    issueHistory: queue.issueHistory,
     inspect: queue.inspect,
     startCheck(item, own = false) {
       const { repository, number, head } = item.pullRequest;
@@ -835,12 +898,35 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       ) throw new Error("Repair checkout does not match the PR");
       return await (dependencies.fingerprint ?? worktreeFingerprint)(worktree);
     },
-    async stopped(assignment) {
+    async stopped(assignment, terminal) {
       if (dependencies.stopped) return await dependencies.stopped(assignment);
       const { identity, record } = await requireOwnedRun(runId, options);
       if (
         assignment.worker.tool === "codex" && assignment.worker.sessionRef === identity.sessionId
       ) {
+        // A direct reviewer has no separate worker to stop. The coordinator can
+        // finish an abandoned review only before any guarded post has begun.
+        if (assignment.prAction?.directReview && assignment.prAction.linkedIssues) {
+          const link = savedLink(record, assignment.repository, assignment.number);
+          if (
+            link &&
+            !record.reviewPosts?.some((post) => post.handoffId === assignment.handoffs.at(-1)?.id)
+          ) {
+            if (terminal) {
+              const action = assignment.prAction;
+              const pr = await prs.read(assignment.repository, assignment.number);
+              if (["closed", "merged"].includes(pr.state)) {
+                const fingerprint = dependencies.fingerprint ?? worktreeFingerprint;
+                return pr.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+                  pr.number === assignment.number && pr.head === action.head &&
+                  pr.headBranch === link.headBranch && pr.headRepository === link.headRepository &&
+                  pr.baseBranch === action.baseBranch && !!action.worktreeDigest &&
+                  await fingerprint(action.worktree) === action.worktreeDigest;
+              }
+            }
+            if (!stillSelected(record, link)) return true;
+          }
+        }
         return (record.reviewPosts ?? []).some((post) =>
           post.handoffId === assignment.handoffs.at(-1)?.id && post.status === "posted" &&
           post.sessionId === identity.sessionId
@@ -848,6 +934,48 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       }
       const observed = await recovery(assignment);
       return observed.worker === "stopped" && observed.worktree === "unchanged";
+    },
+    async terminalReviewUnposted(assignment) {
+      const action = assignment.prAction;
+      if (!action || assignment.skill !== "pr-review") return false;
+      const linkedIssues = new Set(action.linkedIssues?.map((issue) => issue.toLowerCase()) ?? []);
+      const clear = (runs: RunRecord[]) => {
+        const owners = runs.flatMap((run) =>
+          run.assignments.filter((item) =>
+            ACTIVE_STATUSES.includes(item.status) &&
+            item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            (item.pullRequest?.number === assignment.number ||
+              item.targetKind === "pr" && item.number === assignment.number)
+          ).map((item) => ({ run, item }))
+        );
+        return owners.length === 1 && owners[0].run.runId === runId &&
+          JSON.stringify(owners[0].item) === JSON.stringify(assignment) &&
+          !runs.some((run) =>
+            run.assignments.some((item) =>
+              ACTIVE_STATUSES.includes(item.status) &&
+              item.targetKind !== "pr" && linkedIssues.has(item.key.toLowerCase())
+            ) ||
+            hasPendingWriteForPr(run, assignment.repository, assignment.number, action.head) ||
+            run.repairCheckouts?.some((claim) =>
+              claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+              claim.number === assignment.number &&
+              !["consumed", "cancelled"].includes(claim.status)
+            ) ||
+            run.reviewPosts?.some((post) =>
+              post.key.toLowerCase() === assignment.key.toLowerCase() && post.head === action.head
+            )
+          );
+      };
+      if (!clear(await readRuns())) return false;
+      const findings = await terminalReviewFindings(
+        assignment.repository,
+        assignment.number,
+        command,
+      );
+      // An unsigned or human review at this head is ambiguous about this worker's publication.
+      return !findings.reviews.some((review) =>
+        review.commit.oid.toLowerCase() === action.head.toLowerCase()
+      ) && clear(await readRuns());
     },
     ...(dependencies.workerAuthor ? { workerAuthor: dependencies.workerAuthor } : {}),
     async reviewed(assignment: Assignment, item: QueueItemEvidence, author: string) {

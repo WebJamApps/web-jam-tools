@@ -12,7 +12,11 @@ import {
 import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
 import type { RunScope } from "../src/director/record.ts";
-import { createPrHistoryReader, type PrHistoryReader } from "../src/director/pr_history.ts";
+import {
+  createPrHistoryReader,
+  openPrHistory,
+  type PrHistoryReader,
+} from "../src/director/pr_history.ts";
 import {
   type DiscoveryProducer,
   refreshDirectorDiscovery,
@@ -630,7 +634,10 @@ export async function directorCommand(
     });
   const queueSource = options.queueSource ??
     (isRunId(runId ?? "")
-      ? startChecked(runId, githubQueueSource(runId, options.director, options.pullRequests))
+      ? startChecked(runId, {
+        ...githubQueueSource(runId, options.director, options.pullRequests),
+        issueHistory: () => activePass?.history ?? openPrHistory(),
+      })
       : undefined);
   interface PlanningPass {
     history: PrHistoryReader;
@@ -713,11 +720,11 @@ export async function directorCommand(
         },
         ...(base.inspectWork
           ? {
-            inspectWork(issue) {
-              const key = issueKey(issue.ref);
+            inspectWork(issue, repositories, required) {
+              const key = JSON.stringify([issueKey(issue.ref), repositories, required]);
               let pending = workCache.get(key);
               if (!pending) {
-                pending = base.inspectWork!(issue);
+                pending = base.inspectWork!(issue, repositories, required);
                 workCache.set(key, pending);
               }
               return pending;
@@ -1211,8 +1218,10 @@ export async function directorCommand(
           discover: runDiscover,
           nativeReceipt,
           plan: readPlan,
-          queue: options.queueSource ??
-            startChecked(id, githubQueueSource(id, options.director, options.pullRequests)),
+          queue: options.queueSource ?? startChecked(id, {
+            ...githubQueueSource(id, options.director, options.pullRequests),
+            issueHistory: () => activePass?.history ?? openPrHistory(),
+          }),
           inspect: options.recoveryInspect ?? localRecoverySource(options.director),
         };
       }, options.director)

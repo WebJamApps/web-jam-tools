@@ -1,5 +1,6 @@
 /** Fresh read-only evidence before starting a merge-only wait. */
 import type { DiscoveryProducer } from "./discovery_seam.ts";
+import { savedLinks } from "./issue_pr_links.ts";
 import { issueKey } from "./discovery.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { reviewQueue } from "./review_queue.ts";
@@ -70,6 +71,11 @@ export function liveIdleEvidence(source: QueueSource, discover?: DiscoveryProduc
           }
         }
         const blockedByMerge = new Set<string>();
+        for (const link of savedLinks(record)) {
+          if (readyKeys.has(issueKey({ repo: link.repository, number: link.number }))) {
+            for (const ref of link.issues) blockedByMerge.add(issueKey(ref));
+          }
+        }
         const open = snapshot.issues.filter((item) => item.state === "open" && !item.epic);
         for (const issue of open) {
           const key = issueKey(issue.ref);
