@@ -108,6 +108,12 @@ Design section: "What happens when Josh types it".
         `fix-pr/<number>`. If only the branch remains and the path is free, attach it with
         `git -C ~/WebJamApps/<Repo> worktree add /tmp/fix-pr-<number> fix-pr/<number>`.
         Stop and name any conflicting checkout, including a detached HEAD.
+        In the fix worktree, before rebasing onto `origin/dev`, list commits the saved branch
+        lacks with `git log --oneline fix-pr/<number>..origin/<branch>`.
+        If this command fails or its output cannot be read, stop and report the error.
+        If it lists commits, replay the saved work on top of them first with
+        `git rebase --onto origin/<branch> origin/dev`. Resolve conflicts without dropping
+        another session's changes.
         Recheck the saved changes against the current pull request, run the applicable checks
         in step 3 and obtain any required confirmation for this push in step 6.
       - Discard saved commits only if Josh explicitly asks to start fresh for this pull request.
