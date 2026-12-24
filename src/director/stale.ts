@@ -4,6 +4,7 @@ import { worktreeFingerprint } from "./progress.ts";
 import {
   activeAssignment,
   type HandoffRequest,
+  reportedTurn,
   sameCoordinator,
   type StaleIntent,
 } from "./record.ts";
@@ -407,18 +408,8 @@ export async function launchStaleCorrection(
     ...(worker.tool === "agy" && outcome.evidence.reportedModel === agy?.displayName
       ? { reportedModel: worker.model }
       : {}),
-    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+    ...reportedTurn(outcome),
   };
-  const question = outcome.turn === "blocked"
-    ? {
-      id: crypto.randomUUID(),
-      text:
-        `The worker reported a blocked action for ${intent.assignment}; inspect its session and use the existing permission controls.`,
-      from: `${worker.tool} ${outcome.evidence.sessionRef ?? "unknown session"}`,
-      assignment: intent.assignment,
-      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
-    }
-    : undefined;
   const limit = worker.tool === "claude-code"
     ? claudeLimit(
       intent.assignment,
@@ -432,9 +423,7 @@ export async function launchStaleCorrection(
     intent.assignment,
     intent.handoffId,
     evidence,
-    limit && !(outcome as import("./claude.ts").ClaudeOutcome).permissionBlocked
-      ? undefined
-      : question,
+    undefined,
     limit,
     options.director,
   );

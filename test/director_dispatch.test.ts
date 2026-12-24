@@ -369,7 +369,7 @@ Deno.test("Claude handoff claims ownership before launch and records observed se
     assertEquals(activeAssignment(saved.record, result.key)?.worker.sessionRef, "worker-1");
   }));
 
-Deno.test("unreadable readiness refuses launch; a blocked worker records a question", () =>
+Deno.test("unreadable readiness refuses launch and a blocked worker records a notice", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
     const director = fx.options(SESSION_A);
@@ -407,7 +407,22 @@ Deno.test("unreadable readiness refuses launch; a blocked worker records a quest
     });
     const saved = await readRun(run.runId, director);
     assert("record" in saved);
-    assertEquals(saved.record.pendingQuestions.length, 1);
+    assertEquals(saved.record.pendingQuestions, []);
+    const notice = saved.record.assignments[0].handoffs[0].notices![0];
+    assertEquals(notice.worker.sessionRef, "worker-1");
+    assertEquals(notice.evidence.turnStatus, "blocked");
+    assertEquals(saved.record.approvals, []);
+    const { replanRun } = await import("../src/director/plan_run.ts");
+    const plan = await replanRun(run.runId, discoverFixture, {
+      places: 1,
+      active: [],
+      manual: [],
+      contributors: {},
+      choices: {},
+      reviewerSlots: {},
+    }, director);
+    assertEquals(plan[0].status, "active");
+    assert(plan[0].reason.includes("setup, checkout and draft"));
   }));
 
 Deno.test("native Codex handoff records intent but does not claim a worker launched", () =>
@@ -776,6 +791,14 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
       activeAssignment(terminal.record, handoff.key)?.handoffs[0].outcome?.turnStatus,
       "finished",
     );
+    const observed = await directorCommand(["monitor", run.runId], {
+      director,
+      recoveryInspect: () => Promise.resolve({ worker: "stopped", worktree: "none" }),
+    }) as { checks: { turn: string; reason: string }[]; pendingQuestions: unknown[] };
+    assertEquals(observed.checks[0].turn, handoff.handoffId);
+    assertEquals(observed.checks[0].reason, "finished");
+    assertEquals(observed.pendingQuestions, []);
+    assertEquals(await readRun(run.runId, director), terminal);
     await assertRejects(() =>
       observeCodexHandoff(run.runId, handoff.key, handoff.handoffId, SESSION_B, director)
     );
@@ -960,7 +983,9 @@ Deno.test("Antigravity continuation keeps the saved conversation and blocks dupl
     });
     const saved = await readRun(run.runId, director);
     assert("record" in saved);
-    assertEquals(saved.record.pendingQuestions.length, 1);
+    assertEquals(saved.record.pendingQuestions, []);
+    const attempt = saved.record.assignments[0];
+    assertEquals(attempt.handoffs[0].notices![0].turn, `continuation:${attempt.continuation!.id}`);
     await assertRejects(() => resumeAgy(run.runId, initial.key, "again", common));
   }));
 

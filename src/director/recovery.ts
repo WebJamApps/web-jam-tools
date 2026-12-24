@@ -30,6 +30,7 @@ import {
   resumeRun,
 } from "./run.ts";
 import { readRun } from "./store.ts";
+import { workerChecks } from "./worker_notices.ts";
 
 function unresolvedIntent(
   record: import("./record.ts").RunRecord,
@@ -333,6 +334,7 @@ export async function resumeAndReconcile(
     ),
   );
   const report = [];
+  const checks = workerChecks(current.record);
   const holds = new Set<string>();
   const receiptHolds: NonNullable<import("./record.ts").RunRecord["recoveryReceiptHolds"]> = [];
   for (
@@ -402,7 +404,9 @@ export async function resumeAndReconcile(
       assignment.status === "uncertain" || assignment.status === "identity-mismatch" ||
       (assignment.continuation && assignment.continuation.outcome?.status !== "observed")
     ) holds.add(assignment.key);
+    const check = checks.find((item) => item.key === assignment.key);
     report.push({
+      ...(check ? { nextCheck: check.nextCheck } : {}),
       key: assignment.key,
       worker: evidence.worker,
       worktree: evidence.worktree,

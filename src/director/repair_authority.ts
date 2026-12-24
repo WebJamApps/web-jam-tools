@@ -3,10 +3,13 @@ import { ConfirmedSource } from "./confirmed_source.ts";
 import { reassignedRepairHead } from "./reassigned_repair_target.ts";
 import {
   activeAssignment,
+  assignmentAllowances,
   assignmentKey,
+  hasBlockingQuestion,
   observedRepairWorkerSession,
   type RunRecord,
   type VerifiedRepairTarget,
+  workerRestriction,
   type WorkerTool,
 } from "./record.ts";
 
@@ -72,6 +75,12 @@ export function verifyRepairAssignment(
     throw new Error("The repair assignment is held for recovery reconciliation");
   }
   const assignment = activeAssignment(run, key);
+  if (
+    assignment && (workerRestriction(assignment) ||
+      hasBlockingQuestion(run, key, assignmentAllowances(assignment)))
+  ) {
+    throw new Error("The repair action needs its original permission check");
+  }
   const observedSession = observedRepairWorkerSession(
     assignment,
     identity.allowStartedPrWorker === true,
