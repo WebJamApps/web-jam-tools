@@ -118,17 +118,16 @@ import { type PullRequestSource, refreshPullRequests } from "./pull_request_refr
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { replyToQuestion } from "./question_reply.ts";
 import {
-  asksToResume,
   type DirectorInvocation,
   epicRepositoryProblem,
   invocationDigest,
   invocationMatchesScope,
   namesResume,
-  noWorkProblem,
   readDirectorInvocation,
   sameInvocation,
   urgentScopeProblem,
 } from "./invocation.ts";
+import { asksToResume, noWorkProblem } from "./work_request.ts";
 
 export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   /** Require the target to have been recorded as outstanding in this run at claim time. */
@@ -611,9 +610,6 @@ async function createRun(
   runs: Awaited<ReturnType<typeof listRuns>>,
   options: DirectorOptions,
 ): Promise<RunRecord> {
-  if (/^resume(?:\s|$)/i.test(call.arguments.trim())) {
-    throw new DirectorRefusal("conflict", "A resume invocation cannot start a new run");
-  }
   for (const run of runs) {
     if ("unreadable" in run) {
       throw new DirectorRefusal(
