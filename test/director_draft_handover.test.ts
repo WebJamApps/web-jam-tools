@@ -615,7 +615,7 @@ Deno.test("a resumed run keeps the handover and never repeats a repair or a noti
     await assertRejects(() => at.handOver(), DraftHold, "Director is already working on it");
     await advanceRepairCheckout(runId, id, "reserved", "created", worktreeDigest, director);
     const handoffId = crypto.randomUUID();
-    const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
     const claim = await claimPullRequestAction(
       runId,
       {
