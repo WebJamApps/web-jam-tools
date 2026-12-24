@@ -147,6 +147,9 @@ Deno.test("a later limit on pushing survives a resume and ends with a new list r
         "leave the second one alone",
         "skip pull request 12",
         "ask me before you push",
+        "Please just review the PRs",
+        "Just review them",
+        "Just push PR 12",
       ]
     ) {
       await fx.human(SESSION_A, text, later());
@@ -156,7 +159,7 @@ Deno.test("a later limit on pushing survives a resume and ends with a new list r
       run = await takeOver(fx, run.runId, SESSION_A, LIST);
       assertEquals((await verify(fx, run)).restriction, undefined);
     }
-    for (const text of ["how is it going?", "please push PR 12 first", "looks good, keep going"]) {
+    for (const text of ["how is it going?", "please push PR 12 next", "looks good, keep going"]) {
       await fx.human(SESSION_A, text, later());
       assertEquals((await verify(fx, run)).restriction, undefined, text);
     }
@@ -240,6 +243,12 @@ Deno.test("any words but known harmless ones count as a limit on pushing", () =>
       "check with me first",
       "not yet",
       "just the reviews for now",
+      "Please just review the PRs",
+      "Just review them",
+      "Just push PR 12",
+      "ok, just PR 12 please",
+      "review the PRs first",
+      "First review them",
       "Maria is working on PR 12",
       "How is PR 12? Don't push it.",
       "those branches are mine",
