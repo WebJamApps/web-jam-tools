@@ -383,7 +383,19 @@ for (
         const authority = await verifyDirectorRepair(run.runId, target, checkoutPath, options);
         assertEquals(authority.worktree, checkoutPath);
         assertEquals(authority.workerSession, SESSION_B);
+        assertEquals(authority.listRequest?.sessionId, SESSION_A);
+        assertEquals(authority.listRequest?.generation, 1);
         await assertRejects(() => verifyDirectorRepair(run.runId, target, fx.root, options));
+        // The guard needs the whole ownership history, not only the current owner's request.
+        const unproven = structuredClone(authority.run);
+        unproven.coordinator.generation = 2;
+        await saveRecord(unproven, options);
+        await assertRejects(
+          () => verifyDirectorRepair(run.runId, target, checkoutPath, options),
+          Error,
+          "history of who coordinated",
+        );
+        await saveRecord(authority.run, options);
         // The saved pull request has to name the branch that the claim and the target verified.
         const named = structuredClone(authority.run);
         named.assignments[0].handoffs.at(-1)!.verifiedTarget = {

@@ -17,7 +17,10 @@ import {
   hasPendingWriteForPr,
   nativeDeliveryOwner,
   prestartRefusalReason,
+  type RunRecord,
 } from "./record.ts";
+import { type ListRequest, verifyListRequest } from "./invocation.ts";
+import { readHumanMessages } from "./human_messages.ts";
 import {
   type DirectorOptions,
   finishRecovery,
@@ -37,6 +40,21 @@ function unresolvedIntent(
     assignment.handoffs.some((handoff) => handoff.id === intent.handoffId)
   )?.handoffs.find((handoff) => handoff.id === intent.handoffId)?.outcome;
   return !outcome || !["dispatched", "failed"].includes(outcome.status);
+}
+
+/** Whether Josh's list request still stands after a restart, or why it cannot be confirmed. */
+async function recoveredListRequest(
+  run: RunRecord,
+  options: DirectorOptions,
+): Promise<ListRequest | { unverified: string }> {
+  try {
+    return await verifyListRequest(
+      run,
+      ({ tool = "codex", sessionId }) => readHumanMessages({ tool, sessionId }, options),
+    );
+  } catch (error) {
+    return { unverified: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 export interface RecoverySources {
@@ -461,5 +479,8 @@ export async function resumeAndReconcile(
     assignments: report,
     outstandingTransfers,
     operatorLimits: operatorLimits.reports,
+    ...(saved.scope.kind === "prs"
+      ? { listRequest: await recoveredListRequest(saved, recoveryOptions) }
+      : {}),
   };
 }
