@@ -47,6 +47,24 @@ Deno.test("a list without Hydrogen refuses it as retired and keeps every Helium 
   }
 });
 
+Deno.test("an outdated list cannot bring back Flash or Argon", () => {
+  for (const retired of ["Flash", "Argon"]) {
+    const stale = new Set([...loadModelLabels(), retired]);
+    for (const labels of [[retired], [retired, "Terra"], [retired, "Josh"]]) {
+      const results = [
+        modelLabelViolation(labels, stale),
+        ...(["cli", "mcp"] as const).map((mode) => decide(labels, stale, null, undefined, mode)),
+      ];
+      for (const result of results) {
+        assertStringIncludes(result ?? "", `retired model label (${retired})`, labels.join());
+        assertEquals(result!.split("Valid model labels:")[1]?.includes(retired) ?? false, false);
+      }
+    }
+    assertEquals(modelLabelViolation(["Hydrogen"], stale), undefined);
+    assertEquals(decide(["Hydrogen"], stale), "PASS");
+  }
+});
+
 Deno.test("guard and shared vocabulary loaders both refuse a missing sidecar", async () => {
   const directory = await Deno.makeTempDir();
   const file = `${directory}/model-labels.json`;

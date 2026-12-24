@@ -64,13 +64,18 @@ const PAST_SIGNATURES: Readonly<Record<string, string>> = {
   "Claude Code — Claude Haiku 4.5": "Haiku",
 };
 
-/** The exact Claude version a signature states, when its rank depends on that version. */
+/**
+ * The exact Claude model a signature states, when its rank depends on that version. The roster
+ * accepts more spellings than this reads, so a caller treats undefined as an unknown version.
+ */
 export function signedClaudeModel(author: string): string | undefined {
-  const match = /^(Claude Code|agy) — (?:Claude )?(Sonnet|Opus) (\d+)\.(\d+)(?: \(High\))?$/
+  const match = /^(Claude Code|agy) — (?:Claude )?(Sonnet|Opus) (\d+)\.(\d+)(?:\s*\(High\))?\s*$/i
     .exec(author);
   if (!match) return undefined;
   const [, tool, family, major, minor] = match;
-  const model = `claude-${family.toLowerCase()}-${major}-${minor}${tool === "agy" ? "-high" : ""}`;
+  const model = `claude-${family.toLowerCase()}-${major}-${minor}${
+    tool.toLowerCase() === "agy" ? "-high" : ""
+  }`;
   return modelIdentity(model) ? model : undefined;
 }
 
@@ -295,15 +300,16 @@ function verifyJudgments(
       modelIdentity(source.label) !== modelIdentity(item.model)
     ) throw new Error("A contributor judgment lacks a matching signed source");
     seen.add(item.commit);
-    // The signature is the evidence for a version: it fills in a family name and must agree with an
-    // exact one, since the two Sonnet versions rank differently.
+    // Sonnet and Opus versions rank differently, so only the signature can state one, with its tool.
+    // Without a readable version the family name stays, which ranks as its highest version.
+    if (!["Sonnet", "Opus"].includes(source.label)) return item;
     const signed = signedClaudeModel(source.author);
-    const exact = /^claude-/.test(item.model) ? item.model : undefined;
-    const version = (model: string) => model.replace(/-high$/, "");
-    if (signed && exact && version(signed) !== version(exact)) {
-      throw new Error("A contributor judgment names another version than its signed source");
+    if (item.model.startsWith("claude-") && item.model !== signed) {
+      throw new ContributorJudgmentError(
+        `A contributor judgment must name ${signed ?? source.label}, as its signed source does`,
+      );
     }
-    return { ...item, model: exact ?? signed ?? item.model };
+    return { ...item, model: signed ?? source.label };
   });
 }
 

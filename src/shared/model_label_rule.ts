@@ -9,11 +9,16 @@ export const DEFAULT_MODEL_LABELS_PATH = new URL(
 export const SHARED_MODEL_LABELS = ["Helium"] as const;
 
 /**
- * Labels of models that left the team. A set holding one is refused, even beside a known label.
- * Hydrogen retires when the generated list drops it (tier-order design, "Replacing the Hydrogen
- * label"); until then existing assignments keep it.
+ * Labels of models that left the team. A set holding one is refused, even beside a known label and
+ * even when an outdated generated list still names it.
  */
-export const RETIRED_MODEL_LABELS = ["Argon", "Flash", "Hydrogen"] as const;
+export const RETIRED_MODEL_LABELS: readonly string[] = ["Argon", "Flash"];
+
+/**
+ * The one label that retires when the generated list drops it (tier-order design, "Replacing the
+ * Hydrogen label"); until then existing assignments keep it.
+ */
+const RETIRING_MODEL_LABEL = "Hydrogen";
 
 /** The retired labels a set holds, in the order given. */
 export function retiredModelLabels(
@@ -23,7 +28,8 @@ export function retiredModelLabels(
   return [
     ...new Set(
       labels.filter((label) =>
-        (RETIRED_MODEL_LABELS as readonly string[]).includes(label) && !modelLabels.has(label)
+        RETIRED_MODEL_LABELS.includes(label) ||
+        label === RETIRING_MODEL_LABEL && !modelLabels.has(label)
       ),
     ),
   ];

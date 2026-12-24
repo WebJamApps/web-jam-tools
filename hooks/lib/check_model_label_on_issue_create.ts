@@ -779,8 +779,9 @@ const ALLOWED_MULTI_LABEL_LANES: readonly (readonly string[])[] = [
 ];
 
 // Frozen copy of the retired model labels: a set holding one is refused, even beside a known label.
-// Hydrogen retires when the generated list drops it.
-const RETIRED_MODEL_LABELS: readonly string[] = ["Argon", "Flash", "Hydrogen"];
+// An outdated generated list cannot bring one back. Only Hydrogen retires when that list drops it.
+const RETIRED_MODEL_LABELS: readonly string[] = ["Argon", "Flash"];
+const RETIRING_MODEL_LABEL = "Hydrogen";
 
 export function decide(
   labels: string[],
@@ -789,10 +790,14 @@ export function decide(
   cmd?: string,
   mode: "cli" | "mcp" = "cli",
 ): string {
-  const validStr = Array.from(modelLabels).sort().join(", ");
+  const validStr = Array.from(modelLabels).filter((label) => !RETIRED_MODEL_LABELS.includes(label))
+    .sort().join(", ");
   const retired = Array.from(
     new Set(
-      labels.filter((label) => RETIRED_MODEL_LABELS.includes(label) && !modelLabels.has(label)),
+      labels.filter((label) =>
+        RETIRED_MODEL_LABELS.includes(label) ||
+        label === RETIRING_MODEL_LABEL && !modelLabels.has(label)
+      ),
     ),
   );
   if (retired.length > 0) {

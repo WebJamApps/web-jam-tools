@@ -110,6 +110,9 @@ Deno.test("a signature gives the version its rank depends on", () => {
     const [author, model] of [
       ["Claude Code — Claude Sonnet 5.6", "claude-sonnet-5-6"],
       ["Claude Code — Sonnet 5.6 (High)", "claude-sonnet-5-6"],
+      ["Claude Code — Claude Sonnet 5.6 (high)", "claude-sonnet-5-6"],
+      ["Claude Code — Claude Sonnet 5.6  (High)", "claude-sonnet-5-6"],
+      ["Claude Code — Sonnet 5.6 and Claude Sonnet 5.5", undefined],
       ["Claude Code — Claude Sonnet 5.5", "claude-sonnet-5-5"],
       ["agy — Claude Sonnet 5.5", "claude-sonnet-5-5-high"],
       ["Claude Code — Opus 5.6", "claude-opus-5-6"],
@@ -148,16 +151,27 @@ Deno.test("a contributor judgment carries the signed Sonnet version and cannot c
     await trackPullRequest(run.runId, repo, head, base, director);
     const args = [run.runId, repo, "7"], ref = { repo, number: 7 };
     for (
-      const [author, model, other] of [
+      const [author, model, ...others] of [
         ["Claude Code — Claude Sonnet 5.6", "claude-sonnet-5-6", "claude-sonnet-5-5"],
-        ["agy — Claude Sonnet 5.5", "claude-sonnet-5-5-high", "claude-sonnet-5-6"],
+        ["Claude Code — Claude Sonnet 5.6 (high)", "claude-sonnet-5-6", "claude-sonnet-5-5"],
+        ["Claude Code — Claude Sonnet 5.6  (High)", "claude-sonnet-5-6", "claude-sonnet-5-5"],
+        ["agy — Claude Sonnet 5.5", "claude-sonnet-5-5-high", "claude-sonnet-5-5"],
+        ["Claude Code — Claude Sonnet 5.5", "claude-sonnet-5-5", "claude-sonnet-5-5-high"],
+        // No version can be read from these, so the family name is all a judgment can say.
+        [
+          "Claude Code — Sonnet 5.6 and Claude Sonnet 5.5",
+          "Sonnet",
+          "claude-sonnet-5-5",
+          "claude-sonnet-5-6",
+        ],
+        ["Claude Code — Claude Opus", "Opus", "claude-opus-5-5", "claude-opus-5-6"],
       ]
     ) {
       const body = `Work\n\n🤖 Work by ${author}`;
       const source = {
         read: () =>
           Promise.resolve({ ref, head, baseTip: base, body, commits: [head], comments: [] }),
-        label: () => Promise.resolve("Sonnet"),
+        label: (signed: string) => githubPrAttributionSource().label(signed),
       };
       const options = { director, prAttributionSource: source };
       const { digest } = await directorCommand(["challenge-pr-authors", ...args], options) as {
@@ -171,8 +185,11 @@ Deno.test("a contributor judgment carries the signed Sonnet version and cannot c
             contributors: [{ commit: head, source: "body", model: name }],
           },
         });
-      await assertRejects(() => attest(other), Error, "another version");
-      for (const name of ["Sonnet", model]) {
+      for (const other of others) {
+        await assertRejects(() => attest(other), Error, `must name ${model}`);
+      }
+      const family = author.includes("Opus") ? "Opus" : "Sonnet";
+      for (const name of [family, model]) {
         await attest(name);
         const details = await assessedPrDetails(run.runId, ref, director, source);
         assertEquals([details.contributors, details.implementer], [[model], model], name);
