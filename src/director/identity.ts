@@ -9,6 +9,7 @@
  * terminal — cannot coordinate.
  */
 import {
+  type CodexIdentity,
   isAgySession,
   readAuthorRoster,
   readCodexIdentity,
@@ -387,6 +388,22 @@ export async function verifyCodexWorker(
   } catch (error) {
     throw classify(error, "worker");
   }
+  return {
+    ...codexWorkerSpawn(identity),
+    sessionId: identity.threadId,
+    model: identity.model,
+    rosterName: identity.rosterName,
+    author: identity.author,
+    effort: identity.effort,
+    turnId: identity.turnId,
+    completedTurns: identity.completedTurns,
+    sessionPath: identity.sessionPath,
+    sessionText: identity.sessionText,
+  };
+}
+
+/** Validate historical worker metadata without treating the observer as that worker. */
+export function codexWorkerSpawn(identity: CodexIdentity) {
   const meta = identity.sessionMeta;
   if (isHumanStartedCodexMeta(meta)) {
     throw new DirectorRefusal(
@@ -428,17 +445,5 @@ export async function verifyCodexWorker(
       `Session ${identity.threadId} lacks valid Codex worker spawn metadata`,
     );
   }
-  return {
-    sessionId: identity.threadId,
-    parentSessionId,
-    agentPath,
-    model: identity.model,
-    rosterName: identity.rosterName,
-    author: identity.author,
-    effort: identity.effort,
-    turnId: identity.turnId,
-    completedTurns: identity.completedTurns,
-    sessionPath: identity.sessionPath,
-    sessionText: identity.sessionText,
-  };
+  return { parentSessionId, agentPath };
 }

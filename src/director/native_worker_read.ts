@@ -58,6 +58,7 @@ interface VerifiedParentProof {
   preparationDigest: string;
   followupCallId: string;
   followupMessageDigest: string;
+  progress: string[];
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -151,7 +152,11 @@ function verifyReservation(
   ) {
     throw new DirectorRefusal("conflict", "The continuation belongs to a stale coordinator");
   }
-  if (continuation.allowanceReservation?.releasedAt) {
+  if (
+    continuation.allowanceReservation?.releasedAt ||
+    (assignment.skill === "work-issue" &&
+      !continuation.allowanceReservation?.allowances.includes("codex"))
+  ) {
     throw new DirectorRefusal("conflict", "The continuation reservation is no longer active");
   }
   if (hasBlockingQuestion(record, key, assignmentAllowances(assignment))) {
@@ -462,11 +467,16 @@ export async function verifyParentHistory(
     event: NativeEvent;
     message: string;
   }> = [];
+  const issue = assignment.skill === "work-issue";
+  const progress: string[] = [];
+  const sends = new Set<string>();
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
+    const update = issue && event.payload.name === "send_message";
     if (
       event.type !== "response_item" || event.payload.type !== "function_call" ||
-      event.payload.namespace !== "collaboration" || event.payload.name !== "followup_task"
+      event.payload.namespace !== "collaboration" ||
+      (!update && event.payload.name !== "followup_task")
     ) continue;
     if (typeof event.payload.arguments !== "string") {
       throw new DirectorRefusal("unreadable", "The parent follow-up call arguments are unreadable");
@@ -485,7 +495,30 @@ export async function verifyParentHistory(
     if (typeof input.message !== "string" || !input.message) {
       throw new DirectorRefusal("conflict", "The parent follow-up message is missing");
     }
-    followupCalls.push({ index, event, message: input.message });
+    if (issue) {
+      const id = event.payload.call_id;
+      if (!validReferenceId(id) || sends.has(id)) {
+        throw new DirectorRefusal("ambiguous", "Issue messages require distinct call ids");
+      }
+      sends.add(id);
+    }
+    if (update) {
+      const callId = event.payload.call_id;
+      const results = events.slice(index + 1).filter(({ type, payload }) =>
+        type === "response_item" && payload.type === "function_call_output" &&
+        payload.call_id === callId
+      );
+      if (
+        !validReferenceId(callId) || event.payload.status !== "completed" ||
+        results.length !== 1 || results[0].payload.output !== "" ||
+        input.message === notice || input.message === prompt ||
+        input.message.includes(continuationId) ||
+        /Director continuation(?: notice)?:|read-codex-continuation/.test(input.message)
+      ) throw new DirectorRefusal("ambiguous", "An issue update conflicts with the instruction");
+      progress.push(await invocationDigest(input.message));
+    } else {
+      followupCalls.push({ index, event, message: input.message });
+    }
   }
   if (followupCalls.length === 0) {
     throw new DirectorRefusal(
@@ -500,7 +533,7 @@ export async function verifyParentHistory(
     );
   }
   const followup = followupCalls[0];
-  if (otherTargetPreps.some((idx) => idx > prep.index && idx < followup.index)) {
+  if (otherTargetPreps.some((idx) => idx > prep.index && (issue || idx < followup.index))) {
     throw new DirectorRefusal(
       "ambiguous",
       "Another preparation result intervened before the follow-up call",
@@ -519,7 +552,10 @@ export async function verifyParentHistory(
     throw new DirectorRefusal("conflict", "The follow-up call output is missing or unsuccessful");
   }
   const followupMessageDigest = await invocationDigest(followup.message);
-  if (legacy && followup.message !== prompt) {
+  const opaque = followup.message.length % 4 === 0 &&
+    /^gAAAAA[A-Za-z0-9_-]{92,}={0,2}$/.test(followup.message);
+  // A legacy opaque pair may identify an issue turn. It cannot establish delivery.
+  if (legacy && followup.message !== prompt && !(issue && opaque)) {
     throw new DirectorRefusal("conflict", "The legacy instruction lacks independent proof");
   }
   if (!legacy && followupMessageDigest === native.promptDigest) {
@@ -529,9 +565,7 @@ export async function verifyParentHistory(
     );
   }
   if (
-    !legacy && followup.message !== notice &&
-    (followup.message.length % 4 !== 0 ||
-      !/^gAAAAA[A-Za-z0-9_-]{92,}={0,2}$/.test(followup.message))
+    !legacy && followup.message !== notice && !opaque
   ) {
     throw new DirectorRefusal(
       "conflict",
@@ -544,14 +578,50 @@ export async function verifyParentHistory(
     preparationDigest,
     followupCallId: callId,
     followupMessageDigest,
+    progress,
   };
+}
+
+/** Only a separately confirmed, non-triggering send can be an unrelated issue update. */
+export async function issueNotificationIndex(
+  events: NativeEvent[],
+  path: string,
+  turnId: string,
+  proof: VerifiedParentProof,
+): Promise<number> {
+  let notification = -1;
+  let update = 0;
+  let trigger: unknown;
+  for (const [index, { type, payload }] of events.entries()) {
+    if (type === "inter_agent_communication_metadata") {
+      if (trigger !== undefined || !Object.hasOwn(payload, "trigger_turn")) return -1;
+      trigger = payload.trigger_turn;
+    }
+    if (type !== "response_item" || payload.type !== "agent_message") continue;
+    const parts = payload.content;
+    if (
+      payload.author !== "/root" || payload.recipient !== path ||
+      payload.internal_chat_message_metadata_passthrough?.turn_id !== turnId ||
+      !Array.isArray(parts) || parts.length !== 2 || parts[0]?.type !== "input_text" ||
+      parts[1]?.type !== "encrypted_content" || typeof parts[1].encrypted_content !== "string" ||
+      !parts[1].encrypted_content
+    ) return -1;
+    const digest = await invocationDigest(parts[1].encrypted_content);
+    if (digest === proof.followupMessageDigest) {
+      if (notification !== -1 || (trigger !== true && trigger !== proof.followupCallId)) return -1;
+      notification = index;
+    } else if (trigger !== false || proof.progress[update++] !== digest) return -1;
+    trigger = undefined;
+  }
+  return trigger === undefined && update === proof.progress.length ? notification : -1;
 }
 
 async function verifyWorkerNotification(
   worker: CodexWorkerIdentity,
   native: NativeEvidence,
-  followupMessageDigest: string,
+  proof: VerifiedParentProof,
   command: string,
+  issue: boolean,
 ): Promise<void> {
   let events: NativeEvent[];
   try {
@@ -588,6 +658,12 @@ async function verifyWorkerNotification(
   ) {
     throw new DirectorRefusal("conflict", "The worker turn has already ended");
   }
+  if (issue) {
+    if (await issueNotificationIndex(turnEvents, native.path, worker.turnId, proof) < 0) {
+      throw new DirectorRefusal("conflict", "The issue worker notification is unverified");
+    }
+    return;
+  }
   const metadata = turnEvents.filter((event) =>
     event.type === "inter_agent_communication_metadata" &&
     Object.hasOwn(event.payload, "trigger_turn")
@@ -614,7 +690,7 @@ async function verifyWorkerNotification(
     parts[0]?.type !== "input_text" ||
     parts[1]?.type !== "encrypted_content" ||
     typeof parts[1].encrypted_content !== "string" || !parts[1].encrypted_content ||
-    await invocationDigest(parts[1].encrypted_content) !== followupMessageDigest
+    await invocationDigest(parts[1].encrypted_content) !== proof.followupMessageDigest
   ) {
     throw new DirectorRefusal(
       "conflict",
@@ -765,8 +841,9 @@ export async function readNativeContinuationInstruction(
     await verifyWorkerNotification(
       currentWorker,
       native,
-      parentProof.followupMessageDigest,
+      parentProof,
       readCommand(runId, assignment.key, continuationId),
+      assignment.skill === "work-issue",
     );
     await verifyCheckoutAndRefs(
       assignment,
