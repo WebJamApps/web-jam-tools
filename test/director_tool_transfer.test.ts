@@ -239,9 +239,9 @@ for (const [from, first, to, second] of DIRECTIONS) {
       await recordApproval(runId, own, a.options());
       await b.ask(`resume ${runId}`);
       await resumeRun(runId, b.options());
-      const request = { sessionId: SESSION_B, action: wide.action, target: REPO };
+      const request = { tool: b.tool, sessionId: SESSION_B, action: wide.action, target: REPO };
       const after = await saved(b, runId);
-      assertEquals(after.approvals, [wide, own]);
+      assertEquals(after.approvals, [{ ...wide, tool: a.tool }, { ...own, tool: a.tool }]);
       assertEquals(approvalApplies(after, wide.id, request).applies, true);
       assertEquals(approvalApplies(after, own.id, request).applies, false);
       for (const old of [{ ...wide, id: "late" }, wide]) {
@@ -251,9 +251,79 @@ for (const [from, first, to, second] of DIRECTIONS) {
           "is coordinated by",
         );
       }
+      await assertRejects(() => useApproval(runId, own.id, b.options()), Error, "cannot transfer");
       await useApproval(runId, wide.id, b.options());
       await assertRejects(() => useApproval(runId, wide.id, b.options()), Error, "already used");
       assertEquals(approvalApplies(await saved(b, runId), wide.id, request).applies, false);
+    }));
+
+  Deno.test(`an approval for a ${from} session does not cover a ${to} session with the same id`, () =>
+    withDirectorFixture(async (fx) => {
+      const [, said, scope] = SCOPES[0];
+      const a = await first(fx, SESSION_A), b = await second(fx, SESSION_A);
+      await a.ask(said);
+      const { runId } = await startRun(scope, a.options());
+      const own = {
+        id: "for-the-session",
+        action: "expand-epic",
+        target: REPO,
+        scope: "session" as const,
+        sessionId: SESSION_A,
+        recordedAt: new Date().toISOString(),
+      };
+      await recordApproval(runId, own, a.options());
+      const covers = (tool: Host["tool"], run: RunRecord) =>
+        approvalApplies(run, own.id, {
+          tool,
+          sessionId: SESSION_A,
+          action: own.action,
+          target: REPO,
+        })
+          .applies;
+      await b.ask(`resume ${runId}`);
+      await resumeRun(runId, b.options());
+      const moved = await saved(b, runId);
+      assertEquals([covers(a.tool, moved), covers(b.tool, moved)], [true, false]);
+      await assertRejects(() => useApproval(runId, own.id, b.options()), Error, "cannot transfer");
+      await assertRejects(
+        () => recordApproval(runId, { ...own, id: "other", tool: a.tool }, b.options()),
+        Error,
+        "the tool that received it",
+      );
+      // Its own session can still use it once.
+      await a.ask(`resume ${runId}`);
+      await resumeRun(runId, a.options());
+      await useApproval(runId, own.id, a.options());
+      assertEquals(covers(a.tool, await saved(a, runId)), false);
+    }));
+
+  Deno.test(`a discovery begun by ${from} is refused after the run went to ${to} and back`, () =>
+    withDirectorFixture(async (fx) => {
+      const [, said, scope] = SCOPES[0];
+      const a = await first(fx, SESSION_A), b = await second(fx, SESSION_B);
+      await a.ask(said);
+      const { runId } = await startRun(scope, a.options());
+      const ready = async () => (await saved(a, runId)).readyCandidates;
+      await assertRejects(
+        () =>
+          refreshDirectorDiscovery(runId, async (read) => {
+            const old = await discoverFixture(read);
+            for (const host of [b, a]) {
+              await host.ask(said);
+              await startOrResumeRun(scope, host.options());
+            }
+            await refreshDirectorDiscovery(runId, async (again) => ({
+              ...await discoverFixture(again),
+              dependencyClear: [],
+            }), a.options());
+            return old;
+          }, a.options()),
+        Error,
+        "changed hands",
+      );
+      assertEquals([owner(await saved(a, runId))[2], await ready()], [3, []]);
+      await refreshDirectorDiscovery(runId, discoverFixture, a.options());
+      assertEquals(await ready(), [`${REPO}#2355`.toLowerCase()]);
     }));
 
   Deno.test(`one watcher is left after a run moves from ${from} to ${to}`, () =>

@@ -1155,12 +1155,32 @@ export async function attestCodexOverride(
   return { recorded: true, expiresAt: saved.codexReservationOverride!.expiresAt };
 }
 
+/**
+ * Save a change. `since` is the owner that its evidence was read under. A run can leave a session
+ * and come back to it while that session reads, and what it read is then older than the run.
+ */
 export function updateRun(
   runId: string,
   change: (record: RunRecord) => RunRecord,
   options: DirectorOptions = {},
+  since?: Pick<CoordinatorRecord, "invocation">,
 ): Promise<RunRecord> {
-  return changeRun(runId, change, false, options);
+  return changeRun(
+    runId,
+    (record) => {
+      if (
+        since && JSON.stringify(since.invocation) !== JSON.stringify(record.coordinator.invocation)
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The run changed hands while its evidence was read. Read it again",
+        );
+      }
+      return change(record);
+    },
+    false,
+    options,
+  );
 }
 
 export function requireRecovered(record: RunRecord, key?: string): void {

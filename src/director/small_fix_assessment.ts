@@ -106,6 +106,7 @@ export async function attestSmallFix(
       ],
     }),
     options,
+    current.provenance,
   );
 }
 

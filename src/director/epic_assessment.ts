@@ -89,16 +89,21 @@ export async function attestEpic(
     design,
     digest,
   };
-  await updateRun(runId, (record) => {
-    const current = Array.isArray(record.epicAssessments) ? record.epicAssessments : [];
-    return {
-      ...record,
-      epicAssessments: [
-        ...current.filter((item: EpicAssessment) => item.key !== assessment.key),
-        assessment,
-      ],
-    };
-  }, options);
+  await updateRun(
+    runId,
+    (record) => {
+      const current = Array.isArray(record.epicAssessments) ? record.epicAssessments : [];
+      return {
+        ...record,
+        epicAssessments: [
+          ...current.filter((item: EpicAssessment) => item.key !== assessment.key),
+          assessment,
+        ],
+      };
+    },
+    options,
+    challenge.provenance,
+  );
 }
 
 export async function epicAgrees(

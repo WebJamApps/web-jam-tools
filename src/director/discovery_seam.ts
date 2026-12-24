@@ -222,32 +222,37 @@ export async function refreshDirectorDiscovery(
       if (!issues.has(key(issue.ref))) throw new Error("invalid completion evidence");
     }
     const open = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
-    await updateRun(runId, (record) => {
-      const old = new Map(record.issues.map((issue) => [issue.key.toLowerCase(), issue]));
-      if (scope.kind === "urgent" && scope.label !== undefined) {
-        // Unstarted work that no longer matches leaves the run unless a prerequisite still
-        // requires it; work already assigned stays tracked through review and completion.
-        const started = new Set(record.assignments.map((item) => item.key.toLowerCase()));
-        for (const id of [...old.keys()]) {
-          if (!issues.has(id) && !started.has(id)) old.delete(id);
+    await updateRun(
+      runId,
+      (record) => {
+        const old = new Map(record.issues.map((issue) => [issue.key.toLowerCase(), issue]));
+        if (scope.kind === "urgent" && scope.label !== undefined) {
+          // Unstarted work that no longer matches leaves the run unless a prerequisite still
+          // requires it; work already assigned stays tracked through review and completion.
+          const started = new Set(record.assignments.map((item) => item.key.toLowerCase()));
+          for (const id of [...old.keys()]) {
+            if (!issues.has(id) && !started.has(id)) old.delete(id);
+          }
         }
-      }
-      for (const issue of open) {
-        old.set(key(issue.ref), {
-          key: `${issue.ref.repo}#${issue.ref.number}`,
-          status: "outstanding",
-        });
-      }
-      return {
-        ...record,
-        issues: [...old.values()],
-        readyCandidates: [...ready],
-        dependencies: snapshot.dependencies.map((edge) => ({
-          issue: `${edge.issue.repo}#${edge.issue.number}`,
-          blockedBy: `${edge.blockedBy.repo}#${edge.blockedBy.number}`,
-        })),
-      };
-    }, options);
+        for (const issue of open) {
+          old.set(key(issue.ref), {
+            key: `${issue.ref.repo}#${issue.ref.number}`,
+            status: "outstanding",
+          });
+        }
+        return {
+          ...record,
+          issues: [...old.values()],
+          readyCandidates: [...ready],
+          dependencies: snapshot.dependencies.map((edge) => ({
+            issue: `${edge.issue.repo}#${edge.issue.number}`,
+            blockedBy: `${edge.blockedBy.repo}#${edge.blockedBy.number}`,
+          })),
+        };
+      },
+      options,
+      current.record.coordinator,
+    );
     return snapshot;
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;
