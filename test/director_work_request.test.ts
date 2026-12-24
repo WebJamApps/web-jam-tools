@@ -27,6 +27,9 @@ Deno.test("a question, a report, a refusal or another instruction asks for no wo
       "work on E, do not start any work yet | work on E, do not start a run | start E, scratch that | work on E, skip it",
       "work on E, I changed my mind | work on E, on second thought no | work on E, wrong epic | work on E, ignore me | work on E, don't create a run | work on E, call it off",
       "work on E, wait until Friday | work on E at 6pm | work on E, if CI passes | work on E, one moment | work on E, hang on",
+      "in two hours, work on E | work on E in two hours | work on E, wait for the go ahead before starting | E tonight",
+      "E, but just tell me the status | E, but just give me an update for now | E, tell me when it is done | work on E, but tell me the status",
+      "work on E for the next two hours | work on E and 2360 | work on E and | Cancel E | Helium E | the epic about reviews",
       "review E | describe E | merge E | abandon E | ask Astra about E | monitor E | quick question about E",
     ])
   ) assertEquals(typeof noWorkProblem(said), "string", said);
@@ -35,10 +38,10 @@ Deno.test("a question, a report, a refusal or another instruction asks for no wo
 Deno.test("an instruction to work, or the Epic's name alone, asks for the work", () => {
   for (
     const said of phrases([
-      "E | Helium E | the Helium epic | my E | E, please | E again | E now please | E overnight, then stop",
+      "E | the Helium epic | the Helium E | my E | E, please | E again | E now please | E overnight, then stop",
       "work on E | please run E | restart E | let's do E | get E going | keep E moving | can you work on E?",
       "ok, start E | good morning, please start E | I'd like you to finish E | go ahead with E | time to work on E",
-      "work on the status page E | work on the reviews epic | the progress report epic | the epic about reviews",
+      "work on the status page E | work on the reviews epic | the progress report epic | work on the epic about reviews",
       "work on all open issues in E | finish the rest of E | continue the work on E | start with the first issue in E",
       "start E, but do not work on more than 2 issues at a time | work on E, no more than 2 workers",
       "work on E but do not merge anything | work on E, don't start anything else | E, don't push without asking",
@@ -47,6 +50,8 @@ Deno.test("an instruction to work, or the Epic's name alone, asks for the work",
       "E in web-jam-tools | E in the web-jam-tools repo, please | work on E in Web Jam Tools with 2 workers",
       "work on E, use 3 workers | work on E, oldest first | work on E until 6am, then stop | work on E, high effort",
       "work on E with Astra and Terra | work on E, skip the blocked issues | work on E, ask me before merging",
+      "in web-jam-tools, work on E | work on E, wait for CI after each push | work on E in the web-jam-tools repo",
+      "work on that epic for the design-issue skill i cannot remember the number | work on Helium E",
       "could you pick up E where you left off | work on E (two at a time) | Work on E, thanks! | WORK ON E",
     ])
   ) assertEquals(noWorkProblem(said), undefined, said);
@@ -57,6 +62,8 @@ Deno.test("a request has to name the Epic", () => {
     const said of phrases([
       "hi | please | yes | ok | go | work | start | go ahead | work on it | please run the tests | work on Helium",
       "epic | the epic | work on the epic | work on this epic again | work on another epic",
+      "work on the epic with two workers | work on this epic with two workers | work on the epic, use two workers",
+      "work on the epic using Terra | work on the epic for Astra and Terra | work on the epic for web-jam-tools",
     ])
   ) assertEquals(typeof noWorkProblem(said), "string", said);
   assertEquals(

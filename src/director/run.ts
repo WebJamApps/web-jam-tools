@@ -255,7 +255,10 @@ function requireScope(call: DirectorInvocation, scope: RunScope): void {
     : undefined;
   if (problem) throw new DirectorRefusal("conflict", `${problem}. Nothing was started.`);
   if (!invocationMatchesScope(call.arguments, scope)) {
-    throw new DirectorRefusal("conflict", "The requested Director scope contradicts this run");
+    throw new DirectorRefusal(
+      "conflict",
+      "The requested Director scope contradicts this run. Nothing was started.",
+    );
   }
 }
 
