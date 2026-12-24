@@ -250,7 +250,9 @@ export function claudeCommands(record: ClaudeRecord): Array<SessionCommand & { c
         end: at(result.row),
         succeeded: result.block.is_error !== true && detail?.interrupted !== true,
       };
-      const printed = detail?.stdout ?? result?.block.content;
+      const printed = typeof detail?.stdout === "string"
+        ? [detail.stdout, detail.stderr].filter((text) => typeof text === "string").join("\n")
+        : result?.block.content;
       const cwd = typeof row.cwd === "string" ? row.cwd : null;
       return [{
         id,

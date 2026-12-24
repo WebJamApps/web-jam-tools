@@ -221,7 +221,11 @@ export async function checkPublisher(
   }
   const commands = await sessionCommands(tool, session, options);
   const pushedAt = await pushTime(pr, checkout);
-  const push = pushedBy(commands, pushedAt, checkout, readEnv(options)("HOME") ?? "");
+  const push = pushedBy(commands, pushedAt, checkout, readEnv(options)("HOME") ?? "", {
+    repository: pr.repository,
+    branch: pr.headBranch!,
+    head: pr.head,
+  });
   await checkModel(author, push, "pushed", options);
   return { commands, publication: `${session} ${push.id} ${pushedAt}` };
 }

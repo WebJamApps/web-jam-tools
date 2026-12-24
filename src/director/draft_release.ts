@@ -18,8 +18,8 @@ import { DraftHold } from "./draft_publication.ts";
 import { DirectorRefusal, verifyDraftCaller } from "./identity.ts";
 import {
   githubPrAttributionSource,
+  headAuthor,
   type PrAttributionSource,
-  signature,
 } from "./pr_attribution.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { DirectorOptions } from "./run.ts";
@@ -47,22 +47,9 @@ export async function releaseDraft(
     }
     const facts = await source.read({ repo: repository, number });
     if (facts.head !== pr.head) throw new DraftHold("its commit changed during the check");
-    const signed = [
-      signature(facts.body, "Work"),
-      ...facts.comments.map(({ body }) => signature(body, "Fixed")),
-    ].filter((author) => author !== undefined);
-    let author: string | undefined;
-    for (const name of signed) {
-      if (authorTool(name) === caller.tool && await signedBy(name, caller.model, options)) {
-        author = name;
-      }
-    }
-    if (!author) {
-      throw new DraftHold(
-        signed.length
-          ? `it is signed by ${[...new Set(signed)].join(" and ")}, not by the model running here`
-          : "it has no signed author",
-      );
+    const author = headAuthor(facts);
+    if (authorTool(author) !== caller.tool || !await signedBy(author, caller.model, options)) {
+      throw new DraftHold(`it is signed by ${author}, not by the model running here`);
     }
     const checkout = await cleanCheckout(pr, home);
     await checkPublisher(pr, author, caller.sessionId, checkout, options);
