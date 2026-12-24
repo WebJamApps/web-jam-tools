@@ -133,7 +133,7 @@ Deno.test("Director picks a released standalone draft up while its author keeps 
     }, director);
     await advanceRepairCheckout(runId, id, "reserved", "created", worktreeDigest, director);
     const handoffId = crypto.randomUUID();
-    const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
     const claim = await claimPullRequestAction(
       runId,
       {
@@ -495,6 +495,8 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
       ["~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --author x"],
       ["bash -c 'git push'", checkout, RESULT],
       ["deno task test && git push origin HEAD"],
+      ["git --no-pager push -uq --no-verify origin HEAD"],
+      ["scripts/create-draft-pr.sh --update --author x --title '--dry-run'"],
     ]
   ) assertEquals(attempt(text, folder, {}, output), "pushed", text);
   for (
@@ -538,6 +540,14 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
       ["git push", RESULT.replace("web-jam-tools", "web-jam-back")],
       ["git push", RESULT.replace("89abcde", "7777777")],
       ["deno task push --director-run r --repo-dir /tmp/author"],
+      // Git prints the same lines for a push that it only tries, whatever the option is called.
+      ["git push --dry origin HEAD", RESULT],
+      ["git push -o x origin HEAD", RESULT],
+      ["git --help push origin HEAD", RESULT],
+      ["deno task --help push"],
+      ["deno task --help push", RESULT],
+      ["deno task push --help", RESULT],
+      ["deno task --filter x push"],
     ]
   ) {
     assertStringIncludes(
@@ -550,6 +560,10 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
     const [text, reason, extra] of [
       ["echo git push", "no finished command"],
       ["git push --dry-run", "no finished command"],
+      ["git push -nu origin HEAD", "no finished command", { output: RESULT }],
+      ["git push origin HEAD -vn", "no finished command", { output: RESULT }],
+      ["git push -du origin feature", "no finished command", { output: RESULT }],
+      ["scripts/create-draft-pr.sh -h", "no finished command", { output: RESULT }],
       ["git stash push", "no finished command"],
       ["deno task --config push check", "no finished command"],
       ["scripts/create-draft-pr.sh --dry-run", "no finished command"],

@@ -35,7 +35,6 @@ import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import {
   EPIC_SCOPE,
-  FIXTURE_ROSTER,
   SESSION_A,
   SESSION_B,
   withDirectorFixture,
@@ -591,9 +590,7 @@ for (const interrupt of [false, true]) {
   Deno.test(`stopped Opus transfer preserves history${interrupt ? " after interrupted readback" : ""}`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
-      const director = fx.options(SESSION_A, {
-        readRoster: () => Promise.resolve([...FIXTURE_ROSTER, "GPT-6.1 Terra"]),
-      });
+      const director = fx.options(SESSION_A);
       const run = await startRun(EPIC_SCOPE, director);
       const prior = await dispatchClaude(run.runId, request, {
         cwd: fx.root,
@@ -972,9 +969,7 @@ for (const form of ["any-order", undefined] as const) {
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
       await fx.invocation(SESSION_A, "prs web-jam-tools");
-      const director = fx.options(SESSION_A, {
-          readRoster: () => Promise.resolve([...FIXTURE_ROSTER, "GPT-6.1 Terra"]),
-        }),
+      const director = fx.options(SESSION_A),
         run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
       const head = "a".repeat(40), base = "f".repeat(40), fingerprint = "b".repeat(64);
       const pr = {

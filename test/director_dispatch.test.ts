@@ -21,7 +21,7 @@ import {
   resumeClaude,
   verifyRepairWorktree,
 } from "../src/director/dispatch.ts";
-import { activeAssignment, type HandoffRequest } from "../src/director/record.ts";
+import { activeAssignment, addHandoffIntent, type HandoffRequest } from "../src/director/record.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
 import {
   claimAssignment,
@@ -36,7 +36,7 @@ import { MAX_RUNNING_SUBAGENTS } from "../hooks/lib/check_agent_concurrency.ts";
 import { DIRECTOR_TERMINAL_LIMIT } from "../src/director/terminal_capacity.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
   HUMAN_META,
@@ -189,8 +189,13 @@ for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]
       const director = fx.options(SESSION_A);
       const run = await startRun(EPIC_SCOPE, director);
       const worker = { tool: "claude-code" as const, model, effort: "high", ultracode: false };
-      const claim = await claimAssignment(run.runId, { ...request, worker }, director);
-      await recordOutcome(run.runId, claim.key, claim.handoffId, {
+      await assertRejects(() => claimAssignment(run.runId, { ...request, worker }, director));
+      const handoffId = crypto.randomUUID(), key = `${request.repository}#${request.number}`;
+      await saveRecord(
+        addHandoffIntent(run, { ...request, worker }, handoffId, new Date().toISOString()),
+        director,
+      );
+      await recordOutcome(run.runId, key, handoffId, {
         reportedModel: model,
         sessionRef: "historical-session",
         observedEffort: "high",
@@ -198,7 +203,7 @@ for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]
         exitCode: 0,
       }, director);
       const before = await readRun(run.runId, director);
-      await assertRejects(() => resumeClaude(run.runId, claim.key, "Continue", { director }));
+      await assertRejects(() => resumeClaude(run.runId, key, "Continue", { director }));
       assertEquals(await readRun(run.runId, director), before);
     }));
 }
@@ -248,6 +253,84 @@ Deno.test("Ultracode requires current helper capacity and an authorized independ
           helperPlacesAvailable: true,
         }),
     });
+  }));
+
+Deno.test("an agy Sonnet review reserves both agy Claude windows independently of Codex", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    let windows = [0.5, 0];
+    const director = fx.options(SESSION_A, {
+      allowanceMinimums: { "claude-code": 0.1, "agy-claude-gpt": 0.1 },
+      readAllowanceBalances: () =>
+        Promise.resolve({
+          "claude-code": [0.5, 0.5],
+          "agy-claude-gpt": windows,
+          "agy-gemini": [0, 0],
+          codex: [0],
+        }),
+    });
+    const { runId } = await startRun(EPIC_SCOPE, director);
+    const reviewer = "claude-sonnet-5-5-high";
+    const model = "claude-haiku-5-5";
+    const labels = ["Haiku"];
+    const checks: string[] = [];
+    let launches = 0;
+    const launch = () =>
+      dispatchClaude(
+        runId,
+        {
+          ...request,
+          worker: { ...request.worker, model, effort: "high" },
+        },
+        { ...turn, model, effort: "high" },
+        {
+          director,
+          readiness: {
+            ...ready,
+            issue: async () => ({
+              ...await ready.issue(request.repository, request.number),
+              labels,
+            }),
+          },
+          discover: discoverWithLabels(labels),
+          fableChosen: false,
+          beforeLaunch: () => Promise.resolve(reviewer),
+          reviewerCapacity: (allowance) => {
+            checks.push(allowance);
+            return Promise.resolve("available");
+          },
+          launch: () => {
+            launches++;
+            return Promise.resolve({
+              evidence: {
+                reportedModel: model,
+                observedEffort: "high",
+                observedUltracode: "unknown",
+                sessionRef: "worker",
+                exitCode: 0,
+              },
+              turn: "finished",
+            });
+          },
+        },
+      );
+    await assertRejects(launch);
+    const denied = await readRun(runId, director);
+    assert("record" in denied);
+    assertEquals(denied.record.assignments, []);
+    assertEquals(launches, 0);
+    windows = [0.5, 0.5];
+    await launch();
+    assertEquals(launches, 1);
+    assertEquals(checks, ["agy-claude-gpt", "agy-claude-gpt", "agy-claude-gpt"]);
+    const saved = await readRun(runId, director);
+    assert("record" in saved);
+    const [assignment] = saved.record.assignments;
+    assertEquals(assignment.issueReviewer, reviewer);
+    assertEquals(assignment.handoffs[0].allowanceReservation?.allowances, [
+      "claude-code",
+      "agy-claude-gpt",
+    ]);
   }));
 
 Deno.test("Claude handoff claims ownership before launch and records observed session", () =>
@@ -332,7 +415,7 @@ Deno.test("native Codex handoff records intent but does not claim a worker launc
     await fx.session(SESSION_A);
     const director = fx.options(SESSION_A);
     const run = await startRun(EPIC_SCOPE, director);
-    const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "xhigh" };
+    const worker = { tool: "codex" as const, model: "gpt-6.3-astra", effort: "xhigh" };
     const handoff = await prepareCodexHandoff(
       run.runId,
       { ...request, worker },
@@ -613,7 +696,7 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
     const run = await startRun(EPIC_SCOPE, director);
     const handoff = await prepareCodexHandoff(
       run.runId,
-      { ...request, worker: { tool: "codex", model: "gpt-6.2-sol", effort: "xhigh" } },
+      { ...request, worker: { tool: "codex", model: "gpt-6.3-astra", effort: "xhigh" } },
       "Continue.",
       {
         readiness: ready,
@@ -624,7 +707,7 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
     );
     const childPath = `/root/${handoff.taskName}`;
     await fx.session(SESSION_B, {
-      model: "gpt-6.2-sol",
+      model: "gpt-6.3-astra",
       meta: {
         source: {
           subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },
@@ -633,7 +716,10 @@ Deno.test("native Codex dispatch verifies the child rollout model, effort and pa
     });
     await Deno.writeTextFile(
       fx.sessionPath(SESSION_B),
-      JSON.stringify({ type: "turn_context", payload: { model: "gpt-6.2-sol", effort: "xhigh" } }) +
+      JSON.stringify({
+        type: "turn_context",
+        payload: { model: "gpt-6.3-astra", effort: "xhigh" },
+      }) +
         "\n",
       { append: true },
     );
@@ -702,7 +788,7 @@ Deno.test("unverified native effort preserves the session without claiming dispa
     const run = await startRun(EPIC_SCOPE, director);
     const handoff = await prepareCodexHandoff(
       run.runId,
-      { ...request, worker: { tool: "codex", model: "gpt-6.2-sol", effort: "xhigh" } },
+      { ...request, worker: { tool: "codex", model: "gpt-6.3-astra", effort: "xhigh" } },
       "Continue.",
       {
         readiness: ready,
@@ -713,7 +799,7 @@ Deno.test("unverified native effort preserves the session without claiming dispa
     );
     const childPath = `/root/${handoff.taskName}`;
     await fx.session(SESSION_B, {
-      model: "gpt-6.2-sol",
+      model: "gpt-6.3-astra",
       meta: {
         source: {
           subagent: { thread_spawn: { parent_thread_id: SESSION_A, agent_path: childPath } },

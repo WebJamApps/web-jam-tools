@@ -132,7 +132,7 @@ for (const tool of ["agy", "codex"] as const) {
       const repository = "WebJamApps/web-jam-tools";
       if (tool === "codex") {
         await fx.session(SESSION_B, {
-          model: "gpt-6.2-sol",
+          model: "gpt-6.1-terra",
           meta: {
             source: {
               subagent: {
@@ -149,13 +149,13 @@ for (const tool of ["agy", "codex"] as const) {
         skill: "work-issue",
         worker: {
           tool,
-          model: tool === "agy" ? "gemini-4-hydrogen-high" : "gpt-6.2-sol",
+          model: tool === "agy" ? "gemini-4-hydrogen-high" : "gpt-6.1-terra",
           effort: "high",
         },
       }, options);
       await recordOutcome(run.runId, claim.key, claim.handoffId, {
         sessionRef: tool === "agy" ? "session" : SESSION_B,
-        reportedModel: tool === "agy" ? "gemini-4-hydrogen-high" : "gpt-6.2-sol",
+        reportedModel: tool === "agy" ? "gemini-4-hydrogen-high" : "gpt-6.1-terra",
         observedEffort: "high",
         turnStatus: "finished",
       }, options);
@@ -194,7 +194,7 @@ for (const tool of ["agy", "codex"] as const) {
       );
       if (tool === "codex") {
         await fx.session(SESSION_B, {
-          model: "gpt-6.2-sol",
+          model: "gpt-6.1-terra",
           meta: {
             source: {
               subagent: {

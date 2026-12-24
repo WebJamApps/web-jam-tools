@@ -155,6 +155,8 @@ async function production(
     unlisted: new Set<string>(),
     /** The contributor evidence cannot be read, for this reason. */
     unreadable: undefined as Error | undefined,
+    /** The active agy models; leave unset to use the generated model list. */
+    agyModels: undefined as string[] | undefined,
     /** Models with allowance; leave unset to take the real readings. */
     capacity: undefined as Set<string> | undefined,
   };
@@ -196,6 +198,7 @@ async function production(
         ? Promise.reject(new Error("Codex model support is ambiguous"))
         : Promise.resolve(["high"]),
     repairPlace: repairPlace(taken),
+    agyModels: state.agyModels,
     ...(state.capacity
       ? {
         capacity: (worker: { model: string }) => Promise.resolve(state.capacity!.has(worker.model)),
@@ -949,6 +952,120 @@ Deno.test("a repair reserves only the tool that its Sonnet reviewer runs on", ()
     const { prAction, handoffs } = saved.record.assignments[0];
     assertEquals([prAction?.reviewer, prAction?.reviewerTool], ["sonnet", "claude-code"]);
     assertEquals(handoffs[0].allowanceReservation?.allowances, ["codex", "claude-code"]);
+  }));
+
+/** Terra's own pull request with a failed check, so that Terra repairs it. */
+async function terraRepair(run: Run, balances: DirectorOptions["readAllowanceBalances"]) {
+  run.failing.add(1);
+  const options: DirectorOptions = {
+    ...run.options,
+    allowanceMinimums: undefined,
+    readAllowanceBalances: balances,
+    readNativeListing: () => Promise.resolve({ "/root": "running" }),
+  };
+  const made = await production(run, options);
+  made.state.author = "Codex — GPT-6.1 Terra";
+  made.state.label = "Terra";
+  made.state.ranks = {
+    luna: 0,
+    haiku: 1,
+    terra: 2,
+    sonnet: 2,
+    hydrogen: 3,
+    helium: 3,
+    opus: 5,
+    astra: 5,
+    neon: 5,
+    carbon: 5,
+  };
+  await made.confirm(1);
+  /** The reviewer that the queue check and the final selection both allow, or nothing. */
+  const reviewer = async (
+    models: string[],
+    allowanceMinimums?: DirectorOptions["allowanceMinimums"],
+  ) => {
+    made.state.capacity = new Set([TERRA.model, ...models]);
+    const source = made.handoff({ ...options, allowanceMinimums });
+    const item = await run.source.inspect(ORDERED_REPO, 1);
+    const { status } = await source.startCheck!(item, true)();
+    const chosen = await source.select(ORDERED_REPO, 1, TERRA, "fix-pr");
+    assertEquals(status, chosen.eligible ? "startable" : "cannot-start");
+    return chosen.eligible ? [chosen.reviewerTool, chosen.reviewer] : undefined;
+  };
+  return { ...made, options, reviewer };
+}
+const TERRA = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+const AGY_SONNET = "claude-sonnet-5-5-high", HELIUM = "gemini-helium-high";
+
+Deno.test("a repair can be reviewed by agy Sonnet, and its reservation names that tool", () =>
+  withOrderedRun(async (run) => {
+    let agy = [0.5, 0.5];
+    const { state, options, handoff, reviewer } = await terraRepair(
+      run,
+      () => Promise.resolve({ codex: [0.5], "claude-code": [0.5], "agy-claude-gpt": agy }),
+    );
+    assertEquals(await reviewer([AGY_SONNET]), ["agy", "sonnet"]);
+    // Claude Code's newer Sonnet stands higher and comes first when both have allowance.
+    assertEquals(await reviewer([AGY_SONNET, "claude-sonnet-5-6"]), ["claude-code", "sonnet"]);
+    // Opus on agy is on hold, Hydrogen is retired and Carbon waits for Josh to ask.
+    assertEquals(
+      await reviewer(["claude-opus-5-5-high", "gemini-4-hydrogen-high", "gemini-4-carbon-high"]),
+      undefined,
+    );
+
+    // The estimate for Codex and agy Claude is enough; it needs none for Claude Code.
+    const minimums = { codex: 0.1, "agy-claude-gpt": 0.1 };
+    assertEquals(await reviewer([AGY_SONNET, "claude-sonnet-5-6"], minimums), ["agy", "sonnet"]);
+    for (const short of [[0.05, 0.5], [0.5, 0.05]]) {
+      agy = short;
+      state.capacity = new Set([TERRA.model, AGY_SONNET]);
+      const source = handoff({ ...options, allowanceMinimums: minimums });
+      const item = await run.source.inspect(ORDERED_REPO, 1);
+      const result = await source.startCheck!(item, true)();
+      assert(result.status === "cannot-start", JSON.stringify(result));
+      assertStringIncludes(result.reason, "agy-claude-gpt");
+    }
+    agy = [0.5, 0.5];
+    const given = { ...options, allowanceMinimums: minimums };
+    await preparePrHandoff(
+      run.id,
+      { ...reviewTarget(1), skill: "fix-pr", worker: TERRA },
+      handoff(given),
+      given,
+    );
+    const saved = await readRun(run.id, options);
+    assert("record" in saved);
+    const { prAction, handoffs } = saved.record.assignments[0];
+    assertEquals([prAction?.reviewer, prAction?.reviewerTool], ["sonnet", "agy"]);
+    assertEquals(handoffs[0].allowanceReservation?.allowances, ["codex", "agy-claude-gpt"]);
+    assertEquals(handoffs[0].allowanceReservation?.minimums, minimums);
+  }));
+
+Deno.test("Helium reviews Terra's repair first once it has replaced Hydrogen, and not before", () =>
+  withOrderedRun(async (run) => {
+    const { state, reviewer } = await terraRepair(
+      run,
+      () =>
+        Promise.resolve({
+          codex: [1],
+          "claude-code": [1],
+          "agy-gemini": [1],
+          "agy-claude-gpt": [1, 1],
+        }),
+    );
+    const others = ["gemini-4-neon-high", AGY_SONNET];
+    state.agyModels = [HELIUM, "gemini-4-hydrogen-high", ...others];
+    assertEquals(await reviewer([HELIUM]), undefined);
+    assertEquals(await reviewer([HELIUM, "claude-sonnet-5-6"]), ["claude-code", "sonnet"]);
+    state.agyModels = [HELIUM, ...others];
+    assertEquals(await reviewer([HELIUM, "claude-sonnet-5-6", ...others]), ["agy", "helium"]);
+    assertEquals(await reviewer(["claude-sonnet-5-6", ...others]), ["claude-code", "sonnet"]);
+    assertEquals(await reviewer(others), ["agy", "sonnet"]);
+    assertEquals(await reviewer(["gemini-4-neon-high"]), ["agy", "neon"]);
+    // Rank still decides: agy Sonnet stands below work by a model on Helium's rung.
+    state.ranks = { ...state.ranks, terra: 3 };
+    assertEquals(await reviewer([AGY_SONNET]), undefined);
+    assertEquals(await reviewer([HELIUM, AGY_SONNET]), ["agy", "helium"]);
   }));
 
 Deno.test("Sonnet work is judged at the version that signed it, and Hydrogen takes no new work", () =>

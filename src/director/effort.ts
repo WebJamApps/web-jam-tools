@@ -1,4 +1,5 @@
 /** Director effort selection; explicit operator settings are never silently changed. */
+import { supportedNewLaunch } from "./launch_models.ts";
 export type EffortContext = "ordinary" | "sensitive" | "repeated-defect" | "new-finding";
 export type EffortChoice = { effort: string; reason: string } | { error: string };
 
@@ -41,6 +42,7 @@ export function chooseEffort(input: {
 
 /** The local Codex model cache is the source for the current tool's supported levels. */
 export async function codexEfforts(model: string, codexHome: string): Promise<string[]> {
+  if (!supportedNewLaunch("codex", model)) throw new Error("Codex model is unavailable");
   const value: unknown = JSON.parse(await Deno.readTextFile(`${codexHome}/models_cache.json`));
   if (
     !value || typeof value !== "object" || !Array.isArray((value as { models?: unknown }).models)

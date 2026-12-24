@@ -148,7 +148,7 @@ for (
         startDigest,
         options,
       );
-      const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+      const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
       const handoffId = crypto.randomUUID();
       const start = () =>
         claimPullRequestAction(
@@ -268,7 +268,7 @@ for (
         await append(SESSION_B, [{
           type: "turn_context",
           payload: {
-            model: mode === "changed-worker-model" ? "gpt-6.1-terra" : worker.model,
+            model: mode === "changed-worker-model" ? "gpt-6.2-sol" : worker.model,
             effort: mode === "changed-effort" ? "low" : worker.effort,
             turn_id: "first",
           },
@@ -368,7 +368,7 @@ for (
               Promise.resolve({ head: digest === startDigest ? head : localHead, digest }),
           }
           : {}),
-        author: () => Promise.resolve("Codex — GPT-6.2 Sol"),
+        author: () => Promise.resolve("Codex — GPT-6.1 Terra"),
       };
       if (real) {
         const evidence = await verifyStoppedRepair(run.runId, key, options, repair);
