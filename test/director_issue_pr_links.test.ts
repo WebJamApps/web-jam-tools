@@ -24,7 +24,7 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { resumeAndReconcile } from "../src/director/recovery.ts";
 import {
   assessedPrContributors,
@@ -37,6 +37,7 @@ import {
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
+  SESSION_C,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
@@ -571,8 +572,19 @@ const changes = [
   { name: "the only issue leaves", before: discoverFixture, after: emptySelection, remaining: [] },
 ];
 
-for (const change of [...changes, undefined]) {
-  Deno.test(`finish-pr verifies the repair's new head when ${change?.name ?? "the queue has not refreshed"}`, () =>
+for (
+  const change of [...changes, undefined, {
+    ...changes[2],
+    name: "a stopped repair never pushed",
+    unpushed: true,
+  }, {
+    ...changes[2],
+    name: "a push was attempted but its outcome is uncertain",
+    unpushed: true,
+    attempted: true,
+  }]
+) {
+  Deno.test(`finish-pr checks repair evidence when ${change?.name ?? "the queue has not refreshed"}`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
       const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
@@ -642,6 +654,36 @@ for (const change of [...changes, undefined]) {
           checkout: () => Promise.resolve(digest),
           select: () => Promise.reject(new Error("unexpected selection")),
         }, options);
+      if (change && "unpushed" in change) {
+        await refreshDirectorDiscovery(runId, change.after, options);
+        for (let i = 0; i < 3; i++) assertEquals((await refresh()).items[0].action, "active");
+        if ("attempted" in change) {
+          const pending = await readRun(runId, options);
+          assert("record" in pending);
+          const now = new Date().toISOString();
+          pending.record.approvals.push({
+            id: crypto.randomUUID(),
+            action: "force-push",
+            scope: "force-push",
+            target: `${repo}#11 codex/shared ${"d".repeat(40)} ${head} ${base}`,
+            sessionId: SESSION_A,
+            recordedAt: now,
+            consumedAt: now,
+          });
+          await saveRecord(pending.record, options);
+          await assertRejects(finish);
+          assertEquals((await refresh()).items[0].action, "active");
+          return;
+        }
+        assertEquals(await finish(), { status: "failed" });
+        const released = await readRun(runId, options);
+        assert("record" in released);
+        assertEquals(released.record.assignments[0].status, "failed");
+        assertEquals(released.record.assignments[0].pullRequest?.verifiedHead, undefined);
+        assertEquals(released.record.reviewReceipts?.length ?? 0, 0);
+        assertEquals((await refresh()).items, []);
+        return;
+      }
       data.pr.head = "e".repeat(40);
       await assertRejects(finish);
       data.history[0].headSha = data.pr.head;
@@ -671,6 +713,16 @@ for (
     ...changes[2],
     name: "the last issue leaves before posting",
     release: true,
+  }, {
+    ...changes[2],
+    name: "the target advances before an unposted review ends",
+    release: true,
+    moved: "target",
+  }, {
+    ...changes[2],
+    name: "the author pushes before an unposted review ends",
+    release: true,
+    moved: "head",
   }, {
     ...changes[2],
     name: "a direct review loses its only issue before posting",
@@ -735,6 +787,37 @@ for (
         open: () => Promise.resolve([data.pr]),
         baseTip: () => Promise.resolve(data.tip),
       };
+      if (direct) {
+        // A repository run sees the same PR as active at its original creation rank.
+        await fx.session(SESSION_C);
+        await fx.invocation(SESSION_C, "prs web-jam-tools oldest first");
+        const outside = fx.options(SESSION_C);
+        const ordered = await startRun({
+          kind: "prs",
+          repository: repo,
+          goal: "PRs",
+          order: "oldest-first",
+        }, outside);
+        const older = { ...data.pr, createdAt: "2026-01-01T00:00:00Z" };
+        const newer = { ...older, number: 12, createdAt: "2026-01-02T00:00:00Z" };
+        const live = githubQueueSource(
+          ordered.runId,
+          outside,
+          {
+            ...prs,
+            open: () => Promise.resolve([newer, older]),
+            read: (_, n) => Promise.resolve(n === 11 ? older : newer),
+          },
+          undefined,
+          false,
+          async (pr) => ({ ...await queue.inspect(repo, 11), pullRequest: pr }),
+        );
+        for (let i = 0; i < 2; i++) {
+          const list = await refreshReviewQueue(ordered.runId, live, undefined, outside);
+          assertEquals(list.items.map((item) => item.number), [11, 12]);
+          assertEquals(list.items[0].action, "active");
+        }
+      }
       const author = "Codex — GPT-6.3 Astra", identity = () => Promise.resolve(author);
       const review = [
         "## PR Review Summary",
@@ -765,6 +848,10 @@ for (
       const post = async () => saveReviewPost(await capture(), options, prs, identity);
       const release = "release" in change;
       if (!change.remaining.length && !release) await post();
+      if ("moved" in change) {
+        if (change.moved === "head") data.history[0].headSha = data.pr.head = "d".repeat(40);
+        else data.tip = "e".repeat(40);
+      }
       await refreshDirectorDiscovery(runId, change.after, options);
       for (let i = 0; i < 3; i++) assertEquals((await refresh()).items[0].action, "active");
       if (change.remaining.length) {
@@ -808,14 +895,17 @@ for (
       data.history.push(entry(13));
       await assertRejects(finish);
       data.history.pop();
-      data.tip = "e".repeat(40);
-      await assertRejects(finish);
-      data.tip = base;
+      if (!release) {
+        data.tip = "e".repeat(40);
+        await assertRejects(finish);
+        data.tip = base;
+      }
       assertEquals(await finish(), { status: release ? "failed" : "completed" });
       const saved = await readRun(runId, options);
       assert("record" in saved);
       assertEquals(saved.record.reviewReceipts?.length ?? 0, release ? 0 : 1);
-      assertEquals((await refresh()).issueLinks?.[0].issues ?? [], change.remaining);
-      if (!change.remaining.length) assertEquals((await refresh()).items, []);
+      const next = await refresh();
+      assertEquals(next.issueLinks?.[0].issues ?? [], change.remaining);
+      if (!change.remaining.length) assertEquals(next.items, []);
     }));
 }

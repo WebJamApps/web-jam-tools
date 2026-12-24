@@ -1,7 +1,6 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
 import { BRANCH_CHECK_REASONS, BranchCheckError, evidenceChanged } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
-import { isActive } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
@@ -15,11 +14,17 @@ import {
   refreshPullRequestRun,
   unheldQueueItems,
 } from "./run.ts";
-import { bindIssuePr, findIssuePrs, type IssuePrLink, savedLinks } from "./issue_pr_links.ts";
+import {
+  bindIssuePr,
+  findIssuePrs,
+  type IssuePrLink,
+  savedLinks,
+  stillSelected,
+} from "./issue_pr_links.ts";
 import type { PrHistoryReader } from "./pr_history.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { hasBlockingQuestion, type RunRecord } from "./record.ts";
+import { hasBlockingQuestion, isActive, type RunRecord } from "./record.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
@@ -184,7 +189,10 @@ async function inspectAll(
     while (cursor < targets.length) {
       const index = cursor++, { repository, number } = targets[index];
       try {
-        reads[index] = { status: "fulfilled", value: await source.inspect(repository, number, issuesFor?.(itemKey(repository, number))) };
+        reads[index] = {
+          status: "fulfilled",
+          value: await source.inspect(repository, number, issuesFor?.(itemKey(repository, number))),
+        };
       } catch (reason) {
         reads[index] = { status: "rejected", reason };
       }
@@ -290,11 +298,15 @@ export async function refreshReviewQueue(
     targets.set(key, { repository: pr.repository, number: pr.number });
     if (pr.state !== "open") knownClosed.set(key, pr.state);
   }
-  const previous = new Map(
-    savedLinks(saved.record).map((
-      link,
-    ) => [`${link.repository.toLowerCase()}#${link.number}`, link]),
-  );
+  const previous = new Map<string, IssuePrLink>();
+  for (const link of savedLinks(saved.record)) {
+    const key = itemKey(link.repository, link.number);
+    // A known change of selection ends the link once its handoff stops.
+    // A missing history result alone must still be checked against the PR.
+    if (inFlight.has(key) || !saved.record.selectedIssueRefs || stillSelected(saved.record, link)) {
+      previous.set(key, link);
+    }
+  }
   const { candidates, holds } = source.issueHistory && saved.record.scope.kind !== "prs"
     ? await findIssuePrs(saved.record, source.issueHistory())
     : { candidates: new Map<string, never>(), holds: [] };

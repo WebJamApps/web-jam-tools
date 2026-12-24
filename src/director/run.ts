@@ -3781,20 +3781,25 @@ export function finishVerifiedPrAssignment(
           "The PR worker or pending questions changed during verification",
         );
       }
-      if (assignment.skill === "pr-review" && status === "failed") {
+      if (status === "failed" && verifiedHead === undefined) {
         const link = savedLink(record, assignment.repository, assignment.number);
         if (
           !link || !current.prAction?.linkedIssues ||
           !matchesLink(record, assignment.repository, assignment.number, current.prAction) ||
           stillSelected(record, link) ||
+          hasPendingWriteForPr(record, assignment.repository, assignment.number, link.head) ||
           record.reviewPosts?.some((post) => post.handoffId === handoffId) ||
-          record.reviewReceipts?.some((receipt) =>
-            receipt.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-            receipt.number === assignment.number && receipt.head === link.head &&
-            receipt.baseTip === link.baseTip
-          )
+          assignment.skill === "pr-review" &&
+            record.reviewReceipts?.some((receipt) =>
+              receipt.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+              receipt.number === assignment.number && receipt.head === link.head &&
+              receipt.baseTip === link.baseTip
+            )
         ) {
-          throw new DirectorRefusal("conflict", "The review selection or posting evidence changed");
+          throw new DirectorRefusal(
+            "conflict",
+            "The issue selection or publication evidence changed",
+          );
         }
       }
       const next = endAssignment(record, assignment.key, handoffId, status, reason);

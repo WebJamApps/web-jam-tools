@@ -25,7 +25,13 @@ async function digestReview(
 ): Promise<string> {
   const { onlySmallSuggestions: _semantic, ...facts } = review;
   return await invocationDigest(
-    JSON.stringify({ runId, provenance, key: issueKey(ref), review: spelledReview(facts), linkedIssues }),
+    JSON.stringify({
+      runId,
+      provenance,
+      key: issueKey(ref),
+      review: spelledReview(facts),
+      linkedIssues,
+    }),
   );
 }
 
