@@ -27,9 +27,9 @@
 #       [--test-plan TEXT | --test-plan-file PATH] \
 #       [--test-evidence TEXT | --test-evidence-file PATH] [--screenshots TEXT]
 #
-#   --director-handoff  A standalone Codex author can release a newly opened draft to Director.
-#                   Requires a guarded push first. Verifies the remote and records the publication
-#                   in the local Git directory. Cannot be combined with --update.
+#   --director-handoff  A standalone Claude Code or Codex author releases the new draft to Director.
+#                   Requires a guarded push first, in its own command. Cannot be combined with
+#                   --update; `director release-draft <repo> <pr>` releases an open draft.
 #   --author        Required on Claude Code. e.g. "Claude Code — Opus", "agy — Gemini Helium",
 #                   "Claude Code — Sonnet 5.6". Lands in the footer so Josh can track per-model
 #                   quality. MUST name a model on the ROSTER list maintained near
@@ -1084,18 +1084,16 @@ set_issue_status_in_review() {
 
 # --- push, then either open a new draft PR or update the existing one (web-jam-tools#236) ---
 if [ "$DIRECTOR_HANDOFF" -eq 1 ]; then
-  if [ "$UPDATE" -ne 0 ] || [[ ! "${CODEX_THREAD_ID:-}" =~ ^[a-f0-9-]{36}$ ]] ||
-    [[ "$AUTHOR" != "Codex — "* ]]; then
-    echo "ERROR: --director-handoff requires a new draft from a Codex session." >&2
+  if [ "$UPDATE" -ne 0 ] ||
+    { [[ "$AUTHOR" != "Codex — "* ]] && [[ "$AUTHOR" != "Claude Code — "* ]]; }; then
+    echo "ERROR: --director-handoff requires a new draft from a Claude Code or Codex session." >&2
     exit 1
   fi
   DRAFT_HEAD="$(git rev-parse --verify HEAD)"
   DRAFT_REF="refs/heads/$BRANCH"
-  DRAFT_DIR="$(git rev-parse --absolute-git-dir)"
-  DRAFT_RECORD="$DRAFT_DIR/director-draft-$DRAFT_HEAD"
   PUBLISHED="$(git ls-remote --exit-code --heads origin "$DRAFT_REF")"
-  if [ "$PUBLISHED" != "$DRAFT_HEAD"$'\t'"$DRAFT_REF" ] || [ -e "$DRAFT_RECORD" ] || [ -L "$DRAFT_RECORD" ]; then
-    echo "ERROR: handoff needs a matching published branch and no previous receipt." >&2
+  if [ "$PUBLISHED" != "$DRAFT_HEAD"$'\t'"$DRAFT_REF" ]; then
+    echo "ERROR: handoff needs this commit published first. Run the guarded push in its own command." >&2
     exit 1
   fi
 else
@@ -1176,20 +1174,12 @@ else
   fi
   echo "  model label: $PR_MODEL_LABEL"
   if [ "$DIRECTOR_HANDOFF" -eq 1 ]; then
-    if ! DRAFT_STATUS="$(git status --porcelain --untracked-files=all)" ||
-      [ "$(git rev-parse HEAD)" != "$DRAFT_HEAD" ] ||
-      [ "$(git symbolic-ref HEAD)" != "$DRAFT_REF" ] || [ -n "$DRAFT_STATUS" ] ||
-      [ "$(git ls-remote --exit-code --heads origin "$DRAFT_REF")" != "$PUBLISHED" ]; then
-      echo "ERROR: draft opened but the branch changed. Director handoff withheld." >&2
+    # Director checks the author's own session record, the checkout and the published commit.
+    if ! deno task --config "$SIGNING_SCRIPT_DIR/../deno.json" director release-draft \
+      "$PR_REPO" "${PR_URL##*/}"; then
+      echo "ERROR: the draft is open at $PR_URL, but it was not released to Director." >&2
       exit 1
     fi
-    # The matching native result must occur in the author's final, completed turn.
-    DRAFT_TEMP="$(mktemp "$DRAFT_DIR/.handoff.XXXXXXXXXXXXXXXX")"
-    DRAFT_MARKER="Director handoff $PR_URL $BRANCH $DRAFT_HEAD ${DRAFT_TEMP##*.}"
-    printf '%s\n%s\n' "$CODEX_THREAD_ID" "$DRAFT_MARKER" > "$DRAFT_TEMP"
-    ln -T "$DRAFT_TEMP" "$DRAFT_RECORD"
-    unlink "$DRAFT_TEMP"
-    echo "$DRAFT_MARKER"
   fi
   echo "Josh reviews the diff and flips draft -> ready on GitHub."
 fi

@@ -1636,7 +1636,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         author !== undefined && (claim.draft !== true || !claim.headBranch ||
           !isObj(author) || !/^[0-9a-f]{40}$/.test(text(author.head, "draftAuthor.head")) ||
           !/^[0-9a-f]{64}$/.test(text(author.digest, "draftAuthor.digest")) ||
-          !text(author.author, "draftAuthor.author").startsWith("Codex — ") ||
+          !/^(?:Codex|Claude Code) — /.test(text(author.author, "draftAuthor.author")) ||
           !text(author.checkout, "draftAuthor.checkout").startsWith("/"))
       ) {
         fail("repairCheckouts", "invalid standalone author proof");

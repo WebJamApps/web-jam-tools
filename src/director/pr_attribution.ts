@@ -1,5 +1,6 @@
 /** Bind the coordinator's contributor judgments to current PR commits and signed sources. */
 import { verifyDraftAuthor } from "./draft_author.ts";
+import { DraftHold } from "./draft_publication.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import {
@@ -199,7 +200,38 @@ export function githubPrAttributionSource(): PrAttributionSource {
   };
 }
 
-function signature(body: string, kind: "Work" | "Fixed"): string | undefined {
+/**
+ * Who signed the latest commit: the signed comment that names it, or else the one author who signed
+ * everything. A release and Director's pickup both follow this rule.
+ */
+export function headAuthor({ head, body, comments }: PrAttributionFacts): string {
+  const fixes = comments.flatMap((comment) => {
+    const author = signature(comment.body, "Fixed");
+    return author ? [{ author, body: comment.body }] : [];
+  });
+  const naming = fixes.filter((fix) =>
+    [...fix.body.matchAll(/(?<![\w-])[0-9a-f]{7,40}(?![\w-])/gi)]
+      .some(([commit]) => head.startsWith(commit.toLowerCase()))
+  );
+  const original = signature(body, "Work");
+  const authors = [
+    ...new Set([
+      ...(original && !naming.length ? [original] : []),
+      ...(naming.length ? naming : fixes).map(({ author }) => author),
+    ]),
+  ];
+  if (!authors.length) throw new DraftHold("it has no signed author");
+  if (authors.length > 1) {
+    throw new DraftHold(
+      `it is signed by ${
+        authors.join(" and ")
+      }, and no one signature says who made its latest commit`,
+    );
+  }
+  return authors[0];
+}
+
+export function signature(body: string, kind: "Work" | "Fixed"): string | undefined {
   const lines = stripFencedCodeBlocks(body).trim().split(/\r?\n/);
   const prefix = `🤖 ${kind} by `;
   const signatures = lines.filter((line) => line.startsWith(prefix));
@@ -384,8 +416,8 @@ export async function assessedPrDetails(
   };
 }
 
-/** Recheck the signed source and native publication each time, without synthesizing an assignment. */
-export async function stoppedDraftCheckout(
+/** Recheck the signed source and the author's release, without synthesizing an assignment. */
+export async function releasedDraftCheckout(
   runId: string,
   pr: PullRequest,
   baseTip: string,
@@ -400,13 +432,21 @@ export async function stoppedDraftCheckout(
   if (record.scope.kind !== "prs" || entries.length !== 1) return;
   const saved = entries[0];
   const current = await challengePrAttribution(runId, ref, options, source);
-  const author = current.signed.find((entry) => entry.source === "body");
   if (
-    !author || saved.sessionId !== current.provenance.sessionId ||
-    saved.digest !== current.digest ||
+    saved.sessionId !== current.provenance.sessionId || saved.digest !== current.digest ||
     current.facts.baseTip !== baseTip || current.facts.head !== pr.head ||
-    current.facts.baseBranch !== pr.baseBranch ||
-    verifyJudgments(saved.contributors, current).some((c) => c.source !== "body")
-  ) return;
+    current.facts.baseBranch !== pr.baseBranch
+  ) throw new DraftHold("its contributors have to be judged again");
+  if (saved.unknownCommits?.length) throw new DraftHold("the author of a commit is unknown");
+  // Its latest commit can be a fix, signed in a comment by a different author.
+  const latest = verifyJudgments(saved.contributors, current)
+    .find(({ commit }) => commit === pr.head);
+  const author = current.signed.find((entry) => entry.source === latest?.source);
+  if (!author) throw new DraftHold("its latest commit has no signed author");
+  if (author.author !== headAuthor(current.facts)) {
+    throw new DraftHold(
+      "its contributors have to be judged again: another author signed its latest commit",
+    );
+  }
   return await verifyDraftAuthor(pr, author.author, options);
 }
