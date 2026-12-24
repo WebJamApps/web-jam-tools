@@ -10,7 +10,7 @@ import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyAgySession } from "./agy.ts";
 import { agyWorkerIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
-import { heldAgyClaude } from "./launch_models.ts";
+import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 
 export async function verifyAgyResume(
   runId: string,
@@ -21,7 +21,7 @@ export async function verifyAgyResume(
   cwd: string,
   options: DirectorOptions = {},
 ): Promise<boolean> {
-  if (heldAgyClaude(model)) return false;
+  if (!supportedNewLaunch("agy", model)) return false;
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
   if (!("record" in saved) || !sameCoordinator(saved.record.coordinator, coordinator)) {
@@ -29,8 +29,10 @@ export async function verifyAgyResume(
   }
   const assignment = activeAssignment(saved.record, key);
   const continuation = assignment?.continuation;
+  const reviewer = assignment?.issueReviewer ?? assignment?.prAction?.reviewer;
   if (
     !assignment || assignment.status !== "dispatched" || assignment.worker.tool !== "agy" ||
+    (reviewer !== undefined && !availableReviewer(reviewer)) ||
     assignment.worker.sessionRef !== session || assignment.worker.model !== model ||
     assignment.worker.effort !== "high" ||
     !assignment.worktree || !continuation ||

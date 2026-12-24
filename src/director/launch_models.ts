@@ -1,5 +1,5 @@
 /** Current launch policy; historical model identity remains independently readable. */
-import { ACTIVE_AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
+import { agyModelLabel, ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 
 export const CURRENT_CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-haiku-5-5": "Haiku",
@@ -7,25 +7,105 @@ export const CURRENT_CLAUDE_LABELS: Readonly<Record<string, string>> = {
   "claude-opus-5-6": "Opus",
 };
 
-export function currentOpusReviewer(name: string): boolean {
-  return name.toLowerCase() === "opus" || CURRENT_CLAUDE_LABELS[name] === "Opus";
+/** These two lookups include historical contributors. */
+export const CLAUDE_LABELS: Readonly<Record<string, string>> = {
+  ...CURRENT_CLAUDE_LABELS,
+  "claude-sonnet-5-5": "Sonnet",
+  "claude-opus-5-5": "Opus",
+  "claude-fable-5-2": "Fable",
+};
+export const CODEX_LABELS: Readonly<Record<string, string>> = {
+  "gpt-6-luna": "Luna",
+  "gpt-6.1-terra": "Terra",
+  "gpt-6.2-sol": "Sol",
+  "gpt-6.3-astra": "Astra",
+};
+
+/** Apply holds only after the tool and model have been identified. */
+function onHold(tool: string, label: string): boolean {
+  return label === "Sol" || label === "Fable" || (tool === "agy" && label === "Opus");
 }
 
-/** The hold also applies when continuing previously recorded agy work. */
-export function heldAgyClaude(model: string): boolean {
-  return model.startsWith("claude-");
+/** Director starts and continuations require an exact current identifier on this tool. */
+export function launchLabel(tool: string, model: string): string | undefined {
+  let label: string | undefined;
+  if (tool === "agy") {
+    if (ALLOWED_AGY_MODELS.some((entry) => entry.slug === model)) label = agyModelLabel(model);
+  } else if (tool === "claude-code" && Object.hasOwn(CURRENT_CLAUDE_LABELS, model)) {
+    label = CURRENT_CLAUDE_LABELS[model];
+  } else if (tool === "codex" && Object.hasOwn(CODEX_LABELS, model)) {
+    label = CODEX_LABELS[model];
+  }
+  return label && !onHold(tool, label) ? label : undefined;
 }
-
-/** Codex models that "Models on hold" keeps out of new work; their past work stays recognized. */
-export const HELD_CODEX_MODELS: ReadonlySet<string> = new Set(["gpt-6.2-sol"]);
 
 export function supportedNewLaunch(tool: string, model: string): boolean {
-  if (tool === "claude-code") return Object.hasOwn(CURRENT_CLAUDE_LABELS, model);
-  if (tool === "agy") {
-    return !heldAgyClaude(model) &&
-      ACTIVE_AGY_MODEL_FAMILIES.some((family) =>
-        !["Sonnet", "Opus"].includes(family.label) && model === `${family.slugStem}-high`
-      );
-  }
-  return false;
+  return launchLabel(tool, model) !== undefined;
+}
+
+/**
+ * Every model Director may pick by itself, for a review or a repair. Hydrogen is retired. Helium
+ * takes its place once the active model list drops Hydrogen (tier-order design, "Replacing the
+ * Hydrogen label"); until then only an explicit choice may name it.
+ */
+export function directorModels(
+  agyModels: readonly string[] = ALLOWED_AGY_MODELS.map((model) => model.slug),
+): ReadonlyArray<{ tool: "codex" | "claude-code" | "agy"; model: string }> {
+  const switched = !agyModels.some((model) => agyModelLabel(model) === "Hydrogen");
+  return [
+    ...Object.keys(CODEX_LABELS).map((model) => ({ tool: "codex" as const, model })),
+    ...Object.keys(CURRENT_CLAUDE_LABELS).map((model) => ({
+      tool: "claude-code" as const,
+      model,
+    })),
+    ...agyModels.map((model) => ({ tool: "agy" as const, model })),
+  ].filter(({ tool, model }) => {
+    const label = launchLabel(tool, model);
+    return label !== undefined && label !== "Hydrogen" && (label !== "Helium" || switched);
+  });
+}
+
+/** Setup receives a roster-verified author, including the unversioned Opus spelling. */
+export function availableSetupAuthor(author: string, label: string): boolean {
+  if (author.startsWith("agy — ")) return !onHold("agy", label);
+  if (author.startsWith("Codex — ")) return !onHold("codex", label);
+  // The signature check allows one "(High)" after the model, which is effort and not identity.
+  const name = author.replace(/^Claude Code\s*—\s*(?:Claude )?/u, "").replace(/ \(High\)$/u, "");
+  if (name === "Opus") return !onHold("claude-code", label);
+  const slug = `claude-${name.toLowerCase().replace(/[ .]/g, "-")}`;
+  return launchLabel("claude-code", slug) === label;
+}
+
+/** A reviewer may be named by the coordinator or identified by a tool-specific slug. */
+export function availableReviewer(name: string): boolean {
+  if (typeof name !== "string" || !name) return false;
+  if (name.toLowerCase() === "josh") return true;
+  const named = (label: string) => label.toLowerCase() === name.toLowerCase();
+  return Object.entries(CODEX_LABELS).some(([slug, label]) =>
+    (name === slug || named(label)) && supportedNewLaunch("codex", slug)
+  ) ||
+    Object.entries(CURRENT_CLAUDE_LABELS).some(([slug, label]) =>
+      (name === slug || named(label)) && supportedNewLaunch("claude-code", slug)
+    ) ||
+    ALLOWED_AGY_MODELS.some(({ slug }) => {
+      const label = launchLabel("agy", slug);
+      return label && (slug === name || named(label));
+    });
+}
+
+/**
+ * The general shell launcher also accepts the exact display spelling and any effort Josh chose
+ * (tier-order design, "Choosing reasoning effort"). A hold covers every effort of its model.
+ */
+export function availableAgyLaunch(model: string): boolean {
+  const label = agyModelLabel(model);
+  return label !== undefined && !onHold("agy", label);
+}
+
+if (import.meta.main) {
+  const [mode, ...models] = Deno.args;
+  const allowed = mode === "--director"
+    ? models.length === 1 && supportedNewLaunch("agy", models[0])
+    : mode === "--agy" && models.length > 0 && models.every(availableAgyLaunch);
+  if (!allowed) Deno.exit(1);
 }

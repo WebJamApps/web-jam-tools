@@ -519,7 +519,7 @@ esac
           worker: "gpt-6.1-terra",
           tool: "codex",
           effort: "high",
-          reviewer: "Sol",
+          reviewer: "Astra",
           minutes: 25,
           uncertain: true,
           fitsCapacity: true,

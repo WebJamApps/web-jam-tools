@@ -5,6 +5,7 @@ import {
   readCodexSession,
 } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
+import { supportedNewLaunch } from "./launch_models.ts";
 import { codexTurnEvidence } from "./codex_turn.ts";
 import {
   matchesNativeSpawn,
@@ -459,7 +460,7 @@ export async function prepareNativeContinuation(
   if (
     !previous || !["work-issue", "fix-pr"].includes(previous.skill) || !previous.worktree ||
     !previous.worktreeDigest ||
-    previous.status !== "dispatched"
+    previous.status !== "dispatched" || !supportedNewLaunch("codex", previous.worker.model)
   ) throw new Error("A verified worker and checkout are required");
   const repair = previous.skill === "fix-pr"
     ? await verifyStoppedRepair(runId, key, options, dependencies.repair)

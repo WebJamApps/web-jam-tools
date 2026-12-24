@@ -63,7 +63,7 @@ function issue(number: number): HandoffRequest {
     repository: "WebJamApps/web-jam-tools",
     number,
     skill: "work-issue",
-    worker: { tool: "agy", model: "gemini-hydrogen", effort: "high" },
+    worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
   };
 }
 

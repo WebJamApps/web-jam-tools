@@ -8,6 +8,7 @@ import { digest, normalized, type PickupSource, validateIssue } from "./routing.
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { isActive } from "./record.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
+import { availableReviewer } from "./launch_models.ts";
 import type { StaleSource } from "./stale.ts";
 
 interface Receipt {
@@ -139,7 +140,7 @@ export async function attestStale(
   } as Judgment;
   const workerLabel = modelLabel(worker);
   if (
-    current.digest !== value.digest || !workerLabel || workerLabel === "Fable" ||
+    current.digest !== value.digest || !workerLabel || !availableReviewer(worker.reviewer) ||
     workerLabel === current.oldLabel || current.recovery &&
       (workerLabel !== current.recovery.intent.workerLabel ||
         worker.worker !== current.recovery.previous.worker ||
@@ -199,7 +200,8 @@ export function assessedStaleSource(
       const receipt = record.staleAssessment as Receipt | undefined;
       const key = issueKey({ repo: repository, number });
       if (
-        !receipt || receipt.key !== key || receipt.sessionId !== record.coordinator.sessionId ||
+        !receipt || !availableReviewer(receipt.reviewer) || receipt.key !== key ||
+        receipt.sessionId !== record.coordinator.sessionId ||
         !(Date.parse(receipt.validUntil) > (options.now?.() ?? new Date()).getTime())
       ) {
         throw new Error("Current triage judgment is required");
@@ -240,6 +242,7 @@ export function assessedStaleSource(
           repository,
           number,
           skill: "work-issue" as const,
+          issueReviewer: receipt.reviewer,
           worker: {
             tool: receipt.tool,
             model: receipt.worker,
