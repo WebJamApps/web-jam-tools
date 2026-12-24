@@ -49,7 +49,7 @@ export interface CoordinatorRecord {
 
 /** Whether a session is this coordinator's own. Records saved without a tool are from Codex. */
 export function sameCoordinator(
-  coordinator: CoordinatorRecord,
+  coordinator: Pick<CoordinatorRecord, "tool" | "sessionId">,
   session: { tool: CoordinatorTool; sessionId: string },
 ): boolean {
   return coordinator.sessionId === session.sessionId &&

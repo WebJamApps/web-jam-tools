@@ -467,6 +467,40 @@ Deno.test("a live session in the draft's checkout stops the handover on every to
     assertEquals((await at.inspect()).activeAuthor, false);
   }));
 
+for (const tool of ["Codex", "Claude Code"]) {
+  Deno.test(`a session with the ID of a ${tool} coordinator on another tool still counts`, () =>
+    withDirectorFixture(async (fx) => {
+      const at = await handoverFixture(fx, tool), { sessionId } = (await at.record()).coordinator;
+      const claude = new ClaudeSession(fx, sessionId), list = join(at.sessions, "live.json");
+      const lock = join(at.locks, `${sessionId}.lock`);
+      await withProcess(async (pid, procStart) => {
+        const live = async () => {
+          await claude.reply(undefined, { cwd: at.checkout });
+          const entry = { pid, procStart, sessionId, cwd: at.checkout };
+          await Deno.writeTextFile(list, JSON.stringify(entry));
+        };
+        if (tool === "Codex") {
+          const found = `a live Claude Code session is in its checkout ${at.checkout}`;
+          await live();
+          await at.stops(found, () => Deno.remove(list));
+          await at.handOver();
+          await live();
+          assertStringIncludes((await at.inspect()).obstacle!, found);
+          return;
+        }
+        // The coordinator's own session may stand in the checkout.
+        await live();
+        await at.handOver();
+        await Deno.writeTextFile(lock, "");
+        await withLock(lock, async () => {
+          const found = "a live Codex session does not show which folder it is in";
+          await assertRejects(() => at.handOver(), DraftHold, found);
+          assertStringIncludes((await at.inspect()).obstacle!, found);
+        });
+      });
+    }));
+}
+
 Deno.test("a check that cannot be read is named and holds the draft", () =>
   withDirectorFixture(async (fx) => {
     const at = await handoverFixture(fx);
@@ -643,7 +677,13 @@ Deno.test("a resumed run keeps the handover and never repeats a repair or a noti
     await Deno.remove(extra);
     assertEquals(proof.head, handedOver);
     await assertRejects(
-      () => verifyDraftHandover({ ...pr, headBranch: "x" }, proof.handover!, SESSION_A, director),
+      () =>
+        verifyDraftHandover(
+          { ...pr, headBranch: "x" },
+          proof.handover!,
+          { sessionId: SESSION_A },
+          director,
+        ),
       DraftHold,
       "its branch changed",
     );

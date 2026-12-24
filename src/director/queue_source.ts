@@ -398,7 +398,7 @@ export function githubQueueSource(
           const { proof, checkouts } = await verifyDraftHandover(
             pullRequest,
             handover,
-            saved.record.coordinator.sessionId,
+            saved.record.coordinator,
             options,
             repairsUnderWay(saved.record, pullRequest),
           );

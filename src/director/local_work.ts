@@ -10,6 +10,7 @@ import { findSessionFiles } from "../shared/codex_running_model.ts";
 import { checkOrigin, git, readEnv, receiptDirectory } from "./draft_author.ts";
 import { DraftHold } from "./draft_publication.ts";
 import type { PullRequest } from "./pull_requests.ts";
+import { type CoordinatorRecord, sameCoordinator, type WorkerTool } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readAgyProcesses } from "./terminal_capacity.ts";
 
@@ -78,9 +79,15 @@ async function unpublishedCommits(path: string, published: string[]): Promise<nu
   return Number(count);
 }
 
+const TOOL_NAMES: Record<WorkerTool, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  agy: "Antigravity",
+};
+
 interface LiveSession {
   id: string;
-  tool: string;
+  tool: WorkerTool;
   /** Where the session last recorded itself working, or nothing when it has no record. */
   folder?: string;
 }
@@ -179,7 +186,7 @@ async function claudeSessions(home: string): Promise<LiveSession[]> {
   return await Promise.all(
     entries.filter(({ process }) => running.includes(process)).map(async ({ id, cwd }) => ({
       id,
-      tool: "Claude Code",
+      tool: "claude-code" as const,
       // A session that has done nothing yet has no record beyond where it started.
       folder: await recordOf(join(tool, "projects"), id, `${id}.jsonl`) ?? cwd,
     })),
@@ -205,7 +212,7 @@ async function codexSessions(tool: string): Promise<LiveSession[]> {
     const folder = await recordOf(join(tool, "sessions"), id, `-${id}.jsonl`);
     // Without a record it could be working anywhere, unless it has ended in the meantime.
     if (!folder && !(await bash(LOCKED, [path])).length) return [];
-    return [{ id, tool: "Codex", folder }];
+    return [{ id, tool: "codex" as const, folder }];
   }));
   return found.flat();
 }
@@ -213,7 +220,7 @@ async function codexSessions(tool: string): Promise<LiveSession[]> {
 async function agySessions(options: DirectorOptions): Promise<LiveSession[]> {
   return (await readAgyProcesses(options)).map(({ cwd, conversationId }) => {
     if (!cwd) throw new Error("An Antigravity process shows no folder");
-    return { id: conversationId ?? "", tool: "Antigravity", folder: cwd };
+    return { id: conversationId ?? "", tool: "agy", folder: cwd };
   });
 }
 
@@ -229,7 +236,7 @@ async function agySessions(options: DirectorOptions): Promise<LiveSession[]> {
 export async function checkLocalWork(
   pr: PullRequest,
   published: string[],
-  coordinator: string,
+  coordinator: Pick<CoordinatorRecord, "tool" | "sessionId">,
   options: DirectorOptions,
   { repairs = false, working = [] }: { repairs?: boolean; working?: string[] } = {},
 ): Promise<{ checkouts: string[]; remains: boolean }> {
@@ -280,17 +287,22 @@ export async function checkLocalWork(
         () => codexSessions(env("CODEX_HOME") || join(home, ".codex")),
       ),
       reading("the list of live Antigravity sessions", () => agySessions(options)),
-    ])).flat().filter(({ id }) => id !== coordinator);
+    ])).flat().filter(({ tool, id }) =>
+      // Two tools can give their sessions the same ID.
+      tool === "agy" || !sameCoordinator(coordinator, { tool, sessionId: id })
+    );
     // One checkout can be inside another, so a session belongs to the innermost one.
     const paths = all.map(({ path }) => path).sort((a, b) => b.length - a.length);
     for (const { tool, folder } of live) {
       if (!folder) {
-        throw new DraftHold(`a live ${tool} session does not show which folder it is in`);
+        throw new DraftHold(
+          `a live ${TOOL_NAMES[tool]} session does not show which folder it is in`,
+        );
       }
       const real = await Deno.realPath(folder).catch(() => folder);
       const inside = paths.find((path) => real === path || real.startsWith(`${path}/`));
       if (own.some(({ path }) => path === inside)) {
-        throw new DraftHold(`a live ${tool} session is in its checkout ${inside}`);
+        throw new DraftHold(`a live ${TOOL_NAMES[tool]} session is in its checkout ${inside}`);
       }
     }
   }

@@ -108,7 +108,8 @@ export async function challengeDraftHandover(
   const digest = await invocationDigest(
     JSON.stringify([runId, identity.sessionId, messages, drafts]),
   );
-  return { runId, sessionId: identity.sessionId, messages, drafts, digest };
+  const { tool, sessionId } = identity;
+  return { runId, tool, sessionId, messages, drafts, digest };
 }
 
 /** Save Josh's handover of the one draft that his message names. */
@@ -173,7 +174,7 @@ export async function attestDraftHandover(
       )
     ) throw new DraftHold("Director is already working on it");
   }
-  const { remains } = await checkLocalWork(pr, [pr.head], current.sessionId, options, {
+  const { remains } = await checkLocalWork(pr, [pr.head], current, options, {
     repairs: true,
   });
   const handover: DraftHandover = {
@@ -217,7 +218,7 @@ export function repairsUnderWay(record: RunRecord, pr: PullRequest): string[] {
 export async function verifyDraftHandover(
   pr: PullRequest,
   handover: DraftHandover,
-  coordinator: string,
+  coordinator: Pick<RunRecord["coordinator"], "tool" | "sessionId">,
   options: DirectorOptions,
   working: string[] = [],
 ): Promise<{ proof: DraftAuthorProof; checkouts: string[] }> {
