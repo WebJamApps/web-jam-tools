@@ -226,6 +226,14 @@ Deno.test("Director picks a released standalone draft up while its author keeps 
     const next = await repaired.inspect(repository, 7);
     assertEquals(next.draftAuthor, proof);
     assertEquals(reviewQueue([next]).items[0].action, "review");
+    // Someone else's later commit is not the repair that Director verified.
+    const repairedHead = pr.head;
+    pr.head = "f".repeat(40);
+    assertEquals(
+      (await repaired.inspect(repository, 7)).obstacle,
+      "The draft stays with its author: Director cannot confirm that its worker published the latest commit",
+    );
+    pr.head = repairedHead;
     // An earlier checkout for another base at the same commit does not make the author ambiguous.
     const finished = await readRun(runId, director);
     if (!("record" in finished)) throw new Error("Missing finished repair");

@@ -109,7 +109,7 @@ async function packageVersion(run: QueueRead, repo: string, ref: string): Promis
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-/** A draft additionally requires the verified stopped author's checkout. */
+/** A draft additionally requires the checkout that its verified author released. */
 async function localOwnership(
   run: QueueRead,
   pr: PullRequest,

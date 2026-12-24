@@ -382,7 +382,9 @@ export function githubQueueSource(
           throw new Error("Ambiguous standalone draft author history");
         }
         let standaloneAuthor: DraftAuthorProof | undefined;
-        let held = "its contributors have not been judged";
+        let held = completedAuthors.length || completedRepairs.length
+          ? "Director cannot confirm that its worker published the latest commit"
+          : "its contributors have not been judged";
         const retained = prior?.draftAuthor;
         const recheck = async () => {
           if (!retained) return;
