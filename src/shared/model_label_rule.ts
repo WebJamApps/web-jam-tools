@@ -8,14 +8,23 @@ export const DEFAULT_MODEL_LABELS_PATH = new URL(
 /** New shared assignments use Helium. Existing Hydrogen assignments stay distinct. */
 export const SHARED_MODEL_LABELS = ["Helium"] as const;
 
-/** Labels of models that left the team. A set holding one is refused, even beside a known label. */
-export const RETIRED_MODEL_LABELS = ["Argon", "Flash"] as const;
+/**
+ * Labels of models that left the team. A set holding one is refused, even beside a known label.
+ * Hydrogen retires when the generated list drops it (tier-order design, "Replacing the Hydrogen
+ * label"); until then existing assignments keep it.
+ */
+export const RETIRED_MODEL_LABELS = ["Argon", "Flash", "Hydrogen"] as const;
 
 /** The retired labels a set holds, in the order given. */
-export function retiredModelLabels(labels: readonly string[]): string[] {
+export function retiredModelLabels(
+  labels: readonly string[],
+  modelLabels: ReadonlySet<string>,
+): string[] {
   return [
     ...new Set(
-      labels.filter((label) => (RETIRED_MODEL_LABELS as readonly string[]).includes(label)),
+      labels.filter((label) =>
+        (RETIRED_MODEL_LABELS as readonly string[]).includes(label) && !modelLabels.has(label)
+      ),
     ),
   ];
 }
@@ -56,7 +65,7 @@ export function modelLabelViolation(
   escalationReason?: string | null,
   checkEscalationReason = true,
 ): string | undefined {
-  const retired = retiredModelLabels(labels);
+  const retired = retiredModelLabels(labels, modelLabels);
   if (retired.length > 0) {
     return `retired model label (${retired.join(", ")}) is not a known model label`;
   }

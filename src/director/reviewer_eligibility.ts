@@ -26,19 +26,18 @@ export function parseReviewRanks(document: string, labels: ReadonlySet<string>):
       ranks[name.toLowerCase()] = index;
     }
   }
-  // The GitHub labels coexist during migration. Only the single installed
-  // name on rung four can supply its counterpart's rank. Identities stay distinct.
-  if (labels.has("Hydrogen") && labels.has("Helium")) {
-    const shared = rungs[3]?.trim();
-    if (shared === "Hydrogen" && !Object.hasOwn(ranks, "helium")) {
-      ranks.helium = ranks.hydrogen;
-    } else if (shared === "Helium" && !Object.hasOwn(ranks, "hydrogen")) {
-      ranks.hydrogen = ranks.helium;
-    } else {
-      throw new Error("Expected one shared model on the fourth review rung");
-    }
+  // Only the single installed name on rung four can supply its counterpart's rank. The line and
+  // the label list switch separately, so a line naming a label the list lacks was refused above.
+  // Hydrogen keeps its rank as a past contributor after its label is gone. Identities stay distinct.
+  const shared = rungs[3]?.trim();
+  if (shared === "Hydrogen" && !Object.hasOwn(ranks, "helium")) {
+    if (labels.has("Helium")) ranks.helium = ranks.hydrogen;
+  } else if (shared === "Helium" && !Object.hasOwn(ranks, "hydrogen")) {
+    ranks.hydrogen = ranks.helium;
+  } else {
+    throw new Error("Expected one shared model on the fourth review rung");
   }
-  if (Object.keys(ranks).length !== labels.size) {
+  if ([...labels].some((label) => !Object.hasOwn(ranks, label.toLowerCase()))) {
     throw new Error("The model tier order is incomplete");
   }
   // During the 5.6 rollout the machine line still groups Opus with Sol.
@@ -84,6 +83,31 @@ export async function readReviewRanks(
   return parseReviewRanks(await Deno.readTextFile(path), loadModelLabels());
 }
 
+/**
+ * Every rank a model may hold, from its named peers (tier-order design, "Sonnet and Helium on Rung
+ * 4"). One label covers two Sonnet versions, so a family name that hides the version gives both.
+ * Empty means no rank is known.
+ */
+export function modelRanks(value: string, ranks: ReviewRanks): number[] {
+  const identity = modelIdentity(value);
+  if (!identity) return [];
+  const version = value.replace(/-high$/, "");
+  const shared = Object.hasOwn(ranks, "helium") ? "helium" : "hydrogen";
+  let peers = [identity];
+  if (version === "claude-sonnet-5-5") peers = ["terra"];
+  else if (version === "claude-sonnet-5-6") peers = [shared];
+  else if (identity === "sonnet") peers = ["terra", shared];
+  else if (version === "claude-opus-5-5") peers = ["sol"];
+  const found = peers.map((peer) => ranks[peer]);
+  return found.every(Number.isSafeInteger) ? found : [];
+}
+
+/** True when the reviewer ranks at least as high as the contributor whatever their versions are. */
+function outranks(reviewer: string, contributor: string, ranks: ReviewRanks): boolean {
+  const own = modelRanks(reviewer, ranks), others = modelRanks(contributor, ranks);
+  return own.length > 0 && others.length > 0 && Math.max(...others) <= Math.min(...own);
+}
+
 export function reviewerEligible(
   worker: string,
   reviewer: string,
@@ -96,11 +120,7 @@ export function reviewerEligible(
   if (names.some((name) => !name || name === selected)) return false;
   if (selected === "josh") return true;
   if (!availableReviewer(reviewer)) return false;
-  const reviewerRank = ranks[selected];
-  return Number.isSafeInteger(reviewerRank) &&
-    names.every((name) =>
-      name !== undefined && Number.isSafeInteger(ranks[name]) && ranks[name] <= reviewerRank
-    );
+  return [worker, ...contributors].every((name) => outranks(reviewer, name, ranks));
 }
 
 export function withReviewerEligibility(evidence: PlanEvidence, ranks: ReviewRanks): PlanEvidence {

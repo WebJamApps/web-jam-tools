@@ -34,7 +34,7 @@ import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
-import { readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
+import { modelRanks, readReviewRanks, reviewerEligible } from "./reviewer_eligibility.ts";
 import { type DirectorOptions, savedPlanMinimums } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { invocationDigest } from "./invocation.ts";
@@ -240,7 +240,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         ? await smallFixWorkers(runId, { repo: repository, number }, item.review, options)
         : [];
       const workerIdentity = modelIdentity(worker.model),
-        originalIdentity = implementer && modelIdentity(implementer);
+        workerRanks = modelRanks(worker.model, ranks),
+        originalRanks = implementer ? modelRanks(implementer, ranks) : [];
       const eligible = !!reviewer && contributors.length > 0 &&
         reviewerEligible(
           contributors[0],
@@ -251,12 +252,11 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         (action !== "fix-implementer" ||
           (!!implementer && modelIdentity(implementer) === modelIdentity(worker.model))) &&
         (action !== "fix-small" ||
-          (!!workerIdentity && !!originalIdentity && Number.isSafeInteger(ranks[workerIdentity]) &&
-            Number.isSafeInteger(ranks[originalIdentity]) &&
-            ranks[workerIdentity] < ranks[originalIdentity] &&
+          (!!workerIdentity && workerRanks.length > 0 && originalRanks.length > 0 &&
+            Math.max(...workerRanks) < Math.min(...originalRanks) &&
             smallWorkers.some((candidate) => modelIdentity(candidate) === workerIdentity))) &&
         (action !== "repair-base" ||
-          ["luna", "haiku", "hydrogen"].includes(modelIdentity(worker.model) ?? ""));
+          ["luna", "haiku", "hydrogen", "helium"].includes(modelIdentity(worker.model) ?? ""));
       let supported = false;
       if (worker.tool === "codex") {
         const env = options.env ?? ((name: string) => Deno.env.get(name));

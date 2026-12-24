@@ -1,8 +1,39 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import { assessedPrContributors } from "../src/director/pr_attribution.ts";
+import {
+  assessedPrContributors,
+  assessedPrDetails,
+  githubPrAttributionSource,
+  signedClaudeModel,
+} from "../src/director/pr_attribution.ts";
 import { refreshPullRequestRun, startRun } from "../src/director/run.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+
+async function trackPullRequest(
+  runId: string,
+  repository: string,
+  head: string,
+  base: string,
+  director: Parameters<typeof refreshPullRequestRun>[2],
+) {
+  const pr = {
+    repository,
+    number: 7,
+    title: "Change",
+    state: "open" as const,
+    draft: false,
+    owner: "author",
+    headRepository: repository,
+    head,
+    base,
+    baseBranch: "dev",
+  };
+  await refreshPullRequestRun(runId, {
+    open: () => Promise.resolve([pr]),
+    read: () => Promise.resolve(pr),
+    baseTip: () => Promise.resolve(base),
+  }, director);
+}
 
 Deno.test("every reviewed commit needs a current signed contributor judgment", () =>
   withDirectorFixture(async (fixture) => {
@@ -11,23 +42,7 @@ Deno.test("every reviewed commit needs a current signed contributor judgment", (
     const director = fixture.options(SESSION_A), repo = "WebJamApps/web-jam-tools";
     const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
     const head = "a".repeat(40), base = "b".repeat(40), first = "c".repeat(40);
-    const pr = {
-      repository: repo,
-      number: 7,
-      title: "Change",
-      state: "open" as const,
-      draft: false,
-      owner: "author",
-      headRepository: repo,
-      head,
-      base,
-      baseBranch: "dev",
-    };
-    await refreshPullRequestRun(run.runId, {
-      open: () => Promise.resolve([pr]),
-      read: () => Promise.resolve(pr),
-      baseTip: () => Promise.resolve(base),
-    }, director);
+    await trackPullRequest(run.runId, repo, head, base, director);
     let fixBody = "Repair\n\n🤖 Fixed by agy — Gemini Neon";
     const source = {
       read: () =>
@@ -79,4 +94,79 @@ Deno.test("every reviewed commit needs a current signed contributor judgment", (
       Error,
       "changed",
     );
+  }));
+
+Deno.test("a signature gives the version its rank depends on", () => {
+  for (
+    const [author, model] of [
+      ["Claude Code — Claude Sonnet 5.6", "claude-sonnet-5-6"],
+      ["Claude Code — Sonnet 5.6 (High)", "claude-sonnet-5-6"],
+      ["Claude Code — Claude Sonnet 5.5", "claude-sonnet-5-5"],
+      ["agy — Claude Sonnet 5.5", "claude-sonnet-5-5-high"],
+      ["Claude Code — Opus 5.6", "claude-opus-5-6"],
+      ["Claude Code — Claude Opus", undefined],
+      ["agy — Claude Sonnet 5.6", undefined],
+      ["Claude Code — Claude Sonnet 5.60", undefined],
+      ["Claude Code — Claude Haiku 5.5", undefined],
+      ["Codex — GPT-6.1 Terra", undefined],
+    ] as const
+  ) assertEquals(signedClaudeModel(author), model, author);
+});
+
+Deno.test("work signed by a model that left the roster keeps its own identity", async () => {
+  const source = githubPrAttributionSource();
+  for (
+    const [author, label] of [
+      ["agy — Gemini Hydrogen", "Hydrogen"],
+      ["agy — Gemini Hydrogen (High)", "Hydrogen"],
+      ["agy — Gemini Helium", "Helium"],
+      ["Codex — GPT-6.1 Sol", "Sol"],
+      ["Codex — GPT-6.2 Astra", "Astra"],
+      ["Claude Code — Claude Haiku 4.5", "Haiku"],
+      ["Claude Code — Claude Sonnet 5.5", "Sonnet"],
+    ]
+  ) assertEquals(await source.label(author), label, author);
+  await assertRejects(() => source.label("agy — Gemini Unknown"), Error, "not on the roster");
+});
+
+Deno.test("a contributor judgment carries the signed Sonnet version and cannot contradict it", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const director = fixture.options(SESSION_A), repo = "WebJamApps/web-jam-tools";
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+    const head = "a".repeat(40), base = "b".repeat(40);
+    await trackPullRequest(run.runId, repo, head, base, director);
+    const args = [run.runId, repo, "7"], ref = { repo, number: 7 };
+    for (
+      const [author, model, other] of [
+        ["Claude Code — Claude Sonnet 5.6", "claude-sonnet-5-6", "claude-sonnet-5-5"],
+        ["agy — Claude Sonnet 5.5", "claude-sonnet-5-5-high", "claude-sonnet-5-6"],
+      ]
+    ) {
+      const body = `Work\n\n🤖 Work by ${author}`;
+      const source = {
+        read: () =>
+          Promise.resolve({ ref, head, baseTip: base, body, commits: [head], comments: [] }),
+        label: () => Promise.resolve("Sonnet"),
+      };
+      const options = { director, prAttributionSource: source };
+      const { digest } = await directorCommand(["challenge-pr-authors", ...args], options) as {
+        digest: string;
+      };
+      const attest = (name: string) =>
+        directorCommand(["attest-pr-authors", ...args], {
+          ...options,
+          assessmentInput: {
+            digest,
+            contributors: [{ commit: head, source: "body", model: name }],
+          },
+        });
+      await assertRejects(() => attest(other), Error, "another version");
+      for (const name of ["Sonnet", model]) {
+        await attest(name);
+        const details = await assessedPrDetails(run.runId, ref, director, source);
+        assertEquals([details.contributors, details.implementer], [[model], model], name);
+      }
+    }
   }));

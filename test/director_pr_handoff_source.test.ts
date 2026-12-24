@@ -395,7 +395,7 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
         pullRequests: prs,
         queue,
         native: () => Promise.resolve(nativeWorkers),
-        ranks: () => Promise.resolve({ opus: 4, astra: 5 }),
+        ranks: () => Promise.resolve({ sol: 4, opus: 4, astra: 5 }),
         effort: () => Promise.resolve(["high"]),
         fingerprint: () => Promise.resolve("c".repeat(64)),
         command: () => Promise.resolve(`https://github.com/${repo}.git`),
@@ -1073,4 +1073,25 @@ Deno.test("Astra repairs check both Claude windows against other Opus reservatio
     assertEquals(await eligible([0.3199, 0.8]), false);
     assertEquals(await eligible([0.8, 0.3199]), false);
     assertEquals(await eligible([0.32, 0.8]), true);
+  }));
+
+Deno.test("Helium can bring a branch up to date and a coding worker outside that lane cannot", () =>
+  withDirectorFixture(async (fixture) => {
+    const { director, repo, run, dependencies } = await astraPr(fixture);
+    const source = githubPrHandoffSource(run.runId, director, {
+      ...dependencies,
+      capacity: () => Promise.resolve(true),
+      ranks: () => Promise.resolve({ helium: 1, astra: 2, opus: 2, neon: 2 }),
+      queue: {
+        inspect: async () => {
+          const item = await dependencies.queue.inspect();
+          return { ...item, branch: { ...item.branch, state: "behind" as const } };
+        },
+      },
+    });
+    for (const [model, eligible] of [["gemini-helium-high", true], ["gemini-4-neon-high", false]]) {
+      const worker = { tool: "agy" as const, model: String(model), effort: "high" };
+      const selection = await source.select(repo, 15, worker, "fix-pr");
+      assertEquals([selection.action, selection.eligible], ["repair-base", eligible], worker.model);
+    }
   }));

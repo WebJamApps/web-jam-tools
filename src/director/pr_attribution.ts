@@ -39,6 +39,29 @@ interface PrAssessment {
   contributors: ContributorJudgment[];
 }
 
+/**
+ * Names that left the author roster and still identify past work (tier-order design, "Author
+ * roster" and "Replacing the Hydrogen label"). Nothing new can be signed with them.
+ */
+const PAST_SIGNATURES: Readonly<Record<string, string>> = {
+  "agy — Gemini Hydrogen": "Hydrogen",
+  "Codex — GPT-6.1 Sol": "Sol",
+  "Codex — GPT-6 Astra": "Astra",
+  "Codex — GPT-6.2 Astra": "Astra",
+  "Claude Code — Haiku 4.5": "Haiku",
+  "Claude Code — Claude Haiku 4.5": "Haiku",
+};
+
+/** The exact Claude version a signature states, when its rank depends on that version. */
+export function signedClaudeModel(author: string): string | undefined {
+  const match = /^(Claude Code|agy) — (?:Claude )?(Sonnet|Opus) (\d+)\.(\d+)(?: \(High\))?$/
+    .exec(author);
+  if (!match) return undefined;
+  const [, tool, family, major, minor] = match;
+  const model = `claude-${family.toLowerCase()}-${major}-${minor}${tool === "agy" ? "-high" : ""}`;
+  return modelIdentity(model) ? model : undefined;
+}
+
 export function githubPrAttributionSource(): PrAttributionSource {
   const prs = githubPullRequests();
   const ghJson = async (args: string[], errorMessage: string): Promise<Record<string, unknown>> => {
@@ -170,6 +193,8 @@ export function githubPrAttributionSource(): PrAttributionSource {
       if (!/^(?:Codex|Claude Code|agy) — [^\r\n\0]+$/.test(author)) {
         throw new Error("Invalid signed author");
       }
+      const name = author.replace(/ \(High\)$/, "");
+      if (Object.hasOwn(PAST_SIGNATURES, name)) return PAST_SIGNATURES[name];
       const script = new URL("../../scripts/create-draft-pr.sh", import.meta.url).pathname;
       const result = await new Deno.Command("bash", {
         args: [script, "--author-label", author],
@@ -240,22 +265,29 @@ function verifyJudgments(
     throw new Error("Contributor judgments are incomplete");
   }
   const seen = new Set<string>();
-  for (const raw of value) {
+  return value.map((raw) => {
     if (
       !raw || typeof raw !== "object" || Array.isArray(raw) ||
       Object.keys(raw).sort().join(",") !== "commit,model,source"
     ) throw new Error("A contributor judgment is malformed");
     const item = raw as ContributorJudgment;
+    const source = challenge.signed.find((entry) => entry.source === item.source);
     if (
-      !challenge.facts.commits.includes(item.commit) || seen.has(item.commit) ||
+      !source || !challenge.facts.commits.includes(item.commit) || seen.has(item.commit) ||
       typeof item.model !== "string" || !modelIdentity(item.model) ||
-      !challenge.signed.some((entry) =>
-        entry.source === item.source && modelIdentity(entry.label) === modelIdentity(item.model)
-      )
+      modelIdentity(source.label) !== modelIdentity(item.model)
     ) throw new Error("A contributor judgment lacks a matching signed source");
     seen.add(item.commit);
-  }
-  return value as ContributorJudgment[];
+    // The signature is the evidence for a version: it fills in a family name and must agree with an
+    // exact one, since the two Sonnet versions rank differently.
+    const signed = signedClaudeModel(source.author);
+    const exact = /^claude-/.test(item.model) ? item.model : undefined;
+    const version = (model: string) => model.replace(/-high$/, "");
+    if (signed && exact && version(signed) !== version(exact)) {
+      throw new Error("A contributor judgment names another version than its signed source");
+    }
+    return { ...item, model: exact ?? signed ?? item.model };
+  });
 }
 
 export async function attestPrAttribution(
@@ -340,7 +372,9 @@ export async function assessedPrDetails(
   const original = current.signed.filter((item) => item.source === "body");
   return {
     contributors,
-    ...(original.length === 1 ? { implementer: original[0].label } : {}),
+    ...(original.length === 1
+      ? { implementer: signedClaudeModel(original[0].author) ?? original[0].label }
+      : {}),
     head: current.facts.head,
     ...(current.facts.baseBranch !== undefined ? { baseBranch: current.facts.baseBranch } : {}),
     baseTip: current.facts.baseTip,
