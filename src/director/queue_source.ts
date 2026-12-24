@@ -19,8 +19,9 @@ import type { RecoverySources } from "./recovery.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
 import { readCodexIdentity } from "../shared/codex_running_model.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
-import { type PrAttributionSource, stoppedDraftCheckout } from "./pr_attribution.ts";
+import { type PrAttributionSource, releasedDraftCheckout } from "./pr_attribution.ts";
 import { type DraftAuthorProof, verifyDraftAuthor } from "./draft_author.ts";
+import { DraftHold } from "./draft_publication.ts";
 import { worktreeFingerprint } from "./progress.ts";
 
 export interface StoppedCheckoutProof {
@@ -424,6 +425,9 @@ export function githubQueueSource(
           throw new Error("Ambiguous standalone draft author history");
         }
         let standaloneAuthor: DraftAuthorProof | undefined;
+        let held = completedAuthors.length || completedRepairs.length
+          ? "Director cannot confirm that its worker published the latest commit"
+          : "its contributors have not been judged";
         const retained = prior?.draftAuthor;
         const recheck = async () => {
           if (!retained) return;
@@ -450,7 +454,7 @@ export function githubQueueSource(
           )
         ) {
           try {
-            standaloneAuthor = await stoppedDraftCheckout(
+            standaloneAuthor = await releasedDraftCheckout(
               runId,
               pullRequest,
               baseTip,
@@ -458,8 +462,11 @@ export function githubQueueSource(
               attribution,
             );
             stoppedCheckout = standaloneAuthor?.checkout;
-          } catch {
-            /* A stale or unreadable external release keeps the draft held. */
+          } catch (error) {
+            // A missing, stale or unreadable release keeps the draft held.
+            held = error instanceof DraftHold
+              ? error.message
+              : "the evidence for its release cannot be read";
           }
         }
         const draftVerified = (!retained && !!standaloneAuthor) || verifiedAuthorHead ||
@@ -543,7 +550,7 @@ export function githubQueueSource(
           standaloneAuthor && baseTip &&
           (retained
               ? await recheck()
-              : await stoppedDraftCheckout(runId, pullRequest, baseTip, options, attribution))
+              : await releasedDraftCheckout(runId, pullRequest, baseTip, options, attribution))
               ?.digest !== standaloneAuthor.digest
         ) {
           throw new Error("The standalone draft author changed during queue inspection");
@@ -570,7 +577,7 @@ export function githubQueueSource(
           repairAccess: "unknown" as const,
           ...(resumeAuthor ? { resumeAuthor: true } : {}),
           ...(!owned && pullRequest.draft && !draftVerified
-            ? { obstacle: "Draft has no verified stopped author" }
+            ? { obstacle: `The draft stays with its author: ${held}` }
             : {}),
           ...(!owned && pullRequest.headRepository?.toLowerCase() !== repository.toLowerCase()
             ? { obstacle: "Fork ownership or access is unverified" }

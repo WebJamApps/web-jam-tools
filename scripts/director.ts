@@ -83,6 +83,7 @@ import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { liveIdleEvidence } from "../src/director/idle_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
+import { releaseDraft } from "../src/director/draft_release.ts";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import {
   attestClosed,
@@ -992,6 +993,15 @@ export async function directorCommand(
       throw new Error("Fresh Epic discovery is required");
     }
     return await approveUrgentEpic(rest[0], rest[1], Number(rest[2]), discovery, options.director);
+  }
+  if (command === "release-draft" && rest.length === 2) {
+    return await releaseDraft(
+      rest[0].includes("/") ? rest[0] : `WebJamApps/${rest[0]}`,
+      issueNumber(rest[1]),
+      options.director,
+      options.pullRequests,
+      options.prAttributionSource,
+    );
   }
   if (command === "claude-usage" && rest.length === 0) {
     return await readClaudeCapacity(options.director);
@@ -1945,6 +1955,7 @@ export async function directorCommand(
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true[,"resetUntil":"...","timeZone":"...","messageId":"...","interveningDigest":"...","noSupersedingCorrection":true]})',
     'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
     'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
+    "release-draft <repo> <pr> (the draft's own author)",
     "claude-usage",
     "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",

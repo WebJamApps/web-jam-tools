@@ -437,5 +437,8 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
     livePr7 = { ...livePr7, draft: true };
     const draftAfterRelease = await postRelease.inspect(repository, 7);
     assertEquals(draftAfterRelease.activeAuthor, null);
-    assert(draftAfterRelease.obstacle?.includes("Draft"));
+    assertEquals(
+      draftAfterRelease.obstacle,
+      "The draft stays with its author: its contributors have not been judged",
+    );
   }));

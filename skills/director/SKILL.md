@@ -252,13 +252,14 @@ on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
 PR by sending `{"digest":"<challenge digest>","unknownCommits":["<full commit SHA>"]}` instead.
 
-For a standalone Codex draft in a repository PR run, check whether the author used
-`--director-handoff` in the draft-pr skill. Complete the contributor assessment above and refresh
-the queue. Director verifies the signed author, the published head and branch, the private receipt
-in the registered checkout and the matching result in the author's completed turn. It repeats
-these checks when reading the queue. A resumed author, changed checkout, competing owner or missing
-evidence keeps the draft held. Never reconstruct a receipt, reopen the PR or mark it ready to clear
-this hold. A handoff supplies no review or approval. After a verified repair, Director checks
+For a standalone Claude Code or Codex draft in a repository PR run, its author hands it over with
+`release-draft`, as the draft-pr skill describes. Complete the contributor assessment above and
+refresh the queue. Director verifies the signed author of the latest commit, the published head and
+branch, the private release in the one registered checkout, and the author's own session record of
+the push and the release. It repeats these checks when reading the queue. The author may keep
+working. A later commit, changed checkout, competing owner or missing evidence keeps the draft held,
+and the queue names the reason. Never write a release yourself, reopen the PR or mark it ready to
+clear this hold. A handoff supplies no review or approval. After a verified repair, Director checks
 the original author at the published commit kept in the repair claim and the repair worker
 at the new head. Leave both checkouts intact for the next review.
 
