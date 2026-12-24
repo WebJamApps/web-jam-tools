@@ -352,13 +352,14 @@ const WORK_ON_INQUIRY = new RegExp(
 /** The work itself called off anywhere in the request, as in "epic 2352 - do not start". */
 const CALLED_OFF =
   /\b(?:do\s+not|don['’]?t|never|not|without)\s+(?:(?:yet|actually|please|to)\s+)*(?:start|begin|continue|resume|proceed|work|working|starting)\b(?!\s+(?:on\s+)?(?:more\s+than|other|any\s+other|anything\s+else))|\bnot\s+(?:yet|now)\b/i;
-/** Words after the Epic that ask about it or hold it, when nothing asks for work. */
-const HELD = new RegExp(`\\b(?:stop|cancel|pause|hold|wait|later|${INQUIRY})\\b`, "i");
+/** Words beside the Epic that ask about it or hold it, when nothing asks for work. */
+const HELD =
+  /\b(?:stop|cancel|pause|hold|wait|later|status|progress|updates?|reports?|summary|check)\b/i;
 /** The same after the Epic, as in "epic 2352 status". */
 const ONLY_ASKED =
   /\bepic(?:\s+#?\d+)?(?:\s+(?:in|for)\s+[\w./-]+)?[\s,:–—-]+(?:stop|cancel|pause|hold|status|progress|updates?|report)(?:\s+(?:it|please|now|update|report))*\W*$/i;
-/** A further step after the work, as in "epic 2352, then tell me the status". */
-const THEN = /[\s,;.]+(?:(?:and|but)\s+)?(?:then|and|afterwards?)\s[\s\S]*$/i;
+/** What the Epic is about, or a step after the work, as in "epic 2352, then tell me the status". */
+const ASIDE = /\babout\s[\s\S]*$|[\s,;.]+(?:(?:and|but)\s+)?(?:then|and|afterwards?)\s[\s\S]*$/i;
 
 /** Why an Epic request asks for no work, or nothing when it does ask for some. */
 export function noWorkProblem(args: string): string | undefined {
@@ -368,7 +369,7 @@ export function noWorkProblem(args: string): string | undefined {
   const asks = CALLED_OFF.test(plain) || ONLY_ASKED.test(plain) ||
     (text.endsWith("?") && !(work && plain !== text)) ||
     (!work && (NOT_WORK.test(plain) || WORK_ON_INQUIRY.test(plain) ||
-      HELD.test(plain.replace(THEN, ""))));
+      HELD.test(plain.replace(ASIDE, ""))));
   return asks
     ? "That reads as a question or a request to stop, not as a request to work on the Epic"
     : undefined;
