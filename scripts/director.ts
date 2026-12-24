@@ -35,7 +35,7 @@ import {
   prepareMonitorWait,
   recordObstacleReview,
   refreshPullRequestRun,
-  startRun,
+  startOrResumeRun,
 } from "../src/director/run.ts";
 import {
   reconcileHeldAssignment,
@@ -1098,8 +1098,8 @@ export async function directorCommand(
       await check(pending);
     };
   }
-  /** Take the run over and reconcile it. A scope finds the run that a repeated request means. */
-  const continueRun = (target: Parameters<typeof resumeAndReconcile>[0]) =>
+  /** Take the run over and reconcile it. */
+  const continueRun = (target: string | undefined) =>
     withPlanningPass(() =>
       resumeAndReconcile(target, (id) => {
         const runDiscover: DiscoveryProducer = discovery && id === runId ? discovery : (scope) => {
@@ -1132,8 +1132,11 @@ export async function directorCommand(
     );
   /** A repeated request continues its unfinished run. Only a request with no match starts one. */
   const startOrContinue = async (scope: RunScope) => {
-    const continued = await continueRun(scope);
-    return continued.kind === "none" ? await startRun(scope, options.director) : continued;
+    const result = await startOrResumeRun(scope, { ...options.director, markRecovery: true });
+    // This request owns the run now. Resuming it by its ID gives recovery that run's own readers.
+    return result.kind === "started"
+      ? result.record
+      : await directorCommand(["resume", result.record.runId], options);
   };
   if (command === "resume" && rest.length <= 1) return await continueRun(rest[0]);
   if (command === "resume-claude" && rest.length === 3) {

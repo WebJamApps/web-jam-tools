@@ -1,7 +1,13 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import type { RunRecord, RunScope, WorkerRef } from "../src/director/record.ts";
-import { claimAssignment, resumeRun, startRun, updateRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  resumeRun,
+  startOrResumeRun,
+  startRun,
+  updateRun,
+} from "../src/director/run.ts";
 import { resumeAndReconcile } from "../src/director/recovery.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import { listRuns, publishRecord, runPaths, saveRecord } from "../src/director/store.ts";
@@ -41,13 +47,13 @@ for (const session of [SESSION_A, SESSION_B]) {
       const { epic, prs } = await twoRuns(fx);
       if (session === SESSION_B) await fx.session(SESSION_B);
       await fx.invocation(session, "work on epic 2352 in web-jam-tools");
-      const first = await resumeRun(EPIC, fx.options(session));
+      const first = await startOrResumeRun(EPIC, fx.options(session));
       assert(first.kind === "resumed");
       assertEquals(first.record.runId, epic.runId);
       assertEquals(first.record.coordinator.sessionId, session);
       assertEquals(first.record.coordinator.generation, epic.coordinator.generation + 1);
       // The same message again finishes the same handoff and does not transfer it twice.
-      const again = await resumeRun(EPIC, fx.options(session));
+      const again = await startOrResumeRun(EPIC, fx.options(session));
       assert(again.kind === "resumed");
       assertEquals(again.record.coordinator.generation, epic.coordinator.generation + 1);
       assertEquals(await saved(fx, prs.runId), prs);
@@ -61,9 +67,9 @@ Deno.test("the newest repeated request keeps control in whichever order the sess
     await fx.invocation(SESSION_A, "epic 2352 again");
     await fx.session(SESSION_B);
     await fx.invocation(SESSION_B, "epic 2352 please");
-    const newer = await resumeRun(EPIC, fx.options(SESSION_B));
+    const newer = await startOrResumeRun(EPIC, fx.options(SESSION_B));
     assert(newer.kind === "resumed");
-    await assertRejects(() => resumeRun(EPIC, fx.options(SESSION_A)), Error, "not newer");
+    await assertRejects(() => startOrResumeRun(EPIC, fx.options(SESSION_A)), Error, "not newer");
     const record = await saved(fx, epic.runId);
     assertEquals(record.coordinator.sessionId, SESSION_B);
     // The session that lost the run can no longer change it.
@@ -78,7 +84,8 @@ Deno.test("a request with no unfinished match leaves the other runs alone", () =
   withDirectorFixture(async (fx) => {
     const { prs } = await twoRuns(fx);
     await fx.invocation(SESSION_A, "epic 2400");
-    assertEquals(await resumeRun({ ...EPIC, epic: 2400 }, fx.options(SESSION_A)), { kind: "none" });
+    const other = await startOrResumeRun({ ...EPIC, epic: 2400 }, fx.options(SESSION_A));
+    assertEquals([other.kind, other.record.coordinator.generation], ["started", 1]);
     assertEquals(await saved(fx, prs.runId), prs);
   }));
 
@@ -87,7 +94,12 @@ Deno.test("a request for another target never continues a run", () =>
     const { epic } = await twoRuns(fx);
     for (const said of ["epic 2999", "urgent web-jam-tools", "prs web-jam-tools"]) {
       await fx.invocation(SESSION_A, said);
-      await assertRejects(() => resumeRun(EPIC, fx.options(SESSION_A)), Error, "contradicts", said);
+      await assertRejects(
+        () => startOrResumeRun(EPIC, fx.options(SESSION_A)),
+        Error,
+        "contradicts",
+        said,
+      );
     }
     assertEquals(await saved(fx, epic.runId), epic);
   }));
@@ -105,24 +117,38 @@ Deno.test("a question, a stop request, a quotation or a cancelled call leaves th
         "epic 2352?",
         "stop epic 2352",
         "please don't start epic 2352",
+        "please check the status of epic 2352",
+        "can you give an update on epic 2352?",
+        "Helium epic 2352 - do not start",
+        "work on epic 2352 but do not start yet",
+        "do a status check on epic 2352",
+        "Helium epic 2352, please hold",
         "yesterday I typed `$director epic 2352`",
       ]
     ) {
       await fx.invocation(SESSION_A, said);
-      for (const begin of [resumeRun, startRun]) {
+      for (const begin of [startOrResumeRun, startRun]) {
         const error = await assertRejects(() => begin(EPIC, options), Error, undefined, said);
         assert(/question|contradicts/.test(error.message), error.message);
       }
     }
     assertEquals(await saved(fx, epic.runId), epic);
-    for (const said of ["can you work on epic 2352?", "epic 2352, then tell me the status"]) {
+    for (
+      const said of [
+        "can you work on epic 2352?",
+        "epic 2352, then tell me the status",
+        "work on epic 2352 and report progress",
+        "start epic 2352, but do not work on more than 2 issues at a time",
+        "resume epic 2352",
+      ]
+    ) {
       await fx.invocation(SESSION_A, said);
-      assertEquals((await resumeRun(EPIC, options)).kind, "resumed", said);
+      assertEquals((await startOrResumeRun(EPIC, options)).kind, "resumed", said);
     }
     const before = await saved(fx, epic.runId);
     await fx.invocation(SESSION_A, "epic 2352 once more");
     await fx.human(SESSION_A, "Please stop this run");
-    await assertRejects(() => resumeRun(EPIC, options), Error, "cancelled");
+    await assertRejects(() => startOrResumeRun(EPIC, options), Error, "cancelled");
     assertEquals(await saved(fx, epic.runId), before);
   }));
 
@@ -134,16 +160,81 @@ Deno.test("two sessions that ask at once leave one owner, the one that asked las
     await fx.invocation(SESSION_A, "epic 2352 from here", new Date(now + 1000));
     await fx.invocation(SESSION_B, "epic 2352 from there", new Date(now + 2000));
     const results = await Promise.allSettled([
-      resumeRun(EPIC, fx.options(SESSION_A)),
-      resumeRun(EPIC, fx.options(SESSION_B)),
+      startOrResumeRun(EPIC, fx.options(SESSION_A)),
+      startOrResumeRun(EPIC, fx.options(SESSION_B)),
     ]);
     assertEquals(results[1].status, "fulfilled");
     const { coordinator, previousCoordinators } = await saved(fx, epic.runId);
     assertEquals(coordinator.sessionId, SESSION_B);
     // The earlier request may have had its turn first, but it never takes the run back.
     assertEquals(previousCoordinators.length, results[0].status === "fulfilled" ? 2 : 1);
-    await assertRejects(() => resumeRun(EPIC, fx.options(SESSION_A)), Error, "not newer");
+    await assertRejects(() => startOrResumeRun(EPIC, fx.options(SESSION_A)), Error, "not newer");
   }));
+
+Deno.test("a start command never moves a run that a resume request does not name", () =>
+  withDirectorFixture(async (fx) => {
+    const { epic, prs } = await twoRuns(fx);
+    await fx.session(SESSION_B);
+    for (const said of ["resume", `resume ${prs.runId}`, `resume ${epic.runId}`, "please resume"]) {
+      await fx.invocation(SESSION_B, said);
+      for (
+        const args of [["start-epic", REPO, "2352", "Helium"], ["start-prs", REPO, "PRs"]]
+      ) {
+        await assertRejects(
+          () => directorCommand(args, { director: fx.options(SESSION_B), pullRequests: NO_PRS }),
+          Error,
+          undefined,
+          `${args[0]} for "${said}"`,
+        );
+      }
+    }
+    assertEquals([await saved(fx, epic.runId), await saved(fx, prs.runId)], [epic, prs]);
+    // The named run still resumes.
+    await fx.invocation(SESSION_B, `resume ${prs.runId}`);
+    assertEquals((await resumeRun(prs.runId, fx.options(SESSION_B))).kind, "resumed");
+    assertEquals(await saved(fx, epic.runId), epic);
+  }));
+
+Deno.test("a request takes over only when it is provably newer than the owner's", () =>
+  withDirectorFixture(async (fx) => {
+    const { prs } = await twoRuns(fx);
+    const unknown = structuredClone(prs);
+    delete unknown.coordinator.invocation;
+    await saveRecord(unknown, fx.options(SESSION_A));
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "prs web-jam-tools", new Date(Date.now() - 2000));
+    await assertRejects(
+      () => startOrResumeRun(PRS, fx.options(SESSION_B)),
+      Error,
+      "does not say which request controls it",
+    );
+    assertEquals(await saved(fx, prs.runId), unknown);
+  }));
+
+for (const first of [SESSION_A, SESSION_B]) {
+  Deno.test(`two first requests leave one run with the later one, ${first === SESSION_A ? "older" : "newer"} first`, () =>
+    withDirectorFixture(async (fx) => {
+      const now = Date.now();
+      await fx.session(SESSION_A);
+      await fx.session(SESSION_B);
+      await fx.invocation(SESSION_A, "prs web-jam-tools", new Date(now + 1000));
+      await fx.invocation(SESSION_B, "prs web-jam-tools", new Date(now + 2000));
+      const command = (id: string) =>
+        directorCommand(["start-prs", REPO, "PRs"], {
+          director: fx.options(id),
+          pullRequests: NO_PRS,
+        });
+      const order = first === SESSION_A ? [SESSION_A, SESSION_B] : [SESSION_B, SESSION_A];
+      const results = await Promise.allSettled(order.map(command));
+      const newer = results[order.indexOf(SESSION_B)];
+      assertEquals(newer.status, "fulfilled", JSON.stringify(newer));
+      const runs = await listRuns(fx.options(SESSION_B));
+      assertEquals(runs.length, 1);
+      assert("record" in runs[0] && runs[0].record);
+      assertEquals(runs[0].record.coordinator.sessionId, SESSION_B);
+      await assertRejects(() => command(SESSION_A), Error, "not newer");
+    }));
+}
 
 Deno.test("a match that is unclear or unreadable starts and changes nothing", () =>
   withDirectorFixture(async (fx) => {
@@ -154,13 +245,13 @@ Deno.test("a match that is unclear or unreadable starts and changes nothing", ()
     await publishRecord(twin, options);
     await fx.invocation(SESSION_A, "epic 2352");
     const both = await assertRejects(
-      () => resumeRun(EPIC, options),
+      () => startOrResumeRun(EPIC, options),
       Error,
       "Which work do you mean?",
     );
     assert(both.message.includes('"Helium"') && both.message.includes('"Neon"'), both.message);
     await Deno.writeTextFile(runPaths(twin.runId, options).state, "{");
-    await assertRejects(() => resumeRun(EPIC, options), Error, "cannot be read");
+    await assertRejects(() => startOrResumeRun(EPIC, options), Error, "cannot be read");
     assertEquals(await saved(fx, epic.runId), epic);
   }));
 
@@ -171,8 +262,8 @@ Deno.test("a completed run stays complete when its work is requested again", () 
     const done = { ...epic, status: "complete" as const };
     await saveRecord(done, options);
     await fx.invocation(SESSION_A, "epic 2352");
-    assertEquals(await resumeRun(EPIC, options), { kind: "none" });
-    assertEquals((await startRun(EPIC, options)).runId === epic.runId, false);
+    const next = await startOrResumeRun(EPIC, options);
+    assertEquals([next.kind, next.record.runId === epic.runId], ["started", false]);
     assertEquals(await saved(fx, epic.runId), done);
   }));
 
@@ -188,11 +279,11 @@ Deno.test("a filtered Urgent queue continues only with the same filter and worke
     const options = fx.options(SESSION_B);
     await fx.invocation(SESSION_B, "urgent web-jam-tools");
     const everything: RunScope = { kind: "urgent", repository: REPO, goal: "All" };
-    assertEquals(await resumeRun(everything, options), { kind: "none" });
+    assertEquals((await startOrResumeRun(everything, options)).kind, "started");
     await fx.invocation(SESSION_B, link);
     const other = { ...scope, workerRestriction: ["Opus"] } as RunScope;
-    await assertRejects(() => resumeRun(other, options), Error);
-    const continued = await resumeRun(scope, options);
+    await assertRejects(() => startOrResumeRun(other, options), Error);
+    const continued = await startOrResumeRun(scope, options);
     assert(continued.kind === "resumed");
     assertEquals([continued.record.runId, continued.record.scope], [run.runId, scope]);
   }));
@@ -256,7 +347,7 @@ for (const worker of WORKERS) {
         inspect: () => Promise.resolve({ worker: "running" as const, worktree: "none" as const }),
       };
       // Interrupted just after the new owner was saved: no new work starts until it is finished.
-      await assertRejects(() => resumeAndReconcile(EPIC, {}, options));
+      await startOrResumeRun(EPIC, { ...options, markRecovery: true });
       const cut = await saved(fx, epic.runId);
       assertEquals(cut.coordinator.sessionId, SESSION_B);
       assertEquals(cut.coordinator.generation, coordinator.generation + 1);
@@ -268,7 +359,7 @@ for (const worker of WORKERS) {
         "reconciliation",
       );
 
-      const result = await resumeAndReconcile(EPIC, sources, options);
+      const result = await resumeAndReconcile(epic.runId, sources, options);
       assert(result.kind === "reconciled");
       assertEquals(result.record.coordinator, cut.coordinator);
       assertEquals(result.record.recoveryPending, undefined);
@@ -284,5 +375,76 @@ for (const worker of WORKERS) {
       await assertRejects(() => claimAssignment(epic.runId, work, options));
       await assertRejects(() => claimAssignment(epic.runId, more, before));
       assertEquals(await saved(fx, prs.runId), prs);
+    }));
+}
+
+const LINK = "https://github.com/WebJamApps/web-jam-tools/issues?q=is%3Aissue+state%3Aopen+" +
+  "label%3AOpus+field.priority%3AUrgent";
+for (
+  const [name, said, args] of [
+    ["Epic", "epic 2352", ["start-epic", REPO, "2352", "Helium"]],
+    ["Urgent queue", "urgent web-jam-tools", ["start-urgent", REPO, "Urgent issues"]],
+    ["filtered Urgent queue", LINK, ["start-urgent", REPO, "Opus issues"]],
+  ] as const
+) {
+  Deno.test(`the installed command continues a repeated ${name} with its own saved plan`, () =>
+    withDirectorFixture(async (fx) => {
+      const command = (id: string, words: readonly string[], assessmentInput?: unknown) =>
+        directorCommand([...words], {
+          director: fx.options(id, {
+            readNativeListing: () => Promise.resolve({ "/root": "running" as const }),
+          }),
+          discover: async (scope) => {
+            const epicScope = { kind: "epic", ref: { repo: REPO, number: 2352 } } as const;
+            const found = await discoverFixture(epicScope);
+            const only = scope.kind === "epic" ? found.issues.filter((issue) => issue.epic) : [];
+            const none = { children: [], dependencyClear: [] };
+            return { ...found, ...none, selected: only, issues: only };
+          },
+          queueSource: {
+            pullRequests: NO_PRS,
+            inspect: () => Promise.reject(new Error("unexpected")),
+          },
+          recoveryInspect: () => Promise.reject(new Error("unexpected")),
+          reviewRanks: () => Promise.resolve({ terra: 1, astra: 2 }),
+          planSource: {
+            nativeWorkers: () => Promise.resolve([]),
+            inspect: () => Promise.resolve("clean" as const),
+            capacities: () => {
+              const unknown = { status: "unknown" as const, remaining: [] };
+              return Promise.resolve({
+                codex: { status: "available" as const, remaining: [0.9] },
+                "claude-code": unknown,
+                "agy-gemini": unknown,
+                "agy-claude-gpt": unknown,
+              });
+            },
+          },
+          assessmentInput,
+        });
+      await fx.session(SESSION_A);
+      await fx.invocation(SESSION_A, said);
+      const { runId } = await command(SESSION_A, args) as RunRecord;
+      await fx.session(SESSION_B);
+      await fx.invocation(SESSION_B, said);
+      // The new session owns the run, and it makes its own plan before any work starts.
+      await assertRejects(() => command(SESSION_B, args), Error, "Current planning judgments");
+      const held = await saved(fx, runId);
+      assertEquals([held.coordinator.sessionId, held.coordinator.generation], [SESSION_B, 2]);
+      assert(held.recoveryPending);
+      const challenge = await command(SESSION_B, ["challenge-plan", runId]) as {
+        digest: string;
+      };
+      await command(SESSION_B, ["attest-plan", runId], {
+        digest: challenge.digest,
+        places: 1,
+        minimums: {},
+        choices: [],
+      });
+      const result = await command(SESSION_B, args) as { kind: string; record: RunRecord };
+      assertEquals([result.kind, result.record.runId], ["reconciled", runId]);
+      assertEquals(result.record.coordinator.generation, 2);
+      assertEquals(result.record.recoveryPending, undefined);
+      assertEquals((await listRuns(fx.options(SESSION_B))).length, 1);
     }));
 }
