@@ -80,12 +80,20 @@ Deno.test("a direct urgent request cannot create an unrelated Epic run", () =>
       Error,
       "contradicts this run",
     );
-    for (const args of ["epic #99", "epic https://github.com/WebJamApps/web-jam-back/issues/99"]) {
+    for (
+      const [args, reason] of [
+        ["epic #99", "contradicts this run"],
+        [
+          "epic https://github.com/WebJamApps/web-jam-back/issues/99",
+          "names WebJamApps/web-jam-back",
+        ],
+      ]
+    ) {
       await fx.invocation(SESSION_A, args);
       await assertRejects(
         () => startRun(EPIC_SCOPE, fx.options(SESSION_A)),
         Error,
-        "contradicts this run",
+        reason,
       );
     }
     await fx.invocation(
