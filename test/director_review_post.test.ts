@@ -25,7 +25,9 @@ for (const tool of ["agy", "claude-code"] as const) {
     withDirectorFixture(async (fixture) => {
       await fixture.session(SESSION_A);
       await fixture.invocation(SESSION_A, "prs web-jam-tools");
-      const options = fixture.options(SESSION_A),
+      const options = fixture.options(SESSION_A, {
+          readAllowanceBalances: () => Promise.resolve({ "agy-claude-gpt": [0.5, 0.5] }),
+        }),
         repo = "WebJamApps/web-jam-tools",
         head = "a".repeat(40),
         base = "b".repeat(40);
@@ -60,7 +62,7 @@ for (const tool of ["agy", "claude-code"] as const) {
         reviewer: "Sonnet",
       };
       const handoff = crypto.randomUUID(),
-        model = tool === "agy" ? "claude-sonnet-5-5-high" : "claude-sonnet-5-5";
+        model = tool === "agy" ? "claude-sonnet-5-5-high" : "claude-sonnet-5-6";
       const claim = await claimPullRequestAction(
         run.runId,
         {
@@ -82,7 +84,7 @@ for (const tool of ["agy", "claude-code"] as const) {
       );
       const author = tool === "agy"
         ? "agy — Claude Sonnet 5.5 (High)"
-        : "Claude Code — Claude Sonnet 5.5";
+        : "Claude Code — Claude Sonnet 5.6";
       const identity = () => Promise.resolve(author), body = `Review\n\n🤖 Reviewed by ${author}`;
       await assertRejects(() =>
         captureReviewPost(run.runId, handoff, repo, 7, head, body, options, source, identity)

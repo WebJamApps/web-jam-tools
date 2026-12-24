@@ -43,10 +43,10 @@ Deno.test("only a stable stopped guarded worker can associate its checkout", () 
       repository: EPIC_SCOPE.repository,
       number: 2355,
       skill: "work-issue",
-      worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+      worker: { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
     }, director);
     await recordOutcome(run.runId, claim.key, claim.handoffId, {
-      reportedModel: "claude-opus-5-5",
+      reportedModel: "claude-opus-5-6",
       observedEffort: "high",
       observedUltracode: "unknown",
       sessionRef: "worker",
@@ -102,7 +102,7 @@ Deno.test("only a stable stopped guarded worker can associate its checkout", () 
       claim.key,
       continuation.continuationId,
       {
-        reportedModel: "claude-opus-5-5",
+        reportedModel: "claude-opus-5-6",
         observedEffort: "high",
         observedUltracode: "unknown",
         sessionRef: "worker",

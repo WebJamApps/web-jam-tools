@@ -133,7 +133,7 @@ Deno.test("Director picks a released standalone draft up while its author keeps 
     }, director);
     await advanceRepairCheckout(runId, id, "reserved", "created", worktreeDigest, director);
     const handoffId = crypto.randomUUID();
-    const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
     const claim = await claimPullRequestAction(
       runId,
       {
