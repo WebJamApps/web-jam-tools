@@ -1,9 +1,9 @@
 /** Verified references to pre-existing work, separate from implementation assignments. */
 import { issueKey, type IssueRef } from "./discovery.ts";
 import {
-  createPrHistoryReader,
   historyRepositories,
   matchingPullRequests,
+  openPrHistory,
   type PrHistoryEntry,
   type PrHistoryReader,
   referencesIssue,
@@ -24,6 +24,8 @@ export interface IssuePrLink {
   baseTip: string;
   draft: boolean;
   owners: string[];
+  /** Preserve the last verified evidence during a read failure without authorizing a new claim. */
+  unverified?: true;
 }
 
 export function savedLinks(record: RunRecord): IssuePrLink[] {
@@ -92,7 +94,10 @@ export async function findIssuePrs(record: RunRecord, history: PrHistoryReader) 
   const disputed = new Set<string>();
   const refs = record.selectedIssueRefs ?? [];
   if (record.scope.kind === "prs" || !refs.length) return { candidates, holds };
-  const repositories = historyRepositories(record.scope.repository, refs);
+  const repositories = historyRepositories(record.scope.repository, [
+    ...refs,
+    ...savedLinks(record).map((link) => ({ repo: link.repository })),
+  ]);
   const entries: PrHistoryEntry[] = [];
   const unavailable = new Map<string, string>();
   for (const repo of repositories) {
@@ -206,5 +211,5 @@ export async function verifyLinkedAction(
   ) {
     throw new Error("The original issue link is no longer current");
   }
-  await verifyIssueLink(record, link, history ?? createPrHistoryReader());
+  await verifyIssueLink(record, link, history ?? openPrHistory());
 }

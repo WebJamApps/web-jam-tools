@@ -1,5 +1,6 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
 import { BRANCH_CHECK_REASONS, BranchCheckError, evidenceChanged } from "./branch_target.ts";
+import { issueKey } from "./discovery.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import {
@@ -291,6 +292,7 @@ export async function refreshReviewQueue(
     ? await findIssuePrs(saved.record, source.issueHistory())
     : { candidates: new Map<string, never>(), holds: [] };
   const issueLinks: IssuePrLink[] = [];
+  const heldIssues = new Set(holds.map((hold) => hold.issue));
   for (const [key, { entry }] of candidates) {
     targets.set(key, { repository: entry.repository, number: entry.number });
   }
@@ -314,6 +316,10 @@ export async function refreshReviewQueue(
     const key = `${target.repository.toLowerCase()}#${target.number}`;
     const closed = knownClosed.get(key);
     const prior = expected.get(key);
+    const last = previous.get(key);
+    const retain = () => {
+      if (last) issueLinks.push({ ...last, unverified: true });
+    };
     if (closed) {
       unreadable.push({ ...target, url, action: "closed", reason: closed });
     } else if (
@@ -325,6 +331,10 @@ export async function refreshReviewQueue(
       const candidate = candidates.get(key);
       const link = candidate && bindIssuePr(candidate, read.value);
       if (link) issueLinks.push(link);
+      else if (
+        read.value.pullRequest.state === "open" &&
+        (candidate || last?.issues.some((ref) => heldIssues.has(issueKey(ref))))
+      ) retain();
       if (
         (candidate && !link) ||
         (previous.has(key) && !link && read.value.pullRequest.state === "open")
@@ -337,6 +347,7 @@ export async function refreshReviewQueue(
         });
       } else evidence.push(read.value);
     } else {
+      retain();
       unreadable.push({
         ...target,
         url,
@@ -365,7 +376,7 @@ export async function refreshReviewQueue(
       }
     }
   }
-  const uncertain = evaluated.uncertain + holds.length +
+  const uncertain = evaluated.uncertain +
     unreadable.filter((item) => item.action === "blocked").length;
   const result = {
     items: [...evaluated.items, ...unreadable],

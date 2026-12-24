@@ -4,7 +4,7 @@ import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts
 import { BranchCheckError, isBranchName, ReportedBaseRefreshError } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
-import { createPrHistoryReader } from "./pr_history.ts";
+import { openPrHistory } from "./pr_history.ts";
 import { issueKey } from "./discovery.ts";
 import { matchesLink, savedLink, verifyIssueLink } from "./issue_pr_links.ts";
 import type { QueueSource } from "./queue_run.ts";
@@ -47,7 +47,7 @@ export function githubQueueSource(
 ): QueueSource {
   return {
     pullRequests,
-    issueHistory: () => createPrHistoryReader(),
+    issueHistory: () => openPrHistory(),
     async inspect(repository, number, issues) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const [saved, allRuns, pullRequest] = await Promise.all([
@@ -67,7 +67,7 @@ export function githubQueueSource(
         }
         const link = savedLink(saved.record, repository, number);
         if (link && issues === undefined) {
-          await verifyIssueLink(saved.record, link, createPrHistoryReader());
+          await verifyIssueLink(saved.record, link, openPrHistory());
         }
         const linkedIssues = new Set((issues ?? link?.issues ?? []).map(issueKey));
         const issueOwners = allRuns.flatMap((item) =>
@@ -541,7 +541,9 @@ export function githubQueueSource(
               ownerRuns: [
                 ...new Set([
                   ...issueOwners,
-                  ...owners.map((o) => o.runId),
+                  ...owners.map((o) =>
+                    o.runId
+                  ),
                   ...checkoutClaims.map((o) => o.runId),
                 ]),
               ],

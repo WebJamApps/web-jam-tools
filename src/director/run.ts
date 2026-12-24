@@ -2145,7 +2145,7 @@ function mayClaimIssuePr(
         item.pullRequest?.number === number
       );
   }
-  if (!matchesLink(record, repository, number, evidence)) return false;
+  if (link.unverified || !matchesLink(record, repository, number, evidence)) return false;
   if ("path" in evidence ? link.draft !== !!evidence.draft : !evidence.linkedIssues) return false;
   const issues = new Set(link.issues.map(issueKey));
   return !records.some((run) =>

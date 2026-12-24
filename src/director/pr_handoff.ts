@@ -38,7 +38,9 @@ import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { isBranchName } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
-import { savedLink } from "./issue_pr_links.ts";
+import type { QueueSource } from "./queue_run.ts";
+import { openPrHistory } from "./pr_history.ts";
+import { matchesLink, savedLink, verifyIssueLink } from "./issue_pr_links.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
@@ -64,12 +66,9 @@ export interface PrSelection {
   reason: string;
 }
 
-export interface PrHandoffSource {
-  pullRequests?: PullRequestSource;
+export interface PrHandoffSource extends QueueSource {
   /** Verify that the earlier target tip is an ancestor of the current target tip. */
   baseAdvanced?: (repository: string, oldTip: string, newTip: string) => Promise<void>;
-  inspect(repository: string, number: number): Promise<QueueItemEvidence>;
-  startCheck?: import("./queue_run.ts").QueueSource["startCheck"];
   select(
     repository: string,
     number: number,
@@ -137,13 +136,21 @@ export async function finishPrHandoff(
       "A pending question needs resolution before finishing this handoff",
     );
   }
+  // A repair changes its own head. Keep the original issue set for ownership checks,
+  // then verify its unique link against the pushed checkout before recording the outcome.
+  const repairLink = assignment.skill === "fix-pr" && action.linkedIssues && "record" in saved
+    ? savedLink(saved.record, assignment.repository, prNumber)
+    : undefined;
+  if (assignment.skill === "fix-pr" && action.linkedIssues && !repairLink) {
+    throw new DirectorRefusal("conflict", "The original repair link is unavailable");
+  }
   let item: QueueItemEvidence;
   let stopped: boolean;
   let author: string;
   try {
     stopped = await source.stopped(assignment);
     author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
-    item = await source.inspect(assignment.repository, prNumber);
+    item = await source.inspect(assignment.repository, prNumber, repairLink?.issues);
     if (assignment.skill === "pr-review" && source.reviewed) {
       item = { ...item, review: await source.reviewed(assignment, item, author) };
     }
@@ -258,6 +265,27 @@ export async function finishPrHandoff(
       !await source.stopped(assignment)
     ) {
       throw new DirectorRefusal("conflict", "The repaired head or checkout changed");
+    }
+    if (repairLink && "record" in saved) {
+      if (
+        (repairLink.head !== action.head && repairLink.head !== latest.head) ||
+        !matchesLink(saved.record, assignment.repository, prNumber, {
+          ...action,
+          head: repairLink.head,
+        }) ||
+        latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+        latest.number !== prNumber || latest.headBranch !== repairLink.headBranch ||
+        latest.headRepository !== repairLink.headRepository || latest.draft !== repairLink.draft ||
+        latest.headBranch !== item.pullRequest.headBranch ||
+        latest.base !== item.pullRequest.base ||
+        latest.headRepository !== item.pullRequest.headRepository ||
+        latest.draft !== item.pullRequest.draft
+      ) throw new DirectorRefusal("conflict", "The linked repair target changed");
+      await verifyIssueLink(
+        saved.record,
+        { ...repairLink, head: latest.head },
+        source.issueHistory?.() ?? openPrHistory(),
+      );
     }
     if (item.pullRequest.head !== action.head && item.review.checks === "failed") {
       const branch = item.branch, version = item.version;

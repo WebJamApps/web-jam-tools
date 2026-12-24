@@ -555,6 +555,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       );
       compareBaseToTip(comparison, oldTip, newTip);
     },
+    issueHistory: queue.issueHistory,
     inspect: queue.inspect,
     startCheck(item, own = false) {
       const { repository, number, head } = item.pullRequest;

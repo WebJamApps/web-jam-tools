@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { savedLinks, verifyLinkedAction } from "../src/director/issue_pr_links.ts";
-import { type PrHistoryEntry, referencesIssue } from "../src/director/pr_history.ts";
+import { openPrHistory, type PrHistoryEntry, referencesIssue } from "../src/director/pr_history.ts";
 import {
   type DiscoveryProducer,
   refreshDirectorDiscovery,
@@ -11,8 +11,17 @@ import {
   challengeSmallFix,
   smallFixWorkers,
 } from "../src/director/small_fix_assessment.ts";
-import { preparePrHandoff } from "../src/director/pr_handoff.ts";
-import { claimAssignment, reserveRepairCheckout, startRun } from "../src/director/run.ts";
+import { issueKey } from "../src/director/discovery.ts";
+import { finishPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
+import {
+  advanceRepairCheckout,
+  claimAssignment,
+  claimPullRequestAction,
+  recordAssignmentProgress,
+  recordOutcome,
+  reserveRepairCheckout,
+  startRun,
+} from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import { resumeAndReconcile } from "../src/director/recovery.ts";
 import {
@@ -21,7 +30,7 @@ import {
   challengePrAttribution,
 } from "../src/director/pr_attribution.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
-import { githubPlanSource } from "../src/director/plan_assessment.ts";
+import { challengePlan, githubPlanSource } from "../src/director/plan_assessment.ts";
 import {
   EPIC_SCOPE,
   SESSION_A,
@@ -251,9 +260,9 @@ Deno.test("ambiguous references, unreadable history, branch hints and unknown dr
     const { data, queue } = fixture();
     const refresh = () => refreshReviewQueue(runId, queue, undefined, options);
     data.history = [entry(), entry(13)];
-    assertEquals((await refresh()).uncertain, 1);
+    assertEquals((await refresh()).issueLinkHolds?.length, 1);
     data.history = [{ ...entry(11, "Closes #23550"), headRefName: "agy/2355-work" }];
-    assertEquals((await refresh()).uncertain, 1);
+    assertEquals((await refresh()).issueLinkHolds?.length, 1);
     assertEquals(data.checks, 0);
     const failed = await refreshReviewQueue(
       runId,
@@ -261,7 +270,8 @@ Deno.test("ambiguous references, unreadable history, branch hints and unknown dr
       undefined,
       options,
     );
-    assertEquals(failed.uncertain, 1);
+    assertEquals(failed.issueLinkHolds?.length, 1);
+    assertEquals(failed.uncertain, 0);
     assert(!JSON.stringify(failed).includes("private"));
     data.history = [entry()];
     data.pr.draft = true;
@@ -289,7 +299,8 @@ Deno.test("a shared PR with conflicting links stays pending even via a unique pr
     data.history.push(entry(13, "Closes #2355"));
     const result = await refreshReviewQueue(runId, queue, undefined, options);
     assertEquals(result.items, []);
-    assertEquals(result.uncertain, 1);
+    assertEquals(result.issueLinkHolds?.length, 1);
+    assertEquals(result.uncertain, 0);
     assertEquals(data.checks, 0);
   }));
 
@@ -454,4 +465,178 @@ Deno.test("an Urgent run binds small repair judgments to the linked issue and cu
     assertEquals(await smallFixWorkers(runId, ref, review, options), ["Terra"]);
     data.tip = "f".repeat(40);
     await assertRejects(() => challengeSmallFix(runId, ref, source, options));
+  }));
+
+Deno.test("link checks read only open pull requests and reuse each repository within a pass", async () => {
+  const calls: string[] = [];
+  const reader = openPrHistory((_command, args) => {
+    calls.push(args.at(-1)!);
+    return Promise.resolve({ success: true, stdout: new TextEncoder().encode("[[]]") });
+  });
+  await Promise.all([reader.read(repo), reader.read(repo.toLowerCase())]);
+  assertEquals(calls, [`repos/${repo}/pulls?state=open&per_page=100`]);
+});
+
+Deno.test("two failed refreshes retain a cross-repository link and hold the issue in planning", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    await refreshDirectorDiscovery(runId, discover, options);
+    const { queue } = fixture();
+    const initial = await refreshReviewQueue(runId, queue, undefined, options);
+    const history = {
+      read: (name: string) =>
+        name === repo ? Promise.reject(new Error("offline")) : Promise.resolve([]),
+    };
+    const unknown = { status: "unknown" as const, remaining: [] };
+    const plan = () =>
+      challengePlan(runId, discover, options, {
+        ...githubPlanSource(() => "/tmp", history, () => Promise.resolve(false)),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities: () =>
+          Promise.resolve({
+            codex: unknown,
+            "claude-code": unknown,
+            "agy-gemini": unknown,
+            "agy-claude-gpt": unknown,
+          }),
+      });
+    const remoteState = async () =>
+      (await plan()).work.find((item) => item.key === issueKey(remote))?.state;
+    assertEquals(await remoteState(), "unreadable");
+    for (const inspect of [queue.inspect, () => Promise.reject(new Error("offline"))]) {
+      const result = await refreshReviewQueue(
+        runId,
+        { issueHistory: () => history, inspect },
+        undefined,
+        options,
+      );
+      assertEquals(result.issueLinks, [{ ...initial.issueLinks![0], unverified: true }]);
+      assertEquals(result.items.map((item) => item.action), ["blocked"]);
+      assertEquals(result.uncertain, 1);
+      assert(result.issueLinkHolds?.some((item) => item.issue === issueKey(remote)));
+      assertEquals(await remoteState(), "unreadable");
+      await assertRejects(() => reserveRepairCheckout(runId, repairClaim(), options));
+    }
+    const restored = await refreshReviewQueue(runId, queue, undefined, options);
+    assertEquals(restored.issueLinks, initial.issueLinks);
+    assertEquals(restored.items[0].action, "review");
+  }));
+
+Deno.test("four held issues without a PR do not fill the merge queue", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    await refreshDirectorDiscovery(runId, async (scope) => {
+      const graph = await discoverFixture(scope);
+      const tasks = [1, 2, 3, 4].map((number) => ({ ...graph.issues[1], ref: { repo, number } }));
+      const issues = [graph.issues[0], ...tasks];
+      return {
+        ...graph,
+        issues,
+        selected: issues,
+        dependencyClear: tasks,
+        children: tasks.map((task) => ({ parent: issues[0].ref, child: task.ref })),
+      };
+    }, options);
+    const result = await refreshReviewQueue(
+      runId,
+      {
+        issueHistory: () => ({ read: () => Promise.reject(new Error("unavailable")) }),
+        inspect: () => Promise.reject(new Error("no PR")),
+      },
+      undefined,
+      options,
+    );
+    assertEquals(result.issueLinkHolds?.length, 4);
+    assertEquals([result.items, result.uncertain, result.mayAssignNewIssues], [[], 0, true]);
+  }));
+
+Deno.test("finish-pr verifies the repair's new head and original issues without a queue refresh", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    await refreshDirectorDiscovery(runId, discover, options);
+    const { data, queue } = fixture();
+    await refreshReviewQueue(runId, queue, undefined, options);
+    const claim = repairClaim(), digest = "c".repeat(64);
+    await reserveRepairCheckout(runId, claim, options);
+    await advanceRepairCheckout(runId, claim.id, "reserved", "created", digest, options);
+    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+    const handoffId = crypto.randomUUID();
+    const { key } = await claimPullRequestAction(
+      runId,
+      {
+        repository: repo,
+        number: 11,
+        targetKind: "pr",
+        pullRequest: { number: 11 },
+        skill: "fix-pr",
+        worker,
+        prAction: {
+          head,
+          baseBranch: "dev",
+          baseTip: base,
+          worktree: claim.path,
+          worktreeDigest: digest,
+          promptDigest: "9".repeat(64),
+          action: "repair-base",
+          reviewer: "Astra",
+          linkedIssues: [local, remote].map(issueKey).sort(),
+        },
+      },
+      handoffId,
+      options,
+    );
+    await recordOutcome(runId, key, handoffId, {
+      reportedModel: worker.model,
+      observedEffort: worker.effort,
+      sessionRef: SESSION_B,
+      turnStatus: "finished",
+    }, options);
+    await recordAssignmentProgress(runId, key, handoffId, {
+      worktree: claim.path,
+      worktreeDigest: digest,
+    }, options);
+    const prs = {
+      read: () => Promise.resolve({ ...data.pr }),
+      open: () => Promise.resolve([data.pr]),
+      baseTip: () => Promise.resolve(data.tip),
+    };
+    const live = githubQueueSource(
+      runId,
+      options,
+      prs,
+      undefined,
+      true,
+      () => queue.inspect(repo, 11),
+    );
+    const finish = () =>
+      finishPrHandoff(runId, key, handoffId, {
+        ...live,
+        issueHistory: queue.issueHistory,
+        stopped: () => Promise.resolve(true),
+        workerAuthor: () => Promise.resolve("Codex — GPT-6.1 Terra"),
+        checkout: () => Promise.resolve(digest),
+        select: () => Promise.reject(new Error("unexpected selection")),
+      }, options);
+    data.pr.head = "e".repeat(40);
+    await assertRejects(finish);
+    data.history[0].headSha = data.pr.head;
+    data.history.push(entry(13));
+    await assertRejects(finish);
+    data.history.pop();
+    data.history[0].body = "unrelated";
+    await assertRejects(finish);
+    data.history[0].body = body;
+    data.tip = "f".repeat(40);
+    await assertRejects(finish);
+    data.tip = base;
+    assertEquals(await finish(), { status: "completed" });
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments[0].pullRequest?.verifiedHead, data.pr.head);
   }));

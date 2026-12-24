@@ -215,9 +215,15 @@ export async function fetchPrHistoryPages(
   }
 }
 
+/** Link verification needs open PRs only. Planning still checks full contributor history. */
+export function openPrHistory(run: HistoryCommandRunner = runGhHistory): PrHistoryReader {
+  return createPrHistoryReader((repo) => fetchPrHistoryPages(repo, "open", run), "open");
+}
+
 /** Read and validate each repository's pull request history at most once per reader lifetime. */
 export function createPrHistoryReader(
   fetchPages: (repo: string) => Promise<unknown> = (repo) => fetchPrHistoryPages(repo, "all"),
+  expectedState: "all" | "open" = "all",
 ): PrHistoryReader {
   const cache = new Map<string, Promise<PrHistoryEntry[]>>();
   return {
@@ -233,7 +239,7 @@ export function createPrHistoryReader(
           } catch (error) {
             throw new Error(safeHistoryError(repo, error));
           }
-          return parsePrHistoryPages(repo, raw, "all");
+          return parsePrHistoryPages(repo, raw, expectedState);
         })();
         cache.set(key, pending);
       }

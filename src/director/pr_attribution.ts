@@ -17,7 +17,7 @@ import { modelIdentity, signedSonnet } from "./model_identity.ts";
 import { compareReadings, readDetails, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
 import { matchesLink, savedLink, tracksPullRequest, verifyIssueLink } from "./issue_pr_links.ts";
-import { createPrHistoryReader, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
+import { openPrHistory, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
 export interface PrAttributionFacts {
@@ -70,7 +70,7 @@ export function githubPrAttributionSource(): PrAttributionSource {
     return data as Record<string, unknown>;
   };
   return {
-    issueHistory: () => createPrHistoryReader(),
+    issueHistory: () => openPrHistory(),
     async read(ref) {
       issueKey(ref);
       for (let attempt = 0; attempt < 2; attempt++) {
