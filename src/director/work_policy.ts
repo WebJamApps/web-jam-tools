@@ -1,11 +1,11 @@
 /** Recheck the whole plan and merge queue immediately before a new issue handoff. */
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { reviewerAllowanceFor } from "./capacity_plan.ts";
-import { exactReviewer } from "./launch_models.ts";
+import { exactReviewer, sameReviewer } from "./launch_models.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { planDiscovery, type PlanEvidence } from "./plan.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
-import { allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
+import { activeAssignment, allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
 import { type DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { DirectorRefusal } from "./identity.ts";
@@ -89,5 +89,14 @@ export async function verifyNewWorkPolicy(
   }
   // The exact model keeps the tool and version that this capacity was reserved for.
   const reviewer = candidate.choice.reviewer;
+  if (pending) {
+    // The launch uses up a reservation that was sized for one reviewer, so no other can stand in.
+    const saved = await readRun(pending.runId, options);
+    const held = "record" in saved ? activeAssignment(saved.record, pending.key) : undefined;
+    const reserved = pending.reviewer ?? held?.issueReviewer;
+    if (!held || (reserved !== undefined && !sameReviewer(reserved, reviewer))) {
+      throw new DirectorRefusal("conflict", "The independent reviewer changed before launch");
+    }
+  }
   return exactReviewer(reviewer) ?? modelIdentity(reviewer)!;
 }
