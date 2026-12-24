@@ -331,6 +331,30 @@ re-establish current PR contributor judgments when applicable, then repeat `chal
 the prior worker, checkout, refs, findings and current capacity must still match. An uncertain
 launched turn stays held.
 
+When Josh directly requests Terra xhigh to take over a stopped Luna `repair-base` with Astra to
+review, first observe the stopped checkout with `observe-pr-worktree` and establish current signed
+contributor judgments for the run's possible Luna repairs. Use
+`challenge-repair-reassignment <run-id>`; Director reads Josh's own recorded message and
+independently selects exactly one eligible repair. A generic direction is held when multiple repairs
+are eligible. A specific direct request may name it, for example:
+`Transfer web-jam-tools#2330 to Terra xhigh with
+Astra to review`. The command does not accept an
+agent-supplied target. It holds if the request, checkout, worker, contributor evidence or reviewer
+is uncertain. Do not use this path to transfer other kinds of work or to authorize a push.
+
+If the stopped work and Astra's independent review both fit the Codex allowance, send
+`{"digest":"<challenge digest>","fits":true,"minimum":0.1}` on stdin to
+`attest-repair-reassignment <run-id>`; replace `minimum` with the combined estimated fraction for
+the repair and review. Then use `prepare-repair-reassignment <run-id>` and
+`launch-repair-reassignment <run-id> <transfer-id>`. Director reserves a terminal place and the
+combined allowance, rechecks the request, ownership and checkout, and returns a native handoff for
+Terra in the existing checkout. Observe the worker, resolve and deliver its bound repair target, and
+retain the original worker's history. The local head may contain the stopped worker's rebased
+commits; the recorded PR head remains the remote baseline. Never launch the handoff twice. If
+preparation is interrupted, resume, re-establish contributor judgments, run `reconcile-held` when
+needed and then `reconcile-repair-reassignment <run-id> <transfer-id>` before launch. A later
+operator message must be reconciled; it cannot be silently ignored.
+
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance> [<message-id>]` (pass `<message-id>` only when an unrelated
 reply arrived after a dated outage message) and inspect Josh's actual message. If it reports that

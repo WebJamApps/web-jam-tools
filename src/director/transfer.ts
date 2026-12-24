@@ -212,7 +212,7 @@ export function githubTransferSource(
 /** The same entries give the same list, whatever the order of the entries or of their keys. */
 const inAnyOrder = (entries: unknown[]) => entries.map(spelled).sort();
 
-function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean {
+export function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean {
   const hash = (text: string) => typeof text === "string" && /^[0-9a-f]{64}$/i.test(text);
   return !!value && value.repository?.toLowerCase() === assignment.repository.toLowerCase() &&
     value.number === assignment.number && value.workerSession === assignment.worker.sessionRef &&
@@ -227,7 +227,7 @@ function validSnapshot(value: TransferSnapshot, assignment: Assignment): boolean
     typeof value.reviewer === "string" && !!value.reviewer.trim();
 }
 
-function transferPrompt(assignment: Assignment, handoffId: string): string {
+export function transferPrompt(assignment: Assignment, handoffId: string): string {
   const target = assignment.skill === "fix-pr" ? assignment.pullRequest?.number : assignment.number;
   if (!target) throw new Error("The transfer target is missing");
   return `Director handoff: ${handoffId}\n$${assignment.skill} ${
@@ -245,6 +245,7 @@ export async function transferRecoveryEvidence(
     director?: DirectorOptions;
     stopped?: (assignment: Assignment) => Promise<boolean>;
     fingerprint?: (path: string) => Promise<string>;
+    recheckReassignment?: (transferId: string) => Promise<void>;
   },
 ): Promise<boolean> {
   const intents = (record.transferIntents ?? []).filter((item) =>
@@ -285,6 +286,15 @@ export async function transferRecoveryEvidence(
     current.worker.tool !== expected.tool || current.worker.model !== expected.model ||
     current.worker.effort !== expected.effort
   ) return false;
+  if (intent.repairReassignment) {
+    if (!options.recheckReassignment) return false;
+    try {
+      await options.recheckReassignment(intent.id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const [snapshot, route] = await Promise.all([
     options.source.snapshot(previous, intent.evidenceForm),
     freshRoute(options.pickup, options.director),
@@ -504,6 +514,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   stopped?: (assignment: Assignment) => Promise<boolean>;
   fingerprint?: (path: string) => Promise<string>;
   launchAgy?: typeof import("./agy.ts").runAgyTransfer;
+  recheckReassignment?: (transferId: string) => Promise<void>;
 }): Promise<unknown> {
   const coordinator = await verifyCoordinator(options.director);
   const saved = await readRun(runId, options.director);
@@ -544,32 +555,39 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   ) {
     throw new DirectorRefusal("conflict", "The reserved transfer worker changed");
   }
-  const snapshot = await options.source.snapshot(previous, intent.evidenceForm);
-  const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
-  if (
-    !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
-    snapshot.worktreeDigest !== intent.worktreeDigest ||
-    snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
-    snapshot.findingsDigest !== intent.findingsDigest ||
-    snapshot.checksDigest !== intent.checksDigest || snapshot.reviewer !== intent.reviewer ||
-    snapshot.metadataDigest !== intent.pullRequestDigest ||
-    await fingerprint(intent.worktree) !== intent.worktreeDigest ||
-    !await (options.stopped ??
-      ((assignment) => verifyStoppedWorker(assignment, options.director, true)))(previous)
-  ) {
-    throw new DirectorRefusal("unreadable", "The previous worker or reconciled evidence changed");
-  }
-  const { route, report } = await freshRoute(options.pickup, options.director);
-  if (
-    route.kind !== "worker" || route.model !== intent.workerLabel ||
-    route.reviewer !== intent.reviewer ||
-    [...report.evidence.contributors ?? []].sort().join("\0") !==
-      [...snapshot.contributors].sort().join("\0")
-  ) {
-    throw new DirectorRefusal(
-      "conflict",
-      "Capacity or independent reviewer changed before transfer",
-    );
+  if (intent.repairReassignment) {
+    if (!options.recheckReassignment) {
+      throw new DirectorRefusal("conflict", "Reassignment verification is required");
+    }
+    await options.recheckReassignment(transferId);
+  } else {
+    const snapshot = await options.source.snapshot(previous, intent.evidenceForm);
+    const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
+    if (
+      !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
+      snapshot.worktreeDigest !== intent.worktreeDigest ||
+      snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
+      snapshot.findingsDigest !== intent.findingsDigest ||
+      snapshot.checksDigest !== intent.checksDigest || snapshot.reviewer !== intent.reviewer ||
+      snapshot.metadataDigest !== intent.pullRequestDigest ||
+      await fingerprint(intent.worktree) !== intent.worktreeDigest ||
+      !await (options.stopped ??
+        ((assignment) => verifyStoppedWorker(assignment, options.director, true)))(previous)
+    ) {
+      throw new DirectorRefusal("unreadable", "The previous worker or reconciled evidence changed");
+    }
+    const { route, report } = await freshRoute(options.pickup, options.director);
+    if (
+      route.kind !== "worker" || route.model !== intent.workerLabel ||
+      route.reviewer !== intent.reviewer ||
+      [...report.evidence.contributors ?? []].sort().join("\0") !==
+        [...snapshot.contributors].sort().join("\0")
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Capacity or independent reviewer changed before transfer",
+      );
+    }
   }
   if (current.skill === "work-issue") {
     const issue = await options.pickup.readIssue(current.repository, current.number);
@@ -590,7 +608,14 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   if (current.prAction && await digest(prompt) !== current.prAction.promptDigest) {
     throw new DirectorRefusal("conflict", "The transfer prompt changed");
   }
-  await advanceTransferIntent(runId, transferId, "verified", "launching", options.director);
+  await advanceTransferIntent(
+    runId,
+    transferId,
+    "verified",
+    "launching",
+    options.director,
+    intent.repairReassignment ? () => options.recheckReassignment!(transferId) : undefined,
+  );
   if (intent.workerLabel === "Terra") {
     return {
       kind: "native-handoff",

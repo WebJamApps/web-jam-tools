@@ -178,6 +178,14 @@ import {
   type TransferSource,
 } from "../src/director/transfer.ts";
 import {
+  attestRepairReassignment,
+  challengeRepairReassignment,
+  checkPreparedRepairReassignment,
+  prepareRepairReassignment,
+  type ReassignmentSources,
+} from "../src/director/repair_reassignment.ts";
+import { verifyReassignmentIntent } from "../src/director/run.ts";
+import {
   launchStaleCorrection,
   prepareStaleCorrection,
   reconcileStaleCorrection,
@@ -229,6 +237,7 @@ interface CommandOptions {
   ultracodeEvidence?:
     import("../src/director/dispatch.ts").ClaudeDispatchOptions["ultracodeEvidence"];
   transferSource?: TransferSource;
+  reassignmentSources?: ReassignmentSources;
   triage?: StaleSource;
   transferStopped?: (
     assignment: import("../src/director/record.ts").Assignment,
@@ -849,6 +858,49 @@ export async function directorCommand(
     });
   }
   if (
+    (command === "challenge-repair-reassignment" || command === "attest-repair-reassignment" ||
+        command === "prepare-repair-reassignment") && rest.length === 1 ||
+    (command === "launch-repair-reassignment" || command === "reconcile-repair-reassignment") &&
+      rest.length === 2
+  ) {
+    const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
+    const pickup = options.pickup ??
+      (home
+        ? githubPickup(home, () => Promise.reject(new Error("Opus fallback capacity is not used")))
+        : undefined);
+    if (!pickup) throw new Error("Repair reassignment evidence is unavailable");
+    const sources = {
+      ranks: options.reviewRanks,
+      attribution: options.prAttributionSource,
+      snapshot: options.transferSource,
+      fingerprint: options.fingerprint,
+      workerStopped: options.transferStopped,
+      ...options.reassignmentSources,
+    };
+    const dir = options.director ?? {};
+    if (command === "challenge-repair-reassignment") {
+      return await challengeRepairReassignment(runId, dir, sources);
+    }
+    if (command === "attest-repair-reassignment") {
+      await attestRepairReassignment(runId, options.assessmentInput, dir, sources);
+      return { recorded: true };
+    }
+    if (command === "prepare-repair-reassignment") {
+      return await prepareRepairReassignment(runId, pickup, dir, sources);
+    }
+    const recheck = () => checkPreparedRepairReassignment(runId, rest[1], pickup, dir, sources);
+    if (command === "reconcile-repair-reassignment") {
+      await verifyReassignmentIntent(runId, rest[1], recheck, dir);
+      return { reconciled: true };
+    }
+    return await launchOpusTransfer(runId, rest[1], {
+      source: options.transferSource ?? githubTransferSource(pickup, dir),
+      pickup,
+      director: dir,
+      recheckReassignment: recheck,
+    });
+  }
+  if (
     (command === "challenge-pr-authors" || command === "attest-pr-authors") && rest.length === 3
   ) {
     const ref = { repo: rest[1], number: issueNumber(rest[2]) };
@@ -1044,6 +1096,21 @@ export async function directorCommand(
             stopped: options.transferStopped,
             fingerprint: options.fingerprint,
             director: options.director,
+            recheckReassignment: (transferId) =>
+              checkPreparedRepairReassignment(
+                rest[0],
+                transferId,
+                transferPickup!,
+                options.director,
+                {
+                  ranks: options.reviewRanks,
+                  attribution: options.prAttributionSource,
+                  snapshot: options.transferSource,
+                  fingerprint: options.fingerprint,
+                  workerStopped: options.transferStopped,
+                  ...options.reassignmentSources,
+                },
+              ),
           });
         }),
       }, options.director)
@@ -1782,6 +1849,8 @@ export async function directorCommand(
     'attest-plan <run-id> (stdin: {"digest":"...","places":3,"minimums":{...},"choices":[...]})',
     "challenge-stale|attest-stale <run-id> <repo> <issue> (attest reads structured judgment on stdin)",
     "challenge-transfer|attest-transfer <run-id> <assignment> (attest reads structured judgment on stdin)",
+    "challenge-repair-reassignment|attest-repair-reassignment|prepare-repair-reassignment <run-id>",
+    "launch-repair-reassignment|reconcile-repair-reassignment <run-id> <transfer-id>",
     "prepare-stale <run-id> <repo> <issue> <repo-dir> | launch-stale <run-id> <correction-id> <repo-dir> <instructions> | reconcile-stale <run-id> <correction-id> <repo-dir>",
     "prepare-opus-fallback <run-id> <repo> <issue> <repo-dir> | launch-opus-fallback|reconcile-opus-fallback <run-id> <route-id> <repo-dir>",
     "prepare-opus-transfer <run-id> <assignment> | launch-opus-transfer|reconcile-opus-transfer <run-id> <transfer-id>",
@@ -1897,6 +1966,7 @@ if (import.meta.main) {
         "attest-plan",
         "attest-stale",
         "attest-transfer",
+        "attest-repair-reassignment",
         "attest-pr-authors",
         "attest-small-fix",
       ]

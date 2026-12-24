@@ -12,6 +12,7 @@
  */
 import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
+import { reassignedRepairHead } from "./reassigned_repair_target.ts";
 import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CodexWorkerIdentity,
@@ -2839,7 +2840,11 @@ export function claimContinuation(
           }
           const action = assignment.prAction, handoff = assignment.handoffs.at(-1)!;
           const { pr, tip, checkout } = verified.target;
-          const original = consumedCheckouts(record, assignment);
+          const original = consumedCheckouts(
+            record,
+            assignment,
+            reassignedRepairHead(record, assignment) ? "transferred" : "original",
+          );
           if (original.length !== 1 || !pr.headBranch) {
             throw new DirectorRefusal("conflict", "The stopped repair checkout changed");
           }
@@ -3375,6 +3380,7 @@ export function recordTransferIntent(
   request: HandoffRequest,
   intent: TransferIntent,
   options: DirectorOptions = {},
+  recheckReassignment?: () => Promise<void>,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -3392,6 +3398,15 @@ export function recordTransferIntent(
         await recheckIdentity(identity, options);
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, intent.assignment);
+        if (intent.repairReassignment) {
+          if (!recheckReassignment) {
+            throw new DirectorRefusal(
+              "conflict",
+              "Reassignment evidence must be rechecked under the ownership lock",
+            );
+          }
+          await recheckReassignment();
+        }
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -3399,6 +3414,7 @@ export function recordTransferIntent(
           assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
           usePlanBudget: record.scope.kind !== "prs",
           reviewerOverride: intent.reviewer,
+          verifyFallbackBalances: !!intent.repairReassignment,
           requestMinimums: request.allowanceReservation?.minimums,
           exclude: { runId, key: intent.assignment, handoffId: intent.previousHandoffId },
           options,
@@ -3428,9 +3444,23 @@ export function advanceTransferIntent(
   from: "intended" | "verified",
   to: "verified" | "launching",
   options: DirectorOptions = {},
+  recheckReassignment?: () => Promise<void>,
 ): Promise<RunRecord> {
   if (to !== "launching") {
-    return changeRun(runId, (record) => advanceTransfer(record, id, from, to), true, options);
+    return changeRun(
+      runId,
+      (record) => {
+        if (record.transferIntents?.find((item) => item.id === id)?.repairReassignment) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Use the reassignment verification under the ownership lock",
+          );
+        }
+        return advanceTransfer(record, id, from, to);
+      },
+      true,
+      options,
+    );
   }
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -3451,6 +3481,15 @@ export function advanceTransferIntent(
         requireRecovered(record, intent?.assignment);
         const assignment = intent ? activeAssignment(record, intent.assignment) : undefined;
         if (intent && assignment) {
+          if (intent.repairReassignment) {
+            if (!recheckReassignment) {
+              throw new DirectorRefusal(
+                "conflict",
+                "Reassignment evidence must be rechecked before launch",
+              );
+            }
+            await recheckReassignment();
+          }
           const reserved = await reserveTerminalAndAllowance({
             identity,
             record,
@@ -3458,6 +3497,10 @@ export function advanceTransferIntent(
             assignment,
             usePlanBudget: record.scope.kind !== "prs",
             reviewerOverride: intent.reviewer,
+            verifyFallbackBalances: !!intent.repairReassignment,
+            ...(intent.repairReassignment
+              ? { requestMinimums: assignment.handoffs.at(-1)?.allowanceReservation?.minimums }
+              : {}),
             exclude: {
               runId,
               key: intent.assignment,
@@ -3480,6 +3523,33 @@ export function advanceTransferIntent(
         return await save(advanceTransfer(record, id, from, to), options);
       }, options);
     }, options);
+  });
+}
+
+/** Verify a pending explicit reassignment while all repair ownership is locked. */
+export function verifyReassignmentIntent(
+  runId: string,
+  id: string,
+  recheck: () => Promise<void>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return refusing(async () => {
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    return await withFileLock(
+      ownershipLockPath(options),
+      () =>
+        withFileLock(runPaths(runId, options).lock, async () => {
+          await recheckIdentity(identity, options);
+          const record = await readOwned(runId, identity, options, call);
+          const intent = record.transferIntents?.find((item) => item.id === id);
+          requireRecovered(record, intent?.assignment);
+          if (!intent?.repairReassignment || intent.status !== "intended") {
+            throw new DirectorRefusal("conflict", "The pending reassignment is unavailable");
+          }
+          await recheck();
+          return await save(advanceTransfer(record, id, "intended", "verified"), options);
+        }, options),
+    );
   });
 }
 
